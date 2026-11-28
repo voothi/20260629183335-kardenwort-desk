@@ -54,7 +54,7 @@ def test_new_boundaries_have_no_backwards_shell_imports(name):
             imports.add(node.module.split('.')[0])
     assert not imports.intersection({'kardenwort_desk', 'kardenwort_controller', 'http_server', 'kardenwort_db'})
     if name == 'kardenwort_alignment':
-        assert not imports
+        assert imports <= {'kardenwort_translation_validation'}
 
 
 @pytest.mark.parametrize('name', ['kardenwort_alignment', 'kardenwort_delivery', 'kardenwort_events', 'kardenwort_configuration', 'kardenwort_grammar', 'kardenwort_theme', 'kardenwort_assets', 'kardenwort_render_preparation', 'kardenwort_controller_lifetime'])

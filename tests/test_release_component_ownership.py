@@ -137,20 +137,28 @@ def test_workspace_uses_bootstrap_language_and_mode(audit_page):
 def test_missing_workspace_metadata_is_diagnosed_without_invented_values(audit_page):
     messages = []
     audit_page.on('console', lambda message: messages.append(message.text) if message.type == 'error' else None)
-    title = audit_page.evaluate('''() => {
+    result = audit_page.evaluate('''() => {
         delete AppState.bootstrap.language; delete AppState.bootstrap.lang;
         delete AppState.bootstrap.text_mode; delete AppState.bootstrap.session_data;
         delete AppState.language; delete AppState.lang; delete AppState.text_mode;
         delete window.__CONFIG__.language; delete window.__CONFIG__.lang; delete window.__CONFIG__.text_mode;
         document.getElementById('session-lang').remove(); document.getElementById('text-mode').remove();
         const script=document.getElementById('kardenwort-bootstrap'); if(script)script.textContent='{}';
+        let langError = '';
+        try {
+            WorkspaceTabs.switchToTab(1,true);
+        } catch (err) {
+            langError = String(err && err.message ? err.message : err);
+        }
+        AppState.bootstrap.language = 'de';
         WorkspaceTabs.switchToTab(1,true);
-        return document.title;
+        return { langError, title: document.title };
     }''')
+    assert 'Missing session language' in result['langError']
     assert any('Missing workspace session language' in message for message in messages)
     assert any('Missing workspace text mode' in message for message in messages)
-    assert 'en (single)' not in title
-    assert '(single)' not in title
+    assert 'en (single)' not in result['title']
+    assert '(single)' not in result['title']
 
 
 @pytest.mark.parametrize('audit_page', [True], indirect=True)

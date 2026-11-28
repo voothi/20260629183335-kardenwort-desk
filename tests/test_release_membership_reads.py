@@ -98,10 +98,11 @@ def test_membership_normalizes_lemmas_and_selection_without_changing_occurrences
     other_status, other = post(url, '/internal/selection', dict(session_zid=OTHER_ZID))
     assert other_status == 200
     assert data(other)['shared_selection'] == {'haus': False, 'baum': False}
+    import kardenwort_reword as reword
     restored = adapter.restore_session(ZID)
-    columns = restored['headers']
+    columns, restored_rows = reword.restored_manifest_rows(restored)
     assert [(row[columns.index('TokenOrder')], row[columns.index('SentenceSourceIndex')], row[columns.index('WordDestination')])
-            for row in restored['data_rows']] == [('10', '1', 'one'), ('11', '2', 'two'), ('12', '2', 'tree')]
+            for row in restored_rows] == [('10', '1', 'one'), ('11', '2', 'two'), ('12', '2', 'tree')]
 
 
 def test_tsv_membership_uses_configured_roles_and_results_directory(running_controller, tmp_path):

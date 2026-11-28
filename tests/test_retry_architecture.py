@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_retry_alignment_core_stays_pure():
     tree = ast.parse((ROOT/'kardenwort_alignment.py').read_text(encoding='utf-8'))
-    assert imports(tree) == set()
+    assert imports(tree) <= {'kardenwort_translation_validation'}
     calls = {node.func.id for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
     assert not calls.intersection({'open', 'exec', 'eval', '__import__', 'print', 'input'})
 

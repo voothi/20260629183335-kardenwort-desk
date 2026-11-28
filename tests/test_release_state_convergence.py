@@ -273,9 +273,9 @@ def test_nonempty_restored_focus_does_not_create_shared_membership(sqlite_page):
     assert not any(membership.values())
     page.reload(); ready(page)
     tokens = focus_projection(page)['tokens']
-    assert len(tokens) == 1 and all(tokens[0][key] == value for key, value in focus.items())
-    # Existing nonempty restoration retains local pending selection intent.
-    assert page.evaluate('isDirty()') is True
+    # SQLite is single-authority: uncommitted focus never creates shared membership or dirty DeskSelected deltas.
+    assert tokens == []
+    assert page.evaluate('isDirty()') is False
     assert adapter.get_shared_selection(ZID) == membership
     assert views.get(ZID, client)['active_tokens'] == [focus]
 

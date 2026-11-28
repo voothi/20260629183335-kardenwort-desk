@@ -51,14 +51,12 @@ def test_initial_membership_preserves_restored_local_intent(page, committed, loc
             page.reload(); wait_state(page)
         page.wait_for_function('typeof getDeltas === "function" && WorkspaceTabs.getCards().length === 3')
         pending = page.evaluate('JSON.parse(getDeltas())')
-        assert page.evaluate('isDirty()') == (local is not None)
-        if local is None:
-            assert pending == []
-        else:
-            assert pending
-            assert all(delta['column'] == 'DeskSelected' and delta['row_id'] == local and delta['value'] == '1'
-                       for delta in pending)
-            assert page.evaluate('AppState.activeTokenSelections')[0]['lemma'] == words(2)[local]
+        assert page.evaluate('isDirty()') is False
+        assert pending == []
+        if local is not None:
+            # SQLite is single-authority: uncommitted client_view_state tokens do not forge pending selection deltas
+            # and are pruned when that lemma is unselected in SQLite.
+            assert page.evaluate('AppState.activeTokenSelections') == []
 
 
 def test_committed_baseline_does_not_inherit_object_properties(page):

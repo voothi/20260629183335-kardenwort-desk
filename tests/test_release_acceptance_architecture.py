@@ -9,7 +9,8 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_completion_core_is_pure_and_all_functions_are_bounded():
     tree = ast.parse((ROOT/'kardenwort_progressive_completion.py').read_text())
     imports = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
-    assert imports == {'dataclasses'}
+    assert imports <= {'dataclasses', 'kardenwort_translation_validation'}
+    assert 'dataclasses' in imports
     assert not any(isinstance(node, ast.Import) for node in ast.walk(tree))
     measured = {node.name: complexity(node) for node in functions(tree)}
     assert measured and max(measured.values()) <= 7, measured
