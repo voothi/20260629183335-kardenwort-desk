@@ -339,20 +339,29 @@ def _evict_arbiter_session_locked(arbiter, zid):
         arbiter.sessions.pop(zid, None)
 
 
+def _is_restored_rows_dict(candidate) -> bool:
+    return isinstance(candidate, dict) and isinstance(candidate.get('data_rows'), list)
+
+
+def _restore_sqlite_session_for_fingerprint(adapter, session_zid):
+    if not hasattr(adapter, 'restore_session'):
+        return None
+    try:
+        return adapter.restore_session(session_zid)
+    except StructuredError as err:
+        if err.error_code != ErrorCode.NOT_FOUND:
+            raise
+        return None
+
+
 def _session_fingerprint(adapter, session_zid, rows, headers=None, role_fields=None, *, restored=None) -> str:
     if getattr(adapter, 'backend_name', '') != 'sqlite':
         return compute_content_fingerprint(rows)
-    if isinstance(restored, dict) and isinstance(restored.get('data_rows'), list):
+    if _is_restored_rows_dict(restored):
         return canonical_sqlite_fingerprint(restored)
-    if hasattr(adapter, 'restore_session'):
-        try:
-            fresh = adapter.restore_session(session_zid)
-        except StructuredError as err:
-            if err.error_code != ErrorCode.NOT_FOUND:
-                raise
-            fresh = None
-        if isinstance(fresh, dict) and isinstance(fresh.get('data_rows'), list):
-            return canonical_sqlite_fingerprint(fresh)
+    fresh = _restore_sqlite_session_for_fingerprint(adapter, session_zid)
+    if _is_restored_rows_dict(fresh):
+        return canonical_sqlite_fingerprint(fresh)
     return canonical_sqlite_fingerprint(rows, headers=headers, role_fields=role_fields)
 
 
@@ -2111,18 +2120,22 @@ class EnrichmentQueue:
             return [], {}
         keys = self._wordfill_occurrence_keys(occurrence_keys, data_rows, is_sqlite)
         existing_provenances = self._existing_wordfill_provenances(storage_adapter, session_zid, is_sqlite)
+        staged_rows = [list(r) for r in data_rows]
         updates = self._wordfill_updates(
-            data_rows, headers, role_fields, (col_lemma, col_word_dest),
+            staged_rows, headers, role_fields, (col_lemma, col_word_dest),
             sess_lang, config, tsv_path, keys, existing_provenances=existing_provenances,
         )
-        if not updates or self._is_progressive_superseded(session_zid, generation):
+        if not updates or self._wordfill_stage_blocked(storage_adapter, session_zid, is_sqlite, generation):
             return [], existing_provenances
         persisted = self._persist_wordfill_updates(
             storage_adapter, session_zid, req_zid, is_sqlite,
-            tsv_path, comments, headers, data_rows, updates,
-            is_superseded=lambda: self._is_progressive_superseded(session_zid, generation),
+            tsv_path, comments, headers, staged_rows, updates,
+            is_superseded=lambda: self._wordfill_stage_blocked(storage_adapter, session_zid, is_sqlite, generation),
         )
-        return (updates, existing_provenances) if persisted else ([], existing_provenances)
+        if not persisted:
+            return [], existing_provenances
+        data_rows[:] = staged_rows
+        return updates, existing_provenances
 
     @staticmethod
     def _wordfill_superseded(is_superseded) -> bool:
@@ -2767,7 +2780,7 @@ class EnrichmentQueue:
             col_lemma, col_word_dest, sess_lang, tsv_path, comments,
             generation=generation,
         )
-        if self._is_progressive_superseded(session_zid, generation):
+        if self._wordfill_stage_blocked(storage_adapter, session_zid, is_sqlite, generation):
             return None, True
         self._seed_lemma_row_provenances(arbiter, session_zid, sess_row_provs)
         lemmas_to_translate = self._collect_untranslated_lemmas(data_rows, col_lemma, col_word_dest)
@@ -2792,6 +2805,8 @@ class EnrichmentQueue:
             )
             if superseded:
                 return None, True
+        if self._wordfill_stage_blocked(storage_adapter, session_zid, is_sqlite, generation):
+            return None, True
         if not self._emit_translated_stage(
             arbiter, storage_adapter, session_zid, tsv_path, data_rows, headers,
             role_fields, sess_lang, eff_trace_id, sess_row_provs, occurrence_provs,
@@ -5011,7 +5026,7 @@ def _sync_request_language(req_cfg, shared_cfg, lang_res):
 
 
 _URL_TOKEN_PARAM_RE = re.compile(
-    r'([?&](?:token|api_token)=)([^&\s"\']+)',
+    r'([?&#](?:token|api_token)=)([^&#\s"\']+)',
     re.IGNORECASE,
 )
 
@@ -5028,21 +5043,28 @@ def _is_expected_sse_disconnect(exc: BaseException) -> bool:
     return isinstance(exc, OSError) and getattr(exc, 'winerror', None) == 10038
 
 
+def _require_optional_typed(value: Any, expected_type: type, field_name: str, default_value: Any, type_label: str) -> Any:
+    if value is None:
+        return default_value
+    if not isinstance(value, expected_type):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Field '{field_name}' must be {type_label}")
+    return value
+
+
 def _parse_batch_scope(body: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[int], List[Any]]:
-    raw_filter = body.get('filter')
-    if raw_filter is not None and not isinstance(raw_filter, dict):
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'filter' must be an object")
-    filter_params = raw_filter or {}
-    raw_excluded = body.get('excluded_zids')
-    if raw_excluded is not None and not isinstance(raw_excluded, list):
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'excluded_zids' must be a list")
-    excluded_zids = raw_excluded or []
-    filter_pid = (
-        _parse_strict_int(filter_params['project_id'], 'filter.project_id', min_value=1)
-        if filter_params.get('project_id') is not None
-        else None
-    )
+    filter_params = _require_optional_typed(body.get('filter'), dict, 'filter', {}, 'an object')
+    excluded_zids = _require_optional_typed(body.get('excluded_zids'), list, 'excluded_zids', [], 'a list')
+    raw_pid = filter_params.get('project_id')
+    filter_pid = _parse_strict_int(raw_pid, 'filter.project_id', min_value=1) if raw_pid is not None else None
     return filter_params, filter_pid, excluded_zids
+
+
+def _parse_scalar_retry_row_id(raw_row_ids: Any) -> int:
+    if isinstance(raw_row_ids, int) and raw_row_ids >= 0:
+        return raw_row_ids
+    if isinstance(raw_row_ids, str) and raw_row_ids.isascii() and raw_row_ids.isdigit():
+        return int(raw_row_ids)
+    raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'row_ids' must be a list or non-negative integer")
 
 
 def _parse_retry_row_ids(raw_row_ids: Any) -> Any:
@@ -5050,29 +5072,34 @@ def _parse_retry_row_ids(raw_row_ids: Any) -> Any:
         return raw_row_ids
     if isinstance(raw_row_ids, bool):
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'row_ids' must be a list or non-negative integer")
-    if isinstance(raw_row_ids, int):
-        if raw_row_ids < 0:
-            raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'row_ids' must be >= 0")
-        return [raw_row_ids]
-    if isinstance(raw_row_ids, str):
-        if raw_row_ids.isascii() and raw_row_ids.isdigit():
-            return [int(raw_row_ids)]
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'row_ids' must contain ASCII digits")
-    raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'row_ids' must be a list or non-negative integer")
+    return [_parse_scalar_retry_row_id(raw_row_ids)]
 
 
-def _sanitize_spawn_tab_url(raw_url: Any, base_url: str, allowed_hosts: set) -> str:
+def _strip_fragment_tokens(fragment: str) -> str:
+    if not fragment:
+        return ''
+    kept = [
+        part for part in fragment.split('&')
+        if part.split('=', 1)[0].strip().lower() not in ('token', 'api_token')
+    ]
+    return '&'.join(kept)
+
+
+def _resolve_local_spawn_url(raw_url: Any, base_url: str) -> urllib.parse.SplitResult:
     if not isinstance(raw_url, str) or not raw_url.strip():
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Tab URL must be a non-empty string")
     text = raw_url.strip()
     if text.startswith('//'):
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, "External or scheme-relative tab URLs are forbidden")
     parsed_raw = urllib.parse.urlsplit(text)
-    if not parsed_raw.scheme and not parsed_raw.netloc:
-        candidate = f"{base_url}{text if text.startswith('/') else '/' + text}"
-    else:
-        candidate = text
-    parsed = urllib.parse.urlsplit(candidate)
+    if not (parsed_raw.scheme or parsed_raw.netloc):
+        prefix = '' if text.startswith('/') else '/'
+        return urllib.parse.urlsplit(f"{base_url}{prefix}{text}")
+    return parsed_raw
+
+
+def _sanitize_spawn_tab_url(raw_url: Any, base_url: str, allowed_hosts: set) -> str:
+    parsed = _resolve_local_spawn_url(raw_url, base_url)
     if parsed.scheme.lower() != 'http' or parsed.netloc.lower() not in allowed_hosts:
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Tab URL must target the local controller origin")
     clean_params = [
@@ -5085,7 +5112,7 @@ def _sanitize_spawn_tab_url(raw_url: Any, base_url: str, allowed_hosts: set) -> 
         parsed.netloc,
         parsed.path,
         urllib.parse.urlencode(clean_params),
-        parsed.fragment,
+        _strip_fragment_tokens(parsed.fragment),
     ))
 
 
@@ -6859,13 +6886,15 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                         if len(sents_split) > 1:
                             has_multi_sentences = True
 
-                    if delivery_mode == "container" and has_multi_sentences and (seq_num is None or str(seq_num).strip() in ("", "1")):
+                    parsed_seq_num = (
+                        _parse_strict_int(seq_num, 'seq_num', min_value=1, allow_str=True)
+                        if (seq_num is not None and str(seq_num).strip() != '')
+                        else None
+                    )
+                    if delivery_mode == "container" and has_multi_sentences and parsed_seq_num in (None, 1):
                         resolved_seq_num = 2
                     else:
-                        try:
-                            resolved_seq_num = int(seq_num) if (seq_num is not None and str(seq_num).strip()) else None
-                        except (ValueError, TypeError):
-                            resolved_seq_num = None
+                        resolved_seq_num = parsed_seq_num
 
                     html = render_flow_fn(
                         text=source_text,
@@ -7356,14 +7385,17 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
             body = self._read_json_body()
             self._authenticate_token(body, require_configured=True)
-            raw_urls = body.get('urls') or []
-            if isinstance(raw_urls, str):
-                raw_urls = [raw_urls]
-            elif not isinstance(raw_urls, list):
+            if 'urls' in body:
+                raw_urls = body.get('urls')
+                if not isinstance(raw_urls, list):
+                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'urls' must be a list of URL strings")
+            else:
                 raw_urls = []
 
             if not raw_urls and 'children' in body:
                 children = body.get('children')
+                if children is not None and not isinstance(children, list):
+                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'children' must be a list")
                 if isinstance(children, list):
                     for c in children:
                         if isinstance(c, dict):
@@ -7382,7 +7414,6 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             sanitized_urls = [
                 _sanitize_spawn_tab_url(u, base_url, allowed_hosts)
                 for u in raw_urls
-                if u
             ]
             spawned_urls = []
             for full_url in sanitized_urls:
@@ -7890,6 +7921,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths)
             try:
                 restored = adapter.restore_session(target_zid)
+            except (sqlite3.Error, QueryExecutionError) as db_err:
+                raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
+            except StructuredError:
+                raise
             except Exception as e:
                 raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{target_zid}' not found: {e}")
 

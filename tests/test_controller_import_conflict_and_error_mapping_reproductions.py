@@ -244,6 +244,6 @@ def test_session_tsv_export_storage_errors_return_500_configuration_error(tmp_pa
                 lambda *args, **kwargs: (_ for _ in ()).throw(exc_factory()),
             )
 
-            status, body = _http_get(url, "/session/20261128081099.tsv")
-            assert status == 500, f"Expected 500 CONFIGURATION_ERROR on /session/<zid>.tsv, got {status}: {body}"
+            status, body = _http_get(url, "/sessions/20261128081099/tsv")
+            assert status == 500, f"Expected 500 CONFIGURATION_ERROR on /sessions/<zid>/tsv, got {status}: {body}"
             assert isinstance(body, dict) and body.get("error_code") == "CONFIGURATION_ERROR", body
