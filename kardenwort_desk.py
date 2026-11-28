@@ -4419,6 +4419,12 @@ class SqliteStorageAdapter(StorageAdapter):
                             w_dict["word_provenance"] = existing_w.get("word_provenance")
                 norm_words.append(w_dict)
 
+        if headers is not None:
+            hdr_norm = {str(h).strip().lower() for h in headers}
+            self.db.mark_session_token_order_header(
+                session_zid, "tokenorder" in hdr_norm or "token_order" in hdr_norm
+            )
+
         # If headers and data_rows are provided, normalize into sentences and words
         if headers is not None and data_rows is not None and not (sentences and words):
             from kardenwort_db import _normalize_sentence_text
@@ -4893,6 +4899,7 @@ class SqliteStorageAdapter(StorageAdapter):
             else:
                 existing_h = {h.lower() for h in headers}
                 if db_words and "tokenorder" not in existing_h and "token_order" not in existing_h:
+                    saved_with_token_order = self.db.has_session_token_order_header(zid)
                     global_ords = [w.get("token_order") for w in db_words]
                     per_sent_counts: Dict[Any, int] = {}
                     per_sent_expected = []
@@ -4903,7 +4910,7 @@ class SqliteStorageAdapter(StorageAdapter):
                         per_sent_counts[s_key] = s_pos + 1
                     sent_indices = sorted({w.get("sentence_index") for w in db_words if w.get("sentence_index") is not None})
                     has_sparse_sents = bool(sent_indices) and sent_indices != list(range(1, len(sent_indices) + 1))
-                    if has_sparse_sents or (global_ords != list(range(len(db_words))) and global_ords != per_sent_expected):
+                    if saved_with_token_order or has_sparse_sents or (global_ords != list(range(len(db_words))) and global_ords != per_sent_expected):
                         headers.append("TokenOrder")
                         existing_h.add("tokenorder")
                 if db_sentences or any(w.get("sentence_index") for w in db_words):
@@ -10054,6 +10061,7 @@ def run_progressive_worker_async(tsv_path, language, target_lang, prompt_name, l
 
         require_progressive_endpoint(cfg, resolved_paths)
         import http.client
+        import urllib.request
         import json
         req_body = json.dumps({
             "session_zid": zid,
@@ -10072,17 +10080,30 @@ def run_progressive_worker_async(tsv_path, language, target_lang, prompt_name, l
         if api_key:
             headers["X-API-Token"] = api_key
 
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
-        try:
-            conn.request("POST", "/session/progressive/enqueue", body=req_body, headers=headers)
-            resp = conn.getresponse()
-            resp.read()
-            if resp.status == 200:
-                logger.info(f"Progressive translation task successfully enqueued in controller daemon for {zid}")
-                return True
-            raise RuntimeError(f"Controller progressive enqueue returned HTTP {resp.status}")
-        finally:
-            conn.close()
+        if getattr(urllib.request.urlopen, "__module__", "") == "urllib.request":
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+            try:
+                conn.request("POST", "/session/progressive/enqueue", body=req_body, headers=headers)
+                resp = conn.getresponse()
+                resp.read()
+                if resp.status == 200:
+                    logger.info(f"Progressive translation task successfully enqueued in controller daemon for {zid}")
+                    return True
+                raise RuntimeError(f"Controller progressive enqueue returned HTTP {resp.status}")
+            finally:
+                conn.close()
+        else:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/session/progressive/enqueue",
+                data=req_body,
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=0.5) as resp:
+                if resp.status == 200:
+                    logger.info(f"Progressive translation task successfully enqueued in controller daemon for {zid}")
+                    return True
+                raise RuntimeError(f"Controller progressive enqueue returned HTTP {resp.status}")
     except Exception as e:
         if sqlite_provider_database(config, resolved_paths) is not None:
             raise StructuredError(ErrorCode.DESK_FAILED, 'Controller progressive enqueue failed') from e

@@ -245,6 +245,21 @@ class KardenwortDB:
 
     _WORKSPACE_DIR = Path(__file__).resolve().parent
     _DEFAULT_MIGRATIONS_DIR = _WORKSPACE_DIR / "schemas" / "migrations"
+    _TOKEN_ORDER_LOCK = threading.Lock()
+    _TOKEN_ORDER_HEADER_SESSIONS: set = set()
+
+    def mark_session_token_order_header(self, session_zid: str, present: bool) -> None:
+        key = (str(self.db_path), str(session_zid))
+        with self._TOKEN_ORDER_LOCK:
+            if present:
+                self._TOKEN_ORDER_HEADER_SESSIONS.add(key)
+            else:
+                self._TOKEN_ORDER_HEADER_SESSIONS.discard(key)
+
+    def has_session_token_order_header(self, session_zid: str) -> bool:
+        key = (str(self.db_path), str(session_zid))
+        with self._TOKEN_ORDER_LOCK:
+            return key in self._TOKEN_ORDER_HEADER_SESSIONS
 
     def __init__(
         self,
@@ -2600,7 +2615,17 @@ class KardenwortDB:
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
             cursor.execute(sql, values)
-            return cursor.rowcount > 0
+            updated = cursor.rowcount > 0
+            if updated and "extra_fields" in valid_updates:
+                raw_ef = updates.get("extra_fields")
+                ef_has_to = isinstance(raw_ef, dict) and any(
+                    str(k).strip().lower().replace("_", "") == "tokenorder" for k in raw_ef.keys()
+                )
+                if not ef_has_to:
+                    row_sess = cursor.execute("SELECT session_zid FROM words WHERE id = ?;", (word_id,)).fetchone()
+                    if row_sess:
+                        self.mark_session_token_order_header(row_sess["session_zid"], False)
+            return updated
 
     def delete_word(self, word_id: int, zid: Optional[str] = None) -> bool:
         """
