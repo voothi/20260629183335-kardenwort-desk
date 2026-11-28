@@ -50,6 +50,7 @@ class _BoundedStderrDrain:
         self._pipe = pipe
         self._limit = limit
         self._buf = bytearray()
+        self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._drain, daemon=True)
         self._thread.start()
 
@@ -66,10 +67,11 @@ class _BoundedStderrDrain:
             self._close_pipe()
 
     def _append(self, chunk):
-        self._buf.extend(chunk)
-        excess = len(self._buf) - self._limit
-        if excess > 0:
-            del self._buf[:excess]
+        with self._lock:
+            self._buf.extend(chunk)
+            excess = len(self._buf) - self._limit
+            if excess > 0:
+                del self._buf[:excess]
 
     def _close_pipe(self):
         try:
@@ -79,7 +81,8 @@ class _BoundedStderrDrain:
 
     def finish(self, timeout=2.0):
         self._thread.join(timeout=timeout)
-        return bytes(self._buf).decode('utf-8', errors='replace')
+        with self._lock:
+            return bytes(self._buf).decode('utf-8', errors='replace')
 
 
 def _descriptor_detached(connection):
