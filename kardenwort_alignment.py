@@ -41,7 +41,10 @@ def normalize_sentence_result(raw, single_unit=False):
     return main, padded
 
 
-from kardenwort_translation_validation import is_stored_translation_failure as _is_stored_translation_failure
+from kardenwort_translation_validation import (
+    is_stored_rate_limit_failure as _is_rate_limit_failure,
+    is_stored_translation_failure as _is_stored_translation_failure,
+)
 
 
 def failed_sentence_text(value):
