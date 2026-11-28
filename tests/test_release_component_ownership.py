@@ -36,8 +36,11 @@ def test_translation_compatibility_preserves_pending_placeholder(audit_page):
         const container=document.getElementById('translation-container');
         container.innerHTML='<span class="skeleton-loader" data-pending="true">Working</span>';
         const pending=container.firstChild;
-        TranslationView.render({translated_text:'Premature replacement'});
-        return pending===container.firstChild && pending.dataset.pending==='true';
+        TranslationView.render({translated_text:''});
+        const keptEmpty = pending===container.firstChild && pending.dataset.pending==='true';
+        TranslationView.render({translated_text:'Resolved translation'});
+        const replaced = !container.querySelector('.skeleton-loader') && container.textContent.trim()==='Resolved translation';
+        return keptEmpty && replaced;
     }''')
     assert result is True
 

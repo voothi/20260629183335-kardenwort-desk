@@ -9294,6 +9294,8 @@ def _render_initial_card_translation(card, active_sentence, text_mode, config, p
     rendered = format_translated_html(
         translated, text_mode=text_mode, text=card["source_text"], config=config, provenance=card_prov,
     )
+    if rendered and "text_provenance" not in card and provenance_attrs:
+        rendered = rendered.replace("<div", f"<div{provenance_attrs}")
     return rendered or "<div></div>"
 
 

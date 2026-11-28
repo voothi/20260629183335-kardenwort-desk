@@ -412,6 +412,7 @@
 
             var tabTabBar = document.getElementById('workspace-tab-bar') || document.getElementById('kw-workspace-tab-bar');
             var track = document.getElementById('kw-tab-track');
+            var hadSsrTabTrack = Boolean(document.getElementById('kw-workspace-tab-bar') && track);
             if (tabTabBar && !tabTabBar.querySelector('.kw-tab-chip') && cards && cards.length > 1) {
                 var dock = tabTabBar.querySelector('.kw-tab-dock-top');
                 if (!dock) {
@@ -449,7 +450,7 @@
                 }
                 if (!track.querySelector('.kw-tab-chip')) {
                     var chipsHtml = [];
-                    var defaultActiveIdx = resolveDefaultActiveCardIndex(cards);
+                    var defaultActiveIdx = hadSsrTabTrack ? resolveDefaultActiveCardIndex(cards) : 0;
                     for (var cIdx = 0; cIdx < cards.length; cIdx++) {
                         var cardItem = cards[cIdx];
                         var sSeq = cardItem.seq_num !== undefined ? cardItem.seq_num : (cIdx + 1);
@@ -676,7 +677,13 @@
             }
         }
 
-        function bindCardWordsToTbody(tbody, words, selectedMap, selectedIds) {
+        function hasActiveSessionContext() {
+            if (cards && cards.length > 0) return true;
+            var zidEl = document.getElementById('session-zid');
+            return Boolean(zidEl && (zidEl.textContent || zidEl.innerText || '').trim());
+        }
+
+        function bindCardWordsToTbody(tbody, words, selectedMap, selectedIds, opts) {
             if (!tbody || !words) return;
             var w = (window);
 
@@ -836,7 +843,13 @@
                     var provTitle = transTooltip ? (' title="' + escapeHtml(transTooltip) + '"') : '';
                     var provAttr = provData + provTitle;
                     var allIdsAttr = (wordObj.all_row_ids && wordObj.all_row_ids.length > 0) ? (' data-all-row-ids="' + escapeHtml(wordObj.all_row_ids.join(',')) + '"') : '';
-                    var activeLang = getSessionLang();
+                    var activeLang = '';
+                    try {
+                        activeLang = getSessionLang();
+                    } catch (e) {
+                        if (!(opts && opts.allowMissingLang) && hasActiveSessionContext()) throw e;
+                        activeLang = '';
+                    }
                     var cardSentenceText = (wordObj.sentence_text || (w.AppState ? w.AppState.sourceText : '') || '');
                     var infTooltip = wordObj.inflected_tooltip || (appRow && appRow.inflected_tooltip) || formatInflectedTooltip(cardSentenceText, wordObj.inflected || '', wordObj.token_order || rIdStr, wordObj.lemma || '');
                     var lemTooltip = formatLemmaTooltip(wordObj.lemma || '', wordObj.gender || '', activeLang, wordObj.pos || '');
@@ -1161,7 +1174,7 @@
             // Dynamic viewport binding: bind active card's words into #lemma-table tbody
             var tbody = document.querySelector('#lemma-table tbody');
             if (tbody && targetCard.words && targetCard.words.length > 0) {
-                bindCardWordsToTbody(tbody, targetCard.words, selectedRowIdsMap);
+                bindCardWordsToTbody(tbody, targetCard.words, selectedRowIdsMap, undefined, { allowMissingLang: true });
             } else if (tbody && targetCard.words && targetCard.words.length === 0) {
                 tbody.innerHTML = '<tr class="kw-empty-table-row"><td colspan="8" class="kw-empty-cell">No vocabulary words in this section</td></tr>';
                 if (typeof w.rebindTableRows === 'function') {
@@ -1212,7 +1225,7 @@
                 }
             }
             updateFavicon(activeTabSeq);
-            updateTitle(targetCard);
+            updateTitle(targetCard, false);
             if (typeof w.updateToolbarState === 'function') w.updateToolbarState();
             if (activeBtn) {
                 if (activeBtn.scrollIntoView) {
@@ -1243,19 +1256,25 @@
 
         function projectActiveMetadata() {
             var card = getActiveCard();
-            if (card) { updateTitle(card); updateFavicon(card.seq_num); }
+            if (card) { updateTitle(card, true); updateFavicon(card.seq_num); }
         }
 
-        /** @param {WorkspaceCard} targetCard */
-        function updateTitle(targetCard) {
+        /** @param {WorkspaceCard} targetCard @param {boolean} [strict] */
+        function updateTitle(targetCard, strict) {
             if (!metadataReady()) return;
             var w = (window);
-            var lang = getSessionLang();
+            var lang = '';
+            try {
+                lang = getSessionLang();
+            } catch (e) {
+                if (strict) throw e;
+                lang = '';
+            }
             var tMode = getTextMode();
             var cardTsv = (targetCard && targetCard.tsv_filename) ? targetCard.tsv_filename : '';
             if (!cardTsv) {
                 if (targetCard && targetCard.zid) {
-                    cardTsv = targetCard.zid + '.' + lang + '.tsv';
+                    cardTsv = lang ? (targetCard.zid + '.' + lang + '.tsv') : String(targetCard.zid);
                 } else {
                     var tsvPathEl = document.getElementById('tsv-path');
                     if (tsvPathEl) {
@@ -1266,7 +1285,10 @@
                     }
                 }
             }
-            document.title = 'Kardenwort - ' + lang + ' (' + tMode + ') - ' + cardTsv + ' - Ready';
+            var metaPart = lang && tMode ? (lang + ' (' + tMode + ')') : (lang || (tMode ? ('(' + tMode + ')') : ''));
+            document.title = metaPart
+                ? ('Kardenwort - ' + metaPart + ' - ' + cardTsv + ' - Ready')
+                : ('Kardenwort - ' + cardTsv + ' - Ready');
         }
 
         /**
@@ -1443,7 +1465,7 @@
                     }
                 }
                 if (!tb.querySelector('td.editing, td.dirty')) {
-                    bindCardWordsToTbody(tb, targetCard.words, selectedRowIdsMap);
+                    bindCardWordsToTbody(tb, targetCard.words, selectedRowIdsMap, undefined, { allowMissingLang: true });
                 }
             }
         }

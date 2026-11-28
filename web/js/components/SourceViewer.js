@@ -101,6 +101,7 @@
             if (!this.container) return;
             var text = state.source_text || '';
             if (!text && this.container.children.length) return;
+            if (typeof window.escapeHtml !== 'function') throw new Error('Required canonical escapeHtml helper is unavailable');
             return this.project({sourceText: String(text)}, {payload: {sourceText: String(text)}});
         },
 

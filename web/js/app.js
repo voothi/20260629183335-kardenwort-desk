@@ -3055,6 +3055,7 @@
          var tableRows = [];
          var selectedRowIdsMap = {};
          var selectedOrphanWordIdxsMap = {};
+         var restoredUncommittedRowIds = {};
          var initialHighlights = {};
         var hasHighlightCol = false;
          var lastClickedRowId = null;
@@ -4928,7 +4929,9 @@
                     if (rLem && selMap[rLem]) {
                         for (var p = 0; p < pIds.length; p++) selectedRowIdsMap[pIds[p]] = true;
                     } else if (rLem && !selMap[rLem]) {
-                        for (var p = 0; p < pIds.length; p++) delete selectedRowIdsMap[pIds[p]];
+                        for (var p = 0; p < pIds.length; p++) {
+                            if (!restoredUncommittedRowIds[pIds[p]]) delete selectedRowIdsMap[pIds[p]];
+                        }
                     }
                 }
             }
@@ -4939,7 +4942,7 @@
                 card.selected_ids = cardSelections;
                 (card.words || []).forEach(function(word) {
                     var lemma = String(word.lemma || '').trim().toLowerCase();
-                    if (selMap[lemma]) cardSelections.push(String(word.row_id));
+                    if (selMap[lemma] || restoredUncommittedRowIds[String(word.row_id)]) cardSelections.push(String(word.row_id));
                 });
             });
         }
@@ -5063,6 +5066,7 @@
         window.applySharedSelection = function(membership, options) {
             if (!membership) return;
             var isInitialSync = Boolean(options && options.fromInitialSync);
+            if (!isInitialSync) restoredUncommittedRowIds = {};
             membershipRevision++;
             var overlay = selectionOverlay();
             var state = window.AppStore.getState();
@@ -5078,7 +5082,7 @@
                 Object.keys(membershipProjection).some(function(lemma) { return !state.selectedLemmas[lemma]; });
             state.selectedLemmas = membershipProjection;
             var activePruned = false;
-            if (window.AppState && Array.isArray(window.AppState.activeTokenSelections) && window.AppState.activeTokenSelections.length > 0) {
+            if (!isInitialSync && window.AppState && Array.isArray(window.AppState.activeTokenSelections) && window.AppState.activeTokenSelections.length > 0) {
                 var beforeActive = window.AppState.activeTokenSelections.length;
                 window.AppState.activeTokenSelections = window.AppState.activeTokenSelections.filter(function(item) {
                     return isActiveTokenSelectedByMembership(item, membershipProjection);
@@ -5804,6 +5808,7 @@
             window.AppState.activeTokenSelections = window.AppState.restoredActiveTokens;
             delete window.AppState.restoredActiveTokens;
             selectedOrphanWordIdxsMap = {};
+            restoredUncommittedRowIds = {};
             window.AppState.activeTokenSelections.forEach(restorePendingTokenSelection);
         }
 
@@ -5811,20 +5816,19 @@
             if (rowId !== null && rowId !== undefined) selectedRowIdsMap[String(rowId)] = true;
         }
 
-        function isRestoredTokenSelectedInSqlite(item) {
-            if (isCompoundOnlyRestoredItem(item)) return true;
-            var selLemmas = (window.AppState && window.AppState.selectedLemmas) || {};
-            var lemma = String(item.lemma || '').trim().toLowerCase();
-            if (lemma && selLemmas[lemma]) return true;
-            var ids = restoredSelectionRowIds(item);
-            if (item.atomic_id !== null && item.atomic_id !== undefined) ids.push(item.atomic_id);
-            for (var i = 0; i < ids.length; i++) {
-                var rStr = String(ids[i]);
-                if (selectedRowIdsMap[rStr]) return true;
-                var rLem = String(getLemmaByRowId(rStr) || '').trim().toLowerCase();
-                if (rLem && selLemmas[rLem]) return true;
-            }
-            return false;
+        function markRestoredSqliteRow(rowId) {
+            if (rowId === null || rowId === undefined) return;
+            selectedRowIdsMap[String(rowId)] = true;
+            restoredUncommittedRowIds[String(rowId)] = true;
+        }
+
+        function applyRestoredTokenRows(item, lemma) {
+            var isSqlite = Boolean(window.__CONFIG__ && window.__CONFIG__.state_authority === 'sqlite');
+            var isCommitted = !isSqlite || Boolean(lemma && window.AppState.selectedLemmas[lemma]);
+            if (!isSqlite && lemma) window.AppState.selectedLemmas[lemma] = true;
+            var marker = isCommitted ? markRestoredSelection : markRestoredSqliteRow;
+            marker(item.atomic_id);
+            restoredSelectionRowIds(item).forEach(marker);
         }
 
         function restorePendingTokenSelection(item) {
@@ -5832,18 +5836,13 @@
                 markRestoredOrphanIndex(item);
                 return;
             }
-            if (window.__CONFIG__ && window.__CONFIG__.state_authority === 'sqlite') {
-                return;
-            }
-            var lemma = String(item.lemma || '').trim().toLowerCase();
-            if (lemma) window.AppState.selectedLemmas[lemma] = true;
-            markRestoredSelection(item.atomic_id);
-            restoredSelectionRowIds(item).forEach(markRestoredSelection);
+            applyRestoredTokenRows(item, String(item.lemma || '').trim().toLowerCase());
         }
 
         function clearTokenSelections() {
             if (!workspaceCommandsReady()) return;
             selectedOrphanWordIdxsMap = {};
+            restoredUncommittedRowIds = {};
             if (window.AppState) {
                 window.AppState.activeTokenSelections = [];
             }
@@ -8634,7 +8633,7 @@
             if (rowIds.length === 0) return true;
             for (var i = 0; i < rowIds.length; i++) {
                 var id = rowIds[i];
-                if (selectedRowIdsMap[String(id)] || activeTargetRowIds[parseInt(String(id), 10)]) return true;
+                if ((!restoredUncommittedRowIds[String(id)] && selectedRowIdsMap[String(id)]) || activeTargetRowIds[parseInt(String(id), 10)]) return true;
                 var lem = fastRowLemma(id);
                 if (lem && selLemmas[String(lem).trim().toLowerCase()]) return true;
             }
@@ -8659,6 +8658,19 @@
                     for (var r = 0; r < relSpans.length; r++) {
                         var relKey = String(relSpans[r].getAttribute('data-word-idx'));
                         primaries[relKey] = true;
+                    }
+                }
+                if (span && tok && !tok.atomic_row_ids && !tok.compound_row_ids &&
+                    tok.row_ids && tok.row_ids.length > 1 && typeof findCompoundSiblingSpans === 'function') {
+                    var compSpans = findCompoundSiblingSpans(span);
+                    var tokRowSig = tok.row_ids.join(',');
+                    for (var cs = 0; cs < compSpans.length; cs++) {
+                        var csKey = String(compSpans[cs].getAttribute('data-word-idx'));
+                        var csTok = tokByVidx[csKey];
+                        if (csTok && !csTok.atomic_row_ids && !csTok.compound_row_ids &&
+                            csTok.row_ids && csTok.row_ids.join(',') === tokRowSig) {
+                            primaries[csKey] = true;
+                        }
                     }
                 }
             }
@@ -8722,7 +8734,7 @@
             var selectedHighlightGroups = [];
             var deleted = deletedRowIds();
             for (var rId in selectedRowIdsMap) {
-                if (!selectedRowIdsMap.hasOwnProperty(rId) || deleted[String(rId)]) continue;
+                if (!selectedRowIdsMap.hasOwnProperty(rId) || deleted[String(rId)] || restoredUncommittedRowIds[String(rId)]) continue;
                 var rowId = parseInt(String(rId), 10);
                 if (!isNaN(rowId)) activeTargetRowIds[rowId] = true;
             }
@@ -8738,7 +8750,7 @@
                 var tr = curTableRows[i];
                 if (tr.getAttribute('data-deleted') === 'true') continue;
                 var trId = String(tr.getAttribute('data-row-id'));
-                var trSelected = tr.classList.contains('selected') || tr.classList.contains('kw-row-selected') || tr.getAttribute('data-selected') === '1' || selectedRowIdsMap.hasOwnProperty(trId);
+                var trSelected = !restoredUncommittedRowIds[trId] && (tr.classList.contains('selected') || tr.classList.contains('kw-row-selected') || tr.getAttribute('data-selected') === '1' || selectedRowIdsMap.hasOwnProperty(trId));
                 if (trSelected) {
                     selectedHighlightGroups.push(rowHighlightGroup(tr, fastRowLemma));
                     var groupIds = getRowGroupIds(tr);
@@ -8941,6 +8953,7 @@
         /** @deprecated Native AHK selection bridge is deprecated; canonical selection sync uses HTTP/SSE. */
         function notifyAHKSelection() {
             if (!workspaceCommandsReady()) return;
+            restoredUncommittedRowIds = {};
             scheduleSelectionSave();
             if (window.WorkspaceTabs && typeof window.WorkspaceTabs.getActiveCard === 'function') {
                 var curCard = window.WorkspaceTabs.getActiveCard();
@@ -11885,13 +11898,9 @@
         function viewCardAvailable(cards, activeCard) {
             return (cards.length === 0 && activeCard === 1) || cards.some(function(card) { return card.seq_num === activeCard; });
         }
-        function filterRestoredTokens(restored) {
-            var isSqlite = window.__CONFIG__ && window.__CONFIG__.state_authority === 'sqlite';
-            return (isSqlite && membershipRevision > 0) ? restored.filter(isRestoredTokenSelectedInSqlite) : restored;
-        }
         function applyRestoredView(view, available) {
             if (view.revision > 0) window.WorkspaceTabs.switchToTab(available ? view.active_card : 1, true);
-            var restored = available ? filterRestoredTokens(window.SqliteState.restoreOccurrences(view.active_tokens, tokenMap)) : [];
+            var restored = available ? window.SqliteState.restoreOccurrences(view.active_tokens, tokenMap) : [];
             window.AppState.restoredActiveTokens = restored;
             restoreActiveTokenFocus();
             if (restored.length > 0) hasInteractiveFocus = true;

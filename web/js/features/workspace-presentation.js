@@ -25,8 +25,11 @@
         if (icon && initialIcon !== null) icon.setAttribute('href', initialIcon);
     }
     function projectRegions() {
+        var hideRegions = unknownIdentity();
+        var noStylesheets = Boolean(document.styleSheets && document.styleSheets.length === 0);
         document.querySelectorAll(regionSelector).forEach(function(element) {
-            element.inert = unknownIdentity();
+            element.inert = hideRegions;
+            element.hidden = noStylesheets && hideRegions;
             element.setAttribute('aria-busy', String(!isReady()));
         });
         document.querySelectorAll(buttonSelector).forEach(function(element) {
@@ -120,6 +123,7 @@
         suspend();
         document.removeEventListener('keydown', blockPendingKey, true);
         actionEvents.forEach(function(name) { document.removeEventListener(name, blockPendingAction, true); });
+        document.removeEventListener('DOMContentLoaded', projectRegions);
         window.removeEventListener('pagehide', suspend);
         window.removeEventListener('pageshow', resume);
     }
@@ -132,6 +136,7 @@
     function resume(event) {
         if (event && event.persisted) retry();
     }
+    document.addEventListener('DOMContentLoaded', projectRegions);
     document.addEventListener('keydown', blockPendingKey, true);
     actionEvents.forEach(function(name) { document.addEventListener(name, blockPendingAction, true); });
     window.addEventListener('pagehide', suspend);

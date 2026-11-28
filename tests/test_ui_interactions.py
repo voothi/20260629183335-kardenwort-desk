@@ -2176,14 +2176,14 @@ def test_compound_subtoken_isolated_from_standalone_words(page, tmp_path, monkey
     assert "highlight-orange" in (comp_camel.get_attribute("class") or "")
     assert "highlight-orange" in (comp_case.get_attribute("class") or "")
 
-    # 1. Click standalone 'camel': should select Row 1 only, highlighting ONLY standalone camel and comp_camel
+    # 1. Click standalone 'camel': should select Row 1 only, keeping primary highlight isolated to standalone camel
     standalone_camel.click(button="left")
     selected_rows = json.loads(page.evaluate("window.getSelectedRows()"))
     assert selected_rows == [1]
 
-    # Check bidirectional highlights
+    # Check bidirectional highlights (Lemma OFF: separate intra-sentence occurrence comp_camel stays baseline)
     assert "highlight-orange-active" in (standalone_camel.get_attribute("class") or "")
-    assert "highlight-orange-active" in (comp_camel.get_attribute("class") or "")
+    assert "highlight-orange-active" not in (comp_camel.get_attribute("class") or "")
     # comp_split and comp_case do NOT highlight because row 0 is NOT selected
     assert "highlight-orange-active" not in (comp_split.get_attribute("class") or "")
     assert "highlight-orange-active" not in (comp_case.get_attribute("class") or "")
@@ -2200,11 +2200,11 @@ def test_compound_subtoken_isolated_from_standalone_words(page, tmp_path, monkey
     selected_rows = json.loads(page.evaluate("window.getSelectedRows()"))
     assert selected_rows == [1]
 
-    # Only camel spans are highlighted; sibling sub-tokens inside compound are NOT highlighted
+    # Only clicked comp_camel gets primary highlight; sibling sub-tokens and standalone camel stay isolated
     assert "highlight-orange-active" not in (comp_split.get_attribute("class") or "")
     assert "highlight-orange-active" in (comp_camel.get_attribute("class") or "")
     assert "highlight-orange-active" not in (comp_case.get_attribute("class") or "")
-    assert "highlight-orange-active" in (standalone_camel.get_attribute("class") or "")
+    assert "highlight-orange-active" not in (standalone_camel.get_attribute("class") or "")
     assert "highlight-orange-active" not in (standalone_split.get_attribute("class") or "")
     assert "highlight-orange-active" not in (standalone_case.get_attribute("class") or "")
 
@@ -2227,8 +2227,8 @@ def test_compound_subtoken_isolated_from_standalone_words(page, tmp_path, monkey
     assert "highlight-orange-active" in (comp_split.get_attribute("class") or "")
     assert "highlight-orange-active" in (comp_camel.get_attribute("class") or "")
     assert "highlight-orange-active" in (comp_case.get_attribute("class") or "")
-    # Standalone camel is highlighted (due to row 1)
-    assert "highlight-orange-active" in (standalone_camel.get_attribute("class") or "")
+    # Standalone camel does NOT receive solid primary highlight with Lemma OFF (separate occurrence)
+    assert "highlight-orange-active" not in (standalone_camel.get_attribute("class") or "")
     # Standalone split and case are NOT highlighted (isolated from row 0)
     assert "highlight-orange-active" not in (standalone_split.get_attribute("class") or "")
     assert "highlight-orange-active" not in (standalone_case.get_attribute("class") or "")
@@ -5553,9 +5553,9 @@ def test_compound_subtoken_selection_and_highlight_isolation_across_shared_subto
     span_modus_cargo.click(button="left")
     selected = json.loads(page.evaluate("window.getSelectedRows()"))
     assert selected == [2]
-    # Modus spans get active highlight; Cargo and Duo are not active
+    # Clicked Modus span gets primary active highlight; separate Modus in Duo-Modus, Cargo, and Duo are not primary active
     assert "highlight-orange-active" in (span_modus_cargo.get_attribute("class") or "")
-    assert "highlight-orange-active" in (span_modus_duo.get_attribute("class") or "")
+    assert "highlight-orange-active" not in (span_modus_duo.get_attribute("class") or "")
     assert "highlight-orange-active" not in (span_cargo.get_attribute("class") or "")
     assert "highlight-orange-active" not in (span_duo.get_attribute("class") or "")
 
