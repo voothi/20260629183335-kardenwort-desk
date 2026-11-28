@@ -720,3 +720,227 @@ def test_m7_missing_manifest_token_does_not_leak_kw_table_dragging(page, tmp_pat
     )
     has_dragging = page.evaluate("() => document.getElementById('lemma-table').classList.contains('kw-table-dragging')")
     assert has_dragging is False, "M7: mousedown on span with missing manifest data leaked kw-table-dragging"
+
+
+def test_h8_stale_active_tokens_reload_and_finished_stage_zero_resurrection(page, preference_world):
+    """Stale client_view_state.active_tokens after remote deselect must not dirty #lemma-table, getDeltas, or resurrect SQLite."""
+    import re
+    from kardenwort_client_views import ClientViewAdapter
+    from kardenwort_state_runtime import preference_store
+
+    url, server, _ = preference_world
+    zid = "20261128170101"
+    text = "Der Mann sieht der Frau."
+    rows = [
+        ["Der, der", "der", "Der, der", "ART", "этот", "1", text, "T", "0"],
+        ["Mann", "Mann", "Mann", "NOUN", "мужчина", "1", text, "T", "0"],
+    ]
+    preference_store(server.config, server.resolved_paths).set("highlight_same_lemma", True)
+    adapter = _seed_sqlite_multi(server, zid, text, rows, text_mode="single")
+    _open_session(page, url, server, zid)
+
+    # Seed a stale client_view_state.active_tokens entry for 'der' while SQLite has der=False.
+    client_id = re.search(r"kw-client=([0-9a-f]{32})", page.url).group(1)
+    manifest = page.evaluate('() => JSON.parse(document.getElementById("token-map").textContent)')
+    der_tok = next(t for t in manifest if t.get("lower_clean") == "der")
+    stale_entry = [{
+        "visual_idx": der_tok["visual_idx"],
+        "lemma": "der",
+        "atomic_id": 0,
+        "atomic_row_ids": [0],
+        "row_ids": [0],
+        "sentence_idx": der_tok["sentence_idx"],
+        "token_order": der_tok["token_order"],
+    }]
+    ClientViewAdapter(adapter.db).set(zid, client_id, 1, stale_entry)
+    assert adapter.get_shared_selection(zid).get("der") is False
+
+    page.reload()
+    _ready(page)
+
+    # 1. Table, active tokens, and pending deltas must reflect authoritative SQLite (der unselected).
+    der_row = page.locator('#lemma-table tbody tr[data-row-id="0"]')
+    assert page.evaluate("window.AppState.activeTokenSelections.length") == 0, (
+        "Initial sync failed to prune stale restored activeTokenSelections for remotely deselected lemma"
+    )
+    assert der_row.get_attribute("data-selected") == "0", (
+        "Stale client_view_state left #lemma-table row 0 with data-selected='1'"
+    )
+    assert der_row.evaluate("el => el.classList.contains('selected') || el.classList.contains('kw-row-selected')") is False, (
+        "Stale client_view_state left #lemma-table row 0 visually selected"
+    )
+    assert 0 not in json.loads(page.evaluate("window.getSelectedRows()")), (
+        "Stale client_view_state leaked row 0 into getSelectedRows()"
+    )
+    assert json.loads(page.evaluate("window.getDeltas()")) == [], (
+        "Stale client_view_state polluted window.getDeltas() with dirty DeskSelected delta"
+    )
+
+    # 2. Calling Save/Update immediately after reload must never resurrect 'der' in SQLite.
+    page.evaluate("flushPendingSaves()")
+    page.locator("#kw-btn-update").click()
+    page.wait_for_function("window.__stateReady !== undefined")
+    page.evaluate("window.__stateReady")
+    assert adapter.get_shared_selection(zid).get("der") is False, (
+        "Save/Update after stale active_tokens reload resurrected DeskSelected='1' for 'der' in SQLite"
+    )
+
+    # 3. Clicking an unrelated word ('Mann') and flushing saves must never resurrect 'der' in SQLite.
+    _source_words(page, ["mann"]).first.click()
+    page.evaluate("flushPendingSaves()")
+    assert adapter.get_shared_selection(zid).get("mann") is True
+    assert adapter.get_shared_selection(zid).get("der") is False, (
+        "Clicking unrelated word 'Mann' resurrected DeskSelected='1' for 'der' in SQLite"
+    )
+    assert der_row.get_attribute("data-selected") == "0"
+
+    # 4. A stage === 'finished' applyDeltas update with der=false must prune activeTokenSelections (not bypass as isInitSync).
+    _source_words(page, ["der"]).nth(0).click()
+    page.evaluate("flushPendingSaves()")
+    assert page.evaluate("window.AppState.activeTokenSelections.some(t => String(t.lemma || '').toLowerCase() === 'der')") is True
+
+    adapter.update_word_selection(zid, 1, 0, False)
+    page.evaluate("window.AppState.applyDeltas({ stage: 'finished', shared_selection: { der: false, mann: true } })")
+    assert page.evaluate("window.AppState.activeTokenSelections.some(t => String(t.lemma || '').toLowerCase() === 'der')") is False, (
+        "stage === 'finished' bypassed activeTokenSelections pruning by treating update as isInitSync"
+    )
+    assert der_row.get_attribute("data-selected") == "0"
+    assert json.loads(page.evaluate("window.getDeltas()")) == []
+    assert page.locator('#source-container span.word[data-lower-clean="der"].highlight-orange-active').count() == 0
+
+
+def test_ctrl_a_and_space_set_interactive_focus_across_tab_switches(page, preference_world):
+    """Ctrl+A (selectAllRows) and Space selection must set hasInteractiveFocus so highlights persist across tab switches."""
+    url, server, _ = preference_world
+    zid = "20261128170102"
+    s1 = "Der Mann geht."
+    s2 = "Der Hund läuft."
+    text = f"{s1}\n{s2}"
+    rows = [
+        ["Der", "der", "Der", "ART", "этот", "1", s1, "Мужчина идет.", "0"],
+        ["Mann", "Mann", "Mann", "NOUN", "мужчина", "1", s1, "Мужчина идет.", "0"],
+        ["Der", "der", "Der", "ART", "этот", "2", s2, "Собака бежит.", "0"],
+        ["Hund", "Hund", "Hund", "NOUN", "собака", "2", s2, "Собака бежит.", "0"],
+    ]
+    _seed_sqlite_multi(server, zid, text, rows)
+
+    # Part A: Ctrl+A on Sentence 1 (Card 2), then switch to Sentence 2 (Card 3).
+    _open_session(page, url, server, zid)
+    _switch_highlight_sentence(page, 1)
+    page.keyboard.press("Control+a")
+    page.evaluate("flushPendingSaves()")
+    _switch_highlight_sentence(page, 2)
+    card3_der = page.locator('#source-container .kw-sentence-chunk[data-sentence-idx="2"] span.word[data-lower-clean="der"]').first
+    assert "highlight-orange-active" in (card3_der.get_attribute("class") or ""), (
+        "Ctrl+A did not set hasInteractiveFocus; switching to Card 3 suppressed selected-row highlight"
+    )
+
+    # Part B: Space selection on a fresh session (hasInteractiveFocus=false) must also persist focus to Card 3.
+    zid_space = "20261128170103"
+    _seed_sqlite_multi(server, zid_space, text, rows)
+    other = page.context.new_page()
+    try:
+        _open_session(other, url, server, zid_space)
+        _switch_highlight_sentence(other, 1)
+        other.keyboard.press("ArrowDown")
+        other.keyboard.press("Space")
+        other.evaluate("flushPendingSaves()")
+        _switch_highlight_sentence(other, 2)
+        other_card3_der = other.locator('#source-container .kw-sentence-chunk[data-sentence-idx="2"] span.word[data-lower-clean="der"]').first
+        assert "highlight-orange-active" in (other_card3_der.get_attribute("class") or ""), (
+            "Space selection did not set hasInteractiveFocus; switching to Card 3 suppressed selected-row highlight"
+        )
+    finally:
+        other.close()
+
+
+def test_apply_tag_updated_false_prunes_active_tokens_pins_and_overview_card(page, preference_world):
+    """applyTagUpdatedEvent(status=false) must prune activeTokenSelections, mvpBookmarks pins, and Overview word.selected."""
+    url, server, _ = preference_world
+    zid = "20261128170104"
+    s1 = "Der Mann geht."
+    s2 = "Der Hund läuft."
+    text = f"{s1}\n{s2}"
+    rows = [
+        ["Der", "der", "Der", "ART", "этот", "1", s1, "Мужчина идет.", "0"],
+        ["Mann", "Mann", "Mann", "NOUN", "мужчина", "1", s1, "Мужчина идет.", "0"],
+        ["Der", "der", "Der", "ART", "этот", "2", s2, "Собака бежит.", "0"],
+        ["Hund", "Hund", "Hund", "NOUN", "собака", "2", s2, "Собака бежит.", "0"],
+    ]
+    _seed_sqlite_multi(server, zid, text, rows)
+    _open_session(page, url, server, zid)
+
+    _switch_highlight_sentence(page, 1)
+    # Click Der to populate activeTokenSelections and hl-mvp-pin, then sync shared_selection so Overview word.selected='1'.
+    page.locator('#source-container .kw-sentence-chunk[data-sentence-idx="1"] span.word[data-lower-clean="der"]').first.click()
+    page.evaluate("flushPendingSaves()")
+    page.evaluate("window.applySharedSelection({der: true})")
+    assert page.evaluate("window.AppState.activeTokenSelections.length") == 1
+    assert page.locator("#source-container span.word.hl-mvp-pin").count() >= 1
+    assert page.evaluate(
+        """() => {
+            const ov = window.WorkspaceTabs.getCards().find(c => Number(c.sentence_idx) === 0);
+            const w = ov && (ov.words || []).find(x => String(x.lemma || '').trim().toLowerCase() === 'der');
+            return w ? String(w.selected) : null;
+        }"""
+    ) == "1"
+
+    res = page.evaluate(
+        """() => {
+            const tr = document.querySelector('#lemma-table tbody tr[data-row-id]');
+            const rowId = tr.getAttribute('data-row-id');
+            const sentIdx = Number(tr.getAttribute('data-sentence-idx') || 1);
+            const tokOrd = Number(tr.getAttribute('data-token-order') || rowId);
+            window.applyTagUpdatedEvent({
+                type: 'tag_updated',
+                row_id: rowId,
+                sentence_idx: sentIdx,
+                token_order: tokOrd,
+                status: false,
+            });
+            const cards = window.WorkspaceTabs ? window.WorkspaceTabs.getCards() : [];
+            const overview = cards.find(c => Number(c.sentence_idx) === 0);
+            const overviewDer = overview
+                ? (overview.words || []).find(w => String(w.lemma || '').trim().toLowerCase() === 'der')
+                : null;
+            return {
+                activeLen: window.AppState.activeTokenSelections.length,
+                pinCount: document.querySelectorAll('#source-container span.word.hl-mvp-pin').length,
+                highlightCount: document.querySelectorAll('#source-container span.word.highlight-orange-active').length,
+                overviewDerSelected: overviewDer ? String(overviewDer.selected) : null,
+            };
+        }"""
+    )
+    assert res["activeLen"] == 0, f"applyTagUpdatedEvent(false) leaked activeTokenSelections: {res}"
+    assert res["pinCount"] == 0, f"applyTagUpdatedEvent(false) leaked .hl-mvp-pin bookmark: {res}"
+    assert res["highlightCount"] == 0, f"applyTagUpdatedEvent(false) leaked .highlight-orange-active: {res}"
+    assert res["overviewDerSelected"] == "0", f"applyTagUpdatedEvent(false) left Overview card word.selected='1': {res}"
+
+
+def test_compound_and_subtoken_dual_selection_preserves_sibling_subtoken_highlight(page, tmp_path):
+    """Selecting both a compound row and one of its subtokens must preserve sibling subtoken highlights."""
+    text = "Das E-Mail-Postfach."
+    rows = [
+        ["E-Mail-Postfach", "E-Mail-Postfach", "E-Mail-Postfach", "NOUN", "почтовый ящик", "1", text, "T", "0"],
+        ["Mail", "Mail", "Mail", "NOUN", "почта", "1", text, "T", "0"],
+        ["Postfach", "Postfach", "Postfach", "NOUN", "ящик", "1", text, "T", "0"],
+    ]
+    html = _render_custom_doc(tmp_path, text, rows, zid="20261128170105", highlight_same_lemma=False)
+    page.set_content(inject_mock_fetch(html))
+    page.wait_for_selector("#source-container span.word")
+
+    # Click subtoken 'Mail' in #source-container -> adds Mail to activeTokenSelections (shares compound row 0).
+    _source_words(page, ["mail"]).first.click()
+    assert page.evaluate("window.AppState.activeTokenSelections.length") == 1
+    _assert_source_roles(page, ["mail"], ["primary"])
+    _assert_source_roles(page, ["postfach"], ["baseline"])
+
+    # Also select compound row 'E-Mail-Postfach' without clearing activeTokenSelections (e.g. keyboard/SSE selection).
+    compound_row_id = int(page.locator("#lemma-table tbody tr", has_text="E-Mail-Postfach").first.get_attribute("data-row-id"))
+    page.evaluate("rid => window.toggleRowSelection(rid)", compound_row_id)
+    assert page.evaluate("window.AppState.activeTokenSelections.length") == 1
+    assert compound_row_id in json.loads(page.evaluate("window.getSelectedRows()"))
+
+    # Both 'Mail' and sibling subtoken 'Postfach' (owned by selected compound row) must be highlighted.
+    _assert_source_roles(page, ["mail"], ["primary"])
+    _assert_source_roles(page, ["postfach"], ["primary"])

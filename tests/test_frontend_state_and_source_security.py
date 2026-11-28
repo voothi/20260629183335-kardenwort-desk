@@ -6,6 +6,8 @@ Specs: specs/static-web-shell/spec.md
 import pytest
 from playwright.sync_api import expect
 
+from tests.controller_test_support import controller_world  # noqa: F401
+from tests.test_admin_persisted_controls import admin_contract, create_project, submit  # noqa: F401
 from tests.test_preference_commands import preference_world  # noqa: F401
 from tests.test_sqlite_state_browser import ready, sqlite_page  # noqa: F401
 
@@ -160,3 +162,45 @@ def test_fe_c3_source_viewer_project_blocks_xss_and_preserves_angle_brackets(sql
         benign_project,
     )
     assert projected_text == benign_project
+
+
+@pytest.mark.parametrize(
+    "controller_world", [{"backend": "sqlite", "seed_cache": False}], indirect=True
+)
+def test_admin_single_session_assign_prunes_selected_zids_under_unassigned_filter(admin_contract):
+    """Single-session saveAssignProjectModal under assigned='unassigned' must prune assigned sessionZid from selectedZids."""
+    page, db = admin_contract
+    project_id = create_project(page, db, "SingleAssignTarget")
+
+    page.locator('[data-tab="tab-sessions"]').click()
+    with page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and "assigned=unassigned" in r.url):
+        page.locator("#sessions-assign-filter").select_option("unassigned")
+
+    expect(page.locator('#sessions-table-body tr[data-zid="20261112080001"]')).to_be_visible()
+    expect(page.locator('#sessions-table-body tr[data-zid="20261112080002"]')).to_be_visible()
+
+    page.locator('tr[data-zid="20261112080001"] .session-row-checkbox').click()
+    page.locator('tr[data-zid="20261112080002"] .session-row-checkbox').click()
+    expect(page.locator("#sessions-selected-count")).to_have_text("2 selected")
+
+    # Single-session assign for 20261112080001 -> must prune only 20261112080001 from selectedZids.
+    page.locator('tr[data-zid="20261112080001"] .btn-assign-proj').click()
+    page.locator("#assign-project-select").select_option(str(project_id))
+    submit(page, "#btn-assign-modal-save", "/api/v1/admin/projects/link")
+
+    expect(page.locator('#sessions-table-body tr[data-zid="20261112080001"]')).to_have_count(0)
+    assert page.evaluate("window.state.sessionsExplorer.selectedZids.has('20261112080001')") is False, (
+        "Single-session assign leaked vanished sessionZid in selectedZids"
+    )
+    assert page.evaluate("window.state.sessionsExplorer.selectedZids.has('20261112080002')") is True
+    assert page.evaluate("window.state.sessionsExplorer.selectedZids.size") == 1
+    expect(page.locator("#sessions-selected-count")).to_have_text("1 selected")
+
+    # Single-session assign for remaining selected 20261112080002 -> selection empties and batch toolbar hides.
+    page.locator('tr[data-zid="20261112080002"] .btn-assign-proj').click()
+    page.locator("#assign-project-select").select_option(str(project_id))
+    submit(page, "#btn-assign-modal-save", "/api/v1/admin/projects/link")
+
+    expect(page.locator('#sessions-table-body tr[data-zid="20261112080002"]')).to_have_count(0)
+    assert page.evaluate("window.state.sessionsExplorer.selectedZids.size") == 0
+    expect(page.locator("#sessions-batch-toolbar")).to_be_hidden()

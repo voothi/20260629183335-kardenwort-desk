@@ -648,3 +648,290 @@ def test_fe_l4_omitted_audio_config_defaults_match_canonical_spec(page, tmp_path
         timeout=2000,
     )
     assert _audio_requests(page)[1]["body"] == {"text": "book", "language": "en"}
+
+
+def test_progressive_ipa_morph_delta_survives_rebind_and_invalidates_skeleton_row_html(page, tmp_path):
+    """Progressive IPA/morphology deltas must clear is_ipa_pending/is_morph_pending and invalidate cached row_html skeletons."""
+    html = _render_multi_word_doc(tmp_path, container_tabs=True)
+    _mount_with_device(page, html)
+
+    res = page.evaluate(
+        """() => {
+            const card = window.WorkspaceTabs.getActiveCard();
+            const word = card.words[0];
+            word.translation = '';
+            word.ipa = '';
+            word.morphology = '';
+            word.is_pending = true;
+            word.pending_provider = 'google';
+            word.is_ipa_pending = true;
+            word.is_morph_pending = true;
+            word.enrich_pending_provider = 'intellifiller';
+            word.row_html = null;
+            window.AppState.isFinished = false;
+            window.WorkspaceTabs.rebindActiveTab();
+
+            const before = {
+                transSkel: Boolean(document.querySelector('#lemma-table tbody td.col-translation .skeleton-loader')),
+                ipaSkel: Boolean(document.querySelector('#lemma-table tbody td.col-ipa .skeleton-loader')),
+                morphSkel: Boolean(document.querySelector('#lemma-table tbody td.col-morphology .skeleton-loader')),
+            };
+
+            const deltaPayload = { stage: 'enriching', rows: {} };
+            deltaPayload.rows[String(word.row_id)] = {
+                row_id: word.row_id,
+                token_order: word.token_order,
+                sentence_idx: word.sentence_idx,
+                ipa: '/haʊs/',
+                morphology: 'N.Neut.Sg',
+            };
+            window.AppState.applyDeltas(deltaPayload);
+
+            const afterDelta = {
+                isIpaPending: Boolean(word.is_ipa_pending),
+                isMorphPending: Boolean(word.is_morph_pending),
+                transSkel: Boolean(document.querySelector('#lemma-table tbody td.col-translation .skeleton-loader')),
+                ipaSkel: Boolean(document.querySelector('#lemma-table tbody td.col-ipa .skeleton-loader')),
+                morphSkel: Boolean(document.querySelector('#lemma-table tbody td.col-morphology .skeleton-loader')),
+                ipaText: (document.querySelector('#lemma-table tbody td.col-ipa')?.textContent || '').trim(),
+                morphText: (document.querySelector('#lemma-table tbody td.col-morphology')?.textContent || '').trim(),
+            };
+
+            // Also verify cached row_html with skeletons is invalidated on rebindActiveTab even while is_pending stays true.
+            word.row_html = '<tr data-row-id="' + word.row_id + '" data-token-order="' + word.token_order + '" data-sentence-idx="' + word.sentence_idx + '" class="highlight-orange"><td class="col-inflected">Haus</td><td class="col-lemma">Haus</td><td class="col-translation"><span class="skeleton-loader" data-pending="true">Google...</span></td><td class="col-ipa"><span class="skeleton-loader" data-pending="true">IntelliFiller...</span></td><td class="col-morphology"><span class="skeleton-loader" data-pending="true">IntelliFiller...</span></td><td class="col-pos"></td><td class="col-gender"></td></tr>';
+            window.WorkspaceTabs.rebindActiveTab();
+
+            const afterCachedRebind = {
+                ipaSkel: Boolean(document.querySelector('#lemma-table tbody td.col-ipa .skeleton-loader')),
+                morphSkel: Boolean(document.querySelector('#lemma-table tbody td.col-morphology .skeleton-loader')),
+                ipaText: (document.querySelector('#lemma-table tbody td.col-ipa')?.textContent || '').trim(),
+                morphText: (document.querySelector('#lemma-table tbody td.col-morphology')?.textContent || '').trim(),
+            };
+
+            return { before, afterDelta, afterCachedRebind };
+        }"""
+    )
+    assert res["before"] == {"transSkel": True, "ipaSkel": True, "morphSkel": True}
+    assert res["afterDelta"] == {
+        "isIpaPending": False,
+        "isMorphPending": False,
+        "transSkel": True,
+        "ipaSkel": False,
+        "morphSkel": False,
+        "ipaText": "/haʊs/",
+        "morphText": "N.Neut.Sg",
+    }
+    assert res["afterCachedRebind"] == {
+        "ipaSkel": False,
+        "morphSkel": False,
+        "ipaText": "/haʊs/",
+        "morphText": "N.Neut.Sg",
+    }
+
+
+def test_declarative_workspace_tab_bar_defaults_to_chip_2_and_runtime_lang_fails_fast(page, tmp_path):
+    """#workspace-tab-bar (web/index.html) must default to chip [2], runtime callsites must fail fast on missing lang, and docked toolbars must use --toolbar-bg."""
+    import re
+
+    html = _render_multi_word_doc(tmp_path, container_tabs=True)
+    # Replace SSR #kw-workspace-tab-bar with web/index.html's empty declarative #workspace-tab-bar before mount.
+    html, replaced = re.subn(
+        r'<div class="kw-workspace-tab-bar[^"]*" id="kw-workspace-tab-bar">.*?<span id="sse-status-indicator"[^>]*></span></div>',
+        '<nav id="workspace-tab-bar" class="kw-tab-bar"></nav>',
+        html,
+        count=1,
+        flags=re.DOTALL,
+    )
+    assert replaced == 1
+    _mount_with_device(page, html)
+
+    # 1. Declarative #workspace-tab-bar (as in web/index.html) defaults to Sentence 1 chip [2] on fresh init.
+    chip_res = page.evaluate(
+        """() => Array.from(document.querySelectorAll('#workspace-tab-bar .kw-tab-chip')).map(el => ({
+            seq: el.getAttribute('data-tab-seq'),
+            active: el.classList.contains('active'),
+        }))"""
+    )
+    chips_by_seq = {c["seq"]: c["active"] for c in chip_res}
+    assert chips_by_seq == {"1": False, "2": True, "3": False}, (
+        f"Declarative #workspace-tab-bar defaulted to wrong chip: {chips_by_seq}"
+    )
+
+    # 2. Runtime callsites (switchToTab, rebindActiveTab, LemmaTable.render) must fail fast when language is missing.
+    lang_res = page.evaluate(
+        """() => {
+            const langEl = document.getElementById('session-lang');
+            const origLangText = langEl ? langEl.textContent : null;
+            const bootEl = document.getElementById('kardenwort-bootstrap');
+            const origBootText = bootEl ? bootEl.textContent : null;
+            const origAppLang = window.AppState && window.AppState.language;
+            const origAppBoot = window.AppState && window.AppState.bootstrap;
+            const origCfgLang = window.__CONFIG__ && window.__CONFIG__.language;
+            const origCfgLang2 = window.__CONFIG__ && window.__CONFIG__.lang;
+            try {
+                if (langEl) langEl.textContent = '';
+                if (bootEl) bootEl.textContent = '{}';
+                if (window.AppState) {
+                    window.AppState.language = '';
+                    window.AppState.lang = '';
+                    window.AppState.bootstrap = {};
+                }
+                if (window.__CONFIG__) {
+                    window.__CONFIG__.language = '';
+                    window.__CONFIG__.lang = '';
+                }
+                const check = (fn) => {
+                    try { fn(); return false; } catch (e) { return /Missing session language/.test(String(e)); }
+                };
+                return {
+                    switchThrew: check(() => window.WorkspaceTabs.switchToTab(2, true)),
+                    rebindThrew: check(() => window.WorkspaceTabs.rebindActiveTab()),
+                    lemmaTableThrew: check(() => window.LemmaTable.render(
+                        { selectedRowIds: [] },
+                        [{ row_id: 0, token_order: 0, sentence_idx: 1, inflected: 'Haus', lemma: 'Haus', translation: 'house' }]
+                    )),
+                };
+            } finally {
+                if (langEl && origLangText !== null) langEl.textContent = origLangText;
+                if (bootEl && origBootText !== null) bootEl.textContent = origBootText;
+                if (window.AppState) {
+                    window.AppState.language = origAppLang;
+                    window.AppState.bootstrap = origAppBoot;
+                }
+                if (window.__CONFIG__) {
+                    window.__CONFIG__.language = origCfgLang;
+                    window.__CONFIG__.lang = origCfgLang2;
+                }
+            }
+        }"""
+    )
+    assert lang_res == {"switchThrew": True, "rebindThrew": True, "lemmaTableThrew": True}, (
+        f"Runtime callsites bypassed fail-fast getSessionLang(): {lang_res}"
+    )
+
+    # 3. Non-hover light/compact docked tab bar must inherit var(--toolbar-bg, ...).
+    dock_bgs = page.evaluate(
+        """() => {
+            document.body.classList.remove('theme-dark');
+            document.body.classList.add('theme-light');
+            document.body.style.setProperty('--toolbar-bg', 'rgb(210, 220, 230)');
+            const bar = document.createElement('div');
+            bar.className = 'kw-workspace-tab-bar kw-tab-dock-top';
+            document.body.appendChild(bar);
+            const topBg = getComputedStyle(bar).backgroundColor;
+            bar.className = 'kw-workspace-tab-bar kw-tab-dock-bottom';
+            const bottomBg = getComputedStyle(bar).backgroundColor;
+            bar.remove();
+            return { topBg, bottomBg };
+        }"""
+    )
+    assert dock_bgs == {"topBg": "rgb(210, 220, 230)", "bottomBg": "rgb(210, 220, 230)"}, (
+        f"Docked non-hover light toolbar ignored --toolbar-bg: {dock_bgs}"
+    )
+
+
+def test_sse_bfcache_pageshow_and_native_reconnect_resolve_live_token(
+    page, tmp_path, running_controller, subscriber_barrier
+):
+    """SSEBridge handlePageShow, reconnect(), and scheduleNativeReconnect() must resolve live window.API_TOKEN."""
+    url, server, adapter = running_controller
+    _configure_sqlite_world(server, adapter, tmp_path)
+    zid = "20261128170201"
+    _seed_session(server, adapter, zid, pending=False)
+
+    _serve_minimal_sse_harness(page, url)
+    try:
+        # Part A: pagehide -> rotate window.API_TOKEN -> pageshow must authenticate with rotated token T2.
+        page.evaluate(
+            """([zid, baseUrl, t1]) => {
+                window.__sseTokens = [];
+                window.API_TOKEN = t1;
+                const origFetch = window.fetch;
+                window.fetch = function(input, init) {
+                    const hdrs = (init && init.headers) || {};
+                    window.__sseTokens.push(hdrs['X-API-Token'] || '');
+                    return origFetch.apply(this, arguments);
+                };
+                window.SSEBridge.connect(zid, baseUrl);
+            }""",
+            [zid, url, server.api_key],
+        )
+        page.wait_for_function("window.__sseTokens.length === 1", timeout=5000)
+        page.wait_for_function(
+            "document.getElementById('sse-status-indicator')?.dataset.status === 'connected'",
+            timeout=5000,
+        )
+
+        rotated_bfcache = "rotated-bfcache-token-20261128"
+        server.api_key = rotated_bfcache
+        page.evaluate(
+            """(t2) => {
+                window.SSEBridge._onPageHide({ persisted: true });
+                window.API_TOKEN = t2;
+                window.SSEBridge._onPageShow({ persisted: true });
+            }""",
+            rotated_bfcache,
+        )
+        page.wait_for_function("window.__sseTokens.length >= 2", timeout=5000)
+        assert page.evaluate("window.__sseTokens[window.__sseTokens.length - 1]") == rotated_bfcache, (
+            "handlePageShow pinned stale activeToken instead of resolving live window.API_TOKEN"
+        )
+
+        # Part B: Native EventSource reconnect() and scheduleNativeReconnect() must resolve live window.API_TOKEN.
+        rotated_native = "rotated-native-token-20261128"
+        server.api_key = rotated_native
+        page.evaluate(
+            """([zid, baseUrl, t3]) => {
+                window.SSEBridge.disconnect();
+                window.__sseTokens.length = 0;
+                window.__nativeInstances = [];
+                window.EventSource = function FakeEventSource(u) {
+                    this.url = u;
+                    this.readyState = 0;
+                    this.close = function() { this.readyState = 2; };
+                    window.__nativeInstances.push(this);
+                };
+                window.API_TOKEN = '';
+                window.SSEBridge.connect(zid, baseUrl);
+                // Native stream drops (readyState=2), scheduling native reconnect; token rotates to t3 before reconnect(true).
+                const es = window.__nativeInstances[0];
+                es.readyState = 2;
+                es.onerror(new Error('Native drop'));
+                window.API_TOKEN = t3;
+                window.SSEBridge.reconnect(true);
+            }""",
+            [zid, url, rotated_native],
+        )
+        page.wait_for_function("window.__sseTokens.length >= 1", timeout=5000)
+        assert page.evaluate("window.__sseTokens[window.__sseTokens.length - 1]") == rotated_native, (
+            "Native reconnect() pinned stale activeToken instead of resolving live window.API_TOKEN"
+        )
+    finally:
+        server.api_key = TOKEN
+        _cleanup_page_streams(page)
+        subscriber_barrier.flush_closed_peers(zid, 0)
+
+
+def test_translation_view_rmb_audio_respects_string_false_and_config_precedence(page, tmp_path):
+    """TranslationView.js must evaluate audio_rmb_play via toBoolFlag with window.__CONFIG__ precedence over bootstrap."""
+    html = _render_haus_document(tmp_path, rmb_play=True)
+    _mount_with_device(page, html)
+
+    word_span = page.locator("#translation-container span.word", has_text="house").first
+    expect(word_span).to_be_visible()
+
+    for disabled_val in ("false", "0", False):
+        page.evaluate(
+            """(val) => {
+                window.requests.length = 0;
+                window.__CONFIG__ = Object.assign({}, window.__CONFIG__ || {}, { audio_rmb_play: val });
+                if (window.AppState && window.AppState.bootstrap && window.AppState.bootstrap.ui_config) {
+                    window.AppState.bootstrap.ui_config.audio_rmb_play = true;
+                }
+            }""",
+            disabled_val,
+        )
+        word_span.click(button="right")
+        assert _audio_requests(page) == [], (
+            f"TranslationView RMB audio fired when window.__CONFIG__.audio_rmb_play={disabled_val!r}"
+        )
