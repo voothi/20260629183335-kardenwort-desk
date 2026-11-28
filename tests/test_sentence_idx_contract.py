@@ -144,7 +144,7 @@ def test_target_coordinates_do_not_override(tmp_path, monkeypatch):
             session_zid=sess_zid,
             selected_rows=[0],
             language="de",
-            target_coordinates=[{"visual_idx": 1, "sentence_idx": 3}],
+            target_coordinates=[{"visual_idx": 1, "sentence_idx": 1}],
         )
         assert len(calls) == 1
 

@@ -133,6 +133,9 @@ def provider(*args,**kwargs):
     calls.append(1)
     return {0:'Committed one',1:'Committed two'}
 controller.translate_source_text=provider
+def fail_emit(*args,**kwargs):
+    raise RuntimeError('Simulated controller SSE delivery failure')
+arbiter.emit_event=fail_emit
 with controller_producer():
     try:
         arbiter.retext_session(sys.argv[2],language='de')

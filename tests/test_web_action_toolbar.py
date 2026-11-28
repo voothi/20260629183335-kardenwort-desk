@@ -173,7 +173,7 @@ def test_toolbar_markup_and_styles_rendered(tmp_path):
     assert 'height: 28px;' in html
     assert 'padding: 4px 12px;' in html
     assert 'padding-bottom: 70px;' in html
-    assert 'background: #161b22;' in html
+    assert 'var(--toolbar-bg, #161b22)' in html
     assert 'background: #30363d;' in html
     assert 'kw-seq-badge' not in html
     assert '.kw-toast' in html
@@ -204,7 +204,7 @@ def test_toolbar_across_themes(tmp_path):
             assert 'background: #ffffff;' in html
             assert 'background: #eaeef2;' in html
         else:
-            assert 'background: #161b22;' in html
+            assert 'var(--toolbar-bg, #161b22)' in html
             assert 'background: #30363d;' in html
 
 def test_save_button_dirty_state_and_rest_dispatch(page, tmp_path):

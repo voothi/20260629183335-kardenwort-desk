@@ -324,7 +324,7 @@ def test_progressive_worker_failure_isolation(monkeypatch, controller_world):
     # Even though text translation failed non-fatally, lemma translation, enrichment, and finished still ran!
     assert len(write_calls) == 6
     assert write_calls[0] == ('source', 'success')
-    assert write_calls[1] == ('translated_text', 'success')
+    assert write_calls[1] == ('translated_text', 'failed')
     assert write_calls[3] == ('translated', 'success')
     assert write_calls[4] == ('enrichment', 'success')
     assert write_calls[5] == ('finished', 'failed')

@@ -4872,6 +4872,9 @@ class SqliteStorageAdapter(StorageAdapter):
                 ]
             else:
                 existing_h = {h.lower() for h in headers}
+                if db_words and "tokenorder" not in existing_h and "token_order" not in existing_h:
+                    headers.append("TokenOrder")
+                    existing_h.add("tokenorder")
                 if db_sentences or any(w.get("sentence_index") for w in db_words):
                     if "sentencesourceindex" not in existing_h:
                         headers.append("SentenceSourceIndex")
@@ -5376,6 +5379,22 @@ class SqliteStorageAdapter(StorageAdapter):
         }
         f_norm = field.strip().lower().replace("_", "")
         db_col = field_mapping.get(f_norm)
+        if db_col is None:
+            role_to_db = {
+                "lemma": "lemma",
+                "inflected": "inflected_form",
+                "word_translation": "word_destination",
+                "morphology": "morphology",
+                "ipa": "ipa",
+                "pos": "pos",
+                "gender": "gender",
+                "selected": "selected",
+            }
+            for role_name, col_name in self._role_fields().items():
+                if col_name and col_name.strip().lower().replace("_", "") == f_norm:
+                    db_col = role_to_db.get(role_name)
+                    if db_col:
+                        break
 
         with (contextlib.nullcontext(_connection) if _connection is not None else self.db.get_connection(zid=zid)) as conn:
             cursor = conn.cursor()
@@ -13627,8 +13646,8 @@ html, body {{
             sent_attr = f' data-sentence-idx="{tok_sent_idx}"' if is_multi_sentence else ""
             lower_clean_escaped = html.escape(lower_clean, quote=True)
             word_span = (
-                f'<span class="{classes_str}" data-word-idx="{token["visual_idx"]}" '
-                f'data-line-idx="{current_a_idx}"{compound_attr} '
+                f'<span{compound_attr} class="{classes_str}" data-word-idx="{token["visual_idx"]}" '
+                f'data-line-idx="{current_a_idx}" '
                 f'data-lower-clean="{lower_clean_escaped}"{sent_attr}>{text_escaped}</span>'
             )
             if is_multi_sentence:
@@ -19018,7 +19037,7 @@ def _progressive_worker_stage_enrichment(tsv_path, args, config, resolved_paths,
             for i in range(0, len(selected_rows), batch_size):
                 batch = selected_rows[i:i + batch_size]
                 logger.info(f"Running IntelliFiller for progressive batch {i // batch_size + 1}: {len(batch)} rows.")
-                run_headless_intellifiller(tsv_path, prompt_val, config, resolved_paths, selected_rows=batch, reprocess=reprocess_flag)
+                run_headless_intellifiller(tsv_path, prompt_val, config, resolved_paths, selected_rows=batch, reprocess=True)
 
                 comments, headers, data_rows = load_tsv_rows(tsv_path)
                 sorted_rows = sort_rows_by_frequency(data_rows, headers, lang, config, resolved_paths, role_fields=role_fields)
@@ -19934,6 +19953,29 @@ def reword_query_provenances(adapter, session_zid):
             for word in adapter.db.get_words_by_session(session_zid)}
 
 
+def _canonicalize_sqlite_role_values(values, roles):
+    role_to_db = {
+        'lemma': 'lemma',
+        'inflected': 'inflected_form',
+        'word_translation': 'word_destination',
+        'morphology': 'morphology',
+        'ipa': 'ipa',
+        'pos': 'pos',
+        'gender': 'gender',
+        'selected': 'selected',
+    }
+    col_to_db = {
+        str(col).strip().lower(): role_to_db[role]
+        for role, col in (roles or {}).items()
+        if col and role in role_to_db
+    }
+    normalized = {}
+    for key, val in values.items():
+        mapped = col_to_db.get(str(key).strip().lower())
+        normalized[mapped or key] = val
+    return normalized
+
+
 def reword_sqlite_updates(words, changes, selection, roles, visual_manifest, keys):
     manifest = {(int(word['sentence_index']), int(word['token_order'])): word for word in words}
     updates = []
@@ -19943,8 +19985,9 @@ def reword_sqlite_updates(words, changes, selection, roles, visual_manifest, key
         if key not in manifest:
             raise reword.InvalidRewordTarget('Re-word target no longer exists')
         word = manifest[key]
-        values = dict(changes[key])
-        extra = reword_occurrence_fields(word, values, selection, roles, visual_manifest, keys)
+        raw_values = dict(changes[key])
+        extra = reword_occurrence_fields(word, raw_values, selection, roles, visual_manifest, keys)
+        values = _canonicalize_sqlite_role_values(raw_values, roles)
         if extra is not None:
             values['extra_fields'] = extra
         updates.append(dict(id=word['id'], sentence_index=key[0], token_order=key[1], updates=values))

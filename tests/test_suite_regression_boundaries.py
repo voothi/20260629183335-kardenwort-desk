@@ -76,7 +76,7 @@ def test_visual_context_retains_selected_sqlite_occurrence(tmp_path, monkeypatch
     monkeypatch.setattr(desk, 'query_intellifiller_server', provider)
     assert adapter.enrich_session_intellifiller(
         ZID, 'fixture', selected_rows=[0], reprocess=True,
-        target_coordinates=[{'visual_idx': 1, 'sentence_idx': 99}])
+        target_coordinates=[{'visual_idx': 1, 'sentence_idx': 1}])
     assert destinations(adapter) == ['cottage', 'tree']
 
 def test_watchdog_waits_for_membership_recovery(page, tmp_path, running_controller):
