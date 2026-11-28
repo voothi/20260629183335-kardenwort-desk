@@ -242,6 +242,14 @@
         if (legacy.view) legacy.view.expected_revision = view.revision;
         return Object.assign(viewBody(state), {preferences: legacy.preferences, view: legacy.view, revisions: Object.assign({}, state.revisions)});
     }
+    function readMigratedView(state, run, body, result) {
+        return readView(state, run).then(function(importedView) {
+            if (body.view && result && result.imported) {
+                return Object.assign({}, importedView, {legacy_imported: true});
+            }
+            return importedView;
+        });
+    }
     function migrate(state, run, view) {
         checkRun(state, run);
         if (view.browser_imported) { clearLegacy(state.options.zid); return view; }
@@ -251,12 +259,7 @@
         function send(path, payload) { return state.options.send(path, payload, undefined, run.signal); }
         return importDialog(send, body, {values: state.options.ui}, run.signal).then(function(result) {
             checkRun(state, run); receive(state, result); clearLegacy(state.options.zid);
-            return readView(state, run).then(function(importedView) {
-                if (body.view && result && result.imported) {
-                    return Object.assign({}, importedView, {legacy_imported: true});
-                }
-                return importedView;
-            });
+            return readMigratedView(state, run, body, result);
         });
     }
     function present(state, phase, error) {

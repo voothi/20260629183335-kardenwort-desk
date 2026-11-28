@@ -176,6 +176,8 @@ def test_status_started_before_save_cannot_overwrite_acknowledged_selection(runn
     use_backend(server, 'sqlite')
     seed_session(server, adapter)
     open_browser(page, tmp_path, url)
+    page.wait_for_function("document.getElementById('sse-status-indicator').dataset.sync === 'synced'")
+    page.evaluate('window.__stateReady')
     page.clock.install()
     page.clock.pause_at(page.evaluate('Date.now()') + 1000)
     page.evaluate("AppState.translatedText='House. Tree.'; document.querySelector('#translation-container').textContent='House. Tree.'")

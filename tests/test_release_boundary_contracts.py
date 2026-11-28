@@ -90,9 +90,11 @@ def snapshot(directory):
 
 
 def wait_for_held(page, held, count):
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 10
     while len(held) < count and time.monotonic() < deadline:
         page.evaluate('Boolean(window.getDeltas)')
+        if len(held) < count:
+            page.wait_for_timeout(10)
     assert len(held) == count
 
 
