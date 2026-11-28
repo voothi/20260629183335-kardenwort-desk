@@ -57,6 +57,7 @@ from kardenwort_desk import (
     load_tsv_rows,
     save_tsv_rows_safely,
     compute_content_fingerprint,
+    canonical_sqlite_fingerprint,
     file_lock,
     check_coordination_busy,
     core_lookup,
@@ -338,6 +339,23 @@ def _evict_arbiter_session_locked(arbiter, zid):
         arbiter.sessions.pop(zid, None)
 
 
+def _session_fingerprint(adapter, session_zid, rows, headers=None, role_fields=None, *, restored=None) -> str:
+    if getattr(adapter, 'backend_name', '') != 'sqlite':
+        return compute_content_fingerprint(rows)
+    if isinstance(restored, dict) and isinstance(restored.get('data_rows'), list):
+        return canonical_sqlite_fingerprint(restored)
+    if hasattr(adapter, 'restore_session'):
+        try:
+            fresh = adapter.restore_session(session_zid)
+        except StructuredError as err:
+            if err.error_code != ErrorCode.NOT_FOUND:
+                raise
+            fresh = None
+        if isinstance(fresh, dict) and isinstance(fresh.get('data_rows'), list):
+            return canonical_sqlite_fingerprint(fresh)
+    return canonical_sqlite_fingerprint(rows, headers=headers, role_fields=role_fields)
+
+
 def committed_recovery_snapshot(arbiter, zid):
     adapter = getattr(arbiter, 'storage_adapter', None) or get_storage_adapter(
         arbiter.config, arbiter.resolved_paths, read_only=True)
@@ -350,7 +368,7 @@ def committed_recovery_snapshot(arbiter, zid):
     roles = get_role_fields(mapping, headers)
     rows = recovery_row_order(rows, headers, roles, memo)
     snapshot = dict(session_zid=zid, rows=recovery_update_rows(restored, rows, headers, roles),
-                fingerprint=compute_content_fingerprint(rows),
+                fingerprint=_session_fingerprint(adapter, zid, rows, headers, roles, restored=restored),
                 translatedText=restored.get('sentence_translation', memo.get('translatedText', '')),
                 sentences=restored.get('sentences', []))
     with arbiter._lock:
@@ -2074,9 +2092,13 @@ class EnrichmentQueue:
 
     def _run_wordfill_stage(self, arbiter, storage_adapter, session_zid, req_zid, is_sqlite,
                             data_rows, headers, role_fields, occurrence_keys, col_lemma,
-                            col_word_dest, sess_lang, tsv_path, comments):
+                            col_word_dest, sess_lang, tsv_path, comments, generation=None):
         config = getattr(arbiter, 'wordfill_cfg', None) or resolve_wordfill_config(self.config, self.resolved_paths)
         if not (config and config.get('enabled', False)):
+            return [], {}
+        if self._is_progressive_superseded(session_zid, generation):
+            return [], {}
+        if is_sqlite and not _sqlite_session_active(storage_adapter, session_zid):
             return [], {}
         keys = occurrence_keys if is_sqlite else list(zip([0] * len(data_rows), range(len(data_rows))))
         existing_provenances = self._existing_wordfill_provenances(storage_adapter, session_zid, is_sqlite)
@@ -2084,19 +2106,41 @@ class EnrichmentQueue:
             data_rows, headers, role_fields, (col_lemma, col_word_dest),
             sess_lang, config, tsv_path, keys, existing_provenances=existing_provenances,
         )
-        if not updates:
+        if not updates or self._is_progressive_superseded(session_zid, generation):
             return [], existing_provenances
-        self._persist_wordfill_updates(storage_adapter, session_zid, req_zid, is_sqlite,
-                                       tsv_path, comments, headers, data_rows, updates)
+        persisted = self._persist_wordfill_updates(
+            storage_adapter, session_zid, req_zid, is_sqlite,
+            tsv_path, comments, headers, data_rows, updates,
+            is_superseded=lambda: self._is_progressive_superseded(session_zid, generation),
+        )
+        if not persisted:
+            return [], existing_provenances
         return updates, existing_provenances
 
     @staticmethod
-    def _persist_wordfill_updates(adapter, session_zid, zid, sqlite, path, comments, headers, rows, updates):
+    def _persist_wordfill_updates(adapter, session_zid, zid, sqlite, path, comments, headers, rows, updates,
+                                  is_superseded=None):
         if sqlite:
+            db = getattr(adapter, 'db', None)
+            if db is not None and hasattr(db, 'transaction'):
+                with db.transaction(zid=zid) as conn:
+                    active = conn.execute(
+                        'SELECT 1 FROM sessions WHERE zid = ? AND deleted_at IS NULL',
+                        (session_zid,),
+                    ).fetchone()
+                    if active is None or (is_superseded is not None and is_superseded()):
+                        return False
+                    db.batch_update_words(session_zid, updates, zid=zid, connection=conn)
+                return True
+            if not _sqlite_session_active(adapter, session_zid) or (is_superseded is not None and is_superseded()):
+                return False
             adapter.batch_update_words(session_zid=session_zid, updates_list=updates, zid=zid)
-            return
+            return True
+        if is_superseded is not None and is_superseded():
+            return False
         with adapter.file_lock(path):
             adapter.save_tsv_rows_safely(path, comments, headers, rows)
+        return True
 
     def _is_progressive_superseded(self, session_zid: str, generation: Optional[int]) -> bool:
         if generation is None:
@@ -2197,7 +2241,7 @@ class EnrichmentQueue:
         structured = format_update_rows_dict(rows, headers, roles, row_provenances=provenances, **metadata)
         sentences = progressive.sentence_projection(restored.get('sentences') or [])
         provenance = progressive.text_provenance(sentences, request.text_provenance)
-        event = progressive.finished_event(structured, compute_content_fingerprint(rows),
+        event = progressive.finished_event(structured, canonical_sqlite_fingerprint(restored),
             provenances, request.error, sentences, provenance)
         return progressive.CompletionSnapshot(restored, headers, rows, roles, metadata, event)
 
@@ -2266,11 +2310,22 @@ class EnrichmentQueue:
 
     def _write_completion_update(self, adapter, request, snapshot):
         event = snapshot.event
+        precomputed_text = None
+        precomputed_sentences = None
+        if request.sqlite:
+            precomputed_text = (
+                snapshot.restored.get('sentence_translation', '')
+                if isinstance(snapshot.restored, dict)
+                else ''
+            )
+            precomputed_sentences = event.get('sentences', [])
         safe_write_update_js(request.path, snapshot.rows, snapshot.headers, snapshot.roles,
             stage='finished', status=event['status'], error=event['error'], zid=request.session_zid,
-            trace_id=request.trace_id, text_provenance=event.get('text_provenance'),
+            trace_id=request.trace_id, translated_text=precomputed_text, sentences=precomputed_sentences,
+            text_provenance=event.get('text_provenance'),
             row_provenances=event['row_provenances'], config=self.config,
-            resolved_paths=self.resolved_paths, storage_adapter=adapter, **snapshot.metadata)
+            resolved_paths=self.resolved_paths, storage_adapter=adapter,
+            emit_controller=False, **snapshot.metadata)
 
     def _translate_and_persist_sentences(self, adapter, session_zid, is_sqlite, text, sess_lang,
                                          sess_target, text_mode, provider, req_zid, eff_trace_id, generation):
@@ -2383,6 +2438,7 @@ class EnrichmentQueue:
             text_translation_failed=event["text_translation_failed"],
             text_provenance=committed_prov, sentences=sentences_list, provider=pub_provider,
             config=self.config, resolved_paths=self.resolved_paths, storage_adapter=adapter,
+            emit_controller=False,
         )
         arbiter.emit_event(session_zid, event)
 
@@ -2406,7 +2462,7 @@ class EnrichmentQueue:
         )
         stage_err = progressive.combine_worker_errors(stage_err, mat_err)
         eff_tp_name = str(committed_prov)[5:].strip().lower() if committed_prov and str(committed_prov).startswith("live:") else main_text_provider
-        new_fp = compute_content_fingerprint(data_rows)
+        new_fp = _session_fingerprint(adapter, session_zid, data_rows, headers, role_fields)
         if not self._cache_sentence_stage(
             arbiter, session_zid, data_rows, new_fp, committed_map, sentences_list, committed_prov, eff_tp_name, generation
         ):
@@ -2581,7 +2637,7 @@ class EnrichmentQueue:
                               occurrence_provs: Dict[Any, str], active_text_prov: Optional[str],
                               active_prov: str, stage_err: Optional[Dict[str, Any]],
                               generation: Optional[int]) -> bool:
-        new_fp = compute_content_fingerprint(data_rows)
+        new_fp = _session_fingerprint(storage_adapter, session_zid, data_rows, headers, role_fields)
         if not self._cache_translated_stage(
             arbiter, session_zid, data_rows, new_fp, sess_row_provs, active_text_prov, generation
         ):
@@ -2589,7 +2645,9 @@ class EnrichmentQueue:
         sorted_rows = sort_session_data_rows(data_rows, headers, sess_lang, self.config, self.resolved_paths, role_fields=role_fields)
         occ_map = occurrence_provs or None
         structured_rows = format_update_rows_dict(sorted_rows, headers, role_fields, row_provenances=sess_row_provs, occurrence_provenances=occ_map)
-        curr_sents = arbiter.sessions.get(session_zid, {}).get("sentences") if session_zid in arbiter.sessions else None
+        with arbiter._lock:
+            sess_entry = arbiter.sessions.get(session_zid)
+            curr_sents = list(sess_entry["sentences"]) if sess_entry and sess_entry.get("sentences") is not None else None
         event = progressive.translated_stage_event(
             structured_rows, new_fp, sess_row_provs, stage_err,
             provider=active_prov, sentences=curr_sents, text_provenance=active_text_prov,
@@ -2597,8 +2655,9 @@ class EnrichmentQueue:
         safe_write_update_js(
             tsv_path, sorted_rows, headers, role_fields, stage="translated", status=event["status"],
             error=stage_err, zid=session_zid, trace_id=eff_trace_id, text_provenance=active_text_prov,
-            row_provenances=sess_row_provs, occurrence_provenances=occ_map,
+            row_provenances=sess_row_provs, occurrence_provenances=occ_map, sentences=curr_sents,
             config=self.config, resolved_paths=self.resolved_paths, storage_adapter=storage_adapter,
+            emit_controller=False,
         )
         arbiter.emit_event(session_zid, event)
         return True
@@ -2687,7 +2746,10 @@ class EnrichmentQueue:
             arbiter, storage_adapter, session_zid, req_zid, is_sqlite,
             data_rows, headers, role_fields, occurrence_keys,
             col_lemma, col_word_dest, sess_lang, tsv_path, comments,
+            generation=generation,
         )
+        if self._is_progressive_superseded(session_zid, generation):
+            return None, True
         self._seed_lemma_row_provenances(arbiter, session_zid, sess_row_provs)
         lemmas_to_translate = self._collect_untranslated_lemmas(data_rows, col_lemma, col_word_dest)
         lemma_chain, _ = resolve_provider_chain(self.config, task_type='lemma') if self.config else (['google'], 'chain')
@@ -2858,13 +2920,13 @@ class EnrichmentQueue:
 
             # Emit initial source stage if not already emitted
             sorted_rows = sort_session_data_rows(data_rows, headers, sess_lang, self.config, self.resolved_paths, role_fields=role_fields)
-            safe_write_update_js(tsv_path, sorted_rows, headers, role_fields, stage="source", zid=session_zid, trace_id=eff_trace_id, config=self.config, resolved_paths=self.resolved_paths, storage_adapter=storage_adapter)
+            safe_write_update_js(tsv_path, sorted_rows, headers, role_fields, stage="source", zid=session_zid, trace_id=eff_trace_id, config=self.config, resolved_paths=self.resolved_paths, storage_adapter=storage_adapter, emit_controller=False)
             arbiter.emit_event(session_zid, {
                 "type": "stage",
                 "stage": "source",
                 "status": "success",
                 "rows": format_update_rows_dict(sorted_rows, headers, role_fields),
-                "fingerprint": compute_content_fingerprint(data_rows),
+                "fingerprint": _session_fingerprint(storage_adapter, session_zid, data_rows, headers, role_fields),
             })
 
             # Stage 1: Text / Sentence Translation
@@ -3450,9 +3512,10 @@ class SessionArbiter:
             if exc.error_code == ErrorCode.NOT_FOUND:
                 self.evict_session_cache(session_zid)
             return
-        headers = list(restored.get("headers") or [])
-        rows = [list(r) for r in (restored.get("data_rows") or [])]
-        fp = compute_content_fingerprint(rows)
+        headers, rows = reword.restored_manifest_rows(restored)
+        headers = list(headers)
+        rows = [list(r) for r in rows]
+        fp = canonical_sqlite_fingerprint(restored)
         self._apply_save_cache_if_current(session_zid, pre_gen, pre_id, observed_rev, fp, headers, rows)
 
     def _publish_save_snapshot(self, adapter, session_zid, res, committed_snapshot, pre_gen, pre_id, pre_rev, memo_path) -> None:
@@ -3567,11 +3630,7 @@ class SessionArbiter:
 
     @staticmethod
     def _retext_fingerprint(adapter, session_zid, rows):
-        if adapter.backend_name == 'sqlite':
-            restored = adapter.restore_session(session_zid)
-            if isinstance(restored, dict) and isinstance(restored.get('data_rows'), list):
-                return compute_content_fingerprint(restored['data_rows'])
-        return compute_content_fingerprint(rows)
+        return _session_fingerprint(adapter, session_zid, rows)
 
     def _persist_retext_updates(self, session_zid, sentence_trans, active_text_prov=None,
                                 req_zid=None, tsv_path=None, active_text_provider=None,
@@ -3690,7 +3749,7 @@ class SessionArbiter:
         payload = {key: result[key] for key in ('status', 'session_zid', 'fingerprint', 'data_rows', 'translated_text', 'translatedText', 'text_provenance', 'textProvenance', 'active_text_provider')}
         payload.update(sentences=sentences, active_provider=result['active_text_provider'], rows=format_update_rows_dict(rows, result['headers'], result['role_fields']))
         try:
-            safe_write_update_js(result['tsv_path'], rows, result['headers'], result['role_fields'], stage='finished', status='success', source_text='', translated_text=result['translated_text'], sentences=sentences, zid=result['session_zid'], config=self.config, resolved_paths=self.resolved_paths)
+            safe_write_update_js(result['tsv_path'], rows, result['headers'], result['role_fields'], stage='finished', status='success', source_text='', translated_text=result['translated_text'], sentences=sentences, zid=result['session_zid'], config=self.config, resolved_paths=self.resolved_paths, emit_controller=False)
             self.emit_event(result['session_zid'], dict(payload, type='update', stage='translated_text'))
         except Exception as exc:
             raise StructuredError(ErrorCode.DESK_FAILED, 'Re-text committed; update delivery failed', details={'committed': True, 'session_zid': result['session_zid'], 'fingerprint': result['fingerprint'], 'recovery_url': f"/session/status?zid={result['session_zid']}&committed=1"}) from exc
@@ -3792,7 +3851,7 @@ class SessionArbiter:
                             comments, _, _ = storage_adapter.load_tsv_rows(sib_tsv)
                             storage_adapter.save_tsv_rows_safely(sib_tsv, comments, headers, data_rows)
 
-                new_fp = compute_content_fingerprint(data_rows)
+                new_fp = _session_fingerprint(storage_adapter, sib_zid, data_rows, headers, role_fields)
                 with self._lock:
                     if sib_zid in self.sessions:
                         self.sessions[sib_zid]["data_rows"] = data_rows
@@ -3976,11 +4035,11 @@ class SessionArbiter:
 
         col_lemma = headers.index(role_fields['lemma']) if 'lemma' in role_fields and role_fields['lemma'] in headers else -1
         existing_row_provs = {}
+        source_text = ''
         with self._lock:
             if session_zid in self.sessions:
                 existing_row_provs = dict(self.sessions[session_zid].get("row_provenances", {}))
-
-        source_text = self.sessions.get(session_zid, {}).get('text', '')
+                source_text = self.sessions[session_zid].get('text', '')
         if is_sqlite:
             source_text = storage_adapter.restore_session(session_zid).get('source_text', '')
         try:
@@ -4190,7 +4249,7 @@ class SessionArbiter:
             existing_row_provs = {index: occurrence_provenances[tuple(map(str, key))]
                 for index, key in enumerate(reword.row_keys(data_rows, headers,
                     role_fields.get('sentence_index', 'SentenceSourceIndex')))}
-        new_fp = compute_content_fingerprint(data_rows)
+        new_fp = _session_fingerprint(storage_adapter, session_zid, data_rows, headers, role_fields)
 
         if progressive_automatic and not self._can_publish_progressive_reword(
             storage_adapter, is_sqlite, eff_progressive_queue, session_zid, progressive_generation,
@@ -4218,6 +4277,7 @@ class SessionArbiter:
                 row_provenances=existing_row_provs,
                 row_occurrences=row_occurrences,
                 occurrence_provenances=occurrence_provenances,
+                emit_controller=False,
             )
 
             structured_rows = format_update_rows_dict(
@@ -4355,7 +4415,7 @@ class SessionArbiter:
                             comments, _, _ = storage_adapter.load_tsv_rows(sib_tsv)
                             storage_adapter.save_tsv_rows_safely(sib_tsv, comments, headers, data_rows)
 
-                new_fp = compute_content_fingerprint(data_rows)
+                new_fp = _session_fingerprint(storage_adapter, sib_zid, data_rows, headers, role_fields)
                 with self._lock:
                     if sib_zid in self.sessions:
                         self.sessions[sib_zid]["data_rows"] = data_rows
@@ -4371,7 +4431,7 @@ class SessionArbiter:
                     row_provenances=row_provenances, occurrence_provenances=occurrence_provenances)
                 if not is_sqlite and sib_tsv:
                     safe_write_update_js(sib_tsv, sorted_rows, headers, role_fields, stage="translated", zid=sib_zid,
-                        config=self.config, resolved_paths=self.resolved_paths, storage_adapter=storage_adapter, row_provenances=row_provenances, occurrence_provenances=occurrence_provenances)
+                        config=self.config, resolved_paths=self.resolved_paths, storage_adapter=storage_adapter, row_provenances=row_provenances, occurrence_provenances=occurrence_provenances, emit_controller=False)
                 self.emit_event(sib_zid, {
                     "type": "update",
                     "stage": "translated",
@@ -4649,7 +4709,7 @@ class SessionArbiter:
                 storage_adapter.db.get_sentences_by_session(session_zid)
             )
 
-        new_fp = compute_content_fingerprint(data_rows)
+        new_fp = _session_fingerprint(storage_adapter, session_zid, data_rows, headers, role_fields)
         if is_sqlite and translated_map:
             with committed_delivery(session_zid, new_fp):
                 self.propagate_translations_to_siblings(translated_map, exclude_session_zid=session_zid, language=lang)
@@ -4685,7 +4745,7 @@ class SessionArbiter:
         structured_rows = format_storage_update_rows(storage_adapter, session_zid, display_rows, headers, role_fields, retried_row_provenances)
 
         if not is_sqlite and tsv_path:
-            safe_write_update_js(tsv_path, display_rows, headers, role_fields, stage="translated", status="success", translated_text=translated_text_res, text_provenance=effective_text_prov, zid=session_zid, trace_id=eff_trace_id, row_provenances=retried_row_provenances, config=self.config, resolved_paths=self.resolved_paths, storage_adapter=storage_adapter)
+            safe_write_update_js(tsv_path, display_rows, headers, role_fields, stage="translated", status="success", translated_text=translated_text_res, text_provenance=effective_text_prov, zid=session_zid, trace_id=eff_trace_id, row_provenances=retried_row_provenances, config=self.config, resolved_paths=self.resolved_paths, storage_adapter=storage_adapter, emit_controller=False)
 
         event_payload = {
             "type": "update",
@@ -6621,7 +6681,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 mapping = load_anki_mapping(mapping_path) if mapping_path and mapping_path.exists() else None
                 role_fields = get_role_fields(mapping, headers) if mapping else {}
 
-                fingerprint = compute_content_fingerprint(restored.get("data_rows", []))
+                fingerprint = canonical_sqlite_fingerprint(restored)
 
                 if data_rows and headers:
                     data_rows = sort_rows_by_frequency(
@@ -6870,7 +6930,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 mapping = load_anki_mapping(mapping_path) if mapping_path and mapping_path.exists() else None
                 role_fields = get_role_fields(mapping, headers) if mapping else {}
 
-                fingerprint = compute_content_fingerprint(restored.get("data_rows", []))
+                fingerprint = canonical_sqlite_fingerprint(restored)
 
                 if data_rows and headers:
                     data_rows = sort_rows_by_frequency(
@@ -7581,7 +7641,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                         "slug": restored_existing.get("slug") or expected_slug,
                         "source_language": restored_existing.get("source_language") or lang or "de",
                         "target_language": restored_existing.get("target_language") or "ru",
-                        "fingerprint": compute_content_fingerprint(restored_existing.get("data_rows", [])),
+                        "fingerprint": canonical_sqlite_fingerprint(restored_existing),
                     })
                     return
                 raise StructuredError(

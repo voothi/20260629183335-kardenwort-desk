@@ -210,6 +210,64 @@ def compute_content_fingerprint(data_rows: List[Any], sentence_translation: str 
     return h.hexdigest()
 
 
+def _parse_canonical_coord(row: Any, col: int, default: int) -> int:
+    if col < 0 or not isinstance(row, (list, tuple)) or col >= len(row):
+        return default
+    raw = str(row[col]).strip()
+    return int(raw) if raw.isascii() and raw.isdigit() else default
+
+
+def _canonical_coord_columns(headers: Optional[List[str]], role_fields: Optional[Dict[str, str]]) -> Tuple[int, int]:
+    if not headers:
+        return -1, -1
+    sent_name = (role_fields or {}).get("sentence_index", "SentenceSourceIndex")
+    sent_col = headers.index(sent_name) if sent_name in headers else -1
+    if "TokenOrder" in headers:
+        tok_col = headers.index("TokenOrder")
+    elif "token_order" in headers:
+        tok_col = headers.index("token_order")
+    else:
+        tok_col = -1
+    return sent_col, tok_col
+
+
+def canonical_sqlite_rows(
+    restored_or_rows: Any,
+    headers: Optional[List[str]] = None,
+    role_fields: Optional[Dict[str, str]] = None,
+) -> List[Any]:
+    """Return SQLite rows in canonical (sentence_index ASC, token_order ASC) order."""
+    if isinstance(restored_or_rows, dict):
+        rows = restored_or_rows.get("data_rows", [])
+        hdrs = headers if headers is not None else restored_or_rows.get("headers")
+    else:
+        rows = restored_or_rows or []
+        hdrs = headers
+    sent_col, tok_col = _canonical_coord_columns(hdrs, role_fields)
+    if not rows or sent_col < 0 or tok_col < 0:
+        return list(rows)
+    indexed = list(enumerate(rows))
+    indexed.sort(
+        key=lambda pair: (
+            _parse_canonical_coord(pair[1], sent_col, 0),
+            _parse_canonical_coord(pair[1], tok_col, pair[0]),
+            pair[0],
+        )
+    )
+    return [row for _, row in indexed]
+
+
+def canonical_sqlite_fingerprint(
+    restored_or_rows: Any,
+    headers: Optional[List[str]] = None,
+    role_fields: Optional[Dict[str, str]] = None,
+    sentence_translation: str = "",
+) -> str:
+    """Compute content fingerprint in canonical SQLite (sentence_index, token_order) order."""
+    rows = canonical_sqlite_rows(restored_or_rows, headers=headers, role_fields=role_fields)
+    return compute_content_fingerprint(rows, sentence_translation=sentence_translation)
+
+
 def check_coordination_busy(tsv_path: Path) -> bool:
     """
     Checks if background IntelliFiller or progressive worker sentinel lock files are held.
@@ -18069,7 +18127,12 @@ def write_update_js(tsv_path, data_rows, headers, role_fields, stage=None, statu
     if not tsv_path:
         return None
     from kardenwort_delivery import delivery_sinks
+    emit_controller = bool(extra_kwargs.pop('emit_controller', True))
     sinks = delivery_sinks(config, diskless=relational or bool(extra_kwargs.get('diskless')))
+    if not emit_controller:
+        sinks = tuple(sink for sink in sinks if sink != 'controller')
+    if not sinks:
+        return None
     updates_dir = None
     if not relational:
         tsv_path = Path(tsv_path)
@@ -19976,7 +20039,7 @@ def edit_save_projection(adapter, session_zid, deltas, selected_column, fingerpr
         return None
     restored = adapter.restore_session(session_zid, connection=connection)
     if fingerprint:
-        current_fp = compute_content_fingerprint(restored.get("data_rows", []))
+        current_fp = canonical_sqlite_fingerprint(restored)
         if fingerprint != current_fp:
             raise StructuredError(ErrorCode.ROW_STALE, f"Row content hash mismatch. Rendered: {fingerprint}, Current: {current_fp}")
     return restored
@@ -20077,8 +20140,9 @@ def core_edit_save(
                         sorted(build_committed_shared_selection(updated_restored.get("words", [])).items())
                     )
                 if snapshot_out is not None:
-                    committed_headers = tuple(updated_restored.get("headers", []))
-                    committed_rows = tuple(tuple(row) for row in updated_restored.get("data_rows", []))
+                    manifest_headers, manifest_rows = reword.restored_manifest_rows(updated_restored)
+                    committed_headers = tuple(manifest_headers)
+                    committed_rows = tuple(tuple(row) for row in manifest_rows)
 
             if snapshot_out is not None and committed_headers is not None and committed_rows is not None:
                 snapshot_out["headers"] = list(committed_headers)
