@@ -456,9 +456,10 @@ def test_controller_session_retext_publishes_committed_update(running_controller
         assert "translated_text" in retext_res["data"]
         assert len(retext_res["data"]["translated_text"]) > 0
 
-    # 3. Committed stage is visible without compatibility artifacts.
+    # 3. Committed stage is visible without compatibility artifacts (single canonical SSE event).
     event = subscriber.get(timeout=2)
-    assert event['stage'] == 'finished'
+    assert event['type'] == 'update'
+    assert event['stage'] == 'translated_text'
     assert event['status'] == 'success'
     assert event['translatedText']
     results_dir = kardenwort_desk.resolve_results_dir(server.resolved_paths, server.config)

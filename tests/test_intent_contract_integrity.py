@@ -122,7 +122,9 @@ def test_valid_retext_persists_clean_and_padded_with_provenance(tmp_path, monkey
         assert [s['sentence_destination'] for s in sentences] == ['New one', 'New two']
         assert [s['sentence_destination2'] for s in sentences] == ['Padded one', 'Padded two']
         assert all(s['text_provenance'].startswith('live:') for s in sentences)
-        assert queue.get(timeout=1)['stage'] == 'finished'
+        event = queue.get(timeout=1)
+        assert event['type'] == 'update'
+        assert event['stage'] == 'translated_text'
     finally:
         arbiter.unregister_subscriber(zid, queue)
 

@@ -4133,7 +4133,10 @@ class SessionArbiter:
                         chunk_size = 15
                         if self.config and hasattr(self.config, 'getint'):
                             chunk_size = self.config.getint(SEC_TRANSLATION, 'lemma_batch_size', fallback=15)
-                        chunks = [lemmas_unique[i:i + chunk_size] for i in range(0, len(lemmas_unique), chunk_size)]
+                        if chunk_size <= 0:
+                            chunks = [list(lemmas_unique)]
+                        else:
+                            chunks = [lemmas_unique[i:i + chunk_size] for i in range(0, len(lemmas_unique), chunk_size)]
                         for chunk in chunks:
                             chunk_trans = translate_lemmas_fast_path(
                                 chunk,
@@ -4150,7 +4153,9 @@ class SessionArbiter:
                         if translated_map:
                             changes = {}
                             for r_idx, key in zip(selection.rows, selection.keys):
-                                lemma = data_rows[r_idx][col_lemma].strip()
+                                lemma = data_rows[r_idx][col_lemma].strip() if col_lemma != -1 and len(data_rows[r_idx]) > col_lemma else ''
+                                if not lemma or lemma not in translated_map:
+                                    continue
                                 changes[key] = {role_fields['word_translation']: translated_map[lemma],
                                                 'word_provenance': translated_provenances[lemma]}
                                 existing_row_provs[r_idx] = translated_provenances[lemma]
@@ -4246,7 +4251,7 @@ class SessionArbiter:
             for index, (sentence, token) in enumerate(reword.row_keys(data_rows, headers,
                 role_fields.get('sentence_index', 'SentenceSourceIndex')))}
         if is_sqlite:
-            existing_row_provs = {index: occurrence_provenances[tuple(map(str, key))]
+            existing_row_provs = {index: occurrence_provenances.get(tuple(map(str, key)), '')
                 for index, key in enumerate(reword.row_keys(data_rows, headers,
                     role_fields.get('sentence_index', 'SentenceSourceIndex')))}
         new_fp = _session_fingerprint(storage_adapter, session_zid, data_rows, headers, role_fields)
@@ -4519,10 +4524,12 @@ class SessionArbiter:
         # If session is active in-memory, preserve its coherent headers/data_rows order; otherwise sort initial load
         with self._lock:
             warm_sess = self.sessions.get(session_zid)
-            if warm_sess and warm_sess.get("data_rows"):
+            warm_headers = list(warm_sess["headers"]) if (warm_sess and warm_sess.get("headers")) else []
+            warm_manifest_ok = (not is_sqlite) or ('TokenOrder' in warm_headers or 'token_order' in warm_headers)
+            if warm_sess and warm_sess.get("data_rows") and warm_manifest_ok:
                 data_rows = [list(r) for r in warm_sess["data_rows"]]
-                if warm_sess.get("headers"):
-                    headers = list(warm_sess["headers"])
+                if warm_headers:
+                    headers = warm_headers
                     role_fields = get_role_fields(mapping, headers)
                     col_lemma = headers.index(role_fields['lemma']) if 'lemma' in role_fields and role_fields['lemma'] in headers else (headers.index('WordSource') if 'WordSource' in headers else -1)
                     col_word_dest = headers.index(role_fields['word_translation']) if 'word_translation' in role_fields and role_fields['word_translation'] in headers else (headers.index('WordDestination') if 'WordDestination' in headers else -1)
@@ -4558,8 +4565,9 @@ class SessionArbiter:
                         target_indices.append(idx)
             elif row_ids is not None:
                 for r in row_ids:
-                    if str(r).isdigit() and 0 <= int(r) < len(data_rows):
-                        target_indices.append(int(r))
+                    r_text = str(r)
+                    if not isinstance(r, bool) and r_text.isascii() and r_text.isdigit() and 0 <= int(r_text) < len(data_rows):
+                        target_indices.append(int(r_text))
                     else:
                         r_str = str(r).strip()
                         for idx, row in enumerate(data_rows):
@@ -4632,7 +4640,10 @@ class SessionArbiter:
             if not is_sqlite:
                 with storage_adapter.file_lock(tsv_path):
                     storage_adapter.save_tsv_rows_safely(tsv_path, comments, headers, data_rows)
-                self.propagate_translations_to_siblings(translated_map, exclude_session_zid=session_zid, language=lang)
+                sib_provs = {lemma: fast_prov for lemma in translated_map} if fast_prov else None
+                self.propagate_translations_to_siblings(
+                    translated_map, exclude_session_zid=session_zid, language=lang, lemma_provenances=sib_provs,
+                )
 
         translated_text_res = None
         retry_text_plan = None
@@ -4711,8 +4722,11 @@ class SessionArbiter:
 
         new_fp = _session_fingerprint(storage_adapter, session_zid, data_rows, headers, role_fields)
         if is_sqlite and translated_map:
+            sib_provs = {lemma: fast_prov for lemma in translated_map} if fast_prov else None
             with committed_delivery(session_zid, new_fp):
-                self.propagate_translations_to_siblings(translated_map, exclude_session_zid=session_zid, language=lang)
+                self.propagate_translations_to_siblings(
+                    translated_map, exclude_session_zid=session_zid, language=lang, lemma_provenances=sib_provs,
+                )
         with self._lock:
             if session_zid in self.sessions:
                 sess_entry = self.sessions[session_zid]
@@ -4987,6 +5001,73 @@ def _redact_url_tokens(text: str) -> str:
     if not text:
         return ""
     return _URL_TOKEN_PARAM_RE.sub(r'\1[REDACTED]', str(text))
+
+
+def _is_expected_sse_disconnect(exc: BaseException) -> bool:
+    if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError)):
+        return True
+    return isinstance(exc, OSError) and getattr(exc, 'winerror', None) == 10038
+
+
+def _parse_batch_scope(body: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[int], List[Any]]:
+    raw_filter = body.get('filter')
+    if raw_filter is not None and not isinstance(raw_filter, dict):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'filter' must be an object")
+    filter_params = raw_filter or {}
+    raw_excluded = body.get('excluded_zids')
+    if raw_excluded is not None and not isinstance(raw_excluded, list):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'excluded_zids' must be a list")
+    excluded_zids = raw_excluded or []
+    filter_pid = (
+        _parse_strict_int(filter_params['project_id'], 'filter.project_id', min_value=1)
+        if filter_params.get('project_id') is not None
+        else None
+    )
+    return filter_params, filter_pid, excluded_zids
+
+
+def _parse_retry_row_ids(raw_row_ids: Any) -> Any:
+    if raw_row_ids is None or isinstance(raw_row_ids, list):
+        return raw_row_ids
+    if isinstance(raw_row_ids, bool):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'row_ids' must be a list or non-negative integer")
+    if isinstance(raw_row_ids, int):
+        if raw_row_ids < 0:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'row_ids' must be >= 0")
+        return [raw_row_ids]
+    if isinstance(raw_row_ids, str):
+        if raw_row_ids.isascii() and raw_row_ids.isdigit():
+            return [int(raw_row_ids)]
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'row_ids' must contain ASCII digits")
+    raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'row_ids' must be a list or non-negative integer")
+
+
+def _sanitize_spawn_tab_url(raw_url: Any, base_url: str, allowed_hosts: set) -> str:
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Tab URL must be a non-empty string")
+    text = raw_url.strip()
+    if text.startswith('//'):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "External or scheme-relative tab URLs are forbidden")
+    parsed_raw = urllib.parse.urlsplit(text)
+    if not parsed_raw.scheme and not parsed_raw.netloc:
+        candidate = f"{base_url}{text if text.startswith('/') else '/' + text}"
+    else:
+        candidate = text
+    parsed = urllib.parse.urlsplit(candidate)
+    if parsed.scheme.lower() != 'http' or parsed.netloc.lower() not in allowed_hosts:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Tab URL must target the local controller origin")
+    clean_params = [
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() not in ('token', 'api_token')
+    ]
+    return urllib.parse.urlunsplit((
+        parsed.scheme.lower(),
+        parsed.netloc,
+        parsed.path,
+        urllib.parse.urlencode(clean_params),
+        parsed.fragment,
+    ))
 
 
 class ControllerRequestHandler(BaseHTTPRequestHandler):
@@ -5456,7 +5537,9 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     # Heartbeat comment to detect client disconnection
                     self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
-        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError):
+        except OSError as exc:
+            if not _is_expected_sse_disconnect(exc):
+                raise
             self.close_connection = True
             logger.debug('Peer disconnected during event stream for %s', zid)
         finally:
@@ -5694,6 +5777,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             deltas = body.get('deltas', [])
             if not session_zid:
                 raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+            if not isinstance(deltas, list) or any(not isinstance(item, dict) for item in deltas):
+                raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'deltas' must be a list of delta objects")
 
             res = self.server.arbiter.save_session(
                 session_zid=session_zid,
@@ -5762,9 +5847,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             if not session_zid:
                 raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
 
-            row_ids = body.get('row_ids', body.get('selected_rows'))
-            if isinstance(row_ids, (int, str)) and not isinstance(row_ids, bool) and str(row_ids).isdigit():
-                row_ids = [int(row_ids)]
+            row_ids = _parse_retry_row_ids(body.get('row_ids', body.get('selected_rows')))
             token_orders = body.get('token_orders')
 
             res = self.server.arbiter.retry_session_rows(
@@ -6022,6 +6105,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                         restored = storage_adapter.restore_session(zid, results_dir=results_dir, connection=ro_conn)
                     if restored:
                         session_found = True
+                except (sqlite3.Error, QueryExecutionError) as db_err:
+                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
                 except Exception:
                     session_found = False
             elif tsv_path and tsv_path.exists():
@@ -6051,6 +6136,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                                 if check_coordination_busy(lk):
                                     is_busy = True
                                     break
+                except (sqlite3.Error, QueryExecutionError) as db_err:
+                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
                 except Exception:
                     session_found = False
 
@@ -6298,7 +6385,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     sess_lang = restored.get("source_language") or language or "de"
                     t_mode = restored.get("text_mode") or text_mode or "single"
                     slug = restored.get("slug") or restored.get("session", {}).get("slug", "") or (generate_slug(source_text) if source_text else "")
-                    results_dir = Path(self.server.resolved_paths.get('kardenwort_workspace', '.')) / "results"
+                    results_dir = resolve_results_dir(self.server.resolved_paths, operation_configuration(self.server.config))
                     slug_suffix = f"-{slug}" if slug else ""
                     resolved_tsv = Path(tsv_path) if tsv_path else (results_dir / f"{session_zid}{slug_suffix}.{sess_lang}.tsv")
 
@@ -6531,8 +6618,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     if se.error_code == ErrorCode.CONFIGURATION_ERROR:
                         raise
                     raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials preview failed: {se}")
-                except sqlite3.Error as db_err:
-                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}")
+                except (sqlite3.Error, QueryExecutionError) as db_err:
+                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
                 except Exception as e:
                     raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials preview failed: {e}")
 
@@ -6610,8 +6697,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage database is unavailable: {adapter.db.db_path}")
                 try:
                     restored = adapter.restore_session(session_zid)
-                except sqlite3.Error as db_err:
-                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}")
+                except (sqlite3.Error, QueryExecutionError) as db_err:
+                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
                 except Exception as e:
                     aliased_zid = _lookup_session_alias(session_zid)
                     if aliased_zid and aliased_zid != session_zid:
@@ -6636,6 +6723,11 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     if draft:
                         req_theme = qs.get('theme', [None])[0] or draft.get("theme", "dark")
                         seq_num = qs.get('seq_num', [None])[0] or qs.get('seq-num', [None])[0] or draft.get("seq_num")
+                        parsed_draft_seq = (
+                            _parse_strict_int(seq_num, 'seq_num', min_value=1, allow_str=True)
+                            if seq_num is not None and str(seq_num).strip() != ''
+                            else None
+                        )
                         html = render_flow_fn(
                             text=draft.get("text", ""),
                             language=draft.get("language", language or "en"),
@@ -6644,7 +6736,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                             config=operation_configuration(self.server.config),
                             resolved_paths=self.server.resolved_paths,
                             theme=req_theme,
-                            seq_num=int(seq_num) if seq_num else None,
+                            seq_num=parsed_draft_seq,
                             mismatch_info=draft.get("mismatch_info"),
                             api_token=admitted_token,
                             server_enabled=True,
@@ -6727,7 +6819,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     if getattr(adapter, 'backend_name', '') == 'sqlite':
                         tsv_path = str(session_zid)
                     else:
-                        results_dir = Path(self.server.resolved_paths.get('kardenwort_workspace', '.')) / "results"
+                        results_dir = resolve_results_dir(self.server.resolved_paths, operation_configuration(self.server.config))
                         slug_suffix = f"-{slug}" if slug else ""
                         tsv_path = results_dir / f"{session_zid}{slug_suffix}.{sess_lang}.tsv"
                     seq_num = qs.get('seq_num', [None])[0] or qs.get('seq-num', [None])[0]
@@ -6837,8 +6929,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     if se.error_code == ErrorCode.CONFIGURATION_ERROR:
                         raise
                     raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials synthesis failed: {se}")
-                except sqlite3.Error as db_err:
-                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}")
+                except (sqlite3.Error, QueryExecutionError) as db_err:
+                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
                 except Exception as e:
                     raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials synthesis failed: {e}")
 
@@ -6905,8 +6997,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage database is unavailable: {adapter.db.db_path}")
                 try:
                     restored = adapter.restore_session(session_zid)
-                except sqlite3.Error as db_err:
-                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}")
+                except (sqlite3.Error, QueryExecutionError) as db_err:
+                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
                 except Exception as e:
                     raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{session_zid}' not found: {e}")
 
@@ -7267,16 +7359,19 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             host = self.server.server_address[0] if hasattr(self.server, 'server_address') and self.server.server_address[0] not in ('0.0.0.0', '') else '127.0.0.1'
             base_url = f"http://{_format_http_host(host)}:{port}"
 
+            allowed_hosts = self._allowed_controller_hosts()
+            sanitized_urls = [
+                _sanitize_spawn_tab_url(u, base_url, allowed_hosts)
+                for u in raw_urls
+                if u
+            ]
             spawned_urls = []
-            for u in raw_urls:
-                if not u:
-                    continue
-                full_url = str(u) if (str(u).startswith('http://') or str(u).startswith('https://')) else f"{base_url}{str(u) if str(u).startswith('/') else '/' + str(u)}"
+            for full_url in sanitized_urls:
                 try:
                     webbrowser.open_new_tab(full_url)
                     spawned_urls.append(full_url)
                 except Exception as e:
-                    logger.warning(f"Failed to spawn tab for url {full_url}: {e}")
+                    logger.warning(f"Failed to spawn tab for url {_redact_url_tokens(full_url)}: {_redact_url_tokens(str(e))}")
 
             self._send_json(200, {
                 "ok": True,
@@ -7485,18 +7580,12 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
             mode = body.get('mode', 'explicit')
             session_zids = body.get('session_zids') or body.get('zids') or []
-            filter_params = body.get('filter') or {}
-            excluded_zids = body.get('excluded_zids') or []
+            filter_params, filter_pid, excluded_zids = _parse_batch_scope(body)
 
             from kardenwort_db import KardenwortDB
             db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
 
             if mode == 'all_matching' or (not session_zids and body.get('all_matching')):
-                filter_pid = (
-                    _parse_strict_int(filter_params['project_id'], 'filter.project_id', min_value=1)
-                    if filter_params.get('project_id') is not None
-                    else None
-                )
                 linked_count = db.link_sessions_batch(
                     project_id=pid_int,
                     session_zids=None,
@@ -7745,8 +7834,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             self._authenticate_token(body, require_configured=True)
             mode = body.get('mode', 'explicit')
             session_zids = body.get('session_zids') or body.get('zids') or []
-            filter_params = body.get('filter') or {}
-            excluded_zids = body.get('excluded_zids') or []
+            filter_params, filter_pid, excluded_zids = _parse_batch_scope(body)
 
             from kardenwort_db import KardenwortDB
             db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
@@ -7757,7 +7845,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     query=filter_params.get('query'),
                     language=filter_params.get('language'),
                     assigned=filter_params.get('assigned'),
-                    project_id=filter_params.get('project_id'),
+                    project_id=filter_pid,
                     excluded_zids=excluded_zids,
                 )
             else:

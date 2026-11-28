@@ -38,12 +38,22 @@ def _checked_stored_occurrences(tokens, valid):
     return kept
 
 
+def _validate_stored_token_shapes(tokens):
+    for item in tokens:
+        try:
+            occurrence_identity(item)
+        except ValueError as error:
+            raise sqlite3.DatabaseError('Persisted client view state is corrupted') from error
+    return tokens
+
+
 def _current_view_snapshot(row):
     if row is None:
         return empty_view()
+    tokens = _validate_stored_token_shapes(_parse_stored_tokens(row['active_tokens']))
     return dict(
         active_card=row['active_card'],
-        active_tokens=_parse_stored_tokens(row['active_tokens']),
+        active_tokens=tokens,
         revision=row['revision'],
         cleared=False,
     )

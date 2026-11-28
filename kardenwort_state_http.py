@@ -1,7 +1,8 @@
 """Authenticated controller effects for preferences, imports, and client views."""
-from kardenwort_client_views import ClientViewAdapter, write_view
+from kardenwort_client_views import ClientViewAdapter, ClientViewConflict, write_view
 from kardenwort_events import EventDispatcher
 from kardenwort_preference_contract import parse_preference_command
+from kardenwort_sqlite_preferences import PreferenceConflict
 from kardenwort_state_runtime import STATE_LOCK, preference_store, project_preferences
 
 
@@ -50,6 +51,17 @@ def client_view(server, body):
     return dict(ok=True, **result)
 
 
+def _import_conflict_snapshot(store, zid, client, view_requested, error):
+    prefs = store.snapshot()
+    if isinstance(error, ClientViewConflict):
+        current_view = error.current
+    elif view_requested and zid and client:
+        current_view = ClientViewAdapter(store.db).get(zid, client)
+    else:
+        current_view = None
+    return dict(values=prefs['values'], revisions=prefs['revisions'], view=current_view)
+
+
 def import_browser(server, body):
     store = store_for(server)
     zid, client = body.get('session_zid'), body.get('client_id')
@@ -59,7 +71,10 @@ def import_browser(server, body):
         if not isinstance(view, dict) or not {'active_card', 'active_tokens'} <= view.keys():
             raise ValueError('Invalid browser view')
         callback = lambda connection: write_view(connection, zid, client, view['active_card'], view['active_tokens'], view.get('expected_revision'))
-    result = store.import_browser(client, body.get('preferences', {}), body.get('revisions', {}), callback)
+    try:
+        result = store.import_browser(client, body.get('preferences', {}), body.get('revisions', {}), callback)
+    except (PreferenceConflict, ClientViewConflict) as error:
+        raise type(error)(_import_conflict_snapshot(store, zid, client, view is not None, error)) from error
     snapshot = dict(values=result['values'], revisions=result['revisions'])
     projected = project_snapshot(server, snapshot)['preferences']
     if result.get('imported'):

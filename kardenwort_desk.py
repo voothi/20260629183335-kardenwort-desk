@@ -8426,7 +8426,7 @@ def translate_lemmas_fast_path(lemmas, source, target, config, resolved_paths, p
             pass
 
     # Process in chunks when list exceeds batch_size.
-    if len(lemmas) > batch_size:
+    if batch_size > 0 and len(lemmas) > batch_size:
         translations = {}
         chunks = [lemmas[i:i + batch_size] for i in range(0, len(lemmas), batch_size)]
         chunk_prov = prov_tag
@@ -19933,6 +19933,8 @@ def reword_sqlite_updates(words, changes, selection, roles, visual_manifest, key
     manifest = {(int(word['sentence_index']), int(word['token_order'])): word for word in words}
     updates = []
     for key in selection.keys:
+        if key not in changes:
+            continue
         if key not in manifest:
             raise reword.InvalidRewordTarget('Re-word target no longer exists')
         word = manifest[key]

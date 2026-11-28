@@ -163,7 +163,10 @@
         ui.keep.disabled = disabled;
     }
     function syncImportConflict(body, current) {
-        body.revisions = current.revisions;
+        if (!current || typeof current !== 'object') return;
+        if (current.revisions && typeof current.revisions === 'object') {
+            body.revisions = current.revisions;
+        }
         if (body.view && current.view && Number.isInteger(current.view.revision)) {
             body.view.expected_revision = current.view.revision;
         }
@@ -182,12 +185,15 @@
                     dialog.close(); dialog.remove(); resolve(result);
                 }, function(error) {
                     if (signal.aborted) return;
-                    ui.message.textContent = 'Import not saved: '+error.message+'. Review and choose again.';
-                    if (error.current) {
-                        syncImportConflict(body, error.current);
-                        ui.preview.textContent = importPreview(body, error.current);
+                    try {
+                        ui.message.textContent = 'Import not saved: '+error.message+'. Review and choose again.';
+                        if (error.current) {
+                            syncImportConflict(body, error.current);
+                            ui.preview.textContent = importPreview(body, error.current);
+                        }
+                    } finally {
+                        setImportDisabled(ui, false);
                     }
-                    setImportDisabled(ui, false);
                 });
             }
             if (ui.accept) ui.accept.onclick = function() { finish(body); };
@@ -201,8 +207,9 @@
     }
     function importPreview(body, current) {
         var values = {};
-        var keys = hasImportProblems(body) ? preferenceKeys : Object.keys(body.preferences);
-        keys.forEach(function(key) { values[key] = current.values[key]; });
+        var source = current && current.values && typeof current.values === 'object' ? current.values : {};
+        var keys = hasImportProblems(body) ? preferenceKeys : Object.keys(body.preferences || {});
+        keys.forEach(function(key) { values[key] = source[key]; });
         if (hasImportProblems(body)) {
             return JSON.stringify({problems: body.problems, database: values}, null, 2);
         }

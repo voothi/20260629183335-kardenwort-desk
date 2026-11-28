@@ -50,9 +50,10 @@ def language_value(value):
 
 
 def zoom_value(value):
-    if isinstance(value, bool) or not str(value).isdigit():
+    text = str(value)
+    if isinstance(value, bool) or not (text.isascii() and text.isdigit()):
         raise ValueError('Zoom must be a positive integer')
-    result = int(value)
+    result = int(text)
     if not 10 <= result <= 500:
         raise ValueError('Zoom must be between 10 and 500 percent')
     return result
