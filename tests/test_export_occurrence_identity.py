@@ -20,6 +20,7 @@ import pytest
 from playwright.sync_api import expect
 
 import kardenwort_desk as desk
+import kardenwort_reword as reword
 from tests.test_controller_integration import running_controller  # noqa: F401
 from tests.test_release_boundary_contracts import TOKEN, post
 
@@ -408,7 +409,8 @@ def test_merged_overview_and_token_scoped_filtered_export(page, tmp_path, runnin
         assert exported.value.status == 200, exported.value.text()
 
         tsv_rows = _read_exported_tsv(fav_dir)
-        assert sorted((r["SentenceSourceIndex"], r["TokenOrder"]) for r in tsv_rows) == [("1", "1"), ("2", "0")]
+        assert all("TokenOrder" not in r for r in tsv_rows)
+        assert sorted((r["SentenceSourceIndex"], r["WordDestination"]) for r in tsv_rows) == [("1", "дом-1"), ("2", "дом-2")]
         words_after = {(w["sentence_index"], w["token_order"]): w for w in adapter.db.get_words_by_session(ZID)}
         assert words_after[(1, 1)]["selected"] == 1
         assert words_after[(2, 0)]["selected"] == 1
@@ -428,7 +430,8 @@ def test_merged_overview_and_token_scoped_filtered_export(page, tmp_path, runnin
         assert exported_tok.value.status == 200, exported_tok.value.text()
 
         tsv_rows_tok = _read_exported_tsv(fav_dir)
-        assert [(r["SentenceSourceIndex"], r["TokenOrder"]) for r in tsv_rows_tok] == [("2", "0")]
+        assert all("TokenOrder" not in r for r in tsv_rows_tok)
+        assert [(r["SentenceSourceIndex"], r["WordDestination"]) for r in tsv_rows_tok] == [("2", "дом-2")]
         words_tok = {(w["sentence_index"], w["token_order"]): w for w in adapter.db.get_words_by_session(ZID)}
         assert words_tok[(2, 0)]["selected"] == 1
         assert words_tok[(1, 1)]["selected"] == 0
@@ -445,18 +448,19 @@ def test_legacy_visual_only_client_resolves_through_active_controller_manifest(t
     _seed_zebra_alpha(adapter)
 
     restored = adapter.restore_session(ZID)
+    m_headers, m_rows = reword.restored_manifest_rows(restored)
     sorted_rows = desk.sort_session_data_rows(
-        restored["data_rows"],
-        restored["headers"],
+        m_rows,
+        m_headers,
         "de",
         server.config,
         server.resolved_paths,
     )
-    assert sorted_rows[0][restored["headers"].index("WordSource")] == "Alpha"
+    assert sorted_rows[0][m_headers.index("WordSource")] == "Alpha"
     server.arbiter.sessions[ZID] = {
         "session_zid": ZID,
         "language": "de",
-        "headers": restored["headers"],
+        "headers": m_headers,
         "data_rows": sorted_rows,
     }
 
@@ -476,13 +480,14 @@ def test_legacy_visual_only_client_after_unsorted_progressive_session_update(tmp
     _seed_zebra_alpha(adapter)
 
     restored = adapter.restore_session(ZID)
+    m_headers, m_rows = reword.restored_manifest_rows(restored)
     # Mirror progressive translated_text / translated / retranslate updates which write storage-order rows.
-    assert restored["data_rows"][0][restored["headers"].index("WordSource")] == "Zebra"
+    assert m_rows[0][m_headers.index("WordSource")] == "Zebra"
     server.arbiter.sessions[ZID] = {
         "session_zid": ZID,
         "language": "de",
-        "headers": restored["headers"],
-        "data_rows": [list(r) for r in restored["data_rows"]],
+        "headers": m_headers,
+        "data_rows": [list(r) for r in m_rows],
     }
 
     status, response = post(url, "/session/export", {"session_zid": ZID, "language": "de", "selected_row_ids": [0]})

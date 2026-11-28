@@ -19,6 +19,7 @@ import pytest
 from playwright.sync_api import expect
 
 import kardenwort_desk as desk
+import kardenwort_reword as reword
 from kardenwort_controller import SessionArbiter
 from kardenwort_events import EventDispatcher
 from tests.test_controller_integration import running_controller  # noqa: F401
@@ -383,16 +384,17 @@ def test_cold_and_memoized_status_updates_preserve_global_order_and_occurrence_r
 
         # 2) Memoized /session/status with arbiter memory populated in storage order.
         restored = adapter.restore_session(ZID)
+        m_headers, m_rows = reword.restored_manifest_rows(restored)
         with server.arbiter._lock:
             server.arbiter.sessions[ZID] = {
                 "session_zid": ZID,
                 "language": "de",
                 "target_lang": "ru",
                 "text": source_text,
-                "headers": restored["headers"],
-                "data_rows": restored["data_rows"],
+                "headers": m_headers,
+                "data_rows": m_rows,
                 "sentence_translation": "Зебра дерево.\nАльфа дерево.",
-                "fingerprint": desk.compute_content_fingerprint(restored["data_rows"]),
+                "fingerprint": desk.canonical_sqlite_fingerprint(restored),
                 "created_at": time.time(),
             }
         adapter.db.batch_update_words(
@@ -403,8 +405,9 @@ def test_cold_and_memoized_status_updates_preserve_global_order_and_occurrence_r
             ],
         )
         restored2 = adapter.restore_session(ZID)
+        _, m_rows2 = reword.restored_manifest_rows(restored2)
         with server.arbiter._lock:
-            server.arbiter.sessions[ZID]["data_rows"] = restored2["data_rows"]
+            server.arbiter.sessions[ZID]["data_rows"] = m_rows2
         page.locator("#kw-btn-update").click()
         page.wait_for_function(
             "() => window.AppState && window.AppState.rows && "
@@ -507,7 +510,7 @@ def test_progressive_delivery_keeps_global_order_and_exact_occurrence_provenance
         conn.execute("UPDATE sentences SET sentence_destination = '', text_provenance = NULL WHERE session_zid = ?", (ZID,))
 
     restored = adapter.restore_session(ZID)
-    headers, data_rows = restored["headers"], restored["data_rows"]
+    headers, data_rows = reword.restored_manifest_rows(restored)
     with server.arbiter._lock:
         server.arbiter.sessions[ZID] = {
             "session_zid": ZID,
@@ -586,9 +589,10 @@ def test_client_hydrate_session_preserves_global_order_and_occurrence_coordinate
     )
     source_text = _seed_multi_sentence_session(adapter, include_merged_baum=False)
     restored = adapter.restore_session(ZID)
+    m_headers, m_rows = reword.restored_manifest_rows(restored)
     sorted_rows = desk.sort_session_data_rows(
-        restored["data_rows"],
-        restored["headers"],
+        m_rows,
+        m_headers,
         "de",
         server.config,
         server.resolved_paths,
@@ -608,13 +612,13 @@ def test_client_hydrate_session_preserves_global_order_and_occurrence_coordinate
             "server_port": server.server_port,
         },
         comments=restored["comments"],
-        headers=restored["headers"],
+        headers=m_headers,
         data_rows=sorted_rows,
         sentence_translation="Зебра.\nАльфа.",
         session_zid=ZID,
         api_token=TOKEN,
         server_enabled=True,
-        fingerprint=desk.compute_content_fingerprint(sorted_rows),
+        fingerprint=desk.canonical_sqlite_fingerprint(restored),
     )
     # Force client-side hydration fallback by emptying #lemma-table tbody before page load.
     empty_tbody_html = re.sub(
