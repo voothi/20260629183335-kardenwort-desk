@@ -4953,7 +4953,7 @@
             if (nativeSaveSnapshot) pending = pending.concat(nativeSaveSnapshot.deltas);
             var pendingIds = {};
             pending.forEach(function(delta) {
-                if (delta.column === 'DeskSelected') pendingIds[String(delta.row_id)] = true;
+                if (delta.column === 'DeskSelected' && !restoredUncommittedRowIds[String(delta.row_id)]) pendingIds[String(delta.row_id)] = true;
             });
             var overlay = {};
             if (!Object.keys(pendingIds).length) return overlay;
@@ -5103,19 +5103,34 @@
                 lastClickedRowId = null;
                 focusedRowId = null;
             }
+            var uncommittedCleared = false;
             var cards = window.WorkspaceTabs ? window.WorkspaceTabs.getCards() : [];
             cards.forEach(function(card) {
                 (card.words || []).forEach(function(word) {
                     var lemma = String(word.lemma || '').trim().toLowerCase();
+                    var wId = String(word.row_id);
+                    if (membershipProjection[lemma] && restoredUncommittedRowIds[wId]) {
+                        delete restoredUncommittedRowIds[wId];
+                        uncommittedCleared = true;
+                    }
                     if (!Object.prototype.hasOwnProperty.call(overlay, lemma)) word.selected = membership[lemma] ? '1' : '0';
                 });
             });
             tableRows.forEach(function(row) {
                 var lemma = getRowLemma(row);
+                if (membershipProjection[lemma]) {
+                    getRowGroupIds(row).forEach(function(gid) {
+                        var gStr = String(gid);
+                        if (restoredUncommittedRowIds[gStr]) {
+                            delete restoredUncommittedRowIds[gStr];
+                            uncommittedCleared = true;
+                        }
+                    });
+                }
                 if (!Object.prototype.hasOwnProperty.call(overlay, lemma)) initialHighlights[String(row.getAttribute('data-row-id'))] = !!membership[lemma];
             });
             syncSelectionsToCardsAndState();
-            if (!changed && !activePruned && !bookmarksPruned) { updateToolbarState(); return; }
+            if (!changed && !activePruned && !bookmarksPruned && !uncommittedCleared) { updateToolbarState(); return; }
             updateRowStyles();
             updateBidirectionalHighlights();
             if (typeof refreshBookmarkClasses === 'function') refreshBookmarkClasses();

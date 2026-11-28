@@ -3710,6 +3710,18 @@ class SqliteStorageAdapter(StorageAdapter):
         mapping = load_anki_mapping(mapping_path) if mapping_path else None
         return get_role_fields(mapping, headers)
 
+    _INIT_CACHE_LOCK = threading.Lock()
+    _INITIALIZED_DBS: Set[Tuple[str, str, int, int]] = set()
+
+    def _sqlite_init_cache_key(self) -> Optional[Tuple[str, str, int, int]]:
+        try:
+            st = self.db.db_path.stat()
+            if st.st_size <= 0:
+                return None
+            return (str(self.db.db_path), str(self.db.migrations_dir), int(st.st_ino), int(st.st_ctime_ns))
+        except OSError:
+            return None
+
     def __init__(self, config=None, resolved_paths=None, db_path=None, read_only=False):
         self.config = config
         self.resolved_paths = resolved_paths or {}
@@ -3722,8 +3734,16 @@ class SqliteStorageAdapter(StorageAdapter):
             read_only=read_only,
         )
         if not read_only:
-            self.db.run_migrations()
-            self._init_db()
+            init_key = self._sqlite_init_cache_key()
+            with self._INIT_CACHE_LOCK:
+                already_init = init_key is not None and init_key in self._INITIALIZED_DBS
+            if not already_init:
+                self.db.run_migrations()
+                self._init_db()
+                fresh_key = self._sqlite_init_cache_key()
+                if fresh_key is not None:
+                    with self._INIT_CACHE_LOCK:
+                        self._INITIALIZED_DBS.add(fresh_key)
         self._tsv_fallback = TsvStorageAdapter(config=config, resolved_paths=resolved_paths)
 
     def _read_shared_selection(self, session_zid, zid=None):
@@ -4873,8 +4893,19 @@ class SqliteStorageAdapter(StorageAdapter):
             else:
                 existing_h = {h.lower() for h in headers}
                 if db_words and "tokenorder" not in existing_h and "token_order" not in existing_h:
-                    headers.append("TokenOrder")
-                    existing_h.add("tokenorder")
+                    global_ords = [w.get("token_order") for w in db_words]
+                    per_sent_counts: Dict[Any, int] = {}
+                    per_sent_expected = []
+                    for w in db_words:
+                        s_key = w.get("sentence_index")
+                        s_pos = per_sent_counts.get(s_key, 0)
+                        per_sent_expected.append(s_pos)
+                        per_sent_counts[s_key] = s_pos + 1
+                    sent_indices = sorted({w.get("sentence_index") for w in db_words if w.get("sentence_index") is not None})
+                    has_sparse_sents = bool(sent_indices) and sent_indices != list(range(1, len(sent_indices) + 1))
+                    if has_sparse_sents or (global_ords != list(range(len(db_words))) and global_ords != per_sent_expected):
+                        headers.append("TokenOrder")
+                        existing_h.add("tokenorder")
                 if db_sentences or any(w.get("sentence_index") for w in db_words):
                     if "sentencesourceindex" not in existing_h:
                         headers.append("SentenceSourceIndex")
@@ -5390,7 +5421,10 @@ class SqliteStorageAdapter(StorageAdapter):
                 "gender": "gender",
                 "selected": "selected",
             }
-            for role_name, col_name in self._role_fields().items():
+            mapping_path = (self.resolved_paths or {}).get("anki_mapping_file")
+            mapping = load_anki_mapping(mapping_path) if mapping_path else None
+            desk_cols = mapping["desk_columns"] if (mapping and "desk_columns" in mapping) else {}
+            for col_name, role_name in desk_cols.items():
                 if col_name and col_name.strip().lower().replace("_", "") == f_norm:
                     db_col = role_to_db.get(role_name)
                     if db_col:
@@ -10019,7 +10053,7 @@ def run_progressive_worker_async(tsv_path, language, target_lang, prompt_name, l
                 api_key = cfg.get('server.api_key', cfg.get('server.token', cfg.get('api_key', cfg.get('token', ''))))
 
         require_progressive_endpoint(cfg, resolved_paths)
-        import urllib.request
+        import http.client
         import json
         req_body = json.dumps({
             "session_zid": zid,
@@ -10038,16 +10072,17 @@ def run_progressive_worker_async(tsv_path, language, target_lang, prompt_name, l
         if api_key:
             headers["X-API-Token"] = api_key
 
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/session/progressive/enqueue",
-            data=req_body,
-            headers=headers,
-            method="POST"
-        )
-        with urllib.request.urlopen(req, timeout=0.5) as resp:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+        try:
+            conn.request("POST", "/session/progressive/enqueue", body=req_body, headers=headers)
+            resp = conn.getresponse()
+            resp.read()
             if resp.status == 200:
                 logger.info(f"Progressive translation task successfully enqueued in controller daemon for {zid}")
                 return True
+            raise RuntimeError(f"Controller progressive enqueue returned HTTP {resp.status}")
+        finally:
+            conn.close()
     except Exception as e:
         if sqlite_provider_database(config, resolved_paths) is not None:
             raise StructuredError(ErrorCode.DESK_FAILED, 'Controller progressive enqueue failed') from e

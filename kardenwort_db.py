@@ -243,6 +243,9 @@ class KardenwortDB:
     integrity checks, and sandboxed query evaluation.
     """
 
+    _WORKSPACE_DIR = Path(__file__).resolve().parent
+    _DEFAULT_MIGRATIONS_DIR = _WORKSPACE_DIR / "schemas" / "migrations"
+
     def __init__(
         self,
         db_path: Optional[Union[str, Path]] = None,
@@ -258,22 +261,25 @@ class KardenwortDB:
         self.read_only = read_only
 
         # Resolve workspace / data root
-        workspace_dir = Path(__file__).resolve().parent
+        workspace_dir = self._WORKSPACE_DIR
 
         if db_path:
-            self.db_path = Path(db_path).resolve()
+            p = Path(db_path)
+            self.db_path = p if p.is_absolute() else p.resolve()
         elif resolved_paths and "sqlite_db_path" in resolved_paths and resolved_paths["sqlite_db_path"]:
-            self.db_path = Path(resolved_paths["sqlite_db_path"]).resolve()
+            p = Path(resolved_paths["sqlite_db_path"])
+            self.db_path = p if p.is_absolute() else p.resolve()
         elif resolved_paths and "db_path" in resolved_paths and resolved_paths["db_path"]:
-            self.db_path = Path(resolved_paths["db_path"]).resolve()
+            p = Path(resolved_paths["db_path"])
+            self.db_path = p if p.is_absolute() else p.resolve()
         elif config and hasattr(config, "get") and config.has_option("storage", "sqlite_db_path"):
             raw_p = config.get("storage", "sqlite_db_path")
-            self.db_path = (workspace_dir / raw_p).resolve() if not Path(raw_p).is_absolute() else Path(raw_p).resolve()
+            self.db_path = (workspace_dir / raw_p).resolve() if not Path(raw_p).is_absolute() else Path(raw_p)
         elif config and hasattr(config, "get") and config.has_option("db", "path"):
             raw_p = config.get("db", "path")
-            self.db_path = (workspace_dir / raw_p).resolve() if not Path(raw_p).is_absolute() else Path(raw_p).resolve()
+            self.db_path = (workspace_dir / raw_p).resolve() if not Path(raw_p).is_absolute() else Path(raw_p)
         else:
-            self.db_path = (workspace_dir / "data" / "kardenwort.db").resolve()
+            self.db_path = workspace_dir / "data" / "kardenwort.db"
 
         # Ensure parent data directory exists
         if not read_only:
@@ -281,11 +287,13 @@ class KardenwortDB:
 
         # Resolve migrations directory
         if migrations_dir:
-            self.migrations_dir = Path(migrations_dir).resolve()
+            mp = Path(migrations_dir)
+            self.migrations_dir = mp if mp.is_absolute() else mp.resolve()
         elif resolved_paths and "migrations_dir" in resolved_paths:
-            self.migrations_dir = Path(resolved_paths["migrations_dir"]).resolve()
+            mp = Path(resolved_paths["migrations_dir"])
+            self.migrations_dir = mp if mp.is_absolute() else mp.resolve()
         else:
-            self.migrations_dir = (workspace_dir / "schemas" / "migrations").resolve()
+            self.migrations_dir = self._DEFAULT_MIGRATIONS_DIR
 
         # Configure db logger destination
         results_dir = workspace_dir / "results"

@@ -1189,6 +1189,20 @@ window.fetch = async function(url, options) {
         };
     }
     if (url.indexOf('/session/status') !== -1) {
+        var activeTriggered = window.__fetches.some(f => f.url === '/session/retext' || f.url === '/session/reword');
+        if (!activeTriggered) {
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                    ok: true,
+                    status: 'pending',
+                    is_finished: false,
+                    translatedText: '',
+                    rows: {}
+                })
+            };
+        }
         return {
             ok: true,
             status: 200,
@@ -1222,6 +1236,8 @@ window.fetch = async function(url, options) {
     )
     html = html.replace("<head>", f"<head>\n{mock_script}")
     page.set_content(html)
+    page.wait_for_function("window.__stateReady !== undefined")
+    page.evaluate("window.__stateReady")
 
     # Click Update button
     page.click("#kw-btn-update")
