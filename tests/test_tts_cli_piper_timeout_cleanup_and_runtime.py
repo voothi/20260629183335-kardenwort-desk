@@ -327,3 +327,129 @@ def test_bounded_stderr_drain_synchronizes_concurrent_append_and_finish():
     finally:
         writer.join(timeout=2.0)
         os_drain._thread.join(timeout=2.0)
+
+
+def test_reap_subprocess_absorbs_wait_timeout_expired():
+    """_reap_subprocess must catch subprocess.TimeoutExpired so it never escapes finally:."""
+    mod = _load_cli_module()
+
+    class _HangingProc:
+        pid = None
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired(cmd="piper", timeout=timeout or 5)
+
+    joined = []
+
+    class _FakeThread:
+        def join(self, timeout=None):
+            joined.append(timeout)
+
+    mod._reap_subprocess(_HangingProc(), _FakeThread())
+    assert joined == [1.0]
+
+
+def test_run_piper_tts_timeout_wait_expired_and_single_drain_join(tmp_path):
+    """On Piper timeout, run_piper_tts must return False even if reap wait times out and join drain_thread once."""
+    mod = _load_cli_module()
+    fake_piper = tmp_path / "hanging_piper.py"
+    fake_piper.write_text("import time; time.sleep(0.01)\n", encoding="utf-8")
+    out_file = tmp_path / "piper_timeout_reap.wav"
+    conf = {
+        "piper_python_path": sys.executable,
+        "piper_script_path": str(fake_piper),
+        "piper_timeout_sec": 0.2,
+    }
+
+    join_calls = []
+    real_start_drain = mod._start_stderr_drain
+
+    def _tracked_drain(pipe, max_bytes=65536):
+        thread, chunks = real_start_drain(pipe, max_bytes=max_bytes)
+        orig_join = thread.join
+
+        def _counting_join(timeout=None):
+            join_calls.append(timeout)
+            return orig_join(timeout=timeout)
+
+        thread.join = _counting_join
+        return thread, chunks
+
+    class _StubbornProc:
+        pid = 999999
+
+        def __init__(self, *args, **kwargs):
+            self.stderr = io.BytesIO(b"")
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired(cmd="piper", timeout=timeout or 0.2)
+
+    import io
+    with patch.object(mod, "_start_stderr_drain", side_effect=_tracked_drain), \
+         patch.object(mod, "_terminate_windows_process_tree"), \
+         patch.object(mod.subprocess, "Popen", side_effect=_StubbornProc):
+        ok = mod.run_piper_tts("Haus", "de", str(out_file), conf)
+
+    assert ok is False
+    assert len(join_calls) == 1, f"Expected drain_thread.join once on timeout, got {len(join_calls)}"
+
+
+@pytest.mark.parametrize("failing_op", ["read", "close"])
+def test_start_stderr_drain_guards_oserror_during_read_and_close(failing_op):
+    """_start_stderr_drain must catch OSError in pipe.read and pipe.close without uncaught daemon tracebacks."""
+    mod = _load_cli_module()
+    thread_errors = []
+    orig_excepthook = threading.excepthook
+
+    def _capture_excepthook(args):
+        thread_errors.append(args.exc_value)
+
+    class _FailingPipe:
+        def __init__(self):
+            self.closed = False
+
+        def read(self, _n):
+            if failing_op == "read":
+                raise OSError("simulated broken stderr pipe")
+            return b""
+
+        def close(self):
+            self.closed = True
+            if failing_op == "close":
+                raise OSError("simulated close EBADF")
+
+    pipe = _FailingPipe()
+    threading.excepthook = _capture_excepthook
+    try:
+        thread, _chunks = mod._start_stderr_drain(pipe)
+        thread.join(timeout=2.0)
+    finally:
+        threading.excepthook = orig_excepthook
+
+    assert not thread.is_alive()
+    assert pipe.closed is True
+    assert thread_errors == [], f"Uncaught exception in stderr drain thread ({failing_op}): {thread_errors!r}"
+
+
+def test_tts_cli_reaping_helpers_meet_complexity_ceiling():
+    """_terminate_windows_process_tree and _reap_subprocess must satisfy CC <= 7."""
+    import ast
+    from tests.test_intent_architecture import complexity, functions
+
+    tree = ast.parse(CLI_PATH.read_text(encoding="utf-8"))
+    names = {"_terminate_windows_process_tree", "_reap_subprocess"}
+    measured = {node.name: complexity(node) for node in functions(tree) if node.name in names}
+    assert set(measured) == names
+    assert max(measured.values()) <= 7, f"TTS CLI reaping helpers exceed CC <= 7: {measured}"

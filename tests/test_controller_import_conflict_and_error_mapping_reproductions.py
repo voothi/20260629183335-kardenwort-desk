@@ -222,3 +222,28 @@ def test_ctrl_h7_storage_errors_return_500_configuration_error(tmp_path, monkeyp
             status, body = _http_get(url, path)
             assert status == 500, f"Expected 500 CONFIGURATION_ERROR for {path} ({target}), got {status}: {body}"
             assert isinstance(body, dict) and body.get("error_code") == "CONFIGURATION_ERROR", body
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: sqlite3.DatabaseError("database disk image is malformed"),
+        lambda: QueryExecutionError("QUERY_ERROR", "simulated sqlite query execution failure"),
+    ],
+)
+def test_session_tsv_export_storage_errors_return_500_configuration_error(tmp_path, monkeypatch, exc_factory):
+    """GET /session/<zid>.tsv must map sqlite3.Error and QueryExecutionError to 500 CONFIGURATION_ERROR."""
+    with translation_service(DeterministicTranslationHandler) as translator:
+        with controller_lifetime(tmp_path, translator, backend="sqlite") as (url, server):
+            db = KardenwortDB(config=server.config, resolved_paths=server.resolved_paths)
+            db.run_migrations()
+
+            monkeypatch.setattr(
+                desk.SqliteStorageAdapter,
+                "restore_session",
+                lambda *args, **kwargs: (_ for _ in ()).throw(exc_factory()),
+            )
+
+            status, body = _http_get(url, "/session/20261128081099.tsv")
+            assert status == 500, f"Expected 500 CONFIGURATION_ERROR on /session/<zid>.tsv, got {status}: {body}"
+            assert isinstance(body, dict) and body.get("error_code") == "CONFIGURATION_ERROR", body

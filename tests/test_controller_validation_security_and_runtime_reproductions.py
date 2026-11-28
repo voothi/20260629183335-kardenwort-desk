@@ -587,3 +587,187 @@ def test_ctrl_l13_current_view_snapshot_validates_stored_occurrence_shapes(tmp_p
         )
         with pytest.raises(sqlite3.DatabaseError):
             write_view(conn, zid, client_id, 1, [], expected=0)
+
+
+# ---------------------------------------------------------------------------
+# Hardening reproductions (20261128160124): soft-delete WordFill broadcast,
+# non-draft seq_num, spawn-tabs malformed URLs + #token= fragments, CC <= 7
+# ---------------------------------------------------------------------------
+
+def test_wordfill_out_of_band_soft_delete_does_not_mutate_or_broadcast_unpersisted_cells(tmp_path, monkeypatch):
+    """Out-of-band SQLite soft-delete during WordFill must not mutate rows or emit unpersisted translations."""
+    with translation_service(DeterministicTranslationHandler) as translator:
+        with controller_lifetime(tmp_path, translator, backend="sqlite") as (_url, server):
+            mapping_file = _configure_mapping(tmp_path, server.config, server.resolved_paths)
+            adapter = desk.SqliteStorageAdapter(server.config, server.resolved_paths)
+            server.arbiter.storage_adapter = adapter
+            server.arbiter.wordfill_cfg = {
+                "enabled": True,
+                "db": adapter.db,
+                "sqlite_db_path": adapter.db.db_path,
+                "scan_roots": [tmp_path / "empty_roots"],
+                "target_quality": "any",
+                "target_fallback": True,
+                "scan_match_language": True,
+            }
+
+            donor_zid = "20261128160101"
+            _seed_sqlite_rows(
+                adapter, tmp_path, donor_zid,
+                [["0", "Apfel", "Apfel", "яблоко", "[ˈapfl̩]", "Subst.Masc", "1", "Der Apfel.", "Яблоко.", "1"]],
+                text="Der Apfel.",
+            )
+
+            target_zid = "20261128160102"
+            restored = _seed_sqlite_rows(
+                adapter, tmp_path, target_zid,
+                [["0", "Apfel", "Apfel", "", "", "", "1", "Der Apfel.", "", "0"]],
+                text="Der Apfel.",
+            )
+            mapping = desk.load_anki_mapping(mapping_file)
+            headers = list(restored["headers"])
+            rows = [list(r) for r in restored["data_rows"]]
+            roles = desk.get_role_fields(mapping, headers)
+
+            with server.arbiter._lock:
+                server.arbiter.sessions[target_zid] = {
+                    "session_zid": target_zid,
+                    "language": "de",
+                    "headers": list(headers),
+                    "data_rows": [list(r) for r in rows],
+                    "role_fields": dict(roles),
+                    "row_provenances": {},
+                    "sentences": [{"sentence_index": 1, "sentence_source": "Der Apfel.", "sentence_destination": ""}],
+                    "lock": threading.Lock(),
+                }
+
+            real_find_match = controller.find_wordfill_match
+
+            def _soft_delete_on_match(*args, **kwargs):
+                match = real_find_match(*args, **kwargs)
+                adapter.db.soft_delete_session(target_zid)
+                return match
+
+            monkeypatch.setattr(controller, "find_wordfill_match", _soft_delete_on_match)
+
+            emitted = []
+            orig_emit = server.arbiter.emit_event
+            monkeypatch.setattr(server.arbiter, "emit_event", lambda z, ev: (emitted.append((z, ev)), orig_emit(z, ev)))
+
+            col_lemma = headers.index("WordSource")
+            col_word_dest = headers.index("WordDestination")
+            col_token_order = headers.index("TokenOrder")
+
+            _stage_err, superseded = server.arbiter.enrichment_queue._run_lemma_stage(
+                server.arbiter, adapter, target_zid, target_zid, True,
+                rows, headers, roles, [(1, 0)],
+                col_lemma, col_word_dest, col_token_order,
+                "de", "ru", target_zid, [], "trace-wf-softdel", None, {}, "live:google",
+            )
+
+            assert superseded is True
+            assert rows[0][col_word_dest] == "", f"WordFill mutated in-memory row after soft-delete: {rows[0]}"
+            translated_events = [ev for _, ev in emitted if ev.get("stage") == "translated"]
+            assert translated_events == [], f"Broadcasted unpersisted WordFill cells after soft-delete: {translated_events}"
+
+
+@pytest.mark.parametrize("bad_seq", ["abc", "0", "-1"])
+def test_non_draft_session_render_rejects_invalid_seq_num_with_400(tmp_path, bad_seq):
+    """GET /session/render for a persisted session must reject invalid seq_num with 400 INVALID_PAYLOAD."""
+    with translation_service(DeterministicTranslationHandler) as translator:
+        with controller_lifetime(tmp_path, translator, backend="sqlite") as (url, server):
+            _configure_mapping(tmp_path, server.config, server.resolved_paths)
+            adapter = desk.SqliteStorageAdapter(server.config, server.resolved_paths)
+            server.arbiter.storage_adapter = adapter
+            zid = "20261128160103"
+            _seed_sqlite_rows(
+                adapter, tmp_path, zid,
+                [["0", "Haus", "Haus", "дом", "", "", "1", "Das Haus.", "Дом.", "0"]],
+            )
+            status, body = _http_request(url, f"/session/render?session_zid={zid}&seq_num={bad_seq}")
+            assert status == 400, f"Expected 400 INVALID_PAYLOAD for non-draft seq_num={bad_seq!r}, got {status}: {body}"
+            assert isinstance(body, dict) and body.get("error_code") == "INVALID_PAYLOAD", body
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"urls": 123},
+        {"urls": {"bad": 1}},
+        {"urls": "not-a-list"},
+        {"urls": [""]},
+        {"urls": [None]},
+        {"urls": [0]},
+    ],
+)
+def test_spawn_tabs_rejects_non_list_or_falsy_urls_with_400(tmp_path, monkeypatch, payload):
+    """POST /api/v1/spawn-tabs must reject non-list or falsy URL entries with 400 INVALID_PAYLOAD."""
+    with translation_service(DeterministicTranslationHandler) as translator:
+        with controller_lifetime(tmp_path, translator, backend="sqlite") as (url, _server):
+            opened = []
+            monkeypatch.setattr(webbrowser, "open_new_tab", lambda target: opened.append(target) or True)
+
+            status, body = _http_request(url, "/api/v1/spawn-tabs", method="POST", body=payload)
+            assert status == 400, f"Expected 400 INVALID_PAYLOAD for {payload!r}, got {status}: {body}"
+            assert isinstance(body, dict) and body.get("error_code") == "INVALID_PAYLOAD", body
+            assert opened == []
+
+
+def test_spawn_tabs_strips_fragment_tokens_and_redacts_fragment_logs(tmp_path, monkeypatch, caplog):
+    """POST /api/v1/spawn-tabs and _redact_url_tokens must strip/redact #token= and #api_token= fragments."""
+    with translation_service(DeterministicTranslationHandler) as translator:
+        with controller_lifetime(tmp_path, translator, backend="sqlite") as (url, _server):
+            opened = []
+            monkeypatch.setattr(webbrowser, "open_new_tab", lambda target: opened.append(target) or True)
+
+            frag_url = f"{url}/session/render?session_zid=20261128160104#token=SECRET_FRAG_999&api_token=SECRET_FRAG_888"
+            status, body = _http_request(
+                url,
+                "/api/v1/spawn-tabs",
+                method="POST",
+                body={"urls": [frag_url]},
+            )
+            assert status == 200, body
+            assert len(opened) == 1
+            assert "SECRET_FRAG_999" not in opened[0]
+            assert "SECRET_FRAG_888" not in opened[0]
+            assert "token=" not in opened[0]
+            assert "SECRET_FRAG_999" not in json.dumps(body)
+            assert "SECRET_FRAG_888" not in json.dumps(body)
+
+            redacted = controller._redact_url_tokens(frag_url)
+            assert "SECRET_FRAG_999" not in redacted
+            assert "SECRET_FRAG_888" not in redacted
+
+            def _failing_open(_target):
+                raise RuntimeError(f"launch failed for {frag_url}")
+
+            monkeypatch.setattr(webbrowser, "open_new_tab", _failing_open)
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="kardenwort_controller"):
+                _http_request(
+                    url,
+                    "/api/v1/spawn-tabs",
+                    method="POST",
+                    body={"urls": [frag_url]},
+                )
+            assert "SECRET_FRAG_999" not in caplog.text
+            assert "SECRET_FRAG_888" not in caplog.text
+
+
+def test_controller_extracted_helpers_meet_complexity_ceiling():
+    """_session_fingerprint, _parse_batch_scope, _parse_retry_row_ids, and _sanitize_spawn_tab_url must satisfy CC <= 7."""
+    import ast
+    from tests.test_intent_architecture import complexity, functions
+
+    ctrl_path = Path(__file__).resolve().parent.parent / "kardenwort_controller.py"
+    tree = ast.parse(ctrl_path.read_text(encoding="utf-8-sig"))
+    names = {
+        "_session_fingerprint",
+        "_parse_batch_scope",
+        "_parse_retry_row_ids",
+        "_sanitize_spawn_tab_url",
+    }
+    measured = {node.name: complexity(node) for node in functions(tree) if node.name in names}
+    assert set(measured) == names
+    assert max(measured.values()) <= 7, f"Controller helpers exceed CC <= 7: {measured}"
