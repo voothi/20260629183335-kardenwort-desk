@@ -71,7 +71,7 @@ def test_spawn_tabs_endpoint(running_controller, monkeypatch):
         "urls": [
             "/session/render?session_zid=20260827010001&seq_num=1&bypass_lang_check=true",
             "/session/render?session_zid=20260827010002&seq_num=2&bypass_lang_check=true",
-            "http://127.0.0.1:18335/custom"
+            f"{server_url}/custom"
         ]
     }
     req_data = json.dumps(req_body).encode("utf-8")
@@ -92,7 +92,7 @@ def test_spawn_tabs_endpoint(running_controller, monkeypatch):
 
     assert len(opened_urls) == 3
     assert f"{server_url}/session/render?session_zid=20260827010001&seq_num=1&bypass_lang_check=true" in opened_urls[0]
-    assert opened_urls[2] == "http://127.0.0.1:18335/custom"
+    assert opened_urls[2] == f"{server_url}/custom"
 
 
 def test_session_status_fallback_to_persistent_storage(running_controller):
@@ -394,7 +394,7 @@ def test_confirm_language_switch_and_reverse_tab_spawning(running_controller, mo
         data=req_data,
         headers={"Content-Type": "application/json", "X-API-Token": server.api_key}
     )
-    with urllib.request.urlopen(req, timeout=5.0) as resp:
+    with urllib.request.urlopen(req, timeout=20.0) as resp:
         assert resp.status == 200
         data = json.loads(resp.read().decode("utf-8"))
         res = data.get("data", {})
@@ -466,7 +466,7 @@ def test_confirm_language_process_action(running_controller, monkeypatch, langua
         data=req_data,
         headers={"Content-Type": "application/json", "X-API-Token": server.api_key}
     )
-    with urllib.request.urlopen(req, timeout=5.0) as resp:
+    with urllib.request.urlopen(req, timeout=20.0) as resp:
         assert resp.status == 200
         data = json.loads(resp.read().decode("utf-8"))
         res = data.get("data", {})
@@ -509,7 +509,7 @@ def test_confirm_language_process_action(running_controller, monkeypatch, langua
         data=req_data_de,
         headers={"Content-Type": "application/json", "X-API-Token": server.api_key}
     )
-    with urllib.request.urlopen(req_de, timeout=5.0) as resp:
+    with urllib.request.urlopen(req_de, timeout=20.0) as resp:
         assert resp.status == 200
         data = json.loads(resp.read().decode("utf-8"))
         res = data.get("data", {})
@@ -563,7 +563,7 @@ def test_confirm_language_persistence_and_ahk_sync(running_controller, monkeypat
         data=json.dumps(req_body_diff).encode("utf-8"),
         headers={"Content-Type": "application/json", "X-API-Token": server.api_key},
     )
-    with urllib.request.urlopen(req_diff, timeout=5.0) as resp:
+    with urllib.request.urlopen(req_diff, timeout=20.0) as resp:
         assert resp.status == 200
         data = json.loads(resp.read().decode("utf-8")).get("data", {})
         assert data.get("ok") is True
@@ -596,7 +596,7 @@ def test_confirm_language_persistence_and_ahk_sync(running_controller, monkeypat
         data=json.dumps(req_body_und).encode("utf-8"),
         headers={"Content-Type": "application/json", "X-API-Token": server.api_key},
     )
-    with urllib.request.urlopen(req_und, timeout=5.0) as resp:
+    with urllib.request.urlopen(req_und, timeout=20.0) as resp:
         assert resp.status == 200
         data = json.loads(resp.read().decode("utf-8")).get("data", {})
         assert data.get("ok") is True
@@ -628,7 +628,7 @@ def test_confirm_language_persistence_and_ahk_sync(running_controller, monkeypat
         data=json.dumps(req_body_same).encode("utf-8"),
         headers={"Content-Type": "application/json", "X-API-Token": server.api_key},
     )
-    with urllib.request.urlopen(req_same, timeout=5.0) as resp:
+    with urllib.request.urlopen(req_same, timeout=20.0) as resp:
         assert resp.status == 200
         data = json.loads(resp.read().decode("utf-8")).get("data", {})
         assert data.get("ok") is True

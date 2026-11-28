@@ -11885,18 +11885,22 @@
         function viewCardAvailable(cards, activeCard) {
             return (cards.length === 0 && activeCard === 1) || cards.some(function(card) { return card.seq_num === activeCard; });
         }
-        function restoreClientView(view) {
-            var cards = window.WorkspaceTabs.getCards();
-            var available = viewCardAvailable(cards, view.active_card);
+        function filterRestoredTokens(restored) {
+            var isSqlite = window.__CONFIG__ && window.__CONFIG__.state_authority === 'sqlite';
+            return (isSqlite && membershipRevision > 0) ? restored.filter(isRestoredTokenSelectedInSqlite) : restored;
+        }
+        function applyRestoredView(view, available) {
             if (view.revision > 0) window.WorkspaceTabs.switchToTab(available ? view.active_card : 1, true);
-            var restored = available ? window.SqliteState.restoreOccurrences(view.active_tokens, tokenMap) : [];
-            if (window.__CONFIG__ && window.__CONFIG__.state_authority === 'sqlite' && membershipRevision > 0) {
-                restored = restored.filter(isRestoredTokenSelectedInSqlite);
-            }
+            var restored = available ? filterRestoredTokens(window.SqliteState.restoreOccurrences(view.active_tokens, tokenMap)) : [];
             window.AppState.restoredActiveTokens = restored;
             restoreActiveTokenFocus();
             if (restored.length > 0) hasInteractiveFocus = true;
             syncSelectionsToCardsAndState(); updateRowStyles(); updateBidirectionalHighlights();
+            return restored;
+        }
+        function restoreClientView(view) {
+            var available = viewCardAvailable(window.WorkspaceTabs.getCards(), view.active_card);
+            var restored = applyRestoredView(view, available);
             var reconcile = !available || restored.length !== view.active_tokens.length;
             if (view.cleared || reconcile) {
                 window.showToast('Unavailable view focus was cleared', 'warning');

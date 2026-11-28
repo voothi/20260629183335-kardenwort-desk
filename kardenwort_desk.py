@@ -16865,6 +16865,7 @@ def core_lookup(
 
     session_zid = extract_zid(working_tsv_path) or Path(working_tsv_path).stem
     storage_adapter = get_storage_adapter(config, resolved_paths)
+    restored = None
     if storage_adapter.backend_name == 'sqlite' and session_zid:
         try:
             restored = storage_adapter.restore_session(session_zid)
@@ -16874,7 +16875,11 @@ def core_lookup(
         except Exception as e:
             logger.warning(f"Could not restore session '{session_zid}' for lookup view: {e}")
 
-    fingerprint = compute_content_fingerprint(data_rows)
+    fingerprint = (
+        canonical_sqlite_fingerprint(restored)
+        if storage_adapter.backend_name == 'sqlite' and isinstance(restored, dict) and isinstance(restored.get("data_rows"), list)
+        else compute_content_fingerprint(data_rows)
+    )
     server_enabled = goldendict.get('server_enabled', False)
     api_token = goldendict.get('server_api_key', '')
 
@@ -20136,7 +20141,7 @@ def core_edit_save(
                             raise StructuredError(ErrorCode.NOT_FOUND, "Edited occurrence not found")
 
                 updated_restored = storage_adapter.restore_session(session_zid, connection=conn)
-                new_fingerprint = compute_content_fingerprint(updated_restored.get("data_rows", []))
+                new_fingerprint = canonical_sqlite_fingerprint(updated_restored)
                 if has_selection_mutation:
                     committed_shared_selection = tuple(
                         sorted(build_committed_shared_selection(updated_restored.get("words", [])).items())

@@ -51,9 +51,9 @@ def snapshot(adapter, path, zid):
 def assert_sqlite_persistence(adapter, zid, before):
     words, sentences = snapshot(adapter, None, zid)
     expected_words = copy.deepcopy(before[0])
-    destinations = {1: 'google: House one.', 2: 'google: House two.'}
     for word in expected_words:
-        word['extra_fields']['SentenceDestination'] = destinations[word['sentence_index']]
+        word['extra_fields'].pop('SentenceDestination', None)
+        word['extra_fields'].pop('SentenceDestination2', None)
     assert words == expected_words
     assert [(word['sentence_index'], word['token_order'], word['word_destination']) for word in words] == [
         (1, 0, 'word one'), (2, 0, 'word two')]
@@ -109,8 +109,9 @@ def test_provider_http_retext_persists_without_touching_other_occurrences(contro
         assert result['active_text_provider'] == 'google'
         assert server.translation_service.provider_calls
         assert snapshot(adapter, other_path, other) == before_other
-        events = [subscriber.get(timeout=1), subscriber.get(timeout=1)]
-        committed = next(event for event in events if event['stage'] == 'translated_text')
+        committed = subscriber.get(timeout=1)
+        assert committed['stage'] == 'translated_text'
+        assert subscriber.empty()
         assert committed['sentences'] == {1: 'google: House one.', 2: 'google: House two.'}
         if adapter.backend_name == 'sqlite':
             assert_sqlite_persistence(adapter, zid, before)

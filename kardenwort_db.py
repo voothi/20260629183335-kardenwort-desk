@@ -2608,23 +2608,24 @@ class KardenwortDB:
         Private scanner that queries words with non-empty extra_fields,
         evaluates `predicate(raw_ef)`, sanitizes matching records, and updates them.
         """
-        cleaned_count = 0
-        with self.get_connection(zid=zid) as conn:
+        to_update = []
+        with self.get_connection(read_only=True, zid=zid) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT id, extra_fields FROM words WHERE extra_fields IS NOT NULL AND extra_fields != '';")
-            rows = cursor.fetchall()
-            for r in rows:
-                w_id = r["id"]
+            for r in cursor.fetchall():
                 raw_ef = r["extra_fields"]
-                if not raw_ef:
+                if not raw_ef or not predicate(raw_ef):
                     continue
-                if predicate(raw_ef):
-                    cleaned = sanitize_extra_fields(raw_ef)
-                    new_serialized = self._serialize_extra_fields(cleaned)
-                    if new_serialized != raw_ef:
-                        cursor.execute("UPDATE words SET extra_fields = ? WHERE id = ?;", (new_serialized, w_id))
-                        cleaned_count += 1
-        return cleaned_count
+                cleaned = sanitize_extra_fields(raw_ef)
+                new_serialized = self._serialize_extra_fields(cleaned)
+                if new_serialized != raw_ef:
+                    to_update.append((new_serialized, r["id"]))
+        if not to_update:
+            return 0
+        with self.get_connection(zid=zid) as conn:
+            cursor = conn.cursor()
+            cursor.executemany("UPDATE words SET extra_fields = ? WHERE id = ?;", to_update)
+            return len(to_update)
 
     def sanitize_all_words_extra_fields(self, zid: Optional[str] = None) -> int:
         """

@@ -186,13 +186,13 @@ def test_spawn_tabs_authenticated_command_and_origin_controls(
     opened_urls = []
     monkeypatch.setattr(webbrowser, "open_new_tab", lambda url: opened_urls.append(url))
 
-    # 1. Supported authenticated carriers preserve relative and absolute HTTP(S) URL behavior
+    # 1. Supported authenticated carriers preserve relative and same-origin controller URL behavior
     headers = {}
     body = {
         "urls": [
             f"/session/render?session_zid={CONTROL_ZID}&seq_num=1&bypass_lang_check=true",
             f"{server_url}/session/render?session_zid={CONTROL_ZID}&seq_num=2&bypass_lang_check=true",
-            "https://example.invalid/reference",
+            f"{server_url}/custom",
         ]
     }
     if carrier == "x_api_token":
@@ -211,11 +211,21 @@ def test_spawn_tabs_authenticated_command_and_origin_controls(
     expected_urls = [
         f"{server_url}/session/render?session_zid={CONTROL_ZID}&seq_num=1&bypass_lang_check=true",
         f"{server_url}/session/render?session_zid={CONTROL_ZID}&seq_num=2&bypass_lang_check=true",
-        "https://example.invalid/reference",
+        f"{server_url}/custom",
     ]
     assert data == {"ok": True, "spawned": 3, "urls": expected_urls}
     assert opened_urls == expected_urls
     assert all(configured_key not in u and "token=" not in u for u in opened_urls)
+
+    # 1b. External origins must be rejected fail-fast with 400 INVALID_PAYLOAD (CTRL-M10)
+    opened_urls.clear()
+    ext_body = {"urls": ["https://example.invalid/reference"]}
+    if carrier == "body_token":
+        ext_body["token"] = configured_key
+    status_ext, resp_ext = _http_json(f"{server_url}/api/v1/spawn-tabs", method="POST", headers=headers, body=ext_body)
+    assert status_ext == 400, f"[{carrier}] expected 400 for external URL, got {status_ext}: {resp_ext}"
+    assert resp_ext.get("error_code") == "INVALID_PAYLOAD"
+    assert opened_urls == []
 
     # 2. Children payload fallback compatibility without leaking global key in constructed URL
     opened_urls.clear()

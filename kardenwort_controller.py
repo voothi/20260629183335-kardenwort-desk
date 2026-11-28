@@ -2090,17 +2090,26 @@ class EnrichmentQueue:
             return reword_query_provenances(storage_adapter, session_zid)
         return {}
 
+    def _wordfill_stage_config(self, arbiter):
+        config = getattr(arbiter, 'wordfill_cfg', None) or resolve_wordfill_config(self.config, self.resolved_paths)
+        return config if (config and config.get('enabled', False)) else None
+
+    def _wordfill_stage_blocked(self, storage_adapter, session_zid, is_sqlite, generation) -> bool:
+        if self._is_progressive_superseded(session_zid, generation):
+            return True
+        return bool(is_sqlite and not _sqlite_session_active(storage_adapter, session_zid))
+
+    @staticmethod
+    def _wordfill_occurrence_keys(occurrence_keys, data_rows, is_sqlite):
+        return occurrence_keys if is_sqlite else list(zip([0] * len(data_rows), range(len(data_rows))))
+
     def _run_wordfill_stage(self, arbiter, storage_adapter, session_zid, req_zid, is_sqlite,
                             data_rows, headers, role_fields, occurrence_keys, col_lemma,
                             col_word_dest, sess_lang, tsv_path, comments, generation=None):
-        config = getattr(arbiter, 'wordfill_cfg', None) or resolve_wordfill_config(self.config, self.resolved_paths)
-        if not (config and config.get('enabled', False)):
+        config = self._wordfill_stage_config(arbiter)
+        if not config or self._wordfill_stage_blocked(storage_adapter, session_zid, is_sqlite, generation):
             return [], {}
-        if self._is_progressive_superseded(session_zid, generation):
-            return [], {}
-        if is_sqlite and not _sqlite_session_active(storage_adapter, session_zid):
-            return [], {}
-        keys = occurrence_keys if is_sqlite else list(zip([0] * len(data_rows), range(len(data_rows))))
+        keys = self._wordfill_occurrence_keys(occurrence_keys, data_rows, is_sqlite)
         existing_provenances = self._existing_wordfill_provenances(storage_adapter, session_zid, is_sqlite)
         updates = self._wordfill_updates(
             data_rows, headers, role_fields, (col_lemma, col_word_dest),
@@ -2113,30 +2122,40 @@ class EnrichmentQueue:
             tsv_path, comments, headers, data_rows, updates,
             is_superseded=lambda: self._is_progressive_superseded(session_zid, generation),
         )
-        if not persisted:
-            return [], existing_provenances
-        return updates, existing_provenances
+        return (updates, existing_provenances) if persisted else ([], existing_provenances)
 
     @staticmethod
-    def _persist_wordfill_updates(adapter, session_zid, zid, sqlite, path, comments, headers, rows, updates,
+    def _wordfill_superseded(is_superseded) -> bool:
+        return bool(is_superseded is not None and is_superseded())
+
+    @classmethod
+    def _persist_wordfill_sqlite_tx(cls, db, session_zid, zid, updates, is_superseded=None) -> bool:
+        with db.transaction(zid=zid) as conn:
+            active = conn.execute(
+                'SELECT 1 FROM sessions WHERE zid = ? AND deleted_at IS NULL',
+                (session_zid,),
+            ).fetchone()
+            if active is None or cls._wordfill_superseded(is_superseded):
+                return False
+            db.batch_update_words(session_zid, updates, zid=zid, connection=conn)
+        return True
+
+    @classmethod
+    def _persist_wordfill_sqlite(cls, adapter, session_zid, zid, updates, is_superseded=None) -> bool:
+        db = getattr(adapter, 'db', None)
+        if db is not None and hasattr(db, 'transaction'):
+            return cls._persist_wordfill_sqlite_tx(db, session_zid, zid, updates, is_superseded)
+        if not _sqlite_session_active(adapter, session_zid) or cls._wordfill_superseded(is_superseded):
+            return False
+        adapter.batch_update_words(session_zid=session_zid, updates_list=updates, zid=zid)
+        return True
+
+    @classmethod
+    def _persist_wordfill_updates(cls, adapter, session_zid, zid, sqlite, path, comments, headers, rows, updates,
                                   is_superseded=None):
         if sqlite:
-            db = getattr(adapter, 'db', None)
-            if db is not None and hasattr(db, 'transaction'):
-                with db.transaction(zid=zid) as conn:
-                    active = conn.execute(
-                        'SELECT 1 FROM sessions WHERE zid = ? AND deleted_at IS NULL',
-                        (session_zid,),
-                    ).fetchone()
-                    if active is None or (is_superseded is not None and is_superseded()):
-                        return False
-                    db.batch_update_words(session_zid, updates, zid=zid, connection=conn)
-                return True
-            if not _sqlite_session_active(adapter, session_zid) or (is_superseded is not None and is_superseded()):
-                return False
-            adapter.batch_update_words(session_zid=session_zid, updates_list=updates, zid=zid)
-            return True
-        if is_superseded is not None and is_superseded():
+            return cls._persist_wordfill_sqlite(adapter, session_zid, zid, updates, is_superseded)
+        if cls._wordfill_superseded(is_superseded):
             return False
         with adapter.file_lock(path):
             adapter.save_tsv_rows_safely(path, comments, headers, rows)
