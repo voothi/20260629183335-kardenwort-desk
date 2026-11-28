@@ -251,7 +251,12 @@
         function send(path, payload) { return state.options.send(path, payload, undefined, run.signal); }
         return importDialog(send, body, {values: state.options.ui}, run.signal).then(function(result) {
             checkRun(state, run); receive(state, result); clearLegacy(state.options.zid);
-            return readView(state, run);
+            return readView(state, run).then(function(importedView) {
+                if (body.view && result && result.imported) {
+                    return Object.assign({}, importedView, {legacy_imported: true});
+                }
+                return importedView;
+            });
         });
     }
     function present(state, phase, error) {

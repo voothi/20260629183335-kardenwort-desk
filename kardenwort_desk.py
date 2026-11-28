@@ -9760,19 +9760,21 @@ def _run_headless_intellifiller_impl(tsv_path, prompt_name, config, resolved_pat
                 cmd.extend(["--selected-rows", rows_str])
 
             try:
-                mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
-                headers = []
-                with open(temp_tsv_path, 'r', encoding='utf-8') as f:
-                    for line in f:
-                        if not line.startswith('#'):
-                            headers = [h.strip() for h in line.split('\t')]
-                            break
-                from kardenwort_enrichment import target_column
-                role_fields = get_role_fields(mapping, headers)
-                target_field = target_column(role_fields, prompt_name)
-                if target_field:
-                    cmd.extend(["--target-field", target_field])
-            except (KeyError, OSError, configparser.Error, ValueError) as map_err:
+                mapping_file = resolved_paths.get('anki_mapping_file') if resolved_paths else None
+                if mapping_file:
+                    mapping = load_anki_mapping(mapping_file)
+                    headers = []
+                    with open(temp_tsv_path, 'r', encoding='utf-8') as f:
+                        for line in f:
+                            if not line.startswith('#'):
+                                headers = [h.strip() for h in line.split('\t')]
+                                break
+                    from kardenwort_enrichment import target_column
+                    role_fields = get_role_fields(mapping, headers)
+                    target_field = target_column(role_fields, prompt_name)
+                    if target_field:
+                        cmd.extend(["--target-field", target_field])
+            except (KeyError, OSError, configparser.Error, ValueError, TypeError) as map_err:
                 logger.warning(f"Skipping --target-field resolution for headless IntelliFiller CLI: {map_err}")
 
             timeout = config.getint(SEC_TIMEOUTS, 'intellifiller_timeout', fallback=120)
@@ -16044,6 +16046,25 @@ def render_lookup_html(text, language, target_lang, config, resolved_paths, zid,
     with TraceTimer("html_generation", zid, config, resolved_paths):
         return _render_lookup_html_impl(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation, session_zid=session_zid, api_token=api_token, server_enabled=server_enabled, fingerprint=fingerprint)
 
+def _attach_sqlite_manifest_token_order(headers, data_rows, session_zid, config, resolved_paths):
+    """Attach TokenOrder coordinates from SQLite restore when lookup inputs omit synthetic TokenOrder."""
+    if not session_zid or 'TokenOrder' in headers or 'token_order' in headers or config is None:
+        return headers, data_rows
+    try:
+        adapter = get_storage_adapter(config, resolved_paths, read_only=True)
+        if getattr(adapter, 'backend_name', '') != 'sqlite':
+            return headers, data_rows
+        restored = adapter.restore_session(session_zid)
+        row_list = [list(r) for r in (data_rows or [])]
+        if restored.get('data_rows') == row_list:
+            return reword.restored_manifest_rows(
+                {**restored, 'headers': list(headers), 'data_rows': row_list}
+            )
+    except Exception:
+        pass
+    return headers, data_rows
+
+
 def _render_lookup_html_impl(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation, session_zid=None, api_token="", server_enabled=None, fingerprint=""):
     """@deprecated Internal GoldenDict HTML lookup renderer implementation (frozen / maintenance-only)."""
     sections = goldendict.get('sections', ['translation', 'lemmas']) if isinstance(goldendict, dict) else ['translation', 'lemmas']
@@ -16054,6 +16075,8 @@ def _render_lookup_html_impl(text, language, target_lang, config, resolved_paths
         'translation': goldendict.get('heading_translation', ''),
         'lemmas': goldendict.get('heading_lemmas', '')
     }
+
+    headers, data_rows = _attach_sqlite_manifest_token_order(headers, data_rows, session_zid, config, resolved_paths)
 
     role_fields = {}
     if resolved_paths and 'anki_mapping_file' in resolved_paths:

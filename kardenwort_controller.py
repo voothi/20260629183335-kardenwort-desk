@@ -2751,6 +2751,33 @@ class EnrichmentQueue:
         for key, value in existing.items():
             sess_row_provs.setdefault(key, value)
 
+    def _emit_lemma_stage_if_active(
+        self,
+        arbiter: Any,
+        storage_adapter: Any,
+        session_zid: str,
+        is_sqlite: bool,
+        tsv_path: Any,
+        data_rows: List[List[str]],
+        headers: List[str],
+        role_fields: Dict[str, str],
+        sess_lang: str,
+        eff_trace_id: str,
+        sess_row_provs: Dict[Any, str],
+        occurrence_provs: Dict[Any, str],
+        active_text_prov: Optional[str],
+        active_prov: str,
+        stage_err: Optional[Dict[str, Any]],
+        generation: Optional[int],
+    ) -> bool:
+        if self._wordfill_stage_blocked(storage_adapter, session_zid, is_sqlite, generation):
+            return False
+        return self._emit_translated_stage(
+            arbiter, storage_adapter, session_zid, tsv_path, data_rows, headers,
+            role_fields, sess_lang, eff_trace_id, sess_row_provs, occurrence_provs,
+            active_text_prov, active_prov, stage_err, generation,
+        )
+
     def _run_lemma_stage(
         self,
         arbiter: Any,
@@ -2805,10 +2832,8 @@ class EnrichmentQueue:
             )
             if superseded:
                 return None, True
-        if self._wordfill_stage_blocked(storage_adapter, session_zid, is_sqlite, generation):
-            return None, True
-        if not self._emit_translated_stage(
-            arbiter, storage_adapter, session_zid, tsv_path, data_rows, headers,
+        if not self._emit_lemma_stage_if_active(
+            arbiter, storage_adapter, session_zid, is_sqlite, tsv_path, data_rows, headers,
             role_fields, sess_lang, eff_trace_id, sess_row_provs, occurrence_provs,
             active_text_prov, active_prov, stage_err, generation,
         ):
@@ -5606,12 +5631,43 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 sess.get("role_fields"),
             )
 
+    @staticmethod
+    def _manifest_rows_match_words(headers: List[str], rows: List[List[str]], role_fields: Optional[Dict[str, str]], words: List[Dict[str, Any]]) -> bool:
+        if len(words) != len(rows):
+            return False
+        roles = role_fields or {}
+        lemma_col_name = roles.get('lemma', 'WordSource')
+        sent_col_name = roles.get('sentence_index', 'SentenceSourceIndex')
+        if lemma_col_name not in headers or sent_col_name not in headers:
+            return True
+        l_idx, s_idx = headers.index(lemma_col_name), headers.index(sent_col_name)
+        for row, word in zip(rows, words):
+            if str(row[l_idx]).strip() != str(word.get('lemma') or '').strip():
+                return False
+            if str(row[s_idx]).strip() != str(word.get('sentence_index') or '').strip():
+                return False
+        return True
+
     def _session_rendered_manifest(self, session_zid: str, language: Optional[str] = None):
         snap = self._snapshot_session_manifest(session_zid, language)
         if not snap:
             return None
         headers, rows, sess_lang, role_fields = snap
         cfg = operation_configuration(self.server.config)
+        if 'TokenOrder' not in headers and 'token_order' not in headers:
+            adapter = getattr(getattr(self.server, 'arbiter', None), 'storage_adapter', None)
+            if adapter is None:
+                adapter = get_storage_adapter(cfg, self.server.resolved_paths, read_only=True)
+            if adapter is not None and getattr(adapter, 'backend_name', '') == 'sqlite':
+                try:
+                    restored = adapter.restore_session(session_zid)
+                    words = restored.get('words') or []
+                    if self._manifest_rows_match_words(headers, rows, role_fields, words):
+                        headers, rows = reword.restored_manifest_rows(
+                            {**restored, 'headers': headers, 'data_rows': rows}
+                        )
+                except Exception:
+                    pass
         display_rows = sort_session_data_rows(
             rows, headers, sess_lang, cfg, self.server.resolved_paths, role_fields=role_fields
         )

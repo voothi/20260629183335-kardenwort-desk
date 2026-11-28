@@ -11971,6 +11971,7 @@
         }
         function restoreClientView(view) {
             var available = viewCardAvailable(window.WorkspaceTabs.getCards(), view.active_card);
+            window.AppState.legacyViewImported = Boolean(view && view.legacy_imported);
             var restored = applyRestoredView(view, available);
             var reconcile = !available || restored.length !== view.active_tokens.length;
             if (view.cleared || reconcile) {
@@ -12326,6 +12327,7 @@
         }
         function canReconcileRestoredTokens() {
             if (!window.__CONFIG__ || window.__CONFIG__.state_authority !== 'sqlite') return false;
+            if (window.AppState && window.AppState.legacyViewImported) return false;
             var active = window.AppState && window.AppState.activeTokenSelections;
             return Array.isArray(active) && active.length > 0 && !isServerDisabled() && hasConnectedTransport();
         }
@@ -12338,6 +12340,7 @@
             });
         }
         window.__stateReady = stateClient.start().then(reconcileRestoredActiveTokens);
+        window.__stateReady.then(undefined, function() {});
         if (window.__CONFIG__ && window.__CONFIG__.read_only_preview) {
             if (window.WorkspacePresentation && typeof window.WorkspacePresentation.project === 'function') {
                 window.WorkspacePresentation.project('ready');

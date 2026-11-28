@@ -683,6 +683,15 @@
             return Boolean(zidEl && (zidEl.textContent || zidEl.innerText || '').trim());
         }
 
+        function hasBootstrapMetadataHost() {
+            var w = (window);
+            return Boolean(
+                document.getElementById('kardenwort-bootstrap') ||
+                document.getElementById('session-lang') ||
+                (w.AppState && w.AppState.bootstrap)
+            );
+        }
+
         function hasResolvedSkeletonFields(wordObj) {
             if (!wordObj) return false;
             var transResolved = !wordObj.is_pending && Boolean(wordObj.translation) && String(wordObj.translation).indexOf('skeleton-loader') === -1;
@@ -694,7 +703,7 @@
         function bindCardWordsToTbody(tbody, words, selectedMap, selectedIds) {
             if (!tbody || !words) return;
             var w = (window);
-            var activeLang = hasActiveSessionContext() ? getSessionLang() : '';
+            var activeLang = (hasActiveSessionContext() && hasBootstrapMetadataHost()) ? getSessionLang() : '';
 
             var htmlParts = [];
             for (var i = 0; i < words.length; i++) {
@@ -1267,7 +1276,7 @@
         function updateTitle(targetCard) {
             if (!metadataReady()) return;
             var w = (window);
-            var lang = getSessionLang();
+            var lang = hasBootstrapMetadataHost() ? getSessionLang() : '';
             var tMode = getTextMode();
             var cardTsv = (targetCard && targetCard.tsv_filename) ? targetCard.tsv_filename : '';
             if (!cardTsv) {
