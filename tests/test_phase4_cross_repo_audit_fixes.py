@@ -65,22 +65,64 @@ def test_anki_tts_cli_stateless_gtts_enforces_hard_timeout(tmp_path):
     assert not out_file.exists()
 
 
-def test_anki_tts_cli_run_piper_tts_enforces_timeout(tmp_path):
+def _pid_is_alive(pid: int) -> bool:
+    import ctypes
+    from ctypes import wintypes
+    import os
+
+    if os.name == "nt":
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.OpenProcess(0x00100000, False, int(pid))
+        if not handle:
+            return False
+        try:
+            return kernel.WaitForSingleObject(handle, 0) != 0
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def test_anki_tts_cli_run_piper_tts_enforces_timeout(tmp_path, capsys):
     mod = _load_cli_module()
+    marker = tmp_path / "piper_started.pid"
     fake_piper = tmp_path / "piper.py"
-    fake_piper.write_text("import time; time.sleep(5)", encoding="utf-8")
+    fake_piper.write_text(
+        "import os, threading\n"
+        f"with open({str(marker)!r}, 'w', encoding='utf-8') as fh:\n"
+        "    fh.write(str(os.getpid()))\n"
+        "threading.Event().wait(5.0)\n",
+        encoding="utf-8",
+    )
     conf = {
-        "piper_executable": sys.executable,
-        "piper_script": str(fake_piper),
+        "piper_python_path": sys.executable,
+        "piper_script_path": str(fake_piper),
         "piper_timeout_sec": 0.25,
     }
     out_file = tmp_path / "piper.wav"
     t0 = time.monotonic()
     ok = mod.run_piper_tts("Haus", "de", str(out_file), conf)
     elapsed = time.monotonic() - t0
+    err = capsys.readouterr().err
+    assert marker.is_file(), f"Fake Piper child never started; stderr={err!r}"
     assert ok is False
-    assert elapsed < 2.0
+    assert 0.2 <= elapsed < 2.0, f"Unexpected Piper timeout duration: {elapsed:.3f}s; stderr={err!r}"
+    assert "timed out" in err.lower(), f"Expected timeout diagnostic on stderr, got {err!r}"
+    assert "not configured" not in err.lower(), f"Unexpected unconfigured Piper diagnostic: {err!r}"
     assert not out_file.exists()
+    child_pid = int(marker.read_text(encoding="utf-8").strip())
+    assert not _pid_is_alive(child_pid), f"Timed-out Piper child PID {child_pid} is still alive"
 
 
 def test_anki_tts_cli_stateless_rejects_multi_segment(tmp_path):
