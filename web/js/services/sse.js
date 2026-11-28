@@ -27,6 +27,10 @@
 
     var activeToken = '';
 
+    var activeExplicitToken = null;
+
+    var activeInitialLiveToken = '';
+
     var connectionCounter = 0;
 
     var activeConnectionId = 0;
@@ -392,14 +396,23 @@
         }
     }
 
-    function scheduleNativeReconnect(sessionZid, serverUrl, token) {
+    function resolveReconnectToken(explicitToken, initialLiveToken) {
+        var live = readLiveGlobalToken();
+        if (explicitToken !== undefined && explicitToken !== null) {
+            if (live && live !== initialLiveToken) return undefined;
+            return explicitToken;
+        }
+        return undefined;
+    }
+
+    function scheduleNativeReconnect(sessionZid, serverUrl, explicitToken, initialLiveToken) {
         if (reconnectTimer !== null) return;
         var delay = reconnectBackoffMs;
         reconnectBackoffMs = Math.min(reconnectBackoffMs * 2, 16000);
         reconnectTimer = setTimeout(function () {
             reconnectTimer = null;
             if (activeSessionZid === sessionZid && !activeEventSource) {
-                connect(sessionZid, serverUrl, token, true);
+                connect(sessionZid, serverUrl, resolveReconnectToken(explicitToken, initialLiveToken), true);
             }
         }, delay);
     }
@@ -455,12 +468,16 @@
             activeServerUrl = null;
             activeNormalizedServer = null;
             activeToken = '';
+            activeExplicitToken = null;
+            activeInitialLiveToken = '';
             activeConnectionId = 0;
             w.__sseActiveZid = null;
         }
 
         try {
             var sseUrl = (normalizedBase ? normalizedBase : '') + '/api/v1/events?session=' + encodeURIComponent(sessionZid);
+            var initialLiveAtConnect = readLiveGlobalToken();
+            var explicitAtConnect = (token !== undefined && token !== null) ? String(token) : null;
             var es = createSource(sseUrl, token);
 
             activeConnectionId = ++connectionCounter;
@@ -470,6 +487,8 @@
             activeServerUrl = serverUrl || null;
             activeNormalizedServer = normalizedBase;
             activeToken = effectiveToken;
+            activeExplicitToken = explicitAtConnect;
+            activeInitialLiveToken = initialLiveAtConnect;
             w.__sseActiveZid = sessionZid;
 
             es.recoveryMode = recoverCommitted ? 'committed' : 'membership';
@@ -517,7 +536,7 @@
                     releaseSource(es);
                     activeEventSource = null;
                     updateConnectionIndicator('reconnecting');
-                    scheduleNativeReconnect(sessionZid, serverUrl, effectiveToken);
+                    scheduleNativeReconnect(sessionZid, serverUrl, explicitAtConnect, initialLiveAtConnect);
                     return;
                 }
                 if (es.readyState === EventSource.CONNECTING) {
@@ -650,7 +669,7 @@
         }
         var zid = activeSessionZid;
         var url = activeServerUrl;
-        var tok = activeToken;
+        var nextToken = resolveReconnectToken(activeExplicitToken, activeInitialLiveToken);
         clearReconnectTimer();
         reconnectBackoffMs = 1000;
         if (activeEventSource) {
@@ -658,7 +677,7 @@
             activeEventSource = null;
             activeConnectionOpen = false;
         }
-        return connect(zid, url, tok, true);
+        return connect(zid, url, nextToken, true);
     }
 
     /**
@@ -682,6 +701,8 @@
             activeServerUrl = null;
             activeNormalizedServer = null;
             activeToken = '';
+            activeExplicitToken = null;
+            activeInitialLiveToken = '';
             activeConnectionId = 0;
             var w = (window);
             w.__sseActiveZid = null;
@@ -700,7 +721,8 @@
                 persistedResumeState = {
                     sessionZid: activeSessionZid,
                     serverUrl: activeServerUrl,
-                    token: activeToken
+                    explicitToken: activeExplicitToken,
+                    initialLiveToken: activeInitialLiveToken
                 };
             }
             disconnect(true);
@@ -716,7 +738,7 @@
         persistedResumeState = null;
         var targetZid = currentDocumentZid(resume.sessionZid);
         if (!targetZid) return;
-        connect(targetZid, resume.serverUrl, resume.token, true);
+        connect(targetZid, resume.serverUrl, resolveReconnectToken(resume.explicitToken, resume.initialLiveToken), true);
     }
 
     var SSEBridge = {

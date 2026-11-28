@@ -214,7 +214,7 @@
             var rows = words || legacyMatrixWords(state);
             if (!rows) return;
             var selectedIds = legacySelectionIds(state);
-            window.WorkspaceTabs.bindCardWordsToTbody(this.tbody, rows, legacySelectionRowMap(state, selectedIds), selectedIds, { allowMissingLang: true });
+            window.WorkspaceTabs.bindCardWordsToTbody(this.tbody, rows, legacySelectionRowMap(state, selectedIds), selectedIds);
         },
 
         /**

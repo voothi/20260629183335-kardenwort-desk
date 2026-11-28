@@ -911,6 +911,15 @@ def test_mousewheel_scroll_and_state_fallbacks(page, test_server):
     page.goto(f"http://127.0.0.1:{port}/index.html")
 
     res = page.evaluate("""() => {
+        window.AppState = {
+            bootstrap: {
+                language: 'fr',
+                source_text: 'Bonjour le monde',
+                headers: ['WordSourceInflectedForm', 'WordSource', 'WordDestination'],
+                data_rows: [['monde', 'monde', 'мир']]
+            }
+        };
+
         if (window.WorkspaceTabs && typeof window.WorkspaceTabs.init === 'function') {
             window.WorkspaceTabs.init([
                 { seq_num: 1, words: [] },
@@ -924,15 +933,6 @@ def test_mousewheel_scroll_and_state_fallbacks(page, test_server):
             track.dispatchEvent(ev);
             wheelAttached = true;
         }
-
-        window.AppState = {
-            bootstrap: {
-                language: 'fr',
-                source_text: 'Bonjour le monde',
-                headers: ['WordSourceInflectedForm', 'WordSource', 'WordDestination'],
-                data_rows: [['monde', 'monde', 'мир']]
-            }
-        };
 
         const resolvedLang = (typeof window.getSessionLang === 'function') ? window.getSessionLang() : (window.AppState.language || window.AppState.bootstrap.language);
 

@@ -412,7 +412,6 @@
 
             var tabTabBar = document.getElementById('workspace-tab-bar') || document.getElementById('kw-workspace-tab-bar');
             var track = document.getElementById('kw-tab-track');
-            var hadSsrTabTrack = Boolean(document.getElementById('kw-workspace-tab-bar') && track);
             if (tabTabBar && !tabTabBar.querySelector('.kw-tab-chip') && cards && cards.length > 1) {
                 var dock = tabTabBar.querySelector('.kw-tab-dock-top');
                 if (!dock) {
@@ -450,7 +449,7 @@
                 }
                 if (!track.querySelector('.kw-tab-chip')) {
                     var chipsHtml = [];
-                    var defaultActiveIdx = hadSsrTabTrack ? resolveDefaultActiveCardIndex(cards) : 0;
+                    var defaultActiveIdx = resolveDefaultActiveCardIndex(cards);
                     for (var cIdx = 0; cIdx < cards.length; cIdx++) {
                         var cardItem = cards[cIdx];
                         var sSeq = cardItem.seq_num !== undefined ? cardItem.seq_num : (cIdx + 1);
@@ -683,9 +682,18 @@
             return Boolean(zidEl && (zidEl.textContent || zidEl.innerText || '').trim());
         }
 
-        function bindCardWordsToTbody(tbody, words, selectedMap, selectedIds, opts) {
+        function hasResolvedSkeletonFields(wordObj) {
+            if (!wordObj) return false;
+            var transResolved = !wordObj.is_pending && Boolean(wordObj.translation) && String(wordObj.translation).indexOf('skeleton-loader') === -1;
+            var ipaResolved = !wordObj.is_ipa_pending && Boolean(wordObj.ipa) && String(wordObj.ipa).indexOf('skeleton-loader') === -1;
+            var morphResolved = !wordObj.is_morph_pending && Boolean(wordObj.morphology) && String(wordObj.morphology).indexOf('skeleton-loader') === -1;
+            return transResolved || ipaResolved || morphResolved;
+        }
+
+        function bindCardWordsToTbody(tbody, words, selectedMap, selectedIds) {
             if (!tbody || !words) return;
             var w = (window);
+            var activeLang = hasActiveSessionContext() ? getSessionLang() : '';
 
             var htmlParts = [];
             for (var i = 0; i < words.length; i++) {
@@ -763,13 +771,15 @@
                             wordObj.lemma = appRow.lemma;
                             rowMutated = true;
                         }
-                        if (appRow.ipa !== undefined && appRow.ipa !== "" && wordObj.ipa !== appRow.ipa) {
+                        if (appRow.ipa !== undefined && appRow.ipa !== "" && (wordObj.ipa !== appRow.ipa || wordObj.is_ipa_pending)) {
                             wordObj.ipa = appRow.ipa;
+                            wordObj.is_ipa_pending = false;
                             rowMutated = true;
                         }
                         var updatedMorph = (appRow.morphology !== undefined && appRow.morphology !== "") ? appRow.morphology : ((appRow.morph !== undefined && appRow.morph !== "") ? appRow.morph : appRow.WordSourceMorphologyAI);
-                        if (updatedMorph !== undefined && updatedMorph !== "" && wordObj.morphology !== updatedMorph) {
+                        if (updatedMorph !== undefined && updatedMorph !== "" && (wordObj.morphology !== updatedMorph || wordObj.is_morph_pending)) {
                             wordObj.morphology = updatedMorph;
+                            wordObj.is_morph_pending = false;
                             rowMutated = true;
                         }
                         var updatedPos = (appRow.pos !== undefined) ? appRow.pos : appRow.WordSourcePOS;
@@ -792,7 +802,7 @@
                     }
                 }
                 if (wordObj.row_html && (wordObj.row_html.indexOf('skeleton-loader') !== -1 || wordObj.row_html.indexOf('data-pending') !== -1)) {
-                    if (!wordObj.is_pending && wordObj.translation && wordObj.translation.indexOf('skeleton-loader') === -1) {
+                    if (hasResolvedSkeletonFields(wordObj)) {
                         wordObj.row_html = null;
                     }
                 }
@@ -843,13 +853,6 @@
                     var provTitle = transTooltip ? (' title="' + escapeHtml(transTooltip) + '"') : '';
                     var provAttr = provData + provTitle;
                     var allIdsAttr = (wordObj.all_row_ids && wordObj.all_row_ids.length > 0) ? (' data-all-row-ids="' + escapeHtml(wordObj.all_row_ids.join(',')) + '"') : '';
-                    var activeLang = '';
-                    try {
-                        activeLang = getSessionLang();
-                    } catch (e) {
-                        if (!(opts && opts.allowMissingLang) && hasActiveSessionContext()) throw e;
-                        activeLang = '';
-                    }
                     var cardSentenceText = (wordObj.sentence_text || (w.AppState ? w.AppState.sourceText : '') || '');
                     var infTooltip = wordObj.inflected_tooltip || (appRow && appRow.inflected_tooltip) || formatInflectedTooltip(cardSentenceText, wordObj.inflected || '', wordObj.token_order || rIdStr, wordObj.lemma || '');
                     var lemTooltip = formatLemmaTooltip(wordObj.lemma || '', wordObj.gender || '', activeLang, wordObj.pos || '');
@@ -1174,7 +1177,7 @@
             // Dynamic viewport binding: bind active card's words into #lemma-table tbody
             var tbody = document.querySelector('#lemma-table tbody');
             if (tbody && targetCard.words && targetCard.words.length > 0) {
-                bindCardWordsToTbody(tbody, targetCard.words, selectedRowIdsMap, undefined, { allowMissingLang: true });
+                bindCardWordsToTbody(tbody, targetCard.words, selectedRowIdsMap);
             } else if (tbody && targetCard.words && targetCard.words.length === 0) {
                 tbody.innerHTML = '<tr class="kw-empty-table-row"><td colspan="8" class="kw-empty-cell">No vocabulary words in this section</td></tr>';
                 if (typeof w.rebindTableRows === 'function') {
@@ -1225,7 +1228,7 @@
                 }
             }
             updateFavicon(activeTabSeq);
-            updateTitle(targetCard, false);
+            updateTitle(targetCard);
             if (typeof w.updateToolbarState === 'function') w.updateToolbarState();
             if (activeBtn) {
                 if (activeBtn.scrollIntoView) {
@@ -1256,20 +1259,14 @@
 
         function projectActiveMetadata() {
             var card = getActiveCard();
-            if (card) { updateTitle(card, true); updateFavicon(card.seq_num); }
+            if (card) { updateTitle(card); updateFavicon(card.seq_num); }
         }
 
-        /** @param {WorkspaceCard} targetCard @param {boolean} [strict] */
-        function updateTitle(targetCard, strict) {
+        /** @param {WorkspaceCard} targetCard */
+        function updateTitle(targetCard) {
             if (!metadataReady()) return;
             var w = (window);
-            var lang = '';
-            try {
-                lang = getSessionLang();
-            } catch (e) {
-                if (strict) throw e;
-                lang = '';
-            }
+            var lang = getSessionLang();
             var tMode = getTextMode();
             var cardTsv = (targetCard && targetCard.tsv_filename) ? targetCard.tsv_filename : '';
             if (!cardTsv) {
@@ -1459,13 +1456,13 @@
                 for (var wIdx = 0; wIdx < targetCard.words.length; wIdx++) {
                     var wItem = targetCard.words[wIdx];
                     if (wItem && wItem.row_html && (wItem.row_html.indexOf('skeleton-loader') !== -1 || wItem.row_html.indexOf('data-pending') !== -1)) {
-                        if (!wItem.is_pending && wItem.translation && wItem.translation.indexOf('skeleton-loader') === -1) {
+                        if (hasResolvedSkeletonFields(wItem)) {
                             wItem.row_html = null;
                         }
                     }
                 }
                 if (!tb.querySelector('td.editing, td.dirty')) {
-                    bindCardWordsToTbody(tb, targetCard.words, selectedRowIdsMap, undefined, { allowMissingLang: true });
+                    bindCardWordsToTbody(tb, targetCard.words, selectedRowIdsMap);
                 }
             }
         }

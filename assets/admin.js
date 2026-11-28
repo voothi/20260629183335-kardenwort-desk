@@ -911,6 +911,11 @@ async function saveAssignProjectModal() {
         });
         showToast('Session assigned to project', 'success');
         document.getElementById('assign-project-modal').classList.add('hidden');
+        if (state.sessionsExplorer.assigned === 'unassigned') {
+            state.sessionsExplorer.selectedZids.delete(sessionZid);
+            state.sessionsExplorer.excludedZids.delete(sessionZid);
+            updateSelectionUI();
+        }
         loadSessionsExplorer();
         loadProjectTree();
     } catch (e) {}

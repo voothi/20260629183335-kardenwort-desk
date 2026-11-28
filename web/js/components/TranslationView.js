@@ -126,8 +126,13 @@
                     if (w.__selectableTextMode || w.__deskJustFinishedDrag) {
                         return;
                     }
-                    var uiCfg = (w.AppState && w.AppState.bootstrap && w.AppState.bootstrap.ui_config) || w.__CONFIG__ || {};
-                    if (uiCfg.audio_rmb_play) {
+                    var bootCfg = (w.AppState && w.AppState.bootstrap && w.AppState.bootstrap.ui_config) || {};
+                    var winCfg = w.__CONFIG__ || {};
+                    var rawEnabled = (winCfg.audio_rmb_play !== undefined) ? winCfg.audio_rmb_play : bootCfg.audio_rmb_play;
+                    var isRmbEnabled = typeof rawEnabled === 'string'
+                        ? (function(s) { var n = s.trim().toLowerCase(); return n !== '' && n !== 'false' && n !== '0'; })(rawEnabled)
+                        : Boolean(rawEnabled);
+                    if (isRmbEnabled) {
                         e.preventDefault();
                         var text = span.getAttribute('data-word') || span.textContent || '';
                         var lang = (typeof w.getSessionTargetLang === 'function') ? w.getSessionTargetLang() : (w.AppState && (w.AppState.target_lang || w.AppState.target_language || (w.AppState.bootstrap && (w.AppState.bootstrap.target_language || w.AppState.bootstrap.target_lang)))) || '';
