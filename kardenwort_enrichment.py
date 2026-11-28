@@ -64,20 +64,50 @@ PROMPT_TARGET_ROLES = {
     'lemma_extraction': ('pos', 'WordSourcePOS'),
 }
 
+MULTI_FIELD_ROLES = (
+    ('word_translation', 'WordDestination'),
+    ('ipa', 'WordSourceIPA'),
+    ('morphology', 'WordSourceMorphologyAI'),
+)
+
 
 def target_column(roles, prompt=''):
-    """Resolve the configured target column for ordinary (reprocess=False) eligibility."""
+    """Resolve the configured primary target column for ordinary (reprocess=False) eligibility."""
     key = str(prompt or '').strip().lower().replace(' ', '_').replace('-', '_')
     role, default = PROMPT_TARGET_ROLES.get(key, ('word_translation', 'WordDestination'))
     return (roles or {}).get(role, default)
 
 
-def row_needs_enrichment(row, headers, column):
+def _multi_field_candidates(roles):
+    role_map = roles or {}
+    return tuple(dict.fromkeys(role_map.get(role, default) for role, default in MULTI_FIELD_ROLES))
+
+
+def target_columns(roles, prompt='', headers=None):
+    """Resolve all configured target columns for ordinary (reprocess=False) eligibility."""
+    key = str(prompt or '').strip().lower().replace(' ', '_').replace('-', '_')
+    if key in PROMPT_TARGET_ROLES:
+        return (target_column(roles, prompt),)
+    candidates = _multi_field_candidates(roles)
+    if headers is None:
+        return candidates
+    header_set = set(headers)
+    present = tuple(col for col in candidates if col in header_set)
+    return present or (target_column(roles, prompt),)
+
+
+def _column_needs_enrichment(row, headers, column):
     if column not in headers:
         return True
     index = headers.index(column)
     value = row[index] if index < len(row) else ''
     return reword.is_unfinished_translation(value)
+
+
+def row_needs_enrichment(row, headers, column):
+    if isinstance(column, (tuple, list)):
+        return any(_column_needs_enrichment(row, headers, col) for col in column)
+    return _column_needs_enrichment(row, headers, column)
 
 
 def _filtered_visuals(selection, retained_keys):
@@ -92,9 +122,9 @@ def eligible_selection(rows, headers, selection, roles, prompt='', reprocess=Fal
     """Filter selection rows, keys, and visuals in lockstep before provider dispatch."""
     if reprocess:
         return selection
-    column = target_column(roles, prompt)
+    columns = target_columns(roles, prompt, headers)
     kept = [(index, key) for index, key in zip(selection.rows, selection.keys)
-            if row_needs_enrichment(rows[index], headers, column)]
+            if row_needs_enrichment(rows[index], headers, columns)]
     keys = tuple(key for _, key in kept)
     indices = tuple(index for index, _ in kept)
     visuals, visual_keys = _filtered_visuals(selection, set(keys))

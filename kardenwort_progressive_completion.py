@@ -54,38 +54,10 @@ def current_value(row, index):
     return row[index].strip()
 
 
-def _is_word_char(ch):
-    return ch.isalnum() or ch == '_'
-
-
-def _ends_http(token):
-    return token.endswith('http') and (len(token) == 4 or not _is_word_char(token[-5]))
-
-
-def _starts_429(token):
-    return token.startswith('429') and (len(token) == 3 or not _is_word_char(token[3]))
-
-
-def _is_provider_http_429(parts):
-    if parts[:2] != ['error', 'calling']:
-        return False
-    return any(_ends_http(left) and _starts_429(right) for left, right in zip(parts[2:], parts[3:]))
-
-
-def _is_rate_limit_failure(text):
-    if '\n' in text or '\r' in text:
-        return False
-    parts = text.lower().split()
-    return parts == ['http', '429', 'too', 'many', 'requests'] or _is_provider_http_429(parts)
-
-
-def _default_failure(value):
-    if not isinstance(value, str):
-        return False
-    text = value.strip()
-    if text == '[FAILED]' or text.startswith(('[Error', '[Translation Error')):
-        return True
-    return bool(text) and _is_rate_limit_failure(text)
+from kardenwort_translation_validation import (
+    is_stored_translation_failure as _default_failure,
+    is_unfinished_translation as _is_unfinished_cell,
+)
 
 
 def incoming_value(match, names, is_failure=_default_failure):
@@ -168,11 +140,6 @@ def eligible_wordfill(row, lemma_column, translation_column, is_unfinished=None)
         return False
     translation = current_value(row, translation_column)
     return is_unfinished(translation) if is_unfinished is not None else not translation
-
-
-def _is_unfinished_cell(value):
-    text = str(value or '').strip()
-    return not text or 'skeleton-loader' in text or _default_failure(text)
 
 
 def _token_aliases_safe(keys):
@@ -437,10 +404,11 @@ def _chunk_occurrence_key(row_idx, occurrence_keys):
 
 
 def _sqlite_word_update(key, trans_val, chunk_prov):
+    item_prov = getattr(trans_val, 'provenance', None) or chunk_prov
     return dict(
         sentence_index=key[0],
         token_order=key[1],
-        updates=dict(word_destination=trans_val, word_provenance=chunk_prov),
+        updates=dict(word_destination=str(trans_val), word_provenance=item_prov),
     )
 
 
@@ -471,15 +439,16 @@ def plan_chunk_word_updates(data_rows, col_lemma, col_word_dest, occurrence_keys
 def build_candidate_rows(data_rows, patches, col_word_dest):
     candidate = [list(row) for row in data_rows]
     for row_idx, trans_val, _ in patches:
-        _set_row_cell(candidate[row_idx], col_word_dest, trans_val)
+        _set_row_cell(candidate[row_idx], col_word_dest, str(trans_val))
     return candidate
 
 
 def apply_committed_chunk_patches(data_rows, patches, col_word_dest, col_token_order, chunk_prov, sess_row_provs, occurrence_provs=None):
     for row_idx, trans_val, key in patches:
         row = data_rows[row_idx]
-        _set_row_cell(row, col_word_dest, trans_val)
-        _record_row_provenance(row, row_idx, col_token_order, chunk_prov, sess_row_provs, key=key, occurrence_provs=occurrence_provs)
+        item_prov = getattr(trans_val, 'provenance', None) or chunk_prov
+        _set_row_cell(row, col_word_dest, str(trans_val))
+        _record_row_provenance(row, row_idx, col_token_order, item_prov, sess_row_provs, key=key, occurrence_provs=occurrence_provs)
 
 
 def translated_stage_event(rows, fingerprint, provenances, error, provider=None, sentences=None, text_provenance=None):

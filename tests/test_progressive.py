@@ -933,16 +933,11 @@ api_key = test-secret-token-123
 
     sent_requests = []
 
-    class MockHTTPResponse:
-        status = 200
-        def __enter__(self): return self
-        def __exit__(self, *a): pass
+    def mock_post_controller_json(port, path, req_body, headers, timeout=0.5):
+        sent_requests.append((port, path, req_body, headers, timeout))
+        return 200
 
-    def mock_urlopen(req, timeout=0.5):
-        sent_requests.append(req)
-        return MockHTTPResponse()
-
-    monkeypatch.setattr("urllib.request.urlopen", mock_urlopen)
+    monkeypatch.setattr(desk, "_post_controller_json", mock_post_controller_json)
 
     # 1. Enqueue path with controller daemon
     desk.run_progressive_worker_async(
@@ -957,15 +952,16 @@ api_key = test-secret-token-123
     )
 
     assert len(sent_requests) == 1
-    req = sent_requests[0]
-    assert req.full_url == "http://127.0.0.1:19999/session/progressive/enqueue"
-    assert req.headers.get("X-api-token") == "test-secret-token-123"
-    body_data = json.loads(req.data.decode("utf-8"))
+    port, path, req_body, req_headers, _timeout = sent_requests[0]
+    assert port == 19999
+    assert path == "/session/progressive/enqueue"
+    assert req_headers.get("X-API-Token") == "test-secret-token-123"
+    body_data = json.loads(req_body.decode("utf-8"))
     assert body_data["token"] == "test-secret-token-123"
     assert body_data["session_zid"] == "20260908220000"
 
     # 2. Subprocess fallback path (controller daemon offline)
-    def mock_urlopen_fail(req, timeout=0.5):
+    def mock_post_fail(port, path, req_body, headers, timeout=0.5):
         raise ConnectionRefusedError("Offline")
 
     popen_cmds = []
@@ -974,7 +970,7 @@ api_key = test-secret-token-123
         mock_proc = MagicMock()
         return mock_proc
 
-    monkeypatch.setattr("urllib.request.urlopen", mock_urlopen_fail)
+    monkeypatch.setattr(desk, "_post_controller_json", mock_post_fail)
     monkeypatch.setattr("subprocess.Popen", mock_popen)
 
     desk.run_progressive_worker_async(

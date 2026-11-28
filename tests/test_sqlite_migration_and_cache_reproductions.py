@@ -175,7 +175,7 @@ def test_in_place_backup_restore_runs_migrations_without_initialized_dbs_cache(t
     adapter2 = desk.SqliteStorageAdapter(resolved_paths=resolved_paths)
     with adapter2.db.get_connection(read_only=True) as conn:
         table_row = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='provider_runtime_state';"
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='provider_cooldowns';"
         ).fetchone()
         assert table_row is not None
 

@@ -231,6 +231,23 @@ def _canonical_coord_columns(headers: Optional[List[str]], role_fields: Optional
     return sent_col, tok_col
 
 
+def _parse_int_coord(raw: Any, default: int) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default
+    text = str(raw).strip()
+    return int(text) if text.isdigit() else default
+
+
+def _word_canonical_coord(word: Any, default_idx: int) -> Tuple[int, int, int]:
+    if not isinstance(word, dict):
+        return (0, default_idx, default_idx)
+    return (
+        _parse_int_coord(word.get("sentence_index"), 0),
+        _parse_int_coord(word.get("token_order"), default_idx),
+        default_idx,
+    )
+
+
 def canonical_sqlite_rows(
     restored_or_rows: Any,
     headers: Optional[List[str]] = None,
@@ -240,6 +257,11 @@ def canonical_sqlite_rows(
     if isinstance(restored_or_rows, dict):
         rows = restored_or_rows.get("data_rows", [])
         hdrs = headers if headers is not None else restored_or_rows.get("headers")
+        words = restored_or_rows.get("words")
+        if rows and isinstance(words, list) and len(words) == len(rows):
+            indexed = list(enumerate(rows))
+            indexed.sort(key=lambda pair: _word_canonical_coord(words[pair[0]], pair[0]))
+            return [row for _, row in indexed]
     else:
         rows = restored_or_rows or []
         hdrs = headers
@@ -2083,13 +2105,13 @@ def _migrate_config(config):
     config.set(SEC_PIPELINE, 'translation_fast_fail_timeout', str(val_fast_fail))
 
 
-def resolve_wordfill_config(config, resolved_paths=None):
+def resolve_wordfill_config(config, resolved_paths=None, target_language=None):
     """
     Parse and resolve wordfill configuration dictionary from config (ConfigParser or dict)
     and optional resolved_paths.
     Returns a dict with: enabled, scan_roots, scan_depth, scan_scope, scan_sort_order,
     scan_match_language, scan_max_files, target_quality, target_fallback, sqlite_db_path,
-    backend, storage_backend.
+    backend, storage_backend, target_language.
     """
     base_dir = Path('.')
     if isinstance(resolved_paths, dict) and 'base_dir' in resolved_paths and resolved_paths['base_dir']:
@@ -2101,6 +2123,13 @@ def resolve_wordfill_config(config, resolved_paths=None):
     elif config is not None and SEC_STORAGE in config:
         st = config[SEC_STORAGE]
         storage_backend = str(st.get('backend', 'tsv') if hasattr(st, 'get') else st.get('backend', 'tsv')).strip().lower()
+
+    resolved_target_lang = str(target_language).strip() if target_language else None
+    if not resolved_target_lang and config is not None:
+        if hasattr(config, 'get') and hasattr(config, 'has_section') and config.has_section(SEC_SETTINGS):
+            resolved_target_lang = config.get(SEC_SETTINGS, 'default_target_language', fallback='ru').strip() or None
+        elif isinstance(config, dict) and SEC_SETTINGS in config and isinstance(config[SEC_SETTINGS], dict):
+            resolved_target_lang = str(config[SEC_SETTINGS].get('default_target_language', 'ru')).strip() or None
 
     wordfill = {
         'enabled': False,
@@ -2115,6 +2144,7 @@ def resolve_wordfill_config(config, resolved_paths=None):
         'sqlite_db_path': None,
         'backend': storage_backend,
         'storage_backend': storage_backend,
+        'target_language': resolved_target_lang,
     }
 
     if config is None:
@@ -3710,18 +3740,6 @@ class SqliteStorageAdapter(StorageAdapter):
         mapping = load_anki_mapping(mapping_path) if mapping_path else None
         return get_role_fields(mapping, headers)
 
-    _INIT_CACHE_LOCK = threading.Lock()
-    _INITIALIZED_DBS: Set[Tuple[str, str, int, int]] = set()
-
-    def _sqlite_init_cache_key(self) -> Optional[Tuple[str, str, int, int]]:
-        try:
-            st = self.db.db_path.stat()
-            if st.st_size <= 0:
-                return None
-            return (str(self.db.db_path), str(self.db.migrations_dir), int(st.st_ino), int(st.st_ctime_ns))
-        except OSError:
-            return None
-
     def __init__(self, config=None, resolved_paths=None, db_path=None, read_only=False):
         self.config = config
         self.resolved_paths = resolved_paths or {}
@@ -3734,16 +3752,7 @@ class SqliteStorageAdapter(StorageAdapter):
             read_only=read_only,
         )
         if not read_only:
-            init_key = self._sqlite_init_cache_key()
-            with self._INIT_CACHE_LOCK:
-                already_init = init_key is not None and init_key in self._INITIALIZED_DBS
-            if not already_init:
-                self.db.run_migrations()
-                self._init_db()
-                fresh_key = self._sqlite_init_cache_key()
-                if fresh_key is not None:
-                    with self._INIT_CACHE_LOCK:
-                        self._INITIALIZED_DBS.add(fresh_key)
+            self.db.run_migrations()
         self._tsv_fallback = TsvStorageAdapter(config=config, resolved_paths=resolved_paths)
 
     def _read_shared_selection(self, session_zid, zid=None):
@@ -3753,59 +3762,6 @@ class SqliteStorageAdapter(StorageAdapter):
                 raise StructuredError(ErrorCode.NOT_FOUND, 'Session selection membership is unavailable')
             words = conn.execute('SELECT lemma, selected FROM words WHERE session_zid = ?', (session_zid,)).fetchall()
             return project_shared_selection(words)
-
-    def _init_db(self) -> None:
-        """
-        Ensures dedicated tables such as overview_selections exist and are migrated
-        to composite (session_zid, sentence_index, token_order) primary keys.
-        """
-        with self.db.get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                """
-                CREATE TABLE IF NOT EXISTS overview_selections (
-                    session_zid TEXT NOT NULL,
-                    sentence_index INTEGER NOT NULL DEFAULT 1,
-                    token_order INTEGER NOT NULL,
-                    selected INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (session_zid, sentence_index, token_order),
-                    FOREIGN KEY (session_zid) REFERENCES sessions(zid) ON DELETE CASCADE
-                );
-                """
-            )
-            cols = [row[1] for row in cursor.execute("PRAGMA table_info(overview_selections);").fetchall()]
-            if "sentence_index" not in cols:
-                cursor.execute(
-                    """
-                    CREATE TABLE overview_selections_new (
-                        session_zid TEXT NOT NULL,
-                        sentence_index INTEGER NOT NULL DEFAULT 1,
-                        token_order INTEGER NOT NULL,
-                        selected INTEGER NOT NULL DEFAULT 0,
-                        PRIMARY KEY (session_zid, sentence_index, token_order),
-                        FOREIGN KEY (session_zid) REFERENCES sessions(zid) ON DELETE CASCADE
-                    );
-                    """
-                )
-                cursor.execute(
-                    """
-                    INSERT OR IGNORE INTO overview_selections_new (session_zid, sentence_index, token_order, selected)
-                    SELECT o.session_zid,
-                           COALESCE(
-                               (SELECT MIN(w.sentence_index) FROM words w
-                                WHERE w.session_zid = o.session_zid AND w.token_order = o.token_order),
-                               1
-                           ),
-                           o.token_order,
-                           o.selected
-                    FROM overview_selections o;
-                    """
-                )
-                cursor.execute("DROP TABLE overview_selections;")
-                cursor.execute("ALTER TABLE overview_selections_new RENAME TO overview_selections;")
-            cursor.execute(
-                "CREATE INDEX IF NOT EXISTS idx_overview_selections_session ON overview_selections(session_zid);"
-            )
 
     @staticmethod
     def _cell_text(row: List[str], col_idx: Optional[int]) -> str:
@@ -4419,12 +4375,6 @@ class SqliteStorageAdapter(StorageAdapter):
                             w_dict["word_provenance"] = existing_w.get("word_provenance")
                 norm_words.append(w_dict)
 
-        if headers is not None:
-            hdr_norm = {str(h).strip().lower() for h in headers}
-            self.db.mark_session_token_order_header(
-                session_zid, "tokenorder" in hdr_norm or "token_order" in hdr_norm
-            )
-
         # If headers and data_rows are provided, normalize into sentences and words
         if headers is not None and data_rows is not None and not (sentences and words):
             from kardenwort_db import _normalize_sentence_text
@@ -4898,21 +4848,6 @@ class SqliteStorageAdapter(StorageAdapter):
                 ]
             else:
                 existing_h = {h.lower() for h in headers}
-                if db_words and "tokenorder" not in existing_h and "token_order" not in existing_h:
-                    saved_with_token_order = self.db.has_session_token_order_header(zid)
-                    global_ords = [w.get("token_order") for w in db_words]
-                    per_sent_counts: Dict[Any, int] = {}
-                    per_sent_expected = []
-                    for w in db_words:
-                        s_key = w.get("sentence_index")
-                        s_pos = per_sent_counts.get(s_key, 0)
-                        per_sent_expected.append(s_pos)
-                        per_sent_counts[s_key] = s_pos + 1
-                    sent_indices = sorted({w.get("sentence_index") for w in db_words if w.get("sentence_index") is not None})
-                    has_sparse_sents = bool(sent_indices) and sent_indices != list(range(1, len(sent_indices) + 1))
-                    if saved_with_token_order or has_sparse_sents or (global_ords != list(range(len(db_words))) and global_ords != per_sent_expected):
-                        headers.append("TokenOrder")
-                        existing_h.add("tokenorder")
                 if db_sentences or any(w.get("sentence_index") for w in db_words):
                     if "sentencesourceindex" not in existing_h:
                         headers.append("SentenceSourceIndex")
@@ -4976,10 +4911,7 @@ class SqliteStorageAdapter(StorageAdapter):
 
             overview_selected_coords: Set[Tuple[int, int]] = set()
             if include_overview_selections:
-                try:
-                    overview_selected_coords = self.get_overview_selection_coords(zid, zid=zid)
-                except Exception:
-                    overview_selected_coords = set()
+                overview_selected_coords = self.get_overview_selection_coords(zid, zid=zid)
 
                 for word in unique_db_words:
                     s_idx_w = word.get("sentence_index", 1)
@@ -5152,7 +5084,7 @@ class SqliteStorageAdapter(StorageAdapter):
             joiner = " " if is_single_para else "\n"
             sentence_translation = joiner.join(sentence_trans_parts)
 
-            return {
+            restored_payload = {
                 "session_zid": zid,
                 "slug": session.get("slug", ""),
                 "source_text": source_text,
@@ -5166,6 +5098,9 @@ class SqliteStorageAdapter(StorageAdapter):
                 "sentences": db_sentences,
                 "words": unique_db_words,
             }
+            if include_overview_selections:
+                restored_payload["overview_selections"] = set(overview_selected_coords)
+            return restored_payload
 
     def get_cached_session(
         self,
@@ -5549,14 +5484,11 @@ class SqliteStorageAdapter(StorageAdapter):
         """
         with self.db.get_connection(read_only=True, zid=zid) as conn:
             cursor = conn.cursor()
-            try:
-                cursor.execute(
-                    "SELECT token_order FROM overview_selections WHERE session_zid = ? AND selected = 1;",
-                    (session_zid,),
-                )
-                return {int(row[0]) for row in cursor.fetchall()}
-            except Exception:
-                return set()
+            cursor.execute(
+                "SELECT token_order FROM overview_selections WHERE session_zid = ? AND selected = 1;",
+                (session_zid,),
+            )
+            return {int(row[0]) for row in cursor.fetchall()}
 
     def get_overview_selection_coords(
         self,
@@ -5568,48 +5500,35 @@ class SqliteStorageAdapter(StorageAdapter):
         """
         with self.db.get_connection(read_only=True, zid=zid) as conn:
             cursor = conn.cursor()
-            try:
-                cols = [row[1] for row in cursor.execute("PRAGMA table_info(overview_selections);").fetchall()]
-                if "sentence_index" in cols:
-                    raw_coords = [
-                        (int(row[0]), int(row[1]))
-                        for row in cursor.execute(
-                            "SELECT sentence_index, token_order FROM overview_selections WHERE session_zid = ? AND selected = 1;",
-                            (session_zid,),
-                        ).fetchall()
-                    ]
-                else:
-                    raw_coords = [
-                        (1, int(row[0]))
-                        for row in cursor.execute(
-                            "SELECT token_order FROM overview_selections WHERE session_zid = ? AND selected = 1;",
-                            (session_zid,),
-                        ).fetchall()
-                    ]
-                if not raw_coords:
-                    return set()
-                word_coords = [
-                    (int(row[0]), int(row[1]))
-                    for row in cursor.execute(
-                        "SELECT sentence_index, token_order FROM words WHERE session_zid = ?;",
-                        (session_zid,),
-                    ).fetchall()
-                ]
-                word_coord_set = set(word_coords)
-                by_token: Dict[int, List[int]] = {}
-                for w_sent, w_tok in word_coords:
-                    by_token.setdefault(w_tok, []).append(w_sent)
-                resolved: Set[Tuple[int, int]] = set()
-                for s_idx, t_ord in raw_coords:
-                    if (s_idx, t_ord) in word_coord_set or s_idx != 1:
-                        resolved.add((s_idx, t_ord))
-                    elif len(by_token.get(t_ord, ())) == 1:
-                        resolved.add((by_token[t_ord][0], t_ord))
-                    else:
-                        resolved.add((s_idx, t_ord))
-                return resolved
-            except Exception:
+            raw_coords = [
+                (int(row[0]), int(row[1]))
+                for row in cursor.execute(
+                    "SELECT sentence_index, token_order FROM overview_selections WHERE session_zid = ? AND selected = 1;",
+                    (session_zid,),
+                ).fetchall()
+            ]
+            if not raw_coords:
                 return set()
+            word_coords = [
+                (int(row[0]), int(row[1]))
+                for row in cursor.execute(
+                    "SELECT sentence_index, token_order FROM words WHERE session_zid = ?;",
+                    (session_zid,),
+                ).fetchall()
+            ]
+            word_coord_set = set(word_coords)
+            by_token: Dict[int, List[int]] = {}
+            for w_sent, w_tok in word_coords:
+                by_token.setdefault(w_tok, []).append(w_sent)
+            resolved: Set[Tuple[int, int]] = set()
+            for s_idx, t_ord in raw_coords:
+                if (s_idx, t_ord) in word_coord_set or s_idx != 1:
+                    resolved.add((s_idx, t_ord))
+                elif len(by_token.get(t_ord, ())) == 1:
+                    resolved.add((by_token[t_ord][0], t_ord))
+                else:
+                    resolved.add((s_idx, t_ord))
+            return resolved
 
     def persist_word_deletion(self, session_zid, sentence_idx, token_order, deleted, restore=None, zid=None, _connection=None):
         """Delete exact word records or restore an acknowledged Undo snapshot."""
@@ -5842,56 +5761,10 @@ class SqliteStorageAdapter(StorageAdapter):
                 raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
 
         restored = self.restore_session(session_zid)
-        headers, data_rows = reword.restored_manifest_rows(restored)
+        headers = list(restored.get("headers") or [])
+        data_rows = [list(r) for r in (restored.get("data_rows") or [])]
         db_words = restored.get("words", [])
         session = restored.get("session", {})
-
-        if (
-            rendered_manifest is not None
-            and isinstance(rendered_manifest, (tuple, list))
-            and len(rendered_manifest) == 2
-        ):
-            r_headers, r_rows = rendered_manifest
-            if (
-                isinstance(r_headers, (list, tuple))
-                and isinstance(r_rows, (list, tuple))
-                and "TokenOrder" not in r_headers
-                and "token_order" not in r_headers
-                and db_words
-                and len(r_rows) == len(db_words)
-            ):
-                r_roles = self._role_fields(list(r_headers))
-                r_s_field = r_roles.get("sentence_index", "SentenceSourceIndex")
-                r_l_field = r_roles.get("lemma", "WordSource")
-                r_q_field = "Quotation" if "Quotation" in r_headers else r_l_field
-                if r_s_field in r_headers and r_l_field in r_headers:
-                    si_c = r_headers.index(r_s_field)
-                    l_c = r_headers.index(r_l_field)
-                    q_c = r_headers.index(r_q_field) if r_q_field in r_headers else l_c
-                    sig_to_tok: Dict[Tuple[str, str, str], List[str]] = {}
-                    for w_item in db_words:
-                        sig = (
-                            str(w_item.get("sentence_index", 1)).strip(),
-                            str(w_item.get("lemma") or "").strip().lower(),
-                            str(w_item.get("quotation") or w_item.get("lemma") or "").strip().lower(),
-                        )
-                        sig_to_tok.setdefault(sig, []).append(str(w_item.get("token_order", 0)))
-                    if all(len(v) == 1 for v in sig_to_tok.values()):
-                        enriched_rows = []
-                        ok_match = True
-                        for r_item in r_rows:
-                            sig = (
-                                str(r_item[si_c]).strip() if si_c < len(r_item) else "",
-                                str(r_item[l_c]).strip().lower() if l_c < len(r_item) else "",
-                                str(r_item[q_c]).strip().lower() if q_c < len(r_item) else "",
-                            )
-                            tok_list = sig_to_tok.get(sig)
-                            if not tok_list:
-                                ok_match = False
-                                break
-                            enriched_rows.append(list(r_item) + [tok_list[0]])
-                        if ok_match:
-                            rendered_manifest = (list(r_headers) + ["TokenOrder"], enriched_rows)
 
         resolved_explicit = None
         if (
@@ -5925,7 +5798,7 @@ class SqliteStorageAdapter(StorageAdapter):
                     and target_coordinates is None
                     and visual_indices is None
                     and token_orders is None
-                    and self._export_order_is_unambiguous(data_rows, headers, role_fields, eff_lang)
+                    and self._export_order_is_unambiguous(manifest_rows, manifest_headers, role_fields, eff_lang)
                 )
                 resolved_explicit = reword.resolve_export_selection(
                     manifest_rows,
@@ -9266,13 +9139,12 @@ def resolve_translations(text, text_mode, data_rows, col_index, col_sentence_des
     eff_mode = _effective_text_mode(text, text_mode)
     act_adapter = adapter or (get_storage_adapter(config, resolved_paths) if (config or resolved_paths) else None) or _DEFAULT_TSV_ADAPTER
 
-    content_to_absolute = {}
-    if eff_mode != 'single':
-        c_idx = 0
-        for a_idx, ln in enumerate(text.splitlines()):
-            if ln.strip():
-                content_to_absolute[c_idx] = a_idx
-                c_idx += 1
+    resolved_by_sent: Dict[int, Tuple[Any, int, str]] = {}
+    if isinstance(sentence_translations_raw, dict):
+        for raw_key, raw_int, s_idx, trans in _resolve_sentence_translation_indices(
+            text, text_mode, sentence_translations_raw, include_failures=True
+        ):
+            resolved_by_sent[s_idx] = (raw_key, raw_int, trans)
 
     padded_raw = sentence_translations_raw.get('PADDED') if isinstance(sentence_translations_raw, dict) else None
     for row in data_rows:
@@ -9283,20 +9155,24 @@ def resolve_translations(text, text_mode, data_rows, col_index, col_sentence_des
             except ValueError:
                 pass
 
-        abs_idx = content_line_idx if eff_mode == 'single' else content_to_absolute.get(content_line_idx, 0)
+        sent_entry = resolved_by_sent.get(content_line_idx + 1)
+        resolved_trans = sent_entry[2] if sent_entry is not None else ""
 
         if col_sentence_dest != -1:
             while len(row) <= col_sentence_dest:
                 row.append("")
-            row[col_sentence_dest] = sentence_translations_raw.get(abs_idx, "")
+            row[col_sentence_dest] = resolved_trans
 
         if col_sentence_dest2 != -1:
             while len(row) <= col_sentence_dest2:
                 row.append("")
-            if padded_raw and isinstance(padded_raw, dict):
-                row[col_sentence_dest2] = padded_raw.get(abs_idx, "")
+            if padded_raw and isinstance(padded_raw, dict) and sent_entry is not None:
+                raw_k, raw_i, _ = sent_entry
+                row[col_sentence_dest2] = padded_raw.get(raw_k, padded_raw.get(raw_i, ""))
+            elif padded_raw and isinstance(padded_raw, dict):
+                row[col_sentence_dest2] = ""
             else:
-                row[col_sentence_dest2] = sentence_translations_raw.get(abs_idx, "")
+                row[col_sentence_dest2] = resolved_trans
 
         if eff_mode == 'single' and col_text_dest != -1:
             while len(row) <= col_text_dest:
@@ -9756,14 +9632,16 @@ def _run_headless_intellifiller_impl(tsv_path, prompt_name, config, resolved_pat
                         break
 
                 mapping = None
-                try:
-                    mapping = load_anki_mapping(resolved_paths.get('anki_mapping_file'))
-                except Exception:
-                    pass
+                mapping_file = resolved_paths.get('anki_mapping_file') if isinstance(resolved_paths, dict) else None
+                if mapping_file and Path(mapping_file).exists():
+                    try:
+                        mapping = load_anki_mapping(mapping_file)
+                    except (OSError, configparser.Error, ValueError) as map_err:
+                        logger.warning(f"Failed loading anki mapping '{mapping_file}': {map_err}")
 
-                from kardenwort_enrichment import target_column, row_needs_enrichment
+                from kardenwort_enrichment import target_columns, row_needs_enrichment
                 role_fields = get_role_fields(mapping, headers) if mapping else {}
-                target_field = target_column(role_fields, prompt_name)
+                target_fields = target_columns(role_fields, prompt_name, headers)
                 col_token_order = headers.index("TokenOrder") if "TokenOrder" in headers else -1
 
                 selected_row_indices = {int(r) for r in selected_rows if str(r).isdigit()} if selected_rows is not None else None
@@ -9772,7 +9650,7 @@ def _run_headless_intellifiller_impl(tsv_path, prompt_name, config, resolved_pat
                 for i, row in enumerate(data_rows):
                     if selected_row_indices is not None and i not in selected_row_indices:
                         continue
-                    if not reprocess and not row_needs_enrichment(row, headers, target_field):
+                    if not reprocess and not row_needs_enrichment(row, headers, target_fields):
                         continue
                     target_indices.append(i)
 
@@ -9894,8 +9772,8 @@ def _run_headless_intellifiller_impl(tsv_path, prompt_name, config, resolved_pat
                 target_field = target_column(role_fields, prompt_name)
                 if target_field:
                     cmd.extend(["--target-field", target_field])
-            except Exception:
-                pass
+            except (KeyError, OSError, configparser.Error, ValueError) as map_err:
+                logger.warning(f"Skipping --target-field resolution for headless IntelliFiller CLI: {map_err}")
 
             timeout = config.getint(SEC_TIMEOUTS, 'intellifiller_timeout', fallback=120)
             logger.info(f"Running headless IntelliFiller command: {' '.join(cmd)}")
@@ -9918,8 +9796,8 @@ def _run_headless_intellifiller_impl(tsv_path, prompt_name, config, resolved_pat
                             if isinstance(data, dict) and data.get("status") == "error":
                                 parsed_err = data
                                 break
-                        except Exception:
-                            pass
+                        except json.JSONDecodeError:
+                            continue
 
                 if not parsed_err:
                     err_msg = res.stderr.strip() if res.stderr else f"Process exited with code {res.returncode}"
@@ -10027,6 +9905,19 @@ def require_progressive_endpoint(config, paths):
         raise ConnectionRefusedError('Legacy progressive caller has no explicit controller endpoint')
 
 
+def _post_controller_json(port: int, path: str, req_body: bytes, headers: Dict[str, str], timeout: float = 0.5) -> int:
+    """Send one JSON POST request to the local loopback controller daemon."""
+    import http.client
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("POST", path, body=req_body, headers=headers)
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status
+    finally:
+        conn.close()
+
+
 def run_progressive_worker_async(tsv_path, language, target_lang, prompt_name, lemmas_provider, word_translations_empty, skip_intellifiller=False, text_mode='single', zid=None, trace_id=None, resolved_paths=None, config=None):
     if not zid:
         import re
@@ -10049,7 +9940,7 @@ def run_progressive_worker_async(tsv_path, language, target_lang, prompt_name, l
             elif hasattr(cfg, 'get'):
                 try:
                     port = int(cfg.get('server', 'controller_port', fallback=cfg.get('server', 'port', fallback=18335)))
-                except Exception:
+                except (ValueError, TypeError):
                     port = 18335
             elif isinstance(cfg, dict):
                 port = int(cfg.get('server.controller_port', cfg.get('server.port', cfg.get('controller_port', cfg.get('port', 18335)))))
@@ -10060,8 +9951,6 @@ def run_progressive_worker_async(tsv_path, language, target_lang, prompt_name, l
                 api_key = cfg.get('server.api_key', cfg.get('server.token', cfg.get('api_key', cfg.get('token', ''))))
 
         require_progressive_endpoint(cfg, resolved_paths)
-        import http.client
-        import urllib.request
         import json
         req_body = json.dumps({
             "session_zid": zid,
@@ -10080,30 +9969,11 @@ def run_progressive_worker_async(tsv_path, language, target_lang, prompt_name, l
         if api_key:
             headers["X-API-Token"] = api_key
 
-        if getattr(urllib.request.urlopen, "__module__", "") == "urllib.request":
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
-            try:
-                conn.request("POST", "/session/progressive/enqueue", body=req_body, headers=headers)
-                resp = conn.getresponse()
-                resp.read()
-                if resp.status == 200:
-                    logger.info(f"Progressive translation task successfully enqueued in controller daemon for {zid}")
-                    return True
-                raise RuntimeError(f"Controller progressive enqueue returned HTTP {resp.status}")
-            finally:
-                conn.close()
-        else:
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/session/progressive/enqueue",
-                data=req_body,
-                headers=headers,
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=0.5) as resp:
-                if resp.status == 200:
-                    logger.info(f"Progressive translation task successfully enqueued in controller daemon for {zid}")
-                    return True
-                raise RuntimeError(f"Controller progressive enqueue returned HTTP {resp.status}")
+        status = _post_controller_json(port, "/session/progressive/enqueue", req_body, headers, timeout=0.5)
+        if status == 200:
+            logger.info(f"Progressive translation task successfully enqueued in controller daemon for {zid}")
+            return True
+        raise RuntimeError(f"Controller progressive enqueue returned HTTP {status}")
     except Exception as e:
         if sqlite_provider_database(config, resolved_paths) is not None:
             raise StructuredError(ErrorCode.DESK_FAILED, 'Controller progressive enqueue failed') from e
@@ -12004,14 +11874,14 @@ def tag_server_compound_tokens(source_tokens: List[Dict[str, Any]]) -> None:
 
 def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths, zoom_level="100", theme="dark", tsv_path=None, split_gap_limit=60, wordfill_cfg=None, seq_num=None, trace_id=None, spawn_children=True, return_children=False, mismatch_info=None, api_token="", server_enabled=False, read_only=False, preloaded_bundle=None, read_only_preview=False, preview_project_id=None, fingerprint=""):
     is_mismatch = bool(mismatch_info and mismatch_info.get("is_mismatch"))
+    target_lang = config.get(SEC_SETTINGS, 'default_target_language', fallback='ru') if config else 'ru'
     if wordfill_cfg is None and config is not None:
-        wordfill_cfg = resolve_wordfill_config(config, resolved_paths)
+        wordfill_cfg = resolve_wordfill_config(config, resolved_paths, target_language=target_lang)
     normalize_brackets = config.getboolean(SEC_SETTINGS, 'normalize_bracket_spacing', fallback=True) if config else True
     if text:
         text = text.replace('\u200b', '').replace('\u200c', '').replace('\u200d', '').replace('\ufeff', '')
         if normalize_brackets:
             text = normalize_bracket_spacing(text)
-    target_lang = config.get(SEC_SETTINGS, 'default_target_language', fallback='ru')
 
     run_text = config.get(SEC_TRIGGERS, 'run_text_translation', fallback='auto')
 
@@ -12091,8 +11961,8 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
                             children_tsv_paths.sort(key=lambda p: p.name)
                     except (ValueError, TypeError):
                         pass
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.debug(f"Skipping sibling TSV discovery due to filesystem error: {exc}")
 
     sbc = SentenceBoundaryConfig.from_config(config)
 
@@ -12375,8 +12245,8 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
                 if marker.suffix in ['.base_translation_done', '.enrichment_done', '.the_cut_done']:
                     try:
                         marker.unlink()
-                    except Exception:
-                        pass
+                    except OSError as exc:
+                        logger.debug(f"Could not remove stale marker '{marker}': {exc}")
 
         if not is_sqlite:
             results_dir.mkdir(parents=True, exist_ok=True)
@@ -12530,28 +12400,21 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
         if not is_sqlite:
             try:
                 _touch_compatibility_marker(master_tsv_path, '.the_cut_done', config)
-            except Exception:
-                pass
+            except OSError as exc:
+                logger.debug(f"Failed touching compatibility marker for '{master_tsv_path}': {exc}")
 
         if parent_mode == 'stub':
             if not is_sqlite:
-                try:
-                    if master_tsv_path.exists():
-                        master_tsv_path.unlink()
-                except Exception:
-                    pass
-                try:
-                    master_txt_path = results_dir / f"{zid}-{master_slug}.{language}.txt"
-                    if master_txt_path.exists():
-                        master_txt_path.unlink()
-                except Exception:
-                    pass
-                try:
-                    master_trans_path = results_dir / f"{zid}-{master_slug}.{target_lang}.txt"
-                    if master_trans_path.exists():
-                        master_trans_path.unlink()
-                except Exception:
-                    pass
+                for stub_file in (
+                    master_tsv_path,
+                    results_dir / f"{zid}-{master_slug}.{language}.txt",
+                    results_dir / f"{zid}-{master_slug}.{target_lang}.txt",
+                ):
+                    try:
+                        if stub_file.exists():
+                            stub_file.unlink()
+                    except OSError as exc:
+                        logger.debug(f"Failed removing stub artifact '{stub_file}': {exc}")
             _remove_compatibility_updates(master_tsv_path, config)
             try:
                 storage_adapter = get_storage_adapter(config, resolved_paths)
@@ -12661,8 +12524,13 @@ html, body {{
         working_tsv_path = str(preloaded_bundle.get("session_zid") or zid) if is_sqlite else (Path(tsv_path) if tsv_path else results_dir / f"{zid}-{slug}.{language}.tsv")
         mapping = load_anki_mapping(resolved_paths['anki_mapping_file']) if (resolved_paths and 'anki_mapping_file' in resolved_paths and Path(resolved_paths['anki_mapping_file']).exists()) else {}
         comments = list(preloaded_bundle.get("comments") or [])
-        headers = list(preloaded_bundle.get("headers") or [])
-        data_rows = [list(r) for r in (preloaded_bundle.get("data_rows") or [])]
+        if preloaded_bundle.get("words") and preloaded_bundle.get("headers") and preloaded_bundle.get("data_rows"):
+            m_headers, m_rows = reword.restored_manifest_rows(preloaded_bundle)
+            headers = list(m_headers)
+            data_rows = [list(r) for r in m_rows]
+        else:
+            headers = list(preloaded_bundle.get("headers") or [])
+            data_rows = [list(r) for r in (preloaded_bundle.get("data_rows") or [])]
         if not headers:
             headers = ["WordSource", "WordDestination", "WordSourceInflectedForm", "WordSourceIPA", "WordSourceMorphologyAI", "DeskSelected"]
     elif (tsv_path and (Path(tsv_path).exists() or is_sqlite)) or (is_sqlite and session_exists_in_storage):
@@ -12701,8 +12569,9 @@ html, body {{
                         text = restored_meta["source_text"]
                         eff_mode = _effective_text_mode(text, text_mode)
                         break
-                except Exception:
-                    pass
+                except StructuredError as exc:
+                    if exc.error_code != ErrorCode.NOT_FOUND:
+                        logger.warning(f"Failed restoring source text metadata for '{candidate_zid}': {exc}")
 
     llm_filled = is_tsv_llm_filled(headers, data_rows, mapping)
 
@@ -12771,12 +12640,9 @@ html, body {{
     if isinstance(preloaded_bundle, dict) and preloaded_bundle.get("words"):
         from kardenwort_db import sanitize_extra_fields as _san_ef
         for w in preloaded_bundle["words"]:
-            try:
-                _occ = _san_ef(w.get("extra_fields")).get("occurrence_data")
-                if isinstance(_occ, dict) and len(_occ) > 0:
-                    row_occurrences[(str(w['sentence_index']), str(w['token_order']))] = sanitize_occurrence_translations(_occ)
-            except Exception:
-                pass
+            _occ = _san_ef(w.get("extra_fields")).get("occurrence_data")
+            if isinstance(_occ, dict) and len(_occ) > 0:
+                row_occurrences[(str(w['sentence_index']), str(w['token_order']))] = sanitize_occurrence_translations(_occ)
             w_prov = w.get("word_provenance")
             has_valid_dest = not is_unfinished_translation(w.get('word_destination'))
             if w_prov or has_valid_dest:
@@ -12790,30 +12656,24 @@ html, body {{
         tsv_zid = extract_zid(working_tsv_path)
         for candidate_zid in [tsv_zid, zid]:
             if candidate_zid and str(candidate_zid).strip() and str(candidate_zid).strip() != "00000000000000":
-                try:
-                    db_words = storage_adapter.db.get_words_by_session(str(candidate_zid).strip())
-                    if db_words:
-                        from kardenwort_db import sanitize_extra_fields as _san_ef
-                        for w in db_words:
-                            try:
-                                _occ = _san_ef(w.get("extra_fields")).get("occurrence_data")
-                                if isinstance(_occ, dict) and len(_occ) > 0:
-                                    row_occurrences[(str(w['sentence_index']), str(w['token_order']))] = sanitize_occurrence_translations(_occ)
-                            except Exception:
-                                pass
-                            w_prov = w.get("word_provenance")
-                            has_valid_dest = not is_unfinished_translation(w.get('word_destination'))
-                            if w_prov or has_valid_dest:
-                                occurrence_provenances[(str(w['sentence_index']), str(w['token_order']))] = w_prov or 'cached:sqlite'
-                            if w_prov:
-                                t_ord = str(w.get("token_order", ""))
-                                row_provenances[t_ord] = w_prov
-                                if t_ord.isdigit():
-                                    row_provenances[int(t_ord)] = w_prov
-                        if row_provenances or occurrence_provenances:
-                            break
-                except Exception:
-                    pass
+                db_words = storage_adapter.db.get_words_by_session(str(candidate_zid).strip())
+                if db_words:
+                    from kardenwort_db import sanitize_extra_fields as _san_ef
+                    for w in db_words:
+                        _occ = _san_ef(w.get("extra_fields")).get("occurrence_data")
+                        if isinstance(_occ, dict) and len(_occ) > 0:
+                            row_occurrences[(str(w['sentence_index']), str(w['token_order']))] = sanitize_occurrence_translations(_occ)
+                        w_prov = w.get("word_provenance")
+                        has_valid_dest = not is_unfinished_translation(w.get('word_destination'))
+                        if w_prov or has_valid_dest:
+                            occurrence_provenances[(str(w['sentence_index']), str(w['token_order']))] = w_prov or 'cached:sqlite'
+                        if w_prov:
+                            t_ord = str(w.get("token_order", ""))
+                            row_provenances[t_ord] = w_prov
+                            if t_ord.isdigit():
+                                row_provenances[int(t_ord)] = w_prov
+                    if row_provenances or occurrence_provenances:
+                        break
 
         # Fallback: rows that have a valid translation but no stored word_provenance (pre-provenance-column sessions).
         # Only fills in what is missing; does not overwrite explicitly stored provenance.
@@ -12912,8 +12772,8 @@ html, body {{
                     if '"stage": "finished"' in f.read():
                         is_progressive = False
                         break
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.debug(f"Could not inspect progressive updates directory '{updates_dir}': {exc}")
     auto_inject_updates = config.getboolean(SEC_RENDERING, 'auto_inject_updates', fallback=True)
     hover_highlight_enabled = config.getboolean(SEC_RENDERING, 'hover_highlight', fallback=True)
     hover_highlight_bookmarks = config.getint(SEC_RENDERING, 'hover_highlight_bookmarks', fallback=3)
@@ -12972,15 +12832,15 @@ html, body {{
     if col_lemma != -1 and col_word_dest != -1:
         for row in data_rows:
             if len(row) > col_lemma and row[col_lemma].strip():
-                need_dest = len(row) <= col_word_dest or not row[col_word_dest].strip()
-                need_ipa = base_provider == 'intellifiller' and col_ipa != -1 and (len(row) <= col_ipa or not row[col_ipa].strip())
-                need_morph = base_provider == 'intellifiller' and col_morph != -1 and (len(row) <= col_morph or not row[col_morph].strip())
+                need_dest = is_field_empty(row, col_word_dest)
+                need_ipa = base_provider == 'intellifiller' and col_ipa != -1 and is_field_empty(row, col_ipa)
+                need_morph = base_provider == 'intellifiller' and col_morph != -1 and is_field_empty(row, col_morph)
                 if need_dest or need_ipa or need_morph:
                     has_untranslated_lemmas = True
                     break
     elif col_word_dest != -1:
         # Fallback if col_lemma is not defined but we have word_dest
-        if not all(len(row) > col_word_dest and row[col_word_dest].strip() for row in data_rows if any(row)):
+        if any(is_field_empty(row, col_word_dest) for row in data_rows if any(row)):
             has_untranslated_lemmas = True
 
     # Text and lemma triggers independently govern their synchronous work.
@@ -13103,7 +12963,7 @@ html, body {{
                 lemmas_to_translate = []
                 for row in data_rows:
                     if col_lemma != -1 and len(row) > col_lemma and row[col_lemma].strip():
-                        if col_word_dest == -1 or len(row) <= col_word_dest or not row[col_word_dest].strip():
+                        if col_word_dest == -1 or is_field_empty(row, col_word_dest):
                             lemmas_to_translate.append(row[col_lemma].strip())
                 lemmas_to_translate = list(set(lemmas_to_translate))
 
@@ -13174,22 +13034,19 @@ html, body {{
         tsv_zid = extract_zid(working_tsv_path)
         for candidate_zid in [tsv_zid, zid]:
             if candidate_zid and str(candidate_zid).strip() and str(candidate_zid).strip() != "00000000000000":
-                try:
-                    db_sents = storage_adapter.db.get_sentences_by_session(str(candidate_zid).strip())
-                    if db_sents:
-                        for s in db_sents:
-                            s_idx = s.get("sentence_index", 1) - 1
-                            s_dest = s.get("sentence_destination")
-                            if s_dest and str(s_dest).strip() and not is_stored_translation_failure(str(s_dest)):
-                                extracted_translations[s_idx] = str(s_dest).strip()
-                                s_prov = s.get("text_provenance")
-                                if s_prov and str(s_prov).strip():
-                                    extracted_provenances[s_idx] = str(s_prov).strip()
-                            elif str(s.get("sentence_source", "")).strip().startswith("#") and (s_idx not in extracted_translations or not extracted_translations[s_idx]):
-                                extracted_translations[s_idx] = str(s.get("sentence_source", "")).strip()
-                        break
-                except Exception:
-                    pass
+                db_sents = storage_adapter.db.get_sentences_by_session(str(candidate_zid).strip())
+                if db_sents:
+                    for s in db_sents:
+                        s_idx = s.get("sentence_index", 1) - 1
+                        s_dest = s.get("sentence_destination")
+                        if s_dest and str(s_dest).strip() and not is_stored_translation_failure(str(s_dest)):
+                            extracted_translations[s_idx] = str(s_dest).strip()
+                            s_prov = s.get("text_provenance")
+                            if s_prov and str(s_prov).strip():
+                                extracted_provenances[s_idx] = str(s_prov).strip()
+                        elif str(s.get("sentence_source", "")).strip().startswith("#") and (s_idx not in extracted_translations or not extracted_translations[s_idx]):
+                            extracted_translations[s_idx] = str(s.get("sentence_source", "")).strip()
+                    break
 
 
     sentence_translations = {}
@@ -13372,14 +13229,11 @@ html, body {{
                 logger.error(f"Error loading rows in UI thread: {e}")
 
         if not is_sqlite:
-            try:
-                _touch_compatibility_marker(working_tsv_path, '.base_translation_done', config)
-            except Exception:
-                pass
-            try:
-                _touch_compatibility_marker(working_tsv_path, '.enrichment_done', config)
-            except Exception:
-                pass
+            for suffix in ('.base_translation_done', '.enrichment_done'):
+                try:
+                    _touch_compatibility_marker(working_tsv_path, suffix, config)
+                except OSError as exc:
+                    logger.debug(f"Failed touching compatibility marker '{suffix}' for '{working_tsv_path}': {exc}")
 
     token_cfg = RuntimeTokenConfig.from_config(config)
     apo_set = set(c.strip() for c in token_cfg.apostrophe_chars.split(',') if c.strip())
@@ -13564,13 +13418,10 @@ html, body {{
         if col_token_order != -1 and len(row) > col_token_order:
             t_ord_val = str(row[col_token_order]).strip()
             if '+' in t_ord_val:
-                try:
-                    parsed_indices = {int(p.strip()) for p in t_ord_val.split('+') if p.strip().isdigit()}
-                    if parsed_indices:
-                        row_anchored_pos.update(parsed_indices)
-                        row_anchor_occurrences.append(tuple(sorted(parsed_indices)))
-                except Exception:
-                    pass
+                parsed_indices = {int(p.strip()) for p in t_ord_val.split('+') if p.strip().isdigit()}
+                if parsed_indices:
+                    row_anchored_pos.update(parsed_indices)
+                    row_anchor_occurrences.append(tuple(sorted(parsed_indices)))
 
         if not row_anchored_pos:
             for form in forms:
@@ -13888,13 +13739,10 @@ html, body {{
         sent_idx_val = row[col_index] if col_index != -1 and len(row) > col_index and row[col_index].strip().isdigit() else "1"
 
         row_sentence = row[col_sentence_source] if col_sentence_source != -1 and len(row) > col_sentence_source and row[col_sentence_source].strip() else ""
-        if not row_sentence:
-            try:
-                s_num = int(sent_idx_val)
-                if 1 <= s_num <= len(source_sentences):
-                    row_sentence = source_sentences[s_num - 1]
-            except Exception:
-                pass
+        if not row_sentence and str(sent_idx_val).isdigit():
+            s_num = int(sent_idx_val)
+            if 1 <= s_num <= len(source_sentences):
+                row_sentence = source_sentences[s_num - 1]
         if not row_sentence:
             row_sentence = text
 
@@ -14971,6 +14819,103 @@ class LookupResultTuple(tuple):
         return inst
 
 
+def _is_sentence_index_key(key: Any) -> bool:
+    if key in ('FULL_TEXT', 'PADDED') or isinstance(key, bool):
+        return False
+    if isinstance(key, int):
+        return True
+    s = str(key)
+    return s.isascii() and s.isdigit()
+
+
+def _extract_sentence_translation_entries(
+    sentence_translations_raw: Dict[Any, Any],
+    include_failures: bool,
+) -> Tuple[List[Tuple[Any, int, str]], Set[int]]:
+    raw_entries: List[Tuple[Any, int, str]] = []
+    blank_keys: Set[int] = set()
+    for s_idx_raw, trans in sentence_translations_raw.items():
+        if not _is_sentence_index_key(s_idx_raw) or not isinstance(trans, str):
+            continue
+        raw_int = int(s_idx_raw)
+        if not trans.strip():
+            blank_keys.add(raw_int)
+        elif include_failures or not is_stored_translation_failure(trans):
+            raw_entries.append((s_idx_raw, raw_int, trans))
+    return raw_entries, blank_keys
+
+
+def _blank_line_sentence_map(text: str) -> Tuple[List[str], Dict[int, int], bool]:
+    lines = (text or '').splitlines()
+    abs_to_compact: Dict[int, int] = {}
+    has_blank_lines = False
+    for a_idx, ln in enumerate(lines):
+        if ln.strip():
+            abs_to_compact[a_idx] = len(abs_to_compact) + 1
+        else:
+            has_blank_lines = True
+    return lines, abs_to_compact, has_blank_lines
+
+
+def _blank_keys_confirm_absolute(lines: List[str], blank_keys: Set[int]) -> bool:
+    if not blank_keys:
+        return False
+    return all(0 <= b < len(lines) and not lines[b].strip() for b in blank_keys)
+
+
+def _use_absolute_blank_line_space(
+    raw_ints: List[int],
+    abs_to_compact: Dict[int, int],
+    lines: List[str],
+    blank_keys: Set[int],
+) -> bool:
+    compact_set = set(range(len(abs_to_compact)))
+    raw_set = set(raw_ints)
+    all_abs = raw_set.issubset(abs_to_compact)
+    all_compact = raw_set.issubset(compact_set)
+    if all_abs != all_compact:
+        return all_abs
+    if not all_abs:
+        raise ValueError(f"Mixed or invalid blank-line sentence index space for keys {sorted(raw_ints)}")
+    if not any(abs_to_compact[k] != k + 1 for k in raw_ints):
+        return False
+    if _blank_keys_confirm_absolute(lines, blank_keys):
+        return True
+    raise ValueError(f"Ambiguous blank-line sentence index space for keys {sorted(raw_ints)}")
+
+
+def _remap_sentence_entries(
+    raw_entries: List[Tuple[Any, int, str]],
+    abs_to_compact: Optional[Dict[int, int]] = None,
+) -> List[Tuple[Any, int, int, str]]:
+    if abs_to_compact is None:
+        return [(raw_key, raw_int, raw_int + 1, trans) for raw_key, raw_int, trans in raw_entries]
+    return [(raw_key, raw_int, abs_to_compact[raw_int], trans) for raw_key, raw_int, trans in raw_entries]
+
+
+def _resolve_sentence_translation_indices(
+    text: str,
+    text_mode: str,
+    sentence_translations_raw: Dict[Any, Any],
+    *,
+    include_failures: bool = False,
+) -> List[Tuple[Any, int, int, str]]:
+    """Map raw 0-based sentence translation keys to authoritative 1-based SQLite sentence indices without silent collisions."""
+    if not isinstance(sentence_translations_raw, dict):
+        return []
+    raw_entries, blank_keys = _extract_sentence_translation_entries(sentence_translations_raw, include_failures)
+    if not raw_entries:
+        return []
+    if _effective_text_mode(text, text_mode) == 'single':
+        return _remap_sentence_entries(raw_entries)
+    lines, abs_to_compact, has_blank_lines = _blank_line_sentence_map(text)
+    if not has_blank_lines:
+        return _remap_sentence_entries(raw_entries)
+    raw_ints = [raw_int for _, raw_int, _ in raw_entries]
+    use_abs = _use_absolute_blank_line_space(raw_ints, abs_to_compact, lines, blank_keys)
+    return _remap_sentence_entries(raw_entries, abs_to_compact if use_abs else None)
+
+
 def run_lookup_flow(
     text, language, target_lang, fmt, config, resolved_paths, goldendict, zid,
     text_mode='single', wordfill_cfg=None, sentence_match_strategy=None,
@@ -14978,7 +14923,7 @@ def run_lookup_flow(
 ):
     """@deprecated GoldenDict lookup flow is deprecated and frozen in maintenance-only mode."""
     if wordfill_cfg is None and config is not None:
-        wordfill_cfg = resolve_wordfill_config(config, resolved_paths)
+        wordfill_cfg = resolve_wordfill_config(config, resolved_paths, target_language=target_lang)
     if text: text = text.replace('\u200b', '').replace('\u200c', '').replace('\u200d', '').replace('\ufeff', '')
     import hashlib
     import time
@@ -15097,8 +15042,11 @@ def run_lookup_flow(
                         if lemma_val:
                             seen_lemmas.setdefault(lemma_val, []).append(i)
                 # Query and apply per unique lemma
+                effective_lookup_wf_cfg = dict(wordfill_cfg)
+                if target_lang:
+                    effective_lookup_wf_cfg['target_language'] = target_lang
                 for lemma_val, row_indices in seen_lemmas.items():
-                    match = find_wordfill_match(lemma_val, language, wordfill_cfg, exclude_path=working_tsv_path)
+                    match = find_wordfill_match(lemma_val, language, effective_lookup_wf_cfg, exclude_path=working_tsv_path)
                     if match:
                         lemma_rows = [data_rows[i] for i in row_indices]
                         apply_wordfill_to_rows(lemma_rows, headers, match)
@@ -15123,19 +15071,15 @@ def run_lookup_flow(
     is_sqlite = (getattr(storage_adapter, 'backend_name', '') == 'sqlite')
     if is_sqlite and isinstance(sentence_translations, dict):
         sent_prov = getattr(sentence_translations, 'provenance', None)
-        for s_idx_raw, trans in sentence_translations.items():
-            if s_idx_raw in ('FULL_TEXT', 'PADDED') or not (isinstance(s_idx_raw, int) or (str(s_idx_raw).isascii() and str(s_idx_raw).isdigit())):
-                continue
-            if trans and isinstance(trans, str) and not is_stored_translation_failure(trans):
-                s_idx = int(s_idx_raw) + 1
-                updated = storage_adapter.update_sentence_translation(
-                    zid, s_idx, trans, zid=zid, provenance=sent_prov
+        for _s_idx_raw, _raw_int, s_idx, trans in _resolve_sentence_translation_indices(text, text_mode, sentence_translations):
+            updated = storage_adapter.update_sentence_translation(
+                zid, s_idx, trans, zid=zid, provenance=sent_prov
+            )
+            if updated is False:
+                raise StructuredError(
+                    ErrorCode.DESK_FAILED,
+                    f"Failed to persist sentence {s_idx} translation for session '{zid}'",
                 )
-                if updated is False:
-                    raise StructuredError(
-                        ErrorCode.DESK_FAILED,
-                        f"Failed to persist sentence {s_idx} translation for session '{zid}'",
-                    )
 
     if not is_sqlite:
         save_translation_text = config.getboolean(SEC_SETTINGS, 'save_translation_text', fallback=False)
@@ -15150,7 +15094,7 @@ def run_lookup_flow(
         lemmas_to_translate = []
         for row in data_rows:
             if len(row) > col_lemma and row[col_lemma].strip():
-                if len(row) <= col_word_dest or not row[col_word_dest].strip():
+                if is_field_empty(row, col_word_dest):
                     lemmas_to_translate.append(row[col_lemma].strip())
 
         if lemmas_to_translate:
@@ -15160,7 +15104,7 @@ def run_lookup_flow(
             for row in data_rows:
                 if len(row) > col_lemma and row[col_lemma].strip():
                     lemma = row[col_lemma].strip()
-                    if len(row) <= col_word_dest or not row[col_word_dest].strip():
+                    if is_field_empty(row, col_word_dest):
                         trans = translations.get(lemma, "")
                         while len(row) <= col_word_dest:
                             row.append("")
@@ -16828,7 +16772,7 @@ def apply_wordfill_to_rows(data_rows, headers, match_row_dict):
             # Extend row if needed
             while len(row) <= col_idx:
                 row.append('')
-            if not row[col_idx].strip():
+            if is_unfinished_translation(row[col_idx]):
                 row[col_idx] = fill_value
 
 
@@ -16857,7 +16801,7 @@ def core_lookup(
         if wordfill_cfg is None:
             wordfill_cfg = c_tuple[3]
     elif wordfill_cfg is None:
-        wordfill_cfg = resolve_wordfill_config(config, resolved_paths)
+        wordfill_cfg = resolve_wordfill_config(config, resolved_paths, target_language=target_lang)
 
     if storage:
         resolved_paths = dict(resolved_paths)
@@ -17900,7 +17844,7 @@ def cmd_reprocess_worker(args):
                 if 0 <= row_id < len(data_rows):
                     original_lemmas[row_id] = data_rows[row_id][col_lemma]
 
-        wordfill_cfg = resolve_wordfill_config(config, resolved_paths)
+        wordfill_cfg = resolve_wordfill_config(config, resolved_paths, target_language=target_lang)
         if wordfill_cfg and wordfill_cfg.get('enabled', False) and col_lemma != -1:
             target_quality = wordfill_cfg.get('target_quality', 'any')
             target_quality_tier = {'any': 0, 'partial': 1, 'full': 2}.get(target_quality, 0)
@@ -18635,8 +18579,9 @@ def _apply_cli_wordfill_entries(data_rows, headers, matched_entries, col_token_o
 
 def _run_cli_progressive_wordfill(tsv_path, config, resolved_paths, storage_adapter, zid, is_sqlite,
                                   data_rows, headers, role_fields, occurrence_keys, col_lemma,
-                                  col_word_dest, col_token_order, lang, row_provenances, occurrence_provenances):
-    wordfill_cfg = resolve_wordfill_config(config, resolved_paths)
+                                  col_word_dest, col_token_order, lang, row_provenances, occurrence_provenances,
+                                  target_lang=None):
+    wordfill_cfg = resolve_wordfill_config(config, resolved_paths, target_language=target_lang)
     if not (wordfill_cfg and wordfill_cfg.get('enabled', False)):
         return
     matched_entries, sqlite_updates = _plan_cli_wordfill_matches(
@@ -18690,14 +18635,15 @@ def _plan_cli_lemma_chunk_updates(data_rows, col_lemma, col_word_dest, eligible_
         if lemma_val not in lemma_translations:
             continue
         trans_val = lemma_translations[lemma_val]
+        item_prov = getattr(trans_val, 'provenance', None) or fast_prov
         key = occurrence_keys[row_idx]
         patches.append((row_idx, trans_val, key))
         sqlite_updates.append({
             "sentence_index": key[0],
             "token_order": key[1],
             "updates": {
-                "word_destination": trans_val,
-                "word_provenance": fast_prov,
+                "word_destination": str(trans_val),
+                "word_provenance": item_prov,
             },
         })
     return patches, sqlite_updates
@@ -18706,8 +18652,9 @@ def _plan_cli_lemma_chunk_updates(data_rows, col_lemma, col_word_dest, eligible_
 def _apply_cli_lemma_chunk_patches(data_rows, col_word_dest, patches, fast_prov,
                                    row_provenances, occurrence_provenances, occurrence_keys):
     for row_idx, trans_val, key in patches:
-        _set_cli_row_cell(data_rows[row_idx], col_word_dest, trans_val)
-        occurrence_provenances[(str(key[0]), str(key[1]))] = fast_prov
+        item_prov = getattr(trans_val, 'provenance', None) or fast_prov
+        _set_cli_row_cell(data_rows[row_idx], col_word_dest, str(trans_val))
+        occurrence_provenances[(str(key[0]), str(key[1]))] = item_prov
     _sync_cli_row_provenances(row_provenances, occurrence_keys, occurrence_provenances)
 
 def _progressive_worker_stage_translation(tsv_path, args, config, resolved_paths, data_rows, headers, role_fields, row_provenances=None):
@@ -18793,41 +18740,26 @@ def _progressive_worker_stage_translation_impl(tsv_path, args, config, resolved_
                     active_text_prov = getattr(sentence_translations_raw, 'provenance', f"live:{main_text_provider}")
 
                     # Update sentences table directly in SQLite mode — never swallow persistence errors
-                    eff_text_mode = _effective_text_mode(text, getattr(args, 'text_mode', 'single'))
-                    abs_to_compact_sent = {}
-                    has_blank_lines = False
-                    if eff_text_mode != 'single':
-                        c_sent = 0
-                        for a_idx, ln in enumerate(text.splitlines()):
-                            if ln.strip():
-                                abs_to_compact_sent[a_idx] = c_sent + 1
-                                c_sent += 1
-                            else:
-                                has_blank_lines = True
-
                     updated_sentence_count = 0
                     if is_sqlite and isinstance(sentence_translations_raw, dict):
                         padded_dict = sentence_translations_raw.get('PADDED') or {}
-                        for s_idx_raw, trans in sentence_translations_raw.items():
-                            if s_idx_raw in ('FULL_TEXT', 'PADDED') or isinstance(s_idx_raw, bool) or not (isinstance(s_idx_raw, int) or (str(s_idx_raw).isascii() and str(s_idx_raw).isdigit())):
-                                continue
-                            if trans and isinstance(trans, str) and not is_stored_translation_failure(trans):
-                                raw_int = int(s_idx_raw)
-                                s_idx = abs_to_compact_sent.get(raw_int, raw_int + 1) if (eff_text_mode != 'single' and has_blank_lines) else (raw_int + 1)
-                                ok_sent = storage_adapter.update_sentence_translation(
-                                    zid, s_idx, trans, target_field="sentence_destination", zid=zid, provenance=active_text_prov
-                                )
-                                if ok_sent is False:
-                                    raise RuntimeError(f"Sentence {s_idx} (sentence_destination) was not updated in SQLite")
-                                updated_sentence_count += 1
-                                if padded_dict:
-                                    padded_trans = padded_dict.get(s_idx_raw) or padded_dict.get(raw_int)
-                                    if padded_trans and isinstance(padded_trans, str) and not is_stored_translation_failure(padded_trans):
-                                        ok_pad = storage_adapter.update_sentence_translation(
-                                            zid, s_idx, padded_trans, target_field="sentence_destination2", zid=zid, provenance=active_text_prov
-                                        )
-                                        if ok_pad is False:
-                                            raise RuntimeError(f"Sentence {s_idx} (sentence_destination2) was not updated in SQLite")
+                        for s_idx_raw, raw_int, s_idx, trans in _resolve_sentence_translation_indices(
+                            text, getattr(args, 'text_mode', 'single'), sentence_translations_raw
+                        ):
+                            ok_sent = storage_adapter.update_sentence_translation(
+                                zid, s_idx, trans, target_field="sentence_destination", zid=zid, provenance=active_text_prov
+                            )
+                            if ok_sent is False:
+                                raise RuntimeError(f"Sentence {s_idx} (sentence_destination) was not updated in SQLite")
+                            updated_sentence_count += 1
+                            if padded_dict:
+                                padded_trans = padded_dict.get(s_idx_raw) or padded_dict.get(raw_int)
+                                if padded_trans and isinstance(padded_trans, str) and not is_stored_translation_failure(padded_trans):
+                                    ok_pad = storage_adapter.update_sentence_translation(
+                                        zid, s_idx, padded_trans, target_field="sentence_destination2", zid=zid, provenance=active_text_prov
+                                    )
+                                    if ok_pad is False:
+                                        raise RuntimeError(f"Sentence {s_idx} (sentence_destination2) was not updated in SQLite")
                     elif isinstance(sentence_translations_raw, dict):
                         updated_sentence_count = sum(
                             1
@@ -18895,10 +18827,12 @@ def _progressive_worker_stage_translation_impl(tsv_path, args, config, resolved_
                             if t_ord_str.isascii() and t_ord_str.isdigit():
                                 row_provenances[int(t_ord_str)] = "cached:sqlite"
 
+            target_l_wf = getattr(args, 'target_lang', None) or config.get(SEC_SETTINGS, 'default_target_language', fallback='ru')
             _run_cli_progressive_wordfill(
                 tsv_path, config, resolved_paths, storage_adapter, zid, is_sqlite,
                 data_rows, headers, role_fields, occurrence_keys, col_lemma,
                 col_word_dest, col_token_order, lang, row_provenances, occurrence_provenances,
+                target_lang=target_l_wf,
             )
 
             eligible_rows, lemmas_to_translate = _collect_cli_eligible_lemma_rows(data_rows, col_lemma, col_word_dest)
@@ -18912,13 +18846,13 @@ def _progressive_worker_stage_translation_impl(tsv_path, args, config, resolved_
                 if provider == 'intellifiller':
                     selected_rows_to_enrich = []
                     col_ipa = headers.index(role_fields.get('ipa', 'WordSourceIPA')) if role_fields.get('ipa', 'WordSourceIPA') in headers else -1
-                    col_morph = headers.index(role_fields.get('morphology', 'WordSourceMorphology')) if role_fields.get('morphology', 'WordSourceMorphology') in headers else -1
+                    col_morph = headers.index(role_fields.get('morphology', 'WordSourceMorphologyAI')) if role_fields.get('morphology', 'WordSourceMorphologyAI') in headers else -1
 
                     for i, row in enumerate(data_rows):
                         if col_lemma != -1 and len(row) > col_lemma and row[col_lemma].strip() in lemmas_to_translate:
-                            need_dest = col_word_dest == -1 or len(row) <= col_word_dest or not row[col_word_dest].strip()
-                            need_ipa = col_ipa != -1 and (len(row) <= col_ipa or not row[col_ipa].strip())
-                            need_morph = col_morph != -1 and (len(row) <= col_morph or not row[col_morph].strip())
+                            need_dest = col_word_dest == -1 or is_field_empty(row, col_word_dest)
+                            need_ipa = col_ipa != -1 and is_field_empty(row, col_ipa)
+                            need_morph = col_morph != -1 and is_field_empty(row, col_morph)
                             if need_dest or need_ipa or need_morph:
                                 selected_rows_to_enrich.append(i)
 
@@ -19049,12 +18983,13 @@ def _progressive_worker_stage_enrichment(tsv_path, args, config, resolved_paths,
                 if source_idx != -1 and len(row) > source_idx and not str(row[source_idx]).strip():
                     continue
 
-                need_dest = col_word_dest != -1 and is_field_empty(row, col_word_dest)
-                need_ipa = col_ipa != -1 and is_field_empty(row, col_ipa)
-                need_morph = col_morph != -1 and is_field_empty(row, col_morph)
+                if not reprocess_flag:
+                    need_dest = col_word_dest != -1 and is_field_empty(row, col_word_dest)
+                    need_ipa = col_ipa != -1 and is_field_empty(row, col_ipa)
+                    need_morph = col_morph != -1 and is_field_empty(row, col_morph)
 
-                if not (need_dest or need_ipa or need_morph):
-                    continue
+                    if not (need_dest or need_ipa or need_morph):
+                        continue
                 valid_selected.append(r)
 
         selected_rows = valid_selected
@@ -19095,7 +19030,7 @@ def _progressive_worker_stage_enrichment(tsv_path, args, config, resolved_paths,
             for i in range(0, len(selected_rows), batch_size):
                 batch = selected_rows[i:i + batch_size]
                 logger.info(f"Running IntelliFiller for progressive batch {i // batch_size + 1}: {len(batch)} rows.")
-                run_headless_intellifiller(tsv_path, prompt_val, config, resolved_paths, selected_rows=batch, reprocess=True)
+                run_headless_intellifiller(tsv_path, prompt_val, config, resolved_paths, selected_rows=batch, reprocess=reprocess_flag)
 
                 comments, headers, data_rows = load_tsv_rows(tsv_path)
                 sorted_rows = sort_rows_by_frequency(data_rows, headers, lang, config, resolved_paths, role_fields=role_fields)

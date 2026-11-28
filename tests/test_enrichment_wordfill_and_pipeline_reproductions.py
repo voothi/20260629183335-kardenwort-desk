@@ -126,8 +126,10 @@ def test_stage3_sqlite_enrichment_populates_missing_ipa_and_morphology_when_dest
             for item in req_rows
         ]
 
-    with enrichment_engine(provider) as url:
-        config["services"] = {"intellifiller_server_url": url}
+    if not config.has_section("services"):
+        config.add_section("services")
+    with enrichment_engine(config, provider) as server:
+        server.release.set()
         args = Namespace(zid=zid, language="de", target_lang="ru", prompt="de_default", reprocess=False)
         tsv_stub = paths["results_dir"] / f"{zid}-stage3-ipa-morph.de.tsv"
         result = desk._progressive_worker_stage_enrichment(
@@ -501,6 +503,10 @@ def test_blank_line_sentence_mapping_avoids_collision_and_lookup_persists_multil
     )
     lookup_sents = sorted(adapter.db.get_sentences_by_session(zid_lookup), key=lambda s: s["sentence_index"])
     assert [s["sentence_destination"] for s in lookup_sents] == ["Альфа.", "Бета.", "Гамма."]
+
+    # Case C: Mixed/ambiguous blank-line key space must fail fast with ValueError
+    with pytest.raises(ValueError):
+        desk._resolve_sentence_translation_indices(text, "multiline", {0: "Альфа.", 1: "Бета.", 4: "Гамма."})
 
 
 def test_run_progressive_worker_async_uses_single_loopback_transport_without_urlopen_introspection(tmp_path, monkeypatch):

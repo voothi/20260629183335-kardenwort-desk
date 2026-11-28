@@ -245,21 +245,6 @@ class KardenwortDB:
 
     _WORKSPACE_DIR = Path(__file__).resolve().parent
     _DEFAULT_MIGRATIONS_DIR = _WORKSPACE_DIR / "schemas" / "migrations"
-    _TOKEN_ORDER_LOCK = threading.Lock()
-    _TOKEN_ORDER_HEADER_SESSIONS: set = set()
-
-    def mark_session_token_order_header(self, session_zid: str, present: bool) -> None:
-        key = (str(self.db_path), str(session_zid))
-        with self._TOKEN_ORDER_LOCK:
-            if present:
-                self._TOKEN_ORDER_HEADER_SESSIONS.add(key)
-            else:
-                self._TOKEN_ORDER_HEADER_SESSIONS.discard(key)
-
-    def has_session_token_order_header(self, session_zid: str) -> bool:
-        key = (str(self.db_path), str(session_zid))
-        with self._TOKEN_ORDER_LOCK:
-            return key in self._TOKEN_ORDER_HEADER_SESSIONS
 
     def __init__(
         self,
@@ -279,22 +264,19 @@ class KardenwortDB:
         workspace_dir = self._WORKSPACE_DIR
 
         if db_path:
-            p = Path(db_path)
-            self.db_path = p if p.is_absolute() else p.resolve()
+            self.db_path = Path(db_path).resolve()
         elif resolved_paths and "sqlite_db_path" in resolved_paths and resolved_paths["sqlite_db_path"]:
-            p = Path(resolved_paths["sqlite_db_path"])
-            self.db_path = p if p.is_absolute() else p.resolve()
+            self.db_path = Path(resolved_paths["sqlite_db_path"]).resolve()
         elif resolved_paths and "db_path" in resolved_paths and resolved_paths["db_path"]:
-            p = Path(resolved_paths["db_path"])
-            self.db_path = p if p.is_absolute() else p.resolve()
+            self.db_path = Path(resolved_paths["db_path"]).resolve()
         elif config and hasattr(config, "get") and config.has_option("storage", "sqlite_db_path"):
             raw_p = config.get("storage", "sqlite_db_path")
-            self.db_path = (workspace_dir / raw_p).resolve() if not Path(raw_p).is_absolute() else Path(raw_p)
+            self.db_path = (workspace_dir / raw_p).resolve() if not Path(raw_p).is_absolute() else Path(raw_p).resolve()
         elif config and hasattr(config, "get") and config.has_option("db", "path"):
             raw_p = config.get("db", "path")
-            self.db_path = (workspace_dir / raw_p).resolve() if not Path(raw_p).is_absolute() else Path(raw_p)
+            self.db_path = (workspace_dir / raw_p).resolve() if not Path(raw_p).is_absolute() else Path(raw_p).resolve()
         else:
-            self.db_path = workspace_dir / "data" / "kardenwort.db"
+            self.db_path = (workspace_dir / "data" / "kardenwort.db").resolve()
 
         # Ensure parent data directory exists
         if not read_only:
@@ -302,11 +284,9 @@ class KardenwortDB:
 
         # Resolve migrations directory
         if migrations_dir:
-            mp = Path(migrations_dir)
-            self.migrations_dir = mp if mp.is_absolute() else mp.resolve()
+            self.migrations_dir = Path(migrations_dir).resolve()
         elif resolved_paths and "migrations_dir" in resolved_paths:
-            mp = Path(resolved_paths["migrations_dir"])
-            self.migrations_dir = mp if mp.is_absolute() else mp.resolve()
+            self.migrations_dir = Path(resolved_paths["migrations_dir"]).resolve()
         else:
             self.migrations_dir = self._DEFAULT_MIGRATIONS_DIR
 
@@ -447,6 +427,25 @@ class KardenwortDB:
         already_applied: List[str] = []
 
         try:
+            # Fast read-only check: skip DDL write locks and sanitization when _migrations is already current.
+            expected_names = {f.name for f in migration_files}
+            if self.db_path.exists() and self.db_path.stat().st_size > 0:
+                try:
+                    with self.get_connection(read_only=True, zid=zid) as conn:
+                        rows = conn.execute("SELECT filename FROM _migrations ORDER BY filename ASC;").fetchall()
+                        already_applied = [row[0] for row in rows]
+                except sqlite3.OperationalError:
+                    already_applied = []
+                if expected_names.issubset(set(already_applied)):
+                    total_dur = (time.perf_counter() - start_t) * 1000.0
+                    return {
+                        "ok": True,
+                        "applied": [],
+                        "already_applied": already_applied,
+                        "total_available": len(migration_files),
+                        "total_applied": len(already_applied),
+                    }
+
             # 1. Ensure _migrations table exists
             with self.get_connection(zid=zid) as conn:
                 conn.execute(
@@ -522,6 +521,37 @@ class KardenwortDB:
             )
             raise QueryExecutionError("MIGRATION_FAILED", f"Migration failed: {e}")
 
+    @staticmethod
+    def _exec_migration_statements(conn: KardenwortConnection, sql_content: str) -> None:
+        for statement in sql_content.split(";"):
+            if statement.strip():
+                conn.execute(statement.strip())
+
+    @classmethod
+    def _apply_overview_selections_migration(cls, conn: KardenwortConnection, sql_content: str) -> None:
+        cols = [row[1] for row in conn.execute("PRAGMA table_info(overview_selections);").fetchall()]
+        if not cols:
+            conn.execute("DROP TABLE IF EXISTS overview_selections_new;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS overview_selections (
+                    session_zid TEXT NOT NULL,
+                    sentence_index INTEGER NOT NULL DEFAULT 1,
+                    token_order INTEGER NOT NULL,
+                    selected INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (session_zid, sentence_index, token_order),
+                    FOREIGN KEY (session_zid) REFERENCES sessions(zid) ON DELETE CASCADE
+                );
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_overview_selections_session ON overview_selections(session_zid);")
+            return
+        if "sentence_index" in cols:
+            conn.execute("DROP TABLE IF EXISTS overview_selections_new;")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_overview_selections_session ON overview_selections(session_zid);")
+            return
+        cls._exec_migration_statements(conn, sql_content)
+
     def _apply_migration(self, sql_file: Path, zid: Optional[str]) -> bool:
         """Recheck ownership under SQLite's writer lock before any migration effect."""
         from kardenwort_state_backup import backup_preference_migration
@@ -530,9 +560,10 @@ class KardenwortDB:
             if conn.execute("SELECT 1 FROM _migrations WHERE filename = ?", (sql_file.name,)).fetchone():
                 return False
             backup_preference_migration(self, sql_file.name)
-            for statement in sql_content.split(";"):
-                if statement.strip():
-                    conn.execute(statement.strip())
+            if sql_file.name == "20261128160500_overview_selections_sentence_index.sql":
+                self._apply_overview_selections_migration(conn, sql_content)
+            else:
+                self._exec_migration_statements(conn, sql_content)
             conn.execute("INSERT INTO _migrations (filename, applied_at) VALUES (?, ?)",
                          (sql_file.name, datetime.now(timezone.utc).isoformat()))
         return True
@@ -1137,53 +1168,21 @@ class KardenwortDB:
                         "parent_id": pr["parent_id"],
                     })
 
-                sel_map: Dict[str, int] = {}
-                try:
-                    sel_sql = f"""
-                        SELECT session_zid, COUNT(*) AS selected_count FROM (
-                            SELECT session_zid, sentence_index, token_order
-                            FROM words
-                            WHERE session_zid IN ({placeholders}) AND selected = 1
-                            UNION
-                            SELECT session_zid, sentence_index, token_order
-                            FROM overview_selections
-                            WHERE session_zid IN ({placeholders}) AND selected = 1
-                        )
-                        GROUP BY session_zid;
-                    """
-                    cursor.execute(sel_sql, session_zids + session_zids)
-                    sel_rows = cursor.fetchall()
-                    sel_map = {r["session_zid"]: r["selected_count"] for r in sel_rows}
-                except Exception:
-                    try:
-                        legacy_sel_sql = f"""
-                            SELECT session_zid, COUNT(*) AS selected_count FROM (
-                                SELECT session_zid, sentence_index, token_order
-                                FROM words
-                                WHERE session_zid IN ({placeholders}) AND selected = 1
-                                UNION
-                                SELECT session_zid, 1 AS sentence_index, token_order
-                                FROM overview_selections
-                                WHERE session_zid IN ({placeholders}) AND selected = 1
-                            )
-                            GROUP BY session_zid;
-                        """
-                        cursor.execute(legacy_sel_sql, session_zids + session_zids)
-                        sel_rows = cursor.fetchall()
-                        sel_map = {r["session_zid"]: r["selected_count"] for r in sel_rows}
-                    except Exception:
-                        try:
-                            fallback_sel = f"""
-                                SELECT session_zid, COUNT(*) AS selected_count
-                                FROM words
-                                WHERE session_zid IN ({placeholders}) AND selected = 1
-                                GROUP BY session_zid;
-                            """
-                            cursor.execute(fallback_sel, session_zids)
-                            sel_rows = cursor.fetchall()
-                            sel_map = {r["session_zid"]: r["selected_count"] for r in sel_rows}
-                        except Exception:
-                            sel_map = {}
+                sel_sql = f"""
+                    SELECT session_zid, COUNT(*) AS selected_count FROM (
+                        SELECT session_zid, sentence_index, token_order
+                        FROM words
+                        WHERE session_zid IN ({placeholders}) AND selected = 1
+                        UNION
+                        SELECT session_zid, sentence_index, token_order
+                        FROM overview_selections
+                        WHERE session_zid IN ({placeholders}) AND selected = 1
+                    )
+                    GROUP BY session_zid;
+                """
+                cursor.execute(sel_sql, session_zids + session_zids)
+                sel_rows = cursor.fetchall()
+                sel_map = {r["session_zid"]: r["selected_count"] for r in sel_rows}
 
                 for s in sessions:
                     s["projects"] = proj_map.get(s["zid"], [])
@@ -1853,27 +1852,8 @@ class KardenwortDB:
                 JOIN sessions s ON ps.session_zid = s.zid {sess_del_join}
                 ORDER BY ps.order_index ASC, ps.added_at ASC;
             """
-            try:
-                cursor.execute(ps_sql)
-                all_links = [dict(r) for r in cursor.fetchall()]
-            except sqlite3.OperationalError:
-                legacy_ps_sql = f"""
-                    SELECT ps.project_id, ps.session_zid, ps.order_index, ps.added_at,
-                           s.slug, s.source_language, s.target_language, s.text_mode, s.created_at,
-                           (
-                               SELECT COUNT(*)
-                               FROM (
-                                   SELECT sentence_index, token_order FROM words WHERE session_zid = ps.session_zid AND selected = 1
-                                   UNION
-                                   SELECT 1 AS sentence_index, token_order FROM overview_selections WHERE session_zid = ps.session_zid AND selected = 1
-                               ) w
-                           ) AS selected_count
-                    FROM project_sessions ps
-                    JOIN sessions s ON ps.session_zid = s.zid {sess_del_join}
-                    ORDER BY ps.order_index ASC, ps.added_at ASC;
-                """
-                cursor.execute(legacy_ps_sql)
-                all_links = [dict(r) for r in cursor.fetchall()]
+            cursor.execute(ps_sql)
+            all_links = [dict(r) for r in cursor.fetchall()]
 
         project_sessions_map: Dict[int, List[Dict[str, Any]]] = {}
         for link in all_links:
@@ -2569,13 +2549,19 @@ class KardenwortDB:
 
         if conn is not None:
             cursor = conn.cursor()
-            cursor.execute(sql, params)
-            return _filter_candidates(cursor.fetchall())
+            try:
+                cursor.execute(sql, params)
+                return _filter_candidates(cursor)
+            finally:
+                cursor.close()
 
         with self.get_connection(read_only=True, zid=zid) as c:
             cursor = c.cursor()
-            cursor.execute(sql, params)
-            return _filter_candidates(cursor.fetchall())
+            try:
+                cursor.execute(sql, params)
+                return _filter_candidates(cursor)
+            finally:
+                cursor.close()
 
     def update_word(
         self, word_id: int, updates: Dict[str, Any], zid: Optional[str] = None
@@ -2615,17 +2601,7 @@ class KardenwortDB:
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
             cursor.execute(sql, values)
-            updated = cursor.rowcount > 0
-            if updated and "extra_fields" in valid_updates:
-                raw_ef = updates.get("extra_fields")
-                ef_has_to = isinstance(raw_ef, dict) and any(
-                    str(k).strip().lower().replace("_", "") == "tokenorder" for k in raw_ef.keys()
-                )
-                if not ef_has_to:
-                    row_sess = cursor.execute("SELECT session_zid FROM words WHERE id = ?;", (word_id,)).fetchone()
-                    if row_sess:
-                        self.mark_session_token_order_header(row_sess["session_zid"], False)
-            return updated
+            return cursor.rowcount > 0
 
     def delete_word(self, word_id: int, zid: Optional[str] = None) -> bool:
         """
