@@ -412,6 +412,7 @@
 
             var tabTabBar = document.getElementById('workspace-tab-bar') || document.getElementById('kw-workspace-tab-bar');
             var track = document.getElementById('kw-tab-track');
+            var hadSsrTabTrack = Boolean(document.getElementById('kw-workspace-tab-bar') && track);
             if (tabTabBar && !tabTabBar.querySelector('.kw-tab-chip') && cards && cards.length > 1) {
                 var dock = tabTabBar.querySelector('.kw-tab-dock-top');
                 if (!dock) {
@@ -449,7 +450,7 @@
                 }
                 if (!track.querySelector('.kw-tab-chip')) {
                     var chipsHtml = [];
-                    var defaultActiveIdx = resolveDefaultActiveCardIndex(cards);
+                    var defaultActiveIdx = hadSsrTabTrack ? resolveDefaultActiveCardIndex(cards) : 0;
                     for (var cIdx = 0; cIdx < cards.length; cIdx++) {
                         var cardItem = cards[cIdx];
                         var sSeq = cardItem.seq_num !== undefined ? cardItem.seq_num : (cIdx + 1);
