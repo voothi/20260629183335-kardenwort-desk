@@ -4157,8 +4157,10 @@ class SessionArbiter:
         skipped = _reword_skip(provider, selection, data_rows, col_lemma)
         if skipped:
             reason, message = skipped
-            return {'status': 'skipped', 'reason': reason, 'message': message,
-                    'affected_count': 0, 'session_zid': session_zid, 'trace_id': req_zid + ':reword'}
+            return {'status': 'success', 'outcome': 'skipped', 'reason': reason, 'message': message,
+                    'affected_count': 0, 'session_zid': session_zid, 'trace_id': req_zid + ':reword',
+                    'rows': format_update_rows_dict(data_rows, headers, role_fields,
+                                                   row_provenances=existing_row_provs)}
         selected_row_indices = set(selection.rows)
         selected_keys = dict(zip(selection.rows, selection.keys))
         is_master_overview = sentence_idx is None or sentence_idx == 0
@@ -5969,6 +5971,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 details = dict(error.details)
                 details['trace_id'] = provider_diagnostics.safe_trace(details.get('trace_id'), request_zid + ':reword', secrets)
                 raise StructuredError(error.error_code, message, details) from error
+            if res.get('outcome') == 'skipped':
+                res = dict(res, status='skipped')
             self._send_json(200, res)
             return
 

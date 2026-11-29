@@ -88,10 +88,23 @@ window.__fetches = [];
 window.fetch = async function(url, options) {
     var bodyObj = (options && options.body) ? JSON.parse(options.body) : {};
     window.__fetches.push({ url: url, options: options, body: bodyObj });
+    var payload = { ok: true, status: 'success', rows: {} };
+    if (url === '/session/reword') {
+        payload.session_zid = bodyObj.session_zid;
+        var cards = JSON.parse(document.getElementById('kardenwort-bootstrap').textContent).sentence_cards;
+        cards.filter(function(card) { return Number(card.sentence_idx) > 0; }).forEach(function(card) {
+            card.words.forEach(function(word) {
+                if ((bodyObj.row_ids || []).map(String).indexOf(String(word.row_id)) !== -1) {
+                    payload.rows[word.row_id] = {token_order: word.token_order,
+                        sentence_idx: word.sentence_idx, trans: word.translation};
+                }
+            });
+        });
+    }
     return {
         ok: true,
         status: 200,
-        json: async () => ({ ok: true, status: 'success', rows: {} })
+        json: async () => payload
     };
 };
 </script>"""

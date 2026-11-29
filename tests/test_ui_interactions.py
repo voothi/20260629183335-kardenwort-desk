@@ -83,6 +83,7 @@ def extract_desk_js(lmb_play=False, lmb_source="lemma", lmb_chain_mode="joined",
             "components/WorkspaceTabs.js",
             "services/sse.js",
             "features/audio.js",
+            "features/reword.js",
             "app.js",
         ]
         bundle = []

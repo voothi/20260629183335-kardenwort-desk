@@ -10064,7 +10064,7 @@
         });
         window.projectRewordTitle = function(base) {
             if (base !== undefined) rewordBaseTitle = base;
-            if (window.WorkspacePresentation && !window.WorkspacePresentation.isReady()) return;
+            if (window.WorkspacePresentation && window.WorkspacePresentation.unknownIdentity()) return;
             var state = rewordOperation.snapshot();
             projectRewordButton(state);
             projectRewordStatus(state);
@@ -10075,7 +10075,8 @@
             var busy = window.RewordOperation.busy(state);
             if (button) {
                 button.disabled = busy || isServerDisabled() || !!(window.__CONFIG__ && window.__CONFIG__.read_only_preview);
-                button.textContent = busy ? 'Rewording...' : 'Re-word';
+                var label = busy ? 'Rewording...' : 'Re-word';
+                if (button.textContent !== label) button.textContent = label;
             }
         }
         function projectRewordStatus(state) {
@@ -11141,6 +11142,19 @@
             });
         };
 
+        function captureRewordManifest() {
+            var manifest = Object.create(null);
+            var rows = (window.AppState && window.AppState.rows) || {};
+            Object.keys(rows).forEach(function(key) {
+                manifest[key] = {token_order: rows[key].token_order, sentence_idx: rows[key].sentence_idx};
+            });
+            document.querySelectorAll('#lemma-table tr[data-row-id]').forEach(function(row) {
+                if (Number(row.dataset.sentenceIdx) > 0) {
+                    manifest[row.dataset.rowId] = {token_order: row.dataset.tokenOrder, sentence_idx: row.dataset.sentenceIdx};
+                }
+            });
+            return manifest;
+        }
         window.onRewordClick = function() {
             if (isServerDisabled()) {
                 window.showToast("Action unavailable: server interaction is disabled", "warning");
@@ -11298,12 +11312,13 @@
             }
             if (tok) bodyPayload.token = tok;
 
-            var origin = {session: sZid, count: rows.length, scope: curSentIdx, targets: bodyPayload};
+            var origin = {session: sZid, count: rows.length, scope: curSentIdx, targets: bodyPayload,
+                manifest: captureRewordManifest()};
             return rewordOperation.submit(origin, function() {
                 return fetch(resolveBackendUrl('/session/reword'), {
                     method: 'POST', headers: headers, body: JSON.stringify(bodyPayload)
                 }).then(function(res) { return readJsonResponse(res, 'Re-word failed'); }).then(function(response) {
-                    return window.RewordOperation.response(response, sZid);
+                    return window.RewordOperation.response(response, sZid, origin.manifest);
                 });
             });
         };

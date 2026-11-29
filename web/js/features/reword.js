@@ -28,23 +28,38 @@
         }
         return message;
     }
-    function response(value, session) {
+    function response(value, session, manifest) {
         var payload = errorData(value);
         value.payload = payload;
         if (payload && payload.status === 'error') { value.ok = false; return value; }
         value.outcome = 'unknown';
-        if (!value.ok || !payload || payload.session_zid !== session) return value;
+        if (!value.ok || !payload || (payload.session_zid !== undefined && payload.session_zid !== session)) return value;
         if (payload.status === 'skipped' && typeof payload.message === 'string') {
             value.outcome = 'skipped'; return value;
         }
-        return committedResponse(value, payload);
+        return committedResponse(value, payload, manifest || {});
     }
-    function committedResponse(value, payload) {
+    function committedResponse(value, payload, manifest) {
         var success = payload.status === 'success' || (payload.ok === true && !payload.status);
-        if (success && committedRows(payload.rows)) {
+        var rows = resolvedRows(payload.rows, manifest);
+        if (success && committedRows(rows)) {
+            value.payload = Object.assign({}, payload, {rows: rows});
             value.outcome = 'success';
         }
         return value;
+    }
+    function resolvedRows(rows, manifest) {
+        if (!rows || typeof rows !== 'object' || Array.isArray(rows)) return rows;
+        var resolved = Object.create(null);
+        Object.keys(rows).forEach(function(key) {
+            var row = rows[key], known = manifest[key];
+            if (row && row.sentence_idx === undefined && known && coordinate(row.token_order, 0) &&
+                Number(row.token_order) === Number(known.token_order)) {
+                row = Object.assign({}, row, {sentence_idx: known.sentence_idx});
+            }
+            resolved[key] = row;
+        });
+        return resolved;
     }
     function committedRows(rows) {
         if (!rows || typeof rows !== 'object' || Array.isArray(rows)) return false;
@@ -52,8 +67,13 @@
         return keys.length > 0 && keys.every(function(key) {
             var row = rows[key];
             return /^\d+$/.test(key) && row && typeof row === 'object' && !Array.isArray(row) &&
-                typeof row.trans === 'string' && coordinate(row.token_order, 0) && coordinate(row.sentence_idx, 1);
+                producedFields(row) && coordinate(row.token_order, 0) && coordinate(row.sentence_idx, 1);
         });
+    }
+    function producedFields(row) {
+        var fields = ['trans', 'WordDestination', 'word_translation', 'ipa', 'morph', 'pos', 'gender', 'lemma'];
+        var present = fields.filter(function(key) { return Object.prototype.hasOwnProperty.call(row, key); });
+        return present.length > 0 && present.every(function(key) { return typeof row[key] === 'string'; });
     }
     function coordinate(value, minimum) {
         return (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) &&
