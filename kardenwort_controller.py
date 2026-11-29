@@ -165,7 +165,7 @@ def recovery_storage_rows(arbiter, adapter, zid, memo):
         raise StructuredError(ErrorCode.NOT_FOUND, 'Committed recovery storage is unavailable')
     with adapter.file_lock(Path(path)):
         _, headers, rows = adapter.load_tsv_rows(Path(path))
-    return {}, headers, rows
+    return dict(headers=headers, data_rows=rows), headers, rows
 
 
 def recovery_row_order(rows, headers, roles, memo):
@@ -378,6 +378,9 @@ def committed_recovery_snapshot(arbiter, zid):
     mapping = load_anki_mapping(arbiter.resolved_paths['anki_mapping_file'])
     roles = get_role_fields(mapping, headers)
     rows = recovery_row_order(rows, headers, roles, memo)
+    if adapter.backend_name != 'sqlite':
+        from kardenwort_unresolved_work import tsv_sentence_projection
+        restored.update(tsv_sentence_projection(headers, rows, roles))
     snapshot = dict(session_zid=zid, rows=recovery_update_rows(restored, rows, headers, roles),
                 fingerprint=_session_fingerprint(adapter, zid, rows, headers, roles, restored=restored),
                 translatedText=restored.get('sentence_translation', memo.get('translatedText', '')),
@@ -406,6 +409,14 @@ def read_unresolved_work(arbiter, zid, restored=None):
         raise StructuredError(ErrorCode.NOT_FOUND, 'Stored work evidence unavailable')
     mapping = load_anki_mapping(arbiter.resolved_paths['anki_mapping_file'])
     return project_work(restored, get_role_fields(mapping, restored.get('headers') or []))
+
+
+def validated_retext_request_id(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,96}', value):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Invalid Re-text request identity')
+    return value
 
 
 def _reword_secrets(config):
@@ -3850,7 +3861,8 @@ class SessionArbiter:
         return main, padded
 
     @operation_preferences
-    def retext_session(self, session_zid, language=None, text_mode='single', zid=None):
+    def retext_session(self, session_zid, language=None, text_mode='single', zid=None, request_id=None):
+        request_id = validated_retext_request_id(request_id)
         req_zid = zid or generate_unique_zid()
         language = language or self.config.get(SEC_SETTINGS, 'default_language', fallback='en')
         target = self.config.get(SEC_SETTINGS, 'default_target_language', fallback='ru')
@@ -3866,17 +3878,21 @@ class SessionArbiter:
         provider = provenance.removeprefix('live:')
         translated = format_translated_html(raw, text_mode=mode, text=text, config=self.config)
         result = self._persist_retext_updates(session_zid, raw, provenance, req_zid, path, provider, translated, main, padded)
+        if request_id is not None:
+            result['retext_request_id'] = request_id
         return self._publish_retext_result(result, main, language)
 
     def _publish_retext_result(self, result, sentences, language):
         rows = sort_session_data_rows(result['data_rows'], result['headers'], language, self.config, self.resolved_paths, role_fields=result['role_fields'])
         payload = {key: result[key] for key in ('status', 'session_zid', 'fingerprint', 'data_rows', 'translated_text', 'translatedText', 'text_provenance', 'textProvenance', 'active_text_provider')}
         payload.update(sentences=sentences, active_provider=result['active_text_provider'], rows=format_update_rows_dict(rows, result['headers'], result['role_fields']))
+        if 'retext_request_id' in result:
+            payload['retext_request_id'] = result['retext_request_id']
         try:
-            safe_write_update_js(result['tsv_path'], rows, result['headers'], result['role_fields'], stage='finished', status='success', source_text='', translated_text=result['translated_text'], sentences=sentences, zid=result['session_zid'], config=self.config, resolved_paths=self.resolved_paths, emit_controller=False)
+            safe_write_update_js(result['tsv_path'], rows, result['headers'], result['role_fields'], stage='finished', status='success', source_text='', translated_text=result['translated_text'], sentences=sentences, zid=result['session_zid'], config=self.config, resolved_paths=self.resolved_paths, emit_controller=False, retext_request_id=result.get("retext_request_id"))
             self.emit_event(result['session_zid'], dict(payload, type='update', stage='translated_text'))
         except Exception as exc:
-            raise StructuredError(ErrorCode.DESK_FAILED, 'Re-text committed; update delivery failed', details={'committed': True, 'session_zid': result['session_zid'], 'fingerprint': result['fingerprint'], 'recovery_url': f"/session/status?zid={result['session_zid']}&committed=1"}) from exc
+            raise StructuredError(ErrorCode.DESK_FAILED, 'Re-text committed; update delivery failed', details={'committed': True, 'retext_request_id': result.get('retext_request_id'), 'session_zid': result['session_zid'], 'fingerprint': result['fingerprint'], 'recovery_url': f"/session/status?zid={result['session_zid']}&committed=1"}) from exc
         return payload
 
     def propagate_enrichment_to_siblings(
@@ -5947,12 +5963,11 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             if not session_zid:
                 raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
 
-            res = self.server.arbiter.retext_session(
-                session_zid=session_zid,
-                language=body.get('language'),
-                text_mode=body.get('text_mode', 'single'),
-                zid=body.get('zid')
-            )
+            params = dict(session_zid=session_zid, language=body.get('language'),
+                          text_mode=body.get('text_mode', 'single'), zid=body.get('zid'))
+            if 'retext_request_id' in body:
+                params['request_id'] = validated_retext_request_id(body['retext_request_id'])
+            res = self.server.arbiter.retext_session(**params)
             self._send_json(200, res)
             return
 

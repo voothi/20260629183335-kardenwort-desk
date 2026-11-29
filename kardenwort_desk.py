@@ -4,6 +4,7 @@ import kardenwort_progressive_completion as progressive
 from kardenwort_alignment import display_sentence_text
 from kardenwort_restore_projection import case_insensitive_fields
 from kardenwort_theme import resolve_theme_colors, theme_style
+from kardenwort_unresolved_work import committed_sentence_record
 from kardenwort_translation_validation import (
     is_field_empty,
     is_stored_rate_limit_failure,
@@ -14549,6 +14550,9 @@ html, body {{
                                 recovered_w["row_html"] = re.sub(r'data-sentence-idx="[^"]*"', f'data-sentence-idx="{sent_i}"', recovered_w["row_html"])
                             sent_words.append(recovered_w)
 
+            committed_record = committed_sentence_record(db_sents or [], sent_i)
+            if committed_record is not None and committed_record['sentence_destination'] == '':
+                s_trans = ''
             s_has_real_trans = bool(s_trans and not is_stored_translation_failure(s_trans))
             uniform_session_prov = None
             if db_sents:
@@ -14564,10 +14568,13 @@ html, body {{
             else:
                 uniform_session_prov = sentence_provenance
             s_prov = (extracted_provenances.get(idx) or uniform_session_prov) if s_has_real_trans else None
+            if committed_record is not None and not s_trans:
+                s_prov = committed_record.get('text_provenance')
             child_cards.append({
                 "index": idx + 1,
                 "seq_num": seq,
                 "sentence_idx": sent_i,
+                "text_result_state": "committed" if committed_record is not None else "unknown",
                 "label": str(seq),
                 "zid": c_zid,
                 "slug": c_slug,
@@ -16027,6 +16034,7 @@ def render_declarative_web_shell(
         "features/audio.js",
         "features/reword.js",
         "features/update.js",
+        "features/retext.js",
         "app.js",
     ):
         tag_to_replace = f'<script src="/js/{script_rel}"></script>'
@@ -16410,6 +16418,7 @@ def _render_lookup_html_impl(text, language, target_lang, config, resolved_paths
         "features/audio.js",
         "features/reword.js",
         "features/update.js",
+        "features/retext.js",
         "app.js",
     ):
         p_script = web_dir / "js" / script_rel
@@ -18409,6 +18418,8 @@ def write_update_js(tsv_path, data_rows, headers, role_fields, stage=None, statu
             if trace_id is not None:
                 update_data["trace_id"] = trace_id
 
+    if extra_kwargs.get('retext_request_id') is not None:
+        update_data['retext_request_id'] = extra_kwargs['retext_request_id']
     eff_prov_label = provider or extra_kwargs.get("provider")
     if not eff_prov_label:
         eff_p = text_provenance or provenance

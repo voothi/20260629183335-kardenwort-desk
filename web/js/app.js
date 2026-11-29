@@ -4017,6 +4017,7 @@
         };
 
         window.receiveUpdate = function(data) {
+            if (retextOperation && retextOperation.ignoreStream(data)) return;
             if (window.AppStore) window.AppStore.applyDeltas(data);
             else {
                 if (!window.AppState.applyDeltas) throw new Error('Required delta merger is unavailable');
@@ -10989,147 +10990,99 @@
             return updateOperation.submit();
         };
 
-        window.onRetextClick = function() {
-            if (isServerDisabled()) {
-                window.showToast("Action unavailable: server interaction is disabled", "warning");
-                return;
-            }
-            if (window.commitActiveEdit) window.commitActiveEdit();
-            if (typeof fetch === 'undefined') {
-                window.showToast("Retext unavailable in this environment.", "warning");
-                return;
-            }
-            var sZid = getSessionZid();
-            if (!sZid) {
-                window.showToast("Session ZID missing.", "error");
-                return;
-            }
+        function captureRetext() {
             var origin = operationOrigin();
-            var sLang = getSessionLang();
-            if (!sLang) {
-                window.showToast("Session language missing.", "error");
-                return;
-            }
-            var retextBtn = (document.getElementById('kw-btn-retext'));
-            setButtonLoading(retextBtn, true, "Retexting...", "Re-text");
-
-            window.showToast("Retexting session...", "info");
-            var tok = getApiToken();
-            var headers = { 'Content-Type': 'application/json' };
-            if (tok) headers['X-API-Token'] = tok;
-            var bodyPayload = {
-                session_zid: sZid,
-                language: getSessionLang()
-            };
-            if (tok) bodyPayload.token = tok;
-
-            return fetch(resolveBackendUrl('/session/retext'), {
-                method: 'POST',
-                headers: headers,
-                body: JSON.stringify(bodyPayload)
-            })
-            .then(function(res) {
-                return readJsonResponse(res, 'Retext failed');
-            })
-            .then(function(resObj) {
-                if (!currentOperation(origin)) throw new Error("Inactive Re-text origin");
-                setButtonLoading(retextBtn, false, "", "Re-text");
-                if (resObj.ok && (resObj.data.ok || resObj.data.status === 'success' || (resObj.data.data && (resObj.data.data.ok || resObj.data.data.status === 'success')) || resObj.data.retext_started)) {
-                    var payload = (resObj.data && resObj.data.data) ? resObj.data.data : resObj.data;
-                    if (!payload || !payload.sentences || typeof payload.sentences !== 'object' || Array.isArray(payload.sentences)) {
-                        throw {unknown: true, message: "Invalid sentence translation acknowledgement"};
-                    }
-                    window.showToast("Retext completed", "success");
-                    var tText = payload ? (payload.translatedText || payload.translated_text) : null;
-                    var textProv = (payload && (payload.text_provenance || payload.textProvenance || payload.provenance)) || null;
-                    var activeTextProv = (payload && (payload.active_text_provider || payload.active_provider)) || null;
-
-                    if (window.AppState) {
-                        if (textProv) {
-                            window.AppState.textProvenance = textProv;
-                            window.AppState.text_provenance = textProv;
-                        }
-                        if (activeTextProv) {
-                            window.AppState.activeTextProvider = activeTextProv;
-                            window.AppState.active_text_provider = activeTextProv;
-                        }
-                    }
-                    if (typeof window.updateActiveProvider === 'function' && activeTextProv) {
-                        window.updateActiveProvider('text', activeTextProv);
-                    }
-
-                    if (tText) {
-                        var tc = document.getElementById('translation-container');
-                        if (tc) {
-                            tc.classList.remove('skeleton-loader');
-                            tc.removeAttribute('data-pending');
-                        }
-                        if (window.AppState) window.AppState.translatedText = tText;
-
-                        var wCards = (window.WorkspaceTabs && typeof window.WorkspaceTabs.getCards === 'function')
-                            ? window.WorkspaceTabs.getCards()
-                            : (window._kwSentenceCards || null);
-                        if (wCards && wCards.length > 0) {
-                            var pSents = payload.sentences;
-                            var isZeroBasedSents = (pSents[0] !== undefined || pSents['0'] !== undefined);
-
-                            for (var c = 0; c < wCards.length; c++) {
-                                var cardSentIdx = wCards[c].sentence_idx;
-                                if (cardSentIdx === 0) {
-                                    wCards[c].translated_text = tText;
-                                } else if (cardSentIdx > 0) {
-                                    var sKey = isZeroBasedSents ? (cardSentIdx - 1) : cardSentIdx;
-                                    var sentTrans = pSents[sKey] !== undefined ? pSents[sKey] : pSents[String(sKey)];
-                                    if (sentTrans && typeof sentTrans === 'string') {
-                                        wCards[c].translated_text = sentTrans;
-                                    }
-                                }
-                            }
-                            if (window.WorkspaceTabs && typeof window.WorkspaceTabs.updateSentences === 'function') {
-                                window.WorkspaceTabs.updateSentences(payload.sentences);
-                            } else if (window.WorkspaceTabs && typeof window.WorkspaceTabs.updateActiveTabTranslation === 'function') {
-                                window.WorkspaceTabs.updateActiveTabTranslation();
-                            }
-                        } else {
-                            if (tc) {
-                                tc.innerHTML = canonicalTranslationHtml(tText);
-                            }
-                        }
-                    }
-                    if (window.receiveUpdate && tText) {
-                        var retextUpdate = {
-                            stage: "translated_text",
-                            status: "success",
-                            translatedText: tText,
-                            translated_text: tText,
-                            sentences: payload.sentences,
-                            rows: (payload && payload.rows) ? payload.rows : null,
-                            text_provenance: textProv,
-                            textProvenance: textProv,
-                            active_text_provider: activeTextProv,
-                            active_provider: activeTextProv
-                        };
-                        window.receiveUpdate(retextUpdate);
-                    } else if (window.onUpdateClick) {
-                        window.onUpdateClick();
-                    }
-
-                    if (window.WorkspaceTabs && typeof window.WorkspaceTabs.getActiveSentenceIdx === 'function' && window.WorkspaceTabs.getActiveSentenceIdx() > 0) {
-                        if (typeof window.WorkspaceTabs.updateActiveTabTranslation === 'function') {
-                            window.WorkspaceTabs.updateActiveTabTranslation();
-                        }
-                    }
-                } else {
-                    throw resObj;
-                }
-            })
-            .catch(function(err) {
-                if (currentOperation(origin)) {
-                    setButtonLoading(retextBtn, false, "", "Re-text");
-                    window.showToast("Retext error: " + safeOperationError(err), "error");
-                }
-                throw err;
+            var cards = window.WorkspaceTabs ? window.WorkspaceTabs.getCards() : [];
+            var indices = cards.map(function(card) { return Number(card.sentence_idx); });
+            Object.keys(window.AppState.rows || {}).forEach(function(key) {
+                indices.push(Number(window.AppState.rows[key].sentence_idx));
             });
+            document.querySelectorAll('#lemma-table tr[data-sentence-idx]').forEach(function(row) {
+                indices.push(Number(row.getAttribute('data-sentence-idx')));
+            });
+            origin.manifest = window.RetextOperation.sentenceManifest(indices);
+            if (!origin.session || !origin.language || !origin.manifest.length) throw new Error('Re-text sentence identity is unavailable');
+            return origin;
+        }
+        function projectRetext(state) {
+            var button = document.getElementById('kw-btn-retext');
+            if (button) {
+                button.disabled = window.RetextOperation.busy(state) || isServerDisabled();
+                button.textContent = window.RetextOperation.busy(state) ? 'Retexting...' : 'Re-text';
+            }
+            var status = document.getElementById('kw-retext-status');
+            if (status) status.hidden = ['failed','unknown','saved_view_failed','skipped'].indexOf(state.phase) === -1;
+            var message = document.getElementById('kw-retext-message');
+            if (message) message.textContent = state.message;
+        }
+        function sendRetext(origin) {
+            statusRead = null;
+            var payload = {session_zid:origin.session, language:origin.language,
+                token:getApiToken(), retext_request_id:origin.id};
+            return fetch(resolveBackendUrl('/session/retext'), {method:'POST',
+                headers:{'Content-Type':'application/json','X-API-Token':getApiToken()},body:JSON.stringify(payload)})
+                .then(function(response) { return readJsonResponse(response,'Re-text failed'); });
+        }
+        function patchRetextCard(card, result) {
+            var index = Number(card.sentence_idx);
+            var value = index === 0 ? result.text : result.sentences[index];
+            if (value === undefined) return;
+            card.translated_text = value;
+            card.text_result_state = 'committed';
+            var provenance = (result.provenances || {})[index] || result.payload.text_provenance || result.payload.textProvenance;
+            if (provenance) card.text_provenance = provenance;
+        }
+        function applyRetext(result, origin) {
+            if (!currentOperation(origin)) return;
+            var cards = window.WorkspaceTabs ? window.WorkspaceTabs.getCards() : [];
+            cards.forEach(function(card) { patchRetextCard(card,result); });
+            window.AppState.translatedText = result.text;
+            window.AppState.translated_text = result.text;
+            window.AppState.sentence_translation = result.text;
+            window.AppState.textTranslationStatus = 'success';
+            window.AppState.textTranslationFailed = false;
+            window.receiveUpdate({stage:'translated_text',status:'success',translatedText:result.text,
+                sentences:result.sentences,text_provenance:result.payload.text_provenance,
+                textProvenance:result.payload.textProvenance,active_text_provider:result.payload.active_text_provider});
+            if (window.projectPendingEdits) window.projectPendingEdits();
+        }
+        function retextRecovery(response, origin) {
+            var payload = window.UpdateOperation.view(response,origin.session);
+            if (!Array.isArray(payload.sentences)) throw new Error('Committed sentence records are unavailable');
+            var mapping = Object.create(null);
+            var provenances = Object.create(null);
+            payload.sentences.forEach(function(record) {
+                mapping[record.sentence_index] = record.sentence_destination;
+                provenances[record.sentence_index] = record.text_provenance;
+            });
+            return {payload:payload, sentences:window.RetextOperation.mapping(mapping,origin.manifest),
+                provenances:provenances,text:window.RetextOperation.text(payload)};
+        }
+        var retextOperation = window.RetextOperation.create({
+            client:'retext-' + Date.now() + '-' + Math.random().toString(36).slice(2),
+            capture:captureRetext,current:currentOperation,project:projectRetext,
+            save:function() { return window.flushPendingSaves(); },send:sendRetext,apply:applyRetext,
+            read:function(origin) { return readSessionStatus(origin.session,{method:'GET',committed:true}); },
+            recovery:retextRecovery,error:safeOperationError,
+            notify:function(message,kind) { window.showToast(message,kind); },
+            observe:function(error) { console.debug('Re-text outcome retained:',safeOperationError(error)); },
+            dismiss:function() { document.getElementById('kw-retext-status').hidden = true; }
+        });
+        var retextRefresh = document.getElementById('kw-retext-refresh');
+        if (retextRefresh) retextRefresh.onclick = retextOperation.refresh;
+        var retextDismiss = document.getElementById('kw-retext-dismiss');
+        if (retextDismiss) retextDismiss.onclick = retextOperation.dismiss;
+        window.onRetextClick = function() {
+            if (typeof fetch === 'undefined') {
+                window.showToast('Retext unavailable in this environment.','warning');
+                return Promise.resolve();
+            }
+            if (isServerDisabled() || !workspaceCommandsReady()) return Promise.resolve();
+            try { return retextOperation.submit(); }
+            catch (error) {
+                window.showToast('Re-text stopped: ' + safeOperationError(error),'error');
+                return Promise.resolve();
+            }
         };
 
         function captureRewordManifest() {
@@ -12321,29 +12274,6 @@
                 });
             };
         });
-
-        var retextRequest = null;
-        var retextCommand = window.onRetextClick;
-        window.onRetextClick = function() {
-            if (!workspaceCommandsReady()) return Promise.reject(new Error('Workspace is not ready'));
-            if (retextRequest && currentOperation(retextRequest.origin)) {
-                if (retextRequest.phase === 'pending') return retextRequest.promise;
-                if (retextRequest.phase === 'unknown') return Promise.reject({unknown: true, message: 'Re-text result unknown; refresh before deliberate retry.'});
-            }
-            var request = {origin: operationOrigin(), phase: 'pending'};
-            retextRequest = request;
-            request.promise = window.flushPendingSaves().then(function() {
-                if (!currentOperation(request.origin)) throw new Error('Inactive Re-text origin');
-                return retextCommand();
-            }).then(function() { request.phase = 'succeeded'; }, function(error) {
-                request.phase = error && error.ok === false ? 'failed' : 'unknown';
-                if (request.phase === 'unknown') error = {unknown: true, message: safeOperationError(error)};
-                throw error;
-            });
-            // UI event callers need an observed rejection; recovery receives the rejecting promise.
-            request.promise.catch(function(error) { console.debug('Re-text outcome retained:', safeOperationError(error)); });
-            return request.promise;
-        };
 
         window.onSelectedClick = window.onRewordClick;
         var bootstrapScript = document.getElementById('kardenwort-bootstrap');

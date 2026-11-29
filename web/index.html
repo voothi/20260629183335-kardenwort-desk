@@ -85,6 +85,11 @@
 
         <!-- Toast Notifications -->
         <div class="kw-toast-container" id="kw-toast-container" role="region" aria-label="Action notifications">
+            <div id="kw-retext-status" class="kw-reword-status" hidden role="status" aria-label="Re-text status">
+                <span id="kw-retext-message"></span>
+                <button type="button" id="kw-retext-refresh">Refresh view</button>
+                <button type="button" id="kw-retext-dismiss">Dismiss</button>
+            </div>
             <div id="kw-update-status" class="kw-reword-status" hidden role="status" aria-label="Update status">
                 <span id="kw-update-message"></span>
                 <button type="button" id="kw-update-refresh">Refresh view</button>
@@ -142,6 +147,7 @@
     <script src="/js/features/audio.js"></script>
     <script src="/js/features/reword.js"></script>
     <script src="/js/features/update.js"></script>
+    <script src="/js/features/retext.js"></script>
     <script src="/js/app.js"></script>
 </body>
 </html>

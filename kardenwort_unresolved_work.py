@@ -12,6 +12,14 @@ def value_state(value, provenance=''):
     return 'unknown'
 
 
+def committed_sentence_record(records, index):
+    record = next((item for item in records if item['sentence_index'] == index), None)
+    if record is None:
+        return None
+    state = value_state(record.get('sentence_destination'), record.get('text_provenance', ''))
+    return record if state == 'complete' else None
+
+
 def coordinate(value, minimum):
     if isinstance(value, bool):
         raise ValueError('Boolean occurrence coordinate')
@@ -26,6 +34,30 @@ def cell(row, headers, column):
         return None
     index = headers.index(column)
     return row[index] if index < len(row) else None
+
+
+def tsv_sentence_records(headers, rows, roles):
+    """Read exact sentence groups from legacy storage without cache inference."""
+    if roles.get('sentence_destination', 'SentenceDestination') not in headers:
+        return []
+    values = {}
+    for row in rows:
+        index = coordinate(cell(row, headers, roles.get('sentence_index', 'SentenceSourceIndex')), 1)
+        value = cell(row, headers, roles.get('sentence_destination', 'SentenceDestination'))
+        if value is None:
+            raise ValueError('Stored sentence destination is unavailable')
+        if index in values and values[index] != value:
+            raise ValueError('Conflicting stored sentence destinations')
+        values[index] = value
+    return [dict(sentence_index=index, sentence_destination=value) for index, value in sorted(values.items())]
+
+
+def tsv_sentence_projection(headers, rows, roles):
+    records = tsv_sentence_records(headers, rows, roles)
+    if not records:
+        return {}  # Unavailable evidence must not assert an empty committed translation.
+    return dict(sentences=records,
+                sentence_translation='\n'.join(item['sentence_destination'] for item in records))
 
 
 def lemma_work(headers, rows, roles, provenances):

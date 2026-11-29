@@ -957,7 +957,7 @@
                 if (cards[c].seq_num === activeTabSeq) {
                     var tText = cards[c].translated_text;
                     var overviewHtml = '';
-                    if ((!tText || !tText.trim()) && w.AppState && (w.AppState.translatedText || w.AppState.translated_text)) {
+                    if (cards[c].text_result_state !== 'committed' && (!tText || !tText.trim()) && w.AppState && (w.AppState.translatedText || w.AppState.translated_text)) {
                         var rawText = w.AppState.translatedText || w.AppState.translated_text;
                         if (cards.length === 1 || activeSentenceIdx === 0) {
                             tText = rawText;
