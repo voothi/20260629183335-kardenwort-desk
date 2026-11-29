@@ -194,6 +194,8 @@ def focus_projection(page):
 def test_committed_empty_focus_replaces_suspended_focus(sqlite_page, lifecycle, cleared):
     page, url, server, adapter, path = sqlite_page
     page.goto(url+'/'); ready(page)
+    # This workflow deliberately exercises overview focus, independently of the launch default.
+    page.evaluate('WorkspaceTabs.switchToTab(1)')
     client = page.url.split('kw-client=')[1]
     views = ClientViewAdapter(adapter.db)
     other = 'a'*32
@@ -297,6 +299,8 @@ def test_wrapped_focus_resume_preserves_text_geometry(sqlite_page):
     page, url, server, adapter, path = sqlite_page
     page.set_viewport_size(dict(width=180, height=900))
     page.goto(url+'/'); ready(page)
+    # Resume below restores overview explicitly; measure that same card before suspension.
+    page.evaluate('WorkspaceTabs.switchToTab(1)')
     page.locator('#source-container .word').first.click()
     page.evaluate('flushPendingSaves()')
     geometry = '''() => {

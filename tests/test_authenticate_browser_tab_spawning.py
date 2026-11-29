@@ -333,7 +333,8 @@ def test_browser_confirm_language_spawns_tabs_with_bootstrapped_credential_and_f
 
         yes_btn = page.locator("#kw-btn-lang-yes")
         expect(yes_btn).to_be_visible()
-        with page.expect_request(lambda req: "/api/v1/spawn-tabs" in req.url, timeout=30000) as spawn_req_info:
+        with page.expect_request(lambda req: "/api/v1/spawn-tabs" in req.url, timeout=30000) as spawn_req_info, \
+                page.expect_response(lambda response: "/api/v1/spawn-tabs" in response.url, timeout=30000):
             yes_btn.click()
 
         spawn_req = spawn_req_info.value

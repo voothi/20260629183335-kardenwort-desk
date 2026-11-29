@@ -1076,7 +1076,7 @@ def test_unslop_code_hygiene_and_contract_hardening(page, test_server):
     has_sync = page.evaluate("() => typeof window.WorkspaceTabs.syncSelectionsToCardsAndState === 'function'")
     assert has_sync is True
 
-    # 3. Active tab chip and action toolbar button font-weight box metric invariance (font-weight: 500)
+    # 3. Independent chip (400) and action toolbar (500) box metric baselines.
     chip_weight = page.evaluate("""() => {
         const chip = document.createElement('div');
         chip.className = 'kw-tab-chip active';
@@ -1086,7 +1086,7 @@ def test_unslop_code_hygiene_and_contract_hardening(page, test_server):
         chip.remove();
         return weight;
     }""")
-    assert chip_weight in ('500',)
+    assert chip_weight in ('400',)
 
     btn_weight = page.evaluate("""() => {
         const toolbar = document.getElementById('kw-action-toolbar');

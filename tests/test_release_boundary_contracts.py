@@ -90,12 +90,13 @@ def snapshot(directory):
 
 
 def wait_for_held(page, held, count):
-    deadline = time.monotonic() + 10
-    while len(held) < count and time.monotonic() < deadline:
-        page.evaluate('Boolean(window.getDeltas)')
-        if len(held) < count:
-            page.wait_for_timeout(10)
+    page.wait_for_function('count => window.__heldSaveCount >= count', arg=count, timeout=10000)
     assert len(held) == count
+
+
+def hold_save_response(page, held, route):
+    held.append(route)
+    page.evaluate('window.__heldSaveCount = (window.__heldSaveCount || 0) + 1')
 
 
 def wait_for_membership(page, count):
@@ -210,7 +211,7 @@ def test_disjoint_remote_membership_converges_after_held_save(page, tmp_path, ru
     seed_session(server, adapter, selected=not remote_selected)
     open_browser(page, tmp_path, url, selected=not remote_selected)
     held = []
-    page.route('**/session/save', lambda route: held.append(route))
+    page.route('**/session/save', lambda route: hold_save_response(page, held, route))
     page.evaluate('toggleRowSelection(1, true); void onSaveClick(true)')
     page.wait_for_function("document.getElementById('kw-btn-save').disabled")
     wait_for_held(page, held, 1)
@@ -256,7 +257,7 @@ def test_failed_save_retry_retains_local_and_remote_membership(page, tmp_path, r
     seed_session(server, adapter)
     open_browser(page, tmp_path, url)
     held = []
-    page.route('**/session/save', lambda route: held.append(route))
+    page.route('**/session/save', lambda route: hold_save_response(page, held, route))
     page.evaluate('toggleRowSelection(1, true); void onSaveClick(true)')
     page.wait_for_function("document.getElementById('kw-btn-save').disabled")
     wait_for_held(page, held, 1)

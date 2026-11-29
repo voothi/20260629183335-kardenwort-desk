@@ -127,6 +127,8 @@ def test_admin_link_reorder_unlink_persist_after_reload(admin_contract):
         tree.get_by_title('Move Up', exact=True).last.click()
     assert moved_up.value.status == 200
     assert [item['session_zid'] for item in db.get_project_sessions(project)] == zids
+    # The following positional action needs the acknowledged order projected into the DOM.
+    expect(tree.locator('.session-item').first).to_have_attribute('data-zid', zids[0])
     with page.expect_response(lambda response: '/api/v1/admin/projects/reorder' in response.url) as moved_down:
         tree.get_by_title('Move Down', exact=True).first.click()
     assert moved_down.value.status == 200

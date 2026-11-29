@@ -11643,6 +11643,14 @@
         }
 
         /** @param {string|Array<string|ChildSession>} children */
+        function childSessionZid(path) {
+            if (typeof path !== 'string') throw new Error('Invalid child session path');
+            var filename = path.replace(/\\/g, '/').split('/').pop();
+            var match = filename.match(/^(\d{14})(?:[-.]|$)/);
+            if (!match) throw new Error('Missing child session identity in filename');
+            return match[1];
+        }
+
         function extractChildSessions(children) {
              var results = [];
             if (!children) return results;
@@ -11663,22 +11671,16 @@
                         var curTsv = children[i + 1];
                         i++;
                         if (typeof curTsv === 'string' && curTsv) {
-                            var zidMatch = curTsv.match(/(\d{14})/) || curTsv.match(/\d{14}/);
-                            var childZid = zidMatch ? (zidMatch[1] || zidMatch[0]) : null;
-                            if (childZid) {
-                                results.push({ zid: childZid, seq_num: curSeq || '1' });
-                            }
+                            results.push({ zid: childSessionZid(curTsv), seq_num: curSeq || '1' });
                             curSeq = null;
                         }
                     } else {
-                        var zidMatch = item.match(/(\d{14})/) || item.match(/\d{14}/);
-                        if (zidMatch) {
-                            results.push({ zid: zidMatch[1] || zidMatch[0], seq_num: '1' });
-                        }
+                        results.push({ zid: childSessionZid(item), seq_num: '1' });
                     }
                 } else if (typeof item === 'object' && item !== null) {
                     var z = item.zid || item.session_zid;
                     if (z) {
+                        if (!/^\d{14}$/.test(String(z))) throw new Error('Invalid child session identity');
                         results.push({ zid: z, seq_num: item.seq_num || '1' });
                     }
                 }

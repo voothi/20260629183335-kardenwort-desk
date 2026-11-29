@@ -379,7 +379,7 @@ def test_sqlite_restore_legacy_tsv_fallback(tmp_path):
 
 
 def test_sqlite_performance_tracing(tmp_path, caplog):
-    """SQLite tracing records both phases through logging without a state file."""
+    """Enabled SQLite tracing preserves its explicitly owned JSONL diagnostic output."""
     caplog.set_level("INFO", logger="kardenwort.desk.performance")
     (tmp_path / "anki-mapping.ini").write_text("""[fields]
 Quotation
@@ -423,9 +423,8 @@ sqlite_db_path = {db_path.name}
     adapter.restore_session(session_zid)
 
     trace_file = results_dir / "speed_trace.jsonl"
-    assert not trace_file.exists()
-    lines = [json.loads(record.message) for record in caplog.records
-             if record.name == "kardenwort.desk.performance"]
+    assert trace_file.exists()
+    lines = [json.loads(line) for line in trace_file.read_text(encoding='utf-8').splitlines()]
 
     save_entries = [e for e in lines if e.get("phase") == "sqlite_save" and e.get("zid") == session_zid]
     assert len(save_entries) >= 1

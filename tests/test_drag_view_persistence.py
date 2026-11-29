@@ -62,7 +62,19 @@ def drag_sqlite_page(page, preference_world):
             for word in card['words']:
                 word['selected'] = '1' if membership.get(word['lemma'], False) else '0'
             card['selected_ids'] = [word['row_id'] for word in card['words'] if word['selected'] == '1']
-        route.fulfill(content_type='text/html', body=desk.render_declarative_web_shell(current, source_html=source_html))
+        # This fixture exercises cross-sentence dragging in an explicit Overview.
+        tab_chips = ''.join(
+            '<button class="kw-tab-chip{active}" data-tab-seq="{seq}" '
+            'data-sentence-idx="{sentence}">{seq}</button>'.format(
+                active=' active' if card['seq_num'] == 1 else '',
+                seq=card['seq_num'], sentence=card['sentence_idx'],
+            )
+            for card in current['sentence_cards']
+        )
+        route.fulfill(content_type='text/html', body=desk.render_declarative_web_shell(
+            current, source_html=source_html,
+            workspace_tab_bar_html='<div id="kw-tab-track">' + tab_chips + '</div>',
+        ))
 
     view_requests = []
     view_writes = []

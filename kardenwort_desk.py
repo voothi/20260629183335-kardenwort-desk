@@ -1796,7 +1796,25 @@ class ConfigError(Exception):
 _ACTIVE_ZIDS_LOCK = threading.Lock()
 _ACTIVE_ZIDS = set()
 _BOOT_LOCK = threading.Lock()
+_TRACE_LOCK = threading.Lock()
 _HAS_BOOTED = False
+
+def _append_performance_trace(entry, results_dir, max_mb):
+    """Write only the explicitly enabled operation-owned diagnostic sink."""
+    results_dir = Path(results_dir)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    log_file = results_dir / 'speed_trace.jsonl'
+    with _TRACE_LOCK:
+        if log_file.exists() and log_file.stat().st_size > max_mb * 1024 * 1024:
+            with log_file.open('rb') as stream:
+                size = stream.seek(0, 2)
+                tail_bytes = min(size, max(1, int(max_mb * 512 * 1024)))
+                stream.seek(-tail_bytes, 2)
+                tail = stream.read().splitlines()[1:]
+            log_file.write_bytes(b'\n'.join(tail) + b'\n')
+        with log_file.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(entry) + '\n')
+
 
 class TraceTimer(contextlib.ContextDecorator):
     def __init__(self, phase, zid, config, resolved_paths, extra=None):
@@ -1846,36 +1864,11 @@ class TraceTimer(contextlib.ContextDecorator):
         }
         if self.extra:
             entry["extra"] = self.extra
-        if storage_backend_setting(self.config, self.resolved_paths) == 'sqlite':
-            logging.getLogger('kardenwort.desk.performance').info(json.dumps(entry))
-            return False
-
+        logging.getLogger('kardenwort.desk.performance').info(json.dumps(entry))
         try:
-            try:
-                _kw_workspace = self.resolved_paths.get('kardenwort_workspace') if isinstance(self.resolved_paths, dict) else None
-                _kw_cfg = load_kardenwort_config(_kw_workspace) if _kw_workspace else self.config
-            except Exception:
-                _kw_cfg = self.config
-            results_dir = resolve_results_dir(self.resolved_paths, _kw_cfg)
-            if not results_dir:
-                return False
-
-            log_file = Path(results_dir) / 'speed_trace.jsonl'
-
-            with file_lock(log_file):
-                if log_file.exists() and log_file.stat().st_size > self.max_mb * 1024 * 1024:
-                    try:
-                        with open(log_file, 'r', encoding='utf-8') as f:
-                            lines = f.readlines()
-                        with open(log_file, 'w', encoding='utf-8') as f:
-                            f.writelines(lines[len(lines)//2:])
-                    except Exception:
-                        pass
-
-                with open(log_file, 'a', encoding='utf-8') as f:
-                    f.write(json.dumps(entry) + '\n')
-        except Exception:
-            pass
+            _append_performance_trace(entry, resolve_results_dir(self.resolved_paths, self.config), self.max_mb)
+        except OSError:
+            logger.exception('Unable to write enabled performance timing diagnostics')
         return False
 
 _last_zid = None
@@ -10463,6 +10456,22 @@ def _prepare_lookup_tsv_impl(text, language, target_lang, config, resolved_paths
 
     return str(zid) if is_sqlite else working_tsv_path
 
+def _authoritative_source_sentences(text, text_mode, config):
+    if _effective_text_mode(text, text_mode) != 'single':
+        return [line.strip() for line in text.splitlines() if line.strip()]
+    boundaries = SentenceBoundaryConfig.from_config(config)
+    wrap_max = config.getint(SEC_SETTINGS, 'wrap_max_chars', fallback=0) if config else 0
+    return split_single_mode_text(text, wrap_max, abbrevs=boundaries.abbrev_set,
+        terminators=boundaries.terminators, punctuation_marks=boundaries.punctuation_marks)
+
+
+def _authoritative_translation_map(text, text_mode, translations):
+    if isinstance(translations, str):
+        return {1: translations.strip()} if translations.strip() and not is_stored_translation_failure(translations) else {}
+    return {sentence: value for _, _, sentence, value in _resolve_sentence_translation_indices(
+        text, text_mode, translations, include_failures=True) if not is_stored_translation_failure(value)}
+
+
 def _build_authoritative_sentences(
     session_zid: str,
     text: str,
@@ -10475,45 +10484,10 @@ def _build_authoritative_sentences(
     raw_text = (text or "").strip()
     if not raw_text:
         return []
-    eff_mode = _effective_text_mode(text, text_mode)
-    if eff_mode == 'single':
-        sbc = SentenceBoundaryConfig.from_config(config)
-        wrap_max = config.getint(SEC_SETTINGS, 'wrap_max_chars', fallback=0) if config and hasattr(config, 'getint') else 0
-        src_sents = split_single_mode_text(
-            text, wrap_max, abbrevs=sbc.abbrev_set, terminators=sbc.terminators, punctuation_marks=sbc.punctuation_marks
-        ) or [raw_text]
-    else:
-        src_sents = [ln.strip() for ln in text.splitlines() if ln.strip()] or [raw_text]
-
-    abs_to_compact: Dict[int, int] = {}
-    if eff_mode != 'single':
-        c_idx = 0
-        for a_idx, ln in enumerate(text.splitlines()):
-            if ln.strip():
-                abs_to_compact[a_idx] = c_idx + 1
-                c_idx += 1
-
-    def _mapped_sentence_idx(raw_key, default_s_idx: int) -> int:
-        if eff_mode != 'single' and abs_to_compact and any(not ln.strip() for ln in text.splitlines()):
-            if isinstance(raw_key, int) and not isinstance(raw_key, bool):
-                return abs_to_compact.get(raw_key, default_s_idx)
-            if isinstance(raw_key, str) and raw_key.isascii() and raw_key.isdigit():
-                return abs_to_compact.get(int(raw_key), default_s_idx)
-        return default_s_idx
-
-    main_map: Dict[int, str] = {}
-    padded_map: Dict[int, str] = {}
-    if isinstance(translations_raw, dict):
-        for raw_key, s_idx, val in progressive.sentence_entries(translations_raw):
-            if not is_stored_translation_failure(val):
-                main_map[_mapped_sentence_idx(raw_key, s_idx)] = val
-        raw_padded = translations_raw.get('PADDED')
-        if isinstance(raw_padded, dict):
-            for raw_key, s_idx, val in progressive.sentence_entries(raw_padded):
-                if not is_stored_translation_failure(val):
-                    padded_map[_mapped_sentence_idx(raw_key, s_idx)] = val
-    elif isinstance(translations_raw, str) and translations_raw.strip() and not is_stored_translation_failure(translations_raw):
-        main_map[1] = translations_raw.strip()
+    src_sents = _authoritative_source_sentences(text, text_mode, config) or [raw_text]
+    main_map = _authoritative_translation_map(text, text_mode, translations_raw)
+    raw_padded = translations_raw.get('PADDED') if isinstance(translations_raw, dict) else None
+    padded_map = _authoritative_translation_map(text, text_mode, raw_padded)
 
     records: List[Dict[str, Any]] = []
     for idx, src in enumerate(src_sents):
@@ -10526,7 +10500,7 @@ def _build_authoritative_sentences(
             "sentence_source": src,
             "sentence_destination": dst,
             "sentence_destination2": dst2,
-            "text_provenance": provenance if dst else None,
+            "text_provenance": getattr(dst, 'provenance', provenance) if dst else None,
         })
     return records
 

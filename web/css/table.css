@@ -780,7 +780,7 @@ body.theme-compact .kw-tab-nav:hover:not(:disabled),
 .kw-tab-chip {
     font-family: inherit;
     font-size: 12px;
-    font-weight: 500;
+    font-weight: 400;
     min-width: 32px;
     height: 26px;
     padding: 2px 10px;
@@ -809,7 +809,7 @@ body.theme-compact .kw-tab-nav:hover:not(:disabled),
     background: var(--flipped-bg, rgba(56, 166, 255, 0.22));
     border-color: var(--flipped-border, rgba(165, 214, 255, 0.6));
     color: var(--flipped-text, #a5d6ff);
-    font-weight: 500;
+    font-weight: 400;
     box-shadow: 0 0 0 1px var(--flipped-border, rgba(165, 214, 255, 0.4));
 }
 

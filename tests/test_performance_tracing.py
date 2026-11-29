@@ -150,4 +150,6 @@ def test_sqlite_trace_uses_existing_logger_without_control_files(tmp_path, caplo
     assert len(records) == 1
     assert records[0]['phase'] == 'canonical-phase' and records[0]['zid'] == 'owned-zid'
     assert records[0]['status'] == 'success' and records[0]['duration'] >= 0
-    assert list(tmp_path.iterdir()) == []
+    # Accepted D2: diagnostics are observable output, never session control state.
+    assert [path.name for path in tmp_path.iterdir()] == ['speed_trace.jsonl']
+    assert [json.loads(line) for line in (tmp_path/'speed_trace.jsonl').read_text().splitlines()] == records

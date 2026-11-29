@@ -412,7 +412,6 @@
 
             var tabTabBar = document.getElementById('workspace-tab-bar') || document.getElementById('kw-workspace-tab-bar');
             var track = document.getElementById('kw-tab-track');
-            var hadSsrTabTrack = Boolean(document.getElementById('kw-workspace-tab-bar') && track);
             if (tabTabBar && !tabTabBar.querySelector('.kw-tab-chip') && cards && cards.length > 1) {
                 var dock = tabTabBar.querySelector('.kw-tab-dock-top');
                 if (!dock) {
@@ -450,7 +449,7 @@
                 }
                 if (!track.querySelector('.kw-tab-chip')) {
                     var chipsHtml = [];
-                    var defaultActiveIdx = hadSsrTabTrack ? resolveDefaultActiveCardIndex(cards) : 0;
+                    var defaultActiveIdx = resolveDefaultActiveCardIndex(cards);
                     for (var cIdx = 0; cIdx < cards.length; cIdx++) {
                         var cardItem = cards[cIdx];
                         var sSeq = cardItem.seq_num !== undefined ? cardItem.seq_num : (cIdx + 1);
@@ -683,15 +682,6 @@
             return Boolean(zidEl && (zidEl.textContent || zidEl.innerText || '').trim());
         }
 
-        function hasBootstrapMetadataHost() {
-            var w = (window);
-            return Boolean(
-                document.getElementById('kardenwort-bootstrap') ||
-                document.getElementById('session-lang') ||
-                (w.AppState && w.AppState.bootstrap)
-            );
-        }
-
         function hasResolvedSkeletonFields(wordObj) {
             if (!wordObj) return false;
             var transResolved = !wordObj.is_pending && Boolean(wordObj.translation) && String(wordObj.translation).indexOf('skeleton-loader') === -1;
@@ -703,7 +693,7 @@
         function bindCardWordsToTbody(tbody, words, selectedMap, selectedIds) {
             if (!tbody || !words) return;
             var w = (window);
-            var activeLang = (hasActiveSessionContext() && hasBootstrapMetadataHost()) ? getSessionLang() : '';
+            var activeLang = hasActiveSessionContext() ? getSessionLang() : '';
 
             var htmlParts = [];
             for (var i = 0; i < words.length; i++) {
@@ -1276,7 +1266,7 @@
         function updateTitle(targetCard) {
             if (!metadataReady()) return;
             var w = (window);
-            var lang = hasBootstrapMetadataHost() ? getSessionLang() : '';
+            var lang = hasActiveSessionContext() ? getSessionLang() : '';
             var tMode = getTextMode();
             var cardTsv = (targetCard && targetCard.tsv_filename) ? targetCard.tsv_filename : '';
             if (!cardTsv) {

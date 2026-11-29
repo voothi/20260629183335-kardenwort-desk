@@ -2099,9 +2099,11 @@ class EnrichmentQueue:
             return reword_query_provenances(storage_adapter, session_zid)
         return {}
 
-    def _wordfill_stage_config(self, arbiter):
+    def _wordfill_stage_config(self, arbiter, target_language=None):
         config = getattr(arbiter, 'wordfill_cfg', None) or resolve_wordfill_config(self.config, self.resolved_paths)
-        return config if (config and config.get('enabled', False)) else None
+        if not config or not config.get('enabled', False):
+            return None
+        return dict(config, target_language=target_language) if target_language else config
 
     def _wordfill_stage_blocked(self, storage_adapter, session_zid, is_sqlite, generation) -> bool:
         if self._is_progressive_superseded(session_zid, generation):
@@ -2114,8 +2116,8 @@ class EnrichmentQueue:
 
     def _run_wordfill_stage(self, arbiter, storage_adapter, session_zid, req_zid, is_sqlite,
                             data_rows, headers, role_fields, occurrence_keys, col_lemma,
-                            col_word_dest, sess_lang, tsv_path, comments, generation=None):
-        config = self._wordfill_stage_config(arbiter)
+                            col_word_dest, sess_lang, tsv_path, comments, generation=None, target_language=None):
+        config = self._wordfill_stage_config(arbiter, target_language)
         if not config or self._wordfill_stage_blocked(storage_adapter, session_zid, is_sqlite, generation):
             return [], {}
         keys = self._wordfill_occurrence_keys(occurrence_keys, data_rows, is_sqlite)
@@ -2805,7 +2807,7 @@ class EnrichmentQueue:
             arbiter, storage_adapter, session_zid, req_zid, is_sqlite,
             data_rows, headers, role_fields, occurrence_keys,
             col_lemma, col_word_dest, sess_lang, tsv_path, comments,
-            generation=generation,
+            generation=generation, target_language=sess_target,
         )
         if self._wordfill_stage_blocked(storage_adapter, session_zid, is_sqlite, generation):
             return None, True
@@ -3538,11 +3540,13 @@ class SessionArbiter:
         return pre_gen, pre_id, pre_rev, memo_lang, memo_path
 
     def _resolve_save_snapshot_rows(self, adapter, session_zid, res, committed_snapshot, memo_path):
+        if adapter.backend_name == "sqlite":
+            return reword.restored_manifest_rows(adapter.restore_session(session_zid))
         if committed_snapshot.get("headers") is not None and committed_snapshot.get("data_rows") is not None:
             return committed_snapshot["headers"], committed_snapshot["data_rows"]
         stored_path = memo_path or res.get("tsv_path")
-        if adapter.backend_name == "sqlite" or (stored_path and Path(stored_path).is_file()):
-            _, headers, rows = adapter.load_tsv_rows(session_zid if adapter.backend_name == "sqlite" else stored_path)
+        if stored_path and Path(stored_path).is_file():
+            _, headers, rows = adapter.load_tsv_rows(stored_path)
             return headers, rows
         return None, None
 
@@ -5631,43 +5635,12 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 sess.get("role_fields"),
             )
 
-    @staticmethod
-    def _manifest_rows_match_words(headers: List[str], rows: List[List[str]], role_fields: Optional[Dict[str, str]], words: List[Dict[str, Any]]) -> bool:
-        if len(words) != len(rows):
-            return False
-        roles = role_fields or {}
-        lemma_col_name = roles.get('lemma', 'WordSource')
-        sent_col_name = roles.get('sentence_index', 'SentenceSourceIndex')
-        if lemma_col_name not in headers or sent_col_name not in headers:
-            return True
-        l_idx, s_idx = headers.index(lemma_col_name), headers.index(sent_col_name)
-        for row, word in zip(rows, words):
-            if str(row[l_idx]).strip() != str(word.get('lemma') or '').strip():
-                return False
-            if str(row[s_idx]).strip() != str(word.get('sentence_index') or '').strip():
-                return False
-        return True
-
     def _session_rendered_manifest(self, session_zid: str, language: Optional[str] = None):
         snap = self._snapshot_session_manifest(session_zid, language)
         if not snap:
             return None
         headers, rows, sess_lang, role_fields = snap
         cfg = operation_configuration(self.server.config)
-        if 'TokenOrder' not in headers and 'token_order' not in headers:
-            adapter = getattr(getattr(self.server, 'arbiter', None), 'storage_adapter', None)
-            if adapter is None:
-                adapter = get_storage_adapter(cfg, self.server.resolved_paths, read_only=True)
-            if adapter is not None and getattr(adapter, 'backend_name', '') == 'sqlite':
-                try:
-                    restored = adapter.restore_session(session_zid)
-                    words = restored.get('words') or []
-                    if self._manifest_rows_match_words(headers, rows, role_fields, words):
-                        headers, rows = reword.restored_manifest_rows(
-                            {**restored, 'headers': headers, 'data_rows': rows}
-                        )
-                except Exception:
-                    pass
         display_rows = sort_session_data_rows(
             rows, headers, sess_lang, cfg, self.server.resolved_paths, role_fields=role_fields
         )
