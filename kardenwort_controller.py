@@ -128,6 +128,8 @@ from kardenwort_desk import (
     spawn_ahk,
 )
 
+import kardenwort_provider_diagnostics as provider_diagnostics
+
 logger = logging.getLogger("kardenwort.desk.controller")
 
 
@@ -387,6 +389,47 @@ def committed_recovery_snapshot(arbiter, zid):
                 fingerprint=snapshot['fingerprint'], translatedText=snapshot['translatedText'])
             _bump_arbiter_revision_locked(arbiter, zid)
     return snapshot
+
+def _reword_secrets(config):
+    return tuple(value for section in config.sections() for key, value in config[section].items()
+                 if key.lower() in ('api_key', 'api_token', 'token', 'password', 'secret', 'prompt_template') and value)
+
+
+def _reword_sources(rows, source):
+    return (source,) + tuple(value for row in rows for value in row
+                            if isinstance(value, str) and len(value) >= 4)
+
+
+def _reword_failure(exc, config, rows, source, trace_id):
+    envelope = getattr(exc, 'envelope', None)
+    if envelope is None:
+        envelope = {'message': str(exc)}
+    kind = envelope.get('diagnostic_kind', 'provider_rejected')
+    if isinstance(exc, reword.InvalidRewordTarget) and not isinstance(exc, _enrichment_core.EnrichmentFailure):
+        kind = 'invalid_batch'
+    if kind not in provider_diagnostics.CAUSES:
+        kind = 'provider_rejected'
+    safe = provider_diagnostics.failure(kind, envelope, trace_id,
+        _reword_secrets(config), _reword_sources(rows, source))
+    return StructuredError(safe['error_code'], 'Re-word failed: ' + safe['message'],
+        {key: safe[key] for key in ('trace_id', 'diagnostic_kind', 'retryable')})
+
+
+def _reword_skip(provider, selection, rows, lemma_column):
+    if provider == 'none':
+        return 'provider_disabled', 'Re-word is disabled by the selected provider setting.'
+    if not selection.rows:
+        return 'no_targets', 'No words were selected for Re-word.'
+    if provider != 'intellifiller' and not _reword_has_lemmas(selection, rows, lemma_column):
+        return 'no_lemmas', 'The selected words have no lemmas to translate.'
+    return None
+
+
+def _reword_has_lemmas(selection, rows, column):
+    if column < 0:
+        return False
+    return any(len(rows[index]) > column and rows[index][column].strip() for index in selection.rows)
+
 
 ERROR_STATUS_MATRIX = {
     "TIMEOUT": 504,
@@ -4111,6 +4154,11 @@ class SessionArbiter:
                 visual_indices=visual_indices)
         except ValueError as exc:
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+        skipped = _reword_skip(provider, selection, data_rows, col_lemma)
+        if skipped:
+            reason, message = skipped
+            return {'status': 'skipped', 'reason': reason, 'message': message,
+                    'affected_count': 0, 'session_zid': session_zid, 'trace_id': req_zid + ':reword'}
         selected_row_indices = set(selection.rows)
         selected_keys = dict(zip(selection.rows, selection.keys))
         is_master_overview = sentence_idx is None or sentence_idx == 0
@@ -4173,7 +4221,7 @@ class SessionArbiter:
                 except StructuredError:
                     raise
                 except Exception as exc:
-                    raise StructuredError(ErrorCode.DESK_FAILED, f'Re-word failed: {exc}') from exc
+                    raise _reword_failure(exc, self.config, data_rows, source_text, req_zid + ':reword') from exc
 
                 # Propagate newly enriched lemmas to open sibling sessions strictly if Master Overview explicit Re-word
                 if not progressive_automatic and enriched_lemma_map and is_master_overview:
@@ -4240,7 +4288,7 @@ class SessionArbiter:
                 except StructuredError:
                     raise
                 except Exception as e:
-                    raise StructuredError(ErrorCode.DESK_FAILED, f"Re-word failed: {e}") from e
+                    raise _reword_failure(e, self.config, data_rows, source_text, req_zid + ':reword') from e
 
         # Re-evaluate dictionary classifications if enabled
         class_cols: List[Tuple[str, int]] = []
@@ -4371,6 +4419,8 @@ class SessionArbiter:
         return {
             "status": "success",
             "session_zid": session_zid,
+            "trace_id": req_zid + ":reword",
+            "affected_count": len(selection.rows),
             "fingerprint": new_fp,
             "data_rows": data_rows,
             "rows": structured_rows,
@@ -5256,6 +5306,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             "message": message,
             "zid": zid or generate_server_zid(self.server),
         }
+        if isinstance(clean_details, dict) and clean_details.get("trace_id"):
+            payload["trace_id"] = clean_details["trace_id"]
         if clean_details:
             payload["details"] = clean_details
         body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
@@ -5898,17 +5950,25 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             if not session_zid:
                 raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
 
-            res = self.server.arbiter.reword_session(
-                session_zid=session_zid,
-                selected_rows=selected_rows,
-                prompt=body.get('prompt'),
-                language=body.get('language'),
-                zid=body.get('zid'),
-                token_orders=token_orders,
-                target_coordinates=target_coordinates,
-                visual_indices=visual_indices,
-                sentence_idx=body.get('sentence_idx'),
-            )
+            request_zid = generate_unique_zid()
+            try:
+                res = self.server.arbiter.reword_session(
+                    session_zid=session_zid,
+                    selected_rows=selected_rows,
+                    prompt=body.get('prompt'),
+                    language=body.get('language'),
+                    zid=request_zid,
+                    token_orders=token_orders,
+                    target_coordinates=target_coordinates,
+                    visual_indices=visual_indices,
+                    sentence_idx=body.get('sentence_idx'),
+                )
+            except StructuredError as error:
+                secrets = _reword_secrets(self.server.config)
+                message = provider_diagnostics.safe_message(error.message, 'Re-word request failed', secrets)
+                details = dict(error.details)
+                details['trace_id'] = provider_diagnostics.safe_trace(details.get('trace_id'), request_zid + ':reword', secrets)
+                raise StructuredError(error.error_code, message, details) from error
             self._send_json(200, res)
             return
 

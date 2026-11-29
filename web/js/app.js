@@ -10056,7 +10056,7 @@
             session: getSessionZid,
             project: function() { window.projectRewordTitle(); },
             notify: function(message, type) { window.showToast(message, type); },
-            error: function(error) { return formatErrorWithTrace(error, 'Operation failed'); },
+            error: function(error) { return window.RewordOperation.error(error, [getApiToken()]); },
             apply: function(response) {
                 if (!response.payload || !response.payload.rows) throw new Error('Missing committed Re-word rows');
                 window.receiveUpdate(response.payload);
@@ -10081,7 +10081,7 @@
         function projectRewordStatus(state) {
             var status = document.getElementById('kw-reword-status');
             var message = document.getElementById('kw-reword-message');
-            if (status) status.hidden = ['failed', 'uncertain'].indexOf(state.phase) === -1;
+            if (status) status.hidden = ['failed', 'uncertain', 'skipped'].indexOf(state.phase) === -1;
             if (message && message.textContent !== state.message) message.textContent = state.message;
         }
         var rewordDismiss = document.getElementById('kw-reword-dismiss');
@@ -10096,7 +10096,8 @@
                 window.receiveUpdate(payload);
                 window.showToast('View refreshed. Review Re-word status before retrying.', 'info');
             }).catch(function(error) {
-                window.showToast('View refresh failed: ' + formatErrorWithTrace(error), 'error');
+                if (getSessionZid() !== origin) return;
+                window.showToast('View refresh failed: ' + window.RewordOperation.error(error, [getApiToken()]), 'error');
             });
         };
 
@@ -11302,10 +11303,7 @@
                 return fetch(resolveBackendUrl('/session/reword'), {
                     method: 'POST', headers: headers, body: JSON.stringify(bodyPayload)
                 }).then(function(res) { return readJsonResponse(res, 'Re-word failed'); }).then(function(response) {
-                    var payload = response.data && response.data.data ? response.data.data : response.data;
-                    response.payload = payload;
-                    response.ok = response.ok && !!payload && (payload.status === 'success' || payload.ok === true);
-                    return response;
+                    return window.RewordOperation.response(response, sZid);
                 });
             });
         };

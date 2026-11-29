@@ -4,11 +4,66 @@
     function busy(state) {
         return state.phase === 'pending' || state.phase === 'applying';
     }
+    function errorData(value) {
+        var data = value && value.data ? value.data : value;
+        return data && data.data ? data.data : data;
+    }
+    function safeText(text, secrets) {
+        text = String(text || 'Operation failed');
+        if (/[<>]/.test(text)) return 'Operation failed';
+        text = text.split(/\b(?:prompt|source_text|payload|request_body)\s*[:=]/i)[0];
+        text = text.replace(/https?:\/\/\S+/gi, '[endpoint]');
+        text = text.replace(/\bauthorization\s*[:=]\s*(?:bearer\s+|basic\s+)?\S+/gi, 'authorization=[redacted]');
+        text = text.replace(/\b(api[-_ ]?key|api[-_]?token|password|token|secret)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1=[redacted]');
+        secrets.forEach(function(secret) { if (secret) text = text.split(secret).join('[redacted]'); });
+        return text.replace(/\s+/g, ' ').trim().slice(0, 400) || 'Operation failed';
+    }
+    function error(value, secrets) {
+        var data = errorData(value) || {};
+        var text = typeof data === 'string' ? data : (data.message || data.error || 'Operation failed');
+        var message = safeText(text, secrets).replace(/^Re-word failed:\s*/i, '');
+        var trace = data.trace_id;
+        if (typeof trace === 'string' && /^[A-Za-z0-9_.:-]{1,96}$/.test(trace) && safeText(trace, secrets) === trace) {
+            message += ' [Trace: ' + trace + ']';
+        }
+        return message;
+    }
+    function response(value, session) {
+        var payload = errorData(value);
+        value.payload = payload;
+        if (payload && payload.status === 'error') { value.ok = false; return value; }
+        value.outcome = 'unknown';
+        if (!value.ok || !payload || payload.session_zid !== session) return value;
+        if (payload.status === 'skipped' && typeof payload.message === 'string') {
+            value.outcome = 'skipped'; return value;
+        }
+        return committedResponse(value, payload);
+    }
+    function committedResponse(value, payload) {
+        var success = payload.status === 'success' || (payload.ok === true && !payload.status);
+        if (success && committedRows(payload.rows)) {
+            value.outcome = 'success';
+        }
+        return value;
+    }
+    function committedRows(rows) {
+        if (!rows || typeof rows !== 'object' || Array.isArray(rows)) return false;
+        var keys = Object.keys(rows);
+        return keys.length > 0 && keys.every(function(key) {
+            var row = rows[key];
+            return /^\d+$/.test(key) && row && typeof row === 'object' && !Array.isArray(row) &&
+                typeof row.trans === 'string' && coordinate(row.token_order, 0) && coordinate(row.sentence_idx, 1);
+        });
+    }
+    function coordinate(value, minimum) {
+        return (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) &&
+            Number.isInteger(Number(value)) && Number(value) >= minimum;
+    }
     function transition(state, phase, message) {
         var allowed = {
-            pending: ['applying', 'failed', 'uncertain'],
+            pending: ['applying', 'failed', 'uncertain', 'skipped'],
             applying: ['succeeded', 'uncertain'],
-            failed: ['idle'], uncertain: ['idle'], succeeded: ['idle']
+            failed: ['idle'], uncertain: ['idle'], succeeded: ['idle'], skipped: ['idle']
         };
         if (!allowed[state.phase] || allowed[state.phase].indexOf(phase) === -1) {
             throw new Error('Invalid Re-word transition: ' + state.phase + ' -> ' + phase);
@@ -17,7 +72,7 @@
     }
     function title(base, state) {
         var suffix = {pending: 'Rewording...', applying: 'Rewording...',
-            failed: 'Re-word failed', uncertain: 'Re-word needs attention'}[state.phase];
+            failed: 'Re-word failed', uncertain: 'Re-word needs attention', skipped: 'Re-word skipped'}[state.phase];
         if (!suffix) return base;
         return String(base).replace(/ - Ready$/, '') + ' - ' + suffix;
     }
@@ -36,7 +91,8 @@
         }
         function settle(request, phase, message) {
             publish(request, phase, message);
-            if (active(request)) options.notify(message, phase === 'succeeded' ? 'success' : 'error');
+            var type = {succeeded: 'success', skipped: 'warning'}[phase] || 'error';
+            if (active(request)) options.notify(message, type);
         }
         function apply(request, result) {
             publish(request, 'applying');
@@ -51,6 +107,14 @@
             });
         }
         function receive(request, result) {
+            if (result.outcome === 'unknown') {
+                settle(request, 'uncertain', 'Re-word result unknown; the server may still be processing. ' + options.error(result));
+                return;
+            }
+            if (result.outcome === 'skipped') {
+                settle(request, 'skipped', 'Re-word skipped: ' + options.error(result));
+                return;
+            }
             if (!result.ok) {
                 settle(request, 'failed', 'Re-word failed: ' + options.error(result));
                 return;
@@ -76,10 +140,10 @@
         }
         function dismiss() {
             var request = requests[options.session()];
-            if (!request || ['failed', 'uncertain'].indexOf(request.state.phase) === -1) return;
+            if (!request || ['failed', 'uncertain', 'skipped'].indexOf(request.state.phase) === -1) return;
             publish(request, 'idle');
         }
         return {submit: submit, snapshot: snapshot, dismiss: dismiss};
     }
-    window.RewordOperation = {create: create, busy: busy, title: title};
+    window.RewordOperation = {create: create, busy: busy, title: title, error: error, response: response};
 })();

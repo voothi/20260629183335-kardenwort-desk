@@ -2,6 +2,13 @@
 import kardenwort_reword as reword
 
 
+class EnrichmentFailure(reword.InvalidRewordTarget):
+    """Carry provider evidence inward without exposing its raw text in logs."""
+    def __init__(self, envelope):
+        super().__init__('IntelliFiller structured request failed')
+        self.envelope = envelope if isinstance(envelope, dict) else {}
+
+
 def provider_options(config):
     options = {key: config.get('intellifiller', key, fallback=None)
                for key in ('model', 'base_url', 'api_key', 'prompt_template')}
@@ -14,11 +21,11 @@ def provider_options(config):
 def request_batch(rows, prompt, language, config, query, zid=None, trace_id=None):
     url = config.get('services', 'intellifiller_server_url', fallback='').strip()
     if not url:
-        raise reword.InvalidRewordTarget('IntelliFiller structured endpoint is not configured')
+        raise EnrichmentFailure({'diagnostic_kind': 'configuration'})
     response = query(rows=rows, prompt=prompt, language=language, server_url=url,
-                     zid=zid, trace_id=trace_id, **provider_options(config))
+                     zid=zid, trace_id=trace_id, diagnostics=True, **provider_options(config))
     if not isinstance(response, dict) or response.get('status') != 'success':
-        raise reword.InvalidRewordTarget('IntelliFiller structured request failed')
+        raise EnrichmentFailure(response)
     items = response.get('enriched_rows')
     fields = reword.http_provider_fields(items, [row['row_id'] for row in rows])
     originals = {row['row_id']: row for row in rows}

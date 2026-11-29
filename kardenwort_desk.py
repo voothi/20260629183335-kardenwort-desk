@@ -887,6 +887,101 @@ def query_translation_server(
     return None
 
 
+def _intellifiller_diagnostic(kind, envelope, context):
+    import kardenwort_provider_diagnostics as diagnostics
+    sources = tuple(str(value) for row in context['rows'] for value in row.values()
+                    if isinstance(value, str) and len(value) >= 4)
+    return diagnostics.failure(kind, envelope, context['trace_id'],
+                               context['secrets'], sources)
+
+
+def _intellifiller_payload(rows, prompt, language, zid, trace_id, options):
+    payload = dict(rows=rows, prompt=prompt, language=language, zid=zid, trace_id=trace_id)
+    payload.update({key: value for key, value in options.items()
+                    if value or (key == 'temperature' and value is not None)})
+    return payload
+
+
+def _intellifiller_result(result, context, diagnostics):
+    if isinstance(result, dict) and result.get('status') == 'success':
+        record_endpoint_success(context['url'])
+        return result
+    if diagnostics:
+        kind = 'provider_rejected' if isinstance(result, dict) and result.get('status') == 'error' else 'malformed_response'
+        return _intellifiller_diagnostic(kind, result, context)
+    return None
+
+
+def _legacy_intellifiller_error(result):
+    return isinstance(result, dict) and (result.get('status') == 'error' or 'code' in result)
+
+
+def _intellifiller_http_error(error, context, diagnostics):
+    try:
+        body = error.read(8192) if diagnostics else error.read()
+        result = json.loads(body.decode('utf-8'))
+    except Exception:
+        # Legacy callers also return None when an HTTP error body is interrupted.
+        result = None
+    if _legacy_intellifiller_error(result):
+        record_endpoint_success(context['url'])
+    if diagnostics:
+        kind = 'timeout' if error.code == 504 else 'provider_rejected'
+        return _intellifiller_diagnostic(kind, result, context)
+    if _legacy_intellifiller_error(result):
+        return result
+    return None
+
+
+def _intellifiller_transport_error(error, context, diagnostics):
+    record_endpoint_failure(context['url'])
+    if not diagnostics:
+        return None
+    reason = getattr(error, 'reason', error)
+    kind = 'timeout' if isinstance(reason, TimeoutError) else 'unavailable'
+    return _intellifiller_diagnostic(kind, None, context)
+
+
+def _dispatch_intellifiller_request(payload, timeout, context, diagnostics):
+    try:
+        request = _intellifiller_request(context['url'], payload, payload['zid'], payload['trace_id'])
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if response.status != 200:
+                return _intellifiller_diagnostic('malformed_response', None, context) if diagnostics else None
+            result = json.loads(response.read().decode('utf-8'))
+            return _intellifiller_result(result, context, diagnostics)
+    except urllib.error.HTTPError as error:
+        return _intellifiller_http_error(error, context, diagnostics)
+    except (ValueError, UnicodeError):
+        record_endpoint_failure(context['url'])
+        if diagnostics:
+            return _intellifiller_diagnostic('malformed_response', None, context)
+        return None
+    except Exception as error:
+        return _intellifiller_transport_error(error, context, diagnostics)
+
+
+def _intellifiller_endpoint_unavailable(url, timeout):
+    if not is_endpoint_available(url):
+        return True
+    if check_endpoint_reachable(url, connect_timeout=timeout):
+        return False
+    record_endpoint_failure(url)
+    return True
+
+
+def _intellifiller_context(url, rows, trace_id, zid, api_key, prompt_template):
+    return dict(url=url, rows=rows, trace_id=trace_id or zid or '',
+                secrets=tuple(value for value in (api_key, prompt_template) if value))
+
+
+def _intellifiller_request(url, payload, zid, trace_id):
+    return urllib.request.Request(url.rstrip('/') + '/enrich',
+        data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+        headers={'Content-Type': 'application/json', 'X-ZID': str(zid or ''),
+                 'X-Trace-ID': str(trace_id or '')})
+
+
 def query_intellifiller_server(
     rows: List[Dict[str, Any]],
     prompt: str,
@@ -901,70 +996,19 @@ def query_intellifiller_server(
     base_url: Optional[str] = None,
     api_key: Optional[str] = None,
     temperature: Optional[float] = None,
-    prompt_template: Optional[str] = None
+    prompt_template: Optional[str] = None,
+    diagnostics: bool = False
 ) -> Optional[dict]:
-    """
-    Queries the persistent IntelliFiller HTTP microservice.
-    Returns parsed JSON dictionary on success or structured error response, or None on connection refusal/offline.
-    """
-    if not server_url or not is_endpoint_available(server_url):
-        return None
-    if not check_endpoint_reachable(server_url, connect_timeout=connect_timeout):
-        record_endpoint_failure(server_url)
-        logger.debug(f"IntelliFiller HTTP microservice connection probe failed at {server_url}")
-        return None
-    url = f"{server_url.rstrip('/')}/enrich"
-    payload = {
-        "rows": rows,
-        "prompt": prompt,
-        "language": language,
-        "zid": zid,
-        "trace_id": trace_id,
-    }
-    if field_mapping:
-        payload["field_mapping"] = field_mapping
-    if model:
-        payload["model"] = model
-    if base_url:
-        payload["base_url"] = base_url
-    if api_key:
-        payload["api_key"] = api_key
-    if temperature is not None:
-        payload["temperature"] = temperature
-    if prompt_template:
-        payload["prompt_template"] = prompt_template
-    try:
-        data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
-        req = urllib.request.Request(
-            url,
-            data=data,
-            headers={
-                "Content-Type": "application/json",
-                "X-ZID": str(zid or ""),
-                "X-Trace-ID": str(trace_id or "")
-            }
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if resp.status == 200:
-                body = resp.read().decode('utf-8')
-                result = json.loads(body)
-                if result.get("status") == "success":
-                    record_endpoint_success(server_url)
-                    return result
-    except urllib.error.HTTPError as he:
-        try:
-            body = he.read().decode('utf-8')
-            err_result = json.loads(body)
-            if isinstance(err_result, dict) and (err_result.get("status") == "error" or "code" in err_result):
-                record_endpoint_success(server_url)
-                return err_result
-        except Exception:
-            pass
-        logger.debug(f"IntelliFiller HTTP microservice HTTPError {he.code} at {server_url}")
-    except Exception as e:
-        record_endpoint_failure(server_url)
-        logger.debug(f"IntelliFiller HTTP microservice unavailable at {server_url}: {e}")
-    return None
+    """Query enrichment; default callers retain the legacy dictionary/None contract."""
+    context = _intellifiller_context(server_url, rows, trace_id, zid, api_key, prompt_template)
+    if not server_url:
+        return _intellifiller_diagnostic('configuration', None, context) if diagnostics else None
+    if _intellifiller_endpoint_unavailable(server_url, connect_timeout):
+        return _intellifiller_diagnostic('unavailable', None, context) if diagnostics else None
+    options = dict(field_mapping=field_mapping, model=model, base_url=base_url, api_key=api_key,
+                   temperature=temperature, prompt_template=prompt_template)
+    payload = _intellifiller_payload(rows, prompt, language, zid, trace_id, options)
+    return _dispatch_intellifiller_request(payload, timeout, context, diagnostics)
 
 
 def tokenize_text_with_fallback(
