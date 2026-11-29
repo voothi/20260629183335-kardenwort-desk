@@ -352,4 +352,3 @@ def test_modified_audio_and_lifetime_functions_meet_complexity_ceiling():
         measured = {node.name: complexity(node) for node in functions(tree) if node.name in expected_names}
         assert set(measured) == expected_names
         assert max(measured.values()) <= 7, (filename, measured)
-

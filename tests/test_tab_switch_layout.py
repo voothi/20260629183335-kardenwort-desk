@@ -23,6 +23,8 @@ def test_tab_roundtrip_batches_browser_layouts(page,count):
     page.set_viewport_size({'width':1280,'height':900})
     page.set_content(desk.render_declarative_web_shell(boot,theme='dark'))
     page.wait_for_function('window.WorkspaceTabs && window.AppState && typeof toggleRowSelection=== "function"')
+    # Measure the same Overview that the round trip returns to.
+    page.evaluate('WorkspaceTabs.switchToTab(1)')
     page.evaluate('toggleRowSelection(0,true)')
     geometry="""() => Array.from(document.querySelectorAll(
         '#source-container .word,#lemma-table tr,#kw-action-toolbar button'

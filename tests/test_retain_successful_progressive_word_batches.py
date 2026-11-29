@@ -663,4 +663,3 @@ def test_progressive_word_batch_helpers_meet_complexity_and_purity_contract():
     measured = {node.name: complexity(node) for node in functions(ctrl_tree) if node.name in checked}
     assert set(measured) == checked
     assert max(measured.values()) <= 7, measured
-

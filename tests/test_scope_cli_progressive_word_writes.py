@@ -1037,4 +1037,3 @@ def test_cli_progressive_word_write_helpers_respect_complexity_ceiling():
     measured = {node.name: complexity(node) for node in functions(tree) if node.name in checked}
     assert set(measured) == checked
     assert max(measured.values()) <= 7, measured
-

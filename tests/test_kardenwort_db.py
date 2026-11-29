@@ -1349,10 +1349,3 @@ def test_session_deletion_purge_cleanup_orphans_and_late_worker_rejection(tmp_pa
     assert cooldowns(db) == {"google": 9999999999.0}
     with db.get_connection(read_only=True) as conn:
         assert conn.execute("SELECT value FROM preferences WHERE key='theme'").fetchone()[0] == '"light"'
-
-
-
-
-
-
-

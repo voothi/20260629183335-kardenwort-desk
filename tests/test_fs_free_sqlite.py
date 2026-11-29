@@ -46,6 +46,7 @@ def legacy_worker_processes(monkeypatch):
                 process.wait(timeout=5)
 
 
+@pytest.mark.parametrize('controller_world', [{'backend': 'sqlite', 'seed_cache': False}], indirect=True)
 def test_fs_free_single_lookup_zero_disk_writes(lookup_world, monkeypatch):
     """
     Verifies that a single-window lookup flow backed by SQLite creates 0 files in results/
@@ -53,6 +54,8 @@ def test_fs_free_single_lookup_zero_disk_writes(lookup_world, monkeypatch):
     """
     server = lookup_world
     config, resolved_paths, goldendict = server.config, server.resolved_paths, server.goldendict
+    # This zero-file profile intentionally disables optional timing diagnostics.
+    config.read_dict({'profiling': {'enable_performance_tracing': 'false'}})
     results_dir = resolved_paths['results_dir']
     extracted = []
     original = subprocess.run
@@ -117,6 +120,8 @@ def test_fs_free_multi_window_sentences_mode_zero_disk_writes(monkeypatch, looku
     """
     server = lookup_world
     config, resolved_paths = server.config, server.resolved_paths
+    # This zero-file profile intentionally disables optional timing diagnostics.
+    config.read_dict({'profiling': {'enable_performance_tracing': 'false'}})
     results_dir = resolved_paths['results_dir']
     configure_render_pipeline(server)
     config.read_dict({'sentences_mode': {'enabled': 'true', 'min_sentences': '2',
@@ -205,6 +210,7 @@ def test_fs_free_progressive_worker_in_memory_enrichment(monkeypatch, lookup_wor
         assert words[0]["word_destination"] == "fox_ru"
 
 
+@pytest.mark.parametrize('controller_world', [{'backend': 'sqlite', 'seed_cache': False}], indirect=True)
 def test_fs_free_repeat_lookup_fast_cache_hit_zero_disk_writes(monkeypatch, lookup_world):
     """
     Verifies that launching the same text a second time hits the SQLite cache,
@@ -212,6 +218,8 @@ def test_fs_free_repeat_lookup_fast_cache_hit_zero_disk_writes(monkeypatch, look
     """
     server = lookup_world
     config, resolved_paths = server.config, server.resolved_paths
+    # This zero-file profile intentionally disables optional timing diagnostics.
+    config.read_dict({'profiling': {'enable_performance_tracing': 'false'}})
     results_dir = resolved_paths['results_dir']
     configure_render_pipeline(server)
     config.set('storage', 'cache_ttl_seconds', '86400')
@@ -484,5 +492,3 @@ def test_controller_get_session_passes_relational_zid_not_synthetic_tsv(controll
     with urlopen(req, timeout=5) as resp:
         assert resp.status == 200
     assert seen_tsv_args == [zid]
-
-

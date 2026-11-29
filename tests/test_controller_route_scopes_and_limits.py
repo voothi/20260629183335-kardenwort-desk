@@ -193,10 +193,11 @@ def test_api_v1_export_observes_independent_sqlite_default_language(scope_world)
         ],
     )
     restored = adapter.restore_session(ZID)
+    manifest_headers, manifest_rows = controller.reword.restored_manifest_rows(restored)
     with server.arbiter._lock:
         server.arbiter.sessions[ZID] = {
-            'headers': list(restored['headers']),
-            'data_rows': [list(r) for r in restored['data_rows']],
+            'headers': manifest_headers,
+            'data_rows': manifest_rows,
             'language': '',
             'role_fields': {'lemma': 'WordSource'},
         }

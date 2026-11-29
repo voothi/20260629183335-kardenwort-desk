@@ -455,4 +455,3 @@ def test_lookup_mode_missing_occurrence_identity_fails_explicitly_without_focus_
     assert page.evaluate("getFocusedRowId()") is None
     _assert_source_roles(page, ["haus"], ["baseline", "baseline"])
     assert config_path.read_bytes() == initial_config
-

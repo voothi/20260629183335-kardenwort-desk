@@ -1178,4 +1178,3 @@ def test_stage3_races_edit_supersession_deletion_and_delivery_failure(tmp_path, 
         assert db_d.get_words_by_session(zid_d)[0]["ipa"] == "haʊ̯s"
     finally:
         desk.unregister_failover_callback(arbiter_d._on_global_failover)
-

@@ -581,4 +581,3 @@ def test_queue_failure_ownership_cancellation_repeated_and_wait_false_disposal(t
         controller.unregister_failover_callback(arbiter2._on_global_failover)
         if 'arbiter3' in locals():
             controller.unregister_failover_callback(arbiter3._on_global_failover)
-

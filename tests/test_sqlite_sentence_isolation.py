@@ -810,4 +810,3 @@ def test_single_mode_multi_sentence_save_session_dest1_dest2_provenance_and_vali
         (1, 0, "дом", 1),
         (2, 0, "дерево", 0),
     ]
-

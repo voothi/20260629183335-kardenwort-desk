@@ -449,7 +449,9 @@
                 }
                 if (!track.querySelector('.kw-tab-chip')) {
                     var chipsHtml = [];
-                    var defaultActiveIdx = resolveDefaultActiveCardIndex(cards);
+                    var defaultActiveIdx = resolveDefaultActiveCardIndex(
+                        cards, workspaceSessionValue(['delivery_mode', 'deliveryMode'], 'delivery-mode')
+                    );
                     for (var cIdx = 0; cIdx < cards.length; cIdx++) {
                         var cardItem = cards[cIdx];
                         var sSeq = cardItem.seq_num !== undefined ? cardItem.seq_num : (cIdx + 1);
@@ -597,11 +599,12 @@
         }
 
         /**
-         * @param {HTMLElement|Element|null} tbody
-         * @param {Array<VocabularyRow>} words
-         * @param {Object<string, boolean>} [selectedMap]
+         * @param {Array<WorkspaceCard>} cardsList
+         * @param {string} deliveryMode
+         * @returns {number}
          */
-        function resolveDefaultActiveCardIndex(cardsList) {
+        function resolveDefaultActiveCardIndex(cardsList, deliveryMode) {
+            if (deliveryMode === 'multi_window') return 0;
             if (cardsList.length > 1 && cardsList[0].sentence_idx === 0) {
                 for (var idx = 0; idx < cardsList.length; idx++) {
                     if (cardsList[idx].sentence_idx === 1 || cardsList[idx].seq_num === 2) return idx;

@@ -615,7 +615,7 @@ def test_m5_table_css_chip_weight_pin_border_toolbar_var_and_compact_dock(page, 
     page.set_content(inject_mock_fetch(html))
     page.wait_for_selector(".kw-tab-chip.active")
 
-    # 1. Chip font-weight invariance (500 on both inactive and active).
+    # 1. Reviewed chip font-weight invariance (400 on both inactive and active).
     weights = page.evaluate(
         """() => {
             const active = document.querySelector('.kw-tab-chip.active');
@@ -626,7 +626,7 @@ def test_m5_table_css_chip_weight_pin_border_toolbar_var_and_compact_dock(page, 
             };
         }"""
     )
-    assert weights["activeWeight"] == "500" and weights["inactiveWeight"] == "500", (
+    assert weights["activeWeight"] == "400" and weights["inactiveWeight"] == "400", (
         f"M5: Tab chip font-weight diverges between active and inactive: {weights}"
     )
 

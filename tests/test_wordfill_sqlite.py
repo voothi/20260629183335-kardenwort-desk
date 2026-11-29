@@ -816,6 +816,3 @@ def test_wordfill_patch_preserves_existing_provenance_on_supplementary_only_upda
     assert progressive.wordfill_patch(empty_row, headers, roles, {}, provenance="corpus:wordfill") == []
     no_prov_patch = progressive.wordfill_patch(empty_row, headers, roles, match, provenance="   ")
     assert "word_provenance" not in {field for field, _, _ in no_prov_patch}
-
-
-

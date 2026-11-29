@@ -356,5 +356,3 @@ def test_sqlite_load_tsv_rows_no_disk_fallback_or_slug_masking(tmp_path):
     with pytest.raises(Exception) as exc_corrupt:
         corrupt_adapter.load_tsv_rows(stale_tsv)
     assert not (isinstance(exc_corrupt.value, desk.StructuredError) and exc_corrupt.value.error_code == desk.ErrorCode.NOT_FOUND)
-
-

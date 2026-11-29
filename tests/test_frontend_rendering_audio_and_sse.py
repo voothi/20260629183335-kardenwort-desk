@@ -730,7 +730,7 @@ def test_progressive_ipa_morph_delta_survives_rebind_and_invalidates_skeleton_ro
 
 
 def test_declarative_workspace_tab_bar_defaults_to_chip_2_and_runtime_lang_fails_fast(page, tmp_path):
-    """Bare #workspace-tab-bar preserves chip [1] for declarative shell contracts while SSR #kw-workspace-tab-bar fallback defaults to [2]; runtime callsites fail fast on missing lang; docked toolbars use --toolbar-bg."""
+    """Bare #workspace-tab-bar and SSR #kw-workspace-tab-bar both default to chip [2]; runtime callsites fail fast on missing lang; docked toolbars use --toolbar-bg."""
     import re
 
     html = _render_multi_word_doc(tmp_path, container_tabs=True)
@@ -745,7 +745,7 @@ def test_declarative_workspace_tab_bar_defaults_to_chip_2_and_runtime_lang_fails
     assert replaced == 1
     _mount_with_device(page, html)
 
-    # 1. Bare declarative #workspace-tab-bar (no SSR #kw-workspace-tab-bar track) preserves Overview chip [1] on fresh init.
+    # 1. Bare declarative and SSR shells share the reviewed Sentence 1 chip [2] default.
     chip_res = page.evaluate(
         """() => Array.from(document.querySelectorAll('#workspace-tab-bar .kw-tab-chip')).map(el => ({
             seq: el.getAttribute('data-tab-seq'),
@@ -753,8 +753,8 @@ def test_declarative_workspace_tab_bar_defaults_to_chip_2_and_runtime_lang_fails
         }))"""
     )
     chips_by_seq = {c["seq"]: c["active"] for c in chip_res}
-    assert chips_by_seq == {"1": True, "2": False, "3": False}, (
-        f"Bare declarative #workspace-tab-bar did not preserve Overview chip [1]: {chips_by_seq}"
+    assert chips_by_seq == {"1": False, "2": True, "3": False}, (
+        f"Bare declarative #workspace-tab-bar did not select Sentence 1 chip [2]: {chips_by_seq}"
     )
 
     # 2. Runtime callsites (switchToTab, rebindActiveTab, LemmaTable.render) must fail fast when language is missing.

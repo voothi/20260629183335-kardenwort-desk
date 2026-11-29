@@ -5376,6 +5376,8 @@ def test_workspace_tabs_dynamic_translation_and_render_translated_text(page):
   {"index": 1, "seq_num": 2, "sentence_idx": 1, "label": "2", "source_text": "First sentence.", "translated_text": ""}
 ]
 </script>
+<div id="session-lang" hidden>de</div>
+<div id="text-mode" hidden>multi</div>
 </body>
 </html>"""
     page.set_content(html)
@@ -5451,6 +5453,8 @@ Line 3 source.
   {"index": 3, "seq_num": 4, "sentence_idx": 3, "label": "3", "source_text": "Line 3 source.", "translated_text": ""}
 ]
 </script>
+<div id="session-lang" hidden>de</div>
+<div id="text-mode" hidden>multi</div>
 </body>
 </html>"""
     page.set_content(html)
@@ -6150,6 +6154,8 @@ def test_update_active_provider_synchronizes_workspace_cards_and_preserves_title
 <script id="sentence-cards" type="application/json">{json.dumps(cards)}</script>
 <script id="text-base-provider" type="text/plain">google</script>
 <script id="lemma-base-provider" type="text/plain">google</script>
+<div id="session-lang" hidden>de</div>
+<div id="text-mode" hidden>multi</div>
 </body>
 </html>"""
     page.set_content(html)
@@ -6381,6 +6387,8 @@ def test_workspace_tabs_tab_switch_clears_mvp_bookmarks(page):
 <script id="sentence-cards" type="application/json">{json.dumps(cards)}</script>
 <script id="token-map" type="application/json">{json.dumps(manifest)}</script>
 <script id="hl-mvp-script" type="text/plain" data-bookmarks="8" data-rainbow="true" data-enabled="true"></script>
+<div id="session-lang" hidden>de</div>
+<div id="text-mode" hidden>multi</div>
 </body>
 </html>"""
 

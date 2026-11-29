@@ -18,6 +18,8 @@ from scripts.benchmark_release_interactions import ZID
 def marked_page(sqlite_page, request):
     page, url, server, adapter, path = sqlite_page
     page.goto(url+'/'); ready(page)
+    # Capture every source span before constructing the multi-card fixture.
+    page.evaluate('WorkspaceTabs.switchToTab(1); flushPendingSaves()')
     boot = json.loads(page.locator('#kardenwort-bootstrap').text_content())
     theme, zoom, dock, disable_css = getattr(request, 'param', ('dark', '100', 'top', False))
     boot['tab_bar_position'] = dock
@@ -734,4 +736,3 @@ def test_connected_file_document_restores_view_and_retains_shell_geometry(sqlite
         assert len(before) == len(after) and all(abs(a - b) < 1.0 for l, r in zip(before, after) for a, b in zip(l, r))
     finally:
         file_page.close()
-

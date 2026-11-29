@@ -114,16 +114,17 @@ def test_two_windows_reload_their_own_card_and_focus(sqlite_page):
 def test_new_window_does_not_reuse_a_copied_navigation_handle(sqlite_page):
     page, url, server, adapter, path = sqlite_page
     page.goto(url+'/'); ready(page)
-    page.evaluate('WorkspaceTabs.switchToTab(2)')
+    # A non-default original card keeps copied-handle isolation observable.
+    page.evaluate('WorkspaceTabs.switchToTab(3)')
     page.evaluate('flushPendingSaves()')
     other = page.context.new_page()
     try:
         other.evaluate('name => window.name = name', 'kw-client-'+page.url.split('kw-client=')[1])
         other.goto(page.url); ready(other)
         assert page.url != other.url
-        assert other.evaluate('WorkspaceTabs.getActiveTabSeq()') == 1
+        assert other.evaluate('WorkspaceTabs.getActiveTabSeq()') == 2
         page.reload(); ready(page)
-        assert page.evaluate('WorkspaceTabs.getActiveTabSeq()') == 2
+        assert page.evaluate('WorkspaceTabs.getActiveTabSeq()') == 3
     finally:
         other.close()
 
@@ -347,4 +348,3 @@ def test_409_explicit_reconciliation_and_newer_generation_isolation(
     # Subsequent SSE broadcast projects normally now that intent is settled.
     remote_write(page, key, True, 7)
     assert page.evaluate('field => AppState[field]', field) is True
-

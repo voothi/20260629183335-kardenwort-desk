@@ -600,4 +600,3 @@ def test_legacy_zero_index_invalid_cases_reject_without_changes(
     assert adapter.db.get_sentences_by_session(zid) == sents_before
     assert adapter.db.get_words_by_session(zid) == words_before
     assert adapter.get_overview_selections(zid) == overview_before
-

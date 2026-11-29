@@ -29,6 +29,8 @@ def make_container_html(zid="20261008172016", cards=None, dom_rows="", dom_trans
 {cards_json}
 </script>
 <div id="session-zid" style="display:none;">{zid}</div>
+<div id="session-lang" hidden>de</div>
+<div id="text-mode" hidden>multi</div>
 </body>
 </html>"""
 

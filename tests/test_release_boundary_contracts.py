@@ -6,7 +6,7 @@ the boundaries. Chromium execution is not physical MSHTML verification.
 import hashlib
 import json
 from pathlib import Path
-import time
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -90,13 +90,13 @@ def snapshot(directory):
 
 
 def wait_for_held(page, held, count):
-    page.wait_for_function('count => window.__heldSaveCount >= count', arg=count, timeout=10000)
+    probe = '__heldRoutes_' + uuid.uuid4().hex
+    page.expose_function(probe, lambda: len(held))
+    page.wait_for_function('''([probe, count]) => {
+        window[probe]().then(length => { window[probe + '_count'] = length; });
+        return window[probe + '_count'] >= count;
+    }''', arg=[probe, count], polling=25, timeout=10000)
     assert len(held) == count
-
-
-def hold_save_response(page, held, route):
-    held.append(route)
-    page.evaluate('window.__heldSaveCount = (window.__heldSaveCount || 0) + 1')
 
 
 def wait_for_membership(page, count):
@@ -211,7 +211,7 @@ def test_disjoint_remote_membership_converges_after_held_save(page, tmp_path, ru
     seed_session(server, adapter, selected=not remote_selected)
     open_browser(page, tmp_path, url, selected=not remote_selected)
     held = []
-    page.route('**/session/save', lambda route: hold_save_response(page, held, route))
+    page.route('**/session/save', lambda route: held.append(route))
     page.evaluate('toggleRowSelection(1, true); void onSaveClick(true)')
     page.wait_for_function("document.getElementById('kw-btn-save').disabled")
     wait_for_held(page, held, 1)
@@ -257,7 +257,7 @@ def test_failed_save_retry_retains_local_and_remote_membership(page, tmp_path, r
     seed_session(server, adapter)
     open_browser(page, tmp_path, url)
     held = []
-    page.route('**/session/save', lambda route: hold_save_response(page, held, route))
+    page.route('**/session/save', lambda route: held.append(route))
     page.evaluate('toggleRowSelection(1, true); void onSaveClick(true)')
     page.wait_for_function("document.getElementById('kw-btn-save').disabled")
     wait_for_held(page, held, 1)

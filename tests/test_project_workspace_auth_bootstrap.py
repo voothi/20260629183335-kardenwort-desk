@@ -622,4 +622,3 @@ def test_blank_configured_key_does_not_become_usable_credential(browser, tmp_pat
         assert page.evaluate("() => window.getApiToken()") == ""
     finally:
         context.close()
-

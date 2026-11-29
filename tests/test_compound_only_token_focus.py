@@ -405,4 +405,3 @@ def test_ambiguous_compound_anchor_fails_render_before_any_view_persistence(pref
     with adapter.db.get_connection(read_only=True) as connection:
         assert connection.execute('SELECT COUNT(*) FROM client_view_state WHERE session_zid=?', (zid,)).fetchone()[0] == 0
     assert not any(adapter.get_shared_selection(zid).values())
-

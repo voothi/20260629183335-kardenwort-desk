@@ -564,4 +564,3 @@ def test_startup_finalization_helpers_meet_complexity_ceiling():
     core_measured = {node.name: complexity(node) for node in functions(core_tree)}
     assert "startup_persistence_error" in core_measured
     assert max(core_measured.values()) <= 7, core_measured
-

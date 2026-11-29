@@ -479,5 +479,3 @@ def test_stale_client_view_revision_returns_409_row_stale_with_current_state(pre
         bad_status, bad_result = post(url, '/api/v1/client-view', bad_body)
         assert bad_status == 400, (bad_body, bad_result)
         assert data(bad_result)['error_code'] == 'INVALID_PAYLOAD', bad_result
-
-

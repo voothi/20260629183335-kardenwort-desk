@@ -253,4 +253,3 @@ def test_backup_copy_and_ddl_failure_preserve_source_and_clean_only_own_staging(
     with sqlite3.connect(backup) as bconn:
         assert bconn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
         assert bconn.execute('SELECT source_raw_text FROM sessions').fetchone()[0] == 'Before fail'
-

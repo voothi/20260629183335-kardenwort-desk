@@ -2522,7 +2522,7 @@ class KardenwortDB:
             sql += " AND s.zid != ?"
             params.append(exclude_zid)
 
-        sql += f""" ORDER BY 
+        sql += f""" ORDER BY
             (CASE WHEN {valid_dest_sql} THEN 1 ELSE 0 END) DESC,
             s.created_at DESC;"""
 
