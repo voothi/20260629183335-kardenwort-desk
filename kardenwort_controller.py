@@ -388,7 +388,25 @@ def committed_recovery_snapshot(arbiter, zid):
             current.update(headers=headers, data_rows=rows,
                 fingerprint=snapshot['fingerprint'], translatedText=snapshot['translatedText'])
             _bump_arbiter_revision_locked(arbiter, zid)
+    snapshot['unresolved_work'] = read_unresolved_work(arbiter, zid, restored)
     return snapshot
+
+
+def read_unresolved_work(arbiter, zid, restored=None):
+    from kardenwort_unresolved_work import project_work, project_sqlite_work
+    adapter = get_storage_adapter(arbiter.config, arbiter.resolved_paths, read_only=True)
+    if adapter.backend_name == 'sqlite':
+        bundle = restored if restored is not None else adapter.db.get_session_bundle(zid)
+        if not bundle:
+            raise StructuredError(ErrorCode.NOT_FOUND, 'Stored work evidence unavailable')
+        return project_sqlite_work(bundle)
+    if restored is None:
+        restored = adapter.restore_session(zid)
+    if not restored:
+        raise StructuredError(ErrorCode.NOT_FOUND, 'Stored work evidence unavailable')
+    mapping = load_anki_mapping(arbiter.resolved_paths['anki_mapping_file'])
+    return project_work(restored, get_role_fields(mapping, restored.get('headers') or []))
+
 
 def _reword_secrets(config):
     return tuple(value for section in config.sections() for key, value in config[section].items()
@@ -6225,6 +6243,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                                 })
                     safe_sess["sentences"] = s_list
 
+                safe_sess['unresolved_work'] = read_unresolved_work(self.server.arbiter, zid)
                 self._send_json(200, safe_sess)
                 return
 
@@ -6460,6 +6479,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 "textProvenance": eff_text_prov,
                 "translatedText": translated_html,
                 "sentences": sentences_list,
+                "unresolved_work": read_unresolved_work(self.server.arbiter, zid, restored),
             })
             return
 

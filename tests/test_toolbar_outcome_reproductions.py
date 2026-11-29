@@ -57,6 +57,7 @@ def test_valid_update_reads_real_committed_view(operation_page):
 
 def test_update_recovery_rejection_cannot_be_hidden_by_old_status(operation_page):
     page, server, adapter, errors = operation_page
+    adapter.persist_retext(ZID, {1: '[FAILED]', 2: 'Tree.'}, {1: '[FAILED]', 2: 'Tree.'}, provenance='live:fixture')
     before = adapter.restore_session(ZID)
     rejected = []
 

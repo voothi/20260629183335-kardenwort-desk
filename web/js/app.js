@@ -9935,6 +9935,7 @@
                 if (btn._recoveryTimer) {
                     clearTimeout(btn._recoveryTimer);
                 }
+                if (btn.id === 'kw-btn-update' || btn.id === 'kw-btn-retext') return;
                 btn._recoveryTimer = setTimeout(function() {
                     if (btn.id === 'kw-btn-save' && isSavePending()) {
                         btn._recoveryTimer = null;
@@ -10900,107 +10901,92 @@
             });
         }
 
+        function operationOrigin() {
+            return {session: getSessionZid(), mount: myDeskInstanceId, language: getSessionLang(),
+                scope: window.WorkspaceTabs ? window.WorkspaceTabs.getActiveSentenceIdx() : 0};
+        }
+        function currentOperation(origin) {
+            return window.__deskInstanceId === origin.mount && getSessionZid() === origin.session;
+        }
+        function safeOperationError(error) {
+            return window.RewordOperation.error(error, [getApiToken()]);
+        }
+        function projectUpdate(state) {
+            var button = document.getElementById('kw-btn-update');
+            var busy = window.UpdateOperation.busy(state) || state.phase === 'unknown';
+            if (button) {
+                button.disabled = busy || isServerDisabled();
+                button.textContent = busy ? 'Updating...' : 'Update';
+            }
+            var region = document.getElementById('kw-update-status');
+            if (region) region.hidden = state.phase === 'succeeded';
+            var message = document.getElementById('kw-update-message');
+            if (message) message.textContent = state.message;
+        }
+        function readUpdate(origin) {
+            lastManualStatusAt = Date.now();
+            return readSessionStatus(origin.session, {method: 'GET'}).finally(function() {
+                lastManualStatusAt = Date.now();
+            });
+        }
+        function sendRecoveryReword(origin, targets) {
+            if (!currentOperation(origin)) return Promise.reject(new Error("Inactive recovery origin"));
+            var payload = {session_zid: origin.session, language: origin.language,
+                target_coordinates: targets.map(function(target) {
+                    return {sentence_idx: Number(target.sentence_idx), token_order: Number(target.token_order)};
+                }), row_ids: [], token_orders: []};
+            var captured = {session: origin.session, scope: 0, count: targets.length,
+                targets: payload, manifest: captureRewordManifest()};
+            return rewordOperation.observe(captured, function() {
+                statusRead = null;
+                return fetch(resolveBackendUrl('/session/reword'), {
+                    method: 'POST', headers: {'Content-Type': 'application/json', 'X-API-Token': getApiToken()},
+                    body: JSON.stringify(payload)
+                }).then(function(res) { return readJsonResponse(res, 'Re-word recovery failed'); })
+                  .then(function(res) { return window.RewordOperation.response(res, origin.session, captured.manifest); });
+            }).then(function(state) {
+                if (state.phase === 'succeeded' || state.phase === 'skipped') return;
+                throw {message: state.message, unknown: state.phase === 'uncertain'};
+            });
+        }
+        var updateOperation = window.UpdateOperation.create({
+            origin: operationOrigin, current: currentOperation,
+            save: function() { return window.flushPendingSaves(); },
+            read: readUpdate, apply: function(payload) { window.receiveUpdate(payload); },
+            text: function(origin) {
+                if (!currentOperation(origin)) throw new Error('Inactive recovery origin');
+                return window.onRetextClick();
+            },
+            words: sendRecoveryReword, project: projectUpdate, error: safeOperationError,
+            notify: function(message, kind) { window.showToast(message, kind); }
+        });
+        function saveSafeReload() {
+            var origin = operationOrigin();
+            return window.flushPendingSaves().then(function() {
+                if (!currentOperation(origin)) return;
+                if (window.onSessionReload) window.onSessionReload();
+                else window.location.reload();
+            }).catch(function(error) {
+                window.showToast('Reload stopped: ' + safeOperationError(error), 'error');
+            });
+        }
+        window.refreshUpdateView = updateOperation.refresh;
+        var updateRefresh = document.getElementById('kw-update-refresh');
+        if (updateRefresh) updateRefresh.onclick = updateOperation.refresh;
+        var updateReload = document.getElementById('kw-update-reload');
+        if (updateReload) updateReload.onclick = saveSafeReload;
+        var updateDismiss = document.getElementById('kw-update-dismiss');
+        if (updateDismiss) updateDismiss.onclick = function() {
+            document.getElementById('kw-update-status').hidden = true;
+        };
         window.onUpdateClick = function(forceReload) {
             if (isServerDisabled()) {
-                window.showToast("Action unavailable: server interaction is disabled", "warning");
-                return;
+                window.showToast('Action unavailable: server interaction is disabled', 'warning');
+                return Promise.resolve();
             }
-            if (window.commitActiveEdit) window.commitActiveEdit();
-            var sZid = getSessionZid();
-            var isForce = (forceReload === true);
-            if (isForce || !sZid || typeof fetch === 'undefined') {
-                if (window.onSessionReload) window.onSessionReload();
-                else if (window.location && window.location.reload) window.location.reload();
-                return;
-            }
-            var updateBtn = (document.getElementById('kw-btn-update'));
-            setButtonLoading(updateBtn, true, "Updating...", "Update");
-
-            var tok = getApiToken();
-            var headers = { 'Accept': 'application/json' };
-            if (tok) headers['X-API-Token'] = tok;
-            var postHeaders = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
-            if (tok) postHeaders['X-API-Token'] = tok;
-
-            // Check if sentence translation or any lemma translation is missing or in error/skeleton state
-            var tc = document.getElementById('translation-container');
-            var tcText = tc ? (tc.textContent || tc.innerText || "").trim() : "";
-            var needsRetext = false;
-            if (!tcText || tcText === 'Loading' || tcText === 'Loading translation' || tcText === 'Processed' || tcText.indexOf('...') !== -1 || (tc && (tc.classList.contains('skeleton-loader') ||  (tc.querySelector('.skeleton-loader'))))) {
-                needsRetext = true;
-            }
-            if (window.AppState && (!window.AppState.translatedText || window.AppState.translatedText.trim() === '')) {
-                needsRetext = true;
-            }
-
-            var untranslatedRowIds = [];
-            var allRows = (document.querySelectorAll('#lemma-table tbody tr[data-row-id]'));
-            for (var r = 0; r < allRows.length; r++) {
-                var rowEl = allRows[r];
-                var rId = rowEl.getAttribute('data-row-id') || rowEl.getAttribute('data-token-order');
-                var transTd = findSemanticCell(rowEl, 'col-translation', getConfiguredTransColName(), ['WordDestination', 'word_translation']);
-                var transCell = transTd ? ( (transTd.querySelector('.scrollable-cell')) || transTd) : null;
-                var transContent = transCell ? (transCell.textContent || transCell.innerText || "").trim() : "";
-                if (!transContent || transContent === 'Loading' || transContent.indexOf('...') !== -1 || (transCell && (transCell.classList.contains('skeleton-loader') ||  (transCell.querySelector('.skeleton-loader'))))) {
-                    if (rId !== null && rId !== undefined) {
-                        untranslatedRowIds.push(rId);
-                    }
-                }
-            }
-
-            if (needsRetext) {
-                var retextBody = { session_zid: sZid, language: getSessionLang() };
-                fetch(resolveBackendUrl('/session/retext'), {
-                    method: 'POST',
-                    headers: postHeaders,
-                    body: JSON.stringify(retextBody)
-                }).catch(function(e) { return null; });
-            }
-            if (untranslatedRowIds.length > 0) {
-                var rewordBody = { session_zid: sZid, row_ids: untranslatedRowIds, language: getSessionLang() };
-                fetch(resolveBackendUrl('/session/reword'), {
-                    method: 'POST',
-                    headers: postHeaders,
-                    body: JSON.stringify(rewordBody)
-                }).catch(function(e) { return null; });
-            }
-
-            var proceedWithStatus = function() {
-                lastManualStatusAt = Date.now();
-                readSessionStatus(sZid, { method: 'GET', headers: headers })
-                    .then(function(resObj) {
-                        setButtonLoading(updateBtn, false, "", "Update");
-                        var payload = (resObj && resObj.data && resObj.data.data) ? resObj.data.data : ((resObj && resObj.data) ? resObj.data : resObj);
-                        var hasRows = payload && payload.rows && typeof payload.rows === 'object' && Object.keys(payload.rows).length > 0;
-                        var hasTrans = payload && (payload.translatedText || payload.translated_text);
-                        var hasSentences = payload && payload.sentences && payload.sentences.length > 0;
-                        var isFinished = payload && (payload.status === 'ok' || payload.status === 'success' || payload.stage === 'finished');
-                        if (resObj.ok && payload && (hasRows || hasTrans || hasSentences) && window.receiveUpdate) {
-                            window.receiveUpdate(payload);
-                            window.showToast("Session updated", "success");
-                        } else if (resObj.ok && isFinished) {
-                            window.showToast("Session updated", "success");
-                        } else {
-                            if (window.onSessionReload) window.onSessionReload();
-                            else if (window.location && window.location.reload) window.location.reload();
-                        }
-                        if (needsRetext || untranslatedRowIds.length > 0 || (payload && (payload.is_finished === false || payload.stage === 'translating'))) {
-                            if (window.initWatchdog) window.initWatchdog();
-                            else if (window.startPolling) window.startPolling();
-                        }
-                    })
-                    .catch(function(err) {
-                        setButtonLoading(updateBtn, false, "", "Update");
-                        if (err.name === 'StaleStatusRead') return;
-                        if (window.onSessionReload) window.onSessionReload();
-                        else if (window.location && window.location.reload) window.location.reload();
-                    }).finally(function() {
-                        lastManualStatusAt = Date.now();
-                    });
-            };
-
-            // Provider recovery can remain pending; status and its watchdog must stay usable.
-            proceedWithStatus();
+            if (!workspaceCommandsReady()) return Promise.resolve();
+            if (forceReload === true) return saveSafeReload();
+            return updateOperation.submit();
         };
 
         window.onRetextClick = function() {
@@ -11018,6 +11004,7 @@
                 window.showToast("Session ZID missing.", "error");
                 return;
             }
+            var origin = operationOrigin();
             var sLang = getSessionLang();
             if (!sLang) {
                 window.showToast("Session language missing.", "error");
@@ -11036,7 +11023,7 @@
             };
             if (tok) bodyPayload.token = tok;
 
-            fetch(resolveBackendUrl('/session/retext'), {
+            return fetch(resolveBackendUrl('/session/retext'), {
                 method: 'POST',
                 headers: headers,
                 body: JSON.stringify(bodyPayload)
@@ -11045,12 +11032,12 @@
                 return readJsonResponse(res, 'Retext failed');
             })
             .then(function(resObj) {
+                if (!currentOperation(origin)) throw new Error("Inactive Re-text origin");
                 setButtonLoading(retextBtn, false, "", "Re-text");
                 if (resObj.ok && (resObj.data.ok || resObj.data.status === 'success' || (resObj.data.data && (resObj.data.data.ok || resObj.data.data.status === 'success')) || resObj.data.retext_started)) {
                     var payload = (resObj.data && resObj.data.data) ? resObj.data.data : resObj.data;
                     if (!payload || !payload.sentences || typeof payload.sentences !== 'object' || Array.isArray(payload.sentences)) {
-                        window.showToast("Retext failed: invalid sentence translation payload from server", "error");
-                        return;
+                        throw {unknown: true, message: "Invalid sentence translation acknowledgement"};
                     }
                     window.showToast("Retext completed", "success");
                     var tText = payload ? (payload.translatedText || payload.translated_text) : null;
@@ -11133,12 +11120,15 @@
                         }
                     }
                 } else {
-                    window.showToast("Retext failed: " + formatErrorWithTrace(resObj, "Server error"), "error");
+                    throw resObj;
                 }
             })
             .catch(function(err) {
-                setButtonLoading(retextBtn, false, "", "Re-text");
-                window.showToast("Retext error: " + formatErrorWithTrace(err, "Network error"), "error");
+                if (currentOperation(origin)) {
+                    setButtonLoading(retextBtn, false, "", "Re-text");
+                    window.showToast("Retext error: " + safeOperationError(err), "error");
+                }
+                throw err;
             });
         };
 
@@ -12318,7 +12308,7 @@
             }
         }
 
-         (['onUpdateClick', 'onRetextClick', 'onRewordClick', 'onSendToAnkiClick']).forEach(function(name) {
+         (['onRewordClick', 'onSendToAnkiClick']).forEach(function(name) {
             var command = window[name];
             if (typeof command !== 'function') return;
             window[name] = function() {
@@ -12331,6 +12321,29 @@
                 });
             };
         });
+
+        var retextRequest = null;
+        var retextCommand = window.onRetextClick;
+        window.onRetextClick = function() {
+            if (!workspaceCommandsReady()) return Promise.reject(new Error('Workspace is not ready'));
+            if (retextRequest && currentOperation(retextRequest.origin)) {
+                if (retextRequest.phase === 'pending') return retextRequest.promise;
+                if (retextRequest.phase === 'unknown') return Promise.reject({unknown: true, message: 'Re-text result unknown; refresh before deliberate retry.'});
+            }
+            var request = {origin: operationOrigin(), phase: 'pending'};
+            retextRequest = request;
+            request.promise = window.flushPendingSaves().then(function() {
+                if (!currentOperation(request.origin)) throw new Error('Inactive Re-text origin');
+                return retextCommand();
+            }).then(function() { request.phase = 'succeeded'; }, function(error) {
+                request.phase = error && error.ok === false ? 'failed' : 'unknown';
+                if (request.phase === 'unknown') error = {unknown: true, message: safeOperationError(error)};
+                throw error;
+            });
+            // UI event callers need an observed rejection; recovery receives the rejecting promise.
+            request.promise.catch(function(error) { console.debug('Re-text outcome retained:', safeOperationError(error)); });
+            return request.promise;
+        };
 
         window.onSelectedClick = window.onRewordClick;
         var bootstrapScript = document.getElementById('kardenwort-bootstrap');

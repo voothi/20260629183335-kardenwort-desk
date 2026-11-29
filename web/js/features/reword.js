@@ -163,7 +163,22 @@
             if (!request || ['failed', 'uncertain', 'skipped'].indexOf(request.state.phase) === -1) return;
             publish(request, 'idle');
         }
-        return {submit: submit, snapshot: snapshot, dismiss: dismiss};
+        function observe(origin, send) {
+            var previous = requests[origin.session];
+            if (previous && busy(previous.state)) {
+                var existing = previous.origin.targets.target_coordinates || [];
+                if (targetIdentity(existing) !== targetIdentity(origin.targets.target_coordinates)) {
+                    return Promise.reject(new Error('Re-word is pending for a different occurrence; refresh remains available.'));
+                }
+            }
+            return submit(origin, send).then(snapshot);
+        }
+        return {submit: submit, snapshot: snapshot, dismiss: dismiss, observe: observe};
+    }
+    function targetIdentity(targets) {
+        return targets.map(function(target) {
+            return Number(target.sentence_idx) + ':' + Number(target.token_order);
+        }).sort().join(',');
     }
     window.RewordOperation = {create: create, busy: busy, title: title, error: error, response: response};
 })();

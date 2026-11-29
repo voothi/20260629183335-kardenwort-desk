@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from playwright.sync_api import expect
 import kardenwort_desk
 from tests.render_test_support import seed_render_tsv, seed_render_rows
 from tests.controller_test_support import controller_world
@@ -742,16 +743,14 @@ def test_button_loading_recovery_timer_timeout(page, tmp_path):
     btn = page.locator("#kw-btn-update")
     assert btn.is_disabled()
     assert btn.inner_text() == "Updating..."
-    assert page.evaluate("document.getElementById('kw-btn-update')._recoveryTimer !== null") is True
+    assert page.evaluate("document.getElementById('kw-btn-update')._recoveryTimer == null") is True
 
     # Execute the production recovery timer on a controlled browser clock.
     page.clock.run_for(25000)
 
-    assert not btn.is_disabled()
-    assert btn.inner_text() == "Update"
-    toast = page.locator(".kw-toast-warning")
-    assert toast.is_visible()
-    assert "Action timed out. Restored toolbar controls." in toast.inner_text()
+    assert btn.is_disabled()
+    assert btn.inner_text() == "Updating..."
+    assert page.locator(".kw-toast-warning").count() == 0
 
 
 def test_button_loading_normal_resolution_clears_timer(page, tmp_path):
@@ -862,10 +861,10 @@ window.EventSource = undefined;
     assert "Background loading timed out. Restored table editing." in toast.inner_text()
 
 
-def test_update_button_in_place_hydration_and_fallback_reload(page, tmp_path):
+def test_update_button_in_place_hydration_preserves_workspace_on_failure(page, tmp_path):
     """
     Verify that clicking Update updates cells in-place when hydrated rows are present,
-    and falls back to prompt-free reload on network/server error.
+    and preserves the workspace on network/server error.
     """
     html = inject_mock_fetch(get_desk_page_html(tmp_path))
     page.set_content(html)
@@ -882,13 +881,14 @@ def test_update_button_in_place_hydration_and_fallback_reload(page, tmp_path):
     assert toast.is_visible()
     assert "Session updated" in toast.inner_text()
 
-    # 2. Simulate network failure on /session/status -> triggers fallback reload
+    # 2. A status failure retains the current view and diagnostic.
     page.evaluate("window.__failStatus = true;")
     update_btn.click()
-    page.wait_for_function('window.__reloads === 1')
+    expect(page.locator('.kw-toast-error')).to_be_visible()
 
-    # Asserts that fallback reload was triggered
-    assert page.evaluate("window.__reloads") == 1
+    # Ordinary failure must not reload.
+    assert page.evaluate("window.__reloads") == 0
+    expect(page.get_by_role("status", name="Update status", exact=True)).to_be_visible()
 
 
 def test_dirty_state_has_no_beforeunload_prompt(page, tmp_path):
@@ -1148,7 +1148,7 @@ window.fetch = async function(url, options) {
 def test_update_button_triggers_active_retranslation_for_unpopulated_fields(page, tmp_path):
     """
     Verifies that clicking the Update button on a page with empty/skeleton fields
-    actively dispatches POST /session/retext and POST /session/reword before fetching status.
+    reads explicit failed-work evidence and observes POST /session/retext and POST /session/reword.
     """
     mock_script = """<script>
 window.__fetches = [];
@@ -1182,7 +1182,7 @@ window.fetch = async function(url, options) {
                     0: {
                         lemma: 'Haus',
                         trans: 'дом_активно_обновлен',
-                        token_order: '0'
+                        token_order: '0', sentence_idx: '1'
                     }
                 }
             })
@@ -1190,25 +1190,13 @@ window.fetch = async function(url, options) {
     }
     if (url.indexOf('/session/status') !== -1) {
         var activeTriggered = window.__fetches.some(f => f.url === '/session/retext' || f.url === '/session/reword');
-        if (!activeTriggered) {
-            return {
-                ok: true,
-                status: 200,
-                json: async () => ({
-                    ok: true,
-                    status: 'pending',
-                    is_finished: false,
-                    translatedText: '',
-                    rows: {}
-                })
-            };
-        }
         return {
             ok: true,
             status: 200,
             json: async () => ({
                 ok: true,
                 status: 'success',
+                unresolved_work: {text:{state:activeTriggered?'complete':'failed',sentence_indices:[1]}, lemmas:activeTriggered?[]:[{sentence_idx:1,token_order:0,state:'failed'}]},
                 is_finished: true,
                 translatedText: '<div>Переведенный текст</div>',
                 rows: {
