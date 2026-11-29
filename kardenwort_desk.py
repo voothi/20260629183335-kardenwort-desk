@@ -15981,6 +15981,7 @@ def render_declarative_web_shell(
         "features/sqlite-state.js",
         "features/workspace-presentation.js",
         "features/audio.js",
+        "features/reword.js",
         "app.js",
     ):
         tag_to_replace = f'<script src="/js/{script_rel}"></script>'
@@ -16362,6 +16363,7 @@ def _render_lookup_html_impl(text, language, target_lang, config, resolved_paths
         "features/sqlite-state.js",
         "features/workspace-presentation.js",
         "features/audio.js",
+        "features/reword.js",
         "app.js",
     ):
         p_script = web_dir / "js" / script_rel

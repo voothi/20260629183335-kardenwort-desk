@@ -10007,18 +10007,23 @@
                 container = document.createElement('div');
                 container.id = 'kw-toast-container';
                 container.className = 'kw-toast-container';
+                container.setAttribute('role', 'region');
+                container.setAttribute('aria-label', 'Action notifications');
                 document.body.appendChild(container);
             }
             if (!container) return;
             var toast = document.createElement('div');
             toast.className = 'kw-toast kw-toast-' + type;
+            toast.setAttribute('role', 'button');
+            toast.setAttribute('tabindex', '0');
+            toast.setAttribute('aria-label', (typeof onClick === 'function' ? 'Activate notification: ' : 'Dismiss notification: ') + msg);
 
             var icon = 'i';
             if (type === 'success') icon = '✓';
             else if (type === 'warning') icon = '!';
             else if (type === 'error') icon = '✕';
 
-            toast.innerHTML = '<span class="kw-toast-icon">' + icon + '</span><span class="kw-toast-msg">' + escapeHtml(msg) + '</span>';
+            toast.innerHTML = '<span class="kw-toast-icon">' + icon + '</span><span class="kw-toast-msg" role="status">' + escapeHtml(msg) + '</span>';
 
             function dismiss() {
                 if (toast.classList.contains('kw-toast-hiding')) return;
@@ -10029,7 +10034,6 @@
             }
 
             if (typeof onClick === 'function') {
-                toast.style.cursor = 'pointer';
                 toast.onclick = function(e) {
                     onClick(e);
                     dismiss();
@@ -10037,8 +10041,63 @@
             } else {
                 toast.onclick = dismiss;
             }
+            toast.onkeydown = function(event) {
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                event.preventDefault();
+                toast.click();
+            };
             container.appendChild(toast);
+            requestAnimationFrame(function() { toast.classList.add('visible'); });
             setTimeout(dismiss, durationMs);
+        };
+
+        var rewordBaseTitle = document.title;
+        var rewordOperation = window.RewordOperation.create({
+            session: getSessionZid,
+            project: function() { window.projectRewordTitle(); },
+            notify: function(message, type) { window.showToast(message, type); },
+            error: function(error) { return formatErrorWithTrace(error, 'Operation failed'); },
+            apply: function(response) {
+                if (!response.payload || !response.payload.rows) throw new Error('Missing committed Re-word rows');
+                window.receiveUpdate(response.payload);
+            }
+        });
+        window.projectRewordTitle = function(base) {
+            if (base !== undefined) rewordBaseTitle = base;
+            if (window.WorkspacePresentation && !window.WorkspacePresentation.isReady()) return;
+            var state = rewordOperation.snapshot();
+            projectRewordButton(state);
+            projectRewordStatus(state);
+            document.title = window.RewordOperation.title(rewordBaseTitle, state);
+        };
+        function projectRewordButton(state) {
+            var button = document.getElementById('kw-btn-reword');
+            var busy = window.RewordOperation.busy(state);
+            if (button) {
+                button.disabled = busy || isServerDisabled() || !!(window.__CONFIG__ && window.__CONFIG__.read_only_preview);
+                button.textContent = busy ? 'Rewording...' : 'Re-word';
+            }
+        }
+        function projectRewordStatus(state) {
+            var status = document.getElementById('kw-reword-status');
+            var message = document.getElementById('kw-reword-message');
+            if (status) status.hidden = ['failed', 'uncertain'].indexOf(state.phase) === -1;
+            if (message && message.textContent !== state.message) message.textContent = state.message;
+        }
+        var rewordDismiss = document.getElementById('kw-reword-dismiss');
+        if (rewordDismiss) rewordDismiss.onclick = rewordOperation.dismiss;
+        var rewordRefresh = document.getElementById('kw-reword-refresh');
+        if (rewordRefresh) rewordRefresh.onclick = function() {
+            var origin = getSessionZid();
+            return readSessionStatus(origin, {method: 'GET', committed: true}).then(function(response) {
+                if (getSessionZid() !== origin) return;
+                var payload = response.data && response.data.data ? response.data.data : response.data;
+                if (!response.ok || !payload || !payload.rows) throw new Error('Committed view is unavailable');
+                window.receiveUpdate(payload);
+                window.showToast('View refreshed. Review Re-word status before retrying.', 'info');
+            }).catch(function(error) {
+                window.showToast('View refresh failed: ' + formatErrorWithTrace(error), 'error');
+            });
         };
 
         function getDeliveryMode() {
@@ -11215,10 +11274,6 @@
                 window.showToast("Session language missing.", "error");
                 return;
             }
-            var rewordBtn = (document.getElementById('kw-btn-reword'));
-            setButtonLoading(rewordBtn, true, "Rewording...", "Re-word");
-
-            window.showToast("Re-wording " + (tokenOrders.length || rows.length) + " rows...", "info");
             var tok = getApiToken();
             var headers = { 'Content-Type': 'application/json' };
             if (tok) headers['X-API-Token'] = tok;
@@ -11242,31 +11297,16 @@
             }
             if (tok) bodyPayload.token = tok;
 
-            fetch(resolveBackendUrl('/session/reword'), {
-                method: 'POST',
-                headers: headers,
-                body: JSON.stringify(bodyPayload)
-            })
-            .then(function(res) {
-                return readJsonResponse(res, 'Re-word failed');
-            })
-            .then(function(resObj) {
-                setButtonLoading(rewordBtn, false, "", "Re-word");
-                if (resObj.ok && (resObj.data.ok || resObj.data.status === 'success' || (resObj.data.data && (resObj.data.data.ok || resObj.data.data.status === 'success')) || resObj.data.reprocess_started)) {
-                    window.showToast("Re-word completed for " + rows.length + " rows", "success");
-                    var payload = (resObj.data && resObj.data.data) ? resObj.data.data : resObj.data;
-                    if (window.receiveUpdate && payload && payload.rows) {
-                        window.receiveUpdate(payload);
-                    } else if (window.onUpdateClick) {
-                        window.onUpdateClick();
-                    }
-                } else {
-                    window.showToast("Re-word failed: " + formatErrorWithTrace(resObj, "Server error"), "error");
-                }
-            })
-            .catch(function(err) {
-                setButtonLoading(rewordBtn, false, "", "Re-word");
-                window.showToast("Re-word error: " + formatErrorWithTrace(err, "Network error"), "error");
+            var origin = {session: sZid, count: rows.length, scope: curSentIdx, targets: bodyPayload};
+            return rewordOperation.submit(origin, function() {
+                return fetch(resolveBackendUrl('/session/reword'), {
+                    method: 'POST', headers: headers, body: JSON.stringify(bodyPayload)
+                }).then(function(res) { return readJsonResponse(res, 'Re-word failed'); }).then(function(response) {
+                    var payload = response.data && response.data.data ? response.data.data : response.data;
+                    response.payload = payload;
+                    response.ok = response.ok && !!payload && (payload.status === 'success' || payload.ok === true);
+                    return response;
+                });
             });
         };
 
@@ -11804,7 +11844,7 @@
             if (!cardTsv && sZid && detLang) {
                 cardTsv = sZid + '.' + detLang + '.tsv';
             }
-            document.title = cardTsv ? ("Kardenwort - " + detLang + " (" + effMode + ") - " + cardTsv + " - Ready") : ("Kardenwort - " + detLang + " (" + effMode + ") - Ready");
+            window.projectRewordTitle(cardTsv ? ("Kardenwort - " + detLang + " (" + effMode + ") - " + cardTsv + " - Ready") : ("Kardenwort - " + detLang + " (" + effMode + ") - Ready"));
             window.showToast("Switching language to " + detName + "...", "info");
             setLangModalLoading(true);
 
@@ -11885,7 +11925,7 @@
             if (!cardTsv && sZid && expLang) {
                 cardTsv = sZid + '.' + expLang + '.tsv';
             }
-            document.title = cardTsv ? ("Kardenwort - " + expLang + " (" + effMode + ") - " + cardTsv + " - Ready") : ("Kardenwort - " + expLang + " (" + effMode + ") - Ready");
+            window.projectRewordTitle(cardTsv ? ("Kardenwort - " + expLang + " (" + effMode + ") - " + cardTsv + " - Ready") : ("Kardenwort - " + expLang + " (" + effMode + ") - Ready"));
             window.showToast("Processing in " + expName + "...", "info");
             setLangModalLoading(true);
 

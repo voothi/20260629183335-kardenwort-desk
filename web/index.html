@@ -84,7 +84,13 @@
         </div>
 
         <!-- Toast Notifications -->
-        <div class="kw-toast-container" id="kw-toast-container"></div>
+        <div class="kw-toast-container" id="kw-toast-container" role="region" aria-label="Action notifications">
+            <div id="kw-reword-status" class="kw-reword-status" hidden role="status" aria-label="Re-word status">
+                <span id="kw-reword-message"></span>
+                <button type="button" id="kw-reword-refresh">Refresh view</button>
+                <button type="button" id="kw-reword-dismiss">Dismiss</button>
+            </div>
+        </div>
     </div>
 
     <!-- State Hydration JSON Data Islands -->
@@ -128,6 +134,7 @@
     <script src="/js/features/sqlite-state.js"></script>
     <script src="/js/features/workspace-presentation.js"></script>
     <script src="/js/features/audio.js"></script>
+    <script src="/js/features/reword.js"></script>
     <script src="/js/app.js"></script>
 </body>
 </html>

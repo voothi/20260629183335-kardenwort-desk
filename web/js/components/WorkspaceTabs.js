@@ -1286,9 +1286,11 @@
                 }
             }
             var metaPart = lang && tMode ? (lang + ' (' + tMode + ')') : (lang || (tMode ? ('(' + tMode + ')') : ''));
-            document.title = metaPart
+            var title = metaPart
                 ? ('Kardenwort - ' + metaPart + ' - ' + cardTsv + ' - Ready')
                 : ('Kardenwort - ' + cardTsv + ' - Ready');
+            if (w.projectRewordTitle) w.projectRewordTitle(title);
+            else document.title = title;
         }
 
         /**

@@ -21,7 +21,8 @@
             window.WorkspaceTabs.projectActiveMetadata();
             return;
         }
-        document.title = initialTitle;
+        if (window.projectRewordTitle) window.projectRewordTitle(initialTitle);
+        else document.title = initialTitle;
         if (icon && initialIcon !== null) icon.setAttribute('href', initialIcon);
     }
     function projectRegions() {

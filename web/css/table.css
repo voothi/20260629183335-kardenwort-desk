@@ -1167,6 +1167,11 @@ body.theme-compact .kw-action-toolbar button:hover:not(:disabled),
     flex-direction: column;
     gap: 8px;
     pointer-events: none;
+    width: min(480px, calc(100vw - 40px));
+    max-width: calc(100vw - 40px);
+    max-height: calc(100vh - 120px);
+    overflow-y: auto;
+    align-items: stretch;
 }
 
 body.has-dock-bottom .kw-toast-container {
@@ -1175,8 +1180,11 @@ body.has-dock-bottom .kw-toast-container {
 
 .kw-toast {
     pointer-events: auto;
-    min-width: 200px;
-    max-width: 480px;
+    cursor: pointer;
+    box-sizing: border-box;
+    flex: 0 0 auto;
+    min-width: 0;
+    max-width: 100%;
     word-break: break-word;
     padding: 10px 16px;
     border-radius: 6px;
@@ -1196,6 +1204,36 @@ body.has-dock-bottom .kw-toast-container {
 .kw-toast.visible {
     opacity: 1;
     transform: translateY(0);
+}
+
+.kw-toast.kw-toast-hiding {
+    opacity: 0;
+    transform: translateY(10px);
+}
+
+.kw-reword-status[hidden] { display: none; }
+.kw-reword-status {
+    pointer-events: auto;
+    flex: 0 0 auto;
+    box-sizing: border-box;
+    width: min(480px, calc(100vw - 40px));
+    max-height: calc(100vh - 120px);
+    overflow-y: auto;
+    padding: 12px;
+    border: 1px solid var(--status-error);
+    border-radius: var(--radius-sm, 3px);
+    background: var(--bg-card);
+    color: var(--text-color);
+    font-size: var(--font-size-xs, 12px);
+}
+.kw-reword-status span { display: block; overflow-wrap: anywhere; margin-bottom: 8px; }
+.kw-reword-status button {
+    background: var(--input-bg);
+    color: var(--text-color);
+    border: 1px solid var(--section-border);
+    border-radius: var(--radius-sm, 3px);
+    padding: 4px 8px;
+    cursor: pointer;
 }
 
 .kw-toast-info {
