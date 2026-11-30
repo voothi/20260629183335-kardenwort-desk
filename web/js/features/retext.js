@@ -133,7 +133,7 @@
             item.promise = Promise.resolve().then(options.save).then(function() {
                 if (!active(item)) return;
                 return send(item);
-            },function(error) { finish(item,{phase:'failed',message:'Re-text stopped before dispatch: ' + options.error(error)}); })
+            },function(error) { finish(item,{phase:'failed',message:'Re-text stopped because Save failed: ' + options.error(error)}); })
               .then(function() { return settled(item); });
             item.promise.catch(function(error) { options.observe(error); });
             return item.promise;

@@ -10284,15 +10284,24 @@
         }
         window.retryRow = retryRow;
 
+        var sessionRetries = new Map();
+
         /** @param {string=} sessionZid */
         function retrySession(sessionZid) {
             if (isServerDisabled()) {
                 window.showToast('Retry unavailable: server interaction is disabled', 'warning');
                 return;
             }
-            var curZid = sessionZid || getSessionZid();
+            var origin = operationOrigin();
+            var curZid = sessionZid || origin.session;
             if (!curZid) return;
-            window._kwRetryToastShown = false;
+            var pending = sessionRetries.get(curZid);
+            if (pending && currentOperation(pending.origin)) return pending.promise;
+            var owner = {origin: origin, promise: null};
+            function activeRetry() {
+                return sessionRetries.get(curZid) === owner && currentOperation(origin);
+            }
+            sessionRetries.set(curZid, owner);
             var token = getApiToken ? getApiToken() : "";
             var headers = {
                 'Content-Type': 'application/json',
@@ -10304,33 +10313,36 @@
                 window.showToast("Retrying unresolved translations...", "info");
             }
 
-            fetch(resolveBackendUrl('/session/retry'), {
-                method: 'POST',
-                headers: headers,
-                body: JSON.stringify({
-                    session_zid: curZid
-                })
-            })
-            .then(function(res) {
-                return readRetryResponse(res);
-            })
+            owner.promise = Promise.resolve().then(function() {
+                return fetch(resolveBackendUrl('/session/retry'), {
+                    method: 'POST',
+                    headers: headers,
+                    body: JSON.stringify({session_zid: curZid})
+                });
+            }).then(readRetryResponse)
             .then(function(resObj) {
+                if (!activeRetry()) return;
                 var data = (resObj && resObj.data) ? resObj.data : resObj;
-                if (data && window.receiveUpdate) {
+                if (data && curZid === origin.session && window.receiveUpdate) {
                     window.receiveUpdate(data);
                 }
                 if (typeof window.showToast === 'function') {
                     window.showToast("Retry complete", "success");
                 }
+                return data;
             })
             .catch(function(err) {
+                if (!activeRetry()) return;
                 if (typeof window.showToast === 'function') {
-                    window.showToast("Retry failed: " + formatErrorWithTrace(err,'Operation failed'), "error");
+                    window.showToast("Retry failed: " + safeOperationError(err), "error");
                 }
                 if (typeof window.cleanupOrphanSkeletons === 'function') {
                     window.cleanupOrphanSkeletons();
                 }
+            }).finally(function() {
+                if (sessionRetries.get(curZid) === owner) sessionRetries.delete(curZid);
             });
+            return owner.promise;
         }
         window.retrySession = retrySession;
 
@@ -10713,7 +10725,7 @@
                         (identified && (outcome.session_zid !== context.session || !Array.isArray(outcome.deleted_rows)))) {
                         if (parsed.status === 400 || parsed.status === 422) {
                             if (identified && data.status === 'error' && data.error_code) unresolvedDeletionSave = null;
-                            rollbackRejectedEditDeltas(snapshot);
+                            if (!context.retainRejectedEdits) rollbackRejectedEditDeltas(snapshot);
                         }
                         throw new Error(formatErrorWithTrace(data, 'Save failed'));
                     }
@@ -10756,16 +10768,16 @@
         }
 
         /** @param {boolean} selectionOnly @returns {Promise<void>} */
-        function persistPending(selectionOnly, explicitRecovery) {
+        function persistPending(selectionOnly, explicitRecovery, retainRejectedEdits) {
             if (nativeSaveSnapshot) return Promise.reject(new Error('A native save is already pending'));
             if (saveState.promise) {
-                return saveState.promise.then(function() { return persistPending(selectionOnly, explicitRecovery); });
+                return saveState.promise.then(function() { return persistPending(selectionOnly, explicitRecovery, retainRejectedEdits); });
             }
             if (streamRecovery && streamRecovery.phase === 'cancelled') {
                 return Promise.reject(new Error('Membership recovery belongs to an inactive connection'));
             }
             if (streamRecovery && streamRecovery.phase !== 'synced') {
-                return streamRecovery.promise.then(function() { return persistPending(selectionOnly, explicitRecovery); });
+                return streamRecovery.promise.then(function() { return persistPending(selectionOnly, explicitRecovery, retainRejectedEdits); });
             }
             var recoverDeletion = !!unresolvedDeletionSave;
             if (recoverDeletion && !explicitRecovery) {
@@ -10781,7 +10793,7 @@
             statusRead = null;
             var button = (document.getElementById('kw-btn-save'));
             setButtonLoading(button, true, 'Saving...', 'Save (Ctrl+S)');
-            var context = {session: getSessionZid(), revision: membershipRevision};
+            var context = {session: getSessionZid(), revision: membershipRevision, retainRejectedEdits: retainRejectedEdits};
             saveState = {phase: 'saving', snapshot: snapshot, promise: Promise.resolve().then(function() {
                 if (recoverDeletion) return resolveDeletionSave(context);
                 return retryRead ? reconcileSelections(context) : saveSnapshot(snapshot, context);
@@ -10793,7 +10805,7 @@
             })};
             return saveState.promise.then(function() {
                 // Acknowledgment may expose a newer reversal of a submitted value.
-                if (selectionOnly || retryRead || recoverDeletion) return persistPending(selectionOnly, explicitRecovery);
+                if (selectionOnly || retryRead || recoverDeletion) return persistPending(selectionOnly, explicitRecovery, retainRejectedEdits);
             });
         }
 
@@ -10820,7 +10832,9 @@
                 updateRowStyles();
                 updateBidirectionalHighlights();
             }
-            return preferenceCommands.flush().then(function() { return stateClient.flush(); }).then(function() { return persistPending(false); }).then(function() {
+            return preferenceCommands.flush().then(function() { return stateClient.flush(); }).then(function() {
+                return persistPending(false, false, true);
+            }).then(function() {
                 if (window.isDirty()) return window.flushPendingSaves();
             });
         };
@@ -10837,6 +10851,7 @@
                 updateBidirectionalHighlights();
             }
             var origin = {session: getSessionZid()};
+            var recoveringDeletion = !!unresolvedDeletionSave;
             return preferenceCommands.flush().then(function() { return stateClient.flush(); }).then(function() {
                 assertCurrentSave(origin);
                 return persistPending(false, !quiet);
@@ -10845,7 +10860,7 @@
                 if (!quiet) window.showToast('Edits saved successfully', 'success');
                 return true;
             }).catch(function(err) {
-                if (isCurrentSaveSession(origin)) {
+                if (isCurrentSaveSession(origin) || (!recoveringDeletion && !unresolvedDeletionSave)) {
                     window.showToast('Save failed: ' + formatErrorWithTrace(err, 'Network error'), 'error');
                 }
                 return false;
@@ -10866,8 +10881,9 @@
             }, 300);
         };
 
+        var closeSaveAttempted = false;
         function performSilentAutoSaveOnClose() {
-            if (unresolvedDeletionSave) return;
+            if (closeSaveAttempted || unresolvedDeletionSave) return;
             if (isServerDisabled()) return;
             var uiCfg = window.__CONFIG__ || {};
             if (!uiCfg.auto_save_on_close) return;
@@ -10896,6 +10912,7 @@
                 language: (typeof getSessionLang === 'function') ? getSessionLang() : ''
             };
             var bodyStr = JSON.stringify(bodyPayload);
+            closeSaveAttempted = true;
 
             try {
                 fetch(resolveBackendUrl('/session/save'), {
@@ -10903,7 +10920,7 @@
                     headers: headers,
                     body: bodyStr,
                     keepalive: true
-                });
+                }).catch(function() { /* A rejected keepalive does not acknowledge or replay the Save. */ });
             } catch(e) {
                 if (navigator && navigator.sendBeacon) {
                     try {
@@ -10917,9 +10934,8 @@
         if (typeof window !== 'undefined' && window.addEventListener) {
             window.addEventListener('pagehide', performSilentAutoSaveOnClose);
             window.addEventListener('visibilitychange', function() {
-                if (document.visibilityState === 'hidden') {
-                    performSilentAutoSaveOnClose();
-                }
+                if (document.visibilityState === 'hidden') performSilentAutoSaveOnClose();
+                else closeSaveAttempted = false;
             });
         }
 

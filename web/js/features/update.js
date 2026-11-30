@@ -85,6 +85,11 @@
         }
         function failure(item, error) {
             if (!active(item)) return;
+            if (item.state.phase === 'saving') {
+                publish(item, 'failed', 'Update stopped because Save failed: ' + options.error(error));
+                options.notify(item.state.message, 'error');
+                return;
+            }
             var uncertain = error && (error.unknown === true || error.message === 'Session status request timed out');
             var prefix = item.state.phase === 'recovering' ? 'View refreshed; recovery failed: ' : 'Update failed: ';
             if (uncertain) prefix = 'Update outcome unknown; server work may still be active: ';

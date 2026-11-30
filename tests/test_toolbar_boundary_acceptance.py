@@ -53,12 +53,8 @@ def edit_translation(page, value):
 
 
 @pytest.mark.parametrize('control,endpoint', [
-    pytest.param('Update', '/session/status', marks=pytest.mark.xfail(
-        strict=True, raises=MissingPrerequisiteDiagnostic, reason='Update labels the failed prerequisite as Update failure',
-    )),
-    pytest.param('Re-text', '/session/retext', marks=pytest.mark.xfail(
-        strict=True, raises=MissingPrerequisiteDiagnostic, reason='Re-text omits the failed Save stage',
-    )),
+    ('Update', '/session/status'),
+    ('Re-text', '/session/retext'),
     ('Re-word', '/session/reword'),
     ('Send to Anki', '/session/export'),
 ])
@@ -209,9 +205,6 @@ def test_update_and_retry_with_no_eligible_work_do_not_retranslate(operation_pag
     assert errors == []
 
 
-@pytest.mark.xfail(
-    strict=True, raises=DuplicateRetryDispatch, reason='Session Retry has no pending request owner',
-)
 def test_second_session_retry_joins_pending_origin(daily_page):
     page, server, adapter = daily_page
     edit_translation(page, '')
@@ -228,9 +221,9 @@ def test_second_session_retry_joins_pending_origin(daily_page):
     }""")
     held = []
     page.route('**/session/retry', lambda route: held.append(route))
-    page.evaluate('zid => retrySession(zid)', ZID)
+    page.evaluate('zid => { window.firstPendingRetry = retrySession(zid); }', ZID)
     wait_for_held(page, held, 1)
-    page.evaluate('zid => retrySession(zid)', ZID)
+    assert page.evaluate('zid => retrySession(zid) === firstPendingRetry', ZID)
     count = page.evaluate('retryDispatches')
     wait_for_held(page, held, count)
     for route in held:
@@ -248,9 +241,6 @@ def test_second_session_retry_joins_pending_origin(daily_page):
     assert len(server.translation_service.provider_calls) == 1
 
 
-@pytest.mark.xfail(
-    strict=True, raises=UnhandledCloseDelivery, reason='The pagehide keepalive promise has no rejection handler',
-)
 def test_hand_tool_and_close_keep_pending_edit_without_unacknowledged_success(operation_page):
     page, _, adapter, errors = operation_page
     before = adapter.db.get_session_bundle(ZID)
