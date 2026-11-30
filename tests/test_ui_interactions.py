@@ -84,6 +84,10 @@ def extract_desk_js(lmb_play=False, lmb_source="lemma", lmb_chain_mode="joined",
             "services/sse.js",
             "features/audio.js",
             "features/reword.js",
+            "features/action-feedback.js",
+            "features/update.js",
+            "features/retext.js",
+            "features/export.js",
             "app.js",
         ]
         bundle = []
@@ -134,7 +138,20 @@ def extract_desk_js(lmb_play=False, lmb_source="lemma", lmb_chain_mode="joined",
         f"window.__CONFIG__.audio_python_exe = \"{python_exe_esc}\";\n"
     )
 
-    return cfg_inject + js
+    # Minimal component fixtures still need the production feedback surface.
+    shell = (desk_path.parent / "web" / "index.html").read_text(encoding="utf-8")
+    feedback_dom = """
+(function () {
+    var template = new DOMParser().parseFromString(%s, 'text/html');
+    var source = template.getElementById('kw-toast-container');
+    var target = document.getElementById('kw-toast-container');
+    if (!target) { document.body.appendChild(source); return; }
+    Array.from(source.children).forEach(function(entry) {
+        if (!document.getElementById(entry.id)) target.appendChild(entry);
+    });
+})();
+""" % json.dumps(shell)
+    return cfg_inject + feedback_dom + js
 
 def extract_mvp_js():
     native = Path(os.environ.get('KARDENWORT_NATIVE_REPO', Path(__file__).parents[2] / '20240411110510-autohotkey'))

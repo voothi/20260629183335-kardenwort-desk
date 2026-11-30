@@ -218,7 +218,7 @@ def test_1_3_different_origin_article_request_destinations(running_controller, p
     # Invoke Re-text from the different origin
     intercepted_requests.clear()
     page.evaluate("window.__articleRequestObserved = false")
-    page.evaluate("window.onRetextClick()")
+    page.evaluate("void window.onRetextClick()")
     page.wait_for_function("window.__articleRequestObserved")
 
     # Contract: Re-text MUST target the configured backend server_url, NOT http://article.invalid
@@ -380,7 +380,7 @@ def test_2_1_article_commands_and_autosave_reach_configured_backend(running_cont
     # 1. Retext
     intercepted.clear()
     with page.expect_response(lambda response: '/session/retext' in response.url and response.request.method != "OPTIONS"):
-        page.evaluate("async () => { await window.onRetextClick(); }")
+        page.evaluate("void window.onRetextClick()")
     retext_reqs = [r for r in intercepted if "/session/retext" in r["url"]]
     assert len(retext_reqs) == 1
     assert retext_reqs[0]["url"].startswith(server_url)

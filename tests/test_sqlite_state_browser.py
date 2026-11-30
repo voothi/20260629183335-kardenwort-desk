@@ -22,6 +22,8 @@ def sqlite_page(page, preference_world):
     _, rows = payload(3)
     adapter.save_session(session_zid=ZID, source_language='de', target_language='en',
         source_raw_text=' '.join(row[0] for row in rows), text_mode='single', headers=HEADERS, data_rows=rows)
+    for sentence in adapter.db.get_sentences_by_session(ZID):
+        adapter.update_sentence_translation(ZID, sentence['sentence_index'], 'A complete translation.')
     html = render_fixture(desk, 3, 'container')
     boot = json.loads(re.search(r'<script[^>]*id="kardenwort-bootstrap"[^>]*>(.*?)</script>', html, re.S).group(1))
     boot['server_url'] = url

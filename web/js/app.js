@@ -11038,7 +11038,11 @@
                 window.showToast('Retext unavailable in this environment.','warning');
                 return Promise.resolve();
             }
-            if (isServerDisabled() || !workspaceCommandsReady()) return Promise.resolve();
+            if (isServerDisabled()) {
+                window.showToast('Action unavailable: server interaction is disabled', 'warning');
+                return Promise.resolve();
+            }
+            if (!workspaceCommandsReady()) return Promise.resolve();
             try { return retextOperation.submit(); }
             catch (error) {
                 window.showToast('Re-text stopped: ' + safeOperationError(error),'error');

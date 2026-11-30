@@ -89,6 +89,10 @@ window.fetch = async function(url, options) {
     var bodyObj = (options && options.body) ? JSON.parse(options.body) : {};
     window.__fetches.push({ url: url, options: options, body: bodyObj });
     var payload = { ok: true, status: 'success', rows: {} };
+    if (url === '/session/export') {
+        payload.delivery_state = 'ready';
+        payload.exported_count = (bodyObj.row_ids || []).length;
+    }
     if (url === '/session/reword') {
         payload.session_zid = bodyObj.session_zid;
         var cards = JSON.parse(document.getElementById('kardenwort-bootstrap').textContent).sentence_cards;
