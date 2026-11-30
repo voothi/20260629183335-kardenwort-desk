@@ -24,6 +24,7 @@ import re
 import inspect
 import json
 import time
+from kardenwort_save_receipts import SaveReceipt, SaveReceiptError
 import queue
 import configparser
 import socket
@@ -3667,7 +3668,8 @@ class SessionArbiter:
         deltas: List[Dict[str, Any]],
         fingerprint: Optional[str] = None,
         language: Optional[str] = None,
-        zid: Optional[str] = None
+        zid: Optional[str] = None,
+        receipt: Optional[SaveReceipt] = None,
     ) -> Dict[str, Any]:
         req_zid = zid or generate_unique_zid()
         adapter = getattr(self, 'storage_adapter', None) or get_storage_adapter(self.config, self.resolved_paths)
@@ -3686,12 +3688,18 @@ class SessionArbiter:
                 language=language or memo_lang,
                 snapshot_out=committed_snapshot if (pre_id is not None and is_sqlite) else None,
             )
+            if receipt is not None:
+                if not is_sqlite:
+                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Save recovery requires SQLite')
+                save_kwargs['receipt'] = receipt
             if is_sqlite:
                 res = core_edit_save(**save_kwargs)
             else:
                 with self._session_io_gate(session_zid):
                     res = core_edit_save(**save_kwargs)
 
+            if res.pop('_receipt_duplicate', False) or res.get('status') == 'uncommitted':
+                return res
             self._publish_save_snapshot(
                 adapter, session_zid, res, committed_snapshot, pre_gen, pre_id, pre_rev, memo_path,
             )
@@ -3711,6 +3719,15 @@ class SessionArbiter:
             })
 
         return res
+
+    def resolve_save_receipt(self, receipt: SaveReceipt):
+        adapter = getattr(self, 'storage_adapter', None) or get_storage_adapter(self.config, self.resolved_paths)
+        if adapter.backend_name != 'sqlite':
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Save recovery requires SQLite')
+        with adapter.db.transaction() as conn:
+            if not conn.execute('SELECT 1 FROM sessions WHERE zid = ?', (receipt.session,)).fetchone():
+                raise StructuredError(ErrorCode.NOT_FOUND, 'SQLite edit session not found')
+            return receipt.resolve(conn)
 
     def _retext_memo(self, session_zid):
         with self._lock:
@@ -5016,6 +5033,7 @@ _ROUTE_ALLOWED_METHODS = {
     '/internal/selection': ('POST', 'OPTIONS'),
     '/internal/stage': ('POST', 'OPTIONS'),
     '/session/save': ('POST', 'OPTIONS'),
+    '/session/save-receipt': ('POST', 'OPTIONS'),
     '/session/retext': ('POST', 'OPTIONS'),
     '/session/reword': ('POST', 'OPTIONS'),
     '/session/retry': ('POST', 'OPTIONS'),
@@ -5928,7 +5946,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {'ok': True})
             return
 
-        if path == '/session/save':
+        if path in ('/session/save', '/session/save-receipt'):
             if method != 'POST':
                 raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
             body = self._read_json_body()
@@ -5941,13 +5959,24 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(deltas, list) or any(not isinstance(item, dict) for item in deltas):
                 raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'deltas' must be a list of delta objects")
 
-            res = self.server.arbiter.save_session(
+            params = dict(
                 session_zid=session_zid,
                 deltas=deltas,
                 fingerprint=body.get('fingerprint'),
                 language=body.get('language'),
                 zid=body.get('zid')
             )
+            try:
+                if 'save_request_id' in body or path == '/session/save-receipt':
+                    receipt = SaveReceipt.from_snapshot(body.get('save_request_id'), session_zid, deltas,
+                                                        params['fingerprint'], params['language'])
+                    if path == '/session/save-receipt':
+                        self._send_json(200, self.server.arbiter.resolve_save_receipt(receipt))
+                        return
+                    params['receipt'] = receipt
+                res = self.server.arbiter.save_session(**params)
+            except SaveReceiptError as exc:
+                raise StructuredError(ErrorCode.ROW_STALE, str(exc)) from exc
             self._send_json(200, res)
             return
 

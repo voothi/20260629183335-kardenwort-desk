@@ -20178,7 +20178,10 @@ def core_edit_save(
     language=None,
     trace_id=None,
     snapshot_out=None,
+    receipt=None,
 ):
+    from kardenwort_save_receipts import restoration_records
+
     if zid is None:
         zid = generate_unique_zid()
 
@@ -20210,6 +20213,12 @@ def core_edit_save(
             # Validate, apply, and capture immutable delivery facts under one SQLite write transaction.
             # A later invalid delta, failed update, or independent writer cannot corrupt this save's snapshot.
             with storage_adapter.db.get_connection(zid=zid) as conn:
+                if receipt is not None:
+                    prior = receipt.read(conn)
+                    if prior is not None:
+                        if prior['outcome'] is None:
+                            return {"status": "uncommitted"}
+                        return dict(json.loads(prior['outcome']), _receipt_duplicate=True)
                 restored = edit_save_projection(
                     storage_adapter, session_zid, deltas, selected_col_name, fingerprint, connection=conn
                 )
@@ -20224,6 +20233,10 @@ def core_edit_save(
                     if effective_col != "_delete" and effective_col.lower() not in [c.lower() for c in editable_cols]:
                         raise StructuredError(ErrorCode.DESK_FAILED, f"Column '{effective_col}' is not inline-editable.")
                     sentence_idx, token_order = delta.get("sentence_idx"), delta.get("token_order")
+                    if receipt is not None and effective_col == "_delete":
+                        sentence_idx, token_order = edit_occurrence_coordinates(sentence_idx, token_order)
+                        if type(val) is not bool:
+                            raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Deletion value must be boolean")
                     if not is_selection and effective_col != "_delete":
                         sentence_idx, token_order = edit_occurrence_coordinates(sentence_idx, token_order)
                         matches = conn.execute(
@@ -20241,9 +20254,17 @@ def core_edit_save(
                 for delta, sentence_idx, token_order, is_selection in targets:
                     col_name, val = delta["column"], delta["value"]
                     if col_name == "_delete":
+                        records = delta.get('restore')
+                        if receipt is not None and not val and 'restore_receipt' in delta:
+                            records = restoration_records(conn, session_zid, delta['restore_receipt'],
+                                                          sentence_idx, token_order)
                         records = storage_adapter.persist_word_deletion(session_zid, sentence_idx, token_order,
-                            val, delta.get('restore'), zid=zid, _connection=conn)
-                        deleted_rows.append(dict(delta, restore=records))
+                            val, records, zid=zid, _connection=conn)
+                        if receipt is None:
+                            deleted_rows.append(dict(delta, restore=records))
+                        else:
+                            deleted_rows.append(dict(column=col_name, sentence_idx=sentence_idx,
+                                                     token_order=token_order, value=val, restore=records))
                     elif is_selection:
                         if not storage_adapter.update_word_selection(session_zid, sentence_idx, token_order, val,
                                                                      zid=zid, _connection=conn):
@@ -20267,6 +20288,18 @@ def core_edit_save(
                     committed_headers = tuple(manifest_headers)
                     committed_rows = tuple(tuple(row) for row in manifest_rows)
 
+                result = {
+                    "status": "success",
+                    "deleted_rows": deleted_rows,
+                    "fingerprint": new_fingerprint,
+                    "session_zid": session_zid,
+                    "zid": zid,
+                }
+                if committed_shared_selection is not None:
+                    result["shared_selection"] = dict(committed_shared_selection)
+                if receipt is not None:
+                    receipt.store(conn, result)
+
             if snapshot_out is not None and committed_headers is not None and committed_rows is not None:
                 snapshot_out["headers"] = list(committed_headers)
                 snapshot_out["data_rows"] = [list(row) for row in committed_rows]
@@ -20276,15 +20309,6 @@ def core_edit_save(
                 sess_logger = SessionLogger(zid or session_zid, results_dir, trace_id=(trace_id or f"{zid or session_zid}:edit-save"))
                 sess_logger.info(f"Saved {len(deltas)} edit delta(s) via SQLite to session {session_zid}")
 
-            result = {
-                "status": "success",
-                "deleted_rows": deleted_rows,
-                "fingerprint": new_fingerprint,
-                "session_zid": session_zid,
-                "zid": zid,
-            }
-            if committed_shared_selection is not None:
-                result["shared_selection"] = dict(committed_shared_selection)
             return result
 
     if isinstance(tsv_path_or_session, Path):

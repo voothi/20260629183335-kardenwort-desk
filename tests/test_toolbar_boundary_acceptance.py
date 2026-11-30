@@ -126,9 +126,6 @@ def test_committed_save_with_lost_ack_preserves_newer_edit_and_reloads(daily_pag
     assert len(held) == 2
 
 
-@pytest.mark.xfail(
-    strict=True, raises=LostDeletionReversal, reason='Undo loses its inverse after committed Delete acknowledgement is lost',
-)
 def test_delete_undo_during_lost_save_restores_exact_occurrence(daily_page):
     page, _, adapter = daily_page
     page.locator('#source-container .word:visible').first.click()

@@ -9536,7 +9536,7 @@
                 FINGERPRINT = response.fingerprint;
             }
         }
-        function acknowledgeValues(snapshot, response) {
+        function acknowledgeValues(snapshot, response, receiptId) {
             acknowledgeFingerprint(response);
             snapshot.forEach(function(delta) {
                 if (delta.column !== 'DeskSelected') acknowledgedValues[deltaIdentity(delta)].value = delta.value;
@@ -9544,7 +9544,12 @@
             var restored = (response && response.deleted_rows) || [];
             restored.forEach(function(item) {
                 var key = deltaIdentity(item);
-                if (acknowledgedValues[key]) acknowledgedValues[key].delta.restore = item.restore;
+                if (!acknowledgedValues[key]) return;
+                var descriptor = acknowledgedValues[key].delta;
+                delete descriptor.restore_receipt;
+                delete descriptor.restore;
+                if (receiptId && item.value) descriptor.restore_receipt = receiptId;
+                else descriptor.restore = item.restore;
             });
             acknowledgeSelections(snapshot);
             rebuildDeltas();
@@ -9563,7 +9568,7 @@
 
         function notifyDirtyState() {
             if (window.ahkCall) {
-                try { window.ahkCall('dirty', deltas.length > 0 ? 'true' : 'false'); }
+                try { window.ahkCall('dirty', (unresolvedDeletionSave || deltas.length > 0) ? 'true' : 'false'); }
                 catch (err) { console.error('[Save] Native dirty-state notification failed', err); }
             }
             updateToolbarState();
@@ -9732,7 +9737,7 @@
         };
 
         window.isDirty = function() {
-            if (nativeSaveSnapshot) return true;
+            if (nativeSaveSnapshot || unresolvedDeletionSave) return true;
             if (saveState && (saveState.phase === 'reconciling' || saveState.phase === 'reconcile_failed')) return true;
             return JSON.parse(window.getDeltas()).length > 0;
         };
@@ -10330,6 +10335,7 @@
         window.retrySession = retrySession;
 
         var saveState = {phase: 'idle', promise: null};
+        var unresolvedDeletionSave = null;
         var streamRecovery = null;
          var selectionSaveTimer = null;
          var nativeSaveSnapshot = null;
@@ -10670,8 +10676,16 @@
             var headers = {'Content-Type': 'application/json'};
             if (token) headers['X-API-Token'] = token;
             var bodyObj = {session_zid: context.session, language: getSessionLang(), deltas: snapshot};
-            if (token) bodyObj.token = token;
-            var body = JSON.stringify(bodyObj);
+            var identified = (window.__CONFIG__ || {}).client_view_enabled &&
+                !(window.ahkCall && (document.documentMode || typeof fetch === 'undefined')) &&
+                snapshot.some(function(delta) { return delta.column === '_delete'; });
+            if (identified) {
+                var bytes = window.crypto.getRandomValues(new Uint8Array(16));
+                bodyObj.save_request_id = Math.floor(Date.now() / 1000) + '-' +
+                    Array.prototype.map.call(bytes, function(b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+                unresolvedDeletionSave = {body: bodyObj, origin: context};
+            }
+            var body = JSON.stringify(token ? Object.assign({}, bodyObj, {token: token}) : bodyObj);
             var request;
             if (window.ahkCall && (document.documentMode || typeof fetch === 'undefined')) {
                 request = Promise.resolve().then(function() {
@@ -10688,38 +10702,79 @@
             }
             return request.then(function(res) {
                 return readJsonResponse(res, 'Save failed').then(function(parsed) {
+                    assertCurrentSave(context);
                     var data = parsed.data || {};
-                    if (!successfulSaveResponse(parsed, data)) {
+                    var outcome = data.data || data;
+                    if (identified && parsed.ok && outcome.status === 'uncommitted') {
+                        unresolvedDeletionSave = null;
+                        throw new Error('Delete Save was fenced. Review the pending changes and Save again.');
+                    }
+                    if (!successfulSaveResponse(parsed, data) ||
+                        (identified && (outcome.session_zid !== context.session || !Array.isArray(outcome.deleted_rows)))) {
                         if (parsed.status === 400 || parsed.status === 422) {
+                            if (identified && data.status === 'error' && data.error_code) unresolvedDeletionSave = null;
                             rollbackRejectedEditDeltas(snapshot);
                         }
                         throw new Error(formatErrorWithTrace(data, 'Save failed'));
                     }
-                    assertCurrentSave(context);
+                    if (identified) unresolvedDeletionSave = null;
                     var needsRead = membershipRevision !== context.revision && snapshot.some(function(d) { return d.column === 'DeskSelected'; });
                     if (needsRead) saveState.phase = 'reconciling';
-                    acknowledgeValues(snapshot, data.data || data);
+                    acknowledgeValues(snapshot, outcome);
                     if (needsRead) return reconcileSelections(context);
                 });
             });
         }
 
+        function resolveDeletionSave(context) {
+            var pending = unresolvedDeletionSave;
+            assertCurrentSave(pending.origin);
+            var token = getApiToken();
+            var headers = {'Content-Type': 'application/json'};
+            if (token) headers['X-API-Token'] = token;
+            return fetch(resolveBackendUrl('/session/save-receipt'), {
+                method: 'POST',
+                headers: headers,
+                body: JSON.stringify(Object.assign({}, pending.body, {token: token}))
+            }).then(function(response) {
+                return readJsonResponse(response, 'Save recovery failed');
+            }).then(function(parsed) {
+                assertCurrentSave(context);
+                var envelope = parsed.data || {};
+                var data = envelope.data || envelope;
+                if (parsed.ok && data.status === 'committed' && data.result && data.result.session_zid === context.session) {
+                    acknowledgeValues(pending.body.deltas, data.result, pending.body.save_request_id);
+                } else if (!parsed.ok || data.status !== 'uncommitted') {
+                    throw new Error(formatErrorWithTrace(envelope, 'Save recovery failed'));
+                }
+                unresolvedDeletionSave = null;
+                if (data.status === 'committed' && membershipRevision !== pending.origin.revision &&
+                    pending.body.deltas.some(function(delta) { return delta.column === 'DeskSelected'; })) {
+                    return reconcileSelections(context);
+                }
+            });
+        }
+
         /** @param {boolean} selectionOnly @returns {Promise<void>} */
-        function persistPending(selectionOnly) {
+        function persistPending(selectionOnly, explicitRecovery) {
             if (nativeSaveSnapshot) return Promise.reject(new Error('A native save is already pending'));
             if (saveState.promise) {
-                return saveState.promise.then(function() { return persistPending(selectionOnly); });
+                return saveState.promise.then(function() { return persistPending(selectionOnly, explicitRecovery); });
             }
             if (streamRecovery && streamRecovery.phase === 'cancelled') {
                 return Promise.reject(new Error('Membership recovery belongs to an inactive connection'));
             }
             if (streamRecovery && streamRecovery.phase !== 'synced') {
-                return streamRecovery.promise.then(function() { return persistPending(selectionOnly); });
+                return streamRecovery.promise.then(function() { return persistPending(selectionOnly, explicitRecovery); });
+            }
+            var recoverDeletion = !!unresolvedDeletionSave;
+            if (recoverDeletion && !explicitRecovery) {
+                return Promise.reject(new Error('Delete Save outcome is unresolved. Use Save to recover it.'));
             }
             var snapshot = JSON.parse(window.getDeltas());
             if (selectionOnly) snapshot = snapshot.filter(function(d) { return d.column === 'DeskSelected'; });
             var retryRead = saveState.phase === 'reconcile_failed';
-            if (!snapshot.length && !retryRead) return Promise.resolve();
+            if (!snapshot.length && !retryRead && !recoverDeletion) return Promise.resolve();
             if (!getSessionZid()) return Promise.reject(new Error('Session ZID missing'));
             if (!getSessionLang()) return Promise.reject(new Error('Session language missing'));
             // A command after this save needs a status read started after the write.
@@ -10728,6 +10783,7 @@
             setButtonLoading(button, true, 'Saving...', 'Save (Ctrl+S)');
             var context = {session: getSessionZid(), revision: membershipRevision};
             saveState = {phase: 'saving', snapshot: snapshot, promise: Promise.resolve().then(function() {
+                if (recoverDeletion) return resolveDeletionSave(context);
                 return retryRead ? reconcileSelections(context) : saveSnapshot(snapshot, context);
             }).finally(function() {
                 saveState = {phase: saveState.phase === 'reconcile_failed' ? 'reconcile_failed' : 'idle', promise: null};
@@ -10737,7 +10793,7 @@
             })};
             return saveState.promise.then(function() {
                 // Acknowledgment may expose a newer reversal of a submitted value.
-                if (selectionOnly || retryRead) return persistPending(selectionOnly);
+                if (selectionOnly || retryRead || recoverDeletion) return persistPending(selectionOnly, explicitRecovery);
             });
         }
 
@@ -10780,13 +10836,18 @@
                 updateRowStyles();
                 updateBidirectionalHighlights();
             }
+            var origin = {session: getSessionZid()};
             return preferenceCommands.flush().then(function() { return stateClient.flush(); }).then(function() {
-                return persistPending(false);
+                assertCurrentSave(origin);
+                return persistPending(false, !quiet);
             }).then(function() {
+                if (!isCurrentSaveSession(origin)) return false;
                 if (!quiet) window.showToast('Edits saved successfully', 'success');
                 return true;
             }).catch(function(err) {
-                window.showToast('Save failed: ' + formatErrorWithTrace(err, 'Network error'), 'error');
+                if (isCurrentSaveSession(origin)) {
+                    window.showToast('Save failed: ' + formatErrorWithTrace(err, 'Network error'), 'error');
+                }
                 return false;
             });
         };
@@ -10806,6 +10867,7 @@
         };
 
         function performSilentAutoSaveOnClose() {
+            if (unresolvedDeletionSave) return;
             if (isServerDisabled()) return;
             var uiCfg = window.__CONFIG__ || {};
             if (!uiCfg.auto_save_on_close) return;

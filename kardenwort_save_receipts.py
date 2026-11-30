@@ -1,0 +1,94 @@
+"""SQLite transaction records for deletion-affecting browser saves."""
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from time import time
+
+
+RECOVERY_SECONDS = 24 * 60 * 60
+FUTURE_SECONDS = 60
+
+
+class SaveReceiptError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class SaveReceipt:
+    request_id: str
+    session: str
+    digest: str
+    issued_at: int
+
+    @classmethod
+    def from_snapshot(cls, request_id, session, deltas, fingerprint, language):
+        match = re.fullmatch(r'([0-9]{10})-[0-9a-f]{32}', request_id) if isinstance(request_id, str) else None
+        if not match or not isinstance(session, str) or not re.fullmatch(r'[0-9]{14}', session):
+            raise SaveReceiptError('Invalid Save recovery identity')
+        if not any(delta.get('column') == '_delete' for delta in deltas):
+            raise SaveReceiptError('Save recovery requires a deletion change')
+        try:
+            canonical = json.dumps([session, deltas, fingerprint, language], sort_keys=True,
+                                   separators=(',', ':'), allow_nan=False)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise SaveReceiptError('Invalid Save recovery snapshot') from exc
+        return cls(request_id, session, hashlib.sha256(canonical.encode('ascii')).hexdigest(), int(match[1]))
+
+    @property
+    def expires_at(self):
+        return self.issued_at + RECOVERY_SECONDS
+
+    def read(self, conn):
+        # Keep expired identities inadmissible after pruning even if the clock moves back.
+        now = conn.execute(
+            'INSERT INTO save_receipt_clock VALUES (1, ?) '
+            'ON CONFLICT(singleton) DO UPDATE SET last_seen = max(last_seen, excluded.last_seen) '
+            'RETURNING last_seen', (int(time()),),
+        ).fetchone()[0]
+        if self.expires_at <= now or self.issued_at > now + FUTURE_SECONDS:
+            raise SaveReceiptError('Save recovery window is unavailable for this request')
+        conn.execute('DELETE FROM save_receipts WHERE expires_at <= ?', (now,))
+        row = conn.execute('SELECT * FROM save_receipts WHERE request_id = ?', (self.request_id,)).fetchone()
+        if row is not None and (row['session_zid'] != self.session or row['digest'] != self.digest):
+            raise SaveReceiptError('Save recovery identity does not match the original request')
+        return row
+
+    def store(self, conn, outcome):
+        conn.execute(
+            'INSERT INTO save_receipts VALUES (?, ?, ?, ?, ?)',
+            (self.request_id, self.session, self.digest, self.expires_at,
+             json.dumps(outcome) if outcome is not None else None),
+        )
+
+    def resolve(self, conn):
+        row = self.read(conn)
+        if row is None:
+            self.store(conn, None)
+        if row is None or row['outcome'] is None:
+            return {'status': 'uncommitted'}
+        return {'status': 'committed', 'result': json.loads(row['outcome'])}
+
+
+def restoration_records(conn, session, request_id, sentence, token):
+    if not isinstance(request_id, str) or not re.fullmatch(r'[0-9]{10}-[0-9a-f]{32}', request_id):
+        raise SaveReceiptError('Invalid Delete restoration receipt identity')
+    row = conn.execute(
+        'SELECT outcome FROM save_receipts WHERE request_id = ? AND session_zid = ? '
+        'AND expires_at > (SELECT last_seen FROM save_receipt_clock WHERE singleton = 1)',
+        (request_id, session),
+    ).fetchone()
+    records = [] if row is None or row['outcome'] is None else [
+        record
+        for delta in json.loads(row['outcome'])['deleted_rows']
+        if delta['value']
+        for record in delta['restore']
+        if record['sentence_index'] == sentence and record['token_order'] == token
+    ]
+    if not records:
+        raise SaveReceiptError('No matching committed Delete to restore')
+    if conn.execute('SELECT 1 FROM words WHERE session_zid = ? AND sentence_index = ? AND token_order = ?',
+                    (session, sentence, token)).fetchone():
+        raise SaveReceiptError('The deleted occurrence has been replaced by another writer')
+    return records
