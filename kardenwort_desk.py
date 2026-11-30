@@ -17102,6 +17102,49 @@ def cmd_render(args):
         print_structured_error("DESK_FAILED", f"Render failed: {str(e)}")
         sys.exit(1)
 
+def tsv_export_identity_headers(headers, roles):
+    token_field = roles.get('token_order') or next(
+        (field for field in headers if field.casefold() in ('tokenorder', 'token_order')), None)
+    return ['TokenOrder' if field == token_field else field for field in headers]
+
+
+def resolve_tsv_export_rows(rows, headers, roles, session, config, selected_rows, targets,
+                            token_orders, visuals, manifest, source):
+    selectors = (selected_rows, targets, token_orders, visuals)
+    if all(selector is None for selector in selectors):
+        return None
+    if all(selector is None or selector == [] for selector in selectors):
+        return ()
+    try:
+        reword.validate_session_targets(session, targets)
+        sentence_field = roles['sentence_index']
+        identity_headers = tsv_export_identity_headers(headers, roles)
+        visual_indices = reword.request_visuals(reword.descriptors(targets), visuals)
+        row_only = targets is None and visuals is None and selected_rows is not None
+        if visual_indices or (row_only and selected_rows):
+            if manifest is None:
+                raise reword.InvalidRewordTarget('Explicit export selection requires an authoritative rendered manifest')
+            manifest_headers, manifest_rows = manifest
+            if manifest_headers != headers or sorted(manifest_rows) != sorted(rows):
+                raise StructuredError(ErrorCode.ROW_STALE, 'Rendered export manifest does not match the current TSV')
+            manifest = (identity_headers, manifest_rows)
+        visual_roles = dict(roles, sentence=roles.get('sentence_source', 'SentenceSource'))
+        visual_manifest = reword_source_manifest(rows, identity_headers, visual_roles, source, config) if visual_indices else None
+        resolved = reword.resolve_export_selection(
+            rows, identity_headers, targets=targets, selected_rows=selected_rows,
+            token_orders=token_orders, visual_indices=visuals, visual_manifest=visual_manifest,
+            rendered_manifest=manifest, sentence_field=sentence_field,
+        )
+        if row_only and token_orders:
+            orders = reword.coordinate_list(token_orders, 'Token orders')
+            keys = reword.row_keys(rows, identity_headers, sentence_field)
+            if set(orders) != {keys[index][1] for index in resolved}:
+                raise reword.InvalidRewordTarget('Token selector contradicts the rendered rows')
+        return resolved
+    except ValueError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+
+
 def core_export(
     tsv_path_or_session,
     selected_row_ids,
@@ -17115,6 +17158,8 @@ def core_export(
     token_orders=None,
     visual_indices=None,
     rendered_manifest=None,
+    rendered_source='',
+    rendered_selectors=False,
 ):
     if zid is None:
         zid = generate_unique_zid()
@@ -17219,6 +17264,19 @@ def core_export(
         current_fp = compute_content_fingerprint(data_rows)
         if fingerprint != current_fp:
             raise StructuredError(ErrorCode.ROW_STALE, f"Row content hash mismatch. Rendered: {fingerprint}, Current: {current_fp}")
+
+    if rendered_selectors or any(selector is not None for selector in
+                                 (target_coordinates, token_orders, visual_indices, rendered_manifest)):
+        mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
+        roles = get_role_fields(mapping, headers)
+        selected_row_ids = resolve_tsv_export_rows(
+            data_rows, headers, roles, tsv_path_or_session if rendered_selectors else extract_zid(tsv_path), config,
+            selected_row_ids, target_coordinates, token_orders, visual_indices, rendered_manifest, rendered_source,
+        )
+        if selected_row_ids is None:
+            selected_field = roles.get('selected', 'DeskSelected')
+            selected_row_ids = [i for i, row in enumerate(data_rows)
+                                if dict(zip(headers, row)).get(selected_field) in ('1', 'true', 'True')]
 
     export_selection_mode = config.get(SEC_SETTINGS, 'export_selection_mode', fallback='selected').lower()
     if export_selection_mode == 'all':

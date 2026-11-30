@@ -48,13 +48,7 @@ class WrongTsvExportOccurrence(AssertionError):
 
 
 def lookup_case(row):
-    marks = []
-    if row['storage'] == 'tsv' and row['outcome'] != 'ready':
-        marks.append(pytest.mark.xfail(
-            strict=True, raises=WrongTsvExportOccurrence,
-            reason='TSV export does not apply explicit occurrence coordinates before positional selection',
-        ))
-    return pytest.param(row, id=case_id(row), marks=marks)
+    return pytest.param(row, id=case_id(row))
 
 
 def test_lookup_matrix_plan_has_all_valid_pairs(tmp_path):

@@ -5737,18 +5737,19 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 list(map(list, sess["data_rows"])),
                 sess.get("language") or language,
                 sess.get("role_fields"),
+                sess.get("text") or "",
             )
 
     def _session_rendered_manifest(self, session_zid: str, language: Optional[str] = None):
         snap = self._snapshot_session_manifest(session_zid, language)
         if not snap:
-            return None
-        headers, rows, sess_lang, role_fields = snap
+            return None, ""
+        headers, rows, sess_lang, role_fields, source = snap
         cfg = operation_configuration(self.server.config)
         display_rows = sort_session_data_rows(
             rows, headers, sess_lang, cfg, self.server.resolved_paths, role_fields=role_fields
         )
-        return headers, display_rows
+        return (headers, display_rows), source
 
     def _parse_export_request(self, body: Dict[str, Any], require_selected_field: bool) -> Dict[str, Any]:
         session_zid = body.get('session_zid')
@@ -5779,6 +5780,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         body = self._read_json_body()
         self._authenticate_token(body, require_configured=True)
         params = self._parse_export_request(body, require_selected_field)
+        manifest, source = self._session_rendered_manifest(params["session_zid"], params["language"])
         res = core_export(
             tsv_path_or_session=params["session_zid"],
             selected_row_ids=params["selected_row_ids"],
@@ -5791,7 +5793,9 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             target_coordinates=body.get('target_coordinates'),
             token_orders=body.get('token_orders'),
             visual_indices=body.get('visual_indices'),
-            rendered_manifest=self._session_rendered_manifest(params["session_zid"], params["language"]),
+            rendered_manifest=manifest,
+            rendered_source=source,
+            rendered_selectors=True,
         )
         self._send_json(200, res)
 
