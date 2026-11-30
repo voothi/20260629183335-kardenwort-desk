@@ -16,6 +16,7 @@
         var activeTabSeq = null;
 
         var activeSentenceIdx = 0;
+        var inactiveTokenFocus = [];
 
         var masterSourceHtml = "";
 
@@ -1083,6 +1084,7 @@
             // 1. Ensure selection state is synchronized across all cards and AppState
             if (!isImmediate) syncSelectionsToCardsAndState();
 
+            var previousSentenceIdx = activeSentenceIdx;
             activeTabSeq = targetCard.seq_num;
             activeSentenceIdx = targetCard.sentence_idx;
             w._kwActiveTabSeq = activeTabSeq;
@@ -1090,21 +1092,8 @@
                 w.resetRowSelectionAnchors();
             }
 
-            if (w.AppState && w.AppState.activeTokenSelections && w.AppState.activeTokenSelections.length > 0) {
-                if (activeSentenceIdx > 0) {
-                    w.AppState.activeTokenSelections = w.AppState.activeTokenSelections.filter(
-                        /** @param {any} item */
-                        function(item) {
-                        var sIdx = item.sentence_idx;
-                        if (sIdx === undefined || sIdx === null || isNaN(sIdx)) {
-                            if (typeof w.findTokenDataByVisualIdx === 'function') {
-                                var td = w.findTokenDataByVisualIdx(item.visual_idx);
-                                if (td && td.sentence_idx !== undefined) sIdx = td.sentence_idx;
-                            }
-                        }
-                        return sIdx !== undefined && sIdx !== null && !isNaN(sIdx) && String(sIdx) === String(activeSentenceIdx);
-                    });
-                }
+            if (w.AppState && previousSentenceIdx !== activeSentenceIdx) {
+                projectTokenFocus(w, previousSentenceIdx);
                 if (typeof w.saveActiveTokenFocus === 'function') {
                     w.saveActiveTokenFocus();
                 }
@@ -1472,6 +1461,28 @@
             }
         }
 
+        function tokenSentence(item) {
+            if (item.sentence_idx != null && !isNaN(item.sentence_idx)) return Number(item.sentence_idx);
+            var token = window.findTokenDataByVisualIdx && window.findTokenDataByVisualIdx(item.visual_idx);
+            return token ? Number(token.sentence_idx) : 0;
+        }
+
+        function projectTokenFocus(w, previousSentenceIdx) {
+            var state = w.AppState;
+            var membership = state.selectedLemmas || {};
+            var retained = inactiveTokenFocus.filter(function(item) {
+                return previousSentenceIdx > 0 && tokenSentence(item) !== previousSentenceIdx &&
+                    (Array.isArray(item.atomic_row_ids) && !item.atomic_row_ids.length ||
+                        membership[String(item.lemma || '').trim().toLowerCase()]);
+            });
+            var tokens = retained.concat(state.activeTokenSelections || []);
+            function visible(item) {
+                return activeSentenceIdx === 0 || tokenSentence(item) === activeSentenceIdx;
+            }
+            state.activeTokenSelections = tokens.filter(visible);
+            inactiveTokenFocus = tokens.filter(function(item) { return !visible(item); });
+        }
+
         // Public instance API
         return {
             init: init,
@@ -1482,6 +1493,7 @@
             getActiveCard: getActiveCard,
             projectActiveMetadata: projectActiveMetadata,
             getActiveSentenceIdx: function() { return activeSentenceIdx; },
+            clearInactiveTokenFocus: function() { inactiveTokenFocus = []; },
             getCards: getCards,
             getTranslationHtml: getTranslationHtml,
             updateActiveTabTranslation: updateActiveTabTranslation,

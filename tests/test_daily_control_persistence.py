@@ -46,6 +46,21 @@ def daily_page(page, controller_world, request):
         assert errors == [], errors
 
 
+def test_committed_token_focus_survives_child_round_trip(daily_page):
+    page, _, adapter = daily_page
+    page.locator('#source-container .word:visible').first.click()
+    flush(page)
+    assert adapter.db.get_words_by_session(ZID)[0]['selected'] == 1
+    focus = 'AppState.activeTokenSelections.map(token => [token.sentence_idx, token.visual_idx])'
+    original = page.evaluate(focus)
+    assert original and all(point[0] == 1 for point in original)
+    page.locator('.kw-tab-chip[data-sentence-idx="2"]').click()
+    assert page.evaluate(focus) == []
+    page.locator('.kw-tab-chip[data-sentence-idx="1"]').click()
+    assert adapter.db.get_words_by_session(ZID)[0]['selected'] == 1
+    assert page.evaluate(focus) == original
+
+
 def test_hand_delete_history_save_and_reload_restore_exact_record(daily_page):
     page, server, adapter = daily_page
     before = adapter.db.get_words_by_session(ZID)

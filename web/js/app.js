@@ -5853,6 +5853,7 @@
 
         function clearTokenSelections() {
             if (!workspaceCommandsReady()) return;
+            if (window.WorkspaceTabs) window.WorkspaceTabs.clearInactiveTokenFocus();
             selectedOrphanWordIdxsMap = {};
             if (window.AppState) {
                 window.AppState.activeTokenSelections = [];
@@ -7273,6 +7274,7 @@
             }
             if (e.button === 0) {
                 if (!workspaceCommandsReady()) return;
+                if (window.WorkspaceTabs) window.WorkspaceTabs.clearInactiveTokenFocus();
                 if (window.AppState) window.AppState.activeTokenSelections = [];
                 if (typeof saveActiveTokenFocus === 'function') {
                     saveActiveTokenFocus();
@@ -8059,6 +8061,7 @@
         function clearAllSelections() {
             if (!workspaceCommandsReady()) return;
             settleActiveTokenDrag(false);
+            if (window.WorkspaceTabs) window.WorkspaceTabs.clearInactiveTokenFocus();
             selectedRowIdsMap = {};
             selectedOrphanWordIdxsMap = {};
             hasInteractiveFocus = false;
@@ -9810,6 +9813,7 @@
                         if (!isNaN(parsedId)) firstSelectedRowId = parsedId;
                     }
                 }
+                if (window.WorkspaceTabs) window.WorkspaceTabs.clearInactiveTokenFocus();
                 if (window.AppState && window.AppState.activeTokenSelections && window.AppState.activeTokenSelections.length > 0) {
                     window.AppState.activeTokenSelections = [];
                     if (typeof saveActiveTokenFocus === 'function') {
