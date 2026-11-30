@@ -5739,40 +5739,6 @@ class SqliteStorageAdapter(StorageAdapter):
     def vacuum(self, zid: Optional[str] = None) -> bool:
         return self.db.vacuum(zid=zid)
 
-    @staticmethod
-    def _has_duplicate_export_lemmas(
-        data_rows: List[List[str]],
-        headers: List[str],
-        role_fields: Dict[str, str],
-    ) -> bool:
-        lemma_col_name = role_fields.get("lemma", "WordSource")
-        if lemma_col_name not in headers:
-            return False
-        lemma_col = headers.index(lemma_col_name)
-        seen_lemmas = set()
-        for row in data_rows:
-            lem = str(row[lemma_col]).strip().lower() if len(row) > lemma_col else ""
-            if lem in seen_lemmas:
-                return True
-            if lem:
-                seen_lemmas.add(lem)
-        return False
-
-    def _export_order_is_unambiguous(
-        self,
-        data_rows: List[List[str]],
-        headers: List[str],
-        role_fields: Dict[str, str],
-        language: str,
-    ) -> bool:
-        """True only when display sorting and deduplication cannot diverge from storage order."""
-        if not data_rows or self._has_duplicate_export_lemmas(data_rows, headers, role_fields):
-            return False if data_rows else True
-        sorted_rows = sort_session_data_rows(
-            data_rows, headers, language, self.config, self.resolved_paths, role_fields=role_fields
-        )
-        return sorted_rows == data_rows
-
     def export_favorites(
         self,
         session_zid: str,
@@ -5836,7 +5802,9 @@ class SqliteStorageAdapter(StorageAdapter):
                     and target_coordinates is None
                     and visual_indices is None
                     and token_orders is None
-                    and self._export_order_is_unambiguous(manifest_rows, manifest_headers, role_fields, eff_lang)
+                    and export_order_is_unambiguous(
+                        manifest_rows, manifest_headers, role_fields, eff_lang, self.config, self.resolved_paths
+                    )
                 )
                 resolved_explicit = reword.resolve_export_selection(
                     manifest_rows,
@@ -6648,6 +6616,18 @@ def sort_session_data_rows(
         )
 
     return sort_rows_by_frequency(data_rows, headers, lang, config, resolved_paths, role_fields=role_fields)
+
+
+def export_order_is_unambiguous(rows, headers, roles, language, config, resolved_paths):
+    """Prove that the legacy position survives frequency sorting and lemma grouping."""
+    lemma_field = roles.get('lemma', 'WordSource')
+    if lemma_field in headers:
+        lemma_index = headers.index(lemma_field)
+        lemmas = [str(row[lemma_index]).strip().lower() for row in rows if len(row) > lemma_index]
+        named = [lemma for lemma in lemmas if lemma]
+        if len(named) != len(set(named)):
+            return False
+    return sort_session_data_rows(rows, headers, language, config, resolved_paths, role_fields=roles) == rows
 
 
 def synthesize_project_materials(
@@ -17269,6 +17249,11 @@ def core_export(
                                  (target_coordinates, token_orders, visual_indices, rendered_manifest)):
         mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
         roles = get_role_fields(mapping, headers)
+        if (rendered_manifest is None and selected_row_ids and target_coordinates is None
+                and token_orders is None and visual_indices is None):
+            if roles.get('lemma') in headers and export_order_is_unambiguous(
+                    data_rows, headers, roles, language, config, resolved_paths):
+                rendered_manifest = (headers, data_rows)
         selected_row_ids = resolve_tsv_export_rows(
             data_rows, headers, roles, tsv_path_or_session if rendered_selectors else extract_zid(tsv_path), config,
             selected_row_ids, target_coordinates, token_orders, visual_indices, rendered_manifest, rendered_source,

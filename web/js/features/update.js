@@ -85,15 +85,17 @@
         }
         function failure(item, error) {
             if (!active(item)) return;
+            var phase = 'failed';
+            var prefix;
             if (item.state.phase === 'saving') {
-                publish(item, 'failed', 'Update stopped because Save failed: ' + options.error(error));
-                options.notify(item.state.message, 'error');
-                return;
+                prefix = 'Update stopped because Save failed: ';
+            } else if (error && (error.unknown === true || error.message === 'Session status request timed out')) {
+                phase = 'unknown';
+                prefix = 'Update outcome unknown; server work may still be active: ';
+            } else {
+                prefix = item.state.phase === 'recovering' ? 'View refreshed; recovery failed: ' : 'Update failed: ';
             }
-            var uncertain = error && (error.unknown === true || error.message === 'Session status request timed out');
-            var prefix = item.state.phase === 'recovering' ? 'View refreshed; recovery failed: ' : 'Update failed: ';
-            if (uncertain) prefix = 'Update outcome unknown; server work may still be active: ';
-            publish(item, uncertain ? 'unknown' : 'failed', prefix + options.error(error));
+            publish(item, phase, prefix + options.error(error));
             options.notify(item.state.message, 'error');
         }
         function locked() {
