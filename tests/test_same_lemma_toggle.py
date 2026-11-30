@@ -624,23 +624,23 @@ def test_first_click_token_selection_when_table_row_preselected(page, tmp_path):
     page.wait_for_selector("#source-container span.word")
     page.wait_for_selector("#lemma-table tbody tr")
 
-    # Select table row
+    # Select first table row ('den', 1:0)
     table_row = page.locator("#lemma-table tbody tr").first
     table_row.click()
     assert page.evaluate("() => window.AppState.activeTokenSelections.length") == 0
 
-    # Click "das" in text on first click -> deselects immediately on first click
-    das_span = page.locator('#source-container span.word:has-text("das")').first
-    das_span.click()
+    # Click "den" in text on first click -> deselects immediately on first click without pinning a frame
+    den_span = page.locator('#source-container span.word:has-text("den")').first
+    den_span.click()
 
     # Must be cleanly deselected without pinning a frame
     assert page.evaluate("() => window.AppState.activeTokenSelections.length") == 0
-    assert "highlight-orange-active" not in (das_span.get_attribute("class") or "")
-    assert "hl-mvp-pin" not in (das_span.get_attribute("class") or "")
+    assert "highlight-orange-active" not in (den_span.get_attribute("class") or "")
+    assert "hl-mvp-pin" not in (den_span.get_attribute("class") or "")
 
 
 def test_sequential_clicks_shared_lemma_additive_selection(page, tmp_path):
-    """Verifies that sequential clicks on words sharing a single lemma row additively select without toggle oscillation (Task 3.1)."""
+    """Verifies that sequential clicks on same-lemma words additively select exact occurrences cleanly (Task 3.1)."""
     raw_html = get_intra_sentence_desk_page_html(tmp_path, highlight_same_lemma=False)
     html = inject_mock_fetch(raw_html)
     page.set_content(html)
@@ -651,23 +651,23 @@ def test_sequential_clicks_shared_lemma_additive_selection(page, tmp_path):
     das_span = page.locator('#source-container span.word:has-text("das")').first
     die_span = page.locator('#source-container span.word:has-text("die")').first
 
-    # 1. Click 'den'
+    # 1. Click 'den' -> selects strictly occurrence 0
     den_span.click()
     assert page.evaluate("() => window.AppState.activeTokenSelections.length") == 1
-    assert page.evaluate("() => window.getSelectedRowsArray()") == [0, 1, 2]
+    assert page.evaluate("() => window.getSelectedRowsArray()") == [0]
     assert "highlight-orange-active" in (den_span.get_attribute("class") or "")
     assert "highlight-orange-active" not in (das_span.get_attribute("class") or "")
     assert "highlight-orange-active" not in (die_span.get_attribute("class") or "")
 
-    # 2. Click 'das' -> must additively select 'das' without deselecting row 0
+    # 2. Click 'das' -> must additively select 'das' (row 1) without deselecting row 0
     das_span.click()
     assert page.evaluate("() => window.AppState.activeTokenSelections.length") == 2
-    assert page.evaluate("() => window.getSelectedRowsArray()") == [0, 1, 2]
+    assert page.evaluate("() => window.getSelectedRowsArray()") == [0, 1]
     assert "highlight-orange-active" in (den_span.get_attribute("class") or "")
     assert "highlight-orange-active" in (das_span.get_attribute("class") or "")
     assert "highlight-orange-active" not in (die_span.get_attribute("class") or "")
 
-    # 3. Click 'die' -> all three active, row 0 remains selected
+    # 3. Click 'die' -> all three occurrences active and rows [0, 1, 2] selected
     die_span.click()
     assert page.evaluate("() => window.AppState.activeTokenSelections.length") == 3
     assert page.evaluate("() => window.getSelectedRowsArray()") == [0, 1, 2]
@@ -677,7 +677,7 @@ def test_sequential_clicks_shared_lemma_additive_selection(page, tmp_path):
 
 
 def test_dependency_checked_shared_lemma_deselection(page, tmp_path):
-    """Verifies that deselecting one token keeps the shared row selected until the final token is deselected (Task 3.2)."""
+    """Verifies that clicking a second occurrence selects only clicked occurrences and deselects per occurrence cleanly (Task 3.2)."""
     raw_html = get_intra_sentence_desk_page_html(tmp_path, highlight_same_lemma=False)
     html = inject_mock_fetch(raw_html)
     page.set_content(html)
@@ -687,20 +687,20 @@ def test_dependency_checked_shared_lemma_deselection(page, tmp_path):
     den_span = page.locator('#source-container span.word:has-text("den")').first
     das_span = page.locator('#source-container span.word:has-text("das")').first
 
-    # Select both
+    # Select both occurrences
     den_span.click()
     das_span.click()
     assert page.evaluate("() => window.AppState.activeTokenSelections.length") == 2
-    assert page.evaluate("() => window.getSelectedRowsArray()") == [0, 1, 2]
+    assert page.evaluate("() => window.getSelectedRowsArray()") == [0, 1]
 
-    # Deselect 'den' -> 'das' remains, so row 0 stays selected
+    # Deselect 'den' -> 'das' (row 1) remains selected independently
     den_span.click()
     assert page.evaluate("() => window.AppState.activeTokenSelections.length") == 1
-    assert page.evaluate("() => window.getSelectedRowsArray()") == [0, 1, 2]
+    assert page.evaluate("() => window.getSelectedRowsArray()") == [1]
     assert "highlight-orange-active" not in (den_span.get_attribute("class") or "")
     assert "highlight-orange-active" in (das_span.get_attribute("class") or "")
 
-    # Deselect 'das' -> last token deselected, so row 0 is deselected
+    # Deselect 'das' -> row 1 is deselected
     das_span.click()
     assert page.evaluate("() => window.AppState.activeTokenSelections.length") == 0
     assert page.evaluate("() => window.getSelectedRowsArray()") == []
@@ -1710,6 +1710,9 @@ def test_row_pos_separated_same_lemma_groups_have_independent_primaries(page, tm
     assert rows.count() == 2
     assert rows.nth(0).locator('.col-pos').inner_text() != rows.nth(1).locator('.col-pos').inner_text()
     rows.nth(0).click()
+    assert page.evaluate('getSelectedRowsArray()') == [0]
+    _assert_source_roles(page, ['dieser', 'derjenige'], ['primary', 'baseline', 'baseline', 'baseline'])
+    rows.nth(1).click()
     assert page.evaluate('getSelectedRowsArray()') == [0, 1]
     _assert_source_roles(page, ['dieser', 'derjenige'], ['primary', 'baseline', 'primary', 'baseline'])
     page.locator('#kw-btn-same-lemma').click()
@@ -1732,14 +1735,17 @@ def test_row_merged_membership_rebinds_through_later_sentence_and_selected_filte
     _switch_highlight_sentence(page, 2)
     assert _source_words(page, ['am']).is_hidden()
     assert _source_words(page, ['beim']).is_visible()
-    # Tab selection is already committed in the card; freshly reselect its row.
-    row = page.locator('#lemma-table tbody tr').first
-    assert row.get_attribute('data-selected') == '1'
-    row.click()
+    # Child tab selection is strictly isolated from Overview selection until toggled on the child card.
     page.locator('#kw-btn-filter-selected').click()
+    row = page.locator('#lemma-table tbody tr').first
+    assert row.get_attribute('data-selected') == '0'
     row.click()
-    _assert_source_roles(page, ['am', 'beim'], [peer, 'primary'])
+    assert row.get_attribute('data-selected') == '1'
+    _assert_source_roles(page, ['am', 'beim'], ['baseline', 'primary'])
     _switch_highlight_sentence(page, 0)
+    if same_lemma:
+        page.locator('#kw-btn-same-lemma').click()
+        page.locator('#kw-btn-same-lemma').click()
     _assert_source_roles(page, ['am', 'beim'], ['primary', peer])
     assert page.evaluate('getSelectedRowsArray()') == [0, 1]
 

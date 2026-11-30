@@ -207,7 +207,8 @@ def test_select_all_includes_merged_row_group_ids_and_primary_highlights(page, p
     page.wait_for_function("JSON.parse(getDeltas()).every(d => d.column !== 'DeskSelected')")
 
     assert sorted(page.evaluate("getSelectedRowsArray()")) == [0, 1, 2]
-    assert [w["selected"] for w in adapter.db.get_words_by_session(ZID)] == [1, 1, 1]
+    assert [w["selected"] for w in adapter.db.get_words_by_session(ZID)] == [0, 0, 0]
+    assert len(adapter.get_overview_selection_coords(ZID)) == 3
     _assert_source_roles(page, ["am", "beim", "spiel"], ["primary", "baseline", "primary"])
 
     with page.expect_response("**/api/v1/config") as cfg_resp:
@@ -391,7 +392,8 @@ def test_select_all_clears_stale_token_focus_and_preserves_bound_partners_and_ho
     assert view_clear.value.ok
     page.evaluate("flushPendingSaves()")
     assert page.evaluate("AppState.activeTokenSelections") == []
-    assert [w["selected"] for w in adapter.db.get_words_by_session(ZID)] == [1, 1, 1]
+    assert [w["selected"] for w in adapter.db.get_words_by_session(ZID)] == [0, 0, 0]
+    assert len(adapter.get_overview_selection_coords(ZID)) == 3
     _assert_source_roles(
         page, ["fängt", "an"], ["primary", "primary", "baseline", "baseline"], primary="highlight-purple-active"
     )

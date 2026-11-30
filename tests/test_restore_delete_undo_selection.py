@@ -201,7 +201,7 @@ def test_repeated_word_merged_delete_undo_restores_both_rows_selection_and_focus
     merged_row.click()
     before_sel = sorted(page.evaluate("getSelectedRowsArray()"))
     assert before_sel == [0, 1]
-    assert page.evaluate("!!AppState.selectedLemmas.haus") is True
+    assert page.evaluate("!!AppState.overviewSelections['1:0'] && !!AppState.overviewSelections['2:1']") is True
     assert page.evaluate("getFocusedRowId()") == 0
     _assert_source_roles(page, ["haus", "baum"], ["primary", "baseline", "baseline"])
 
@@ -215,7 +215,7 @@ def test_repeated_word_merged_delete_undo_restores_both_rows_selection_and_focus
     during_sel_deltas = _selection_deltas(page)
     assert adapter.db.get_words_by_session(ZID) == words_before
 
-    # Undo must restore both row IDs [0, 1], shared lemma membership, client focus, and source highlight once.
+    # Undo must restore both row IDs [0, 1], overview membership, client focus, and source highlight once.
     _start_projection_observer(page, '#lemma-table tbody tr[data-row-id="0"]')
     page.keyboard.press("Control+z")
     observed = _stop_projection_observer(page)
@@ -229,7 +229,7 @@ def test_repeated_word_merged_delete_undo_restores_both_rows_selection_and_focus
     assert {(d["sentence_idx"], d["token_order"]) for d in during_delete_deltas} == {(1, 0), (2, 1)}
     assert during_sel_deltas == []
 
-    assert page.evaluate("!!AppState.selectedLemmas.haus") is True
+    assert page.evaluate("!!AppState.overviewSelections['1:0'] && !!AppState.overviewSelections['2:1']") is True
     assert merged_row.get_attribute("data-deleted") is None
     assert merged_row.get_attribute("data-selected") == "1"
     assert page.evaluate("getFocusedRowId()") == 0
@@ -261,7 +261,8 @@ def test_repeated_word_merged_committed_delete_undo_restores_selection_and_focus
 
     merged_row.click()
     _flush_saves(page)
-    assert [w["selected"] for w in adapter.db.get_words_by_session(ZID)] == [1, 1, 0]
+    assert [w["selected"] for w in adapter.db.get_words_by_session(ZID)] == [0, 0, 0]
+    assert adapter.get_overview_selection_coords(ZID) == {(1, 0), (2, 1)}
     assert sorted(page.evaluate("getSelectedRowsArray()")) == [0, 1]
     assert page.evaluate("isDirty()") is False
 
@@ -279,7 +280,7 @@ def test_repeated_word_merged_committed_delete_undo_restores_selection_and_focus
     observed = _stop_projection_observer(page)
 
     assert sorted(page.evaluate("getSelectedRowsArray()")) == [0, 1]
-    assert page.evaluate("!!AppState.selectedLemmas.haus") is True
+    assert page.evaluate("!!AppState.overviewSelections['1:0'] && !!AppState.overviewSelections['2:1']") is True
     assert merged_row.get_attribute("data-deleted") is None
     assert merged_row.get_attribute("data-selected") == "1"
     assert page.evaluate("getFocusedRowId()") == 0
@@ -312,7 +313,7 @@ def test_repeated_word_separate_rows_delete_undo_restores_both_rows_and_token_fo
     row2 = page.locator('#lemma-table tbody tr[data-row-id="2"]')
     assert row0.count() == 1 and row1.count() == 1 and row2.count() == 1
 
-    # Click the first source occurrence to establish exact token-scoped focus + shared lemma selection.
+    # Click the first source occurrence -> selects its atomic_row_ids [0, 1] with single token-scoped focus.
     with page.expect_response(lambda r: "/api/v1/client-view" in r.url) as view_set:
         _source_words(page, ["haus"]).nth(0).click()
     assert view_set.value.ok
@@ -350,7 +351,7 @@ def test_repeated_word_separate_rows_delete_undo_restores_both_rows_and_token_fo
     assert row1.get_attribute("data-deleted") is None
     assert row0.get_attribute("data-selected") == "1"
     assert row1.get_attribute("data-selected") == "1"
-    assert page.evaluate("!!AppState.selectedLemmas.haus") is True
+    assert page.evaluate("!!AppState.selectedOccurrences['1:0'] && !!AppState.selectedOccurrences['1:1']") is True
     assert page.evaluate("AppState.activeTokenSelections") == tokens_before
     _assert_source_roles(page, ["haus", "baum"], ["primary", "baseline", "baseline"])
     assert page.evaluate("isDirty()") is False
@@ -430,7 +431,7 @@ def test_rejected_delete_leaves_history_intent_selection_and_dom_unchanged(
     assert row0.get_attribute("data-deleted") is None
     assert row0.is_visible()
     assert page.evaluate("getSelectedRowsArray()") == [0]
-    assert page.evaluate("!!AppState.selectedLemmas.haus") is True
+    assert page.evaluate("!!AppState.overviewSelections['1:0']") is True
     assert page.evaluate("getFocusedRowId()") == 0
     _assert_source_roles(page, ["haus", "baum"], ["primary", "baseline"])
 
@@ -541,7 +542,8 @@ def test_single_row_delete_undo_and_missing_occurrence_rejection_adjacent_contro
     row0.click()
     _flush_saves(page)
     selected_words = adapter.db.get_words_by_session(ZID)
-    assert [w["selected"] for w in selected_words] == [1, 0]
+    assert [w["selected"] for w in selected_words] == [0, 0]
+    assert adapter.get_overview_selection_coords(ZID) == {(1, 0)}
 
     # Missing occurrence identity rejects before pushHistory / effects.
     outcome = page.evaluate(

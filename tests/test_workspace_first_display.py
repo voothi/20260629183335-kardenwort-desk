@@ -219,7 +219,7 @@ def test_pending_view_blocks_only_dependent_commands(marked_page, navigation):
         if navigation == 'reload': page.reload(wait_until='domcontentloaded')
         else: page.goto(url+'/')
         page.wait_for_function('window.__stateReady !== undefined')
-        initial = page.evaluate('({card:WorkspaceTabs.getActiveTabSeq(), focus:AppState.activeTokenSelections, selected:AppState.selectedLemmas})')
+        initial = page.evaluate('({card:WorkspaceTabs.getActiveTabSeq(), focus:AppState.activeTokenSelections, occ:AppState.selectedOccurrences, ov:AppState.overviewSelections})')
         page.evaluate("document.addEventListener('keydown', event => {if(event.ctrlKey && event.key === 'f') window.independentKeyReceived = !event.defaultPrevented;})")
         page.keyboard.press('Control+f')
         assert page.evaluate('window.independentKeyReceived') is True
@@ -239,7 +239,7 @@ def test_pending_view_blocks_only_dependent_commands(marked_page, navigation):
             kwExportSelected(); onDeleteClick(); deleteSelectedRows(); undo(); redo();
             await Promise.all([onSaveClick(), onUpdateClick(), onRetextClick(), onRewordClick(), onSelectedClick(), onSendToAnkiClick()]);
         }''')
-        assert page.evaluate('({card:WorkspaceTabs.getActiveTabSeq(), focus:AppState.activeTokenSelections, selected:AppState.selectedLemmas})') == initial
+        assert page.evaluate('({card:WorkspaceTabs.getActiveTabSeq(), focus:AppState.activeTokenSelections, occ:AppState.selectedOccurrences, ov:AppState.overviewSelections})') == initial
         assert page.locator('#lemma-table input').count() == 0
         assert adapter.get_shared_selection(ZID) == shared_before
         assert writes == []

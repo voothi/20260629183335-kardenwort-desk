@@ -528,9 +528,10 @@
             if (!w.AppState) w.AppState = {};
             w.AppState.selectedOccurrences = w.AppState.selectedOccurrences || {};
             w.AppState.overviewSelections = w.AppState.overviewSelections || {};
-            if (typeof w.syncSelectionsToCardsAndState === 'function') w.syncSelectionsToCardsAndState();
             if (cards && cards.length > 0) {
                 switchToTab(initialSeq, true);
+            } else if (typeof w.syncSelectionsToCardsAndState === 'function') {
+                w.syncSelectionsToCardsAndState();
             }
 
             if (typeof w.ensureWatchdogActive === 'function') {

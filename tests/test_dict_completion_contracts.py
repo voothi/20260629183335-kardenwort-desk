@@ -166,7 +166,7 @@ def test_different_origin_article_receives_authenticated_membership_stream(runni
         page.wait_for_function("document.querySelector('#sse-status-indicator[data-sync=synced]') !== null")
         server.arbiter.save_session(zid, [dict(row_id=0, sentence_idx=1, token_order=0,
                                               column='DeskSelected', value='1')], language='de')
-        page.wait_for_function('AppState.selectedLemmas.haus === true')
+        page.wait_for_function("AppState.selectedOccurrences['1:0'] === true")
         assert page.locator('input.kw-tag-checkbox').is_checked()
         assert streams and all(item == {'authenticated': True, 'credential_in_url': False} for item in streams)
 
@@ -197,10 +197,10 @@ def test_status_started_before_save_cannot_overwrite_acknowledged_selection(runn
     payload = stale.json()
     payload.get('data', payload)['probe_id'] = 'stale-status'
     page.evaluate('toggleRowSelection(1, true); void onSaveClick(true)')
-    page.wait_for_function('!isDirty() && !!AppState.selectedLemmas.baum')
+    page.wait_for_function("!isDirty() && !!AppState.selectedOccurrences['2:1']")
     page.evaluate("document.getElementById('kw-btn-update').disabled = true")
     reads[0].fulfill(response=stale, json=payload)
     page.wait_for_function("document.getElementById('kw-btn-update').disabled === false")
-    assert page.evaluate('!isDirty() && !!AppState.selectedLemmas.baum')
+    assert page.evaluate("!isDirty() && !!AppState.selectedOccurrences['2:1']")
     assert page.evaluate('__staleStatusApplications') == 0
-    assert adapter._read_shared_selection('20261023221555')['baum']
+    assert adapter._read_shared_selection('20261023221555')['occurrences']['2:1']['selected'] is True

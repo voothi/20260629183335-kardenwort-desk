@@ -412,7 +412,7 @@ def test_playwright_table_inline_editing_history_and_navigation(page, test_serve
         body=json.dumps({"status": "success", "saved": True})
     ))
     page.route("**/internal/selection", lambda route: route.fulfill(
-        json={"ok": True, "shared_selection": {"fuchs": False, "springen": False}}
+        json={"ok": True, "shared_selection": {"occurrences": {"1:0": {"sentence_index": 1, "token_order": 0, "lemma": "fuchs", "pos": "n.", "selected": False}, "1:1": {"sentence_index": 1, "token_order": 1, "lemma": "springen", "pos": "v.", "selected": False}}, "overview_selections": {}}}
     ))
 
     page.goto(f"http://127.0.0.1:{port}/index.html")
@@ -571,7 +571,7 @@ def test_playwright_action_toolbar_shortcuts_modal_and_audio(page, test_server):
         route.fulfill(status=200, content_type="application/json", body=json.dumps({"status": "ok"}))
     ))
     page.route("**/internal/selection", lambda route: route.fulfill(
-        json={"ok": True, "shared_selection": {"fuchs": False, "springen": False}}
+        json={"ok": True, "shared_selection": {"occurrences": {"1:0": {"sentence_index": 1, "token_order": 0, "lemma": "fuchs", "pos": "n.", "selected": False}, "1:1": {"sentence_index": 1, "token_order": 1, "lemma": "springen", "pos": "v.", "selected": False}}, "overview_selections": {}}}
     ))
 
     page.goto(f"http://127.0.0.1:{port}/index.html")
@@ -999,7 +999,7 @@ def test_receive_update_resilience_and_watchdog_lifecycle(page, test_server):
         }
 
         window.AppState = window.AppState || {};
-        window.AppState.selectedLemmas = { "fuchs": true };
+        window.AppState.selectedOccurrences = { "1:0": true };
 
         const pendingCount = (typeof window.countPendingSkeletons === 'function') ? window.countPendingSkeletons() : 0;
         const selIds = (typeof window.getSelectedRowIds === 'function') ? window.getSelectedRowIds() : [];
@@ -1007,7 +1007,7 @@ def test_receive_update_resilience_and_watchdog_lifecycle(page, test_server):
         return {
             reflowH: reflowH >= 0,
             updateSucceeded,
-            lemmaPersisted: window.AppState.selectedLemmas["fuchs"] === true,
+            occPersisted: window.AppState.selectedOccurrences["1:0"] === true,
             pendingCount: typeof pendingCount === 'number',
             selIdsIsArray: Array.isArray(selIds)
         };
@@ -1015,7 +1015,7 @@ def test_receive_update_resilience_and_watchdog_lifecycle(page, test_server):
 
     assert res["reflowH"] is True
     assert res["updateSucceeded"] is True
-    assert res["lemmaPersisted"] is True
+    assert res["occPersisted"] is True
     assert res["pendingCount"] is True
     assert res["selIdsIsArray"] is True
 

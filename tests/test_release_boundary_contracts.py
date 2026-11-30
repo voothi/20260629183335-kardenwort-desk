@@ -242,7 +242,7 @@ def test_disjoint_remote_membership_converges_after_held_save(page, tmp_path, ru
     page.wait_for_function('!isDirty()')
     expected = {'haus': remote_selected, 'baum': not reversal}
     durable = restored_membership(adapter)
-    visible = page.evaluate("({haus:!!AppState.selectedLemmas.haus, baum:!!AppState.selectedLemmas.baum})")
+    visible = page.evaluate("({haus:!!AppState.selectedOccurrences['1:0'], baum:!!AppState.selectedOccurrences['2:1']})")
     assert durable == expected
     assert visible == durable, dict(durable=durable, visible=visible, received=page.evaluate('__receivedMembership'))
     # Advance the real debounce clock: no read/event-triggered autosave echo.
@@ -277,7 +277,7 @@ def test_failed_save_retry_retains_local_and_remote_membership(page, tmp_path, r
     held[1].fulfill(response=response)
     page.wait_for_function('!isDirty()')
     assert restored_membership(adapter) == {'haus': True, 'baum': True}
-    assert page.evaluate('!!AppState.selectedLemmas.haus && !!AppState.selectedLemmas.baum')
+    assert page.evaluate("!!AppState.selectedOccurrences['1:0'] && !!AppState.selectedOccurrences['2:1']")
     page.clock.install()
     page.clock.run_for(1000)
     assert len(held) == 2
@@ -298,7 +298,13 @@ def test_authenticated_membership_roundtrip_is_read_only(running_controller, tmp
             status, payload = post(url, '/internal/selection', dict(session_zid=ZID, client_id=f'backend-{backend}-{selected}'))
             assert snapshot(tmp_path) == before, 'Membership query wrote a file or database sidecar'
             assert status == 200, payload
-            assert data(payload)['shared_selection'] == {'haus': selected, 'baum': False}
+            assert data(payload)['shared_selection'] == {
+                'occurrences': {
+                    '1:0': {'sentence_index': 1, 'token_order': 0, 'lemma': 'haus', 'pos': '', 'selected': selected},
+                    '2:1': {'sentence_index': 2, 'token_order': 1, 'lemma': 'baum', 'pos': '', 'selected': False},
+                },
+                'overview_selections': {},
+            }
             assert data(payload)['events'] == []
 
 

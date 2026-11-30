@@ -129,5 +129,5 @@ def test_status_started_before_recovery_is_discarded(page, tmp_path, running_con
     statuses[0].fulfill(response=stale, json=payload)
     page.wait_for_function("document.getElementById('kw-btn-update').disabled === false")
     assert page.evaluate('__staleStatusApplications') == 0
-    assert page.evaluate('!AppState.selectedLemmas.haus && !!AppState.selectedLemmas.baum && !isDirty()')
+    assert page.evaluate('!AppState.selectedOccurrences["1:0"] && !!AppState.selectedOccurrences["2:1"] && !isDirty()')
     assert restored_membership(adapter) == {'haus': False, 'baum': True}

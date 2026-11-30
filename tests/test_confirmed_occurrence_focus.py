@@ -18,8 +18,8 @@ def test_confirmed_second_same_lemma_occurrence_restores_exact_focus(page, tmp_p
     assert int(focus[0]['token_order']) == 1
     assert int(focus[0]['sentence_idx']) == 1
     words = adapter.db.get_words_by_session(zid)
-    # Shared lemma membership confirms both rows; client focus owns one occurrence.
-    assert [(word['token_order'], word['selected']) for word in words] == [(0, 1), (1, 1)]
+    # Strict occurrence isolation confirms only the clicked occurrence (token_order=1).
+    assert [(word['token_order'], word['selected']) for word in words] == [(0, 0), (1, 1)]
     client = page.url.split('kw-client=')[1]
     view = ClientViewAdapter(adapter.db).get(zid, client)
     assert view['active_tokens'] == focus

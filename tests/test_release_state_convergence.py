@@ -272,7 +272,8 @@ def test_nonempty_restored_focus_does_not_create_shared_membership(sqlite_page):
     focus = dict(sentence_idx=1, token_order=0, visual_idx=0)
     views.set(ZID, client, 1, [focus])
     membership = adapter.get_shared_selection(ZID)
-    assert not any(membership.values())
+    assert not any(occ['selected'] for occ in membership['occurrences'].values())
+    assert membership['overview_selections'] == {}
     page.reload(); ready(page)
     tokens = focus_projection(page)['tokens']
     # SQLite is single-authority: uncommitted focus never creates shared membership or dirty DeskSelected deltas.

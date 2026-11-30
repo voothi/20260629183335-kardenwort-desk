@@ -363,8 +363,8 @@ def test_1_4_checkbox_synchronizes_on_remote_membership(page):
     expect(cb_row0).not_to_be_checked()
     expect(cb_row1).to_be_checked()
 
-    # Apply remote update: haus is selected, baum is unselected
-    page.evaluate("applySharedSelection({haus: true, baum: false})")
+    # Apply remote update: 1:0 (haus) is selected, 1:1 (baum) is unselected
+    page.evaluate("applySharedSelection({occurrences: {'1:0': {sentence_index: 1, token_order: 0, lemma: 'haus', pos: '', selected: true}, '1:1': {sentence_index: 1, token_order: 1, lemma: 'baum', pos: '', selected: false}}, overview_selections: {}})")
 
     expect(cb_row0).to_be_checked()
     expect(cb_row1).not_to_be_checked()
@@ -399,6 +399,6 @@ def test_1_4_checkbox_reversal_during_held_save_retains_latest_intent(page):
 
     # Newer local reversal MUST remain visible: checkbox must still be unchecked
     expect(cb_row0).not_to_be_checked()
-    assert page.evaluate("!AppState.selectedLemmas.haus"), (
-        "Canonical membership must retain the reversal (haus unselected)"
+    assert page.evaluate("!AppState.selectedOccurrences['1:0']"), (
+        "Canonical membership must retain the reversal (1:0 unselected)"
     )

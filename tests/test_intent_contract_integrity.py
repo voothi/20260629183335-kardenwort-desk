@@ -33,9 +33,9 @@ def test_shared_lemma_membership_crosses_pos_only_within_session(tmp_path):
         assert adapter.update_word_selection(zid, 1, 0, selected)
         with adapter.db.get_connection(read_only=True) as conn:
             words = conn.execute('SELECT pos, selected FROM words WHERE session_zid = ? ORDER BY token_order', (zid,)).fetchall()
-            assert [(row['pos'], row['selected']) for row in words] == [('NOUN', int(selected)), ('VERB', int(selected))]
+            assert [(row['pos'], row['selected']) for row in words] == [('NOUN', int(selected)), ('VERB', 0)]
             assert conn.execute('SELECT selected FROM words WHERE session_zid = ?', ('20261025003900',)).fetchone()['selected'] == 0
-        assert adapter.get_overview_selections(zid) == ({0, 1} if selected else set())
+        assert adapter.get_overview_selections(zid) == set()
 
 
 @pytest.mark.parametrize('result', [
@@ -282,13 +282,14 @@ def test_browser_windows_sync_without_echoes(page, running_controller, tmp_path)
         current.evaluate('(args) => SSEBridge.connect(args.zid, args.url)', {'zid': zid, 'url': url})
         current.wait_for_function("document.querySelector('#sse-status-indicator[data-status=connected]') !== null")
     pages[0].locator('#lemma-table tr[data-row-id]').first.click()
-    pages[1].wait_for_function("Object.keys(AppState.selectedLemmas).includes('haus')")
+    pages[1].wait_for_function("Boolean(AppState.selectedOccurrences && AppState.selectedOccurrences['1:0'])")
     pages[1].locator('#lemma-table tr[data-row-id]').first.click()
-    pages[0].wait_for_function("!Object.keys(AppState.selectedLemmas).includes('haus')")
+    pages[0].wait_for_function("!AppState.selectedOccurrences || !AppState.selectedOccurrences['1:0']")
     for current in pages:
         current.wait_for_function('!isDirty()')
     assert len(requests) == 2
     assert all(not word['selected'] for word in adapter.db.get_words_by_session(zid))
+    assert adapter.get_overview_selection_coords(zid) == set()
     pages[1].close()
 
 
@@ -299,7 +300,7 @@ def test_existing_multi_source_initialization_is_preserved(page, tmp_path):
     page.set_content(inject_mock_fetch(get_multi_occurrence_desk_page_html(tmp_path)))
     assert page.locator('#source-container span.word').count() > 0, {
         'errors': errors, 'source': page.locator('#source-container').inner_html(),
-        'state': page.evaluate('({source:AppState.sourceText,selected:AppState.selectedLemmas})')}
+        'state': page.evaluate('({source:AppState.sourceText,occ:AppState.selectedOccurrences,ov:AppState.overviewSelections})')}
 
 
 @pytest.mark.parametrize('theme', ['dark', 'light', 'white', 'compact'])

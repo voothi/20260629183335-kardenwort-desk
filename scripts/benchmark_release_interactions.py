@@ -79,7 +79,7 @@ window.__requests=[];
 window.fetch=function(url,options){
   __requests.push(String(url));
   return Promise.resolve({ok:true,status:200,json:function(){return Promise.resolve({ok:true,stage:'finished',
-    shared_selection:Object.assign({},window.AppState.selectedLemmas)});}});
+    shared_selection:{occurrences:{},overview_selections:{}},window_ov:Object.assign({},window.AppState.overviewSelections),window_occ:Object.assign({},window.AppState.selectedOccurrences)});}});
 };
 </script>'''
 
@@ -109,8 +109,21 @@ def browser_case(browser, desk, count, mode, samples, profile_path=None):
         profiler.detach()
     operations = page.evaluate('''async ({count,samples}) => {
       const measure = fn => {const start=performance.now();fn();document.body.getBoundingClientRect();return performance.now()-start;};
-      const keys=Array.from(document.querySelectorAll('#lemma-table tbody tr[data-row-id]')).map(r=>r.querySelector('[data-col="WordSource"]').textContent.trim().toLowerCase());
-      const membership=selected=>Object.fromEntries(keys.map(k=>[k,selected]));
+      const coords=Array.from(document.querySelectorAll('#lemma-table tbody tr[data-row-id]')).map(r=>({
+        sIdx:Number(r.getAttribute('data-sentence-idx')||1),
+        tOrd:Number(r.getAttribute('data-token-order')||r.getAttribute('data-row-id')),
+        lemma:r.querySelector('[data-col="WordSource"]').textContent.trim().toLowerCase()
+      }));
+      const membership=selected=>{
+        const occurrences={};
+        const overview_selections={};
+        for(const c of coords){
+          const key=c.sIdx+':'+c.tOrd;
+          occurrences[key]={sentence_index:c.sIdx,token_order:c.tOrd,lemma:c.lemma,pos:'',selected:Boolean(selected)};
+          if(selected) overview_selections[key]={sentence_index:c.sIdx,token_order:c.tOrd,selected:true};
+        }
+        return {occurrences,overview_selections};
+      };
       const result={membership:[],idle:[],filter:[],selection:[],translation:[],bulk:[],pending_membership:[]};
       const text='A complete translated sentence. '.repeat(Math.max(20,Math.floor(count/4)));
       for(let i=0;i<samples;i++){
@@ -124,13 +137,17 @@ def browser_case(browser, desk, count, mode, samples, profile_path=None):
         await flushPendingSaves();
         selectAllRows();
         result.pending_membership.push(measure(()=>applySharedSelection(membership(false))));
-        if(Object.keys(AppState.selectedLemmas).length!==count || !isDirty())
+        const activeStore=(typeof getActiveCardSentenceIdx==='function' && getActiveCardSentenceIdx()===0)
+          ? AppState.overviewSelections : AppState.selectedOccurrences;
+        if(Object.keys(activeStore).filter(k=>activeStore[k]).length!==count || !isDirty())
           throw new Error('Authoritative read discarded pending selection');
         await flushPendingSaves();
       }
       const element=document.getElementById('translation-container');
-      return {times:result,rows:keys.length,scrollbar:element.scrollHeight>element.clientHeight,
-              dirty:isDirty(),selection:AppState.selectedLemmas,requests:__requests};
+      const finalStore=(typeof getActiveCardSentenceIdx==='function' && getActiveCardSentenceIdx()===0)
+        ? AppState.overviewSelections : AppState.selectedOccurrences;
+      return {times:result,rows:coords.length,scrollbar:element.scrollHeight>element.clientHeight,
+              dirty:isDirty(),selection:finalStore,requests:__requests};
     }''', dict(count=count, samples=samples))
     assert not errors, errors
     assert not operations['scrollbar'] and not operations['dirty'], operations
@@ -165,7 +182,7 @@ def storage_cases(desk, directory, sizes, samples):
                     if client: body['client_id'] = client
                     status, response = post(url, '/internal/selection', body)
                     assert status == 200, response
-                    assert len(data(response)['shared_selection']) == count
+                    assert len(data(response)['shared_selection']['occurrences']) == count
                     return (time.perf_counter() - start) * 1000
                 cold = measure(read, 1)
                 warm = measure(read, samples)

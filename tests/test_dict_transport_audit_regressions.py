@@ -208,7 +208,7 @@ def test_desktop_stream_recovery_reads_real_membership(running_controller, page,
     seed_session(server, adapter, selected=True)
     open_browser(page, tmp_path, url, selected=True)
     page.wait_for_function("document.getElementById('sse-status-indicator').dataset.sync === 'synced'")
-    assert page.evaluate("AppState.selectedLemmas") == {"haus": True}, "Recovery fabricated membership instead of reading SQLite"
+    assert page.evaluate("AppState.selectedOccurrences") == {"1:0": True}, "Recovery fabricated membership instead of reading SQLite"
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "tsv"])

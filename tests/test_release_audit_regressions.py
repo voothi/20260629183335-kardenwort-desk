@@ -393,8 +393,8 @@ def test_f2_browser_reconnect_recovers_durable_membership(page, tmp_path, runnin
     page.evaluate(f"() => SSEBridge.connect('{zid}', '{url}')")
     page.wait_for_function("document.getElementById('sse-status-indicator') && document.getElementById('sse-status-indicator').dataset.status === 'connected'")
 
-    page.wait_for_function("window.AppState && window.AppState.selectedLemmas && window.AppState.selectedLemmas.haus === true")
-    visible = page.evaluate("({haus: !!(window.AppState && window.AppState.selectedLemmas && window.AppState.selectedLemmas.haus), baum: !!(window.AppState && window.AppState.selectedLemmas && window.AppState.selectedLemmas.baum)})")
+    page.wait_for_function("window.AppState && window.AppState.selectedOccurrences && window.AppState.selectedOccurrences['1:0'] === true")
+    visible = page.evaluate("({haus: !!(window.AppState && window.AppState.selectedOccurrences && window.AppState.selectedOccurrences['1:0']), baum: !!(window.AppState && window.AppState.selectedOccurrences && window.AppState.selectedOccurrences['2:1'])})")
     assert visible == {"haus": True, "baum": False}, f"Visible selection {visible} must reflect durable state after reconnect"
     assert page.evaluate("document.getElementById('sse-status-indicator').getAttribute('data-sync')") == "synced"
 
@@ -446,7 +446,8 @@ def test_phase3_local_uncommitted_selections_preserved_during_recovery(page, tmp
     page.evaluate("window.__stateReady")
     page.evaluate("SSEBridge.disconnect()")
 
-    # 1. Local user selects Baum (row 1) while disconnected (uncommitted delta)
+    # 1. Local user switches to Tab 3 (Baum, row 1, sentence 2) and selects Baum while disconnected (uncommitted delta)
+    page.evaluate("WorkspaceTabs.switchToTab(3)")
     page.evaluate("toggleRowSelection(1, true)")
     assert page.evaluate("isDirty()") is True
 
@@ -461,10 +462,10 @@ def test_phase3_local_uncommitted_selections_preserved_during_recovery(page, tmp
     # 3. Stream reconnects
     page.evaluate(f"() => SSEBridge.connect('{zid}', '{url}')")
     page.wait_for_function("document.getElementById('sse-status-indicator') && document.getElementById('sse-status-indicator').dataset.status === 'connected'")
-    page.wait_for_function("window.AppState && window.AppState.selectedLemmas && window.AppState.selectedLemmas.haus === true")
+    page.wait_for_function("window.AppState && window.AppState.selectedOccurrences && window.AppState.selectedOccurrences['1:0'] === true")
 
-    # Both Haus (from remote backend) AND Baum (from uncommitted local delta) must be selected!
-    visible = page.evaluate("({haus: !!(window.AppState && window.AppState.selectedLemmas && window.AppState.selectedLemmas.haus), baum: !!(window.AppState && window.AppState.selectedLemmas && window.AppState.selectedLemmas.baum)})")
+    # Both Haus (1:0 from remote backend) AND Baum (2:1 from uncommitted local delta) must be selected!
+    visible = page.evaluate("({haus: !!(window.AppState && window.AppState.selectedOccurrences && window.AppState.selectedOccurrences['1:0']), baum: !!(window.AppState && window.AppState.selectedOccurrences && window.AppState.selectedOccurrences['2:1'])})")
     assert visible == {"haus": True, "baum": True}, f"Local intent for Baum must be preserved alongside recovered Haus: {visible}"
     assert page.evaluate("isDirty()") is True, "Local uncommitted deltas must retain dirty state"
 
@@ -528,11 +529,11 @@ def test_phase3_concurrent_live_event_prevents_stale_read_overwrite(page, tmp_pa
     assert len(held_reads) >= 1
 
     # While read is held, a newer live event arrives updating membership
-    page.evaluate("() => window.applySharedSelection({haus: false, baum: true})")
-    assert page.evaluate("({haus: !!(AppState.selectedLemmas && AppState.selectedLemmas.haus), baum: !!(AppState.selectedLemmas && AppState.selectedLemmas.baum)})") == {"haus": False, "baum": True}
+    page.evaluate("() => window.applySharedSelection({occurrences: {'1:0': {sentence_index: 1, token_order: 0, lemma: 'haus', pos: '', selected: false}, '2:1': {sentence_index: 2, token_order: 1, lemma: 'baum', pos: '', selected: true}}, overview_selections: {}})")
+    assert page.evaluate("({haus: !!(AppState.selectedOccurrences && AppState.selectedOccurrences['1:0']), baum: !!(AppState.selectedOccurrences && AppState.selectedOccurrences['2:1'])})") == {"haus": False, "baum": True}
 
-    # Now fulfill the held read with older state {haus: true, baum: false}
-    # Because membershipRevision changed, the older read must NOT overwrite {baum: true}!
+    # Now fulfill the held read with older state {1:0: true, 2:1: false}
+    # Because membershipRevision changed, the older read must NOT overwrite {2:1: true}!
     first_read = held_reads.pop(0)
     # Allow the subsequent retry read to unroute and fetch real storage
     page.unroute("**/internal/selection")
@@ -542,10 +543,10 @@ def test_phase3_concurrent_live_event_prevents_stale_read_overwrite(page, tmp_pa
         text_mode="single", source_raw_text="Das Haus. Der Baum.",
         headers=headers, data_rows=rows, working_tsv_path=path,
     )
-    first_read.fulfill(status=200, json={"ok": True, "shared_selection": {"haus": True, "baum": False}})
+    first_read.fulfill(status=200, json={"ok": True, "shared_selection": {"occurrences": {"1:0": {"sentence_index": 1, "token_order": 0, "lemma": "haus", "pos": "", "selected": True}, "2:1": {"sentence_index": 2, "token_order": 1, "lemma": "baum", "pos": "", "selected": False}}, "overview_selections": {}}})
 
     page.wait_for_function("document.getElementById('sse-status-indicator') && document.getElementById('sse-status-indicator').getAttribute('data-sync') === 'synced'")
-    visible = page.evaluate("({haus: !!(AppState.selectedLemmas && AppState.selectedLemmas.haus), baum: !!(AppState.selectedLemmas && AppState.selectedLemmas.baum)})")
+    visible = page.evaluate("({haus: !!(AppState.selectedOccurrences && AppState.selectedOccurrences['1:0']), baum: !!(AppState.selectedOccurrences && AppState.selectedOccurrences['2:1'])})")
     # Older read was rejected by revision guard; latest state converged
     assert visible["baum"] is True, f"Older read must not have clobbered baum: {visible}"
 

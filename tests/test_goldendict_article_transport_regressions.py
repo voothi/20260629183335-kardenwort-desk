@@ -255,7 +255,7 @@ def test_1_4_same_origin_and_native_save_contracts(page):
     window.ahkCall = function(cmd, body) {
         window.__ahkCalls.push({cmd: cmd, body: body});
         if (cmd === "get_shared_selection") {
-            return JSON.stringify({ok: true, status: "success", shared_selection: {}});
+            return JSON.stringify({ok: true, status: "success", shared_selection: {occurrences: {}, overview_selections: {}}});
         }
         return JSON.stringify({ok: true, status: "success"});
     };
@@ -356,7 +356,7 @@ def test_2_1_article_commands_and_autosave_reach_configured_backend(running_cont
                 route.fulfill(
                     status=200,
                     content_type="application/json; charset=utf-8",
-                    body=b'{"status": "success", "ok": true, "shared_selection": {"selected_row_ids": [], "revision": 0}}'
+                    body=b'{"status": "success", "ok": true, "shared_selection": {"occurrences": {}, "overview_selections": {}}}'
                 )
             elif "/session/status" in req.url:
                 route.fulfill(
@@ -368,7 +368,7 @@ def test_2_1_article_commands_and_autosave_reach_configured_backend(running_cont
                 route.fulfill(
                     status=200,
                     content_type="application/json; charset=utf-8",
-                    body=b'{"status": "success", "ok": true, "data": {"ok": true, "shared_selection": {"selected_row_ids": [], "revision": 0}}}'
+                    body=b'{"status": "success", "ok": true, "data": {"ok": true, "shared_selection": {"occurrences": {}, "overview_selections": {}}}}'
                 )
         else:
             route.abort()

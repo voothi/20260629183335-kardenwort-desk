@@ -101,7 +101,8 @@ def _mount_with_device(page, html):
 def _selection_state_hash(page):
     snapshot = page.evaluate("""() => ({
         selectedAttrs: Array.from(document.querySelectorAll('#lemma-table tbody tr')).map(r => r.getAttribute('data-selected')),
-        selectedLemmas: window.AppState ? window.AppState.selectedLemmas : null,
+        selectedOccurrences: window.AppState ? window.AppState.selectedOccurrences : null,
+        overviewSelections: window.AppState ? window.AppState.overviewSelections : null,
         activeTokens: window.AppState ? window.AppState.activeTokenSelections : null,
         deltas: typeof window.getDeltas === 'function' ? JSON.parse(window.getDeltas()) : null,
     })""")

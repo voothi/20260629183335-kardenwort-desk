@@ -7130,7 +7130,9 @@
                                     var tr = currentTableRows[trIdx];
                                     var pList = getRowGroupIds(tr);
                                     if (pList.indexOf(tid) !== -1) {
-                                        selectedRowIdsMap[pList[0]] = true;
+                                        for (var p = 0; p < pList.length; p++) {
+                                            selectedRowIdsMap[pList[p]] = true;
+                                        }
                                     }
                                 }
                             } else {
@@ -7261,10 +7263,20 @@
                                     }
                                 }
                                 for (var j = 0; j < atomics.length; j++) {
+                                    var aTid = String(atomics[j]);
                                     if (tokenDragMode) {
-                                        selectedRowIdsMap[String(atomics[j])] = true;
+                                        selectedRowIdsMap[aTid] = true;
+                                        for (var trIdx = 0; trIdx < tableRows.length; trIdx++) {
+                                            var tr = tableRows[trIdx];
+                                            var pList = getRowGroupIds(tr);
+                                            if (pList.indexOf(aTid) !== -1) {
+                                                for (var p = 0; p < pList.length; p++) {
+                                                    selectedRowIdsMap[pList[p]] = true;
+                                                }
+                                            }
+                                        }
                                     } else {
-                                        delete selectedRowIdsMap[String(atomics[j])];
+                                        delete selectedRowIdsMap[aTid];
                                     }
                                 }
                             }

@@ -16,7 +16,7 @@ window.fetch = function(url, options) {
     if (String(url).includes('/internal/selection')) {
         window.__selectionReads++;
         return Promise.resolve({ok:!window.__selectionFails, status:window.__selectionFails ? 503 : 200,
-            json:async () => ({ok:true, shared_selection:{haus:true, baum:false}})});
+            json:async () => ({ok:true, shared_selection:{occurrences:{'1:0':{sentence_index:1,token_order:0,lemma:'haus',pos:'',selected:true},'2:1':{sentence_index:2,token_order:1,lemma:'baum',pos:'',selected:false}}, overview_selections:{}}})});
     }
     if (String(url).includes('/session/status')) {
         return Promise.resolve({ok:true, status:200,

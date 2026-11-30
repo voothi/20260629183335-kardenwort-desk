@@ -58,9 +58,14 @@ def drag_sqlite_page(page, preference_world):
         current = copy.deepcopy(boot)
         current['ui_config'].update(config_snapshot(server, {})['ui'])
         membership = adapter.get_shared_selection(ZID)
+        occ_map = membership.get('occurrences', {})
+        ov_map = membership.get('overview_selections', {})
         for card in current['sentence_cards']:
+            is_ov = card.get('sentence_idx') == 0
+            source_map = ov_map if is_ov else occ_map
             for word in card['words']:
-                word['selected'] = '1' if membership.get(word['lemma'], False) else '0'
+                coord = f"{word['sentence_idx']}:{word['token_order']}"
+                word['selected'] = '1' if (source_map.get(coord, {}) or {}).get('selected') else '0'
             card['selected_ids'] = [word['row_id'] for word in card['words'] if word['selected'] == '1']
         # This fixture exercises cross-sentence dragging in an explicit Overview.
         tab_chips = ''.join(
@@ -405,7 +410,9 @@ def test_single_click_escape_cancel_and_tab_switch_retain_semantics(drag_sqlite_
     page.evaluate('flushPendingSaves()')
     assert len(view_writes) == 1
     assert active_token_indices(page) == [0]
-    assert sum(adapter.get_shared_selection(ZID).values()) == 1
+    sel_first = adapter.get_shared_selection(ZID)
+    assert len(sel_first['overview_selections']) == 1
+    assert not any(occ['selected'] for occ in sel_first['occurrences'].values())
 
     # 2. Two-step Escape mid-drag:
     #    1st Escape clears the pinned MVP bookmark and settles the active drag without continuing to word 3.
@@ -444,12 +451,16 @@ def test_single_click_escape_cancel_and_tab_switch_retain_semantics(drag_sqlite_
     assert len(view_writes) == 1
     stored = ClientViewAdapter(adapter.db).get(ZID, client_id(page))
     assert stored['active_card'] == 2
-    assert [item['visual_idx'] for item in stored['active_tokens']] == [0]
+    assert [item['visual_idx'] for item in stored['active_tokens']] == [0, 1]
+    assert active_visual_indices(page) == []
 
     page.reload()
     ready(page)
     assert page.evaluate('WorkspaceTabs.getActiveTabSeq()') == 2
-    assert active_token_indices(page) == [0]
+    assert active_token_indices(page) == [0, 1]
+    assert active_visual_indices(page) == []
+    page.evaluate('WorkspaceTabs.switchToTab(1)')
+    assert active_visual_indices(page) == [0, 1]
 
 
 def test_save_and_action_barriers_settle_pending_drag_and_surface_failure(drag_sqlite_page):
@@ -472,7 +483,9 @@ def test_save_and_action_barriers_settle_pending_drag_and_surface_failure(drag_s
     assert len(view_writes) == 1
     stored = ClientViewAdapter(adapter.db).get(ZID, client_id(page))
     assert [item['visual_idx'] for item in stored['active_tokens']] == [0, 1, 2]
-    assert sum(adapter.get_shared_selection(ZID).values()) == 3
+    sel_drag = adapter.get_shared_selection(ZID)
+    assert len(sel_drag['overview_selections']) == 3
+    assert not any(occ['selected'] for occ in sel_drag['occurrences'].values())
 
     # 2. Failed view write surfaces a truthful failure and stops gated actions before /session/reword.
     reword_requests = []

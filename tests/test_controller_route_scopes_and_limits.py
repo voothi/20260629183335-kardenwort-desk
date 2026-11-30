@@ -340,7 +340,7 @@ def test_tag_route_reads_no_sqlite_preferences_control(scope_world):
         body={'session_zid': ZID, 'language': 'de', 'row_id': 0, 'token_order': 0, 'sentence_idx': 1, 'status': True, 'fingerprint': fp},
     )
     assert status == 200, body
-    assert adapter.get_shared_selection(ZID)['haus'] is True
+    assert adapter.get_shared_selection(ZID)['occurrences']['1:0']['selected'] is True
     assert _http_request(
         url, '/api/v1/tag', method='POST',
         body={'session_zid': ZID, 'language': 'de', 'row_id': 0, 'status': True, 'fingerprint': fp},

@@ -96,7 +96,7 @@ def test_obsolete_membership_recovery_cannot_mutate_current_page(page, tmp_path,
             document.getElementById('session-zid').textContent='20261101191228';
             WorkspaceTabs.getCards().forEach(card=>card.zid='20261101191228');
         }''')
-    before = page.evaluate('JSON.stringify(AppState.selectedLemmas)')
+    before = page.evaluate('JSON.stringify(AppState.selectedOccurrences)')
     reads[0].fulfill(response=response)
     page.evaluate('Boolean(AppState)')
-    assert page.evaluate('JSON.stringify(AppState.selectedLemmas)') == before
+    assert page.evaluate('JSON.stringify(AppState.selectedOccurrences)') == before

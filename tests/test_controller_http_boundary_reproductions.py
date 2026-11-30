@@ -280,7 +280,8 @@ def test_tag_custom_selected_role_exact_coordinates_arbiter_cache_and_sse(http_w
         saved_events = [e for e in stream.events if e.get("stage") == "saved"]
         assert len(saved_events) == 1
         assert saved_events[0]["fingerprint"] == new_fp
-        assert saved_events[0]["shared_selection"]["haus"] is True
+        assert saved_events[0]["shared_selection"]["occurrences"]["2:0"]["selected"] is True
+        assert saved_events[0]["shared_selection"]["occurrences"]["1:0"]["selected"] is False
 
     words = {(w["sentence_index"], w["token_order"]): w for w in adapter.db.get_words_by_session(zid)}
     assert words[(1, 0)]["selected"] == 0

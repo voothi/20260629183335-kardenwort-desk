@@ -73,7 +73,7 @@ def test_client_focus_is_isolated_and_does_not_change_membership(preference_worl
     assert status == 200, result
     status, other = post(url, '/api/v1/client-view', dict(session_zid=ZID, client_id='b'*32))
     assert status == 200 and data(other)['active_tokens'] == []
-    assert adapter.get_shared_selection(ZID)['haus'] is False
+    assert adapter.get_shared_selection(ZID)['occurrences']['1:0']['selected'] is False
     status, invalid = post(url, '/api/v1/client-view', dict(**identity, active_card=2,
         active_tokens=[dict(sentence_idx=1, token_order=999)]))
     assert status == 400, invalid
@@ -135,7 +135,7 @@ def test_view_expiry_disposal_and_stale_coordinates_preserve_membership(preferen
         connection.execute('DELETE FROM words WHERE session_zid=?', (ZID,))
     cleared = data(post(url, '/api/v1/client-view', identity('b'))[1])
     assert cleared['cleared'] is True and cleared['active_tokens'] == []
-    assert adapter.get_shared_selection(ZID) == {}
+    assert adapter.get_shared_selection(ZID) == {'occurrences': {}, 'overview_selections': {}}
 
 
 def test_language_failure_emits_no_event_or_host_effect_and_keeps_retryable_draft(preference_world, monkeypatch):

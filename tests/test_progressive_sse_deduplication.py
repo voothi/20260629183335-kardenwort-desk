@@ -546,7 +546,7 @@ def test_1_2_two_clients_remote_selection_and_preferences_after_finished_and_idl
 
         # Client B must receive and project the remote selection change without reload.
         expect(page_b.locator('#lemma-table tbody tr[data-row-id="0"]')).to_have_attribute("data-selected", "1")
-        assert page_b.evaluate("() => Boolean(window.AppState.selectedLemmas && window.AppState.selectedLemmas['haus'])") is True
+        assert page_b.evaluate("() => Boolean(window.AppState.selectedOccurrences && window.AppState.selectedOccurrences['1:0'])") is True
 
         # Commit a remote preference change through real /api/v1/config (highlight_same_lemma -> true).
         pref_status, pref_body = _post_json(
@@ -800,7 +800,7 @@ def test_1_2_two_clients_idle_remote_selection_and_preferences_control(
         )
         assert save_status == 200, save_body
         expect(page_b.locator('#lemma-table tbody tr[data-row-id="0"]')).to_have_attribute("data-selected", "1")
-        assert page_b.evaluate("() => Boolean(window.AppState.selectedLemmas && window.AppState.selectedLemmas['haus'])") is True
+        assert page_b.evaluate("() => Boolean(window.AppState.selectedOccurrences && window.AppState.selectedOccurrences['1:0'])") is True
 
         pref_status, pref_body = _post_json(
             url,

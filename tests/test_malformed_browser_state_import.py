@@ -57,7 +57,7 @@ def test_malformed_token_json_offers_recovery_and_keeps_database_settings(
     lemma = _first_lemma()
     assert adapter.update_word_selection(ZID, 1, 0, True) is True
     before_membership = adapter.get_shared_selection(ZID)
-    assert before_membership[lemma] is True
+    assert before_membership["occurrences"]["1:0"]["selected"] is True
 
     _seed_storage_once(
         page,

@@ -47,9 +47,14 @@ def sqlite_page(page, preference_world):
         current = copy.deepcopy(boot)
         current['ui_config'].update(config_snapshot(server, {})['ui'])
         membership = adapter.get_shared_selection(ZID)
+        occ_map = membership.get('occurrences', {})
+        ov_map = membership.get('overview_selections', {})
         for card in current['sentence_cards']:
+            is_ov = card.get('sentence_idx') == 0
+            source_map = ov_map if is_ov else occ_map
             for word in card['words']:
-                word['selected'] = '1' if membership.get(word['lemma'], False) else '0'
+                coord = f"{word['sentence_idx']}:{word['token_order']}"
+                word['selected'] = '1' if (source_map.get(coord, {}) or {}).get('selected') else '0'
             card['selected_ids'] = [word['row_id'] for word in card['words'] if word['selected'] == '1']
         route.fulfill(content_type='text/html', body=desk.render_declarative_web_shell(current, source_html=source_html))
     page.context.set_extra_http_headers({'X-API-Token': 'test-controller-api-key'})
@@ -108,11 +113,11 @@ def test_two_windows_reload_their_own_card_and_focus(sqlite_page):
         assert other.evaluate('WorkspaceTabs.getActiveTabSeq()') == 3
         assert page.evaluate('AppState.activeTokenSelections') == left
         assert other.evaluate('AppState.activeTokenSelections') == right
-        assert sum(adapter.get_shared_selection(ZID).values()) == 2
+        assert sum(1 for occ in adapter.get_shared_selection(ZID)['occurrences'].values() if occ['selected']) == 2
         page.evaluate('clearTokenSelections(); WorkspaceTabs.switchToTab(3); WorkspaceTabs.switchToTab(2)')
         page.evaluate('flushPendingSaves()')
         assert page.evaluate('AppState.activeTokenSelections') == []
-        assert sum(adapter.get_shared_selection(ZID).values()) == 2
+        assert sum(1 for occ in adapter.get_shared_selection(ZID)['occurrences'].values() if occ['selected']) == 2
     finally:
         other.close()
 
@@ -193,7 +198,7 @@ def test_explicit_save_waits_for_view_commit_and_reports_failure(sqlite_page, st
         route.fulfill(status=200, content_type='application/json', body='{"ok":true}')
     page.wait_for_function('window.__saveFinished !== null')
     assert page.evaluate('window.__saveFinished') is (status == 200)
-    assert adapter.get_shared_selection(ZID)[rows_lemma()] is (status == 200)
+    assert adapter.get_shared_selection(ZID)['occurrences']['1:0']['selected'] is (status == 200)
     expect(page.locator('#kw-toast-container')).to_contain_text('saved successfully' if status == 200 else 'Save failed')
 
 

@@ -90,6 +90,7 @@ def test_1_2_orphan_focus_across_tab_round_trip_rebind_undo_redo_and_reload(page
     page.context.set_extra_http_headers({"X-API-Token": server.api_key})
     page.goto(f"{url}/?session_zid={zid}&seq_num=1")
     ready(page)
+    page.evaluate("WorkspaceTabs.switchToTab(1)")
 
     manifest = page.evaluate('() => JSON.parse(document.getElementById("token-map").textContent)')
     multi_tok = next(t for t in manifest if t.get("lower_clean") == "multi")
@@ -102,29 +103,30 @@ def test_1_2_orphan_focus_across_tab_round_trip_rebind_undo_redo_and_reload(page
     multi_span.click()
     page.evaluate("flushPendingSaves()")
     assert _active_visual_idxs(page) == [multi_tok["visual_idx"]]
-    assert not any(adapter.get_shared_selection(zid).values())
+    assert not any(occ["selected"] for occ in adapter.get_shared_selection(zid)["occurrences"].values())
+    assert adapter.get_shared_selection(zid)["overview_selections"] == {}
 
-    # 2. Switch to Tab 2 (Sentence 1, contains 'multi') -> focus survives.
+    # 2. Switch to Tab 2 (Sentence 1, contains 'multi'): AppState keeps Tab 1 focus read-only while Tab 2 renders empty highlights.
     page.evaluate("WorkspaceTabs.switchToTab(2)")
     page.evaluate("flushPendingSaves()")
     assert [t["visual_idx"] for t in page.evaluate("AppState.activeTokenSelections")] == [multi_tok["visual_idx"]]
-    assert _active_visual_idxs(page) == [multi_tok["visual_idx"]]
+    assert _active_visual_idxs(page) == []
 
-    # 3. Switch to Tab 3 (Sentence 2, does NOT contain 'multi') -> activeTokenSelections becomes [],
-    #    so derived orphan map must ALSO clear (no phantom highlight when returning to Tab 1!).
+    # 3. Switch to Tab 3 (Sentence 2): read-only focus remains preserved; return to Tab 1 restores Tab 1 highlight cleanly.
     page.evaluate("WorkspaceTabs.switchToTab(3)")
     page.evaluate("flushPendingSaves()")
-    assert page.evaluate("AppState.activeTokenSelections") == []
+    assert [t["visual_idx"] for t in page.evaluate("AppState.activeTokenSelections")] == [multi_tok["visual_idx"]]
     assert _active_visual_idxs(page) == []
 
     page.evaluate("WorkspaceTabs.switchToTab(1)")
     page.evaluate("flushPendingSaves()")
-    assert page.evaluate("AppState.activeTokenSelections") == []
-    assert _active_visual_idxs(page) == [], (
-        "Stale selectedOrphanWordIdxsMap survived tab switch after activeTokenSelections was cleared"
-    )
+    assert [t["visual_idx"] for t in page.evaluate("AppState.activeTokenSelections")] == [multi_tok["visual_idx"]]
+    assert _active_visual_idxs(page) == [multi_tok["visual_idx"]]
 
-    # 4. Re-select compound-only 'multi' + atomic 'Haus', test rebindTableRows(), Delete -> Undo -> Redo -> Undo.
+    # 4. Reset focus, then select compound-only 'multi' + atomic 'Haus', test rebindTableRows(), Delete -> Undo -> Redo -> Undo.
+    multi_span.click()
+    page.evaluate("flushPendingSaves()")
+    assert _active_visual_idxs(page) == []
     multi_span.click()
     haus_span = page.locator(f'#source-container span.word[data-word-idx="{haus_tok["visual_idx"]}"]')
     haus_span.click()
@@ -158,7 +160,7 @@ def test_1_2_orphan_focus_across_tab_round_trip_rebind_undo_redo_and_reload(page
     ready(page)
     assert sorted([t["visual_idx"] for t in page.evaluate("AppState.activeTokenSelections")]) == expected_pair
     assert sorted(_active_visual_idxs(page)) == expected_pair
-    assert adapter.get_shared_selection(zid).get("multi-token") is False
+    assert adapter.get_shared_selection(zid)["occurrences"]["1:0"]["selected"] is False
 
 
 def test_1_2_merged_row_space_toggles_group_and_escape_clears_actual_focus(page, tmp_path):

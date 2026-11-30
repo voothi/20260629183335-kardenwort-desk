@@ -218,28 +218,28 @@ def test_fe_h10_translation_container_rmb_audio_with_app_mounted(page, tmp_path)
 
 
 def test_fe_m2_lemma_table_render_preserves_selected_lemmas_purity(page, tmp_path):
-    """FE-M2: LemmaTable.render() must never pollute AppState.selectedLemmas with numeric row IDs."""
+    """FE-M2: LemmaTable.render() must never pollute AppState.selectedOccurrences with numeric row IDs."""
     html = _render_haus_document(tmp_path)
     _mount_with_device(page, html)
 
     result = page.evaluate(
         """() => {
-            window.AppState.selectedLemmas = { haus: true };
+            window.AppState.selectedOccurrences = { '1:0': true };
             const rows = [{
                 row_id: 3, token_order: 3, sentence_idx: 1,
                 inflected: 'Haus', lemma: 'Haus', translation: 'house'
             }];
-            window.LemmaTable.render({ selectedRowIds: ['3'], selectedLemmas: window.AppState.selectedLemmas }, rows);
+            window.LemmaTable.render({ selectedRowIds: ['3'] }, rows);
             const tr = document.querySelector('#lemma-table tbody tr[data-row-id="3"]');
             return {
-                selectedLemmaKeys: Object.keys(window.AppState.selectedLemmas),
+                selectedOccurrenceKeys: Object.keys(window.AppState.selectedOccurrences),
                 rowSelectedAttr: tr ? tr.getAttribute('data-selected') : null,
             };
         }"""
     )
     assert result["rowSelectedAttr"] == "1"
-    assert result["selectedLemmaKeys"] == ["haus"]
-    assert "3" not in result["selectedLemmaKeys"]
+    assert result["selectedOccurrenceKeys"] == ["1:3"]
+    assert "3" not in result["selectedOccurrenceKeys"]
 
 
 def test_fe_m3_cached_row_html_updates_selected_and_filter_hidden_structurally(page, tmp_path):
@@ -405,7 +405,7 @@ def test_fe_m4_sse_recovery_mode_resets_and_tag_updated_projects_full_state(
 def test_fe_m4_sse_tag_updated_projects_full_selection_state(
     page, tmp_path, running_controller, subscriber_barrier
 ):
-    """FE-M4c: Incoming tag_updated must synchronize selectedLemmas, data-selected, cards, and highlights."""
+    """FE-M4c: Incoming tag_updated must synchronize occurrence state, data-selected, cards, and highlights."""
     url, server, adapter = running_controller
     _configure_sqlite_world(server, adapter, tmp_path)
     zid = "20261127210004"
@@ -452,11 +452,15 @@ def test_fe_m4_sse_tag_updated_projects_full_selection_state(
                 const refreshedTr = document.querySelector('#lemma-table tbody tr[data-row-id="' + rowId + '"]');
                 const activeCard = window.WorkspaceTabs ? window.WorkspaceTabs.getActiveCard() : null;
                 const highlightedWords = document.querySelectorAll('#source-container span.word.highlight-orange-active, #source-container span.word.highlight-active, #source-container span.word.active-token');
+                const coord = sentIdx + ':' + tokOrd;
+                const activeStore = (typeof window.getActiveCardSentenceIdx === 'function' && window.getActiveCardSentenceIdx() === 0)
+                    ? window.AppState.overviewSelections
+                    : window.AppState.selectedOccurrences;
                 return {
                     lemma,
                     rowDataSelected: refreshedTr ? refreshedTr.getAttribute('data-selected') : null,
                     rowHasSelectedClass: Boolean(refreshedTr && (refreshedTr.classList.contains('selected') || refreshedTr.classList.contains('kw-row-selected'))),
-                    selectedLemmaFlag: Boolean(window.AppState.selectedLemmas && window.AppState.selectedLemmas[lemma]),
+                    selectedOccurrenceFlag: Boolean(activeStore && activeStore[coord]),
                     cardHasRowId: Boolean(activeCard && (activeCard.selected_ids || []).map(String).includes(String(rowId))),
                     highlightedCount: highlightedWords.length,
                 };
@@ -464,7 +468,7 @@ def test_fe_m4_sse_tag_updated_projects_full_selection_state(
         )
         assert tag_result["rowDataSelected"] == "1"
         assert tag_result["rowHasSelectedClass"] is True
-        assert tag_result["selectedLemmaFlag"] is True
+        assert tag_result["selectedOccurrenceFlag"] is True
         assert tag_result["cardHasRowId"] is True
         assert tag_result["highlightedCount"] >= 1
     finally:
