@@ -26,6 +26,9 @@ def sqlite_page(page, preference_world):
         adapter.update_sentence_translation(ZID, sentence['sentence_index'], 'A complete translation.')
     html = render_fixture(desk, 3, 'container')
     boot = json.loads(re.search(r'<script[^>]*id="kardenwort-bootstrap"[^>]*>(.*?)</script>', html, re.S).group(1))
+    translation = adapter.restore_session(ZID)['sentence_translation']
+    boot['sentence_cards'][0]['translated_text'] = translation
+    boot['session_data']['sentence_translation'] = translation
     boot['server_url'] = url
     boot['session_data'].update(server_url=url, api_token='test-controller-api-key')
     boot['session_data']['source_text'] = ' '.join(row[4] for row in rows)
@@ -37,7 +40,8 @@ def sqlite_page(page, preference_world):
     for index in range(2):
         child = copy.deepcopy(boot['sentence_cards'][0])
         child.update(seq_num=index+2, sentence_idx=index+1,
-                     words=[copy.deepcopy(child['words'][index])], source_text=rows[index][0]+'.')
+                     words=[copy.deepcopy(child['words'][index])], source_text=rows[index][0]+'.',
+                     translated_text='A complete translation.')
         boot['sentence_cards'].append(child)
     def document(route):
         current = copy.deepcopy(boot)

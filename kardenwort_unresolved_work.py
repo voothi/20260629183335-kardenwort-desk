@@ -110,7 +110,14 @@ def project_work(restored, roles):
     return result
 
 
+def unavailable_work():
+    return dict(text=dict(state='unknown', sentence_indices=[]), lemmas=[])
+
+
 def project_sqlite_work(bundle):
+    # Legacy root index zero cannot authorize positive occurrence recovery.
+    if not bundle or any(record['sentence_index'] == 0 for record in bundle['sentences']):
+        return unavailable_work()
     words = bundle['words']
     restored = dict(headers=['TokenOrder', 'SentenceSourceIndex', 'WordDestination'],
         data_rows=[[word['token_order'], word['sentence_index'], word.get('word_destination')] for word in words],

@@ -138,7 +138,7 @@ def test_configuration_pair_converges_without_losing_filter(browser, page, tmp_p
         if case['transport'] == 'overlap':
             held = []
             page.route('**/session/status?*', lambda route: held.append(route))
-            page.evaluate('onUpdateClick()')
+            page.evaluate('void onUpdateClick()')
             wait_for_held(page, held, 1)
             old = held[0].fetch()
             publish_committed(server, adapter, expected)

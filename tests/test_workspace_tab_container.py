@@ -2280,7 +2280,7 @@ window.fetch = async function(url, options) {
         return {
             ok: true,
             status: 200,
-            json: async () => ({ ok: true, status: 'success', import_complete: true })
+            json: async () => ({ ok: true, status: 'success', delivery_state: 'import_complete', exported_count: bodyObj.row_ids.length })
         };
     }
     return { ok: true, status: 200, json: async () => ({ ok: true }) };

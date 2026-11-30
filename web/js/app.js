@@ -11249,8 +11249,8 @@
             if (item.command.lookup) item.command.payload.fingerprint = FINGERPRINT;
             return fetch(resolveBackendUrl(item.command.path),{method:'POST',
                 headers:{'Content-Type':'application/json','X-API-Token':getApiToken()},
-                body:JSON.stringify(item.command.payload)}).then(function(response) {
-                    return readJsonResponse(response,'Export failed');
+                body:JSON.stringify(item.command.payload)}).then(function(res) {
+                    return readJsonResponse(res, 'Export failed');
                 });
         }
         var exportOperation = window.ExportOperation.create({
