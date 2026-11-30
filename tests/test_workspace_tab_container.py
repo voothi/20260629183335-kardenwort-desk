@@ -1729,21 +1729,21 @@ def test_cross_tab_selection_isolation_preserves_clean_overview_tab(page, tmp_pa
     tab1.click()
     page.wait_for_selector('#lemma-table tbody tr')
 
-    # Tab 1 consolidates selections from other tabs: 'the' and 'on' are selected
+    # Tab 1 (Overview) stays bidirectionally isolated from child sentence selections ('the' and 'on')
     tab1_the = page.locator(f'#lemma-table tbody tr[data-row-id="{the_row_id}"]')
-    assert tab1_the.get_attribute("data-selected") == "1"
-    assert "selected" in (tab1_the.get_attribute("class") or "")
+    assert tab1_the.get_attribute("data-selected") == "0"
+    assert "selected" not in (tab1_the.get_attribute("class") or "")
 
     tab1_on = page.locator(f'#lemma-table tbody tr[data-row-id="{on_row_id}"]')
-    assert tab1_on.get_attribute("data-selected") == "1"
-    assert "selected" in (tab1_on.get_attribute("class") or "")
+    assert tab1_on.get_attribute("data-selected") == "0"
+    assert "selected" not in (tab1_on.get_attribute("class") or "")
 
     # Unselected words on Tab 1 remain unselected
     tab1_first = page.locator(f'#lemma-table tbody tr[data-row-id="{first_row_id}"]')
     assert tab1_first.get_attribute("data-selected") == "0"
     assert "selected" not in (tab1_first.get_attribute("class") or "")
 
-    # Switch to Tab 3 (Sentence 2): 'on' MUST be selected
+    # Switch to Tab 3 (Sentence 2): 'on' MUST still be selected
     tab3 = page.locator('.kw-tab-chip[data-tab-seq="3"]')
     tab3.click()
     page.wait_for_selector('#lemma-table tbody tr')
@@ -2107,17 +2107,19 @@ def test_playwright_cross_tab_selection_synchronization(page, tmp_path):
     haus_row_tab1.click()
     assert haus_row_tab1.get_attribute("data-selected") == "1"
 
-    # Verify global AppState.selectedLemmas has 'haus'
-    sel_lemmas = page.evaluate("() => window.AppState && window.AppState.selectedLemmas ? Object.keys(window.AppState.selectedLemmas) : []")
-    assert "haus" in sel_lemmas
+    # Verify AppState.overviewSelections records Overview coordinates without mutating child selectedOccurrences
+    ov_keys = page.evaluate("() => window.AppState && window.AppState.overviewSelections ? Object.keys(window.AppState.overviewSelections).filter(k => window.AppState.overviewSelections[k]) : []")
+    occ_keys = page.evaluate("() => window.AppState && window.AppState.selectedOccurrences ? Object.keys(window.AppState.selectedOccurrences).filter(k => window.AppState.selectedOccurrences[k]) : []")
+    assert len(ov_keys) >= 1
+    assert occ_keys == []
 
     # Switch to Tab 2 (Sentence 1)
     page.locator('.kw-tab-chip[data-tab-seq="2"]').click()
     page.wait_for_function("document.querySelector('#lemma-table tbody tr') !== null", timeout=5000)
 
-    # On Tab 2: "Haus" should be selected ("1"), "gross" should be unselected ("0")
+    # On Tab 2: "Haus" remains unselected ("0") because Tab 1 Overview is isolated from child tabs
     haus_row_tab2 = page.locator("#lemma-table tbody tr", has_text="Haus").first
-    assert haus_row_tab2.get_attribute("data-selected") == "1"
+    assert haus_row_tab2.get_attribute("data-selected") == "0"
     gross_row_tab2 = page.locator("#lemma-table tbody tr", has_text="gross").first
     assert gross_row_tab2.get_attribute("data-selected") == "0"
 
@@ -2125,16 +2127,16 @@ def test_playwright_cross_tab_selection_synchronization(page, tmp_path):
     page.locator('.kw-tab-chip[data-tab-seq="3"]').click()
     page.wait_for_function("document.querySelector('#lemma-table tbody tr') !== null", timeout=5000)
 
-    # On Tab 3: "Haus" should be selected ("1"), "Katze" should be unselected ("0")
+    # On Tab 3: "Haus" remains unselected ("0") and "Katze" remains unselected ("0")
     haus_row_tab3 = page.locator("#lemma-table tbody tr", has_text="Haus").first
-    assert haus_row_tab3.get_attribute("data-selected") == "1"
+    assert haus_row_tab3.get_attribute("data-selected") == "0"
     katze_row_tab3 = page.locator("#lemma-table tbody tr", has_text="Katze").first
     assert katze_row_tab3.get_attribute("data-selected") == "0"
 
 
 def test_playwright_cross_tab_deselection_global(page, tmp_path):
     """
-    Task 4.2: Verify deselecting a word on Tab 2 unmarks it globally on Tab 1 and Tab 3.
+    Task 4.2: Verify deselecting an occurrence on Tab 2 stays strictly isolated from Tab 1 Overview and Tab 3.
     """
     from kardenwort_db import KardenwortDB
     config, resolved_paths, _, _ = kardenwort_desk.load_config()
@@ -2178,54 +2180,54 @@ def test_playwright_cross_tab_deselection_global(page, tmp_path):
     page.set_content(html)
     page.wait_for_selector("#kw-workspace-tab-bar")
 
-    # On Tab 2: "Haus" is initially selected (from TSV DeskSelected=1)
+    # On Tab 2: "Haus" (1:0) is initially selected (from TSV DeskSelected=1)
     haus_row_tab2 = page.locator("#lemma-table tbody tr", has_text="Haus").first
     assert haus_row_tab2.get_attribute("data-selected") == "1"
 
-    # Deselect "Haus" on Tab 2
+    # Deselect "Haus" (1:0) on Tab 2
     haus_row_tab2.click()
     assert haus_row_tab2.get_attribute("data-selected") == "0"
 
-    # Verify global AppState.selectedLemmas no longer has 'haus'
-    sel_lemmas = page.evaluate("() => window.AppState && window.AppState.selectedLemmas ? Object.keys(window.AppState.selectedLemmas) : []")
-    assert "haus" not in sel_lemmas
+    # Verify AppState.selectedOccurrences cleared 1:0 while preserving Tab 3's 2:3
+    assert page.evaluate("() => Boolean(window.AppState && window.AppState.selectedOccurrences['1:0'])") is False
+    assert page.evaluate("() => Boolean(window.AppState && window.AppState.selectedOccurrences['2:3'])") is True
 
-    # Switch to Tab 3 (Sentence 2)
+    # Switch to Tab 3 (Sentence 2): "Haus" (2:3) MUST remain selected ("1")
     page.locator('.kw-tab-chip[data-tab-seq="3"]').click()
     page.wait_for_function("document.querySelector('#lemma-table tbody tr') !== null", timeout=5000)
 
-    # On Tab 3: "Haus" should now be unselected ("0")
     haus_row_tab3 = page.locator("#lemma-table tbody tr", has_text="Haus").first
-    assert haus_row_tab3.get_attribute("data-selected") == "0"
+    assert haus_row_tab3.get_attribute("data-selected") == "1"
 
-    # Switch to Tab 1 (Master Overview)
+    # Switch to Tab 1 (Master Overview): "Haus" remains unselected ("0") due to Overview isolation
     page.locator('.kw-tab-chip[data-tab-seq="1"]').click()
     page.wait_for_function("document.querySelector('#lemma-table tbody tr') !== null", timeout=5000)
 
-    # On Tab 1: "Haus" should also be unselected ("0")
     haus_row_tab1 = page.locator("#lemma-table tbody tr", has_text="Haus").first
     assert haus_row_tab1.get_attribute("data-selected") == "0"
 
-    # Now select "Katze" on Tab 1
+    # Now select "Katze" on Tab 1 (sets AppState.overviewSelections, isolated from Tab 3)
     katze_row_tab1 = page.locator("#lemma-table tbody tr", has_text="Katze").first
     katze_row_tab1.click()
     assert katze_row_tab1.get_attribute("data-selected") == "1"
 
-    # Switch to Tab 3 (Sentence 2)
+    # Switch to Tab 3 (Sentence 2): "Katze" stays unselected ("0")
     page.locator('.kw-tab-chip[data-tab-seq="3"]').click()
     page.wait_for_function("document.querySelector('#lemma-table tbody tr') !== null", timeout=5000)
     katze_row_tab3 = page.locator("#lemma-table tbody tr", has_text="Katze").first
-    assert katze_row_tab3.get_attribute("data-selected") == "1"
+    assert katze_row_tab3.get_attribute("data-selected") == "0"
 
-    # Deselect "Katze" on Tab 3
+    # Select and deselect "Katze" on Tab 3: Tab 1 Overview's "Katze" stays selected ("1")
+    katze_row_tab3.click()
+    assert katze_row_tab3.get_attribute("data-selected") == "1"
     katze_row_tab3.click()
     assert katze_row_tab3.get_attribute("data-selected") == "0"
 
-    # Switch back to Tab 1: "Katze" is unselected
+    # Switch back to Tab 1: "Katze" remains selected ("1") independently
     page.locator('.kw-tab-chip[data-tab-seq="1"]').click()
     page.wait_for_function("document.querySelector('#lemma-table tbody tr') !== null", timeout=5000)
     katze_row_tab1_back = page.locator("#lemma-table tbody tr", has_text="Katze").first
-    assert katze_row_tab1_back.get_attribute("data-selected") == "0"
+    assert katze_row_tab1_back.get_attribute("data-selected") == "1"
 
 
 def test_playwright_card_scoped_send_to_anki_export(page, tmp_path):
@@ -2960,10 +2962,12 @@ def test_container_tab_subtoken_isolation_and_overview_retext_distribution(page,
     active_tokens_tab1 = page.evaluate("() => window.AppState.activeTokenSelections.length")
     assert active_tokens_tab1 >= 1
 
-    # Switch to Tab for sentence 2: active tokens for sentence 1 must be pruned
+    # Switch to Tab for sentence 2: sentence 2 renders zero active highlights while activeTokenSelections preserves sentence 1 read-only
     page.evaluate("() => { const c = window.WorkspaceTabs.getCards().find(x => x.sentence_idx === 2); window.WorkspaceTabs.switchToTab(c.seq_num); }")
     active_tokens_tab2 = page.evaluate("() => window.AppState.activeTokenSelections.length")
-    assert active_tokens_tab2 == 0
+    assert active_tokens_tab2 >= 1
+    active_highlights_tab2 = page.evaluate("() => Array.from(document.querySelectorAll('#source-container span.word.highlight-orange-active')).filter(el => el.offsetParent !== null).length")
+    assert active_highlights_tab2 == 0
 
     # 2. Master Overview Retext distribution to child cards
     page.evaluate("() => { const c = window.WorkspaceTabs.getCards().find(x => x.sentence_idx === 0); window.WorkspaceTabs.switchToTab(c.seq_num); }") # Overview

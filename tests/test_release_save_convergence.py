@@ -31,9 +31,15 @@ def test_membership_with_many_pending_selections_has_linear_dom_work(page, mode,
     page.clock.install()
     page.clock.pause_at(page.evaluate('Date.now()') + 1000)
     result = page.evaluate('''localSelected => {
-        const membership = {};
-        document.querySelectorAll('#lemma-table tbody tr[data-row-id] .col-lemma').forEach(
-            cell => membership[cell.textContent.trim().toLowerCase()] = !localSelected);
+        const membership = { occurrences: {}, overview_selections: {} };
+        document.querySelectorAll('#lemma-table tbody tr[data-row-id]').forEach(tr => {
+            const sIdx = Number(tr.getAttribute('data-sentence-idx') || 1);
+            const tOrd = Number(tr.getAttribute('data-token-order') || tr.getAttribute('data-row-id'));
+            const lemma = (tr.querySelector('.col-lemma') ? tr.querySelector('.col-lemma').textContent : '').trim().toLowerCase();
+            const coord = sIdx + ':' + tOrd;
+            membership.occurrences[coord] = { sentence_index: sIdx, token_order: tOrd, lemma, pos: '', selected: !localSelected };
+            membership.overview_selections[coord] = { sentence_index: sIdx, token_order: tOrd, selected: !localSelected };
+        });
         applySharedSelection(membership);
         if(localSelected) selectAllRows(); else clearAllSelections();
         const boxes = () => Array.from(document.querySelectorAll('#source-container .word, #lemma-table tbody tr[data-row-id]'))
@@ -47,7 +53,9 @@ def test_membership_with_many_pending_selections_has_linear_dom_work(page, mode,
         };
         try { applySharedSelection(membership); }
         finally { Element.prototype.getAttribute = original; }
-        return {reads, selected:Object.keys(AppState.selectedLemmas).length,
+        const isOv = typeof getActiveCardSentenceIdx === 'function' && getActiveCardSentenceIdx() === 0;
+        const store = isOv ? AppState.overviewSelections : AppState.selectedOccurrences;
+        return {reads, selected:Object.keys(store).filter(k => store[k]).length,
                 pending:JSON.parse(getDeltas()), dirty:isDirty(), requests:__requests,
                 before, after:boxes()};
     }''', local_selected)
@@ -69,18 +77,26 @@ def test_membership_preserves_pending_selection_on_inactive_card(page, tmp_path)
     page.wait_for_function('typeof applySharedSelection === "function"')
     page.clock.install()
     page.clock.pause_at(page.evaluate('Date.now()') + 1000)
-    page.evaluate('''() => {
+    coords = page.evaluate('''() => {
         clearAllSelections(); clearDirty();
         const cards = WorkspaceTabs.getCards();
         const first = cards.find(card => card.sentence_idx === 1);
         const second = cards.find(card => card.sentence_idx === 2);
+        const w1 = first.words[0];
+        const w2 = second.words[0];
+        const c1 = w1.sentence_idx + ':' + w1.token_order;
+        const c2 = w2.sentence_idx + ':' + w2.token_order;
         WorkspaceTabs.switchToTab(second.seq_num);
         selectAllRows();
         WorkspaceTabs.switchToTab(first.seq_num);
         window.__pendingBefore = JSON.parse(getDeltas());
-        applySharedSelection({haus:true,baum:false});
+        const occ = {};
+        occ[c1] = { sentence_index: Number(w1.sentence_idx), token_order: Number(w1.token_order), lemma: String(w1.lemma || 'haus').toLowerCase(), pos: '', selected: true };
+        occ[c2] = { sentence_index: Number(w2.sentence_idx), token_order: Number(w2.token_order), lemma: String(w2.lemma || 'baum').toLowerCase(), pos: '', selected: false };
+        applySharedSelection({ occurrences: occ, overview_selections: {} });
+        return { c1, c2 };
     }''')
-    assert page.evaluate('!!AppState.selectedLemmas.haus && !!AppState.selectedLemmas.baum && isDirty()')
+    assert page.evaluate('coords => !!AppState.selectedOccurrences[coords.c1] && !!AppState.selectedOccurrences[coords.c2] && isDirty()', coords)
     pending = page.evaluate('JSON.parse(getDeltas())')
     assert pending == page.evaluate('__pendingBefore')
     assert all(delta['value'] == '1' for delta in pending)
@@ -114,7 +130,7 @@ def test_watchdog_cleanup_keeps_persistent_membership_stream(page, tmp_path, run
     save_selection(url, 0, True)
     wait_for_membership(page, 1)
     page.evaluate('__deliverMembership()')
-    assert page.evaluate('!!AppState.selectedLemmas.haus && !isDirty()')
+    assert page.evaluate('!!AppState.selectedOccurrences["1:0"] && !isDirty()')
     assert restored_membership(adapter) == {'haus': True, 'baum': False}
 
 
@@ -127,11 +143,11 @@ def test_disconnected_stream_callbacks_cannot_change_current_session(page, tmp_p
                   dict(zid=ZID, url=url))
     page.wait_for_function("document.getElementById('sse-status-indicator').dataset.status === 'connected'")
     page.evaluate("""() => {
-        __oldStream.onmessage({data:JSON.stringify({shared_selection:{haus:true,baum:true}})});
+        __oldStream.onmessage({data:JSON.stringify({shared_selection:{occurrences:{'1:0':{sentence_index:1,token_order:0,lemma:'haus',pos:'',selected:true},'2:1':{sentence_index:2,token_order:1,lemma:'baum',pos:'',selected:true}},overview_selections:{}}})});
         __oldStream.onerror({});
         __oldStream.onopen({});
     }""")
-    assert page.evaluate('!AppState.selectedLemmas.haus && !AppState.selectedLemmas.baum && !isDirty()')
+    assert page.evaluate('!AppState.selectedOccurrences["1:0"] && !AppState.selectedOccurrences["2:1"] && !isDirty()')
     assert page.locator('#sse-status-indicator').get_attribute('data-status') == 'connected'
 
 
@@ -166,7 +182,7 @@ def test_same_lemma_commit_event_and_reversal_orderings(
     if not event_first:
         page.evaluate('__deliverMembership()')
     if reversal:
-        assert page.evaluate('isDirty() && !AppState.selectedLemmas.haus')
+        assert page.evaluate('isDirty() && !AppState.selectedOccurrences["1:0"]')
         page.evaluate('void onSaveClick(true)')
         wait_for_held(page, saves, 2)
         response = saves[1].fetch()
@@ -176,7 +192,7 @@ def test_same_lemma_commit_event_and_reversal_orderings(
     page.wait_for_function('!isDirty()')
     expected = not (remote_after_commit or reversal)
     assert restored_membership(adapter)['haus'] is expected
-    assert page.evaluate('!!AppState.selectedLemmas.haus') is expected
+    assert page.evaluate('!!AppState.selectedOccurrences["1:0"]') is expected
     page.clock.run_for(1000)
     assert len(saves) == (2 if reversal else 1)
 
@@ -202,7 +218,7 @@ def test_reconciliation_failure_retains_dirty_state_and_retries_only_read(
     page.wait_for_function('!isDirty()')
     assert len(saves) == 1, 'Reconciliation retry must not repeat the committed save'
     assert restored_membership(running_controller[2]) == {'haus': True, 'baum': True}
-    assert page.evaluate('!!AppState.selectedLemmas.haus && !!AppState.selectedLemmas.baum')
+    assert page.evaluate('!!AppState.selectedOccurrences["1:0"] && !!AppState.selectedOccurrences["2:1"]')
 
 
 @pytest.mark.parametrize('stale', ['save', 'read'])
@@ -220,10 +236,10 @@ def test_stale_save_or_read_cannot_change_current_intent(page, tmp_path, running
     else:
         page.evaluate("zid => { document.getElementById('session-zid').textContent=zid; WorkspaceTabs.getCards().forEach(c=>c.zid=zid); }", OTHER_ZID)
     page.evaluate('toggleRowSelection(0, false); toggleRowSelection(1, false)')
-    before = page.evaluate('({selected:AppState.selectedLemmas, deltas:getDeltas()})')
+    before = page.evaluate('({selected:AppState.selectedOccurrences, deltas:getDeltas()})')
     (saves if stale == 'save' else reads)[0].fulfill(response=response)
     page.wait_for_function("document.querySelector('.kw-toast-error') !== null")
-    assert page.evaluate('({selected:AppState.selectedLemmas, deltas:getDeltas()})') == before
+    assert page.evaluate('({selected:AppState.selectedOccurrences, deltas:getDeltas()})') == before
     assert len(saves) == 1
 
 
@@ -243,7 +259,7 @@ def test_new_reversal_and_cell_edit_during_reconciliation_remain_pending(page, t
     deltas = json.loads(page.evaluate('getDeltas()'))
     assert any(d['column'] == 'DeskSelected' and d['value'] == '' for d in deltas)
     assert any(d['column'] == 'WordDestination' and d['value'] == 'new local edit' for d in deltas)
-    assert page.evaluate('!!AppState.selectedLemmas.haus && !AppState.selectedLemmas.baum')
+    assert page.evaluate('!!AppState.selectedOccurrences["1:0"] && !AppState.selectedOccurrences["2:1"]')
     page.evaluate('undo(); redo()')
     assert any(d['value'] == 'new local edit' for d in json.loads(page.evaluate('getDeltas()')))
     assert len(saves) == 1
@@ -267,7 +283,7 @@ def test_remote_membership_preserves_active_edit_filter_and_empty_action(page, t
     assert page.evaluate('document.activeElement === __focusNode')
     assert page.evaluate('[__focusNode.selectionStart, __focusNode.selectionEnd]') == [2, 7]
     assert cell.locator('input').input_value() == 'editing during remote update'
-    assert page.evaluate('AppState.filterSelectedOnly && !!AppState.selectedLemmas.baum')
+    assert page.evaluate('AppState.filterSelectedOnly && !!AppState.selectedOccurrences["2:1"]')
     cell.locator('input').press('Enter')
     page.evaluate('clearAllSelectionsAndNotify()')
     action = page.get_by_role('button', name='show all words', exact=True)
@@ -390,7 +406,7 @@ def test_two_native_http_consumers_hold_and_recover_independent_queues(browser, 
         assert second.evaluate('AppState.stage') == 'finished'
         response = save_selection(url, 1, True)
         first.evaluate('response => acknowledgeSaveSnapshot(__submitted, JSON.stringify(response))', response)
-        assert first.evaluate('!isDirty() && !!AppState.selectedLemmas.baum')
+        assert first.evaluate('!isDirty() && !!AppState.selectedOccurrences["2:1"]')
         first.clock.run_for(500)
         assert dispatcher._polling_clients[(ZID, 'http-window-A')][0].qsize() == 0
         assert first.evaluate('__receivedStages.slice(0,2)') == ['translated_text', 'finished']
@@ -421,7 +437,7 @@ def test_native_ack_read_failure_retries_without_repeating_committed_save(browse
             page.evaluate('response => acknowledgeSaveSnapshot(__submitted, JSON.stringify(response))', response)
         assert page.evaluate('isDirty()')
         page.evaluate("ahkCall=__realAhkCall; window.__retry=captureSaveSnapshot(); acknowledgeSaveSnapshot(__retry, '{\"ok\":true}')")
-        assert page.evaluate('!isDirty() && !!AppState.selectedLemmas.haus && !!AppState.selectedLemmas.baum')
+        assert page.evaluate('!isDirty() && !!AppState.selectedOccurrences["1:0"] && !!AppState.selectedOccurrences["2:1"]')
         assert page.evaluate("__nativeRequests.every(r=>r.path !== '/session/save')")
     finally:
         context.close()
@@ -445,8 +461,8 @@ def test_native_http_windows_in_different_sessions_remain_isolated(browser, tmp_
         save_selection(url, 0, True)
         first.clock.run_for(500)
         second.clock.run_for(500)
-        assert first.evaluate('!!AppState.selectedLemmas.haus && !isDirty()')
-        assert second.evaluate('!AppState.selectedLemmas.haus && !isDirty()')
+        assert first.evaluate('!!AppState.selectedOccurrences["1:0"] && !isDirty()')
+        assert second.evaluate('!AppState.selectedOccurrences["1:0"] && !isDirty()')
         first.evaluate('stopSelectionBridge()')
         assert (OTHER_ZID, 'different-B') in EventDispatcher.get_instance()._polling_clients
         assert restored_membership(adapter, OTHER_ZID) == {'haus': False, 'baum': False}
@@ -556,7 +572,7 @@ def test_stream_recovery_blocks_clean_commands(page, tmp_path, running_controlle
     assert not commands, 'A clean page still needs its stream recovery barrier'
     reads[0].fulfill(response=reads[0].fetch())
     wait_for_held(page, commands, 1)
-    assert page.evaluate('!AppState.selectedLemmas.haus && !!AppState.selectedLemmas.baum && !isDirty()')
+    assert page.evaluate('!AppState.selectedOccurrences["1:0"] && !!AppState.selectedOccurrences["2:1"] && !isDirty()')
     if path == '/session/export':
         assert commands[0].post_data_json['selected_row_ids'] == [1]
     assert not saves, 'Authoritative recovery must not echo a save'
@@ -581,18 +597,18 @@ def test_stream_recovery_rejects_inactive_completion(page, tmp_path, running_con
         page.evaluate('__testStream.onerror({})')
     else:
         page.evaluate("zid => { document.getElementById('session-zid').textContent=zid; WorkspaceTabs.getCards().forEach(c=>c.zid=zid); }", OTHER_ZID)
-    before = page.evaluate("""() => ({selected:!!AppState.selectedLemmas.haus,
+    before = page.evaluate("""() => ({selected:!!AppState.selectedOccurrences["1:0"],
         sync:document.getElementById('sse-status-indicator').getAttribute('data-sync')})""")
     reads[0].fulfill(response=response)
     page.wait_for_function("__recoveryResult !== 'pending'")
     assert page.evaluate('__recoveryResult') == 'rejected'
-    assert page.evaluate("""() => ({selected:!!AppState.selectedLemmas.haus,
+    assert page.evaluate("""() => ({selected:!!AppState.selectedOccurrences["1:0"],
         sync:document.getElementById('sse-status-indicator').getAttribute('data-sync')})""") == before
     assert len(reads) == (2 if lifecycle in ('reconnect', 'remount') else 1)
     if lifecycle in ('reconnect', 'remount'):
         reads[1].fulfill(response=reads[1].fetch())
         page.wait_for_function("document.getElementById('sse-status-indicator').dataset.sync === 'synced'")
-        assert page.evaluate('!AppState.selectedLemmas.haus')
+        assert page.evaluate('!AppState.selectedOccurrences["1:0"]')
 
 
 def test_stream_recovery_exhaustion_rejects_command_barrier(page, tmp_path, running_controller):
@@ -610,7 +626,7 @@ def test_stream_recovery_exhaustion_rejects_command_barrier(page, tmp_path, runn
     assert 'Selection reconciliation failed' in error
     assert not commands
     assert len(reads) == 3
-    assert page.evaluate('!!AppState.selectedLemmas.haus')
+    assert page.evaluate('!!AppState.selectedOccurrences["1:0"]')
 
 
 def test_stream_recovery_and_membership_keep_save_disabled(page, tmp_path, running_controller):
@@ -629,7 +645,7 @@ def test_stream_recovery_and_membership_keep_save_disabled(page, tmp_path, runni
     assert page.locator('#kw-btn-save').is_disabled()
     assert 'Saving' in page.locator('#kw-btn-save').text_content()
     page.clock.resume()
-    page.evaluate('applySharedSelection({haus:true,baum:false})')
+    page.evaluate('applySharedSelection({occurrences:{"1:0":{sentence_index:1,token_order:0,lemma:"haus",pos:"",selected:true},"2:1":{sentence_index:2,token_order:1,lemma:"baum",pos:"",selected:false}},overview_selections:{}})')
     assert page.locator('#kw-btn-save').is_disabled(), 'Membership projection cannot release an unacknowledged save'
     saves[0].fulfill(response=saves[0].fetch())
     wait_for_held(page, reads, 2)
@@ -690,7 +706,7 @@ def test_stream_recovery_revision_churn_fails_without_claiming_synced(page, tmp_
     for count in range(1, 4):
         wait_for_held(page, reads, count)
         response = reads[count - 1].fetch()
-        page.evaluate('applySharedSelection({haus:true,baum:false})')
+        page.evaluate('applySharedSelection({occurrences:{"1:0":{sentence_index:1,token_order:0,lemma:"haus",pos:"",selected:true},"2:1":{sentence_index:2,token_order:1,lemma:"baum",pos:"",selected:false}},overview_selections:{}})')
         reads[count - 1].fulfill(response=response)
     page.wait_for_function("__recoveryResult !== 'pending'")
     assert page.evaluate('__recoveryResult') == 'rejected'

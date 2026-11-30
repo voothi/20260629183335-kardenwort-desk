@@ -143,19 +143,38 @@ def test_h1_tab_switch_and_sse_display_active_focus(page, preference_world):
 
     _switch_highlight_sentence(page, 2)
     card3_der = page.locator('#source-container .kw-sentence-chunk[data-sentence-idx="2"] span.word[data-lower-clean="der"]').first
-    assert "highlight-orange-active" in (card3_der.get_attribute("class") or ""), (
-        "H1: Switching to Card 3 after clicking a token on Card 2 suppressed selected-row highlight"
+    assert _active_or_peer_classes(card3_der) == [[]], (
+        "H1: Switching to Card 3 after clicking Der on Card 2 leaked highlight to Card 3's unselected Der"
+    )
+    _switch_highlight_sentence(page, 1)
+    card2_der = page.locator('#source-container .kw-sentence-chunk[data-sentence-idx="1"] span.word[data-lower-clean="der"]').first
+    assert "highlight-orange-active" in (card2_der.get_attribute("class") or ""), (
+        "H1: Returning to Card 2 after Card 3 round-trip suppressed Card 2's committed active highlight"
     )
 
-    # Part B: Fresh page receiving remote SSE shared_selection must project highlights without prior clicks.
+    # Part B: Fresh page on Card 2 receiving remote SSE shared_selection must project occurrence-isolated highlights without prior clicks.
     other = page.context.new_page()
     try:
         _open_session(other, url, server, zid)
-        other.evaluate("window.applySharedSelection({der: true, mann: true})")
-        der_spans = other.locator('#source-container span.word[data-lower-clean="der"]')
-        classes = _active_or_peer_classes(der_spans)
-        assert any("highlight-orange-active" in c for c in classes), (
-            f"H1: Remote SSE applySharedSelection did not project highlights on fresh client: {classes}"
+        _switch_highlight_sentence(other, 1)
+        other.evaluate(
+            """() => window.applySharedSelection({
+                occurrences: {
+                    '1:0': { sentence_index: 1, token_order: 0, lemma: 'der', pos: 'ART', selected: true },
+                    '1:1': { sentence_index: 1, token_order: 1, lemma: 'mann', pos: 'NOUN', selected: true }
+                },
+                overview_selections: {}
+            })"""
+        )
+        card2_der_other = other.locator('#source-container .kw-sentence-chunk[data-sentence-idx="1"] span.word[data-lower-clean="der"]')
+        classes_card2 = _active_or_peer_classes(card2_der_other)
+        assert any("highlight-orange-active" in c for c in classes_card2), (
+            f"H1: Remote SSE applySharedSelection did not project highlights on Card 2: {classes_card2}"
+        )
+        _switch_highlight_sentence(other, 2)
+        card3_der_other = other.locator('#source-container .kw-sentence-chunk[data-sentence-idx="2"] span.word[data-lower-clean="der"]')
+        assert _active_or_peer_classes(card3_der_other) == [[]], (
+            f"H1: Remote SSE applySharedSelection for sentence 1 leaked highlight onto Card 3"
         )
     finally:
         other.close()
@@ -370,17 +389,23 @@ def test_h7_reversible_table_marquee_drag_and_container_constituents(page, tmp_p
     page.mouse.move(*centers[1])
     page.mouse.up(button="left")
 
-    expected_lemmas = sorted(
+    expected_coords = sorted(
         page.evaluate(
             """() => {
                 const trs = document.querySelectorAll('#lemma-table tbody tr[data-row-id]');
-                return [window.getRowLemma(trs[0]), window.getRowLemma(trs[1])];
+                return [trs[0], trs[1]].map(tr => tr.getAttribute('data-sentence-idx') + ':' + tr.getAttribute('data-token-order'));
             }"""
         )
     )
-    selected_lemmas = page.evaluate("() => Object.keys(window.AppState.selectedLemmas).filter(k => window.AppState.selectedLemmas[k]).sort()")
-    assert selected_lemmas == expected_lemmas, (
-        f"H7: Reversing table marquee drag leaked swept lemmas in AppState.selectedLemmas: {selected_lemmas} != {expected_lemmas}"
+    selected_coords = page.evaluate(
+        """() => {
+            const isOv = typeof window.getActiveCardSentenceIdx === 'function' && window.getActiveCardSentenceIdx() === 0;
+            const store = isOv ? window.AppState.overviewSelections : window.AppState.selectedOccurrences;
+            return Object.keys(store || {}).filter(k => store[k]).sort();
+        }"""
+    )
+    assert selected_coords == expected_coords, (
+        f"H7: Reversing table marquee drag leaked swept occurrences in active store: {selected_coords} != {expected_coords}"
     )
     selected_ids = json.loads(page.evaluate("window.getSelectedRows()"))
     assert 99 in selected_ids, f"H7: Container-mode table drag dropped merged data-all-row-ids constituent 99: {selected_ids}"
@@ -407,19 +432,24 @@ def test_h8_sse_remote_deselect_and_restore_client_view_sqlite_authority(page, p
     assert "highlight-orange-active" in (_source_words(page, ["der"]).nth(0).get_attribute("class") or "")
     assert "lemma-peer-highlight" in (_source_words(page, ["der"]).nth(1).get_attribute("class") or "")
 
-    # Simulate remote Tab B deselecting 'der' in SQLite and broadcasting SSE shared_selection.
+    # Simulate remote Tab B deselecting 'der' (1:0) in SQLite and broadcasting SSE shared_selection.
     adapter.update_word_selection(zid, 1, 0, False)
-    assert adapter.get_shared_selection(zid).get("der") is False
-    page.evaluate("window.applySharedSelection({der: false})")
+    assert adapter.get_shared_selection(zid)["occurrences"]["1:0"]["selected"] is False
+    page.evaluate(
+        """() => window.applySharedSelection({
+            occurrences: { '1:0': { sentence_index: 1, token_order: 0, lemma: 'der', pos: 'ART', selected: false } },
+            overview_selections: {}
+        })"""
+    )
 
     assert page.evaluate("window.AppState.activeTokenSelections.length") == 0, (
-        "H8: applySharedSelection did not prune activeTokenSelections for remotely deselected lemma"
+        "H8: applySharedSelection did not prune activeTokenSelections for remotely deselected occurrence"
     )
     assert page.locator("#source-container span.word.highlight-orange-active").count() == 0
     assert page.locator("#source-container span.word.lemma-peer-highlight").count() == 0
     assert page.locator("#source-container span.word.hl-mvp-pin").count() == 0
 
-    # Reload Tab A: SQLite has der=False, so restoreClientView must NOT resurrect 'der'.
+    # Reload Tab A: SQLite has 1:0=False, so restoreClientView must NOT resurrect '1:0'.
     # Re-seed a stale active_tokens entry in client_view_state directly to test reload authority too.
     from kardenwort_client_views import ClientViewAdapter
     import re
@@ -444,8 +474,8 @@ def test_h8_sse_remote_deselect_and_restore_client_view_sqlite_authority(page, p
     page.reload()
     _ready(page)
 
-    assert page.evaluate("Boolean(window.AppState.selectedLemmas['der'])") is False, (
-        "H8: restoreClientView resurrected 'der' deselected in SQLite"
+    assert page.evaluate("Boolean(window.AppState.selectedOccurrences['1:0'])") is False, (
+        "H8: restoreClientView resurrected '1:0' deselected in SQLite"
     )
     assert page.locator("#source-container span.word.highlight-orange-active").count() == 0
     assert page.locator("#source-container span.word.lemma-peer-highlight").count() == 0
@@ -753,15 +783,15 @@ def test_h8_stale_active_tokens_reload_and_finished_stage_zero_resurrection(page
         "token_order": der_tok["token_order"],
     }]
     ClientViewAdapter(adapter.db).set(zid, client_id, 1, stale_entry)
-    assert adapter.get_shared_selection(zid).get("der") is False
+    assert adapter.get_shared_selection(zid)["occurrences"]["1:0"]["selected"] is False
 
     page.reload()
     _ready(page)
 
-    # 1. Table, active tokens, and pending deltas must reflect authoritative SQLite (der unselected).
+    # 1. Table, active tokens, and pending deltas must reflect authoritative SQLite (1:0 unselected).
     der_row = page.locator('#lemma-table tbody tr[data-row-id="0"]')
     assert page.evaluate("window.AppState.activeTokenSelections.length") == 0, (
-        "Initial sync failed to prune stale restored activeTokenSelections for remotely deselected lemma"
+        "Initial sync failed to prune stale restored activeTokenSelections for remotely deselected occurrence"
     )
     assert der_row.get_attribute("data-selected") == "0", (
         "Stale client_view_state left #lemma-table row 0 with data-selected='1'"
@@ -776,32 +806,44 @@ def test_h8_stale_active_tokens_reload_and_finished_stage_zero_resurrection(page
         "Stale client_view_state polluted window.getDeltas() with dirty DeskSelected delta"
     )
 
-    # 2. Calling Save/Update immediately after reload must never resurrect 'der' in SQLite.
+    # 2. Calling Save/Update immediately after reload must never resurrect '1:0' in SQLite.
     page.evaluate("flushPendingSaves()")
     page.locator("#kw-btn-update").click()
     page.wait_for_function("window.__stateReady !== undefined")
     page.evaluate("window.__stateReady")
-    assert adapter.get_shared_selection(zid).get("der") is False, (
-        "Save/Update after stale active_tokens reload resurrected DeskSelected='1' for 'der' in SQLite"
+    assert adapter.get_shared_selection(zid)["occurrences"]["1:0"]["selected"] is False, (
+        "Save/Update after stale active_tokens reload resurrected DeskSelected='1' for '1:0' in SQLite"
     )
 
-    # 3. Clicking an unrelated word ('Mann') and flushing saves must never resurrect 'der' in SQLite.
+    # 3. Clicking an unrelated word ('Mann', 1:1) and flushing saves must never resurrect '1:0' in SQLite.
     _source_words(page, ["mann"]).first.click()
     page.evaluate("flushPendingSaves()")
-    assert adapter.get_shared_selection(zid).get("mann") is True
-    assert adapter.get_shared_selection(zid).get("der") is False, (
-        "Clicking unrelated word 'Mann' resurrected DeskSelected='1' for 'der' in SQLite"
+    shared_after_mann = adapter.get_shared_selection(zid)["occurrences"]
+    assert shared_after_mann["1:1"]["selected"] is True
+    assert shared_after_mann["1:0"]["selected"] is False, (
+        "Clicking unrelated word 'Mann' resurrected DeskSelected='1' for '1:0' in SQLite"
     )
     assert der_row.get_attribute("data-selected") == "0"
 
-    # 4. A stage === 'finished' applyDeltas update with der=false must prune activeTokenSelections (not bypass as isInitSync).
+    # 4. A stage === 'finished' applyDeltas update with 1:0=false must prune activeTokenSelections (not bypass as isInitSync).
     _source_words(page, ["der"]).nth(0).click()
     page.evaluate("flushPendingSaves()")
-    assert page.evaluate("window.AppState.activeTokenSelections.some(t => String(t.lemma || '').toLowerCase() === 'der')") is True
+    assert page.evaluate("window.AppState.activeTokenSelections.some(t => Number(t.sentence_idx) === 1 && Number(t.token_order) === 0)") is True
 
     adapter.update_word_selection(zid, 1, 0, False)
-    page.evaluate("window.AppState.applyDeltas({ stage: 'finished', shared_selection: { der: false, mann: true } })")
-    assert page.evaluate("window.AppState.activeTokenSelections.some(t => String(t.lemma || '').toLowerCase() === 'der')") is False, (
+    page.evaluate(
+        """() => window.AppState.applyDeltas({
+            stage: 'finished',
+            shared_selection: {
+                occurrences: {
+                    '1:0': { sentence_index: 1, token_order: 0, lemma: 'der', pos: 'ART', selected: false },
+                    '1:1': { sentence_index: 1, token_order: 1, lemma: 'mann', pos: 'NOUN', selected: true }
+                },
+                overview_selections: {}
+            }
+        })"""
+    )
+    assert page.evaluate("window.AppState.activeTokenSelections.some(t => Number(t.sentence_idx) === 1 && Number(t.token_order) === 0)") is False, (
         "stage === 'finished' bypassed activeTokenSelections pruning by treating update as isInitSync"
     )
     assert der_row.get_attribute("data-selected") == "0"
@@ -810,7 +852,7 @@ def test_h8_stale_active_tokens_reload_and_finished_stage_zero_resurrection(page
 
 
 def test_ctrl_a_and_space_set_interactive_focus_across_tab_switches(page, preference_world):
-    """Ctrl+A (selectAllRows) and Space selection must set hasInteractiveFocus so highlights persist across tab switches."""
+    """Tab switches must reset hasInteractiveFocus so Card 3 renders zero false solid highlights when Lemma is OFF."""
     url, server, _ = preference_world
     zid = "20261128170102"
     s1 = "Der Mann geht."
@@ -824,18 +866,22 @@ def test_ctrl_a_and_space_set_interactive_focus_across_tab_switches(page, prefer
     ]
     _seed_sqlite_multi(server, zid, text, rows)
 
-    # Part A: Ctrl+A on Sentence 1 (Card 2), then switch to Sentence 2 (Card 3).
+    # Part A: Ctrl+A on Sentence 1 (Card 2) highlights Card 2, then switching to Card 3 resets focus with zero false highlights.
     _open_session(page, url, server, zid)
     _switch_highlight_sentence(page, 1)
     page.keyboard.press("Control+a")
     page.evaluate("flushPendingSaves()")
+    card2_der = page.locator('#source-container .kw-sentence-chunk[data-sentence-idx="1"] span.word[data-lower-clean="der"]').first
+    assert "highlight-orange-active" in (card2_der.get_attribute("class") or ""), (
+        "Ctrl+A did not highlight Card 2's selected Der while Card 2 is active"
+    )
     _switch_highlight_sentence(page, 2)
     card3_der = page.locator('#source-container .kw-sentence-chunk[data-sentence-idx="2"] span.word[data-lower-clean="der"]').first
-    assert "highlight-orange-active" in (card3_der.get_attribute("class") or ""), (
-        "Ctrl+A did not set hasInteractiveFocus; switching to Card 3 suppressed selected-row highlight"
+    assert _active_or_peer_classes(card3_der) == [[]], (
+        "Switching to Card 3 leaked solid/peer highlights after Ctrl+A on Card 2 with Lemma OFF"
     )
 
-    # Part B: Space selection on a fresh session (hasInteractiveFocus=false) must also persist focus to Card 3.
+    # Part B: Space selection on Card 2 also resets focus on switch to Card 3 with zero false solid highlights.
     zid_space = "20261128170103"
     _seed_sqlite_multi(server, zid_space, text, rows)
     other = page.context.new_page()
@@ -845,17 +891,21 @@ def test_ctrl_a_and_space_set_interactive_focus_across_tab_switches(page, prefer
         other.keyboard.press("ArrowDown")
         other.keyboard.press("Space")
         other.evaluate("flushPendingSaves()")
+        other_card2_der = other.locator('#source-container .kw-sentence-chunk[data-sentence-idx="1"] span.word[data-lower-clean="der"]').first
+        assert "highlight-orange-active" in (other_card2_der.get_attribute("class") or ""), (
+            "Space selection did not highlight Card 2's selected Der while Card 2 is active"
+        )
         _switch_highlight_sentence(other, 2)
         other_card3_der = other.locator('#source-container .kw-sentence-chunk[data-sentence-idx="2"] span.word[data-lower-clean="der"]').first
-        assert "highlight-orange-active" in (other_card3_der.get_attribute("class") or ""), (
-            "Space selection did not set hasInteractiveFocus; switching to Card 3 suppressed selected-row highlight"
+        assert _active_or_peer_classes(other_card3_der) == [[]], (
+            "Switching to Card 3 leaked solid/peer highlights after Space selection on Card 2 with Lemma OFF"
         )
     finally:
         other.close()
 
 
 def test_apply_tag_updated_false_prunes_active_tokens_pins_and_overview_card(page, preference_world):
-    """applyTagUpdatedEvent(status=false) must prune activeTokenSelections, mvpBookmarks pins, and Overview word.selected."""
+    """applyTagUpdatedEvent(status=false) on Card 2 prunes Card 2's active tokens/pins/highlights while keeping Overview isolated."""
     url, server, _ = preference_world
     zid = "20261128170104"
     s1 = "Der Mann geht."
@@ -871,10 +921,15 @@ def test_apply_tag_updated_false_prunes_active_tokens_pins_and_overview_card(pag
     _open_session(page, url, server, zid)
 
     _switch_highlight_sentence(page, 1)
-    # Click Der to populate activeTokenSelections and hl-mvp-pin, then sync shared_selection so Overview word.selected='1'.
+    # Click Der to populate activeTokenSelections and hl-mvp-pin on Card 2, and apply an independent Overview selection.
     page.locator('#source-container .kw-sentence-chunk[data-sentence-idx="1"] span.word[data-lower-clean="der"]').first.click()
     page.evaluate("flushPendingSaves()")
-    page.evaluate("window.applySharedSelection({der: true})")
+    page.evaluate(
+        """() => window.applySharedSelection({
+            occurrences: { '1:0': { sentence_index: 1, token_order: 0, lemma: 'der', pos: 'ART', selected: true } },
+            overview_selections: { '1:0': { sentence_index: 1, token_order: 0, selected: true } }
+        })"""
+    )
     assert page.evaluate("window.AppState.activeTokenSelections.length") == 1
     assert page.locator("#source-container span.word.hl-mvp-pin").count() >= 1
     assert page.evaluate(
@@ -908,13 +963,15 @@ def test_apply_tag_updated_false_prunes_active_tokens_pins_and_overview_card(pag
                 pinCount: document.querySelectorAll('#source-container span.word.hl-mvp-pin').length,
                 highlightCount: document.querySelectorAll('#source-container span.word.highlight-orange-active').length,
                 overviewDerSelected: overviewDer ? String(overviewDer.selected) : null,
+                overviewSelectionFlag: Boolean(window.AppState.overviewSelections['1:0']),
             };
         }"""
     )
     assert res["activeLen"] == 0, f"applyTagUpdatedEvent(false) leaked activeTokenSelections: {res}"
     assert res["pinCount"] == 0, f"applyTagUpdatedEvent(false) leaked .hl-mvp-pin bookmark: {res}"
     assert res["highlightCount"] == 0, f"applyTagUpdatedEvent(false) leaked .highlight-orange-active: {res}"
-    assert res["overviewDerSelected"] == "0", f"applyTagUpdatedEvent(false) left Overview card word.selected='1': {res}"
+    assert res["overviewDerSelected"] == "1", f"applyTagUpdatedEvent(false) on Card 2 mutated isolated Overview card: {res}"
+    assert res["overviewSelectionFlag"] is True, f"applyTagUpdatedEvent(false) on Card 2 cleared isolated overviewSelections: {res}"
 
 
 def test_compound_and_subtoken_dual_selection_preserves_sibling_subtoken_highlight(page, tmp_path):

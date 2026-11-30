@@ -12,19 +12,23 @@
             Number(token.token_order) === Number(item.token_order) &&
             Number(token.visual_idx) === Number(item.visual_idx);
     }
-    function projectRestoredOccurrence(token) {
+    function projectRestoredOccurrence(token, item) {
         var atomicRows = token.atomic_row_ids !== undefined ? token.atomic_row_ids : token.row_ids;
         var rowIds = Array.isArray(token.row_ids) ? token.row_ids.slice() : [];
         var atomicIds = Array.isArray(atomicRows) ? atomicRows.slice() : [];
-        return {visual_idx: token.visual_idx, sentence_idx: token.sentence_idx, token_order: token.token_order,
+        var out = {visual_idx: token.visual_idx, sentence_idx: token.sentence_idx, token_order: token.token_order,
             atomic_id: token.atomic_id !== undefined ? token.atomic_id : null, lemma: token.lemma || '',
             row_ids: rowIds, atomic_row_ids: atomicIds};
+        if (item && item.card_sentence_idx !== undefined && item.card_sentence_idx !== null && !isNaN(Number(item.card_sentence_idx))) {
+            out.card_sentence_idx = Number(item.card_sentence_idx);
+        }
+        return out;
     }
     function restoreOccurrences(items, manifest) {
         return items.map(function(item) {
             var matches = manifest.filter(matchesOccurrence.bind(null, item));
             if (matches.length !== 1) return null;
-            return projectRestoredOccurrence(matches[0]);
+            return projectRestoredOccurrence(matches[0], item);
         }).filter(function(item) { return item !== null; });
     }
     function restoredClientId() {
@@ -272,6 +276,7 @@
         return {
             visual_idx: Number(item.visual_idx),
             sentence_idx: item.sentence_idx == null ? null : Number(item.sentence_idx),
+            card_sentence_idx: item.card_sentence_idx == null ? null : Number(item.card_sentence_idx),
             token_order: item.token_order == null ? '' : String(item.token_order),
             atomic_id: item.atomic_id == null ? null : item.atomic_id,
             lemma: String(item.lemma || ''),

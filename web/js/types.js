@@ -146,7 +146,8 @@
  * @property {UIConfig} [ui_config] - UI configuration settings alias
  * @property {Object} [bootstrap] - Bootstrap session data payload
  * @property {Object<string,VocabularyRow>} [rows] - Live row projections keyed by occurrence identity
- * @property {Object<string, boolean>} [selectedLemmas] - Set of active lemma selections
+ * @property {Object<string, boolean>} [selectedOccurrences] - Set of active child occurrence selections
+ * @property {Object<string, boolean>} [overviewSelections] - Set of active Tab 1 Overview selections
  * @property {boolean} [highlightSameLemma] - Same-lemma highlighting active
  * @property {boolean} [filterSelectedOnly] - Filter selected rows active
  * @property {boolean} [isFinished] - All processing stages complete

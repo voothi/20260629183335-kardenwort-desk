@@ -132,7 +132,7 @@ def test_compound_only_subtoken_click_persists_and_reloads_visual_focus_without_
     assert active_before[0]['atomic_id'] is None
     assert _active_visual_indices(page) == [multi_tok['visual_idx']]
     assert _selected_rows(page) == []
-    assert not any(adapter.get_shared_selection(zid).values())
+    assert not any(occ['selected'] for occ in adapter.get_shared_selection(zid)['occurrences'].values())
 
     stored = ClientViewAdapter(adapter.db).get(zid, _client_id(page))
     assert [item['visual_idx'] for item in stored['active_tokens']] == [multi_tok['visual_idx']]
@@ -148,7 +148,7 @@ def test_compound_only_subtoken_click_persists_and_reloads_visual_focus_without_
     assert active_after[0]['atomic_id'] is None
     assert _active_visual_indices(page) == [multi_tok['visual_idx']]
     assert _selected_rows(page) == []
-    assert not any(adapter.get_shared_selection(zid).values())
+    assert not any(occ['selected'] for occ in adapter.get_shared_selection(zid)['occurrences'].values())
 
     # Atomic token alongside compound-only tokens keeps exact existing focus behavior.
     page.evaluate('clearTokenSelections()')
@@ -159,8 +159,9 @@ def test_compound_only_subtoken_click_persists_and_reloads_visual_focus_without_
     assert atomic_resp.value.status == 200
     page.evaluate('flushPendingSaves()')
     assert _active_visual_indices(page) == [test_tok['visual_idx']]
-    assert adapter.get_shared_selection(zid)['test'] is True
-    assert adapter.get_shared_selection(zid)['multi-token'] is False
+    shared_after_test = adapter.get_shared_selection(zid)['occurrences']
+    assert shared_after_test['1:2']['selected'] is True
+    assert shared_after_test['1:1']['selected'] is False
 
     page.reload()
     _ready(page)
@@ -206,8 +207,9 @@ def test_full_compound_drag_gesture_retains_group_and_composite_row_across_sqlit
         expected_visuals = [multi_tok['visual_idx'], token_tok['visual_idx']]
         assert _active_visual_indices(page) == expected_visuals
         assert _selected_rows(page) == [compound_row_id]
-        assert adapter.get_shared_selection(zid)['multi-token'] is True
-        assert adapter.get_shared_selection(zid)['test'] is False
+        shared_after_drag = adapter.get_shared_selection(zid)['occurrences']
+        assert shared_after_drag['1:1']['selected'] is True
+        assert shared_after_drag['1:2']['selected'] is False
 
         page.reload()
         _ready(page)
@@ -258,14 +260,14 @@ def test_repeated_compound_occurrences_and_partial_range_drag_preserve_exact_vis
         assert rep_write['status'] == 200, f'Repeated occurrence click failed: {rep_write}'
         assert _active_visual_indices(page) == [second_multi['visual_idx']]
         assert _selected_rows(page) == []
-        assert not any(adapter.get_shared_selection(zid).values())
+        assert not any(occ['selected'] for occ in adapter.get_shared_selection(zid)['occurrences'].values())
 
         page.reload()
         _ready(page)
         assert [item['visual_idx'] for item in page.evaluate('AppState.activeTokenSelections')] == [second_multi['visual_idx']]
         assert _active_visual_indices(page) == [second_multi['visual_idx']]
         assert _selected_rows(page) == []
-        assert not any(adapter.get_shared_selection(zid).values())
+        assert not any(occ['selected'] for occ in adapter.get_shared_selection(zid)['occurrences'].values())
         assert other.evaluate('AppState.activeTokenSelections') == []
 
         # B. Partial range/drag gesture across 2 of 3 subtokens of 'split_camel_case' ('split' -> 'camel').
@@ -295,7 +297,7 @@ def test_repeated_compound_occurrences_and_partial_range_drag_preserve_exact_vis
         assert _active_visual_indices(page) == expected_partial
         assert _selected_rows(page) == []
         assert all(item['atomic_row_ids'] == [] for item in page.evaluate('AppState.activeTokenSelections'))
-        assert not any(adapter.get_shared_selection(zid).values())
+        assert not any(occ['selected'] for occ in adapter.get_shared_selection(zid)['occurrences'].values())
 
         page.reload()
         _ready(page)
@@ -304,7 +306,7 @@ def test_repeated_compound_occurrences_and_partial_range_drag_preserve_exact_vis
         assert all(item['atomic_row_ids'] == [] for item in reloaded_tokens)
         assert _active_visual_indices(page) == expected_partial
         assert _selected_rows(page) == []
-        assert not any(adapter.get_shared_selection(zid).values())
+        assert not any(occ['selected'] for occ in adapter.get_shared_selection(zid)['occurrences'].values())
 
         other.bring_to_front()
         other.reload()
@@ -404,4 +406,4 @@ def test_ambiguous_compound_anchor_fails_render_before_any_view_persistence(pref
 
     with adapter.db.get_connection(read_only=True) as connection:
         assert connection.execute('SELECT COUNT(*) FROM client_view_state WHERE session_zid=?', (zid,)).fetchone()[0] == 0
-    assert not any(adapter.get_shared_selection(zid).values())
+    assert not any(occ['selected'] for occ in adapter.get_shared_selection(zid)['occurrences'].values())

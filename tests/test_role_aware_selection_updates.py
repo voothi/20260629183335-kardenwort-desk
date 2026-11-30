@@ -624,9 +624,10 @@ def test_two_live_browser_clients_sync_custom_selected_role_without_focus_mutati
         for client, expected_focus in ((page, focus_before_1), (other, focus_before_2)):
             client.wait_for_function("window.__savedEvents.length >= 1")
             saved_event = client.evaluate("window.__savedEvents[0]")
-            assert saved_event["shared_selection"] == {"haus": True, "baum": False}
-            assert client.evaluate("window.AppState.selectedLemmas.haus === true") is True
-            assert client.evaluate("!!window.AppState.selectedLemmas.baum") is False
+            assert saved_event["shared_selection"] == _expected_shared_selection(s1_haus=True)
+            assert client.evaluate("window.AppState.selectedOccurrences['1:0'] === true") is True
+            assert client.evaluate("!!window.AppState.selectedOccurrences['2:0']") is False
+            assert client.evaluate("!!window.AppState.selectedOccurrences['2:1']") is False
             assert client.evaluate("window.AppState.activeTokenSelections") == expected_focus
 
         # Cold status after clearing in-memory session cache matches committed state.

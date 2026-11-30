@@ -131,7 +131,7 @@ def test_provider_action_preserves_selection_preferences_and_cold_reload(page, c
             token.click()
             flush(page)
             assert token.bounding_box() == geometry
-            assert adapter.get_shared_selection(ZID)['haus'] is True
+            assert adapter.get_shared_selection(ZID)['occurrences']['1:0']['selected'] is True
             if case['audio'] == 'configured-engine':
                 expect(page.locator('#kw-toast-container')).to_contain_text('Audio failed')
                 assert audio == [{'text': 'Haus', 'language': 'de'}]
@@ -174,7 +174,7 @@ def test_provider_action_preserves_selection_preferences_and_cold_reload(page, c
             expect(cell).to_have_text(expected)
             assert page.evaluate('AppState.filterSelectedOnly') is (case['filter'] == 'on')
             assert page.evaluate('AppState.highlightSameLemma') is (case['highlight'] == 'lemma-on')
-            assert cold.get_shared_selection(ZID)['haus'] is True
+            assert cold.get_shared_selection(ZID)['occurrences']['1:0']['selected'] is True
             before = cold.db.get_session_bundle(ZID)
             status, _ = post(url, '/session/reword', dict(session_zid=ZID, language='de',
                 target_coordinates=[dict(sentence_idx=999, token_order=0)]), token=TOKEN)
@@ -234,7 +234,8 @@ def test_compound_subtoken_action_keeps_composite_and_sibling_unchanged(page, co
             token.click()
             flush(page)
             assert [token.bounding_box(), sibling.bounding_box()] == geometry
-            assert adapter.get_shared_selection(ZID) == {'haus_baum': False, 'haus': True, 'baum': False}
+            occ_sel = {k: v['selected'] for k, v in adapter.get_shared_selection(ZID)['occurrences'].items()}
+            assert occ_sel == {'1:0': False, '1:1': True, '1:2': False, '2:0': False}
             assert 'highlight-orange-active' in (token.get_attribute('class') or '')
             assert 'highlight-orange-active' not in (sibling.get_attribute('class') or '')
             if case['audio'] == 'configured-engine':
@@ -277,7 +278,7 @@ def test_compound_subtoken_action_keeps_composite_and_sibling_unchanged(page, co
                     page.locator('#kw-btn-update').click()
                 assert status.value.ok
             expect(cell).to_have_text(expected)
-            assert not page.evaluate('isDirty()'), page.evaluate('({deltas:getDeltas(), selected:AppState.selectedLemmas, cards:WorkspaceTabs.getCards().map(c=>({seq:c.seq_num,selected:c.selected_ids,words:c.words.map(w=>({id:w.row_id,sentence:w.sentence_idx,token:w.token_order,lemma:w.lemma,selected:w.selected}))}))})')
+            assert not page.evaluate('isDirty()'), page.evaluate('({deltas:getDeltas(), selected:AppState.selectedOccurrences, cards:WorkspaceTabs.getCards().map(c=>({seq:c.seq_num,selected:c.selected_ids,words:c.words.map(w=>({id:w.row_id,sentence:w.sentence_idx,token:w.token_order,lemma:w.lemma,selected:w.selected}))}))})')
             document[0] = render_document(world, case, text)
             page.reload()
             open_card(page)
@@ -285,7 +286,8 @@ def test_compound_subtoken_action_keeps_composite_and_sibling_unchanged(page, co
                 dict(zid=ZID, url=url, token=TOKEN))
             page.wait_for_function("document.getElementById('sse-status-indicator').dataset.sync === 'synced'")
             expect(cell).to_have_text(expected)
-            assert cold.get_shared_selection(ZID) == {'haus_baum': False, 'haus': True, 'baum': False}
+            cold_occ_sel = {k: v['selected'] for k, v in cold.get_shared_selection(ZID)['occurrences'].items()}
+            assert cold_occ_sel == {'1:0': False, '1:1': True, '1:2': False, '2:0': False}
             assert page.evaluate('AppState.filterSelectedOnly') is (case['filter'] == 'on')
             flush(page)
             with page.expect_response('**/session/reword') as restored:
@@ -390,14 +392,14 @@ def test_two_clients_keep_distinct_focus_through_shared_selection_and_stream_gap
             flush(client)
         focus = [client.evaluate('AppState.activeTokenSelections') for client in clients]
         assert focus[0] and focus[1] and focus[0] != focus[1]
-        assert adapter.get_shared_selection(ZID) == {'haus': True, 'baum': True}
+        assert {k: v['selected'] for k, v in adapter.get_shared_selection(ZID)['occurrences'].items()} == {'1:0': True, '2:0': True}
         connections = [client.evaluate('SSEBridge.getActiveConnectionId()') for client in clients]
         EventDispatcher.get_instance().publish(ZID, {'type': 'resync_required'})
         for client, old, expected in zip(clients, connections, focus):
             client.wait_for_function('old => SSEBridge.getActiveConnectionId() !== old', arg=old)
             client.wait_for_function("document.getElementById('sse-status-indicator').dataset.sync === 'synced'")
             assert client.evaluate('AppState.activeTokenSelections') == expected
-            assert client.evaluate('Object.values(AppState.selectedLemmas).filter(Boolean).length') == 2
+            assert client.evaluate('Object.values(AppState.selectedOccurrences).filter(Boolean).length') == 2
             flush(client)
         for client, seq, expected in zip(clients, [2, 3], focus):
             client.reload()
@@ -405,7 +407,7 @@ def test_two_clients_keep_distinct_focus_through_shared_selection_and_stream_gap
             assert client.evaluate('WorkspaceTabs.getActiveTabSeq()') == seq
             assert client.evaluate('AppState.activeTokenSelections') == expected
         cold = desk.SqliteStorageAdapter(server.config, server.resolved_paths)
-        assert cold.get_shared_selection(ZID) == {'haus': True, 'baum': True}
+        assert {k: v['selected'] for k, v in cold.get_shared_selection(ZID)['occurrences'].items()} == {'1:0': True, '2:0': True}
     finally:
         other.close()
         page.close()
@@ -452,7 +454,8 @@ def test_rapid_preference_intents_survive_old_ack_and_cold_reload(page, controll
         open_card(page)
         assert page.evaluate('field => AppState[field]', field) is False
         assert control.get_attribute('data-preference-state') not in ('pending', 'failed')
-        assert not any(adapter.get_shared_selection(ZID).values())
+        assert not any(occ['selected'] for occ in adapter.get_shared_selection(ZID)['occurrences'].values())
+        assert adapter.get_shared_selection(ZID)['overview_selections'] == {}
     finally:
         for route in held:
             route.abort()
@@ -481,17 +484,24 @@ def test_selected_drag_and_deselect_keep_source_geometry_with_empty_filter(page,
     page.mouse.move(last['x']+last['width']/2, last['y']+last['height']/2, steps=4)
     page.mouse.up()
     flush(page)
-    assert adapter.get_shared_selection(ZID) == {'haus': True, 'baum': True}
+    shared_drag = adapter.get_shared_selection(ZID)
+    assert {k: v['selected'] for k, v in shared_drag['occurrences'].items()} == {'1:0': False, '2:0': False}
+    assert set(shared_drag['overview_selections'].keys()) == {'1:0', '2:0'}
+    assert all(slot['selected'] is True for slot in shared_drag['overview_selections'].values())
     assert tokens.evaluate_all('tokens => tokens.map(token => {const r=token.getBoundingClientRect();return [r.x,r.y,r.width,r.height];})') == boxes
     expect(page.locator('#lemma-table tbody tr[data-row-id]:visible')).to_have_count(2)
     tokens.first.click()
     tokens.last.click()
     flush(page)
-    assert adapter.get_shared_selection(ZID) == {'haus': False, 'baum': False}
+    shared_cleared = adapter.get_shared_selection(ZID)
+    assert {k: v['selected'] for k, v in shared_cleared['occurrences'].items()} == {'1:0': False, '2:0': False}
+    assert shared_cleared['overview_selections'] == {}
     expect(page.locator('#lemma-table tbody tr[data-row-id]:visible')).to_have_count(0)
     assert tokens.evaluate_all('tokens => tokens.map(token => {const r=token.getBoundingClientRect();return [r.x,r.y,r.width,r.height];})') == boxes
     page.reload()
     open_card(page, 1)
     assert page.evaluate('AppState.filterSelectedOnly') is True
     expect(page.locator('#lemma-table tbody tr[data-row-id]:visible')).to_have_count(0)
-    assert not any(adapter.get_shared_selection(ZID).values())
+    shared_reload = adapter.get_shared_selection(ZID)
+    assert not any(occ['selected'] for occ in shared_reload['occurrences'].values())
+    assert shared_reload['overview_selections'] == {}

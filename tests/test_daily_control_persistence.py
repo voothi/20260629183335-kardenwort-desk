@@ -52,13 +52,19 @@ def test_committed_token_focus_survives_child_round_trip(daily_page):
     flush(page)
     assert adapter.db.get_words_by_session(ZID)[0]['selected'] == 1
     focus = 'AppState.activeTokenSelections.map(token => [token.sentence_idx, token.visual_idx])'
+    active_dom = "Array.from(document.querySelectorAll('#source-container .word.highlight-orange-active')).filter(el => el.offsetParent !== null).length"
+    peer_dom = "Array.from(document.querySelectorAll('#source-container .word.lemma-peer-highlight')).filter(el => el.offsetParent !== null).length"
     original = page.evaluate(focus)
     assert original and all(point[0] == 1 for point in original)
+    assert page.evaluate(active_dom) >= 1
     page.locator('.kw-tab-chip[data-sentence-idx="2"]').click()
-    assert page.evaluate(focus) == []
+    assert page.evaluate(focus) == original
+    assert page.evaluate(active_dom) == 0
+    assert page.evaluate(peer_dom) == 0
     page.locator('.kw-tab-chip[data-sentence-idx="1"]').click()
     assert adapter.db.get_words_by_session(ZID)[0]['selected'] == 1
     assert page.evaluate(focus) == original
+    assert page.evaluate(active_dom) >= 1
 
 
 def test_hand_delete_history_save_and_reload_restore_exact_record(daily_page):
@@ -79,7 +85,7 @@ def test_hand_delete_history_save_and_reload_restore_exact_record(daily_page):
     token.click()
     flush(page)
     selected = adapter.db.get_words_by_session(ZID)
-    assert adapter.get_shared_selection(ZID)['haus'] is True
+    assert adapter.get_shared_selection(ZID)['occurrences']['1:0']['selected'] is True
     assert not page.evaluate('isDirty()'), page.evaluate('getDeltas()')
     page.locator('#kw-btn-delete').click()
     assert json.loads(page.evaluate('window.getSelectedRows()')) == []
@@ -164,7 +170,8 @@ def test_delete_merged_overview_preserves_both_occurrence_identities(daily_page)
     flush(page)
     before = adapter.db.get_words_by_session(ZID)
     assert [(word['sentence_index'], word['token_order']) for word in before] == [(1, 0), (2, 0)]
-    assert all(word['selected'] == 1 for word in before)
+    assert all(word['selected'] == 0 for word in before)
+    assert adapter.get_overview_selection_coords(ZID) == {(1, 0), (2, 0)}
     page.locator('#kw-btn-delete').click()
     assert page.evaluate('isDirty()')
     with page.expect_response('**/session/save') as deleted:

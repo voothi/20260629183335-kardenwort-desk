@@ -16,7 +16,6 @@
         var activeTabSeq = null;
 
         var activeSentenceIdx = 0;
-        var inactiveTokenFocus = [];
 
         var masterSourceHtml = "";
 
@@ -342,25 +341,6 @@
             return '<span class="skeleton-loader kw-skeleton-cell" data-pending="true" title="' + escapeHtml(pLabel) + '">' + escapeHtml(pLabel) + '</span>';
         }
 
-        /**
-         * @param {Array<WorkspaceCard>} items
-         */
-        function normalizeCommittedSelections(items) {
-            var selected = Object.create(null);
-            items.forEach(function(card) {
-                (card.words || []).forEach(function(word) {
-                    var lemma = String(word.lemma || '').trim().toLowerCase();
-                    if (lemma && (word.selected === '1' || word.selected === 1)) selected[lemma] = true;
-                });
-            });
-            items.forEach(function(card) {
-                (card.words || []).forEach(function(word) {
-                    var lemma = String(word.lemma || '').trim().toLowerCase();
-                    if (lemma) word.selected = selected[lemma] ? '1' : '0';
-                });
-            });
-        }
-
         /** @param {Array<WorkspaceCard>} [explicitCards] */
         function init(explicitCards) {
             var w = (window);
@@ -407,7 +387,6 @@
             } else if (w.AppState && w.AppState.bootstrap && w.AppState.bootstrap.sentence_cards) {
                 cards = w.AppState.bootstrap.sentence_cards;
             }
-            normalizeCommittedSelections(cards);
             w._cachedSentenceCards = cards;
             w._kwSentenceCards = cards;
 
@@ -547,7 +526,8 @@
             activeTabSeq = initialSeq;
             w._kwActiveTabSeq = activeTabSeq;
             if (!w.AppState) w.AppState = {};
-            w.AppState.selectedLemmas = w.AppState.selectedLemmas || {};
+            w.AppState.selectedOccurrences = w.AppState.selectedOccurrences || {};
+            w.AppState.overviewSelections = w.AppState.overviewSelections || {};
             if (typeof w.syncSelectionsToCardsAndState === 'function') w.syncSelectionsToCardsAndState();
             if (cards && cards.length > 0) {
                 switchToTab(initialSeq, true);
@@ -1084,19 +1064,11 @@
             // 1. Ensure selection state is synchronized across all cards and AppState
             if (!isImmediate) syncSelectionsToCardsAndState();
 
-            var previousSentenceIdx = activeSentenceIdx;
             activeTabSeq = targetCard.seq_num;
             activeSentenceIdx = targetCard.sentence_idx;
             w._kwActiveTabSeq = activeTabSeq;
             if (!isImmediate && typeof w.resetRowSelectionAnchors === 'function') {
                 w.resetRowSelectionAnchors();
-            }
-
-            if (w.AppState && previousSentenceIdx !== activeSentenceIdx) {
-                projectTokenFocus(w, previousSentenceIdx);
-                if (typeof w.saveActiveTokenFocus === 'function') {
-                    w.saveActiveTokenFocus();
-                }
             }
 
             var activeBtn = null;
@@ -1461,28 +1433,6 @@
             }
         }
 
-        function tokenSentence(item) {
-            if (item.sentence_idx != null && !isNaN(item.sentence_idx)) return Number(item.sentence_idx);
-            var token = window.findTokenDataByVisualIdx && window.findTokenDataByVisualIdx(item.visual_idx);
-            return token ? Number(token.sentence_idx) : 0;
-        }
-
-        function projectTokenFocus(w, previousSentenceIdx) {
-            var state = w.AppState;
-            var membership = state.selectedLemmas || {};
-            var retained = inactiveTokenFocus.filter(function(item) {
-                return previousSentenceIdx > 0 && tokenSentence(item) !== previousSentenceIdx &&
-                    (Array.isArray(item.atomic_row_ids) && !item.atomic_row_ids.length ||
-                        membership[String(item.lemma || '').trim().toLowerCase()]);
-            });
-            var tokens = retained.concat(state.activeTokenSelections || []);
-            function visible(item) {
-                return activeSentenceIdx === 0 || tokenSentence(item) === activeSentenceIdx;
-            }
-            state.activeTokenSelections = tokens.filter(visible);
-            inactiveTokenFocus = tokens.filter(function(item) { return !visible(item); });
-        }
-
         // Public instance API
         return {
             init: init,
@@ -1493,7 +1443,6 @@
             getActiveCard: getActiveCard,
             projectActiveMetadata: projectActiveMetadata,
             getActiveSentenceIdx: function() { return activeSentenceIdx; },
-            clearInactiveTokenFocus: function() { inactiveTokenFocus = []; },
             getCards: getCards,
             getTranslationHtml: getTranslationHtml,
             updateActiveTabTranslation: updateActiveTabTranslation,

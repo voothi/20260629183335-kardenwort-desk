@@ -32,7 +32,8 @@
         data_rows: [],
         sentence_cards: [],
         config: {},
-        selectedLemmas: {},
+        selectedOccurrences: {},
+        overviewSelections: {},
         highlightSameLemma: false,
         filterSelectedOnly: false,
         isFinished: false,
@@ -123,11 +124,21 @@
                 break;
             }
 
-            case 'SET_LEMMA_SELECTION': {
-                var lemma = String(action.payload.lemma).trim().toLowerCase();
-                if (!lemma) throw new Error('Selection requires a lemma');
-                if (action.payload.selected) state.selectedLemmas[lemma] = true;
-                else delete state.selectedLemmas[lemma];
+            case 'SET_OCCURRENCE_SELECTION': {
+                var occKey = String(action.payload && action.payload.key || '').trim();
+                if (!occKey) throw new Error('Occurrence selection requires a coordinate key');
+                state.selectedOccurrences = state.selectedOccurrences || {};
+                if (action.payload.selected) state.selectedOccurrences[occKey] = true;
+                else delete state.selectedOccurrences[occKey];
+                break;
+            }
+
+            case 'SET_OVERVIEW_SELECTION': {
+                var ovKey = String(action.payload && action.payload.key || '').trim();
+                if (!ovKey) throw new Error('Overview selection requires a coordinate key');
+                state.overviewSelections = state.overviewSelections || {};
+                if (action.payload.selected) state.overviewSelections[ovKey] = true;
+                else delete state.overviewSelections[ovKey];
                 break;
             }
 
