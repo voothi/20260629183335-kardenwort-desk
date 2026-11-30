@@ -139,6 +139,7 @@
             return item.promise;
         }
         function repeat(item) {
+            options.project(item.state,item.origin);
             if (!busy(item.state)) notify(item,'error');
             return item.promise;
         }

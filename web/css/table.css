@@ -1166,12 +1166,12 @@ body.theme-compact .kw-action-toolbar button:hover:not(:disabled),
     display: flex;
     flex-direction: column;
     gap: 8px;
-    pointer-events: none;
     width: min(480px, calc(100vw - 40px));
     max-width: calc(100vw - 40px);
-    max-height: calc(100vh - 120px);
+    max-height: min(50vh, calc(100vh - 120px));
     overflow-y: auto;
     align-items: stretch;
+    scrollbar-gutter: stable;
 }
 
 body.has-dock-bottom .kw-toast-container {
@@ -1216,7 +1216,7 @@ body.has-dock-bottom .kw-toast-container {
     pointer-events: auto;
     flex: 0 0 auto;
     box-sizing: border-box;
-    width: min(480px, calc(100vw - 40px));
+    width: 100%;
     max-height: calc(100vh - 120px);
     overflow-y: auto;
     padding: 12px;
@@ -1234,6 +1234,11 @@ body.has-dock-bottom .kw-toast-container {
     border-radius: var(--radius-sm, 3px);
     padding: 4px 8px;
     cursor: pointer;
+}
+.kw-reword-status button:focus-visible,
+.kw-toast:focus-visible {
+    outline: 2px solid var(--text-color);
+    outline-offset: -2px;
 }
 
 .kw-toast-info {

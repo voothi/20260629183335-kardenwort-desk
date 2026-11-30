@@ -27,10 +27,6 @@
 
     function sanitizeHttpErrorMessage(res, rawText, fallback) {
         var statusPart = res && res.status ? ('HTTP ' + res.status + (res.statusText ? ' ' + res.statusText : '')) : '';
-        var plain = String(rawText || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
-        if (plain && plain.length <= 160 && plain.indexOf('Unexpected token') === -1) {
-            return statusPart ? (statusPart + ': ' + plain) : plain;
-        }
         return statusPart || fallback || 'Server error';
     }
 
@@ -9932,37 +9928,16 @@
         }
         window.setButtonLoading = setButtonLoading;
 
-        /** @param {ErrorResponse|Error|string|null|undefined} resObj @param {string=} fallback */
-        function formatErrorWithTrace(resObj, fallback) {
-            fallback = fallback || "Operation failed";
-            if (!resObj) return fallback;
-            if (typeof resObj === 'string') return resObj;
-            if (resObj instanceof Error) return resObj.message || String(resObj);
-
-            var data = (resObj && resObj.data) ? resObj.data : resObj;
-            if (typeof data === 'string') return data;
-
-            var msg = data.message || data.error || (data.data && (data.data.message || data.data.error)) || "";
-            var trace = data.error_trace || (data.data && data.data.error_trace) || "";
-            var traceId = data.trace_id || (data.data && data.data.trace_id) || "";
-
-            var parts = [];
-            if (msg) parts.push(msg);
-            else if (!trace && !traceId) parts.push(fallback);
-
-            if (traceId) {
-                parts.push("[Trace: " + traceId + "]");
-            }
-            if (trace && trace !== msg) {
-                parts.push(trace);
-            }
-            return parts.length > 0 ? parts.join(" - ") : fallback;
+        /** @param {ErrorResponse|Error|string|null|undefined} value @param {string=} fallback */
+        function formatErrorWithTrace(value,fallback) {
+            return window.RewordOperation.error(value,[getApiToken()],fallback);
         }
         window.formatErrorWithTrace = formatErrorWithTrace;
 
         window.showToast = function(msg, type, durationMs, onClick) {
             type = type || 'info';
             durationMs = durationMs || 3000;
+            msg = window.RewordOperation.safeText(msg,[getApiToken()],600);
             var container = document.getElementById('kw-toast-container');
             if (!container && document.body) {
                 container = document.createElement('div');
@@ -10012,6 +9987,23 @@
             setTimeout(dismiss, durationMs);
         };
 
+        var actionFeedback = Object.create(null);
+        function recordActionFeedback(action,state) {
+            actionFeedback[action] = {session:getSessionZid(),state:state};
+            if (window.projectRewordTitle) window.projectRewordTitle();
+        }
+        function currentActionFeedback() {
+            var states = Object.create(null);
+            Object.keys(actionFeedback).forEach(function(action) {
+                if (actionFeedback[action].session === getSessionZid()) states[action] = actionFeedback[action].state;
+            });
+            return states;
+        }
+        function dismissActionFeedback(action,id) {
+            document.getElementById(id).hidden = true;
+            delete actionFeedback[action];
+            window.projectRewordTitle();
+        }
         var rewordBaseTitle = document.title;
         var rewordOperation = window.RewordOperation.create({
             session: getSessionZid,
@@ -10029,7 +10021,9 @@
             var state = rewordOperation.snapshot();
             projectRewordButton(state);
             projectRewordStatus(state);
-            document.title = window.RewordOperation.title(rewordBaseTitle, state);
+            var primary = window.RewordOperation.title(rewordBaseTitle,state);
+            var title = window.ActionFeedback.title(rewordBaseTitle,primary,currentActionFeedback());
+            if (document.title !== title) document.title = title;
         };
         function projectRewordButton(state) {
             var button = document.getElementById('kw-btn-reword');
@@ -10198,6 +10192,14 @@
             return payload;
         }
 
+        function readRetryResponse(response) {
+            return readJsonResponse(response,'Retry failed').then(function(result) {
+                var payload = result.data;
+                if (!result.ok || (payload && payload.status === 'error')) throw new Error(formatErrorWithTrace(result,'Retry failed'));
+                return result.data;
+            });
+        }
+
         /** @param {number|string} rowId @param {HTMLButtonElement} btnElement */
         function retryRow(rowId, btnElement) {
             if (!workspaceCommandsReady()) return;
@@ -10249,8 +10251,7 @@
                 body: JSON.stringify(retryPayload)
             })
             .then(function(res) {
-                if (!res.ok) throw new Error("Retry failed with status " + res.status);
-                return res.json();
+                return readRetryResponse(res);
             })
             .then(function(resObj) {
                 var data = (resObj && resObj.data) ? resObj.data : resObj;
@@ -10258,13 +10259,13 @@
                     window.receiveUpdate(data);
                 } else if (data && data.status === 'success') {
                     readSessionStatus(curZid, {method: 'GET'})
-                        .then(function(r) { if (r.ok) return r.data; })
+                        .then(function(r) { if (!r.ok) throw new Error(formatErrorWithTrace(r,'View unavailable')); return r.data; })
                         .then(function(d) {
                             var statusData = (d && d.data) ? d.data : d;
                             if (statusData && statusData.rows && window.receiveUpdate) {
                                 window.receiveUpdate(statusData);
                             }
-                        }).catch(function(err) { console.debug("[Async] Non-fatal operation caught:", err); });
+                        }).catch(function(err) { window.showToast('Retry view refresh failed: '+formatErrorWithTrace(err,'View unavailable'),'error'); });
                 }
             })
             .catch(function(err) {
@@ -10272,7 +10273,7 @@
                     cellDiv.innerHTML = '';
                 }
                 if (typeof window.showToast === 'function') {
-                    window.showToast("Retry failed: " + (err instanceof Error ? err.message : String(err)), "error");
+                    window.showToast("Retry failed: " + formatErrorWithTrace(err,'Operation failed'), "error");
                 }
             });
         }
@@ -10306,8 +10307,7 @@
                 })
             })
             .then(function(res) {
-                if (!res.ok) throw new Error("Batch retry failed with status " + res.status);
-                return res.json();
+                return readRetryResponse(res);
             })
             .then(function(resObj) {
                 var data = (resObj && resObj.data) ? resObj.data : resObj;
@@ -10320,7 +10320,7 @@
             })
             .catch(function(err) {
                 if (typeof window.showToast === 'function') {
-                    window.showToast("Retry failed: " + (err instanceof Error ? err.message : String(err)), "error");
+                    window.showToast("Retry failed: " + formatErrorWithTrace(err,'Operation failed'), "error");
                 }
                 if (typeof window.cleanupOrphanSkeletons === 'function') {
                     window.cleanupOrphanSkeletons();
@@ -10872,6 +10872,7 @@
             return window.RewordOperation.error(error, [getApiToken()]);
         }
         function projectUpdate(state) {
+            recordActionFeedback('Update',state);
             var button = document.getElementById('kw-btn-update');
             var busy = window.UpdateOperation.busy(state) || state.phase === 'unknown';
             if (button) {
@@ -10937,7 +10938,7 @@
         if (updateReload) updateReload.onclick = saveSafeReload;
         var updateDismiss = document.getElementById('kw-update-dismiss');
         if (updateDismiss) updateDismiss.onclick = function() {
-            document.getElementById('kw-update-status').hidden = true;
+            dismissActionFeedback('Update','kw-update-status');
         };
         window.onUpdateClick = function(forceReload) {
             if (isServerDisabled()) {
@@ -10964,6 +10965,7 @@
             return origin;
         }
         function projectRetext(state) {
+            recordActionFeedback('Re-text',state);
             var button = document.getElementById('kw-btn-retext');
             if (button) {
                 button.disabled = window.RetextOperation.busy(state) || isServerDisabled();
@@ -11025,7 +11027,7 @@
             recovery:retextRecovery,error:safeOperationError,
             notify:function(message,kind) { window.showToast(message,kind); },
             observe:function(error) { console.debug('Re-text outcome retained:',safeOperationError(error)); },
-            dismiss:function() { document.getElementById('kw-retext-status').hidden = true; }
+            dismiss:function() { dismissActionFeedback('Re-text','kw-retext-status'); }
         });
         var retextRefresh = document.getElementById('kw-retext-refresh');
         if (retextRefresh) retextRefresh.onclick = retextOperation.refresh;
@@ -11226,6 +11228,7 @@
         };
 
         function projectExport(item) {
+            recordActionFeedback('Export',item.state);
             var button = document.getElementById('kw-btn-export') || document.getElementById('kw-export-btn');
             if (button) {
                 if (!button.hasAttribute('data-default-text')) button.setAttribute('data-default-text',button.textContent);
@@ -11251,7 +11254,7 @@
             send:sendExport,prepare:prepareExport,error:safeOperationError,
             notify:function(message,kind) { window.showToast(message,kind); },
             observe:function(error) { console.debug('Export outcome retained:',safeOperationError(error)); },
-            dismiss:function() { document.getElementById('kw-export-status').hidden = true; }
+            dismiss:function() { dismissActionFeedback('Export','kw-export-status'); }
         });
         document.getElementById('kw-export-resend').onclick = exportOperation.resend;
         document.getElementById('kw-export-dismiss').onclick = exportOperation.dismiss;
@@ -11456,7 +11459,7 @@
                 window.deleteSelectedRows();
             } catch (err) {
                 if (err instanceof TypeError || err instanceof ReferenceError || err instanceof SyntaxError) throw err;
-                window.showToast("Delete failed: " + (err && err.message ? err.message : String(err)), "error");
+                window.showToast("Delete failed: " + formatErrorWithTrace(err,'Operation failed'), "error");
                 return;
             }
             updateToolbarState();
@@ -11897,7 +11900,7 @@
             var payload = result.data || {};
             var data = payload.data || payload;
             if (!result.ok || data.ok !== true) {
-                var error = new Error(data.message || 'SQLite state was not acknowledged');
+                var error = new Error(formatErrorWithTrace(result,'SQLite state was not acknowledged'));
                 error.current = data.current;
                 throw error;
             }

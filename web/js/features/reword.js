@@ -8,26 +8,35 @@
         var data = value && value.data ? value.data : value;
         return data && data.data ? data.data : data;
     }
-    function safeText(text, secrets) {
+    function safeText(text, secrets, limit) {
         text = String(text || 'Operation failed');
         if (/[<>]/.test(text)) return 'Operation failed';
-        text = text.split(/\b(?:prompt|source_text|payload|request_body)\s*[:=]/i)[0];
+        text = text.split(/\b(?:prompt(?:_body)?|source(?:_text)?|payload|request_body|raw_body|response_body|stack|traceback)\s*[:=]/i)[0];
         text = text.replace(/https?:\/\/\S+/gi, '[endpoint]');
         text = text.replace(/\bauthorization\s*[:=]\s*(?:bearer\s+|basic\s+)?\S+/gi, 'authorization=[redacted]');
         text = text.replace(/\b(api[-_ ]?key|api[-_]?token|password|token|secret)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1=[redacted]');
         secrets.forEach(function(secret) { if (secret) text = text.split(secret).join('[redacted]'); });
-        return text.replace(/\s+/g, ' ').trim().slice(0, 400) || 'Operation failed';
+        return text.replace(/\s+/g, ' ').trim().slice(0, limit || 400) || 'Operation failed';
     }
-    function error(value, secrets) {
+    function errorText(data, fallback) {
+        return typeof data === 'string' ? data : (data.message || data.error || fallback || 'Operation failed');
+    }
+    function error(value, secrets, fallback) {
         var data = errorData(value) || {};
-        var text = typeof data === 'string' ? data : (data.message || data.error || 'Operation failed');
-        var message = safeText(text, secrets).replace(/^Re-word failed:\s*/i, '');
+        var text = errorText(data, fallback);
         var trace = data.trace_id;
+        var suffix = / \[Trace: ([A-Za-z0-9_.:-]{1,96})\]$/.exec(text);
+        if (suffix) {
+            text = text.slice(0, suffix.index);
+            trace = trace || suffix[1];
+        }
+        var message = safeText(text, secrets).replace(/^Re-word failed:\s*/i, '');
         if (typeof trace === 'string' && /^[A-Za-z0-9_.:-]{1,96}$/.test(trace) && safeText(trace, secrets) === trace) {
             message += ' [Trace: ' + trace + ']';
         }
         return message;
     }
+
     function response(value, session, manifest) {
         var payload = errorData(value);
         value.payload = payload;
@@ -180,5 +189,5 @@
             return Number(target.sentence_idx) + ':' + Number(target.token_order);
         }).sort().join(',');
     }
-    window.RewordOperation = {create: create, busy: busy, title: title, error: error, response: response};
+    window.RewordOperation = {create: create, busy: busy, title: title, error: error, safeText: safeText, response: response};
 })();

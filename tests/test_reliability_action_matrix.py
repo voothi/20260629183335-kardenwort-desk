@@ -39,7 +39,7 @@ def test_occurrence_projection_branch_upper_bound():
                      'committedSelectionRows', 'resetDeletionSelection', 'selectedTokenOrder',
                      'getSelectedRowsArray', 'getSelectedTokenOrdersArray', 'applyAction',
                      'scalarDeletionTarget', 'deletionRowTargets', 'collectDeletionTargets',
-                     'exportCardCount', 'exportFeedback', 'rowRetryPayload']}
+                     'exportSelectionPayload', 'captureMainExport', 'rowRetryPayload']}
     assert max(measured.values()) <= 7, measured
 
 
@@ -144,7 +144,7 @@ def test_provider_action_preserves_selection_preferences_and_cold_reload(page, c
             held = []
             if case['transport'] == 'overlap':
                 page.route('**/session/status?*', lambda route: held.append(route))
-                page.evaluate('onUpdateClick()')
+                page.evaluate('void onUpdateClick()')
                 wait_for_held(page, held, 1)
                 stale = held[0].fetch()
             before_other = adapter.db.get_words_by_session(ZID)[1]
@@ -249,7 +249,7 @@ def test_compound_subtoken_action_keeps_composite_and_sibling_unchanged(page, co
             before = adapter.db.get_words_by_session(ZID)
             if case['transport'] == 'overlap':
                 page.route('**/session/status?*', lambda route: held.append(route))
-                page.evaluate('onUpdateClick()')
+                page.evaluate('void onUpdateClick()')
                 wait_for_held(page, held, 1)
                 stale = held[0].fetch()
             with page.expect_response('**/session/reword') as response:
