@@ -279,7 +279,10 @@ def test_kw_export_selected_busy_state_and_settlement(
 
             # Button must remain usable for a subsequent real export after failure settlement.
             with page.expect_response(lambda r: "/api/v1/export" in r.url) as retry_exported:
-                page.evaluate("() => window.kwExportSelected()")
+                if settlement_mode == "network_error":
+                    page.get_by_role("button", name="Resend export (may duplicate)", exact=True).click()
+                else:
+                    page.evaluate("() => window.kwExportSelected()")
             assert retry_exported.value.status == 200, retry_exported.value.text()
             expect(btn).to_be_enabled()
             tsv_rows = _read_exported_tsv(fav_dir)

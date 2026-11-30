@@ -556,55 +556,8 @@
     }
 
     window.kwExportSelected = function () {
-        if (!workspaceCommandsReady()) return;
-        var selectedIds = getSelectedRowIds();
-        var exportTargets;
-        try {
-            exportTargets = collectCheckedExportTargets();
-        } catch (err) {
-            setStatusMessage('Export failed: ' + (err && err.message ? err.message : String(err)), true);
-            return;
-        }
-        var btn = document.getElementById('kw-btn-export') || document.getElementById('kw-export-btn');
-        var settleExportButton = function () {
-            if (btn) btn.disabled = false;
-        };
-        if (btn) btn.disabled = true;
-        setStatusMessage('Exporting...', false);
-
-        var payload = {
-            session_zid: (typeof window.getSessionZid === 'function' ? window.getSessionZid() : '') || SESSION_ZID,
-            language: (typeof window.getSessionLang === 'function' ? window.getSessionLang() : '') || LANGUAGE,
-            selected_row_ids: selectedIds,
-            fingerprint: FINGERPRINT
-        };
-        if (exportTargets.length > 0) {
-            payload.target_coordinates = exportTargets;
-        }
-
-        fetch(resolveBackendUrl('/api/v1/export'), {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'X-API-Token': getApiToken()
-            },
-            body: JSON.stringify(payload)
-        })
-        .then(function (res) {
-            settleExportButton();
-            return readJsonResponse(res, res.statusText || String(res.status || 'Export failed')).then(function (parsed) {
-                if (!parsed.ok) {
-                    setStatusMessage('Export failed: ' + ((parsed.data && parsed.data.message) || res.statusText || String(res.status)), true);
-                    return;
-                }
-                setStatusMessage('Export started!', false);
-                setTimeout(function () { setStatusMessage('', false); }, 2500);
-            });
-        })
-        .catch(function () {
-            settleExportButton();
-            setStatusMessage('Offline (export failed)', true);
-        });
+        // Preserve the legacy event entry point's void return.
+        if (window.submitLookupExport) window.submitLookupExport();
     };
 
     function resolveInitSseToken() {
@@ -9582,7 +9535,13 @@
         }
 
         /** @param {Delta[]} snapshot @param {SaveResponse|null|undefined} response */
+        function acknowledgeFingerprint(response) {
+            if (response && typeof response.fingerprint === 'string' && /^[a-f0-9]{40}$/.test(response.fingerprint)) {
+                FINGERPRINT = response.fingerprint;
+            }
+        }
         function acknowledgeValues(snapshot, response) {
+            acknowledgeFingerprint(response);
             snapshot.forEach(function(delta) {
                 if (delta.column !== 'DeskSelected') acknowledgedValues[deltaIdentity(delta)].value = delta.value;
             });
@@ -9936,7 +9895,7 @@
                 if (btn._recoveryTimer) {
                     clearTimeout(btn._recoveryTimer);
                 }
-                if (btn.id === 'kw-btn-update' || btn.id === 'kw-btn-retext') return;
+                if (btn.id === 'kw-btn-update' || btn.id === 'kw-btn-retext' || btn.id === 'kw-btn-export') return;
                 btn._recoveryTimer = setTimeout(function() {
                     if (btn.id === 'kw-btn-save' && isSavePending()) {
                         btn._recoveryTimer = null;
@@ -11266,21 +11225,60 @@
             });
         };
 
-        function exportCardCount(payload) {
-            var count = payload.exported_count;
-            if (typeof count !== 'number' || count < 1 || Math.floor(count) !== count) throw new Error('Invalid acknowledged export count');
-            return count + (count === 1 ? ' card' : ' cards');
-        }
-        function exportFeedback(payload) {
-            if (payload.status === 'skipped') {
-                if (typeof payload.message !== 'string') throw new Error('Missing export skip reason');
-                return {message: payload.message, kind: 'warning'};
+        function projectExport(item) {
+            var button = document.getElementById('kw-btn-export') || document.getElementById('kw-export-btn');
+            if (button) {
+                if (!button.hasAttribute('data-default-text')) button.setAttribute('data-default-text',button.textContent);
+                button.disabled = window.ExportOperation.busy(item.state);
+                button.textContent = window.ExportOperation.busy(item.state) ? 'Exporting...' : button.getAttribute('data-default-text');
             }
-            var outcomes = {import_started: 'queued for Anki import', import_complete: 'exported to Anki',
-                favorites_saved: 'saved to favorites', ready: 'prepared for export'};
-            if (!Object.prototype.hasOwnProperty.call(outcomes, payload.delivery_state)) throw new Error('Export outcome was not acknowledged');
-            return {message: exportCardCount(payload) + ' ' + outcomes[payload.delivery_state], kind: 'success'};
+            var status = document.getElementById('kw-export-status');
+            status.hidden = ['failed','unknown','partial','skipped'].indexOf(item.state.phase) === -1;
+            document.getElementById('kw-export-message').textContent = item.state.message;
+            document.getElementById('kw-export-resend').hidden = !window.ExportOperation.risky(item.state);
+            if (item.command.lookup) setStatusMessage(item.state.message,item.state.phase !== 'succeeded');
         }
+        function sendExport(item) {
+            if (item.command.lookup) item.command.payload.fingerprint = FINGERPRINT;
+            return fetch(resolveBackendUrl(item.command.path),{method:'POST',
+                headers:{'Content-Type':'application/json','X-API-Token':getApiToken()},
+                body:JSON.stringify(item.command.payload)}).then(function(response) {
+                    return readJsonResponse(response,'Export failed');
+                });
+        }
+        var exportOperation = window.ExportOperation.create({
+            current:currentOperation,project:projectExport,save:function() { return window.flushPendingSaves(); },
+            send:sendExport,prepare:prepareExport,error:safeOperationError,
+            notify:function(message,kind) { window.showToast(message,kind); },
+            observe:function(error) { console.debug('Export outcome retained:',safeOperationError(error)); },
+            dismiss:function() { document.getElementById('kw-export-status').hidden = true; }
+        });
+        document.getElementById('kw-export-resend').onclick = exportOperation.resend;
+        document.getElementById('kw-export-dismiss').onclick = exportOperation.dismiss;
+        function startExport(path,lookup) {
+            return exportOperation.submit({origin:operationOrigin(),path:path,payload:null,lookup:lookup});
+        }
+        function prepareExport(item) {
+            var origin = item.origin;
+            if (!origin.session || !origin.language) throw new Error('Export session identity is unavailable');
+            if (operationOrigin().scope !== origin.scope) throw new Error('Card changed before export dispatch; review selection and export again.');
+            var payload = item.command.lookup ? captureLookupExport() : captureMainExport();
+            payload.session_zid = origin.session;
+            payload.language = origin.language;
+            return payload;
+        }
+        function captureLookupExport() {
+            var payload = {selected_row_ids:getSelectedRowIds(),fingerprint:FINGERPRINT};
+            var targets = collectCheckedExportTargets();
+            if (targets.length) payload.target_coordinates = targets;
+            return payload;
+        }
+        window.submitLookupExport = function() {
+            if (!workspaceCommandsReady()) return;
+            if (exportOperation.blocked()) { exportOperation.repeat(); return; }
+            if (window.commitActiveEdit) window.commitActiveEdit();
+            startExport('/api/v1/export',true);
+        };
         function activeExportCardRowIds(activeCard) {
             if (!activeCard || !(activeCard.sentence_idx > 0) || !activeCard.words) return null;
             var cardRowIds = {};
@@ -11347,194 +11345,93 @@
             if (!targets.length) collectFallbackRowTargets(selectedRows, cardRowIds, targets, seen);
             return targets;
         }
-        window.onSendToAnkiClick = function() {
-            if (isServerDisabled()) {
-                window.showToast("Action unavailable: server interaction is disabled", "warning");
-                return;
-            }
-            if (window.commitActiveEdit) window.commitActiveEdit();
+        function appendExportRowId(rows,value) {
+            var number = parseInt(String(value),10);
+            if (!isNaN(number) && rows.indexOf(number) === -1) rows.push(number);
+        }
+        function selectedExportRows(trList) {
             var rows = [];
-            var tokenOrders = [];
-            var targetCoordinates = [];
-
-            var tableSelectedRows = [];
-            if (typeof tableRows !== 'undefined' && tableRows) {
-                for (var i = 0; i < tableRows.length; i++) {
-                    var tr = tableRows[i];
-                    var trId = String(tr.getAttribute('data-row-id'));
-                    var isTrSel = tr.classList.contains('selected') || tr.classList.contains('kw-row-selected') || tr.getAttribute('data-selected') === '1' || (typeof selectedRowIdsMap !== 'undefined' && selectedRowIdsMap.hasOwnProperty(trId));
-                    if (isTrSel && tr.getAttribute('data-deleted') !== 'true') {
-                        var grp = getRowGroupIds(tr);
-                        for (var p = 0; p < grp.length; p++) {
-                            var pInt = parseInt(String(grp[p]), 10);
-                            if (!isNaN(pInt) && tableSelectedRows.indexOf(pInt) === -1) tableSelectedRows.push(pInt);
-                        }
-                    }
-                }
+            Array.prototype.forEach.call(trList,function(tr) {
+                if (isExportRowSelected(tr)) getRowGroupIds(tr).forEach(function(id) { appendExportRowId(rows,id); });
+            });
+            if (!rows.length) getSelectedRowsArray().forEach(function(id) { appendExportRowId(rows,id); });
+            return rows;
+        }
+        function exportTokenItemIds(item) {
+            var ids = tokenItemRowIds(item);
+            if (ids.length) return ids;
+            if (item.atomic_id !== undefined && item.atomic_id !== null) return [item.atomic_id];
+            return visualExportRowIds(item);
+        }
+        function visualExportRowIds(item) {
+            if (item.visual_idx === undefined || item.visual_idx === null) return [];
+            var token = findTokenDataByVisualIdx(Number(item.visual_idx));
+            return token ? (token.atomic_row_ids || token.row_ids || []) : [];
+        }
+        function activeExportRows(items) {
+            var rows = [];
+            items.forEach(function(item) {
+                exportTokenItemIds(item).forEach(function(id) { appendExportRowId(rows,id); });
+            });
+            return rows;
+        }
+        function appendExportTokenOrder(orders,item) {
+            var value = item.token_order;
+            if (value === undefined || value === null || String(value).trim() === '') return;
+            if (orders.indexOf(value) === -1) orders.push(value);
+        }
+        function exportSelection(trList) {
+            var items = window.AppState.activeTokenSelections || [];
+            var active = activeExportRows(items);
+            var scoped = items.length > 0 && active.length > 0 && active.some(function(id) {
+                return selectedRowIdsMap.hasOwnProperty(String(id));
+            });
+            var orders = [];
+            if (scoped) items.forEach(function(item) { appendExportTokenOrder(orders,item); });
+            else orders = getSelectedTokenOrdersArray();
+            return {rows:scoped ? active : selectedExportRows(trList),orders:orders,scoped:scoped};
+        }
+        function filterExportScope(selection,card) {
+            if (!card || !(card.sentence_idx > 0) || !card.words) return selection;
+            var rowIds = activeExportCardRowIds(card), orders = {};
+            card.words.forEach(function(word) {
+                if (word.token_order !== undefined && word.token_order !== null) orders[String(word.token_order)] = true;
+            });
+            selection.rows = selection.rows.filter(function(id) { return rowIds.hasOwnProperty(String(id)); });
+            selection.orders = selection.orders.filter(function(order) { return orders.hasOwnProperty(String(order)); });
+            return selection;
+        }
+        function exportSelectionTargets(selection,card,trList) {
+            return selection.scoped ? collectTokenExportTargets(card,trList) : collectRowExportTargets(card,trList,selection.rows);
+        }
+        function exportSelectionPayload(selection,targets) {
+            if (!selection.rows.length && !selection.orders.length && !targets.length) {
+                throw {skipped:true,message:'Please select rows to export.'};
             }
-            if (tableSelectedRows.length === 0) {
-                var selArr = (typeof getSelectedRowsArray === 'function') ? getSelectedRowsArray() : [];
-                for (var s = 0; s < selArr.length; s++) {
-                    var sInt = parseInt(String(selArr[s]), 10);
-                    if (!isNaN(sInt) && tableSelectedRows.indexOf(sInt) === -1) tableSelectedRows.push(sInt);
-                }
-            }
-
-            var hasActiveTokens = (window.AppState && window.AppState.activeTokenSelections && window.AppState.activeTokenSelections.length > 0);
-            var activeTokenRows = [];
-            var activeHasMatchingSelection = false;
-            if (hasActiveTokens) {
-                for (var a = 0; a < window.AppState.activeTokenSelections.length; a++) {
-                    var item = window.AppState.activeTokenSelections[a];
-                    var itemRowIds = (item.atomic_row_ids && item.atomic_row_ids.length > 0)
-                        ? item.atomic_row_ids
-                        : ((item.row_ids && item.row_ids.length > 0)
-                            ? item.row_ids
-                            : ((item.atomic_id !== undefined && item.atomic_id !== null) ? [item.atomic_id] : []));
-                    if (itemRowIds.length === 0 && item.visual_idx !== undefined && item.visual_idx !== null) {
-                        var td = findTokenDataByVisualIdx(Number(item.visual_idx));
-                        itemRowIds = td ? (td.atomic_row_ids || td.row_ids || []) : [];
-                    }
-                    for (var rIdx = 0; rIdx < itemRowIds.length; rIdx++) {
-                        var rInt = parseInt(String(itemRowIds[rIdx]), 10);
-                        if (!isNaN(rInt)) {
-                            if (activeTokenRows.indexOf(rInt) === -1) activeTokenRows.push(rInt);
-                            if (typeof selectedRowIdsMap !== 'undefined' && selectedRowIdsMap.hasOwnProperty(String(rInt))) {
-                                activeHasMatchingSelection = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            var isTokenScopedExport = Boolean(hasActiveTokens && activeTokenRows.length > 0 && activeHasMatchingSelection);
-            if (isTokenScopedExport) {
-                // 1. Token-scoped (targeted) selection
-                for (var a = 0; a < window.AppState.activeTokenSelections.length; a++) {
-                    var item = window.AppState.activeTokenSelections[a];
-                    if (item.token_order !== undefined && item.token_order !== null && String(item.token_order).trim() !== '') {
-                        if (tokenOrders.indexOf(item.token_order) === -1) {
-                            tokenOrders.push(item.token_order);
-                        }
-                    }
-                }
-                rows = activeTokenRows;
-            } else {
-                // 2. Row-scoped selection (from #lemma-table directly): unroll data-all-row-ids
-                if (typeof tableRows !== 'undefined' && tableRows) {
-                    for (var i = 0; i < tableRows.length; i++) {
-                        var tr = tableRows[i];
-                        var trId = String(tr.getAttribute('data-row-id'));
-                        var isTrSel = tr.classList.contains('selected') || tr.classList.contains('kw-row-selected') || tr.getAttribute('data-selected') === '1' || (typeof selectedRowIdsMap !== 'undefined' && selectedRowIdsMap.hasOwnProperty(trId));
-                    if (isTrSel && tr.getAttribute('data-deleted') !== 'true') {
-                            var grp = getRowGroupIds(tr);
-                            for (var p = 0; p < grp.length; p++) {
-                                var pInt = parseInt(String(grp[p]), 10);
-                                if (!isNaN(pInt) && rows.indexOf(pInt) === -1) rows.push(pInt);
-                            }
-                        }
-                    }
-                }
-                if (rows.length === 0) {
-                    rows = getSelectedRowsArray();
-                }
-                tokenOrders = (typeof getSelectedTokenOrdersArray === 'function') ? getSelectedTokenOrdersArray() : [];
-            }
-
-            // Card-scoped filtering in container mode
-            var activeCard = (window.WorkspaceTabs && typeof window.WorkspaceTabs.getActiveCard === 'function')
-                ? window.WorkspaceTabs.getActiveCard()
-                : null;
-            if (activeCard) {
-                var activeSentIdx = (activeCard.sentence_idx !== undefined) ? activeCard.sentence_idx : 0;
-                if (activeSentIdx > 0 && activeCard.words) {
-                    var cardRowIds = {};
-                    var cardTokenOrders = {};
-                    for (var w = 0; w < activeCard.words.length; w++) {
-                        var wObj = activeCard.words[w];
-                        cardRowIds[String(wObj.row_id)] = true;
-                        if (wObj.all_row_ids) {
-                            for (var a = 0; a < wObj.all_row_ids.length; a++) {
-                                cardRowIds[String(wObj.all_row_ids[a])] = true;
-                            }
-                        }
-                        if (wObj.token_order !== undefined && wObj.token_order !== null) {
-                            cardTokenOrders[String(wObj.token_order)] = true;
-                        }
-                    }
-                    rows = rows.filter(function(rId) { return cardRowIds.hasOwnProperty(String(rId)); });
-                    tokenOrders = tokenOrders.filter(function(tOrd) { return cardTokenOrders.hasOwnProperty(String(tOrd)); });
-                }
-            }
-
-            try {
-                var trSource = (typeof tableRows !== 'undefined' && tableRows) ? tableRows : document.querySelectorAll('#lemma-table tbody tr[data-row-id]');
-                targetCoordinates = isTokenScopedExport
-                    ? collectTokenExportTargets(activeCard, trSource)
-                    : collectRowExportTargets(activeCard, trSource, rows);
-            } catch (err) {
-                window.showToast("Export unavailable: " + (err && err.message ? err.message : String(err)), "error");
-                return;
-            }
-
-            if (!rows.length && !tokenOrders.length && !targetCoordinates.length) {
-                window.showToast("Please select rows to export.", "warning");
-                return;
+            var payload = {row_ids:selection.rows,selected_row_ids:selection.rows,token_orders:selection.orders};
+            if (targets.length) payload.target_coordinates = targets;
+            if (getApiToken()) payload.token = getApiToken();
+            return payload;
+        }
+        function captureMainExport() {
+            var trList = tableRows || document.querySelectorAll('#lemma-table tbody tr[data-row-id]');
+            var card = window.WorkspaceTabs ? window.WorkspaceTabs.getActiveCard() : null;
+            var selection = filterExportScope(exportSelection(trList),card);
+            return exportSelectionPayload(selection,exportSelectionTargets(selection,card,trList));
+        }
+        window.onSendToAnkiClick = function() {
+            if (!workspaceCommandsReady()) return Promise.resolve();
+            if (exportOperation.blocked()) return exportOperation.repeat();
+            if (isServerDisabled()) {
+                window.showToast('Action unavailable: server interaction is disabled','warning');
+                return Promise.resolve();
             }
             if (typeof fetch === 'undefined') {
-                window.showToast("Export unavailable in this environment.", "warning");
-                return;
+                window.showToast('Export unavailable in this environment.','warning');
+                return Promise.resolve();
             }
-            var sZid = getSessionZid();
-            if (!sZid) {
-                window.showToast("Session ZID missing.", "error");
-                return;
-            }
-            var sLang = getSessionLang();
-            if (!sLang) {
-                window.showToast("Session language missing.", "error");
-                return;
-            }
-            var exportBtn = (document.getElementById('kw-btn-export'));
-            setButtonLoading(exportBtn, true, "Exporting...", "Send to Anki");
-
-            window.showToast("Exporting selection...", "info");
-            var tok = getApiToken();
-            var headers = { 'Content-Type': 'application/json' };
-            if (tok) headers['X-API-Token'] = tok;
-            var bodyPayload = {
-                session_zid: sZid,
-                row_ids: rows,
-                selected_row_ids: rows,
-                token_orders: tokenOrders,
-                language: getSessionLang()
-            };
-            if (targetCoordinates.length > 0) {
-                bodyPayload.target_coordinates = targetCoordinates;
-            }
-            if (tok) bodyPayload.token = tok;
-
-            fetch(resolveBackendUrl('/session/export'), {
-                method: 'POST',
-                headers: headers,
-                body: JSON.stringify(bodyPayload)
-            })
-            .then(function(res) {
-                return readJsonResponse(res, 'Export failed');
-            })
-            .then(function(resObj) {
-                setButtonLoading(exportBtn, false, "", "Send to Anki");
-                if (resObj.ok) {
-                    var feedback = exportFeedback(resObj.data.data || resObj.data);
-                    window.showToast(feedback.message, feedback.kind);
-                } else {
-                    window.showToast("Export failed: " + formatErrorWithTrace(resObj, "Server error"), "error");
-                }
-            })
-            .catch(function(err) {
-                setButtonLoading(exportBtn, false, "", "Send to Anki");
-                window.showToast("Export error: " + formatErrorWithTrace(err, "Network error"), "error");
-            });
+            if (window.commitActiveEdit) window.commitActiveEdit();
+            return startExport('/session/export',false);
         };
 
         window.onHandToolClick = function() {
@@ -12261,7 +12158,7 @@
             }
         }
 
-         (['onRewordClick', 'onSendToAnkiClick']).forEach(function(name) {
+         (['onRewordClick']).forEach(function(name) {
             var command = window[name];
             if (typeof command !== 'function') return;
             window[name] = function() {

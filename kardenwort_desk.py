@@ -5986,7 +5986,8 @@ class SqliteStorageAdapter(StorageAdapter):
 
             if detach:
                 show_window = False
-                pid, log_path = run_detached_import(import_path, self.config, self.resolved_paths, zid, trace_id=trace_id)
+                pid, log_path = dispatch_export_import(import_path, self.config, self.resolved_paths,
+                    zid, trace_id, save_to_favorites, detached=True)
                 return {
                     "import_started": True,
                     "show_window": show_window,
@@ -5998,7 +5999,8 @@ class SqliteStorageAdapter(StorageAdapter):
                     "exported_count": len(exported_rows),
                 }
             else:
-                success, output = run_synchronous_import(import_path, self.config, self.resolved_paths, zid=zid, trace_id=trace_id)
+                success, output = dispatch_export_import(import_path, self.config, self.resolved_paths,
+                    zid, trace_id, save_to_favorites, detached=False)
                 if success:
                     return {
                         "import_complete": True,
@@ -6008,7 +6010,7 @@ class SqliteStorageAdapter(StorageAdapter):
                         "exported_count": len(exported_rows),
                     }
                 else:
-                    raise StructuredError(ErrorCode.DESK_FAILED, "Anki import failed synchronously", {"details": output})
+                    raise export_import_failure(save_to_favorites, 'failed')
         else:
             if save_to_favorites:
                 show_window = False
@@ -16035,6 +16037,7 @@ def render_declarative_web_shell(
         "features/reword.js",
         "features/update.js",
         "features/retext.js",
+        "features/export.js",
         "app.js",
     ):
         tag_to_replace = f'<script src="/js/{script_rel}"></script>'
@@ -16419,6 +16422,7 @@ def _render_lookup_html_impl(text, language, target_lang, config, resolved_paths
         "features/reword.js",
         "features/update.js",
         "features/retext.js",
+        "features/export.js",
         "app.js",
     ):
         p_script = web_dir / "js" / script_rel
@@ -17274,6 +17278,22 @@ def cmd_export(args):
         sys.exit(1)
 
 
+def export_import_failure(favorites_saved, import_state):
+    return StructuredError(ErrorCode.DESK_FAILED, 'Export prepared; Anki import did not complete normally',
+        details=dict(export_effects=dict(prepared=True, favorites_saved=bool(favorites_saved),
+                                        import_state=import_state)))
+
+
+def dispatch_export_import(path, config, paths, zid, trace_id, favorites_saved, *, detached):
+    """Keep prepared-file evidence when an unmanaged importer loses acknowledgement."""
+    try:
+        if detached:
+            return run_detached_import(path, config, paths, zid, trace_id=trace_id)
+        return run_synchronous_import(path, config, paths, zid=zid, trace_id=trace_id)
+    except Exception as exc:
+        raise export_import_failure(favorites_saved, 'unknown') from exc
+
+
 def execute_export(tsv_path, actual_export_rows, config, resolved_paths, results_dir, zid, lang, is_from_ui, data_rows, headers, comments, save_to_favorites_override=None, send_to_anki_override=None, trace_id=None):
     if not actual_export_rows:
         logger.warning("No rows to export based on selection mode.")
@@ -17388,7 +17408,8 @@ def execute_export(tsv_path, actual_export_rows, config, resolved_paths, results
             show_window = config.getboolean(SEC_SETTINGS, 'show_import_window', fallback=False)
             if detach:
                 show_window = False
-                pid, log_path = run_detached_import(import_path, config, resolved_paths, zid, trace_id=trace_id)
+                pid, log_path = dispatch_export_import(import_path, config, resolved_paths,
+                    zid, trace_id, save_to_favorites, detached=True)
                 response: ExportImportStartedPayload = {
                     "import_started": True,
                     "show_window": show_window,
@@ -17403,7 +17424,8 @@ def execute_export(tsv_path, actual_export_rows, config, resolved_paths, results
                     emit_payload(response)
                 return response
             else:
-                success, output = run_synchronous_import(import_path, config, resolved_paths, zid=zid, trace_id=trace_id)
+                success, output = dispatch_export_import(import_path, config, resolved_paths,
+                    zid, trace_id, save_to_favorites, detached=False)
                 if success:
                     import_complete_payload: ExportImportCompletePayload = {
                         "import_complete": True,
@@ -17417,10 +17439,11 @@ def execute_export(tsv_path, actual_export_rows, config, resolved_paths, results
                     return import_complete_payload
                 else:
                     if is_from_ui:
-                        print_structured_error("DESK_FAILED", "Anki import failed synchronously", {"details": output})
+                        failure = export_import_failure(save_to_favorites, 'failed')
+                        print_structured_error(failure.error_code, failure.message, failure.details)
                         sys.exit(1)
                     else:
-                        raise StructuredError(ErrorCode.DESK_FAILED, "Anki import failed synchronously", {"details": output})
+                        raise export_import_failure(save_to_favorites, 'failed')
 
         else:
             if save_to_favorites:
@@ -17447,18 +17470,17 @@ def execute_export(tsv_path, actual_export_rows, config, resolved_paths, results
                 return success_payload
     except SystemExit:
         raise
+    except StructuredError as error:
+        if is_from_ui:
+            print_structured_error(error.error_code, error.message, error.details)
+            sys.exit(1)
+        raise
     except Exception as e:
         if is_from_ui:
             print_structured_error("DESK_FAILED", f"Failed to execute export: {e}")
             sys.exit(1)
         else:
             raise StructuredError(ErrorCode.DESK_FAILED, f"Failed to execute export: {e}")
-    except Exception as e:
-        if is_from_ui:
-            print_structured_error("DESK_FAILED", f"Failed to save exported favorites: {e}")
-            sys.exit(1)
-        else:
-            logger.error(f"Failed to save exported favorites: {e}")
 
 def execute_selected_pipeline(args, force_send_to_anki: bool):
     logger.info(f"Selected pipeline invoked (force_send_to_anki={force_send_to_anki})")
