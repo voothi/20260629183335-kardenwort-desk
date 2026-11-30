@@ -1,6 +1,7 @@
 from kardenwort_state_runtime import (OperationConfiguration, operation_preferences,
                                       operation_configuration, preference_operation)
 import kardenwort_progressive_completion as progressive
+import copy
 import math
 import sys
 from collections import deque
@@ -3705,7 +3706,7 @@ class SessionArbiter:
             )
 
         raw_selection = res.get("shared_selection")
-        selection = dict(raw_selection) if isinstance(raw_selection, dict) else None
+        selection = copy.deepcopy(raw_selection) if isinstance(raw_selection, dict) else None
         # Broadcast state mutation event to all connected SSE clients only after commit
         with committed_delivery(session_zid, res['fingerprint']):
             self.emit_event(session_zid, {

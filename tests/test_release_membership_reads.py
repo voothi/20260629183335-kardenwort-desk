@@ -23,6 +23,23 @@ def test_legacy_overview_optional_host_returns_false(page, tmp_path, optional_ho
     assert page.evaluate('() => {' + host + '; return isLegacyOverviewContext();}') is False
 
 
+def _occ(sentence_index: int, token_order: int, lemma: str, *, pos: str = '', selected: bool = False):
+    return {
+        'sentence_index': sentence_index,
+        'token_order': token_order,
+        'lemma': lemma,
+        'pos': pos,
+        'selected': selected,
+    }
+
+
+def _expected_membership(occurrences, overview_selections=None):
+    return {
+        'occurrences': {f"{occ['sentence_index']}:{occ['token_order']}": occ for occ in occurrences},
+        'overview_selections': dict(overview_selections or {}),
+    }
+
+
 @pytest.mark.parametrize('backend', ['sqlite', 'tsv'])
 @pytest.mark.parametrize('delivery,diskless', [('controller', False), ('desktop_file', False),
                                             ('mixed', False), ('mixed', True)])
@@ -38,7 +55,14 @@ def test_cold_membership_read_preserves_delivery_policy_and_files(running_contro
     del server.arbiter.storage_adapter
     response_status, response = post(url, '/internal/selection', dict(session_zid=ZID, client_id='cold-policy'))
     assert response_status == 200, response
-    assert data(response) == dict(ok=True, shared_selection={'haus': True, 'baum': False}, events=[])
+    assert data(response) == dict(
+        ok=True,
+        shared_selection=_expected_membership([
+            _occ(1, 0, 'haus', selected=True),
+            _occ(2, 1, 'baum', selected=False),
+        ]),
+        events=[],
+    )
     assert delivery_sinks(server.config) == expected
     assert snapshot(tmp_path) == before
 
@@ -73,7 +97,10 @@ def test_cold_sqlite_read_skips_migrations_and_legacy_data_sanitization(running_
     before = snapshot(tmp_path)
     status, response = post(url, '/internal/selection', dict(session_zid=ZID))
     assert status == 200, response
-    assert data(response)['shared_selection'] == {'haus': True, 'baum': False}
+    assert data(response)['shared_selection'] == _expected_membership([
+        _occ(1, 0, 'haus', selected=True),
+        _occ(2, 1, 'baum', selected=False),
+    ])
     assert snapshot(tmp_path) == before
 
 
@@ -93,11 +120,18 @@ def test_membership_normalizes_lemmas_and_selection_without_changing_occurrences
     before = snapshot(tmp_path)
     status, response = post(url, '/internal/selection', dict(session_zid=ZID))
     assert status == 200, response
-    assert data(response)['shared_selection'] == {'haus': True, 'baum': False}
+    assert data(response)['shared_selection'] == _expected_membership([
+        _occ(1, 10, 'haus', selected=True),
+        _occ(2, 11, 'haus', selected=False),
+        _occ(2, 12, 'baum', selected=False),
+    ])
     assert snapshot(tmp_path) == before
     other_status, other = post(url, '/internal/selection', dict(session_zid=OTHER_ZID))
     assert other_status == 200
-    assert data(other)['shared_selection'] == {'haus': False, 'baum': False}
+    assert data(other)['shared_selection'] == _expected_membership([
+        _occ(1, 0, 'haus', selected=False),
+        _occ(2, 1, 'baum', selected=False),
+    ])
     import kardenwort_reword as reword
     restored = adapter.restore_session(ZID)
     columns, restored_rows = reword.restored_manifest_rows(restored)
@@ -120,7 +154,11 @@ def test_tsv_membership_uses_configured_roles_and_results_directory(running_cont
     before = snapshot(tmp_path)
     status, response = post(url, '/internal/selection', dict(session_zid=ZID))
     assert status == 200, response
-    assert data(response)['shared_selection'] == {'haus': True, 'baum': False}
+    assert data(response)['shared_selection'] == _expected_membership([
+        _occ(1, 0, 'haus', selected=True),
+        _occ(1, 1, 'baum', selected=False),
+        _occ(1, 2, 'haus', selected=False),
+    ])
     assert snapshot(tmp_path) == before
 
 
@@ -135,9 +173,9 @@ def test_invalid_tsv_records_fail_explicitly_without_fabricated_membership(runni
     before = snapshot(tmp_path)
     status, response = post(url, '/internal/selection', dict(session_zid=ZID))
     if malformed == 'missing-selection':
-        # Spec 20261122213500 Decision 1: optional TSV selection column absence returns {} without mutation.
+        # Spec 20261122213500 Decision 1: optional TSV selection column absence returns empty slots without mutation.
         assert status == 200, response
-        assert data(response)['shared_selection'] == {}
+        assert data(response)['shared_selection'] == _expected_membership([])
         assert snapshot(tmp_path) == before
         return
     assert status == 500, response
@@ -184,7 +222,11 @@ def test_cold_read_observes_committed_wal_and_rejects_sql_mutations(running_cont
         del server.arbiter.storage_adapter
         status, response = post(url, '/internal/selection', dict(session_zid=ZID))
         assert status == 200, response
-        assert data(response)['shared_selection'] == {'haus': True, 'baum': False}
+        expected_sel = _expected_membership([
+            _occ(1, 0, 'haus', selected=True),
+            _occ(2, 1, 'baum', selected=False),
+        ])
+        assert data(response)['shared_selection'] == expected_sel
         after = snapshot(tmp_path)
         # SQLite changes the existing SHM reader bookkeeping with a live WAL.
         # Require identical data/WAL bytes and paths, and unchanged SHM size.
@@ -196,7 +238,7 @@ def test_cold_read_observes_committed_wal_and_rejects_sql_mutations(running_cont
         with readonly.db.get_connection(read_only=True) as conn:
             with pytest.raises(sqlite3.OperationalError, match='readonly'):
                 conn.execute('UPDATE words SET selected = 0 WHERE session_zid = ?', (ZID,))
-        assert readonly.get_shared_selection(ZID) == {'haus': True, 'baum': False}
+        assert readonly.get_shared_selection(ZID) == expected_sel
     finally:
         writer.close()
 
@@ -247,3 +289,67 @@ def test_invalid_request_shapes_fail_before_storage_mutation(running_controller,
     assert status == 400, response
     assert response['error_code'] == 'INVALID_PAYLOAD'
     assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize('backend', ['sqlite', 'tsv'])
+def test_sqlite_and_tsv_occurrence_isolation_parity_for_repeated_lemma_and_pos(running_controller, backend):
+    url, server, _ = running_controller
+    adapter = use_backend(server, backend)
+    headers = ['TokenOrder', 'Quotation', 'WordSource', 'WordSourcePOS', 'WordDestination',
+               'SentenceSourceIndex', 'SentenceSource', 'DeskSelected']
+    rows = [
+        ['0', 'Run', 'run', 'verb', 'run-v', '1', 'Run fast.', '0'],
+        ['0', 'run', 'run', 'noun', 'run-n', '2', 'A long run.', '0'],
+    ]
+    path = Path(server.resolved_paths['results_dir']) / (ZID + '-parity.en.tsv')
+    adapter.save_session(
+        session_zid=ZID,
+        slug='parity',
+        source_language='en',
+        target_language='ru',
+        text_mode='multi',
+        source_raw_text='Run fast.\nA long run.',
+        headers=headers,
+        data_rows=rows,
+        working_tsv_path=path,
+    )
+    save_status, save_res = post(
+        url,
+        '/session/save',
+        dict(
+            session_zid=ZID,
+            language='en',
+            deltas=[dict(row_id=0, sentence_idx=1, token_order=0, column='DeskSelected', value='1')],
+        ),
+    )
+    assert save_status == 200, save_res
+    expected = _expected_membership([
+        _occ(1, 0, 'run', pos='verb', selected=True),
+        _occ(2, 0, 'run', pos='noun', selected=False),
+    ])
+    assert data(save_res)['shared_selection'] == expected
+    read_status, read_res = post(url, '/internal/selection', dict(session_zid=ZID))
+    assert read_status == 200, read_res
+    assert data(read_res)['shared_selection'] == expected
+
+
+def test_sqlite_overview_selections_stay_disjoint_in_shared_selection(running_controller):
+    url, server, _ = running_controller
+    adapter = use_backend(server, 'sqlite')
+    seed_session(server, adapter, selected=False)
+    save_status, save_res = post(
+        url,
+        '/session/save',
+        dict(
+            session_zid=ZID,
+            language='de',
+            deltas=[dict(row_id=0, sentence_idx=0, token_order=0, column='DeskSelected', value='1')],
+        ),
+    )
+    assert save_status == 200, save_res
+    expected = _expected_membership(
+        [_occ(1, 0, 'haus', selected=False), _occ(2, 1, 'baum', selected=False)],
+        overview_selections={'1:0': {'sentence_index': 1, 'token_order': 0, 'selected': True}},
+    )
+    assert data(save_res)['shared_selection'] == expected
+    assert adapter.get_shared_selection(ZID) == expected

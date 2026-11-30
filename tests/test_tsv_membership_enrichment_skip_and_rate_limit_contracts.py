@@ -145,7 +145,7 @@ def test_tsv_missing_default_selected_column_returns_empty_membership_without_mo
     neighbor_hash = _sha256(neighbor)
     mapping_hash = _sha256(mapping_file)
 
-    assert adapter.get_shared_selection(TSV_ZID) == {}
+    assert adapter.get_shared_selection(TSV_ZID) == {"occurrences": {}, "overview_selections": {}}
     assert _sha256(target) == target_hash
     assert _sha256(neighbor) == neighbor_hash
     assert _sha256(mapping_file) == mapping_hash
@@ -174,7 +174,7 @@ def test_tsv_missing_default_selected_column_returns_empty_membership_without_mo
             assert status == 200, body
             assert body.get("ok") is True or body.get("status") == "success"
             selection_map = body.get("shared_selection") if "shared_selection" in body else body.get("data", {}).get("shared_selection")
-            assert selection_map == {}, body
+            assert selection_map == {"occurrences": {}, "overview_selections": {}}, body
             assert _sha256(http_tsv) == http_tsv_hash
             assert _sha256(http_neighbor) == http_neighbor_hash
 
@@ -197,7 +197,7 @@ def test_tsv_missing_custom_selected_column_returns_empty_membership_and_keeps_b
     before_hash = _sha256(target)
 
     # Configured selected role is CustomPick (absent); unrelated DeskSelected must not be misread.
-    assert adapter.get_shared_selection(TSV_ZID) == {}
+    assert adapter.get_shared_selection(TSV_ZID) == {"occurrences": {}, "overview_selections": {}}
     assert _sha256(target) == before_hash
 
 
@@ -221,7 +221,13 @@ def test_tsv_custom_selected_column_projects_real_selection_and_selection_column
 
     pair = adapter._selection_columns(["TokenOrder", "WordSource", "WordDestination", "CustomPick"])
     assert pair == (1, 3)
-    assert adapter.get_shared_selection(TSV_ZID) == {"haus": True, "baum": False}
+    assert adapter.get_shared_selection(TSV_ZID) == {
+        "occurrences": {
+            "1:0": {"sentence_index": 1, "token_order": 0, "lemma": "haus", "pos": "", "selected": True},
+            "1:1": {"sentence_index": 1, "token_order": 1, "lemma": "baum", "pos": "", "selected": False},
+        },
+        "overview_selections": {},
+    }
     assert _sha256(target) == before_hash
 
 
@@ -233,7 +239,7 @@ def test_tsv_empty_rows_returns_empty_membership(tmp_path, include_selected):
     header = "TokenOrder\tWordSource\tWordDestination" + ("\tDeskSelected" if include_selected else "")
     target.write_text(header + "\n", encoding="utf-8")
 
-    assert adapter.get_shared_selection(TSV_ZID) == {}
+    assert adapter.get_shared_selection(TSV_ZID) == {"occurrences": {}, "overview_selections": {}}
 
 
 def test_tsv_missing_and_corrupt_session_membership_fails_explicitly(tmp_path):

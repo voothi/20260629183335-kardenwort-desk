@@ -3104,14 +3104,13 @@ def is_selected_column(column, mapping=None, *, selected_column: Optional[str] =
     return col_norm in (configured, "deskselected", "selected")
 
 
-def build_committed_shared_selection(words) -> Dict[str, bool]:
-    """Project committed normalized-lemma selection membership with a null-lemma guard."""
-    membership: Dict[str, bool] = {}
-    for word in words:
-        lemma_key = (word.get("lemma") or "").strip().lower()
-        if lemma_key:
-            membership[lemma_key] = membership.get(lemma_key, False) or bool(word.get("selected"))
-    return membership
+def build_committed_shared_selection(words, overview_selections=()) -> Dict[str, Any]:
+    """Project committed occurrence-keyed selection membership with a null-lemma guard."""
+    return project_shared_selection(
+        words,
+        overview_selections=overview_selections,
+        allow_blank_lemma=True,
+    )
 
 # Setup structured logging
 class JSONFormatter(logging.Formatter):
@@ -3341,13 +3340,135 @@ def selection_is_selected(value):
     return str(value).strip().lower() in ('1', 'true')
 
 
-def project_shared_selection(records):
-    """Project selected lemma membership without changing occurrence records."""
-    membership = {}
-    for lemma, selected in records:
-        lemma = normalize_selection_lemma(lemma)
-        membership[lemma] = membership.get(lemma, False) or selection_is_selected(selected)
-    return membership
+def _normalize_selection_pos(pos: Any) -> str:
+    return str(pos).strip().lower() if pos is not None else ""
+
+
+def _occurrence_selection_key(sentence_index: int, token_order: int) -> str:
+    return f"{int(sentence_index)}:{int(token_order)}"
+
+
+def _normalize_overview_selection_slots(overview_selections) -> Dict[str, Dict[str, Any]]:
+    coords: Set[Tuple[int, int]] = set()
+    for item in overview_selections or ():
+        if isinstance(item, dict):
+            if "selected" in item and not selection_is_selected(item.get("selected")):
+                continue
+            s_raw = item.get("sentence_index")
+            if s_raw is None:
+                s_raw = item.get("sentence_idx")
+            t_raw = item.get("token_order")
+            coords.add((int(s_raw if s_raw is not None else 1), int(t_raw if t_raw is not None else 0)))
+        elif isinstance(item, (tuple, list)) and len(item) >= 2:
+            coords.add((int(item[0]), int(item[1])))
+        else:
+            coords.add((1, int(item)))
+    slots: Dict[str, Dict[str, Any]] = {}
+    for s_idx, t_ord in sorted(coords):
+        slots[_occurrence_selection_key(s_idx, t_ord)] = {
+            "sentence_index": s_idx,
+            "token_order": t_ord,
+            "selected": True,
+        }
+    return slots
+
+
+def project_shared_selection(records, overview_selections=(), *, allow_blank_lemma: bool = False) -> Dict[str, Any]:
+    """Project exact occurrence-keyed selection membership plus disjoint overview slots."""
+    parsed: List[Tuple[int, int, str, str, bool]] = []
+    for record in records:
+        if isinstance(record, (tuple, list)):
+            if len(record) == 5:
+                raw_sent, raw_tok, raw_lemma, raw_pos, raw_selected = record
+            elif len(record) == 2:
+                raw_lemma, raw_selected = record
+                raw_sent, raw_tok, raw_pos = 1, 0, ""
+            else:
+                raise ValueError(f"Unsupported shared selection record tuple length: {len(record)}")
+        else:
+            keys = record.keys() if hasattr(record, "keys") else ()
+            raw_sent = record["sentence_index"] if "sentence_index" in keys else (
+                record["sentence_idx"] if "sentence_idx" in keys else None
+            )
+            if raw_sent is None and isinstance(record, dict):
+                raw_sent = record.get("sentence_index", record.get("sentence_idx"))
+            raw_tok = record["token_order"] if ("token_order" in keys or isinstance(record, dict)) and (
+                isinstance(record, dict) and "token_order" in record or not isinstance(record, dict)
+            ) else 0
+            raw_lemma = record["lemma"] if (isinstance(record, dict) or "lemma" in keys) else ""
+            raw_pos = (record.get("pos", "") if isinstance(record, dict) else (record["pos"] if "pos" in keys else ""))
+            raw_selected = record["selected"]
+
+        s_idx = int(raw_sent) if (raw_sent is not None and str(raw_sent).strip() != "") else 1
+        t_ord = int(raw_tok) if (raw_tok is not None and str(raw_tok).strip() != "") else 0
+        if not isinstance(raw_lemma, str) or not raw_lemma.strip():
+            if allow_blank_lemma:
+                continue
+            normalize_selection_lemma(raw_lemma)
+        lemma_norm = normalize_selection_lemma(raw_lemma)
+        pos_norm = _normalize_selection_pos(raw_pos)
+        selected_bool = selection_is_selected(raw_selected)
+        parsed.append((s_idx, t_ord, lemma_norm, pos_norm, selected_bool))
+
+    parsed.sort(key=lambda item: (item[0], item[1]))
+    occurrences: Dict[str, Dict[str, Any]] = {}
+    for s_idx, t_ord, lemma_norm, pos_norm, selected_bool in parsed:
+        key = _occurrence_selection_key(s_idx, t_ord)
+        occurrences[key] = {
+            "sentence_index": s_idx,
+            "token_order": t_ord,
+            "lemma": lemma_norm,
+            "pos": pos_norm,
+            "selected": selected_bool,
+        }
+
+    return {
+        "occurrences": occurrences,
+        "overview_selections": _normalize_overview_selection_slots(overview_selections),
+    }
+
+
+def _project_tsv_shared_selection(headers: List[str], rows: List[List[str]], mapping=None) -> Dict[str, Any]:
+    """Project canonical occurrence-keyed selection membership from TSV headers and rows."""
+    selected_name = resolve_selected_column(mapping)
+    if selected_name not in headers:
+        return {"occurrences": {}, "overview_selections": {}}
+    roles = get_role_fields(mapping, headers)
+    lemma_name = roles.get("lemma")
+    if lemma_name not in headers:
+        raise ValueError("TSV is missing required lemma column")
+    lemma_col = headers.index(lemma_name)
+    selected_col = headers.index(selected_name)
+    required_width = max(lemma_col, selected_col) + 1
+    if any(len(row) < required_width for row in rows):
+        raise IndexError("TSV row truncated before required selection columns")
+
+    sentence_col = -1
+    for cand in (roles.get("sentence_index"), "SentenceSourceIndex", "SentenceIndex", "sentence_index", "sentence_idx"):
+        if cand and cand in headers:
+            sentence_col = headers.index(cand)
+            break
+    token_col = -1
+    for cand in ("TokenOrder", "token_order"):
+        if cand in headers:
+            token_col = headers.index(cand)
+            break
+    pos_col = -1
+    for cand in (roles.get("pos"), "WordSourcePOS", "pos"):
+        if cand and cand in headers:
+            pos_col = headers.index(cand)
+            break
+
+    records = []
+    for row_idx, row in enumerate(rows):
+        s_raw = row[sentence_col] if (sentence_col != -1 and len(row) > sentence_col) else ""
+        t_raw = row[token_col] if (token_col != -1 and len(row) > token_col) else ""
+        pos_raw = row[pos_col] if (pos_col != -1 and len(row) > pos_col) else ""
+        s_idx = int(str(s_raw).strip()) if str(s_raw).strip() else 1
+        t_ord = int(str(t_raw).strip()) if str(t_raw).strip() else row_idx
+        records.append((s_idx, t_ord, row[lemma_col], pos_raw, row[selected_col]))
+
+    return project_shared_selection(records, overview_selections=(), allow_blank_lemma=False)
 
 
 class StorageAdapter:
@@ -3357,7 +3478,7 @@ class StorageAdapter:
     """
     backend_name: str = "base"
 
-    def get_shared_selection(self, session_zid: str, zid: Optional[str] = None) -> Dict[str, bool]:
+    def get_shared_selection(self, session_zid: str, zid: Optional[str] = None) -> Dict[str, Any]:
         if not isinstance(session_zid, str) or not re.fullmatch(r'[0-9]{14}', session_zid) or session_zid == '00000000000000':
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Selection query requires a valid session ZID')
         try:
@@ -3457,6 +3578,9 @@ class StorageAdapter:
         token_order: int,
         selected: Union[int, bool, str],
         zid: Optional[str] = None,
+        *,
+        target_sentence_idx: Optional[int] = None,
+        overview: bool = False,
     ) -> bool:
         return False
 
@@ -3538,15 +3662,10 @@ class TsvStorageAdapter(StorageAdapter):
         headers = session.get('headers')
         if not headers:
             raise ValueError('TSV session is missing headers')
-        selected_name = self._configured_selected_column()
-        if selected_name not in headers:
-            return {}
-        lemma_column, selected_column = self._selection_columns(headers)
-        required_width = max(lemma_column, selected_column) + 1
+        mapping_path = self.resolved_paths.get('anki_mapping_file')
+        mapping = load_anki_mapping(mapping_path) if mapping_path else None
         rows = session.get('data_rows') or []
-        if any(len(row) < required_width for row in rows):
-            raise IndexError('TSV row truncated before required selection columns')
-        return project_shared_selection((row[lemma_column], row[selected_column]) for row in rows)
+        return _project_tsv_shared_selection(headers, rows, mapping)
 
     def _selection_columns(self, headers):
         mapping_path = self.resolved_paths.get('anki_mapping_file')
@@ -3798,8 +3917,17 @@ class SqliteStorageAdapter(StorageAdapter):
             session = conn.execute('SELECT 1 FROM sessions WHERE zid = ? AND deleted_at IS NULL', (session_zid,)).fetchone()
             if session is None:
                 raise StructuredError(ErrorCode.NOT_FOUND, 'Session selection membership is unavailable')
-            words = conn.execute('SELECT lemma, selected FROM words WHERE session_zid = ?', (session_zid,)).fetchall()
-            return project_shared_selection(words)
+            words = conn.execute(
+                'SELECT sentence_index, token_order, lemma, pos, selected FROM words '
+                'WHERE session_zid = ? ORDER BY sentence_index, token_order',
+                (session_zid,),
+            ).fetchall()
+            overview_coords = self.get_overview_selection_coords(session_zid, zid=zid, _connection=conn)
+            return project_shared_selection(
+                words,
+                overview_selections=overview_coords,
+                allow_blank_lemma=True,
+            )
 
     @staticmethod
     def _cell_text(row: List[str], col_idx: Optional[int]) -> str:
@@ -5483,34 +5611,74 @@ class SqliteStorageAdapter(StorageAdapter):
         selected: Union[int, bool, str],
         zid: Optional[str] = None,
         _connection=None,
+        *,
+        target_sentence_idx: Optional[int] = None,
+        overview: bool = False,
     ) -> bool:
-        """Apply normalized-lemma membership to this reading session atomically."""
+        """Apply strict occurrence-isolated selection update to either overview_selections or words."""
         selected_value = int(selection_is_selected(selected))
+        token_order_int = int(token_order)
+        s_idx_int = int(sentence_idx) if sentence_idx is not None else None
+        is_overview = bool(overview) or (s_idx_int == 0)
         with (contextlib.nullcontext(_connection) if _connection is not None else self.db.get_connection(zid=zid)) as conn:
-            words = conn.execute("SELECT sentence_index, token_order, lemma FROM words WHERE session_zid = ? ORDER BY sentence_index, token_order",
-                                 (session_zid,)).fetchall()
-            target = self._selection_target(words, sentence_idx, token_order)
-            if target is None:
-                return False
-            lemma = normalize_selection_lemma(target['lemma'])
-            matching = [word for word in words if (word['lemma'] or '').strip().lower() == lemma]
-            conn.executemany("UPDATE words SET selected = ? WHERE session_zid = ? AND sentence_index = ? AND token_order = ?",
-                             [(selected_value, session_zid, word['sentence_index'], word['token_order']) for word in matching])
-            conn.executemany(
-                "INSERT INTO overview_selections(session_zid, sentence_index, token_order, selected) VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(session_zid, sentence_index, token_order) DO UPDATE SET selected = excluded.selected",
-                [(session_zid, word['sentence_index'], word['token_order'], selected_value) for word in matching],
-            )
-        return True
+            if is_overview:
+                if target_sentence_idx is not None:
+                    eff_s = int(target_sentence_idx)
+                    if eff_s < 1:
+                        return False
+                    target = conn.execute(
+                        "SELECT sentence_index, token_order FROM words "
+                        "WHERE session_zid = ? AND sentence_index = ? AND token_order = ? LIMIT 1",
+                        (session_zid, eff_s, token_order_int),
+                    ).fetchone()
+                elif overview and s_idx_int is not None and s_idx_int >= 1:
+                    target = conn.execute(
+                        "SELECT sentence_index, token_order FROM words "
+                        "WHERE session_zid = ? AND sentence_index = ? AND token_order = ? LIMIT 1",
+                        (session_zid, s_idx_int, token_order_int),
+                    ).fetchone()
+                else:
+                    target = conn.execute(
+                        "SELECT sentence_index, token_order FROM words "
+                        "WHERE session_zid = ? AND token_order = ? ORDER BY sentence_index, token_order LIMIT 1",
+                        (session_zid, token_order_int),
+                    ).fetchone()
+                if target is None:
+                    return False
+                conn.execute(
+                    "INSERT INTO overview_selections(session_zid, sentence_index, token_order, selected) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(session_zid, sentence_index, token_order) DO UPDATE SET selected = excluded.selected",
+                    (session_zid, int(target["sentence_index"]), int(target["token_order"]), selected_value),
+                )
+                return True
 
-    @staticmethod
-    def _selection_target(words, sentence_idx, token_order):
-        for word in words:
-            if word['token_order'] != int(token_order):
-                continue
-            if sentence_idx is None or int(sentence_idx) == 0 or word['sentence_index'] == int(sentence_idx):
-                return word
-        return None
+            if s_idx_int is not None:
+                if s_idx_int < 1:
+                    return False
+                cursor = conn.execute(
+                    "UPDATE words SET selected = ? WHERE session_zid = ? AND sentence_index = ? AND token_order = ?",
+                    (selected_value, session_zid, s_idx_int, token_order_int),
+                )
+                return cursor.rowcount > 0
+
+            matches = conn.execute(
+                "SELECT sentence_index, token_order FROM words "
+                "WHERE session_zid = ? AND token_order = ? ORDER BY sentence_index, token_order",
+                (session_zid, token_order_int),
+            ).fetchall()
+            if not matches:
+                return False
+            if len(matches) > 1:
+                raise StructuredError(
+                    ErrorCode.INVALID_PAYLOAD,
+                    f"Ambiguous selection target for token_order={token_order_int} across multiple sentences; "
+                    "explicit sentence_idx is required",
+                )
+            cursor = conn.execute(
+                "UPDATE words SET selected = ? WHERE session_zid = ? AND sentence_index = ? AND token_order = ?",
+                (selected_value, session_zid, int(matches[0]["sentence_index"]), int(matches[0]["token_order"])),
+            )
+            return cursor.rowcount > 0
 
     def get_overview_selections(
         self,
@@ -5532,11 +5700,12 @@ class SqliteStorageAdapter(StorageAdapter):
         self,
         session_zid: str,
         zid: Optional[str] = None,
+        _connection=None,
     ) -> Set[Tuple[int, int]]:
         """
         Retrieves composite (sentence_index, token_order) coordinates selected in overview_selections.
         """
-        with self.db.get_connection(read_only=True, zid=zid) as conn:
+        with (contextlib.nullcontext(_connection) if _connection is not None else self.db.get_connection(read_only=True, zid=zid)) as conn:
             cursor = conn.cursor()
             raw_coords = [
                 (int(row[0]), int(row[1]))
@@ -6527,9 +6696,8 @@ def _overview_row_is_selected(
     is_container: bool,
     col_index: int = -1,
 ) -> str:
-    has_highlighted = _overview_row_has_highlighted(overview_data_rows, matched_ids, col_highlighted)
     if not is_container:
-        return "1" if has_highlighted else "0"
+        return "1" if _overview_row_has_highlighted(overview_data_rows, matched_ids, col_highlighted) else "0"
     if any(isinstance(item, tuple) for item in saved_overview_selections):
         matched_coords = _overview_row_coords(
             overview_data_rows, matched_ids, ov_token_order, col_token_order, col_index=col_index
@@ -6540,9 +6708,7 @@ def _overview_row_is_selected(
             overview_data_rows, matched_ids, ov_token_order, col_token_order
         )
         matched = bool(matched_orders & saved_overview_selections)
-    if matched and (col_highlighted == -1 or has_highlighted):
-        return "1"
-    return "0"
+    return "1" if matched else "0"
 
 
 def _clean_exact_surface(item: str, apo_set: Set[str]) -> str:
@@ -14528,8 +14694,31 @@ html, body {{
                         if (ow_lem and ow_lem in sub_words) or any(f in sub_words for f in forms):
                             recovered_w = dict(ow)
                             recovered_w["sentence_idx"] = str(sent_i)
+                            recovered_w["selected"] = "0"
+                            base_cls = " ".join(
+                                cls for cls in str(recovered_w.get("highlight_class") or "highlight-orange").split()
+                                if cls not in ("selected", "kw-row-selected")
+                            ) or "highlight-orange"
+                            recovered_w["highlight_class"] = base_cls
+                            tok_str = str(recovered_w.get("token_order", "")).strip()
+                            recovered_targets = [{"sentence_idx": sent_i, "token_order": int(tok_str)}] if tok_str.isdigit() else []
+                            recovered_w["occurrence_targets"] = recovered_targets
                             if recovered_w.get("row_html"):
-                                recovered_w["row_html"] = re.sub(r'data-sentence-idx="[^"]*"', f'data-sentence-idx="{sent_i}"', recovered_w["row_html"])
+                                row_html_rec = recovered_w["row_html"]
+                                row_html_rec = re.sub(r'data-sentence-idx="[^"]*"', f'data-sentence-idx="{sent_i}"', row_html_rec)
+                                row_html_rec = re.sub(r'data-selected="[^"]*"', 'data-selected="0"', row_html_rec)
+                                row_html_rec = re.sub(
+                                    r'data-occurrence-targets="[^"]*"',
+                                    f'data-occurrence-targets="{html.escape(json.dumps(recovered_targets), quote=True)}"',
+                                    row_html_rec,
+                                )
+                                row_html_rec = re.sub(
+                                    r'(<tr\b[^>]*\bclass=")([^"]*)(")',
+                                    lambda m: m.group(1) + (" ".join(c for c in m.group(2).split() if c not in ("selected", "kw-row-selected")) or "highlight-orange") + m.group(3),
+                                    row_html_rec,
+                                    count=1,
+                                )
+                                recovered_w["row_html"] = row_html_rec
                             sent_words.append(recovered_w)
 
             committed_record = committed_sentence_record(db_sents or [], sent_i)
@@ -20309,8 +20498,16 @@ def core_edit_save(
                             deleted_rows.append(dict(column=col_name, sentence_idx=sentence_idx,
                                                      token_order=token_order, value=val, restore=records))
                     elif is_selection:
-                        if not storage_adapter.update_word_selection(session_zid, sentence_idx, token_order, val,
-                                                                     zid=zid, _connection=conn):
+                        if not storage_adapter.update_word_selection(
+                            session_zid,
+                            sentence_idx,
+                            token_order,
+                            val,
+                            zid=zid,
+                            _connection=conn,
+                            target_sentence_idx=delta.get("target_sentence_idx"),
+                            overview=bool(delta.get("overview")),
+                        ):
                             raise StructuredError(ErrorCode.NOT_FOUND, "Selection occurrence not found")
                     else:
                         if col_name.strip().lower() in ("gender", "wordsourcegender"):
@@ -20323,8 +20520,12 @@ def core_edit_save(
                 updated_restored = storage_adapter.restore_session(session_zid, connection=conn)
                 new_fingerprint = canonical_sqlite_fingerprint(updated_restored)
                 if has_selection_mutation:
-                    committed_shared_selection = tuple(
-                        sorted(build_committed_shared_selection(updated_restored.get("words", [])).items())
+                    overview_coords = storage_adapter.get_overview_selection_coords(
+                        session_zid, zid=zid, _connection=conn
+                    )
+                    committed_shared_selection = build_committed_shared_selection(
+                        updated_restored.get("words", []),
+                        overview_selections=overview_coords,
                     )
                 if snapshot_out is not None:
                     manifest_headers, manifest_rows = reword.restored_manifest_rows(updated_restored)
@@ -20339,7 +20540,7 @@ def core_edit_save(
                     "zid": zid,
                 }
                 if committed_shared_selection is not None:
-                    result["shared_selection"] = dict(committed_shared_selection)
+                    result["shared_selection"] = committed_shared_selection
                 if receipt is not None:
                     receipt.store(conn, result)
 
@@ -20398,6 +20599,7 @@ def core_edit_save(
         to_header_idx = headers.index("TokenOrder") if "TokenOrder" in headers else (headers.index("token_order") if "token_order" in headers else -1)
 
         deleted_rows = []
+        has_selection_mutation = False
         for delta in deltas:
             row_id = delta.get("row_id")
             token_order = delta.get("token_order")
@@ -20425,6 +20627,9 @@ def core_edit_save(
 
             if col_name not in headers:
                 raise StructuredError(ErrorCode.DESK_FAILED, f"Column '{col_name}' not found in TSV headers.")
+
+            if is_selected_column(col_name, selected_column=selected_col_name):
+                has_selection_mutation = True
 
             col_idx = headers.index(col_name)
 
@@ -20461,19 +20666,27 @@ def core_edit_save(
         save_tsv_rows_safely(tsv_path, comments, headers, data_rows)
         new_fingerprint = compute_content_fingerprint(data_rows)
         session_zid = extract_zid(tsv_path)
+        tsv_shared_selection = (
+            _project_tsv_shared_selection(headers, data_rows, mapping)
+            if has_selection_mutation
+            else None
+        )
 
     results_dir = resolve_results_dir(resolved_paths, config)
     if (zid or session_zid) and results_dir:
         sess_logger = SessionLogger(zid or session_zid, results_dir, trace_id=(trace_id or f"{zid or session_zid}:edit-save"))
         sess_logger.info(f"Saved {len(deltas)} edit delta(s) to TSV {tsv_path.name}")
 
-    return {
+    result = {
         "status": "success",
         "deleted_rows": deleted_rows,
         "fingerprint": new_fingerprint,
         "session_zid": session_zid,
         "zid": zid
     }
+    if tsv_shared_selection is not None:
+        result["shared_selection"] = tsv_shared_selection
+    return result
 
 
 def cmd_edit_save(args):

@@ -146,6 +146,23 @@ def _seed_distinct_client_focus(adapter: desk.SqliteStorageAdapter):
     return views, focus_a, focus_b
 
 
+def _expected_shared_selection(
+    *,
+    s1_haus: bool = False,
+    s2_haus: bool = False,
+    s2_baum: bool = False,
+    overview_selections: dict | None = None,
+):
+    return {
+        "occurrences": {
+            "1:0": {"sentence_index": 1, "token_order": 0, "lemma": "haus", "pos": "", "selected": s1_haus},
+            "2:0": {"sentence_index": 2, "token_order": 0, "lemma": "haus", "pos": "", "selected": s2_haus},
+            "2:1": {"sentence_index": 2, "token_order": 1, "lemma": "baum", "pos": "", "selected": s2_baum},
+        },
+        "overview_selections": dict(overview_selections or {}),
+    }
+
+
 def _drain_update_event(sub_queue: queue.Queue, timeout: float = 3.0) -> dict:
     event = sub_queue.get(timeout=timeout)
     assert event["type"] == "update" and event["stage"] == "saved", event
@@ -192,19 +209,24 @@ def test_custom_selected_role_publishes_shared_selection_and_cold_status(role_wo
         payload = _payload_data(res)
         assert payload["status"] == "success"
 
-        # SQLite persisted the selection for all occurrences of 'Haus' and kept OTHER_ZID untouched.
+        # SQLite persisted the selection strictly for the targeted occurrence (1, 0) and kept sibling Haus and OTHER_ZID untouched.
         words = adapter.db.get_words_by_session(ZID)
         assert [(w["sentence_index"], w["token_order"], w["lemma"], w["selected"]) for w in words] == [
             (1, 0, "Haus", 1),
-            (2, 0, "Haus", 1),
+            (2, 0, "Haus", 0),
             (2, 1, "Baum", 0),
         ]
-        assert adapter.get_shared_selection(OTHER_ZID) == {"stern": False}
+        assert adapter.get_shared_selection(OTHER_ZID) == {
+            "occurrences": {
+                "1:0": {"sentence_index": 1, "token_order": 0, "lemma": "stern", "pos": "", "selected": False},
+            },
+            "overview_selections": {},
+        }
 
         # Both live subscribers must receive the committed shared_selection snapshot with matching fingerprint.
         ev_1 = _drain_update_event(sub_1)
         ev_2 = _drain_update_event(sub_2)
-        expected_membership = {"haus": True, "baum": False}
+        expected_membership = _expected_shared_selection(s1_haus=True)
         assert ev_1["shared_selection"] == expected_membership
         assert ev_2["shared_selection"] == expected_membership
         assert ev_1["fingerprint"] == payload["fingerprint"]
@@ -259,9 +281,10 @@ def test_supported_selected_alias_publishes_shared_selection(role_world, selecte
         )
         assert status == 200, res
         payload = _payload_data(res)
-        assert adapter.get_shared_selection(ZID) == {"haus": True, "baum": False}
+        expected_membership = _expected_shared_selection(s1_haus=True)
+        assert adapter.get_shared_selection(ZID) == expected_membership
         ev = _drain_update_event(sub)
-        assert ev["shared_selection"] == {"haus": True, "baum": False}
+        assert ev["shared_selection"] == expected_membership
         assert ev["fingerprint"] == payload["fingerprint"]
         assert views.get(ZID, CLIENT_A)["active_tokens"] == focus_a
         assert views.get(ZID, CLIENT_B)["active_tokens"] == focus_b
@@ -300,7 +323,7 @@ def test_adjacent_control_desk_selected_publishes_shared_selection(role_world):
         assert status == 200, res
         payload = _payload_data(res)
         ev = _drain_update_event(sub)
-        assert ev["shared_selection"] == {"haus": True, "baum": False}
+        assert ev["shared_selection"] == _expected_shared_selection(s1_haus=True)
         assert ev["fingerprint"] == payload["fingerprint"]
         assert views.get(ZID, CLIENT_A)["active_tokens"] == focus_a
         assert views.get(ZID, CLIENT_B)["active_tokens"] == focus_b
@@ -381,14 +404,13 @@ def test_independent_sqlite_writer_between_commit_and_delivery_preserves_save_sn
     _seed_sessions(adapter, selected_field=selected_field)
     views, focus_a, focus_b = _seed_distinct_client_focus(adapter)
 
-    # Pre-compute the exact authoritative fingerprint of Save 1's committed state (Haus=1, Baum=0).
+    # Pre-compute the exact authoritative fingerprint of Save 1's committed state ((1,0) Haus=1, (2,0) Haus=0, (2,1) Baum=0).
     before_restored = adapter.restore_session(ZID)
     headers = before_restored["headers"]
-    lemma_idx = headers.index("WordSource")
     sel_idx = headers.index(selected_field)
     expected_save1_rows = [list(row) for row in before_restored["data_rows"]]
-    for row in expected_save1_rows:
-        row[sel_idx] = "1" if row[lemma_idx].strip().lower() == "haus" else "0"
+    for row, word in zip(expected_save1_rows, before_restored["words"]):
+        row[sel_idx] = "1" if (word["sentence_index"] == 1 and word["token_order"] == 0) else "0"
     expected_save1_fp = desk.compute_content_fingerprint(expected_save1_rows)
 
     db_path = Path(adapter.db.db_path)
@@ -416,10 +438,10 @@ def test_independent_sqlite_writer_between_commit_and_delivery_preserves_save_sn
             try:
                 ext_conn.execute("BEGIN IMMEDIATE;")
                 before_rows = ext_conn.execute(
-                    "SELECT lemma, selected FROM words WHERE session_zid = ? ORDER BY sentence_index, token_order;",
+                    "SELECT sentence_index, token_order, lemma, selected FROM words WHERE session_zid = ? ORDER BY sentence_index, token_order;",
                     (ZID,),
                 ).fetchall()
-                assert before_rows == [("Haus", 1), ("Haus", 1), ("Baum", 0)], before_rows
+                assert before_rows == [(1, 0, "Haus", 1), (2, 0, "Haus", 0), (2, 1, "Baum", 0)], before_rows
                 ext_conn.execute(
                     "UPDATE words SET selected = 1 WHERE session_zid = ? AND lemma = 'Baum';",
                     (ZID,),
@@ -478,10 +500,10 @@ def test_independent_sqlite_writer_between_commit_and_delivery_preserves_save_sn
         # Save 1's ack and event MUST carry coherent membership and fingerprint from Save 1's transaction.
         assert payload["fingerprint"] == expected_save1_fp
         assert ev["fingerprint"] == expected_save1_fp
-        assert ev["shared_selection"] == {"haus": True, "baum": False}
+        assert ev["shared_selection"] == _expected_shared_selection(s1_haus=True)
 
         # Meanwhile SQLite and committed recovery reflect the independent writer's later state under its own revision.
-        assert adapter.get_shared_selection(ZID) == {"haus": True, "baum": True}
+        assert adapter.get_shared_selection(ZID) == _expected_shared_selection(s1_haus=True, s2_baum=True)
         st_rec, recovered = _http_json(url, f"/session/status?zid={ZID}&committed=1")
         assert st_rec == 200, recovered
         assert _payload_data(recovered)["fingerprint"] != expected_save1_fp
@@ -535,7 +557,7 @@ def test_blank_lemma_sibling_row_does_not_crash_selection_event_construction(rol
         payload = _payload_data(res)
         ev = _drain_update_event(sub)
         assert ev["fingerprint"] == payload["fingerprint"]
-        assert ev["shared_selection"] == {"haus": True, "baum": False}
+        assert ev["shared_selection"] == _expected_shared_selection(s1_haus=True)
     finally:
         dispatcher.unregister(ZID, sub)
 
@@ -617,15 +639,24 @@ def test_two_live_browser_clients_sync_custom_selected_role_without_focus_mutati
 
 
 def test_build_committed_shared_selection_guards_null_and_blank_lemmas():
-    """Pure functional core: null/blank lemmas never crash and multi-occurrence selection is OR-ed."""
+    """Pure functional core: null/blank lemmas never crash and occurrences stay isolated."""
     words = [
-        {"lemma": None, "selected": 1},
-        {"lemma": "   ", "selected": 1},
-        {"lemma": " Haus ", "selected": 0},
-        {"lemma": "haus", "selected": 1},
-        {"lemma": "Baum", "selected": 0},
+        {"sentence_index": 1, "token_order": 0, "lemma": None, "pos": "noun", "selected": 1},
+        {"sentence_index": 1, "token_order": 1, "lemma": "   ", "pos": "noun", "selected": 1},
+        {"sentence_index": 1, "token_order": 2, "lemma": " Haus ", "pos": "noun", "selected": 0},
+        {"sentence_index": 2, "token_order": 0, "lemma": "haus", "pos": "verb", "selected": 1},
+        {"sentence_index": 2, "token_order": 1, "lemma": "Baum", "pos": "noun", "selected": 0},
     ]
-    assert desk.build_committed_shared_selection(words) == {"haus": True, "baum": False}
+    assert desk.build_committed_shared_selection(words, overview_selections={(1, 2)}) == {
+        "occurrences": {
+            "1:2": {"sentence_index": 1, "token_order": 2, "lemma": "haus", "pos": "noun", "selected": False},
+            "2:0": {"sentence_index": 2, "token_order": 0, "lemma": "haus", "pos": "verb", "selected": True},
+            "2:1": {"sentence_index": 2, "token_order": 1, "lemma": "baum", "pos": "noun", "selected": False},
+        },
+        "overview_selections": {
+            "1:2": {"sentence_index": 1, "token_order": 2, "selected": True},
+        },
+    }
 
 
 def test_failed_selection_save_rolls_back_and_emits_no_event(role_world):
@@ -651,7 +682,7 @@ def test_failed_selection_save_rolls_back_and_emits_no_event(role_world):
             },
         )
         assert status >= 400, res
-        assert adapter.get_shared_selection(ZID) == {"haus": False, "baum": False}
+        assert adapter.get_shared_selection(ZID) == _expected_shared_selection()
         assert sub.empty()
     finally:
         dispatcher.unregister(ZID, sub)
@@ -685,8 +716,77 @@ def test_committed_delivery_barrier_preserved_for_custom_selected_role(role_worl
     assert details["session_zid"] == ZID
     assert details["fingerprint"]
     assert details["recovery_url"] == f"/session/status?zid={ZID}&committed=1"
-    assert adapter.get_shared_selection(ZID) == {"haus": True, "baum": False}
+    assert adapter.get_shared_selection(ZID) == _expected_shared_selection(s1_haus=True)
 
     st_rec, recovered = _http_json(url, details["recovery_url"])
     assert st_rec == 200, recovered
     assert _payload_data(recovered)["fingerprint"] == details["fingerprint"]
+
+
+def test_api_v1_tag_custom_role_isolates_exact_occurrence_and_pos(role_world):
+    """/api/v1/tag commits strictly to the targeted (sentence_index, token_order) across shared lemmas and POS."""
+    tmp_path, url, server = role_world
+    adapter, _ = _configure_world(tmp_path, server, selected_field="MySelected")
+    headers = [
+        "TokenOrder",
+        "Quotation",
+        "WordSource",
+        "WordSourcePOS",
+        "WordSourceInflectedForm",
+        "WordDestination",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "SentenceDestination",
+        "MySelected",
+    ]
+    rows = [
+        ["0", "Run", "run", "verb", "Run", "run-v", "1", "Run fast.", "Run fast.", "0"],
+        ["0", "run", "run", "noun", "run", "run-n", "2", "A long run.", "A long run.", "0"],
+    ]
+    adapter.save_session(
+        session_zid=ZID,
+        slug="tag-pos-isolation",
+        source_language="en",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Run fast.\nA long run.",
+        headers=headers,
+        data_rows=rows,
+        text_provenance="fixture:test",
+    )
+    fp = desk.canonical_sqlite_fingerprint(adapter.restore_session(ZID))
+    dispatcher = EventDispatcher.get_instance()
+    sub = dispatcher.register(ZID)
+    try:
+        status, res = _http_json(
+            url,
+            "/api/v1/tag",
+            method="POST",
+            body={
+                "session_zid": ZID,
+                "language": "en",
+                "row_id": 0,
+                "sentence_idx": 1,
+                "token_order": 0,
+                "status": True,
+                "fingerprint": fp,
+            },
+        )
+        assert status == 200, res
+        payload = _payload_data(res)
+        words = adapter.db.get_words_by_session(ZID)
+        assert [(w["sentence_index"], w["token_order"], w["pos"], w["selected"]) for w in words] == [
+            (1, 0, "verb", 1),
+            (2, 0, "noun", 0),
+        ]
+        ev = _drain_update_event(sub)
+        assert ev["fingerprint"] == payload["fingerprint"]
+        assert ev["shared_selection"] == {
+            "occurrences": {
+                "1:0": {"sentence_index": 1, "token_order": 0, "lemma": "run", "pos": "verb", "selected": True},
+                "2:0": {"sentence_index": 2, "token_order": 0, "lemma": "run", "pos": "noun", "selected": False},
+            },
+            "overview_selections": {},
+        }
+    finally:
+        dispatcher.unregister(ZID, sub)
