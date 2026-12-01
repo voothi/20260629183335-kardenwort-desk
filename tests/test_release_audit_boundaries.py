@@ -470,7 +470,10 @@ def test_select_switch_update_delayed_ack_reload_with_sqlite(page, tmp_path, run
     with page.expect_request('**/session/save'):
         page.locator('#lemma-table tr[data-row-id="1"]').click()
     page.wait_for_function('window.__heldSaveCount === 1')
-    assert pending[0].request.post_data_json['deltas'][0]['sentence_idx'] == 2
+    first_delta = pending[0].request.post_data_json['deltas'][0]
+    assert first_delta['sentence_idx'] == 0
+    assert first_delta['overview'] is True
+    assert first_delta['target_sentence_idx'] == 2
     page.locator('.kw-tab-chip[data-tab-seq="2"]').click()
     page.locator('#lemma-table tr[data-row-id="0"]').click()
     page.evaluate("SSEBridge.connect('20261023223509'); __raceSSE.onmessage({data:JSON.stringify({stage:'translating'})})")
@@ -489,15 +492,18 @@ def test_select_switch_update_delayed_ack_reload_with_sqlite(page, tmp_path, run
     page.wait_for_function('!isDirty()')
     page.wait_for_function('window.__updateStatusServed === true')
     assert any(request['updating'] for request in status)
-    assert adapter.get_overview_selections(zid) == {0, 1}
+    assert adapter.get_overview_selections(zid) == {1}
+    assert adapter.get_overview_selection_coords(zid) == {(2, 1)}
     restored = adapter.restore_session(zid)
     source_column = restored['headers'].index('WordSource')
     selected_column = restored['headers'].index('DeskSelected')
-    assert {row[source_column]: row[selected_column] for row in restored['data_rows']} == {'Haus': '1', 'Baum': '1'}
+    assert {row[source_column]: row[selected_column] for row in restored['data_rows']} == {'Haus': '1', 'Baum': '0'}
+    restored_full = adapter.restore_session(zid, include_overview_selections=True)
+    assert {row[source_column]: row[selected_column] for row in restored_full['data_rows']} == {'Haus': '1', 'Baum': '1'}
     page.reload()
     wait_state(page)
     assert page.evaluate('WorkspaceTabs.getActiveCard().sentence_idx') == 1
     assert page.locator('#lemma-table tr[data-row-id="0"]').get_attribute('data-selected') == '1', page.evaluate("WorkspaceTabs.getCards().map(c=>({idx:c.sentence_idx,ids:c.selected_ids,words:c.words.map(w=>({id:w.row_id,selected:w.selected}))}))")
     page.locator('.kw-tab-chip[data-tab-seq="1"]').click()
     assert page.locator('#lemma-table tr[data-row-id="1"]').get_attribute('data-selected') == '1'
-    assert page.locator('#lemma-table tr[data-row-id="0"]').get_attribute('data-selected') == '1'
+    assert page.locator('#lemma-table tr[data-row-id="0"]').get_attribute('data-selected') == '0'

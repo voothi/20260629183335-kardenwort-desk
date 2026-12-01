@@ -2420,7 +2420,9 @@ def resolve_ui_config(config: Optional[configparser.ConfigParser] = None) -> Dic
     if not config:
         return ui_cfg
 
-    ui_cfg['client_view_enabled'] = config.get(SEC_STORAGE, 'backend', fallback='tsv').strip().lower() == 'sqlite'
+    backend_name = config.get(SEC_STORAGE, 'backend', fallback='tsv').strip().lower()
+    ui_cfg['storage_backend'] = backend_name
+    ui_cfg['client_view_enabled'] = backend_name == 'sqlite'
 
     if SEC_UI in config:
         ui = config[SEC_UI]
@@ -5921,6 +5923,7 @@ class SqliteStorageAdapter(StorageAdapter):
         token_orders: Optional[List[Any]] = None,
         visual_indices: Optional[List[Any]] = None,
         rendered_manifest: Optional[Any] = None,
+        overview: bool = False,
     ) -> Dict[str, Any]:
         """
         Dynamically exports selected rows from SQLite storage directly to standard favorites TSV.
@@ -6053,7 +6056,14 @@ class SqliteStorageAdapter(StorageAdapter):
             try:
                 selected_set = set(actual_export_rows)
                 for row_idx, word in enumerate(db_words):
-                    if row_idx in selected_set and word.get("id"):
+                    if row_idx not in selected_set:
+                        continue
+                    if overview:
+                        self.update_word_selection(
+                            session_zid, 0, word["token_order"], 1,
+                            zid=zid, target_sentence_idx=word.get("sentence_index"), overview=True,
+                        )
+                    elif word.get("id"):
                         self.db.update_word(word["id"], {"selected": 1}, zid=zid)
             except Exception as e:
                 logger.warning(f"Failed to auto-save selected state to SQLite: {e}")
@@ -14824,7 +14834,8 @@ html, body {{
 
     # Stage 1: UI configuration and TTS settings
     ui_cfg = resolve_ui_config(config)
-    ui_cfg['client_view_enabled'] = (storage_backend_setting(config, resolved_paths) == 'sqlite') and not bool(read_only_preview)
+    ui_cfg['storage_backend'] = storage_backend_setting(config, resolved_paths)
+    ui_cfg['client_view_enabled'] = (ui_cfg['storage_backend'] == 'sqlite') and not bool(read_only_preview)
     ui_cfg['read_only_preview'] = bool(read_only_preview)
     if preview_project_id is not None:
         ui_cfg['preview_project_id'] = int(preview_project_id)
@@ -17329,6 +17340,7 @@ def core_export(
     rendered_manifest=None,
     rendered_source='',
     rendered_selectors=False,
+    overview=False,
 ):
     if zid is None:
         zid = generate_unique_zid()
@@ -17402,6 +17414,7 @@ def core_export(
                     token_orders=token_orders,
                     visual_indices=visual_indices,
                     rendered_manifest=rendered_manifest,
+                    overview=bool(overview),
                 )
                 if isinstance(res, dict):
                     res["zid"] = zid
@@ -20630,6 +20643,8 @@ def core_edit_save(
 
             if is_selected_column(col_name, selected_column=selected_col_name):
                 has_selection_mutation = True
+                if (bool(delta.get("overview")) or sentence_idx == 0) and delta.get("target_sentence_idx") is not None:
+                    sentence_idx = delta.get("target_sentence_idx")
 
             col_idx = headers.index(col_name)
 

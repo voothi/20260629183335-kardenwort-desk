@@ -411,9 +411,10 @@ def test_merged_overview_and_token_scoped_filtered_export(page, tmp_path, runnin
         tsv_rows = _read_exported_tsv(fav_dir)
         assert all("TokenOrder" not in r for r in tsv_rows)
         assert sorted((r["SentenceSourceIndex"], r["WordDestination"]) for r in tsv_rows) == [("1", "дом-1"), ("2", "дом-2")]
+        assert adapter.get_overview_selection_coords(ZID) == {(1, 1), (2, 0)}
         words_after = {(w["sentence_index"], w["token_order"]): w for w in adapter.db.get_words_by_session(ZID)}
-        assert words_after[(1, 1)]["selected"] == 1
-        assert words_after[(2, 0)]["selected"] == 1
+        assert words_after[(1, 1)]["selected"] == 0
+        assert words_after[(2, 0)]["selected"] == 0
         assert words_after[(1, 0)]["selected"] == 0
 
         # Deselect Haus in UI and reset DB selected flags, then select only Sentence 2's Haus token in source text.

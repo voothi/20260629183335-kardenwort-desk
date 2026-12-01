@@ -719,8 +719,15 @@ def test_edit_selection_and_refresh_stability_with_repeated_token_order(
     cards_after = _extract_island(html_after, "sentence-cards")
     assert [w["lemma"] for w in cards_after[0]["words"]] == ["Alpha", "Baum", "Zebra"]
     assert cards_after[0]["words"][2]["translation"] == "зебра_edited"
-    assert cards_after[0]["words"][2]["selected"] == "1"
+    assert cards_after[0]["words"][2]["selected"] == "0"
     assert cards_after[0]["words"][0]["selected"] == "0"
+    card_s1 = next(c for c in cards_after if c["sentence_idx"] == 1)
+    card_s2 = next(c for c in cards_after if c["sentence_idx"] == 2)
+    zebra_s1 = next(w for w in card_s1["words"] if w["lemma"] == "Zebra")
+    alpha_s2 = next(w for w in card_s2["words"] if w["lemma"] == "Alpha")
+    assert zebra_s1["translation"] == "зебра_edited"
+    assert zebra_s1["selected"] == "1"
+    assert alpha_s2["selected"] == "0"
 
 
 def test_merged_overview_row_preserves_selection_when_non_first_constituent_is_selected(

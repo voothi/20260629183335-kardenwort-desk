@@ -234,7 +234,8 @@ def test_recover_lost_grouped_delete_restores_membership_and_focus(daily_page):
     page.locator('#source-container .word:visible').first.click()
     flush(page)
     before = adapter.db.get_words_by_session(ZID)
-    assert [(row['sentence_index'], row['token_order'], row['selected']) for row in before] == [(1, 0, 1), (2, 0, 1)]
+    assert [(row['sentence_index'], row['token_order'], row['selected']) for row in before] == [(1, 0, 0), (2, 0, 0)]
+    assert adapter.get_overview_selection_coords(ZID) == {(1, 0), (2, 0)}
     selection = page.evaluate('getSelectedRows()')
     focus = page.evaluate('AppState.activeTokenSelections')
     held = []
@@ -259,3 +260,4 @@ def test_recover_lost_grouped_delete_restores_membership_and_focus(daily_page):
     page.reload()
     wait_state(page)
     assert adapter.db.get_words_by_session(ZID) == before
+    assert adapter.get_overview_selection_coords(ZID) == {(1, 0), (2, 0)}

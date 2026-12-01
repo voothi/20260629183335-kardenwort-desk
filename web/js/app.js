@@ -5254,6 +5254,18 @@
             resetFocusWhenSelectionEmpty(activeCardHasSelection);
         }
 
+        function usesFlatTsvSelectionPlane() {
+            return Boolean(window.__CONFIG__ && window.__CONFIG__.storage_backend === 'tsv');
+        }
+
+        function projectFlatTsvOverviewSelections(occurrences) {
+            var overview = {};
+            Object.keys(occurrences || {}).forEach(function(k) {
+                if (occurrences[k]) overview[k] = true;
+            });
+            return overview;
+        }
+
         function normalizeSharedMembership(membership) {
             var out = { occurrences: {}, overview_selections: {} };
             if (!membership || typeof membership !== 'object') return out;
@@ -5274,6 +5286,9 @@
                 var isSel = (entry && typeof entry === 'object') ? (entry.selected === undefined ? true : Boolean(entry.selected)) : Boolean(entry);
                 if (key && isSel) out.overview_selections[key] = true;
             });
+            if (usesFlatTsvSelectionPlane() && Object.keys(out.overview_selections).length === 0) {
+                out.overview_selections = projectFlatTsvOverviewSelections(out.occurrences);
+            }
             return out;
         }
 
@@ -10977,6 +10992,22 @@
                 if (window.isDirty()) return window.flushPendingSaves();
             });
         };
+        function flushSavePhases(origin, recoveringDeletion, explicitRecovery) {
+            if (recoveringDeletion) {
+                return preferenceCommands.flush().then(function() {
+                    assertCurrentSave(origin);
+                    return persistPending(false, explicitRecovery);
+                }).then(function() {
+                    assertCurrentSave(origin);
+                    return stateClient.flush();
+                });
+            }
+            return preferenceCommands.flush().then(function() { return stateClient.flush(); }).then(function() {
+                assertCurrentSave(origin);
+                return persistPending(false, explicitRecovery);
+            });
+        }
+
         window.onSaveClick = function(quiet) {
             if (!workspaceCommandsReady()) return Promise.resolve(false);
             var hasNative = !!(window.ahkCall && (document.documentMode || typeof fetch === 'undefined'));
@@ -10991,10 +11022,7 @@
             }
             var origin = {session: getSessionZid()};
             var recoveringDeletion = !!unresolvedDeletionSave;
-            return preferenceCommands.flush().then(function() { return stateClient.flush(); }).then(function() {
-                assertCurrentSave(origin);
-                return persistPending(false, !quiet);
-            }).then(function() {
+            return flushSavePhases(origin, recoveringDeletion, !quiet).then(function() {
                 if (!isCurrentSaveSession(origin)) return false;
                 if (!quiet) window.showToast('Edits saved successfully', 'success');
                 return true;
@@ -11642,7 +11670,9 @@
             var trList = tableRows || document.querySelectorAll('#lemma-table tbody tr[data-row-id]');
             var card = window.WorkspaceTabs ? window.WorkspaceTabs.getActiveCard() : null;
             var selection = filterExportScope(exportSelection(trList),card);
-            return exportSelectionPayload(selection,exportSelectionTargets(selection,card,trList));
+            var payload = exportSelectionPayload(selection,exportSelectionTargets(selection,card,trList));
+            if (card && Number(card.sentence_idx) === 0) payload.overview = true;
+            return payload;
         }
         window.onSendToAnkiClick = function() {
             if (!workspaceCommandsReady()) return Promise.resolve();

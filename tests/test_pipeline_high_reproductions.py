@@ -655,7 +655,7 @@ def test_pipe_h11_preloaded_bundle_hydrates_occurrences_provenances_and_overview
             },
         ],
     )
-    adapter.update_word_selection(zid, 1, 0, 1)
+    adapter.update_word_selection(zid, 0, 0, 1, target_sentence_idx=1, overview=True)
     bundle = adapter.restore_session(zid, include_overview_selections=True)
     bundle["overview_selections"] = adapter.get_overview_selections(zid)
 

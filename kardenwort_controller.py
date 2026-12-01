@@ -5797,6 +5797,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             rendered_manifest=manifest,
             rendered_source=source,
             rendered_selectors=True,
+            overview=bool(body.get('overview')),
         )
         self._send_json(200, res)
 
