@@ -152,8 +152,10 @@ def committed_delivery(session_zid, fingerprint):
 def format_storage_update_rows(adapter, zid, rows, headers, roles, provenances):
     """Use stored occurrence facts only when the read model carries their identity."""
     metadata = {}
+    token_col = (roles or {}).get('token_order', 'TokenOrder')
     if (getattr(adapter, 'backend_name', '') == 'sqlite' and Path(adapter.db.db_path).is_file()
-            and 'TokenOrder' in headers and roles.get('sentence_index', 'SentenceSourceIndex') in headers):
+            and (token_col in headers or 'TokenOrder' in headers)
+            and (roles or {}).get('sentence_index', 'SentenceSourceIndex') in headers):
         metadata = dict(row_occurrences=reword_query_occurrences(adapter, zid),
                         occurrence_provenances=reword_query_provenances(adapter, zid))
     return format_update_rows_dict(rows, headers, roles, row_provenances=provenances, **metadata)
@@ -1860,13 +1862,44 @@ class EnrichmentQueue:
                 if self._inflight_lemmas.get(key) is fut:
                     del self._inflight_lemmas[key]
 
+    def _enrichment_role_columns(self) -> Dict[str, str]:
+        """Resolve lemma and enrichment field names orthogonally from anki-mapping.ini."""
+        defaults = {
+            "lemma": "WordSource",
+            "word_translation": "WordDestination",
+            "ipa": "WordSourceIPA",
+            "morphology": "WordSourceMorphologyAI",
+            "pos": "WordSourcePOS",
+            "gender": "WordSourceGender",
+        }
+        mp = None
+        if self.resolved_paths and self.resolved_paths.get("anki_mapping_file"):
+            mp = Path(self.resolved_paths["anki_mapping_file"])
+        elif self.config and hasattr(self.config, "get"):
+            raw = self.config.get(SEC_SETTINGS, "anki_mapping_file", fallback="./anki-mapping.ini")
+            mp = Path(raw) if raw else None
+        if mp and mp.exists():
+            try:
+                mapping = load_anki_mapping(mp)
+                pool = list(mapping["fields"].keys()) if "fields" in mapping else []
+                if "desk_columns" in mapping:
+                    pool.extend(mapping["desk_columns"].keys())
+                roles = get_role_fields(mapping, pool)
+                for role in defaults:
+                    if roles.get(role):
+                        defaults[role] = roles[role]
+            except Exception as exc:
+                logger.warning(f"Failed to resolve enrichment role columns from {mp}: {exc}")
+        return defaults
+
     @operation_preferences
     def _execute_enrich_lemma(self, lemma, language='de', prompt_name='', zid=None, trace_id=None):
         if storage_backend_setting(self.config, self.resolved_paths) != 'sqlite':
             return self._execute_legacy_enrich_lemma(lemma, language, prompt_name, zid, trace_id)
         from kardenwort_enrichment import request_batch
         prompt = prompt_name or self.config.get(SEC_LANGUAGES, f'{language}_prompt', fallback='')
-        batch = [dict(row_id=0, WordSource=lemma.strip())]
+        cols = self._enrichment_role_columns()
+        batch = [{'row_id': 0, cols['lemma']: lemma.strip()}]
         try:
             result = request_batch(batch, prompt, language, self.config,
                                    query_intellifiller_server, zid, trace_id)[0]
@@ -1890,6 +1923,15 @@ class EnrichmentQueue:
         norm_lemma = lemma.strip()
         lang = language or "de"
         prompt = prompt_name or (self.config.get(SEC_LANGUAGES, f"{lang}_prompt", fallback="") if self.config else "")
+        cols = self._enrichment_role_columns()
+        lemma_col = cols["lemma"]
+        target_cols = (
+            cols["word_translation"],
+            cols["ipa"],
+            cols["morphology"],
+            cols["pos"],
+            cols["gender"],
+        )
 
         # 1. Try HTTP microservice if configured
         intellifiller_url = None
@@ -1918,9 +1960,11 @@ class EnrichmentQueue:
 
         if intellifiller_url:
             try:
-                batch_rows = [{"row_id": 0, "WordSource": norm_lemma, "WordDestination": "", "WordSourceIPA": "", "WordSourceMorphologyAI": "", "WordSourcePOS": "", "WordSourceGender": ""}]
+                batch_row: Dict[str, Any] = {"row_id": 0, lemma_col: norm_lemma}
+                for col in target_cols:
+                    batch_row[col] = ""
                 resp = query_intellifiller_server(
-                    rows=batch_rows,
+                    rows=[batch_row],
                     prompt=prompt,
                     language=lang,
                     server_url=intellifiller_url,
@@ -1938,7 +1982,7 @@ class EnrichmentQueue:
                     if enriched:
                         item = enriched[0]
                         res = {}
-                        for k in ("WordDestination", "WordSourceIPA", "WordSourceMorphologyAI", "WordSourcePOS", "WordSourceGender"):
+                        for k in target_cols:
                             if k in item and item[k]:
                                 res[k] = str(item[k]).strip()
                         with self._lock:
@@ -1954,8 +1998,8 @@ class EnrichmentQueue:
         import tempfile
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_tsv = Path(temp_dir) / f"{zid or 'enrich'}-ephemeral.tsv"
-            headers = ["WordSource", "WordDestination", "WordSourceIPA", "WordSourceMorphologyAI", "WordSourcePOS", "WordSourceGender"]
-            rows = [[norm_lemma, "", "", "", "", ""]]
+            headers = [lemma_col, *target_cols]
+            rows = [[norm_lemma, *([""] * len(target_cols))]]
             save_tsv_rows_safely(temp_tsv, [f"# language={lang}"], headers, rows)
 
             success = run_headless_intellifiller(
@@ -1974,7 +2018,7 @@ class EnrichmentQueue:
                 if updated_rows:
                     urow = updated_rows[0]
                     res = {}
-                    for field in ("WordDestination", "WordSourceIPA", "WordSourceMorphologyAI", "WordSourcePOS", "WordSourceGender"):
+                    for field in target_cols:
                         if field in updated_headers:
                             c_idx = updated_headers.index(field)
                             if c_idx < len(urow) and urow[c_idx].strip():
@@ -4807,7 +4851,8 @@ class SessionArbiter:
         text_provider = None
         if row_ids is None and token_orders is None and target_coordinates is None:
             col_sentence_dest = headers.index(role_fields['sentence_destination']) if 'sentence_destination' in role_fields and role_fields['sentence_destination'] in headers else -1
-            col_sentence_dest2 = headers.index('SentenceDestination2') if 'SentenceDestination2' in headers else (headers.index(role_fields['sentence_destination2']) if 'sentence_destination2' in role_fields and role_fields['sentence_destination2'] in headers else -1)
+            sd2_col_name = role_fields.get('sentence_destination2') or 'SentenceDestination2'
+            col_sentence_dest2 = headers.index(sd2_col_name) if sd2_col_name in headers else (headers.index('SentenceDestination2') if 'SentenceDestination2' in headers else -1)
             col_sentence_index = headers.index(role_fields.get('sentence_index', 'SentenceSourceIndex')) if role_fields.get('sentence_index', 'SentenceSourceIndex') in headers else -1
 
             source_raw_text = ""

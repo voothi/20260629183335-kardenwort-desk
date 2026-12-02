@@ -3111,6 +3111,96 @@ def format_classification_tooltip(classification_val: Optional[str], role: str =
 def format_gender_badge(gender_val: Optional[str]) -> str:
     return _grammar_format_gender_badge(gender_val)
 
+
+CANONICAL_ANKI_92_HEADERS: Tuple[str, ...] = (
+    "Quotation", "WordSource", "WordSource2", "WordSourceInflectedForm", "WordSourceInflectedForm2",
+    "WordDestination", "WordDestinationInflectedForm", "WordSourceContext", "SentenceSourceContextLeft",
+    "SentenceSource", "SentenceSourceContextRight", "SentenceDestinationContextLeft", "SentenceDestination",
+    "SentenceDestinationContextRight", "SentenceDestination2ContextLeft", "SentenceDestination2",
+    "SentenceDestination2ContextRight", "SentenceSourceWordlist", "SentenceSourceCloze",
+    "SentenceSourceRewriteAISentenceSource", "SentenceSourceRewriteAISentenceDestination",
+    "WordSourceMorphologyAI", "Note", "WordRussian", "WordUkrainian", "WordEnglish", "WordGerman",
+    "WordSourceMorphemeFirst", "WordSourceMorphemeFirstDefinition", "WordSourceMorphemeSecond",
+    "WordSourceMorphemeSecondDefinition", "WordSourceMorphemeThird", "WordSourceMorphemeThirdDefinition",
+    "WordSourceMorphemeFourth", "WordSourceMorphemeFourthDefinition", "WordSourceMorphemeFifth",
+    "WordSourceMorphemeFifthDefinition", "WordSourceIPA", "WordSourceSynonymAI",
+    "WordSourceDefinitionAISentenceSource", "WordSourceDefinitionAISentenceDestination",
+    "WordSourceDefinitionFirst", "WordSourceDefinitionFirstClipping", "WordSourceDefinitionSecond",
+    "WordDestinationDefinitionFirst", "WordDestinationDefinitionSecond", "WordSourceAudio",
+    "SentenceSourceIPA", "SentenceSourceAudio", "Image", "WordSourceCloze", "WordSourceContextAI",
+    "TextSource", "TextDestination", "TextSourceURL", "SentenceEnglish", "SentenceGerman",
+    "SentenceUkrainian", "SentenceRussian", "Source", "SourceURL", "SeparatorAudio",
+    "Source-en-GB", "Source-en-US", "Source-de-DE", "Source-uk-UA", "Source-ru-RU",
+    "Destination-en-GB", "Destination-en-US", "Destination-de-DE", "Destination-uk-UA",
+    "Destination-ru-RU", "Overlapping", "ToggleAlwaysEmptyField", "Note ID",
+    "am-all-morphs", "am-all-morphs-count", "am-unknown-morphs", "am-unknown-morphs-count",
+    "am-highlighted", "am-score", "am-score-terms", "am-study-morphs",
+    "SentenceSourceIndex", "Deck", "LeitnerBox", "LeitnerDue", "DeskSelected",
+    "ClassificationOxford", "ClassificationGoethe", "WordSourcePOS", "WordSourceGender",
+)
+
+
+def _resolve_anki_mapping_path(resolved_paths: Optional[Dict[str, Any]] = None, config: Optional[Any] = None) -> Optional[Path]:
+    if resolved_paths and resolved_paths.get("anki_mapping_file"):
+        return Path(resolved_paths["anki_mapping_file"])
+    if config and hasattr(config, "get"):
+        raw_mp = config.get(SEC_SETTINGS, "anki_mapping_file", fallback="./anki-mapping.ini")
+        return Path(raw_mp) if raw_mp else None
+    return None
+
+
+def resolve_canonical_anki_headers(
+    resolved_paths: Optional[Dict[str, Any]] = None,
+    config: Optional[Any] = None,
+) -> List[str]:
+    """Resolve authoritative TSV/Anki headers from anki-mapping.ini or the canonical 92-column schema."""
+    headers: List[str] = []
+    mapping_path = _resolve_anki_mapping_path(resolved_paths, config)
+    if mapping_path and mapping_path.exists():
+        try:
+            mapping = load_anki_mapping(mapping_path)
+            if "fields" in mapping:
+                headers = list(mapping["fields"].keys())
+            if "desk_columns" in mapping:
+                existing_h = {h.lower() for h in headers}
+                for dc in mapping["desk_columns"].keys():
+                    if dc.lower() not in existing_h:
+                        headers.append(dc)
+                        existing_h.add(dc.lower())
+        except Exception:
+            headers = []
+    return headers if headers else list(CANONICAL_ANKI_92_HEADERS)
+
+
+def _resolve_header_index(
+    headers: List[str],
+    role_fields: Optional[Dict[str, str]],
+    role_keys: Union[str, Tuple[str, ...]],
+    fallback_names: Tuple[str, ...] = (),
+) -> int:
+    """Resolve column index checking configured role_fields first, then fallback field names."""
+    if not headers:
+        return -1
+    keys = (role_keys,) if isinstance(role_keys, str) else tuple(role_keys)
+    headers_lower = {str(h).lower(): idx for idx, h in enumerate(headers)}
+    rf = role_fields or {}
+    for key in keys:
+        col_name = rf.get(key)
+        if col_name:
+            if col_name in headers:
+                return headers.index(col_name)
+            idx = headers_lower.get(str(col_name).lower())
+            if idx is not None:
+                return idx
+    for name in fallback_names:
+        if name in headers:
+            return headers.index(name)
+        idx = headers_lower.get(str(name).lower())
+        if idx is not None:
+            return idx
+    return -1
+
+
 def get_role_fields(mapping, headers):
     role_fields = {}
     headers_lower = {h.lower(): h for h in headers}
@@ -3903,7 +3993,7 @@ class TsvStorageAdapter(StorageAdapter):
                     f.write(comment + '\n')
                 writer.writerow(headers)
                 for row in data_rows:
-                    sanitized_row = [str(cell).replace('\r\n', ' ').replace('\n', ' ').replace('\r', ' ') for cell in row]
+                    sanitized_row = [("" if cell is None else str(cell)).replace('\r\n', ' ').replace('\n', ' ').replace('\r', ' ') for cell in row]
                     writer.writerow(sanitized_row)
             os.replace(temp_path, tsv_path)
         except Exception as e:
@@ -5050,65 +5140,18 @@ class SqliteStorageAdapter(StorageAdapter):
                 source_text = " ".join(sentence_parts)
             comments = [f"# Restored from SQLite session {zid}"]
 
-            # Load headers from anki-mapping.ini [fields]
-            headers = []
-            mapping_path = None
-            if self.resolved_paths and "anki_mapping_file" in self.resolved_paths:
-                mapping_path = Path(self.resolved_paths["anki_mapping_file"])
-            elif self.config and hasattr(self.config, "get"):
-                raw_mp = self.config.get(SEC_SETTINGS, "anki_mapping_file", fallback="./anki-mapping.ini")
-                mapping_path = Path(raw_mp)
-
-            if mapping_path and mapping_path.exists():
-                try:
-                    mapping = load_anki_mapping(mapping_path)
-                    if "fields" in mapping:
-                        headers = list(mapping["fields"].keys())
-                    if "desk_columns" in mapping:
-                        existing_h = {h.lower() for h in headers}
-                        for dc in mapping["desk_columns"].keys():
-                            if dc.lower() not in existing_h:
-                                headers.append(dc)
-                                existing_h.add(dc.lower())
-                except Exception:
-                    pass
-
-            if not headers:
-                headers = [
-                    "Quotation", "WordSource", "WordSource2", "WordSourceInflectedForm", "WordSourceInflectedForm2",
-                    "WordDestination", "WordDestinationInflectedForm", "WordSourceContext", "SentenceSourceContextLeft",
-                    "SentenceSource", "SentenceSourceContextRight", "SentenceDestinationContextLeft", "SentenceDestination",
-                    "SentenceDestinationContextRight", "SentenceDestination2ContextLeft", "SentenceDestination2",
-                    "SentenceDestination2ContextRight", "SentenceSourceWordlist", "SentenceSourceCloze",
-                    "SentenceSourceRewriteAISentenceSource", "SentenceSourceRewriteAISentenceDestination",
-                    "WordSourceMorphologyAI", "Note", "WordRussian", "WordUkrainian", "WordEnglish", "WordGerman",
-                    "WordSourceMorphemeFirst", "WordSourceMorphemeFirstDefinition", "WordSourceMorphemeSecond",
-                    "WordSourceMorphemeSecondDefinition", "WordSourceMorphemeThird", "WordSourceMorphemeThirdDefinition",
-                    "WordSourceMorphemeFourth", "WordSourceMorphemeFourthDefinition", "WordSourceMorphemeFifth",
-                    "WordSourceMorphemeFifthDefinition", "WordSourceIPA", "WordSourceSynonymAI",
-                    "WordSourceDefinitionAISentenceSource", "WordSourceDefinitionAISentenceDestination",
-                    "WordSourceDefinitionFirst", "WordSourceDefinitionFirstClipping", "WordSourceDefinitionSecond",
-                    "WordDestinationDefinitionFirst", "WordDestinationDefinitionSecond", "WordSourceAudio",
-                    "SentenceSourceIPA", "SentenceSourceAudio", "Image", "WordSourceCloze", "WordSourceContextAI",
-                    "TextSource", "TextDestination", "TextSourceURL", "SentenceEnglish", "SentenceGerman",
-                    "SentenceUkrainian", "SentenceRussian", "Source", "SourceURL", "SeparatorAudio",
-                    "Source-en-GB", "Source-en-US", "Source-de-DE", "Source-uk-UA", "Source-ru-RU",
-                    "Destination-en-GB", "Destination-en-US", "Destination-de-DE", "Destination-uk-UA",
-                    "Destination-ru-RU", "Overlapping", "ToggleAlwaysEmptyField", "Note ID",
-                    "am-all-morphs", "am-all-morphs-count", "am-unknown-morphs", "am-unknown-morphs-count",
-                    "am-highlighted", "am-score", "am-score-terms", "am-study-morphs",
-                    "SentenceSourceIndex", "Deck", "LeitnerBox", "LeitnerDue", "DeskSelected",
-                    "ClassificationOxford", "ClassificationGoethe",
-                ]
-            else:
-                existing_h = {h.lower() for h in headers}
-                if db_sentences or any(w.get("sentence_index") for w in db_words):
-                    if "sentencesourceindex" not in existing_h:
-                        headers.append("SentenceSourceIndex")
-                        existing_h.add("sentencesourceindex")
-                    if "sentencesource" not in existing_h:
-                        headers.append("SentenceSource")
-                        existing_h.add("sentencesource")
+            # Load authoritative headers from anki-mapping.ini [fields] or 92-col canonical schema
+            headers = resolve_canonical_anki_headers(self.resolved_paths, self.config)
+            restore_roles_pre = self._role_fields(headers)
+            existing_h = {h.lower() for h in headers}
+            if db_sentences or any(w.get("sentence_index") for w in db_words):
+                if "sentencesourceindex" not in existing_h and restore_roles_pre.get("sentence_index", "").lower() not in existing_h:
+                    headers.append("SentenceSourceIndex")
+                    existing_h.add("sentencesourceindex")
+                has_sent_src_role = (restore_roles_pre.get("sentence_source") or restore_roles_pre.get("sentence") or "").lower() in existing_h
+                if "sentencesource" not in existing_h and not has_sent_src_role:
+                    headers.append("SentenceSource")
+                    existing_h.add("sentencesource")
 
             # Preserve and append any unmapped custom columns found in extra_fields
             extra_headers = []
@@ -5177,15 +5220,17 @@ class SqliteStorageAdapter(StorageAdapter):
 
             restore_roles = self._role_fields(headers)
             selected_field = restore_roles.get('selected', 'DeskSelected').lower()
+            quot_role_field = restore_roles.get('quotation', 'Quotation').lower()
             lemma_role_field = restore_roles.get('lemma', 'WordSource').lower()
             inflected_role_field = restore_roles.get('inflected', 'WordSourceInflectedForm').lower()
+            inflected2_role_field = (restore_roles.get('inflected2') or restore_roles.get('inflected_2') or 'WordSourceInflectedForm2').lower()
             word_dest_role_field = restore_roles.get('word_translation', 'WordDestination').lower()
             morph_role_field = restore_roles.get('morphology', 'WordSourceMorphologyAI').lower()
             ipa_role_field = restore_roles.get('ipa', 'WordSourceIPA').lower()
             pos_role_field = restore_roles.get('pos', 'WordSourcePOS').lower()
             gender_role_field = restore_roles.get('gender', 'WordSourceGender').lower()
             sent_idx_role_field = restore_roles.get('sentence_index', 'SentenceSourceIndex').lower()
-            sent_src_role_field = restore_roles.get('sentence', 'SentenceSource').lower()
+            sent_src_role_field = (restore_roles.get('sentence_source') or restore_roles.get('sentence') or 'SentenceSource').lower()
             sent_dst_role_field = restore_roles.get('sentence_destination', 'SentenceDestination').lower()
             sent_dst2_role_field = restore_roles.get('sentence_destination2', 'SentenceDestination2').lower()
             data_rows = []
@@ -5254,7 +5299,7 @@ class SqliteStorageAdapter(StorageAdapter):
 
                 row_cells = []
                 for h, h_lower in header_pairs:
-                    if h_lower == "quotation":
+                    if h_lower in ("quotation", quot_role_field):
                         row_cells.append(str(word.get("quotation") or ""))
                     elif h_lower in ("wordsource", "lemma", lemma_role_field):
                         row_cells.append(str(word.get("lemma") or ""))
@@ -5263,7 +5308,7 @@ class SqliteStorageAdapter(StorageAdapter):
                         row_cells.append(str(val or ""))
                     elif h_lower in ("wordsourceinflectedform", "inflected_form", "inflectedform", inflected_role_field):
                         row_cells.append(str(word.get("inflected_form") or ""))
-                    elif h_lower == "wordsourceinflectedform2":
+                    elif h_lower in ("wordsourceinflectedform2", inflected2_role_field):
                         val = extra_fields.get(h) if h in extra_fields else (word.get("inflected_form") or "")
                         row_cells.append(str(val or ""))
                     elif h_lower in ("worddestination", "word_destination", "word_translation", word_dest_role_field):
@@ -6416,32 +6461,7 @@ def aggregate_project_materials(
         _collect(root_node)
 
     if not headers:
-        headers = [
-            "Quotation", "WordSource", "WordSource2", "WordSourceInflectedForm", "WordSourceInflectedForm2",
-            "WordDestination", "WordDestinationInflectedForm", "WordSourceContext", "SentenceSourceContextLeft",
-            "SentenceSource", "SentenceSourceContextRight", "SentenceDestinationContextLeft", "SentenceDestination",
-            "SentenceDestinationContextRight", "SentenceDestination2ContextLeft", "SentenceDestination2",
-            "SentenceDestination2ContextRight", "SentenceSourceWordlist", "SentenceSourceCloze",
-            "SentenceSourceRewriteAISentenceSource", "SentenceSourceRewriteAISentenceDestination",
-            "WordSourceMorphologyAI", "Note", "WordRussian", "WordUkrainian", "WordEnglish", "WordGerman",
-            "WordSourceMorphemeFirst", "WordSourceMorphemeFirstDefinition", "WordSourceMorphemeSecond",
-            "WordSourceMorphemeSecondDefinition", "WordSourceMorphemeThird", "WordSourceMorphemeThirdDefinition",
-            "WordSourceMorphemeFourth", "WordSourceMorphemeFourthDefinition", "WordSourceMorphemeFifth",
-            "WordSourceMorphemeFifthDefinition", "WordSourceIPA", "WordSourceSynonymAI",
-            "WordSourceDefinitionAISentenceSource", "WordSourceDefinitionAISentenceDestination",
-            "WordSourceDefinitionFirst", "WordSourceDefinitionFirstClipping", "WordSourceDefinitionSecond",
-            "WordDestinationDefinitionFirst", "WordDestinationDefinitionSecond", "WordSourceAudio",
-            "SentenceSourceIPA", "SentenceSourceAudio", "Image", "WordSourceCloze", "WordSourceContextAI",
-            "TextSource", "TextDestination", "TextSourceURL", "SentenceEnglish", "SentenceGerman",
-            "SentenceUkrainian", "SentenceRussian", "Source", "SourceURL", "SeparatorAudio",
-            "Source-en-GB", "Source-en-US", "Source-de-DE", "Source-uk-UA", "Source-ru-RU",
-            "Destination-en-GB", "Destination-en-US", "Destination-de-DE", "Destination-uk-UA",
-            "Destination-ru-RU", "Overlapping", "ToggleAlwaysEmptyField", "Note ID",
-            "am-all-morphs", "am-all-morphs-count", "am-unknown-morphs", "am-unknown-morphs-count",
-            "am-highlighted", "am-score", "am-score-terms", "am-study-morphs",
-            "SentenceSourceIndex", "Deck", "LeitnerBox", "LeitnerDue", "DeskSelected",
-            "ClassificationOxford", "ClassificationGoethe",
-        ]
+        headers = resolve_canonical_anki_headers(resolved_paths, config)
 
     # Destination directories
     fav_dir = Path(resolved_paths.get("favorites_output_dir") if resolved_paths else "favorites")
@@ -6452,8 +6472,8 @@ def aggregate_project_materials(
     tsv_dest = fav_dir / f"{base_filename}.tsv"
     json_dest = fav_dir / f"{base_filename}.json"
 
-    # 1. Save TSV
-    comments = [f"# Aggregated Project Deck: {project.get('title')} (ID: {project_id})"]
+    # 1. Save TSV (Anki TSV imports start cleanly on Line 1 without # comment headers)
+    comments: List[str] = []
     save_tsv_rows_safely(tsv_dest, comments, headers, all_data_rows)
 
     # 2. Synthesize Deck Descriptions JSON
@@ -7137,42 +7157,18 @@ def synthesize_project_materials(
         _collect(root_node, level=0)
 
     if not headers:
-        headers = [
-            "Quotation", "WordSource", "WordSource2", "WordSourceInflectedForm", "WordSourceInflectedForm2",
-            "WordDestination", "WordDestinationInflectedForm", "WordSourceContext", "SentenceSourceContextLeft",
-            "SentenceSource", "SentenceSourceContextRight", "SentenceDestinationContextLeft", "SentenceDestination",
-            "SentenceDestinationContextRight", "SentenceDestination2ContextLeft", "SentenceDestination2",
-            "SentenceDestination2ContextRight", "SentenceSourceWordlist", "SentenceSourceCloze",
-            "SentenceSourceRewriteAISentenceSource", "SentenceSourceRewriteAISentenceDestination",
-            "WordSourceMorphologyAI", "Note", "WordRussian", "WordUkrainian", "WordEnglish", "WordGerman",
-            "WordSourceMorphemeFirst", "WordSourceMorphemeFirstDefinition", "WordSourceMorphemeSecond",
-            "WordSourceMorphemeSecondDefinition", "WordSourceMorphemeThird", "WordSourceMorphemeThirdDefinition",
-            "WordSourceMorphemeFourth", "WordSourceMorphemeFourthDefinition", "WordSourceMorphemeFifth",
-            "WordSourceMorphemeFifthDefinition", "WordSourceIPA", "WordSourceSynonymAI",
-            "WordSourceDefinitionAISentenceSource", "WordSourceDefinitionAISentenceDestination",
-            "WordSourceDefinitionFirst", "WordSourceDefinitionFirstClipping", "WordSourceDefinitionSecond",
-            "WordDestinationDefinitionFirst", "WordDestinationDefinitionSecond", "WordSourceAudio",
-            "SentenceSourceIPA", "SentenceSourceAudio", "Image", "WordSourceCloze", "WordSourceContextAI",
-            "TextSource", "TextDestination", "TextSourceURL", "SentenceEnglish", "SentenceGerman",
-            "SentenceUkrainian", "SentenceRussian", "Source", "SourceURL", "SeparatorAudio",
-            "Source-en-GB", "Source-en-US", "Source-de-DE", "Source-uk-UA", "Source-ru-RU",
-            "Destination-en-GB", "Destination-en-US", "Destination-de-DE", "Destination-uk-UA",
-            "Destination-ru-RU", "Overlapping", "ToggleAlwaysEmptyField", "Note ID",
-            "am-all-morphs", "am-all-morphs-count", "am-unknown-morphs", "am-unknown-morphs-count",
-            "am-highlighted", "am-score", "am-score-terms", "am-study-morphs",
-            "SentenceSourceIndex", "Deck", "LeitnerBox", "LeitnerDue", "DeskSelected",
-            "ClassificationOxford", "ClassificationGoethe",
-        ]
+        headers = resolve_canonical_anki_headers(resolved_paths, config)
 
     if pending_heading_lemmas and headers:
-        col_quot = headers.index("Quotation") if "Quotation" in headers else -1
-        col_lemma = headers.index("WordSource") if "WordSource" in headers else -1
-        col_inflected = headers.index("WordSourceInflectedForm") if "WordSourceInflectedForm" in headers else -1
-        col_sent_src = headers.index("SentenceSource") if "SentenceSource" in headers else -1
-        col_sent_dest = headers.index("SentenceDestination") if "SentenceDestination" in headers else -1
-        col_sent_idx = headers.index("SentenceSourceIndex") if "SentenceSourceIndex" in headers else -1
-        col_deck = headers.index("Deck") if "Deck" in headers else -1
-        col_sel = headers.index("DeskSelected") if "DeskSelected" in headers else -1
+        synth_roles = adapter._role_fields(headers)
+        col_quot = _resolve_header_index(headers, synth_roles, ("quotation",), ("Quotation",))
+        col_lemma = _resolve_header_index(headers, synth_roles, ("lemma",), ("WordSource",))
+        col_inflected = _resolve_header_index(headers, synth_roles, ("inflected",), ("WordSourceInflectedForm",))
+        col_sent_src = _resolve_header_index(headers, synth_roles, ("sentence_source", "sentence"), ("SentenceSource",))
+        col_sent_dest = _resolve_header_index(headers, synth_roles, ("sentence_destination_clean", "sentence_destination"), ("SentenceDestination",))
+        col_sent_idx = _resolve_header_index(headers, synth_roles, ("sentence_index",), ("SentenceSourceIndex",))
+        col_deck = _resolve_header_index(headers, synth_roles, ("deck",), ("Deck",))
+        col_sel = _resolve_header_index(headers, synth_roles, ("selected",), ("DeskSelected",))
 
         for item in pending_heading_lemmas:
             h_text = item["heading_text"]
@@ -8189,10 +8185,17 @@ def record_provider_failover(provider: str, duration: Optional[float] = None, co
     if duration is None:
         eff_duration = float(DEFAULT_PROVIDER_FAILOVER_SECONDS)
         if config and config.has_section(SEC_PIPELINE):
-            try:
-                eff_duration = config.getfloat(SEC_PIPELINE, 'provider_failover_seconds', fallback=eff_duration)
-            except Exception:
-                pass
+            if config.has_option(SEC_PIPELINE, 'provider_failover_seconds'):
+                try:
+                    eff_duration = config.getfloat(SEC_PIPELINE, 'provider_failover_seconds', fallback=eff_duration)
+                except Exception:
+                    pass
+            elif config.has_option(SEC_PIPELINE, 'provider_cooldown_seconds'):
+                try:
+                    if config.getfloat(SEC_PIPELINE, 'provider_cooldown_seconds', fallback=float(DEFAULT_PROVIDER_COOLDOWN_SECONDS)) <= 0:
+                        eff_duration = 0.0
+                except Exception:
+                    pass
     else:
         eff_duration = float(duration)
     record_provider_cooldown(provider, duration=eff_duration, config=config, resolved_paths=resolved_paths, task_type=task_type)
@@ -12425,11 +12428,11 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
         mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
         role_fields = get_role_fields(mapping, headers)
 
-        col_index = headers.index(role_fields.get('sentence_index', 'SentenceSourceIndex')) if role_fields.get('sentence_index', 'SentenceSourceIndex') in headers else -1
-        col_sentence_source = headers.index(role_fields['sentence_source']) if 'sentence_source' in role_fields and role_fields['sentence_source'] in headers else -1
-        col_sentence_dest = headers.index(role_fields['sentence_destination']) if 'sentence_destination' in role_fields and role_fields['sentence_destination'] in headers else -1
-        col_sentence_dest2 = headers.index('SentenceDestination2') if 'SentenceDestination2' in headers else (headers.index(role_fields['sentence_destination2']) if 'sentence_destination2' in role_fields and role_fields['sentence_destination2'] in headers else -1)
-        col_sentence_dest_orig = headers.index('SentenceDestination') if 'SentenceDestination' in headers else -1
+        col_index = _resolve_header_index(headers, role_fields, ('sentence_index',), ('SentenceSourceIndex',))
+        col_sentence_source = _resolve_header_index(headers, role_fields, ('sentence_source', 'sentence'), ('SentenceSource',))
+        col_sentence_dest = _resolve_header_index(headers, role_fields, ('sentence_destination',), ('SentenceDestination',))
+        col_sentence_dest2 = _resolve_header_index(headers, role_fields, ('sentence_destination2',), ('SentenceDestination2',))
+        col_sentence_dest_orig = _resolve_header_index(headers, role_fields, ('sentence_destination_clean',), ('SentenceDestination',))
 
         # Populate translations back into master TSV using the clean and padded sentences
         for row in data_rows:
@@ -12915,17 +12918,17 @@ html, body {{
         delivery_mode=smc.delivery_mode if (smc.enabled and smc.deduplication_scope == 'sentence') else None
     )
 
-    col_highlighted = headers.index(role_fields['selected']) if 'selected' in role_fields and role_fields['selected'] in headers else -1
-    col_sentence_dest = headers.index(role_fields['sentence_destination']) if 'sentence_destination' in role_fields and role_fields['sentence_destination'] in headers else -1
-    col_sentence_dest2 = headers.index('SentenceDestination2') if 'SentenceDestination2' in headers else (headers.index(role_fields['sentence_destination2']) if 'sentence_destination2' in role_fields and role_fields['sentence_destination2'] in headers else -1)
-    col_sentence_dest_orig = headers.index('SentenceDestination') if 'SentenceDestination' in headers else -1
-    col_word_dest = headers.index(role_fields['word_translation']) if 'word_translation' in role_fields and role_fields['word_translation'] in headers else -1
-    col_lemma = headers.index(role_fields['lemma']) if 'lemma' in role_fields and role_fields['lemma'] in headers else -1
-    col_inflected = headers.index(role_fields['inflected']) if 'inflected' in role_fields and role_fields['inflected'] in headers else -1
-    col_inflected2 = headers.index('WordSourceInflectedForm2') if 'WordSourceInflectedForm2' in headers else -1
-    col_quotation = headers.index('Quotation') if 'Quotation' in headers else -1
+    col_highlighted = _resolve_header_index(headers, role_fields, ('selected',), ('DeskSelected',))
+    col_sentence_dest = _resolve_header_index(headers, role_fields, ('sentence_destination',), ('SentenceDestination',))
+    col_sentence_dest2 = _resolve_header_index(headers, role_fields, ('sentence_destination2',), ('SentenceDestination2',))
+    col_sentence_dest_orig = _resolve_header_index(headers, role_fields, ('sentence_destination_clean',), ('SentenceDestination',))
+    col_word_dest = _resolve_header_index(headers, role_fields, ('word_translation',), ('WordDestination',))
+    col_lemma = _resolve_header_index(headers, role_fields, ('lemma',), ('WordSource',))
+    col_inflected = _resolve_header_index(headers, role_fields, ('inflected',), ('WordSourceInflectedForm',))
+    col_inflected2 = _resolve_header_index(headers, role_fields, ('inflected2', 'inflected_2'), ('WordSourceInflectedForm2',))
+    col_quotation = _resolve_header_index(headers, role_fields, ('quotation',), ('Quotation',))
 
-    col_token_order = headers.index("TokenOrder") if "TokenOrder" in headers else -1
+    col_token_order = _resolve_header_index(headers, role_fields, ('token_order',), ('TokenOrder',))
     row_provenances = {}
     row_occurrences = {}
     occurrence_provenances = {}
@@ -14507,7 +14510,7 @@ html, body {{
 
             ov_sentence = text
             if matched_ids and len(matched_ids) > 1:
-                col_sent_src = headers.index(role_fields.get('sentence', 'SentenceSource')) if role_fields.get('sentence', 'SentenceSource') in headers else (headers.index('SentenceSource') if 'SentenceSource' in headers else -1)
+                col_sent_src = _resolve_header_index(headers, role_fields, ('sentence_source', 'sentence'), ('SentenceSource',))
                 ov_sent_tuples = []
                 for mid in matched_ids:
                     if 0 <= mid < len(overview_data_rows):
@@ -14964,6 +14967,12 @@ html, body {{
     ui_cfg["lemma_col_name"] = lemma_col_name
     ui_cfg["inflected_col_name"] = inflected_col_name
     ui_cfg["trans_col_name"] = trans_col_name
+    ui_cfg["ipa_col_name"] = ipa_col_name
+    ui_cfg["morph_col_name"] = morph_col_name
+    ui_cfg["pos_col_name"] = pos_col_name
+    ui_cfg["gender_col_name"] = gender_col_name
+    ui_cfg["sentence_index_col_name"] = role_fields.get('sentence_index', 'SentenceSourceIndex')
+    ui_cfg["role_fields"] = dict(role_fields or {})
 
     # Stage 2: Format Title and Favicon (Task 1.4)
     mode_label = "multi" if (eff_mode == "multi" or text_mode == "multi") else "single"
@@ -16014,10 +16023,18 @@ def render_declarative_web_shell(
 
     # Legacy & contract data islands for backward compatibility
     ui_cfg_val = dict(bootstrap_payload.get("ui_config") or {})
+    sess_roles = ((bootstrap_payload.get("session_data") or {}).get("role_fields")) or {}
     ui_cfg_val.setdefault("pos_display_order", bootstrap_payload.get("pos_display_order") or POS_DISPLAY_ORDER)
     ui_cfg_val.setdefault("lemma_col_name", lemma_col_name)
     ui_cfg_val.setdefault("inflected_col_name", inflected_col_name)
     ui_cfg_val.setdefault("trans_col_name", trans_col_name)
+    ui_cfg_val.setdefault("ipa_col_name", sess_roles.get("ipa", "WordSourceIPA"))
+    ui_cfg_val.setdefault("morph_col_name", sess_roles.get("morphology", "WordSourceMorphologyAI"))
+    ui_cfg_val.setdefault("pos_col_name", sess_roles.get("pos", "WordSourcePOS"))
+    ui_cfg_val.setdefault("gender_col_name", sess_roles.get("gender", "WordSourceGender"))
+    ui_cfg_val.setdefault("sentence_index_col_name", sess_roles.get("sentence_index", "SentenceSourceIndex"))
+    if sess_roles:
+        ui_cfg_val.setdefault("role_fields", dict(sess_roles))
     ui_cfg_json = serialize_json_island(ui_cfg_val)
     base_html = re.sub(
         r'<script id="ui-config" type="application/json">.*?</script>',
@@ -16497,6 +16514,12 @@ def _render_lookup_html_impl(text, language, target_lang, config, resolved_paths
     lookup_ui_config["lemma_col_name"] = role_fields.get("lemma", "WordSource")
     lookup_ui_config["inflected_col_name"] = role_fields.get("inflected", "WordSourceInflectedForm")
     lookup_ui_config["trans_col_name"] = role_fields.get("word_translation", "WordDestination")
+    lookup_ui_config["ipa_col_name"] = role_fields.get("ipa", "WordSourceIPA")
+    lookup_ui_config["morph_col_name"] = role_fields.get("morphology", "WordSourceMorphologyAI")
+    lookup_ui_config["pos_col_name"] = role_fields.get("pos", "WordSourcePOS")
+    lookup_ui_config["gender_col_name"] = role_fields.get("gender", "WordSourceGender")
+    lookup_ui_config["sentence_index_col_name"] = role_fields.get("sentence_index", "SentenceSourceIndex")
+    lookup_ui_config["role_fields"] = dict(role_fields or {})
     lookup_ui_cfg_json = serialize_json_island(lookup_ui_config)
     base_html = re.sub(
         r'<script id="ui-config" type="application/json">.*?</script>',
@@ -17776,7 +17799,7 @@ def execute_export(tsv_path, actual_export_rows, config, resolved_paths, results
 
     try:
         with file_lock(import_path):
-            save_tsv_rows_safely(import_path, comments, headers, exported_rows)
+            save_tsv_rows_safely(import_path, [], headers, exported_rows)
         if save_to_favorites:
             logger.info(f"Exported favorites to {import_path}")
 
@@ -18462,18 +18485,18 @@ _update_seq_counter = 0
 
 def format_update_rows_dict(data_rows, headers, role_fields, class_cols=None, row_provenances=None,
                             row_occurrences=None, occurrence_provenances=None):
-    col_lemma = headers.index(role_fields['lemma']) if 'lemma' in role_fields and role_fields['lemma'] in headers else -1
-    col_inflected = headers.index(role_fields['inflected']) if 'inflected' in role_fields and role_fields['inflected'] in headers else -1
-    col_inflected2 = headers.index("WordSourceInflectedForm2") if "WordSourceInflectedForm2" in headers else -1
-    col_quotation = headers.index("Quotation") if "Quotation" in headers else -1
-    col_word_dest = headers.index(role_fields['word_translation']) if 'word_translation' in role_fields and role_fields['word_translation'] in headers else -1
-    col_morph = headers.index(role_fields['morphology']) if 'morphology' in role_fields and role_fields['morphology'] in headers else -1
-    col_ipa = headers.index(role_fields['ipa']) if 'ipa' in role_fields and role_fields['ipa'] in headers else -1
-    col_pos = headers.index(role_fields['pos']) if 'pos' in role_fields and role_fields['pos'] in headers else (headers.index('WordSourcePOS') if 'WordSourcePOS' in headers else (headers.index('pos') if 'pos' in headers else -1))
-    col_gender = headers.index(role_fields['gender']) if 'gender' in role_fields and role_fields['gender'] in headers else (headers.index('WordSourceGender') if 'WordSourceGender' in headers else (headers.index('gender') if 'gender' in headers else -1))
-    col_token_order = headers.index("TokenOrder") if "TokenOrder" in headers else -1
-    col_index = headers.index(role_fields.get('sentence_index', 'SentenceSourceIndex')) if role_fields.get('sentence_index', 'SentenceSourceIndex') in headers else -1
-    col_sentence_source = headers.index(role_fields.get('sentence', 'SentenceSource')) if role_fields.get('sentence', 'SentenceSource') in headers else (headers.index('SentenceSource') if 'SentenceSource' in headers else -1)
+    col_lemma = _resolve_header_index(headers, role_fields, ('lemma',), ('WordSource',))
+    col_inflected = _resolve_header_index(headers, role_fields, ('inflected',), ('WordSourceInflectedForm',))
+    col_inflected2 = _resolve_header_index(headers, role_fields, ('inflected2', 'inflected_2'), ('WordSourceInflectedForm2',))
+    col_quotation = _resolve_header_index(headers, role_fields, ('quotation',), ('Quotation',))
+    col_word_dest = _resolve_header_index(headers, role_fields, ('word_translation',), ('WordDestination',))
+    col_morph = _resolve_header_index(headers, role_fields, ('morphology',), ('WordSourceMorphologyAI',))
+    col_ipa = _resolve_header_index(headers, role_fields, ('ipa',), ('WordSourceIPA',))
+    col_pos = _resolve_header_index(headers, role_fields, ('pos',), ('WordSourcePOS', 'pos'))
+    col_gender = _resolve_header_index(headers, role_fields, ('gender',), ('WordSourceGender', 'gender'))
+    col_token_order = _resolve_header_index(headers, role_fields, ('token_order',), ('TokenOrder',))
+    col_index = _resolve_header_index(headers, role_fields, ('sentence_index',), ('SentenceSourceIndex',))
+    col_sentence_source = _resolve_header_index(headers, role_fields, ('sentence_source', 'sentence'), ('SentenceSource',))
 
     rows_data = {}
     for row_id, row in enumerate(data_rows):
@@ -18713,8 +18736,16 @@ def write_update_js(tsv_path, data_rows, headers, role_fields, stage=None, statu
                         logger.error(f"Failed to read clean translation text file in write_update_js: {e}")
 
             if translated_text is None:
-                col_sentence_dest = headers.index('SentenceDestination') if 'SentenceDestination' in headers else (headers.index(role_fields['sentence_destination']) if 'sentence_destination' in role_fields and role_fields['sentence_destination'] in headers else -1)
-                col_index = headers.index(role_fields.get('sentence_index', 'SentenceSourceIndex')) if role_fields.get('sentence_index', 'SentenceSourceIndex') in headers else -1
+                custom_sent_dest = (role_fields or {}).get('sentence_destination')
+                if custom_sent_dest and custom_sent_dest != 'SentenceDestination2' and custom_sent_dest in headers:
+                    col_sentence_dest = headers.index(custom_sent_dest)
+                elif 'SentenceDestination' in headers:
+                    col_sentence_dest = headers.index('SentenceDestination')
+                else:
+                    col_sentence_dest = _resolve_header_index(
+                        headers, role_fields, ('sentence_destination_clean', 'sentence_destination'), ('SentenceDestination', 'SentenceDestination2')
+                    )
+                col_index = _resolve_header_index(headers, role_fields, ('sentence_index',), ('SentenceSourceIndex',))
                 if col_sentence_dest != -1:
                     idx_to_sentence = {}
                     for row in data_rows:
@@ -19105,10 +19136,10 @@ def _progressive_worker_stage_translation(tsv_path, args, config, resolved_paths
         return _progressive_worker_stage_translation_impl(tsv_path, args, config, resolved_paths, data_rows, headers, role_fields, zid, trace_id=trace_id, row_provenances=row_provenances)
 
 def _progressive_worker_stage_translation_impl(tsv_path, args, config, resolved_paths, data_rows, headers, role_fields, zid, trace_id=None, row_provenances=None):
-    col_lemma = headers.index(role_fields['lemma']) if 'lemma' in role_fields and role_fields['lemma'] in headers else -1
-    col_word_dest = headers.index(role_fields['word_translation']) if 'word_translation' in role_fields and role_fields['word_translation'] in headers else -1
-    col_sentence_dest = headers.index(role_fields['sentence_destination']) if 'sentence_destination' in role_fields and role_fields['sentence_destination'] in headers else -1
-    col_sentence_dest2 = headers.index('SentenceDestination2') if 'SentenceDestination2' in headers else (headers.index(role_fields['sentence_destination2']) if 'sentence_destination2' in role_fields and role_fields['sentence_destination2'] in headers else -1)
+    col_lemma = _resolve_header_index(headers, role_fields, ('lemma',), ('WordSource',))
+    col_word_dest = _resolve_header_index(headers, role_fields, ('word_translation',), ('WordDestination',))
+    col_sentence_dest = _resolve_header_index(headers, role_fields, ('sentence_destination',), ('SentenceDestination',))
+    col_sentence_dest2 = _resolve_header_index(headers, role_fields, ('sentence_destination2',), ('SentenceDestination2',))
 
     storage_adapter = get_storage_adapter(config, resolved_paths)
     is_sqlite = (getattr(storage_adapter, 'backend_name', '') == 'sqlite')

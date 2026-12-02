@@ -13,6 +13,63 @@
         return (b && b.ui_config) || {};
     }
 
+    function bootRoleFields(w) {
+        var winCfg = (w && w.__CONFIG__) || {};
+        if (winCfg.role_fields && typeof winCfg.role_fields === 'object') return winCfg.role_fields;
+        var uiCfg = bootUiConfig(w);
+        if (uiCfg.role_fields && typeof uiCfg.role_fields === 'object') return uiCfg.role_fields;
+        var b = w.AppState && w.AppState.bootstrap;
+        if (b && b.session_data && b.session_data.role_fields) return b.session_data.role_fields;
+        return {};
+    }
+
+    function resolveColumnBinding(state, roleKey, cfgKey, defaultName) {
+        var w = (typeof window !== 'undefined' ? window : {});
+        var stRoles = (state && state.role_fields && typeof state.role_fields === 'object') ? state.role_fields : {};
+        if (stRoles[roleKey]) return String(stRoles[roleKey]).trim();
+        var globalRoles = bootRoleFields(w);
+        if (globalRoles[roleKey]) return String(globalRoles[roleKey]).trim();
+        var winCfg = w.__CONFIG__ || {};
+        if (cfgKey && winCfg[cfgKey]) return String(winCfg[cfgKey]).trim();
+        var uiCfg = bootUiConfig(w);
+        if (cfgKey && uiCfg[cfgKey]) return String(uiCfg[cfgKey]).trim();
+        return defaultName;
+    }
+
+    function resolveRoleColumns(state) {
+        return {
+            inflected: resolveColumnBinding(state, 'inflected', 'inflected_col_name', 'WordSourceInflectedForm'),
+            lemma: resolveColumnBinding(state, 'lemma', 'lemma_col_name', 'WordSource'),
+            word_translation: resolveColumnBinding(state, 'word_translation', 'trans_col_name', 'WordDestination'),
+            ipa: resolveColumnBinding(state, 'ipa', 'ipa_col_name', 'WordSourceIPA'),
+            morphology: resolveColumnBinding(state, 'morphology', 'morph_col_name', 'WordSourceMorphologyAI'),
+            pos: resolveColumnBinding(state, 'pos', 'pos_col_name', 'WordSourcePOS'),
+            gender: resolveColumnBinding(state, 'gender', 'gender_col_name', 'WordSourceGender'),
+            sentence_index: resolveColumnBinding(state, 'sentence_index', 'sentence_index_col_name', 'SentenceSourceIndex'),
+            token_order: resolveColumnBinding(state, 'token_order', 'token_order_col_name', 'TokenOrder')
+        };
+    }
+
+    function findHeaderIndex(headers, expectedName, fallbackAliases) {
+        if (!Array.isArray(headers)) return -1;
+        var normExpected = expectedName ? String(expectedName).trim().toLowerCase() : '';
+        if (normExpected) {
+            for (var i = 0; i < headers.length; i++) {
+                if (String(headers[i] || '').trim().toLowerCase() === normExpected) return i;
+            }
+        }
+        if (Array.isArray(fallbackAliases)) {
+            for (var a = 0; a < fallbackAliases.length; a++) {
+                var normAlias = String(fallbackAliases[a] || '').trim().toLowerCase();
+                if (!normAlias) continue;
+                for (var j = 0; j < headers.length; j++) {
+                    if (String(headers[j] || '').trim().toLowerCase() === normAlias) return j;
+                }
+            }
+        }
+        return -1;
+    }
+
     function toBoolFlag(val) {
         if (typeof val !== 'string') return Boolean(val);
         var norm = val.trim().toLowerCase();
@@ -55,8 +112,16 @@
     function findRoleCell(row, className, configuredName, aliases) {
         if (!row) return null;
         var tds = row.getElementsByTagName('td');
+        var normConfigured = (configuredName && String(configuredName).trim()) ? String(configuredName).trim().toLowerCase() : '';
+        if (normConfigured) {
+            for (var c = 0; c < tds.length; c++) {
+                var tdc = tds[c];
+                if (tdc.classList && tdc.classList.contains('kw-tag-control')) continue;
+                var colC = tdc.getAttribute('data-col');
+                if (colC && String(colC).trim().toLowerCase() === normConfigured) return tdc;
+            }
+        }
         var names = [];
-        if (configuredName && String(configuredName).trim()) names.push(String(configuredName).trim().toLowerCase());
         for (var a = 0; a < aliases.length; a++) {
             var norm = String(aliases[a]).trim().toLowerCase();
             if (norm && names.indexOf(norm) === -1) names.push(norm);
@@ -76,17 +141,17 @@
     }
 
     function resolveRowTranslationText(row) {
-        var cfg = (typeof window !== 'undefined' && window.__CONFIG__) || {};
-        var cell = findRoleCell(row, 'col-translation', cfg.trans_col_name, ['WordDestination', 'word_translation']);
+        var cols = resolveRoleColumns(null);
+        var cell = findRoleCell(row, 'col-translation', cols.word_translation, ['WordDestination', 'word_translation']);
         if (isPendingCell(cell)) return '';
         var raw = (cell.textContent || cell.innerText || '').trim();
         return isUnfinishedTranslation(cell, raw) ? '' : sanitizeSpokenText(raw);
     }
 
     function resolveRowSourceText(row, mode) {
-        var cfg = (typeof window !== 'undefined' && window.__CONFIG__) || {};
-        var lemmaCell = findRoleCell(row, 'col-lemma', cfg.lemma_col_name, ['WordSource', 'lemma']);
-        var infCell = findRoleCell(row, 'col-inflected', cfg.inflected_col_name, ['WordSourceInflectedForm', 'inflected']);
+        var cols = resolveRoleColumns(null);
+        var lemmaCell = findRoleCell(row, 'col-lemma', cols.lemma, ['WordSource', 'lemma']);
+        var infCell = findRoleCell(row, 'col-inflected', cols.inflected, ['WordSourceInflectedForm', 'inflected']);
         var lemma = lemmaCell ? (lemmaCell.textContent || lemmaCell.innerText || '').trim() : '';
         var inflected = infCell ? (infCell.textContent || infCell.innerText || '').trim() : '';
         var raw = (mode === 'inflection' && inflected) ? inflected : (lemma || inflected);
@@ -127,21 +192,39 @@
     function legacyMatrixWords(state) {
         if (!state || !Array.isArray(state.data_rows)) return null;
         var headers = state.headers || [];
-        if (headers.indexOf('WordSource') < 0 || headers.indexOf('WordDestination') < 0) {
-            throw new Error('Legacy table rows require WordSource and WordDestination headers');
+        var cols = resolveRoleColumns(state);
+        var lemmaIdx = findHeaderIndex(headers, cols.lemma, ['WordSource', 'lemma']);
+        var transIdx = findHeaderIndex(headers, cols.word_translation, ['WordDestination', 'word_translation']);
+        if (lemmaIdx < 0 || transIdx < 0) {
+            throw new Error('Legacy table rows require ' + cols.lemma + ' and ' + cols.word_translation + ' headers');
         }
-        return state.data_rows.map(function(row, index) { return legacyMatrixWord(headers, row, index); });
+        return state.data_rows.map(function(row, index) { return legacyMatrixWord(headers, row, index, cols); });
     }
 
-    function legacyMatrixWord(headers, row, index) {
-        var fields = {WordSourceInflectedForm: 'inflected', WordSource: 'lemma', WordDestination: 'translation',
-            WordSourceIPA: 'ipa', WordSourceMorphologyAI: 'morphology', WordSourcePOS: 'pos', WordSourceGender: 'gender'};
+    function legacyMatrixWord(headers, row, index, cols) {
+        var resolvedCols = cols || resolveRoleColumns(null);
+        var roleMap = [
+            ['inflected', resolvedCols.inflected, ['WordSourceInflectedForm', 'inflected']],
+            ['lemma', resolvedCols.lemma, ['WordSource', 'lemma']],
+            ['translation', resolvedCols.word_translation, ['WordDestination', 'word_translation']],
+            ['ipa', resolvedCols.ipa, ['WordSourceIPA', 'ipa']],
+            ['morphology', resolvedCols.morphology, ['WordSourceMorphologyAI', 'morphology']],
+            ['pos', resolvedCols.pos, ['WordSourcePOS', 'pos']],
+            ['gender', resolvedCols.gender, ['WordSourceGender', 'gender']]
+        ];
         var word = {row_id: index, token_order: index, sentence_idx: 1};
-        headers.forEach(function(header, column) {
-            if (fields[header]) word[fields[header]] = row[column] || '';
-            if (header === 'TokenOrder') word.token_order = Number(row[column]);
-            if (header === 'SentenceSourceIndex') word.sentence_idx = Number(row[column]);
+        roleMap.forEach(function(spec) {
+            var idx = findHeaderIndex(headers, spec[1], spec[2]);
+            if (idx >= 0) word[spec[0]] = row[idx] || '';
         });
+        var tokIdx = findHeaderIndex(headers, resolvedCols.token_order, ['TokenOrder', 'token_order']);
+        if (tokIdx >= 0 && row[tokIdx] !== undefined && String(row[tokIdx]).trim() !== '') {
+            word.token_order = Number(row[tokIdx]);
+        }
+        var sentIdx = findHeaderIndex(headers, resolvedCols.sentence_index, ['SentenceSourceIndex', 'sentence_index']);
+        if (sentIdx >= 0 && row[sentIdx] !== undefined && String(row[sentIdx]).trim() !== '') {
+            word.sentence_idx = Number(row[sentIdx]);
+        }
         if (word.translation === '[FAILED]' || String(word.translation).indexOf('[Error') === 0) word.translation = '';
         return word;
     }

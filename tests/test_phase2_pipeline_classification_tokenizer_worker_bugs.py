@@ -96,6 +96,44 @@ def test_record_provider_failover_honors_failover_seconds_over_cooldown_seconds(
         desk.clear_provider_cooldowns(config=cfg, resolved_paths=paths)
 
 
+@pytest.mark.parametrize("storage_mode", ["tsv", "sqlite"])
+def test_record_provider_failover_respects_zero_cooldown_disablement(tmp_path, storage_mode):
+    """Explicit provider_cooldown_seconds=0 disables failover cooldown when provider_failover_seconds is unset."""
+    desk.clear_provider_cooldowns()
+    cfg = configparser.ConfigParser()
+    cfg.read_dict({
+        "storage": {
+            "backend": storage_mode,
+            "sqlite_db_path": str(tmp_path / "failover_zero.db"),
+        },
+        "pipeline": {
+            "provider_cooldown_seconds": "0",
+        },
+    })
+    paths = {
+        "results_dir": tmp_path,
+        "base_dir": tmp_path,
+        "storage_backend": storage_mode,
+        "sqlite_db_path": tmp_path / "failover_zero.db",
+    }
+    if storage_mode == "sqlite":
+        db = KardenwortDB(tmp_path / "failover_zero.db")
+        db.run_migrations()
+
+    try:
+        desk.record_provider_failover("google", config=cfg, resolved_paths=paths, task_type="lemma")
+        assert desk.get_provider_cooldown_remaining("google", config=cfg, resolved_paths=paths, task_type="lemma") == 0.0
+        assert not desk.is_provider_cooled_down("google", config=cfg, resolved_paths=paths, task_type="lemma")
+
+        # When provider_cooldown_seconds is positive (300) and provider_failover_seconds is unset, default ~60s holds
+        cfg.set("pipeline", "provider_cooldown_seconds", "300")
+        desk.record_provider_failover("google", config=cfg, resolved_paths=paths, task_type="lemma")
+        rem = desk.get_provider_cooldown_remaining("google", config=cfg, resolved_paths=paths, task_type="lemma")
+        assert 45.0 < rem <= 60.5
+    finally:
+        desk.clear_provider_cooldowns(config=cfg, resolved_paths=paths)
+
+
 # ---------------------------------------------------------------------------
 # Task 2.1: language != 'und' pre-flight guard in reword_session & adapter
 # ---------------------------------------------------------------------------
