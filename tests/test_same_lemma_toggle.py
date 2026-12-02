@@ -1741,6 +1741,11 @@ def test_row_merged_membership_rebinds_through_later_sentence_and_selected_filte
     assert row.get_attribute('data-selected') == '1'
     _assert_source_roles(page, ['am', 'beim'], ['baseline', 'primary'])
     _switch_highlight_sentence(page, 0)
+    assert page.evaluate('getSelectedRowsArray()') == [0, 1]
+    _assert_source_roles(page, ['am', 'beim'], ['baseline', 'baseline'])
+    row = page.locator('#lemma-table tbody tr').first
+    row.click()
+    row.click()
     if same_lemma:
         page.locator('#kw-btn-same-lemma').click()
         page.locator('#kw-btn-same-lemma').click()
