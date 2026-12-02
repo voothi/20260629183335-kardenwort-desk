@@ -89,6 +89,7 @@ def expected_peer_disconnect(error):
 
 
 class ControllerHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = False
     daemon_threads = False
     request_queue_size = 64
     shutdown_timeout = 5.0

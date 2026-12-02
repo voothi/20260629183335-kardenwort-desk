@@ -11,7 +11,7 @@ from enum import Enum
 import sqlite3
 import kardenwort_desk as _desk_module
 import kardenwort_enrichment as _enrichment_core
-from kardenwort_db import QueryExecutionError
+from kardenwort_db import QueryExecutionError, QuerySecurityError
 import kardenwort_reword as reword
 from kardenwort_client_views import ClientViewConflict
 from kardenwort_state_http import STATE_ROUTES, dispatch_state, set_language
@@ -7775,7 +7775,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
             from kardenwort_db import KardenwortDB
             db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
-            ok = db.link_session_to_project(pid_int, str(session_zid))
+            try:
+                ok = db.link_session_to_project(pid_int, str(session_zid))
+            except QuerySecurityError as sec_err:
+                raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(sec_err)) from sec_err
             self._send_json(200, {"ok": ok, "project_id": pid_int, "session_zid": session_zid})
             return
 
@@ -7796,24 +7799,27 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             from kardenwort_db import KardenwortDB
             db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
 
-            if mode == 'all_matching' or (not session_zids and body.get('all_matching')):
-                linked_count = db.link_sessions_batch(
-                    project_id=pid_int,
-                    session_zids=None,
-                    query=filter_params.get('query'),
-                    language=filter_params.get('language'),
-                    assigned=filter_params.get('assigned'),
-                    filter_project_id=filter_pid,
-                    excluded_zids=excluded_zids,
-                )
-            else:
-                if not isinstance(session_zids, list) or len(session_zids) == 0:
-                    raise StructuredError(ErrorCode.MISSING_FIELD, "Missing or empty 'session_zids' in payload")
-                clean_list = [str(z) for z in session_zids if str(z) not in excluded_zids]
-                linked_count = db.link_sessions_batch(
-                    project_id=pid_int,
-                    session_zids=clean_list,
-                )
+            try:
+                if mode == 'all_matching' or (not session_zids and body.get('all_matching')):
+                    linked_count = db.link_sessions_batch(
+                        project_id=pid_int,
+                        session_zids=None,
+                        query=filter_params.get('query'),
+                        language=filter_params.get('language'),
+                        assigned=filter_params.get('assigned'),
+                        filter_project_id=filter_pid,
+                        excluded_zids=excluded_zids,
+                    )
+                else:
+                    if not isinstance(session_zids, list) or len(session_zids) == 0:
+                        raise StructuredError(ErrorCode.MISSING_FIELD, "Missing or empty 'session_zids' in payload")
+                    clean_list = [str(z) for z in session_zids if str(z) not in excluded_zids]
+                    linked_count = db.link_sessions_batch(
+                        project_id=pid_int,
+                        session_zids=clean_list,
+                    )
+            except QuerySecurityError as sec_err:
+                raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(sec_err)) from sec_err
             self._send_json(200, {"ok": True, "project_id": pid_int, "linked_count": linked_count})
             return
 
@@ -7926,11 +7932,9 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             existing = adapter.db.get_session(target_zid) if getattr(adapter, 'backend_name', '') == 'sqlite' else None
 
             if existing is not None:
-                existing_comments = str(existing.get("comments") or "")
-                existing_slug = str(existing.get("slug") or "")
                 proj_meta = adapter.db.get_project(pid_int)
                 expected_slug = (proj_meta.get("slug") or f"project_{pid_int}") if proj_meta else f"project_{pid_int}"
-                if project_marker in existing_comments or existing_slug == expected_slug:
+                if existing.get("synthesized_project_id") == pid_int:
                     restored_existing = adapter.restore_session(target_zid)
                     self._send_json(200, {
                         "ok": True,
@@ -7979,6 +7983,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 headers=headers,
                 data_rows=data_rows,
                 sentences=sentences_payload,
+                synthesized_project_id=pid_int,
             )
             payload = dict(res)
             payload["session_zid"] = target_zid

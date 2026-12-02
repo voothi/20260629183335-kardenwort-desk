@@ -1302,7 +1302,13 @@ def test_session_deletion_purge_cleanup_orphans_and_late_worker_rejection(tmp_pa
     set_cooldown(db, "google", 9999999999.0)
     with db.get_connection() as conn:
         conn.execute("INSERT INTO preferences(key, value, revision) VALUES ('theme', '\"light\"', 1)")
-        conn.execute("INSERT INTO session_provider_state(session_zid, field, value) VALUES ('preexisting-orphan', 'active_provider', 'google')")
+    raw_orphan_conn = sqlite3.connect(db_path)
+    try:
+        raw_orphan_conn.execute("PRAGMA foreign_keys = OFF;")
+        raw_orphan_conn.execute("INSERT INTO session_provider_state(session_zid, field, value) VALUES ('preexisting-orphan', 'active_provider', 'google')")
+        raw_orphan_conn.commit()
+    finally:
+        raw_orphan_conn.close()
 
     cv = ClientViewAdapter(db)
     for z in zids.values():
@@ -1349,3 +1355,149 @@ def test_session_deletion_purge_cleanup_orphans_and_late_worker_rejection(tmp_pa
     assert cooldowns(db) == {"google": 9999999999.0}
     with db.get_connection(read_only=True) as conn:
         assert conn.execute("SELECT value FROM preferences WHERE key='theme'").fetchone()[0] == '"light"'
+
+
+def _seed_legacy_db_through_save_receipts(db_path: Path, *, record_legacy_worker_alias: bool = False) -> None:
+    """Create a pre-Phase-1 SQLite DB with all migrations up to 20261130184349_save_receipts.sql."""
+    migrations_dir = Path(KardenwortDB._DEFAULT_MIGRATIONS_DIR)
+    early_files = sorted(
+        p for p in migrations_dir.glob("*.sql")
+        if p.name <= "20261130184349_save_receipts.sql"
+    )
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "CREATE TABLE _migrations (filename TEXT PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);"
+        )
+        for sql_file in early_files:
+            conn.executescript(sql_file.read_text(encoding="utf-8"))
+            recorded_name = sql_file.name
+            if record_legacy_worker_alias and recorded_name == "20260830224811_add_worker_status_columns.sql":
+                recorded_name = "20260830224810_add_worker_status_columns.sql"
+            conn.execute("INSERT INTO _migrations (filename) VALUES (?);", (recorded_name,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_session_provider_state_fk_cascade_and_orphan_migration(tmp_path):
+    """Verify forward-only migration adds ON DELETE CASCADE FK to session_provider_state and prunes orphans."""
+    db_path = tmp_path / "legacy_provider_state.db"
+    _seed_legacy_db_through_save_receipts(db_path)
+
+    active_zid = "20261202210001"
+    deleted_zid = "20261202210002"
+    raw_conn = sqlite3.connect(str(db_path))
+    try:
+        raw_conn.execute(
+            "INSERT INTO sessions (zid, slug, source_language, target_language, text_mode, source_raw_text) "
+            "VALUES (?, 'active', 'de', 'ru', 'single', 'Haus.');",
+            (active_zid,),
+        )
+        raw_conn.execute(
+            "INSERT INTO sessions (zid, slug, source_language, target_language, text_mode, source_raw_text, deleted_at) "
+            "VALUES (?, 'deleted', 'de', 'ru', 'single', 'Baum.', '2026-12-01T00:00:00+00:00');",
+            (deleted_zid,),
+        )
+        raw_conn.executemany(
+            "INSERT INTO session_provider_state (session_zid, field, value) VALUES (?, ?, ?);",
+            [
+                (active_zid, "active_provider", "google"),
+                (deleted_zid, "active_provider", "deepl"),
+                ("orphan-zid", "active_provider", "argos"),
+            ],
+        )
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+
+    db = KardenwortDB(db_path=db_path)
+    result = db.run_migrations()
+    assert result["ok"] is True
+
+    with db.get_connection(read_only=True) as conn:
+        temp_exists = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='session_provider_state_new';"
+        ).fetchone()
+        assert temp_exists is None
+
+        fks = [
+            (row["table"], row["from"], row["to"], row["on_delete"])
+            for row in conn.execute("PRAGMA foreign_key_list(session_provider_state);").fetchall()
+        ]
+        assert ("sessions", "session_zid", "zid", "CASCADE") in fks
+
+        rows = [
+            (r["session_zid"], r["field"], r["value"])
+            for r in conn.execute("SELECT session_zid, field, value FROM session_provider_state;").fetchall()
+        ]
+        assert rows == [(active_zid, "active_provider", "google")]
+
+    integrity = db.check_integrity()
+    assert integrity["ok"] is True
+    assert integrity["foreign_key_violations"] == []
+
+    # Direct SQLite DELETE on sessions must cascade automatically without helper cleanup
+    with db.get_connection() as conn:
+        conn.execute("DELETE FROM sessions WHERE zid = ?;", (active_zid,))
+    with db.get_connection(read_only=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM session_provider_state;").fetchone()[0] == 0
+
+    # FK enforcement must reject orphaned inserts
+    with pytest.raises(sqlite3.IntegrityError):
+        with db.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO session_provider_state (session_zid, field, value) "
+                "VALUES ('nonexistent', 'active_provider', 'google');"
+            )
+
+
+def test_migrations_have_unique_zid_prefixes_and_legacy_20260830224810_alias_is_idempotent(tmp_path):
+    """Verify migration ZID prefixes are unique and legacy 20260830224810 alias does not re-apply DDL."""
+    import re
+
+    migrations_dir = Path(KardenwortDB._DEFAULT_MIGRATIONS_DIR)
+    prefixes = []
+    for sql_file in sorted(migrations_dir.glob("*.sql")):
+        match = re.match(r"^(\d+)_", sql_file.name)
+        assert match is not None, f"Migration missing leading ZID prefix: {sql_file.name}"
+        prefixes.append(match.group(1))
+    assert len(prefixes) == len(set(prefixes)), f"Duplicate migration ZID prefixes found: {prefixes}"
+
+    db_path = tmp_path / "legacy_alias.db"
+    _seed_legacy_db_through_save_receipts(db_path, record_legacy_worker_alias=True)
+
+    db = KardenwortDB(db_path=db_path)
+    first = db.run_migrations()
+    assert first["ok"] is True
+    assert "20260830224811_add_worker_status_columns.sql" not in first["applied"]
+
+    with db.get_connection(read_only=True) as conn:
+        recorded = {
+            r[0] for r in conn.execute("SELECT filename FROM _migrations;").fetchall()
+        }
+        assert "20260830224810_add_worker_status_columns.sql" in recorded
+
+    second = db.run_migrations()
+    assert second["ok"] is True
+    assert second["applied"] == []
+
+
+def test_backup_snapshot_strips_controller_sequence_suffix(temp_db, tmp_path):
+    """Verify backup_snapshot strips -NNNN controller request suffixes from snapshot filenames."""
+    import re
+
+    temp_db.run_migrations()
+    backups = tmp_path / "backups"
+
+    stripped = temp_db.backup_snapshot(backup_dir=backups, zid="20261202210501-0001")
+    assert stripped.name == "20261202210501-kardenwort.db"
+    assert stripped.exists()
+
+    pure = temp_db.backup_snapshot(backup_dir=backups, zid="20261202210502")
+    assert pure.name == "20261202210502-kardenwort.db"
+    assert pure.exists()
+
+    generated = temp_db.backup_snapshot(backup_dir=backups)
+    assert re.fullmatch(r"\d{14}-kardenwort\.db", generated.name)
+    assert generated.exists()

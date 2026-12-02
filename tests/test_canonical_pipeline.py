@@ -152,9 +152,11 @@ def test_project_reader_uses_relational_materials_without_mirror_tsv(world):
                                   dict(project_id=project, materialize=True, language='de'))
         assert status == 200, result
         assert prohibited(writes) == []
-    created = {row['zid'] for row in cold.db.list_sessions_with_counts()} - sessions_before
-    assert len(created) == 1
-    assert {word['lemma'] for word in cold.db.get_words_by_session(created.pop())} >= {'Haus', 'Baum'}
+    assert ({row['zid'] for row in cold.db.list_sessions_with_counts()} - sessions_before) == set()
+    materialized_zid = result['data']['session_zid']
+    materialized_session = cold.db.get_session(materialized_zid)
+    assert materialized_session is not None and materialized_session['synthesized_project_id'] == project
+    assert {word['lemma'] for word in cold.db.get_words_by_session(materialized_zid)} >= {'Haus', 'Baum'}
 
 
 @pytest.mark.parametrize('action', ['save', 'reword', 'retry'])

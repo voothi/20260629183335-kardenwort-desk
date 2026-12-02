@@ -554,3 +554,72 @@ def test_admin_projects_batch_link_endpoint(admin_controller_server):
     assert status == 400
 
 
+def test_admin_backup_snapshot_filename_has_no_sequence_suffix(admin_controller_server):
+    """Verify POST /api/v1/admin/backup/snapshot produces pure 14-digit YYYYMMDDHHMMSS-kardenwort.db filename."""
+    import re
+
+    url, _, _, _, _, _ = admin_controller_server
+    status, resp = make_admin_request(url, "/api/v1/admin/backup/snapshot", method="POST", body={})
+    assert status == 200
+    assert "-0001" not in resp["filename"]
+    assert re.fullmatch(r"\d{14}-kardenwort\.db", resp["filename"])
+    assert os.path.exists(resp["path"])
+
+
+def test_admin_materialize_project_isolated_from_sessions_library_and_linking(admin_controller_server):
+    """Materialized project snapshots are hidden from /api/v1/admin/sessions and rejected by project link APIs."""
+    url, _, db, root_proj_id, _, sess_zid = admin_controller_server
+
+    status, mat_resp = make_admin_request(
+        url,
+        "/api/v1/admin/projects/synthesize",
+        method="POST",
+        body={"project_id": root_proj_id, "materialize": True, "language": "de"},
+    )
+    assert status == 200
+    assert mat_resp["materialized"] is True
+    mat_zid = mat_resp["session_zid"]
+
+    st_list, list_resp = make_admin_request(url, "/api/v1/admin/sessions")
+    assert st_list == 200
+    assert all(s["zid"] != mat_zid for s in list_resp["sessions"])
+    assert any(s["zid"] == sess_zid for s in list_resp["sessions"])
+
+    st_q, q_resp = make_admin_request(url, f"/api/v1/admin/sessions?query={mat_zid}")
+    assert st_q == 200
+    assert q_resp["total_count"] == 0
+    assert q_resp["sessions"] == []
+
+    st_link, link_resp = make_admin_request(
+        url,
+        "/api/v1/admin/projects/link",
+        method="POST",
+        body={"project_id": root_proj_id, "session_zid": mat_zid},
+    )
+    assert st_link == 400
+    assert link_resp["error_code"] == "INVALID_PAYLOAD"
+    assert all(s["session_zid"] != mat_zid for s in db.get_project_sessions(root_proj_id))
+
+    st_batch_exp, batch_exp_resp = make_admin_request(
+        url,
+        "/api/v1/admin/projects/batch-link",
+        method="POST",
+        body={"project_id": root_proj_id, "mode": "explicit", "session_zids": [mat_zid]},
+    )
+    assert st_batch_exp == 400
+    assert batch_exp_resp["error_code"] == "INVALID_PAYLOAD"
+
+    st_batch_filt, _ = make_admin_request(
+        url,
+        "/api/v1/admin/projects/batch-link",
+        method="POST",
+        body={"project_id": root_proj_id, "mode": "all_matching", "filter": {"language": "de"}},
+    )
+    assert st_batch_filt == 200
+    assert all(s["session_zid"] != mat_zid for s in db.get_project_sessions(root_proj_id))
+
+    st_render, html_content = make_admin_request(url, f"/?session_zid={mat_zid}")
+    assert st_render == 200
+    assert mat_zid in html_content
+
+

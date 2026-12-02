@@ -4460,6 +4460,7 @@ class SqliteStorageAdapter(StorageAdapter):
         zid: Optional[str] = None,
         row_provenances: Optional[Dict[Any, str]] = None,
         text_provenance: Optional[str] = None,
+        synthesized_project_id: Optional[int] = None,
         **kwargs,
     ) -> Any:
         if not session_zid or str(session_zid).strip() in ("", "00000000000000"):
@@ -4482,6 +4483,8 @@ class SqliteStorageAdapter(StorageAdapter):
             target_language = target_language or existing_sess.get("target_language", "")
             text_mode = text_mode if (text_mode != "single" or "text_mode" not in existing_sess) else existing_sess.get("text_mode", "single")
             source_raw_text = source_raw_text or existing_sess.get("source_raw_text", "")
+            if synthesized_project_id is None:
+                synthesized_project_id = existing_sess.get("synthesized_project_id")
 
         now_iso = datetime.now(timezone.utc).isoformat()
         session_record = {
@@ -4491,6 +4494,7 @@ class SqliteStorageAdapter(StorageAdapter):
             "target_language": target_language or "",
             "text_mode": text_mode or "single",
             "source_raw_text": source_raw_text or "",
+            "synthesized_project_id": synthesized_project_id,
             "created_at": existing_sess.get("created_at", now_iso) if existing_sess else now_iso,
             "updated_at": now_iso,
         }
@@ -5325,7 +5329,7 @@ class SqliteStorageAdapter(StorageAdapter):
         raw_text = source_raw_text or kwargs.get("text") or ""
         if raw_text:
             normalized_raw = raw_text.strip()
-            conditions = ["deleted_at IS NULL", "TRIM(source_raw_text) = ?", "source_language = ?"]
+            conditions = ["deleted_at IS NULL", "synthesized_project_id IS NULL", "TRIM(source_raw_text) = ?", "source_language = ?"]
             params: List[Any] = [normalized_raw, source_language]
             if target_language:
                 conditions.append("target_language = ?")
@@ -5349,7 +5353,7 @@ class SqliteStorageAdapter(StorageAdapter):
 
             # Strategy fallback for normalized or contextual
             if strategy in ("normalized", "contextual"):
-                cand_conditions = ["deleted_at IS NULL", "source_language = ?"]
+                cand_conditions = ["deleted_at IS NULL", "synthesized_project_id IS NULL", "source_language = ?"]
                 cand_params: List[Any] = [source_language]
                 if target_language:
                     cand_conditions.append("target_language = ?")
@@ -5377,7 +5381,7 @@ class SqliteStorageAdapter(StorageAdapter):
                             return self.db.get_session_bundle(cr["zid"], zid=zid)
             return None
 
-        slug_conditions = ["deleted_at IS NULL", "slug = ?", "source_language = ?"]
+        slug_conditions = ["deleted_at IS NULL", "synthesized_project_id IS NULL", "slug = ?", "source_language = ?"]
         slug_params: List[Any] = [slug, source_language]
         if target_language:
             slug_conditions.append("target_language = ?")

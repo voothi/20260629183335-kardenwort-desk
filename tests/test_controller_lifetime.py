@@ -581,3 +581,21 @@ def test_queue_failure_ownership_cancellation_repeated_and_wait_false_disposal(t
         controller.unregister_failover_callback(arbiter2._on_global_failover)
         if 'arbiter3' in locals():
             controller.unregister_failover_callback(arbiter3._on_global_failover)
+
+
+def test_controller_http_server_disables_socket_reuse_and_rejects_duplicate_bind():
+    """ControllerHTTPServer must set allow_reuse_address = False to prevent Windows port hijacking."""
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+
+    assert ControllerHTTPServer.allow_reuse_address is False
+    server1 = ControllerHTTPServer(('127.0.0.1', 0), Handler)
+    try:
+        assert server1.socket.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR) == 0
+        with pytest.raises(OSError):
+            ControllerHTTPServer(('127.0.0.1', server1.server_port), Handler)
+    finally:
+        server1.server_close()
+    assert server1.socket.fileno() == -1

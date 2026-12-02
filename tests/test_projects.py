@@ -1227,6 +1227,105 @@ def test_synthesize_project_materials_preserves_sentence_local_rows_across_sessi
     assert "review" in card_words_by_sent[4]
 
 
+def test_synthesized_project_session_isolated_from_library_and_linking(temp_project_env):
+    """Materialized project snapshots stay excluded from Sessions Library, cache, and project linking."""
+    db: KardenwortDB = temp_project_env["db"]
+    adapter: SqliteStorageAdapter = temp_project_env["adapter"]
+
+    pid = db.create_project(title="Isolated Book", slug="isolated-book")
+    pid2 = db.create_project(title="Target Book", slug="target-book")
+    s_normal = "20261202211001"
+    s_synth = "20261202211002"
+    headers = ["Quotation", "WordSource", "WordDestination", "DeskSelected", "SentenceSource", "SentenceSourceIndex", "Deck"]
+
+    adapter.save_session(
+        session_zid=s_normal,
+        slug="normal-chapter",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Der Hund schläft.",
+        headers=headers,
+        data_rows=[["Hund", "Hund", "собака", "1", "Der Hund schläft.", "1", ""]],
+    )
+    db.link_session_to_project(pid, s_normal, order_index=0)
+
+    adapter.save_session(
+        session_zid=s_synth,
+        slug="isolated-book",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Das Haus ist alt.",
+        headers=headers,
+        data_rows=[["Haus", "Haus", "дом", "1", "Das Haus ist alt.", "1", ""]],
+        synthesized_project_id=pid,
+    )
+
+    synth_meta = db.get_session(s_synth)
+    assert synth_meta is not None
+    assert synth_meta["synthesized_project_id"] == pid
+    assert db.get_session_bundle(s_synth) is not None
+
+    # Excluded from all Sessions Library queries while normal session stays visible
+    listed_zids = {s["zid"] for s in db.list_sessions()}
+    counted_zids = {s["zid"] for s in db.list_sessions_with_counts()}
+    searched_rows, total_count = db.search_sessions()
+    searched_zids = {s["zid"] for s in searched_rows}
+    assert s_normal in listed_zids and s_synth not in listed_zids
+    assert s_normal in counted_zids and s_synth not in counted_zids
+    assert s_normal in searched_zids and s_synth not in searched_zids
+    assert total_count == 1
+
+    by_query_rows, by_query_total = db.search_sessions(query=s_synth)
+    assert by_query_rows == [] and by_query_total == 0
+    unassigned_rows, unassigned_total = db.search_sessions(assigned="unassigned")
+    assert all(s["zid"] != s_synth for s in unassigned_rows) and unassigned_total == 0
+
+    # Excluded from lookup cache reuse
+    assert adapter.get_cached_session(
+        "isolated-book", "de", 3600,
+        source_raw_text="Das Haus ist alt.", target_language="ru", text_mode="multi",
+    ) is None
+    assert adapter.get_cached_session(
+        "isolated-book", "de", 3600,
+        source_raw_text="", target_language="ru", text_mode="multi",
+    ) is None
+
+    # Subsequent Desk edit saves without explicit synthesized_project_id must preserve marker
+    adapter.save_session(
+        session_zid=s_synth,
+        slug="isolated-book",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Das Haus ist alt.",
+        headers=headers,
+        data_rows=[["Haus", "Haus", "дом-edited", "1", "Das Haus ist alt.", "1", ""]],
+    )
+    assert db.get_session(s_synth)["synthesized_project_id"] == pid
+    assert s_synth not in {s["zid"] for s in db.list_sessions()}
+
+    # Explicit single and batch linking must fail cleanly and atomically
+    with pytest.raises(QuerySecurityError):
+        db.link_session_to_project(pid, s_synth)
+    assert all(s["session_zid"] != s_synth for s in db.get_project_sessions(pid))
+
+    with pytest.raises(QuerySecurityError):
+        db.link_sessions_batch(pid2, session_zids=[s_normal, s_synth])
+    assert db.get_project_sessions(pid2) == []
+
+    # Filter-based linking and batch soft-delete must ignore synthesized snapshots
+    linked_de = db.link_sessions_batch(pid2, language="de")
+    assert linked_de == 1
+    assert [s["session_zid"] for s in db.get_project_sessions(pid2)] == [s_normal]
+
+    deleted_de = db.soft_delete_sessions_batch(language="de")
+    assert deleted_de == 1
+    assert db.get_session(s_normal) is None
+    assert db.get_session(s_synth) is not None
+
+
 
 
 

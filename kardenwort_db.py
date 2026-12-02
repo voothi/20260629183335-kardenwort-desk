@@ -245,6 +245,15 @@ class KardenwortDB:
 
     _WORKSPACE_DIR = Path(__file__).resolve().parent
     _DEFAULT_MIGRATIONS_DIR = _WORKSPACE_DIR / "schemas" / "migrations"
+    _LEGACY_MIGRATION_ALIASES: Dict[str, Tuple[str, ...]] = {
+        "20260830224811_add_worker_status_columns.sql": ("20260830224810_add_worker_status_columns.sql",),
+    }
+
+    @classmethod
+    def _is_migration_applied(cls, filename: str, applied_set: set) -> bool:
+        return filename in applied_set or any(
+            alias in applied_set for alias in cls._LEGACY_MIGRATION_ALIASES.get(filename, ())
+        )
 
     def __init__(
         self,
@@ -436,7 +445,8 @@ class KardenwortDB:
                         already_applied = [row[0] for row in rows]
                 except sqlite3.OperationalError:
                     already_applied = []
-                if expected_names.issubset(set(already_applied)):
+                already_applied_set = set(already_applied)
+                if all(self._is_migration_applied(name, already_applied_set) for name in expected_names):
                     total_dur = (time.perf_counter() - start_t) * 1000.0
                     return {
                         "ok": True,
@@ -467,7 +477,7 @@ class KardenwortDB:
 
             # 3. Apply pending migrations sequentially
             for sql_file in migration_files:
-                if sql_file.name in applied_set:
+                if self._is_migration_applied(sql_file.name, applied_set):
                     continue
 
                 mig_start = time.perf_counter()
@@ -557,7 +567,12 @@ class KardenwortDB:
         from kardenwort_state_backup import backup_preference_migration
         sql_content = sql_file.read_text(encoding="utf-8")
         with self.get_connection(zid=zid) as conn:
-            if conn.execute("SELECT 1 FROM _migrations WHERE filename = ?", (sql_file.name,)).fetchone():
+            candidates = (sql_file.name, *self._LEGACY_MIGRATION_ALIASES.get(sql_file.name, ()))
+            placeholders = ",".join("?" for _ in candidates)
+            if conn.execute(
+                f"SELECT 1 FROM _migrations WHERE filename IN ({placeholders})",
+                candidates,
+            ).fetchone():
                 return False
             backup_preference_migration(self, sql_file.name)
             if sql_file.name == "20261128160500_overview_selections_sentence_index.sql":
@@ -845,6 +860,7 @@ class KardenwortDB:
         target_lang = session.get("target_language", "")
         text_mode = session.get("text_mode", "single")
         source_raw_text = session.get("source_raw_text", "")
+        synthesized_project_id = session.get("synthesized_project_id")
         created_at = session.get("created_at") or datetime.now(timezone.utc).isoformat()
         updated_at = session.get("updated_at") or datetime.now(timezone.utc).isoformat()
 
@@ -853,18 +869,19 @@ class KardenwortDB:
                 """
                 INSERT INTO sessions (
                     zid, slug, source_language, target_language, text_mode,
-                    source_raw_text, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    source_raw_text, synthesized_project_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(zid) DO UPDATE SET
                     slug = excluded.slug,
                     source_language = excluded.source_language,
                     target_language = excluded.target_language,
                     text_mode = excluded.text_mode,
                     source_raw_text = excluded.source_raw_text,
+                    synthesized_project_id = COALESCE(excluded.synthesized_project_id, sessions.synthesized_project_id),
                     updated_at = excluded.updated_at,
                     deleted_at = NULL;
                 """,
-                (session_zid, slug, source_lang, target_lang, text_mode, source_raw_text, created_at, updated_at),
+                (session_zid, slug, source_lang, target_lang, text_mode, source_raw_text, synthesized_project_id, created_at, updated_at),
             )
         return session_zid
 
@@ -885,15 +902,23 @@ class KardenwortDB:
             return dict(row) if row else None
 
     def list_sessions(
-        self, limit: Optional[int] = None, offset: int = 0, include_deleted: bool = False, zid: Optional[str] = None
+        self,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        include_deleted: bool = False,
+        include_synthesized: bool = False,
+        zid: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Returns a list of sessions ordered by created_at DESC.
         """
-        sql = "SELECT * FROM sessions"
+        conditions: List[str] = []
         if not include_deleted:
-            sql += " WHERE deleted_at IS NULL"
-        sql += " ORDER BY created_at DESC"
+            conditions.append("deleted_at IS NULL")
+        if not include_synthesized:
+            conditions.append("synthesized_project_id IS NULL")
+        where_clause = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        sql = f"SELECT * FROM sessions{where_clause} ORDER BY created_at DESC"
         params: List[Any] = []
         if limit is not None:
             sql += " LIMIT ? OFFSET ?"
@@ -1025,12 +1050,22 @@ class KardenwortDB:
             return default_res
 
     def list_sessions_with_counts(
-        self, limit: Optional[int] = None, offset: int = 0, include_deleted: bool = False, zid: Optional[str] = None
+        self,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        include_deleted: bool = False,
+        include_synthesized: bool = False,
+        zid: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Returns a list of sessions with token count and sentence count ordered by created_at DESC.
         """
-        filter_clause = "WHERE s.deleted_at IS NULL" if not include_deleted else ""
+        conditions: List[str] = []
+        if not include_deleted:
+            conditions.append("s.deleted_at IS NULL")
+        if not include_synthesized:
+            conditions.append("s.synthesized_project_id IS NULL")
+        filter_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         sql = f"""
             SELECT
                 s.zid,
@@ -1067,6 +1102,7 @@ class KardenwortDB:
         limit: int = 50,
         offset: int = 0,
         include_deleted: bool = False,
+        include_synthesized: bool = False,
         zid: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], int]:
         """
@@ -1079,6 +1115,8 @@ class KardenwortDB:
 
         if not include_deleted:
             conditions.append("s.deleted_at IS NULL")
+        if not include_synthesized:
+            conditions.append("s.synthesized_project_id IS NULL")
 
         if query and query.strip():
             clean_q = f"%{query.strip()}%"
@@ -1283,6 +1321,7 @@ class KardenwortDB:
             conditions.append(f"zid IN ({placeholders})")
             params.extend(clean_zids)
         else:
+            conditions.append("synthesized_project_id IS NULL")
             if query and query.strip():
                 clean_q = f"%{query.strip()}%"
                 conditions.append("(zid LIKE ? OR slug LIKE ? OR source_raw_text LIKE ?)")
@@ -1454,18 +1493,26 @@ class KardenwortDB:
         finally:
             conn.close()
 
+    @staticmethod
+    def _normalize_snapshot_zid(zid: Optional[str]) -> str:
+        if zid is not None:
+            m = re.match(r"^(\d{14})(?:-\d+)?$", str(zid).strip())
+            if m:
+                return m.group(1)
+        return datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+
     def backup_snapshot(
         self, backup_dir: Optional[Path] = None, zid: Optional[str] = None
     ) -> Path:
         """
         Creates a consistent, non-blocking physical binary snapshot of the database
-        into backup_dir/kardenwort-YYYYMMDDHHMMSS.db using SQLite's native backup API.
+        into backup_dir/YYYYMMDDHHMMSS-kardenwort.db using SQLite's native backup API.
         """
         if not backup_dir:
             backup_dir = self.db_path.parent / "backup"
         backup_dir.mkdir(parents=True, exist_ok=True)
 
-        snapshot_zid = zid or datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        snapshot_zid = self._normalize_snapshot_zid(zid)
         target_path = backup_dir / f"{snapshot_zid}-kardenwort.db"
 
         t0 = time.perf_counter()
@@ -1908,6 +1955,15 @@ class KardenwortDB:
         """
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
+            sess_row = cursor.execute(
+                "SELECT synthesized_project_id FROM sessions WHERE zid = ?;",
+                (session_zid,),
+            ).fetchone()
+            if sess_row is not None and sess_row["synthesized_project_id"] is not None:
+                raise QuerySecurityError(
+                    "INVALID_STATE",
+                    f"Cannot link synthesized project session '{session_zid}' into a project tree.",
+                )
             if order_index is None:
                 cursor.execute(
                     "SELECT COALESCE(MAX(order_index) + 1, 0) FROM project_sessions WHERE project_id = ?;",
@@ -1955,8 +2011,20 @@ class KardenwortDB:
                     ex_set = set(str(z) for z in excluded_zids if str(z).strip())
                     clean_zids = [z for z in clean_zids if z not in ex_set]
                 targets = clean_zids
+                if targets:
+                    placeholders = ",".join(["?"] * len(targets))
+                    synth_rows = cursor.execute(
+                        f"SELECT zid FROM sessions WHERE zid IN ({placeholders}) AND synthesized_project_id IS NOT NULL;",
+                        targets,
+                    ).fetchall()
+                    if synth_rows:
+                        bad_zids = ", ".join(str(r[0]) for r in synth_rows)
+                        raise QuerySecurityError(
+                            "INVALID_STATE",
+                            f"Cannot link synthesized project session(s) ({bad_zids}) into a project tree.",
+                        )
             else:
-                conditions: List[str] = ["deleted_at IS NULL"]
+                conditions: List[str] = ["deleted_at IS NULL", "synthesized_project_id IS NULL"]
                 params: List[Any] = []
                 if query and query.strip():
                     clean_q = f"%{query.strip()}%"
@@ -2825,6 +2893,7 @@ class KardenwortDB:
         target_lang = session.get("target_language", "")
         text_mode = session.get("text_mode", "single")
         source_raw_text = session.get("source_raw_text", "")
+        synthesized_project_id = session.get("synthesized_project_id")
         created_at = session.get("created_at") or datetime.now(timezone.utc).isoformat()
         updated_at = session.get("updated_at") or datetime.now(timezone.utc).isoformat()
 
@@ -2834,18 +2903,19 @@ class KardenwortDB:
                 """
                 INSERT INTO sessions (
                     zid, slug, source_language, target_language, text_mode,
-                    source_raw_text, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    source_raw_text, synthesized_project_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(zid) DO UPDATE SET
                     slug = excluded.slug,
                     source_language = excluded.source_language,
                     target_language = excluded.target_language,
                     text_mode = excluded.text_mode,
                     source_raw_text = excluded.source_raw_text,
+                    synthesized_project_id = COALESCE(excluded.synthesized_project_id, sessions.synthesized_project_id),
                     updated_at = excluded.updated_at,
                     deleted_at = NULL;
                 """,
-                (session_zid, slug, source_lang, target_lang, text_mode, source_raw_text, created_at, updated_at),
+                (session_zid, slug, source_lang, target_lang, text_mode, source_raw_text, synthesized_project_id, created_at, updated_at),
             )
 
             # 2. Clear previous session words and sentences first in correct FK order
