@@ -7,6 +7,14 @@ CYRILLIC_LOWER = "абвгдеёжзийклмнопрстуфхцчшщъыьэ
 CYRILLIC_MAP = {CYRILLIC_UPPER[i]: CYRILLIC_LOWER[i] for i in range(len(CYRILLIC_UPPER))}
 WORD_CHARS = set(CYRILLIC_UPPER + CYRILLIC_LOWER)
 APOSTROPHE_CHARS = {"'", "’", "‘", "`", "´", "ʼ"}
+INVISIBLE_CHARS_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]+")
+
+
+def strip_invisible_chars(text: str) -> str:
+    """Strip zero-width and BOM invisible characters cleanly before tokenization."""
+    if not text:
+        return ""
+    return INVISIBLE_CHARS_RE.sub("", text)
 
 def utf8_to_lower(s: str) -> str:
     """Lowercase string mapping custom Cyrillic and German umlauts."""
@@ -75,6 +83,7 @@ def split_informal_contraction(s: str) -> list:
     dont -> ['do', 'nt'], didnt -> ['did', 'nt']) into constituent sub-tokens.
     Preserves casing of original slices.
     """
+    s = strip_invisible_chars(s)
     if not s or any(ch in APOSTROPHE_CHARS for ch in s):
         return []
     lower_s = utf8_to_lower(s)
@@ -85,9 +94,10 @@ def split_informal_contraction(s: str) -> list:
         return [s[:split_idx], s[split_idx:]]
     return []
 
-def build_word_list_internal(text: str, keep_spaces: bool) -> list:
+def build_word_list_internal(text: str, keep_spaces: bool = False) -> list:
     """Scanner-parser: tokenizes text into atoms matching Lua text_utils.lua build_word_list_internal."""
     tokens = []
+    text = strip_invisible_chars(text)
     if not text:
         return tokens
 
@@ -200,6 +210,7 @@ def build_word_list(text: str) -> list:
 def build_orthographic_token_spans(text: str) -> list:
     """Tokenizes text into top-level orthographic words and delimiters without camelCase decomposition."""
     tokens = []
+    text = strip_invisible_chars(text)
     if not text:
         return tokens
 
@@ -270,6 +281,7 @@ def build_orthographic_word_list(text: str) -> list:
 
 def split_camel_case(s: str) -> list:
     """Split camelCase, PascalCase, or uppercase acronym boundaries into constituent words."""
+    s = strip_invisible_chars(s)
     if not s:
         return []
     if re.match(r'^[A-ZА-ЯÄÖÜ]{2,}(?:[\'’‘`´ʼ]s|s)?$', s):
@@ -282,6 +294,7 @@ def decompose_identifier(s: str) -> list:
     Decompose composite identifiers across snake_case (_), kebab-case (-), dot (.),
     syntax delimiters/brackets, slashes/symbols, and camelCase boundaries.
     """
+    s = strip_invisible_chars(s)
     if not s:
         return []
     raw_parts = re.split(r'[_.\-/:#@\\()\[\]{}"\'<>]+', s)
@@ -306,6 +319,7 @@ def extract_identifier_subtokens(s: str) -> list:
     """
     Extract constituent subtokens from composite identifiers strictly preserving left-to-right appearance order.
     """
+    s = strip_invisible_chars(s)
     if not s:
         return []
     raw_parts = re.split(r'[_.\-/:#@\\()\[\]{}"\'<>]+', s)

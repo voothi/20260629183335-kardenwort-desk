@@ -52,6 +52,7 @@ from kardenwort_desk import (
     resolve_ui_config,
     SEC_UI,
     load_kardenwort_config,
+    load_classification_dictionaries_for_language,
     resolve_results_dir,
     load_anki_mapping,
     get_role_fields,
@@ -112,6 +113,8 @@ from kardenwort_desk import (
     format_update_rows_dict,
     SessionLogger,
     find_wordfill_match,
+    is_blended_wordfill_match_for_single_occurrence,
+    reject_undetermined_language,
     apply_wordfill_to_rows,
     resolve_wordfill_config,
     sort_rows_by_frequency,
@@ -2142,8 +2145,11 @@ class EnrichmentQueue:
             row, lemma_column, translation_column, is_unfinished=is_unfinished_translation
         ):
             return {}
-        match = find_wordfill_match(row[lemma_column].strip(), language, config, exclude_path=path)
+        lemma_val = row[lemma_column].strip()
+        match = find_wordfill_match(lemma_val, language, config, exclude_path=path)
         if not match:
+            return {}
+        if is_blended_wordfill_match_for_single_occurrence(row, headers, roles, lemma_val, match):
             return {}
         updates = self._collect_wordfill_row_updates(
             row, headers, roles, match, existing_provenance=existing_provenance
@@ -4158,6 +4164,8 @@ class SessionArbiter:
             except reword.InvalidRewordTarget as exc:
                 raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
         lang = language or self.config.get(SEC_SETTINGS, 'default_language', fallback='en')
+        reject_undetermined_language(language, context="reword")
+        reject_undetermined_language(lang, context="reword")
         target_lang = self.config.get(SEC_SETTINGS, 'default_target_language', fallback='ru') if self.config else 'ru'
         prompt_name = prompt or self.config.get(SEC_LANGUAGES, f"{lang}_prompt", fallback="")
         provider = self.config.get(SEC_PIPELINE, 'lemma_reprocess_provider', fallback='intellifiller') if self.config else 'intellifiller'
@@ -4182,12 +4190,19 @@ class SessionArbiter:
         # Preserve the active render's row order only for a complete row snapshot.
         # Status delivery may cache projected rows without its headers contract.
         with self._lock:
+            cached_lang = self.sessions.get(session_zid, {}).get("language")
             if session_zid in self.sessions and self.sessions[session_zid].get("data_rows") and self.sessions[session_zid].get("headers"):
                 data_rows = [list(r) for r in self.sessions[session_zid]["data_rows"]]
                 headers = list(self.sessions[session_zid]['headers'])
                 role_fields = get_role_fields(mapping, headers)
             else:
                 data_rows = sort_session_data_rows(data_rows, headers, lang, self.config, self.resolved_paths, role_fields=role_fields)
+        reject_undetermined_language(cached_lang, context="reword")
+        for comment in (comments or []):
+            if "language=" in str(comment):
+                comment_lang = str(comment).split("language=")[-1].strip().split()[0]
+                reject_undetermined_language(comment_lang, context="reword")
+                break
 
         col_lemma = headers.index(role_fields['lemma']) if 'lemma' in role_fields and role_fields['lemma'] in headers else -1
         existing_row_provs = {}
@@ -4197,7 +4212,12 @@ class SessionArbiter:
                 existing_row_provs = dict(self.sessions[session_zid].get("row_provenances", {}))
                 source_text = self.sessions[session_zid].get('text', '')
         if is_sqlite:
-            source_text = storage_adapter.restore_session(session_zid).get('source_text', '')
+            restored = storage_adapter.restore_session(session_zid)
+            reject_undetermined_language(
+                restored.get('source_language') or (restored.get('session') or {}).get('source_language'),
+                context="reword",
+            )
+            source_text = restored.get('source_text', '')
         try:
             selection = resolve_reword_request(data_rows, headers, role_fields, source_text, self.config,
                 targets=target_coordinates, selected_rows=selected_rows, token_orders=token_orders,
@@ -4352,60 +4372,31 @@ class SessionArbiter:
                     kardenwort_workspace = Path(kardenwort_workspace)
                     kw_config = load_kardenwort_config(kardenwort_workspace)
                     if desk_classification_enabled and kw_config and kw_config.has_section(SEC_CLASSIFICATION) and kw_config.getboolean(SEC_CLASSIFICATION, 'enabled', fallback=False):
-                        if str(kardenwort_workspace / "src") not in sys.path:
-                            sys.path.append(str(kardenwort_workspace / "src"))
-                        from kardenwort.core.kardenwort import load_classification_dictionaries
+                        classifications = load_classification_dictionaries_for_language(kw_config, kardenwort_workspace, lang)
+                        if classifications and col_lemma != -1:
+                            class_updates = []
+                            for name, c_dict in classifications.items():
+                                if name in role_fields and role_fields[name] in headers:
+                                    col_idx = headers.index(role_fields[name])
+                                    if (name, col_idx) not in class_cols:
+                                        class_cols.append((name, col_idx))
+                                    for r_idx in selected_row_indices:
+                                        if r_idx < len(data_rows):
+                                            row = data_rows[r_idx]
+                                            sent_val, t_ord_val = selected_keys[r_idx]
+                                            lemma_val = row[col_lemma].strip()
+                                            val = c_dict.get(lemma_val, "")
+                                            while len(row) <= col_idx:
+                                                row.append("")
+                                            row[col_idx] = val
+                                            class_updates.append({"token_order": t_ord_val, "sentence_index": sent_val, "field": role_fields[name], "value": val})
 
-                        if kw_config.has_option(SEC_CLASSIFICATION, f'dictionaries_{lang}'):
-                            dicts = kw_config.get(SEC_CLASSIFICATION, f'dictionaries_{lang}', fallback='')
-                        else:
-                            dicts = kw_config.get(SEC_CLASSIFICATION, 'dictionaries', fallback='')
-                        classify_args = []
-                        if dicts:
-                            for d in dicts.split(','):
-                                d = d.strip()
-                                if d and '=' in d:
-                                    name, path_str = d.split('=', 1)
-                                    name = name.strip()
-                                    path_str = path_str.strip()
-
-                                    prefix = ""
-                                    if ":" in path_str:
-                                        parts = path_str.split(":", 1)
-                                        possible_prefix = parts[0].strip()
-                                        if len(possible_prefix) <= 5 and "/" not in possible_prefix and "\\" not in possible_prefix:
-                                            prefix = possible_prefix + ":"
-                                            path_str = parts[1].strip()
-
-                                    resolved_path = (kardenwort_workspace / path_str).resolve()
-                                    classify_args.append(f"{name}={prefix}{resolved_path}")
-
-                        if classify_args:
-                            classifications = load_classification_dictionaries(classify_args)
-                            if classifications and col_lemma != -1:
-                                class_updates = []
-                                for name, c_dict in classifications.items():
-                                    if name in role_fields and role_fields[name] in headers:
-                                        col_idx = headers.index(role_fields[name])
-                                        if (name, col_idx) not in class_cols:
-                                            class_cols.append((name, col_idx))
-                                        for r_idx in selected_row_indices:
-                                            if r_idx < len(data_rows):
-                                                row = data_rows[r_idx]
-                                                sent_val, t_ord_val = selected_keys[r_idx]
-                                                lemma_val = row[col_lemma].strip().lower()
-                                                val = c_dict.get(lemma_val, "")
-                                                while len(row) <= col_idx:
-                                                    row.append("")
-                                                row[col_idx] = val
-                                                class_updates.append({"token_order": t_ord_val, "sentence_index": sent_val, "field": role_fields[name], "value": val})
-
-                                if is_sqlite:
-                                    if class_updates:
-                                        storage_adapter.batch_update_words(session_zid=session_zid, updates_list=class_updates, zid=req_zid)
-                                else:
-                                    with storage_adapter.file_lock(tsv_path):
-                                        storage_adapter.save_tsv_rows_safely(tsv_path, comments, headers, data_rows)
+                            if is_sqlite:
+                                if class_updates:
+                                    storage_adapter.batch_update_words(session_zid=session_zid, updates_list=class_updates, zid=req_zid)
+                            else:
+                                with storage_adapter.file_lock(tsv_path):
+                                    storage_adapter.save_tsv_rows_safely(tsv_path, comments, headers, data_rows)
             except Exception as e_class:
                 logger.error(f"Failed to update classification fields during reword: {e_class}")
 

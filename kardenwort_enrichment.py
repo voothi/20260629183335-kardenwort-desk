@@ -18,20 +18,95 @@ def provider_options(config):
     return options
 
 
+DEFAULT_INTELLIFILLER_BATCH_SIZE = 25
+MAX_INTELLIFILLER_BATCH_SIZE = 25
+_METADATA_FIELDS = frozenset({'row_id', 'status', 'zid', 'trace_id'})
+
+
+def resolve_intellifiller_batch_size(config) -> int:
+    """Resolve bounded safe IntelliFiller batch size below output-token truncation thresholds."""
+    raw = DEFAULT_INTELLIFILLER_BATCH_SIZE
+    if config is not None and hasattr(config, 'getint'):
+        try:
+            raw = config.getint('settings', 'intellifiller_batch_size', fallback=DEFAULT_INTELLIFILLER_BATCH_SIZE)
+        except (TypeError, ValueError):
+            raw = DEFAULT_INTELLIFILLER_BATCH_SIZE
+    return max(1, min(int(raw), MAX_INTELLIFILLER_BATCH_SIZE))
+
+
+def _validate_subset_identities(requested_ids, returned_ids):
+    if len(set(returned_ids)) != len(returned_ids):
+        raise reword.InvalidRewordTarget('Provider changed the requested row batch')
+    if not set(returned_ids).issubset(requested_ids):
+        raise reword.InvalidRewordTarget('Provider changed the requested row batch')
+
+
+def _trailing_missing_rows(chunk_rows, items):
+    reword.validate_http_items(items)
+    requested_ids = [reword.index_value(row['row_id']) for row in chunk_rows]
+    returned_ids = [reword.index_value(item.get('row_id')) for item in items]
+    _validate_subset_identities(requested_ids, returned_ids)
+    if len(returned_ids) == len(requested_ids):
+        return []
+    if len(chunk_rows) <= 1 or not returned_ids:
+        raise reword.InvalidRewordTarget('Provider changed the requested row batch')
+    if set(returned_ids) != set(requested_ids[:len(returned_ids)]):
+        raise reword.InvalidRewordTarget('Provider changed the requested row batch')
+    return list(chunk_rows[len(returned_ids):])
+
+
+def _validated_chunk_patches(items, chunk_rows):
+    originals = {reword.index_value(row['row_id']): row for row in chunk_rows}
+    patches = {}
+    for item in items:
+        idx = reword.index_value(item['row_id'])
+        patches[idx] = checked_fields(item, originals[idx], set(item) - _METADATA_FIELDS)
+    return patches
+
+
+def _retry_truncated_rows(missing_rows, send_chunk):
+    if len(missing_rows) <= 1:
+        return _request_chunk_with_split(missing_rows, send_chunk)
+    mid = len(missing_rows) // 2
+    combined = _request_chunk_with_split(missing_rows[:mid], send_chunk)
+    combined.update(_request_chunk_with_split(missing_rows[mid:], send_chunk))
+    return combined
+
+
+def _request_chunk_with_split(chunk_rows, send_chunk):
+    items = send_chunk(chunk_rows)
+    missing_rows = _trailing_missing_rows(chunk_rows, items)
+    patches = _validated_chunk_patches(items, chunk_rows)
+    if missing_rows:
+        patches.update(_retry_truncated_rows(missing_rows, send_chunk))
+    return patches
+
+
+def execute_chunked_batch(rows, batch_size, send_chunk):
+    """Execute structured enrichment in bounded chunks, splitting and retrying truncated tails."""
+    if not rows:
+        return {}
+    size = max(1, int(batch_size))
+    patches = {}
+    for start in range(0, len(rows), size):
+        patches.update(_request_chunk_with_split(rows[start:start + size], send_chunk))
+    return patches
+
+
 def request_batch(rows, prompt, language, config, query, zid=None, trace_id=None):
     url = config.get('services', 'intellifiller_server_url', fallback='').strip()
     if not url:
         raise EnrichmentFailure({'diagnostic_kind': 'configuration'})
-    response = query(rows=rows, prompt=prompt, language=language, server_url=url,
-                     zid=zid, trace_id=trace_id, diagnostics=True, **provider_options(config))
-    if not isinstance(response, dict) or response.get('status') != 'success':
-        raise EnrichmentFailure(response)
-    items = response.get('enriched_rows')
-    fields = reword.http_provider_fields(items, [row['row_id'] for row in rows])
-    originals = {row['row_id']: row for row in rows}
-    return {reword.index_value(item['row_id']): checked_fields(
-        item, originals[reword.index_value(item['row_id'])], fields[reword.index_value(item['row_id'])])
-        for item in items}
+    options = provider_options(config)
+
+    def _send_chunk(chunk_rows):
+        response = query(rows=chunk_rows, prompt=prompt, language=language, server_url=url,
+                         zid=zid, trace_id=trace_id, diagnostics=True, **options)
+        if not isinstance(response, dict) or response.get('status') != 'success':
+            raise EnrichmentFailure(response)
+        return response.get('enriched_rows')
+
+    return execute_chunked_batch(rows, resolve_intellifiller_batch_size(config), _send_chunk)
 
 
 def checked_fields(item, original, fields):

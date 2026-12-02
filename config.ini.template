@@ -211,7 +211,7 @@ preserve_composite_tokens = false
 ; split_gap_limit = 60
 
 ; Batch size for background reprocessing
-intellifiller_batch_size = 120
+intellifiller_batch_size = 25
 
 ; If true, empty lines in the source text are automatically removed before processing in multi mode
 multi_mode_remove_empty_lines = true

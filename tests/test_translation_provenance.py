@@ -1208,10 +1208,7 @@ en_prompt=test
 
 
 def test_sqlite_cached_session_null_word_provenance_fallback_renders_tooltip(tmp_path):
-    """Test (20260831015822, 20260831020253): Sessions pre-dating the word_provenance column (NULL in DB)
-
-    fall back to cached:sqlite so data-provenance and title tooltip are rendered in HTML.
-    """
+    """Test (20260831015822, 20261202054457): Sessions with NULL word_provenance render without synthetic cached:sqlite fabrication."""
     db_path = tmp_path / "kardenwort.db"
     db = KardenwortDB(db_path)
     db.run_migrations()
@@ -1278,14 +1275,15 @@ de_prompt=test
         return_children=False,
     )
 
-    assert 'data-provenance="cached:sqlite"' in html
-    assert 'title="собака (Loaded from session cache (SQLite))"' in html
+    assert "собака" in html
+    assert 'data-provenance="cached:sqlite"' not in html
+    assert "(Loaded from session cache (SQLite))" not in html
 
 
 def test_sqlite_cached_session_frequency_sorted_preserves_provenance_tooltip(tmp_path):
     """Test (20260831021457, 20260831021857): In multi-row / frequency-sorted tables,
 
-    fallback row_provenances keyed by TokenOrder ensures tooltips appear on all translated cells.
+    explicitly stored word_provenance keyed by TokenOrder ensures tooltips appear on all translated cells.
     """
     db_path = tmp_path / "kardenwort.db"
     db = KardenwortDB(db_path)
@@ -1306,7 +1304,7 @@ def test_sqlite_cached_session_frequency_sorted_preserves_provenance_tooltip(tmp
         "sentence_destination": "Дом и собака",
         "text_provenance": "cached:sqlite",
     })
-    # Words with NULL word_provenance to exercise the TokenOrder-keyed fallback
+    # Words with explicitly stored legacy word_provenance to exercise TokenOrder-keyed tooltip preservation
     db.insert_word({
         "session_zid": sess_zid,
         "sentence_index": 1,
@@ -1315,7 +1313,7 @@ def test_sqlite_cached_session_frequency_sorted_preserves_provenance_tooltip(tmp
         "lemma": "Haus",
         "word_source": "Haus",
         "word_destination": "дом",
-        "word_provenance": None,
+        "word_provenance": "cached:sqlite",
     })
     db.insert_word({
         "session_zid": sess_zid,
@@ -1325,7 +1323,7 @@ def test_sqlite_cached_session_frequency_sorted_preserves_provenance_tooltip(tmp
         "lemma": "Hund",
         "word_source": "Hund",
         "word_destination": "собака",
-        "word_provenance": None,
+        "word_provenance": "cached:sqlite",
     })
 
     mapping_path = tmp_path / "mapping.ini"

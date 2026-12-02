@@ -2485,6 +2485,59 @@ def load_kardenwort_config(kardenwort_workspace):
         kw_config.read(Path(kardenwort_workspace) / "config.ini", encoding='utf-8-sig')
     return kw_config
 
+
+def load_classification_dictionaries_for_language(
+    kw_config: Any,
+    kardenwort_workspace: Union[str, Path],
+    language: str,
+) -> Dict[str, Any]:
+    """Load configured Core classification dictionaries for *language* honoring [case_sensitivity]."""
+    if not kw_config or not kardenwort_workspace:
+        return {}
+    workspace_path = Path(kardenwort_workspace)
+    if str(workspace_path / "src") not in sys.path:
+        sys.path.append(str(workspace_path / "src"))
+    from kardenwort.core.kardenwort import load_classification_dictionaries
+
+    if kw_config.has_option(SEC_CLASSIFICATION, f'dictionaries_{language}'):
+        dicts = kw_config.get(SEC_CLASSIFICATION, f'dictionaries_{language}', fallback='')
+    else:
+        dicts = kw_config.get(SEC_CLASSIFICATION, 'dictionaries', fallback='')
+    classify_args = []
+    if dicts:
+        for d in dicts.split(','):
+            d = d.strip()
+            if d and '=' in d:
+                name, path_str = d.split('=', 1)
+                name = name.strip()
+                path_str = path_str.strip()
+                prefix = ""
+                if ":" in path_str:
+                    parts = path_str.split(":", 1)
+                    possible_prefix = parts[0].strip()
+                    if len(possible_prefix) <= 5 and "/" not in possible_prefix and "\\" not in possible_prefix:
+                        prefix = possible_prefix + ":"
+                        path_str = parts[1].strip()
+                resolved_path = (workspace_path / path_str).resolve()
+                classify_args.append(f"{name}={prefix}{resolved_path}")
+    if not classify_args:
+        return {}
+    case_sensitive = (
+        kw_config.getboolean('case_sensitivity', f'classification_{language}', fallback=True)
+        if kw_config.has_section('case_sensitivity')
+        else True
+    )
+    return load_classification_dictionaries(classify_args, case_sensitive=case_sensitive)
+
+
+def reject_undetermined_language(language: Optional[str], context: str = "reword") -> None:
+    """Reject undetermined ('und') source language before provider dispatch or row mutation."""
+    if str(language or "").strip().lower() == "und":
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            f"Cannot {context} session with undetermined source language ('und'); select a specific language first.",
+        )
+
 def resolve_results_dir(resolved_paths, kw_config):
     if not isinstance(resolved_paths, dict):
         return Path('results').resolve()
@@ -4860,11 +4913,7 @@ class SqliteStorageAdapter(StorageAdapter):
                 effective_w_prov = (
                     prov_from_arg
                     if w_dest_failed
-                    else (
-                        prov_from_arg
-                        or existing_w.get("word_provenance")
-                        or ("cached:sqlite" if (effective_w_dest and "skeleton-loader" not in str(effective_w_dest)) else None)
-                    )
+                    else (prov_from_arg or existing_w.get("word_provenance"))
                 )
 
                 word_entry = {
@@ -5909,6 +5958,10 @@ class SqliteStorageAdapter(StorageAdapter):
         except ValueError as exc:
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
         restored = self.restore_session(session_zid)
+        reject_undetermined_language(
+            restored.get("source_language") or (restored.get("session") or {}).get("source_language"),
+            context="enrich",
+        )
         headers, rows = reword.restored_manifest_rows(restored)
         mapping = load_anki_mapping(self.resolved_paths.get('anki_mapping_file'))
         roles = get_role_fields(mapping, headers)
@@ -7920,19 +7973,22 @@ def _save_shared_cooldowns(cooldowns: Dict[str, float], config=None, resolved_pa
     except Exception:
         pass
 
-def record_provider_cooldown(provider: str, duration: float = DEFAULT_PROVIDER_COOLDOWN_SECONDS, config = None, resolved_paths = None, task_type: Optional[str] = None) -> None:
+def record_provider_cooldown(provider: str, duration: Optional[float] = None, config = None, resolved_paths = None, task_type: Optional[str] = None) -> None:
     """Record that a translation provider is in cooldown until time.time() + duration, synced across processes."""
     if not provider:
         return
     p_norm = provider.strip().lower()
     t_norm = task_type.strip().lower() if task_type else None
     key = f"{t_norm}:{p_norm}" if t_norm else p_norm
-    eff_duration = float(duration)
-    if config and config.has_section(SEC_PIPELINE):
-        try:
-            eff_duration = config.getfloat(SEC_PIPELINE, 'provider_cooldown_seconds', fallback=eff_duration)
-        except Exception:
-            pass
+    if duration is None:
+        eff_duration = float(DEFAULT_PROVIDER_COOLDOWN_SECONDS)
+        if config and config.has_section(SEC_PIPELINE):
+            try:
+                eff_duration = config.getfloat(SEC_PIPELINE, 'provider_cooldown_seconds', fallback=eff_duration)
+            except Exception:
+                pass
+    else:
+        eff_duration = float(duration)
     expire_at = time.time() + eff_duration
     database = sqlite_provider_database(config, resolved_paths)
     if database is not None:
@@ -8128,14 +8184,17 @@ def is_provider_unavailable_exception(exc: Exception) -> bool:
 
 DEFAULT_PROVIDER_FAILOVER_SECONDS = 60.0
 
-def record_provider_failover(provider: str, duration: float = DEFAULT_PROVIDER_FAILOVER_SECONDS, config=None, resolved_paths=None, task_type: Optional[str] = None) -> None:
+def record_provider_failover(provider: str, duration: Optional[float] = None, config=None, resolved_paths=None, task_type: Optional[str] = None) -> None:
     """Record that a provider is temporarily unavailable due to network/timeout error."""
-    eff_duration = duration
-    if config and config.has_section(SEC_PIPELINE):
-        try:
-            eff_duration = config.getfloat(SEC_PIPELINE, 'provider_failover_seconds', fallback=duration)
-        except Exception:
-            pass
+    if duration is None:
+        eff_duration = float(DEFAULT_PROVIDER_FAILOVER_SECONDS)
+        if config and config.has_section(SEC_PIPELINE):
+            try:
+                eff_duration = config.getfloat(SEC_PIPELINE, 'provider_failover_seconds', fallback=eff_duration)
+            except Exception:
+                pass
+    else:
+        eff_duration = float(duration)
     record_provider_cooldown(provider, duration=eff_duration, config=config, resolved_paths=resolved_paths, task_type=task_type)
 
 _failover_callbacks = []
@@ -9895,54 +9954,66 @@ def _run_headless_intellifiller_impl(tsv_path, prompt_name, config, resolved_pat
 
                 timeout = config.getint(SEC_TIMEOUTS, 'intellifiller_timeout', fallback=120) if config else 120
                 temp_val = float(temperature) if (temperature is not None and str(temperature).strip()) else None
-                resp = query_intellifiller_server(
-                    rows=batch_rows,
-                    prompt=prompt_name,
-                    language=lang,
-                    server_url=intellifiller_url,
-                    zid=zid,
-                    trace_id=trace_id,
-                    timeout=float(timeout),
-                    model=model,
-                    base_url=base_url,
-                    api_key=api_key,
-                    temperature=temp_val,
-                    prompt_template=prompt_template
+                from kardenwort_enrichment import (
+                    execute_chunked_batch,
+                    resolve_intellifiller_batch_size,
                 )
 
-                if resp is not None:
+                class _HttpUnavailable(Exception):
+                    pass
+
+                def _send_headless_chunk(chunk_rows):
+                    resp = query_intellifiller_server(
+                        rows=chunk_rows,
+                        prompt=prompt_name,
+                        language=lang,
+                        server_url=intellifiller_url,
+                        zid=zid,
+                        trace_id=trace_id,
+                        timeout=float(timeout),
+                        model=model,
+                        base_url=base_url,
+                        api_key=api_key,
+                        temperature=temp_val,
+                        prompt_template=prompt_template,
+                    )
+                    if resp is None:
+                        raise _HttpUnavailable()
                     if resp.get("status") == "error" or ("code" in resp and resp.get("status") != "success"):
                         raise IntelliFillerError(resp.get("message", "IntelliFiller server returned error"), envelope=resp)
+                    if resp.get("status") != "success":
+                        raise _HttpUnavailable()
+                    return resp.get("enriched_rows")
 
-                    if resp.get("status") == "success":
-                        from kardenwort_enrichment import checked_fields
-                        originals = {row["row_id"]: row for row in batch_rows}
-                        try:
-                            fields = reword.http_provider_fields(resp.get('enriched_rows', []), target_indices)
-                            validated_items = []
-                            for item in resp.get("enriched_rows", []):
-                                r_idx = reword.index_value(item['row_id'])
-                                cleaned_fields = checked_fields(item, originals[r_idx], fields[r_idx])
-                                validated_items.append((r_idx, cleaned_fields))
-                        except reword.InvalidRewordTarget as exc:
-                            raise IntelliFillerError(str(exc)) from exc
-                        if produced_fields is not None:
-                            produced_fields.update(fields)
-                        for r_idx, cleaned_fields in validated_items:
-                            if r_idx is not None and 0 <= r_idx < len(data_rows):
-                                for k, val_str in cleaned_fields.items():
-                                    if k not in headers:
-                                        headers.append(k)
-                                        for r in data_rows:
-                                            r.append("")
-                                    col_idx = headers.index(k)
-                                    while len(data_rows[r_idx]) <= col_idx:
-                                        data_rows[r_idx].append("")
-                                    data_rows[r_idx][col_idx] = val_str
+                try:
+                    patches = execute_chunked_batch(
+                        batch_rows,
+                        resolve_intellifiller_batch_size(config),
+                        _send_headless_chunk,
+                    )
+                except _HttpUnavailable:
+                    patches = None
+                except reword.InvalidRewordTarget as exc:
+                    raise IntelliFillerError(str(exc)) from exc
 
-                        save_tsv_rows_safely(tsv_path, comments, headers, data_rows)
-                        logger.info("Headless IntelliFiller (HTTP microservice) finished successfully.")
-                        return True
+                if patches is not None:
+                    if produced_fields is not None:
+                        produced_fields.update({r_idx: set(cleaned.keys()) for r_idx, cleaned in patches.items()})
+                    for r_idx, cleaned_fields in patches.items():
+                        if r_idx is not None and 0 <= r_idx < len(data_rows):
+                            for k, val_str in cleaned_fields.items():
+                                if k not in headers:
+                                    headers.append(k)
+                                    for r in data_rows:
+                                        r.append("")
+                                col_idx = headers.index(k)
+                                while len(data_rows[r_idx]) <= col_idx:
+                                    data_rows[r_idx].append("")
+                                data_rows[r_idx][col_idx] = val_str
+
+                    save_tsv_rows_safely(tsv_path, comments, headers, data_rows)
+                    logger.info("Headless IntelliFiller (HTTP microservice) finished successfully.")
+                    return True
             except IntelliFillerError:
                 raise
             except Exception as e:
@@ -10044,8 +10115,19 @@ def _run_headless_intellifiller_impl(tsv_path, prompt_name, config, resolved_pat
                 logger.error(f"Headless IntelliFiller failed with exit code {res.returncode}: [{parsed_err.get('code')}] {parsed_err.get('message')}")
                 raise IntelliFillerError(parsed_err.get("message", "Headless IntelliFiller failed"), envelope=parsed_err)
 
+def _require_kardenwort_python(resolved_paths: Optional[Dict[str, Any]]) -> Path:
+    """Return configured kardenwort_python interpreter or fail fast without sys.executable fallback."""
+    py_exe = resolved_paths.get('kardenwort_python') if isinstance(resolved_paths, dict) else None
+    if not py_exe or not str(py_exe).strip():
+        raise StructuredError(
+            ErrorCode.CONFIGURATION_ERROR,
+            "Configured 'kardenwort_python' interpreter is required for detached worker launches.",
+        )
+    return Path(py_exe)
+
+
 def run_headless_intellifiller_async(tsv_path, prompt_name, config, resolved_paths, selected_rows=None, zid=None, trace_id=None):
-    python_exe = (resolved_paths.get('kardenwort_python') if resolved_paths else None) or sys.executable
+    python_exe = _require_kardenwort_python(resolved_paths)
     desk_script = Path(__file__).resolve()
 
     if selected_rows is None:
@@ -10208,7 +10290,7 @@ def run_progressive_worker_async(tsv_path, language, target_lang, prompt_name, l
             raise StructuredError(ErrorCode.DESK_FAILED, 'Controller progressive enqueue failed') from e
         logger.debug(f"Controller daemon not available or enqueue failed ({e}); falling back to detached subprocess")
 
-    python_exe = (resolved_paths.get('kardenwort_python') if isinstance(resolved_paths, dict) else None) or sys.executable
+    python_exe = _require_kardenwort_python(resolved_paths)
     desk_script = Path(__file__).resolve()
 
     cmd = [
@@ -12854,10 +12936,8 @@ html, body {{
             if isinstance(_occ, dict) and len(_occ) > 0:
                 row_occurrences[(str(w['sentence_index']), str(w['token_order']))] = sanitize_occurrence_translations(_occ)
             w_prov = w.get("word_provenance")
-            has_valid_dest = not is_unfinished_translation(w.get('word_destination'))
-            if w_prov or has_valid_dest:
-                occurrence_provenances[(str(w['sentence_index']), str(w['token_order']))] = w_prov or 'cached:sqlite'
             if w_prov:
+                occurrence_provenances[(str(w['sentence_index']), str(w['token_order']))] = w_prov
                 t_ord = str(w.get("token_order", ""))
                 row_provenances[t_ord] = w_prov
                 if t_ord.isdigit():
@@ -12874,30 +12954,14 @@ html, body {{
                         if isinstance(_occ, dict) and len(_occ) > 0:
                             row_occurrences[(str(w['sentence_index']), str(w['token_order']))] = sanitize_occurrence_translations(_occ)
                         w_prov = w.get("word_provenance")
-                        has_valid_dest = not is_unfinished_translation(w.get('word_destination'))
-                        if w_prov or has_valid_dest:
-                            occurrence_provenances[(str(w['sentence_index']), str(w['token_order']))] = w_prov or 'cached:sqlite'
                         if w_prov:
+                            occurrence_provenances[(str(w['sentence_index']), str(w['token_order']))] = w_prov
                             t_ord = str(w.get("token_order", ""))
                             row_provenances[t_ord] = w_prov
                             if t_ord.isdigit():
                                 row_provenances[int(t_ord)] = w_prov
                     if row_provenances or occurrence_provenances:
                         break
-
-        # Fallback: rows that have a valid translation but no stored word_provenance (pre-provenance-column sessions).
-        # Only fills in what is missing; does not overwrite explicitly stored provenance.
-        if col_word_dest != -1:
-            for r_i, r in enumerate(data_rows):
-                if len(r) > col_word_dest and not is_unfinished_translation(r[col_word_dest]):
-                    t_ord_str = str(r[col_token_order]).strip() if col_token_order != -1 and len(r) > col_token_order and str(r[col_token_order]).strip() else str(r_i)
-                    s_idx_str = str(r[col_index]).strip() if col_index != -1 and len(r) > col_index and str(r[col_index]).strip() else "1"
-                    if (s_idx_str, t_ord_str) not in occurrence_provenances:
-                        occurrence_provenances[(s_idx_str, t_ord_str)] = "cached:sqlite"
-                    if t_ord_str not in row_provenances:
-                        row_provenances[t_ord_str] = "cached:sqlite"
-                        if t_ord_str.isdigit():
-                            row_provenances[int(t_ord_str)] = "cached:sqlite"
 
 
 
@@ -12919,17 +12983,28 @@ html, body {{
                 for lemma_val, row_indices in seen_lemmas.items():
                     match = find_wordfill_match(lemma_val, language, effective_wf_cfg, exclude_path=working_tsv_path)
                     if match:
+                        eligible_row_indices = [
+                            r_idx for r_idx in row_indices
+                            if not is_blended_wordfill_match_for_single_occurrence(
+                                data_rows[r_idx], headers, role_fields, lemma_val, match
+                            )
+                        ]
+                        if not eligible_row_indices:
+                            logger.info(
+                                f"wordfill (desk): skipped blended corpus match for single-occurrence lemma '{lemma_val}'."
+                            )
+                            continue
                         before_states = {
                             r_idx: (
                                 list(data_rows[r_idx]),
                                 col_word_dest != -1 and len(data_rows[r_idx]) > col_word_dest and not is_unfinished_translation(data_rows[r_idx][col_word_dest]),
                             )
-                            for r_idx in row_indices
+                            for r_idx in eligible_row_indices
                         }
-                        lemma_rows = [data_rows[i] for i in row_indices]
+                        lemma_rows = [data_rows[i] for i in eligible_row_indices]
                         apply_wordfill_to_rows(lemma_rows, headers, match)
                         wf_prov = match.get('_provenance', 'corpus:wordfill')
-                        for r_idx in row_indices:
+                        for r_idx in eligible_row_indices:
                             old_row, had_valid_dest = before_states[r_idx]
                             row_changed = data_rows[r_idx] != old_row
                             has_valid_dest_now = col_word_dest != -1 and len(data_rows[r_idx]) > col_word_dest and not is_unfinished_translation(data_rows[r_idx][col_word_dest])
@@ -17025,6 +17100,44 @@ def find_wordfill_match(word, language, wordfill_cfg, exclude_path=None):
         return None
 
 
+def is_blended_wordfill_match_for_single_occurrence(
+    row: List[str],
+    headers: List[str],
+    role_fields: Optional[Dict[str, str]],
+    lemma_val: str,
+    match: Optional[Dict[str, Any]],
+) -> bool:
+    """Return True when a comma-joined blended corpus translation would target a single-occurrence lemma."""
+    if not match or not lemma_val:
+        return False
+    roles = role_fields or {}
+    col_dest_name = roles.get('word_translation', 'WordDestination')
+    match_dest = str(match.get(col_dest_name) or match.get('WordDestination') or '').strip()
+    if ', ' not in match_dest:
+        return False
+    sent_col_name = roles.get('sentence') or roles.get('sentence_source') or 'SentenceSource'
+    if sent_col_name in headers:
+        col_s_src = headers.index(sent_col_name)
+    elif 'SentenceSource' in headers:
+        col_s_src = headers.index('SentenceSource')
+    else:
+        col_s_src = -1
+    sent_text = row[col_s_src].strip() if col_s_src != -1 and len(row) > col_s_src else ''
+    if not sent_text:
+        return False
+    try:
+        toks = tok.build_word_list_internal(sent_text, keep_spaces=True)
+        lem_clean = lemma_val.strip().lower()
+        match_cnt = sum(
+            1
+            for t in toks
+            if t.get('is_word') and (t.get('lower_clean') or t.get('text', '')).lower() == lem_clean
+        )
+        return match_cnt <= 1
+    except Exception:
+        return False
+
+
 def apply_wordfill_to_rows(data_rows, headers, match_row_dict):
     """
     For each row in data_rows, if it has a non-empty WordSource value that
@@ -17906,6 +18019,8 @@ def cmd_reprocess(args):
         emit_payload({"status": "skipped", "message": "Warning: No rows selected. Reprocess skipped."})
         sys.exit(0)
 
+    python_exe = _require_kardenwort_python(resolved_paths)
+
     lang = args.language or config.get(SEC_SETTINGS, 'default_language', fallback='en')
 
     tsv_path_str = manifest.get("tsv_path")
@@ -18011,7 +18126,6 @@ def cmd_reprocess(args):
     prompt_name = config.get(SEC_LANGUAGES, f'{lang}_prompt')
     logger.info(f"Triggering IntelliFiller async to reprocess {cleared_count} rows in batches.")
 
-    python_exe = (resolved_paths.get('kardenwort_python') if resolved_paths else None) or sys.executable
     desk_script = Path(__file__).resolve()
 
     cmd = [
@@ -18132,7 +18246,8 @@ def _reprocess_worker_stage_intellifiller(tsv_path, args, config, resolved_paths
         safe_write_update_js(tsv_path, sorted_rows, headers, role_fields, stage="enrichment", zid=zid, trace_id=trace_id, config=config, resolved_paths=resolved_paths, storage_adapter=storage_adapter)
         return sorted_rows
 
-    batch_size = config.getint(SEC_SETTINGS, 'intellifiller_batch_size', fallback=5)
+    from kardenwort_enrichment import resolve_intellifiller_batch_size
+    batch_size = resolve_intellifiller_batch_size(config)
     for i in range(0, len(selected_rows), batch_size):
         batch = selected_rows[i:i + batch_size]
         logger.info(f"Running IntelliFiller for batch {i // batch_size + 1}: {len(batch)} rows.")
@@ -18162,7 +18277,7 @@ def cmd_reprocess_worker(args):
 
     selected_rows = [int(r.strip()) for r in rows_str.split(',') if r.strip()]
     lemmas_provider = config.get(SEC_PIPELINE, 'lemma_reprocess_provider', fallback='intellifiller')
-    language = config.get(SEC_SETTINGS, 'default_language', fallback='en')
+    language = getattr(args, 'language', None) or config.get(SEC_SETTINGS, 'default_language', fallback='en')
     target_lang = config.get(SEC_SETTINGS, 'default_target_language', fallback='ru')
 
     m = re.match(r"^(\d{14})", tsv_path.name)
@@ -18210,25 +18325,13 @@ def cmd_reprocess_worker(args):
                         lemma_val = row[col_lemma].strip()
                         match = find_wordfill_match(lemma_val, language, wordfill_cfg, exclude_path=tsv_path)
                         if match:
-                            # Wordfill guard: skip corpus match with comma-joined translation for single-occurrence targets
-                            col_dest_name = role_fields.get('word_translation', 'WordDestination')
-                            match_dest = (match.get(col_dest_name) or match.get('WordDestination') or '').strip()
-                            if ', ' in match_dest:
-                                col_s_src = headers.index(role_fields.get('sentence', 'SentenceSource')) if role_fields.get('sentence', 'SentenceSource') in headers else (headers.index('SentenceSource') if 'SentenceSource' in headers else -1)
-                                sent_text = row[col_s_src].strip() if col_s_src != -1 and len(row) > col_s_src else ''
-                                if sent_text:
-                                    try:
-                                        toks = tok.build_word_list_internal(sent_text, keep_spaces=True)
-                                        lem_clean = lemma_val.lower()
-                                        match_cnt = sum(1 for t in toks if t.get('is_word') and (t.get('lower_clean') or t.get('text', '')).lower() == lem_clean)
-                                        if match_cnt <= 1:
-                                            logger.info(
-                                                f"wordfill (reprocess): skipped blended corpus match '{match_dest}' for single-occurrence lemma '{lemma_val}' in row {row_id}; will enrich via IntelliFiller."
-                                            )
-                                            remaining_selected.append(row_id)
-                                            continue
-                                    except Exception:
-                                        pass
+                            if is_blended_wordfill_match_for_single_occurrence(row, headers, role_fields, lemma_val, match):
+                                match_dest = str(match.get(role_fields.get('word_translation', 'WordDestination')) or match.get('WordDestination') or '').strip()
+                                logger.info(
+                                    f"wordfill (reprocess): skipped blended corpus match '{match_dest}' for single-occurrence lemma '{lemma_val}' in row {row_id}; will enrich via IntelliFiller."
+                                )
+                                remaining_selected.append(row_id)
+                                continue
 
                             has_ipa = bool(match.get('WordSourceIPA', '').strip())
                             has_morph = bool(match.get('WordSourceMorphologyAI', '').strip())
@@ -18289,56 +18392,34 @@ def cmd_reprocess_worker(args):
                 kardenwort_workspace = resolved_paths['kardenwort_workspace']
                 kw_config = load_kardenwort_config(kardenwort_workspace)
                 if desk_classification_enabled and kw_config.has_section(SEC_CLASSIFICATION) and kw_config.getboolean(SEC_CLASSIFICATION, 'enabled', fallback=False):
-                    # Import core kardenwort loaders
-                    import sys
-                    if str(kardenwort_workspace / "src") not in sys.path:
-                        sys.path.append(str(kardenwort_workspace / "src"))
-                    from kardenwort.core.kardenwort import load_classification_dictionaries
-
-                    if kw_config.has_option(SEC_CLASSIFICATION, f'dictionaries_{language}'):
-                        dicts = kw_config.get(SEC_CLASSIFICATION, f'dictionaries_{language}', fallback='')
-                    else:
-                        dicts = kw_config.get(SEC_CLASSIFICATION, 'dictionaries', fallback='')
-                    classify_args = []
-                    if dicts:
-                        for d in dicts.split(','):
-                            d = d.strip()
-                            if d and '=' in d:
-                                name, path_str = d.split('=', 1)
-                                name = name.strip()
-                                path_str = path_str.strip()
-
-                                # Support prefix path e.g. 3k:data/en/oxford.tsv
-                                prefix = ""
-                                if ":" in path_str:
-                                    parts = path_str.split(":", 1)
-                                    possible_prefix = parts[0].strip()
-                                    if len(possible_prefix) <= 5 and "/" not in possible_prefix and "\\" not in possible_prefix:
-                                        prefix = possible_prefix + ":"
-                                        path_str = parts[1].strip()
-
-                                resolved_path = (kardenwort_workspace / path_str).resolve()
-                                classify_args.append(f"{name}={prefix}{resolved_path}")
-
-                    classifications = load_classification_dictionaries(classify_args)
+                    classifications = load_classification_dictionaries_for_language(kw_config, kardenwort_workspace, language)
                     col_lemma = headers.index(role_fields['lemma']) if 'lemma' in role_fields and role_fields['lemma'] in headers else -1
-                    if col_lemma != -1:
+                    if classifications and col_lemma != -1:
                         with storage_adapter.file_lock(tsv_path):
                             comments, headers, data_rows = storage_adapter.load_tsv_rows(tsv_path)
                             data_rows = sort_session_data_rows(data_rows, headers, language, config, resolved_paths, role_fields=role_fields)
+                            col_index = headers.index(role_fields.get('sentence_index', 'SentenceSourceIndex')) if role_fields.get('sentence_index', 'SentenceSourceIndex') in headers else -1
+                            col_token_order = headers.index("TokenOrder") if "TokenOrder" in headers else -1
+                            class_updates = []
                             for name, c_dict in classifications.items():
                                 if name in role_fields and role_fields[name] in headers:
                                     col_idx = headers.index(role_fields[name])
                                     class_cols.append((name, col_idx))
                                     for row_id in selected_rows:
                                         if 0 <= row_id < len(data_rows):
-                                            lemma = data_rows[row_id][col_lemma].strip().lower()
+                                            lemma = data_rows[row_id][col_lemma].strip()
                                             val = c_dict.get(lemma, "")
                                             while len(data_rows[row_id]) <= col_idx:
                                                 data_rows[row_id].append("")
                                             data_rows[row_id][col_idx] = val
+                                            if is_sqlite:
+                                                s_val = int(data_rows[row_id][col_index]) if (col_index != -1 and len(data_rows[row_id]) > col_index and str(data_rows[row_id][col_index]).strip().isdigit()) else 1
+                                                t_val = int(data_rows[row_id][col_token_order]) if (col_token_order != -1 and len(data_rows[row_id]) > col_token_order and str(data_rows[row_id][col_token_order]).strip().isdigit()) else row_id
+                                                class_updates.append({"token_order": t_val, "sentence_index": s_val, "field": role_fields[name], "value": val})
 
                             storage_adapter.save_tsv_rows_safely(tsv_path, comments, headers, data_rows)
+                            if is_sqlite and class_updates:
+                                storage_adapter.batch_update_words(session_zid=zid, updates_list=class_updates, zid=zid)
             except Exception as e_class:
                 logger.error(f"Failed to update classification fields during reprocess: {e_class}")
                 if sess_logger:
@@ -18867,8 +18948,11 @@ def _plan_single_cli_wordfill_row(row_idx, row, headers, role_fields, col_lemma,
                                   occurrence_provenances=None, row_provenances=None):
     if not _cli_wordfill_needs_any_field(row, headers, role_fields, col_lemma):
         return None, None
-    match = find_wordfill_match(row[col_lemma].strip(), lang, wordfill_cfg, exclude_path=tsv_path)
+    lemma_val = row[col_lemma].strip()
+    match = find_wordfill_match(lemma_val, lang, wordfill_cfg, exclude_path=tsv_path)
     if not match:
+        return None, None
+    if is_blended_wordfill_match_for_single_occurrence(row, headers, role_fields, lemma_val, match):
         return None, None
     key = occurrence_keys[row_idx] if is_sqlite else None
     existing_prov = _existing_cli_row_provenance(
@@ -19174,14 +19258,6 @@ def _progressive_worker_stage_translation_impl(tsv_path, args, config, resolved_
             occurrence_provenances = _seed_cli_occurrence_provenances(storage_adapter, zid, is_sqlite)
             if is_sqlite:
                 _sync_cli_row_provenances(row_provenances, occurrence_keys, occurrence_provenances)
-            elif col_word_dest != -1:
-                for r_i, r in enumerate(data_rows):
-                    if len(r) > col_word_dest and not is_unfinished_translation(r[col_word_dest]):
-                        t_ord_str = str(r[col_token_order]).strip() if col_token_order != -1 and len(r) > col_token_order and str(r[col_token_order]).strip() else str(r_i)
-                        if t_ord_str not in row_provenances:
-                            row_provenances[t_ord_str] = "cached:sqlite"
-                            if t_ord_str.isascii() and t_ord_str.isdigit():
-                                row_provenances[int(t_ord_str)] = "cached:sqlite"
 
             target_l_wf = getattr(args, 'target_lang', None) or config.get(SEC_SETTINGS, 'default_target_language', fallback='ru')
             _run_cli_progressive_wordfill(
@@ -19315,7 +19391,8 @@ def _progressive_worker_stage_enrichment(tsv_path, args, config, resolved_paths,
     stage_error = None
     try:
         lang = getattr(args, 'language', None) or config.get(SEC_SETTINGS, 'default_language', fallback='en')
-        batch_size = config.getint(SEC_SETTINGS, 'intellifiller_batch_size', fallback=30)
+        from kardenwort_enrichment import resolve_intellifiller_batch_size
+        batch_size = resolve_intellifiller_batch_size(config)
         reprocess_flag = bool(getattr(args, 'reprocess', False))
         if selected_rows is None:
             selected_rows = list(range(len(data_rows)))
@@ -19456,7 +19533,7 @@ def cmd_retext(args):
 
     logger.info("Triggering async retext worker.")
 
-    python_exe = (resolved_paths.get('kardenwort_python') if resolved_paths else None) or sys.executable
+    python_exe = _require_kardenwort_python(resolved_paths)
     desk_script = Path(__file__).resolve()
 
     trace_id = getattr(args, 'trace_id', None) or (f"{zid}:retext:worker" if zid else None)
