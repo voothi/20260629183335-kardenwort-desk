@@ -293,7 +293,7 @@ def test_theme_compact_accepts_theme_colors():
         "translated_text": "<div>Привет</div>",
         "active_sentence_idx": 0,
         "sentence_cards": [],
-        "ui_config": {"state_authority": "static"},
+        "ui_config": {"state_authority": "sqlite"},
         "theme_colors": {"bg-color": "#ffffff"},
     }
     rendered = desk.render_declarative_web_shell(payload, theme="compact", disable_css=False)

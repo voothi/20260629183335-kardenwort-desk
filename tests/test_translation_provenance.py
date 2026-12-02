@@ -51,7 +51,7 @@ class TestTranslationProvenance(unittest.TestCase):
 
     @patch("kardenwort_desk.dispatch_single_provider")
     def test_translate_text_failover_provenance(self, mock_dispatch):
-        def side_effect(provider, text, source, target, config, resolved_paths, zid=None, trace_id=None):
+        def side_effect(provider, text, source, target, config, resolved_paths, zid=None, trace_id=None, **kwargs):
             if provider == "argos":
                 raise RuntimeError("Argos offline model not found")
             if provider == "google":

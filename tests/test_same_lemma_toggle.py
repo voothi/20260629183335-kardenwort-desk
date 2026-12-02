@@ -112,8 +112,6 @@ window.fetch = async function(url, options) {
     };
 };
 </script>"""
-    # Component-only rendering retains transport assertions; persisted reload cases use real HTTP.
-    html = html.replace('"state_authority": "sqlite"', '"state_authority": "static"')
     return html.replace('<head>', '<head>' + mock_script)
 
 

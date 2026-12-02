@@ -8362,13 +8362,7 @@ def _translate_text_impl(text, source, target, config, resolved_paths, provider=
             })
 
         try:
-            try:
-                res = dispatch_single_provider(current_provider, text, eff_source, target, config, resolved_paths, zid=zid, trace_id=trace_id, task_type=eff_task)
-            except TypeError as te:
-                if "task_type" in str(te):
-                    res = dispatch_single_provider(current_provider, text, eff_source, target, config, resolved_paths, zid=zid, trace_id=trace_id)
-                else:
-                    raise
+            res = dispatch_single_provider(current_provider, text, eff_source, target, config, resolved_paths, zid=zid, trace_id=trace_id, task_type=eff_task)
             if res is not None:
                 existing_prov = getattr(res, 'provenance', None)
                 if existing_prov and str(existing_prov).startswith("live:"):
