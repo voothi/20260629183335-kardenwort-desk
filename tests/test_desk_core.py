@@ -1475,7 +1475,6 @@ def test_classification_hyphenated_words():
             "run_lemma_base_translation": "manual",
             "run_lemma_enrichment": "manual",
         },
-        "rendering": {"display_mode": "monolithic"},
         "pipeline": {"progressive_text_translation": "false"},
     })
     zid = "20261202142100"
