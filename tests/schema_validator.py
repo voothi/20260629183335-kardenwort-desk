@@ -29,6 +29,13 @@ _SCHEMA_FILES: dict[str, str] = {
     "SentencesModeConfig": "sentences_mode_config.json",
 }
 
+# Explicit per-class allowlist of computed/derived runtime fields intentionally
+# omitted from JSON Schema contracts. All other dataclass fields are preserved
+# during serialization so Draft 2020-12 additionalProperties:false fails fast.
+COMPUTED_FIELD_ALLOWLIST: dict[str, frozenset[str]] = {
+    "SentenceBoundaryConfig": frozenset({"abbrev_set"}),
+}
+
 
 def load_schema(schema_name: str) -> dict[str, Any]:
     """
@@ -75,24 +82,66 @@ def validate_config_dict(config_dict: dict[str, Any], schema_name: str) -> None:
 
 def dataclass_to_schema_dict(instance: Any) -> dict[str, Any]:
     """
-    Convert a frozen dataclass instance to a plain dict containing only the
-    fields declared in its corresponding JSON Schema.
+    Convert a frozen dataclass instance to a plain dict for JSON Schema validation.
 
-    Fields that are not declared in the schema (e.g. computed runtime fields
-    like ``abbrev_set`` on ``SentenceBoundaryConfig``) are intentionally excluded
-    because they represent derived state with no schema property definition.
+    Only fields explicitly listed in ``COMPUTED_FIELD_ALLOWLIST`` for the
+    config class (such as derived runtime field ``abbrev_set`` on
+    ``SentenceBoundaryConfig``) are excluded. Any undeclared persisted field
+    is preserved so Draft 2020-12 ``additionalProperties: false`` fails fast.
 
     Args:
         instance: A frozen dataclass instance (e.g. RuntimeTokenConfig).
 
     Returns:
-        A dict containing only the schema-declared (JSON-serialisable) fields.
+        A dict containing all non-computed fields of the dataclass instance.
+
+    Raises:
+        KeyError: If no schema is registered for the instance's class name.
     """
     schema_name = type(instance).__name__
-    schema = load_schema(schema_name)
-    declared_keys = set(schema.get("properties", {}).keys())
+    if schema_name not in _SCHEMA_FILES:
+        raise KeyError(schema_name)
+    excluded = COMPUTED_FIELD_ALLOWLIST.get(schema_name, frozenset())
     raw = dataclasses.asdict(instance)
-    return {key: value for key, value in raw.items() if key in declared_keys}
+    return {key: value for key, value in raw.items() if key not in excluded}
+
+
+def assert_dataclass_schema_parity(dataclass_cls: type) -> None:
+    """
+    Assert strict 1-to-1 field parity between a config dataclass and its JSON Schema,
+    accounting only for fields explicitly declared in ``COMPUTED_FIELD_ALLOWLIST``.
+    """
+    schema_name = dataclass_cls.__name__
+    schema = load_schema(schema_name)
+    allowlisted = COMPUTED_FIELD_ALLOWLIST.get(schema_name, frozenset())
+    dataclass_fields = {field.name for field in dataclasses.fields(dataclass_cls)}
+    schema_properties = set(schema.get("properties", {}).keys())
+    schema_required = set(schema.get("required", []))
+
+    stale_allowlist = allowlisted - dataclass_fields
+    assert not stale_allowlist, (
+        f"{schema_name} COMPUTED_FIELD_ALLOWLIST contains fields absent from dataclass: "
+        f"{sorted(stale_allowlist)}"
+    )
+    duplicated_computed = allowlisted & schema_properties
+    assert not duplicated_computed, (
+        f"{schema_name} computed allowlist fields must not appear in schema properties: "
+        f"{sorted(duplicated_computed)}"
+    )
+
+    persisted_fields = dataclass_fields - allowlisted
+    missing_from_schema = persisted_fields - schema_properties
+    extra_in_schema = schema_properties - persisted_fields
+    assert persisted_fields == schema_properties, (
+        f"{schema_name} dataclass/schema field mismatch. "
+        f"Missing from schema: {sorted(missing_from_schema)}; "
+        f"Extra in schema: {sorted(extra_in_schema)}"
+    )
+    assert schema_required == schema_properties, (
+        f"{schema_name} schema required set diverges from properties: "
+        f"missing required={sorted(schema_properties - schema_required)}, "
+        f"extra required={sorted(schema_required - schema_properties)}"
+    )
 
 
 def validate_dataclass(instance: Any) -> None:

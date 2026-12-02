@@ -1,4 +1,5 @@
 """A correct concurrent result must not hide a failed first worker."""
+from pathlib import Path
 import subprocess
 import sys
 from io import BytesIO
@@ -60,3 +61,35 @@ def test_unexpected_sse_read_failure_reaches_test_thread(body):
     with pytest.raises((AssertionError, ValueError)):
         reader.result()
     assert not reader.thread.is_alive()
+
+
+def test_default_pytest_ini_fails_on_unhandled_thread_exception(tmp_path):
+    """Verify repository pytest.ini promotes PytestUnhandledThreadExceptionWarning to failure without CLI -W."""
+    root = Path(__file__).resolve().parents[1]
+    (tmp_path / 'pytest.ini').write_bytes((root / 'pytest.ini').read_bytes())
+    probe = tmp_path / 'test_unhandled_thread_probe.py'
+    probe.write_text(
+        'import threading\n\n'
+        'def test_unhandled_thread_raises():\n'
+        '    def boom():\n'
+        "        raise RuntimeError('unhandled background thread probe')\n"
+        '    worker = threading.Thread(target=boom)\n'
+        '    worker.start()\n'
+        '    worker.join(timeout=5)\n'
+        '    assert not worker.is_alive()\n',
+        encoding='utf-8',
+    )
+    result = subprocess.run(
+        [
+            sys.executable, '-m', 'pytest', str(probe), '-q',
+            '-p', 'no:cacheprovider', '--confcutdir', str(tmp_path), '--rootdir', str(tmp_path),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    combined = result.stdout + result.stderr
+    assert result.returncode == 1, combined
+    assert 'PytestUnhandledThreadExceptionWarning' in combined, combined
+    assert 'unhandled background thread probe' in combined, combined

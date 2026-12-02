@@ -198,6 +198,180 @@
       "category": "runtime",
       "description": "Database query failed to execute due to syntax or execution error.",
       "resolution": "Check query syntax and schema validity."
+    },
+    {
+      "code": "ERR_CONNECTION_FAILED",
+      "category": "runtime",
+      "description": "A network connection to an external translation provider could not be established.",
+      "resolution": "Verify internet connectivity and firewall rules for the configured translation provider endpoint."
+    },
+    {
+      "code": "ERR_DEEPL_AUTH",
+      "category": "configuration",
+      "description": "DeepL API key is not configured or failed authentication resolution.",
+      "resolution": "Configure a valid DeepL API key in config.ini or environment settings and retry."
+    },
+    {
+      "code": "ERR_DEEPL_QUOTA",
+      "category": "runtime",
+      "description": "DeepL translation request was rejected because the account character quota was exceeded.",
+      "resolution": "Check DeepL account quota limits or route translation to a fallback provider."
+    },
+    {
+      "code": "ERR_DEPENDENCY_MISSING",
+      "category": "configuration",
+      "description": "A required provider binary or script dependency (such as argotranslate_python or argotranslate_script) is not configured or missing.",
+      "resolution": "Configure valid paths for required provider scripts and executables in config.ini."
+    },
+    {
+      "code": "ERR_DNS_FAILED",
+      "category": "runtime",
+      "description": "DNS hostname resolution failed while contacting an external translation provider.",
+      "resolution": "Verify DNS configuration and network access to the provider host."
+    },
+    {
+      "code": "ERR_GOOGLE_RATE_LIMIT",
+      "category": "runtime",
+      "description": "Google Translate rejected or throttled the request due to rate limiting.",
+      "resolution": "Wait for the provider cooldown window or retry using an alternate translation provider."
+    },
+    {
+      "code": "ERR_HOST_UNREACHABLE",
+      "category": "runtime",
+      "description": "The remote translation provider host was unreachable from the local network.",
+      "resolution": "Check network routing, proxy settings, and provider availability."
+    },
+    {
+      "code": "ERR_NETWORK_ERROR",
+      "category": "runtime",
+      "description": "A general network transport failure interrupted a translation provider request.",
+      "resolution": "Inspect network connectivity and retry the translation operation."
+    },
+    {
+      "code": "ERR_NETWORK_UNREACHABLE",
+      "category": "runtime",
+      "description": "A translation provider request failed or timed out because the network was unreachable.",
+      "resolution": "Verify network connectivity and adjust provider timeout limits if needed."
+    },
+    {
+      "code": "ERR_PROVIDER_COOLDOWN",
+      "category": "runtime",
+      "description": "The requested translation provider is currently in cooldown and no fallback provider succeeded.",
+      "resolution": "Wait for the circuit-breaker cooldown period to expire or enable fallback providers."
+    },
+    {
+      "code": "ERR_QUOTA_EXCEEDED",
+      "category": "runtime",
+      "description": "A translation provider returned a quota exhaustion error.",
+      "resolution": "Wait for quota replenishment or switch to another configured translation provider."
+    },
+    {
+      "code": "ERR_RATE_LIMIT",
+      "category": "runtime",
+      "description": "A translation provider throttled requests due to rate-limit enforcement.",
+      "resolution": "Reduce concurrent translation rate or allow provider cooldown recovery before retrying."
+    },
+    {
+      "code": "ERR_TIMEOUT",
+      "category": "process",
+      "description": "A translation subprocess (such as Argos Translate) exceeded its configured timeout limit.",
+      "resolution": "Increase the provider timeout in config.ini or allow local model initialization to complete."
+    },
+    {
+      "code": "ERR_TOO_MANY_REQUESTS",
+      "category": "runtime",
+      "description": "An external translation endpoint returned HTTP 429 or equivalent too-many-requests status.",
+      "resolution": "Wait for cooldown recovery or fall back to an alternate translation provider."
+    },
+    {
+      "code": "ERR_TRANSLATION_FAILED",
+      "category": "runtime",
+      "description": "A translation provider or lemma translation stage failed to produce a valid translation.",
+      "resolution": "Inspect error details for provider stderr output and retry with a valid provider."
+    },
+    {
+      "code": "ERR_ENRICHMENT_FAILED",
+      "category": "runtime",
+      "description": "An IntelliFiller enrichment stage raised an unexpected failure during token enrichment.",
+      "resolution": "Inspect enrichment logs and provider configuration, then retry the enrichment stage."
+    },
+    {
+      "code": "ERR_INTELLIFILLER_CRASH",
+      "category": "process",
+      "description": "The IntelliFiller subprocess terminated abnormally with a non-zero exit code.",
+      "resolution": "Inspect subprocess exit code and stderr logs to diagnose IntelliFiller runtime failure."
+    },
+    {
+      "code": "ERR_INTELLIFILLER_FAILED",
+      "category": "runtime",
+      "description": "The IntelliFiller stage failed during session reprocessing.",
+      "resolution": "Review the IntelliFiller error message and retry reprocessing once provider health is restored."
+    },
+    {
+      "code": "ERR_REPROCESS_FAILED",
+      "category": "runtime",
+      "description": "An unhandled error occurred inside the session reprocess worker.",
+      "resolution": "Inspect reprocess worker logs and verify session data integrity before retrying."
+    },
+    {
+      "code": "ERR_RETEXT_FAILED",
+      "category": "runtime",
+      "description": "An unhandled error occurred while executing the retext translation worker.",
+      "resolution": "Check retext worker logs and provider status, then retry the retext operation."
+    },
+    {
+      "code": "ERR_SOURCE_FILE_MISSING",
+      "category": "input",
+      "description": "The source text file required for a retext operation was missing on disk.",
+      "resolution": "Ensure the session source text exists before triggering a retext operation."
+    },
+    {
+      "code": "ERR_PROGRESSIVE_FINALIZATION_FAILED",
+      "category": "runtime",
+      "description": "Persisting or finalizing progressive worker completion state in storage failed.",
+      "resolution": "Verify SQLite database availability and inspect storage finalization logs."
+    },
+    {
+      "code": "ERR_PROGRESSIVE_STARTUP_FAILED",
+      "category": "runtime",
+      "description": "Progressive completion worker startup persistence failed before translation tasks began.",
+      "resolution": "Verify SQLite session storage accessibility and retry the lookup."
+    },
+    {
+      "code": "ERR_PROGRESSIVE_TASK_FAILED",
+      "category": "runtime",
+      "description": "A controller-managed progressive completion task failed unexpectedly.",
+      "resolution": "Inspect controller logs and error details for the failing task stage."
+    },
+    {
+      "code": "ERR_PROGRESSIVE_WORKER_FAILED",
+      "category": "runtime",
+      "description": "The Desk CLI progressive worker encountered an unhandled runtime failure.",
+      "resolution": "Inspect worker diagnostics and retry the progressive translation task."
+    },
+    {
+      "code": "ERR_SENTENCE_PERSISTENCE_FAILED",
+      "category": "runtime",
+      "description": "Persisting translated sentence results to session storage failed.",
+      "resolution": "Check storage write access and inspect failed sentence write details."
+    },
+    {
+      "code": "ERR_SENTENCE_TRANSLATION_FAILED",
+      "category": "runtime",
+      "description": "Translating one or more sentences during progressive completion failed.",
+      "resolution": "Review failed sentence error details and retry translation."
+    },
+    {
+      "code": "ERR_SESSION_DELETED",
+      "category": "runtime",
+      "description": "The target session was deleted before progressive completion or worker execution finished.",
+      "resolution": "No retry needed for deleted sessions; initiate a new lookup session if required."
+    },
+    {
+      "code": "ERR_TRANSLATION_PERSISTENCE_FAILED",
+      "category": "runtime",
+      "description": "Persisting a batch of translated lemmas to session storage failed.",
+      "resolution": "Verify SQLite database lock/write health and retry persisting failed lemmas."
     }
   ]
 }

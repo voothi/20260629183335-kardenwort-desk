@@ -40,6 +40,24 @@
       "default": 0,
       "description": "Maximum total context words allowed per boundary window (0 means unlimited). Non-negative integer."
     },
+    "translated_words_before": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0,
+      "description": "Number of translated context words included before the target sentence boundary. Non-negative integer."
+    },
+    "translated_words_after": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0,
+      "description": "Number of translated context words included after the target sentence boundary. Non-negative integer."
+    },
+    "translated_max_words": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0,
+      "description": "Maximum total translated context words allowed per boundary window (0 means unlimited). Non-negative integer."
+    },
     "context_mode": {
       "type": "string",
       "enum": ["single", "both"],
@@ -54,6 +72,9 @@
     "words_before",
     "words_after",
     "max_words",
+    "translated_words_before",
+    "translated_words_after",
+    "translated_max_words",
     "context_mode"
   ],
   "additionalProperties": false

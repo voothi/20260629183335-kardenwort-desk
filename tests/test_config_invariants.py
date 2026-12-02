@@ -6,14 +6,23 @@ from kardenwort_desk import (
     SEC_PROJECT_STRUCTURE, SEC_AUDIO, SEC_GOLDENDICT, SEC_WORDFILL,
     ErrorCode, _VALID_ERROR_CODES,
 )
+import ast
 import configparser
+import dataclasses
 import itertools
 import json
+import jsonschema
 import pathlib
 import pytest
+import re
 from typing import List, Tuple, Dict, Any
 import kardenwort_desk as desk
-from tests.schema_validator import validate_dataclass
+from tests.schema_validator import (
+    COMPUTED_FIELD_ALLOWLIST,
+    assert_dataclass_schema_parity,
+    dataclass_to_schema_dict,
+    validate_dataclass,
+)
 from kardenwort_desk import (
     RuntimeTokenConfig,
     BatchMergeConfig,
@@ -437,6 +446,64 @@ def test_sentence_boundary_config_matrix_resolution(params):
     validate_dataclass(sbc)
 
 
+@pytest.mark.parametrize(
+    "config_cls",
+    [
+        RuntimeTokenConfig,
+        BatchMergeConfig,
+        DeGCSConfig,
+        SentenceBoundaryConfig,
+        SentencesModeConfig,
+    ],
+)
+def test_config_dataclass_schema_field_parity(config_cls):
+    """Verify strict 1-to-1 dataclass-to-schema field parity across all 5 config dataclasses."""
+    assert_dataclass_schema_parity(config_cls)
+    instance = config_cls()
+    validate_dataclass(instance)
+    expected_keys = {
+        field.name for field in dataclasses.fields(config_cls)
+    } - COMPUTED_FIELD_ALLOWLIST.get(config_cls.__name__, frozenset())
+    assert set(dataclass_to_schema_dict(instance).keys()) == expected_keys
+
+
+def test_dataclass_to_schema_dict_preserves_undeclared_field_and_fails_validation():
+    """Verify undeclared dataclass fields are preserved and fail JSON schema validation."""
+    synthetic_fields = [
+        (field.name, field.type, dataclasses.field(default=field.default))
+        for field in dataclasses.fields(SentenceBoundaryConfig)
+    ] + [("undeclared_persisted_field", int, dataclasses.field(default=7))]
+    synthetic_cls = dataclasses.make_dataclass(
+        "SentenceBoundaryConfig",
+        synthetic_fields,
+        frozen=True,
+    )
+    instance = synthetic_cls(abbrev_set=frozenset({"dr"}))
+    serialized = dataclass_to_schema_dict(instance)
+    assert "abbrev_set" not in serialized
+    assert serialized["undeclared_persisted_field"] == 7
+    with pytest.raises(jsonschema.ValidationError):
+        validate_dataclass(instance)
+
+
+def test_sentence_boundary_config_translated_context_fields_validate():
+    """Verify translated context boundary fields parse from config and validate against schema."""
+    cp = configparser.ConfigParser()
+    cp.add_section(SEC_SETTINGS)
+    cp.set(SEC_SETTINGS, "anki_translated_context_words_before", "5")
+    cp.set(SEC_SETTINGS, "anki_translated_context_words_after", "5")
+    cp.set(SEC_SETTINGS, "anki_translated_context_max_words", "40")
+
+    sbc = SentenceBoundaryConfig.from_config(cp)
+    assert sbc.translated_words_before == 5
+    assert sbc.translated_words_after == 5
+    assert sbc.translated_max_words == 40
+    validate_dataclass(sbc)
+
+    with pytest.raises(jsonschema.ValidationError):
+        validate_dataclass(SentenceBoundaryConfig(translated_words_before=-1))
+
+
 @pytest.mark.parametrize("params", generate_execution_context_matrix())
 def test_deterministic_strategy_dispatch_routing(params):
     """
@@ -652,6 +719,47 @@ def _load_error_catalog() -> dict:
         return json.load(f)
 
 
+_ERR_LITERAL_PATTERN = re.compile(r"\bERR_[A-Z0-9_]+\b")
+
+
+def _docstring_expr_ids(tree: ast.AST) -> set[int]:
+    """Return object IDs of AST string constants serving as module/class/function docstrings."""
+    doc_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = getattr(node, "body", None)
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                doc_ids.add(id(body[0].value))
+    return doc_ids
+
+
+def _scan_err_literals_in_source(source: str, filename: str) -> dict[str, list[tuple[str, int]]]:
+    """Scan non-docstring string literals in Python source for ERR_* identifiers."""
+    tree = ast.parse(source, filename=filename)
+    doc_ids = _docstring_expr_ids(tree)
+    found: dict[str, list[tuple[str, int]]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
+            for code in _ERR_LITERAL_PATTERN.findall(node.value):
+                found.setdefault(code, []).append((filename, node.lineno))
+    return found
+
+
+def _scan_production_err_literals(project_root: pathlib.Path) -> dict[str, list[tuple[str, int]]]:
+    """Scan all top-level Desk production Python modules for ERR_* string literals."""
+    found: dict[str, list[tuple[str, int]]] = {}
+    for py_path in sorted(project_root.glob("*.py")):
+        per_file = _scan_err_literals_in_source(py_path.read_text(encoding="utf-8"), py_path.name)
+        for code, locations in per_file.items():
+            found.setdefault(code, []).extend(locations)
+    return found
+
+
 class TestErrorCatalogSynchronization:
     """
     4.1 – Automated synchronization gate: programmatically confirms 1-to-1 parity
@@ -752,6 +860,55 @@ class TestErrorCatalogSynchronization:
             assert serialized == f'"{member.value}"', (
                 f"ErrorCode.{member.name} did not serialize as a plain JSON string: {serialized!r}"
             )
+
+    def test_error_catalog_entries_conform_to_catalog_schema(self):
+        """schemas/error_catalog.json data entries must conform to its Draft 2020-12 schema."""
+        catalog = _load_error_catalog()
+        payload = {
+            "version": catalog["version"],
+            "error_codes": catalog["error_codes"],
+        }
+        validator_cls = jsonschema.validators.validator_for(catalog)
+        validator_cls.check_schema(catalog)
+        validator_cls(catalog).validate(payload)
+
+    def test_production_modules_emit_only_cataloged_err_literals(self):
+        """Static AST/regex scan must reject any ERR_* string literal missing from catalog or ErrorCode."""
+        project_root = pathlib.Path(__file__).parent.parent
+        scanned = _scan_production_err_literals(project_root)
+        assert scanned, "Expected non-empty ERR_* scan results from Desk production modules."
+
+        catalog = _load_error_catalog()
+        catalog_codes = {entry["code"] for entry in catalog["error_codes"]}
+        python_codes = {member.value for member in ErrorCode}
+
+        missing_from_catalog = {
+            code: scanned[code] for code in sorted(set(scanned) - catalog_codes)
+        }
+        assert not missing_from_catalog, (
+            f"Unregistered ERR_* literals emitted in production modules missing from "
+            f"schemas/error_catalog.json: {missing_from_catalog}"
+        )
+
+        missing_from_enum = {
+            code: scanned[code] for code in sorted(set(scanned) - python_codes)
+        }
+        assert not missing_from_enum, (
+            f"Unregistered ERR_* literals emitted in production modules missing from "
+            f"ErrorCode enum: {missing_from_enum}"
+        )
+
+    def test_err_literal_scanner_detects_unregistered_literal(self):
+        """Verify the static AST/regex ERR_* scanner flags unregistered ERR_* literals."""
+        catalog = _load_error_catalog()
+        catalog_codes = {entry["code"] for entry in catalog["error_codes"]}
+        python_codes = {member.value for member in ErrorCode}
+        sample = 'def emit():\n    return {"code": "ERR_UNREGISTERED_SENTINEL"}\n'
+        detected = _scan_err_literals_in_source(sample, "synthetic_probe.py")
+        assert "ERR_UNREGISTERED_SENTINEL" in detected
+        assert detected["ERR_UNREGISTERED_SENTINEL"] == [("synthetic_probe.py", 2)]
+        assert "ERR_UNREGISTERED_SENTINEL" not in catalog_codes
+        assert "ERR_UNREGISTERED_SENTINEL" not in python_codes
 
 @pytest.mark.parametrize("params", generate_sentences_mode_config_matrix())
 def test_sentences_mode_config_matrix_resolution(params):
