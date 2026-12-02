@@ -1419,38 +1419,114 @@ def test_generate_unique_zid():
     assert int(zid3) > int(zid2)
 
 def test_classification_hyphenated_words():
-    import kardenwort_desk as desk
     import re
-    # Simulate generating the HTML for a hyphenated word
-    
-    # Mock data rows
-    data_rows = [
-        ["Hunde-Haus", "Hunde-Haus", "1"]
+    from html.parser import HTMLParser
+    from tests.render_test_support import seed_render_rows
+    from tests.sqlite_document_support import island
+
+    assert desk.SINGLE_WORD_DELIMITERS == ('-', '.', '_')
+
+    class _HighlightCollector(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.spans = []
+            self.rows = {}
+            self._current_span = None
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            cls_tokens = set((attr_map.get("class") or "").split())
+            if tag == "span" and "word" in cls_tokens:
+                self._current_span = [cls_tokens, []]
+            elif tag == "tr" and "data-row-id" in attr_map:
+                self.rows[attr_map["data-row-id"]] = cls_tokens
+
+        def handle_data(self, data):
+            if self._current_span is not None:
+                self._current_span[1].append(data)
+
+        def handle_endtag(self, tag):
+            if tag == "span" and self._current_span is not None:
+                cls_tokens, chunks = self._current_span
+                self.spans.append(("".join(chunks), cls_tokens))
+                self._current_span = None
+
+    text = "Hunde-Haus z.B. foo_bar Er kommt morgen an."
+    headers = [
+        "Quotation",
+        "WordSource",
+        "WordSourceInflectedForm",
+        "WordDestination",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "DeskSelected",
     ]
-    
-    # We just need to check the logic that populates single_word_rows and anchored_positions
-    col_inflected = 1
-    single_word_rows = set()
-    anchored_positions = {}
-    
-    for row_id, row in enumerate(data_rows):
-        inflected_val = row[col_inflected] if col_inflected != -1 and len(row) > col_inflected else ""
-        inf_words = []
-        if inflected_val:
-            import text_tokenizer as tok
-            inf_words = [tok.utf8_to_lower("".join(ch for ch in p if ch.isalnum() or ch == "'"))
-                         for p in re.findall(r"[\w']+", inflected_val)]
-            inf_words = [w for w in inf_words if w]
-        
-        # New logic: hyphenated words and dotted abbreviations are treated as single words
-        if len(inf_words) >= 2 and not any(ch in inflected_val for ch in ('-', '.')):
-            pass # mock pos_set logic
-        else:
-            single_word_rows.add(row_id)
-            anchored_positions[row_id] = set()
-            
-    assert 0 in single_word_rows
-    assert len(single_word_rows) == 1
+    rows = [
+        ["Hunde-Haus", "Hunde-Haus", "Hunde-Haus", "dog house", "1", text, "0"],
+        ["z.B.", "z.B.", "z.B.", "e.g.", "1", text, "0"],
+        ["foo_bar", "foo_bar", "foo_bar", "foo bar", "1", text, "0"],
+        ["kommt an", "ankommen", "kommt an", "arrive", "1", text, "0"],
+    ]
+
+    config, paths, _, _ = desk.load_config()
+    config.read_dict({
+        "triggers": {
+            "run_text_translation": "manual",
+            "run_lemma_base_translation": "manual",
+            "run_lemma_enrichment": "manual",
+        },
+        "rendering": {"display_mode": "monolithic"},
+        "pipeline": {"progressive_text_translation": "false"},
+    })
+    zid = "20261202142100"
+    seed_render_rows(config, paths, zid, text, "de", headers, rows, text_mode="single")
+
+    html_out = desk.run_render_flow(
+        text=text,
+        language="de",
+        zid=zid,
+        text_mode="single",
+        config=config,
+        resolved_paths=paths,
+        theme="dark",
+        tsv_path=zid,
+        spawn_children=False,
+        seq_num=1,
+        wordfill_cfg={"enabled": False},
+    )
+
+    source_match = re.search(r'<div[^>]*id="source-container"[^>]*>(.*?)</div>', html_out, flags=re.DOTALL)
+    assert source_match is not None, "Missing #source-container in rendered HTML"
+    source_parser = _HighlightCollector()
+    source_parser.feed(source_match.group(1))
+    span_classes = {word: classes for word, classes in source_parser.spans}
+
+    for orange_word in ("Hunde", "Haus", "z", "B", "foo", "bar"):
+        assert "highlight-orange" in span_classes[orange_word], (orange_word, span_classes)
+        assert "highlight-purple" not in span_classes[orange_word], (orange_word, span_classes)
+    for purple_word in ("kommt", "an"):
+        assert "highlight-purple" in span_classes[purple_word], (purple_word, span_classes)
+        assert "highlight-orange" not in span_classes[purple_word], (purple_word, span_classes)
+
+    table_match = re.search(r'<table[^>]*id="lemma-table"[^>]*>(.*?)</table>', html_out, flags=re.DOTALL)
+    assert table_match is not None, "Missing #lemma-table in rendered HTML"
+    table_parser = _HighlightCollector()
+    table_parser.feed(table_match.group(1))
+
+    session_data = island(html_out, "session-data")
+    lemma_col = session_data["headers"].index("WordSource")
+    row_id_by_lemma = {
+        row[lemma_col]: str(idx)
+        for idx, row in enumerate(session_data["data_rows"])
+    }
+
+    for orange_lemma in ("Hunde-Haus", "z.B.", "foo_bar"):
+        row_classes = table_parser.rows[row_id_by_lemma[orange_lemma]]
+        assert "highlight-orange" in row_classes, (orange_lemma, row_classes)
+        assert "highlight-purple" not in row_classes, (orange_lemma, row_classes)
+    ankommen_classes = table_parser.rows[row_id_by_lemma["ankommen"]]
+    assert "highlight-purple" in ankommen_classes, ankommen_classes
+    assert "highlight-orange" not in ankommen_classes, ankommen_classes
 
 
 def test_spawn_kardenwort_token_mappings(monkeypatch, tmp_path):
