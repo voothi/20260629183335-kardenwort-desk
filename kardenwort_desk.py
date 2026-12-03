@@ -14964,6 +14964,7 @@ html, body {{
     ui_cfg["audio_python_exe"] = python_exe_path
     ui_cfg["has_highlight_col"] = bool(col_highlighted != -1)
     ui_cfg["pos_display_order"] = POS_DISPLAY_ORDER
+    ui_cfg["progressive_timeout_seconds"] = progressive_timeout_seconds
     ui_cfg["lemma_col_name"] = lemma_col_name
     ui_cfg["inflected_col_name"] = inflected_col_name
     ui_cfg["trans_col_name"] = trans_col_name
@@ -15092,6 +15093,7 @@ html, body {{
         "lemma_base_provider": base_provider,
         "sentence_provenance": eff_prov,
         "pos_display_order": POS_DISPLAY_ORDER,
+        "progressive_timeout_seconds": progressive_timeout_seconds,
         "zoom_level": zoom_level,
         "theme": theme,
         "source_text": str(text),
@@ -15947,6 +15949,9 @@ def render_declarative_web_shell(
     trans_col_name="WordDestination",
 ):
     """All JSON data islands MUST be serialized with serialize_json_island()."""
+    bootstrap_payload = dict(bootstrap_payload or {})
+    if progressive_timeout_seconds is not None:
+        bootstrap_payload.setdefault("progressive_timeout_seconds", int(progressive_timeout_seconds))
     base_html = get_web_index_html()
 
     if page_title:
@@ -16024,7 +16029,12 @@ def render_declarative_web_shell(
     # Legacy & contract data islands for backward compatibility
     ui_cfg_val = dict(bootstrap_payload.get("ui_config") or {})
     sess_roles = ((bootstrap_payload.get("session_data") or {}).get("role_fields")) or {}
+    ui_cfg_val.setdefault("grammar", get_grammar_payload())
     ui_cfg_val.setdefault("pos_display_order", bootstrap_payload.get("pos_display_order") or POS_DISPLAY_ORDER)
+    if progressive_timeout_seconds is not None:
+        ui_cfg_val.setdefault("progressive_timeout_seconds", int(progressive_timeout_seconds))
+    elif bootstrap_payload.get("progressive_timeout_seconds") is not None:
+        ui_cfg_val.setdefault("progressive_timeout_seconds", bootstrap_payload.get("progressive_timeout_seconds"))
     ui_cfg_val.setdefault("lemma_col_name", lemma_col_name)
     ui_cfg_val.setdefault("inflected_col_name", inflected_col_name)
     ui_cfg_val.setdefault("trans_col_name", trans_col_name)
@@ -16363,17 +16373,6 @@ def render_declarative_web_shell(
         paths_str = html.escape(",".join(str(path) for path in children_tsv_paths))
         children_div = f'<div id="kardenwort-children" style="display:none;">{paths_str}</div>'
         base_html = base_html.replace("</body>", f"{children_div}\n</body>")
-
-    if progressive_timeout_seconds is not None:
-        timeout_ms = progressive_timeout_seconds * 1000
-        watchdog_js = f"""<script>
-setTimeout(function() {{
-    if (typeof window.cleanupOrphanSkeletons === 'function') {{
-        window.cleanupOrphanSkeletons();
-    }}
-}}, {timeout_ms});
-</script>"""
-        base_html = base_html.replace("</body>", f"{watchdog_js}\n</body>")
 
     return base_html
 

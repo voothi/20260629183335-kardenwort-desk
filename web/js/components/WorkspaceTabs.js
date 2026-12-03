@@ -515,7 +515,7 @@
                      */
                     var handleTabWheel = function(e) {
                         e = e || window.event;
-                        var delta = e.deltaY || e.deltaX || (e.wheelDelta ? -e.wheelDelta : (e.detail ? e.detail * 40 : 0));
+                        var delta = e.deltaY || e.deltaX || 0;
                         if (delta !== 0) {
                             if (e.preventDefault) e.preventDefault();
                             if (track) track.scrollLeft += delta;
@@ -523,9 +523,11 @@
                             return false;
                         }
                     };
-                    addEvent(tabTabBar, 'wheel', handleTabWheel);
-                    addEvent(tabTabBar, 'mousewheel', handleTabWheel);
-                    addEvent(tabTabBar, 'DOMMouseScroll', handleTabWheel);
+                    if (tabTabBar.addEventListener) {
+                        tabTabBar.addEventListener('wheel', handleTabWheel, { passive: false });
+                    } else {
+                        addEvent(tabTabBar, 'wheel', handleTabWheel);
+                    }
                 }
                 addEvent(window, 'resize', updateNavButtons);
                 updateNavButtons();

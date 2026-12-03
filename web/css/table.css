@@ -550,6 +550,14 @@ body.maximized .scrollable-cell {
     cursor: pointer;
 }
 
+body.text-selection-mode-active .editable,
+body.text-selection-mode-active td.editable,
+body.text-selection-mode-active td.editable .scrollable-cell {
+    cursor: text !important;
+    -webkit-user-select: text !important;
+    user-select: text !important;
+}
+
 td.editing input.cell-editor,
 input.edit-input.cell-editor {
     width: 100%;
@@ -893,6 +901,7 @@ body.theme-compact .kw-workspace-tab-bar.kw-tab-dock-bottom:hover,
     border-top: 1px solid rgba(255, 255, 255, 0.08);
     padding: 8px 16px;
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
     justify-content: center;
     align-items: center;
