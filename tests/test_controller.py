@@ -1,6 +1,7 @@
 import sys
 from datetime import datetime, timezone
 import os
+import re
 import csv
 import json
 import time
@@ -1609,7 +1610,8 @@ def test_controller_session_restore_untranslated_lemmas_skeleton_loader(running_
     with urllib.request.urlopen(req, timeout=5.0) as resp:
         assert resp.status == 200
         content = resp.read().decode('utf-8')
-        assert '<span class="skeleton-loader"' in content
+        markup = re.sub(r"<script\b[^>]*>.*?</script>", "", content, flags=re.IGNORECASE | re.DOTALL)
+        assert '<span class="skeleton-loader kw-skeleton-cell" data-pending="true"' in markup
 
 
 def test_controller_single_sentence_container_mode_does_not_force_seq_num_2(running_controller):
