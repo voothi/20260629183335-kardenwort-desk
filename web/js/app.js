@@ -3213,6 +3213,10 @@
         if (typeof hydrateSession === 'function') {
             hydrateSession(true);
         }
+        syncActionToolbarHeight();
+        addEvent(window, 'resize', function() {
+            if (isActiveDeskInstance()) syncActionToolbarHeight();
+        });
 
          var tableRows = [];
          var selectedRowIdsMap = {};
@@ -13288,6 +13292,18 @@
         probeInitialWorkspace();
         resumeMountedStream();
     }
+
+    function syncActionToolbarHeight() {
+        var toolbar = document.getElementById('kw-action-toolbar');
+        var root = document.documentElement;
+        if (!toolbar || !root) return;
+        var heightPx = Math.max(50, Math.ceil(toolbar.getBoundingClientRect().height || 0));
+        var nextVal = heightPx + 'px';
+        if (root.style.getPropertyValue('--kw-action-toolbar-height') !== nextVal) {
+            root.style.setProperty('--kw-action-toolbar-height', nextVal);
+        }
+    }
+    window.syncActionToolbarHeight = syncActionToolbarHeight;
 
     function wheelScrollDelta(e) {
         var dy = Number(e.deltaY || 0);

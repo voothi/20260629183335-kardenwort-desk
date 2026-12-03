@@ -530,6 +530,7 @@
                     }
                 }
                 addEvent(window, 'resize', updateNavButtons);
+                if (typeof w.syncActionToolbarHeight === 'function') w.syncActionToolbarHeight();
                 updateNavButtons();
             }
 

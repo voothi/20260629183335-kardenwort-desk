@@ -7,6 +7,7 @@
 .kw-lookup-container {
     padding: 16px;
     padding-bottom: 70px;
+    padding-bottom: calc(var(--kw-action-toolbar-height, 50px) + 20px);
     zoom: var(--zoom-level, 100%);
     width: var(--inverse-zoom-width, 100%);
     max-width: var(--inverse-zoom-width, 100%);
@@ -20,6 +21,7 @@ body.has-dock-top .container {
 
 body.has-dock-bottom .container {
     padding-bottom: 95px;
+    padding-bottom: calc(var(--kw-action-toolbar-height, 50px) + 45px);
 }
 
 .source-text,
