@@ -74,6 +74,7 @@ def extract_desk_js(lmb_play=False, lmb_source="lemma", lmb_chain_mode="joined",
     if not js.strip():
         modular_scripts = [
             "types.js",
+            "translation-validation.js",
             "features/preferences.js",
             "features/sqlite-state.js",
             "state/store.js",

@@ -16327,6 +16327,7 @@ def render_declarative_web_shell(
     # Inlined modular component scripts for offline WebView2 execution (Task 1.3)
     for script_rel in (
         "types.js",
+        "translation-validation.js",
         "state/store.js",
         "components/SourceViewer.js",
         "components/TranslationView.js",
@@ -16719,6 +16720,7 @@ def _render_lookup_html_impl(text, language, target_lang, config, resolved_paths
     # Inlined modular component scripts and application runtime for standalone execution
     for script_rel in (
         "types.js",
+        "translation-validation.js",
         "state/store.js",
         "components/SourceViewer.js",
         "components/TranslationView.js",

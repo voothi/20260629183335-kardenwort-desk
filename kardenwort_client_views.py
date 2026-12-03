@@ -78,8 +78,7 @@ def require_session(connection, zid):
 
 def session_occurrences(connection, zid):
     rows = connection.execute(
-        'SELECT sentence_index, token_order FROM words WHERE session_zid=? '
-        'GROUP BY sentence_index, token_order HAVING COUNT(*) = 1',
+        'SELECT DISTINCT sentence_index, token_order FROM words WHERE session_zid=?',
         (zid,),
     ).fetchall()
     return {(row['sentence_index'], row['token_order']) for row in rows}

@@ -33,6 +33,24 @@
             throw new Error('Required canonical escapeHtml helper is unavailable');
         }
 
+        /** @param {unknown} value @returns {boolean} */
+        function isStoredTranslationFailure(value) {
+            var w = (window);
+            if (typeof w.isStoredTranslationFailure === 'function') {
+                return w.isStoredTranslationFailure(value);
+            }
+            throw new Error('Required canonical isStoredTranslationFailure helper is unavailable');
+        }
+
+        /** @param {unknown} value @returns {boolean} */
+        function isUnfinishedTranslationValue(value) {
+            var w = (window);
+            if (typeof w.isUnfinishedTranslationValue === 'function') {
+                return w.isUnfinishedTranslationValue(value);
+            }
+            throw new Error('Required canonical isUnfinishedTranslationValue helper is unavailable');
+        }
+
         /**
          * @param {HTMLElement|Element|Window|Document|null} el
          * @param {string} type
@@ -304,7 +322,7 @@
          */
         function getTranslationHtml(tText) {
             var w = (window);
-            if (tText && typeof tText === 'string' && tText.trim() && tText !== '[FAILED]' && tText.indexOf('[Error') !== 0) {
+            if (tText && typeof tText === 'string' && tText.trim() && !isStoredTranslationFailure(tText)) {
                 var clean = tText.trim();
 
                 var lines = [];
@@ -696,14 +714,30 @@
                         }
                     }
                 }
-                var appRow = (w.AppState && w.AppState.rows) ? (w.AppState.rows[rIdStr] || w.AppState.rows[tOrdStr]) : null;
+                var appRow = null;
+                if (w.AppState && w.AppState.rows) {
+                    appRow = w.AppState.rows[rIdStr] || null;
+                    if (!appRow && w.AppState.rows[tOrdStr]) {
+                        var tokFallbackRow = w.AppState.rows[tOrdStr];
+                        var tfRowId = (tokFallbackRow.row_id !== undefined && tokFallbackRow.row_id !== null && String(tokFallbackRow.row_id) !== '') ? String(tokFallbackRow.row_id) : null;
+                        var tfLem = (tokFallbackRow.lemma || '').trim().toLowerCase();
+                        var itemLemCheck = (wordObj.lemma || '').trim().toLowerCase();
+                        var idCompatible = !tfRowId || tfRowId === rIdStr;
+                        var lemCompatible = !tfLem || !itemLemCheck || tfLem === itemLemCheck;
+                        if (!(Number(wordObj.sentence_idx) > 0) || (idCompatible && lemCompatible)) {
+                            appRow = tokFallbackRow;
+                        }
+                    }
+                }
                 if (appRow) {
                     var appLem = (appRow.lemma || '').trim().toLowerCase();
                     var itemLem = (wordObj.lemma || '').trim().toLowerCase();
                     var appOrd = (appRow.token_order !== undefined && appRow.token_order !== null) ? String(appRow.token_order) : null;
-                    var isMatchingRow = Number(wordObj.sentence_idx) > 0 && Number(appRow.sentence_idx) > 0
+                    var appExplicitRowId = (appRow.row_id !== undefined && appRow.row_id !== null && String(appRow.row_id) !== '') ? String(appRow.row_id) : null;
+                    var rowIdOk = !appExplicitRowId || appExplicitRowId === rIdStr || !(Number(wordObj.sentence_idx) > 0);
+                    var isMatchingRow = rowIdOk && (Number(wordObj.sentence_idx) > 0 && Number(appRow.sentence_idx) > 0
                         ? String(wordObj.sentence_idx) === String(appRow.sentence_idx) && appOrd === tOrdStr
-                        : (appLem && itemLem && appLem === itemLem) || !appLem;
+                        : (appLem && itemLem && appLem === itemLem) || !appLem);
                     if (isMatchingRow) {
                         var updatedTrans = (appRow.trans !== undefined && appRow.trans !== "") ? appRow.trans : ((appRow.WordDestination !== undefined && appRow.WordDestination !== "") ? appRow.WordDestination : appRow.word_translation);
                         if (wordObj.all_row_ids && wordObj.all_row_ids.length > 1 && w.AppState && w.AppState.rows) {
@@ -718,7 +752,7 @@
                                         continue;
                                     }
                                     var subTr = (subRow.trans !== undefined && subRow.trans !== "") ? subRow.trans : ((subRow.WordDestination !== undefined && subRow.WordDestination !== "") ? subRow.WordDestination : subRow.word_translation);
-                                    if (subTr && subTr !== "[FAILED]" && subTr.indexOf('skeleton-loader') === -1 && subTr !== '-' && subTr !== '--' && subTr.indexOf('[Error') !== 0) {
+                                    if (subTr && !isUnfinishedTranslationValue(subTr) && subTr !== '-' && subTr !== '--') {
                                         if (rolledTrans.indexOf(subTr) === -1) rolledTrans.push(subTr);
                                     }
                                 }
@@ -729,7 +763,7 @@
                         }
                         var rowMutated = false;
                         if (updatedTrans !== undefined && updatedTrans !== "") {
-                            if (updatedTrans === '[FAILED]' || (typeof updatedTrans === 'string' && updatedTrans.indexOf('[Error') === 0)) {
+                            if (isStoredTranslationFailure(updatedTrans)) {
                                 if (wordObj.is_pending || (wordObj.translation && wordObj.translation.indexOf('skeleton-loader') !== -1)) {
                                     // Preserve existing skeleton loader during intermediate failover
                                 } else if (!w.AppState || !w.AppState.isFinished) {
@@ -801,7 +835,7 @@
                     if (effectiveProv && !wordObj.provenance) {
                         wordObj.provenance = effectiveProv;
                     }
-                    if (wordObj.translation === '[FAILED]' || (typeof wordObj.translation === 'string' && wordObj.translation.indexOf('[Error') === 0)) {
+                    if (isStoredTranslationFailure(wordObj.translation)) {
                         if (!w.AppState || !w.AppState.isFinished) {
                             var lemmaProv2 = (typeof w.getLemmaBaseProvider === 'function') ? w.getLemmaBaseProvider() : (getTextBaseProvider() || 'google');
                             wordObj.is_pending = true;

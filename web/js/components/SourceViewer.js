@@ -29,6 +29,38 @@
         return normalizeSourceText(node.textContent || '');
     }
 
+    function resolvedTokenClass(span) {
+        if (span.classList.contains('highlight-purple')) return 'highlight-purple';
+        if (span.classList.contains('not-connected')) return 'not-connected';
+        if (span.classList.contains('highlight-orange')) return 'highlight-orange';
+        return null;
+    }
+
+    function captureSourceTokenClassifications(container) {
+        var spans = container ? container.querySelectorAll('span.word') : [];
+        var list = [];
+        var byLc = Object.create(null);
+        for (var i = 0; i < spans.length; i++) {
+            var sp = spans[i];
+            var lc = (sp.getAttribute('data-lower-clean') || sp.textContent || '').trim().toLowerCase();
+            var entry = {
+                cls: resolvedTokenClass(sp),
+                lc: lc,
+                wordIdx: sp.getAttribute('data-word-idx'),
+                sentenceIdx: sp.getAttribute('data-sentence-idx'),
+                tokenOrder: sp.getAttribute('data-token-order'),
+                compoundId: sp.getAttribute('data-compound-id'),
+                _used: false
+            };
+            list.push(entry);
+            if (lc) {
+                if (!byLc[lc]) byLc[lc] = [];
+                byLc[lc].push(entry);
+            }
+        }
+        return { list: list, byLc: byLc };
+    }
+
     /**
      * SourceViewer component projection
      */
@@ -76,10 +108,11 @@
             var rawText = String(text);
             var pending = sourceIsPending(this.container);
             if (!pending && cleanSourceText(this.container) === normalizeSourceText(rawText)) return;
+            var preserved = captureSourceTokenClassifications(this.container);
             this.container.classList.remove('skeleton-loader');
             this.container.removeAttribute('data-pending');
             this.container.textContent = rawText;
-            window.tokenizeSource();
+            window.tokenizeSource(preserved);
             window.rebindTokenSpans();
             window.buildLcIndex();
             window.updateBidirectionalHighlights();

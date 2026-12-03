@@ -91,10 +91,31 @@
         return Boolean(cell.querySelector && cell.querySelector('.skeleton-loader, [data-pending="true"]'));
     }
 
+    function isStoredFailureStandalone(value) {
+        if (typeof value !== 'string') return false;
+        var text = value.trim();
+        if (!text) return false;
+        if (text.indexOf('[FAILED]') === 0 || text.indexOf('[Error') === 0 || text.indexOf('[Translation Error') === 0) {
+            return true;
+        }
+        return /^HTTP\s+429\s+Too\s+Many\s+Requests$/i.test(text) || /^Error\s+calling\s+[^\r\n]*\bHTTP\s+429\b[^\r\n]*$/i.test(text);
+    }
+
+    function isStoredTranslationFailure(value) {
+        if (typeof window !== 'undefined' && typeof window.isStoredTranslationFailure === 'function') {
+            return window.isStoredTranslationFailure(value);
+        }
+        return isStoredFailureStandalone(value);
+    }
+
     function isUnfinishedTranslation(cell, raw) {
-        if (!raw || raw.indexOf('[FAILED]') === 0 || raw.indexOf('[Error') === 0) return true;
-        if (raw.slice(-3) !== '...') return false;
-        return !(cell.hasAttribute('data-provenance') || (cell.querySelector && cell.querySelector('[data-provenance]')));
+        if (typeof window !== 'undefined' && typeof window.isUnfinishedTranslationText === 'function') {
+            return window.isUnfinishedTranslationText(cell, raw);
+        }
+        var text = typeof raw === 'string' ? raw.trim() : '';
+        if (!text || text.indexOf('skeleton-loader') !== -1 || isStoredFailureStandalone(text)) return true;
+        if (text.slice(-3) !== '...') return false;
+        return !(cell && ((cell.hasAttribute && cell.hasAttribute('data-provenance')) || (cell.querySelector && cell.querySelector('[data-provenance]'))));
     }
 
     function sanitizeSpokenText(text) {
@@ -225,7 +246,7 @@
         if (sentIdx >= 0 && row[sentIdx] !== undefined && String(row[sentIdx]).trim() !== '') {
             word.sentence_idx = Number(row[sentIdx]);
         }
-        if (word.translation === '[FAILED]' || String(word.translation).indexOf('[Error') === 0) word.translation = '';
+        if (isStoredTranslationFailure(word.translation)) word.translation = '';
         return word;
     }
 
