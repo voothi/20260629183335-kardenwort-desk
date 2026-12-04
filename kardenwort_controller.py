@@ -75,6 +75,8 @@ from kardenwort_desk import (
     checked_provider_rows,
     reword_query_occurrences,
     reword_query_provenances,
+    _shared_word_str_pairs,
+    _word_occurrence_map_key,
     commit_reword_sqlite,
     commit_reword_tsv,
     query_spacy_server,
@@ -177,10 +179,11 @@ def recovery_storage_rows(arbiter, adapter, zid, memo):
 
 def recovery_row_order(rows, headers, roles, memo):
     sentence = roles.get('sentence_index', 'SentenceSourceIndex')
-    keys = reword.row_keys(rows, headers, sentence)
+    lemma = roles.get('lemma')
+    keys = reword.row_keys(rows, headers, sentence, lemma_field=lemma)
     if not memo.get('data_rows'):
         return rows
-    original = reword.row_keys(memo['data_rows'], memo['headers'], sentence)
+    original = reword.row_keys(memo['data_rows'], memo['headers'], sentence, lemma_field=lemma)
     rank = {key: index for index, key in enumerate(original)}
     return [row for key, row in sorted(zip(keys, rows), key=lambda pair: rank.get(pair[0], len(rank)))]
 
@@ -189,9 +192,10 @@ def restored_occurrence_metadata(restored):
     """Project occurrence facts without reading outside the restored transaction."""
     from kardenwort_db import sanitize_extra_fields
     words = restored.get('words', [])
-    occurrences = {(str(word['sentence_index']), str(word['token_order'])):
+    shared = _shared_word_str_pairs(words)
+    occurrences = {_word_occurrence_map_key(word, shared):
         sanitize_extra_fields(word.get('extra_fields')).get('occurrence_data', {}) for word in words}
-    provenances = {(str(word['sentence_index']), str(word['token_order'])):
+    provenances = {_word_occurrence_map_key(word, shared):
         word.get('word_provenance', '') for word in words}
     return dict(row_occurrences=occurrences, occurrence_provenances=provenances)
 
@@ -2201,18 +2205,31 @@ class EnrichmentQueue:
         apply_wordfill_to_rows([row], headers, match)
         return updates
 
+    @staticmethod
+    def _lookup_wordfill_prior(prior_map, key):
+        return prior_map.get(tuple(map(str, key))) or prior_map.get((str(key[0]), str(key[1])))
+
+    @staticmethod
+    def _build_wordfill_update_item(sentence, token, lemma_val, values):
+        item = dict(sentence_index=sentence, token_order=token, updates=values)
+        if lemma_val:
+            item['target_lemma'] = lemma_val
+        return item
+
     def _wordfill_updates(self, rows, headers, roles, columns, language, config, path, keys,
                           existing_provenances=None):
         updates = []
         prior_map = existing_provenances or {}
+        col_lemma = columns[0]
         for index, row in enumerate(rows):
-            sentence, token = keys[index]
-            existing = prior_map.get((str(sentence), str(token)))
+            key = keys[index]
+            lemma_val = row[col_lemma].strip() if 0 <= col_lemma < len(row) else ''
+            existing = self._lookup_wordfill_prior(prior_map, key)
             values = self._wordfill_row(
                 row, headers, roles, *columns, language, config, path, existing_provenance=existing
             )
             if values:
-                updates.append(dict(sentence_index=sentence, token_order=token, updates=values))
+                updates.append(self._build_wordfill_update_item(key[0], key[1], lemma_val, values))
         return updates
 
     @staticmethod
@@ -3099,7 +3116,10 @@ class EnrichmentQueue:
             col_sentence_dest = headers.index(role_fields['sentence_destination']) if 'sentence_destination' in role_fields and role_fields['sentence_destination'] in headers else -1
             col_sentence_idx = headers.index(role_fields['sentence_index']) if 'sentence_index' in role_fields and role_fields['sentence_index'] in headers else (headers.index('SentenceSourceIndex') if 'SentenceSourceIndex' in headers else -1)
             col_token_order = headers.index("TokenOrder") if "TokenOrder" in headers else -1
-            occurrence_keys = reword.row_keys(data_rows, headers, role_fields.get('sentence_index', 'SentenceSourceIndex'), min_sentence=0) if is_sqlite else None
+            occurrence_keys = reword.row_keys(
+                data_rows, headers, role_fields.get('sentence_index', 'SentenceSourceIndex'),
+                min_sentence=0, lemma_field=role_fields.get('lemma'),
+            ) if is_sqlite else None
 
             # Emit initial source stage if not already emitted
             sorted_rows = sort_session_data_rows(data_rows, headers, sess_lang, self.config, self.resolved_paths, role_fields=role_fields)
@@ -4007,7 +4027,10 @@ class SessionArbiter:
             if is_sqlite and stored_session is not None and stored_session.get("deleted_at") is not None:
                 self.evict_session_cache(sib_zid)
                 continue
-            keys = reword.row_keys(data_rows, headers, role_fields.get('sentence_index', 'SentenceSourceIndex')) if stored_session else None
+            keys = reword.row_keys(
+                data_rows, headers, role_fields.get('sentence_index', 'SentenceSourceIndex'),
+                lemma_field=role_fields.get('lemma'),
+            ) if stored_session else None
             updates = []
             modified = False
             for row_id, row in enumerate(data_rows):
@@ -4030,14 +4053,20 @@ class SessionArbiter:
                         if is_unfinished_translation(row[col_idx]):
                             row[col_idx] = str(val)
                             if keys is not None:
-                                updates.append(dict(sentence_index=keys[row_id][0], token_order=keys[row_id][1], field=field_name, value=str(val)))
+                                updates.append(dict(
+                                    sentence_index=keys[row_id][0], token_order=keys[row_id][1],
+                                    target_lemma=lemma_val, field=field_name, value=str(val),
+                                ))
                             row_modified = True
                             modified = True
 
                     if row_modified:
                         prov_val = enrich_dict.get("word_provenance", "live:intellifiller")
                         if keys is not None:
-                            updates.append(dict(sentence_index=keys[row_id][0], token_order=keys[row_id][1], field='word_provenance', value=prov_val))
+                            updates.append(dict(
+                                sentence_index=keys[row_id][0], token_order=keys[row_id][1],
+                                target_lemma=lemma_val, field='word_provenance', value=prov_val,
+                            ))
                         sib_row_provs[row_id] = prov_val
                         sib_row_provs[str(row_id)] = prov_val
                         if col_token_order != -1 and len(row) > col_token_order and str(row[col_token_order]).strip():
@@ -4317,7 +4346,8 @@ class SessionArbiter:
                     output = checked_provider_rows(original_rows, original_headers,
                                                    output_rows, output_headers, role_fields)
                     keys = reword.row_keys(original_rows, original_headers,
-                        role_fields.get('sentence_index', 'SentenceSourceIndex'))
+                        role_fields.get('sentence_index', 'SentenceSourceIndex'),
+                        lemma_field=role_fields.get('lemma'))
                     headers, data_rows = output_headers, [output[key] for key in keys]
                     if not progressive_automatic:
                         for index in selection.rows:
@@ -4395,7 +4425,8 @@ class SessionArbiter:
                             _, output_headers, output_rows = storage_adapter.load_tsv_rows(tsv_path)
                             output = checked_provider_rows(data_rows, headers, output_rows, output_headers, role_fields)
                             keys = reword.row_keys(data_rows, headers,
-                                role_fields.get('sentence_index', 'SentenceSourceIndex'))
+                                role_fields.get('sentence_index', 'SentenceSourceIndex'),
+                                lemma_field=role_fields.get('lemma'))
                             headers, data_rows = output_headers, [output[key] for key in keys]
 
                             if is_master_overview:
@@ -4427,13 +4458,13 @@ class SessionArbiter:
                                     for r_idx in selected_row_indices:
                                         if r_idx < len(data_rows):
                                             row = data_rows[r_idx]
-                                            sent_val, t_ord_val = selected_keys[r_idx]
+                                            sent_val, t_ord_val = selected_keys[r_idx][0], selected_keys[r_idx][1]
                                             lemma_val = row[col_lemma].strip()
                                             val = c_dict.get(lemma_val, "")
                                             while len(row) <= col_idx:
                                                 row.append("")
                                             row[col_idx] = val
-                                            class_updates.append({"token_order": t_ord_val, "sentence_index": sent_val, "field": role_fields[name], "value": val})
+                                            class_updates.append({"token_order": t_ord_val, "sentence_index": sent_val, "target_lemma": lemma_val, "field": role_fields[name], "value": val})
 
                             if is_sqlite:
                                 if class_updates:
@@ -4444,14 +4475,20 @@ class SessionArbiter:
             except Exception as e_class:
                 logger.error(f"Failed to update classification fields during reword: {e_class}")
 
+        occ_keys = reword.row_keys(
+            data_rows, headers, role_fields.get('sentence_index', 'SentenceSourceIndex'),
+            lemma_field=role_fields.get('lemma'),
+        )
         occurrence_provenances = reword_query_provenances(storage_adapter, session_zid) if is_sqlite else {
-            (str(sentence), str(token)): existing_row_provs.get(index, existing_row_provs.get(str(index), ''))
-            for index, (sentence, token) in enumerate(reword.row_keys(data_rows, headers,
-                role_fields.get('sentence_index', 'SentenceSourceIndex')))}
+            tuple(map(str, key)): existing_row_provs.get(index, existing_row_provs.get(str(index), ''))
+            for index, key in enumerate(occ_keys)}
         if is_sqlite:
-            existing_row_provs = {index: occurrence_provenances.get(tuple(map(str, key)), '')
-                for index, key in enumerate(reword.row_keys(data_rows, headers,
-                    role_fields.get('sentence_index', 'SentenceSourceIndex')))}
+            existing_row_provs = {
+                index: (
+                    occurrence_provenances.get(tuple(map(str, key)))
+                    or occurrence_provenances.get((str(key[0]), str(key[1])), '')
+                )
+                for index, key in enumerate(occ_keys)}
         new_fp = _session_fingerprint(storage_adapter, session_zid, data_rows, headers, role_fields)
 
         if progressive_automatic and not self._can_publish_progressive_reword(
@@ -4585,7 +4622,10 @@ class SessionArbiter:
             if is_sqlite and stored_session is not None and stored_session.get("deleted_at") is not None:
                 self.evict_session_cache(sib_zid)
                 continue
-            keys = reword.row_keys(data_rows, headers, role_fields.get('sentence_index', 'SentenceSourceIndex')) if stored_session else None
+            keys = reword.row_keys(
+                data_rows, headers, role_fields.get('sentence_index', 'SentenceSourceIndex'),
+                lemma_field=role_fields.get('lemma'),
+            ) if stored_session else None
             modified = False
             updates = []
             for row_idx, row in enumerate(data_rows):
@@ -4605,9 +4645,15 @@ class SessionArbiter:
                                 row_provenances[row_idx] = provenance
                                 row_provenances[str(row_idx)] = provenance
                             if keys is not None:
-                                updates.append(dict(sentence_index=keys[row_idx][0], token_order=keys[row_idx][1], field='word_destination', value=trans_val))
+                                updates.append(dict(
+                                    sentence_index=keys[row_idx][0], token_order=keys[row_idx][1],
+                                    target_lemma=lemma_val, field='word_destination', value=trans_val,
+                                ))
                                 if provenance:
-                                    updates.append(dict(sentence_index=keys[row_idx][0], token_order=keys[row_idx][1], field='word_provenance', value=provenance))
+                                    updates.append(dict(
+                                        sentence_index=keys[row_idx][0], token_order=keys[row_idx][1],
+                                        target_lemma=lemma_val, field='word_provenance', value=provenance,
+                                    ))
 
             if modified:
                 if is_sqlite:
@@ -4631,7 +4677,7 @@ class SessionArbiter:
                 sorted_rows = sort_session_data_rows(data_rows, headers, sess_lang, self.config, self.resolved_paths, role_fields=role_fields)
                 sentence_field = role_fields.get('sentence_index', 'SentenceSourceIndex')
                 occurrence_provenances = reword.project_provenances(data_rows, headers, row_provenances,
-                    sentence_field) if 'TokenOrder' in headers and sentence_field in headers else None
+                    sentence_field, lemma_field=role_fields.get('lemma')) if 'TokenOrder' in headers and sentence_field in headers else None
                 structured_rows = format_update_rows_dict(sorted_rows, headers, role_fields,
                     row_provenances=row_provenances, occurrence_provenances=occurrence_provenances)
                 if not is_sqlite and sib_tsv:
@@ -4834,8 +4880,12 @@ class SessionArbiter:
                                 row.append("")
                             row[col_word_dest] = t_val
                             if is_sqlite:
-                                updates.append(dict(sentence_index=selected_keys[row_idx][0],
-                                    token_order=selected_keys[row_idx][1], updates=dict(word_destination=t_val, word_provenance=fast_prov)))
+                                updates.append(dict(
+                                    sentence_index=selected_keys[row_idx][0],
+                                    token_order=selected_keys[row_idx][1],
+                                    target_lemma=l_val,
+                                    updates=dict(word_destination=t_val, word_provenance=fast_prov),
+                                ))
 
             if not is_sqlite:
                 with storage_adapter.file_lock(tsv_path):

@@ -151,11 +151,18 @@ def _token_aliases_safe(keys):
     return all(tok == str(index) or tok not in index_keys for index, tok in enumerate(tokens))
 
 
+def _occ_prov_lookup(provenances, key):
+    value = provenances.get(tuple(map(str, key)))
+    if value:
+        return value
+    return provenances.get((str(key[0]), str(key[1])))
+
+
 def indexed_provenances(keys, provenances):
     result = {}
     alias_tokens = _token_aliases_safe(keys)
     for index, key in enumerate(keys):
-        value = provenances.get(tuple(map(str, key)))
+        value = _occ_prov_lookup(provenances, key)
         if not value:
             continue
         result[index] = value
@@ -389,7 +396,7 @@ def _record_row_provenance(row, row_idx, col_token_order, chunk_prov, sess_row_p
     if t_ord.isascii() and t_ord.isdigit():
         sess_row_provs[int(t_ord)] = chunk_prov
     if occurrence_provs is not None and key is not None:
-        occurrence_provs[(str(key[0]), str(key[1]))] = chunk_prov
+        occurrence_provs[tuple(map(str, key))] = chunk_prov
 
 
 def _set_row_cell(row, col_word_dest, trans_val):
@@ -406,11 +413,14 @@ def _chunk_occurrence_key(row_idx, occurrence_keys):
 
 def _sqlite_word_update(key, trans_val, chunk_prov):
     item_prov = getattr(trans_val, 'provenance', None) or chunk_prov
-    return dict(
+    item = dict(
         sentence_index=key[0],
         token_order=key[1],
         updates=dict(word_destination=str(trans_val), word_provenance=item_prov),
     )
+    if len(key) > 2:
+        item['target_lemma'] = key[2]
+    return item
 
 
 def _matched_chunk_rows(data_rows, col_lemma, col_word_dest, chunk_trans):

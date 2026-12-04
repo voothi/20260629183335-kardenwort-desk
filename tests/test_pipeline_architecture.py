@@ -8,7 +8,7 @@ from tests.test_preference_architecture import imports
 
 def test_pipeline_boundaries_have_no_reverse_or_file_protocol_dependencies():
     root = Path(__file__).resolve().parents[1]
-    allowed = {'kardenwort_enrichment': {'kardenwort_reword'},
+    allowed = {'kardenwort_enrichment': {'kardenwort_reword', 'logging'},
                'kardenwort_extraction': {'json'}, 'kardenwort_provider_state': set()}
     for name, dependencies in allowed.items():
         tree = ast.parse((root/(name+'.py')).read_text(encoding='utf-8'))

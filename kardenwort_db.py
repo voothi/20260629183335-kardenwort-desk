@@ -2715,6 +2715,163 @@ class KardenwortDB:
             zid=zid,
         )
 
+    @staticmethod
+    def _normalize_target_lemma(item: Dict[str, Any]) -> Optional[str]:
+        raw = item.get("target_lemma") if item.get("target_lemma") is not None else item.get("lemma")
+        if raw is None:
+            return None
+        clean = str(raw).strip().lower()
+        return clean or None
+
+    @staticmethod
+    def _select_single_coord_target_ids(
+        rows: List[Any],
+        norm_target: Optional[str],
+        session_zid: str,
+        sentence_idx: Any,
+        token_order: Any,
+    ) -> List[int]:
+        if not rows:
+            return []
+        if len(rows) == 1:
+            row_lemma = str(rows[0]["lemma"] or "").strip().lower()
+            if norm_target and row_lemma != norm_target:
+                return []
+            return [int(rows[0]["id"])]
+        if norm_target:
+            narrowed = [r for r in rows if str(r["lemma"] or "").strip().lower() == norm_target]
+            if len(narrowed) == 1:
+                return [int(narrowed[0]["id"])]
+        raise QueryExecutionError(
+            "AMBIGUOUS_OCCURRENCE",
+            f"Ambiguous word occurrence for session '{session_zid}' at ({sentence_idx}, {token_order}); "
+            "word_id or target_lemma is required",
+        )
+
+    @staticmethod
+    def _select_token_only_target_ids(
+        rows: List[Any],
+        norm_target: Optional[str],
+        session_zid: str,
+        token_order: Any,
+    ) -> List[int]:
+        if norm_target:
+            rows = [r for r in rows if str(r["lemma"] or "").strip().lower() == norm_target]
+        coord_counts: Dict[Tuple[Any, Any], int] = {}
+        for row in rows:
+            coord = (row["sentence_index"], row["token_order"])
+            coord_counts[coord] = coord_counts.get(coord, 0) + 1
+            if coord_counts[coord] > 1:
+                raise QueryExecutionError(
+                    "AMBIGUOUS_OCCURRENCE",
+                    f"Ambiguous shared-coordinate occurrence for session '{session_zid}' at token_order={token_order}; "
+                    "word_id or target_lemma is required",
+                )
+        return [int(row["id"]) for row in rows]
+
+    @classmethod
+    def _resolve_batch_update_target_ids(
+        cls,
+        cursor: sqlite3.Cursor,
+        session_zid: str,
+        item: Dict[str, Any],
+    ) -> List[int]:
+        word_id = item.get("id") if item.get("id") is not None else item.get("word_id")
+        if word_id is not None:
+            return [int(word_id)]
+        token_order = item.get("token_order")
+        if token_order is None:
+            return []
+        sentence_idx = item.get("sentence_index")
+        norm_target = cls._normalize_target_lemma(item)
+        if sentence_idx is not None:
+            cursor.execute(
+                "SELECT id, lemma FROM words WHERE session_zid = ? AND sentence_index = ? AND token_order = ? ORDER BY id ASC;",
+                (session_zid, sentence_idx, token_order),
+            )
+            return cls._select_single_coord_target_ids(
+                cursor.fetchall(), norm_target, session_zid, sentence_idx, token_order
+            )
+        cursor.execute(
+            "SELECT id, sentence_index, token_order, lemma FROM words WHERE session_zid = ? AND token_order = ? ORDER BY sentence_index ASC, id ASC;",
+            (session_zid, token_order),
+        )
+        return cls._select_token_only_target_ids(
+            cursor.fetchall(), norm_target, session_zid, token_order
+        )
+
+    @staticmethod
+    def _cast_direct_batch_field(col_name: str, f_v: Any, serialize_fn) -> Any:
+        if col_name == "selected":
+            return 1 if str(f_v).strip() in ("1", "true", "True") else 0
+        if col_name == "leitner_box":
+            try:
+                return int(f_v)
+            except (ValueError, TypeError):
+                return 1
+        if col_name == "gender":
+            g_clean = str(f_v).strip().lower() if f_v is not None else ""
+            return g_clean if g_clean in ("m", "f", "n") else None
+        if col_name == "extra_fields":
+            return serialize_fn(sanitize_extra_fields(f_v))
+        return f_v
+
+    @classmethod
+    def _extract_batch_item_columns(
+        cls,
+        field_updates: Dict[str, Any],
+        field_mapping: Dict[str, str],
+        serialize_fn,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        direct_cols: Dict[str, Any] = {}
+        custom_fields: Dict[str, Any] = {}
+        for f_k, f_v in field_updates.items():
+            f_norm = f_k.strip().lower().replace("_", "")
+            if f_norm in field_mapping and f_norm not in ("wordsource2", "wordsourceinflectedform2"):
+                col_name = field_mapping[f_norm]
+                cast_val = cls._cast_direct_batch_field(col_name, f_v, serialize_fn)
+                if col_name in ("selected", "leitner_box", "gender", "extra_fields") or col_name not in direct_cols or (cast_val and not direct_cols[col_name]):
+                    direct_cols[col_name] = cast_val
+            else:
+                custom_fields[f_k] = f_v
+        custom_fields.pop("extra_fields", None)
+        custom_fields.pop("extrafields", None)
+        if "extra_fields" in direct_cols and custom_fields:
+            base_ef = sanitize_extra_fields(direct_cols["extra_fields"])
+            base_ef.update(custom_fields)
+            direct_cols["extra_fields"] = serialize_fn(sanitize_extra_fields(base_ef))
+            custom_fields = {}
+        return direct_cols, custom_fields
+
+    @staticmethod
+    def _apply_batch_target_updates(
+        cursor: sqlite3.Cursor,
+        target_ids: List[int],
+        direct_cols: Dict[str, Any],
+        custom_fields: Dict[str, Any],
+        serialize_fn,
+    ) -> int:
+        updated = 0
+        placeholders = ",".join("?" for _ in target_ids)
+        if direct_cols:
+            set_clauses = [f"{c} = ?" for c in direct_cols.keys()]
+            params = list(direct_cols.values()) + target_ids
+            cursor.execute(f"UPDATE words SET {', '.join(set_clauses)} WHERE id IN ({placeholders});", params)
+            if cursor.rowcount > 0:
+                updated += cursor.rowcount
+        if custom_fields:
+            cursor.execute(f"SELECT id, extra_fields FROM words WHERE id IN ({placeholders});", target_ids)
+            for row in cursor.fetchall():
+                ef_dict = sanitize_extra_fields(row["extra_fields"])
+                ef_dict.update(custom_fields)
+                cursor.execute(
+                    "UPDATE words SET extra_fields = ? WHERE id = ?;",
+                    (serialize_fn(sanitize_extra_fields(ef_dict)), row["id"]),
+                )
+                if not direct_cols and cursor.rowcount > 0:
+                    updated += cursor.rowcount
+        return updated
+
     def batch_update_words(
         self,
         session_zid: str,
@@ -2775,91 +2932,20 @@ class KardenwortDB:
         with (nullcontext(connection) if connection is not None else self.get_connection(zid=zid)) as conn:
             cursor = conn.cursor()
             for item in updates_list:
-                token_order = item.get("token_order")
-                sentence_idx = item.get("sentence_index")
-                word_id = item.get("id")
-
-                field_updates = {}
-                if "updates" in item and isinstance(item["updates"], dict):
-                    field_updates = item["updates"]
-                elif "field" in item and "value" in item:
-                    field_updates = {item["field"]: item["value"]}
-
+                field_updates = item.get("updates") if isinstance(item.get("updates"), dict) else (
+                    {item["field"]: item["value"]} if ("field" in item and "value" in item) else {}
+                )
                 if not field_updates:
                     continue
-
-                direct_cols: Dict[str, Any] = {}
-                custom_fields: Dict[str, Any] = {}
-
-                for f_k, f_v in field_updates.items():
-                    f_norm = f_k.strip().lower().replace("_", "")
-                    if f_norm in field_mapping and f_norm not in ("wordsource2", "wordsourceinflectedform2"):
-                        col_name = field_mapping[f_norm]
-                        if col_name == "selected":
-                            direct_cols[col_name] = 1 if str(f_v).strip() in ("1", "true", "True") else 0
-                        elif col_name == "leitner_box":
-                            try:
-                                direct_cols[col_name] = int(f_v)
-                            except (ValueError, TypeError):
-                                direct_cols[col_name] = 1
-                        elif col_name == "gender":
-                            g_clean = str(f_v).strip().lower() if f_v is not None else ""
-                            direct_cols[col_name] = g_clean if g_clean in ("m", "f", "n") else None
-                        elif col_name == "extra_fields":
-                            cleaned_ef = sanitize_extra_fields(f_v)
-                            direct_cols[col_name] = self._serialize_extra_fields(cleaned_ef)
-                        else:
-                            if col_name not in direct_cols or (f_v and not direct_cols[col_name]):
-                                direct_cols[col_name] = f_v
-                    else:
-                        custom_fields[f_k] = f_v
-
-                if custom_fields:
-                    custom_fields.pop("extra_fields", None)
-                    custom_fields.pop("extrafields", None)
-
-                if "extra_fields" in direct_cols and custom_fields:
-                    base_ef = sanitize_extra_fields(direct_cols["extra_fields"])
-                    base_ef.update(custom_fields)
-                    base_ef = sanitize_extra_fields(base_ef)
-                    direct_cols["extra_fields"] = self._serialize_extra_fields(base_ef)
-                    custom_fields = {}
-
-                if word_id is None and token_order is None:
+                target_ids = self._resolve_batch_update_target_ids(cursor, session_zid, item)
+                if not target_ids:
                     continue
-
-                if direct_cols:
-                    set_clauses = [f"{c} = ?" for c in direct_cols.keys()]
-                    params = list(direct_cols.values())
-                    if word_id is not None:
-                        params.append(word_id)
-                        cursor.execute(f"UPDATE words SET {', '.join(set_clauses)} WHERE id = ?;", params)
-                    elif sentence_idx is not None and token_order is not None:
-                        params.extend([session_zid, sentence_idx, token_order])
-                        cursor.execute(f"UPDATE words SET {', '.join(set_clauses)} WHERE session_zid = ? AND sentence_index = ? AND token_order = ?;", params)
-                    elif token_order is not None:
-                        params.extend([session_zid, token_order])
-                        cursor.execute(f"UPDATE words SET {', '.join(set_clauses)} WHERE session_zid = ? AND token_order = ?;", params)
-                    if cursor.rowcount > 0:
-                        updated_count += cursor.rowcount
-
-                if custom_fields:
-                    if word_id is not None:
-                        cursor.execute("SELECT id, extra_fields FROM words WHERE id = ?;", (word_id,))
-                    elif sentence_idx is not None and token_order is not None:
-                        cursor.execute("SELECT id, extra_fields FROM words WHERE session_zid = ? AND sentence_index = ? AND token_order = ?;", (session_zid, sentence_idx, token_order))
-                    elif token_order is not None:
-                        cursor.execute("SELECT id, extra_fields FROM words WHERE session_zid = ? AND token_order = ?;", (session_zid, token_order))
-                    rows = cursor.fetchall()
-                    for row in rows:
-                        w_id = row["id"]
-                        raw_ef = row["extra_fields"]
-                        ef_dict = sanitize_extra_fields(raw_ef)
-                        ef_dict.update(custom_fields)
-                        ef_dict = sanitize_extra_fields(ef_dict)
-                        cursor.execute("UPDATE words SET extra_fields = ? WHERE id = ?;", (self._serialize_extra_fields(ef_dict), w_id))
-                        if not direct_cols and cursor.rowcount > 0:
-                            updated_count += cursor.rowcount
+                direct_cols, custom_fields = self._extract_batch_item_columns(
+                    field_updates, field_mapping, self._serialize_extra_fields
+                )
+                updated_count += self._apply_batch_target_updates(
+                    cursor, target_ids, direct_cols, custom_fields, self._serialize_extra_fields
+                )
 
         return updated_count
 

@@ -50,14 +50,39 @@ def validate_session_targets(session_zid, targets):
             raise InvalidRewordTarget('Occurrence belongs to a different session')
 
 
+def _norm_target_lemma(item):
+    raw = item.get('target_lemma') if item.get('target_lemma') is not None else item.get('lemma')
+    if raw is None:
+        return None
+    clean = str(raw).strip().lower()
+    return clean or None
+
+
+def _key_descriptor(key, session_zid=None):
+    item = dict(sentence_idx=key[0], token_order=key[1])
+    if len(key) > 2:
+        item['target_lemma'] = key[2]
+    if session_zid is not None:
+        item['session_zid'] = session_zid
+    return item
+
+
+def _validated_occurrence_lemma(pair):
+    lemma = str(pair[2] or '').strip().lower()
+    if not lemma:
+        raise InvalidRewordTarget('Malformed SQLite occurrence identity')
+    return lemma
+
+
 def _validated_occurrence_pair(occurrence_keys, index):
     row_index = index_value(index, 0)
     if not isinstance(occurrence_keys, (list, tuple)) or row_index >= len(occurrence_keys):
         raise InvalidRewordTarget('Missing SQLite occurrence identity')
     pair = occurrence_keys[row_index]
-    if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+    if not isinstance(pair, (tuple, list)) or len(pair) not in (2, 3):
         raise InvalidRewordTarget('Malformed SQLite occurrence identity')
-    return index_value(pair[0], 1), index_value(pair[1], 0)
+    sentence_idx, token_order = index_value(pair[0], 1), index_value(pair[1], 0)
+    return (sentence_idx, token_order, _validated_occurrence_lemma(pair)) if len(pair) == 3 else (sentence_idx, token_order)
 
 
 def occurrence_target_descriptors(session_zid, occurrence_keys, selected_rows):
@@ -67,8 +92,7 @@ def occurrence_target_descriptors(session_zid, occurrence_keys, selected_rows):
     keys = [_validated_occurrence_pair(occurrence_keys, index) for index in selected_rows]
     if len(set(keys)) != len(keys):
         raise InvalidRewordTarget('Duplicate SQLite occurrence target coordinate')
-    return [dict(session_zid=session_zid, sentence_idx=sentence_idx, token_order=token_order)
-            for sentence_idx, token_order in keys]
+    return [_key_descriptor(key, session_zid=session_zid) for key in keys]
 
 
 def descriptor_kind(item):
@@ -105,12 +129,72 @@ def restored_manifest_rows(restored):
                                      for row, word in zip(rows, words)]
 
 
-def row_keys(rows, headers, sentence_field='SentenceSourceIndex', min_sentence=1):
-    sent_col, token_col = manifest_columns(rows, headers, sentence_field)
-    keys = [(index_value(row[sent_col], min_sentence), index_value(row[token_col])) for row in rows]
+def _lemma_column(headers, lemma_field=None):
+    candidates = (lemma_field, 'WordSource', 'lemma') if lemma_field else ('WordSource', 'lemma')
+    return next((headers.index(name) for name in candidates if name in headers), -1)
+
+
+def _pair_counts(pairs):
+    counts = {}
+    for pair in pairs:
+        counts[pair] = counts.get(pair, 0) + 1
+    return counts
+
+
+def _row_lemma_key(row, lemma_col):
+    if lemma_col < 0 or len(row) <= lemma_col:
+        raise InvalidRewordTarget('Duplicate occurrence identity in manifest')
+    lemma = str(row[lemma_col]).strip().lower()
+    if not lemma:
+        raise InvalidRewordTarget('Duplicate occurrence identity in manifest')
+    return lemma
+
+
+def _quotation_column(headers, quotation_field=None):
+    candidates = (quotation_field, 'Quotation', 'quotation') if quotation_field else ('Quotation', 'quotation')
+    return next((headers.index(name) for name in candidates if name in headers), -1)
+
+
+def _row_quotation(row, quot_col):
+    if len(row) <= quot_col:
+        raise InvalidRewordTarget('Duplicate occurrence identity in manifest')
+    quot = str(row[quot_col]).strip().lower()
+    if not quot:
+        raise InvalidRewordTarget('Duplicate occurrence identity in manifest')
+    return quot
+
+
+def _check_shared_quotations(rows, pairs, counts, quot_col):
+    if quot_col < 0:
+        return
+    seen = {}
+    for row, pair in zip(rows, pairs):
+        if counts[pair] <= 1:
+            continue
+        quot = _row_quotation(row, quot_col)
+        if seen.setdefault(pair, quot) != quot:
+            raise InvalidRewordTarget('Duplicate occurrence identity in manifest')
+
+
+def _disambiguated_row_keys(rows, headers, pairs, lemma_field=None):
+    counts = _pair_counts(pairs)
+    if len(counts) == len(pairs):
+        return pairs
+    _check_shared_quotations(rows, pairs, counts, _quotation_column(headers))
+    lemma_col = _lemma_column(headers, lemma_field)
+    keys = [
+        (*pair, _row_lemma_key(row, lemma_col)) if counts[pair] > 1 else pair
+        for row, pair in zip(rows, pairs)
+    ]
     if len(set(keys)) != len(keys):
         raise InvalidRewordTarget('Duplicate occurrence identity in manifest')
     return keys
+
+
+def row_keys(rows, headers, sentence_field='SentenceSourceIndex', min_sentence=1, lemma_field=None):
+    sent_col, token_col = manifest_columns(rows, headers, sentence_field)
+    pairs = [(index_value(row[sent_col], min_sentence), index_value(row[token_col])) for row in rows]
+    return _disambiguated_row_keys(rows, headers, pairs, lemma_field=lemma_field)
 
 
 def list_indices(values, size):
@@ -193,9 +277,9 @@ def _check_visual_sentences(keys, indices, visuals, constraints):
 
 def resolve_selection(rows, headers, targets=None, selected_rows=None, token_orders=None,
                       visual_indices=None, visual_manifest=None, all_rows=False,
-                      sentence_field='SentenceSourceIndex'):
+                      sentence_field='SentenceSourceIndex', lemma_field=None):
     targets = descriptors(targets)
-    keys = row_keys(rows, headers, sentence_field)
+    keys = row_keys(rows, headers, sentence_field, lemma_field=lemma_field)
     selected = token_indices(keys, token_orders, list_indices(selected_rows, len(rows)))
     visuals = request_visuals(targets, visual_indices)
     visual_sentences = _visual_sentence_constraints(targets)
@@ -221,18 +305,40 @@ def resolve_visual_selection(keys, requested, selected, visuals, manifest, visua
     return requested, tuple((keys[index], visual) for index, visual in zip(indices, visuals))
 
 
+def _target_occurrence_key(item):
+    sentence_idx = index_value(item['sentence_idx'], 1)
+    token_order = index_value(item['token_order'])
+    target_lemma = _norm_target_lemma(item)
+    return (sentence_idx, token_order, target_lemma) if target_lemma else (sentence_idx, token_order)
+
+
 def occurrence_indices(targets, keys):
     if not targets or descriptor_kind(targets[0]) == 'visual':
         return None
-    wanted = [(index_value(item['sentence_idx'], 1), index_value(item['token_order'])) for item in targets]
+    wanted = [_target_occurrence_key(item) for item in targets]
     return lookup_occurrences(wanted, keys)
 
 
+def _lookup_fallback_index(item, matches, keys):
+    if len(item) == 3 and len(matches) == 1 and len(keys[matches[0]]) == 2:
+        return matches[0]
+    if len(item) == 2 and len(matches) > 1:
+        raise InvalidRewordTarget('Ambiguous shared occurrence target requires target_lemma or explicit row selection')
+    raise InvalidRewordTarget('Requested occurrence absent from the session manifest')
+
+
+def _resolve_lookup_key(item, exact, by_pair, keys):
+    if item in exact:
+        return exact[item]
+    return _lookup_fallback_index(item, by_pair.get((item[0], item[1]), ()), keys)
+
+
 def lookup_occurrences(wanted, keys):
-    manifest = {key: index for index, key in enumerate(keys)}
-    if any(key not in manifest for key in wanted):
-        raise InvalidRewordTarget('Requested occurrence absent from the session manifest')
-    return tuple(dict.fromkeys(manifest[key] for key in wanted))
+    exact = {key: index for index, key in enumerate(keys)}
+    by_pair = {}
+    for index, key in enumerate(keys):
+        by_pair.setdefault((key[0], key[1]), []).append(index)
+    return tuple(dict.fromkeys(_resolve_lookup_key(item, exact, by_pair, keys) for item in wanted))
 
 
 def agree(first, second):
@@ -266,7 +372,7 @@ def row_forms(row, headers, lemma_field, quotation_field, article_forms):
 def visual_manifest(rows, headers, source_text, tokenize, sentence_field='SentenceSourceIndex',
                     source_field='SentenceSource', lemma_field='WordSource', quotation_field='Quotation',
                     article_forms=()):
-    keys = row_keys(rows, headers, sentence_field)
+    keys = row_keys(rows, headers, sentence_field, lemma_field=lemma_field)
     sentences = source_sentences(rows, headers, keys, source_field, lemma_field, source_text)
     offsets = sentence_offsets(sentences, source_text, tokenize)
     positions = {sentence: visual_word_positions(tokenize(text)) for sentence, text in sentences.items()}
@@ -306,10 +412,10 @@ def add_visual_row(result, positions, forms, offset, index):
 
 
 def provider_rows(original_rows, original_headers, updated_rows, updated_headers,
-                  sentence_field='SentenceSourceIndex'):
+                  sentence_field='SentenceSourceIndex', lemma_field=None):
     validate_provider_columns(updated_rows, updated_headers)
-    original = row_keys(original_rows, original_headers, sentence_field)
-    updated = row_keys(updated_rows, updated_headers, sentence_field)
+    original = row_keys(original_rows, original_headers, sentence_field, lemma_field=lemma_field)
+    updated = row_keys(updated_rows, updated_headers, sentence_field, lemma_field=lemma_field)
     if set(original) != set(updated):
         raise InvalidRewordTarget('Provider changed the occurrence manifest')
     if not set(original_headers).issubset(updated_headers):
@@ -332,14 +438,22 @@ def fast_provider_results(lemmas, values):
     return values
 
 
-def merge_changes(rows, headers, changes, sentence_field='SentenceSourceIndex'):
-    keys = row_keys(rows, headers, sentence_field)
+def _change_for_key(changes, key):
+    if key in changes:
+        return changes[key]
+    if len(key) == 2:
+        return next((patch for c_key, patch in changes.items() if len(c_key) == 3 and c_key[:2] == key), {})
+    return {}
+
+
+def merge_changes(rows, headers, changes, sentence_field='SentenceSourceIndex', lemma_field=None):
+    keys = row_keys(rows, headers, sentence_field, lemma_field=lemma_field)
     lookup_occurrences(list(changes), keys)
     columns = list(dict.fromkeys([*headers, *(name for patch in changes.values() for name in patch)]))
     result = []
     for key, row in zip(keys, rows):
         values = dict(zip(headers, row))
-        values.update(changes.get(key, {}))
+        values.update(_change_for_key(changes, key))
         result.append([values.get(name, '') for name in columns])
     return columns, result
 
@@ -424,20 +538,28 @@ def project_occurrences(occurrences):
     return result
 
 
-def project_provenances(rows, headers, provenances, sentence_field='SentenceSourceIndex'):
-    keys = row_keys(rows, headers, sentence_field)
+def project_provenances(rows, headers, provenances, sentence_field='SentenceSourceIndex', lemma_field=None):
+    keys = row_keys(rows, headers, sentence_field, lemma_field=lemma_field)
     return {tuple(map(str, key)): provenances.get(index, provenances.get(str(index)))
             for index, key in enumerate(keys)}
 
 
-def project_rows(rows, headers, fields, occurrences, sentence_field='SentenceSourceIndex'):
+def _row_occurrence_projection(occurrences, key):
+    str_key = tuple(map(str, key))
+    entry = occurrences.get(str_key)
+    if entry is None and len(str_key) > 2:
+        entry = occurrences.get((str_key[0], str_key[1]))
+    return project_occurrences(entry or {})
+
+
+def project_rows(rows, headers, fields, occurrences, sentence_field='SentenceSourceIndex', lemma_field=None):
     if not occurrences:
         return [list(row) for row in rows]
-    keys = row_keys(rows, headers, sentence_field)
+    keys = row_keys(rows, headers, sentence_field, lemma_field=lemma_field)
     result = []
     for key, row in zip(keys, rows):
         values = dict(zip(headers, row))
-        projection = project_occurrences(occurrences.get(tuple(map(str, key)), {}))
+        projection = _row_occurrence_projection(occurrences, key)
         values.update({fields[field]: value for field, value in projection.items()
                        if value})
         result.append([values[name] for name in headers])
@@ -445,11 +567,11 @@ def project_rows(rows, headers, fields, occurrences, sentence_field='SentenceSou
 
 
 def manifest_occurrence_targets(manifest_rows, manifest_headers, selected_rows,
-                                sentence_field='SentenceSourceIndex'):
-    """Convert visual row indices into immutable (sentence_idx, token_order) descriptors."""
-    keys = row_keys(manifest_rows, manifest_headers, sentence_field)
+                                sentence_field='SentenceSourceIndex', lemma_field=None):
+    """Convert visual row indices into immutable occurrence descriptors."""
+    keys = row_keys(manifest_rows, manifest_headers, sentence_field, lemma_field=lemma_field)
     indices = list_indices(selected_rows, len(manifest_rows))
-    return tuple(dict(sentence_idx=keys[index][0], token_order=keys[index][1]) for index in indices)
+    return tuple(_key_descriptor(keys[index]) for index in indices)
 
 
 def export_explicit_targets(keys, targets=None, visual_indices=None, visual_manifest=None):
@@ -466,11 +588,13 @@ def export_explicit_targets(keys, targets=None, visual_indices=None, visual_mani
 
 
 def export_manifest_indices(keys, selected_rows, rendered_manifest, sentence_field,
-                            allow_unmapped_indices):
+                            allow_unmapped_indices, lemma_field=None):
     """Resolve visual selected_rows via an authoritative rendered manifest or unmapped check."""
     if rendered_manifest is not None:
         m_headers, m_rows = rendered_manifest
-        m_targets = manifest_occurrence_targets(m_rows, m_headers, selected_rows, sentence_field)
+        m_targets = manifest_occurrence_targets(
+            m_rows, m_headers, selected_rows, sentence_field, lemma_field=lemma_field
+        )
         return occurrence_indices(list(m_targets), keys)
     indices = list_indices(selected_rows, len(keys))
     if indices and not allow_unmapped_indices:
@@ -495,7 +619,8 @@ def _empty_explicit_export(selected_rows, token_orders):
 
 def resolve_export_selection(rows, headers, targets=None, selected_rows=None, token_orders=None,
                              visual_indices=None, visual_manifest=None, rendered_manifest=None,
-                             sentence_field='SentenceSourceIndex', allow_unmapped_indices=False):
+                             sentence_field='SentenceSourceIndex', allow_unmapped_indices=False,
+                             lemma_field=None):
     """Resolve explicit export selectors to immutable DB row indices, or None for implicit mode.
 
     Authoritative occurrence or visual targets take precedence over legacy visual row and
@@ -504,7 +629,7 @@ def resolve_export_selection(rows, headers, targets=None, selected_rows=None, to
     callers never silently fall back to persisted ``DeskSelected`` rows when explicitly passing
     zero selections. Pass ``None`` for implicit persisted selection mode.
     """
-    keys = row_keys(rows, headers, sentence_field)
+    keys = row_keys(rows, headers, sentence_field, lemma_field=lemma_field)
     requested = export_explicit_targets(keys, targets, visual_indices, visual_manifest)
     if requested is not None:
         return requested
@@ -512,7 +637,9 @@ def resolve_export_selection(rows, headers, targets=None, selected_rows=None, to
         return _empty_explicit_export(selected_rows, token_orders)
     if selected_rows is not None:
         return export_manifest_indices(
-            keys, selected_rows, rendered_manifest, sentence_field, allow_unmapped_indices)
+            keys, selected_rows, rendered_manifest, sentence_field, allow_unmapped_indices,
+            lemma_field=lemma_field,
+        )
     if token_orders is not None:
         return export_token_indices(keys, token_orders)
     return None

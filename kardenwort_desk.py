@@ -2433,6 +2433,34 @@ def load_config(config_path=None):
     return config, resolved_paths, goldendict, wordfill
 
 
+SPLIT_GAP_LIMIT = 60
+
+
+def _coerce_split_gap_limit(value: Any, default: int = SPLIT_GAP_LIMIT) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed >= 0 else default
+
+
+def _resolve_split_gap_limit(
+    config: Optional[configparser.ConfigParser] = None,
+    *,
+    explicit: Any = None,
+    fallback_dict: Optional[Dict[str, Any]] = None,
+) -> int:
+    if explicit is not None:
+        return _coerce_split_gap_limit(explicit)
+    if config is not None and config.has_option(SEC_SETTINGS, 'split_gap_limit'):
+        return _coerce_split_gap_limit(config.get(SEC_SETTINGS, 'split_gap_limit', fallback=None))
+    if isinstance(fallback_dict, dict) and fallback_dict.get('split_gap_limit') is not None:
+        return _coerce_split_gap_limit(fallback_dict.get('split_gap_limit'))
+    return SPLIT_GAP_LIMIT
+
+
 def resolve_ui_config(config: Optional[configparser.ConfigParser] = None) -> Dict[str, Any]:
     """
     Extracts canonical UI configuration parameters with safe defaults.
@@ -2446,12 +2474,15 @@ def resolve_ui_config(config: Optional[configparser.ConfigParser] = None) -> Dic
         'auto_inject_updates': True,
         'highlight_same_lemma': False,
         'filter_selected_only': False,
+        'split_gap_limit': SPLIT_GAP_LIMIT,
         'compound_joiners': "".join(sorted(COMPOUND_JOINERS)),
         'grammar': get_grammar_payload(),
         # COMPOUND_JOINER_SET = new Set((window.__CONFIG__ || {}).compound_joiners || "-_.:#@");
     }
     if not config:
         return ui_cfg
+
+    ui_cfg['split_gap_limit'] = _resolve_split_gap_limit(config)
 
     backend_name = config.get(SEC_STORAGE, 'backend', fallback='tsv').strip().lower()
     ui_cfg['storage_backend'] = backend_name
@@ -3746,6 +3777,9 @@ class StorageAdapter:
         field: str,
         value: Any,
         zid: Optional[str] = None,
+        *,
+        word_id: Optional[int] = None,
+        target_lemma: Optional[str] = None,
     ) -> bool:
         return False
 
@@ -3759,6 +3793,8 @@ class StorageAdapter:
         *,
         target_sentence_idx: Optional[int] = None,
         overview: bool = False,
+        word_id: Optional[int] = None,
+        target_lemma: Optional[str] = None,
     ) -> bool:
         return False
 
@@ -4114,20 +4150,55 @@ class SqliteStorageAdapter(StorageAdapter):
         return str(row[col_idx]).strip()
 
     @staticmethod
+    def _validate_unique_occurrence_coords(
+        entries: List[Tuple[int, int, Any, Any]],
+        session_zid: str,
+    ) -> None:
+        pair_counts: Dict[Tuple[int, int], int] = {}
+        for s_idx, t_ord, _lem, _quot in entries:
+            pair = (s_idx, t_ord)
+            pair_counts[pair] = pair_counts.get(pair, 0) + 1
+        seen_keys: Set[Tuple[int, int, str]] = set()
+        seen_quots: Dict[Tuple[int, int], str] = {}
+        for s_idx, t_ord, raw_lem, raw_quot in entries:
+            pair = (s_idx, t_ord)
+            norm_lem = str("" if raw_lem is None else raw_lem).strip().lower()
+            norm_quot = str("" if raw_quot is None else raw_quot).strip().lower()
+            if pair_counts[pair] > 1:
+                if not norm_lem or seen_quots.setdefault(pair, norm_quot) != norm_quot:
+                    raise StructuredError(
+                        ErrorCode.INVALID_STATE,
+                        f"Duplicate occurrence coordinate {pair} with incompatible constituent identity for session '{session_zid}'",
+                    )
+            coord_key = (s_idx, t_ord, norm_lem)
+            if coord_key in seen_keys:
+                raise StructuredError(
+                    ErrorCode.INVALID_STATE,
+                    f"Duplicate occurrence coordinate {coord_key} for session '{session_zid}'",
+                )
+            seen_keys.add(coord_key)
+
+    @staticmethod
     def _matching_existing_word(
-        existing_words_by_coord: Dict[Tuple[Any, Any], Dict[str, Any]],
+        existing_words_by_coord: Dict[Tuple[Any, Any], Union[Dict[str, Any], List[Dict[str, Any]]]],
         sentence_idx: int,
         token_order: int,
         lemma: Optional[str],
     ) -> Dict[str, Any]:
-        cand = existing_words_by_coord.get((sentence_idx, token_order))
-        if not cand:
+        raw = existing_words_by_coord.get((sentence_idx, token_order))
+        if not raw:
             return {}
-        old_lemma = (cand.get("lemma") or "").strip().lower()
+        cands = [raw] if isinstance(raw, dict) else list(raw)
         new_lemma = (lemma or "").strip().lower()
-        if old_lemma and new_lemma and old_lemma != new_lemma:
-            return {}
-        return cand
+        if new_lemma:
+            for cand in cands:
+                if (cand.get("lemma") or "").strip().lower() == new_lemma:
+                    return cand
+        if len(cands) == 1:
+            old_lemma = (cands[0].get("lemma") or "").strip().lower()
+            if not old_lemma or not new_lemma:
+                return cands[0]
+        return {}
 
     @staticmethod
     def _clone_existing_extra_fields(existing_word: Dict[str, Any]) -> Dict[str, Any]:
@@ -4171,9 +4242,21 @@ class SqliteStorageAdapter(StorageAdapter):
         row_idx: int,
         *,
         unique_tokens: bool,
+        lemma: Optional[str] = None,
     ) -> Optional[str]:
         if not row_provenances:
             return None
+        if lemma is not None and str(lemma).strip():
+            raw_lemma = str(lemma).strip()
+            norm_lemma = raw_lemma.lower()
+            for cand_key in (
+                (s_idx, token_order, raw_lemma),
+                (s_idx, token_order, norm_lemma),
+                (str(s_idx), str(token_order), raw_lemma),
+                (str(s_idx), str(token_order), norm_lemma),
+            ):
+                if cand_key in row_provenances and row_provenances[cand_key]:
+                    return row_provenances[cand_key]
         direct = row_provenances.get((s_idx, token_order)) or row_provenances.get((str(s_idx), str(token_order)))
         if direct:
             return direct
@@ -4643,11 +4726,10 @@ class SqliteStorageAdapter(StorageAdapter):
         }
 
         ex_words_all = self.db.get_words_by_session(session_zid, parse_json=True, zid=zid) or []
-        existing_words_by_coord: Dict[Tuple[Any, Any], Dict[str, Any]] = {
-            (w.get("sentence_index"), w.get("token_order")): w
-            for w in ex_words_all
-            if w.get("sentence_index") is not None and w.get("token_order") is not None
-        }
+        existing_words_by_coord: Dict[Tuple[Any, Any], List[Dict[str, Any]]] = {}
+        for w in ex_words_all:
+            if w.get("sentence_index") is not None and w.get("token_order") is not None:
+                existing_words_by_coord.setdefault((w.get("sentence_index"), w.get("token_order")), []).append(w)
 
         # If sentences and words are provided directly
         norm_sentences = []
@@ -4663,7 +4745,6 @@ class SqliteStorageAdapter(StorageAdapter):
                 norm_sentences.append(s_dict)
         norm_words = []
         if words is not None:
-            seen_direct_coords: Set[Tuple[int, int]] = set()
             allowed_legacy_sent_zero = (
                 bool(norm_sentences) and any(s.get("sentence_index") == 0 for s in norm_sentences)
             )
@@ -4680,13 +4761,12 @@ class SqliteStorageAdapter(StorageAdapter):
                     )
                 else:
                     t_coord = w_idx
-                if (s_coord, t_coord) in seen_direct_coords:
-                    raise StructuredError(
-                        ErrorCode.INVALID_STATE,
-                        f"Duplicate occurrence coordinate ({s_coord}, {t_coord}) for session '{session_zid}'",
-                    )
-                seen_direct_coords.add((s_coord, t_coord))
                 parsed_direct_words.append((w_idx, s_coord, t_coord, w_dict))
+
+            self._validate_unique_occurrence_coords(
+                [(s, t, w.get("lemma"), w.get("quotation")) for _, s, t, w in parsed_direct_words],
+                session_zid,
+            )
 
             unique_direct_tokens = progressive._token_aliases_safe(
                 [(s, t) for _, s, t, _ in parsed_direct_words]
@@ -4712,7 +4792,8 @@ class SqliteStorageAdapter(StorageAdapter):
 
                 if row_provenances and not w_dict.get("word_provenance"):
                     prov_from_arg = self._resolve_save_row_provenance(
-                        row_provenances, s_coord, t_coord, w_idx, unique_tokens=unique_direct_tokens
+                        row_provenances, s_coord, t_coord, w_idx,
+                        unique_tokens=unique_direct_tokens, lemma=w_dict.get("lemma"),
                     )
                     if prov_from_arg:
                         w_dict["word_provenance"] = prov_from_arg
@@ -4990,6 +5071,7 @@ class SqliteStorageAdapter(StorageAdapter):
                     token_order,
                     row_idx,
                     unique_tokens=unique_tabular_tokens,
+                    lemma=lemma,
                 )
                 effective_w_dest = (
                     None
@@ -5030,15 +5112,10 @@ class SqliteStorageAdapter(StorageAdapter):
                 }
                 word_list.append(word_entry)
 
-            seen_tabular_coords: Set[Tuple[int, int]] = set()
-            for w_entry in word_list:
-                coord = (w_entry["sentence_index"], w_entry["token_order"])
-                if coord in seen_tabular_coords:
-                    raise StructuredError(
-                        ErrorCode.INVALID_STATE,
-                        f"Duplicate occurrence coordinate {coord} for session '{session_zid}'",
-                    )
-                seen_tabular_coords.add(coord)
+            self._validate_unique_occurrence_coords(
+                [(w["sentence_index"], w["token_order"], w.get("lemma"), w.get("quotation")) for w in word_list],
+                session_zid,
+            )
 
 
             if is_multi_sentence_existing:
@@ -5603,6 +5680,155 @@ class SqliteStorageAdapter(StorageAdapter):
         # SQLite transactions own concurrency; file identities cannot lock SQL records.
         yield
 
+    @staticmethod
+    def _normalize_target_lemma(target_lemma: Optional[str]) -> Optional[str]:
+        if target_lemma is None:
+            return None
+        clean = str(target_lemma).strip().lower()
+        return clean or None
+
+    @staticmethod
+    def _lemma_matches(row: Any, norm_lemma: Optional[str]) -> bool:
+        return not norm_lemma or str(row["lemma"] or "").strip().lower() == norm_lemma
+
+    @classmethod
+    def _filter_rows_by_lemma(cls, rows: List[Any], norm_lemma: Optional[str]) -> List[Dict[str, Any]]:
+        if not norm_lemma:
+            return [dict(r) for r in rows]
+        return [dict(r) for r in rows if cls._lemma_matches(r, norm_lemma)]
+
+    @classmethod
+    def _narrow_candidate_rows(
+        cls,
+        rows: List[Any],
+        norm_lemma: Optional[str],
+        error_message: str,
+    ) -> Optional[Dict[str, Any]]:
+        if not rows:
+            return None
+        if len(rows) == 1:
+            row = dict(rows[0])
+            return row if cls._lemma_matches(row, norm_lemma) else None
+        narrowed = cls._filter_rows_by_lemma(rows, norm_lemma) if norm_lemma else []
+        if len(narrowed) == 1:
+            return narrowed[0]
+        raise StructuredError(ErrorCode.INVALID_STATE, error_message)
+
+    @staticmethod
+    def _reject_multi_sentence_ambiguity(rows: List[Any], token_order: Any, error_code: Any) -> None:
+        if len({int(r["sentence_index"]) for r in rows}) <= 1:
+            return
+        if error_code == ErrorCode.INVALID_PAYLOAD:
+            raise StructuredError(
+                ErrorCode.INVALID_PAYLOAD,
+                f"Ambiguous selection target for token_order={token_order} across multiple sentences; "
+                "explicit sentence_idx is required",
+            )
+        raise StructuredError(
+            ErrorCode.INVALID_STATE,
+            f"Ambiguous word occurrence across sentences for token_order={token_order}; "
+            "sentence_idx or word_id is required",
+        )
+
+    @classmethod
+    def _resolve_target_word_row(
+        cls,
+        conn,
+        session_zid: str,
+        sentence_idx: Optional[int],
+        token_order: int,
+        *,
+        word_id: Optional[int] = None,
+        target_lemma: Optional[str] = None,
+        select_cols: str = "id, lemma",
+        multi_sent_error_code: Any = ErrorCode.INVALID_STATE,
+    ) -> Optional[Dict[str, Any]]:
+        norm_lemma = cls._normalize_target_lemma(target_lemma)
+        if word_id is not None:
+            row = conn.execute(
+                f"SELECT {select_cols} FROM words WHERE session_zid = ? AND id = ?;",
+                (session_zid, int(word_id)),
+            ).fetchone()
+            return dict(row) if row else None
+        if sentence_idx is not None:
+            rows = conn.execute(
+                f"SELECT {select_cols} FROM words WHERE session_zid = ? AND sentence_index = ? AND token_order = ? ORDER BY id ASC;",
+                (session_zid, int(sentence_idx), int(token_order)),
+            ).fetchall()
+            return cls._narrow_candidate_rows(
+                rows,
+                norm_lemma,
+                f"Ambiguous word occurrence for session '{session_zid}' at ({sentence_idx}, {token_order}); "
+                "word_id or target_lemma is required",
+            )
+        rows = conn.execute(
+            f"SELECT {select_cols}, sentence_index FROM words WHERE session_zid = ? AND token_order = ? ORDER BY sentence_index ASC, id ASC;",
+            (session_zid, int(token_order)),
+        ).fetchall()
+        cls._reject_multi_sentence_ambiguity(rows, token_order, multi_sent_error_code)
+        return cls._narrow_candidate_rows(
+            rows,
+            norm_lemma,
+            f"Ambiguous word occurrence for session '{session_zid}' at token_order={token_order}; "
+            "word_id or target_lemma is required",
+        )
+
+    @classmethod
+    def _resolve_overview_selection_target(
+        cls,
+        conn,
+        session_zid: str,
+        s_idx_int: Optional[int],
+        token_order_int: int,
+        target_sentence_idx: Optional[int],
+        *,
+        overview: bool,
+        word_id: Optional[int] = None,
+        target_lemma: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if word_id is not None:
+            row = conn.execute(
+                "SELECT sentence_index, token_order FROM words WHERE session_zid = ? AND id = ? LIMIT 1",
+                (session_zid, int(word_id)),
+            ).fetchone()
+            return dict(row) if row else None
+        eff_s = int(target_sentence_idx) if target_sentence_idx is not None else (
+            s_idx_int if (overview and s_idx_int is not None and s_idx_int >= 1) else None
+        )
+        if eff_s is not None:
+            if eff_s < 1:
+                return None
+            rows = conn.execute(
+                "SELECT sentence_index, token_order, lemma FROM words "
+                "WHERE session_zid = ? AND sentence_index = ? AND token_order = ? ORDER BY id ASC",
+                (session_zid, eff_s, token_order_int),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT sentence_index, token_order, lemma FROM words "
+                "WHERE session_zid = ? AND token_order = ? ORDER BY sentence_index, token_order, id ASC",
+                (session_zid, token_order_int),
+            ).fetchall()
+        if not rows:
+            return None
+        norm_lemma = cls._normalize_target_lemma(target_lemma)
+        filtered = cls._filter_rows_by_lemma(rows, norm_lemma)
+        return filtered[0] if filtered else dict(rows[0])
+
+    @staticmethod
+    def _cast_update_word_value(db_col: str, value: Any) -> Any:
+        if db_col == "selected":
+            return 1 if str(value).strip() in ("1", "true", "True") else 0
+        if db_col == "leitner_box":
+            try:
+                return int(value)
+            except (ValueError, TypeError):
+                return 1
+        if db_col == "gender":
+            g_clean = str(value).strip().lower() if value is not None else ""
+            return g_clean if g_clean in ("m", "f", "n") else None
+        return value
+
     def update_word(
         self,
         session_zid: str,
@@ -5612,6 +5838,9 @@ class SqliteStorageAdapter(StorageAdapter):
         value: Any,
         zid: Optional[str] = None,
         _connection=None,
+        *,
+        word_id: Optional[int] = None,
+        target_lemma: Optional[str] = None,
     ) -> bool:
         """
         Pinpoint atomic SQL update for a single word token cell.
@@ -5673,68 +5902,45 @@ class SqliteStorageAdapter(StorageAdapter):
 
         with (contextlib.nullcontext(_connection) if _connection is not None else self.db.get_connection(zid=zid)) as conn:
             cursor = conn.cursor()
+            target_row = self._resolve_target_word_row(
+                conn,
+                session_zid,
+                sentence_idx,
+                token_order,
+                word_id=word_id,
+                target_lemma=target_lemma,
+                select_cols="id, lemma, extra_fields",
+            )
+            if not target_row:
+                return False
+            resolved_id = target_row["id"]
             if db_col and db_col not in ("wordsource2", "wordsourceinflectedform2"):
-                cast_val = value
-                if db_col == "selected":
-                    cast_val = 1 if str(value).strip() in ("1", "true", "True") else 0
-                elif db_col == "leitner_box":
-                    try:
-                        cast_val = int(value)
-                    except (ValueError, TypeError):
-                        cast_val = 1
-                elif db_col == "gender":
-                    g_clean = str(value).strip().lower() if value is not None else ""
-                    cast_val = g_clean if g_clean in ("m", "f", "n") else None
+                cast_val = self._cast_update_word_value(db_col, value)
+                cursor.execute(f"UPDATE words SET {db_col} = ? WHERE id = ?;", (cast_val, resolved_id))
+                return cursor.rowcount > 0
 
-                if sentence_idx is not None:
-                    cursor.execute(
-                        f"UPDATE words SET {db_col} = ? WHERE session_zid = ? AND sentence_index = ? AND token_order = ?;",
-                        (cast_val, session_zid, sentence_idx, token_order),
-                    )
-                else:
-                    cursor.execute(
-                        f"UPDATE words SET {db_col} = ? WHERE session_zid = ? AND token_order = ?;",
-                        (cast_val, session_zid, token_order),
-                    )
-                return cursor.rowcount > 0
+            raw_ef = target_row["extra_fields"]
+            ef_dict = {}
+            if raw_ef:
+                try:
+                    ef_dict = json.loads(raw_ef)
+                except Exception:
+                    ef_dict = {}
+            if f_norm == "extrafields":
+                try:
+                    parsed = json.loads(value) if isinstance(value, str) else value
+                except ValueError as exc:
+                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, "extra_fields must be a JSON object") from exc
+                if not isinstance(parsed, dict) or any(k.lower().replace('_', '') == 'extrafields' for k in parsed):
+                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, "extra_fields must be an object without recursive extra_fields")
+                ef_dict.update(parsed)
             else:
-                # Custom / unmapped field stored inside extra_fields JSON
-                if sentence_idx is not None:
-                    cursor.execute(
-                        "SELECT id, extra_fields FROM words WHERE session_zid = ? AND sentence_index = ? AND token_order = ?;",
-                        (session_zid, sentence_idx, token_order),
-                    )
-                else:
-                    cursor.execute(
-                        "SELECT id, extra_fields FROM words WHERE session_zid = ? AND token_order = ?;",
-                        (session_zid, token_order),
-                    )
-                row = cursor.fetchone()
-                if not row:
-                    return False
-                word_id = row["id"]
-                raw_ef = row["extra_fields"]
-                ef_dict = {}
-                if raw_ef:
-                    try:
-                        ef_dict = json.loads(raw_ef)
-                    except Exception:
-                        ef_dict = {}
-                if f_norm == "extrafields":
-                    try:
-                        parsed = json.loads(value) if isinstance(value, str) else value
-                    except ValueError as exc:
-                        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "extra_fields must be a JSON object") from exc
-                    if not isinstance(parsed, dict) or any(k.lower().replace('_', '') == 'extrafields' for k in parsed):
-                        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "extra_fields must be an object without recursive extra_fields")
-                    ef_dict.update(parsed)
-                else:
-                    ef_dict[field] = value
-                cursor.execute(
-                    "UPDATE words SET extra_fields = ? WHERE id = ?;",
-                    (json.dumps(ef_dict, ensure_ascii=False), word_id),
-                )
-                return cursor.rowcount > 0
+                ef_dict[field] = value
+            cursor.execute(
+                "UPDATE words SET extra_fields = ? WHERE id = ?;",
+                (json.dumps(ef_dict, ensure_ascii=False), resolved_id),
+            )
+            return cursor.rowcount > 0
 
     def update_word_selection(
         self,
@@ -5747,6 +5953,8 @@ class SqliteStorageAdapter(StorageAdapter):
         *,
         target_sentence_idx: Optional[int] = None,
         overview: bool = False,
+        word_id: Optional[int] = None,
+        target_lemma: Optional[str] = None,
     ) -> bool:
         """Apply strict occurrence-isolated selection update to either overview_selections or words."""
         selected_value = int(selection_is_selected(selected))
@@ -5755,27 +5963,16 @@ class SqliteStorageAdapter(StorageAdapter):
         is_overview = bool(overview) or (s_idx_int == 0)
         with (contextlib.nullcontext(_connection) if _connection is not None else self.db.get_connection(zid=zid)) as conn:
             if is_overview:
-                if target_sentence_idx is not None:
-                    eff_s = int(target_sentence_idx)
-                    if eff_s < 1:
-                        return False
-                    target = conn.execute(
-                        "SELECT sentence_index, token_order FROM words "
-                        "WHERE session_zid = ? AND sentence_index = ? AND token_order = ? LIMIT 1",
-                        (session_zid, eff_s, token_order_int),
-                    ).fetchone()
-                elif overview and s_idx_int is not None and s_idx_int >= 1:
-                    target = conn.execute(
-                        "SELECT sentence_index, token_order FROM words "
-                        "WHERE session_zid = ? AND sentence_index = ? AND token_order = ? LIMIT 1",
-                        (session_zid, s_idx_int, token_order_int),
-                    ).fetchone()
-                else:
-                    target = conn.execute(
-                        "SELECT sentence_index, token_order FROM words "
-                        "WHERE session_zid = ? AND token_order = ? ORDER BY sentence_index, token_order LIMIT 1",
-                        (session_zid, token_order_int),
-                    ).fetchone()
+                target = self._resolve_overview_selection_target(
+                    conn,
+                    session_zid,
+                    s_idx_int,
+                    token_order_int,
+                    target_sentence_idx,
+                    overview=bool(overview),
+                    word_id=word_id,
+                    target_lemma=target_lemma,
+                )
                 if target is None:
                     return False
                 conn.execute(
@@ -5785,31 +5982,23 @@ class SqliteStorageAdapter(StorageAdapter):
                 )
                 return True
 
-            if s_idx_int is not None:
-                if s_idx_int < 1:
-                    return False
-                cursor = conn.execute(
-                    "UPDATE words SET selected = ? WHERE session_zid = ? AND sentence_index = ? AND token_order = ?",
-                    (selected_value, session_zid, s_idx_int, token_order_int),
-                )
-                return cursor.rowcount > 0
-
-            matches = conn.execute(
-                "SELECT sentence_index, token_order FROM words "
-                "WHERE session_zid = ? AND token_order = ? ORDER BY sentence_index, token_order",
-                (session_zid, token_order_int),
-            ).fetchall()
-            if not matches:
+            if s_idx_int is not None and s_idx_int < 1 and word_id is None:
                 return False
-            if len(matches) > 1:
-                raise StructuredError(
-                    ErrorCode.INVALID_PAYLOAD,
-                    f"Ambiguous selection target for token_order={token_order_int} across multiple sentences; "
-                    "explicit sentence_idx is required",
-                )
+            target_row = self._resolve_target_word_row(
+                conn,
+                session_zid,
+                s_idx_int,
+                token_order_int,
+                word_id=word_id,
+                target_lemma=target_lemma,
+                select_cols="id, lemma",
+                multi_sent_error_code=ErrorCode.INVALID_PAYLOAD,
+            )
+            if not target_row:
+                return False
             cursor = conn.execute(
-                "UPDATE words SET selected = ? WHERE session_zid = ? AND sentence_index = ? AND token_order = ?",
-                (selected_value, session_zid, int(matches[0]["sentence_index"]), int(matches[0]["token_order"])),
+                "UPDATE words SET selected = ? WHERE id = ?",
+                (selected_value, target_row["id"]),
             )
             return cursor.rowcount > 0
 
@@ -5870,19 +6059,82 @@ class SqliteStorageAdapter(StorageAdapter):
                     resolved.add((s_idx, t_ord))
             return resolved
 
-    def persist_word_deletion(self, session_zid, sentence_idx, token_order, deleted, restore=None, zid=None, _connection=None):
+    @classmethod
+    def _resolve_deletion_records(
+        cls,
+        conn,
+        session_zid: str,
+        sentence_idx: Optional[int],
+        token_order: int,
+        *,
+        word_id: Optional[int] = None,
+        target_lemma: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        if word_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM words WHERE session_zid = ? AND id = ?",
+                (session_zid, int(word_id)),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        norm_lemma = cls._normalize_target_lemma(target_lemma)
+        if sentence_idx and int(sentence_idx) > 0:
+            rows = conn.execute(
+                "SELECT * FROM words WHERE session_zid = ? AND sentence_index = ? AND token_order = ? ORDER BY id ASC",
+                (session_zid, int(sentence_idx), int(token_order)),
+            ).fetchall()
+            row = cls._narrow_candidate_rows(
+                rows,
+                norm_lemma,
+                f"Ambiguous deletion target for session '{session_zid}' at ({sentence_idx}, {token_order}); "
+                "word_id or target_lemma is required",
+            )
+            return [row] if row else []
+        rows = conn.execute(
+            "SELECT * FROM words WHERE session_zid = ? AND token_order = ? ORDER BY sentence_index ASC, id ASC",
+            (session_zid, int(token_order)),
+        ).fetchall()
+        filtered = cls._filter_rows_by_lemma(rows, norm_lemma)
+        seen_coords: Set[Tuple[int, int]] = set()
+        for row in filtered:
+            coord = (int(row["sentence_index"]), int(row["token_order"]))
+            if coord in seen_coords:
+                raise StructuredError(
+                    ErrorCode.INVALID_STATE,
+                    f"Ambiguous deletion target for session '{session_zid}' at {coord}; "
+                    "word_id or target_lemma is required",
+                )
+            seen_coords.add(coord)
+        return filtered
+
+    def persist_word_deletion(
+        self,
+        session_zid,
+        sentence_idx,
+        token_order,
+        deleted,
+        restore=None,
+        zid=None,
+        _connection=None,
+        *,
+        word_id: Optional[int] = None,
+        target_lemma: Optional[str] = None,
+    ):
         """Delete exact word records or restore an acknowledged Undo snapshot."""
         with (contextlib.nullcontext(_connection) if _connection is not None else self.db.get_connection(zid=zid)) as conn:
             if not deleted:
                 self._restore_deleted_words(conn, session_zid, token_order, restore)
                 return []
-            clause = "session_zid = ? AND token_order = ?"
-            params = [session_zid, token_order]
-            if sentence_idx and int(sentence_idx) > 0:
-                clause += " AND sentence_index = ?"
-                params.append(int(sentence_idx))
-            records = [dict(row) for row in conn.execute("SELECT * FROM words WHERE " + clause, params)]
-            conn.execute("DELETE FROM words WHERE " + clause, params)
+            records = self._resolve_deletion_records(
+                conn,
+                session_zid,
+                sentence_idx,
+                token_order,
+                word_id=word_id,
+                target_lemma=target_lemma,
+            )
+            if records:
+                placeholders = ",".join("?" for _ in records)
+                conn.execute(f"DELETE FROM words WHERE id IN ({placeholders})", [rec["id"] for rec in records])
             return records
 
     @staticmethod
@@ -6124,6 +6376,7 @@ class SqliteStorageAdapter(StorageAdapter):
                     rendered_manifest=rendered_manifest,
                     sentence_field=sentence_field,
                     allow_unmapped_indices=allow_unmapped,
+                    lemma_field=role_fields.get("lemma"),
                 )
             except ValueError as exc:
                 raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
@@ -6197,6 +6450,7 @@ class SqliteStorageAdapter(StorageAdapter):
                         self.update_word_selection(
                             session_zid, 0, word["token_order"], 1,
                             zid=zid, target_sentence_idx=word.get("sentence_index"), overview=True,
+                            word_id=word.get("id"), target_lemma=word.get("lemma"),
                         )
                     elif word.get("id"):
                         self.db.update_word(word["id"], {"selected": 1}, zid=zid)
@@ -11122,9 +11376,6 @@ def resolve_row_inflected_form(row, col_inflected, col_inflected2=-1, col_quotat
     return ""
 
 
-SPLIT_GAP_LIMIT = 60
-
-
 def resolve_anchored_positions(inflected_words, source_word_cleans, gap_limit, sentence_boundaries=None, *, grouped=False):
     """
     Finds the set of non-overlapping minimum-span ordered tuples of source-word positions.
@@ -11723,7 +11974,7 @@ def format_provider_skeleton_label(provider_name: str) -> str:
     return f"{provider_name.capitalize()}..."
 
 
-def run_render_flow(text, language, zid, text_mode, config, resolved_paths, zoom_level=None, theme=None, tsv_path=None, split_gap_limit=60, wordfill_cfg=None, seq_num=None, trace_id=None, spawn_children=True, return_children=False, mismatch_info=None, api_token="", server_enabled=False, read_only=False, preloaded_bundle=None, read_only_preview=False, preview_project_id=None, fingerprint=""):
+def run_render_flow(text, language, zid, text_mode, config, resolved_paths, zoom_level=None, theme=None, tsv_path=None, split_gap_limit=None, wordfill_cfg=None, seq_num=None, trace_id=None, spawn_children=True, return_children=False, mismatch_info=None, api_token="", server_enabled=False, read_only=False, preloaded_bundle=None, read_only_preview=False, preview_project_id=None, fingerprint=""):
     from kardenwort_state_runtime import preference_operation
     with preference_operation(config, resolved_paths,
                               refresh=resolved_paths.get('storage_backend') == 'sqlite') as config:
@@ -12167,8 +12418,9 @@ def tag_server_compound_tokens(source_tokens: List[Dict[str, Any]]) -> None:
                 tok_single["compound_text"] = tok_single.get("text", "")
 
 
-def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths, zoom_level="100", theme="dark", tsv_path=None, split_gap_limit=60, wordfill_cfg=None, seq_num=None, trace_id=None, spawn_children=True, return_children=False, mismatch_info=None, api_token="", server_enabled=False, read_only=False, preloaded_bundle=None, read_only_preview=False, preview_project_id=None, fingerprint=""):
+def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths, zoom_level="100", theme="dark", tsv_path=None, split_gap_limit=None, wordfill_cfg=None, seq_num=None, trace_id=None, spawn_children=True, return_children=False, mismatch_info=None, api_token="", server_enabled=False, read_only=False, preloaded_bundle=None, read_only_preview=False, preview_project_id=None, fingerprint=""):
     is_mismatch = bool(mismatch_info and mismatch_info.get("is_mismatch"))
+    split_gap_limit = _resolve_split_gap_limit(config, explicit=split_gap_limit)
     target_lang = config.get(SEC_SETTINGS, 'default_target_language', fallback='ru') if config else 'ru'
     if wordfill_cfg is None and config is not None:
         wordfill_cfg = resolve_wordfill_config(config, resolved_paths, target_language=target_lang)
@@ -12934,17 +13186,21 @@ html, body {{
     occurrence_provenances = {}
     if isinstance(preloaded_bundle, dict) and preloaded_bundle.get("words"):
         from kardenwort_db import sanitize_extra_fields as _san_ef
-        for w in preloaded_bundle["words"]:
+        bundle_words = preloaded_bundle["words"]
+        shared_bundle_pairs = _shared_word_str_pairs(bundle_words)
+        for w in bundle_words:
+            occ_map_key = _word_occurrence_map_key(w, shared_bundle_pairs)
             _occ = _san_ef(w.get("extra_fields")).get("occurrence_data")
             if isinstance(_occ, dict) and len(_occ) > 0:
-                row_occurrences[(str(w['sentence_index']), str(w['token_order']))] = sanitize_occurrence_translations(_occ)
+                row_occurrences[occ_map_key] = sanitize_occurrence_translations(_occ)
             w_prov = w.get("word_provenance")
             if w_prov:
-                occurrence_provenances[(str(w['sentence_index']), str(w['token_order']))] = w_prov
+                occurrence_provenances[occ_map_key] = w_prov
                 t_ord = str(w.get("token_order", ""))
-                row_provenances[t_ord] = w_prov
-                if t_ord.isdigit():
-                    row_provenances[int(t_ord)] = w_prov
+                if occ_map_key[:2] not in shared_bundle_pairs:
+                    row_provenances[t_ord] = w_prov
+                    if t_ord.isdigit():
+                        row_provenances[int(t_ord)] = w_prov
     elif is_sqlite and not preloaded_bundle:
         tsv_zid = extract_zid(working_tsv_path)
         for candidate_zid in [tsv_zid, zid]:
@@ -12952,17 +13208,20 @@ html, body {{
                 db_words = storage_adapter.db.get_words_by_session(str(candidate_zid).strip())
                 if db_words:
                     from kardenwort_db import sanitize_extra_fields as _san_ef
+                    shared_db_pairs = _shared_word_str_pairs(db_words)
                     for w in db_words:
+                        occ_map_key = _word_occurrence_map_key(w, shared_db_pairs)
                         _occ = _san_ef(w.get("extra_fields")).get("occurrence_data")
                         if isinstance(_occ, dict) and len(_occ) > 0:
-                            row_occurrences[(str(w['sentence_index']), str(w['token_order']))] = sanitize_occurrence_translations(_occ)
+                            row_occurrences[occ_map_key] = sanitize_occurrence_translations(_occ)
                         w_prov = w.get("word_provenance")
                         if w_prov:
-                            occurrence_provenances[(str(w['sentence_index']), str(w['token_order']))] = w_prov
+                            occurrence_provenances[occ_map_key] = w_prov
                             t_ord = str(w.get("token_order", ""))
-                            row_provenances[t_ord] = w_prov
-                            if t_ord.isdigit():
-                                row_provenances[int(t_ord)] = w_prov
+                            if occ_map_key[:2] not in shared_db_pairs:
+                                row_provenances[t_ord] = w_prov
+                                if t_ord.isdigit():
+                                    row_provenances[int(t_ord)] = w_prov
                     if row_provenances or occurrence_provenances:
                         break
 
@@ -13996,8 +14255,9 @@ html, body {{
         ipa_val = row[col_ipa] if col_ipa != -1 and len(row) > col_ipa else ""
         pos_raw = row[col_pos] if col_pos != -1 and len(row) > col_pos else ""
         gender_raw = row[col_gender] if col_gender != -1 and len(row) > col_gender else ""
-        occurrence_key = (str(row[col_index]), str(row[col_token_order])) if col_index != -1 and col_token_order != -1 else None
-        _row_occ = row_occurrences.get(occurrence_key)
+        _row_occ = _lookup_occ_map(
+            row_occurrences, row[col_index], row[col_token_order], lemma_val
+        ) if col_index != -1 and col_token_order != -1 else None
         if _row_occ:
             projected = reword.project_occurrences(_row_occ)
             trans_val = projected['trans'] or trans_val
@@ -14046,7 +14306,7 @@ html, body {{
         pos_tooltip = format_pos_tooltip(pos_raw)
         pos_title_attr = f' title="{html.escape(pos_tooltip, quote=True)}"' if pos_tooltip else ''
 
-        prov_val = occurrence_provenances.get((str(sent_idx_val), str(token_order_val)))
+        prov_val = _lookup_occ_map(occurrence_provenances, sent_idx_val, token_order_val, lemma_val)
         if not prov_val and not occurrence_provenances:
             prov_val = row_provenances.get(row_id) or row_provenances.get(token_order_val) or row_provenances.get(str(token_order_val))
         if not prov_val and col_provenance != -1 and len(row) > col_provenance:
@@ -14090,7 +14350,7 @@ html, body {{
             prov_attr = f'{prov_data}{prov_title}'
 
         occ_attr = ""
-        _row_occ = row_occurrences.get((str(sent_idx_val), str(token_order_val)))
+        _row_occ = _lookup_occ_map(row_occurrences, sent_idx_val, token_order_val, lemma_val)
         is_ru_target = str(target_lang or "").strip().lower() == "ru"
         if is_ru_target and lemma_val and lemma_val.strip().lower() == "der":
             if not isinstance(_row_occ, dict):
@@ -14336,7 +14596,8 @@ html, body {{
 
         overview_data_rows = reword.project_rows(data_rows, headers,
             {'trans': trans_col_name, 'pos': pos_col_name, 'morph': morph_col_name},
-            row_occurrences, role_fields.get('sentence_index', 'SentenceSourceIndex'))
+            row_occurrences, role_fields.get('sentence_index', 'SentenceSourceIndex'),
+            lemma_field=role_fields.get('lemma'))
         # Build Master Overview [1] (sentence_idx = 0) with globally deduplicated vocabulary and combined inflected forms
         overview_word_objs = []
         col_ws_dedup = col_lemma if col_lemma != -1 else (headers.index(role_fields.get('lemma', 'WordSource')) if role_fields.get('lemma', 'WordSource') in headers else -1)
@@ -14540,8 +14801,8 @@ html, body {{
             ov_prov_val = None
             if col_index != -1 and col_token_order != -1 and 0 <= primary_id < len(overview_data_rows):
                 primary_row = overview_data_rows[primary_id]
-                ov_prov_val = occurrence_provenances.get(
-                    (str(primary_row[col_index]), str(primary_row[col_token_order]))
+                ov_prov_val = _lookup_occ_map(
+                    occurrence_provenances, primary_row[col_index], primary_row[col_token_order], ov_lemma
                 )
             if not ov_prov_val and not occurrence_provenances:
                 ov_prov_val = row_provenances.get(ov_id) or row_provenances.get(ov_token_order) or row_provenances.get(str(ov_token_order))
@@ -14611,8 +14872,10 @@ html, body {{
                     if 0 <= mid < len(overview_data_rows):
                         r_mid = overview_data_rows[mid]
                         if len(r_mid) > col_index and len(r_mid) > col_token_order:
-                            occurrence_key = (str(r_mid[col_index]), str(r_mid[col_token_order]))
-                            ov_row_occ.update(row_occurrences.get(occurrence_key, {}))
+                            mid_lemma = r_mid[col_lemma] if col_lemma != -1 and len(r_mid) > col_lemma else ""
+                            ov_row_occ.update(
+                                _lookup_occ_map(row_occurrences, r_mid[col_index], r_mid[col_token_order], mid_lemma) or {}
+                            )
 
             is_ov_ru_target = str(target_lang or "").strip().lower() == "ru"
             if is_ov_unified_der and is_ov_ru_target:
@@ -14943,6 +15206,7 @@ html, body {{
 
     # Stage 1: UI configuration and TTS settings
     ui_cfg = resolve_ui_config(config)
+    ui_cfg["split_gap_limit"] = split_gap_limit
     ui_cfg['storage_backend'] = storage_backend_setting(config, resolved_paths)
     ui_cfg['client_view_enabled'] = (ui_cfg['storage_backend'] == 'sqlite') and not bool(read_only_preview)
     ui_cfg['read_only_preview'] = bool(read_only_preview)
@@ -15068,6 +15332,7 @@ html, body {{
     eff_prov = sentence_provenance if (has_real_text and not is_mismatch and sentence_provenance) else ""
     bootstrap_payload = {
         "ui_config": ui_cfg,
+        "split_gap_limit": split_gap_limit,
         "session_data": session_data,
         "active_sentence_idx": active_c["sentence_idx"] if smc.delivery_mode == "container" and len(sentence_cards) > 1 and not is_mismatch else 0,
         "theme_colors": resolve_theme_colors(config, theme),
@@ -15950,6 +16215,14 @@ def render_declarative_web_shell(
 ):
     """All JSON data islands MUST be serialized with serialize_json_island()."""
     bootstrap_payload = dict(bootstrap_payload or {})
+    ui_cfg_pre = dict(bootstrap_payload.get("ui_config") or {})
+    resolved_split_gap = _resolve_split_gap_limit(
+        explicit=bootstrap_payload.get("split_gap_limit"),
+        fallback_dict=ui_cfg_pre,
+    )
+    bootstrap_payload["split_gap_limit"] = resolved_split_gap
+    ui_cfg_pre["split_gap_limit"] = resolved_split_gap
+    bootstrap_payload["ui_config"] = ui_cfg_pre
     if progressive_timeout_seconds is not None:
         bootstrap_payload.setdefault("progressive_timeout_seconds", int(progressive_timeout_seconds))
     base_html = get_web_index_html()
@@ -16508,6 +16781,11 @@ def _render_lookup_html_impl(text, language, target_lang, config, resolved_paths
     # Inject bootstrap payload into #kardenwort-bootstrap
     lookup_ui_config = dict(goldendict) if isinstance(goldendict, dict) else {}
     lookup_ui_config.pop("server_api_key", None)
+    resolved_split_gap = _resolve_split_gap_limit(
+        config,
+        fallback_dict=goldendict if isinstance(goldendict, dict) else None,
+    )
+    lookup_ui_config["split_gap_limit"] = resolved_split_gap
     lookup_ui_config["grammar"] = get_grammar_payload()
     lookup_ui_config["has_highlight_col"] = role_fields.get('selected') in headers
     lookup_ui_config.setdefault("pos_display_order", POS_DISPLAY_ORDER)
@@ -16535,6 +16813,7 @@ def _render_lookup_html_impl(text, language, target_lang, config, resolved_paths
     )
     lookup_bootstrap = {
         "ui_config": lookup_ui_config,
+        "split_gap_limit": resolved_split_gap,
         "session_data": session_payload,
         "sentence_cards": [],
         "delivery_mode": "container",
@@ -17124,6 +17403,48 @@ def find_wordfill_match(word, language, wordfill_cfg, exclude_path=None):
         return None
 
 
+def _wordfill_row_cell(row: List[str], headers: List[str], candidates: Tuple[str, ...]) -> str:
+    for name in candidates:
+        if name and name in headers:
+            idx = headers.index(name)
+            if idx < len(row) and row[idx] is not None:
+                return str(row[idx]).strip()
+    return ''
+
+
+def _wordfill_target_forms(
+    row: List[str],
+    headers: List[str],
+    roles: Dict[str, str],
+    lemma_val: str,
+) -> Set[str]:
+    forms: Set[str] = set()
+    lem_clean = lemma_val.strip().lower()
+    if lem_clean:
+        forms.add(lem_clean)
+    for raw in (
+        _wordfill_row_cell(row, headers, (roles.get('inflected', ''), 'WordSourceInflectedForm')),
+        _wordfill_row_cell(row, headers, (roles.get('quotation', ''), 'Quotation')),
+    ):
+        for part in raw.split(','):
+            cleaned = part.strip().lower()
+            if cleaned:
+                forms.add(cleaned)
+    return forms
+
+
+def _count_wordfill_form_occurrences(sent_text: str, target_forms: Set[str]) -> int:
+    toks = tok.build_word_list_internal(sent_text, keep_spaces=True)
+    count = 0
+    for t in toks:
+        if not t.get('is_word'):
+            continue
+        token_form = (t.get('lower_clean') or t.get('text', '')).lower()
+        if token_form in target_forms:
+            count += 1
+    return count
+
+
 def is_blended_wordfill_match_for_single_occurrence(
     row: List[str],
     headers: List[str],
@@ -17139,27 +17460,15 @@ def is_blended_wordfill_match_for_single_occurrence(
     match_dest = str(match.get(col_dest_name) or match.get('WordDestination') or '').strip()
     if ', ' not in match_dest:
         return False
-    sent_col_name = roles.get('sentence') or roles.get('sentence_source') or 'SentenceSource'
-    if sent_col_name in headers:
-        col_s_src = headers.index(sent_col_name)
-    elif 'SentenceSource' in headers:
-        col_s_src = headers.index('SentenceSource')
-    else:
-        col_s_src = -1
-    sent_text = row[col_s_src].strip() if col_s_src != -1 and len(row) > col_s_src else ''
+    sent_text = _wordfill_row_cell(
+        row,
+        headers,
+        (roles.get('sentence', ''), roles.get('sentence_source', ''), 'SentenceSource'),
+    )
     if not sent_text:
         return False
-    try:
-        toks = tok.build_word_list_internal(sent_text, keep_spaces=True)
-        lem_clean = lemma_val.strip().lower()
-        match_cnt = sum(
-            1
-            for t in toks
-            if t.get('is_word') and (t.get('lower_clean') or t.get('text', '')).lower() == lem_clean
-        )
-        return match_cnt <= 1
-    except Exception:
-        return False
+    target_forms = _wordfill_target_forms(row, headers, roles, lemma_val)
+    return _count_wordfill_form_occurrences(sent_text, target_forms) <= 1
 
 
 def apply_wordfill_to_rows(data_rows, headers, match_row_dict):
@@ -17482,10 +17791,11 @@ def resolve_tsv_export_rows(rows, headers, roles, session, config, selected_rows
             rows, identity_headers, targets=targets, selected_rows=selected_rows,
             token_orders=token_orders, visual_indices=visuals, visual_manifest=visual_manifest,
             rendered_manifest=manifest, sentence_field=sentence_field,
+            lemma_field=roles.get('lemma'),
         )
         if row_only and token_orders:
             orders = reword.coordinate_list(token_orders, 'Token orders')
-            keys = reword.row_keys(rows, identity_headers, sentence_field)
+            keys = reword.row_keys(rows, identity_headers, sentence_field, lemma_field=roles.get('lemma'))
             if set(orders) != {keys[index][1] for index in resolved}:
                 raise reword.InvalidRewordTarget('Token selector contradicts the rendered rows')
         return resolved
@@ -18531,7 +18841,7 @@ def format_update_rows_dict(data_rows, headers, role_fields, class_cols=None, ro
             "sentence_source": row_sentence,
             "inflected_tooltip": inf_tooltip,
         }
-        occurrence = (row_occurrences or {}).get((str(sent_idx_val), str(token_order_val)))
+        occurrence = _lookup_occ_map(row_occurrences, sent_idx_val, token_order_val, lemma_val)
         if occurrence:
             clean_occurrence = sanitize_occurrence_translations(occurrence)
             projected = reword.project_occurrences(clean_occurrence)
@@ -18542,15 +18852,7 @@ def format_update_rows_dict(data_rows, headers, role_fields, class_cols=None, ro
             row_obj['WordSourcePOS'] = row_obj['pos']
             row_obj['occurrence_data'] = clean_occurrence
         if occurrence_provenances is not None:
-            occ_prov = (
-                occurrence_provenances.get((str(sent_idx_val), str(token_order_val)))
-                or (
-                    occurrence_provenances.get((int(sent_idx_val), int(token_order_val)))
-                    if str(sent_idx_val).isascii() and str(sent_idx_val).isdigit()
-                    and str(token_order_val).isascii() and str(token_order_val).isdigit()
-                    else None
-                )
-            )
+            occ_prov = _lookup_occ_map(occurrence_provenances, sent_idx_val, token_order_val, lemma_val)
             if occ_prov:
                 row_obj['provenance'] = occ_prov
         elif row_provenances:
@@ -18969,10 +19271,17 @@ def _build_cli_wordfill_update_dict(patch):
 
 def _existing_cli_row_provenance(row_idx, key, is_sqlite, occurrence_provenances, row_provenances):
     if is_sqlite and key is not None and occurrence_provenances is not None:
-        return occurrence_provenances.get((str(key[0]), str(key[1])))
+        return (
+            occurrence_provenances.get(tuple(map(str, key)))
+            or occurrence_provenances.get((str(key[0]), str(key[1])))
+        )
     if row_provenances is not None:
         return row_provenances.get(row_idx) or row_provenances.get(str(row_idx))
     return None
+
+
+def _cli_sqlite_wordfill_item(key, lemma_val, field_updates):
+    return {"sentence_index": key[0], "token_order": key[1], "target_lemma": lemma_val, "updates": field_updates}
 
 
 def _plan_single_cli_wordfill_row(row_idx, row, headers, role_fields, col_lemma, col_word_dest,
@@ -19000,7 +19309,7 @@ def _plan_single_cli_wordfill_row(row_idx, row, headers, role_fields, col_lemma,
     if not field_updates:
         return None, None
     entry = (row_idx, patch, committed_prov, key)
-    sqlite_item = {"sentence_index": key[0], "token_order": key[1], "updates": field_updates} if is_sqlite else None
+    sqlite_item = _cli_sqlite_wordfill_item(key, lemma_val, field_updates) if is_sqlite else None
     return entry, sqlite_item
 
 
@@ -19028,7 +19337,7 @@ def _record_cli_wordfill_provenance(row, row_idx, key, committed_prov, col_token
     if not committed_prov:
         return
     if is_sqlite and key is not None:
-        occurrence_provenances[(str(key[0]), str(key[1]))] = committed_prov
+        occurrence_provenances[tuple(map(str, key))] = committed_prov
         return
     t_ord = progressive.current_value(row, col_token_order) or str(row_idx)
     row_provenances[row_idx] = committed_prov
@@ -19113,6 +19422,7 @@ def _plan_cli_lemma_chunk_updates(data_rows, col_lemma, col_word_dest, eligible_
         sqlite_updates.append({
             "sentence_index": key[0],
             "token_order": key[1],
+            "target_lemma": lemma_val,
             "updates": {
                 "word_destination": str(trans_val),
                 "word_provenance": item_prov,
@@ -19126,7 +19436,7 @@ def _apply_cli_lemma_chunk_patches(data_rows, col_word_dest, patches, fast_prov,
     for row_idx, trans_val, key in patches:
         item_prov = getattr(trans_val, 'provenance', None) or fast_prov
         _set_cli_row_cell(data_rows[row_idx], col_word_dest, str(trans_val))
-        occurrence_provenances[(str(key[0]), str(key[1]))] = item_prov
+        occurrence_provenances[tuple(map(str, key))] = item_prov
     _sync_cli_row_provenances(row_provenances, occurrence_keys, occurrence_provenances)
 
 def _progressive_worker_stage_translation(tsv_path, args, config, resolved_paths, data_rows, headers, role_fields, row_provenances=None):
@@ -20346,7 +20656,8 @@ def resolve_reword_request(rows, headers, role_fields, source_text='', config=No
         if visuals:
             manifest = reword_source_manifest(rows, headers, role_fields, source_text, config)
         return reword.resolve_selection(rows, headers, visual_manifest=manifest,
-            sentence_field=role_fields.get('sentence_index', 'SentenceSourceIndex'), **selectors)
+            sentence_field=role_fields.get('sentence_index', 'SentenceSourceIndex'),
+            lemma_field=role_fields.get('lemma'), **selectors)
     except reword.InvalidRewordTarget as exc:
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
 
@@ -20363,7 +20674,7 @@ def reword_source_manifest(rows, headers, roles, source, config):
 
 
 def reword_descriptors(selection):
-    return [dict(sentence_idx=sentence, token_order=token) for sentence, token in selection.keys]
+    return [reword._key_descriptor(key) for key in selection.keys]
 
 
 def reword_scratch_rows(rows, headers, roles, selection, source):
@@ -20371,7 +20682,9 @@ def reword_scratch_rows(rows, headers, roles, selection, source):
     if not selection.visuals:
         return scratch
     source_col = headers.index(roles.get('sentence', 'SentenceSource'))
-    keys = reword.row_keys(rows, headers, roles.get('sentence_index', 'SentenceSourceIndex'))
+    keys = reword.row_keys(
+        rows, headers, roles.get('sentence_index', 'SentenceSourceIndex'), lemma_field=roles.get('lemma')
+    )
     sentences = {key[0]: row[source_col] for key, row in zip(keys, rows)}
     offsets = reword.sentence_offsets(sentences, source,
         lambda text: tok.build_word_list_internal(text, keep_spaces=True))
@@ -20383,13 +20696,20 @@ def reword_scratch_rows(rows, headers, roles, selection, source):
     return scratch
 
 
+def _word_selection_identity(word, keys):
+    pair = (int(word['sentence_index']), int(word['token_order']))
+    if any(len(k) > 2 and k[:2] == pair for k in keys):
+        return (*pair, str(word.get('lemma') or '').strip().lower())
+    return pair
+
+
 def reword_occurrence_fields(word, values, selection, roles, manifest, keys):
     from kardenwort_db import sanitize_extra_fields
     extra = sanitize_extra_fields(word.get('extra_fields'))
     occurrences = extra.get('occurrence_data', {})
     if not occurrences and not selection.visuals:
         return None
-    identity = (int(word['sentence_index']), int(word['token_order']))
+    identity = _word_selection_identity(word, keys)
     owned = {visual for visual, indices in manifest.items()
              if len(indices) == 1 and keys[indices[0]] == identity}
     extra['occurrence_data'] = reword.occurrence_changes(
@@ -20397,18 +20717,67 @@ def reword_occurrence_fields(word, values, selection, roles, manifest, keys):
     return json.dumps(extra, ensure_ascii=False)
 
 
+def _shared_word_str_pairs(words):
+    counts = {}
+    for word in words:
+        pair = (str(word['sentence_index']), str(word['token_order']))
+        counts[pair] = counts.get(pair, 0) + 1
+    return {pair for pair, count in counts.items() if count > 1}
+
+
+def _word_occurrence_map_key(word, shared_pairs):
+    pair = (str(word['sentence_index']), str(word['token_order']))
+    if pair in shared_pairs:
+        norm_lemma = str(word.get('lemma') or '').strip().lower()
+        return (*pair, norm_lemma) if norm_lemma else pair
+    return pair
+
+
+def _int_occ_pair(s_str, t_str):
+    if s_str.isascii() and s_str.isdigit() and t_str.isascii() and t_str.isdigit():
+        return int(s_str), int(t_str)
+    return None
+
+
+def _occ_lookup_candidates(s_str, t_str, lemma):
+    int_pair = _int_occ_pair(s_str, t_str)
+    norm_lemma = str(lemma or '').strip().lower()
+    candidates = []
+    if norm_lemma:
+        candidates.append((s_str, t_str, norm_lemma))
+        if int_pair is not None:
+            candidates.append((*int_pair, norm_lemma))
+    candidates.append((s_str, t_str))
+    if int_pair is not None:
+        candidates.append(int_pair)
+    return candidates
+
+
+def _lookup_occ_map(mapping, sent_idx, token_order, lemma=""):
+    if not mapping:
+        return None
+    for key in _occ_lookup_candidates(str(sent_idx), str(token_order), lemma):
+        if key in mapping and mapping[key] is not None:
+            return mapping[key]
+    return None
+
+
 def reword_query_occurrences(adapter, session_zid):
     from kardenwort_db import sanitize_extra_fields
     if getattr(adapter, 'backend_name', '') != 'sqlite':
         return {}
-    return {(str(word['sentence_index']), str(word['token_order'])): occurrence
-            for word in adapter.db.get_words_by_session(session_zid)
+    words = adapter.db.get_words_by_session(session_zid)
+    shared = _shared_word_str_pairs(words)
+    return {_word_occurrence_map_key(word, shared): occurrence
+            for word in words
             if (occurrence := sanitize_extra_fields(word.get('extra_fields')).get('occurrence_data'))}
 
 
 def reword_query_provenances(adapter, session_zid):
-    return {(str(word['sentence_index']), str(word['token_order'])): word.get('word_provenance', '')
-            for word in adapter.db.get_words_by_session(session_zid)}
+    words = adapter.db.get_words_by_session(session_zid)
+    shared = _shared_word_str_pairs(words)
+    return {_word_occurrence_map_key(word, shared): word.get('word_provenance', '')
+            for word in words}
 
 
 def _canonicalize_sqlite_role_values(values, roles):
@@ -20434,15 +20803,40 @@ def _canonicalize_sqlite_role_values(values, roles):
     return normalized
 
 
+def _sqlite_word_manifest(words):
+    counts = {}
+    for word in words:
+        pair = (int(word['sentence_index']), int(word['token_order']))
+        counts[pair] = counts.get(pair, 0) + 1
+    shared_pairs = {pair for pair, count in counts.items() if count > 1}
+    manifest = {}
+    for word in words:
+        pair = (int(word['sentence_index']), int(word['token_order']))
+        if pair in shared_pairs:
+            manifest[(*pair, str(word.get('lemma') or '').strip().lower())] = word
+        else:
+            manifest[pair] = word
+    return manifest, shared_pairs
+
+
+def _resolve_manifest_word(manifest, shared_pairs, key):
+    if key in manifest:
+        return manifest[key]
+    pair = (key[0], key[1])
+    if len(key) == 3 and pair in manifest and pair not in shared_pairs:
+        return manifest[pair]
+    if len(key) == 2 and pair in shared_pairs:
+        raise reword.InvalidRewordTarget('Ambiguous shared occurrence target requires target_lemma')
+    raise reword.InvalidRewordTarget('Re-word target no longer exists')
+
+
 def reword_sqlite_updates(words, changes, selection, roles, visual_manifest, keys):
-    manifest = {(int(word['sentence_index']), int(word['token_order'])): word for word in words}
+    manifest, shared_pairs = _sqlite_word_manifest(words)
     updates = []
     for key in selection.keys:
         if key not in changes:
             continue
-        if key not in manifest:
-            raise reword.InvalidRewordTarget('Re-word target no longer exists')
-        word = manifest[key]
+        word = _resolve_manifest_word(manifest, shared_pairs, key)
         raw_values = dict(changes[key])
         extra = reword_occurrence_fields(word, raw_values, selection, roles, visual_manifest, keys)
         values = _canonicalize_sqlite_role_values(raw_values, roles)
@@ -20457,21 +20851,66 @@ def commit_reword_sqlite(adapter, session_zid, changes, selection, roles, rows, 
     with (contextlib.nullcontext(connection) if connection is not None else adapter.db.transaction(zid=zid)) as conn:
         words = [dict(row) for row in conn.execute(
             'SELECT * FROM words WHERE session_zid = ?', (session_zid,)).fetchall()]
-        keys = reword.row_keys(rows, headers, roles.get('sentence_index', 'SentenceSourceIndex'))
+        keys = reword.row_keys(
+            rows, headers, roles.get('sentence_index', 'SentenceSourceIndex'), lemma_field=roles.get('lemma')
+        )
         from kardenwort_db import sanitize_extra_fields
+        change_pairs = {(k[0], k[1]) for k in changes}
         contextual = any(sanitize_extra_fields(word.get('extra_fields')).get('occurrence_data')
-                         for word in words if (word['sentence_index'], word['token_order']) in changes)
+                         for word in words if (word['sentence_index'], word['token_order']) in change_pairs)
         manifest = reword_source_manifest(rows, headers, roles, source, config) if contextual or selection.visuals else {}
         updates = reword_sqlite_updates(words, changes, selection, roles, manifest, keys)
         return adapter.db.batch_update_words(session_zid, updates, zid=zid, connection=conn)
 
 
-def save_inline_word(adapter, session_zid, sentence, token, column, value, restored, config, zid, conn):
+def _inline_word_key(restored, sentence, token, *, word_id=None, target_lemma=None):
+    words = restored.get('words') or []
+    same_coord = [
+        word for word in words
+        if int(word.get('sentence_index', -1)) == int(sentence)
+        and int(word.get('token_order', -1)) == int(token)
+    ]
+    if len(same_coord) <= 1:
+        return (sentence, token)
+    if target_lemma is not None and str(target_lemma).strip():
+        return (sentence, token, str(target_lemma).strip().lower())
+    if word_id is not None:
+        matched = next((w for w in same_coord if w.get('id') == int(word_id)), None)
+        if matched and str(matched.get('lemma') or '').strip():
+            return (sentence, token, str(matched['lemma']).strip().lower())
+    return (sentence, token)
+
+
+def save_inline_word(
+    adapter,
+    session_zid,
+    sentence,
+    token,
+    column,
+    value,
+    restored,
+    config,
+    zid,
+    conn,
+    *,
+    word_id=None,
+    target_lemma=None,
+):
     headers, rows = reword.restored_manifest_rows(restored)
     roles = adapter._role_fields(headers)
     if not reword.occurrence_values({column: value}, roles):
-        return adapter.update_word(session_zid, sentence, token, column, value, zid=zid, _connection=conn)
-    key = (sentence, token)
+        return adapter.update_word(
+            session_zid,
+            sentence,
+            token,
+            column,
+            value,
+            zid=zid,
+            _connection=conn,
+            word_id=word_id,
+            target_lemma=target_lemma,
+        )
+    key = _inline_word_key(restored, sentence, token, word_id=word_id, target_lemma=target_lemma)
     selection = reword.RewordSelection((key,), (), ())
     return commit_reword_sqlite(adapter, session_zid, {key: {column: value}}, selection,
         roles, rows, headers, restored.get('source_text', ''), config, zid, connection=conn)
@@ -20481,7 +20920,8 @@ def commit_reword_tsv(path, changes, roles):
     with file_lock(path):
         comments, headers, rows = load_tsv_rows(path)
         headers, rows = reword.merge_changes(rows, headers, changes,
-                                             roles.get('sentence_index', 'SentenceSourceIndex'))
+                                             roles.get('sentence_index', 'SentenceSourceIndex'),
+                                             lemma_field=roles.get('lemma'))
         save_tsv_rows_safely(path, comments, headers, rows)
     return headers, rows
 
@@ -20505,9 +20945,11 @@ def enrich_reword_tsv(path, comments, headers, rows, roles, selection, source,
 
 def checked_provider_rows(rows, headers, updated_rows, updated_headers, role_fields):
     try:
+        sentence_field = role_fields.get('sentence_index', 'SentenceSourceIndex')
+        lemma_field = role_fields.get('lemma')
         output = reword.provider_rows(rows, headers, updated_rows, updated_headers,
-                                     role_fields.get('sentence_index', 'SentenceSourceIndex'))
-        keys = reword.row_keys(rows, headers, role_fields.get('sentence_index', 'SentenceSourceIndex'))
+                                     sentence_field, lemma_field=lemma_field)
+        keys = reword.row_keys(rows, headers, sentence_field, lemma_field=lemma_field)
         original = dict(zip(keys, rows))
         source_field = role_fields.get('sentence', 'SentenceSource')
         return {key: [original[key][headers.index(name)] if name == source_field and name in headers
@@ -20551,6 +20993,52 @@ def edit_save_projection(adapter, session_zid, deltas, selected_column, fingerpr
         if fingerprint != current_fp:
             raise StructuredError(ErrorCode.ROW_STALE, f"Row content hash mismatch. Rendered: {fingerprint}, Current: {current_fp}")
     return restored
+
+
+def _resolve_edit_word_id(conn, session_zid, sentence_idx, token_order, *, word_id=None, target_lemma=None):
+    if word_id is not None:
+        row = conn.execute(
+            "SELECT id, lemma FROM words WHERE session_zid=? AND id=?",
+            (session_zid, int(word_id)),
+        ).fetchone()
+        if row is None:
+            raise StructuredError(ErrorCode.NOT_FOUND, f"Word id {word_id} not found for session {session_zid}")
+        return int(row["id"])
+    matches = conn.execute(
+        "SELECT id, lemma FROM words WHERE session_zid=? AND sentence_index=? AND token_order=? ORDER BY id ASC",
+        (session_zid, sentence_idx, token_order),
+    ).fetchall()
+    if not matches:
+        raise StructuredError(ErrorCode.NOT_FOUND, f"Expected one occurrence for sentence {sentence_idx}, token {token_order}; found 0")
+    norm_lemma = str(target_lemma).strip().lower() if target_lemma is not None and str(target_lemma).strip() else None
+    if len(matches) == 1:
+        if norm_lemma and str(matches[0]["lemma"] or "").strip().lower() != norm_lemma:
+            raise StructuredError(ErrorCode.NOT_FOUND, f"Occurrence lemma mismatch for sentence {sentence_idx}, token {token_order}")
+        return int(matches[0]["id"])
+    if norm_lemma:
+        narrowed = [m for m in matches if str(m["lemma"] or "").strip().lower() == norm_lemma]
+        if len(narrowed) == 1:
+            return int(narrowed[0]["id"])
+    raise StructuredError(
+        ErrorCode.INVALID_STATE,
+        f"Expected one occurrence for sentence {sentence_idx}, token {token_order}; found {len(matches)}",
+    )
+
+
+def _narrow_tsv_edit_matches(matching_indices, data_rows, headers, role_fields, target_lemma):
+    if len(matching_indices) <= 1 or not target_lemma:
+        return matching_indices
+    lemma_col = role_fields.get('lemma', 'WordSource')
+    if lemma_col not in headers:
+        lemma_col = 'WordSource' if 'WordSource' in headers else None
+    if not lemma_col:
+        return matching_indices
+    col_idx = headers.index(lemma_col)
+    norm_lemma = str(target_lemma).strip().lower()
+    return [
+        idx_r for idx_r in matching_indices
+        if len(data_rows[idx_r]) > col_idx and str(data_rows[idx_r][col_idx]).strip().lower() == norm_lemma
+    ]
 
 
 def core_edit_save(
@@ -20618,33 +21106,38 @@ def core_edit_save(
                     if effective_col != "_delete" and effective_col.lower() not in [c.lower() for c in editable_cols]:
                         raise StructuredError(ErrorCode.DESK_FAILED, f"Column '{effective_col}' is not inline-editable.")
                     sentence_idx, token_order = delta.get("sentence_idx"), delta.get("token_order")
+                    word_id = delta.get("word_id") if delta.get("word_id") is not None else delta.get("id")
+                    target_lemma = delta.get("target_lemma")
                     if receipt is not None and effective_col == "_delete":
                         sentence_idx, token_order = edit_occurrence_coordinates(sentence_idx, token_order)
                         if type(val) is not bool:
                             raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Deletion value must be boolean")
                     if not is_selection and effective_col != "_delete":
                         sentence_idx, token_order = edit_occurrence_coordinates(sentence_idx, token_order)
-                        matches = conn.execute(
-                            "SELECT id FROM words WHERE session_zid=? AND sentence_index=? AND token_order=?",
-                            (session_zid, sentence_idx, token_order)).fetchall()
-                        if len(matches) != 1:
-                            code = ErrorCode.NOT_FOUND if not matches else ErrorCode.INVALID_STATE
-                            raise StructuredError(code, f"Expected one occurrence for sentence {sentence_idx}, token {token_order}; found {len(matches)}")
+                        word_id = _resolve_edit_word_id(
+                            conn, session_zid, sentence_idx, token_order,
+                            word_id=word_id, target_lemma=target_lemma,
+                        )
                     elif token_order is None:
                         token_order = row_id
                     if is_selection:
                         has_selection_mutation = True
-                    targets.append((delta, sentence_idx, token_order, is_selection))
+                    targets.append((delta, sentence_idx, token_order, is_selection, word_id, target_lemma))
 
-                for delta, sentence_idx, token_order, is_selection in targets:
+                for delta, sentence_idx, token_order, is_selection, word_id, target_lemma in targets:
                     col_name, val = delta["column"], delta["value"]
                     if col_name == "_delete":
                         records = delta.get('restore')
                         if receipt is not None and not val and 'restore_receipt' in delta:
-                            records = restoration_records(conn, session_zid, delta['restore_receipt'],
-                                                          sentence_idx, token_order)
-                        records = storage_adapter.persist_word_deletion(session_zid, sentence_idx, token_order,
-                            val, records, zid=zid, _connection=conn)
+                            records = restoration_records(
+                                conn, session_zid, delta['restore_receipt'],
+                                sentence_idx, token_order, target_lemma=target_lemma,
+                            )
+                        records = storage_adapter.persist_word_deletion(
+                            session_zid, sentence_idx, token_order,
+                            val, records, zid=zid, _connection=conn,
+                            word_id=word_id, target_lemma=target_lemma,
+                        )
                         if receipt is None:
                             deleted_rows.append(dict(delta, restore=records))
                         else:
@@ -20660,14 +21153,19 @@ def core_edit_save(
                             _connection=conn,
                             target_sentence_idx=delta.get("target_sentence_idx"),
                             overview=bool(delta.get("overview")),
+                            word_id=word_id,
+                            target_lemma=target_lemma,
                         ):
                             raise StructuredError(ErrorCode.NOT_FOUND, "Selection occurrence not found")
                     else:
                         if col_name.strip().lower() in ("gender", "wordsourcegender"):
                             g_clean = str(val).strip().lower()
                             val = g_clean if g_clean in ("m", "f", "n") else None
-                        if not save_inline_word(storage_adapter, session_zid, sentence_idx, token_order,
-                                                col_name, val, restored, config, zid, conn):
+                        if not save_inline_word(
+                            storage_adapter, session_zid, sentence_idx, token_order,
+                            col_name, val, restored, config, zid, conn,
+                            word_id=word_id, target_lemma=target_lemma,
+                        ):
                             raise StructuredError(ErrorCode.NOT_FOUND, "Edited occurrence not found")
 
                 updated_restored = storage_adapter.restore_session(session_zid, connection=conn)
@@ -20799,6 +21297,9 @@ def core_edit_save(
                     if r is not None and len(r) > max(sent_header_idx, to_header_idx)
                     and str(r[sent_header_idx]).strip() == s_str and str(r[to_header_idx]).strip() == t_str
                 ]
+                matching_indices = _narrow_tsv_edit_matches(
+                    matching_indices, data_rows, headers, role_fields, delta.get("target_lemma")
+                )
                 if len(matching_indices) == 1:
                     target_row_idx = matching_indices[0]
                 elif len(matching_indices) > 1:

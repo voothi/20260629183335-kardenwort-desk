@@ -71,24 +71,38 @@ class SaveReceipt:
         return {'status': 'committed', 'result': json.loads(row['outcome'])}
 
 
-def restoration_records(conn, session, request_id, sentence, token):
+def _matching_receipt_records(row, sentence, token, norm_target):
+    if row is None or row['outcome'] is None:
+        return []
+    return [
+        record
+        for delta in json.loads(row['outcome'])['deleted_rows']
+        if delta['value']
+        for record in delta['restore']
+        if record['sentence_index'] == sentence
+        and record['token_order'] == token
+        and (not norm_target or str(record.get('lemma') or '').strip().lower() == norm_target)
+    ]
+
+
+def restoration_records(conn, session, request_id, sentence, token, target_lemma=None):
     if not isinstance(request_id, str) or not re.fullmatch(r'[0-9]{10}-[0-9a-f]{32}', request_id):
         raise SaveReceiptError('Invalid Delete restoration receipt identity')
+    norm_target = str(target_lemma).strip().lower() if target_lemma is not None and str(target_lemma).strip() else None
     row = conn.execute(
         'SELECT outcome FROM save_receipts WHERE request_id = ? AND session_zid = ? '
         'AND expires_at > (SELECT last_seen FROM save_receipt_clock WHERE singleton = 1)',
         (request_id, session),
     ).fetchone()
-    records = [] if row is None or row['outcome'] is None else [
-        record
-        for delta in json.loads(row['outcome'])['deleted_rows']
-        if delta['value']
-        for record in delta['restore']
-        if record['sentence_index'] == sentence and record['token_order'] == token
-    ]
+    records = _matching_receipt_records(row, sentence, token, norm_target)
     if not records:
         raise SaveReceiptError('No matching committed Delete to restore')
-    if conn.execute('SELECT 1 FROM words WHERE session_zid = ? AND sentence_index = ? AND token_order = ?',
-                    (session, sentence, token)).fetchone():
+    existing = conn.execute(
+        'SELECT lemma FROM words WHERE session_zid = ? AND sentence_index = ? AND token_order = ?',
+        (session, sentence, token),
+    ).fetchall()
+    existing_lemmas = {str(item['lemma'] or '').strip().lower() for item in existing}
+    record_lemmas = {str(rec.get('lemma') or '').strip().lower() for rec in records}
+    if existing and (not norm_target or bool(existing_lemmas & record_lemmas)):
         raise SaveReceiptError('The deleted occurrence has been replaced by another writer')
     return records

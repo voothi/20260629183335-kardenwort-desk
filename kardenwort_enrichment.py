@@ -1,5 +1,9 @@
 """Structured IntelliFiller dispatch and complete-batch validation; no file protocol."""
+import logging
 import kardenwort_reword as reword
+
+
+logger = logging.getLogger(__name__)
 
 
 class EnrichmentFailure(reword.InvalidRewordTarget):
@@ -27,11 +31,17 @@ def resolve_intellifiller_batch_size(config) -> int:
     """Resolve bounded safe IntelliFiller batch size below output-token truncation thresholds."""
     raw = DEFAULT_INTELLIFILLER_BATCH_SIZE
     if config is not None and hasattr(config, 'getint'):
-        try:
-            raw = config.getint('settings', 'intellifiller_batch_size', fallback=DEFAULT_INTELLIFILLER_BATCH_SIZE)
-        except (TypeError, ValueError):
-            raw = DEFAULT_INTELLIFILLER_BATCH_SIZE
-    return max(1, min(int(raw), MAX_INTELLIFILLER_BATCH_SIZE))
+        raw = config.getint('settings', 'intellifiller_batch_size', fallback=DEFAULT_INTELLIFILLER_BATCH_SIZE)
+    parsed = int(raw)
+    clamped = max(1, min(parsed, MAX_INTELLIFILLER_BATCH_SIZE))
+    if clamped != parsed:
+        logger.warning(
+            'Clamping settings.intellifiller_batch_size from %s to %s (valid range 1..%s)',
+            parsed,
+            clamped,
+            MAX_INTELLIFILLER_BATCH_SIZE,
+        )
+    return clamped
 
 
 def _validate_subset_identities(requested_ids, returned_ids):
@@ -218,7 +228,10 @@ def enrich_rows(rows, headers, selection, language, prompt, config, query, zid=N
     patches = request_batch(batch, prompt, language, config, query, zid, trace_id)
     changes = {key: patches[index] for index, key in zip(selection.rows, selection.keys)}
     sentence_field = (roles or {}).get('sentence_index', 'SentenceSourceIndex')
-    columns, output = reword.merge_changes(rows, headers, changes, sentence_field=sentence_field)
+    lemma_field = (roles or {}).get('lemma')
+    columns, output = reword.merge_changes(
+        rows, headers, changes, sentence_field=sentence_field, lemma_field=lemma_field
+    )
     return columns, output, {index: set(patch) for index, patch in patches.items()}
 
 
