@@ -396,7 +396,8 @@
                 try {
                     cards = (cached && cached.length > 0) ? cached : JSON.parse(scriptEl.textContent || scriptEl.innerText || '[]');
                 } catch(e) {
-                    cards = [];
+                    console.error('[WorkspaceTabs] Error parsing #sentence-cards JSON:', e);
+                    throw e;
                 }
             } else if (cached && cached.length > 0) {
                 cards = cached;

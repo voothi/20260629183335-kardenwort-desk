@@ -12,6 +12,7 @@ from playwright.sync_api import expect
 
 import kardenwort_desk as desk
 import kardenwort_grammar as grammar
+from tests.render_test_support import seed_render_rows
 from tests.test_release_audit_regressions import TRANSPORT, audit_html
 from tests.test_ui_interactions import extract_desk_js
 
@@ -32,12 +33,17 @@ def _render_real_desk_html(
     theme="dark",
 ):
     config, paths, _, _ = desk.load_config()
+    db_path = tmp_path / f"{zid}-phase2.db"
     config.set("settings", "default_target_language", "en")
-    config.set("storage", "backend", "tsv")
+    config.set("storage", "backend", "sqlite")
+    config.set("storage", "sqlite_db_path", str(db_path))
+    config.set("storage", "fallback_to_tsv", "false")
     config.set("server", "api_key", "test-controller-api-key")
-    paths["storage_backend"] = "tsv"
+    paths["storage_backend"] = "sqlite"
+    paths["sqlite_db_path"] = db_path
+    paths["db_path"] = db_path
     config.set("rendering", "theme", theme)
-    config.set("rendering", "display_mode", "progressive" if progressive else "monolithic")
+    config.set("rendering", "display_mode", "progressive")
     config.set("rendering", "filter_selected_only", "false")
     config.set("rendering", "highlight_same_lemma", "false")
     config.set("rendering", "auto_save_on_edit", "false")
@@ -50,9 +56,9 @@ def _render_real_desk_html(
     if progressive_timeout_seconds is not None:
         config.set("pipeline", "progressive_timeout_seconds", str(progressive_timeout_seconds))
 
-    tsv_path = tmp_path / f"{zid}-phase2.de.tsv"
-    lines = [tsv_header] + tsv_rows
-    tsv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    headers = tsv_header.split("\t")
+    rows = [r.split("\t") for r in tsv_rows]
+    seed_render_rows(config, paths, zid, text, "de", headers, rows, text_mode="single")
 
     return desk.run_render_flow(
         text=text,
@@ -62,7 +68,7 @@ def _render_real_desk_html(
         config=config,
         resolved_paths=paths,
         theme=theme,
-        tsv_path=str(tsv_path),
+        tsv_path=zid,
         spawn_children=False,
         server_enabled=server_enabled,
         api_token="test-controller-api-key" if server_enabled else "",
@@ -70,12 +76,17 @@ def _render_real_desk_html(
 
 
 def test_static_js_lint_zero_empty_catches_no_deprecated_wheel_and_no_hygiene_regressions():
-    """Verify web/js/**/*.js has zero empty catch/rejection handlers, zero mousewheel/DOMMouseScroll, and zero hardcoded dicts."""
+    """Verify web/js/**/*.js has zero empty or literal-swallowing catch/rejection handlers, zero deprecated wheel listeners, and modular parity."""
     js_files = sorted((ROOT / "web/js").rglob("*.js"))
     assert js_files, "Expected modular JS files under web/js/"
 
     empty_catches = []
+    silent_swallows = []
     deprecated_wheel = []
+    literal_swallow_re = re.compile(
+        r"^(?:return\s+(?:null|undefined|false|true|\[\]|\{\}|''|\"\"|0)"
+        r"|[A-Za-z_$][A-Za-z0-9_$]*\s*=\s*(?:null|undefined|false|true|\[\]|\{\}|''|\"\"|0))\s*;?$"
+    )
     for path in js_files:
         text = path.read_text(encoding="utf-8", errors="replace")
         for m in re.finditer(
@@ -83,18 +94,27 @@ def test_static_js_lint_zero_empty_catches_no_deprecated_wheel_and_no_hygiene_re
             text,
         ):
             cleaned_body = re.sub(r"//[^\n]*|/\*[\s\S]*?\*/", "", m.group(1)).strip()
+            line_no = text[: m.start()].count("\n") + 1
             if not cleaned_body:
-                line_no = text[: m.start()].count("\n") + 1
                 empty_catches.append(f"{path.relative_to(ROOT)}:L{line_no}: {m.group(0).strip()}")
+            elif (
+                not re.search(r"\bconsole\.\w+\b|\bthrow\b", cleaned_body)
+                and literal_swallow_re.match(cleaned_body)
+            ):
+                silent_swallows.append(f"{path.relative_to(ROOT)}:L{line_no}: {m.group(0).strip()}")
 
         for m in re.finditer(r"['\"](?:mousewheel|DOMMouseScroll)['\"]", text):
             line_no = text[: m.start()].count("\n") + 1
             deprecated_wheel.append(f"{path.relative_to(ROOT)}:L{line_no}: {m.group(0)}")
 
     assert empty_catches == [], f"Found empty catch/rejection handlers: {empty_catches}"
+    assert silent_swallows == [], f"Found silent literal-swallowing catch handlers: {silent_swallows}"
     assert deprecated_wheel == [], f"Found deprecated wheel listeners: {deprecated_wheel}"
 
     app_js = (ROOT / "web/js/app.js").read_text(encoding="utf-8")
+    assert "parseBootstrapJsonOrNull" not in app_js
+    assert "backtrackAnchoredTuples" not in app_js
+    assert "splitPairingFormWords" not in app_js
     assert "DEFAULT_POS_DISPLAY_ORDER" not in app_js
     assert "posNameMap" not in app_js
     assert 'title="Retrying..."' not in app_js
@@ -104,6 +124,20 @@ def test_static_js_lint_zero_empty_catches_no_deprecated_wheel_and_no_hygiene_re
     assert '"partner", "ismus"' not in app_js
     assert '"schaft", "heit"' not in app_js
     assert '"Masculine", "fem"' not in app_js
+
+    lemma_table_js = (ROOT / "web/js/components/LemmaTable.js").read_text(encoding="utf-8")
+    assert "isStoredFailureStandalone" not in lemma_table_js
+    assert "HTTP\\s+429" not in lemma_table_js
+    assert "HTTP 429" not in lemma_table_js
+    assert "[Translation Error" not in lemma_table_js
+
+    pairing_js = (ROOT / "web/js/pairing-highlight.js").read_text(encoding="utf-8")
+    assert "resolveRowAnchoredTuples" in pairing_js
+    assert "reevaluateRowPairingHighlight" in pairing_js
+
+    main_css = (ROOT / "web/css/main.css").read_text(encoding="utf-8")
+    assert "padding-bottom: 70px;" not in main_css
+    assert "padding-bottom: 95px;" not in main_css
 
 
 def test_malformed_bootstrap_in_is_lookup_mode_logs_and_fails_fast(page):

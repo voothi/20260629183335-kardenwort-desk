@@ -293,6 +293,7 @@ def test_standalone_lemma_table_fallback_parity(page, ui_cfg, cell_html, expecte
         <script id="session-lang" type="text/plain">de</script>
         <script id="session-target-lang" type="text/plain">en</script>
     </body></html>""")
+    page.add_script_tag(path=str(ROOT / "web/js/translation-validation.js"))
     page.add_script_tag(path=str(ROOT / "web/js/components/LemmaTable.js"))
     page.evaluate(
         """cfg => {

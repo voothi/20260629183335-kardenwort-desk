@@ -16626,6 +16626,7 @@ def render_declarative_web_shell(
         "features/update.js",
         "features/retext.js",
         "features/export.js",
+        "pairing-highlight.js",
         "app.js",
     ):
         tag_to_replace = f'<script src="/js/{script_rel}"></script>'
@@ -17014,6 +17015,7 @@ def _render_lookup_html_impl(text, language, target_lang, config, resolved_paths
         "features/update.js",
         "features/retext.js",
         "features/export.js",
+        "pairing-highlight.js",
         "app.js",
     ):
         p_script = web_dir / "js" / script_rel
@@ -21141,8 +21143,11 @@ def core_edit_save(
                         if receipt is None:
                             deleted_rows.append(dict(delta, restore=records))
                         else:
-                            deleted_rows.append(dict(column=col_name, sentence_idx=sentence_idx,
-                                                     token_order=token_order, value=val, restore=records))
+                            del_item = dict(column=col_name, sentence_idx=sentence_idx,
+                                            token_order=token_order, value=val, restore=records)
+                            if target_lemma:
+                                del_item["target_lemma"] = target_lemma
+                            deleted_rows.append(del_item)
                     elif is_selection:
                         if not storage_adapter.update_word_selection(
                             session_zid,

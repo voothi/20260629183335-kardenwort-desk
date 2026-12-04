@@ -226,19 +226,24 @@
         return null;
     }
 
-    function resolveOccurrenceDeltaTarget(candidates, id, delta) {
+    function resolveOccurrenceDeltaTarget(candidates, id, delta, coordKey) {
         if (!Array.isArray(candidates) || !candidates.length) return String(id);
         if (candidates.length === 1) return candidates[0].id;
         var explicitId = delta && delta.row_id;
         var matchedId = candidateMatchesDeltaId(candidates, explicitId) || candidateMatchesDeltaId(candidates, id);
         if (matchedId !== null) return matchedId;
-        var deltaLemma = delta && delta.lemma ? String(delta.lemma).trim().toLowerCase() : '';
+        var rawLemma = delta ? (delta.target_lemma || delta.lemma) : '';
+        var deltaLemma = rawLemma ? String(rawLemma).trim().toLowerCase() : '';
         if (deltaLemma) {
             var byLemma = candidates.filter(function(c) { return c.lemma === deltaLemma; });
             if (byLemma.length === 1) return byLemma[0].id;
         }
-        return (explicitId !== undefined && explicitId !== null && String(explicitId) !== '') ? String(explicitId) : String(id);
+        var keyLabel = coordKey || ((delta && delta.sentence_idx !== undefined && delta.token_order !== undefined)
+            ? (String(delta.sentence_idx) + ':' + String(delta.token_order))
+            : String(id));
+        throw new Error('Ambiguous occurrence delta for shared coordinate: ' + keyLabel);
     }
+    window.resolveOccurrenceDeltaTarget = resolveOccurrenceDeltaTarget;
 
     function normalizeOccurrenceRowDeltas(rows, cards, fallbackIdentities) {
         var identities = resolveDeltaIdentityMap(cards, fallbackIdentities);
@@ -247,7 +252,7 @@
             var delta = rows[id];
             if (Number(delta.sentence_idx) > 0 && delta.token_order !== undefined) {
                 var key = String(delta.sentence_idx) + ':' + String(delta.token_order);
-                var target = resolveOccurrenceDeltaTarget(identities[key], id, delta);
+                var target = resolveOccurrenceDeltaTarget(identities[key], id, delta, key);
                 if (Object.prototype.hasOwnProperty.call(result, target)) throw new Error('Duplicate occurrence projection: ' + key);
                 result[target] = Object.assign({}, delta, {row_id: target});
             } else result[id] = delta;
@@ -270,7 +275,8 @@
         if (!norm || !Array.isArray(rows)) return null;
         var matches = rows.filter(function(tr) {
             var cell = tr.querySelector('td.col-lemma, td[data-col="WordSource"]');
-            var cellText = cell ? String(cell.textContent || '').trim().toLowerCase() : '';
+            var orig = cell ? String(cell.getAttribute('data-orig-text') || '').trim().toLowerCase() : '';
+            var cellText = orig || (cell ? String(cell.textContent || '').trim().toLowerCase() : '');
             return cellText === norm;
         });
         return matches.length === 1 ? matches[0] : null;
@@ -316,7 +322,7 @@
                 if (!row) {
                     var occRows = index.byOccurrence[JSON.stringify([sent, token])];
                     if (occRows && occRows.length === 1) row = occRows[0];
-                    else if (occRows && occRows.length > 1) row = matchProjectionRowByLemma(occRows, data.lemma);
+                    else if (occRows && occRows.length > 1) row = matchProjectionRowByLemma(occRows, data.target_lemma || data.lemma);
                 }
             }
         }
@@ -4397,7 +4403,8 @@
                 try {
                     _cachedSentenceCards = JSON.parse(scriptEl.textContent || scriptEl.innerText || '[]');
                 } catch(e) {
-                    _cachedSentenceCards = [];
+                    console.error('[Bootstrap] Error parsing #sentence-cards JSON:', e);
+                    throw e;
                 }
                 return _cachedSentenceCards;
             }
@@ -4662,11 +4669,10 @@
             return obj.ui_config ? parsePositiveSecondsMs(obj.ui_config.progressive_timeout_seconds) : null;
         }
 
-        function parseBootstrapJsonOrNull(raw) {
+        function parseBootstrapJson(raw) {
             try { return JSON.parse(raw); }
             catch (err) {
-                console.error('[Watchdog] Malformed #kardenwort-bootstrap JSON:', err);
-                return null;
+                throwMalformedJsonError('kardenwort-bootstrap', '#kardenwort-bootstrap', err);
             }
         }
 
@@ -4674,7 +4680,7 @@
             var bootEl = document.getElementById('kardenwort-bootstrap');
             var raw = bootEl ? (bootEl.textContent || '').trim() : '';
             if (!raw || raw === '{}') return null;
-            return extractTimeoutMsFromObject(parseBootstrapJsonOrNull(raw));
+            return extractTimeoutMsFromObject(parseBootstrapJson(raw));
         }
 
         function readBootstrapTimeoutMs() {
@@ -8914,7 +8920,11 @@
             var sels = getVisibleActiveTokenSelections();
             var cellMap = { 'col-inflected': 'form', 'col-translation': 'trans', 'col-morphology': 'morph', 'col-pos': 'pos' };
             var occ = null;
-            try { occ = JSON.parse(tr.getAttribute('data-occ') || 'null'); } catch (e) { occ = null; }
+            try { occ = JSON.parse(tr.getAttribute('data-occ') || 'null'); }
+            catch (e) {
+                console.error('[Occurrence] Malformed data-occ JSON:', e);
+                throw e;
+            }
             var picked = [];
             if (occ) {
                 var keys = [];
@@ -9527,437 +9537,33 @@
         }
         window.notifyAHKSelection = notifyAHKSelection;
 
+        function requirePairingHighlight() {
+            if (window.PairingHighlight && typeof window.PairingHighlight.reevaluateRowPairingHighlight === 'function') {
+                return window.PairingHighlight;
+            }
+            throw new Error('Desk runtime requires web/js/pairing-highlight.js');
+        }
+
         function isPairingEditableColumn(colName, cell) {
-            var colLower = String(colName || '').trim().toLowerCase();
-            var targets = [
-                'wordsource',
-                'wordsourceinflectedform',
-                getConfiguredLemmaColName().toLowerCase(),
-                getConfiguredInflectedColName().toLowerCase()
-            ];
-            if (targets.indexOf(colLower) !== -1) return true;
-            return Boolean(cell && cell.classList && (cell.classList.contains('col-lemma') || cell.classList.contains('col-inflected')));
-        }
-
-        function cleanPairingTokenWord(raw) {
-            var txt = String(raw || '').trim().toLowerCase();
-            try {
-                return txt.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '').replace(/[^\p{L}\p{N}'’‘`´ʼ]/gu, '');
-            } catch (e) {
-                return txt.replace(/[^a-z0-9äöüßа-яё'’‘`´ʼ]/g, '');
-            }
-        }
-
-        function splitPairingFormWords(form) {
-            var trimmed = String(form || '').trim();
-            if (!trimmed || /[-._]/.test(trimmed)) return [];
-            if (!/[\s+]/.test(trimmed)) {
-                var single = cleanPairingTokenWord(trimmed);
-                return single ? [single] : [];
-            }
-            return trimmed.split(/[\s+]+/).map(cleanPairingTokenWord).filter(Boolean);
-        }
-
-        function addUniquePairingWord(words, seen, word) {
-            if (word && !seen[word]) {
-                seen[word] = true;
-                words.push(word);
-            }
-        }
-
-        function collectSinglePairingWords(text) {
-            var forms = String(text || '').split(',');
-            var seen = {}, words = [];
-            for (var i = 0; i < forms.length; i++) {
-                var form = forms[i].trim();
-                if (form && !/[\s+]/.test(form)) addUniquePairingWord(words, seen, cleanPairingTokenWord(form));
-            }
-            return words;
-        }
-
-        function spanRecordFromElement(sp, fallbackIdx) {
-            var rawIdx = sp.getAttribute('data-word-idx');
-            var visual = (rawIdx !== null && rawIdx !== '') ? String(rawIdx) : String(sp.getAttribute('data-order') || fallbackIdx);
-            var sentAttr = sp.getAttribute('data-sentence-idx');
-            var sentNum = (sentAttr !== null && sentAttr !== '') ? Number(sentAttr) : 1;
-            var rawLc = sp.getAttribute('data-lower-clean');
-            return {
-                span: sp,
-                visual: visual,
-                lower: cleanPairingTokenWord(rawLc !== null ? rawLc : sp.textContent),
-                sentIdx: sentNum
-            };
-        }
-
-        function collectSourceSpanRecords(rowSentIdx) {
-            var sc = document.getElementById('source-container');
-            if (!sc) return [];
-            var spans = sc.querySelectorAll('span.word');
-            var out = [];
-            for (var i = 0; i < spans.length; i++) {
-                var rec = spanRecordFromElement(spans[i], i);
-                if (rowSentIdx > 0 && rec.sentIdx !== rowSentIdx) continue;
-                rec.ordinal = out.length;
-                out.push(rec);
-            }
-            return out;
-        }
-
-        function collectWordOrdinals(words, spanRecords) {
-            var occs = [];
-            for (var w = 0; w < words.length; w++) {
-                var list = [];
-                for (var i = 0; i < spanRecords.length; i++) {
-                    if (spanRecords[i].lower === words[w]) list.push(i);
-                }
-                if (list.length === 0) return null;
-                occs.push(list);
-            }
-            return occs;
-        }
-
-        function isValidTupleStep(pos, prevIdx, spanRecords, gapLimit) {
-            if (prevIdx === null) return true;
-            if (pos <= prevIdx || pos - prevIdx > gapLimit) return false;
-            return spanRecords[pos].sentIdx === spanRecords[prevIdx].sentIdx;
-        }
-
-        function backtrackAnchoredTuples(occs, spanRecords, gapLimit, step, cur, out) {
-            if (step === occs.length) {
-                out.push(cur.slice());
-                return;
-            }
-            var prevIdx = cur.length ? cur[cur.length - 1] : null;
-            var candidates = occs[step];
-            for (var i = 0; i < candidates.length; i++) {
-                var pos = candidates[i];
-                if (!isValidTupleStep(pos, prevIdx, spanRecords, gapLimit)) continue;
-                cur.push(pos);
-                backtrackAnchoredTuples(occs, spanRecords, gapLimit, step + 1, cur, out);
-                cur.pop();
-            }
-        }
-
-        function twoWordTupleScore(t, p0Occs, spanRecords) {
-            var p0 = t[0], p1 = t[1], s0 = spanRecords[p0].sentIdx;
-            var nextP0 = Infinity;
-            for (var i = 0; i < p0Occs.length; i++) {
-                var q = p0Occs[i];
-                if (q > p0 && spanRecords[q].sentIdx === s0) {
-                    nextP0 = q;
-                    break;
-                }
-            }
-            return (p1 < nextP0) ? [0, p0, -p1] : [1, p1 - p0, p0];
-        }
-
-        function compareTwoWordTuples(a, b, p0Occs, spanRecords) {
-            var sa = twoWordTupleScore(a, p0Occs, spanRecords);
-            var sb = twoWordTupleScore(b, p0Occs, spanRecords);
-            if (sa[0] !== sb[0]) return sa[0] - sb[0];
-            return (sa[1] !== sb[1]) ? (sa[1] - sb[1]) : (sa[2] - sb[2]);
-        }
-
-        function tupleOverlapsUsed(tuple, used) {
-            for (var i = 0; i < tuple.length; i++) {
-                if (used[tuple[i]]) return true;
-            }
-            return false;
-        }
-
-        function selectNonOverlappingTuples(validTuples, spanRecords) {
-            var used = {};
-            var selected = [];
-            for (var i = 0; i < validTuples.length; i++) {
-                var tuple = validTuples[i];
-                if (tupleOverlapsUsed(tuple, used)) continue;
-                var mapped = [];
-                for (var j = 0; j < tuple.length; j++) {
-                    used[tuple[j]] = true;
-                    mapped.push(spanRecords[tuple[j]]);
-                }
-                selected.push(mapped);
-            }
-            return selected;
-        }
-
-        function findAnchoredPairingTuples(words, spanRecords, gapLimit) {
-            if (!words || words.length < 2) return [];
-            var occs = collectWordOrdinals(words, spanRecords);
-            if (!occs) return [];
-            var valid = [];
-            backtrackAnchoredTuples(occs, spanRecords, gapLimit, 0, [], valid);
-            if (!valid.length) return [];
-            if (words.length === 2) {
-                valid.sort(function(a, b) { return compareTwoWordTuples(a, b, occs[0], spanRecords); });
-            } else {
-                valid.sort(function(a, b) {
-                    var spanDiff = (a[a.length - 1] - a[0]) - (b[b.length - 1] - b[0]);
-                    return spanDiff !== 0 ? spanDiff : (a[0] - b[0]);
-                });
-            }
-            return selectNonOverlappingTuples(valid, spanRecords);
-        }
-
-        function findMultiWordTuplesInText(text, spanRecords, gapLimit) {
-            var forms = String(text || '').split(',');
-            var allTuples = [];
-            for (var i = 0; i < forms.length; i++) {
-                var words = splitPairingFormWords(forms[i]);
-                if (words.length < 2) continue;
-                var tuples = findAnchoredPairingTuples(words, spanRecords, gapLimit);
-                for (var t = 0; t < tuples.length; t++) allTuples.push(tuples[t]);
-            }
-            return allTuples;
-        }
-
-        function resolveRowAnchoredTuples(inflectedText, lemmaText, spanRecords, gapLimit) {
-            var matched = findMultiWordTuplesInText(inflectedText, spanRecords, gapLimit);
-            if (matched.length > 0) return matched;
-            return findMultiWordTuplesInText(lemmaText, spanRecords, gapLimit);
-        }
-
-        function createTokenMapEntry(rec) {
-            return {
-                text: rec.span.textContent || rec.lower,
-                lower_clean: rec.lower,
-                visual_idx: Number(rec.visual),
-                source_sentence_idx: rec.sentIdx,
-                is_word: true,
-                row_ids: [],
-                atomic_row_ids: [],
-                bound_visual_idxs_by_row: {}
-            };
-        }
-
-        function indexTokenMapByVisual() {
-            var tokByVisual = Object.create(null);
-            for (var i = 0; i < tokenMap.length; i++) {
-                var tok = tokenMap[i];
-                if (tok && tok.visual_idx != null) tokByVisual[String(tok.visual_idx)] = tok;
-            }
-            return tokByVisual;
-        }
-
-        function ensureTokenMapEntries(spanRecords) {
-            var tokByVisual = indexTokenMapByVisual();
-            for (var j = 0; j < spanRecords.length; j++) {
-                var rec = spanRecords[j];
-                if (!tokByVisual[rec.visual]) {
-                    tokByVisual[rec.visual] = createTokenMapEntry(rec);
-                    tokenMap.push(tokByVisual[rec.visual]);
-                }
-            }
-            return tokByVisual;
-        }
-
-        function filterOutRowIds(list, groupSet) {
-            if (!Array.isArray(list)) return [];
-            return list.filter(function(id) { return !groupSet[String(id)]; });
-        }
-
-        function appendRowIdIfMissing(list, rowIdNum) {
-            var target = Array.isArray(list) ? list : [];
-            for (var i = 0; i < target.length; i++) {
-                if (String(target[i]) === String(rowIdNum)) return target;
-            }
-            target.push(rowIdNum);
-            return target;
-        }
-
-        function removeTokenRowOwnership(tok, groupSet) {
-            tok.row_ids = filterOutRowIds(tok.row_ids, groupSet);
-            tok.atomic_row_ids = filterOutRowIds(tok.atomic_row_ids, groupSet);
-            tok.compound_row_ids = filterOutRowIds(tok.compound_row_ids, groupSet);
-            if (tok.atomic_id !== undefined && tok.atomic_id !== null && groupSet[String(tok.atomic_id)]) {
-                tok.atomic_id = tok.atomic_row_ids.length ? tok.atomic_row_ids[0] : undefined;
-            }
-        }
-
-        function addTokenRowOwnership(tok, rowIdNum, lemmaText) {
-            tok.row_ids = appendRowIdIfMissing(tok.row_ids, rowIdNum);
-            tok.atomic_row_ids = appendRowIdIfMissing(tok.atomic_row_ids, rowIdNum);
-            if (tok.atomic_id === undefined || tok.atomic_id === null) tok.atomic_id = rowIdNum;
-            if (!tok.lemma && lemmaText) tok.lemma = lemmaText;
-        }
-
-        function tokenReferencesGroup(tok, groupSet) {
-            var ids = (tok.row_ids || []).concat(tok.atomic_row_ids || []);
-            for (var i = 0; i < ids.length; i++) {
-                if (groupSet[String(ids[i])]) return true;
-            }
-            return false;
-        }
-
-        function clearTokenBoundRows(tok, vKey, groupSet, prevOwned) {
-            var boundMap = tok.bound_visual_idxs_by_row;
-            if (!boundMap || typeof boundMap !== 'object') return;
-            for (var gId in groupSet) {
-                if (Object.prototype.hasOwnProperty.call(boundMap, gId)) {
-                    prevOwned[vKey] = tok;
-                    delete boundMap[gId];
-                }
-            }
-        }
-
-        function clearRowPairingFromTokenMap(groupSet) {
-            var prevOwned = {};
-            for (var i = 0; i < tokenMap.length; i++) {
-                var tok = tokenMap[i];
-                if (!tok) continue;
-                var vKey = String(tok.visual_idx);
-                if (tokenReferencesGroup(tok, groupSet)) prevOwned[vKey] = tok;
-                clearTokenBoundRows(tok, vKey, groupSet, prevOwned);
-            }
-            return prevOwned;
-        }
-
-        function attachPairedTuplesToTokenMap(matchedTuples, rowIdNum, groupSet, lemmaText, tokByVisual, prevOwned) {
-            var keptVisuals = {};
-            for (var t = 0; t < matchedTuples.length; t++) {
-                var tuple = matchedTuples[t];
-                var tupleVisuals = tuple.map(function(rec) { return Number(rec.visual); });
-                for (var j = 0; j < tuple.length; j++) {
-                    var rec = tuple[j];
-                    var tok = tokByVisual[rec.visual];
-                    keptVisuals[rec.visual] = true;
-                    addTokenRowOwnership(tok, rowIdNum, lemmaText);
-                    if (!tok.bound_visual_idxs_by_row || typeof tok.bound_visual_idxs_by_row !== 'object') {
-                        tok.bound_visual_idxs_by_row = {};
-                    }
-                    tok.bound_visual_idxs_by_row[String(rowIdNum)] = tupleVisuals.slice();
-                }
-            }
-            for (var prevVis in prevOwned) {
-                if (!keptVisuals[prevVis]) removeTokenRowOwnership(prevOwned[prevVis], groupSet);
-            }
-        }
-
-        function reconcileUnpairedTokenMap(prevOwned, keepLowerSet, rowIdNum, groupSet, lemmaText, spanRecords, tokByVisual) {
-            var hasOwner = false;
-            for (var prevVis in prevOwned) {
-                var tok = prevOwned[prevVis];
-                var tokLc = cleanPairingTokenWord(tok.lower_clean || tok.text);
-                if (keepLowerSet[tokLc]) hasOwner = true;
-                else removeTokenRowOwnership(tok, groupSet);
-            }
-            if (hasOwner) return;
-            for (var i = 0; i < spanRecords.length; i++) {
-                var rec = spanRecords[i];
-                if (keepLowerSet[rec.lower]) addTokenRowOwnership(tokByVisual[rec.visual], rowIdNum, lemmaText);
-            }
-        }
-
-        function tokenHasAnyRow(tok) {
-            if (!tok) return false;
-            var rows = tok.row_ids, atomic = tok.atomic_row_ids;
-            return Boolean((rows && rows.length) || (atomic && atomic.length));
-        }
-
-        function resolveSpanBaseClass(tok) {
-            var paired = Boolean(tok && hasPairedBoundVisuals(tok));
-            if (tok) tok.is_paired = paired;
-            if (paired) return 'highlight-purple';
-            return tokenHasAnyRow(tok) ? 'highlight-orange' : 'not-connected';
-        }
-
-        function reapplySourceSpanBaseClasses(spanRecords, tokByVisual) {
-            for (var i = 0; i < spanRecords.length; i++) {
-                var rec = spanRecords[i];
-                var nextCls = resolveSpanBaseClass(tokByVisual[rec.visual]);
-                rec.span.classList.remove('highlight-purple', 'highlight-orange', 'not-connected');
-                rec.span.classList.add(nextCls);
-                if (nextCls === 'not-connected') rec.span.classList.remove('highlight-purple-active', 'highlight-orange-active');
-            }
-        }
-
-        function pruneStaleNotConnectedSelections(spanRecords) {
-            if (!window.AppState || !Array.isArray(window.AppState.activeTokenSelections)) return;
-            var disconnected = {};
-            for (var i = 0; i < spanRecords.length; i++) {
-                if (spanRecords[i].span.classList.contains('not-connected')) {
-                    disconnected[spanRecords[i].visual] = true;
-                }
-            }
-            window.AppState.activeTokenSelections = window.AppState.activeTokenSelections.filter(function(item) {
-                return item && !disconnected[String(item.visual_idx)];
+            return requirePairingHighlight().isPairingEditableColumn(colName, cell, {
+                lemmaCol: getConfiguredLemmaColName(),
+                inflectedCol: getConfiguredInflectedColName()
             });
-        }
-
-        function syncCardWordsEdit(words, rowIdStr, lemmaText, inflectedText, nextCls) {
-            if (!Array.isArray(words)) return;
-            for (var w = 0; w < words.length; w++) {
-                var word = words[w];
-                if (word && String(word.row_id) === rowIdStr) {
-                    word.lemma = lemmaText;
-                    word.inflected = inflectedText;
-                    word.highlight_class = nextCls;
-                    word.row_html = null;
-                }
-            }
-        }
-
-        function syncActiveCardWordEdit(rowIdStr, lemmaText, inflectedText, isPaired) {
-            var tabs = window.WorkspaceTabs;
-            var cards = (tabs && tabs.getCards) ? tabs.getCards() : null;
-            if (!Array.isArray(cards)) return;
-            var nextCls = isPaired ? 'highlight-purple' : 'highlight-orange';
-            for (var c = 0; c < cards.length; c++) {
-                syncCardWordsEdit(cards[c].words, rowIdStr, lemmaText, inflectedText, nextCls);
-            }
-        }
-
-        function buildKeepLowerSet(inflectedText, lemmaText) {
-            var keep = {};
-            collectSinglePairingWords(inflectedText).concat(collectSinglePairingWords(lemmaText)).forEach(function(w) {
-                keep[w] = true;
-            });
-            return keep;
-        }
-
-        function readCellPlainText(tr, clsName, cfgName, aliases) {
-            var cell = findSemanticCell(tr, clsName, cfgName, aliases);
-            return cell ? (cell.textContent || cell.innerText || '').trim() : '';
-        }
-
-        function configuredSplitGapLimit() {
-            var gapCfg = window.__CONFIG__ && Number(window.__CONFIG__.split_gap_limit);
-            return (gapCfg && isFinite(gapCfg) && gapCfg > 0) ? gapCfg : 15;
-        }
-
-        function buildGroupSet(tr) {
-            var groupSet = {};
-            getRowGroupIds(tr).forEach(function(id) { groupSet[String(id)] = true; });
-            return groupSet;
-        }
-
-        function updatePairingVisuals(tr, rowIdStr, rowIdNum, lemmaText, inflectedText, spanRecords, matchedTuples, isPaired) {
-            var groupSet = buildGroupSet(tr);
-            var tokByVisual = ensureTokenMapEntries(spanRecords);
-            var prevOwned = clearRowPairingFromTokenMap(groupSet);
-            if (isPaired) attachPairedTuplesToTokenMap(matchedTuples, rowIdNum, groupSet, lemmaText, tokByVisual, prevOwned);
-            else reconcileUnpairedTokenMap(prevOwned, buildKeepLowerSet(inflectedText, lemmaText), rowIdNum, groupSet, lemmaText, spanRecords, tokByVisual);
-            reapplySourceSpanBaseClasses(spanRecords, tokByVisual);
-            pruneStaleNotConnectedSelections(spanRecords);
-            tr.classList.remove('highlight-purple', 'highlight-orange');
-            tr.classList.add(isPaired ? 'highlight-purple' : 'highlight-orange');
-            syncActiveCardWordEdit(rowIdStr, lemmaText, inflectedText, isPaired);
-            updateRowStyles();
-            updateBidirectionalHighlights();
         }
 
         function reevaluateRowPairingHighlight(tr) {
-            if (!tr) return;
-            var rowIdStr = String(tr.getAttribute('data-row-id'));
-            var rowIdNum = parseInt(rowIdStr, 10);
-            if (isNaN(rowIdNum)) return;
-            var lemmaText = readCellPlainText(tr, 'col-lemma', getConfiguredLemmaColName(), ['WordSource', 'lemma']);
-            var inflectedText = readCellPlainText(tr, 'col-inflected', getConfiguredInflectedColName(), ['WordSourceInflectedForm', 'inflected']);
-            var sentAttr = tr.getAttribute('data-sentence-idx');
-            var spanRecords = collectSourceSpanRecords(sentAttr ? Number(sentAttr) : 0);
-            var matchedTuples = resolveRowAnchoredTuples(inflectedText, lemmaText, spanRecords, configuredSplitGapLimit());
-            updatePairingVisuals(tr, rowIdStr, rowIdNum, lemmaText, inflectedText, spanRecords, matchedTuples, matchedTuples.length > 0);
+            requirePairingHighlight().reevaluateRowPairingHighlight(tr, {
+                tokenMap: tokenMap,
+                getRowGroupIds: getRowGroupIds,
+                findSemanticCell: findSemanticCell,
+                lemmaColName: getConfiguredLemmaColName(),
+                inflectedColName: getConfiguredInflectedColName(),
+                hasPairedBoundVisuals: hasPairedBoundVisuals,
+                updateRowStyles: updateRowStyles,
+                updateBidirectionalHighlights: updateBidirectionalHighlights
+            });
         }
+        window.reevaluateRowPairingHighlight = reevaluateRowPairingHighlight;
 
         function setCellTooltipPair(cell, div, tipText) {
             if (tipText) {
@@ -9999,6 +9605,18 @@
             }
         }
 
+        function readRowTargetLemma(tr) {
+            if (!tr) return '';
+            var lemCell = findSemanticCell(tr, 'col-lemma', getConfiguredLemmaColName(), ['WordSource', 'lemma']);
+            if (!lemCell) return '';
+            var orig = lemCell.getAttribute('data-orig-text');
+            if (orig !== null && String(orig).trim() !== '') return String(orig).trim();
+            var sc = lemCell.querySelector ? lemCell.querySelector('.scrollable-cell') : null;
+            var raw = sc ? (sc.textContent || sc.innerText || '') : (lemCell.textContent || lemCell.innerText || '');
+            return String(raw).trim();
+        }
+        window.readRowTargetLemma = readRowTargetLemma;
+
         /** @param {HTMLElement} cell */
         function makeEditable(cell) {
             if (!workspaceCommandsReady()) return;
@@ -10009,6 +9627,11 @@
             var colName = cell.getAttribute('data-col');
             var trParent = cell.parentElement;
             if (!trParent || !colName) throw new Error('Editable cell requires a row and column');
+            var lemColName = getConfiguredLemmaColName();
+            if ((colName === 'WordSource' || colName === lemColName || cell.classList.contains('col-lemma')) && !cell.hasAttribute('data-orig-text')) {
+                cell.setAttribute('data-orig-text', String(originalValue || '').trim());
+            }
+            var targetLemma = readRowTargetLemma(trParent);
             var rowId = trParent.getAttribute('data-row-id');
             var tokenOrder = trParent.getAttribute('data-token-order');
             var sentenceIdx = trParent.getAttribute('data-sentence-idx');
@@ -10075,6 +9698,7 @@
                         column: String(colName),
                         oldValue: originalValue,
                         newValue: newValue,
+                        targetLemma: targetLemma,
                         cell: cell
                     };
                     pushHistory(action);
@@ -10172,12 +9796,15 @@
             selected.forEach(function(id) { selectedIds[String(id)] = true; });
             tableRows.forEach(function(row) {
                 if (row.getAttribute('data-deleted') === 'true' || !getRowGroupIds(row).some(function(id) { return selectedIds[String(id)]; })) return;
+                var rowTargetLemma = readRowTargetLemma(row);
                 deletionRowTargets(row).forEach(function(target) {
-                    var key = target.sentence_idx + ':' + target.token_order;
+                    var targetLemma = (target && target.target_lemma) ? String(target.target_lemma).trim() : rowTargetLemma;
+                    var key = target.sentence_idx + ':' + target.token_order + ':' + targetLemma.toLowerCase();
                     if (seen[key]) return;
                     seen[key] = true;
                     targets.push({row_id: Number(row.getAttribute('data-row-id')),
-                        sentence_idx: Number(target.sentence_idx), token_order: Number(target.token_order)});
+                        sentence_idx: Number(target.sentence_idx), token_order: Number(target.token_order),
+                        target_lemma: targetLemma});
                 });
             });
             return targets;
@@ -10193,6 +9820,7 @@
                 rowIds: rowIds,
                 tokenOrders: targets.map(function(target) { return target.token_order; }),
                 sentenceIndices: targets.map(function(target) { return target.sentence_idx; }),
+                targetLemmas: targets.map(function(target) { return target.target_lemma || ''; }),
                 beforeSelection: captureDeletionSelectionState(rowIds)
             };
             pushHistory(action);
@@ -10404,17 +10032,27 @@
         /** @param {Delta} delta */
         function deltaIdentity(delta) {
             if (delta.sentence_idx === '' || delta.token_order === '') return ['draft', delta.row_id, delta.column].join(':');
+            var normLemma = delta.target_lemma ? String(delta.target_lemma).trim().toLowerCase() : '';
+            if (normLemma) return [delta.sentence_idx, delta.token_order, normLemma, delta.column].join(':');
             return [delta.sentence_idx, delta.token_order, delta.column].join(':');
         }
+        window.deltaIdentity = deltaIdentity;
 
         /** @param {HistoryAction} action */
         function historyValues(action) {
-            if (action.type === 'edit') return [{row_id: action.rowId, token_order: action.tokenOrder,
-                sentence_idx: action.sentenceIdx, column: action.column, value: action.newValue, original: action.oldValue, element: action.cell}];
+            if (action.type === 'edit') {
+                var editItem = {row_id: action.rowId, token_order: action.tokenOrder,
+                    sentence_idx: action.sentenceIdx, column: action.column, value: action.newValue, original: action.oldValue, element: action.cell};
+                if (action.targetLemma) editItem.target_lemma = action.targetLemma;
+                return [editItem];
+            }
             return action.rowIds.map(function(id, index) {
-                return {row_id: id, token_order: action.tokenOrders[index], sentence_idx: action.sentenceIndices[index],
+                var delItem = {row_id: id, token_order: action.tokenOrders[index], sentence_idx: action.sentenceIndices[index],
                     column: '_delete', value: true, original: false,
                     element:  (document.querySelector('#lemma-table tr[data-row-id="' + id + '"]'))};
+                var delLem = action.targetLemmas && action.targetLemmas[index];
+                if (delLem) delItem.target_lemma = delLem;
+                return delItem;
             });
         }
 
@@ -10424,9 +10062,16 @@
             }
             var identity = {sentence_idx: row.getAttribute('data-sentence-idx'), token_order: row.getAttribute('data-token-order')};
             if (row.hasAttribute('data-occurrence-targets')) identity = getLookupEditTarget(row);
-            return identity && String(identity.sentence_idx) === String(target.sentence_idx) &&
-                String(identity.token_order) === String(target.token_order);
+            if (!identity || String(identity.sentence_idx) !== String(target.sentence_idx) ||
+                String(identity.token_order) !== String(target.token_order)) return false;
+            var targetLem = target.target_lemma ? String(target.target_lemma).trim().toLowerCase() : '';
+            if (targetLem) {
+                var rowLem = readRowTargetLemma(row).toLowerCase();
+                if (rowLem && rowLem !== targetLem) return false;
+            }
+            return true;
         }
+        window.historyTargetMatches = historyTargetMatches;
 
         function currentHistoryCell(target) {
             var rows = Array.prototype.filter.call(document.querySelectorAll('#lemma-table tr[data-row-id]'), function(row) {
@@ -10445,6 +10090,7 @@
                 var baseline = acknowledgedValues[key];
                 if (!baseline) {
                     var descriptor = {row_id: value.row_id, token_order: value.token_order, sentence_idx: value.sentence_idx, column: value.column, value: value.value};
+                    if (value.target_lemma) descriptor.target_lemma = value.target_lemma;
                     baseline = {value: value.original, current: value.original, delta: descriptor};
                     acknowledgedValues[key] = baseline;
                 }
@@ -10461,12 +10107,30 @@
         }
         function acknowledgeValues(snapshot, response, receiptId) {
             acknowledgeFingerprint(response);
+            var lemColLower = String(getConfiguredLemmaColName() || 'WordSource').trim().toLowerCase();
             snapshot.forEach(function(delta) {
-                if (delta.column !== 'DeskSelected') acknowledgedValues[deltaIdentity(delta)].value = delta.value;
+                if (delta.column !== 'DeskSelected') {
+                    acknowledgedValues[deltaIdentity(delta)].value = delta.value;
+                    var colLow = String(delta.column || '').trim().toLowerCase();
+                    if (colLow === 'wordsource' || colLow === lemColLower) {
+                        var committedLem = String(delta.value || '').trim();
+                        var trEl = document.querySelector('#lemma-table tbody tr[data-row-id="' + delta.row_id + '"]');
+                        var lemTd = trEl ? findSemanticCell(trEl, 'col-lemma', getConfiguredLemmaColName(), ['WordSource', 'lemma']) : null;
+                        if (lemTd && committedLem) lemTd.setAttribute('data-orig-text', committedLem);
+                        historyStack.forEach(function(act) {
+                            if (act && act.type === 'edit' && Number(act.rowId) === Number(delta.row_id)) act.targetLemma = committedLem;
+                        });
+                    }
+                }
             });
             var restored = (response && response.deleted_rows) || [];
             restored.forEach(function(item) {
-                var key = deltaIdentity(item);
+                var itemLookup = item;
+                if (!item.target_lemma && item.restore && item.restore.length === 1 && item.restore[0].lemma) {
+                    itemLookup = Object.assign({}, item, {target_lemma: item.restore[0].lemma});
+                }
+                var key = deltaIdentity(itemLookup);
+                if (!acknowledgedValues[key] && itemLookup !== item) key = deltaIdentity(item);
                 if (!acknowledgedValues[key]) return;
                 var descriptor = acknowledgedValues[key].delta;
                 delete descriptor.restore_receipt;
@@ -10544,7 +10208,8 @@
                                     var tOrdVal = (cw.token_order !== undefined && cw.token_order !== null && String(cw.token_order) !== '') ? parseInt(String(cw.token_order), 10) : parseInt(String(rIdStr), 10);
                                     var targets = cw.occurrence_targets || [{sentence_idx: (sIdxVal > 0 ? sIdxVal : 1), token_order: tOrdVal}];
                                     targets.forEach(function(target) {
-                                        var deltaKey = (isOvCard ? 'ov:' : 'occ:') + target.sentence_idx + '_' + target.token_order;
+                                        var targetLemma = String((target && target.target_lemma) || cw.lemma || '').trim();
+                                        var deltaKey = (isOvCard ? 'ov:' : 'occ:') + target.sentence_idx + '_' + target.token_order + '_' + targetLemma.toLowerCase();
                                         if (isCur === isInit || seenWordDeltas[deltaKey]) return;
                                         seenWordDeltas[deltaKey] = true;
                                         var deltaObj = {
@@ -10554,6 +10219,7 @@
                                             column: 'DeskSelected',
                                             value: isCur ? '1' : ''
                                         };
+                                        if (targetLemma) deltaObj.target_lemma = targetLemma;
                                         if (isOvCard) {
                                             deltaObj.overview = true;
                                             deltaObj.target_sentence_idx = Number(target.sentence_idx);
@@ -10596,17 +10262,21 @@
                             }
                             rowTargets = [{sentence_idx: sIdxVal, token_order: tOrdVal}];
                         }
+                        var rowTargetLemma = readRowTargetLemma(row);
                         rowTargets.forEach(function(target) {
-                            var deltaKey = target.sentence_idx + '_' + target.token_order;
+                            var targetLemma = String((target && target.target_lemma) || rowTargetLemma || '').trim();
+                            var deltaKey = target.sentence_idx + '_' + target.token_order + '_' + targetLemma.toLowerCase();
                             if (seenTableDeltas[deltaKey]) return;
                             seenTableDeltas[deltaKey] = true;
-                            mergedDeltas.push({
+                            var rowDelta = {
                                 row_id: parseInt(String(rowIdStr), 10),
                                 token_order: Number(target.token_order),
                                 sentence_idx: Number(target.sentence_idx),
                                 column: 'DeskSelected',
                                 value: currentlySelected ? '1' : ''
-                            });
+                            };
+                            if (targetLemma) rowDelta.target_lemma = targetLemma;
+                            mergedDeltas.push(rowDelta);
                         });
                     }
                 }
@@ -10655,6 +10325,7 @@
             var tds = document.getElementsByTagName('td');
             for (var k = 0; k < tds.length; k++) {
                 tds[k].classList.remove('dirty');
+                tds[k].removeAttribute('data-orig-text');
             }
             if (window.ahkCall) {
                 try {
@@ -11565,6 +11236,9 @@
                     var cardIsOverview = Number(card.sentence_idx) === 0;
                     if (isOverviewDelta !== cardIsOverview) return;
                     (card.words || []).forEach(function(word) {
+                        var dLemma = d.target_lemma ? String(d.target_lemma).trim().toLowerCase() : '';
+                        var wLemma = word.lemma ? String(word.lemma).trim().toLowerCase() : '';
+                        if (dLemma && wLemma && wLemma !== dLemma) return;
                         var sentence = word.sentence_idx !== undefined ? word.sentence_idx : card.sentence_idx;
                         var targets = word.occurrence_targets || [{sentence_idx: sentence, token_order: word.token_order}];
                         var matches = targets.some(function(target) {
@@ -13293,10 +12967,40 @@
         resumeMountedStream();
     }
 
+    function disconnectStaleActionToolbarObserver(ownerInstanceId, toolbar) {
+        var existing = window._kwActionToolbarResizeObserver;
+        if (!existing) return false;
+        var sameToolbar = window._kwActionToolbarObservedEl === toolbar;
+        var sameOwner = window._kwActionToolbarInstanceId === ownerInstanceId;
+        if (sameToolbar && sameOwner) return true;
+        existing.disconnect();
+        window._kwActionToolbarResizeObserver = null;
+        window._kwActionToolbarObservedEl = null;
+        window._kwActionToolbarInstanceId = null;
+        return false;
+    }
+
+    function observeActionToolbarHeight(toolbar, ownerInstanceId) {
+        if (typeof ResizeObserver !== 'function') return;
+        if (disconnectStaleActionToolbarObserver(ownerInstanceId, toolbar)) return;
+        var observer = new ResizeObserver(function() {
+            if (ownerInstanceId && window.__deskInstanceId && ownerInstanceId !== window.__deskInstanceId) {
+                observer.disconnect();
+                return;
+            }
+            syncActionToolbarHeight();
+        });
+        observer.observe(toolbar);
+        window._kwActionToolbarResizeObserver = observer;
+        window._kwActionToolbarObservedEl = toolbar;
+        window._kwActionToolbarInstanceId = ownerInstanceId;
+    }
+
     function syncActionToolbarHeight() {
         var toolbar = document.getElementById('kw-action-toolbar');
         var root = document.documentElement;
         if (!toolbar || !root) return;
+        observeActionToolbarHeight(toolbar, window.__deskInstanceId || 0);
         var heightPx = Math.max(50, Math.ceil(toolbar.getBoundingClientRect().height || 0));
         var nextVal = heightPx + 'px';
         if (root.style.getPropertyValue('--kw-action-toolbar-height') !== nextVal) {

@@ -89,6 +89,7 @@ def extract_desk_js(lmb_play=False, lmb_source="lemma", lmb_chain_mode="joined",
             "features/update.js",
             "features/retext.js",
             "features/export.js",
+            "pairing-highlight.js",
             "app.js",
         ]
         bundle = []
