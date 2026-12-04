@@ -6,14 +6,17 @@ Verifies cross-layer parity contracts:
    (web/js/app.js hydration and web/js/components/WorkspaceTabs.js tab switching).
 """
 
+import atexit
 import configparser
+from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 from bs4 import BeautifulSoup
 import pytest
-import spacy
 
 import kardenwort_desk as kd
 from kardenwort_desk import (
@@ -44,13 +47,140 @@ if str(CORE_SRC_DIR) not in sys.path:
 from kardenwort.core import kardenwort as core  # noqa: E402
 
 
-_NLP_MODELS: dict[str, object] = {}
+_CORE_TOKENIZER_WORKER = """
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+import spacy
+from kardenwort.core import kardenwort as core
+
+models = {}
+for line in sys.stdin:
+    req = json.loads(line)
+    lang = req["lang"]
+    if lang not in models:
+        models[lang] = core.configure_spacy_model(spacy.blank(lang))
+    doc = core.retokenize_hyphenated_compounds(models[lang](req["text"]))
+    payload = [{"text": t.text, "whitespace_": t.whitespace_, "is_space": bool(t.is_space)} for t in doc]
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+""".strip()
 
 
-def _get_core_nlp(lang: str):
-    if lang not in _NLP_MODELS:
-        _NLP_MODELS[lang] = core.configure_spacy_model(spacy.blank(lang))
-    return _NLP_MODELS[lang]
+@dataclass(frozen=True)
+class _CoreToken:
+    text: str
+    whitespace_: str
+    is_space: bool
+
+
+def _resolve_kardenwort_python() -> Path:
+    parser = configparser.ConfigParser(allow_no_value=True, interpolation=None)
+    parser.read(ROOT_DIR / "config.ini", encoding="utf-8-sig")
+    raw = parser.get("environment", "kardenwort_python", fallback="").strip()
+    if not raw:
+        raise RuntimeError("Missing [environment] kardenwort_python in config.ini")
+    candidate = Path(raw)
+    resolved = candidate if candidate.is_absolute() else (ROOT_DIR / candidate).resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Configured kardenwort_python interpreter not found: {resolved}")
+    return resolved
+
+
+def _close_stream(stream) -> None:
+    if stream is not None and not stream.closed:
+        stream.close()
+
+
+class _CoreTokenizerProcess:
+    """Lazy persistent Core subprocess delegating spaCy retokenization to kardenwort_python."""
+
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen[str] | None = None
+        self._cache: dict[tuple[str, str], tuple[_CoreToken, ...]] = {}
+
+    def _start(self) -> subprocess.Popen[str]:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        py_exe = _resolve_kardenwort_python()
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
+        self._proc = subprocess.Popen(
+            [str(py_exe), "-u", "-c", _CORE_TOKENIZER_WORKER, str(CORE_SRC_DIR)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+        return self._proc
+
+    def _read_response(self, proc: subprocess.Popen[str], lang: str) -> str:
+        assert proc.stdout is not None
+        line = proc.stdout.readline()
+        if line:
+            return line
+        stderr_out = proc.stderr.read() if proc.stderr is not None else ""
+        code = proc.poll()
+        self.close()
+        raise RuntimeError(
+            f"kardenwort_python tokenizer worker exited unexpectedly (lang={lang}, code={code}): {stderr_out.strip()}"
+        )
+
+    def tokenize(self, lang: str, text: str) -> tuple[_CoreToken, ...]:
+        key = (lang, text)
+        if key in self._cache:
+            return self._cache[key]
+        proc = self._start()
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps({"lang": lang, "text": text}, ensure_ascii=False) + "\n")
+        proc.stdin.flush()
+        raw_tokens = json.loads(self._read_response(proc, lang))
+        result = tuple(
+            _CoreToken(
+                text=item["text"],
+                whitespace_=item["whitespace_"],
+                is_space=bool(item["is_space"]),
+            )
+            for item in raw_tokens
+        )
+        self._cache[key] = result
+        return result
+
+    def close(self) -> None:
+        proc = self._proc
+        if proc is None:
+            return
+        self._proc = None
+        _close_stream(proc.stdin)
+        _close_stream(proc.stdout)
+        _close_stream(proc.stderr)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+_CORE_TOKENIZER = _CoreTokenizerProcess()
+atexit.register(_CORE_TOKENIZER.close)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _close_core_tokenizer_worker():
+    yield
+    _CORE_TOKENIZER.close()
+
+
+def _core_retokenize(lang: str, text: str) -> tuple[_CoreToken, ...]:
+    return _CORE_TOKENIZER.tokenize(lang, text)
 
 
 def _core_orthographic_words(lang: str, text: str) -> list[str]:
@@ -59,11 +189,9 @@ def _core_orthographic_words(lang: str, text: str) -> list[str]:
     collapsing attached apostrophe clitics (e.g. "don"+"'t" -> "don't", "cat"+"'s" -> "cat's")
     so orthographic word boundaries can be compared 1-to-1 against text_tokenizer.build_word_list.
     """
-    nlp = _get_core_nlp(lang)
-    doc = core.retokenize_hyphenated_compounds(nlp(text))
     words: list[str] = []
     i = 0
-    tokens = list(doc)
+    tokens = list(_core_retokenize(lang, text))
     while i < len(tokens):
         current = tokens[i]
         if current.is_space:
@@ -99,8 +227,7 @@ def _core_decomposed_subtokens(lang: str, text: str) -> list[str]:
     Replicates kardenwort Core's composite decomposition pipeline from
     retokenize_hyphenated_compounds -> is_composite_token -> delimiter split -> split_camel_case.
     """
-    nlp = _get_core_nlp(lang)
-    doc = core.retokenize_hyphenated_compounds(nlp(text))
+    doc = _core_retokenize(lang, text)
     subtokens: list[str] = []
     for token in doc:
         if token.is_space or not any(tok.is_word_char(c) for c in token.text):
@@ -141,8 +268,7 @@ def test_core_and_desk_split_camel_case_parity(word):
 
 def test_core_and_desk_informal_contraction_and_safeguard_parity():
     text = "id wed were ill well shell dont Ive didnt cant wont youre theyre"
-    nlp_en = _get_core_nlp("en")
-    core_doc_words = [t.text for t in core.retokenize_hyphenated_compounds(nlp_en(text)) if not t.is_space]
+    core_doc_words = [t.text for t in _core_retokenize("en", text) if not t.is_space]
     desk_words = tok.build_word_list(text)
     assert core_doc_words == desk_words
     assert core_doc_words == [
@@ -182,8 +308,7 @@ def test_core_and_desk_informal_contraction_and_safeguard_parity():
     ],
 )
 def test_core_and_desk_composite_and_hyphenated_subtoken_parity(lang, sample):
-    nlp = _get_core_nlp(lang)
-    doc = core.retokenize_hyphenated_compounds(nlp(sample))
+    doc = _core_retokenize(lang, sample)
     non_space = [t.text for t in doc if not t.is_space]
     assert non_space == [sample]
     assert core.is_composite_token(non_space[0]) is True
@@ -200,12 +325,12 @@ def test_core_and_desk_composite_and_hyphenated_subtoken_parity(lang, sample):
     assert {item.get("compound_text") for item in word_tokens} == {sample}
 
     # Numeric ranges and spaced dashes must remain unmerged by Core retokenizer.
-    assert [t.text for t in core.retokenize_hyphenated_compounds(nlp("2024-2026")) if not t.is_space] == [
+    assert [t.text for t in _core_retokenize(lang, "2024-2026") if not t.is_space] == [
         "2024",
         "-",
         "2026",
     ]
-    assert [t.text for t in core.retokenize_hyphenated_compounds(nlp("A - B -- C")) if not t.is_space] == [
+    assert [t.text for t in _core_retokenize(lang, "A - B -- C") if not t.is_space] == [
         "A",
         "-",
         "B",
