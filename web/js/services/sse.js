@@ -109,7 +109,10 @@
         };
     }
 
-    function authenticatedSource(url, tokenOrResolver) {
+    function authenticatedSource(urlOrBuilder, tokenOrResolver, opts) {
+        var resolveUrl = typeof urlOrBuilder === 'function'
+            ? urlOrBuilder
+            : function() { return urlOrBuilder; };
         var resolveToken = typeof tokenOrResolver === 'function'
             ? tokenOrResolver
             : buildTokenResolver(tokenOrResolver);
@@ -240,10 +243,11 @@
             }
             myAttempt.controller = new AbortController();
             var attemptToken = resolveToken();
+            var targetUrl = resolveUrl();
             if (activeEventSource === source) activeToken = attemptToken;
             var options = {headers: {'Accept': 'text/event-stream', 'X-API-Token': attemptToken}, cache: 'no-store'};
             options.signal = myAttempt.controller.signal;
-            Promise.resolve().then(function() { return fetch(url, options); }).then(function(response) {
+            Promise.resolve().then(function() { return fetch(targetUrl, options); }).then(function(response) {
                 if (closed || myAttempt.disposed || myAttempt.id !== attemptId) {
                     if (response && response.body && typeof response.body.getReader === 'function') {
                         try {
@@ -281,8 +285,585 @@
                 failed(myAttempt, error);
             });
         }
-        timer = setTimeout(start, 0);
+        if (opts && opts.immediate) {
+            start();
+        } else {
+            timer = setTimeout(start, 0);
+        }
         return source;
+    }
+
+    function fnv1aHex(input) {
+        var h1 = 0x811c9dc5;
+        var h2 = 0x01000193;
+        var text = String(input || '');
+        for (var i = 0; i < text.length; i++) {
+            var code = text.charCodeAt(i);
+            h1 ^= code;
+            h1 = Math.imul(h1, 0x01000193) >>> 0;
+            h2 ^= (code + (i & 0xff));
+            h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+        }
+        return ('00000000' + h1.toString(16)).slice(-8) + ('00000000' + h2.toString(16)).slice(-8);
+    }
+
+    function buildHubKey(normalizedBase, effectiveToken) {
+        return fnv1aHex(String(normalizedBase || '') + '\0' + String(effectiveToken || ''));
+    }
+
+    function canUseSharedHub(effectiveToken) {
+        if (!effectiveToken) return false;
+        if (typeof BroadcastChannel !== 'function') return false;
+        if (typeof navigator === 'undefined' || !navigator.locks || typeof navigator.locks.request !== 'function') {
+            return false;
+        }
+        if (typeof window === 'undefined' || !window.location) return false;
+        return window.location.protocol === 'http:' || window.location.protocol === 'https:';
+    }
+
+    function buildMultiplexSseUrl(normalizedBase, primaryZid, sessionList, streamId) {
+        var base = normalizedBase ? normalizedBase : '';
+        var url = base + '/api/v1/events?session=' + encodeURIComponent(primaryZid) +
+            '&stream_id=' + encodeURIComponent(streamId);
+        if (sessionList.length > 1) {
+            url += '&sessions=' + sessionList.map(encodeURIComponent).join(',');
+        }
+        return url;
+    }
+
+    function uniqueSessionList(primaryZid, followers) {
+        var seen = {};
+        var list = [];
+        function addZid(raw) {
+            var zid = String(raw || '').trim();
+            if (zid && !Object.prototype.hasOwnProperty.call(seen, zid)) {
+                seen[zid] = true;
+                list.push(zid);
+            }
+        }
+        addZid(primaryZid);
+        followers.forEach(function(entry) { addZid(entry.sessionZid); });
+        return list;
+    }
+
+    function sameSessionSet(a, b) {
+        if (a.length !== b.length) return false;
+        var map = {};
+        for (var i = 0; i < a.length; i++) map[a[i]] = true;
+        for (var j = 0; j < b.length; j++) {
+            if (!Object.prototype.hasOwnProperty.call(map, b[j])) return false;
+        }
+        return true;
+    }
+
+    function classifyStreamEvent(rawData) {
+        var data;
+        try {
+            data = JSON.parse(rawData);
+        } catch (err) {
+            console.debug('[SSE] Non-JSON event forwarded directly to active handler:', err);
+            return { parseError: true, kind: 'session', targetZid: null, data: null };
+        }
+        if (!data || data.type === 'ping' || data.type === 'heartbeat') {
+            return { parseError: false, kind: 'ignore', targetZid: null, data: data };
+        }
+        if (data.type === 'connected') {
+            return { parseError: false, kind: 'connected', targetZid: null, data: data };
+        }
+        if (data.type === 'preferences_updated' || (data.type === 'resync_required' && data.scope === 'stream')) {
+            return { parseError: false, kind: 'global', targetZid: null, data: data };
+        }
+        return { parseError: false, kind: 'session', targetZid: data.session_zid || null, data: data };
+    }
+
+    function postToBus(channel, msg) {
+        if (!channel) return;
+        try {
+            channel.postMessage(msg);
+        } catch (err) {
+            console.debug('[SSE] BroadcastChannel postMessage skipped:', err);
+        }
+    }
+
+    function closeBus(channel) {
+        if (!channel) return;
+        channel.onmessage = null;
+        try {
+            channel.close();
+        } catch (err) {
+            console.debug('[SSE] BroadcastChannel close skipped:', err);
+        }
+    }
+
+    function sharedAuthenticatedSource(normalizedBase, sessionZid, tokenResolver) {
+        var hubKey = buildHubKey(normalizedBase, tokenResolver());
+        var lockName = 'kw-sse-leader:' + hubKey;
+        var tabId = 'tab-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+        var role = 'electing';
+        var closed = false;
+        var channel = new BroadcastChannel('kw-sse-bus:' + hubKey);
+        var proxy = {
+            readyState: 0,
+            onopen: null,
+            onerror: null,
+            onmessage: null,
+            __isAuthenticatedSource: true
+        };
+        var listeners = {};
+        var transport = null;
+        var releaseLock = null;
+        var standbyAbort = null;
+        var followers = new Map();
+        var streamSeq = 0;
+        var streamId = null;
+        var syncedSessions = [sessionZid];
+        var pendingInitialSessions = [sessionZid];
+        var transportConnected = false;
+        var syncInFlight = false;
+        var syncDirty = false;
+        var livenessTimer = null;
+        var leaderTerminal = false;
+        var leaderHasPendingReconnect = false;
+        var knownLeaderId = null;
+        var pendingReconnect = null;
+        var earlyMessages = [];
+
+        function clearLivenessTimer() {
+            if (livenessTimer !== null) {
+                clearInterval(livenessTimer);
+                livenessTimer = null;
+            }
+        }
+
+        function pruneDeadFollowers() {
+            if (closed || role !== 'leader') return;
+            var now = Date.now();
+            var changed = false;
+            followers.forEach(function(entry, fId) {
+                if (now - entry.lastSeen > 75000) {
+                    followers.delete(fId);
+                    changed = true;
+                }
+            });
+            if (followers.size === 0) clearLivenessTimer();
+            if (changed) scheduleSubscriptionSync();
+        }
+
+        function ensureLivenessTimer() {
+            if (livenessTimer !== null || followers.size === 0 || closed) return;
+            livenessTimer = setInterval(function() {
+                pruneDeadFollowers();
+                if (followers.size > 0 && role === 'leader' && !closed) {
+                    postToBus(channel, { type: 'liveness_ping', leaderId: tabId, sentAt: Date.now() });
+                }
+            }, 30000);
+        }
+
+        function emitProxyError(message, terminal, isPoison) {
+            proxy.readyState = terminal ? 2 : 0;
+            if (!proxy.onerror) return;
+            var err = new Error(message || 'Event stream failed');
+            err.terminal = Boolean(terminal);
+            err.isPoison = Boolean(isPoison);
+            proxy.onerror(err);
+        }
+
+        function notifyFollowerSessionOpen(targetTabId, targetZid) {
+            postToBus(channel, {
+                type: 'subscribed',
+                leaderId: tabId,
+                tabId: targetTabId,
+                sessionZid: targetZid,
+                status: 'open'
+            });
+        }
+
+        function forceTransportReconnect() {
+            if (!transport || closed) return;
+            transportConnected = false;
+            if (transport.readyState === 1) transport.readyState = 0;
+            transport.reconnectNow(true);
+        }
+
+        function handleSyncResponse(response, desired) {
+            if (closed || role !== 'leader') return;
+            if (response.ok) {
+                syncedSessions = desired.slice();
+                postToBus(channel, {
+                    type: 'leader_status',
+                    leaderId: tabId,
+                    status: 'open',
+                    sessions: syncedSessions
+                });
+                return;
+            }
+            if (response.status === 401 || response.status === 403) {
+                leaderTerminal = true;
+                postToBus(channel, {
+                    type: 'leader_error',
+                    leaderId: tabId,
+                    readyState: 2,
+                    terminal: true,
+                    isPoison: false,
+                    message: 'Authenticated event stream unauthorized (' + response.status + ')'
+                });
+                if (transport) transport.close();
+                emitProxyError('Authenticated event stream unauthorized (' + response.status + ')', true, false);
+                return;
+            }
+            forceTransportReconnect();
+        }
+
+        function scheduleSubscriptionSync() {
+            if (closed || role !== 'leader' || !transportConnected) return;
+            var desired = uniqueSessionList(sessionZid, followers);
+            if (sameSessionSet(desired, syncedSessions)) {
+                postToBus(channel, {
+                    type: 'leader_status',
+                    leaderId: tabId,
+                    status: 'open',
+                    sessions: syncedSessions
+                });
+                return;
+            }
+            if (syncInFlight) {
+                syncDirty = true;
+                return;
+            }
+            syncInFlight = true;
+            syncDirty = false;
+            var syncUrl = (normalizedBase ? normalizedBase : '') + '/api/v1/events/subscriptions';
+            fetch(syncUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-API-Token': tokenResolver() },
+                body: JSON.stringify({ stream_id: streamId, sessions: desired })
+            }).then(function(response) {
+                handleSyncResponse(response, desired);
+            }).catch(function(err) {
+                console.warn('[SSE] Subscription sync failed; reconnecting multiplexed stream:', err);
+                forceTransportReconnect();
+            }).finally(function() {
+                syncInFlight = false;
+                if (syncDirty && !closed && role === 'leader' && transportConnected) {
+                    scheduleSubscriptionSync();
+                }
+            });
+        }
+
+        function buildLeaderUrl() {
+            var desired = uniqueSessionList(sessionZid, followers);
+            streamId = 's-' + tabId + '-' + (++streamSeq);
+            pendingInitialSessions = desired.slice();
+            return buildMultiplexSseUrl(normalizedBase, sessionZid, desired, streamId);
+        }
+
+        function hasFollowerForZid(targetZid) {
+            var found = false;
+            followers.forEach(function(entry) {
+                if (entry.sessionZid === targetZid) found = true;
+            });
+            return found;
+        }
+
+        function handleLeaderMessage(ev) {
+            var classified = classifyStreamEvent(ev.data);
+            if (classified.parseError) {
+                if (proxy.onmessage) proxy.onmessage(ev);
+                return;
+            }
+            if (classified.kind === 'ignore') return;
+            if (classified.kind === 'connected') {
+                if (proxy.onmessage) proxy.onmessage(ev);
+                return;
+            }
+            if (classified.kind === 'global') {
+                postToBus(channel, { type: 'event', leaderId: tabId, targetZid: '*', rawData: ev.data });
+                if (proxy.onmessage) proxy.onmessage(ev);
+                return;
+            }
+            if (classified.targetZid && hasFollowerForZid(classified.targetZid)) {
+                postToBus(channel, {
+                    type: 'event',
+                    leaderId: tabId,
+                    targetZid: classified.targetZid,
+                    rawData: ev.data
+                });
+            }
+            if (!classified.targetZid || classified.targetZid === sessionZid) {
+                if (proxy.onmessage) proxy.onmessage(ev);
+            }
+        }
+
+        function handleBusAsLeader(msg) {
+            if (msg.type === 'subscribe' && msg.tabId && msg.sessionZid) {
+                followers.set(msg.tabId, { sessionZid: String(msg.sessionZid), lastSeen: Date.now() });
+                ensureLivenessTimer();
+                if (transportConnected && syncedSessions.indexOf(String(msg.sessionZid)) !== -1) {
+                    notifyFollowerSessionOpen(msg.tabId, String(msg.sessionZid));
+                } else {
+                    scheduleSubscriptionSync();
+                }
+                return;
+            }
+            if (msg.type === 'unsubscribe' && msg.tabId) {
+                followers.delete(msg.tabId);
+                if (followers.size === 0) clearLivenessTimer();
+                scheduleSubscriptionSync();
+                return;
+            }
+            if (msg.type === 'liveness_pong' && msg.tabId && followers.has(msg.tabId)) {
+                followers.get(msg.tabId).lastSeen = Date.now();
+                return;
+            }
+            if (msg.type === 'reconnect_request' && transport) {
+                if (msg.force && transport.readyState === 1) transport.readyState = 0;
+                transport.reconnectNow(Boolean(msg.force));
+            }
+        }
+
+        function handleFollowerOpen(sessions) {
+            if (Array.isArray(sessions) && sessions.indexOf(sessionZid) === -1) return;
+            leaderTerminal = false;
+            leaderHasPendingReconnect = false;
+            if (proxy.readyState !== 1) {
+                proxy.readyState = 1;
+                if (proxy.onopen) proxy.onopen({});
+            }
+        }
+
+        function handleFollowerErrorMsg(msg) {
+            leaderTerminal = Boolean(msg.terminal);
+            leaderHasPendingReconnect = !leaderTerminal && msg.readyState === 0;
+            proxy.readyState = typeof msg.readyState === 'number' ? msg.readyState : (leaderTerminal ? 2 : 0);
+            if (!proxy.onerror) return;
+            var err = new Error(msg.message || 'Event stream failed');
+            err.terminal = leaderTerminal;
+            err.isPoison = Boolean(msg.isPoison);
+            proxy.onerror(err);
+        }
+
+        function handleBusAsFollower(msg) {
+            if (msg.type === 'leader_elected' && msg.leaderId) {
+                knownLeaderId = msg.leaderId;
+                leaderTerminal = false;
+                if (proxy.readyState === 1) emitProxyError('Switching SSE stream leader', false, false);
+                postToBus(channel, { type: 'subscribe', tabId: tabId, sessionZid: sessionZid });
+                return;
+            }
+            if (msg.type === 'leader_closing') {
+                if (knownLeaderId && msg.leaderId && msg.leaderId !== knownLeaderId) return;
+                emitProxyError('Leader tab closed; switching stream leader', false, false);
+                return;
+            }
+            if (msg.type === 'subscribed' && msg.tabId === tabId && msg.sessionZid === sessionZid) {
+                knownLeaderId = msg.leaderId || knownLeaderId;
+                handleFollowerOpen(null);
+                return;
+            }
+            if (msg.type === 'leader_status' && msg.status === 'open') {
+                knownLeaderId = msg.leaderId || knownLeaderId;
+                handleFollowerOpen(msg.sessions);
+                return;
+            }
+            if (msg.type === 'leader_error') {
+                knownLeaderId = msg.leaderId || knownLeaderId;
+                handleFollowerErrorMsg(msg);
+                return;
+            }
+            if (msg.type === 'event' && (msg.targetZid === '*' || msg.targetZid === sessionZid)) {
+                if (proxy.onmessage) proxy.onmessage({ data: msg.rawData });
+                return;
+            }
+            if (msg.type === 'liveness_ping') {
+                postToBus(channel, { type: 'liveness_pong', tabId: tabId, sessionZid: sessionZid });
+            }
+        }
+
+        channel.onmessage = function(ev) {
+            var msg = ev && ev.data;
+            if (closed || !msg || msg.leaderId === tabId) return;
+            if (role === 'electing') {
+                earlyMessages.push(msg);
+                return;
+            }
+            if (role === 'leader') {
+                handleBusAsLeader(msg);
+            } else if (role === 'follower') {
+                handleBusAsFollower(msg);
+            }
+        };
+
+        function attachTransport() {
+            transport = authenticatedSource(buildLeaderUrl, tokenResolver, { immediate: true });
+            Object.keys(listeners).forEach(function(type) {
+                listeners[type].forEach(function(fn) { transport.addEventListener(type, fn); });
+            });
+            transport.onopen = function() {
+                if (closed || role !== 'leader') return;
+                transportConnected = true;
+                syncedSessions = pendingInitialSessions.slice();
+                proxy.readyState = 1;
+                postToBus(channel, {
+                    type: 'leader_status',
+                    leaderId: tabId,
+                    status: 'open',
+                    sessions: syncedSessions
+                });
+                if (proxy.onopen) proxy.onopen({});
+                scheduleSubscriptionSync();
+            };
+            transport.onerror = function(err) {
+                if (closed || role !== 'leader') return;
+                transportConnected = false;
+                proxy.readyState = transport.readyState;
+                postToBus(channel, {
+                    type: 'leader_error',
+                    leaderId: tabId,
+                    readyState: transport.readyState,
+                    terminal: Boolean(err && err.terminal),
+                    isPoison: Boolean(err && err.isPoison),
+                    message: (err && err.message) || 'Event stream failed'
+                });
+                if (proxy.onerror) proxy.onerror(err);
+            };
+            transport.onmessage = function(ev) {
+                if (closed || role !== 'leader') return;
+                handleLeaderMessage(ev);
+            };
+        }
+
+        function flushEarlyMessages(handler) {
+            if (!earlyMessages.length) return;
+            var queued = earlyMessages.slice();
+            earlyMessages.length = 0;
+            queued.forEach(handler);
+        }
+
+        function becomeLeader() {
+            role = 'leader';
+            standbyAbort = null;
+            if (proxy.readyState === 1) emitProxyError('Promoted to stream leader; resynchronizing', false, false);
+            flushEarlyMessages(handleBusAsLeader);
+            attachTransport();
+            postToBus(channel, { type: 'leader_elected', leaderId: tabId });
+            if (pendingReconnect) {
+                var req = pendingReconnect;
+                pendingReconnect = null;
+                if (req.force && transport.readyState === 1) transport.readyState = 0;
+                transport.reconnectNow(Boolean(req.force));
+            }
+            return new Promise(function(resolve) { releaseLock = resolve; });
+        }
+
+        function requestStandbyLock() {
+            if (closed || typeof AbortController === 'undefined') return;
+            standbyAbort = new AbortController();
+            navigator.locks.request(lockName, { signal: standbyAbort.signal }, function(lock) {
+                if (closed || role === 'closed' || !lock) return;
+                return becomeLeader();
+            }).catch(function(err) {
+                if (err && err.name === 'AbortError') {
+                    console.debug('[SSE] Standby Web Lock request aborted on close');
+                    return;
+                }
+                console.warn('[SSE] Standby lock acquisition failed; falling back to direct stream:', err);
+                if (!closed && role === 'follower') {
+                    role = 'leader';
+                    attachTransport();
+                }
+            });
+        }
+
+        function becomeFollower() {
+            role = 'follower';
+            flushEarlyMessages(handleBusAsFollower);
+            postToBus(channel, { type: 'subscribe', tabId: tabId, sessionZid: sessionZid });
+            requestStandbyLock();
+            if (pendingReconnect) {
+                var req = pendingReconnect;
+                pendingReconnect = null;
+                if (req.force) postToBus(channel, { type: 'reconnect_request', tabId: tabId, force: true });
+            }
+        }
+
+        navigator.locks.request(lockName, { ifAvailable: true }, function(lock) {
+            if (closed || role === 'closed') return;
+            if (lock) return becomeLeader();
+            becomeFollower();
+        }).catch(function(err) {
+            console.warn('[SSE] Hub lock election failed; falling back to direct stream:', err);
+            if (!closed && role === 'electing') {
+                role = 'leader';
+                attachTransport();
+            }
+        });
+
+        proxy.addEventListener = function(type, listener) {
+            (listeners[type] = listeners[type] || []).push(listener);
+            if (transport) transport.addEventListener(type, listener);
+        };
+        proxy.hasPendingReconnect = function() {
+            if (role === 'leader' && transport) return transport.hasPendingReconnect();
+            if (role === 'follower') return leaderHasPendingReconnect;
+            return false;
+        };
+        proxy.canAccelerateReconnect = proxy.hasPendingReconnect;
+        proxy.isTerminal = function() {
+            if (closed) return true;
+            if (role === 'leader' && transport) return transport.isTerminal();
+            if (role === 'follower') return leaderTerminal;
+            return false;
+        };
+        proxy.getRole = function() { return role; };
+        proxy.getStreamId = function() { return streamId; };
+        proxy.reconnectNow = function(force) {
+            if (closed) return;
+            if (role === 'electing') {
+                pendingReconnect = { force: Boolean(force) };
+                return;
+            }
+            if (role === 'leader' && transport) {
+                if (force && proxy.readyState !== 1 && transport.readyState === 1) {
+                    transport.readyState = 0;
+                }
+                transport.reconnectNow(Boolean(force));
+                return;
+            }
+            if (role === 'follower' && (force || leaderHasPendingReconnect)) {
+                postToBus(channel, { type: 'reconnect_request', tabId: tabId, force: Boolean(force) });
+            }
+        };
+        proxy.close = function() {
+            if (closed) return;
+            var prevRole = role;
+            closed = true;
+            role = 'closed';
+            proxy.readyState = 2;
+            clearLivenessTimer();
+            if (standbyAbort) {
+                try { standbyAbort.abort(); } catch (err) {
+                    console.debug('[SSE] Standby AbortController abort skipped:', err);
+                }
+                standbyAbort = null;
+            }
+            if (transport) {
+                transport.close();
+                transport = null;
+            }
+            if (prevRole === 'leader') {
+                postToBus(channel, { type: 'leader_closing', leaderId: tabId });
+            } else if (prevRole === 'follower') {
+                postToBus(channel, { type: 'unsubscribe', tabId: tabId });
+            }
+            closeBus(channel);
+            channel = null;
+            if (releaseLock) {
+                var unlock = releaseLock;
+                releaseLock = null;
+                unlock();
+            }
+        };
+        return proxy;
     }
 
     function resolveEffectiveToken(token) {
@@ -478,7 +1059,9 @@
             var sseUrl = (normalizedBase ? normalizedBase : '') + '/api/v1/events?session=' + encodeURIComponent(sessionZid);
             var initialLiveAtConnect = readLiveGlobalToken();
             var explicitAtConnect = (token !== undefined && token !== null) ? String(token) : null;
-            var es = createSource(sseUrl, token);
+            var es = canUseSharedHub(effectiveToken)
+                ? sharedAuthenticatedSource(normalizedBase, sessionZid, buildTokenResolver(token))
+                : createSource(sseUrl, token);
 
             activeConnectionId = ++connectionCounter;
             activeEventSource = es;
@@ -761,6 +1344,16 @@
             activeEventSource.recoveryMode = 'membership';
         },
         getServerUrl: function () { return activeServerUrl; },
+        getMultiplexRole: function () {
+            return (activeEventSource && typeof activeEventSource.getRole === 'function')
+                ? activeEventSource.getRole()
+                : 'direct';
+        },
+        getActiveStreamId: function () {
+            return (activeEventSource && typeof activeEventSource.getStreamId === 'function')
+                ? activeEventSource.getStreamId()
+                : null;
+        },
         _onPageHide: handlePageHide,
         _onPageShow: handlePageShow
     };

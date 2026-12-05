@@ -9,6 +9,15 @@ from typing import Dict, List, Optional, Any
 class SubscriberQueue(queue.Queue):
     """The queued gap marker is the sole backlog state until the consumer reads it."""
 
+    def __init__(self, maxsize=0, multiplexed=False):
+        super().__init__(maxsize=maxsize)
+        self.multiplexed = bool(multiplexed)
+
+    def _overflow_payload(self, session_zid):
+        if self.multiplexed:
+            return dict(type='resync_required', session_zid=session_zid, scope='stream')
+        return dict(type='resync_required', session_zid=session_zid)
+
     def publish(self, payload):
         with self.not_empty:
             if self.queue and self.queue[0].get('type') == 'resync_required':
@@ -17,7 +26,7 @@ class SubscriberQueue(queue.Queue):
                 self.unfinished_tasks -= self._qsize()
                 self.queue.clear()
                 self.not_full.notify_all()
-                payload = dict(type='resync_required', session_zid=payload['session_zid'])
+                payload = self._overflow_payload(payload['session_zid'])
             self._put(payload)
             self.unfinished_tasks += 1
             self.not_empty.notify()
@@ -35,6 +44,7 @@ class EventDispatcher:
         self.controller_owned = False
         self._polling_clients = {}
         self._subscribers: Dict[str, List[queue.Queue]] = {}
+        self._streams: Dict[str, tuple] = {}
         self._lock = threading.Lock()
 
     @classmethod
@@ -43,6 +53,35 @@ class EventDispatcher:
             if cls._instance is None:
                 cls._instance = EventDispatcher()
             return cls._instance
+
+    @staticmethod
+    def _normalize_zids(session_zids) -> List[str]:
+        seen = set()
+        result = []
+        for raw in session_zids:
+            zid = str(raw or "").strip()
+            if zid and zid not in seen:
+                seen.add(zid)
+                result.append(zid)
+        return result
+
+    def _attach_queue_locked(self, session_zid: str, q: queue.Queue) -> None:
+        subscribers = self._subscribers.setdefault(session_zid, [])
+        if q not in subscribers:
+            subscribers.append(q)
+
+    def _detach_queue_locked(self, session_zid: str, q: queue.Queue) -> None:
+        subscribers = self._subscribers.get(session_zid)
+        if not subscribers:
+            return
+        if q in subscribers:
+            subscribers.remove(q)
+        if not subscribers:
+            del self._subscribers[session_zid]
+
+    def _detach_stream_locked(self, q: queue.Queue, zids) -> None:
+        for zid in zids:
+            self._detach_queue_locked(zid, q)
 
     def register(self, session_zid: str) -> queue.Queue:
         q = SubscriberQueue(maxsize=1000)
@@ -61,6 +100,42 @@ class EventDispatcher:
                         del self._subscribers[session_zid]
                 except ValueError:
                     pass
+
+    def register_stream(self, stream_id: str, session_zids) -> SubscriberQueue:
+        if not isinstance(stream_id, str) or not stream_id.strip():
+            raise ValueError("stream_id must be a non-empty string")
+        zids = self._normalize_zids(session_zids)
+        q = SubscriberQueue(maxsize=1000, multiplexed=True)
+        with self._lock:
+            previous = self._streams.pop(stream_id, None)
+            if previous is not None:
+                self._detach_stream_locked(previous[0], previous[1])
+            for zid in zids:
+                self._attach_queue_locked(zid, q)
+            self._streams[stream_id] = (q, set(zids))
+        return q
+
+    def update_stream_sessions(self, stream_id: str, session_zids) -> bool:
+        desired = set(self._normalize_zids(session_zids))
+        with self._lock:
+            entry = self._streams.get(stream_id)
+            if entry is None:
+                return False
+            q, current = entry
+            for zid in current - desired:
+                self._detach_queue_locked(zid, q)
+            for zid in desired - current:
+                self._attach_queue_locked(zid, q)
+            self._streams[stream_id] = (q, desired)
+        return True
+
+    def unregister_stream(self, stream_id: str, q: Optional[queue.Queue] = None) -> None:
+        with self._lock:
+            entry = self._streams.get(stream_id)
+            if entry is None or (q is not None and entry[0] is not q):
+                return
+            self._streams.pop(stream_id, None)
+            self._detach_stream_locked(entry[0], entry[1])
 
     def poll_events(self, session_zid, client_id, accept=True, close=False):
         """Expose the same bounded subscriber queues to authenticated native hosts."""
@@ -115,17 +190,32 @@ class EventDispatcher:
         with self._lock:
             return bool(self._subscribers.get(session_zid))
 
-    def publish_global(self, event_data):
-        with self._lock:
-            sessions = list(self._subscribers)
-        for session in sessions:
-            self.publish(session, event_data)
-
-    def publish(self, session_zid: str, event_data: Dict[str, Any]):
+    @staticmethod
+    def _build_payload(session_zid: str, event_data: Dict[str, Any]) -> Dict[str, Any]:
         payload = dict(event_data)
         if "timestamp" not in payload:
             payload["timestamp"] = datetime.now(timezone.utc).isoformat()
         payload["session_zid"] = session_zid
+        return payload
+
+    @staticmethod
+    def _deliver_unique_queues(queues, payload, seen_queues):
+        for q in queues:
+            q_id = id(q)
+            if q_id not in seen_queues:
+                seen_queues.add(q_id)
+                q.publish(payload)
+
+    def publish_global(self, event_data):
+        with self._lock:
+            snapshots = [(session, list(queues)) for session, queues in self._subscribers.items()]
+        seen_queues = set()
+        for session, queues in snapshots:
+            payload = self._build_payload(session, event_data)
+            self._deliver_unique_queues(queues, payload, seen_queues)
+
+    def publish(self, session_zid: str, event_data: Dict[str, Any]):
+        payload = self._build_payload(session_zid, event_data)
         with self._lock:
             queues = list(self._subscribers.get(session_zid, []))
         for q in queues:

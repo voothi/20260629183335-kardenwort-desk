@@ -37,6 +37,24 @@ class OwnedEventStreams:
             assert zid == registered_zid
             dispatcher.unregister(zid, channel)
 
+    def register_stream(self, stream_id, session_zids):
+        with self.lock:
+            dispatcher = EventDispatcher.get_instance()
+            channel = dispatcher.register_stream(stream_id, session_zids)
+            self.handles[channel] = (dispatcher, ('stream', stream_id))
+            if self.stopping.is_set():
+                self.wake(channel)
+            return channel
+
+    def update_stream_sessions(self, stream_id, session_zids):
+        return EventDispatcher.get_instance().update_stream_sessions(stream_id, session_zids)
+
+    def unregister_stream(self, stream_id, channel):
+        with self.lock:
+            dispatcher, registered = self.handles.pop(channel)
+            assert ('stream', stream_id) == registered
+            dispatcher.unregister_stream(stream_id, channel)
+
     @staticmethod
     def wake(channel):
         try:

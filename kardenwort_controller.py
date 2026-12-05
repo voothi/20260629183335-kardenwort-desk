@@ -5097,6 +5097,7 @@ _ROUTE_ALLOWED_METHODS = {
     '/api/v1/health': ('GET', 'OPTIONS'),
     '/events': ('GET', 'OPTIONS'),
     '/api/v1/events': ('GET', 'OPTIONS'),
+    '/api/v1/events/subscriptions': ('POST', 'OPTIONS'),
     '/api/v1/queue/status': ('GET', 'OPTIONS'),
     '/session/queue/status': ('GET', 'OPTIONS'),
     '/queue/status': ('GET', 'OPTIONS'),
@@ -5163,6 +5164,32 @@ _ROUTE_ALLOWED_METHODS = {
 _WORKER_STATUS_RE = re.compile(r"^/(?:api/v1/)?session(?:s)?/([0-9a-zA-Z_\-]+)/worker_status$")
 _SESSION_TSV_RE = re.compile(r"^/(?:api/v1/admin/sessions|api/v1/sessions|sessions)/([0-9a-zA-Z_\-]+)/tsv$")
 _STRICT_ASCII_INT_RE = re.compile(r"^-?[0-9]+$")
+_SSE_TOKEN_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_MAX_SSE_STREAM_SESSIONS = 256
+
+
+def _validate_sse_id(raw: Any, field_name: str) -> str:
+    if not isinstance(raw, str):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Field '{field_name}' must be a non-empty identifier")
+    cleaned = raw.strip()
+    if not cleaned or not _SSE_TOKEN_ID_RE.match(cleaned):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Field '{field_name}' has invalid format")
+    return cleaned
+
+
+def _parse_sse_session_list(raw_values: Any) -> List[str]:
+    if not isinstance(raw_values, list):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'sessions' must be a list of session identifiers")
+    if len(raw_values) > _MAX_SSE_STREAM_SESSIONS:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Too many SSE sessions (max {_MAX_SSE_STREAM_SESSIONS})")
+    seen = set()
+    result: List[str] = []
+    for item in raw_values:
+        cleaned = _validate_sse_id(item, "sessions[]")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    return result
 
 
 def _content_disposition_attachment(filename: str) -> str:
@@ -5777,11 +5804,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
     def _event_dispatcher(self):
         return getattr(self.server, 'streams', None) or EventDispatcher.get_instance()
 
-    def _handle_sse_events(self, zid: str):
-        """Streams Server-Sent Events (SSE) for the specified session ZID."""
-        dispatcher = self._event_dispatcher()
-        q = dispatcher.register(zid)
-
+    def _stream_sse_queue(self, dispatcher, q, init_payload: Dict[str, Any], cleanup_fn, log_label: str):
         try:
             self.send_response(200)
             self._send_cors_headers()
@@ -5789,7 +5812,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             self.send_header('Cache-Control', 'no-cache')
             self.send_header('Connection', 'keep-alive')
             self.end_headers()
-            init_data = json.dumps({"type": "connected", "session_zid": zid, "time": time.time()})
+            init_data = json.dumps(init_payload)
             self.wfile.write(f"data: {init_data}\n\n".encode('utf-8'))
             self.wfile.flush()
             stopping = getattr(dispatcher, 'stopping', None)
@@ -5807,9 +5830,35 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             if not _is_expected_sse_disconnect(exc):
                 raise
             self.close_connection = True
-            logger.debug('Peer disconnected during event stream for %s', zid)
+            logger.debug('Peer disconnected during event stream for %s', log_label)
         finally:
-            dispatcher.unregister(zid, q)
+            cleanup_fn()
+
+    def _handle_sse_events(self, zid: str):
+        """Streams Server-Sent Events (SSE) for the specified session ZID."""
+        dispatcher = self._event_dispatcher()
+        q = dispatcher.register(zid)
+        init_payload = {"type": "connected", "session_zid": zid, "time": time.time()}
+        self._stream_sse_queue(dispatcher, q, init_payload, lambda: dispatcher.unregister(zid, q), zid)
+
+    def _handle_multiplexed_sse_events(self, stream_id: str, zids: List[str]):
+        """Streams multiplexed Server-Sent Events (SSE) across multiple session ZIDs on one socket."""
+        dispatcher = self._event_dispatcher()
+        q = dispatcher.register_stream(stream_id, zids)
+        init_payload = {
+            "type": "connected",
+            "stream_id": stream_id,
+            "sessions": zids,
+            "session_zid": zids[0],
+            "time": time.time(),
+        }
+        self._stream_sse_queue(
+            dispatcher,
+            q,
+            init_payload,
+            lambda: dispatcher.unregister_stream(stream_id, q),
+            f"stream:{stream_id}",
+        )
 
     def _snapshot_session_manifest(self, session_zid: str, language: Optional[str] = None):
         arbiter = getattr(self.server, 'arbiter', None)
@@ -5959,15 +6008,46 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             })
             return
 
-        # 2. Server-Sent Events (SSE) Stream
+        # 2. Server-Sent Events (SSE) Stream & Multiplexed Subscriptions
         if path in ('/events', '/api/v1/events'):
             if method != 'GET':
                 raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
             self._authenticate_token()
-            zid = qs.get('session', [''])[0] or qs.get('zid', [''])[0]
-            if not zid:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'session' or 'zid' query parameter for SSE stream")
-            self._handle_sse_events(zid)
+            stream_id_raw = (qs.get('stream_id', [''])[0] or '').strip()
+            if not stream_id_raw:
+                zid = qs.get('session', [''])[0] or qs.get('zid', [''])[0]
+                if not zid:
+                    raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'session' or 'zid' query parameter for SSE stream")
+                self._handle_sse_events(zid)
+                return
+            stream_id = _validate_sse_id(stream_id_raw, 'stream_id')
+            sessions_param = (qs.get('sessions', [''])[0] or '').strip()
+            if sessions_param:
+                raw_zids = [part.strip() for part in sessions_param.split(',') if part.strip()]
+            else:
+                single_zid = (qs.get('session', [''])[0] or qs.get('zid', [''])[0] or '').strip()
+                raw_zids = [single_zid] if single_zid else []
+            if not raw_zids:
+                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'session', 'zid', or 'sessions' query parameter for SSE stream")
+            zids = _parse_sse_session_list(raw_zids)
+            self._handle_multiplexed_sse_events(stream_id, zids)
+            return
+
+        if path == '/api/v1/events/subscriptions':
+            if method != 'POST':
+                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+            body = self._read_json_body()
+            self._authenticate_token(body)
+            if 'stream_id' not in body:
+                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'stream_id' in payload")
+            stream_id = _validate_sse_id(body.get('stream_id'), 'stream_id')
+            if 'sessions' not in body:
+                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'sessions' in payload")
+            sessions = _parse_sse_session_list(body.get('sessions'))
+            updated = self._event_dispatcher().update_stream_sessions(stream_id, sessions)
+            if not updated:
+                raise StructuredError(ErrorCode.NOT_FOUND, f"Unknown SSE stream_id: {stream_id}")
+            self._send_json(200, {"ok": True, "stream_id": stream_id, "sessions": sessions})
             return
 
         # 3. Session Endpoints
