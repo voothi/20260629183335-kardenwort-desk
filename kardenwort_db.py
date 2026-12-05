@@ -2724,7 +2724,17 @@ class KardenwortDB:
         return clean or None
 
     @staticmethod
+    def _row_norm_lemma(row: Any) -> str:
+        raw = row["lemma"]
+        return "" if raw is None else str(raw).strip().lower()
+
+    @classmethod
+    def _narrow_rows_by_lemma(cls, rows: List[Any], norm_target: str) -> List[Any]:
+        return [r for r in rows if cls._row_norm_lemma(r) == norm_target]
+
+    @classmethod
     def _select_single_coord_target_ids(
+        cls,
         rows: List[Any],
         norm_target: Optional[str],
         session_zid: str,
@@ -2734,14 +2744,12 @@ class KardenwortDB:
         if not rows:
             return []
         if len(rows) == 1:
-            row_lemma = str(rows[0]["lemma"] or "").strip().lower()
-            if norm_target and row_lemma != norm_target:
+            if norm_target and cls._row_norm_lemma(rows[0]) != norm_target:
                 return []
             return [int(rows[0]["id"])]
-        if norm_target:
-            narrowed = [r for r in rows if str(r["lemma"] or "").strip().lower() == norm_target]
-            if len(narrowed) == 1:
-                return [int(narrowed[0]["id"])]
+        narrowed = cls._narrow_rows_by_lemma(rows, norm_target) if norm_target else []
+        if len(narrowed) == 1:
+            return [int(narrowed[0]["id"])]
         raise QueryExecutionError(
             "AMBIGUOUS_OCCURRENCE",
             f"Ambiguous word occurrence for session '{session_zid}' at ({sentence_idx}, {token_order}); "
@@ -2749,25 +2757,38 @@ class KardenwortDB:
         )
 
     @staticmethod
+    def _assert_unique_coords(rows: List[Any], session_zid: str, token_order: Any) -> None:
+        seen: Set[Tuple[Any, Any]] = set()
+        for row in rows:
+            coord = (row["sentence_index"], row["token_order"])
+            if coord in seen:
+                raise QueryExecutionError(
+                    "AMBIGUOUS_OCCURRENCE",
+                    f"Ambiguous shared-coordinate occurrence for session '{session_zid}' at token_order={token_order}; "
+                    "word_id or target_lemma is required",
+                )
+            seen.add(coord)
+
+    @classmethod
     def _select_token_only_target_ids(
+        cls,
         rows: List[Any],
         norm_target: Optional[str],
         session_zid: str,
         token_order: Any,
     ) -> List[int]:
         if norm_target:
-            rows = [r for r in rows if str(r["lemma"] or "").strip().lower() == norm_target]
-        coord_counts: Dict[Tuple[Any, Any], int] = {}
-        for row in rows:
-            coord = (row["sentence_index"], row["token_order"])
-            coord_counts[coord] = coord_counts.get(coord, 0) + 1
-            if coord_counts[coord] > 1:
-                raise QueryExecutionError(
-                    "AMBIGUOUS_OCCURRENCE",
-                    f"Ambiguous shared-coordinate occurrence for session '{session_zid}' at token_order={token_order}; "
-                    "word_id or target_lemma is required",
-                )
+            rows = cls._narrow_rows_by_lemma(rows, norm_target)
+        cls._assert_unique_coords(rows, session_zid, token_order)
         return [int(row["id"]) for row in rows]
+
+    @staticmethod
+    def _resolve_batch_word_id(cursor: sqlite3.Cursor, session_zid: str, word_id: Any) -> List[int]:
+        row = cursor.execute(
+            "SELECT id FROM words WHERE session_zid = ? AND id = ?;",
+            (session_zid, int(word_id)),
+        ).fetchone()
+        return [int(row["id"])] if row else []
 
     @classmethod
     def _resolve_batch_update_target_ids(
@@ -2778,7 +2799,7 @@ class KardenwortDB:
     ) -> List[int]:
         word_id = item.get("id") if item.get("id") is not None else item.get("word_id")
         if word_id is not None:
-            return [int(word_id)]
+            return cls._resolve_batch_word_id(cursor, session_zid, word_id)
         token_order = item.get("token_order")
         if token_order is None:
             return []
@@ -2801,20 +2822,49 @@ class KardenwortDB:
         )
 
     @staticmethod
-    def _cast_direct_batch_field(col_name: str, f_v: Any, serialize_fn) -> Any:
+    def _cast_leitner_box(f_v: Any) -> int:
+        try:
+            return int(f_v)
+        except (ValueError, TypeError):
+            return 1
+
+    @staticmethod
+    def _cast_gender(f_v: Any) -> Optional[str]:
+        g_clean = "" if f_v is None else str(f_v).strip().lower()
+        return g_clean if g_clean in ("m", "f", "n") else None
+
+    @classmethod
+    def _cast_direct_batch_field(cls, col_name: str, f_v: Any, serialize_fn) -> Any:
         if col_name == "selected":
             return 1 if str(f_v).strip() in ("1", "true", "True") else 0
         if col_name == "leitner_box":
-            try:
-                return int(f_v)
-            except (ValueError, TypeError):
-                return 1
+            return cls._cast_leitner_box(f_v)
         if col_name == "gender":
-            g_clean = str(f_v).strip().lower() if f_v is not None else ""
-            return g_clean if g_clean in ("m", "f", "n") else None
+            return cls._cast_gender(f_v)
         if col_name == "extra_fields":
             return serialize_fn(sanitize_extra_fields(f_v))
         return f_v
+
+    @staticmethod
+    def _should_assign_direct_col(direct_cols: Dict[str, Any], col_name: str, cast_val: Any) -> bool:
+        if col_name in ("selected", "leitner_box", "gender", "extra_fields") or col_name not in direct_cols:
+            return True
+        return bool(cast_val and not direct_cols[col_name])
+
+    @staticmethod
+    def _merge_batch_extra_fields(
+        direct_cols: Dict[str, Any],
+        custom_fields: Dict[str, Any],
+        serialize_fn,
+    ) -> Dict[str, Any]:
+        custom_fields.pop("extra_fields", None)
+        custom_fields.pop("extrafields", None)
+        if "extra_fields" in direct_cols and custom_fields:
+            base_ef = sanitize_extra_fields(direct_cols["extra_fields"])
+            base_ef.update(custom_fields)
+            direct_cols["extra_fields"] = serialize_fn(sanitize_extra_fields(base_ef))
+            return {}
+        return custom_fields
 
     @classmethod
     def _extract_batch_item_columns(
@@ -2830,46 +2880,65 @@ class KardenwortDB:
             if f_norm in field_mapping and f_norm not in ("wordsource2", "wordsourceinflectedform2"):
                 col_name = field_mapping[f_norm]
                 cast_val = cls._cast_direct_batch_field(col_name, f_v, serialize_fn)
-                if col_name in ("selected", "leitner_box", "gender", "extra_fields") or col_name not in direct_cols or (cast_val and not direct_cols[col_name]):
+                if cls._should_assign_direct_col(direct_cols, col_name, cast_val):
                     direct_cols[col_name] = cast_val
             else:
                 custom_fields[f_k] = f_v
-        custom_fields.pop("extra_fields", None)
-        custom_fields.pop("extrafields", None)
-        if "extra_fields" in direct_cols and custom_fields:
-            base_ef = sanitize_extra_fields(direct_cols["extra_fields"])
-            base_ef.update(custom_fields)
-            direct_cols["extra_fields"] = serialize_fn(sanitize_extra_fields(base_ef))
-            custom_fields = {}
-        return direct_cols, custom_fields
+        remaining_custom = cls._merge_batch_extra_fields(direct_cols, custom_fields, serialize_fn)
+        return direct_cols, remaining_custom
 
     @staticmethod
+    def _apply_direct_batch_sql(
+        cursor: sqlite3.Cursor,
+        target_ids: List[int],
+        placeholders: str,
+        direct_cols: Dict[str, Any],
+    ) -> int:
+        if not direct_cols:
+            return 0
+        set_clauses = [f"{c} = ?" for c in direct_cols.keys()]
+        params = list(direct_cols.values()) + target_ids
+        cursor.execute(f"UPDATE words SET {', '.join(set_clauses)} WHERE id IN ({placeholders});", params)
+        return cursor.rowcount if cursor.rowcount > 0 else 0
+
+    @staticmethod
+    def _apply_custom_batch_sql(
+        cursor: sqlite3.Cursor,
+        target_ids: List[int],
+        placeholders: str,
+        custom_fields: Dict[str, Any],
+        serialize_fn,
+        has_direct: bool,
+    ) -> int:
+        if not custom_fields:
+            return 0
+        updated = 0
+        cursor.execute(f"SELECT id, extra_fields FROM words WHERE id IN ({placeholders});", target_ids)
+        for row in cursor.fetchall():
+            ef_dict = sanitize_extra_fields(row["extra_fields"])
+            ef_dict.update(custom_fields)
+            cursor.execute(
+                "UPDATE words SET extra_fields = ? WHERE id = ?;",
+                (serialize_fn(sanitize_extra_fields(ef_dict)), row["id"]),
+            )
+            if not has_direct and cursor.rowcount > 0:
+                updated += cursor.rowcount
+        return updated
+
+    @classmethod
     def _apply_batch_target_updates(
+        cls,
         cursor: sqlite3.Cursor,
         target_ids: List[int],
         direct_cols: Dict[str, Any],
         custom_fields: Dict[str, Any],
         serialize_fn,
     ) -> int:
-        updated = 0
         placeholders = ",".join("?" for _ in target_ids)
-        if direct_cols:
-            set_clauses = [f"{c} = ?" for c in direct_cols.keys()]
-            params = list(direct_cols.values()) + target_ids
-            cursor.execute(f"UPDATE words SET {', '.join(set_clauses)} WHERE id IN ({placeholders});", params)
-            if cursor.rowcount > 0:
-                updated += cursor.rowcount
-        if custom_fields:
-            cursor.execute(f"SELECT id, extra_fields FROM words WHERE id IN ({placeholders});", target_ids)
-            for row in cursor.fetchall():
-                ef_dict = sanitize_extra_fields(row["extra_fields"])
-                ef_dict.update(custom_fields)
-                cursor.execute(
-                    "UPDATE words SET extra_fields = ? WHERE id = ?;",
-                    (serialize_fn(sanitize_extra_fields(ef_dict)), row["id"]),
-                )
-                if not direct_cols and cursor.rowcount > 0:
-                    updated += cursor.rowcount
+        updated = cls._apply_direct_batch_sql(cursor, target_ids, placeholders, direct_cols)
+        updated += cls._apply_custom_batch_sql(
+            cursor, target_ids, placeholders, custom_fields, serialize_fn, bool(direct_cols)
+        )
         return updated
 
     def batch_update_words(

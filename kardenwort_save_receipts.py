@@ -71,24 +71,52 @@ class SaveReceipt:
         return {'status': 'committed', 'result': json.loads(row['outcome'])}
 
 
-def _matching_receipt_records(row, sentence, token, norm_target):
+def _norm_lemma_opt(value):
+    clean = "" if value is None else str(value).strip().lower()
+    return clean or None
+
+
+def _record_matches_target(record, sentence, token, norm_target):
+    if record['sentence_index'] != sentence or record['token_order'] != token:
+        return False
+    return not norm_target or _norm_lemma_opt(record.get('lemma')) == norm_target
+
+
+def _outcome_deleted_rows(row):
     if row is None or row['outcome'] is None:
         return []
-    return [
-        record
-        for delta in json.loads(row['outcome'])['deleted_rows']
-        if delta['value']
-        for record in delta['restore']
-        if record['sentence_index'] == sentence
-        and record['token_order'] == token
-        and (not norm_target or str(record.get('lemma') or '').strip().lower() == norm_target)
-    ]
+    return json.loads(row['outcome'])['deleted_rows']
+
+
+def _matching_receipt_records(row, sentence, token, norm_target):
+    matched = []
+    for delta in _outcome_deleted_rows(row):
+        if not delta['value']:
+            continue
+        for record in delta['restore']:
+            if _record_matches_target(record, sentence, token, norm_target):
+                matched.append(record)
+    return matched
+
+
+def _has_conflicting_existing_word(conn, session, sentence, token, records, norm_target):
+    existing = conn.execute(
+        'SELECT lemma FROM words WHERE session_zid = ? AND sentence_index = ? AND token_order = ?',
+        (session, sentence, token),
+    ).fetchall()
+    if not existing:
+        return False
+    if not norm_target:
+        return True
+    existing_lemmas = {_norm_lemma_opt(item['lemma']) for item in existing}
+    record_lemmas = {_norm_lemma_opt(rec.get('lemma')) for rec in records}
+    return bool(existing_lemmas & record_lemmas)
 
 
 def restoration_records(conn, session, request_id, sentence, token, target_lemma=None):
     if not isinstance(request_id, str) or not re.fullmatch(r'[0-9]{10}-[0-9a-f]{32}', request_id):
         raise SaveReceiptError('Invalid Delete restoration receipt identity')
-    norm_target = str(target_lemma).strip().lower() if target_lemma is not None and str(target_lemma).strip() else None
+    norm_target = _norm_lemma_opt(target_lemma)
     row = conn.execute(
         'SELECT outcome FROM save_receipts WHERE request_id = ? AND session_zid = ? '
         'AND expires_at > (SELECT last_seen FROM save_receipt_clock WHERE singleton = 1)',
@@ -97,12 +125,6 @@ def restoration_records(conn, session, request_id, sentence, token, target_lemma
     records = _matching_receipt_records(row, sentence, token, norm_target)
     if not records:
         raise SaveReceiptError('No matching committed Delete to restore')
-    existing = conn.execute(
-        'SELECT lemma FROM words WHERE session_zid = ? AND sentence_index = ? AND token_order = ?',
-        (session, sentence, token),
-    ).fetchall()
-    existing_lemmas = {str(item['lemma'] or '').strip().lower() for item in existing}
-    record_lemmas = {str(rec.get('lemma') or '').strip().lower() for rec in records}
-    if existing and (not norm_target or bool(existing_lemmas & record_lemmas)):
+    if _has_conflicting_existing_word(conn, session, sentence, token, records, norm_target):
         raise SaveReceiptError('The deleted occurrence has been replaced by another writer')
     return records

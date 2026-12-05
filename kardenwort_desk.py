@@ -4150,26 +4150,49 @@ class SqliteStorageAdapter(StorageAdapter):
         return str(row[col_idx]).strip()
 
     @staticmethod
-    def _validate_unique_occurrence_coords(
-        entries: List[Tuple[int, int, Any, Any]],
-        session_zid: str,
-    ) -> None:
+    def _norm_identity_text(value: Any) -> str:
+        return "" if value is None else str(value).strip().lower()
+
+    @staticmethod
+    def _count_coord_pairs(entries: List[Tuple[int, int, Any, Any]]) -> Dict[Tuple[int, int], int]:
         pair_counts: Dict[Tuple[int, int], int] = {}
         for s_idx, t_ord, _lem, _quot in entries:
             pair = (s_idx, t_ord)
             pair_counts[pair] = pair_counts.get(pair, 0) + 1
+        return pair_counts
+
+    @staticmethod
+    def _check_shared_constituent(
+        pair: Tuple[int, int],
+        count: int,
+        norm_lem: str,
+        norm_quot: str,
+        seen_quots: Dict[Tuple[int, int], str],
+        session_zid: str,
+    ) -> None:
+        if count <= 1:
+            return
+        if not norm_lem or seen_quots.setdefault(pair, norm_quot) != norm_quot:
+            raise StructuredError(
+                ErrorCode.INVALID_STATE,
+                f"Duplicate occurrence coordinate {pair} with incompatible constituent identity for session '{session_zid}'",
+            )
+
+    @classmethod
+    def _validate_unique_occurrence_coords(
+        cls,
+        entries: List[Tuple[int, int, Any, Any]],
+        session_zid: str,
+    ) -> None:
+        pair_counts = cls._count_coord_pairs(entries)
         seen_keys: Set[Tuple[int, int, str]] = set()
         seen_quots: Dict[Tuple[int, int], str] = {}
         for s_idx, t_ord, raw_lem, raw_quot in entries:
             pair = (s_idx, t_ord)
-            norm_lem = str("" if raw_lem is None else raw_lem).strip().lower()
-            norm_quot = str("" if raw_quot is None else raw_quot).strip().lower()
-            if pair_counts[pair] > 1:
-                if not norm_lem or seen_quots.setdefault(pair, norm_quot) != norm_quot:
-                    raise StructuredError(
-                        ErrorCode.INVALID_STATE,
-                        f"Duplicate occurrence coordinate {pair} with incompatible constituent identity for session '{session_zid}'",
-                    )
+            norm_lem = cls._norm_identity_text(raw_lem)
+            cls._check_shared_constituent(
+                pair, pair_counts[pair], norm_lem, cls._norm_identity_text(raw_quot), seen_quots, session_zid
+            )
             coord_key = (s_idx, t_ord, norm_lem)
             if coord_key in seen_keys:
                 raise StructuredError(
@@ -5773,6 +5796,40 @@ class SqliteStorageAdapter(StorageAdapter):
             "word_id or target_lemma is required",
         )
 
+    @staticmethod
+    def _overview_effective_sentence(
+        s_idx_int: Optional[int],
+        target_sentence_idx: Optional[int],
+        overview: bool,
+    ) -> Optional[int]:
+        if target_sentence_idx is not None:
+            return int(target_sentence_idx)
+        if overview and s_idx_int is not None and s_idx_int >= 1:
+            return s_idx_int
+        return None
+
+    @staticmethod
+    def _query_overview_rows(conn, session_zid: str, eff_s: Optional[int], token_order_int: int) -> List[Any]:
+        if eff_s is not None:
+            return conn.execute(
+                "SELECT sentence_index, token_order, lemma FROM words "
+                "WHERE session_zid = ? AND sentence_index = ? AND token_order = ? ORDER BY id ASC",
+                (session_zid, eff_s, token_order_int),
+            ).fetchall()
+        return conn.execute(
+            "SELECT sentence_index, token_order, lemma FROM words "
+            "WHERE session_zid = ? AND token_order = ? ORDER BY sentence_index, token_order, id ASC",
+            (session_zid, token_order_int),
+        ).fetchall()
+
+    @staticmethod
+    def _lookup_overview_word_by_id(conn, session_zid: str, word_id: int) -> Optional[Dict[str, Any]]:
+        row = conn.execute(
+            "SELECT sentence_index, token_order FROM words WHERE session_zid = ? AND id = ? LIMIT 1",
+            (session_zid, int(word_id)),
+        ).fetchone()
+        return dict(row) if row else None
+
     @classmethod
     def _resolve_overview_selection_target(
         cls,
@@ -5787,46 +5844,29 @@ class SqliteStorageAdapter(StorageAdapter):
         target_lemma: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         if word_id is not None:
-            row = conn.execute(
-                "SELECT sentence_index, token_order FROM words WHERE session_zid = ? AND id = ? LIMIT 1",
-                (session_zid, int(word_id)),
-            ).fetchone()
-            return dict(row) if row else None
-        eff_s = int(target_sentence_idx) if target_sentence_idx is not None else (
-            s_idx_int if (overview and s_idx_int is not None and s_idx_int >= 1) else None
-        )
-        if eff_s is not None:
-            if eff_s < 1:
-                return None
-            rows = conn.execute(
-                "SELECT sentence_index, token_order, lemma FROM words "
-                "WHERE session_zid = ? AND sentence_index = ? AND token_order = ? ORDER BY id ASC",
-                (session_zid, eff_s, token_order_int),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT sentence_index, token_order, lemma FROM words "
-                "WHERE session_zid = ? AND token_order = ? ORDER BY sentence_index, token_order, id ASC",
-                (session_zid, token_order_int),
-            ).fetchall()
+            return cls._lookup_overview_word_by_id(conn, session_zid, word_id)
+        eff_s = cls._overview_effective_sentence(s_idx_int, target_sentence_idx, overview)
+        if eff_s is not None and eff_s < 1:
+            return None
+        rows = cls._query_overview_rows(conn, session_zid, eff_s, token_order_int)
         if not rows:
             return None
-        norm_lemma = cls._normalize_target_lemma(target_lemma)
-        filtered = cls._filter_rows_by_lemma(rows, norm_lemma)
-        return filtered[0] if filtered else dict(rows[0])
+        filtered = cls._filter_rows_by_lemma(rows, cls._normalize_target_lemma(target_lemma))
+        return filtered[0] if filtered else None
 
     @staticmethod
-    def _cast_update_word_value(db_col: str, value: Any) -> Any:
+    def _cast_gender_value(value: Any) -> Optional[str]:
+        g_clean = "" if value is None else str(value).strip().lower()
+        return g_clean if g_clean in ("m", "f", "n") else None
+
+    @classmethod
+    def _cast_update_word_value(cls, db_col: str, value: Any) -> Any:
         if db_col == "selected":
             return 1 if str(value).strip() in ("1", "true", "True") else 0
         if db_col == "leitner_box":
-            try:
-                return int(value)
-            except (ValueError, TypeError):
-                return 1
+            return KardenwortDB._cast_leitner_box(value)
         if db_col == "gender":
-            g_clean = str(value).strip().lower() if value is not None else ""
-            return g_clean if g_clean in ("m", "f", "n") else None
+            return cls._cast_gender_value(value)
         return value
 
     def update_word(
@@ -6059,6 +6099,19 @@ class SqliteStorageAdapter(StorageAdapter):
                     resolved.add((s_idx, t_ord))
             return resolved
 
+    @staticmethod
+    def _assert_unique_deletion_coords(filtered: List[Dict[str, Any]], session_zid: str) -> None:
+        seen_coords: Set[Tuple[int, int]] = set()
+        for row in filtered:
+            coord = (int(row["sentence_index"]), int(row["token_order"]))
+            if coord in seen_coords:
+                raise StructuredError(
+                    ErrorCode.INVALID_STATE,
+                    f"Ambiguous deletion target for session '{session_zid}' at {coord}; "
+                    "word_id or target_lemma is required",
+                )
+            seen_coords.add(coord)
+
     @classmethod
     def _resolve_deletion_records(
         cls,
@@ -6094,16 +6147,7 @@ class SqliteStorageAdapter(StorageAdapter):
             (session_zid, int(token_order)),
         ).fetchall()
         filtered = cls._filter_rows_by_lemma(rows, norm_lemma)
-        seen_coords: Set[Tuple[int, int]] = set()
-        for row in filtered:
-            coord = (int(row["sentence_index"]), int(row["token_order"]))
-            if coord in seen_coords:
-                raise StructuredError(
-                    ErrorCode.INVALID_STATE,
-                    f"Ambiguous deletion target for session '{session_zid}' at {coord}; "
-                    "word_id or target_lemma is required",
-                )
-            seen_coords.add(coord)
+        cls._assert_unique_deletion_coords(filtered, session_zid)
         return filtered
 
     def persist_word_deletion(
@@ -20865,22 +20909,38 @@ def commit_reword_sqlite(adapter, session_zid, changes, selection, roles, rows, 
         return adapter.db.batch_update_words(session_zid, updates, zid=zid, connection=conn)
 
 
-def _inline_word_key(restored, sentence, token, *, word_id=None, target_lemma=None):
+def _same_coord_words(restored, sentence, token):
     words = restored.get('words') or []
-    same_coord = [
+    return [
         word for word in words
         if int(word.get('sentence_index', -1)) == int(sentence)
         and int(word.get('token_order', -1)) == int(token)
     ]
+
+
+def _lookup_word_id_lemma(same_coord, word_id):
+    if word_id is None:
+        return None
+    for word in same_coord:
+        if word.get('id') == int(word_id):
+            return SqliteStorageAdapter._normalize_target_lemma(word.get('lemma'))
+    return None
+
+
+def _inline_word_key(restored, sentence, token, *, word_id=None, target_lemma=None):
+    same_coord = _same_coord_words(restored, sentence, token)
     if len(same_coord) <= 1:
         return (sentence, token)
-    if target_lemma is not None and str(target_lemma).strip():
-        return (sentence, token, str(target_lemma).strip().lower())
-    if word_id is not None:
-        matched = next((w for w in same_coord if w.get('id') == int(word_id)), None)
-        if matched and str(matched.get('lemma') or '').strip():
-            return (sentence, token, str(matched['lemma']).strip().lower())
-    return (sentence, token)
+    norm_target = SqliteStorageAdapter._normalize_target_lemma(target_lemma)
+    if norm_target:
+        return (sentence, token, norm_target)
+    matched_lem = _lookup_word_id_lemma(same_coord, word_id)
+    if matched_lem:
+        return (sentence, token, matched_lem)
+    raise StructuredError(
+        ErrorCode.INVALID_STATE,
+        f"Ambiguous inline edit occurrence at ({sentence}, {token}); word_id or target_lemma is required",
+    )
 
 
 def save_inline_word(
@@ -20997,28 +21057,27 @@ def edit_save_projection(adapter, session_zid, deltas, selected_column, fingerpr
     return restored
 
 
-def _resolve_edit_word_id(conn, session_zid, sentence_idx, token_order, *, word_id=None, target_lemma=None):
-    if word_id is not None:
-        row = conn.execute(
-            "SELECT id, lemma FROM words WHERE session_zid=? AND id=?",
-            (session_zid, int(word_id)),
-        ).fetchone()
-        if row is None:
-            raise StructuredError(ErrorCode.NOT_FOUND, f"Word id {word_id} not found for session {session_zid}")
-        return int(row["id"])
-    matches = conn.execute(
-        "SELECT id, lemma FROM words WHERE session_zid=? AND sentence_index=? AND token_order=? ORDER BY id ASC",
-        (session_zid, sentence_idx, token_order),
-    ).fetchall()
-    if not matches:
-        raise StructuredError(ErrorCode.NOT_FOUND, f"Expected one occurrence for sentence {sentence_idx}, token {token_order}; found 0")
-    norm_lemma = str(target_lemma).strip().lower() if target_lemma is not None and str(target_lemma).strip() else None
+def _resolve_word_id_direct(conn, session_zid, word_id):
+    row = conn.execute(
+        "SELECT id, lemma FROM words WHERE session_zid=? AND id=?",
+        (session_zid, int(word_id)),
+    ).fetchone()
+    if row is None:
+        raise StructuredError(ErrorCode.NOT_FOUND, f"Word id {word_id} not found for session {session_zid}")
+    return int(row["id"])
+
+
+def _single_edit_match_id(match, norm_lemma, sentence_idx, token_order):
+    if norm_lemma and not SqliteStorageAdapter._lemma_matches(match, norm_lemma):
+        raise StructuredError(ErrorCode.NOT_FOUND, f"Occurrence lemma mismatch for sentence {sentence_idx}, token {token_order}")
+    return int(match["id"])
+
+
+def _narrow_edit_matches(matches, sentence_idx, token_order, norm_lemma):
     if len(matches) == 1:
-        if norm_lemma and str(matches[0]["lemma"] or "").strip().lower() != norm_lemma:
-            raise StructuredError(ErrorCode.NOT_FOUND, f"Occurrence lemma mismatch for sentence {sentence_idx}, token {token_order}")
-        return int(matches[0]["id"])
+        return _single_edit_match_id(matches[0], norm_lemma, sentence_idx, token_order)
     if norm_lemma:
-        narrowed = [m for m in matches if str(m["lemma"] or "").strip().lower() == norm_lemma]
+        narrowed = [m for m in matches if SqliteStorageAdapter._lemma_matches(m, norm_lemma)]
         if len(narrowed) == 1:
             return int(narrowed[0]["id"])
     raise StructuredError(
@@ -21027,16 +21086,35 @@ def _resolve_edit_word_id(conn, session_zid, sentence_idx, token_order, *, word_
     )
 
 
-def _narrow_tsv_edit_matches(matching_indices, data_rows, headers, role_fields, target_lemma):
-    if len(matching_indices) <= 1 or not target_lemma:
-        return matching_indices
+def _resolve_edit_word_id(conn, session_zid, sentence_idx, token_order, *, word_id=None, target_lemma=None):
+    if word_id is not None:
+        return _resolve_word_id_direct(conn, session_zid, word_id)
+    matches = conn.execute(
+        "SELECT id, lemma FROM words WHERE session_zid=? AND sentence_index=? AND token_order=? ORDER BY id ASC",
+        (session_zid, sentence_idx, token_order),
+    ).fetchall()
+    if not matches:
+        raise StructuredError(ErrorCode.NOT_FOUND, f"Expected one occurrence for sentence {sentence_idx}, token {token_order}; found 0")
+    norm_lemma = SqliteStorageAdapter._normalize_target_lemma(target_lemma)
+    return _narrow_edit_matches(matches, sentence_idx, token_order, norm_lemma)
+
+
+def _tsv_lemma_col_idx(headers, role_fields):
     lemma_col = role_fields.get('lemma', 'WordSource')
-    if lemma_col not in headers:
-        lemma_col = 'WordSource' if 'WordSource' in headers else None
-    if not lemma_col:
+    if lemma_col in headers:
+        return headers.index(lemma_col)
+    if 'WordSource' in headers:
+        return headers.index('WordSource')
+    return -1
+
+
+def _narrow_tsv_edit_matches(matching_indices, data_rows, headers, role_fields, target_lemma):
+    norm_lemma = SqliteStorageAdapter._normalize_target_lemma(target_lemma)
+    if len(matching_indices) <= 1 or not norm_lemma:
         return matching_indices
-    col_idx = headers.index(lemma_col)
-    norm_lemma = str(target_lemma).strip().lower()
+    col_idx = _tsv_lemma_col_idx(headers, role_fields)
+    if col_idx < 0:
+        return matching_indices
     return [
         idx_r for idx_r in matching_indices
         if len(data_rows[idx_r]) > col_idx and str(data_rows[idx_r][col_idx]).strip().lower() == norm_lemma

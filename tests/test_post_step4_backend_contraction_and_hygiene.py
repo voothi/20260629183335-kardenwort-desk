@@ -404,6 +404,18 @@ def test_db_batch_update_words_contraction_disambiguation_and_ambiguity_guard(tm
         assert exc.value.error_code == "AMBIGUOUS_OCCURRENCE"
         assert adapter.db.get_words_by_session(zid) == snapshot_before
 
+    # Cross-session word_id must never leak into another session
+    other_zid = "20261204200021"
+    _, other_by_lemma = _seed_beim_session(adapter, zid=other_zid)
+    assert (
+        adapter.db.batch_update_words(
+            zid,
+            [{"word_id": other_by_lemma["der"]["id"], "updates": {"word_destination": "LEAK"}}],
+        )
+        == 0
+    )
+    assert {w["lemma"]: w["word_destination"] for w in adapter.db.get_words_by_session(other_zid)}["der"] == "этот"
+
 
 # ---------------------------------------------------------------------------
 # 2. SqliteStorageAdapter update_word, update_word_selection, persist_word_deletion
@@ -466,6 +478,21 @@ def test_sqlite_adapter_update_selection_delete_contraction_disambiguation(tmp_p
     restored = {w["lemma"]: w for w in adapter.db.get_words_by_session(zid)}
     assert set(restored) == {"bei", "der", "Haus"}
 
+    # Overview selection with mismatched target_lemma must return False instead of falling back to an unrelated row
+    assert (
+        adapter.update_word_selection(
+            zid,
+            0,
+            0,
+            True,
+            overview=True,
+            target_sentence_idx=1,
+            target_lemma="nonexistent",
+        )
+        is False
+    )
+    assert adapter.get_overview_selection_coords(zid) == set()
+
 
 # ---------------------------------------------------------------------------
 # 3. core_edit_save & SaveReceipt constituent isolation
@@ -507,6 +534,13 @@ def test_core_edit_save_contraction_inline_edit_selection_delete_and_receipt(tmp
         )
     assert exc_ambig.value.error_code == ErrorCode.INVALID_STATE
     assert adapter.db.get_words_by_session(zid) == before_ambig
+
+    # Direct save_inline_word without word_id/target_lemma on shared contraction must fail fast
+    restored_bundle = adapter.restore_session(zid)
+    with adapter.db.get_connection(zid=zid) as conn:
+        with pytest.raises(StructuredError) as exc_direct_inline:
+            desk.save_inline_word(adapter, zid, 1, 0, "WordDestination", "BAD", restored_bundle, cfg, zid, conn)
+        assert exc_direct_inline.value.error_code == ErrorCode.INVALID_STATE
 
     # Disambiguated selection delta
     res_sel = desk.core_edit_save(
