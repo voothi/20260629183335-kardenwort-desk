@@ -5288,6 +5288,83 @@ def _parse_strict_bool(value: Any, field_name: str) -> bool:
     return value
 
 
+def _optional_target_lemma(raw_lemma: Any) -> Optional[str]:
+    if raw_lemma is None:
+        return None
+    if not isinstance(raw_lemma, str) or not raw_lemma.strip():
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            "Field 'occurrence_targets.target_lemma' must be a non-empty string",
+        )
+    return raw_lemma.strip()
+
+
+def _parse_tag_occurrence_target(entry: Any) -> Dict[str, Any]:
+    if not isinstance(entry, dict):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Each occurrence target must be a JSON object")
+    if entry.get("sentence_idx") is None or entry.get("token_order") is None:
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            "Each occurrence target requires 'sentence_idx' and 'token_order'",
+        )
+    target: Dict[str, Any] = {
+        "sentence_idx": _parse_strict_int(entry["sentence_idx"], "occurrence_targets.sentence_idx", min_value=1),
+        "token_order": _parse_strict_int(entry["token_order"], "occurrence_targets.token_order", min_value=0),
+    }
+    lemma = _optional_target_lemma(entry.get("target_lemma"))
+    if lemma is not None:
+        target["target_lemma"] = lemma
+    return target
+
+
+def _parse_tag_occurrence_targets(raw_targets: Any) -> Optional[List[Dict[str, Any]]]:
+    if raw_targets is None:
+        return None
+    if not isinstance(raw_targets, list) or not raw_targets:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'occurrence_targets' must be a non-empty list")
+    targets: List[Dict[str, Any]] = []
+    seen = set()
+    for entry in raw_targets:
+        target = _parse_tag_occurrence_target(entry)
+        key = (target["sentence_idx"], target["token_order"], target.get("target_lemma", ""))
+        if key not in seen:
+            seen.add(key)
+            targets.append(target)
+    return targets
+
+
+def _build_tag_deltas(
+    row_id_val: int,
+    token_order_val: int,
+    sentence_idx_val: int,
+    selected_col: str,
+    tag_status: bool,
+    occurrence_targets: Optional[List[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    value_str = "1" if tag_status else ""
+    if occurrence_targets is None:
+        return [{
+            "row_id": row_id_val,
+            "token_order": token_order_val,
+            "sentence_idx": sentence_idx_val,
+            "column": selected_col,
+            "value": value_str,
+        }]
+    deltas: List[Dict[str, Any]] = []
+    for target in occurrence_targets:
+        delta: Dict[str, Any] = {
+            "row_id": row_id_val,
+            "token_order": target["token_order"],
+            "sentence_idx": target["sentence_idx"],
+            "column": selected_col,
+            "value": value_str,
+        }
+        if "target_lemma" in target:
+            delta["target_lemma"] = target["target_lemma"]
+        deltas.append(delta)
+    return deltas
+
+
 def _sync_request_language(req_cfg, shared_cfg, lang_res):
     if req_cfg is None or req_cfg is shared_cfg:
         return
@@ -7524,6 +7601,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 if "token_order" in body and body["token_order"] is not None
                 else row_id_val
             )
+            occurrence_targets = _parse_tag_occurrence_targets(body.get("occurrence_targets"))
             session_zid_val = str(body["session_zid"]).strip()
             cfg = operation_configuration(self.server.config)
             mapping_file = self.server.resolved_paths.get('anki_mapping_file') if self.server.resolved_paths else None
@@ -7532,6 +7610,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
             if "sentence_idx" in body and body["sentence_idx"] is not None:
                 sentence_idx_val = _parse_strict_int(body["sentence_idx"], "sentence_idx", min_value=1)
+            elif occurrence_targets is not None:
+                sentence_idx_val = occurrence_targets[0]["sentence_idx"]
             else:
                 adapter_ro = getattr(self.server.arbiter, 'storage_adapter', None) or get_storage_adapter(
                     cfg, self.server.resolved_paths, read_only=True
@@ -7549,13 +7629,14 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 sentence_idx_val = next(iter(distinct_sentences), 1)
 
             req_zid = generate_server_zid(self.server)
-            deltas = [{
-                "row_id": row_id_val,
-                "token_order": token_order_val,
-                "sentence_idx": sentence_idx_val,
-                "column": selected_col,
-                "value": "1" if tag_status else "",
-            }]
+            deltas = _build_tag_deltas(
+                row_id_val,
+                token_order_val,
+                sentence_idx_val,
+                selected_col,
+                tag_status,
+                occurrence_targets,
+            )
             res = self.server.arbiter.save_session(
                 session_zid=session_zid_val,
                 deltas=deltas,

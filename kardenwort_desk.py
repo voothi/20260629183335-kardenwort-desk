@@ -16023,10 +16023,11 @@ def render_section(token, ctx):
 
             targets = ctx.get('occurrence_targets', {}).get(id(row), [])
             targets_attr = html.escape(json.dumps(targets, separators=(',', ':')), quote=True)
-            html_output += f'<tr data-row-id="{row_id}" data-token-order="{token_order_val}" data-sentence-idx="{sent_idx_val}" data-occurrence-targets="{targets_attr}"{all_ids_attr}{occ_attr}{row_cls}>'
+            selected_attr = ' data-selected="1"' if is_checked_bool else ' data-selected="0"'
+            html_output += f'<tr data-row-id="{row_id}" data-token-order="{token_order_val}" data-sentence-idx="{sent_idx_val}" data-occurrence-targets="{targets_attr}"{all_ids_attr}{occ_attr}{selected_attr}{row_cls}>'
             if server_enabled:
-                is_checked = "checked" if is_checked_bool else ""
-                html_output += f'<td class="kw-tag-control"><input type="checkbox" class="kw-tag-checkbox" data-row-id="{row_id}" data-token-order="{token_order_val}" data-sentence-idx="{sent_idx_val}"{all_ids_attr}{occ_attr} {is_checked} onchange="kwToggleTag(this, {row_id})"></td>'
+                checked_attr = " checked" if is_checked_bool else ""
+                html_output += f'<td class="kw-tag-control"><input type="checkbox" class="kw-tag-checkbox" data-row-id="{row_id}" data-token-order="{token_order_val}" data-sentence-idx="{sent_idx_val}" data-occurrence-targets="{targets_attr}"{all_ids_attr}{occ_attr}{checked_attr}></td>'
             for t in valid_tokens:
                 idx = col_indices[t]
                 field_attr = html.escape(COLUMN_TOKEN_MAP[t], quote=True)
@@ -16112,7 +16113,7 @@ def render_section(token, ctx):
         html_output += '</tbody></table></div>\n'
 
         if server_enabled:
-            html_output += '<div class="kw-actions-bar"><button id="kw-export-btn" class="kw-export-btn" onclick="kwExportSelected()">Export to Anki</button><span id="kw-interactive-status" class="kw-interactive-status"></span></div>\n'
+            html_output += '<div class="kw-actions-bar"><button type="button" class="kw-export-btn">Export to Anki</button><span class="kw-interactive-status" role="status" aria-live="polite"></span></div>\n'
         html_output += '</div>\n'
 
     return html_output
@@ -16718,35 +16719,124 @@ def _attach_sqlite_manifest_token_order(headers, data_rows, session_zid, config,
     return headers, data_rows
 
 
+def _next_dict_article_id() -> str:
+    import uuid
+    return f"kw-article-{uuid.uuid4().hex[:12]}"
+
+
+def _coalesce_lookup_text(*values, default: str = "") -> str:
+    for val in values:
+        text_val = str(val).strip() if val is not None else ""
+        if text_val:
+            return text_val
+    return default
+
+
+def _resolve_lookup_role_fields(resolved_paths, headers):
+    if resolved_paths and 'anki_mapping_file' in resolved_paths:
+        mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
+        return get_role_fields(mapping, headers)
+    return {}
+
+
+def _resolve_lookup_server_url(gd: dict) -> str:
+    server_host = _coalesce_lookup_text(gd.get('server_host'), default='127.0.0.1')
+    raw_port = gd.get('server_port')
+    server_port = 18335 if raw_port is None else raw_port
+    return f"http://{server_host}:{server_port}"
+
+
+def _resolve_lookup_server_settings(goldendict, server_enabled, api_token, session_zid, zid) -> dict:
+    gd = goldendict if isinstance(goldendict, dict) else {}
+    raw_enabled = gd.get('server_enabled', False) if server_enabled is None else server_enabled
+    resolved_session_zid = _coalesce_lookup_text(session_zid, zid)
+    is_interactive = bool(raw_enabled) and bool(resolved_session_zid)
+    effective_api_token = str(api_token) if (is_interactive and api_token is not None) else ""
+    return {
+        "is_interactive": is_interactive,
+        "session_zid": resolved_session_zid,
+        "api_token": effective_api_token,
+        "server_url": _resolve_lookup_server_url(gd),
+    }
+
+
+def _build_dict_article_config(srv: dict, language, fingerprint, role_fields):
+    if not srv["is_interactive"]:
+        return "", None
+    article_id = _next_dict_article_id()
+    return article_id, {
+        "article_id": article_id,
+        "server_url": srv["server_url"],
+        "session_zid": srv["session_zid"],
+        "api_token": srv["api_token"],
+        "language": "" if language is None else str(language),
+        "fingerprint": "" if fingerprint is None else str(fingerprint),
+        "role_fields": dict(role_fields) if role_fields else {},
+    }
+
+
+def _build_dict_article_document(
+    sections_html: str,
+    *,
+    safe_theme: str,
+    disable_css: bool,
+    is_interactive: bool,
+    article_id: str,
+    article_config: Optional[dict],
+    web_dir=None,
+) -> str:
+    resolved_web_dir = Path(web_dir) if web_dir is not None else Path(__file__).resolve().parent / "web"
+    style_block = ""
+    if not disable_css:
+        article_css = read_required_asset(resolved_web_dir / "dict" / "article.css")
+        style_block = f'\n    <style class="kw-dict-article-style">\n{article_css}\n    </style>'
+
+    container_attrs = f'class="kw-lookup-container kw-theme-{safe_theme}" data-kw-theme="{safe_theme}"'
+    config_island = ""
+    script_block = ""
+    if is_interactive:
+        safe_id = html.escape(article_id, quote=True)
+        container_attrs += f' data-kw-article-id="{safe_id}"'
+        config_json = serialize_json_island(article_config or {})
+        config_island = f'<script type="application/json" class="kw-article-config">\n{config_json}\n</script>\n'
+        article_js = read_required_asset(resolved_web_dir / "dict" / "article.js")
+        script_block = f'\n<script class="kw-article-script">\n{article_js}\n</script>'
+
+    return (
+        "<!DOCTYPE html>\n"
+        "<html>\n"
+        "<head>\n"
+        '    <meta charset="utf-8">\n'
+        "    <title>Kardenwort Lookup</title>"
+        f"{style_block}\n"
+        "</head>\n"
+        f'<body class="theme-{safe_theme}">\n'
+        f"<div {container_attrs}>\n"
+        f"{sections_html}"
+        f"{config_island}"
+        f"</div>{script_block}\n"
+        "</body>\n"
+        "</html>"
+    )
+
+
 def _render_lookup_html_impl(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation, session_zid=None, api_token="", server_enabled=None, fingerprint=""):
     """@deprecated Internal GoldenDict HTML lookup renderer implementation (frozen / maintenance-only)."""
-    sections = goldendict.get('sections', ['translation', 'lemmas']) if isinstance(goldendict, dict) else ['translation', 'lemmas']
-    column_tokens = goldendict.get('lemma_columns', ['inflected', 'lemma', 'translation']) if isinstance(goldendict, dict) else ['inflected', 'lemma', 'translation']
-
+    gd = goldendict if isinstance(goldendict, dict) else {}
+    sections = gd.get('sections', ['translation', 'lemmas'])
+    column_tokens = gd.get('lemma_columns', ['inflected', 'lemma', 'translation'])
     headings = {
-        'source': goldendict.get('heading_source', ''),
-        'translation': goldendict.get('heading_translation', ''),
-        'lemmas': goldendict.get('heading_lemmas', '')
+        'source': gd.get('heading_source', ''),
+        'translation': gd.get('heading_translation', ''),
+        'lemmas': gd.get('heading_lemmas', ''),
     }
 
     headers, data_rows = _attach_sqlite_manifest_token_order(headers, data_rows, session_zid, config, resolved_paths)
-
-    role_fields = {}
-    if resolved_paths and 'anki_mapping_file' in resolved_paths:
-        mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
-        role_fields = get_role_fields(mapping, headers)
-
+    role_fields = _resolve_lookup_role_fields(resolved_paths, headers)
     occurrence_targets = lookup_occurrence_targets(headers, data_rows, role_fields)
     data_rows = sort_rows_by_frequency(data_rows, headers, language, config, resolved_paths, role_fields=role_fields)
 
-    if server_enabled is None:
-        effective_server_enabled = bool(isinstance(goldendict, dict) and goldendict.get('server_enabled', False))
-    else:
-        effective_server_enabled = bool(server_enabled)
-    effective_api_token = str(api_token or "")
-    if not effective_server_enabled:
-        effective_api_token = ""
-
+    srv = _resolve_lookup_server_settings(gd, server_enabled, api_token, session_zid, zid)
     ctx = {
         'text': text,
         'sentence_translation': sentence_translation,
@@ -16754,341 +16844,24 @@ def _render_lookup_html_impl(text, language, target_lang, config, resolved_paths
         'data_rows': data_rows,
         'language': language,
         'target_lang': target_lang,
-        'run_intellifiller': goldendict.get('run_intellifiller', False) if isinstance(goldendict, dict) else False,
+        'run_intellifiller': gd.get('run_intellifiller', False),
         'column_tokens': column_tokens,
         'headings': headings,
         'role_fields': role_fields,
-        'server_enabled': effective_server_enabled,
-        'session_zid': session_zid,
-        'api_token': effective_api_token,
-        'fingerprint': fingerprint,
+        'server_enabled': srv["is_interactive"],
         'occurrence_targets': occurrence_targets,
     }
-
-    html_output = '<div class="kw-lookup-container">\n'
-    for sec in sections:
-        html_output += render_section(sec, ctx)
-    html_output += '</div>\n'
-
-    server_host = goldendict.get('server_host', '127.0.0.1') if isinstance(goldendict, dict) else '127.0.0.1'
-    server_port = goldendict.get('server_port', 18335) if isinstance(goldendict, dict) else 18335
-    server_url = f"http://{server_host}:{server_port}"
-
-    has_grouped_col = lookup_column(headers, ('all_row_ids', 'data-all-row-ids', 'all_ids')) >= 0
-    row_occurrence_targets = (
-        [occurrence_targets.get(id(row), []) for row in data_rows]
-        if has_grouped_col and data_rows and all(occurrence_targets.get(id(row)) for row in data_rows)
-        else None
+    sections_html = "".join(render_section(sec, ctx) for sec in sections)
+    article_id, article_config = _build_dict_article_config(srv, language, fingerprint, role_fields)
+    safe_theme = _sanitize_shell_theme(gd.get('theme', 'compact'), default="compact")
+    return _build_dict_article_document(
+        sections_html,
+        safe_theme=safe_theme,
+        disable_css=bool(gd.get('disable_css', False)),
+        is_interactive=srv["is_interactive"],
+        article_id=article_id,
+        article_config=article_config,
     )
-
-    session_payload = {
-        "zid": str(zid or session_zid or ""),
-        "session_zid": str(session_zid or zid or ""),
-        "is_lookup": True,
-        "language": str(language or ""),
-        "target_lang": str(target_lang or ""),
-        "source_text": str(text or ""),
-        "sentence_translation": str(sentence_translation or ""),
-        "headers": headers,
-        "data_rows": data_rows,
-        "role_fields": dict(role_fields or {}),
-        "server_enabled": bool(effective_server_enabled),
-        "api_token": str(effective_api_token or ""),
-        "fingerprint": str(fingerprint or ""),
-        "server_url": server_url,
-    }
-    if row_occurrence_targets is not None:
-        session_payload["row_occurrence_targets"] = row_occurrence_targets
-    session_json = serialize_json_island(session_payload)
-
-    web_dir = Path(__file__).resolve().parent / "web"
-    theme = goldendict.get('theme', 'compact') if isinstance(goldendict, dict) else 'compact'
-
-    read_required_asset(web_dir / "js" / "app.js")
-    raw_template = get_web_index_html()
-    base_html = raw_template
-
-    # Inject theme class into <body>
-    safe_theme = _sanitize_shell_theme(theme, default="compact")
-    base_html = base_html.replace('<body>', f'<body class="theme-{safe_theme}">')
-
-    # Replace title
-    base_html = re.sub(r'<title>.*?</title>', '<title>Kardenwort Lookup</title>', base_html)
-
-    # Inject session JSON into #session-data
-    base_html = re.sub(
-        r'<script id="session-data" type="application/json">.*?</script>',
-        lambda _: f'<script id="session-data" type="application/json">\n{session_json}\n</script>',
-        base_html,
-        flags=re.DOTALL
-    )
-
-    # Inject bootstrap payload into #kardenwort-bootstrap
-    lookup_ui_config = dict(goldendict) if isinstance(goldendict, dict) else {}
-    lookup_ui_config.pop("server_api_key", None)
-    resolved_split_gap = _resolve_split_gap_limit(
-        config,
-        fallback_dict=goldendict if isinstance(goldendict, dict) else None,
-    )
-    lookup_ui_config["split_gap_limit"] = resolved_split_gap
-    lookup_ui_config["grammar"] = get_grammar_payload()
-    lookup_ui_config["has_highlight_col"] = role_fields.get('selected') in headers
-    lookup_ui_config.setdefault("pos_display_order", POS_DISPLAY_ORDER)
-    lookup_ui_config["lemma_col_name"] = role_fields.get("lemma", "WordSource")
-    lookup_ui_config["inflected_col_name"] = role_fields.get("inflected", "WordSourceInflectedForm")
-    lookup_ui_config["trans_col_name"] = role_fields.get("word_translation", "WordDestination")
-    lookup_ui_config["ipa_col_name"] = role_fields.get("ipa", "WordSourceIPA")
-    lookup_ui_config["morph_col_name"] = role_fields.get("morphology", "WordSourceMorphologyAI")
-    lookup_ui_config["pos_col_name"] = role_fields.get("pos", "WordSourcePOS")
-    lookup_ui_config["gender_col_name"] = role_fields.get("gender", "WordSourceGender")
-    lookup_ui_config["sentence_index_col_name"] = role_fields.get("sentence_index", "SentenceSourceIndex")
-    lookup_ui_config["role_fields"] = dict(role_fields or {})
-    lookup_ui_cfg_json = serialize_json_island(lookup_ui_config)
-    base_html = re.sub(
-        r'<script id="ui-config" type="application/json">.*?</script>',
-        lambda _: f'<script id="ui-config" type="application/json">\n{lookup_ui_cfg_json}\n</script>',
-        base_html,
-        flags=re.DOTALL
-    )
-    base_html = re.sub(
-        r'<script id="config-script">.*?</script>',
-        lambda _: f'<script id="config-script">\n    window.__CONFIG__ = {lookup_ui_cfg_json};\n    </script>',
-        base_html,
-        flags=re.DOTALL
-    )
-    lookup_bootstrap = {
-        "ui_config": lookup_ui_config,
-        "split_gap_limit": resolved_split_gap,
-        "session_data": session_payload,
-        "sentence_cards": [],
-        "delivery_mode": "container",
-        "is_lookup": True,
-        "zid": session_payload["zid"],
-        "session_zid": session_payload["session_zid"],
-        "language": session_payload["language"],
-        "target_language": session_payload["target_lang"],
-        "data_rows": session_payload["data_rows"],
-        "headers": session_payload["headers"],
-        "role_fields": session_payload["role_fields"],
-        "source_text": session_payload["source_text"],
-        "sentence_translation": session_payload["sentence_translation"],
-        "server_enabled": session_payload["server_enabled"],
-        "api_token": session_payload["api_token"],
-        "server_url": session_payload["server_url"],
-        "fingerprint": session_payload["fingerprint"],
-    }
-    lookup_bootstrap_json = serialize_json_island(lookup_bootstrap)
-    base_html = re.sub(
-        r'<script id="kardenwort-bootstrap" type="application/json">.*?</script>',
-        lambda _: f'<script id="kardenwort-bootstrap" type="application/json">\n{lookup_bootstrap_json}\n</script>',
-        base_html,
-        flags=re.DOTALL
-    )
-    if '<!-- KARDENWORT_BOOTSTRAP -->' in base_html:
-        base_html = base_html.replace('<!-- KARDENWORT_BOOTSTRAP -->', '')
-
-    s_zid = _sanitize_raw_island_token(session_zid or zid or "", r'[A-Za-z0-9_-]{1,64}', "")
-    base_html = re.sub(
-        r'<script id="session-zid" type="text/plain">.*?</script>',
-        lambda _: f'<script id="session-zid" type="text/plain">{s_zid}</script>',
-        base_html,
-        flags=re.DOTALL
-    )
-    s_lang = _sanitize_raw_island_token(language or "", r'[A-Za-z0-9_-]{1,32}', "")
-    base_html = re.sub(
-        r'<script id="session-lang" type="text/plain">.*?</script>',
-        lambda _: f'<script id="session-lang" type="text/plain">{s_lang}</script>',
-        base_html,
-        flags=re.DOTALL
-    )
-    t_lang = _sanitize_raw_island_token(target_lang or "", r'[A-Za-z0-9_-]{1,32}', "")
-    base_html = re.sub(
-        r'<script id="session-target-lang" type="text/plain">.*?</script>',
-        lambda _: f'<script id="session-target-lang" type="text/plain">{t_lang}</script>',
-        base_html,
-        flags=re.DOTALL
-    )
-
-    # Check if slot markers exist in base_html (modular shell)
-    if '<!-- SECTION_SOURCE_START -->' in base_html:
-        # 1. Configurable Zoom (Task 2.9, R50)
-        zoom_val = None
-        if isinstance(goldendict, dict):
-            zoom_val = goldendict.get('defaultzoom') or goldendict.get('default_zoom') or goldendict.get('zoom')
-        if not zoom_val and config:
-            if config.has_section('settings'):
-                zoom_val = config.get('settings', 'defaultzoom', fallback=None) or config.get('settings', 'default_zoom', fallback=None)
-            if not zoom_val and config.has_section('rendering'):
-                zoom_val = config.get('rendering', 'default_zoom', fallback=None)
-        if not zoom_val:
-            zoom_val = "100"
-        zoom_str = str(zoom_val).strip()
-        zoom_num = re.sub(r'[^\d.]', '', zoom_str)
-        try:
-            zoom_float = float(zoom_num) if zoom_num else 100.0
-        except ValueError:
-            zoom_float = 100.0
-        if zoom_float <= 0:
-            zoom_float = 100.0
-        factor = zoom_float / 100.0
-        zoom_style = f"zoom: {zoom_float:g}%; max-width: calc(100% / {factor:.4g}); width: calc(100% / {factor:.4g});"
-        base_html = base_html.replace(
-            '<div class="kw-lookup-container">',
-            f'<div class="kw-lookup-container" style="{zoom_style}">'
-        )
-
-        # 2. Language Badge
-        if language and target_lang:
-            base_html = base_html.replace(
-                '<span id="lang-badge" class="session-badge">de &rarr; ru</span>',
-                f'<span id="lang-badge" class="session-badge">{html.escape(language)} &rarr; {html.escape(target_lang)}</span>'
-            )
-
-        # 3. Source Section Slot (Task 2.7, 2.8, R33, R44)
-        if 'source' not in sections:
-            base_html = re.sub(r'<!-- SECTION_SOURCE_START -->.*?<!-- SECTION_SOURCE_END -->\s*', '', base_html, flags=re.DOTALL)
-        else:
-            h_source = headings.get('source', '')
-            if h_source == '__default__':
-                h_source = "Source Text"
-            if h_source:
-                if '<h3>Source Text</h3>' in base_html:
-                    base_html = re.sub(r'<h3>Source Text</h3>', f'<h3>{html.escape(h_source)}</h3>', base_html)
-                else:
-                    base_html = base_html.replace(
-                        '<div class="source-text"',
-                        f'<h3>{html.escape(h_source)}</h3>\n            <div class="source-text"'
-                    )
-            else:
-                base_html = re.sub(r'<h3>Source Text</h3>\s*', '', base_html)
-            normalized_text = normalize_blank_lines(ctx["text"])
-            safe_text = html.escape(normalized_text.replace('\r', ''))
-            base_html = base_html.replace('<!-- SOURCE_TEXT -->', safe_text)
-
-        # 4. Translation Section Slot (Task 2.7, 2.8, R33, R44)
-        if 'translation' not in sections:
-            base_html = re.sub(r'<!-- SECTION_TRANSLATION_START -->.*?<!-- SECTION_TRANSLATION_END -->\s*', '', base_html, flags=re.DOTALL)
-        else:
-            h_trans = headings.get('translation', '')
-            if h_trans == '__default__':
-                h_trans = "Translation"
-            if h_trans:
-                if '<h3>Translation</h3>' in base_html:
-                    base_html = re.sub(r'<h3>Translation</h3>', f'<h3>{html.escape(h_trans)}</h3>', base_html)
-                else:
-                    base_html = base_html.replace(
-                        '<div class="translation-text"',
-                        f'<h3>{html.escape(h_trans)}</h3>\n            <div class="translation-text"'
-                    )
-            else:
-                base_html = re.sub(r'<h3>Translation</h3>\s*', '', base_html)
-            normalized_trans = normalize_blank_lines(ctx.get("sentence_translation", ""))
-            safe_trans = html.escape(normalized_trans.replace('\r', ''))
-            base_html = base_html.replace('<!-- TRANSLATION_TEXT -->', safe_trans)
-
-        # 5. Lemmas Section Slot (Task 2.7, 3.8, R33, R24)
-        if 'lemmas' not in sections:
-            base_html = re.sub(r'<!-- SECTION_LEMMAS_START -->.*?<!-- SECTION_LEMMAS_END -->\s*', '', base_html, flags=re.DOTALL)
-        else:
-            h_lemmas = headings.get('lemmas', '')
-            if h_lemmas == '__default__':
-                h_lemmas = "Lemmas"
-            if h_lemmas:
-                if '<h3>Lemmas</h3>' in base_html:
-                    base_html = re.sub(r'<h3>Lemmas</h3>', f'<h3>{html.escape(h_lemmas)}</h3>', base_html)
-                else:
-                    base_html = base_html.replace(
-                        '<table id="lemma-table"',
-                        f'<h3>{html.escape(h_lemmas)}</h3>\n            <table id="lemma-table"'
-                    )
-            else:
-                base_html = re.sub(r'<h3>Lemmas</h3>\s*', '', base_html)
-
-            ctx_scroll = dict(ctx)
-            ctx_scroll['scrollable_cells'] = True
-            lemmas_sec_html = render_section('lemmas', ctx_scroll)
-            thead_m = re.search(r'<thead>(.*?)</thead>', lemmas_sec_html, re.DOTALL)
-            tbody_m = re.search(r'<tbody>(.*?)</tbody>', lemmas_sec_html, re.DOTALL)
-            if thead_m:
-                base_html = re.sub(r'<thead>.*?</thead>', f'<thead>{thead_m.group(1)}</thead>', base_html, flags=re.DOTALL)
-            if tbody_m:
-                base_html = base_html.replace('<!-- TABLE_ROWS -->', tbody_m.group(1).strip())
-            else:
-                base_html = base_html.replace('<!-- TABLE_ROWS -->', '')
-        base_html = base_html.replace('<!-- WORKSPACE_TAB_BAR -->', '')
-    else:
-        # Inject rendered container
-        start_marker = '<div class="kw-lookup-container">'
-        end_marker = '<script id="session-data"'
-        start_idx = base_html.find(start_marker)
-        end_idx = base_html.find(end_marker)
-        if start_idx != -1 and end_idx != -1:
-            base_html = base_html[:start_idx] + html_output + "\n\n    " + base_html[end_idx:]
-
-    # Offline CSS embedding if not disabled (Task 3.9, R27)
-    is_css_disabled = isinstance(goldendict, dict) and bool(goldendict.get('disable_css', False))
-    if is_css_disabled:
-        base_html = re.sub(r'<link\b[^>]*\brel=["\']stylesheet["\'][^>]*>\s*', '', base_html, flags=re.IGNORECASE)
-    else:
-        combined_css = get_bundled_css(web_dir)
-        if combined_css:
-            # Strip external /css/ link tags to prevent 404 errors in offline/GoldenDict mode
-            base_html = re.sub(r'<link\b[^>]*\brel=["\']stylesheet["\'][^>]*>\s*', '', base_html, flags=re.IGNORECASE)
-            base_html = base_html.replace('</head>', f'<style id="modular-css">\n{combined_css}\n</style>\n</head>')
-        base_html = base_html.replace('</head>', theme_style(resolve_theme_colors(config, safe_theme), safe_theme) + '</head>')
-
-    # Strip external /favicon.ico to prevent 404s in standalone/GoldenDict mode
-    base_html = re.sub(r'<link\b[^>]*\bhref=["\'][^"\']*favicon\.ico["\'][^>]*>\s*', '', base_html, flags=re.IGNORECASE)
-
-    # Inlined modular component scripts and application runtime for standalone execution
-    for script_rel in (
-        "types.js",
-        "translation-validation.js",
-        "state/store.js",
-        "components/SourceViewer.js",
-        "components/TranslationView.js",
-        "components/LemmaTable.js",
-        "components/WorkspaceTabs.js",
-        "services/sse.js",
-        "features/preferences.js",
-        "features/sqlite-state.js",
-        "features/workspace-presentation.js",
-        "features/audio.js",
-        "features/reword.js",
-        "features/action-feedback.js",
-        "features/update.js",
-        "features/retext.js",
-        "features/export.js",
-        "pairing-highlight.js",
-        "app.js",
-    ):
-        p_script = web_dir / "js" / script_rel
-        s_code = read_required_asset(p_script)
-        tag_to_replace = f'<script src="/js/{script_rel}"></script>'
-        if tag_to_replace in base_html:
-            base_html = base_html.replace(tag_to_replace, f'<script>\n{s_code}\n</script>')
-        elif script_rel == "app.js":
-            base_html = base_html.replace('</body>', f'<script>\n{s_code}\n</script>\n</body>')
-
-    if not effective_server_enabled:
-        def _disable_lookup_btn(match):
-            tag = match.group(1)
-            if not re.search(r'\bdisabled\b', tag):
-                tag += ' disabled'
-            if re.search(r'\btitle="[^"]*"', tag):
-                tag = re.sub(r'\btitle="[^"]*"', 'title="Server interaction is disabled in this mode"', tag, count=1)
-            else:
-                tag += ' title="Server interaction is disabled in this mode"'
-            return tag + '>'
-
-        for btn_id in ('kw-btn-save', 'kw-btn-update', 'kw-btn-retext', 'kw-btn-reword', 'kw-btn-export'):
-            base_html = re.sub(
-                rf'(<button\b[^>]*id="{btn_id}"[^>]*)>',
-                _disable_lookup_btn,
-                base_html
-            )
-
-    return base_html
 
 def render_lookup_text(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation):
     import re

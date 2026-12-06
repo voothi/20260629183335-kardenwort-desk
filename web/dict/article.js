@@ -1,0 +1,568 @@
+/** Self-contained article-local interaction client for GoldenDict lookup articles. */
+(function () {
+    'use strict';
+
+    function parseNonNegInt(raw) {
+        var str = raw === null || raw === undefined ? '' : String(raw).trim();
+        if (!/^\d+$/.test(str)) {
+            return null;
+        }
+        return parseInt(str, 10);
+    }
+
+    function parsePosInt(raw) {
+        var n = parseNonNegInt(raw);
+        return n !== null && n >= 1 ? n : null;
+    }
+
+    function readAttr(checkbox, rowEl, name) {
+        var val = checkbox.getAttribute(name);
+        if (val !== null && val !== '') {
+            return val;
+        }
+        return rowEl ? rowEl.getAttribute(name) : null;
+    }
+
+    function optionalLemma(entry) {
+        if (typeof entry.target_lemma !== 'string') {
+            return '';
+        }
+        return entry.target_lemma.trim();
+    }
+
+    function parseSingleTarget(entry) {
+        if (!entry || typeof entry !== 'object') {
+            return null;
+        }
+        var sIdx = parsePosInt(entry.sentence_idx);
+        var tOrd = parseNonNegInt(entry.token_order);
+        if (sIdx === null || tOrd === null) {
+            return null;
+        }
+        var out = { sentence_idx: sIdx, token_order: tOrd };
+        var lemma = optionalLemma(entry);
+        if (lemma) {
+            out.target_lemma = lemma;
+        }
+        return out;
+    }
+
+    function validateTargetArray(parsed) {
+        var list = [];
+        for (var i = 0; i < parsed.length; i++) {
+            var target = parseSingleTarget(parsed[i]);
+            if (!target) {
+                return { ok: false, error: 'Invalid occurrence target coordinate' };
+            }
+            list.push(target);
+        }
+        return { ok: true, targets: list };
+    }
+
+    function parseOccurrenceTargets(checkbox, rowEl) {
+        var raw = readAttr(checkbox, rowEl, 'data-occurrence-targets');
+        if (!raw || raw.trim() === '') {
+            return { ok: true, targets: [] };
+        }
+        var parsed;
+        try {
+            parsed = JSON.parse(raw);
+        } catch (err) {
+            console.error('[kardenwort-dict] Malformed data-occurrence-targets JSON:', err);
+            return { ok: false, error: 'Malformed occurrence targets' };
+        }
+        if (!Array.isArray(parsed)) {
+            return { ok: false, error: 'Malformed occurrence targets' };
+        }
+        return validateTargetArray(parsed);
+    }
+
+    function applyTargetDefaults(payload, occTargets) {
+        if (occTargets.length === 0) {
+            return;
+        }
+        if (payload.token_order === undefined) {
+            payload.token_order = occTargets[0].token_order;
+        }
+        if (payload.sentence_idx === undefined) {
+            payload.sentence_idx = occTargets[0].sentence_idx;
+        }
+        payload.occurrence_targets = occTargets;
+    }
+
+    function buildTagPayload(state, checkbox, rowEl, newStatus) {
+        var rowId = parseNonNegInt(readAttr(checkbox, rowEl, 'data-row-id'));
+        if (rowId === null) {
+            return { error: 'Invalid row coordinate' };
+        }
+        var occ = parseOccurrenceTargets(checkbox, rowEl);
+        if (!occ.ok) {
+            return { error: occ.error };
+        }
+        var payload = {
+            session_zid: state.sessionZid,
+            language: state.language,
+            row_id: rowId,
+            status: Boolean(newStatus),
+            fingerprint: state.fingerprint
+        };
+        var tokenOrder = parseNonNegInt(readAttr(checkbox, rowEl, 'data-token-order'));
+        if (tokenOrder !== null) {
+            payload.token_order = tokenOrder;
+        }
+        var sentenceIdx = parsePosInt(readAttr(checkbox, rowEl, 'data-sentence-idx'));
+        if (sentenceIdx !== null) {
+            payload.sentence_idx = sentenceIdx;
+        }
+        applyTargetDefaults(payload, occ.targets);
+        return { payload: payload };
+    }
+
+    function setRowSelected(rowEl, selected) {
+        if (!rowEl) {
+            return;
+        }
+        if (selected) {
+            rowEl.classList.add('kw-row-selected');
+        } else {
+            rowEl.classList.remove('kw-row-selected');
+        }
+        rowEl.setAttribute('data-selected', selected ? '1' : '0');
+    }
+
+    function clearStatusTimer(state) {
+        if (state.statusTimer) {
+            clearTimeout(state.statusTimer);
+            state.statusTimer = null;
+        }
+    }
+
+    function scheduleStatusClear(root, state, autoClearMs) {
+        if (!autoClearMs) {
+            return;
+        }
+        state.statusTimer = setTimeout(function () {
+            setStatus(root, state, '', '', 0);
+        }, autoClearMs);
+    }
+
+    function setStatus(root, state, msg, kind, autoClearMs) {
+        var statusEl = root.querySelector('.kw-interactive-status');
+        if (!statusEl) {
+            return;
+        }
+        clearStatusTimer(state);
+        statusEl.textContent = msg || '';
+        statusEl.classList.remove('is-visible', 'is-success', 'is-error', 'is-pending');
+        if (msg) {
+            statusEl.classList.add('is-visible', 'is-' + (kind || 'success'));
+            scheduleStatusClear(root, state, autoClearMs);
+        }
+    }
+
+    function unwrapPayload(payload) {
+        if (!payload || typeof payload !== 'object') {
+            return {};
+        }
+        if (payload.data && typeof payload.data === 'object') {
+            return payload.data;
+        }
+        return payload;
+    }
+
+    function readJsonResponse(res) {
+        return res.text().then(function (txt) {
+            if (!txt) {
+                return {};
+            }
+            try {
+                return JSON.parse(txt);
+            } catch (err) {
+                console.error('[kardenwort-dict] Non-JSON server response:', err);
+                return { _nonJson: true, rawText: txt };
+            }
+        });
+    }
+
+    function extractErrorCode(payload, inner) {
+        if (payload && payload.error_code) {
+            return String(payload.error_code);
+        }
+        if (inner && inner.error_code) {
+            return String(inner.error_code);
+        }
+        return '';
+    }
+
+    function readStringMessage(obj) {
+        if (obj && typeof obj.message === 'string') {
+            return obj.message;
+        }
+        return '';
+    }
+
+    function extractErrorMessage(payload, inner) {
+        return readStringMessage(payload) || readStringMessage(inner);
+    }
+
+    function formatConflictMessage(code, msg) {
+        if (code === 'ROW_STALE') {
+            return 'Stale data (409 ROW_STALE) - refresh article';
+        }
+        if (code === 'ROW_BUSY') {
+            return 'Busy (409 ROW_BUSY) - try again';
+        }
+        return 'Conflict (409): ' + (msg || 'ROW_STALE');
+    }
+
+    function formatErrorResponse(res, payload, fallbackLabel) {
+        var inner = unwrapPayload(payload);
+        var code = extractErrorCode(payload, inner);
+        var msg = extractErrorMessage(payload, inner);
+        if (payload && payload._nonJson) {
+            return fallbackLabel + ' (HTTP ' + res.status + ')';
+        }
+        if (res.status === 403) {
+            return 'Unauthorized (403)';
+        }
+        if (res.status === 409) {
+            return formatConflictMessage(code, msg);
+        }
+        return msg || (fallbackLabel + ' (HTTP ' + res.status + ')');
+    }
+
+    function isFailureResponse(res, payload) {
+        var inner = unwrapPayload(payload);
+        if (!res.ok) {
+            return true;
+        }
+        if (payload && (payload._nonJson || payload.status === 'error')) {
+            return true;
+        }
+        return inner.ok === false;
+    }
+
+    function revertCheckboxIfCurrent(checkbox, rowEl, seq) {
+        if (checkbox._kwTagSeq !== seq) {
+            return;
+        }
+        var ack = Boolean(checkbox._kwAckChecked);
+        checkbox.checked = ack;
+        setRowSelected(rowEl, ack);
+    }
+
+    function failTagMutation(root, state, checkbox, rowEl, seq, errorMsg) {
+        state.lastTagError = errorMsg;
+        revertCheckboxIfCurrent(checkbox, rowEl, seq);
+        setStatus(root, state, errorMsg, 'error', 0);
+    }
+
+    function applyTagSuccess(root, state, checkbox, newStatus, payload) {
+        var inner = unwrapPayload(payload);
+        if (inner.fingerprint) {
+            state.fingerprint = String(inner.fingerprint);
+        }
+        checkbox._kwAckChecked = newStatus;
+        if (state.pendingTagCount <= 1) {
+            setStatus(root, state, 'Saved', 'success', 1500);
+        }
+    }
+
+    function postJson(state, path, payload) {
+        return fetch(state.serverUrl + path, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-API-Token': state.apiToken
+            },
+            body: JSON.stringify(payload)
+        });
+    }
+
+    function handleTagResponse(root, state, checkbox, rowEl, newStatus, seq, res) {
+        return readJsonResponse(res).then(function (payload) {
+            if (isFailureResponse(res, payload)) {
+                failTagMutation(root, state, checkbox, rowEl, seq, formatErrorResponse(res, payload, 'Error updating tag'));
+                return;
+            }
+            applyTagSuccess(root, state, checkbox, newStatus, payload);
+        });
+    }
+
+    function decrementPending(state) {
+        state.pendingTagCount = Math.max(0, state.pendingTagCount - 1);
+    }
+
+    function executeTagMutation(root, state, checkbox, rowEl, newStatus, seq) {
+        var built = buildTagPayload(state, checkbox, rowEl, newStatus);
+        if (built.error) {
+            failTagMutation(root, state, checkbox, rowEl, seq, built.error);
+            decrementPending(state);
+            return Promise.resolve();
+        }
+        return postJson(state, '/api/v1/tag', built.payload)
+            .then(function (res) {
+                return handleTagResponse(root, state, checkbox, rowEl, newStatus, seq, res);
+            })
+            .catch(function (err) {
+                console.error('[kardenwort-dict] Tag request failed:', err);
+                failTagMutation(root, state, checkbox, rowEl, seq, 'Offline (tag failed)');
+            })
+            .then(function () {
+                decrementPending(state);
+            });
+    }
+
+    function bindCheckbox(root, state, checkbox) {
+        checkbox._kwAckChecked = Boolean(checkbox.checked);
+        checkbox._kwTagSeq = 0;
+        checkbox.addEventListener('change', function () {
+            var newStatus = Boolean(checkbox.checked);
+            var rowEl = checkbox.closest ? checkbox.closest('tr') : null;
+            setRowSelected(rowEl, newStatus);
+            checkbox._kwTagSeq += 1;
+            var seq = checkbox._kwTagSeq;
+            state.pendingTagCount += 1;
+            state.lastTagError = null;
+            setStatus(root, state, 'Saving...', 'pending', 0);
+            state.tagQueue = state.tagQueue.then(function () {
+                return executeTagMutation(root, state, checkbox, rowEl, newStatus, seq);
+            });
+        });
+    }
+
+    function targetDedupKey(target) {
+        return target.sentence_idx + ':' + target.token_order + ':' + (target.target_lemma || '');
+    }
+
+    function appendUniqueTarget(acc, sessionZid, target) {
+        var item = {
+            sentence_idx: target.sentence_idx,
+            token_order: target.token_order,
+            session_zid: sessionZid
+        };
+        if (target.target_lemma) {
+            item.target_lemma = target.target_lemma;
+        }
+        var key = targetDedupKey(item);
+        if (!acc.seen[key]) {
+            acc.seen[key] = true;
+            acc.targetCoordinates.push(item);
+        }
+    }
+
+    function closestRow(checkbox) {
+        return checkbox.closest ? checkbox.closest('tr') : null;
+    }
+
+    function appendOccurrenceList(acc, sessionZid, targets) {
+        for (var i = 0; i < targets.length; i++) {
+            appendUniqueTarget(acc, sessionZid, targets[i]);
+        }
+    }
+
+    function collectCheckboxExportItem(cb, acc, sessionZid) {
+        var rowEl = closestRow(cb);
+        var occ = parseOccurrenceTargets(cb, rowEl);
+        if (!occ.ok) {
+            return occ.error;
+        }
+        var rowId = parseNonNegInt(readAttr(cb, rowEl, 'data-row-id'));
+        var tokenOrder = parseNonNegInt(readAttr(cb, rowEl, 'data-token-order'));
+        var sentenceIdx = parsePosInt(readAttr(cb, rowEl, 'data-sentence-idx'));
+        if (rowId !== null) {
+            acc.selectedRowIds.push(rowId);
+        }
+        if (tokenOrder !== null) {
+            acc.tokenOrders.push(tokenOrder);
+        }
+        if (occ.targets.length > 0) {
+            appendOccurrenceList(acc, sessionZid, occ.targets);
+            return '';
+        }
+        if (sentenceIdx !== null && tokenOrder !== null) {
+            appendUniqueTarget(acc, sessionZid, { sentence_idx: sentenceIdx, token_order: tokenOrder });
+        }
+        return '';
+    }
+
+    function collectExportTargets(root, sessionZid) {
+        var boxes = root.querySelectorAll('.kw-tag-checkbox');
+        var acc = { selectedRowIds: [], tokenOrders: [], targetCoordinates: [], seen: {} };
+        for (var i = 0; i < boxes.length; i++) {
+            if (!boxes[i].checked) {
+                continue;
+            }
+            var err = collectCheckboxExportItem(boxes[i], acc, sessionZid);
+            if (err) {
+                return { error: err };
+            }
+        }
+        return acc;
+    }
+
+    function buildExportPayload(state, collected) {
+        var payload = {
+            session_zid: state.sessionZid,
+            language: state.language,
+            selected_row_ids: collected.selectedRowIds,
+            fingerprint: state.fingerprint
+        };
+        if (collected.targetCoordinates.length > 0) {
+            payload.target_coordinates = collected.targetCoordinates;
+        } else if (collected.tokenOrders.length > 0) {
+            payload.token_orders = collected.tokenOrders;
+        }
+        return payload;
+    }
+
+    function finishExportButton(state, btn) {
+        state.exportInFlight = false;
+        if (btn) {
+            btn.disabled = false;
+        }
+    }
+
+    function handleExportResponse(root, state, res) {
+        return readJsonResponse(res).then(function (payload) {
+            var inner = unwrapPayload(payload);
+            if (isFailureResponse(res, payload)) {
+                var errMsg = formatErrorResponse(res, payload, 'Export failed');
+                setStatus(root, state, 'Export failed: ' + errMsg, 'error', 0);
+                return;
+            }
+            if (inner.status === 'skipped') {
+                setStatus(root, state, inner.message || 'Export skipped', 'error', 2500);
+                return;
+            }
+            if (typeof inner.exported_count === 'number') {
+                var suffix = inner.exported_count === 1 ? ' card' : ' cards';
+                setStatus(root, state, 'Exported ' + inner.exported_count + suffix, 'success', 2500);
+                return;
+            }
+            setStatus(root, state, 'Export started!', 'success', 2500);
+        });
+    }
+
+    function dispatchExport(root, state, btn) {
+        var collected = collectExportTargets(root, state.sessionZid);
+        if (collected.error) {
+            setStatus(root, state, collected.error, 'error', 0);
+            finishExportButton(state, btn);
+            return Promise.resolve();
+        }
+        setStatus(root, state, 'Exporting...', 'pending', 0);
+        return postJson(state, '/api/v1/export', buildExportPayload(state, collected))
+            .then(function (res) {
+                return handleExportResponse(root, state, res);
+            })
+            .catch(function (err) {
+                console.error('[kardenwort-dict] Export request failed:', err);
+                setStatus(root, state, 'Offline (export failed)', 'error', 0);
+            })
+            .then(function () {
+                finishExportButton(state, btn);
+            });
+    }
+
+    function bindExportButton(root, state) {
+        var btn = root.querySelector('.kw-export-btn');
+        if (!btn) {
+            return;
+        }
+        btn.addEventListener('click', function () {
+            if (state.exportInFlight) {
+                return;
+            }
+            state.exportInFlight = true;
+            btn.disabled = true;
+            var waitedForTags = state.pendingTagCount > 0;
+            setStatus(root, state, waitedForTags ? 'Saving selection...' : 'Exporting...', 'pending', 0);
+            state.tagQueue.then(function () {
+                if (waitedForTags && state.lastTagError) {
+                    setStatus(root, state, 'Export cancelled: ' + state.lastTagError, 'error', 0);
+                    finishExportButton(state, btn);
+                    return;
+                }
+                return dispatchExport(root, state, btn);
+            });
+        });
+    }
+
+    function readArticleConfig(root) {
+        var el = root.querySelector('script.kw-article-config[type="application/json"]');
+        if (!el) {
+            console.error('[kardenwort-dict] Missing script.kw-article-config');
+            return null;
+        }
+        try {
+            var cfg = JSON.parse(el.textContent || '');
+            if (!cfg || typeof cfg !== 'object') {
+                console.error('[kardenwort-dict] Article config must be a JSON object');
+                return null;
+            }
+            return cfg;
+        } catch (err) {
+            console.error('[kardenwort-dict] Malformed article config JSON:', err);
+            return null;
+        }
+    }
+
+    function safeRoleFields(cfg) {
+        if (cfg.role_fields && typeof cfg.role_fields === 'object') {
+            return cfg.role_fields;
+        }
+        return {};
+    }
+
+    function asConfigString(val) {
+        return val === null || val === undefined ? '' : String(val);
+    }
+
+    function createArticleState(articleId, cfg) {
+        return {
+            articleId: articleId,
+            serverUrl: asConfigString(cfg.server_url).replace(/\/+$/, ''),
+            sessionZid: asConfigString(cfg.session_zid),
+            apiToken: asConfigString(cfg.api_token),
+            language: asConfigString(cfg.language),
+            fingerprint: asConfigString(cfg.fingerprint),
+            roleFields: safeRoleFields(cfg),
+            tagQueue: Promise.resolve(),
+            pendingTagCount: 0,
+            lastTagError: null,
+            exportInFlight: false,
+            statusTimer: null
+        };
+    }
+
+    function bindArticleRoot(root) {
+        if (root.getAttribute('data-kw-article-bound') === '1') {
+            return;
+        }
+        root.setAttribute('data-kw-article-bound', '1');
+        var cfg = readArticleConfig(root);
+        if (!cfg) {
+            setStatus(root, { statusTimer: null }, 'Invalid article config', 'error', 0);
+            return;
+        }
+        var state = createArticleState(root.getAttribute('data-kw-article-id') || '', cfg);
+        var checkboxes = root.querySelectorAll('.kw-tag-checkbox');
+        for (var i = 0; i < checkboxes.length; i++) {
+            bindCheckbox(root, state, checkboxes[i]);
+        }
+        bindExportButton(root, state);
+    }
+
+    function initAllArticles() {
+        var roots = document.querySelectorAll('.kw-lookup-container[data-kw-article-id]');
+        for (var i = 0; i < roots.length; i++) {
+            bindArticleRoot(roots[i]);
+        }
+    }
+
+    initAllArticles();
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initAllArticles);
+    }
+})();
