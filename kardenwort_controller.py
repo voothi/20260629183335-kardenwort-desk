@@ -5538,9 +5538,39 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         host = (parsed.hostname or '').lower()
         return host == 'localhost' or cls._is_loopback_host(host)
 
+    _GOLDENDICT_FRAME_ANCESTORS = "gdlookup: gdprg: gdweb: gdau: gdobj: bres: qrc:"
+
     @classmethod
     def _requires_origin_token(cls, origin) -> bool:
         return origin == 'null' or cls._is_goldendict_article_origin(origin)
+
+    @classmethod
+    def _is_goldendict_referer_or_ua(cls, referer, user_agent) -> bool:
+        if isinstance(referer, str) and referer.strip():
+            return cls._is_goldendict_article_origin(referer.strip())
+        if not isinstance(user_agent, str):
+            return False
+        ua_l = user_agent.lower()
+        return 'qtwebengine/' in ua_l or 'goldendict' in ua_l
+
+    def _has_valid_goldendict_fetch_metadata(self) -> bool:
+        mode = self._single_header('Sec-Fetch-Mode')
+        dest = self._single_header('Sec-Fetch-Dest')
+        site = self._single_header('Sec-Fetch-Site')
+        return mode in (None, 'navigate') and dest in (None, 'iframe', 'document') and site in (None, 'cross-site', 'none')
+
+    def _is_goldendict_website_lookup(self, path: str, method: str) -> bool:
+        if path != '/lookup' or method != 'GET':
+            return False
+        origin = self._single_header('Origin')
+        if origin is not None and not self._is_goldendict_article_origin(origin):
+            return False
+        if not self._has_valid_goldendict_fetch_metadata():
+            return False
+        return self._is_goldendict_referer_or_ua(
+            self._single_header('Referer'),
+            self._single_header('User-Agent'),
+        )
 
     def _validate_request_origin(self):
         if not ipaddress.ip_address(self.client_address[0]).is_loopback:
@@ -5656,12 +5686,12 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             logger.debug('Peer disconnected or timed out during response to %s', self.path)
 
-    def _send_credential_html(self, html_text: str):
+    def _send_credential_html(self, html_text: str, *, frame_ancestors: str = "'none'"):
         body = html_text.encode('utf-8')
         try:
             self.send_response(200)
             self.send_header('Cache-Control', 'no-store')
-            self.send_header('Content-Security-Policy', "frame-ancestors 'none'")
+            self.send_header('Content-Security-Policy', f"frame-ancestors {frame_ancestors}")
             self.send_header('Referrer-Policy', 'no-referrer')
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
@@ -5809,7 +5839,15 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             return origin.lower() in (f'http://{host_val}', f'https://{host_val}')
         return True
 
-    def _require_credential_admission(self, method: str, body_data=None, query_params=None, *, allow_browser_nav: bool) -> str:
+    def _require_credential_admission(
+        self,
+        method: str,
+        body_data=None,
+        query_params=None,
+        *,
+        allow_browser_nav: bool,
+        allow_goldendict_iframe: bool = False,
+    ) -> str:
         host_raw = self._single_header('Host')
         if not isinstance(host_raw, str) or host_raw.lower() not in self._allowed_controller_hosts():
             raise StructuredError(ErrorCode.UNAUTHORIZED, "Invalid or ambiguous controller Host header")
@@ -5833,6 +5871,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             return api_key
 
         if allow_browser_nav and self._is_valid_browser_document_navigation(method, host_val):
+            self._enter_admitted_preferences()
+            return api_key
+
+        if allow_goldendict_iframe:
             self._enter_admitted_preferences()
             return api_key
 
@@ -7103,9 +7145,14 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             # Effectful text-to-new-session lookup requires explicit configured-key auth;
             # passive browser navigation must never authorize creation/translation effects.
             is_effectful_text_get = bool(not project_id and not session_zid and text)
+            is_gd_website_frame = self._is_goldendict_website_lookup(path, method)
             admitted_token = self._require_credential_admission(
-                method, query_params=qs, allow_browser_nav=not is_effectful_text_get
+                method,
+                query_params=qs,
+                allow_browser_nav=not is_effectful_text_get,
+                allow_goldendict_iframe=is_gd_website_frame,
             )
+            frame_ancestors = self._GOLDENDICT_FRAME_ANCESTORS if is_gd_website_frame else "'none'"
 
             if project_id:
                 pid_int = _parse_strict_int(project_id, 'project_id', min_value=1, allow_str=True)
@@ -7194,7 +7241,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                         read_only_preview=True,
                         preview_project_id=pid_int,
                     )
-                self._send_credential_html(html)
+                self._send_credential_html(html, frame_ancestors=frame_ancestors)
                 return
 
             if session_zid:
@@ -7248,7 +7295,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                             server_enabled=True,
                             read_only=True,
                         )
-                        self._send_credential_html(html)
+                        self._send_credential_html(html, frame_ancestors=frame_ancestors)
                         return
                     raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{session_zid}' not found: {e}")
 
@@ -7371,7 +7418,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                         read_only=True,
                         fingerprint=fingerprint,
                     )
-                self._send_credential_html(html)
+                self._send_credential_html(html, frame_ancestors=frame_ancestors)
                 return
 
             if text and language:
@@ -7383,6 +7430,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 lookup_gd = dict(self.server.goldendict) if self.server.goldendict else {}
                 lookup_gd['server_enabled'] = True
                 lookup_gd['server_api_key'] = admitted_token
+                lookup_gd['server_port'] = self.server.server_port
                 res = core_lookup(
                     text=text,
                     language=language,
@@ -7399,7 +7447,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     goldendict=lookup_gd,
                     bypass_lang_check=bypass_lang_check,
                 )
-                self._send_credential_html(res["html"])
+                self._send_credential_html(res["html"], frame_ancestors=frame_ancestors)
                 return
 
 

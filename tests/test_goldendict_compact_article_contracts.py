@@ -903,6 +903,10 @@ def test_dict_assets_static_hygiene_and_complexity_ceiling():
         "_origin_allowed",
         "_requires_origin_token",
         "_validate_request_origin",
+        "_is_goldendict_referer_or_ua",
+        "_has_valid_goldendict_fetch_metadata",
+        "_is_goldendict_website_lookup",
+        "_send_credential_html",
     }
     ctrl_cc = {node.name: complexity(node) for node in functions(ctrl_tree) if node.name in ctrl_targets}
     assert set(ctrl_cc) == ctrl_targets
@@ -1028,3 +1032,173 @@ def test_goldendict_gdlookup_origin_cors_preflight_tagging_and_credential_bounda
     )
     assert st_lkp_opt == 204
     assert "access-control-allow-origin" not in hdrs_lkp_opt
+
+
+def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_web_iframes(page, running_controller):
+    url, server, adapter = running_controller
+    zid = "20261206155601"
+    source_text = "Das Haus."
+    rows = [
+        ["Haus", "Haus", "Haus", "дом", "", "", "n.", "n", "1", "Das Haus.", "Дом.", "0", "0"],
+    ]
+    adapter.save_session(
+        session_zid=zid,
+        slug=desk.generate_slug(source_text),
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text=source_text,
+        headers=HEADERS,
+        data_rows=rows,
+        sentences=[{"session_zid": zid, "sentence_index": 1, "sentence_source": source_text, "sentence_destination": "Дом."}],
+    )
+    lookup_path = "/lookup?text=Das+Haus.&language=de&target-lang=ru&theme=dark&bypass-lang-check=true"
+    expected_csp = "frame-ancestors gdlookup: gdprg: gdweb: gdau: gdobj: bres: qrc:"
+    qt_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) QtWebEngine/6.7.0 Chrome/118.0.0.0 Safari/537.36"
+    )
+
+    # 1. GoldenDict Website iframe with Referer: gdlookup://localhost/ is admitted with narrow CSP
+    st_ref, hdrs_ref, body_ref = _http_call(
+        server,
+        "GET",
+        lookup_path,
+        headers={
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "iframe",
+            "Sec-Fetch-Site": "cross-site",
+            "Referer": "gdlookup://localhost/",
+        },
+    )
+    assert st_ref == 200
+    assert hdrs_ref.get("content-security-policy") == expected_csp
+    assert hdrs_ref.get("cache-control") == "no-store"
+    assert hdrs_ref.get("referrer-policy") == "no-referrer"
+    assert "kw-theme-dark" in body_ref
+    cfg_ref = extract_dict_article_config(body_ref)
+    assert cfg_ref.get("api_token") == server.api_key
+    assert cfg_ref.get("server_url") == f"http://127.0.0.1:{server.server_port}"
+
+    # 2. QtWebEngine/GoldenDict User-Agent without Referer is admitted identically
+    st_ua, hdrs_ua, body_ua = _http_call(
+        server,
+        "GET",
+        lookup_path,
+        headers={
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "iframe",
+            "Sec-Fetch-Site": "cross-site",
+            "User-Agent": qt_ua,
+        },
+    )
+    assert st_ua == 200
+    assert hdrs_ua.get("content-security-policy") == expected_csp
+    assert extract_dict_article_config(body_ua).get("api_token") == server.api_key
+
+    # 3. End-to-end Playwright click-selection against the live /lookup Website response
+    gd_ctx = page.context.browser.new_context(user_agent=qt_ua)
+    try:
+        gd_page = gd_ctx.new_page()
+        gd_page.goto(f"{url}{lookup_path}", wait_until="domcontentloaded")
+        gd_page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
+        cb = gd_page.locator('.kw-lemmas-table tbody tr', has_text="Haus").locator(".kw-tag-checkbox")
+        row = gd_page.locator('.kw-lemmas-table tbody tr', has_text="Haus")
+        with gd_page.expect_response("**/api/v1/tag") as tag_resp:
+            cb.click()
+        assert tag_resp.value.status == 200
+        expect(cb).to_be_checked()
+        expect(row).to_have_class(re.compile(r"\bkw-row-selected\b"))
+        assert [w["selected"] for w in adapter.db.get_words_by_session(zid)] == [1]
+    finally:
+        gd_ctx.close()
+
+    # 4. Negative controls: web iframes, Chrome UA, non-lookup routes, and blank key remain blocked (403)
+    chrome_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36"
+    for neg_path, neg_headers in (
+        (
+            lookup_path,
+            {
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "iframe",
+                "Sec-Fetch-Site": "cross-site",
+                "Referer": "https://evil.example/",
+                "User-Agent": chrome_ua,
+            },
+        ),
+        (
+            lookup_path,
+            {
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "iframe",
+                "Sec-Fetch-Site": "same-site",
+                "Referer": "http://127.0.0.1:59998/",
+                "User-Agent": chrome_ua,
+            },
+        ),
+        (
+            lookup_path,
+            {
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "iframe",
+                "Sec-Fetch-Site": "cross-site",
+                "User-Agent": chrome_ua,
+            },
+        ),
+        (
+            f"/session/render?session_zid={zid}",
+            {
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "iframe",
+                "Sec-Fetch-Site": "cross-site",
+                "Referer": "gdlookup://localhost/",
+                "User-Agent": qt_ua,
+            },
+        ),
+        (
+            f"/api/v1/lookup?session_zid={zid}&language=de",
+            {
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "iframe",
+                "Sec-Fetch-Site": "cross-site",
+                "Referer": "gdlookup://localhost/",
+                "User-Agent": qt_ua,
+            },
+        ),
+        (
+            "/admin",
+            {
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "iframe",
+                "Sec-Fetch-Site": "cross-site",
+                "Referer": "gdlookup://localhost/",
+                "User-Agent": qt_ua,
+            },
+        ),
+    ):
+        st_neg, hdrs_neg, body_neg = _http_call(server, "GET", neg_path, headers=neg_headers)
+        assert st_neg == 403, (neg_path, neg_headers, st_neg)
+        assert hdrs_neg.get("content-security-policy") == "frame-ancestors 'none'"
+        assert server.api_key not in body_neg
+
+    # 5. Blank server key must still reject effectful /lookup GET with TOKEN_NOT_CONFIGURED
+    saved_key = server.api_key
+    server.api_key = ""
+    try:
+        st_blank, hdrs_blank, body_blank = _http_call(
+            server,
+            "GET",
+            lookup_path,
+            headers={
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "iframe",
+                "Sec-Fetch-Site": "cross-site",
+                "Referer": "gdlookup://localhost/",
+                "User-Agent": qt_ua,
+            },
+        )
+        assert st_blank == 403
+        assert hdrs_blank.get("content-security-policy") == "frame-ancestors 'none'"
+        assert json.loads(body_blank)["error_code"] == "TOKEN_NOT_CONFIGURED"
+    finally:
+        server.api_key = saved_key
