@@ -17,6 +17,7 @@ Covers Task 2.1 scenarios:
 """
 
 from contextlib import contextmanager
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ast
 import csv
@@ -896,7 +897,134 @@ def test_dict_assets_static_hygiene_and_complexity_ceiling():
         "_parse_tag_occurrence_target",
         "_parse_tag_occurrence_targets",
         "_build_tag_deltas",
+        "_send_cors_headers",
+        "_is_loopback_host",
+        "_is_goldendict_article_origin",
+        "_origin_allowed",
+        "_requires_origin_token",
+        "_validate_request_origin",
     }
     ctrl_cc = {node.name: complexity(node) for node in functions(ctrl_tree) if node.name in ctrl_targets}
     assert set(ctrl_cc) == ctrl_targets
     assert max(ctrl_cc.values()) <= 7, ctrl_cc
+
+
+def _http_call(server, method: str, path: str, *, headers: dict | None = None, body: dict | None = None):
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+    try:
+        raw_body = json.dumps(body).encode("utf-8") if body is not None else None
+        req_headers = dict(headers or {})
+        if body is not None:
+            req_headers.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=raw_body, headers=req_headers)
+        resp = conn.getresponse()
+        raw_resp = resp.read().decode("utf-8", errors="replace")
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, hdrs, raw_resp
+    finally:
+        conn.close()
+
+
+def test_goldendict_gdlookup_origin_cors_preflight_tagging_and_credential_boundary(running_controller):
+    _, server, adapter = running_controller
+    zid = "20261206152001"
+    rows = [
+        ["Haus", "Haus", "Haus", "дом", "", "", "n.", "n", "1", "Das Haus.", "Дом.", "0", "0"],
+    ]
+    adapter.save_session(
+        session_zid=zid,
+        slug="gd-origin-test",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Das Haus.",
+        headers=HEADERS,
+        data_rows=rows,
+        sentences=[{"session_zid": zid, "sentence_index": 1, "sentence_source": "Das Haus.", "sentence_destination": "Дом."}],
+    )
+    fp0 = desk.compute_content_fingerprint(adapter.restore_session(zid)["data_rows"])
+    gd_origin = "gdlookup://localhost"
+
+    # 1. Preflight OPTIONS for /api/v1/tag and /api/v1/export with gdlookup://localhost + PNA
+    for api_path in ("/api/v1/tag", "/api/v1/export"):
+        st_opt, hdrs_opt, _ = _http_call(
+            server,
+            "OPTIONS",
+            api_path,
+            headers={
+                "Origin": gd_origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type,x-api-token",
+                "Access-Control-Request-Private-Network": "true",
+            },
+        )
+        assert st_opt == 204
+        assert hdrs_opt.get("access-control-allow-origin") == gd_origin
+        assert hdrs_opt.get("access-control-allow-private-network") == "true"
+
+    tag_payload = {
+        "session_zid": zid,
+        "language": "de",
+        "row_id": 0,
+        "token_order": 0,
+        "sentence_idx": 1,
+        "status": True,
+        "fingerprint": fp0,
+    }
+
+    # 2. Unauthenticated POST /api/v1/tag from gdlookup://localhost rejects 403 and mutates nothing
+    st_no_tok, _, body_no_tok = _http_call(
+        server,
+        "POST",
+        "/api/v1/tag",
+        headers={"Origin": gd_origin},
+        body=tag_payload,
+    )
+    assert st_no_tok == 403
+    assert json.loads(body_no_tok)["error_code"] == "UNAUTHORIZED"
+    assert [w["selected"] for w in adapter.db.get_words_by_session(zid)] == [0]
+
+    # 3. Authenticated POST /api/v1/tag from gdlookup://localhost persists selection and reflects ACAO
+    st_ok, hdrs_ok, body_ok = _http_call(
+        server,
+        "POST",
+        "/api/v1/tag",
+        headers={"Origin": gd_origin, "X-API-Token": server.api_key},
+        body=tag_payload,
+    )
+    assert st_ok == 200
+    assert hdrs_ok.get("access-control-allow-origin") == gd_origin
+    fp1 = json.loads(body_ok)["data"]["fingerprint"]
+    assert fp1 and fp1 != fp0
+    assert [w["selected"] for w in adapter.db.get_words_by_session(zid)] == [1]
+
+    # 4. Non-loopback GoldenDict scheme origin is rejected cleanly
+    st_evil, hdrs_evil, _ = _http_call(
+        server,
+        "OPTIONS",
+        "/api/v1/tag",
+        headers={"Origin": "gdlookup://evil.example", "Access-Control-Request-Method": "POST"},
+    )
+    assert st_evil == 403
+    assert "access-control-allow-origin" not in hdrs_evil
+
+    # 5. Credential-bearing GET /api/v1/lookup without token rejects 403 without key or ACAO
+    st_lkp, hdrs_lkp, body_lkp = _http_call(
+        server,
+        "GET",
+        f"/api/v1/lookup?session_zid={zid}&language=de",
+        headers={"Origin": gd_origin},
+    )
+    assert st_lkp == 403
+    assert server.api_key not in body_lkp
+    assert "access-control-allow-origin" not in hdrs_lkp
+
+    # 6. OPTIONS preflight on credential-bearing /api/v1/lookup must NOT reflect gdlookup://localhost
+    st_lkp_opt, hdrs_lkp_opt, _ = _http_call(
+        server,
+        "OPTIONS",
+        f"/api/v1/lookup?session_zid={zid}&language=de",
+        headers={"Origin": gd_origin, "Access-Control-Request-Method": "GET"},
+    )
+    assert st_lkp_opt == 204
+    assert "access-control-allow-origin" not in hdrs_lkp_opt

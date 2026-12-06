@@ -5498,27 +5498,49 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         rendered = _redact_url_tokens(format_str % args if args else str(format_str))
         logger.error("%s - - [%s] %s" % (self.address_string(), self.log_date_time_string(), rendered))
 
+    _GOLDENDICT_ARTICLE_SCHEMES = frozenset({'gdlookup', 'gdprg', 'gdweb', 'gdau', 'gdobj', 'bres', 'qrc'})
+
     def _send_cors_headers(self):
         origin = self._single_header('Origin')
         if isinstance(origin, str) and self._origin_allowed(origin):
             self.send_header('Access-Control-Allow-Origin', origin)
             self.send_header('Vary', 'Origin')
+            pna = (self._single_header('Access-Control-Request-Private-Network') or '').strip().lower()
+            if pna == 'true':
+                self.send_header('Access-Control-Allow-Private-Network', 'true')
         self.send_header('Access-Control-Allow-Headers', 'X-API-Token, X-ZID, Content-Type, Authorization')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
 
     @staticmethod
-    def _origin_allowed(origin):
-        if origin == 'null':
-            return True  # Opaque article requests additionally require a token header.
+    def _is_loopback_host(host: str) -> bool:
+        try:
+            return ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            return False
+
+    @classmethod
+    def _is_goldendict_article_origin(cls, origin) -> bool:
+        if not isinstance(origin, str):
+            return False
+        parsed = urllib.parse.urlparse(origin)
+        if parsed.scheme.lower() not in cls._GOLDENDICT_ARTICLE_SCHEMES:
+            return False
+        host = (parsed.hostname or '').lower()
+        return host in ('', 'localhost') or cls._is_loopback_host(host)
+
+    @classmethod
+    def _origin_allowed(cls, origin):
+        if origin == 'null' or cls._is_goldendict_article_origin(origin):
+            return True  # Opaque/GoldenDict article requests additionally require a token header.
         parsed = urllib.parse.urlparse(origin)
         if parsed.scheme not in ('http', 'https'):
             return False
-        if parsed.hostname == 'localhost':
-            return True
-        try:
-            return ipaddress.ip_address(parsed.hostname or '').is_loopback
-        except ValueError:
-            return False
+        host = (parsed.hostname or '').lower()
+        return host == 'localhost' or cls._is_loopback_host(host)
+
+    @classmethod
+    def _requires_origin_token(cls, origin) -> bool:
+        return origin == 'null' or cls._is_goldendict_article_origin(origin)
 
     def _validate_request_origin(self):
         if not ipaddress.ip_address(self.client_address[0]).is_loopback:
@@ -5528,7 +5550,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             raise StructuredError(ErrorCode.UNAUTHORIZED, 'Duplicate Origin header is not allowed')
         if origin and not self._origin_allowed(origin):
             raise StructuredError(ErrorCode.UNAUTHORIZED, 'Article origin is not allowed')
-        if origin == 'null' and self.command != 'OPTIONS':
+        if self._requires_origin_token(origin) and self.command != 'OPTIONS':
             self._authenticate_token(capture_preferences=False)
 
     def _is_credential_bearing_request(self) -> bool:
