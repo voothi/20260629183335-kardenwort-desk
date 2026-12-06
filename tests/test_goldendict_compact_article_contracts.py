@@ -1167,6 +1167,7 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
     )
     assert st_gd_ng == 200
     assert hdrs_gd_ng.get("content-security-policy") == expected_csp
+    assert hdrs_gd_ng.get("referrer-policy") == "no-referrer"
     assert "kw-theme-dark" in body_gd_ng
     assert extract_dict_article_config(body_gd_ng).get("api_token") == server.api_key
 
@@ -1181,6 +1182,7 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
         with gd_page.expect_response("**/api/v1/tag") as tag_resp:
             cb.click()
         assert tag_resp.value.status == 200
+        assert tag_resp.value.request.headers.get("referer") == f"{url}{lookup_path}"
         expect(cb).to_be_checked()
         expect(row).to_have_class(re.compile(r"\bkw-row-selected\b"))
         assert [w["selected"] for w in adapter.db.get_words_by_session(zid)] == [1]

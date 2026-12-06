@@ -271,6 +271,7 @@
     function postJson(state, path, payload) {
         return fetch(state.serverUrl + path, {
             method: 'POST',
+            referrerPolicy: 'strict-origin-when-cross-origin',
             headers: {
                 'Content-Type': 'application/json',
                 'X-API-Token': state.apiToken
