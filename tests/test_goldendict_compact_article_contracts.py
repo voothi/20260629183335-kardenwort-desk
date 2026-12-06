@@ -909,6 +909,8 @@ def test_dict_assets_static_hygiene_and_complexity_ceiling():
         "_has_valid_goldendict_nav_or_iframe_metadata",
         "_has_valid_goldendict_fetch_metadata",
         "_is_text_only_lookup_query",
+        "_is_goldendict_qt_network_fetch",
+        "_is_goldendict_text_iframe_client",
         "_is_goldendict_website_lookup",
         "_send_credential_html",
     }
@@ -1037,6 +1039,55 @@ def test_goldendict_gdlookup_origin_cors_preflight_tagging_and_credential_bounda
     assert st_lkp_opt == 204
     assert "access-control-allow-origin" not in hdrs_lkp_opt
 
+    # 7. GoldenDict-ng Website iframe scheme origin (iframe-http://127.0.0.1:<port>) preflight & token auth
+    iframe_origin = f"iframe-http://127.0.0.1:{server.server_port}"
+    st_if_opt, hdrs_if_opt, _ = _http_call(
+        server,
+        "OPTIONS",
+        "/api/v1/tag",
+        headers={
+            "Origin": iframe_origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,x-api-token",
+            "Access-Control-Request-Private-Network": "true",
+        },
+    )
+    assert st_if_opt == 204
+    assert hdrs_if_opt.get("access-control-allow-origin") == iframe_origin
+    assert hdrs_if_opt.get("access-control-allow-private-network") == "true"
+
+    untag_payload = dict(tag_payload, status=False, fingerprint=fp1)
+    st_if_no_tok, _, body_if_no_tok = _http_call(
+        server,
+        "POST",
+        "/api/v1/tag",
+        headers={"Origin": iframe_origin},
+        body=untag_payload,
+    )
+    assert st_if_no_tok == 403
+    assert json.loads(body_if_no_tok)["error_code"] == "UNAUTHORIZED"
+    assert [w["selected"] for w in adapter.db.get_words_by_session(zid)] == [1]
+
+    st_if_ok, hdrs_if_ok, _ = _http_call(
+        server,
+        "POST",
+        "/api/v1/tag",
+        headers={"Origin": iframe_origin, "X-API-Token": server.api_key},
+        body=untag_payload,
+    )
+    assert st_if_ok == 200
+    assert hdrs_if_ok.get("access-control-allow-origin") == iframe_origin
+    assert [w["selected"] for w in adapter.db.get_words_by_session(zid)] == [0]
+
+    st_if_evil, hdrs_if_evil, _ = _http_call(
+        server,
+        "OPTIONS",
+        "/api/v1/tag",
+        headers={"Origin": "iframe-http://evil.example", "Access-Control-Request-Method": "POST"},
+    )
+    assert st_if_evil == 403
+    assert "access-control-allow-origin" not in hdrs_if_evil
+
 
 def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_web_iframes(page, running_controller):
     url, server, adapter = running_controller
@@ -1057,7 +1108,7 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
         sentences=[{"session_zid": zid, "sentence_index": 1, "sentence_source": source_text, "sentence_destination": "Дом."}],
     )
     lookup_path = "/lookup?text=Das+Haus.&language=de&target-lang=ru&theme=dark&bypass-lang-check=true"
-    expected_csp = "frame-ancestors gdlookup: gdprg: gdweb: gdau: gdobj: bres: qrc:"
+    expected_csp = "frame-ancestors gdlookup: gdprg: gdweb: gdau: gdobj: bres: qrc: iframe-http: iframe-https:"
     qt_ua = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) QtWebEngine/6.7.0 Chrome/118.0.0.0 Safari/537.36"
@@ -1117,6 +1168,18 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
     assert hdrs_gd_chrome.get("content-security-policy") == expected_csp
     assert extract_dict_article_config(body_gd_chrome).get("api_token") == server.api_key
 
+    # 2c. GoldenDict-ng IframeSchemeHandler (QNetworkAccessManager / Qt6Network) sends bare Mozilla/5.0 UA without Sec-Fetch-* headers
+    st_qnam, hdrs_qnam, body_qnam = _http_call(
+        server,
+        "GET",
+        lookup_path,
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    assert st_qnam == 200
+    assert hdrs_qnam.get("content-security-policy") == expected_csp
+    assert "kw-theme-dark" in body_qnam
+    assert extract_dict_article_config(body_qnam).get("api_token") == server.api_key
+
     # 3. End-to-end Playwright click-selection against the live /lookup Website response
     gd_ctx = page.context.browser.new_context(user_agent=qt_ua)
     try:
@@ -1175,6 +1238,22 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
             },
         ),
         (
+            f"/lookup?session_zid={zid}&language=de",
+            {"User-Agent": "Mozilla/5.0"},
+        ),
+        (
+            lookup_path,
+            {"User-Agent": "Mozilla/5.0", "Referer": "https://evil.example/"},
+        ),
+        (
+            lookup_path,
+            {"User-Agent": "Mozilla/5.0", "Sec-Fetch-Dest": "document"},
+        ),
+        (
+            lookup_path,
+            {"User-Agent": "Python-urllib/3.12"},
+        ),
+        (
             f"/session/render?session_zid={zid}",
             {
                 "Sec-Fetch-Mode": "navigate",
@@ -1214,20 +1293,24 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
     saved_key = server.api_key
     server.api_key = ""
     try:
-        st_blank, hdrs_blank, body_blank = _http_call(
-            server,
-            "GET",
-            lookup_path,
-            headers={
+        for blank_headers in (
+            {
                 "Sec-Fetch-Mode": "navigate",
                 "Sec-Fetch-Dest": "iframe",
                 "Sec-Fetch-Site": "cross-site",
                 "Referer": "gdlookup://localhost/",
                 "User-Agent": qt_ua,
             },
-        )
-        assert st_blank == 403
-        assert hdrs_blank.get("content-security-policy") == "frame-ancestors 'none'"
-        assert json.loads(body_blank)["error_code"] == "TOKEN_NOT_CONFIGURED"
+            {"User-Agent": "Mozilla/5.0"},
+        ):
+            st_blank, hdrs_blank, body_blank = _http_call(
+                server,
+                "GET",
+                lookup_path,
+                headers=blank_headers,
+            )
+            assert st_blank == 403
+            assert hdrs_blank.get("content-security-policy") == "frame-ancestors 'none'"
+            assert json.loads(body_blank)["error_code"] == "TOKEN_NOT_CONFIGURED"
     finally:
         server.api_key = saved_key

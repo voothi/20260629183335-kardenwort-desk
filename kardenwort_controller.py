@@ -5498,7 +5498,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         rendered = _redact_url_tokens(format_str % args if args else str(format_str))
         logger.error("%s - - [%s] %s" % (self.address_string(), self.log_date_time_string(), rendered))
 
-    _GOLDENDICT_ARTICLE_SCHEMES = frozenset({'gdlookup', 'gdprg', 'gdweb', 'gdau', 'gdobj', 'bres', 'qrc'})
+    _GOLDENDICT_ARTICLE_SCHEMES = frozenset({
+        'gdlookup', 'gdprg', 'gdweb', 'gdau', 'gdobj', 'bres', 'qrc',
+        'iframe-http', 'iframe-https',
+    })
 
     def _send_cors_headers(self):
         origin = self._single_header('Origin')
@@ -5538,7 +5541,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         host = (parsed.hostname or '').lower()
         return host == 'localhost' or cls._is_loopback_host(host)
 
-    _GOLDENDICT_FRAME_ANCESTORS = "gdlookup: gdprg: gdweb: gdau: gdobj: bres: qrc:"
+    _GOLDENDICT_FRAME_ANCESTORS = "gdlookup: gdprg: gdweb: gdau: gdobj: bres: qrc: iframe-http: iframe-https:"
 
     @classmethod
     def _requires_origin_token(cls, origin) -> bool:
@@ -5582,6 +5585,22 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             return False
         return not any((qs.get('project_id'), qs.get('project'), qs.get('session_zid'), qs.get('zid')))
 
+    def _is_goldendict_qt_network_fetch(self) -> bool:
+        ua = self._single_header('User-Agent')
+        if not isinstance(ua, str) or ua.strip().lower() != 'mozilla/5.0':
+            return False
+        header_vals = (
+            self._single_header('Origin'),
+            self._single_header('Referer'),
+            self._single_header('Sec-Fetch-Mode'),
+            self._single_header('Sec-Fetch-Dest'),
+            self._single_header('Sec-Fetch-Site'),
+        )
+        return set(header_vals) == {None}
+
+    def _is_goldendict_text_iframe_client(self) -> bool:
+        return self._has_valid_goldendict_fetch_metadata() or self._is_goldendict_qt_network_fetch()
+
     def _is_goldendict_website_lookup(self, path: str, method: str, qs: dict | None = None) -> bool:
         if path != '/lookup' or method != 'GET':
             return False
@@ -5589,7 +5608,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             return False
         if self._is_goldendict_referer_or_ua(self._single_header('Referer'), self._single_header('User-Agent')):
             return self._has_valid_goldendict_nav_or_iframe_metadata()
-        return self._has_valid_goldendict_fetch_metadata() and self._is_text_only_lookup_query(qs)
+        return self._is_text_only_lookup_query(qs) and self._is_goldendict_text_iframe_client()
 
     def _validate_request_origin(self):
         if not ipaddress.ip_address(self.client_address[0]).is_loopback:
