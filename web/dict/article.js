@@ -253,6 +253,7 @@
 
     function failTagMutation(root, state, checkbox, rowEl, seq, errorMsg) {
         state.lastTagError = errorMsg;
+        state.hadTagError = true;
         revertCheckboxIfCurrent(checkbox, rowEl, seq);
         setStatus(root, state, errorMsg, 'error', 0);
     }
@@ -263,7 +264,7 @@
             state.fingerprint = String(inner.fingerprint);
         }
         checkbox._kwAckChecked = newStatus;
-        if (state.pendingTagCount <= 1) {
+        if (state.pendingTagCount <= 1 && !state.lastTagError && !state.exportInFlight) {
             setStatus(root, state, 'Saved', 'success', 1500);
         }
     }
@@ -314,18 +315,27 @@
             });
     }
 
+    function beginTagBatchIfIdle(state) {
+        if (state.pendingTagCount === 0) {
+            state.lastTagError = null;
+            state.hadTagError = false;
+        }
+    }
+
     function bindCheckbox(root, state, checkbox) {
         checkbox._kwAckChecked = Boolean(checkbox.checked);
         checkbox._kwTagSeq = 0;
         checkbox.addEventListener('change', function () {
             var newStatus = Boolean(checkbox.checked);
-            var rowEl = checkbox.closest ? checkbox.closest('tr') : null;
+            var rowEl = closestRow(checkbox);
             setRowSelected(rowEl, newStatus);
             checkbox._kwTagSeq += 1;
             var seq = checkbox._kwTagSeq;
+            beginTagBatchIfIdle(state);
             state.pendingTagCount += 1;
-            state.lastTagError = null;
-            setStatus(root, state, 'Saving...', 'pending', 0);
+            if (!state.lastTagError && !state.exportInFlight) {
+                setStatus(root, state, 'Saving...', 'pending', 0);
+            }
             state.tagQueue = state.tagQueue.then(function () {
                 return executeTagMutation(root, state, checkbox, rowEl, newStatus, seq);
             });
@@ -391,7 +401,7 @@
         var boxes = root.querySelectorAll('.kw-tag-checkbox');
         var acc = { selectedRowIds: [], tokenOrders: [], targetCoordinates: [], seen: {} };
         for (var i = 0; i < boxes.length; i++) {
-            if (!boxes[i].checked) {
+            if (!boxes[i]._kwAckChecked) {
                 continue;
             }
             var err = collectCheckboxExportItem(boxes[i], acc, sessionZid);
@@ -466,6 +476,29 @@
             });
     }
 
+    function finishOrDispatchExport(root, state, btn, waitedForTags) {
+        if (state.pendingTagCount > 0) {
+            return drainTagQueueAndExport(root, state, btn, true);
+        }
+        if (waitedForTags && state.lastTagError) {
+            setStatus(root, state, 'Export cancelled: ' + state.lastTagError, 'error', 0);
+            finishExportButton(state, btn);
+            return Promise.resolve();
+        }
+        var exportPromise = dispatchExport(root, state, btn);
+        state.tagQueue = state.tagQueue.then(function () {
+            return exportPromise;
+        });
+        return exportPromise;
+    }
+
+    function drainTagQueueAndExport(root, state, btn, waitedForTags) {
+        var tail = state.tagQueue;
+        return tail.then(function () {
+            return finishOrDispatchExport(root, state, btn, waitedForTags);
+        });
+    }
+
     function bindExportButton(root, state) {
         var btn = root.querySelector('.kw-export-btn');
         if (!btn) {
@@ -478,15 +511,9 @@
             state.exportInFlight = true;
             btn.disabled = true;
             var waitedForTags = state.pendingTagCount > 0;
+            beginTagBatchIfIdle(state);
             setStatus(root, state, waitedForTags ? 'Saving selection...' : 'Exporting...', 'pending', 0);
-            state.tagQueue.then(function () {
-                if (waitedForTags && state.lastTagError) {
-                    setStatus(root, state, 'Export cancelled: ' + state.lastTagError, 'error', 0);
-                    finishExportButton(state, btn);
-                    return;
-                }
-                return dispatchExport(root, state, btn);
-            });
+            drainTagQueueAndExport(root, state, btn, waitedForTags);
         });
     }
 
@@ -532,6 +559,7 @@
             tagQueue: Promise.resolve(),
             pendingTagCount: 0,
             lastTagError: null,
+            hadTagError: false,
             exportInFlight: false,
             statusTimer: null
         };

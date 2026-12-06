@@ -20,8 +20,11 @@ from contextlib import contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ast
+import configparser
 import csv
+import inspect
 import json
+import logging
 from pathlib import Path
 import re
 import shutil
@@ -1409,3 +1412,704 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
             assert json.loads(body_blank)["error_code"] == "TOKEN_NOT_CONFIGURED"
     finally:
         server.api_key = saved_key
+
+
+# ---------------------------------------------------------------------------
+# 10. Hardening Regression Contracts (20261206223857)
+# ---------------------------------------------------------------------------
+
+
+def test_goldendict_website_admission_rejects_bare_ua_and_session_project_routes(running_controller):
+    from kardenwort_db import KardenwortDB
+
+    url, server, adapter = running_controller
+    zid = "20261206231001"
+    source_text = "Das Haus."
+    rows = [
+        ["Haus", "Haus", "Haus", "дом", "", "", "n.", "n", "1", source_text, "Дом.", "0", "0"],
+    ]
+    adapter.save_session(
+        session_zid=zid,
+        slug=desk.generate_slug(source_text),
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text=source_text,
+        headers=HEADERS,
+        data_rows=rows,
+        sentences=[{"session_zid": zid, "sentence_index": 1, "sentence_source": source_text, "sentence_destination": "Дом."}],
+    )
+    db = KardenwortDB(config=server.config, resolved_paths=server.resolved_paths)
+    pid = db.create_project("GD Auth Hardening Project")
+    db.link_session_to_project(pid, zid, order_index=0)
+
+    qt_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) QtWebEngine/6.7.0 Chrome/118.0.0.0 Safari/537.36"
+    )
+    gd_ng_ua = f"{qt_ua} GoldenDict/WebEngine"
+    text_lookup_path = "/lookup?text=Das+Haus.&language=de&target-lang=ru&bypass-lang-check=true"
+    expected_csp = "frame-ancestors gdlookup: gdprg: gdweb: gdau: gdobj: bres: qrc: iframe-http: iframe-https:"
+
+    blocked_cases = (
+        # Bare QtWebEngine / GoldenDict User-Agent without Fetch Metadata or GoldenDict Referer
+        (text_lookup_path, {"User-Agent": qt_ua}),
+        (text_lookup_path, {"User-Agent": gd_ng_ua, "Origin": url, "Referer": f"{url}{text_lookup_path}"}),
+        # GoldenDict-scheme Referer paired with hostile non-navigate Fetch Metadata
+        (
+            text_lookup_path,
+            {
+                "Referer": "gdlookup://localhost/",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Dest": "empty",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        ),
+        # Session and project aliases on /lookup must never receive GoldenDict iframe bypass admission
+        (
+            f"/lookup?session_zid={zid}",
+            {
+                "User-Agent": gd_ng_ua,
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "iframe",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        ),
+        (
+            f"/lookup?zid={zid}",
+            {"Referer": "gdlookup://localhost/"},
+        ),
+        (
+            f"/lookup?session_zid={zid}&text=Das+Haus.&language=de",
+            {
+                "User-Agent": gd_ng_ua,
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "iframe",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        ),
+        (
+            f"/lookup?project_id={pid}",
+            {
+                "User-Agent": gd_ng_ua,
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "iframe",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        ),
+        (
+            f"/lookup?project={pid}",
+            {
+                "Referer": "gdlookup://localhost/",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "iframe",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        ),
+    )
+
+    for neg_path, neg_headers in blocked_cases:
+        st, hdrs, body = _http_call(server, "GET", neg_path, headers=neg_headers)
+        assert st == 403, (neg_path, neg_headers, st, body[:200])
+        assert hdrs.get("content-security-policy") == "frame-ancestors 'none'"
+        assert server.api_key not in body
+
+    # Legacy gdlookup:// Referer without Fetch Metadata remains admitted for text-only /lookup
+    st_legacy, hdrs_legacy, body_legacy = _http_call(
+        server,
+        "GET",
+        text_lookup_path,
+        headers={"Referer": "gdlookup://localhost/"},
+    )
+    assert st_legacy == 200
+    assert hdrs_legacy.get("content-security-policy") == expected_csp
+    assert extract_dict_article_config(body_legacy).get("api_token") == server.api_key
+
+
+def test_shared_coordinate_composite_words_tag_and_export_with_target_lemma(page, tmp_path, running_controller):
+    _, server, adapter = running_controller
+    fav_dir = _configure_export_world(server, adapter, tmp_path)
+    zid = "20261206231002"
+    sent = "hover-highlight text."
+    rows = [
+        ["hover-highlight", "hover-highlight", "hover-highlight", "подсветка", "", "", "n.", "f", "1", sent, "подсветка.", "0", "0"],
+        ["hover-highlight", "hover", "hover-highlight", "наведение", "", "", "n.", "n", "1", sent, "подсветка.", "0", "0"],
+        ["text", "text", "text", "текст", "", "", "n.", "m", "1", sent, "подсветка.", "1", "0"],
+    ]
+    adapter.save_session(
+        session_zid=zid,
+        slug="shared-coords",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text=sent,
+        headers=HEADERS,
+        data_rows=rows,
+        sentences=[{"session_zid": zid, "sentence_index": 1, "sentence_source": sent, "sentence_destination": "подсветка."}],
+    )
+
+    occ = desk.lookup_occurrence_targets(HEADERS, rows, {})
+    assert occ[id(rows[0])] == [{"sentence_idx": 1, "token_order": 0, "target_lemma": "hover-highlight"}]
+    assert occ[id(rows[1])] == [{"sentence_idx": 1, "token_order": 0, "target_lemma": "hover"}]
+    assert occ[id(rows[2])] == [{"sentence_idx": 1, "token_order": 1}]
+
+    st_html, _, doc = _http_call(
+        server,
+        "GET",
+        f"/?session_zid={zid}&view=goldendict",
+        headers={"X-API-Token": server.api_key},
+    )
+    assert st_html == 200
+
+    page_errors = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    tag_payloads = []
+    export_payloads = []
+
+    def handle_tag(route):
+        tag_payloads.append(route.request.post_data_json)
+        resp = route.fetch()
+        route.fulfill(response=resp)
+
+    def handle_export(route):
+        export_payloads.append(route.request.post_data_json)
+        resp = route.fetch()
+        route.fulfill(response=resp)
+
+    page.route("**/api/v1/tag", handle_tag)
+    page.route("**/api/v1/export", handle_export)
+
+    try:
+        with _serve_host_html(doc) as host_url:
+            page.goto(host_url, wait_until="domcontentloaded")
+            page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
+
+            row_hover = page.locator(".kw-lemmas-table tbody tr").filter(
+                has=page.locator("td.col-lemma", has_text=re.compile(r"^hover$"))
+            )
+            row_text = page.locator(".kw-lemmas-table tbody tr").filter(
+                has=page.locator("td.col-lemma", has_text=re.compile(r"^text$"))
+            )
+            btn = page.locator(".kw-export-btn")
+            status = page.locator(".kw-interactive-status")
+
+            with page.expect_response("**/api/v1/tag") as tag_resp_1:
+                row_hover.locator(".kw-tag-checkbox").click()
+            assert tag_resp_1.value.status == 200
+            assert tag_payloads[0]["occurrence_targets"] == [
+                {"sentence_idx": 1, "token_order": 0, "target_lemma": "hover"}
+            ]
+            assert {w["lemma"]: w["selected"] for w in adapter.db.get_words_by_session(zid)} == {
+                "hover-highlight": 0,
+                "hover": 1,
+                "text": 0,
+            }
+
+            with page.expect_response("**/api/v1/tag") as tag_resp_2:
+                row_text.locator(".kw-tag-checkbox").click()
+            assert tag_resp_2.value.status == 200
+            assert tag_payloads[1]["occurrence_targets"] == [{"sentence_idx": 1, "token_order": 1}]
+
+            with page.expect_response("**/api/v1/export") as exp_resp:
+                btn.click()
+            assert exp_resp.value.status == 200
+            expect(status).to_contain_text("Exported 2 cards")
+
+            coords = export_payloads[0]["target_coordinates"]
+            assert len(coords) == 2
+            assert {"sentence_idx": 1, "token_order": 0, "session_zid": zid, "target_lemma": "hover"} in coords
+            assert {"sentence_idx": 1, "token_order": 1, "session_zid": zid} in coords
+
+            exported_words = {r["WordSource"] for r in _read_exported_tsv(fav_dir)}
+            assert exported_words == {"hover", "text"}
+    finally:
+        page.unroute("**/api/v1/tag")
+        page.unroute("**/api/v1/export")
+
+    assert page_errors == []
+
+
+def test_live_bound_port_across_all_six_routes_ipv6_and_strict_query_flags(running_controller):
+    from kardenwort_db import KardenwortDB
+
+    _, server, adapter = running_controller
+    assert server.server_port != 18335
+    server.goldendict["server_port"] = 18335
+    server.goldendict["heading_source"] = "__default__"
+    server.goldendict["sections"] = ["source", "translation", "lemmas"]
+
+    zid = "20261206231003"
+    source_text = "Das Haus."
+    rows = [
+        ["Haus", "Haus", "Haus", "дом", "", "", "n.", "n", "1", source_text, "Дом.", "0", "0"],
+    ]
+    adapter.save_session(
+        session_zid=zid,
+        slug=desk.generate_slug(source_text),
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text=source_text,
+        headers=HEADERS,
+        data_rows=rows,
+        sentences=[{"session_zid": zid, "sentence_index": 1, "sentence_source": source_text, "sentence_destination": "Дом."}],
+    )
+    db = KardenwortDB(config=server.config, resolved_paths=server.resolved_paths)
+    pid = db.create_project("Live Port Six Routes Project")
+    db.link_session_to_project(pid, zid, order_index=0)
+
+    expected_url = f"http://127.0.0.1:{server.server_port}"
+    routes = (
+        (f"/?project_id={pid}&view=goldendict", False),
+        (f"/?session_zid={zid}&view=goldendict", False),
+        ("/lookup?text=Das+Haus.&language=de&target-lang=ru&bypass-lang-check=true", False),
+        (f"/api/v1/lookup?project_id={pid}", True),
+        (f"/api/v1/lookup?session_zid={zid}&language=de", True),
+        ("/api/v1/lookup?text=Das+Haus.&language=de&target-lang=ru&bypass-lang-check=true", True),
+    )
+    for route_path, is_json in routes:
+        st, _, raw = _http_call(server, "GET", route_path, headers={"X-API-Token": server.api_key})
+        assert st == 200, (route_path, st, raw[:200])
+        html_doc = json.loads(raw)["data"]["html"] if is_json else raw
+        assert extract_dict_article_config(html_doc)["server_url"] == expected_url, route_path
+
+    # IPv6 host bracketing
+    assert desk._resolve_lookup_server_url({"server_host": "::1", "server_port": server.server_port}) == f"http://[::1]:{server.server_port}"
+    assert desk._resolve_lookup_server_url({"server_host": "[::1]", "server_port": server.server_port}) == f"http://[::1]:{server.server_port}"
+    assert desk._resolve_lookup_server_url({"server_host": "2001:db8::1", "server_port": 19090}) == "http://[2001:db8::1]:19090"
+    assert desk._resolve_lookup_server_url({"server_host": "127.0.0.1", "server_port": 19090}) == "http://127.0.0.1:19090"
+
+    # Strict boolean query flag parsing across /lookup and /api/v1/lookup
+    base_q = "text=Das+Haus.&language=de&target-lang=ru&bypass-lang-check=true"
+    for route_prefix, is_json in (("/lookup", False), ("/api/v1/lookup", True)):
+        for false_flags in ("disable-css=false&no-headings=false", "disable-css=0&no-headings=0"):
+            st, _, raw = _http_call(server, "GET", f"{route_prefix}?{base_q}&{false_flags}", headers={"X-API-Token": server.api_key})
+            assert st == 200
+            html_doc = json.loads(raw)["data"]["html"] if is_json else raw
+            assert '<style class="kw-dict-article-style">' in html_doc
+            assert "<h3>Source Text</h3>" in html_doc
+
+        for true_flags in ("disable-css=true&no-headings=true", "disable-css&no-headings"):
+            st, _, raw = _http_call(server, "GET", f"{route_prefix}?{base_q}&{true_flags}", headers={"X-API-Token": server.api_key})
+            assert st == 200
+            html_doc = json.loads(raw)["data"]["html"] if is_json else raw
+            assert '<style class="kw-dict-article-style">' not in html_doc
+            assert '<style class="kw-dict-document-style">' not in html_doc
+            assert "<h3>" not in html_doc
+
+
+def test_project_dict_preview_omits_controls_script_and_token_keeping_inert_metadata(page, running_controller):
+    from kardenwort_db import KardenwortDB
+
+    _, server, adapter = running_controller
+    zid = "20261206231004"
+    source_text = "Das Haus."
+    rows = [
+        ["Haus", "Haus", "Haus", "дом", "", "", "n.", "n", "1", source_text, "Дом.", "0", "0"],
+    ]
+    adapter.save_session(
+        session_zid=zid,
+        slug=desk.generate_slug(source_text),
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text=source_text,
+        headers=HEADERS,
+        data_rows=rows,
+        sentences=[{"session_zid": zid, "sentence_index": 1, "sentence_source": source_text, "sentence_destination": "Дом."}],
+    )
+    db = KardenwortDB(config=server.config, resolved_paths=server.resolved_paths)
+    pid = db.create_project("Read-Only Dict Preview Project")
+    db.link_session_to_project(pid, zid, order_index=0)
+
+    page_errors = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    for route_path, is_json in (
+        (f"/?project_id={pid}&view=goldendict", False),
+        (f"/api/v1/lookup?project_id={pid}", True),
+    ):
+        st, _, raw = _http_call(server, "GET", route_path, headers={"X-API-Token": server.api_key})
+        assert st == 200, (route_path, st)
+        html_doc = json.loads(raw)["data"]["html"] if is_json else raw
+        assert server.api_key not in html_doc
+        assert "kw-article-script" not in html_doc
+
+        cfg = extract_dict_article_config(html_doc)
+        assert cfg.get("read_only_preview") is True
+        assert cfg.get("api_token") == ""
+        assert cfg.get("language") == "de"
+        assert cfg.get("server_url") == f"http://127.0.0.1:{server.server_port}"
+
+        page.set_content(html_doc, wait_until="domcontentloaded")
+        assert page.locator('.kw-lookup-container[data-kw-read-only-preview="1"]').count() == 1
+        for forbidden_selector in (
+            ".kw-tag-header",
+            ".kw-tag-checkbox",
+            ".kw-actions-bar",
+            ".kw-export-btn",
+            ".kw-interactive-status",
+            "script.kw-article-script",
+        ):
+            assert page.locator(forbidden_selector).count() == 0, (route_path, forbidden_selector)
+        assert page.locator(".kw-lemmas-table tbody tr").count() >= 1
+
+    assert page_errors == []
+
+
+def test_rapid_checkbox_during_pending_export_and_queued_tag_error_banner_preservation(page, tmp_path, running_controller):
+    _, server, adapter = running_controller
+    fav_dir = _configure_export_world(server, adapter, tmp_path)
+    zid = "20261206231005"
+    rows = [
+        ["Zebra", "Zebra", "Zebra", "зебра", "", "", "n.", "f", "1", "Zebra.", "Зебра.", "0", "0"],
+        ["Alpha", "Alpha", "Alpha", "альфа", "", "", "n.", "f", "2", "Alpha.", "Альфа.", "0", "0"],
+    ]
+    adapter.save_session(
+        session_zid=zid,
+        slug="rapid-barrier",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Zebra.\nAlpha.",
+        headers=HEADERS,
+        data_rows=rows,
+        sentences=[
+            {"session_zid": zid, "sentence_index": 1, "sentence_source": "Zebra.", "sentence_destination": "Зебра."},
+            {"session_zid": zid, "sentence_index": 2, "sentence_source": "Alpha.", "sentence_destination": "Альфа."},
+        ],
+    )
+    fp0 = desk.compute_content_fingerprint(adapter.restore_session(zid)["data_rows"])
+    doc = _render_dict_html(
+        text="Zebra.\nAlpha.",
+        server_enabled=True,
+        server_port=server.server_port,
+        api_token=server.api_key,
+        session_zid=zid,
+        fingerprint=fp0,
+        data_rows=rows,
+        config=server.config,
+        resolved_paths=server.resolved_paths,
+    )
+
+    page_errors = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    # Sub-case 1: Rapid second checkbox toggle while first tag + export are pending drains queue before export
+    held_tags = []
+    export_payloads = []
+    page.route("**/api/v1/tag", lambda route: held_tags.append(route))
+
+    def forward_export(route):
+        export_payloads.append(route.request.post_data_json)
+        resp = route.fetch()
+        route.fulfill(response=resp)
+
+    page.route("**/api/v1/export", forward_export)
+
+    try:
+        with _serve_host_html(doc) as host_url:
+            page.goto(host_url, wait_until="domcontentloaded")
+            page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
+
+            cb_zebra = page.locator(".kw-lemmas-table tbody tr", has_text="Zebra").locator(".kw-tag-checkbox")
+            cb_alpha = page.locator(".kw-lemmas-table tbody tr", has_text="Alpha").locator(".kw-tag-checkbox")
+            btn = page.locator(".kw-export-btn")
+            status = page.locator(".kw-interactive-status")
+
+            cb_zebra.click()
+            wait_for_held(page, held_tags, 1)
+            btn.click()
+            expect(btn).to_be_disabled()
+            assert export_payloads == []
+
+            # Toggle second checkbox while Zebra + Export are both pending
+            cb_alpha.click()
+
+            # Release Zebra -> Alpha must execute before export runs
+            held0 = held_tags.pop(0)
+            resp0 = held0.fetch()
+            assert resp0.status == 200
+            held0.fulfill(response=resp0)
+
+            wait_for_held(page, held_tags, 1)
+            assert export_payloads == []
+            expect(btn).to_be_disabled()
+
+            with page.expect_response("**/api/v1/export") as exp_resp:
+                held1 = held_tags.pop(0)
+                resp1 = held1.fetch()
+                assert resp1.status == 200
+                fp2 = resp1.json()["data"]["fingerprint"]
+                held1.fulfill(response=resp1)
+
+            assert exp_resp.value.status == 200
+            expect(btn).to_be_enabled()
+            expect(status).to_contain_text("Exported 2 cards")
+            assert len(export_payloads) == 1
+            assert export_payloads[0]["fingerprint"] == fp2
+            assert len(export_payloads[0]["target_coordinates"]) == 2
+            assert {r["WordSource"] for r in _read_exported_tsv(fav_dir)} == {"Zebra", "Alpha"}
+    finally:
+        page.unroute("**/api/v1/tag")
+        page.unroute("**/api/v1/export")
+
+    # Sub-case 2: Failed tag followed by succeeded queued tag preserves error banner visibility
+    adapter.db.batch_update_words(
+        zid,
+        [
+            {"sentence_index": 1, "token_order": 0, "updates": {"selected": 0}},
+            {"sentence_index": 2, "token_order": 0, "updates": {"selected": 0}},
+        ],
+    )
+    restored2 = adapter.restore_session(zid)
+    doc2 = _render_dict_html(
+        text="Zebra.\nAlpha.",
+        server_enabled=True,
+        server_port=server.server_port,
+        api_token=server.api_key,
+        session_zid=zid,
+        fingerprint=desk.compute_content_fingerprint(restored2["data_rows"]),
+        data_rows=restored2["data_rows"],
+        headers=restored2["headers"],
+        config=server.config,
+        resolved_paths=server.resolved_paths,
+    )
+
+    held_tags_2 = []
+    page.route("**/api/v1/tag", lambda route: held_tags_2.append(route))
+
+    try:
+        with _serve_host_html(doc2) as host_url2:
+            page.goto(host_url2, wait_until="domcontentloaded")
+            page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
+
+            cb_zebra2 = page.locator(".kw-lemmas-table tbody tr", has_text="Zebra").locator(".kw-tag-checkbox")
+            cb_alpha2 = page.locator(".kw-lemmas-table tbody tr", has_text="Alpha").locator(".kw-tag-checkbox")
+            status2 = page.locator(".kw-interactive-status")
+
+            cb_zebra2.click()
+            wait_for_held(page, held_tags_2, 1)
+            cb_alpha2.click()
+
+            held_tags_2.pop(0).fulfill(
+                status=409,
+                content_type="application/json",
+                body=json.dumps({"status": "error", "error_code": "ROW_STALE", "message": "Stale fingerprint"}),
+            )
+
+            wait_for_held(page, held_tags_2, 1)
+            resp_ok = held_tags_2[0].fetch()
+            assert resp_ok.status == 200
+            held_tags_2.pop(0).fulfill(response=resp_ok)
+
+            expect(cb_alpha2).to_be_checked()
+            expect(cb_zebra2).not_to_be_checked()
+            expect(status2).to_have_class(re.compile(r"\bis-visible\b"))
+            expect(status2).to_have_class(re.compile(r"\bis-error\b"))
+            expect(status2).to_contain_text("409 ROW_STALE")
+            assert "Saved" not in status2.inner_text()
+            assert {w["lemma"]: w["selected"] for w in adapter.db.get_words_by_session(zid)} == {
+                "Zebra": 0,
+                "Alpha": 1,
+            }
+    finally:
+        page.unroute("**/api/v1/tag")
+
+    assert page_errors == []
+
+
+def test_classification_columns_core_lookup_provenance_combined_parity_and_helper_cc(tmp_path, caplog, monkeypatch):
+    from kardenwort_db import KardenwortDB
+
+    # 1. Classification columns in render_section and parse_columns_list without unknown-token warnings
+    with caplog.at_level(logging.WARNING):
+        sec_html = desk.render_section(
+            "lemmas",
+            {
+                "text": "Haus.",
+                "headers": ["WordSource", "ClassificationOxford", "ClassificationGoethe"],
+                "data_rows": [["Haus", "3k:A1", "B1"]],
+                "column_tokens": ["lemma", "cefr", "oxford", "goethe"],
+                "headings": {},
+                "role_fields": {},
+                "server_enabled": False,
+                "occurrence_targets": {},
+            },
+        )
+    assert '<th class="col-classification">CEFR</th>' in sec_html
+    assert "3k:A1" in sec_html and "B1" in sec_html
+    assert 'title="' in sec_html
+    assert "Unknown lemma_columns token" not in caplog.text
+    assert desk.parse_columns_list(
+        "lemma,pos,gender,cefr,oxford,goethe,cambridge,classification",
+        list(desk._LOOKUP_VALID_COLUMN_TOKENS),
+    ) == ["lemma", "pos", "gender", "cefr", "oxford", "goethe", "cambridge", "classification"]
+
+    # 2. Accurate core_lookup text_provenance from LookupResultTuple / SQLite / text_provider_chain
+    db_path = tmp_path / "lookup_prov.db"
+    KardenwortDB(db_path).run_migrations()
+    mapping_path = tmp_path / "anki-mapping.ini"
+    mapping_path.write_text("[fields]\nWordSource=\nWordDestination=\n", encoding="utf-8")
+
+    cfg = configparser.ConfigParser()
+    cfg.read_dict({
+        "settings": {
+            "default_language": "de",
+            "default_target_language": "ru",
+            "anki_mapping_file": str(mapping_path),
+        },
+        "storage": {"backend": "sqlite", "sqlite_path": str(db_path)},
+        "pipeline": {"text_provider_chain": "deepl, google"},
+        "languages": {"de_prompt": "de_prompt"},
+        "environment": {"kardenwort_workspace": str(tmp_path)},
+    })
+    paths = {
+        "kardenwort_workspace": tmp_path,
+        "storage_backend": "sqlite",
+        "sqlite_db_path": db_path,
+        "results_dir": tmp_path,
+        "anki_mapping_file": str(mapping_path),
+    }
+    adapter = desk.SqliteStorageAdapter(config=cfg, resolved_paths=paths, db_path=str(db_path))
+    z1 = "20261206231010"
+    z2 = "20261206231011"
+    adapter.save_session(
+        session_zid=z1,
+        slug="prov-persisted",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Haus.",
+        headers=["WordSource", "WordDestination"],
+        data_rows=[["Haus", "дом"]],
+        sentences=[{"session_zid": z1, "sentence_index": 1, "sentence_source": "Haus.", "sentence_destination": "Дом.", "text_provenance": "live:argos"}],
+    )
+    adapter.save_session(
+        session_zid=z2,
+        slug="prov-chain",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Baum.",
+        headers=["WordSource", "WordDestination"],
+        data_rows=[["Baum", "дерево"]],
+        sentences=[{"session_zid": z2, "sentence_index": 1, "sentence_source": "Baum.", "sentence_destination": "Дерево.", "text_provenance": None}],
+    )
+    gd_base = {
+        "format": "html",
+        "sections": ["source", "translation", "lemmas"],
+        "lemma_columns": ["lemma", "translation"],
+        "server_enabled": False,
+        "run_intellifiller": False,
+    }
+
+    monkeypatch.setattr(
+        desk,
+        "run_lookup_flow",
+        lambda *a, **kw: desk.LookupResultTuple([], ["WordSource", "WordDestination"], [["Haus", "дом"]], "Дом.", z1, text_provenance="live:deepl"),
+    )
+    res_direct = desk.core_lookup("Haus.", "de", "ru", config=cfg, resolved_paths=paths, goldendict=gd_base, zid=z1, bypass_lang_check=True)
+    assert res_direct["text_provenance"] == "live:deepl" and res_direct["textProvenance"] == "live:deepl"
+
+    monkeypatch.setattr(
+        desk,
+        "run_lookup_flow",
+        lambda *a, **kw: desk.LookupResultTuple([], ["WordSource", "WordDestination"], [["Haus", "дом"]], "Дом.", z1, text_provenance=None),
+    )
+    res_persisted = desk.core_lookup("Haus.", "de", "ru", config=cfg, resolved_paths=paths, goldendict=gd_base, zid=z1, bypass_lang_check=True)
+    assert res_persisted["text_provenance"] == "live:argos" and res_persisted["textProvenance"] == "live:argos"
+
+    monkeypatch.setattr(
+        desk,
+        "run_lookup_flow",
+        lambda *a, **kw: desk.LookupResultTuple([], ["WordSource", "WordDestination"], [["Baum", "дерево"]], "Дерево.", z2, text_provenance=None),
+    )
+    res_chain = desk.core_lookup("Baum.", "de", "ru", config=cfg, resolved_paths=paths, goldendict=gd_base, zid=z2, bypass_lang_check=True)
+    assert res_chain["text_provenance"] == "live:deepl" and res_chain["textProvenance"] == "live:deepl"
+
+    # 3. render_lookup_combined server_enabled=None default parity
+    sig = inspect.signature(desk.render_lookup_combined)
+    assert sig.parameters["server_enabled"].default is None
+    gd_combined = dict(gd_base, server_enabled=True, server_port=19100)
+    combined_raw = desk.render_lookup_combined(
+        "Haus.",
+        "de",
+        "ru",
+        cfg,
+        paths,
+        z1,
+        gd_combined,
+        [],
+        ["WordSource", "WordDestination", "SentenceSourceIndex", "TokenOrder"],
+        [["Haus", "дом", "1", "0"]],
+        "Дом.",
+        session_zid=z1,
+        api_token=TOKEN,
+        fingerprint="fp-comb",
+    )
+    combined_payload = json.loads(combined_raw)
+    assert extract_dict_article_config(combined_payload["html"])["session_zid"] == z1
+    assert "kw-tag-checkbox" in combined_payload["html"].split("<body", 1)[1]
+
+    # 4. Narrowed warning logging in _attach_sqlite_manifest_token_order
+    caplog.clear()
+    missing_db = tmp_path / "missing_manifest.db"
+    err_cfg = configparser.ConfigParser()
+    err_cfg.read_dict({"storage": {"backend": "sqlite", "sqlite_path": str(missing_db)}})
+    with caplog.at_level(logging.WARNING):
+        out_hdrs, out_rows = desk._attach_sqlite_manifest_token_order(
+            ["WordSource"],
+            [["Haus"]],
+            "20261206231099",
+            err_cfg,
+            {"storage_backend": "sqlite", "sqlite_db_path": missing_db},
+        )
+    assert out_hdrs == ["WordSource"] and out_rows == [["Haus"]]
+    assert "Could not attach SQLite manifest TokenOrder" in caplog.text
+
+    # 5. CC <= 7 ceiling on all new and modified Python and JS helpers
+    ctrl_tree = ast.parse((ROOT / "kardenwort_controller.py").read_text(encoding="utf-8"))
+    new_ctrl_targets = {
+        "_parse_query_flag",
+        "_bound_server_port",
+        "_lookup_goldendict_options",
+        "_is_goldendict_text_lookup_query",
+        "_resolve_lookup_query",
+        "_has_valid_goldendict_fetch_metadata",
+        "_has_valid_goldendict_iframe_proof",
+        "_is_goldendict_website_lookup",
+    }
+    ctrl_cc = {node.name: complexity(node) for node in functions(ctrl_tree) if node.name in new_ctrl_targets}
+    assert set(ctrl_cc) == new_ctrl_targets
+    assert max(ctrl_cc.values()) <= 7, ctrl_cc
+
+    desk_tree = ast.parse((ROOT / "kardenwort_desk.py").read_text(encoding="utf-8"))
+    new_desk_targets = {
+        "_format_lookup_http_host",
+        "_resolve_lookup_server_url",
+        "_str_or_empty",
+        "_load_dict_style_block",
+        "_resolve_lookup_server_settings",
+        "_build_dict_article_config",
+        "_build_dict_article_document",
+        "_render_lookup_html_impl",
+        "_lookup_row_lemma",
+        "lookup_row_occurrence",
+        "_disambiguate_shared_occurrence_targets",
+        "lookup_occurrence_targets",
+        "_resolve_lookup_column_field",
+        "_lookup_column_token_map",
+        "_sentence_provenance_value",
+        "_extract_restored_text_provenance",
+        "_resolve_lookup_text_provenance",
+        "_needs_sqlite_manifest_token_order",
+        "_attach_sqlite_manifest_token_order",
+    }
+    desk_cc = {node.name: complexity(node) for node in functions(desk_tree) if node.name in new_desk_targets}
+    assert set(desk_cc) == new_desk_targets
+    assert max(desk_cc.values()) <= 7, desk_cc
+
+    js_cc = _measure_js_function_complexities(ROOT / "web" / "dict" / "article.js")
+    assert {"beginTagBatchIfIdle", "finishOrDispatchExport", "drainTagQueueAndExport"}.issubset(js_cc)
+    assert max(js_cc.values()) <= 7, js_cc
