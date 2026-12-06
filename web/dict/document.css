@@ -1,0 +1,31 @@
+/* Standalone GoldenDict/browser lookup document viewport canvas stylesheet.
+ * Every selector is strictly gated on html:has(> head > meta[name="kw-dict-document"])
+ * and a direct child body > .kw-lookup-container so embedded host pages are never mutated.
+ */
+
+html:has(> head > meta[name="kw-dict-document"]):has(> body > .kw-lookup-container),
+html:has(> head > meta[name="kw-dict-document"]) > body:has(> .kw-lookup-container) {
+    margin: 0;
+    padding: 0;
+}
+
+html:has(> head > meta[name="kw-dict-document"]):has(> body.theme-dark > .kw-lookup-container.kw-theme-dark),
+html:has(> head > meta[name="kw-dict-document"]) > body.theme-dark:has(> .kw-lookup-container.kw-theme-dark) {
+    background-color: #0d0f12;
+    color: #e3e6eb;
+    color-scheme: dark;
+}
+
+html:has(> head > meta[name="kw-dict-document"]):has(> body.theme-light > .kw-lookup-container.kw-theme-light),
+html:has(> head > meta[name="kw-dict-document"]) > body.theme-light:has(> .kw-lookup-container.kw-theme-light) {
+    background-color: #f6f8fa;
+    color: #24292f;
+    color-scheme: light;
+}
+
+html:has(> head > meta[name="kw-dict-document"]):has(> body.theme-white > .kw-lookup-container.kw-theme-white),
+html:has(> head > meta[name="kw-dict-document"]) > body.theme-white:has(> .kw-lookup-container.kw-theme-white) {
+    background-color: #ffffff;
+    color: #24292f;
+    color-scheme: light;
+}

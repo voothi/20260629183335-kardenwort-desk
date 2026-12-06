@@ -295,30 +295,46 @@ def test_snapshot_56f8696_structural_and_visual_parity(page):
 # ---------------------------------------------------------------------------
 
 
-def test_host_css_isolation_and_selector_scoping(page):
-    css_text = (ROOT / "web" / "dict" / "article.css").read_text(encoding="utf-8")
+def _extract_css_selectors(css_text: str):
     stripped = re.sub(r"/\*.*?\*/", "", css_text, flags=re.DOTALL)
     selector_headers = re.sub(r"\{[^{}]*\}", "\n", stripped)
-    selectors = [
+    return [
         sel.strip()
         for block in selector_headers.splitlines()
         for sel in block.split(",")
         if sel.strip()
     ]
+
+
+def test_host_css_isolation_and_selector_scoping(page):
+    css_text = (ROOT / "web" / "dict" / "article.css").read_text(encoding="utf-8")
+    selectors = _extract_css_selectors(css_text)
     assert len(selectors) >= 40
     unscoped = [s for s in selectors if not s.startswith(".kw-lookup-container")]
     assert unscoped == [], f"Found unscoped CSS selectors in article.css: {unscoped}"
 
+    doc_css_text = (ROOT / "web" / "dict" / "document.css").read_text(encoding="utf-8")
+    doc_selectors = _extract_css_selectors(doc_css_text)
+    assert len(doc_selectors) >= 8
+    doc_prefix = 'html:has(> head > meta[name="kw-dict-document"])'
+    unscoped_doc = [s for s in doc_selectors if not s.startswith(doc_prefix)]
+    assert unscoped_doc == [], f"Found unscoped CSS selectors in document.css: {unscoped_doc}"
+
     for theme in ("compact", "dark", "light", "white"):
         article_html = _render_dict_html(theme=theme, server_enabled=False)
+        doc_style_match = re.search(r'<style class="kw-dict-document-style">(.*?)</style>', article_html, flags=re.DOTALL)
         style_match = re.search(r'<style class="kw-dict-article-style">(.*?)</style>', article_html, flags=re.DOTALL)
-        div_match = re.search(r'(<div class="kw-lookup-container.*?</div>)', article_html, flags=re.DOTALL)
-        assert style_match and div_match
+        div_match = re.search(r'<body[^>]*>\s*(<div class="kw-lookup-container.*?</div>)\s*</body>', article_html, flags=re.DOTALL)
+        assert doc_style_match and style_match and div_match
+        injected_styles = (
+            f"<style class='kw-dict-document-style'>{doc_style_match.group(1)}</style>"
+            f"<style class='kw-dict-article-style'>{style_match.group(1)}</style>"
+        )
         host_doc = (
             "<!DOCTYPE html><html><head><meta charset='utf-8'><style>"
-            "body { font-family: Georgia, serif; font-size: 19px; color: rgb(17, 34, 51); background-color: rgb(250, 240, 230); }"
+            "body { margin: 8px; font-family: Georgia, serif; font-size: 19px; color: rgb(17, 34, 51); background-color: rgb(250, 240, 230); }"
             "</style>"
-            f"<style class='kw-dict-article-style'>{style_match.group(1)}</style>"
+            f"{injected_styles}"
             "</head><body>"
             "<p id='host-para'>Host GoldenDict Paragraph</p>"
             f"{div_match.group(1)}"
@@ -330,11 +346,15 @@ def test_host_css_isolation_and_selector_scoping(page):
             const p = getComputedStyle(document.getElementById('host-para'));
             const c = getComputedStyle(document.querySelector('.kw-lookup-container'));
             return {
+                htmlBg: getComputedStyle(document.documentElement).backgroundColor,
+                bodyMargin: b.margin,
                 bodyFont: b.fontFamily, bodySize: b.fontSize, bodyColor: b.color, bodyBg: b.backgroundColor,
                 paraFont: p.fontFamily, paraSize: p.fontSize, paraColor: p.color,
                 containerFont: c.fontFamily, containerSize: c.fontSize,
             };
         }""")
+        assert host_styles["htmlBg"] == "rgba(0, 0, 0, 0)"
+        assert host_styles["bodyMargin"] == "8px"
         assert "Georgia" in host_styles["bodyFont"]
         assert host_styles["bodySize"] == "19px"
         assert host_styles["bodyColor"] == "rgb(17, 34, 51)"
@@ -345,6 +365,73 @@ def test_host_css_isolation_and_selector_scoping(page):
         if theme == "compact":
             assert "Georgia" in host_styles["containerFont"]
             assert host_styles["containerSize"] == "19px"
+
+        adversarial_host_doc = host_doc.replace("<body>", f"<body class='theme-{theme}'>", 1)
+        page.set_content(adversarial_host_doc, wait_until="domcontentloaded")
+        adv_styles = page.evaluate("""() => ({
+            htmlBg: getComputedStyle(document.documentElement).backgroundColor,
+            bodyMargin: getComputedStyle(document.body).margin,
+            bodyBg: getComputedStyle(document.body).backgroundColor,
+        })""")
+        assert adv_styles == {
+            "htmlBg": "rgba(0, 0, 0, 0)",
+            "bodyMargin": "8px",
+            "bodyBg": "rgb(250, 240, 230)",
+        }, (theme, adv_styles)
+
+
+def test_standalone_document_viewport_canvas_and_zero_white_margin(page, tmp_path):
+    page.set_viewport_size({"width": 1280, "height": 800})
+    expected_canvas = {
+        "dark": {"bg": "rgb(13, 15, 18)", "color": "rgb(227, 230, 235)", "scheme": "dark"},
+        "light": {"bg": "rgb(246, 248, 250)", "color": "rgb(36, 41, 47)", "scheme": "light"},
+        "white": {"bg": "rgb(255, 255, 255)", "color": "rgb(36, 41, 47)", "scheme": "light"},
+        "compact": {"bg": "rgba(0, 0, 0, 0)"},
+    }
+    for theme, expected in expected_canvas.items():
+        article_html = _render_dict_html(theme=theme, disable_css=False, server_enabled=False)
+        page.set_content(article_html, wait_until="domcontentloaded")
+        metrics = page.evaluate("""() => {
+            const htmlCs = getComputedStyle(document.documentElement);
+            const bodyCs = getComputedStyle(document.body);
+            const rect = document.querySelector('.kw-lookup-container').getBoundingClientRect();
+            return {
+                htmlMargin: htmlCs.margin,
+                htmlBg: htmlCs.backgroundColor,
+                htmlScheme: htmlCs.colorScheme,
+                bodyMargin: bodyCs.margin,
+                bodyPadding: bodyCs.padding,
+                bodyBg: bodyCs.backgroundColor,
+                bodyColor: bodyCs.color,
+                bodyScheme: bodyCs.colorScheme,
+                containerTop: rect.top,
+            };
+        }""")
+        assert metrics["htmlMargin"] == "0px", (theme, metrics)
+        assert metrics["bodyMargin"] == "0px", (theme, metrics)
+        assert metrics["bodyPadding"] == "0px", (theme, metrics)
+        assert metrics["containerTop"] == 0, (theme, metrics)
+        assert metrics["htmlBg"] == expected["bg"], (theme, metrics)
+        assert metrics["bodyBg"] == expected["bg"], (theme, metrics)
+        if "color" in expected:
+            assert metrics["bodyColor"] == expected["color"], (theme, metrics)
+        if "scheme" in expected:
+            assert metrics["htmlScheme"] == expected["scheme"], (theme, metrics)
+            assert metrics["bodyScheme"] == expected["scheme"], (theme, metrics)
+
+    web_copy = tmp_path / "web"
+    shutil.copytree(ROOT / "web", web_copy)
+    (web_copy / "dict" / "document.css").unlink()
+    with pytest.raises(FileNotFoundError, match=r"document\.css"):
+        desk._build_dict_article_document(
+            "<div></div>",
+            safe_theme="dark",
+            disable_css=False,
+            is_interactive=False,
+            article_id="",
+            article_config=None,
+            web_dir=web_copy,
+        )
 
 
 # ---------------------------------------------------------------------------

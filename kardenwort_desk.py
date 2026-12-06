@@ -16788,8 +16788,12 @@ def _build_dict_article_document(
     resolved_web_dir = Path(web_dir) if web_dir is not None else Path(__file__).resolve().parent / "web"
     style_block = ""
     if not disable_css:
+        document_css = read_required_asset(resolved_web_dir / "dict" / "document.css")
         article_css = read_required_asset(resolved_web_dir / "dict" / "article.css")
-        style_block = f'\n    <style class="kw-dict-article-style">\n{article_css}\n    </style>'
+        style_block = (
+            f'\n    <style class="kw-dict-document-style">\n{document_css}\n    </style>'
+            f'\n    <style class="kw-dict-article-style">\n{article_css}\n    </style>'
+        )
 
     container_attrs = f'class="kw-lookup-container kw-theme-{safe_theme}" data-kw-theme="{safe_theme}"'
     config_island = ""
@@ -16807,6 +16811,7 @@ def _build_dict_article_document(
         "<html>\n"
         "<head>\n"
         '    <meta charset="utf-8">\n'
+        '    <meta name="kw-dict-document" content="1">\n'
         "    <title>Kardenwort Lookup</title>"
         f"{style_block}\n"
         "</head>\n"
