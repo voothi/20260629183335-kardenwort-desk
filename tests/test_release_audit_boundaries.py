@@ -22,8 +22,14 @@ from tests.sqlite_document_support import serve_document, wait_state
 
 
 @pytest.mark.parametrize('warm', [False, True])
-@pytest.mark.parametrize('asset', ['index.html', 'css/table.css', 'js/app.js', 'js/components/WorkspaceTabs.js'])
-@pytest.mark.parametrize('renderer', ['desktop', 'lookup'])
+@pytest.mark.parametrize('renderer,asset', [
+    ('desktop', 'index.html'),
+    ('desktop', 'css/table.css'),
+    ('desktop', 'js/app.js'),
+    ('desktop', 'js/components/WorkspaceTabs.js'),
+    ('lookup', 'dict/article.css'),
+    ('lookup', 'dict/article.js'),
+])
 def test_required_assets_cold_and_warm(tmp_path, monkeypatch, asset, warm, renderer):
     root = Path(desk.__file__).parent
     shutil.copytree(root / 'web', tmp_path / 'web')
@@ -34,7 +40,8 @@ def test_required_assets_cold_and_warm(tmp_path, monkeypatch, asset, warm, rende
         if renderer == 'desktop':
             return desk.render_declarative_web_shell({'ui_config': {}})
         return desk.render_lookup_html('Haus', 'de', 'en', config, paths, '20261023223509', goldendict,
-                                       [], ['WordSource', 'WordDestination'], [['Haus', 'house']], 'house')
+                                       [], ['WordSource', 'WordDestination'], [['Haus', 'house']], 'house',
+                                       server_enabled=True, api_token='test-controller-api-key')
 
     if warm:
         assert render().startswith('<!DOCTYPE html>')
@@ -258,8 +265,14 @@ def test_native_snapshot_ack_keeps_later_selection(page, tmp_path):
     assert json.loads(page.evaluate('getDeltas()'))
 
 
-@pytest.mark.parametrize('view', ['', '&view=goldendict'])
-@pytest.mark.parametrize('asset', ['index.html', 'css/table.css', 'js/app.js', 'js/components/WorkspaceTabs.js'])
+@pytest.mark.parametrize('view,asset', [
+    ('', 'index.html'),
+    ('', 'css/table.css'),
+    ('', 'js/app.js'),
+    ('', 'js/components/WorkspaceTabs.js'),
+    ('&view=goldendict', 'dict/article.css'),
+    ('&view=goldendict', 'dict/article.js'),
+])
 @pytest.mark.parametrize('warm', [False, True])
 def test_http_required_asset_failure_is_json_without_html(running_controller, tmp_path, monkeypatch, view, asset, warm):
     url, server, adapter = running_controller

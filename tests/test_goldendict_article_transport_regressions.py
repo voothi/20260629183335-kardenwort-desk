@@ -9,8 +9,11 @@ Phase 1 contracts:
       dirty intent preservation, and cancellation behavior.
 """
 
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import re
+import threading
 import urllib.request
 import urllib.error
 from pathlib import Path
@@ -19,7 +22,34 @@ from playwright.sync_api import expect
 
 import kardenwort_desk as desk
 from kardenwort_desk import SqliteStorageAdapter, core_edit_save, StructuredError
+from tests.desk_shell_test_support import render_desk_lookup_shell
 from tests.test_controller_integration import running_controller  # noqa: F401
+
+
+@contextmanager
+def _serve_article_doc(html_text: str, path: str = "/article.html"):
+    body = html_text.encode("utf-8")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_port}{path}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
 
 
 def render_test_lookup(
@@ -84,46 +114,26 @@ def test_1_2_offline_article_asset_closure_and_readable_output(page):
     Offline article with network blocked:
     1. Standalone asset closure: no external /js/app.js, /favicon.ico, or external stylesheet links.
     2. Readable configured output: source text, translation, table rows rendered.
-    3. No live API credentials in emitted HTML or bootstrap payload.
-    4. Backend-dependent controls (Save, Update, Re-text, Re-word, Export) are NOT
-       enabled handlerless buttons.
+    3. No live API credentials and no scripts in emitted static HTML.
+    4. No interactive controls (.kw-tag-checkbox, .kw-export-btn, .kw-interactive-status, #kw-action-toolbar).
     """
     html = render_test_lookup(server_enabled=False, api_token="secret-live-token")
 
     # Contract 1: Asset closure in static HTML
-    assert '<script src="/js/app.js"></script>' not in html, (
-        "Offline article must not contain unresolved external /js/app.js reference"
-    )
-    assert '<link rel="icon" type="image/x-icon" href="/favicon.ico">' not in html, (
-        "Offline article must not contain root-relative /favicon.ico reference"
-    )
-    assert not re.search(r'<link\b[^>]*\brel=["\']stylesheet["\'][^>]*>', html, re.IGNORECASE), (
-        "Offline article must embed all CSS, not leave external stylesheet links"
-    )
+    assert '<script src="/js/app.js"></script>' not in html
+    assert '<link rel="icon" type="image/x-icon" href="/favicon.ico">' not in html
+    assert not re.search(r'<link\b[^>]*\brel=["\']stylesheet["\'][^>]*>', html, re.IGNORECASE)
+    assert '<script' not in html.lower()
 
     # Contract 2: No live credentials in static output
     assert "secret-live-token" not in html, (
         "Static server-disabled article must not disclose live API credentials"
     )
 
-    # Contract 3: Backend controls must be disabled in offline HTML
-    for btn_id in ("kw-btn-save", "kw-btn-update", "kw-btn-retext", "kw-btn-reword", "kw-btn-export"):
-        m = re.search(rf'<button\b[^>]*id="{btn_id}"[^>]*>', html)
-        assert m is not None, f"Expected button {btn_id} in toolbar"
-        btn_tag = m.group(0)
-        assert "disabled" in btn_tag, f"Backend button {btn_id} must be disabled in static mode: {btn_tag}"
-
-    # Contract 4: Fresh page with network completely blocked
-    def block_network(route):
-        # Allow nothing except data URLs or page content
-        route.abort()
-
-    page.route("**/*", block_network)
-
-    # Load offline HTML into page
+    # Contract 3: Fresh page with network completely blocked renders readable static content cleanly
+    page.route("**/*", lambda route: route.abort())
     page.set_content(html)
 
-    # Readable content verification
     source_el = page.locator("#source-container")
     expect(source_el).to_be_visible()
     assert "Das Haus." in source_el.inner_text()
@@ -135,23 +145,29 @@ def test_1_2_offline_article_asset_closure_and_readable_output(page):
     row0_lemma = page.locator('tr[data-row-id="0"] td.col-lemma, tr[data-row-id="0"] td:nth-child(2)')
     assert "Haus" in row0_lemma.first.inner_text()
 
-    # Verify buttons in DOM
-    for btn_id in ("kw-btn-save", "kw-btn-update", "kw-btn-retext", "kw-btn-reword", "kw-btn-export"):
-        btn = page.locator(f"#{btn_id}")
-        assert btn.is_disabled(), f"Button #{btn_id} must be disabled in offline DOM"
+    assert page.locator(".kw-tag-checkbox").count() == 0
+    assert page.locator(".kw-export-btn").count() == 0
+    assert page.locator(".kw-interactive-status").count() == 0
+    assert page.locator("#kw-action-toolbar").count() == 0
 
 
 # ---------------------------------------------------------------------------
 # Task 1.3: Different-origin article tests against ephemeral controller
 # ---------------------------------------------------------------------------
 
-def test_1_3_different_origin_article_request_destinations(running_controller, page):
+def test_1_3_different_origin_article_request_destinations(running_controller, page, tmp_path):
     """
-    Demonstrate that article commands from an off-origin document (e.g. http://article.invalid)
-    resolve against the configured authenticated backend (server_url), not the document origin.
-    Before repair, relative fetch paths target http://article.invalid/session/..., failing delivery.
+    Demonstrate that Dict article commands (/api/v1/tag, /api/v1/export) from a different
+    loopback origin resolve against the configured authenticated backend (server_url),
+    not the article document origin.
     """
     server_url, server, adapter = running_controller
+    fav_dir = tmp_path / "favorites"
+    fav_dir.mkdir(parents=True, exist_ok=True)
+    server.resolved_paths["favorites_output_dir"] = fav_dir
+    server.config.set("settings", "favorites_output_dir", str(fav_dir))
+    server.config.set("settings", "save_to_favorites_on_export", "true")
+    server.config.set("settings", "send_to_anki_after_export", "false")
     session_zid = "20261026093717"
 
     headers = [
@@ -160,7 +176,7 @@ def test_1_3_different_origin_article_request_destinations(running_controller, p
     ]
     data_rows = [
         ["Haus", "Haus", "дом", "1", "0", "0"],
-        ["Baum", "Baum", "дерево", "1", "1", "0"],
+        ["Baum", "Baum", "дерево", "2", "0", "0"],
     ]
 
     adapter.save_session(
@@ -168,21 +184,15 @@ def test_1_3_different_origin_article_request_destinations(running_controller, p
         slug="das-haus-der-baum",
         source_language="de",
         target_language="ru",
-        text_mode="single",
+        text_mode="multi",
         source_raw_text="Das Haus. Der Baum.",
         tsv_path=str(Path(server.resolved_paths["results_dir"]) / f"{session_zid}.de.tsv"),
         headers=headers,
         comments=[],
         data_rows=data_rows,
         sentences=[
-            {
-                "session_zid": session_zid,
-                "sentence_index": 1,
-                "sentence_source": "Das Haus. Der Baum.",
-                "sentence_destination": "Дом. Дерево.",
-                "sentence_destination2": "Дом. Дерево.",
-                "text_provenance": "live:google",
-            }
+            {"session_zid": session_zid, "sentence_index": 1, "sentence_source": "Das Haus.", "sentence_destination": "Дом."},
+            {"session_zid": session_zid, "sentence_index": 2, "sentence_source": "Der Baum.", "sentence_destination": "Дерево."},
         ]
     )
 
@@ -195,42 +205,22 @@ def test_1_3_different_origin_article_request_destinations(running_controller, p
         headers=headers,
     )
 
-    intercepted_requests = []
+    with _serve_article_doc(html) as article_url:
+        page.goto(article_url, wait_until="domcontentloaded")
+        page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
 
-    def handle_article_route(route):
-        req = route.request
-        if req.url == "http://article.invalid/article.html":
-            route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html)
-        else:
-            intercepted_requests.append({
-                "url": req.url,
-                "method": req.method,
-                "headers": dict(req.headers),
-            })
-            page.evaluate("window.__articleRequestObserved = true")
-            route.continue_()
+        with page.expect_response("**/api/v1/tag") as tag_resp:
+            page.locator('tr[data-row-id="0"] .kw-tag-checkbox').click()
+        assert tag_resp.value.status == 200
+        assert tag_resp.value.url.startswith(server_url)
+        assert not tag_resp.value.url.startswith(article_url.rsplit("/", 1)[0])
+        assert tag_resp.value.request.headers.get("x-api-token") == "test-controller-api-key"
 
-    page.route("**/*", handle_article_route)
-
-    page.goto("http://article.invalid/article.html")
-    page.wait_for_function("typeof window.onRetextClick === 'function'")
-
-    # Invoke Re-text from the different origin
-    intercepted_requests.clear()
-    page.evaluate("window.__articleRequestObserved = false")
-    page.evaluate("void window.onRetextClick()")
-    page.wait_for_function("window.__articleRequestObserved")
-
-    # Contract: Re-text MUST target the configured backend server_url, NOT http://article.invalid
-    retext_reqs = [r for r in intercepted_requests if "/session/retext" in r["url"]]
-    assert len(retext_reqs) >= 1, f"Expected Re-text request, got: {intercepted_requests}"
-    retext = retext_reqs[0]
-    assert retext["url"].startswith(server_url), (
-        f"Re-text request must target configured backend {server_url}, but targeted {retext['url']}"
-    )
-    assert retext["headers"].get("x-api-token") == "test-controller-api-key", (
-        "Re-text request must include X-API-Token header"
-    )
+        with page.expect_response("**/api/v1/export") as exp_resp:
+            page.locator(".kw-export-btn").click()
+        assert exp_resp.value.status == 200
+        assert exp_resp.value.url.startswith(server_url)
+        assert exp_resp.value.request.headers.get("x-api-token") == "test-controller-api-key"
 
 
 # ---------------------------------------------------------------------------
@@ -243,10 +233,22 @@ def test_1_4_same_origin_and_native_save_contracts(page):
     - Delta acknowledgment clears dirty state.
     - Native ahkCall('persist_selection') remains supported when ahkCall is present.
     """
-    html = render_test_lookup(
+    config, paths, _, _ = desk.load_config()
+    headers = [
+        "Quotation", "WordSource", "WordDestination",
+        "SentenceSourceIndex", "TokenOrder", "DeskSelected"
+    ]
+    data_rows = [
+        ["Haus", "Haus", "дом", "1", "0", "0"],
+        ["Baum", "Baum", "дерево", "2", "1", "0"],
+    ]
+    html = render_desk_lookup_shell(
+        "Das Haus. Der Baum.", "de", "ru", config, paths, "20261026093717",
+        headers, data_rows, "Дом. Дерево.",
         server_enabled=True,
         server_url="http://127.0.0.1:18335",
-        api_token="test-token"
+        api_token="test-token",
+        session_zid="20261026093717",
     )
 
     stub_script = """<script>
@@ -287,10 +289,11 @@ def test_1_4_same_origin_and_native_save_contracts(page):
 
 def test_2_1_article_commands_and_autosave_reach_configured_backend(running_controller, page):
     """
-    Tasks 2.1, 2.2, 2.6: GoldenDict article commands, close autosave, status reads,
-    and audio reach the configured backend server_url, not the article document origin.
+    Verify compact GoldenDict interactive commands (POST /api/v1/tag and POST /api/v1/export)
+    from an off-origin article reach the configured backend server_url with X-API-Token
+    and complete occurrence coordinates (without desktop toolbar scripts).
     """
-    server_url, server, adapter = running_controller
+    server_url, _, _ = running_controller
     session_zid = "20261026093717"
     headers = [
         "Quotation", "WordSource", "WordDestination",
@@ -298,31 +301,8 @@ def test_2_1_article_commands_and_autosave_reach_configured_backend(running_cont
     ]
     data_rows = [
         ["Haus", "Haus", "дом", "1", "0", "0"],
-        ["Baum", "Baum", "дерево", "1", "1", "0"],
+        ["Baum", "Baum", "дерево", "2", "1", "0"],
     ]
-
-    adapter.save_session(
-        session_zid=session_zid,
-        slug="das-haus-der-baum",
-        source_language="de",
-        target_language="ru",
-        text_mode="single",
-        source_raw_text="Das Haus. Der Baum.",
-        tsv_path=str(Path(server.resolved_paths["results_dir"]) / f"{session_zid}.de.tsv"),
-        headers=headers,
-        comments=[],
-        data_rows=data_rows,
-        sentences=[
-            {
-                "session_zid": session_zid,
-                "sentence_index": 1,
-                "sentence_source": "Das Haus. Der Baum.",
-                "sentence_destination": "Дом. Дерево.",
-                "sentence_destination2": "Дом. Дерево.",
-                "text_provenance": "live:google",
-            }
-        ]
-    )
 
     html = render_test_lookup(
         server_enabled=True,
@@ -337,184 +317,109 @@ def test_2_1_article_commands_and_autosave_reach_configured_backend(running_cont
 
     def handle_route(route):
         req = route.request
-        if "article.html" in req.url:
+        if req.url == "http://article.invalid/article.html":
             route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html)
             return
-
+        cors_headers = {
+            "Access-Control-Allow-Origin": "http://article.invalid",
+            "Access-Control-Allow-Headers": "Content-Type, X-API-Token",
+            "Access-Control-Allow-Methods": "POST, OPTIONS",
+        }
+        if req.method == "OPTIONS":
+            route.fulfill(status=204, headers=cors_headers)
+            return
         intercepted.append({
             "url": req.url,
             "method": req.method,
             "headers": dict(req.headers),
+            "body": req.post_data_json,
         })
-
-        if "/events" in req.url:
-            route.abort()
-            return
-
-        if req.url.startswith(server_url):
-            if "/internal/selection" in req.url:
-                route.fulfill(
-                    status=200,
-                    content_type="application/json; charset=utf-8",
-                    body=b'{"status": "success", "ok": true, "shared_selection": {"occurrences": {}, "overview_selections": {}}}'
-                )
-            elif "/session/status" in req.url:
-                route.fulfill(
-                    status=200,
-                    content_type="application/json; charset=utf-8",
-                    body=b'{"status": "success", "ok": true, "data": {"status": "ok", "ok": true, "stage": "finished"}}'
-                )
-            else:
-                route.fulfill(
-                    status=200,
-                    content_type="application/json; charset=utf-8",
-                    body=b'{"status": "success", "ok": true, "data": {"ok": true, "shared_selection": {"occurrences": {}, "overview_selections": {}}}}'
-                )
+        if req.url.startswith(server_url) and "/api/v1/tag" in req.url:
+            route.fulfill(
+                status=200,
+                content_type="application/json; charset=utf-8",
+                headers=cors_headers,
+                body=json.dumps({"status": "success", "data": {"ok": True, "fingerprint": "fp-tag-2"}}),
+            )
+        elif req.url.startswith(server_url) and "/api/v1/export" in req.url:
+            route.fulfill(
+                status=200,
+                content_type="application/json; charset=utf-8",
+                headers=cors_headers,
+                body=json.dumps({"status": "success", "data": {"ok": True, "exported_count": 1}}),
+            )
         else:
             route.abort()
 
     page.route("**/*", handle_route)
     page.goto("http://article.invalid/article.html")
-    page.wait_for_function("typeof window.onRetextClick === 'function'")
+    page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
 
-    # 1. Retext
-    intercepted.clear()
-    with page.expect_response(lambda response: '/session/retext' in response.url and response.request.method != "OPTIONS"):
-        page.evaluate("void window.onRetextClick()")
-    retext_reqs = [r for r in intercepted if "/session/retext" in r["url"]]
-    assert len(retext_reqs) == 1
-    assert retext_reqs[0]["url"].startswith(server_url)
-    assert retext_reqs[0]["headers"].get("x-api-token") == "test-controller-api-key"
+    with page.expect_response("**/api/v1/tag"):
+        page.locator('tr[data-row-id="0"] .kw-tag-checkbox').click()
+    tag_reqs = [r for r in intercepted if "/api/v1/tag" in r["url"]]
+    assert len(tag_reqs) == 1
+    assert tag_reqs[0]["url"].startswith(server_url)
+    assert tag_reqs[0]["headers"].get("x-api-token") == "test-controller-api-key"
+    assert tag_reqs[0]["body"]["session_zid"] == session_zid
+    assert tag_reqs[0]["body"]["language"] == "de"
 
-    # 2. Reword (select rows via window.selectAllRows)
-    intercepted.clear()
-    page.evaluate("window.selectAllRows()")
-    with page.expect_response(lambda response: '/session/reword' in response.url and response.request.method != "OPTIONS"):
-        page.evaluate("async () => { await window.onRewordClick(); }")
-    reword_reqs = [r for r in intercepted if "/session/reword" in r["url"]]
-    assert len(reword_reqs) == 1
-    assert reword_reqs[0]["url"].startswith(server_url)
-    assert reword_reqs[0]["headers"].get("x-api-token") == "test-controller-api-key"
-
-    # 3. Export to Anki
-    intercepted.clear()
-    with page.expect_response(lambda response: '/session/export' in response.url and response.request.method != "OPTIONS"):
-        page.evaluate("window.onSendToAnkiClick()")
-    export_reqs = [r for r in intercepted if "/session/export" in r["url"]]
+    with page.expect_response("**/api/v1/export"):
+        page.locator(".kw-export-btn").click()
+    export_reqs = [r for r in intercepted if "/api/v1/export" in r["url"]]
     assert len(export_reqs) == 1
     assert export_reqs[0]["url"].startswith(server_url)
     assert export_reqs[0]["headers"].get("x-api-token") == "test-controller-api-key"
-
-    # 4. Audio
-    intercepted.clear()
-    with page.expect_response(lambda response: '/api/v1/audio/synthesize' in response.url and response.request.method != "OPTIONS"):
-        page.evaluate("window.playAudio('Haus', 'de', 0)")
-    audio_reqs = [r for r in intercepted if "/api/v1/audio/synthesize" in r["url"]]
-    assert len(audio_reqs) == 1
-    assert audio_reqs[0]["url"].startswith(server_url)
-
-    # 5. Save on cell edit
-    intercepted.clear()
-    trans_cell = page.locator('tr[data-row-id="0"] td.col-translation')
-    trans_cell.dblclick()
-    input_box = trans_cell.locator('input.edit-input')
-    input_box.fill("жилище")
-    input_box.press("Enter")
-    page.evaluate("() => window.onSaveClick()")
-    save_reqs = [r for r in intercepted if "/session/save" in r["url"]]
-    assert len(save_reqs) >= 1
-    assert save_reqs[0]["url"].startswith(server_url)
-    assert save_reqs[0]["headers"].get("x-api-token") == "test-controller-api-key"
-
-    # 6. Silent auto-save on close (pagehide)
-    intercepted.clear()
-    trans_cell.dblclick()
-    input_box.fill("домик")
-    input_box.press("Enter")
-    with page.expect_response(lambda response: '/session/save' in response.url and response.request.method != "OPTIONS"):
-        page.evaluate("window.dispatchEvent(new Event('pagehide'))")
-    close_save_reqs = [r for r in intercepted if "/session/save" in r["url"]]
-    assert len(close_save_reqs) >= 1
-    assert close_save_reqs[0]["url"].startswith(server_url)
-
-    # 7. Update / status read
-    intercepted.clear()
-    with page.expect_response(lambda response: '/session/status' in response.url and response.request.method != "OPTIONS"):
-        page.evaluate("window.onUpdateClick()")
-    status_reqs = [r for r in intercepted if "/session/status" in r["url"]]
-    assert len(status_reqs) >= 1
-    assert status_reqs[0]["url"].startswith(server_url)
+    assert export_reqs[0]["body"]["fingerprint"] == "fp-tag-2"
+    assert export_reqs[0]["body"]["target_coordinates"] == [
+        {"sentence_idx": 1, "token_order": 0, "session_zid": session_zid}
+    ]
 
 
 def test_2_4_action_availability_projection_when_server_disabled(page):
     """
-    Tasks 2.4 & 2.7: With server interaction disabled:
-    - Backend controls are disabled with accessible title.
-    - Click and keyboard invocations show non-fatal warning toast.
-    - Zero network requests are dispatched; no implicit server is launched.
+    With server interaction disabled:
+    - Offline Dict HTML omits scripts, checkboxes, export button, status bar, and desktop toolbar.
+    - Renders readable content with zero pageerrors and zero network requests.
     """
     html = render_test_lookup(
         server_enabled=False,
         server_url="",
         api_token="",
     )
+    assert "<script" not in html.lower()
 
     intercepted = []
-    page.route("**/*", lambda route: (
-        intercepted.append(route.request.url),
-        route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html) if route.request.url == "http://article.invalid/article.html" else route.abort()
-    ))
+    page_errors = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    def handle_route(route):
+        if route.request.url == "http://article.invalid/article.html":
+            route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html)
+        else:
+            intercepted.append(route.request.url)
+            route.abort()
+
+    page.route("**/*", handle_route)
     page.goto("http://article.invalid/article.html")
-    page.wait_for_function("typeof window.updateToolbarState === 'function'")
-
-    # Check button disabled states and titles
-    for btn_id in ["kw-btn-save", "kw-btn-retext", "kw-btn-reword", "kw-btn-export"]:
-        btn = page.locator(f"#{btn_id}")
-        expect(btn).to_be_disabled()
-        assert btn.get_attribute("title") == "Server interaction is disabled in configuration"
-
-    page.clock.install()
-    intercepted.clear()
-
-    # Invocations show warning toast and dispatch zero network requests
-    page.evaluate("""() => {
-        window.__toasts = [];
-        const origShowToast = window.showToast;
-        window.showToast = function(msg, type) {
-            window.__toasts.push({msg: msg, type: type});
-            if (origShowToast) origShowToast(msg, type);
-        };
-    }""")
-
-    page.evaluate("window.onSaveClick()")
-    page.evaluate("window.onRetextClick()")
-    page.evaluate("window.onRewordClick()")
-    page.evaluate("window.onSendToAnkiClick()")
-    page.evaluate("window.onUpdateClick()")
-    page.clock.run_for(200)
-
-    # All dispatched zero requests
-    assert len(intercepted) == 0, f"Expected zero network requests when server disabled, got {intercepted}"
-
-    # Toast feedback received
-    captured_toasts = page.evaluate("window.__toasts")
-    assert len(captured_toasts) >= 5
-    for t in captured_toasts:
-        assert t["type"] == "warning"
-        assert "disabled" in t["msg"].lower()
+    assert page_errors == []
+    assert "Das Haus." in page.locator("#source-container").inner_text()
+    assert page.locator(".kw-tag-checkbox").count() == 0
+    assert page.locator(".kw-export-btn").count() == 0
+    assert page.locator(".kw-interactive-status").count() == 0
+    assert page.locator("#kw-action-toolbar").count() == 0
+    assert intercepted == []
 
 
 def test_2_5_credential_safety_and_authentication_failure_mutation(running_controller, page):
     """
     Task 2.5: Verify token is not in URL, localStorage, sessionStorage.
-    Verify missing/invalid credentials cause 401 and perform no mutations in SQLite.
+    Verify missing/invalid credentials cause 403 and perform no mutations in SQLite/TSV.
     """
     import urllib.request
     import urllib.error
-    import sqlite3
     server_url, server, adapter = running_controller
     session_zid = "20261026093717"
-    db_path = adapter.db.db_path
     headers = [
         "Quotation", "WordSource", "WordDestination",
         "SentenceSourceIndex", "TokenOrder", "DeskSelected"
@@ -551,7 +456,7 @@ def test_2_5_credential_safety_and_authentication_failure_mutation(running_contr
         else route.continue_()
     ))
     page.goto("http://article.invalid/article.html")
-    page.wait_for_function("typeof window.getApiToken === 'function'")
+    page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
 
     # 1. No token in localStorage / sessionStorage
     ls_keys = page.evaluate("Object.keys(localStorage)")
@@ -565,7 +470,7 @@ def test_2_5_credential_safety_and_authentication_failure_mutation(running_contr
         val = page.evaluate(f"sessionStorage.getItem('{k}')")
         assert "test-controller-api-key" not in str(val)
 
-    # 2. Unauthorized mutation against controller
+    # 2. Unauthorized mutation against controller (/session/save and /api/v1/tag)
     save_url = f"{server_url}/session/save"
     unauth_payload = json.dumps({
         "session_zid": session_zid,
@@ -587,6 +492,23 @@ def test_2_5_credential_safety_and_authentication_failure_mutation(running_contr
     with pytest.raises(urllib.error.HTTPError) as exc_bad:
         urllib.request.urlopen(req_bad)
     assert exc_bad.value.code in (401, 403)
+
+    tag_payload = json.dumps({
+        "session_zid": session_zid,
+        "language": "de",
+        "row_id": 0,
+        "token_order": 0,
+        "sentence_idx": 1,
+        "status": True,
+        "fingerprint": "",
+    }).encode("utf-8")
+    for tag_hdrs in (
+        {"Content-Type": "application/json"},
+        {"Content-Type": "application/json", "X-API-Token": "invalid-wrong-token"},
+    ):
+        with pytest.raises(urllib.error.HTTPError) as tag_exc:
+            urllib.request.urlopen(urllib.request.Request(f"{server_url}/api/v1/tag", data=tag_payload, headers=tag_hdrs))
+        assert tag_exc.value.code == 403
 
     # Verify persisted TSV rows and shared selection unchanged
     tsv_path = Path(server.resolved_paths["results_dir"]) / f"{session_zid}.de.tsv"

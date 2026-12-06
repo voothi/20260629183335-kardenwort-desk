@@ -19,6 +19,7 @@ import pytest
 from playwright.sync_api import expect
 
 import kardenwort_desk as desk
+from tests.desk_shell_test_support import render_desk_lookup_shell
 from tests.test_controller_integration import running_controller  # noqa: F401
 from tests.test_release_boundary_contracts import TOKEN
 
@@ -124,27 +125,20 @@ def _seed_session(adapter):
 
 def _render_host_html(server, adapter, host_mode):
     restored = adapter.restore_session(ZID)
-    html = desk.render_lookup_html(
+    html = render_desk_lookup_shell(
         text="Zebra.\nAlpha.",
         language="de",
         target_lang="ru",
         config=server.config,
         resolved_paths=server.resolved_paths,
         zid=ZID,
-        goldendict={
-            "sections": ["source", "translation", "lemmas"],
-            "lemma_columns": ["inflected", "lemma", "translation"],
-            "server_enabled": True,
-            "server_api_key": TOKEN,
-            "server_port": server.server_port,
-        },
-        comments=[],
         headers=restored["headers"],
         data_rows=restored["data_rows"],
         sentence_translation="Зебра.\nАльфа.",
         session_zid=ZID,
         api_token=TOKEN,
         server_enabled=True,
+        server_port=server.server_port,
         fingerprint=desk.compute_content_fingerprint(restored["data_rows"]),
     )
     if host_mode == "legacy":

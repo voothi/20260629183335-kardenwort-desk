@@ -702,10 +702,8 @@ def test_playwright_action_toolbar_shortcuts_modal_and_audio(page, test_server):
 
 def test_render_lookup_html_preserves_shell_containers_and_offline_stripping():
     """
-    Task 8.2 & 8.12 (R3, R27):
-    Verify that render_lookup_html preserves all canonical shell containers
-    (#session-header, #workspace-tab-bar, #kw-action-toolbar, #kw-lang-modal, #kw-toast-container),
-    inlines modular CSS as <style id="modular-css">, and strips external /css/ link tags in offline mode.
+    Verify render_lookup_html renders the self-contained compact Dict container,
+    inlines root-scoped article CSS, and excludes desktop shell chrome and external links.
     """
     desk_dir = Path(__file__).resolve().parent.parent
     config, resolved_paths, goldendict, _ = kardenwort_desk.load_config(desk_dir / "config.ini")
@@ -726,14 +724,18 @@ def test_render_lookup_html_preserves_shell_containers_and_offline_stripping():
         sentence_translation="Лиса прыгает.",
     )
 
+    assert 'class="kw-lookup-container' in html
+    assert 'class="kw-lemmas-table' in html
     assert 'id="source-container"' in html
-    assert 'id="workspace-tab-bar"' in html
-    assert 'id="kw-action-toolbar"' in html
-    assert 'id="kw-lang-modal"' in html
-    assert 'id="kw-toast-container"' in html
+    assert 'id="translation-container"' in html
+    assert 'id="workspace-tab-bar"' not in html
+    assert 'id="kw-action-toolbar"' not in html
+    assert 'id="kw-lang-modal"' not in html
+    assert 'id="kw-toast-container"' not in html
 
-    # 2. Offline modular CSS inlining and link stripping (R27)
-    assert '<style id="modular-css">' in html
+    # Inline compact article CSS and zero external stylesheet links
+    assert '<style class="kw-dict-article-style">' in html
+    assert '<style id="modular-css">' not in html
     assert '<link rel="stylesheet" href="/css/variables.css">' not in html
     assert '<link rel="stylesheet" href="/css/tokens.css">' not in html
     assert '<link rel="stylesheet" href="/css/table.css">' not in html
@@ -1583,18 +1585,46 @@ def test_lemma_table_render_sanitizes_sentinels(page, test_server):
 
 def test_standalone_html_bundles_all_components(tmp_path):
     """
-    Verify that standalone lookup and desktop HTML contains all client components
-    bundled inline as script blocks, achieving complete parity with HTTP server mode.
+    Verify standalone desktop HTML bundles all client components inline, while
+    render_lookup_html remains free of desktop component runtime and desktop toolbar.
     """
     import kardenwort_desk as desk
-    config, resolved_paths, goldendict, wordfill = desk.load_config()
+    config, resolved_paths, goldendict, _ = desk.load_config()
+    config.set('storage', 'backend', 'tsv')
+    resolved_paths['storage_backend'] = 'tsv'
     tsv_file = tmp_path / "20261019223000-test.de.tsv"
     tsv_file.write_text(
         "# comment\nQuotation\tWordSource\tWordDestination\tSentenceSourceIndex\tSentenceSource\tSentenceDestination\tDeskSelected\nHaus\tHaus\tдом\t1\tDas Haus\tДом\t1\n",
         encoding="utf-8"
     )
 
-    html = desk.render_lookup_html(
+    desk_html = desk.run_render_flow(
+        text="Das Haus",
+        language="de",
+        zid="20261019223000",
+        text_mode="single",
+        config=config,
+        resolved_paths=resolved_paths,
+        tsv_path=str(tsv_file),
+        spawn_children=False,
+    )
+
+    # Verify external script tags were replaced with inlined scripts in Desk HTML
+    assert '<script src="/js/components/SourceViewer.js"></script>' not in desk_html
+    assert '<script src="/js/components/TranslationView.js"></script>' not in desk_html
+    assert '<script src="/js/components/LemmaTable.js"></script>' not in desk_html
+    assert '<script src="/js/components/WorkspaceTabs.js"></script>' not in desk_html
+    assert '<script src="/js/types.js"></script>' not in desk_html
+    assert '<script src="/js/state/store.js"></script>' not in desk_html
+
+    # Verify component definitions are present in the inline Desk script blocks
+    assert "LemmaTable" in desk_html
+    assert "SourceViewer" in desk_html
+    assert "TranslationView" in desk_html
+    assert "WorkspaceTabs" in desk_html
+
+    # Verify lookup article omits the desktop component runtime and desktop toolbar
+    lookup_html = desk.render_lookup_html(
         text="Haus",
         language="de",
         target_lang="ru",
@@ -1608,17 +1638,6 @@ def test_standalone_html_bundles_all_components(tmp_path):
         sentence_translation="Дом.",
         session_zid="20261019223000",
     )
-
-    # Verify that external script tags were replaced with inlined scripts
-    assert '<script src="/js/components/SourceViewer.js"></script>' not in html
-    assert '<script src="/js/components/TranslationView.js"></script>' not in html
-    assert '<script src="/js/components/LemmaTable.js"></script>' not in html
-    assert '<script src="/js/components/WorkspaceTabs.js"></script>' not in html
-    assert '<script src="/js/types.js"></script>' not in html
-    assert '<script src="/js/state/store.js"></script>' not in html
-
-    # Verify component definitions are present in the inline script blocks
-    assert "LemmaTable" in html
-    assert "SourceViewer" in html
-    assert "TranslationView" in html
-    assert "WorkspaceTabs" in html
+    assert "LemmaTable" not in lookup_html
+    assert "WorkspaceTabs" not in lookup_html
+    assert 'id="kw-action-toolbar"' not in lookup_html

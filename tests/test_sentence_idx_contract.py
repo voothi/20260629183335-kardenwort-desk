@@ -5,6 +5,7 @@ import kardenwort_desk
 import kardenwort_controller
 from kardenwort_controller import SessionArbiter
 from kardenwort_desk import StructuredError
+from tests.desk_shell_test_support import render_desk_lookup_shell
 
 
 @contextmanager
@@ -348,23 +349,22 @@ def test_find_token_data_has_no_seq_num():
 
 
 def test_find_token_data_sentence_coordinate(page):
-    config, resolved_paths, goldendict, wordfill = kardenwort_desk.load_config()
+    config, resolved_paths, _, _ = kardenwort_desk.load_config()
     headers = ["WordSource", "WordDestination", "WordSourceIPA", "WordSourceMorphologyAI"]
     data_rows = [["Haus", "дом", "", ""]]
-    html = kardenwort_desk.render_lookup_html(
+    html = render_desk_lookup_shell(
         text="Das Haus",
         language="de",
         target_lang="ru",
         config=config,
         resolved_paths=resolved_paths,
         zid="000",
-        goldendict=goldendict,
-        comments=[],
         headers=headers,
         data_rows=data_rows,
         sentence_translation="The house",
         server_enabled=True,
-        session_zid="20261014095500"
+        session_zid="20261014095500",
+        sort_rows=False,
     )
     page.set_content(html)
 

@@ -13,6 +13,7 @@ import pytest
 from playwright.sync_api import expect
 
 import kardenwort_desk as desk
+from tests.desk_shell_test_support import render_desk_lookup_shell
 from tests.test_controller_integration import running_controller  # noqa: F401
 from tests.test_dict_row_identity_regressions import TRANSPORT
 from tests.test_goldendict_article_transport_regressions import render_test_lookup
@@ -91,7 +92,7 @@ def test_lowercase_token_order_survives_lookup_rendering(page):
 
 
 @contextmanager
-def mount_article(page, html):
+def mount_article(page, html, ready_fn="typeof window.onSaveClick === 'function'", ready_selector=None):
     content = html.encode("utf-8")
     class ArticleHandler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -109,7 +110,10 @@ def mount_article(page, html):
     thread.start()
     try:
         page.goto(f"http://127.0.0.1:{server.server_port}/audit-article.html")
-        page.wait_for_function("typeof window.onSaveClick === 'function'")
+        if ready_selector:
+            page.wait_for_selector(ready_selector)
+        elif ready_fn:
+            page.wait_for_function(ready_fn)
         yield
     finally:
         page.close()
@@ -132,14 +136,15 @@ def test_missing_lookup_sentence_cannot_emit_guessed_edit(page):
                               headers=["Quotation", "WordSource", "WordDestination", "TokenOrder", "DeskSelected"],
                               data_rows=[["Baum", "Baum", "tree", "0", "0"]])
     page.route("**/*", lambda route: route.abort())
-    page.set_content(html)
+    page.set_content(html.replace("<head>", "<head>" + TRANSPORT))
+    page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
     cell = page.locator('tr[data-row-id="0"] td.col-translation')
     cell.dblclick()
-    field = cell.locator("input.edit-input")
-    if field.count():
-        field.fill("guessed")
-        field.press("Enter")
-    assert json.loads(page.evaluate("getDeltas()")) == [], "Incomplete identity produced an edit for invented sentence 1"
+    assert page.locator('tr[data-row-id="0"] input.edit-input').count() == 0
+    page.locator('tr[data-row-id="0"] .kw-tag-checkbox').click()
+    page.wait_for_function("__requests.some(r => r.url.includes('/api/v1/tag'))")
+    req_body = page.evaluate("__requests.find(r => r.url.includes('/api/v1/tag')).body")
+    assert "sentence_idx" not in req_body, "Incomplete identity invented sentence_idx"
 
 
 @pytest.mark.parametrize("action", ["playAudio('Haus', 'de')", "retrySession()", "retryRow(0)"])
@@ -180,17 +185,23 @@ def test_real_different_origin_save_persists_exact_occurrence(running_controller
     page.on("console", lambda message: console.append(message.text))
     page.on("requestfailed", lambda request: failures.append((request.url, request.failure)))
     page.on("response", lambda response: responses.append((response.url, response.status)))
-    with mount_article(page, html):
-        edit_translation(page, 1, "correct-tree")
-        page.evaluate("onSaveClick()")
-        assert destinations(adapter) == ["house", "correct-tree"], (failures, responses, console)
-        assert page.evaluate("isDirty()") is False
+    with mount_article(page, html, ready_fn=None, ready_selector='.kw-lookup-container[data-kw-article-bound="1"]'):
+        with page.expect_response("**/api/v1/tag") as tagged:
+            page.locator('tr[data-row-id="1"] .kw-tag-checkbox').click()
+        assert tagged.value.status == 200, (failures, responses, console)
+        words = {(w["sentence_index"], w["token_order"]): w["selected"] for w in adapter.db.get_words_by_session(ZID)}
+        assert words == {(1, 0): 0, (2, 0): 1}
 
 
 def test_reword_selected_sentence_keeps_complete_target_descriptor(running_controller, page):
-    url, server, adapter = running_controller
-    html = render_test_lookup(server_enabled=True, server_url=url, api_token="test-controller-api-key",
-                              session_zid=ZID, headers=HEADERS, data_rows=[list(r) for r in ROWS])
+    url, _, _ = running_controller
+    config, paths, _, _ = desk.load_config()
+    html = render_desk_lookup_shell(
+        "Das Haus. Der Baum.", "de", "ru", config, paths, ZID,
+        HEADERS, [list(r) for r in ROWS], "Дом. Дерево.",
+        server_enabled=True, server_url=url, api_token="test-controller-api-key",
+        session_zid=ZID, sort_rows=False,
+    )
     # Inspect the request contract independently of browser transport capability.
     page.set_content(html.replace("<head>", "<head>" + TRANSPORT))
     page.evaluate("toggleRowSelection(1, true)")

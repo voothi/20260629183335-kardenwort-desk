@@ -349,11 +349,17 @@ def test_pairing_highlight_module_split_gap_60_and_merged_overview_sync(page, tm
     assert index_html.index('<script src="/js/pairing-highlight.js"></script>') < index_html.index('<script src="/js/app.js"></script>')
 
     desk_py = (ROOT / "kardenwort_desk.py").read_text(encoding="utf-8")
-    for fn_marker in ("def render_declarative_web_shell(", "def _render_lookup_html_impl("):
-        idx_fn = desk_py.index(fn_marker)
-        snippet = desk_py[idx_fn : idx_fn + 22000]
-        manifest_slice = snippet[snippet.index('"translation-validation.js"') :]
-        assert manifest_slice.index('"pairing-highlight.js"') < manifest_slice.index('"app.js"'), fn_marker
+    idx_fn = desk_py.index("def render_declarative_web_shell(")
+    snippet = desk_py[idx_fn : idx_fn + 22000]
+    manifest_slice = snippet[snippet.index('"translation-validation.js"') :]
+    assert manifest_slice.index('"pairing-highlight.js"') < manifest_slice.index('"app.js"')
+
+    dict_doc_idx = desk_py.index("def _build_dict_article_document(")
+    dict_doc_slice = desk_py[dict_doc_idx : dict_doc_idx + 2500]
+    assert '"article.css"' in dict_doc_slice
+    assert '"article.js"' in dict_doc_slice
+    assert '"app.js"' not in dict_doc_slice
+    assert '"pairing-highlight.js"' not in dict_doc_slice
 
     ui_interactions = (ROOT / "tests" / "test_ui_interactions.py").read_text(encoding="utf-8")
     assert ui_interactions.index('"pairing-highlight.js"') < ui_interactions.index('"app.js"')

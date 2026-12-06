@@ -32,6 +32,7 @@ from playwright.sync_api import expect
 import kardenwort_controller as controller
 import kardenwort_desk as desk
 from kardenwort_events import EventDispatcher
+from tests.desk_shell_test_support import extract_dict_article_config
 from tests.test_controller_integration import running_controller  # noqa: F401
 
 
@@ -755,7 +756,7 @@ def test_1_4_positive_authenticated_native_ahk_goldendict_and_file_host_handoffs
         [["0", "Haus", "Haus", "1", "Das Haus ist alt.", "house", "house", "0"]],
         "house", session_zid=SESSION_ZID, api_token=expected_key, server_enabled=True,
     )
-    assert (_extract_json_island(online_html, "session-data").get("api_token") == expected_key) is True
+    assert (extract_dict_article_config(online_html).get("api_token") == expected_key) is True
 
     gd_offline = dict(gd_online)
     gd_offline["server_enabled"] = False
@@ -766,7 +767,7 @@ def test_1_4_positive_authenticated_native_ahk_goldendict_and_file_host_handoffs
         "house", session_zid=SESSION_ZID, api_token=expected_key, server_enabled=False,
     )
     assert (expected_key in offline_html) is False
-    assert _extract_json_island(offline_html, "session-data").get("api_token", "") == ""
+    assert "<script" not in offline_html.lower()
 
     # Origin: null authenticated native GoldenDict command -> 200 OK
     tag_status, tag_headers, _ = _http_request(
@@ -811,7 +812,7 @@ def test_1_4_positive_authenticated_native_ahk_goldendict_and_file_host_handoffs
     assert lk_headers.get("cache-control") == "no-store", "/api/v1/lookup must set Cache-Control: no-store"
     assert lk_headers.get("referrer-policy") == "no-referrer", "/api/v1/lookup must set Referrer-Policy: no-referrer"
     lk_html = json.loads(lk_body)["data"]["html"]
-    assert (_extract_json_island(lk_html, "session-data").get("api_token") == expected_key) is True
+    assert (extract_dict_article_config(lk_html).get("api_token") == expected_key) is True
 
     # 4. Configured file-host / internal producer bridge (/internal/stage)
     stage_ok, _, _ = _http_request(

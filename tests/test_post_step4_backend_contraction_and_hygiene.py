@@ -18,6 +18,7 @@ import kardenwort_reword as reword
 import kardenwort_save_receipts as receipts
 from kardenwort_db import KardenwortDB, QueryExecutionError
 from kardenwort_desk import ErrorCode, StructuredError
+from tests.desk_shell_test_support import extract_dict_article_config
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -877,8 +878,8 @@ def test_split_gap_limit_propagated_across_all_three_render_flows(tmp_path):
     assert _extract_json_island(shell_42, "ui-config")["split_gap_limit"] == 42
     assert _extract_window_config(shell_42)["split_gap_limit"] == 42
 
-    # 3. _render_lookup_html_impl: default 60 and custom 42
-    lookup_default = desk._render_lookup_html_impl(
+    # 3. _render_lookup_html_impl: dedicated compact article omits desktop bootstrap islands cleanly
+    lookup_offline = desk._render_lookup_html_impl(
         text="Beim Haus.",
         language="de",
         target_lang="ru",
@@ -892,29 +893,29 @@ def test_split_gap_limit_propagated_across_all_three_render_flows(tmp_path):
         sentence_translation="У дома.",
         session_zid=zid,
     )
-    assert _extract_json_island(lookup_default, "kardenwort-bootstrap")["split_gap_limit"] == 60
-    assert _extract_json_island(lookup_default, "kardenwort-bootstrap")["ui_config"]["split_gap_limit"] == 60
-    assert _extract_json_island(lookup_default, "ui-config")["split_gap_limit"] == 60
-    assert _extract_window_config(lookup_default)["split_gap_limit"] == 60
+    assert 'id="kardenwort-bootstrap"' not in lookup_offline
+    assert 'window.__CONFIG__' not in lookup_offline
+    assert '<script' not in lookup_offline.lower()
 
-    lookup_42 = desk._render_lookup_html_impl(
+    lookup_online = desk._render_lookup_html_impl(
         text="Beim Haus.",
         language="de",
         target_lang="ru",
         config=cfg_42,
         resolved_paths=paths_42,
         zid="20261204200071",
-        goldendict={},
+        goldendict={"server_enabled": True},
         comments=[],
         headers=["Quotation", "WordSource", "WordSourceInflectedForm", "WordDestination", "SentenceSourceIndex", "SentenceSource", "TokenOrder"],
         data_rows=[["Beim", "bei", "beim", "у", "1", "Beim Haus.", "0"]],
         sentence_translation="У дома.",
         session_zid="20261204200071",
+        server_enabled=True,
+        api_token="tok-42",
     )
-    assert _extract_json_island(lookup_42, "kardenwort-bootstrap")["split_gap_limit"] == 42
-    assert _extract_json_island(lookup_42, "kardenwort-bootstrap")["ui_config"]["split_gap_limit"] == 42
-    assert _extract_json_island(lookup_42, "ui-config")["split_gap_limit"] == 42
-    assert _extract_window_config(lookup_42)["split_gap_limit"] == 42
+    assert 'id="kardenwort-bootstrap"' not in lookup_online
+    assert 'window.__CONFIG__' not in lookup_online
+    assert extract_dict_article_config(lookup_online)["session_zid"] == "20261204200071"
 
 
 # ---------------------------------------------------------------------------

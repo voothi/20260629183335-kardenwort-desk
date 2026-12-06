@@ -23,6 +23,7 @@ from playwright.sync_api import expect
 
 import kardenwort_controller as controller
 import kardenwort_desk as desk
+from tests.desk_shell_test_support import extract_dict_article_config
 from tests.test_controller_integration import running_controller  # noqa: F401
 
 
@@ -185,7 +186,7 @@ def test_3_1_sink2_lookup_source_is_inert_and_consistent_with_translation(browse
         assert page.locator("img[src='y']").count() == 0
         assert page.locator("#source-container").inner_text().strip() == source_payload
         assert page.locator("#translation-container").inner_text().strip() == trans_payload
-        assert _extract_json_island(html_out, "session-data").get("source_text") == source_payload
+        assert "<script" not in html_out.lower()
     finally:
         context.close()
 
@@ -491,7 +492,18 @@ def test_3_1_sink5_controller_credential_bootstrap_is_inert_and_exact(
         html_l = json.loads(body_l)["data"]["html"]
         assert ("<script>window.API_TOKEN" in html_l) is False
         assert ("</script><img src=x" in html_l) is False
-        assert (_extract_json_island(html_l, "session-data").get("api_token") == special_key) is True
+        assert (extract_dict_article_config(html_l).get("api_token") == special_key) is True
+        context = browser.new_context()
+        try:
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda err: errors.append(str(err)))
+            page.set_content(html_l, wait_until="domcontentloaded")
+            assert page.evaluate("() => Boolean(window.__xss)") is False
+            assert page.locator("img[src='x']").count() == 0
+            assert errors == []
+        finally:
+            context.close()
     finally:
         with controller._DRAFT_SESSIONS_LOCK:
             controller._DRAFT_SESSIONS.pop(draft_zid, None)

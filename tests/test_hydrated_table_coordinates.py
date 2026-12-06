@@ -19,6 +19,7 @@ import pytest
 from playwright.sync_api import expect
 
 import kardenwort_desk as desk
+from tests.desk_shell_test_support import render_desk_lookup_shell
 from tests.test_controller_integration import running_controller  # noqa: F401
 from tests.test_release_boundary_contracts import TOKEN
 
@@ -224,27 +225,20 @@ def _extract_json_island(html: str, island_id: str) -> dict:
 
 
 def _render_empty_hydrated_lookup_html(server, source_text, headers, data_rows, *, zid=ZID, fingerprint=None):
-    html = desk.render_lookup_html(
+    html = render_desk_lookup_shell(
         text=source_text,
         language="de",
         target_lang="ru",
         config=server.config,
         resolved_paths=server.resolved_paths,
         zid=zid,
-        goldendict={
-            "sections": ["source", "translation", "lemmas"],
-            "lemma_columns": ["inflected", "lemma", "translation"],
-            "server_enabled": True,
-            "server_api_key": TOKEN,
-            "server_port": server.server_port,
-        },
-        comments=[],
         headers=headers,
         data_rows=data_rows,
         sentence_translation="Зебра.\nАльфа.",
         session_zid=zid,
         api_token=TOKEN,
         server_enabled=True,
+        server_port=server.server_port,
         fingerprint=fingerprint if fingerprint is not None else desk.compute_content_fingerprint(data_rows),
     )
     return _empty_tbody(html)

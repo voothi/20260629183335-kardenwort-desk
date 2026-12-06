@@ -195,7 +195,7 @@ def test_frequency_sorted_browser_session_export_matches_visual_alpha(
 
 
 def test_frequency_sorted_api_v1_export_matches_visual_alpha(page, tmp_path, running_controller):
-    """window.kwExportSelected -> /api/v1/export must export/select visual Alpha when SQLite is Zebra, Alpha."""
+    """Dict article export (.kw-export-btn -> /api/v1/export) exports/selects visual Alpha when SQLite is Zebra, Alpha."""
     url, server, adapter = running_controller
     fav_dir = _configure_frequency_sqlite_world(server, tmp_path, selection_mode="selected")
     _seed_zebra_alpha(adapter)
@@ -203,20 +203,24 @@ def test_frequency_sorted_api_v1_export_matches_visual_alpha(page, tmp_path, run
     status, rendered = _get_json(url, f"/api/v1/lookup?session_zid={ZID}&language=de")
     assert status == 200, rendered
     html = rendered.get("data", rendered)["html"]
-    errors = _open_session_page(page, url, html)
+    page.set_default_timeout(6000)
+    page.route(url + "/", lambda route: route.fulfill(content_type="text/html", body=html))
+    page.set_extra_http_headers({"X-API-Token": TOKEN})
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(url + "/", wait_until="domcontentloaded")
+    page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
     try:
         row0 = page.locator('#lemma-table tbody tr[data-row-id="0"]')
         expect(row0).to_contain_text("Alpha")
         cb0 = row0.locator("input.kw-tag-checkbox")
-        cb0.check()
+        with page.expect_response("**/api/v1/tag") as tagged:
+            cb0.check()
+        assert tagged.value.status == 200
         expect(cb0).to_be_checked()
 
-        # Clear DB selected flags so /api/v1/export proves its own selection update.
-        for w in adapter.db.get_words_by_session(ZID):
-            adapter.db.update_word(w["id"], {"selected": 0}, zid=ZID)
-
         with page.expect_response("**/api/v1/export") as exported:
-            page.evaluate("window.kwExportSelected()")
+            page.locator(".kw-export-btn").click()
         assert exported.value.status == 200, exported.value.text()
 
         tsv_rows = _read_exported_tsv(fav_dir)
@@ -224,6 +228,25 @@ def test_frequency_sorted_api_v1_export_matches_visual_alpha(page, tmp_path, run
         words_after = {w["lemma"]: w for w in adapter.db.get_words_by_session(ZID)}
         assert words_after["Alpha"]["selected"] == 1
         assert words_after["Zebra"]["selected"] == 0
+
+        # Clear DB selected flags and verify direct /api/v1/export also proves its own selection update.
+        for f in fav_dir.glob("*.tsv"):
+            f.unlink()
+        for w in adapter.db.get_words_by_session(ZID):
+            adapter.db.update_word(w["id"], {"selected": 0}, zid=ZID)
+        fresh_fp = desk.compute_content_fingerprint(adapter.restore_session(ZID)["data_rows"])
+        exp_status, exp_resp = post(url, "/api/v1/export", {
+            "session_zid": ZID,
+            "language": "de",
+            "selected_row_ids": [0],
+            "target_coordinates": [{"sentence_idx": 1, "token_order": 1}],
+            "fingerprint": fresh_fp,
+        })
+        assert exp_status == 200, exp_resp
+        assert [r["WordSource"] for r in _read_exported_tsv(fav_dir)] == ["Alpha"]
+        words_recheck = {w["lemma"]: w for w in adapter.db.get_words_by_session(ZID)}
+        assert words_recheck["Alpha"]["selected"] == 1
+        assert words_recheck["Zebra"]["selected"] == 0
     finally:
         page.context.close()
         assert errors == []

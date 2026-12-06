@@ -1,6 +1,7 @@
 """Execute valid recorded configuration pairs through real HTTP and shared JS."""
 import itertools
 from pathlib import Path
+import re
 
 import pytest
 from playwright.sync_api import expect
@@ -126,6 +127,23 @@ def test_configuration_pair_converges_without_losing_filter(browser, page, tmp_p
         page.route(url + '/', lambda route: route.fulfill(content_type='text/html', body=render_matrix_html(server, adapter, case)))
         page.set_extra_http_headers({'X-API-Token': TOKEN})
         page.goto(url + '/')
+        if case['host'] == 'lookup':
+            page.on('request', lambda request: requests.append(request.url))
+            page.on('pageerror', lambda error: errors.append(str(error)))
+            page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
+            expect(page.locator('.kw-lookup-container')).to_have_class(re.compile('kw-theme-' + case['theme']))
+            assert page.locator('#kw-action-toolbar').count() == 0
+            assert page.evaluate("typeof window.SSEBridge === 'undefined'")
+            expect(page.locator('.kw-lemmas-table tr[data-row-id="0"] .kw-tag-checkbox')).to_be_checked()
+            expected = 'matrix-' + case['transport']
+            set_committed_translation(adapter, server, expected)
+            page.reload()
+            page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
+            expect(page.locator('.kw-lemmas-table tr[data-row-id="0"] td.col-translation')).to_have_text(expected)
+            expect(page.locator('.kw-lemmas-table tr[data-row-id="0"] .kw-tag-checkbox')).to_be_checked()
+            assert errors == []
+            assert not any(path in request for request in requests for path in ('/session/reword', '/session/retext', '/session/create', '/api/v1/events'))
+            return
         page.evaluate('args=>SSEBridge.connect(args.zid,args.url,args.token)', dict(zid=ZID,url=url,token=TOKEN))
         page.wait_for_function("document.getElementById('sse-status-indicator') && document.getElementById('sse-status-indicator').dataset.sync === 'synced'")
     page.on('request', lambda request: requests.append(request.url))

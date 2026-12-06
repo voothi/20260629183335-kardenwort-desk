@@ -6,6 +6,7 @@ import urllib.request
 import pytest
 
 import kardenwort_desk as desk
+from tests.desk_shell_test_support import render_desk_lookup_shell
 from tests.test_dict_row_identity_regressions import TRANSPORT
 from tests.test_dict_transport_audit_regressions import edit_translation, mount_article
 from tests.test_goldendict_article_transport_regressions import render_test_lookup
@@ -16,10 +17,11 @@ from tests.test_release_boundary_contracts import (
 
 
 def lookup(page, cfg, paths, gd, headers, rows):
-    gd.update(server_enabled=True, server_api_key="test-controller-api-key")
-    html = desk.render_lookup_html("Haus. Haus.", "de", "en", cfg, paths, "20261027225852", gd,
-                                   [], headers, rows, "House. House.", session_zid="20261027225852",
-                                   server_enabled=True, api_token="test-controller-api-key")
+    html = render_desk_lookup_shell(
+        "Haus. Haus.", "de", "en", cfg, paths, "20261027225852",
+        headers, rows, "House. House.", session_zid="20261027225852",
+        server_enabled=True, api_token="test-controller-api-key", sort_rows=False,
+    )
     page.set_content(html.replace("<head>", "<head>" + TRANSPORT))
 
 
@@ -67,6 +69,16 @@ def test_merged_lookup_reword_carries_every_occurrence(page):
     assert targets == {(1, 0), (2, 0)}
     row_targets = json.loads(page.locator('tr[data-row-id="0"]').get_attribute("data-occurrence-targets"))
     assert {(t["sentence_idx"], t["token_order"]) for t in row_targets} == targets
+    dict_html = desk.render_lookup_html("Haus. Haus.", "de", "en", cfg, paths, "20261027225852", gd,
+                                        [], headers, rows, "House. House.", session_zid="20261027225852",
+                                        server_enabled=True, api_token="test-controller-api-key")
+    assert '1' in dict_html and '2' in dict_html
+    import re as _re
+    m_targets = _re.search(r'data-occurrence-targets="([^"]+)"', dict_html)
+    assert m_targets is not None
+    import html as _html
+    dict_targets = json.loads(_html.unescape(m_targets.group(1)))
+    assert {(t["sentence_idx"], t["token_order"]) for t in dict_targets} == targets
 
 
 @pytest.mark.parametrize('backend', ['tsv', 'sqlite'])
@@ -107,6 +119,11 @@ def test_configured_selection_field_saves_and_reloads(page, tmp_path, backend):
     assert restored['data_rows'][0][restored['headers'].index('Marked')] in ('', '0')
     if backend == 'sqlite':
         assert adapter.db.get_words_by_session(target)[0]['selected'] == 0
+    selected_rows = [[restored['data_rows'][0][i] if restored['headers'][i] != 'Marked' else '1' for i in range(len(restored['headers']))]]
+    dict_checked = desk.render_lookup_html("Haus.", "de", "en", cfg, paths, "20261027225852", gd,
+                                           [], restored['headers'], selected_rows, "House.",
+                                           session_zid="20261027225852", server_enabled=True, api_token="test-controller-api-key")
+    assert 'kw-row-selected' in dict_checked and ' checked>' in dict_checked
 
 
 def test_merged_lookup_edit_rejects_ambiguous_word_target(page):
@@ -155,14 +172,25 @@ def test_different_origin_article_receives_authenticated_membership_stream(runni
     headers = ['WordSource', 'WordDestination', 'SentenceSourceIndex', 'TokenOrder', 'DeskSelected']
     rows = [['Haus', 'house', '1', '0', '0']]
     adapter.save_session(session_zid=zid, headers=headers, data_rows=rows, source_language='de')
-    html = render_test_lookup(server_enabled=True, server_url=url, api_token='test-controller-api-key',
-                              session_zid=zid, headers=headers, data_rows=rows)
+
+    # Compact Dict article opens zero SSE event streams
+    dict_html = render_test_lookup(server_enabled=True, server_url=url, api_token='test-controller-api-key',
+                                   session_zid=zid, headers=headers, data_rows=rows)
+    assert '/api/v1/events' not in dict_html and 'SSEBridge' not in dict_html
+
+    # Desk-lookup shell receives authenticated SSE membership stream from different loopback port
+    desk_html = render_desk_lookup_shell(
+        'Das Haus. Der Baum.', 'de', 'ru', server.config, server.resolved_paths, zid,
+        headers, rows, 'Дом. Дерево.',
+        session_zid=zid, server_enabled=True, server_url=url,
+        server_port=server.server_port, api_token='test-controller-api-key', sort_rows=False,
+    )
     streams = []
     page.on('request', lambda request: streams.append({
         'authenticated': request.headers.get('x-api-token') == 'test-controller-api-key',
         'credential_in_url': 'test-controller-api-key' in request.url,
     }) if '/api/v1/events?' in request.url else None)
-    with mount_article(page, html):
+    with mount_article(page, desk_html, ready_fn="typeof window.onSaveClick === 'function'"):
         page.wait_for_function("document.querySelector('#sse-status-indicator[data-sync=synced]') !== null")
         server.arbiter.save_session(zid, [dict(row_id=0, sentence_idx=1, token_order=0,
                                               column='DeskSelected', value='1')], language='de')

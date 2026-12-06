@@ -31,6 +31,7 @@ import pytest
 import kardenwort_controller as controller
 import kardenwort_desk as desk
 from kardenwort_db import KardenwortDB
+from tests.desk_shell_test_support import extract_dict_article_config
 from tests.test_controller_integration import running_controller  # noqa: F401
 
 
@@ -330,7 +331,10 @@ def test_1_1_passive_session_get_aliases_wordfill_no_write_and_preserve_occurren
     if not expect_blank_key_reject:
         # Rendered bundle/fingerprint coherence: never pair unsaved hydrated cells with stored fingerprint
         html_doc = json.loads(body)["data"]["html"] if auth_mode == "header" else body
-        session_island = _extract_json_island(html_doc, "session-data")
+        if alias_name in ("root_goldendict", "api_lookup"):
+            session_island = extract_dict_article_config(html_doc)
+        else:
+            session_island = _extract_json_island(html_doc, "session-data")
         if "fingerprint" in session_island and session_island["fingerprint"]:
             assert session_island["fingerprint"] == expected_fp
         assert "/haʊ̯s/" not in html_doc, (

@@ -14,6 +14,7 @@ from playwright.sync_api import expect
 import kardenwort_desk as desk
 from kardenwort_db import KardenwortDB
 from kardenwort_desk import SqliteStorageAdapter, core_edit_save, StructuredError
+from tests.desk_shell_test_support import render_desk_lookup_shell
 from tests.test_controller_integration import running_controller  # noqa: F401
 
 
@@ -31,7 +32,7 @@ window.fetch = function(url, options) {
     const body = options && options.body ? JSON.parse(options.body) : null;
     const headers = options && options.headers ? options.headers : {};
     window.__requests.push({url: String(url), body, headers});
-    const response = data => ({ok: true, status: 200, json: async () => data});
+    const response = data => ({ok: true, status: 200, json: async () => data, text: async () => JSON.stringify(data)});
     if (String(url).includes('/session/save') && window.__holdSaves) {
         return new Promise(resolve => window.__pendingSaves.push(
             () => resolve(response({ok: true, status: 'success'}))));
@@ -46,18 +47,17 @@ window.fetch = function(url, options) {
 
 
 def make_lookup_page(page, data_rows, headers=None, session_zid="20261026093717", text="Das Haus. Der Baum.", language="de", target_lang="ru"):
-    config, paths, goldendict, _ = desk.load_config()
-    goldendict["server_enabled"] = True
-    goldendict["server_api_key"] = "test-controller-api-key"
+    config, paths, _, _ = desk.load_config()
     if headers is None:
         headers = [
             "Quotation", "WordSource", "WordDestination",
             "SentenceSourceIndex", "TokenOrder", "DeskSelected"
         ]
-    html = desk.render_lookup_html(
-        text, language, target_lang, config, paths, session_zid, goldendict,
-        [], headers, data_rows, "The house. The tree.",
+    html = render_desk_lookup_shell(
+        text, language, target_lang, config, paths, session_zid,
+        headers, data_rows, "The house. The tree.",
         session_zid=session_zid, api_token="test-controller-api-key", server_enabled=True,
+        sort_rows=False,
     )
     page.set_content(html.replace("<head>", "<head>" + TRANSPORT))
     page.wait_for_function("typeof window.toggleRowSelection === 'function'")
@@ -72,11 +72,12 @@ def test_1_2_checkbox_row_id_differs_from_token_order(page):
     """
     Demonstrate that when display row ID differs from token order
     (e.g. after frequency sorting, display row 1 has token order 9):
-    the clicked checkbox must resolve the clicked row ID, select the row,
-    and generate a persistence delta containing token order 9 and its sentence.
+    the clicked checkbox in the compact Dict article resolves the clicked row ID,
+    adds kw-row-selected, and dispatches POST /api/v1/tag with token_order 9 and sentence_idx 1.
     """
-    # Display row 0: token_order 5, lemma "Haus"
-    # Display row 1: token_order 9, lemma "Baum"
+    config, paths, goldendict, _ = desk.load_config()
+    goldendict["server_enabled"] = True
+    goldendict["server_api_key"] = "test-controller-api-key"
     headers = [
         "Quotation", "WordSource", "WordDestination",
         "SentenceSourceIndex", "TokenOrder", "DeskSelected"
@@ -85,20 +86,22 @@ def test_1_2_checkbox_row_id_differs_from_token_order(page):
         ["Haus", "Haus", "house", "1", "5", "0"],
         ["Baum", "Baum", "tree", "1", "9", "0"],
     ]
-    make_lookup_page(page, data_rows, headers=headers)
+    html = desk.render_lookup_html(
+        "Das Haus. Der Baum.", "de", "ru", config, paths, "20261026093717", goldendict,
+        [], headers, data_rows, "The house. The tree.",
+        session_zid="20261026093717", api_token="test-controller-api-key", server_enabled=True,
+        fingerprint="fp-row-id-test",
+    )
+    page.set_content(html.replace("<head>", "<head>" + TRANSPORT))
+    page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
 
-    page.evaluate("window.__holdSaves = true")
-
-    # Click the checkbox on display row 1 (Haus, token order 9)
+    # Click the checkbox on display row 1 (token order 9)
     cb_row1 = page.locator('tr[data-row-id="1"] input.kw-tag-checkbox')
     expect(cb_row1).to_be_visible()
     cb_row1.check()
-
-    # The checkbox should be checked
     assert cb_row1.is_checked()
 
-    # Authoritative contract:
-    # 1. Row 1 must have selection classes
+    # 1. Row 1 must have selection classes and attributes immediately
     row1 = page.locator('tr[data-row-id="1"]')
     assert row1.evaluate("el => el.classList.contains('kw-row-selected')"), (
         "Row 1 must acquire kw-row-selected class when its checkbox is checked"
@@ -107,15 +110,14 @@ def test_1_2_checkbox_row_id_differs_from_token_order(page):
         "Row 1 must acquire data-selected='1'"
     )
 
-    # 2. Delta must be produced targeting row 1 with token_order 9 and sentence_idx 1
-    deltas = json.loads(page.evaluate("getDeltas()"))
-    matching = [d for d in deltas if d.get("column") == "DeskSelected"]
-    assert len(matching) >= 1, f"Expected DeskSelected delta, got deltas: {deltas}"
-    d = matching[0]
-    assert str(d.get("row_id")) == "1"
-    assert int(d.get("token_order")) == 9
-    assert int(d.get("sentence_idx")) == 1
-    assert str(d.get("value")) == "1"
+    # 2. POST /api/v1/tag must target row 1 with token_order 9 and sentence_idx 1
+    page.wait_for_function("__requests.some(r => r.url.includes('/api/v1/tag'))")
+    tag_req = page.evaluate("__requests.find(r => r.url.includes('/api/v1/tag'))")
+    body = tag_req["body"]
+    assert int(body["row_id"]) == 1
+    assert int(body["token_order"]) == 9
+    assert int(body["sentence_idx"]) == 1
+    assert body["status"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -179,11 +181,20 @@ def test_1_3_isolated_sqlite_sentence_duplicate_token_order(tmp_path, page):
     assert (words_before[0]["sentence_index"], words_before[0]["token_order"], words_before[0]["word_destination"]) == (1, 0, "house")
     assert (words_before[1]["sentence_index"], words_before[1]["token_order"], words_before[1]["word_destination"]) == (2, 0, "tree")
 
-    # Render lookup HTML
-    html = desk.render_lookup_html(
+    # Render Dict HTML and verify explicit coordinates on row 1
+    dict_html = desk.render_lookup_html(
         "Das Haus. Der Baum.", "de", "en", cfg, paths, session_zid, goldendict,
         [], headers, initial_rows, "The house. The tree.",
         session_zid=session_zid, api_token="test-controller-api-key", server_enabled=True,
+    )
+    assert 'data-row-id="1" data-token-order="0" data-sentence-idx="2"' in dict_html
+
+    # Render Desk-lookup fixture for inline editing isolation check
+    html = render_desk_lookup_shell(
+        "Das Haus. Der Baum.", "de", "en", cfg, paths, session_zid,
+        headers, initial_rows, "The house. The tree.",
+        session_zid=session_zid, api_token="test-controller-api-key", server_enabled=True,
+        sort_rows=False,
     )
     page.set_content(html.replace("<head>", "<head>" + TRANSPORT))
     page.wait_for_function("typeof window.toggleRowSelection === 'function'")

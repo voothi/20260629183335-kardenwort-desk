@@ -16,6 +16,7 @@ from kardenwort_db import KardenwortDB
 from kardenwort_sqlite_preferences import PreferencesAdapter
 from kardenwort_state_runtime import preference_store, project_preferences
 from tests.controller_test_support import controller_lifetime
+from tests.desk_shell_test_support import extract_dict_article_config
 
 
 TOKEN = 'test-controller-api-key'
@@ -165,7 +166,7 @@ def test_api_v1_lookup_observes_independent_sqlite_language_preference(scope_wor
     status_v1, body_v1 = _http_request(url, f'/api/v1/lookup?project_id={project_id}')
     assert status_v1 == 200, body_v1
     assert _data(body_v1)['language'] == 'fr'
-    assert '<script id="session-lang" type="text/plain">fr</script>' in _data(body_v1)['html']
+    assert extract_dict_article_config(_data(body_v1)['html'])['language'] == 'fr'
 
     # Auth control remains enforced.
     assert _http_request(url, f'/api/v1/lookup?project_id={project_id}', token='wrong')[0] == 403

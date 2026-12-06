@@ -19,6 +19,7 @@ import pytest
 from playwright.sync_api import expect
 
 import kardenwort_desk as desk
+from tests.desk_shell_test_support import extract_dict_article_config
 from tests.test_controller_integration import running_controller  # noqa: F401
 from tests.test_release_boundary_contracts import TOKEN
 
@@ -426,7 +427,7 @@ def test_lookup_html_and_desk_shell_emit_runtime_column_and_pos_config(
         words=seed_words,
     )
 
-    # 1. Lookup HTML must emit pos_display_order + custom column names in window.__CONFIG__ / ui_config.
+    # 1. Lookup HTML must emit custom role_fields in .kw-article-config and render custom column cells.
     lookup_html = desk.render_lookup_html(
         text="Er ging.",
         language="de",
@@ -455,25 +456,19 @@ def test_lookup_html_and_desk_shell_emit_runtime_column_and_pos_config(
 
     page.set_default_timeout(6000)
     page.route(base_url + "/lookup-test", lambda route: route.fulfill(content_type="text/html", body=lookup_html))
-    audio_requests = []
-    page.route(
-        "**/api/v1/audio/synthesize",
-        lambda route: (
-            audio_requests.append(json.loads(route.request.post_data or "{}")),
-            route.fulfill(status=200, content_type="application/json", body=json.dumps({"status": "ok"})),
-        ),
-    )
     errors = []
     page.on("pageerror", lambda err: errors.append(str(err)))
     page.goto(base_url + "/lookup-test", wait_until="domcontentloaded")
-    page.wait_for_function("typeof window.hydrateSession === 'function'")
+    page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
 
     try:
-        cfg = page.evaluate("() => window.__CONFIG__ || {}")
-        assert cfg.get("pos_display_order") == desk.POS_DISPLAY_ORDER
-        assert cfg.get("lemma_col_name") == "CustomLemma"
-        assert cfg.get("inflected_col_name") == "CustomInflected"
-        assert cfg.get("trans_col_name") == "CustomTranslation"
+        dict_cfg = extract_dict_article_config(lookup_html)
+        role_fields = dict_cfg.get("role_fields") or {}
+        assert role_fields.get("lemma") == "CustomLemma"
+        assert role_fields.get("inflected") == "CustomInflected"
+        assert role_fields.get("word_translation") == "CustomTranslation"
+        row_text = page.locator("#lemma-table tbody tr").first.inner_text()
+        assert "gehen" in row_text and "ging" in row_text and "идти" in row_text
 
         # 2. Desk shell run_render_flow must also emit those keys in ui_config / window.__CONFIG__.
         desk_html = desk.run_render_flow(

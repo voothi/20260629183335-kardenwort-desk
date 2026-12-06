@@ -9,6 +9,7 @@ import pytest
 from playwright.sync_api import expect
 
 import kardenwort_desk as desk
+from tests.desk_shell_test_support import render_desk_lookup_shell
 from tests.test_controller_integration import running_controller
 from tests.test_export_button_busy_state import (
     HEADERS, TOKEN, ZID, _configure_world, _open_page, _read_exported_tsv, _seed_session,
@@ -60,13 +61,11 @@ def test_lookup_matrix_plan_has_all_valid_pairs(tmp_path):
 
 
 def lookup_html(server, rows, case):
-    html = desk.render_lookup_html(
+    html = render_desk_lookup_shell(
         'Zebra.\nAlpha.', 'de', 'ru', server.config, server.resolved_paths, ZID,
-        {'theme': case['theme'], 'sections': ['source', 'translation', 'lemmas'],
-         'lemma_columns': ['inflected', 'lemma', 'translation'], 'server_port': server.server_port,
-         'server_enabled': True},
-        [], HEADERS, rows, 'Зебра.\nАльфа.', session_zid=ZID, api_token=TOKEN, server_enabled=True,
-        fingerprint=desk.compute_content_fingerprint(rows),
+        HEADERS, rows, 'Зебра.\nАльфа.',
+        theme=case['theme'], session_zid=ZID, api_token=TOKEN, server_enabled=True,
+        server_port=server.server_port, fingerprint=desk.compute_content_fingerprint(rows),
     )
     if case['host'] == 'legacy':
         # Use the retained compatibility button and its registered lookup handler.

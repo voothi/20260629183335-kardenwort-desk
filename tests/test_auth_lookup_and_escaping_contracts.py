@@ -28,6 +28,7 @@ from playwright.sync_api import expect
 
 import kardenwort_controller as controller
 import kardenwort_desk as desk
+from tests.desk_shell_test_support import extract_dict_article_config
 from tests.test_controller_integration import running_controller  # noqa: F401
 
 
@@ -275,11 +276,12 @@ def test_1_2_lookup_empty_token_config_parity_script_order_and_no_duplicate_titl
     )
     has_leaked = leaked_key in html_empty_tok
     assert has_leaked is False, "Explicit api_token='' must not resurrect goldendict server_api_key"
-    assert _extract_json_island(html_empty_tok, "session-data").get("api_token") == ""
-    boot_empty = _extract_json_island(html_empty_tok, "kardenwort-bootstrap")
-    assert "server_api_key" not in (boot_empty.get("ui_config") or {})
+    cfg_empty = extract_dict_article_config(html_empty_tok)
+    assert cfg_empty.get("api_token") == ""
+    assert "server_api_key" not in cfg_empty
+    assert 'id="kardenwort-bootstrap"' not in html_empty_tok
 
-    # 2. Explicit admitted token with server_enabled=True -> stripped from ui_config, present in credential bootstrap
+    # 2. Explicit admitted token with server_enabled=True -> stripped, present in article-local config only
     admitted = "admitted-lookup-token-xyz"
     html_admitted = desk.render_lookup_html(
         text="Das Haus.",
@@ -297,16 +299,17 @@ def test_1_2_lookup_empty_token_config_parity_script_order_and_no_duplicate_titl
         api_token=admitted,
         server_enabled=True,
     )
-    boot_admitted = _extract_json_island(html_admitted, "kardenwort-bootstrap")
-    assert "server_api_key" not in (boot_admitted.get("ui_config") or {}), (
-        "server_api_key must be stripped from general ui_config in all modes"
+    cfg_admitted = extract_dict_article_config(html_admitted)
+    assert "server_api_key" not in cfg_admitted, (
+        "server_api_key must not be exposed in article config"
     )
     has_leaked_admitted = leaked_key in html_admitted
     assert has_leaked_admitted is False
-    admitted_matches = _extract_json_island(html_admitted, "session-data").get("api_token") == admitted
+    admitted_matches = cfg_admitted.get("api_token") == admitted
     assert admitted_matches is True
+    assert (cfg_admitted.get("role_fields") or {}).get("lemma") == "WordSource"
 
-    # Config delivered via #ui-config / window.__CONFIG__ before app init in real browser
+    # Article-local config binds container cleanly with zero desktop global pollution
     context = browser.new_context()
     try:
         page = context.new_page()
@@ -314,27 +317,19 @@ def test_1_2_lookup_empty_token_config_parity_script_order_and_no_duplicate_titl
         page.on("pageerror", lambda err: page_errors.append(str(err)))
         page.set_content(html_admitted, wait_until="domcontentloaded")
         assert page_errors == [], f"Lookup shell page errors: {page_errors}"
-        cfg_check = page.evaluate("""() => ({
-            hasConfig: Boolean(window.__CONFIG__ && typeof window.__CONFIG__ === 'object'),
-            hasGrammar: Boolean(window.__CONFIG__ && window.__CONFIG__.grammar),
-            hasPosOrder: Boolean(
-                window.__CONFIG__
-                && window.__CONFIG__.pos_display_order
-                && typeof window.__CONFIG__.pos_display_order === 'object'
-                && window.__CONFIG__.pos_display_order['art.'] === 0
-            ),
-            hasServerApiKey: Boolean(window.__CONFIG__ && 'server_api_key' in window.__CONFIG__),
-            lemmaCol: window.__CONFIG__ && window.__CONFIG__.lemma_col_name,
-        })""")
-        assert cfg_check["hasConfig"] is True
-        assert cfg_check["hasGrammar"] is True
-        assert cfg_check["hasPosOrder"] is True
-        assert cfg_check["hasServerApiKey"] is False
-        assert cfg_check["lemmaCol"] == "WordSource"
+        cfg_check = page.evaluate("""() => {
+            const root = document.querySelector('.kw-lookup-container');
+            return {
+                bound: root ? root.getAttribute('data-kw-article-bound') : null,
+                hasGlobalConfig: typeof window.__CONFIG__ !== 'undefined',
+            };
+        }""")
+        assert cfg_check["bound"] == "1"
+        assert cfg_check["hasGlobalConfig"] is False
     finally:
         context.close()
 
-    # 3. Disabled mode: no duplicate title attributes on disabled buttons, no resurrected key
+    # 3. Disabled mode: static script-free HTML, no duplicate title attributes, no resurrected key
     html_disabled = desk.render_lookup_html(
         text="Das Haus.",
         language="de",
@@ -355,6 +350,7 @@ def test_1_2_lookup_empty_token_config_parity_script_order_and_no_duplicate_titl
     has_leaked_disabled = leaked_key in html_disabled
     assert has_admitted_disabled is False
     assert has_leaked_disabled is False
+    assert "<script" not in html_disabled.lower()
     dup_titles = re.findall(r'<button\b[^>]*\btitle="[^"]*"[^>]*\btitle="[^"]*"[^>]*>', html_disabled)
     assert dup_titles == [], f"Found duplicate title attributes on disabled lookup buttons: {dup_titles}"
 

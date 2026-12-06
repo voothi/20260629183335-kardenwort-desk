@@ -6,11 +6,13 @@ These cases do not claim SQLite or native-host end-to-end verification.
 """
 
 import json
+import re
 
 import pytest
 from playwright.sync_api import expect
 
 import kardenwort_desk
+from tests.desk_shell_test_support import extract_dict_article_config, render_desk_lookup_shell
 from tests.test_controller_integration import running_controller  # noqa: F401
 
 
@@ -195,9 +197,37 @@ def test_f1_non_german_lookup_language_metadata(page, src_lang, tgt_lang, src_wo
     goldendict["server_enabled"] = True
     goldendict["server_api_key"] = "test-controller-api-key"
     zid = "20261025211003"
-    html = kardenwort_desk.render_lookup_html(
+    headers = ["WordSource", "WordDestination", "DeskSelected", "SentenceSourceIndex", "TokenOrder"]
+    rows_dict = [[src_word, tgt_word, "0", "1", "0"]]
+    rows_desk = [[src_word, tgt_word, "1", "1", "0"]]
+
+    # 1. Dedicated Dict article carries non-German language in .kw-article-config and /api/v1/tag + /api/v1/export
+    dict_html = kardenwort_desk.render_lookup_html(
         src_sent, src_lang, tgt_lang, config, paths, zid, goldendict,
-        [], ["WordSource", "WordDestination", "DeskSelected", "SentenceSourceIndex", "TokenOrder"], [[src_word, tgt_word, "1", "1", "0"]], tgt_sent,
+        [], headers, rows_dict, tgt_sent,
+        session_zid=zid, api_token="test-controller-api-key", server_enabled=True,
+    )
+    assert extract_dict_article_config(dict_html)["language"] == src_lang
+    page.set_content(dict_html.replace("<head>", "<head>" + TRANSPORT))
+    page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
+    page.locator('tr[data-row-id="0"] .kw-tag-checkbox').click()
+    page.wait_for_function("__requests.some(r => r.url.includes('/api/v1/tag'))")
+    tag_req = page.evaluate("__requests.find(r => r.url.includes('/api/v1/tag'))")
+    assert tag_req["body"]["language"] == src_lang
+    assert tag_req["body"]["session_zid"] == zid
+    assert tag_req["headers"].get("X-API-Token") == "test-controller-api-key"
+
+    page.locator(".kw-export-btn").click()
+    page.wait_for_function("__requests.some(r => r.url.includes('/api/v1/export'))")
+    dict_export_req = page.evaluate("__requests.find(r => r.url.includes('/api/v1/export'))")
+    assert dict_export_req["body"]["language"] == src_lang
+    assert dict_export_req["body"]["session_zid"] == zid
+    assert dict_export_req["headers"].get("X-API-Token") == "test-controller-api-key"
+
+    # 2. Desk shell preserves non-German language across Desk toolbar commands
+    html = render_desk_lookup_shell(
+        src_sent, src_lang, tgt_lang, config, paths, zid,
+        headers, rows_desk, tgt_sent,
         session_zid=zid, api_token="test-controller-api-key", server_enabled=True,
     )
     page.set_content(html.replace("<head>", "<head>" + TRANSPORT))
@@ -260,9 +290,17 @@ def test_phase2_missing_language_rejection_without_template_fallback(page):
     goldendict["server_enabled"] = True
     goldendict["server_api_key"] = "test-controller-api-key"
     zid = "20261025211003"
-    html = kardenwort_desk.render_lookup_html(
+    dict_html = kardenwort_desk.render_lookup_html(
         "Some text.", "", "", config, paths, zid, goldendict,
         [], ["WordSource", "WordDestination", "DeskSelected"], [["some", "quelque", "0"]], "Quelque texte.",
+        session_zid=zid, api_token="test-controller-api-key", server_enabled=True,
+    )
+    assert extract_dict_article_config(dict_html)["language"] == ""
+
+    html = render_desk_lookup_shell(
+        "Some text.", "", "", config, paths, zid,
+        ["WordSource", "WordDestination", "DeskSelected", "SentenceSourceIndex", "TokenOrder"],
+        [["some", "quelque", "0", "1", "0"]], "Quelque texte.",
         session_zid=zid, api_token="test-controller-api-key", server_enabled=True,
     )
     page.set_content(html.replace("<head>", "<head>" + TRANSPORT))
@@ -291,8 +329,7 @@ def test_phase2_css_enabled_and_disabled_renderers(page):
         session_zid=zid, api_token="test-controller-api-key", server_enabled=True,
     )
     assert not any("<link" in l and "stylesheet" in l for l in html_lookup_off.splitlines())
-    assert '<style id="modular-css">' not in html_lookup_off
-    assert '<style id="configured-theme">' not in html_lookup_off
+    assert not re.search(r'<style\b', html_lookup_off, re.IGNORECASE)
 
     # 2. Lookup with CSS enabled
     goldendict["disable_css"] = False
@@ -302,7 +339,8 @@ def test_phase2_css_enabled_and_disabled_renderers(page):
         session_zid=zid, api_token="test-controller-api-key", server_enabled=True,
     )
     assert not any("<link" in l and "/css/" in l for l in html_lookup_on.splitlines())
-    assert '<style id="modular-css">' in html_lookup_on
+    assert '<style class="kw-dict-article-style">' in html_lookup_on
+    assert '<style id="modular-css">' not in html_lookup_on
 
     # 3. Declarative web shell with CSS disabled
     shell_off = kardenwort_desk.render_declarative_web_shell(

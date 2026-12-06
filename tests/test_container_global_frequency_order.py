@@ -22,6 +22,7 @@ import kardenwort_desk as desk
 import kardenwort_reword as reword
 from kardenwort_controller import SessionArbiter
 from kardenwort_events import EventDispatcher
+from tests.desk_shell_test_support import render_desk_lookup_shell
 from tests.test_controller_integration import running_controller  # noqa: F401
 from tests.test_release_boundary_contracts import TOKEN, post
 
@@ -597,36 +598,22 @@ def test_client_hydrate_session_preserves_global_order_and_occurrence_coordinate
         server.config,
         server.resolved_paths,
     )
-    html = desk.render_lookup_html(
+    empty_tbody_html = render_desk_lookup_shell(
         text=source_text,
         language="de",
         target_lang="ru",
         config=server.config,
         resolved_paths=server.resolved_paths,
         zid=ZID,
-        goldendict={
-            "sections": ["source", "translation", "lemmas"],
-            "lemma_columns": ["inflected", "lemma", "translation", "ipa", "morphology", "pos", "gender"],
-            "server_enabled": True,
-            "server_api_key": TOKEN,
-            "server_port": server.server_port,
-        },
-        comments=restored["comments"],
         headers=m_headers,
         data_rows=sorted_rows,
         sentence_translation="Зебра.\nАльфа.",
         session_zid=ZID,
         api_token=TOKEN,
         server_enabled=True,
+        server_port=server.server_port,
         fingerprint=desk.canonical_sqlite_fingerprint(restored),
-    )
-    # Force client-side hydration fallback by emptying #lemma-table tbody before page load.
-    empty_tbody_html = re.sub(
-        r'(<table[^>]*id="lemma-table"[^>]*>.*?<tbody>)(.*?)(</tbody>)',
-        r"\1\3",
-        html,
-        count=1,
-        flags=re.DOTALL,
+        sort_rows=False,
     )
 
     adapter.db.batch_update_words(
