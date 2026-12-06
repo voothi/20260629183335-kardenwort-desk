@@ -58,9 +58,39 @@ def render_fixture(desk, count, mode):
     gd.update(server_enabled=True, filter_selected_only=False, auto_save_on_edit=False,
               lemma_columns=['lemma', 'translation'], sections=['source', 'translation', 'lemmas'])
     if mode == 'lookup':
-        return desk.render_lookup_html(' '.join(lemmas), 'de', 'en', config, paths, ZID, gd,
-                                      [], HEADERS, rows, 'A complete translation.', session_zid=ZID,
-                                      server_enabled=True)
+        ui_cfg = dict(desk.resolve_ui_config(config))
+        ui_cfg.update(
+            filter_selected_only=False,
+            highlight_same_lemma=True,
+            auto_save_on_edit=False,
+            server_enabled=True,
+            has_highlight_col=True,
+        )
+        ui_cfg.pop('server_api_key', None)
+        bootstrap = dict(
+            ui_config=ui_cfg,
+            session_data=dict(
+                session_zid=ZID,
+                zid=ZID,
+                language='de',
+                target_lang='en',
+                server_enabled=True,
+                is_lookup=True,
+                source_text=' '.join(lemmas),
+                sentence_translation='A complete translation.',
+                headers=HEADERS,
+                data_rows=rows,
+            ),
+            session_zid=ZID,
+            zid=ZID,
+            language='de',
+            target_language='en',
+            target_lang='en',
+            is_lookup=True,
+            headers=HEADERS,
+            data_rows=rows,
+        )
+        return desk.render_declarative_web_shell(bootstrap, theme='dark')
     card_words = [dict(row_id=i, token_order=i, sentence_idx=i+1, word=lemma, inflected=lemma,
                        lemma=lemma, sentence_text=lemma+'.', translation='translation', selected='0')
                   for i, lemma in enumerate(lemmas)]

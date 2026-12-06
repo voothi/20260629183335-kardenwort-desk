@@ -27,16 +27,6 @@ from tests.test_progressive_sse_deduplication import (
 )
 
 
-def _wait_until(predicate, timeout: float = 5.0, message: str = "Condition timed out"):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        val = predicate()
-        if val:
-            return val
-        time.sleep(0.02)
-    raise AssertionError(message)
-
-
 def test_event_dispatcher_multiplex_stream_routing_dynamic_updates_and_cleanup():
     dispatcher = EventDispatcher()
     q = dispatcher.register_stream("stream-1", ["Z1", "Z2", "Z1"])
@@ -131,6 +121,17 @@ def test_multiplex_sse_endpoint_and_subscriptions_api_contracts(tmp_path, runnin
 
     # Live multiplexed SSE GET + dynamic POST subscription update
     stream_id = "st-http-contract-1"
+    unregistered = threading.Event()
+    orig_unregister_stream = dispatcher.unregister_stream
+
+    def _tracked_unregister_stream(sid, q):
+        try:
+            return orig_unregister_stream(sid, q)
+        finally:
+            if sid == stream_id:
+                unregistered.set()
+
+    dispatcher.unregister_stream = _tracked_unregister_stream
     conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
     resp = None
     try:
@@ -171,14 +172,17 @@ def test_multiplex_sse_endpoint_and_subscriptions_api_contracts(tmp_path, runnin
         if resp is not None:
             resp.close()
         conn.close()
-
-        def _drained():
-            if not dispatcher.has_subscribers("20261205000003"):
-                return True
-            dispatcher.publish("20261205000003", {"type": "ping"})
-            return False
-
-        _wait_until(_drained, message="Multiplexed stream did not unregister")
+        try:
+            deadline = time.monotonic() + 5.0
+            while not unregistered.is_set() and dispatcher.has_subscribers("20261205000003"):
+                dispatcher.publish("20261205000003", {"type": "ping"})
+                if unregistered.wait(0.02):
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError("Multiplexed stream did not unregister")
+            assert not dispatcher.has_subscribers("20261205000003"), "Multiplexed stream did not unregister"
+        finally:
+            dispatcher.unregister_stream = orig_unregister_stream
 
 
 def test_eight_simultaneous_tabs_share_single_sse_connection_without_http11_deadlock(
