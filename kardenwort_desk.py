@@ -16907,11 +16907,17 @@ def _build_dict_article_config(srv: dict, language, fingerprint, role_fields):
     return article_id, config
 
 
-def _load_dict_style_block(resolved_web_dir: Path, disable_css: bool) -> str:
+def _load_dict_style_block(
+    resolved_web_dir: Path,
+    disable_css: bool,
+    *,
+    document_css_name: str = "document.css",
+    article_css_name: str = "article.css",
+) -> str:
     if disable_css:
         return ""
-    document_css = read_required_asset(resolved_web_dir / "dict" / "document.css")
-    article_css = read_required_asset(resolved_web_dir / "dict" / "article.css")
+    document_css = read_required_asset(resolved_web_dir / "dict" / document_css_name)
+    article_css = read_required_asset(resolved_web_dir / "dict" / article_css_name)
     return (
         f'\n    <style class="kw-dict-document-style">\n{document_css}\n    </style>'
         f'\n    <style class="kw-dict-article-style">\n{article_css}\n    </style>'
@@ -16930,7 +16936,12 @@ def _build_dict_article_document(
     web_dir=None,
 ) -> str:
     resolved_web_dir = Path(web_dir) if web_dir is not None else Path(__file__).resolve().parent / "web"
-    style_block = _load_dict_style_block(resolved_web_dir, disable_css)
+    style_block = _load_dict_style_block(
+        resolved_web_dir,
+        disable_css,
+        document_css_name="document.css",
+        article_css_name="article.css",
+    )
 
     container_attrs = f'class="kw-lookup-container kw-theme-{safe_theme}" data-kw-theme="{safe_theme}"'
     if read_only_preview:
