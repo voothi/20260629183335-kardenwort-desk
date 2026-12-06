@@ -903,14 +903,10 @@ def test_dict_assets_static_hygiene_and_complexity_ceiling():
         "_origin_allowed",
         "_requires_origin_token",
         "_validate_request_origin",
-        "_is_goldendict_referer_or_ua",
-        "_is_allowed_goldendict_referer",
-        "_has_valid_goldendict_iframe_headers",
-        "_has_valid_goldendict_nav_or_iframe_metadata",
+        "_is_own_controller_origin",
+        "_is_goldendict_iframe_origin_or_referer",
+        "_is_goldendict_client_identity",
         "_has_valid_goldendict_fetch_metadata",
-        "_is_text_only_lookup_query",
-        "_is_goldendict_qt_network_fetch",
-        "_is_goldendict_text_iframe_client",
         "_is_goldendict_website_lookup",
         "_send_credential_html",
     }
@@ -1151,9 +1147,12 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
     assert hdrs_ua.get("content-security-policy") == expected_csp
     assert extract_dict_article_config(body_ua).get("api_token") == server.api_key
 
-    # 2b. GoldenDict-ng strips Referer when downgrading gdlookup:// -> http://127.0.0.1 and uses Chrome UA
-    chrome_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36"
-    st_gd_chrome, hdrs_gd_chrome, body_gd_chrome = _http_call(
+    # 2b. GoldenDict-ng WebUrlRequestInterceptor rewrites Origin/Referer to own controller URL and sets GoldenDict/WebEngine UA
+    gd_ng_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) QtWebEngine/6.7.0 Chrome/118.0.0.0 Safari/537.36 GoldenDict/WebEngine"
+    )
+    st_gd_ng, hdrs_gd_ng, body_gd_ng = _http_call(
         server,
         "GET",
         lookup_path,
@@ -1161,24 +1160,15 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
             "Sec-Fetch-Mode": "navigate",
             "Sec-Fetch-Dest": "iframe",
             "Sec-Fetch-Site": "cross-site",
-            "User-Agent": chrome_ua,
+            "Origin": url,
+            "Referer": f"{url}{lookup_path}",
+            "User-Agent": gd_ng_ua,
         },
     )
-    assert st_gd_chrome == 200
-    assert hdrs_gd_chrome.get("content-security-policy") == expected_csp
-    assert extract_dict_article_config(body_gd_chrome).get("api_token") == server.api_key
-
-    # 2c. GoldenDict-ng IframeSchemeHandler (QNetworkAccessManager / Qt6Network) sends bare Mozilla/5.0 UA without Sec-Fetch-* headers
-    st_qnam, hdrs_qnam, body_qnam = _http_call(
-        server,
-        "GET",
-        lookup_path,
-        headers={"User-Agent": "Mozilla/5.0"},
-    )
-    assert st_qnam == 200
-    assert hdrs_qnam.get("content-security-policy") == expected_csp
-    assert "kw-theme-dark" in body_qnam
-    assert extract_dict_article_config(body_qnam).get("api_token") == server.api_key
+    assert st_gd_ng == 200
+    assert hdrs_gd_ng.get("content-security-policy") == expected_csp
+    assert "kw-theme-dark" in body_gd_ng
+    assert extract_dict_article_config(body_gd_ng).get("api_token") == server.api_key
 
     # 3. End-to-end Playwright click-selection against the live /lookup Website response
     gd_ctx = page.context.browser.new_context(user_agent=qt_ua)
@@ -1197,7 +1187,8 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
     finally:
         gd_ctx.close()
 
-    # 4. Negative controls: web iframes, Chrome UA, non-lookup routes, and blank key remain blocked (403)
+    # 4. Negative controls: web iframes, Chrome UA, bare Mozilla/5.0, non-lookup routes, and cross-port origins remain blocked (403)
+    chrome_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36"
     for neg_path, neg_headers in (
         (
             lookup_path,
@@ -1214,13 +1205,24 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
             {
                 "Sec-Fetch-Mode": "navigate",
                 "Sec-Fetch-Dest": "iframe",
-                "Sec-Fetch-Site": "same-site",
-                "Referer": "http://127.0.0.1:59998/",
-                "User-Agent": chrome_ua,
+                "Sec-Fetch-Site": "cross-site",
+                "Referer": "https://evil.example/",
+                "User-Agent": gd_ng_ua,
             },
         ),
         (
-            f"/lookup?session_zid={zid}&language=de",
+            lookup_path,
+            {
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "iframe",
+                "Sec-Fetch-Site": "same-site",
+                "Origin": "http://127.0.0.1:59998",
+                "Referer": "http://127.0.0.1:59998/",
+                "User-Agent": gd_ng_ua,
+            },
+        ),
+        (
+            lookup_path,
             {
                 "Sec-Fetch-Mode": "navigate",
                 "Sec-Fetch-Dest": "iframe",
@@ -1232,22 +1234,16 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
             lookup_path,
             {
                 "Sec-Fetch-Mode": "navigate",
-                "Sec-Fetch-Dest": "document",
+                "Sec-Fetch-Dest": "iframe",
                 "Sec-Fetch-Site": "cross-site",
+                "Origin": url,
+                "Referer": f"{url}{lookup_path}",
                 "User-Agent": chrome_ua,
             },
         ),
         (
-            f"/lookup?session_zid={zid}&language=de",
+            lookup_path,
             {"User-Agent": "Mozilla/5.0"},
-        ),
-        (
-            lookup_path,
-            {"User-Agent": "Mozilla/5.0", "Referer": "https://evil.example/"},
-        ),
-        (
-            lookup_path,
-            {"User-Agent": "Mozilla/5.0", "Sec-Fetch-Dest": "document"},
         ),
         (
             lookup_path,
@@ -1259,8 +1255,9 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
                 "Sec-Fetch-Mode": "navigate",
                 "Sec-Fetch-Dest": "iframe",
                 "Sec-Fetch-Site": "cross-site",
-                "Referer": "gdlookup://localhost/",
-                "User-Agent": qt_ua,
+                "Origin": url,
+                "Referer": f"{url}/session/render?session_zid={zid}",
+                "User-Agent": gd_ng_ua,
             },
         ),
         (
@@ -1269,8 +1266,9 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
                 "Sec-Fetch-Mode": "navigate",
                 "Sec-Fetch-Dest": "iframe",
                 "Sec-Fetch-Site": "cross-site",
-                "Referer": "gdlookup://localhost/",
-                "User-Agent": qt_ua,
+                "Origin": url,
+                "Referer": f"{url}/api/v1/lookup?session_zid={zid}&language=de",
+                "User-Agent": gd_ng_ua,
             },
         ),
         (
@@ -1279,8 +1277,9 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
                 "Sec-Fetch-Mode": "navigate",
                 "Sec-Fetch-Dest": "iframe",
                 "Sec-Fetch-Site": "cross-site",
-                "Referer": "gdlookup://localhost/",
-                "User-Agent": qt_ua,
+                "Origin": url,
+                "Referer": f"{url}/admin",
+                "User-Agent": gd_ng_ua,
             },
         ),
     ):
@@ -1301,7 +1300,14 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
                 "Referer": "gdlookup://localhost/",
                 "User-Agent": qt_ua,
             },
-            {"User-Agent": "Mozilla/5.0"},
+            {
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "iframe",
+                "Sec-Fetch-Site": "cross-site",
+                "Origin": url,
+                "Referer": f"{url}{lookup_path}",
+                "User-Agent": gd_ng_ua,
+            },
         ):
             st_blank, hdrs_blank, body_blank = _http_call(
                 server,
