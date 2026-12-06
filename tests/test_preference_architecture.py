@@ -46,7 +46,7 @@ def test_preference_client_has_only_explicit_effect_ports():
     assert not any(name in source for name in ('document.', 'localStorage', 'fetch(', 'AppState', 'ahkCall'))
     assert 'setTimeout' not in source and 'setInterval' not in source
     shell = (ROOT/'kardenwort_desk.py').read_text()
-    assert shell.count('"features/preferences.js"') == 2
+    assert shell.count('"features/preferences.js"') == 1
     assert '/js/features/preferences.js' in (ROOT/'web/index.html').read_text()
 
 
