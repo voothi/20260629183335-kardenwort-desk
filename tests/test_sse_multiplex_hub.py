@@ -5,6 +5,7 @@ by sharing one leader-elected SSE connection via Web Locks + BroadcastChannel.
 """
 import http.client
 import json
+import threading
 import time
 import urllib.parse
 
@@ -524,7 +525,7 @@ def test_follower_tab_recovers_translation_committed_during_multiplex_join_gap(
         "headers": list(headers),
         "data_rows": [["0", "Haus", "Haus", "1", "Das Haus.", "", "дом", "0"]],
         "translatedText": "",
-        "lock": server.arbiter.sessions[z_leader]["lock"].__class__(),
+        "lock": threading.Lock(),
     }
 
     tab2 = page.context.new_page()

@@ -173,7 +173,7 @@ def test_toolbar_markup_and_styles_rendered(tmp_path):
     assert 'min-width: 110px;' in html
     assert 'height: 28px;' in html
     assert 'padding: 4px 12px;' in html
-    assert 'padding-bottom: 70px;' in html
+    assert 'padding-bottom: calc(var(--kw-action-toolbar-height, 50px) + 20px);' in html
     assert 'var(--toolbar-bg, #161b22)' in html
     assert 'background: #30363d;' in html
     assert 'kw-seq-badge' not in html
