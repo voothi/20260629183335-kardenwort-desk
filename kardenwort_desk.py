@@ -30,6 +30,7 @@ import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
 import shutil
 import html
+import ipaddress
 import socket
 import threading
 import time
@@ -1987,6 +1988,24 @@ def parse_columns_list(raw, valid_tokens):
             sys.stderr.write(f"Warning: Unknown column token '{t}' ignored.\n")
     return result
 
+
+_LOOKUP_COLUMN_SPECS = (
+    ('inflected', ('inflected',), ('WordSourceInflectedForm',)),
+    ('lemma', ('lemma',), ('WordSource',)),
+    ('ipa', ('ipa',), ('WordSourceIPA',)),
+    ('morphology', ('morphology',), ('WordSourceMorphologyAI',)),
+    ('pos', ('pos',), ('WordSourcePOS', 'pos')),
+    ('gender', ('gender',), ('WordSourceGender', 'gender')),
+    ('g', ('gender',), ('WordSourceGender', 'gender')),
+    ('translation', ('word_translation',), ('WordDestination',)),
+    ('oxford', ('oxford',), ('ClassificationOxford', 'classification_oxford', 'oxford')),
+    ('goethe', ('goethe',), ('ClassificationGoethe', 'classification_goethe', 'goethe')),
+    ('cambridge', ('cambridge',), ('ClassificationCambridge', 'ClassificationOxford', 'ClassificationGoethe', 'cambridge')),
+    ('cefr', ('cefr', 'classification', 'oxford', 'goethe', 'cambridge'), ('ClassificationOxford', 'ClassificationGoethe', 'ClassificationCambridge', 'cefr')),
+    ('classification', ('classification', 'cefr', 'oxford', 'goethe', 'cambridge'), ('ClassificationOxford', 'ClassificationGoethe', 'ClassificationCambridge', 'classification')),
+)
+_LOOKUP_VALID_COLUMN_TOKENS = tuple(token for token, _, _ in _LOOKUP_COLUMN_SPECS)
+
 _warned_keys = set()
 def _warn_deprecated(key, msg):
     if key not in _warned_keys:
@@ -2368,7 +2387,7 @@ def load_config(config_path=None):
         goldendict['heading_lemmas'] = gd.get('heading_lemmas', '')
 
         raw_columns = gd.get('lemma_columns', 'inflected,lemma,translation')
-        goldendict['lemma_columns'] = parse_columns_list(raw_columns, ['inflected', 'lemma', 'ipa', 'morphology', 'translation'])
+        goldendict['lemma_columns'] = parse_columns_list(raw_columns, list(_LOOKUP_VALID_COLUMN_TOKENS))
     else:
         goldendict['format'] = 'html'
         goldendict['target_language'] = config.get(SEC_SETTINGS, 'default_target_language', fallback='ru')
@@ -15442,16 +15461,49 @@ html, body {{
 
 class LookupResultTuple(tuple):
     """
-    Backwards-compatible 4-tuple with working_tsv_path attribute.
+    Backwards-compatible 4-tuple with working_tsv_path and text_provenance attributes.
     Allows both 4-item unpacking (comments, headers, data_rows, sentence_translation)
-    and accessing res.working_tsv_path directly.
+    and accessing res.working_tsv_path / res.text_provenance directly.
     """
     working_tsv_path = None
+    text_provenance = None
 
-    def __new__(cls, comments, headers, data_rows, sentence_translation, working_tsv_path=None):
+    def __new__(cls, comments, headers, data_rows, sentence_translation, working_tsv_path=None, text_provenance=None):
         inst = super().__new__(cls, (comments, headers, data_rows, sentence_translation))
         inst.working_tsv_path = working_tsv_path
+        inst.text_provenance = text_provenance
         return inst
+
+
+def _sentence_provenance_value(sent) -> str:
+    if not isinstance(sent, dict):
+        return ""
+    raw = sent.get("text_provenance")
+    return str(raw).strip() if raw is not None else ""
+
+
+def _extract_restored_text_provenance(restored) -> Optional[str]:
+    if not isinstance(restored, dict):
+        return None
+    for sent in restored.get("sentences") or ():
+        prov = _sentence_provenance_value(sent)
+        if prov:
+            return prov
+    return None
+
+
+def _resolve_lookup_text_provenance(lookup_res, restored, sentence_translation, config) -> Optional[str]:
+    direct = _coalesce_lookup_text(getattr(lookup_res, 'text_provenance', None))
+    if direct:
+        return direct
+    persisted = _extract_restored_text_provenance(restored)
+    if persisted:
+        return persisted
+    if not sentence_translation:
+        return None
+    chain, _ = resolve_provider_chain(config, task_type='text')
+    head = chain[0] if chain else 'google'
+    return f"live:{head}"
 
 
 def _is_sentence_index_key(key: Any) -> bool:
@@ -15592,6 +15644,7 @@ def run_lookup_flow(
         working_tsv_path = str(zid)
 
     sentence_translations = None
+    matched_text_provenance = None
     if effective_strategy != "none" and hasattr(storage_adapter, 'find_sentence_by_strategy'):
         try:
             matches = storage_adapter.find_sentence_by_strategy(
@@ -15608,11 +15661,13 @@ def run_lookup_flow(
                 matched_dest = str(matches[0]["sentence_destination"]).strip()
                 if matched_dest:
                     sentence_translations = {0: matched_dest, "FULL_TEXT": matched_dest}
+                    matched_text_provenance = _coalesce_lookup_text(matches[0].get("text_provenance"), default="cached:sqlite")
         except Exception as e:
             logger.debug(f"Strategy sentence search failed: {e}")
 
     if sentence_translations is None:
-        main_text_provider = config.get(SEC_PIPELINE, 'text_base_provider', fallback='google')
+        text_chain, _ = resolve_provider_chain(config, task_type='text')
+        main_text_provider = text_chain[0] if text_chain else 'google'
         try:
             sentence_translations = translate_source_text(text, language, target_lang, text_mode, config, resolved_paths, main_text_provider, zid=zid)
         except TranslationAlignmentError as tae:
@@ -15644,7 +15699,8 @@ def run_lookup_flow(
                                     restored.get("comments", []),
                                     *reword.restored_manifest_rows(restored),
                                     restored.get("sentence_translation", ""),
-                                    cached_tsv_path
+                                    cached_tsv_path,
+                                    text_provenance=_extract_restored_text_provenance(restored),
                                 )
                         except Exception as e:
                             logger.warning(f"Could not restore cached SQLite session '{cached_zid}': {e}")
@@ -15703,9 +15759,9 @@ def run_lookup_flow(
         persist=False, return_single=True
     )
 
+    sent_prov = _coalesce_lookup_text(getattr(sentence_translations, 'provenance', None), matched_text_provenance) or None
     is_sqlite = (getattr(storage_adapter, 'backend_name', '') == 'sqlite')
     if is_sqlite and isinstance(sentence_translations, dict):
-        sent_prov = getattr(sentence_translations, 'provenance', None)
         for _s_idx_raw, _raw_int, s_idx, trans in _resolve_sentence_translation_indices(text, text_mode, sentence_translations):
             updated = storage_adapter.update_sentence_translation(
                 zid, s_idx, trans, zid=zid, provenance=sent_prov
@@ -15759,6 +15815,7 @@ def run_lookup_flow(
                 data_rows=data_rows,
                 working_tsv_path=working_tsv_path,
                 zid=zid,
+                text_provenance=sent_prov,
             )
             prompt_name = config.get(SEC_LANGUAGES, f'{language}_prompt', fallback='')
             storage_adapter.enrich_session_intellifiller(
@@ -15815,11 +15872,12 @@ def run_lookup_flow(
             data_rows=data_rows,
             working_tsv_path=working_tsv_path,
             zid=zid,
+            text_provenance=sent_prov,
         )
     except Exception as save_err:
         logger.warning(f"Failed persisting session to storage adapter: {save_err}")
 
-    return LookupResultTuple(comments, headers, data_rows, sentence_translation, working_tsv_path)
+    return LookupResultTuple(comments, headers, data_rows, sentence_translation, working_tsv_path, text_provenance=sent_prov)
 
 
 def normalize_blank_lines(text):
@@ -15843,7 +15901,13 @@ def normalize_blank_lines(text):
 
 
 
-def lookup_row_occurrence(row, sentence_col, token_col):
+def _lookup_row_lemma(row, lemma_col: int) -> str:
+    if lemma_col < 0 or len(row) <= lemma_col or row[lemma_col] is None:
+        return ""
+    return str(row[lemma_col]).strip()
+
+
+def lookup_row_occurrence(row, sentence_col, token_col, lemma_col=-1):
     """Read a complete occurrence, or leave the row explicitly noninteractive."""
     if min(sentence_col, token_col) < 0 or len(row) <= max(sentence_col, token_col):
         return None
@@ -15851,7 +15915,11 @@ def lookup_row_occurrence(row, sentence_col, token_col):
         sentence, token = edit_occurrence_coordinates(row[sentence_col], row[token_col])
     except StructuredError:
         return None
-    return {"sentence_idx": sentence, "token_order": token}
+    target = {"sentence_idx": sentence, "token_order": token}
+    lemma = _lookup_row_lemma(row, lemma_col)
+    if lemma:
+        target["target_lemma"] = lemma
+    return target
 
 
 def lookup_column(headers, candidates):
@@ -15866,14 +15934,54 @@ def lookup_group_targets(row, index, all_col, atomic):
     return targets if all(targets) else []
 
 
+def _disambiguate_shared_occurrence_targets(atomic: dict) -> dict:
+    counts = {}
+    for target in atomic.values():
+        if target is not None:
+            key = (target["sentence_idx"], target["token_order"])
+            counts[key] = counts.get(key, 0) + 1
+    out = {}
+    for row_key, target in atomic.items():
+        if target is None or counts[(target["sentence_idx"], target["token_order"])] > 1:
+            out[row_key] = target
+        else:
+            out[row_key] = {"sentence_idx": target["sentence_idx"], "token_order": target["token_order"]}
+    return out
+
+
 def lookup_occurrence_targets(headers, rows, role_fields):
+    roles = role_fields or {}
     sentence_col = lookup_column(headers, (
-        role_fields.get('sentence_index', 'SentenceSourceIndex'), 'SentenceSourceIndex',
+        roles.get('sentence_index') or 'SentenceSourceIndex', 'SentenceSourceIndex',
         'SentenceIndex', 'sentence_index', 'sentence_idx'))
     token_col = lookup_column(headers, ('TokenOrder', 'token_order'))
-    atomic = {str(index): lookup_row_occurrence(row, sentence_col, token_col) for index, row in enumerate(rows)}
+    lemma_col = lookup_column(headers, (roles.get('lemma') or 'WordSource', 'WordSource', 'lemma'))
+    raw_atomic = {str(index): lookup_row_occurrence(row, sentence_col, token_col, lemma_col) for index, row in enumerate(rows)}
+    atomic = _disambiguate_shared_occurrence_targets(raw_atomic)
     all_col = lookup_column(headers, ('all_row_ids', 'data-all-row-ids', 'all_ids'))
     return {id(row): lookup_group_targets(row, index, all_col, atomic) for index, row in enumerate(rows)}
+
+
+def _resolve_lookup_column_field(header_set: set, roles: dict, role_keys: tuple, fallbacks: tuple) -> Optional[str]:
+    for key in role_keys:
+        val = roles.get(key)
+        if val:
+            return val
+    for cand in fallbacks:
+        if cand in header_set:
+            return cand
+    return None
+
+
+def _lookup_column_token_map(headers, role_fields) -> Dict[str, str]:
+    header_set = set(headers or ())
+    roles = role_fields or {}
+    out: Dict[str, str] = {}
+    for token, role_keys, fallbacks in _LOOKUP_COLUMN_SPECS:
+        resolved = _resolve_lookup_column_field(header_set, roles, role_keys, fallbacks)
+        if resolved:
+            out[token] = resolved
+    return out
 
 
 def render_section(token, ctx):
@@ -15906,21 +16014,10 @@ def render_section(token, ctx):
         html_output += '<div class="kw-table-container"><table class="kw-lemmas-table lemma-table" id="lemma-table">\n'
 
         role_fields = ctx.get('role_fields', {})
-        COLUMN_TOKEN_MAP = {
-            'inflected': role_fields.get('inflected') or ('WordSourceInflectedForm' if 'WordSourceInflectedForm' in ctx.get('headers', []) else None),
-            'lemma': role_fields.get('lemma') or ('WordSource' if 'WordSource' in ctx.get('headers', []) else None),
-            'ipa': role_fields.get('ipa') or ('WordSourceIPA' if 'WordSourceIPA' in ctx.get('headers', []) else None),
-            'morphology': role_fields.get('morphology') or ('WordSourceMorphologyAI' if 'WordSourceMorphologyAI' in ctx.get('headers', []) else None),
-            'pos': role_fields.get('pos') or ('WordSourcePOS' if 'WordSourcePOS' in ctx.get('headers', []) else ('pos' if 'pos' in ctx.get('headers', []) else None)),
-            'gender': role_fields.get('gender') or ('WordSourceGender' if 'WordSourceGender' in ctx.get('headers', []) else ('gender' if 'gender' in ctx.get('headers', []) else None)),
-            'g': role_fields.get('gender') or ('WordSourceGender' if 'WordSourceGender' in ctx.get('headers', []) else ('gender' if 'gender' in ctx.get('headers', []) else None)),
-            'translation': role_fields.get('word_translation') or ('WordDestination' if 'WordDestination' in ctx.get('headers', []) else None)
-        }
-        COLUMN_TOKEN_MAP = {k: v for k, v in COLUMN_TOKEN_MAP.items() if v}
-
         server_enabled = ctx.get('server_enabled', False)
         headers = ctx['headers']
         data_rows = ctx['data_rows']
+        COLUMN_TOKEN_MAP = _lookup_column_token_map(headers, role_fields)
 
         selected_col_name = role_fields.get('selected', 'DeskSelected')
         selected_col_idx = headers.index(selected_col_name) if selected_col_name in headers else -1
@@ -16695,27 +16792,38 @@ def render_declarative_web_shell(
 
     return base_html
 
-def render_lookup_html(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation, session_zid=None, api_token="", server_enabled=None, fingerprint=""):
+def render_lookup_html(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation, session_zid=None, api_token="", server_enabled=None, fingerprint="", read_only_preview=False):
     """@deprecated GoldenDict HTML lookup renderer is deprecated and frozen in maintenance-only mode."""
     with TraceTimer("html_generation", zid, config, resolved_paths):
-        return _render_lookup_html_impl(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation, session_zid=session_zid, api_token=api_token, server_enabled=server_enabled, fingerprint=fingerprint)
+        return _render_lookup_html_impl(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation, session_zid=session_zid, api_token=api_token, server_enabled=server_enabled, fingerprint=fingerprint, read_only_preview=read_only_preview)
+
+def _needs_sqlite_manifest_token_order(headers, session_zid, config) -> bool:
+    if not session_zid or config is None:
+        return False
+    return 'TokenOrder' not in headers and 'token_order' not in headers
+
 
 def _attach_sqlite_manifest_token_order(headers, data_rows, session_zid, config, resolved_paths):
     """Attach TokenOrder coordinates from SQLite restore when lookup inputs omit synthetic TokenOrder."""
-    if not session_zid or 'TokenOrder' in headers or 'token_order' in headers or config is None:
+    if not _needs_sqlite_manifest_token_order(headers, session_zid, config):
         return headers, data_rows
+    from kardenwort_db import QueryExecutionError
     try:
         adapter = get_storage_adapter(config, resolved_paths, read_only=True)
         if getattr(adapter, 'backend_name', '') != 'sqlite':
             return headers, data_rows
         restored = adapter.restore_session(session_zid)
-        row_list = [list(r) for r in (data_rows or [])]
+        row_list = list(map(list, data_rows or ()))
         if restored.get('data_rows') == row_list:
             return reword.restored_manifest_rows(
                 {**restored, 'headers': list(headers), 'data_rows': row_list}
             )
-    except Exception:
-        pass
+    except (sqlite3.Error, QueryExecutionError, StructuredError, ValueError, KeyError, TypeError, AttributeError) as err:
+        logger.warning(
+            "Could not attach SQLite manifest TokenOrder for session '%s': %s",
+            session_zid,
+            err,
+        )
     return headers, data_rows
 
 
@@ -16739,21 +16847,40 @@ def _resolve_lookup_role_fields(resolved_paths, headers):
     return {}
 
 
+def _format_lookup_http_host(host: Any) -> str:
+    text = _coalesce_lookup_text(host, default='127.0.0.1')
+    if text.startswith('[') and text.endswith(']'):
+        return text
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return text
+    return f"[{text}]" if addr.version == 6 else text
+
+
 def _resolve_lookup_server_url(gd: dict) -> str:
-    server_host = _coalesce_lookup_text(gd.get('server_host'), default='127.0.0.1')
+    server_host = _format_lookup_http_host(gd.get('server_host'))
     raw_port = gd.get('server_port')
     server_port = 18335 if raw_port is None else raw_port
     return f"http://{server_host}:{server_port}"
 
 
-def _resolve_lookup_server_settings(goldendict, server_enabled, api_token, session_zid, zid) -> dict:
+def _str_or_empty(value) -> str:
+    return "" if value is None else str(value)
+
+
+def _resolve_lookup_server_settings(
+    goldendict, server_enabled, api_token, session_zid, zid, read_only_preview=False
+) -> dict:
     gd = goldendict if isinstance(goldendict, dict) else {}
+    is_preview = bool(read_only_preview)
     raw_enabled = gd.get('server_enabled', False) if server_enabled is None else server_enabled
     resolved_session_zid = _coalesce_lookup_text(session_zid, zid)
-    is_interactive = bool(raw_enabled) and bool(resolved_session_zid)
-    effective_api_token = str(api_token) if (is_interactive and api_token is not None) else ""
+    is_interactive = bool(raw_enabled) and bool(resolved_session_zid) and not is_preview
+    effective_api_token = _str_or_empty(api_token) if is_interactive else ""
     return {
         "is_interactive": is_interactive,
+        "read_only_preview": is_preview,
         "session_zid": resolved_session_zid,
         "api_token": effective_api_token,
         "server_url": _resolve_lookup_server_url(gd),
@@ -16761,18 +16888,34 @@ def _resolve_lookup_server_settings(goldendict, server_enabled, api_token, sessi
 
 
 def _build_dict_article_config(srv: dict, language, fingerprint, role_fields):
-    if not srv["is_interactive"]:
+    is_preview = bool(srv.get("read_only_preview"))
+    if not (srv["is_interactive"] or is_preview):
         return "", None
     article_id = _next_dict_article_id()
-    return article_id, {
+    config = {
         "article_id": article_id,
         "server_url": srv["server_url"],
         "session_zid": srv["session_zid"],
         "api_token": srv["api_token"],
-        "language": "" if language is None else str(language),
-        "fingerprint": "" if fingerprint is None else str(fingerprint),
-        "role_fields": dict(role_fields) if role_fields else {},
+        "language": _str_or_empty(language),
+        "fingerprint": _str_or_empty(fingerprint),
+        "role_fields": dict(role_fields or {}),
     }
+    if is_preview:
+        config["api_token"] = ""
+        config["read_only_preview"] = True
+    return article_id, config
+
+
+def _load_dict_style_block(resolved_web_dir: Path, disable_css: bool) -> str:
+    if disable_css:
+        return ""
+    document_css = read_required_asset(resolved_web_dir / "dict" / "document.css")
+    article_css = read_required_asset(resolved_web_dir / "dict" / "article.css")
+    return (
+        f'\n    <style class="kw-dict-document-style">\n{document_css}\n    </style>'
+        f'\n    <style class="kw-dict-article-style">\n{article_css}\n    </style>'
+    )
 
 
 def _build_dict_article_document(
@@ -16783,26 +16926,23 @@ def _build_dict_article_document(
     is_interactive: bool,
     article_id: str,
     article_config: Optional[dict],
+    read_only_preview: bool = False,
     web_dir=None,
 ) -> str:
     resolved_web_dir = Path(web_dir) if web_dir is not None else Path(__file__).resolve().parent / "web"
-    style_block = ""
-    if not disable_css:
-        document_css = read_required_asset(resolved_web_dir / "dict" / "document.css")
-        article_css = read_required_asset(resolved_web_dir / "dict" / "article.css")
-        style_block = (
-            f'\n    <style class="kw-dict-document-style">\n{document_css}\n    </style>'
-            f'\n    <style class="kw-dict-article-style">\n{article_css}\n    </style>'
-        )
+    style_block = _load_dict_style_block(resolved_web_dir, disable_css)
 
     container_attrs = f'class="kw-lookup-container kw-theme-{safe_theme}" data-kw-theme="{safe_theme}"'
+    if read_only_preview:
+        container_attrs += ' data-kw-read-only-preview="1"'
     config_island = ""
     script_block = ""
-    if is_interactive:
+    if article_config is not None:
         safe_id = html.escape(article_id, quote=True)
         container_attrs += f' data-kw-article-id="{safe_id}"'
-        config_json = serialize_json_island(article_config or {})
+        config_json = serialize_json_island(article_config)
         config_island = f'<script type="application/json" class="kw-article-config">\n{config_json}\n</script>\n'
+    if is_interactive and not read_only_preview:
         article_js = read_required_asset(resolved_web_dir / "dict" / "article.js")
         script_block = f'\n<script class="kw-article-script">\n{article_js}\n</script>'
 
@@ -16825,7 +16965,7 @@ def _build_dict_article_document(
     )
 
 
-def _render_lookup_html_impl(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation, session_zid=None, api_token="", server_enabled=None, fingerprint=""):
+def _render_lookup_html_impl(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation, session_zid=None, api_token="", server_enabled=None, fingerprint="", read_only_preview=False):
     """@deprecated Internal GoldenDict HTML lookup renderer implementation (frozen / maintenance-only)."""
     gd = goldendict if isinstance(goldendict, dict) else {}
     sections = gd.get('sections', ['translation', 'lemmas'])
@@ -16841,7 +16981,7 @@ def _render_lookup_html_impl(text, language, target_lang, config, resolved_paths
     occurrence_targets = lookup_occurrence_targets(headers, data_rows, role_fields)
     data_rows = sort_rows_by_frequency(data_rows, headers, language, config, resolved_paths, role_fields=role_fields)
 
-    srv = _resolve_lookup_server_settings(gd, server_enabled, api_token, session_zid, zid)
+    srv = _resolve_lookup_server_settings(gd, server_enabled, api_token, session_zid, zid, read_only_preview=read_only_preview)
     ctx = {
         'text': text,
         'sentence_translation': sentence_translation,
@@ -16866,6 +17006,7 @@ def _render_lookup_html_impl(text, language, target_lang, config, resolved_paths
         is_interactive=srv["is_interactive"],
         article_id=article_id,
         article_config=article_config,
+        read_only_preview=srv["read_only_preview"],
     )
 
 def render_lookup_text(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation):
@@ -16905,20 +17046,13 @@ def render_lookup_text(text, language, target_lang, config, resolved_paths, zid,
         elif sec == 'lemmas':
             add_heading("lemmas", "Lemmas")
 
-            COLUMN_TOKEN_MAP = {
-                'inflected': role_fields.get('inflected') or ('WordSourceInflectedForm' if 'WordSourceInflectedForm' in headers else None),
-                'lemma': role_fields.get('lemma') or ('WordSource' if 'WordSource' in headers else None),
-                'ipa': role_fields.get('ipa') or ('WordSourceIPA' if 'WordSourceIPA' in headers else None),
-                'morphology': role_fields.get('morphology') or ('WordSourceMorphologyAI' if 'WordSourceMorphologyAI' in headers else None),
-                'translation': role_fields.get('word_translation') or ('WordDestination' if 'WordDestination' in headers else None)
-            }
-            # Exclude tokens with no resolvable column
-            COLUMN_TOKEN_MAP = {k: v for k, v in COLUMN_TOKEN_MAP.items() if v}
+            COLUMN_TOKEN_MAP = _lookup_column_token_map(headers, role_fields)
 
             valid_tokens = []
             for t in column_tokens:
-                if t in COLUMN_TOKEN_MAP:
-                    valid_tokens.append(t)
+                t_norm = t.lower()
+                if t_norm in COLUMN_TOKEN_MAP:
+                    valid_tokens.append(t_norm)
                 else:
                     logger.warning(f"Unknown lemma_columns token: {t}")
 
@@ -16940,9 +17074,9 @@ def render_lookup_text(text, language, target_lang, config, resolved_paths, zid,
 
     return "\n".join(out).strip()
 
-def render_lookup_combined(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation, session_zid=None, api_token="", server_enabled=False, fingerprint=""):
+def render_lookup_combined(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation, session_zid=None, api_token="", server_enabled=None, fingerprint="", read_only_preview=False):
     import json
-    html_out = render_lookup_html(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation, session_zid=session_zid, api_token=api_token, server_enabled=server_enabled, fingerprint=fingerprint)
+    html_out = render_lookup_html(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation, session_zid=session_zid, api_token=api_token, server_enabled=server_enabled, fingerprint=fingerprint, read_only_preview=read_only_preview)
     text_out = render_lookup_text(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation)
     return json.dumps({
         "html": html_out,
@@ -17379,7 +17513,7 @@ def core_lookup(
     if sections:
         goldendict['sections'] = parse_sections_list(sections, ['source', 'translation', 'lemmas']) if isinstance(sections, str) else sections
     if lemma_columns:
-        goldendict['lemma_columns'] = parse_columns_list(lemma_columns, ['inflected', 'lemma', 'ipa', 'morphology', 'translation']) if isinstance(lemma_columns, str) else lemma_columns
+        goldendict['lemma_columns'] = parse_columns_list(lemma_columns, list(_LOOKUP_VALID_COLUMN_TOKENS)) if isinstance(lemma_columns, str) else lemma_columns
     if no_headings:
         goldendict['heading_source'] = ""
         goldendict['heading_translation'] = ""
@@ -17453,14 +17587,7 @@ def core_lookup(
     else:
         out = render_lookup_combined(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation, session_zid=session_zid, api_token=api_token, server_enabled=server_enabled, fingerprint=fingerprint)
 
-    text_provenance = None
-    if current_fmt == 'html' and out:
-        sp_m = re.search(r'<script id="sentence-provenance"[^>]*>([^<]*)</script>', out)
-        if sp_m and sp_m.group(1).strip():
-            text_provenance = sp_m.group(1).strip()
-    if not text_provenance and sentence_translation:
-        main_text_provider = config.get(SEC_PIPELINE, 'text_base_provider', fallback='google') if config else 'google'
-        text_provenance = f"live:{main_text_provider}"
+    text_provenance = _resolve_lookup_text_provenance(lookup_res, restored, sentence_translation, config)
 
     return {
         "html": out,

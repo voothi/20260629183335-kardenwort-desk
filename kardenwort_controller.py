@@ -5288,6 +5288,18 @@ def _parse_strict_bool(value: Any, field_name: str) -> bool:
     return value
 
 
+_TRUTHY_QUERY_FLAGS = frozenset(("", "1", "true", "yes", "on"))
+
+
+def _parse_query_flag(qs: dict, name: str, raw_query: str = "") -> bool:
+    values = qs.get(name) if isinstance(qs, dict) else None
+    if not values and raw_query:
+        values = urllib.parse.parse_qs(raw_query, keep_blank_values=True).get(name)
+    if not values:
+        return False
+    return str(values[0] or "").strip().lower() in _TRUTHY_QUERY_FLAGS
+
+
 def _optional_target_lemma(raw_lemma: Any) -> Optional[str]:
     if raw_lemma is None:
         return None
@@ -5542,6 +5554,44 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         return host == 'localhost' or cls._is_loopback_host(host)
 
     _GOLDENDICT_FRAME_ANCESTORS = "gdlookup: gdprg: gdweb: gdau: gdobj: bres: qrc: iframe-http: iframe-https:"
+    _GOLDENDICT_FORBIDDEN_LOOKUP_KEYS = frozenset(('session_zid', 'zid', 'project_id', 'project'))
+    _DEFAULT_LOOKUP_SECTIONS = ('source', 'translation', 'lemmas')
+    _DEFAULT_LOOKUP_COLUMNS = ('inflected', 'lemma', 'translation', 'ipa', 'morphology', 'pos', 'gender')
+
+    def _bound_server_port(self) -> int:
+        port = getattr(self.server, 'server_port', None)
+        if port:
+            return int(port)
+        addr = getattr(self.server, 'server_address', None)
+        return int(addr[1]) if addr and len(addr) > 1 else 18335
+
+    def _lookup_goldendict_options(
+        self,
+        *,
+        theme: Optional[str] = None,
+        default_theme: Optional[str] = None,
+        include_defaults: bool = True,
+        api_token: Optional[str] = None,
+    ) -> dict:
+        gd = dict(self.server.goldendict) if getattr(self.server, 'goldendict', None) else {}
+        if include_defaults:
+            gd.setdefault('sections', list(self._DEFAULT_LOOKUP_SECTIONS))
+            gd.setdefault('lemma_columns', list(self._DEFAULT_LOOKUP_COLUMNS))
+            gd.setdefault('heading_source', '__default__')
+            gd.setdefault('heading_translation', '__default__')
+            gd.setdefault('heading_lemmas', '__default__')
+            gd.setdefault('run_intellifiller', False)
+        if theme is not None:
+            gd['theme'] = theme
+        elif default_theme is not None:
+            gd.setdefault('theme', default_theme)
+        gd['server_enabled'] = True
+        gd['server_port'] = self._bound_server_port()
+        if api_token is None:
+            gd.pop('server_api_key', None)
+        else:
+            gd['server_api_key'] = api_token
+        return gd
 
     @classmethod
     def _requires_origin_token(cls, origin) -> bool:
@@ -5573,14 +5623,42 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         ua_l = user_agent.lower()
         return 'qtwebengine/' in ua_l or 'goldendict' in ua_l
 
+    @classmethod
+    def _is_goldendict_text_lookup_query(cls, qs) -> bool:
+        if not isinstance(qs, dict) or cls._GOLDENDICT_FORBIDDEN_LOOKUP_KEYS.intersection(qs):
+            return False
+        values = qs.get('text')
+        if not values:
+            return False
+        return isinstance(values[0], str) and bool(values[0].strip())
+
+    def _resolve_lookup_query(self, qs: Optional[dict]) -> dict:
+        if isinstance(qs, dict):
+            return qs
+        parsed = urllib.parse.urlparse(getattr(self, 'path', '') or '')
+        return urllib.parse.parse_qs(parsed.query)
+
     def _has_valid_goldendict_fetch_metadata(self) -> bool:
         mode = self._single_header('Sec-Fetch-Mode')
         dest = self._single_header('Sec-Fetch-Dest')
         site = self._single_header('Sec-Fetch-Site')
-        return mode in (None, 'navigate') and dest in (None, 'iframe', 'document') and site in (None, 'cross-site', 'same-origin', 'none')
+        return (
+            mode == 'navigate'
+            and dest in ('iframe', 'document')
+            and site in ('cross-site', 'same-origin', 'none')
+        )
 
-    def _is_goldendict_website_lookup(self, path: str, method: str) -> bool:
-        if path != '/lookup' or method != 'GET':
+    def _has_valid_goldendict_iframe_proof(self, referer) -> bool:
+        if self._has_valid_goldendict_fetch_metadata():
+            return True
+        if any(self._single_header(h) is not None for h in ('Sec-Fetch-Mode', 'Sec-Fetch-Dest', 'Sec-Fetch-Site')):
+            return False
+        return isinstance(referer, str) and self._is_goldendict_article_origin(referer.strip())
+
+    def _is_goldendict_website_lookup(self, path: str, method: str, qs: Optional[dict] = None) -> bool:
+        if (path, method) != ('/lookup', 'GET'):
+            return False
+        if not self._is_goldendict_text_lookup_query(self._resolve_lookup_query(qs)):
             return False
         origin = self._single_header('Origin')
         referer = self._single_header('Referer')
@@ -5590,7 +5668,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             return False
         if not self._is_goldendict_client_identity(referer, self._single_header('User-Agent')):
             return False
-        return self._has_valid_goldendict_fetch_metadata()
+        return self._has_valid_goldendict_iframe_proof(referer)
 
     def _validate_request_origin(self):
         if not ipaddress.ip_address(self.client_address[0]).is_loopback:
@@ -7165,7 +7243,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             # Effectful text-to-new-session lookup requires explicit configured-key auth;
             # passive browser navigation must never authorize creation/translation effects.
             is_effectful_text_get = bool(not project_id and not session_zid and text)
-            is_gd_website_frame = self._is_goldendict_website_lookup(path, method)
+            is_gd_website_frame = self._is_goldendict_website_lookup(path, method, qs)
             admitted_token = self._require_credential_admission(
                 method,
                 query_params=qs,
@@ -7216,16 +7294,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 synth_zid = synthesized.get("session_zid") or req_zid
                 # @deprecated GoldenDict view mode is deprecated and frozen in maintenance-only mode.
                 if view_mode == 'goldendict':
-                    goldendict = dict(self.server.goldendict) if self.server.goldendict else {}
-                    goldendict.setdefault('sections', ['source', 'translation', 'lemmas'])
-                    goldendict.setdefault('lemma_columns', ['inflected', 'lemma', 'translation', 'ipa', 'morphology', 'pos', 'gender'])
-                    goldendict['theme'] = req_theme or 'dark'
-                    goldendict.setdefault('heading_source', '__default__')
-                    goldendict.setdefault('heading_translation', '__default__')
-                    goldendict.setdefault('heading_lemmas', '__default__')
-                    goldendict.setdefault('run_intellifiller', False)
-                    goldendict['server_enabled'] = True
-                    goldendict.pop('server_api_key', None)
+                    goldendict = self._lookup_goldendict_options(theme=req_theme or 'dark')
 
                     html = render_lookup_html(
                         text=source_text,
@@ -7240,9 +7309,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                         data_rows=data_rows,
                         sentence_translation=sentence_translation,
                         session_zid=synth_zid,
-                        api_token=admitted_token,
-                        server_enabled=True,
+                        api_token="",
+                        server_enabled=False,
                         fingerprint=fingerprint,
+                        read_only_preview=True,
                     )
                 else:
                     html = render_flow_fn(
@@ -7360,16 +7430,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
                 # @deprecated GoldenDict view mode is deprecated and frozen in maintenance-only mode.
                 if view_mode == 'goldendict':
-                    goldendict = dict(self.server.goldendict) if self.server.goldendict else {}
-                    goldendict.setdefault('sections', ['source', 'translation', 'lemmas'])
-                    goldendict.setdefault('lemma_columns', ['inflected', 'lemma', 'translation', 'ipa', 'morphology', 'pos', 'gender'])
-                    goldendict['theme'] = req_theme or 'dark'
-                    goldendict.setdefault('heading_source', '__default__')
-                    goldendict.setdefault('heading_translation', '__default__')
-                    goldendict.setdefault('heading_lemmas', '__default__')
-                    goldendict.setdefault('run_intellifiller', False)
-                    goldendict['server_enabled'] = True
-                    goldendict.pop('server_api_key', None)
+                    goldendict = self._lookup_goldendict_options(theme=req_theme or 'dark')
 
                     html = render_lookup_html(
                         text=source_text,
@@ -7447,10 +7508,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     qs.get('force-language', ['false'])[0].lower() in ('true', '1')
                 )
 
-                lookup_gd = dict(self.server.goldendict) if self.server.goldendict else {}
-                lookup_gd['server_enabled'] = True
-                lookup_gd['server_api_key'] = admitted_token
-                lookup_gd['server_port'] = self.server.server_port
+                lookup_gd = self._lookup_goldendict_options(include_defaults=False, api_token=admitted_token)
                 res = core_lookup(
                     text=text,
                     language=language,
@@ -7460,8 +7518,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     sections=qs.get('sections', [None])[0],
                     lemma_columns=qs.get('lemma-columns', [None])[0],
                     theme=qs.get('theme', [None])[0],
-                    no_headings='no-headings' in qs,
-                    disable_css='disable-css' in qs,
+                    no_headings=_parse_query_flag(qs, 'no-headings', parsed_url.query),
+                    disable_css=_parse_query_flag(qs, 'disable-css', parsed_url.query),
                     config=operation_configuration(self.server.config),
                     resolved_paths=self.server.resolved_paths,
                     goldendict=lookup_gd,
@@ -7527,16 +7585,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 fingerprint = compute_content_fingerprint(data_rows)
                 synth_zid = synthesized.get("session_zid") or f"project_{project_id}"
 
-                goldendict = dict(self.server.goldendict) if self.server.goldendict else {}
-                goldendict.setdefault('sections', ['source', 'translation', 'lemmas'])
-                goldendict.setdefault('lemma_columns', ['inflected', 'lemma', 'translation', 'ipa', 'morphology', 'pos', 'gender'])
-                goldendict.setdefault('theme', 'compact')
-                goldendict.setdefault('heading_source', '__default__')
-                goldendict.setdefault('heading_translation', '__default__')
-                goldendict.setdefault('heading_lemmas', '__default__')
-                goldendict.setdefault('run_intellifiller', False)
-                goldendict['server_enabled'] = True
-                goldendict.pop('server_api_key', None)
+                goldendict = self._lookup_goldendict_options(default_theme='compact')
 
                 html = render_lookup_html(
                     text=source_text,
@@ -7551,9 +7600,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     data_rows=data_rows,
                     sentence_translation=sentence_translation,
                     session_zid=synth_zid,
-                    api_token=admitted_token,
-                    server_enabled=True,
+                    api_token="",
+                    server_enabled=False,
                     fingerprint=fingerprint,
+                    read_only_preview=True,
                 )
                 self._send_json(200, {
                     "ok": True,
@@ -7605,16 +7655,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                         data_rows, headers, sess_lang, operation_configuration(self.server.config), self.server.resolved_paths, role_fields=role_fields
                     )
 
-                goldendict = dict(self.server.goldendict) if self.server.goldendict else {}
-                goldendict.setdefault('sections', ['source', 'translation', 'lemmas'])
-                goldendict.setdefault('lemma_columns', ['inflected', 'lemma', 'translation', 'ipa', 'morphology', 'pos', 'gender'])
-                goldendict.setdefault('theme', 'compact')
-                goldendict.setdefault('heading_source', '__default__')
-                goldendict.setdefault('heading_translation', '__default__')
-                goldendict.setdefault('heading_lemmas', '__default__')
-                goldendict.setdefault('run_intellifiller', False)
-                goldendict['server_enabled'] = True
-                goldendict['server_api_key'] = admitted_token
+                goldendict = self._lookup_goldendict_options(default_theme='compact', api_token=admitted_token)
 
                 html = render_lookup_html(
                     text=source_text,
@@ -7652,9 +7693,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 qs.get('force-language', ['false'])[0].lower() in ('true', '1')
             )
 
-            lookup_gd = dict(self.server.goldendict) if self.server.goldendict else {}
-            lookup_gd['server_enabled'] = True
-            lookup_gd['server_api_key'] = admitted_token
+            lookup_gd = self._lookup_goldendict_options(include_defaults=False, api_token=admitted_token)
             res = core_lookup(
                 text=text,
                 language=language,
@@ -7664,8 +7703,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 sections=qs.get('sections', [None])[0],
                 lemma_columns=qs.get('lemma-columns', [None])[0],
                 theme=qs.get('theme', [None])[0],
-                no_headings='no-headings' in qs,
-                disable_css='disable-css' in qs,
+                no_headings=_parse_query_flag(qs, 'no-headings', parsed_url.query),
+                disable_css=_parse_query_flag(qs, 'disable-css', parsed_url.query),
                 config=operation_configuration(self.server.config),
                 resolved_paths=self.server.resolved_paths,
                 goldendict=lookup_gd,
