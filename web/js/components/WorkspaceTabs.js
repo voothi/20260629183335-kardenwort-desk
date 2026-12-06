@@ -1347,12 +1347,19 @@
         function updateSentences(sents) {
             if (!sents || !cards || cards.length === 0) return;
             var w = (window);
+            var incomingEntries = [];
+            var incomingProv = '';
             if (Array.isArray(sents)) {
                 for (var i = 0; i < sents.length; i++) {
                     var s = sents[i];
                     var sIdx = (typeof s === 'object' && s !== null && s.sentence_index !== undefined) ? s.sentence_index : (i + 1);
                     var sDst = (typeof s === 'string') ? s : ((s && (s.sentence_destination || s.translation)) || "");
                     var sProv = (typeof s === 'object' && s !== null && (s.text_provenance || s.textProvenance)) || "";
+                    var cleanDst = String(sDst || '').trim();
+                    if (cleanDst && !isStoredTranslationFailure(cleanDst)) {
+                        incomingEntries.push({ idx: Number(sIdx) || (i + 1), text: cleanDst });
+                    }
+                    if (!incomingProv && sProv) incomingProv = String(sProv).trim();
                     for (var c = 0; c < cards.length; c++) {
                         if (cards[c].sentence_idx === sIdx) {
                             if (cards[c].translated_text !== sDst) {
@@ -1376,6 +1383,11 @@
                         if (sIdx2 <= 0) continue;
                         var sDst2 = typeof sentsObj[kRaw] === 'string' ? sentsObj[kRaw] : ((sentsObj[kRaw] && (sentsObj[kRaw].sentence_destination || sentsObj[kRaw].translation)) || "");
                         var sProv2 = (typeof sentsObj[kRaw] === 'object' && sentsObj[kRaw] !== null && (sentsObj[kRaw].text_provenance || sentsObj[kRaw].textProvenance)) || "";
+                        var cleanDst2 = String(sDst2 || '').trim();
+                        if (cleanDst2 && !isStoredTranslationFailure(cleanDst2)) {
+                            incomingEntries.push({ idx: sIdx2, text: cleanDst2 });
+                        }
+                        if (!incomingProv && sProv2) incomingProv = String(sProv2).trim();
                         for (var c2 = 0; c2 < cards.length; c2++) {
                             if (cards[c2].sentence_idx === sIdx2) {
                                 if (cards[c2].translated_text !== sDst2) {
@@ -1389,6 +1401,8 @@
                     }
                 }
             }
+            incomingEntries.sort(function(a, b) { return a.idx - b.idx; });
+            var incomingParts = incomingEntries.map(function(item) { return item.text; });
             var isSingleMode = (typeof getTextMode === 'function' && getTextMode() === 'single');
             var srcContainer = document.getElementById('source-container');
             var srcText = srcContainer ? (srcContainer.textContent ||  (srcContainer).innerText || '') : '';
@@ -1440,6 +1454,13 @@
                         }
                     } else if (w.AppState && w.AppState.translatedText) {
                         c3Card.translated_text = w.AppState.translatedText;
+                    } else if (incomingParts.length > 0 && (!c3Trans || !c3Trans.trim())) {
+                        c3Card.translated_text = isSingleMode
+                            ? incomingParts.join(' ')
+                            : incomingParts.join(String.fromCharCode(10));
+                    }
+                    if (incomingProv && !c3Card.text_provenance) {
+                        c3Card.text_provenance = incomingProv;
                     }
                     break;
                 }

@@ -8,8 +8,13 @@ import json
 import time
 import urllib.parse
 
+from playwright.sync_api import expect
+
+import kardenwort_desk as desk
 from kardenwort_events import EventDispatcher
+import kardenwort_progressive_completion as progressive
 from tests.release_projection_support import checked_controller as running_controller  # noqa: F401
+from tests.toolbar_test_support import with_translation_skeleton
 from tests.test_frontend_sse_lifecycle_contracts import _serve_minimal_sse_harness
 from tests.test_progressive_sse_deduplication import (
     TOKEN,
@@ -369,3 +374,188 @@ def test_multiplex_hub_isolates_credentials_and_never_broadcasts_plaintext_token
         server.api_key = TOKEN
         _cleanup_page_streams(page)
         subscriber_barrier.flush_closed_peers(zid, 0)
+
+
+def test_finished_event_and_completion_translated_text_include_committed_translation():
+    restored = {"sentence_translation": "Готовый перевод."}
+    sentences = [{"sentence_index": 1, "sentence_destination": "Иной", "text_provenance": "live:google"}]
+    assert progressive.completion_translated_text(restored, sentences) == "Готовый перевод."
+
+    failed_restored = {"sentence_translation": "[FAILED]"}
+    recovered = [{"sentence_index": 1, "sentence_destination": "Перевод из sentences.", "text_provenance": "live:google"}]
+    assert progressive.completion_translated_text(failed_restored, recovered) == "Перевод из sentences."
+    assert progressive.completion_translated_text({"sentence_translation": "[Error: provider timeout]"}, recovered) == "Перевод из sentences."
+
+    only_failures = [{"sentence_index": 1, "sentence_destination": "[Translation Error: HTTP 429]"}]
+    assert progressive.completion_translated_text({}, only_failures) == ""
+
+    event = progressive.finished_event(
+        {"0": {}},
+        "fp-1",
+        {},
+        None,
+        sentences=recovered,
+        provenance="live:google",
+        translated_text="Перевод из sentences.",
+    )
+    assert event["translated_text"] == "Перевод из sentences."
+    assert event["translatedText"] == "Перевод из sentences."
+
+    snapshot = progressive.CompletionSnapshot({}, ["WordSource"], [["Haus"]], {}, {}, event)
+    cached = progressive.cache_projection(snapshot)
+    assert cached["translatedText"] == "Перевод из sentences."
+
+
+def test_single_sentence_finished_event_with_only_sentences_populates_translation_without_wiping(
+    page, tmp_path, running_controller, subscriber_barrier
+):
+    """Single-sentence stage='finished' with only sentences must render translation instead of blanking."""
+    url, server, adapter = running_controller
+    _configure_sqlite_world(server, adapter, tmp_path)
+    server.config.set("triggers", "run_text_translation", "manual")
+    zid = "20261206010001"
+    headers = ["TokenOrder", "Quotation", "WordSource", "SentenceSourceIndex", "SentenceSource", "SentenceDestination", "WordDestination", "DeskSelected"]
+    rows = [["0", "Haus", "Haus", "1", "Das Haus.", "", "дом", "0"]]
+    adapter.save_session(
+        session_zid=zid,
+        slug="single-finished-fallback",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Das Haus.",
+        headers=headers,
+        data_rows=rows,
+        sentences=[{"session_zid": zid, "sentence_index": 1, "sentence_source": "Das Haus.", "sentence_destination": "", "sentence_destination2": "", "text_provenance": None}],
+    )
+    pending_html = with_translation_skeleton(
+        desk.run_render_flow(
+            text="Das Haus.",
+            language="de",
+            zid=zid,
+            text_mode="single",
+            config=server.config,
+            resolved_paths=server.resolved_paths,
+            tsv_path=zid,
+            spawn_children=False,
+            api_token=server.api_key,
+            server_enabled=True,
+        )
+    )
+    route_url = f"{url}/single-finished-fallback/{zid}"
+    page.route(route_url, lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=pending_html))
+    try:
+        page.goto(route_url, wait_until="domcontentloaded")
+        expect(page.locator("#translation-container .skeleton-loader[data-pending='true']")).to_have_count(1)
+        page.evaluate(
+            """() => window.receiveUpdate({
+                type: 'update',
+                stage: 'finished',
+                status: 'success',
+                rows: {},
+                sentences: [{ sentence_index: 1, sentence_destination: 'Перевод предложения.', text_provenance: 'live:google' }],
+                text_provenance: 'live:google'
+            })"""
+        )
+        expect(page.locator("#translation-container")).to_have_text("Перевод предложения.")
+        expect(page.locator("#translation-container .skeleton-loader")).to_have_count(0)
+        expect(page.locator("#translation-container [data-pending='true']")).to_have_count(0)
+        expect(page.locator("#translation-container")).to_have_attribute("data-provenance", "live:google")
+    finally:
+        _cleanup_page_streams(page)
+        subscriber_barrier.flush_closed_peers(zid, 0)
+
+
+def test_follower_tab_recovers_translation_committed_during_multiplex_join_gap(
+    page, tmp_path, running_controller, subscriber_barrier
+):
+    """Follower joining an existing leader recovers committed SQLite translation missed during subscription gap."""
+    url, server, adapter = running_controller
+    _configure_sqlite_world(server, adapter, tmp_path)
+    server.config.set("triggers", "run_text_translation", "manual")
+
+    z_leader = "20261206020001"
+    z_follower = "20261206020002"
+    _seed_session(server, adapter, z_leader, pending=False)
+
+    headers = ["TokenOrder", "Quotation", "WordSource", "SentenceSourceIndex", "SentenceSource", "SentenceDestination", "WordDestination", "DeskSelected"]
+    rows = [["0", "Haus", "Haus", "1", "Das Haus.", "", "дом", "0"]]
+    adapter.save_session(
+        session_zid=z_follower,
+        slug="follower-join-gap",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Das Haus.",
+        headers=headers,
+        data_rows=rows,
+        sentences=[{"session_zid": z_follower, "sentence_index": 1, "sentence_source": "Das Haus.", "sentence_destination": "", "sentence_destination2": "", "text_provenance": None}],
+    )
+    pending_follower_html = with_translation_skeleton(
+        desk.run_render_flow(
+            text="Das Haus.",
+            language="de",
+            zid=z_follower,
+            text_mode="single",
+            config=server.config,
+            resolved_paths=server.resolved_paths,
+            tsv_path=z_follower,
+            spawn_children=False,
+            api_token=server.api_key,
+            server_enabled=True,
+        )
+    )
+
+    # Simulate translation + worker completion committing to SQLite during follower's multiplex join gap.
+    adapter.save_session(
+        session_zid=z_follower,
+        slug="follower-join-gap",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Das Haus.",
+        headers=headers,
+        data_rows=[["0", "Haus", "Haus", "1", "Das Haus.", "Перевод через фолловера.", "дом", "0"]],
+        sentences=[{"session_zid": z_follower, "sentence_index": 1, "sentence_source": "Das Haus.", "sentence_destination": "Перевод через фолловера.", "sentence_destination2": "Перевод через фолловера.", "text_provenance": "live:google"}],
+    )
+    adapter.db.set_worker_status(z_follower, "finished", finished_at="2026-12-06T07:35:00+00:00")
+    server.arbiter.sessions[z_follower] = {
+        "session_zid": z_follower,
+        "language": "de",
+        "headers": list(headers),
+        "data_rows": [["0", "Haus", "Haus", "1", "Das Haus.", "", "дом", "0"]],
+        "translatedText": "",
+        "lock": server.arbiter.sessions[z_leader]["lock"].__class__(),
+    }
+
+    tab2 = page.context.new_page()
+    sse_http_requests = []
+    committed_status_requests = []
+    page.context.on("request", lambda req: sse_http_requests.append(req.url) if "/api/v1/events?" in req.url else None)
+    tab2.on("request", lambda req: committed_status_requests.append(req.url) if "/session/status" in req.url and "committed=1" in req.url else None)
+
+    follower_url = f"{url}/follower-pending/{z_follower}"
+    tab2.route(follower_url, lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=pending_follower_html))
+    try:
+        page.set_default_timeout(8000)
+        tab2.set_default_timeout(8000)
+        page.goto(f"{url}/?session_zid={z_leader}&seq_num=1", wait_until="domcontentloaded")
+        page.wait_for_function("() => document.getElementById('sse-status-indicator')?.dataset.sync === 'synced'")
+        assert page.evaluate("() => window.SSEBridge.getMultiplexRole()") == "leader"
+
+        tab2.goto(follower_url, wait_until="domcontentloaded")
+        tab2.wait_for_function("() => document.getElementById('sse-status-indicator')?.dataset.sync === 'synced'")
+        assert tab2.evaluate("() => window.SSEBridge.getMultiplexRole()") == "follower"
+        assert len(sse_http_requests) == 1, f"Expected 1 SSE GET across leader + follower, got {sse_http_requests}"
+        assert len(committed_status_requests) >= 1
+        assert tab2.evaluate("() => window.SSEBridge.needsCommittedRecovery()") is False
+
+        expect(tab2.locator("#translation-container")).to_have_text("Перевод через фолловера.")
+        expect(tab2.locator("#translation-container .skeleton-loader")).to_have_count(0)
+        expect(tab2.locator("#translation-container")).to_have_attribute("data-provenance", "live:google")
+    finally:
+        for p in (tab2, page):
+            _cleanup_page_streams(p)
+            if p is not page and not p.is_closed():
+                p.close()
+        for z in (z_leader, z_follower):
+            subscriber_barrier.flush_closed_peers(z, 0)

@@ -378,6 +378,33 @@ def _session_fingerprint(adapter, session_zid, rows, headers=None, role_fields=N
     return canonical_sqlite_fingerprint(rows, headers=headers, role_fields=role_fields)
 
 
+def _recovery_worker_finished(arbiter, zid, restored):
+    session_row = restored.get('session') if isinstance(restored, dict) else None
+    if not isinstance(session_row, dict) or session_row.get('worker_status') != 'finished':
+        return False
+    eq = getattr(arbiter, 'enrichment_queue', None)
+    active = getattr(eq, '_active_progressive_sessions', None)
+    lock = getattr(eq, '_lock', None)
+    if lock is not None and active is not None:
+        with lock:
+            return zid not in active
+    return True if active is None else (zid not in active)
+
+
+def _apply_committed_recovery_metadata(snapshot, arbiter, zid, restored, memo):
+    sents = restored.get('sentences') or []
+    text_prov = progressive.text_provenance(
+        sents,
+        memo.get('text_provenance') or memo.get('textProvenance'),
+    )
+    if text_prov:
+        snapshot['text_provenance'] = text_prov
+        snapshot['textProvenance'] = text_prov
+    if _recovery_worker_finished(arbiter, zid, restored):
+        snapshot['is_finished'] = True
+        snapshot['stage'] = 'finished'
+
+
 def committed_recovery_snapshot(arbiter, zid):
     adapter = getattr(arbiter, 'storage_adapter', None) or get_storage_adapter(
         arbiter.config, arbiter.resolved_paths, read_only=True)
@@ -396,6 +423,7 @@ def committed_recovery_snapshot(arbiter, zid):
                 fingerprint=_session_fingerprint(adapter, zid, rows, headers, roles, restored=restored),
                 translatedText=restored.get('sentence_translation', memo.get('translatedText', '')),
                 sentences=restored.get('sentences', []))
+    _apply_committed_recovery_metadata(snapshot, arbiter, zid, restored, memo)
     with arbiter._lock:
         current = arbiter.sessions.get(zid)
         if pre_revision is not None and _session_cache_revision(current) == pre_revision:
@@ -2414,8 +2442,9 @@ class EnrichmentQueue:
         structured = format_update_rows_dict(rows, headers, roles, row_provenances=provenances, **metadata)
         sentences = progressive.sentence_projection(restored.get('sentences') or [])
         provenance = progressive.text_provenance(sentences, request.text_provenance)
+        translated_text = progressive.completion_translated_text(restored, sentences)
         event = progressive.finished_event(structured, canonical_sqlite_fingerprint(restored),
-            provenances, request.error, sentences, provenance)
+            provenances, request.error, sentences, provenance, translated_text=translated_text)
         return progressive.CompletionSnapshot(restored, headers, rows, roles, metadata, event)
 
     def _legacy_completion_snapshot(self, arbiter, request):
@@ -2425,8 +2454,13 @@ class EnrichmentQueue:
         rows = sort_session_data_rows([list(row) for row in request.rows], request.headers,
             request.language, self.config, self.resolved_paths, role_fields=request.roles)
         structured = format_update_rows_dict(rows, request.headers, request.roles, row_provenances=provenances)
+        translated_text = progressive.completion_translated_text(
+            None,
+            memo.get('sentences'),
+            memo.get('translatedText') or memo.get('translated_text') or '',
+        )
         event = progressive.finished_event(structured, compute_content_fingerprint(rows), provenances,
-            request.error, memo.get('sentences'), request.text_provenance)
+            request.error, memo.get('sentences'), request.text_provenance, translated_text=translated_text)
         return progressive.CompletionSnapshot({}, request.headers, rows, request.roles, {}, event)
 
     def _accept_completion(self, arbiter, adapter, request, snapshot):

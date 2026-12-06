@@ -3315,6 +3315,39 @@
         if (existingState.stage === undefined) existingState.stage = null;
         if (existingState.isFinished === undefined) existingState.isFinished = false;
         existingState.filterSelectedOnly = initialFilterSelectedOnly;
+        function extractTranslationFromSentences(sentences) {
+            if (!sentences) return '';
+            var items = [];
+            if (Array.isArray(sentences)) {
+                sentences.forEach(function(item, pos) {
+                    if (typeof item === 'string') {
+                        items.push({ idx: pos + 1, text: item.trim() });
+                    } else if (item && typeof item === 'object') {
+                        var sIdx = item.sentence_index !== undefined && item.sentence_index !== null ? Number(item.sentence_index) : (pos + 1);
+                        var rawVal = item.sentence_destination !== undefined ? item.sentence_destination : item.translation;
+                        items.push({ idx: isNaN(sIdx) ? (pos + 1) : sIdx, text: String(rawVal || '').trim() });
+                    }
+                });
+            } else if (typeof sentences === 'object') {
+                Object.keys(sentences).forEach(function(key) {
+                    if (key === 'PADDED' || key === 'FULL_TEXT') return;
+                    var num = parseInt(key, 10);
+                    if (isNaN(num)) return;
+                    var entry = sentences[key];
+                    var val = typeof entry === 'string' ? entry : ((entry && (entry.sentence_destination || entry.translation)) || '');
+                    items.push({ idx: num, text: String(val || '').trim() });
+                });
+            }
+            items.sort(function(a, b) { return a.idx - b.idx; });
+            var valid = [];
+            for (var i = 0; i < items.length; i++) {
+                var txt = items[i].text;
+                if (txt && !isStoredTranslationFailure(txt)) {
+                    valid.push(txt);
+                }
+            }
+            return valid.join('\n');
+        }
         existingState.applyDeltas = function(data) {
             if (data && data.shared_selection && window.applySharedSelection) {
                 var isInitSync = Boolean(data._fromInitialSync || data.type === 'snapshot');
@@ -3409,6 +3442,10 @@
                     if (r0.Translation) trans = r0.Translation;
                     else if (r0.SentenceDestination) trans = r0.SentenceDestination;
                     else if (r0.sentence_destination) trans = r0.sentence_destination;
+                }
+                if (trans === null && data.sentences) {
+                    var derivedTrans = extractTranslationFromSentences(data.sentences);
+                    if (derivedTrans) trans = derivedTrans;
                 }
                 if (trans !== null) {
                     window.AppState.translatedText = trans;

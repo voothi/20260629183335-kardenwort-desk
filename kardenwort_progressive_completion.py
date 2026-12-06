@@ -186,7 +186,35 @@ def text_provenance(sentences, previous):
     return next((row['text_provenance'] for row in sentences if row.get('text_provenance')), previous)
 
 
-def finished_event(rows, fingerprint, provenances, error, sentences=None, provenance=None):
+def _valid_completion_text(value):
+    text = str(value or '').strip()
+    if not text or _default_failure(text):
+        return ''
+    return text
+
+
+def _sentence_destination_line(row):
+    if not isinstance(row, dict) or not _has_valid_sentence_dest(row):
+        return ''
+    return str(row.get('sentence_destination') or '').strip()
+
+
+def _sentence_destination_lines(sentences):
+    lines = []
+    for row in sentences or ():
+        line = _sentence_destination_line(row)
+        if line:
+            lines.append(line)
+    return '\n'.join(lines)
+
+
+def completion_translated_text(restored, sentences=None, fallback=''):
+    raw = restored.get('sentence_translation') if isinstance(restored, dict) else ''
+    direct = _valid_completion_text(raw) or _valid_completion_text(fallback)
+    return direct if direct else _sentence_destination_lines(sentences)
+
+
+def finished_event(rows, fingerprint, provenances, error, sentences=None, provenance=None, translated_text=None):
     event = dict(type='update', stage='finished', status='failed' if error else 'success',
                  error=error, fingerprint=fingerprint, rows=rows,
                  row_provenances=provenances, rowProvenances=provenances)
@@ -194,6 +222,8 @@ def finished_event(rows, fingerprint, provenances, error, sentences=None, proven
         event['sentences'] = sentences
     if provenance:
         event.update(text_provenance=provenance, textProvenance=provenance)
+    if translated_text:
+        event.update(translated_text=translated_text, translatedText=translated_text)
     return event
 
 
@@ -205,6 +235,8 @@ def cache_projection(snapshot):
         result['sentences'] = event['sentences']
     if 'text_provenance' in event:
         result.update(text_provenance=event['text_provenance'], textProvenance=event['text_provenance'])
+    if 'translatedText' in event:
+        result['translatedText'] = event['translatedText']
     return result
 
 

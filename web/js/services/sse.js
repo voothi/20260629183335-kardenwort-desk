@@ -776,6 +776,7 @@
 
         function becomeFollower() {
             role = 'follower';
+            proxy.recoveryMode = 'committed';
             flushEarlyMessages(handleBusAsFollower);
             postToBus(channel, { type: 'subscribe', tabId: tabId, sessionZid: sessionZid });
             requestStandbyLock();
