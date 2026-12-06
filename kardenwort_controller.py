@@ -5553,24 +5553,43 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         ua_l = user_agent.lower()
         return 'qtwebengine/' in ua_l or 'goldendict' in ua_l
 
-    def _has_valid_goldendict_fetch_metadata(self) -> bool:
+    @classmethod
+    def _is_allowed_goldendict_referer(cls, referer) -> bool:
+        if referer is None:
+            return True
+        return isinstance(referer, str) and cls._is_goldendict_article_origin(referer.strip())
+
+    def _has_valid_goldendict_iframe_headers(self) -> bool:
+        origin = self._single_header('Origin')
+        if origin is not None and not self._is_goldendict_article_origin(origin):
+            return False
+        return self._is_allowed_goldendict_referer(self._single_header('Referer'))
+
+    def _has_valid_goldendict_nav_or_iframe_metadata(self) -> bool:
         mode = self._single_header('Sec-Fetch-Mode')
         dest = self._single_header('Sec-Fetch-Dest')
         site = self._single_header('Sec-Fetch-Site')
         return mode in (None, 'navigate') and dest in (None, 'iframe', 'document') and site in (None, 'cross-site', 'none')
 
-    def _is_goldendict_website_lookup(self, path: str, method: str) -> bool:
+    def _has_valid_goldendict_fetch_metadata(self) -> bool:
+        mode = self._single_header('Sec-Fetch-Mode')
+        dest = self._single_header('Sec-Fetch-Dest')
+        site = self._single_header('Sec-Fetch-Site')
+        return mode == 'navigate' and dest == 'iframe' and site in ('cross-site', 'none')
+
+    def _is_text_only_lookup_query(self, qs: dict | None) -> bool:
+        if not isinstance(qs, dict) or not (qs.get('text') or [''])[0].strip():
+            return False
+        return not any((qs.get('project_id'), qs.get('project'), qs.get('session_zid'), qs.get('zid')))
+
+    def _is_goldendict_website_lookup(self, path: str, method: str, qs: dict | None = None) -> bool:
         if path != '/lookup' or method != 'GET':
             return False
-        origin = self._single_header('Origin')
-        if origin is not None and not self._is_goldendict_article_origin(origin):
+        if not self._has_valid_goldendict_iframe_headers():
             return False
-        if not self._has_valid_goldendict_fetch_metadata():
-            return False
-        return self._is_goldendict_referer_or_ua(
-            self._single_header('Referer'),
-            self._single_header('User-Agent'),
-        )
+        if self._is_goldendict_referer_or_ua(self._single_header('Referer'), self._single_header('User-Agent')):
+            return self._has_valid_goldendict_nav_or_iframe_metadata()
+        return self._has_valid_goldendict_fetch_metadata() and self._is_text_only_lookup_query(qs)
 
     def _validate_request_origin(self):
         if not ipaddress.ip_address(self.client_address[0]).is_loopback:
@@ -7145,7 +7164,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             # Effectful text-to-new-session lookup requires explicit configured-key auth;
             # passive browser navigation must never authorize creation/translation effects.
             is_effectful_text_get = bool(not project_id and not session_zid and text)
-            is_gd_website_frame = self._is_goldendict_website_lookup(path, method)
+            is_gd_website_frame = self._is_goldendict_website_lookup(path, method, qs)
             admitted_token = self._require_credential_admission(
                 method,
                 query_params=qs,
