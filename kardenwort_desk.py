@@ -15608,7 +15608,7 @@ def run_lookup_flow(
     text_mode='single', wordfill_cfg=None, sentence_match_strategy=None,
     allow_checksum_fallback=None, no_checksum_lookup=False
 ):
-    """@deprecated GoldenDict lookup flow is deprecated and frozen in maintenance-only mode."""
+    """GoldenDict lookup flow orchestrating extraction, translation, and article rendering."""
     if wordfill_cfg is None and config is not None:
         wordfill_cfg = resolve_wordfill_config(config, resolved_paths, target_language=target_lang)
     if text: text = text.replace('\u200b', '').replace('\u200c', '').replace('\u200d', '').replace('\ufeff', '')
@@ -15974,18 +15974,17 @@ def _resolve_lookup_column_field(header_set: set, roles: dict, role_keys: tuple,
 
 
 _GENERIC_CLASSIFICATION_TOKENS = frozenset(('cefr', 'classification'))
-
-
-def _classification_column_candidates(language: str) -> Tuple[str, ...]:
-    if (language or '').strip().lower() == 'de':
-        return ('ClassificationGoethe', 'ClassificationOxford', 'ClassificationCambridge')
-    return ('ClassificationOxford', 'ClassificationGoethe', 'ClassificationCambridge')
+_DEFAULT_CLASSIFICATION_ROLE_ORDER = ('oxford', 'goethe', 'cambridge')
+_CLASSIFICATION_ROLE_ORDER_BY_LANGUAGE = {'de': ('goethe', 'oxford', 'cambridge')}
 
 
 def _classification_role_order(language: str) -> Tuple[str, ...]:
-    if (language or '').strip().lower() == 'de':
-        return ('goethe', 'oxford', 'cambridge')
-    return ('oxford', 'goethe', 'cambridge')
+    lang = (language or '').strip().lower()
+    return _CLASSIFICATION_ROLE_ORDER_BY_LANGUAGE.get(lang, _DEFAULT_CLASSIFICATION_ROLE_ORDER)
+
+
+def _classification_column_candidates(language: str) -> Tuple[str, ...]:
+    return tuple(f"Classification{role.capitalize()}" for role in _classification_role_order(language))
 
 
 def _generic_classification_candidates(roles: dict, language: str, token: str) -> Tuple[str, ...]:
@@ -16862,7 +16861,7 @@ def render_declarative_web_shell(
     return base_html
 
 def render_lookup_html(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation, session_zid=None, api_token="", server_enabled=None, fingerprint="", read_only_preview=False):
-    """@deprecated GoldenDict HTML lookup renderer is deprecated and frozen in maintenance-only mode."""
+    """Render a GoldenDict HTML lookup article."""
     with TraceTimer("html_generation", zid, config, resolved_paths):
         return _render_lookup_html_impl(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation, session_zid=session_zid, api_token=api_token, server_enabled=server_enabled, fingerprint=fingerprint, read_only_preview=read_only_preview)
 
@@ -16976,17 +16975,11 @@ def _build_dict_article_config(srv: dict, language, fingerprint, role_fields):
     return article_id, config
 
 
-def _load_dict_style_block(
-    resolved_web_dir: Path,
-    disable_css: bool,
-    *,
-    document_css_name: str = "document.css",
-    article_css_name: str = "article.css",
-) -> str:
+def _load_dict_style_block(resolved_web_dir: Path, disable_css: bool) -> str:
     if disable_css:
         return ""
-    document_css = read_required_asset(resolved_web_dir / "dict" / document_css_name)
-    article_css = read_required_asset(resolved_web_dir / "dict" / article_css_name)
+    document_css = read_required_asset(resolved_web_dir / "dict" / "document.css")
+    article_css = read_required_asset(resolved_web_dir / "dict" / "article.css")
     return (
         f'\n    <style class="kw-dict-document-style">\n{document_css}\n    </style>'
         f'\n    <style class="kw-dict-article-style">\n{article_css}\n    </style>'
@@ -17005,12 +16998,7 @@ def _build_dict_article_document(
     web_dir=None,
 ) -> str:
     resolved_web_dir = Path(web_dir) if web_dir is not None else Path(__file__).resolve().parent / "web"
-    style_block = _load_dict_style_block(
-        resolved_web_dir,
-        disable_css,
-        document_css_name="document.css",
-        article_css_name="article.css",
-    )
+    style_block = _load_dict_style_block(resolved_web_dir, disable_css)
 
     container_attrs = f'class="kw-lookup-container kw-theme-{safe_theme}" data-kw-theme="{safe_theme}"'
     if read_only_preview:
@@ -17046,7 +17034,7 @@ def _build_dict_article_document(
 
 
 def _render_lookup_html_impl(text, language, target_lang, config, resolved_paths, zid, goldendict, comments, headers, data_rows, sentence_translation, session_zid=None, api_token="", server_enabled=None, fingerprint="", read_only_preview=False):
-    """@deprecated Internal GoldenDict HTML lookup renderer implementation (frozen / maintenance-only)."""
+    """Internal GoldenDict HTML lookup article renderer implementation."""
     gd = goldendict if isinstance(goldendict, dict) else {}
     sections = gd.get('sections', ['translation', 'lemmas'])
     column_tokens = gd.get('lemma_columns', ['inflected', 'lemma', 'translation'])
@@ -17546,7 +17534,7 @@ def core_lookup(
     bypass_lang_check=False, storage=None, sentence_match_strategy=None,
     allow_checksum_fallback=None, no_checksum_lookup=False
 ):
-    """@deprecated GoldenDict core_lookup pipeline is deprecated and frozen in maintenance-only mode."""
+    """GoldenDict core lookup pipeline shared by the CLI and HTTP lookup routes."""
     import re
     if zid is None:
         zid = generate_unique_zid()
@@ -17686,9 +17674,8 @@ def core_lookup(
 
 
 def cmd_lookup(args):
-    """@deprecated GoldenDict CLI lookup subcommand is deprecated and frozen in maintenance-only mode."""
+    """GoldenDict CLI lookup subcommand writing the rendered article to stdout."""
     zid = getattr(args, 'zid', None) or generate_unique_zid()
-    logger.warning("DEPRECATED: GoldenDict lookup subcommand is deprecated and frozen", extra={"zid": zid})
     logger.info("Lookup subcommand invoked", extra={"zid": zid})
     try:
         res = core_lookup(
@@ -23364,11 +23351,11 @@ def main():
     )
     p_migrate.add_argument("--json", dest="json_output", action="store_true", help="Output in JSON format")
 
-    # lookup [DEPRECATED]
+    # lookup
     p_lookup = subparsers.add_parser(
         "lookup",
-        help="[DEPRECATED] GoldenDict headless lookup (frozen / maintenance-only)",
-        description="[DEPRECATED] GoldenDict headless lookup subcommand (frozen in maintenance-only mode).",
+        help="GoldenDict headless lookup",
+        description="GoldenDict headless lookup subcommand (writes the rendered article to stdout).",
     )
     p_lookup.add_argument("--text", required=True, help="Text to lookup")
     p_lookup.add_argument("--language", help="Source language code")

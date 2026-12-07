@@ -109,7 +109,7 @@
         throw new Error('Malformed ' + label + ' JSON: ' + msg);
     }
 
-    /** @deprecated GoldenDict lookup mode is deprecated and frozen in maintenance-only mode. */
+    /** Lookup host mode flag read from the bootstrap JSON island. */
     function readJsonScriptLookupFlag(elId, label) {
         var raw = readRawScriptText(elId);
         if (!raw || raw === '{}') return false;

@@ -354,9 +354,12 @@ def test_pairing_highlight_module_split_gap_60_and_merged_overview_sync(page, tm
     manifest_slice = snippet[snippet.index('"translation-validation.js"') :]
     assert manifest_slice.index('"pairing-highlight.js"') < manifest_slice.index('"app.js"')
 
+    style_idx = desk_py.index("def _load_dict_style_block(")
+    style_slice = desk_py[style_idx : desk_py.index("def _build_dict_article_document(")]
+    assert '"article.css"' in style_slice
+
     dict_doc_idx = desk_py.index("def _build_dict_article_document(")
     dict_doc_slice = desk_py[dict_doc_idx : dict_doc_idx + 2500]
-    assert '"article.css"' in dict_doc_slice
     assert '"article.js"' in dict_doc_slice
     assert '"app.js"' not in dict_doc_slice
     assert '"pairing-highlight.js"' not in dict_doc_slice

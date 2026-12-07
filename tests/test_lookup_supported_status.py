@@ -1,4 +1,5 @@
 import io
+import logging
 import sys
 from pathlib import Path
 
@@ -10,7 +11,14 @@ import kardenwort_desk
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_lookup_help_displays_deprecation_status(monkeypatch):
+def _extract_ini_section(text: str, section_header: str) -> str:
+    normalized = text.replace("\r\n", "\n")
+    start = normalized.index(section_header)
+    next_section = normalized.find("\n[", start + len(section_header))
+    return normalized[start:] if next_section == -1 else normalized[start:next_section]
+
+
+def test_lookup_help_describes_supported_goldendict_status(monkeypatch):
     mock_out = io.StringIO()
     monkeypatch.setattr(sys, "stdout", mock_out)
     monkeypatch.setattr(sys, "stderr", mock_out)
@@ -21,13 +29,12 @@ def test_lookup_help_displays_deprecation_status(monkeypatch):
 
     assert excinfo.value.code == 0
     help_text = mock_out.getvalue()
-    assert "[DEPRECATED]" in help_text
     assert "GoldenDict" in help_text
+    assert "[DEPRECATED]" not in help_text
+    assert "frozen" not in help_text.lower()
 
 
-def test_cmd_lookup_logs_deprecation_without_polluting_stdout(monkeypatch, caplog):
-    import logging
-
+def test_cmd_lookup_outputs_clean_article_without_deprecation_warning(monkeypatch, caplog):
     monkeypatch.setattr(
         kardenwort_desk,
         "core_lookup",
@@ -62,10 +69,10 @@ def test_cmd_lookup_logs_deprecation_without_polluting_stdout(monkeypatch, caplo
 
     assert excinfo.value.code == 0
     assert mock_stdout.getvalue().strip() == "<div>clean-lookup-output</div>"
-    assert "DEPRECATED: GoldenDict lookup subcommand is deprecated and frozen" in caplog.text
+    assert "DEPRECATED" not in caplog.text
 
 
-def test_goldendict_entrypoints_and_config_carry_deprecation_annotations():
+def test_goldendict_entrypoints_and_config_carry_no_deprecation_markers():
     for fn in (
         kardenwort_desk.run_lookup_flow,
         kardenwort_desk.render_lookup_html,
@@ -73,16 +80,17 @@ def test_goldendict_entrypoints_and_config_carry_deprecation_annotations():
         kardenwort_desk.core_lookup,
         kardenwort_desk.cmd_lookup,
     ):
-        assert fn.__doc__ is not None, f"{fn.__name__} missing docstring"
-        assert "@deprecated" in fn.__doc__, f"{fn.__name__} docstring missing @deprecated"
+        assert fn.__doc__ is not None and fn.__doc__.strip(), f"{fn.__name__} missing docstring"
+        assert "@deprecated" not in fn.__doc__, f"{fn.__name__} docstring still contains @deprecated"
+        assert "frozen" not in fn.__doc__.lower(), f"{fn.__name__} docstring still mentions frozen"
 
     app_js = (REPO_ROOT / "web" / "js" / "app.js").read_text(encoding="utf-8")
-    assert "@deprecated GoldenDict lookup mode is deprecated" in app_js
+    assert "@deprecated GoldenDict" not in app_js
 
     controller_py = (REPO_ROOT / "kardenwort_controller.py").read_text(encoding="utf-8")
-    assert "@deprecated GoldenDict HTML lookup rendering" in controller_py
-    assert "@deprecated GoldenDict view mode is deprecated" in controller_py
-    assert "@deprecated GoldenDict JSON lookup endpoint" in controller_py
+    assert "@deprecated GoldenDict" not in controller_py
 
-    config_ini = (REPO_ROOT / "config.ini").read_text(encoding="utf-8")
-    assert "[goldendict]\n; [DEPRECATED] GoldenDict lookup integration is deprecated" in config_ini.replace("\r\n", "\n")
+    for ini_name in ("config.ini", "config.ini.template"):
+        ini_text = (REPO_ROOT / ini_name).read_text(encoding="utf-8")
+        gd_section = _extract_ini_section(ini_text, "[goldendict]")
+        assert "DEPRECATED" not in gd_section, f"{ini_name} [goldendict] still contains DEPRECATED"

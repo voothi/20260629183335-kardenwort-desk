@@ -3221,3 +3221,21 @@ def test_article_js_post_export_failure_banner_recovery_and_inflight_protection(
         page.unroute("**/api/v1/tag")
 
     assert page_errors == []
+
+
+def test_classification_role_order_and_column_candidates_single_source_of_truth():
+    for german_lang in ("de", " DE "):
+        assert desk._classification_role_order(german_lang) == ("goethe", "oxford", "cambridge")
+        assert desk._classification_column_candidates(german_lang) == (
+            "ClassificationGoethe",
+            "ClassificationOxford",
+            "ClassificationCambridge",
+        )
+
+    for other_lang in ("en", "", None):
+        assert desk._classification_role_order(other_lang) == ("oxford", "goethe", "cambridge")
+        assert desk._classification_column_candidates(other_lang) == (
+            "ClassificationOxford",
+            "ClassificationGoethe",
+            "ClassificationCambridge",
+        )
