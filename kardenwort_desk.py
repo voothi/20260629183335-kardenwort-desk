@@ -3152,7 +3152,7 @@ def format_classification_tooltip(classification_val: Optional[str], role: str =
     if role:
         clean_role = role.strip()
         if clean_role.lower().startswith("classification"):
-            clean_role = clean_role[len("classification"):].strip()
+            clean_role = clean_role[len("classification"):].lstrip("_- ").strip()
         if clean_role:
             return f"{clean_role.capitalize()}: {val_str}"
     return val_str
@@ -15982,6 +15982,28 @@ def _classification_column_candidates(language: str) -> Tuple[str, ...]:
     return ('ClassificationOxford', 'ClassificationGoethe', 'ClassificationCambridge')
 
 
+def _classification_role_order(language: str) -> Tuple[str, ...]:
+    if (language or '').strip().lower() == 'de':
+        return ('goethe', 'oxford', 'cambridge')
+    return ('oxford', 'goethe', 'cambridge')
+
+
+def _generic_classification_candidates(roles: dict, language: str, token: str) -> Tuple[str, ...]:
+    role_map = roles or {}
+    mapped = [role_map[key] for key in _classification_role_order(language) if role_map.get(key)]
+    return tuple(dict.fromkeys((*mapped, *_classification_column_candidates(language), token)))
+
+
+def _classification_tooltip_role(token: str, field_name: str, roles: dict) -> str:
+    if token not in _GENERIC_CLASSIFICATION_TOKENS:
+        return token
+    role_map = roles or {}
+    for role_key in ('goethe', 'oxford', 'cambridge'):
+        if field_name and role_map.get(role_key) == field_name:
+            return role_key
+    return field_name
+
+
 def _column_has_data(data_rows, col_idx: int) -> bool:
     for row in data_rows or ():
         if col_idx < len(row) and row[col_idx] is not None and str(row[col_idx]).strip():
@@ -16003,14 +16025,15 @@ def _first_populated_column(headers, candidates: tuple, data_rows) -> Optional[s
 def _resolve_generic_classification_field(
     headers, roles: dict, language: str, data_rows, token: str
 ) -> Optional[str]:
-    explicit = _resolve_lookup_column_field(set(), roles, (token, 'cefr', 'classification'), ())
+    role_map = roles or {}
+    explicit = _resolve_lookup_column_field(set(), role_map, (token, 'cefr', 'classification'), ())
     if explicit:
         return explicit
-    candidates = _classification_column_candidates(language)
-    populated = _first_populated_column(headers, candidates + (token,), data_rows)
+    candidates = _generic_classification_candidates(role_map, language, token)
+    populated = _first_populated_column(headers, candidates, data_rows)
     if populated:
         return populated
-    return _resolve_lookup_column_field(set(headers or ()), {}, (), candidates + (token,))
+    return _resolve_lookup_column_field(set(headers or ()), {}, (), candidates)
 
 
 def _lookup_column_token_map(headers, role_fields, language='', data_rows=None) -> Dict[str, str]:
@@ -16238,7 +16261,7 @@ def render_section(token, ctx):
                     else:
                         html_output += f'<td class="col-gender"{g_title_attr}>{cell_val}</td>'
                 elif t in ("oxford", "cambridge", "goethe", "cefr", "classification"):
-                    tooltip_role = COLUMN_TOKEN_MAP[t] if t in _GENERIC_CLASSIFICATION_TOKENS else t
+                    tooltip_role = _classification_tooltip_role(t, COLUMN_TOKEN_MAP[t], role_fields)
                     cls_tooltip = format_classification_tooltip(val, role=tooltip_role)
                     cls_title_attr = f' title="{html.escape(cls_tooltip, quote=True)}"' if cls_tooltip else ''
                     t_attr = html.escape(t, quote=True)
@@ -17122,7 +17145,8 @@ def render_lookup_text(text, language, target_lang, config, resolved_paths, zid,
                 row_vals = []
                 for t in valid_tokens:
                     idx = col_indices[t]
-                    val = row[idx] if idx != -1 and len(row) > idx else ""
+                    raw_val = row[idx] if idx != -1 and len(row) > idx else ""
+                    val = "" if raw_val is None else str(raw_val)
                     val = re.sub(r'<br\s*/?>', ' ', val, flags=re.IGNORECASE)
                     val = re.sub(r'<[^>]+>', '', val)
                     row_vals.append(val.strip())

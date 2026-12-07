@@ -273,6 +273,7 @@
 
     function failTagMutation(root, state, checkbox, rowEl, seq, errorMsg) {
         state.lastTagError = errorMsg;
+        state.lastExportError = null;
         recordFailedCheckbox(state, checkbox);
         revertCheckboxIfCurrent(checkbox, rowEl, seq);
         setStatus(root, state, errorMsg, 'error', 0);
@@ -340,6 +341,9 @@
         if (state.pendingTagCount === 0) {
             state.lastTagError = null;
             state.failedBoxes = [];
+            if (!state.exportInFlight) {
+                state.lastExportError = null;
+            }
         }
     }
 
