@@ -10,10 +10,9 @@ Phase 1 contracts:
 """
 
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import re
-import threading
 import urllib.request
 import urllib.error
 from pathlib import Path
@@ -22,6 +21,7 @@ from playwright.sync_api import expect
 
 import kardenwort_desk as desk
 from kardenwort_desk import SqliteStorageAdapter, core_edit_save, StructuredError
+from tests.browser_test_server import create_browser_test_server
 from tests.desk_shell_test_support import render_desk_lookup_shell
 from tests.test_controller_integration import running_controller  # noqa: F401
 
@@ -41,15 +41,12 @@ def _serve_article_doc(html_text: str, path: str = "/article.html"):
         def log_message(self, *args):
             pass
 
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
+    httpd = create_browser_test_server(Handler)
+    httpd.start()
     try:
         yield f"http://127.0.0.1:{httpd.server_port}{path}"
     finally:
-        httpd.shutdown()
         httpd.server_close()
-        thread.join(timeout=5)
 
 
 def render_test_lookup(

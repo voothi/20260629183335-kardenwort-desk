@@ -18,7 +18,7 @@ Covers Task 2.1 scenarios:
 
 from contextlib import contextmanager
 import http.client
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import ast
 import configparser
 import csv
@@ -31,12 +31,14 @@ import shutil
 import subprocess
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import pytest
 from playwright.sync_api import expect
 
 import kardenwort_desk as desk
+from tests.browser_test_server import create_browser_test_server
 from tests.desk_shell_test_support import extract_dict_article_config
 from tests.test_controller_integration import running_controller  # noqa: F401
 from tests.test_intent_architecture import complexity, functions
@@ -78,15 +80,12 @@ def _serve_host_html(html_text: str, path: str = "/host.html"):
         def log_message(self, *args):
             pass
 
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
+    httpd = create_browser_test_server(Handler)
+    httpd.start()
     try:
         yield f"http://127.0.0.1:{httpd.server_port}{path}"
     finally:
-        httpd.shutdown()
         httpd.server_close()
-        thread.join(timeout=5)
 
 
 def _render_dict_html(
@@ -2828,3 +2827,397 @@ def test_article_js_hygiene_midbatch_retry_export_error_preview_skip_and_polish_
     }
     assert expected_js.issubset(js_cc), sorted(expected_js - set(js_cc))
     assert max(js_cc.values()) <= 7, js_cc
+
+
+def test_custom_role_classification_tooltip_normalization_none_cell_coercion_and_safe_ports(tmp_path):
+    from tests.test_goldendict_article_transport_regressions import _serve_article_doc
+
+    # (a) Custom anki-mapping.ini role columns (CustomGoethe=goethe, CustomOxford=oxford)
+    mapping_path = tmp_path / "custom-anki-mapping.ini"
+    mapping_path.write_text(
+        "[fields]\nWordSource\nWordDestination\nCustomGoethe\nCustomOxford\n\n"
+        "[desk_columns]\nWordSource=lemma\nWordDestination=word_translation\n"
+        "CustomGoethe=goethe\nCustomOxford=oxford\n",
+        encoding="utf-8",
+    )
+    mapping = desk.load_anki_mapping(mapping_path)
+    headers = ["WordSource", "WordDestination", "CustomGoethe", "CustomOxford"]
+    role_fields = desk.get_role_fields(mapping, headers)
+    assert role_fields["goethe"] == "CustomGoethe"
+    assert role_fields["oxford"] == "CustomOxford"
+
+    sec_de = desk.render_section(
+        "lemmas",
+        {
+            "text": "Haus.",
+            "language": "de",
+            "headers": headers,
+            "data_rows": [["Haus", "дом", "B2", "A1"]],
+            "column_tokens": ["lemma", "cefr", "classification"],
+            "headings": {},
+            "role_fields": role_fields,
+            "server_enabled": False,
+            "occurrence_targets": {},
+        },
+    )
+    assert sec_de.count('<th class="col-classification">CEFR</th>') == 2
+    assert sec_de.count('<td class="col-classification" title="Goethe: B2">B2</td>') == 2
+    assert "Customgoethe:" not in sec_de
+    assert "Cefr:" not in sec_de
+    assert "Classification:" not in sec_de
+
+    txt_de = desk.render_lookup_text(
+        "Haus.",
+        "de",
+        "ru",
+        None,
+        {"anki_mapping_file": str(mapping_path)},
+        "20261207020010",
+        {"sections": ["lemmas"], "lemma_columns": ["lemma", "cefr"]},
+        [],
+        headers,
+        [["Haus", "дом", "B2", "A1"]],
+        "Дом.",
+    )
+    assert txt_de == "Haus\tB2"
+
+    sec_en = desk.render_section(
+        "lemmas",
+        {
+            "text": "house",
+            "language": "en",
+            "headers": headers,
+            "data_rows": [["house", "дом", "B2", "A1"]],
+            "column_tokens": ["lemma", "cefr"],
+            "headings": {},
+            "role_fields": role_fields,
+            "server_enabled": False,
+            "occurrence_targets": {},
+        },
+    )
+    assert '<td class="col-classification" title="Oxford: A1">A1</td>' in sec_en
+
+    txt_en = desk.render_lookup_text(
+        "house",
+        "en",
+        "ru",
+        None,
+        {"anki_mapping_file": str(mapping_path)},
+        "20261207020011",
+        {"sections": ["lemmas"], "lemma_columns": ["lemma", "cefr"]},
+        [],
+        headers,
+        [["house", "дом", "B2", "A1"]],
+        "Дом.",
+    )
+    assert txt_en == "house\tA1"
+
+    # Mapped role columns take precedence over canonical headers in language-preferred order
+    headers_both = ["WordSource", "WordDestination", "ClassificationGoethe", "CustomGoethe"]
+    roles_both = desk.get_role_fields(mapping, headers_both)
+    sec_both = desk.render_section(
+        "lemmas",
+        {
+            "text": "Haus.",
+            "language": "de",
+            "headers": headers_both,
+            "data_rows": [["Haus", "дом", "A1", "B2"]],
+            "column_tokens": ["lemma", "cefr"],
+            "headings": {},
+            "role_fields": roles_both,
+            "server_enabled": False,
+            "occurrence_targets": {},
+        },
+    )
+    assert '<td class="col-classification" title="Goethe: B2">B2</td>' in sec_both
+
+    # Empty-row fallback picks mapped custom role columns in language-preferred order
+    empty_row = ["Haus", "дом", "", ""]
+    assert desk._lookup_column_token_map(headers, role_fields, language="de", data_rows=[empty_row])["cefr"] == "CustomGoethe"
+    assert desk._lookup_column_token_map(headers, role_fields, language="en", data_rows=[empty_row])["cefr"] == "CustomOxford"
+
+    # (b) Snake-case and hyphenated classification role tooltip normalization
+    assert desk.format_classification_tooltip("B1", role="classification_goethe") == "Goethe: B1"
+    assert desk.format_classification_tooltip("A1", role="classification-oxford") == "Oxford: A1"
+    assert desk.format_classification_tooltip("C1", role="classification  cambridge") == "Cambridge: C1"
+    assert desk.format_classification_tooltip("B1", role="classification___") == "B1"
+
+    # (c) render_lookup_text() coerces None and non-string cells safely without TypeError
+    txt_mixed = desk.render_lookup_text(
+        "Haus.",
+        "de",
+        "ru",
+        None,
+        None,
+        "20261207020012",
+        {"sections": ["lemmas"], "lemma_columns": ["lemma", "translation", "cefr"]},
+        [],
+        ["WordSource", "WordDestination", "ClassificationGoethe"],
+        [["Haus", None, 42], [None, "<b>дом</b><br/>2", 100]],
+        "Дом.",
+    )
+    assert txt_mixed == "Haus\t\t42\n\tдом 2\t100"
+
+    txt_leading_none = desk.render_lookup_text(
+        "Haus.",
+        "de",
+        "ru",
+        None,
+        None,
+        "20261207020013",
+        {"sections": ["lemmas"], "lemma_columns": ["lemma", "translation", "cefr"]},
+        [],
+        ["WordSource", "WordDestination", "ClassificationGoethe"],
+        [[None, None, 7]],
+        "Дом.",
+    )
+    assert txt_leading_none == "7"
+
+    # (e) Both _serve_host_html and _serve_article_doc bind high-range ports 49152..65535
+    for serve_fn, expected_body in (
+        (_serve_host_html, "ok-host"),
+        (_serve_article_doc, "ok-article"),
+    ):
+        for _ in range(3):
+            with serve_fn(f"<html><body>{expected_body}</body></html>") as url:
+                parsed = urllib.parse.urlparse(url)
+                assert parsed.hostname == "127.0.0.1"
+                assert parsed.port is not None and 49152 <= parsed.port <= 65535
+                assert parsed.port != 59999
+                with urllib.request.urlopen(url, timeout=5) as resp:
+                    assert resp.status == 200
+                    assert expected_body in resp.read().decode("utf-8")
+
+    # (f) AST CC <= 7 enforcement across modified/new Python and JS helpers
+    desk_tree = ast.parse((ROOT / "kardenwort_desk.py").read_text(encoding="utf-8"))
+    desk_targets = {
+        "_classification_role_order",
+        "_generic_classification_candidates",
+        "_classification_tooltip_role",
+        "_resolve_generic_classification_field",
+        "format_classification_tooltip",
+    }
+    desk_cc = {node.name: complexity(node) for node in functions(desk_tree) if node.name in desk_targets}
+    assert set(desk_cc) == desk_targets
+    assert max(desk_cc.values()) <= 7, desk_cc
+
+    js_cc = _measure_js_function_complexities(ROOT / "web" / "dict" / "article.js")
+    assert {"beginTagBatchIfIdle", "failTagMutation", "applyTagSuccess", "canShowTagStatus"}.issubset(js_cc)
+    assert max(js_cc.values()) <= 7, js_cc
+
+
+def test_article_js_post_export_failure_banner_recovery_and_inflight_protection(page, running_controller):
+    _, server, adapter = running_controller
+    page_errors = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    def _save_and_render(zid, text, rows, sentences):
+        adapter.save_session(
+            session_zid=zid,
+            slug=f"banner-{zid}",
+            source_language="de",
+            target_language="ru",
+            text_mode="multi",
+            source_raw_text=text,
+            headers=HEADERS,
+            data_rows=rows,
+            sentences=[
+                {"session_zid": zid, "sentence_index": idx + 1, "sentence_source": src, "sentence_destination": dst}
+                for idx, (src, dst) in enumerate(sentences)
+            ],
+        )
+        return _render_dict_html(
+            text=text,
+            server_enabled=True,
+            server_port=server.server_port,
+            api_token=server.api_key,
+            session_zid=zid,
+            fingerprint=desk.compute_content_fingerprint(adapter.restore_session(zid)["data_rows"]),
+            data_rows=rows,
+            config=server.config,
+            resolved_paths=server.resolved_paths,
+        )
+
+    # (d1) Post-export-fail -> tag-fail -> mid-batch tag-retry-success recovers to "Saved"
+    zid1 = "20261207020001"
+    rows1 = [
+        ["Zebra", "Zebra", "Zebra", "зебра", "", "", "n.", "f", "1", "Zebra.", "Зебра.", "0", "1"],
+        ["Alpha", "Alpha", "Alpha", "альфа", "", "", "n.", "f", "2", "Alpha.", "Альфа.", "0", "0"],
+        ["Beta", "Beta", "Beta", "бета", "", "", "n.", "f", "3", "Beta.", "Бета.", "0", "0"],
+    ]
+    doc1 = _save_and_render(
+        zid1,
+        "Zebra.\nAlpha.\nBeta.",
+        rows1,
+        [("Zebra.", "Зебра."), ("Alpha.", "Альфа."), ("Beta.", "Бета.")],
+    )
+    held_exp1 = []
+    held_tag1 = []
+    page.route("**/api/v1/export", lambda route: held_exp1.append(route))
+    page.route("**/api/v1/tag", lambda route: held_tag1.append(route))
+    try:
+        with _serve_host_html(doc1) as host_url1:
+            page.goto(host_url1, wait_until="domcontentloaded")
+            page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
+            cb_alpha1 = page.locator(".kw-lemmas-table tbody tr", has_text="Alpha").locator(".kw-tag-checkbox")
+            cb_beta1 = page.locator(".kw-lemmas-table tbody tr", has_text="Beta").locator(".kw-tag-checkbox")
+            btn1 = page.locator(".kw-export-btn")
+            status1 = page.locator(".kw-interactive-status")
+
+            btn1.click()
+            wait_for_held(page, held_exp1, 1)
+            cb_alpha1.click()
+            cb_beta1.click()
+
+            held_exp1.pop(0).fulfill(
+                status=500,
+                content_type="application/json",
+                body=json.dumps({"status": "error", "error_code": "EXPORT_ERR", "message": "Anki unavailable"}),
+            )
+            wait_for_held(page, held_tag1, 1)
+            held_tag1.pop(0).fulfill(
+                status=409,
+                content_type="application/json",
+                body=json.dumps({"status": "error", "error_code": "ROW_BUSY", "message": "Busy"}),
+            )
+            wait_for_held(page, held_tag1, 1)
+            expect(cb_alpha1).not_to_be_checked()
+            expect(status1).to_have_class(re.compile(r"\bis-error\b"))
+            expect(status1).to_contain_text("409 ROW_BUSY")
+
+            # Retry Alpha mid-batch while Beta is still in flight
+            cb_alpha1.click()
+
+            resp_b1 = held_tag1[0].fetch()
+            assert resp_b1.status == 200
+            held_tag1.pop(0).fulfill(response=resp_b1)
+
+            wait_for_held(page, held_tag1, 1)
+            resp_a1 = held_tag1[0].fetch()
+            assert resp_a1.status == 200
+            held_tag1.pop(0).fulfill(response=resp_a1)
+
+            expect(cb_alpha1).to_be_checked()
+            expect(cb_beta1).to_be_checked()
+            expect(status1).to_have_class(re.compile(r"\bis-success\b"))
+            expect(status1).to_contain_text("Saved")
+            assert {w["lemma"]: w["selected"] for w in adapter.db.get_words_by_session(zid1)} == {
+                "Zebra": 1,
+                "Alpha": 1,
+                "Beta": 1,
+            }
+    finally:
+        page.unroute("**/api/v1/export")
+        page.unroute("**/api/v1/tag")
+
+    # (d2) Post-export-fail -> idle tag toggle recovers cleanly to "Saved"
+    zid2 = "20261207020002"
+    rows2 = [
+        ["Zebra", "Zebra", "Zebra", "зебра", "", "", "n.", "f", "1", "Zebra.", "Зебра.", "0", "1"],
+        ["Alpha", "Alpha", "Alpha", "альфа", "", "", "n.", "f", "2", "Alpha.", "Альфа.", "0", "0"],
+    ]
+    doc2 = _save_and_render(
+        zid2,
+        "Zebra.\nAlpha.",
+        rows2,
+        [("Zebra.", "Зебра."), ("Alpha.", "Альфа.")],
+    )
+    held_exp2 = []
+    held_tag2 = []
+    page.route("**/api/v1/export", lambda route: held_exp2.append(route))
+    page.route("**/api/v1/tag", lambda route: held_tag2.append(route))
+    try:
+        with _serve_host_html(doc2) as host_url2:
+            page.goto(host_url2, wait_until="domcontentloaded")
+            page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
+            cb_alpha2 = page.locator(".kw-lemmas-table tbody tr", has_text="Alpha").locator(".kw-tag-checkbox")
+            btn2 = page.locator(".kw-export-btn")
+            status2 = page.locator(".kw-interactive-status")
+
+            btn2.click()
+            wait_for_held(page, held_exp2, 1)
+            held_exp2.pop(0).fulfill(
+                status=500,
+                content_type="application/json",
+                body=json.dumps({"status": "error", "error_code": "EXPORT_ERR", "message": "Anki unavailable"}),
+            )
+            expect(btn2).to_be_enabled()
+            expect(status2).to_have_class(re.compile(r"\bis-error\b"))
+            expect(status2).to_contain_text("Export failed: Anki unavailable")
+
+            cb_alpha2.click()
+            wait_for_held(page, held_tag2, 1)
+            expect(status2).to_have_class(re.compile(r"\bis-pending\b"))
+            expect(status2).to_contain_text("Saving...")
+
+            resp_a2 = held_tag2[0].fetch()
+            assert resp_a2.status == 200
+            held_tag2.pop(0).fulfill(response=resp_a2)
+
+            expect(cb_alpha2).to_be_checked()
+            expect(status2).to_have_class(re.compile(r"\bis-success\b"))
+            expect(status2).to_contain_text("Saved")
+            assert {w["lemma"]: w["selected"] for w in adapter.db.get_words_by_session(zid2)} == {
+                "Zebra": 1,
+                "Alpha": 1,
+            }
+    finally:
+        page.unroute("**/api/v1/export")
+        page.unroute("**/api/v1/tag")
+
+    # (d3) Tag queued while export is in flight preserves "Export failed: ..." on export failure
+    zid3 = "20261207020003"
+    rows3 = [
+        ["Zebra", "Zebra", "Zebra", "зебра", "", "", "n.", "f", "1", "Zebra.", "Зебра.", "0", "1"],
+        ["Alpha", "Alpha", "Alpha", "альфа", "", "", "n.", "f", "2", "Alpha.", "Альфа.", "0", "0"],
+    ]
+    doc3 = _save_and_render(
+        zid3,
+        "Zebra.\nAlpha.",
+        rows3,
+        [("Zebra.", "Зебра."), ("Alpha.", "Альфа.")],
+    )
+    held_exp3 = []
+    held_tag3 = []
+    page.route("**/api/v1/export", lambda route: held_exp3.append(route))
+    page.route("**/api/v1/tag", lambda route: held_tag3.append(route))
+    try:
+        with _serve_host_html(doc3) as host_url3:
+            page.goto(host_url3, wait_until="domcontentloaded")
+            page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
+            cb_alpha3 = page.locator(".kw-lemmas-table tbody tr", has_text="Alpha").locator(".kw-tag-checkbox")
+            btn3 = page.locator(".kw-export-btn")
+            status3 = page.locator(".kw-interactive-status")
+
+            btn3.click()
+            wait_for_held(page, held_exp3, 1)
+            cb_alpha3.click()
+
+            held_exp3.pop(0).fulfill(
+                status=500,
+                content_type="application/json",
+                body=json.dumps({"status": "error", "error_code": "EXPORT_ERR", "message": "Anki unavailable"}),
+            )
+            wait_for_held(page, held_tag3, 1)
+            with page.expect_response("**/api/v1/tag") as tag_ok3:
+                resp_t3 = held_tag3[0].fetch()
+                assert resp_t3.status == 200
+                held_tag3.pop(0).fulfill(response=resp_t3)
+            assert tag_ok3.value.status == 200
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+
+            expect(cb_alpha3).to_be_checked()
+            expect(btn3).to_be_enabled()
+            expect(status3).to_have_class(re.compile(r"\bis-visible\b"))
+            expect(status3).to_have_class(re.compile(r"\bis-error\b"))
+            expect(status3).to_contain_text("Export failed: Anki unavailable")
+            assert "Saved" not in status3.inner_text()
+            assert {w["lemma"]: w["selected"] for w in adapter.db.get_words_by_session(zid3)} == {
+                "Zebra": 1,
+                "Alpha": 1,
+            }
+    finally:
+        page.unroute("**/api/v1/export")
+        page.unroute("**/api/v1/tag")
+
+    assert page_errors == []
