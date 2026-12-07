@@ -2000,9 +2000,9 @@ _LOOKUP_COLUMN_SPECS = (
     ('translation', ('word_translation',), ('WordDestination',)),
     ('oxford', ('oxford',), ('ClassificationOxford', 'classification_oxford', 'oxford')),
     ('goethe', ('goethe',), ('ClassificationGoethe', 'classification_goethe', 'goethe')),
-    ('cambridge', ('cambridge',), ('ClassificationCambridge', 'ClassificationOxford', 'ClassificationGoethe', 'cambridge')),
-    ('cefr', ('cefr', 'classification', 'oxford', 'goethe', 'cambridge'), ('ClassificationOxford', 'ClassificationGoethe', 'ClassificationCambridge', 'cefr')),
-    ('classification', ('classification', 'cefr', 'oxford', 'goethe', 'cambridge'), ('ClassificationOxford', 'ClassificationGoethe', 'ClassificationCambridge', 'classification')),
+    ('cambridge', ('cambridge',), ('ClassificationCambridge', 'classification_cambridge', 'cambridge')),
+    ('cefr', ('cefr', 'classification'), ('ClassificationOxford', 'ClassificationGoethe', 'ClassificationCambridge', 'cefr')),
+    ('classification', ('classification', 'cefr'), ('ClassificationOxford', 'ClassificationGoethe', 'ClassificationCambridge', 'classification')),
 )
 _LOOKUP_VALID_COLUMN_TOKENS = tuple(token for token, _, _ in _LOOKUP_COLUMN_SPECS)
 
@@ -2369,7 +2369,7 @@ def load_config(config_path=None):
     goldendict = {}
     if SEC_GOLDENDICT in config:
         gd = config[SEC_GOLDENDICT]
-        goldendict['format'] = gd.get('format', 'html')
+        goldendict['format'] = (gd.get('default_format') or '').strip() or (gd.get('format') or '').strip() or 'html'
         goldendict['target_language'] = gd.get('target_language', config.get(SEC_SETTINGS, 'default_target_language', fallback='ru'))
         if not goldendict['target_language']:
             goldendict['target_language'] = config.get(SEC_SETTINGS, 'default_target_language', fallback='ru')
@@ -15973,12 +15973,55 @@ def _resolve_lookup_column_field(header_set: set, roles: dict, role_keys: tuple,
     return None
 
 
-def _lookup_column_token_map(headers, role_fields) -> Dict[str, str]:
+_GENERIC_CLASSIFICATION_TOKENS = frozenset(('cefr', 'classification'))
+
+
+def _classification_column_candidates(language: str) -> Tuple[str, ...]:
+    if (language or '').strip().lower() == 'de':
+        return ('ClassificationGoethe', 'ClassificationOxford', 'ClassificationCambridge')
+    return ('ClassificationOxford', 'ClassificationGoethe', 'ClassificationCambridge')
+
+
+def _column_has_data(data_rows, col_idx: int) -> bool:
+    for row in data_rows or ():
+        if col_idx < len(row) and row[col_idx] is not None and str(row[col_idx]).strip():
+            return True
+    return False
+
+
+def _first_populated_column(headers, candidates: tuple, data_rows) -> Optional[str]:
+    if not headers or not data_rows:
+        return None
+    header_idx = dict(zip(headers, range(len(headers))))
+    for cand in candidates:
+        idx = header_idx.get(cand)
+        if idx is not None and _column_has_data(data_rows, idx):
+            return cand
+    return None
+
+
+def _resolve_generic_classification_field(
+    headers, roles: dict, language: str, data_rows, token: str
+) -> Optional[str]:
+    explicit = _resolve_lookup_column_field(set(), roles, (token, 'cefr', 'classification'), ())
+    if explicit:
+        return explicit
+    candidates = _classification_column_candidates(language)
+    populated = _first_populated_column(headers, candidates + (token,), data_rows)
+    if populated:
+        return populated
+    return _resolve_lookup_column_field(set(headers or ()), {}, (), candidates + (token,))
+
+
+def _lookup_column_token_map(headers, role_fields, language='', data_rows=None) -> Dict[str, str]:
     header_set = set(headers or ())
     roles = role_fields or {}
     out: Dict[str, str] = {}
     for token, role_keys, fallbacks in _LOOKUP_COLUMN_SPECS:
-        resolved = _resolve_lookup_column_field(header_set, roles, role_keys, fallbacks)
+        if token in _GENERIC_CLASSIFICATION_TOKENS:
+            resolved = _resolve_generic_classification_field(headers, roles, language, data_rows, token)
+        else:
+            resolved = _resolve_lookup_column_field(header_set, roles, role_keys, fallbacks)
         if resolved:
             out[token] = resolved
     return out
@@ -16017,7 +16060,9 @@ def render_section(token, ctx):
         server_enabled = ctx.get('server_enabled', False)
         headers = ctx['headers']
         data_rows = ctx['data_rows']
-        COLUMN_TOKEN_MAP = _lookup_column_token_map(headers, role_fields)
+        COLUMN_TOKEN_MAP = _lookup_column_token_map(
+            headers, role_fields, language=ctx.get('language', ''), data_rows=data_rows
+        )
 
         selected_col_name = role_fields.get('selected', 'DeskSelected')
         selected_col_idx = headers.index(selected_col_name) if selected_col_name in headers else -1
@@ -16193,7 +16238,8 @@ def render_section(token, ctx):
                     else:
                         html_output += f'<td class="col-gender"{g_title_attr}>{cell_val}</td>'
                 elif t in ("oxford", "cambridge", "goethe", "cefr", "classification"):
-                    cls_tooltip = format_classification_tooltip(val, role=t)
+                    tooltip_role = COLUMN_TOKEN_MAP[t] if t in _GENERIC_CLASSIFICATION_TOKENS else t
+                    cls_tooltip = format_classification_tooltip(val, role=tooltip_role)
                     cls_title_attr = f' title="{html.escape(cls_tooltip, quote=True)}"' if cls_tooltip else ''
                     t_attr = html.escape(t, quote=True)
                     if use_scroll:
@@ -17057,7 +17103,7 @@ def render_lookup_text(text, language, target_lang, config, resolved_paths, zid,
         elif sec == 'lemmas':
             add_heading("lemmas", "Lemmas")
 
-            COLUMN_TOKEN_MAP = _lookup_column_token_map(headers, role_fields)
+            COLUMN_TOKEN_MAP = _lookup_column_token_map(headers, role_fields, language=language, data_rows=data_rows)
 
             valid_tokens = []
             for t in column_tokens:

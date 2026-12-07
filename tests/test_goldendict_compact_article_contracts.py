@@ -2113,3 +2113,718 @@ def test_classification_columns_core_lookup_provenance_combined_parity_and_helpe
     js_cc = _measure_js_function_complexities(ROOT / "web" / "dict" / "article.js")
     assert {"beginTagBatchIfIdle", "finishOrDispatchExport", "drainTagQueueAndExport"}.issubset(js_cc)
     assert max(js_cc.values()) <= 7, js_cc
+
+
+def _http_call_host(host: str, port: int, method: str, path: str, *, headers: dict | None = None, body: dict | None = None):
+    conn = http.client.HTTPConnection(host, port, timeout=10)
+    try:
+        raw_body = json.dumps(body).encode("utf-8") if body is not None else None
+        req_headers = dict(headers or {})
+        if body is not None:
+            req_headers.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=raw_body, headers=req_headers)
+        resp = conn.getresponse()
+        raw_resp = resp.read().decode("utf-8", errors="replace")
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, hdrs, raw_resp
+    finally:
+        conn.close()
+
+
+def test_german_cefr_classification_strict_cambridge_and_default_format_config(tmp_path, caplog):
+    mapping = desk.load_anki_mapping(ROOT / "anki-mapping.ini")
+    headers = list(desk.CANONICAL_ANKI_92_HEADERS)
+    role_fields = desk.get_role_fields(mapping, headers)
+    assert role_fields.get("oxford") == "ClassificationOxford"
+    assert role_fields.get("goethe") == "ClassificationGoethe"
+    assert "cambridge" not in role_fields
+
+    idx_lemma = headers.index("WordSource")
+    idx_dest = headers.index("WordDestination")
+    idx_ox = headers.index("ClassificationOxford")
+    idx_go = headers.index("ClassificationGoethe")
+
+    de_row = [""] * len(headers)
+    de_row[idx_lemma] = "Haus"
+    de_row[idx_dest] = "дом"
+    de_row[idx_ox] = ""
+    de_row[idx_go] = "B1"
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        sec_de = desk.render_section(
+            "lemmas",
+            {
+                "text": "Haus.",
+                "language": "de",
+                "headers": headers,
+                "data_rows": [de_row],
+                "column_tokens": ["lemma", "cefr", "classification", "cambridge"],
+                "headings": {},
+                "role_fields": role_fields,
+                "server_enabled": False,
+                "occurrence_targets": {},
+            },
+        )
+    assert sec_de.count('<th class="col-classification">CEFR</th>') == 2
+    assert sec_de.count('<td class="col-classification" title="Goethe: B1">B1</td>') == 2
+    assert "Cefr:" not in sec_de
+    assert "Classification:" not in sec_de
+    assert "Unknown lemma_columns token: cambridge" in caplog.text
+
+    txt_de = desk.render_lookup_text(
+        "Haus.",
+        "de",
+        "ru",
+        None,
+        {"anki_mapping_file": str(ROOT / "anki-mapping.ini")},
+        "20261207000001",
+        {"sections": ["lemmas"], "lemma_columns": ["lemma", "cefr", "cambridge"]},
+        [],
+        headers,
+        [de_row],
+        "Дом.",
+    )
+    assert txt_de == "Haus\tB1"
+
+    en_row = [""] * len(headers)
+    en_row[idx_lemma] = "house"
+    en_row[idx_dest] = "дом"
+    en_row[idx_ox] = "3k:A1"
+    en_row[idx_go] = ""
+    sec_en = desk.render_section(
+        "lemmas",
+        {
+            "text": "house",
+            "language": "en",
+            "headers": headers,
+            "data_rows": [en_row],
+            "column_tokens": ["lemma", "oxford", "cambridge", "cefr"],
+            "headings": {},
+            "role_fields": role_fields,
+            "server_enabled": False,
+            "occurrence_targets": {},
+        },
+    )
+    assert sec_en.count('<th class="col-classification">CEFR</th>') == 2
+    assert sec_en.count("3k:A1") == 2
+    assert sec_en.count('title="3k: A1"') == 2
+
+    # Data-aware fallback: English row with empty Oxford and populated Goethe picks Goethe;
+    # all-empty rows resolve language-preferred header order.
+    en_go_only = [""] * len(headers)
+    en_go_only[idx_lemma] = "Haus"
+    en_go_only[idx_go] = "B1"
+    sec_en_go = desk.render_section(
+        "lemmas",
+        {
+            "text": "Haus",
+            "language": "en",
+            "headers": headers,
+            "data_rows": [en_go_only],
+            "column_tokens": ["lemma", "cefr"],
+            "headings": {},
+            "role_fields": role_fields,
+            "server_enabled": False,
+            "occurrence_targets": {},
+        },
+    )
+    assert '<td class="col-classification" title="Goethe: B1">B1</td>' in sec_en_go
+
+    empty_row = [""] * len(headers)
+    empty_row[idx_lemma] = "Haus"
+    assert desk._lookup_column_token_map(headers, role_fields, language="de", data_rows=[empty_row])["cefr"] == "ClassificationGoethe"
+    assert desk._lookup_column_token_map(headers, role_fields, language="en", data_rows=[empty_row])["cefr"] == "ClassificationOxford"
+
+    # load_config() honors [goldendict] default_format ahead of legacy format alias
+    for idx_cfg, (gd_body, expected_fmt) in enumerate((
+        ("default_format = text\n", "text"),
+        ("default_format = combined\nformat = html\n", "combined"),
+        ("format = text\n", "text"),
+        ("default_format =\nformat = combined\n", "combined"),
+    )):
+        ini_path = tmp_path / f"cfg_{idx_cfg}.ini"
+        ini_path.write_text(
+            f"[settings]\ndefault_target_language = ru\nanki_mapping_file = {(ROOT / 'anki-mapping.ini').as_posix()}\n[goldendict]\n{gd_body}",
+            encoding="utf-8",
+        )
+        _, _, loaded_gd, _ = desk.load_config(ini_path)
+        assert loaded_gd["format"] == expected_fmt, (gd_body, loaded_gd["format"])
+
+
+def test_ipv6_controller_bind_and_live_bound_server_host_propagation(tmp_path):
+    import socket
+    from types import SimpleNamespace
+    import kardenwort_controller as controller
+    import kardenwort_controller_lifetime as ctrl_lifetime
+    from kardenwort_db import KardenwortDB
+    from kardenwort_state_runtime import refresh_preferences
+
+    assert ctrl_lifetime._server_address_family(("::1", 0)) == socket.AF_INET6
+    assert ctrl_lifetime._server_address_family(("[::1]", 18335)) == socket.AF_INET6
+    assert ctrl_lifetime._server_address_family(("127.0.0.1", 0)) == socket.AF_INET
+    assert ctrl_lifetime._server_address_family(("localhost", 0)) == socket.AF_INET
+    assert ctrl_lifetime._server_address_family(None) == socket.AF_INET
+    assert ctrl_lifetime._server_address_family(()) == socket.AF_INET
+
+    cfg, paths, gd, _ = desk.load_config(ROOT / "config.ini")
+    db_file = tmp_path / "ipv6_ctrl.db"
+    results_dir = tmp_path / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    cfg.set("storage", "backend", "sqlite")
+    cfg.set("storage", "sqlite_path", str(db_file))
+    cfg.set("server", "api_key", TOKEN)
+    paths["storage_backend"] = "sqlite"
+    paths["sqlite_db_path"] = db_file
+    paths["results_dir"] = results_dir
+
+    adapter = desk.SqliteStorageAdapter(config=cfg, resolved_paths=paths, db_path=str(db_file))
+    zid = "20261207010001"
+    source_text = "Das Haus."
+    rows = [["Haus", "Haus", "Haus", "дом", "", "", "n.", "n", "1", source_text, "Дом.", "0", "0"]]
+    adapter.save_session(
+        session_zid=zid,
+        slug=desk.generate_slug(source_text),
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text=source_text,
+        headers=HEADERS,
+        data_rows=rows,
+        sentences=[{"session_zid": zid, "sentence_index": 1, "sentence_source": source_text, "sentence_destination": "Дом."}],
+    )
+    db = KardenwortDB(config=cfg, resolved_paths=paths)
+    pid = db.create_project("IPv6 Live Bound Host Project")
+    db.link_session_to_project(pid, zid, order_index=0)
+
+    server = ctrl_lifetime.ControllerHTTPServer(("::1", 0), controller.ControllerRequestHandler)
+    assert server.address_family == socket.AF_INET6
+    assert server.allow_reuse_address is False
+    assert server.server_address[0] == "::1"
+
+    with controller._controller_runtime(server):
+        server.disable_nagle_algorithm = True
+        server.config = cfg
+        server.resolved_paths = paths
+        server.goldendict = dict(
+            gd,
+            server_host="127.0.0.1",
+            server_port=18335,
+            heading_source="__default__",
+            sections=["source", "translation", "lemmas"],
+        )
+        server.api_key = TOKEN
+        server.seq_counter = 0
+        server.seq_lock = threading.Lock()
+        server.start_time = 0.0
+        server.arbiter = controller.SessionArbiter(cfg, paths)
+        server.arbiter.goldendict = server.goldendict
+        server.arbiter.storage_adapter = adapter
+        server.supervisor = controller.ProcessSupervisor(cfg, paths, enabled=False)
+        refresh_preferences(cfg, paths)
+        server.ui_cfg = desk.resolve_ui_config(cfg)
+
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            expected_url = f"http://[::1]:{server.server_port}"
+            routes = (
+                (f"/?project_id={pid}&view=goldendict", False),
+                (f"/?session_zid={zid}&view=goldendict", False),
+                ("/lookup?text=Das+Haus.&language=de&target-lang=ru&bypass-lang-check=true", False),
+                (f"/api/v1/lookup?project_id={pid}", True),
+                (f"/api/v1/lookup?session_zid={zid}&language=de", True),
+                ("/api/v1/lookup?text=Das+Haus.&language=de&target-lang=ru&bypass-lang-check=true", True),
+            )
+            for route_path, is_json in routes:
+                st, _, raw = _http_call_host("::1", server.server_port, "GET", route_path, headers={"X-API-Token": TOKEN})
+                assert st == 200, (route_path, st, raw[:200])
+                html_doc = json.loads(raw)["data"]["html"] if is_json else raw
+                assert extract_dict_article_config(html_doc)["server_url"] == expected_url, route_path
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+    fake_handler = controller.ControllerRequestHandler.__new__(controller.ControllerRequestHandler)
+    fake_handler.server = SimpleNamespace(
+        server_address=("localhost", 19456),
+        server_port=19456,
+        goldendict={"server_host": "127.0.0.1", "server_port": 18335},
+    )
+    opts_localhost = fake_handler._lookup_goldendict_options()
+    assert opts_localhost["server_host"] == "localhost"
+    assert desk._resolve_lookup_server_url(opts_localhost) == "http://localhost:19456"
+
+    for wildcard in ("0.0.0.0", "::"):
+        fake_handler.server = SimpleNamespace(
+            server_address=(wildcard, 19456),
+            server_port=19456,
+            goldendict={"server_host": "localhost", "server_port": 18335},
+        )
+        assert fake_handler._bound_server_host() == "localhost"
+        fake_handler.server = SimpleNamespace(
+            server_address=(wildcard, 19456),
+            server_port=19456,
+            goldendict={},
+        )
+        assert fake_handler._bound_server_host() == "127.0.0.1"
+
+
+def test_goldendict_cross_site_document_rejection_and_disable_css_false_override(running_controller, monkeypatch):
+    import kardenwort_controller as controller
+
+    _, server, adapter = running_controller
+    assert not hasattr(controller, "sort_rows_by_frequency")
+
+    zid = "20261207010002"
+    source_text = "Das Haus."
+    rows = [["Haus", "Haus", "Haus", "дом", "", "", "n.", "n", "1", source_text, "Дом.", "0", "0"]]
+    adapter.save_session(
+        session_zid=zid,
+        slug=desk.generate_slug(source_text),
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text=source_text,
+        headers=HEADERS,
+        data_rows=rows,
+        sentences=[{"session_zid": zid, "sentence_index": 1, "sentence_source": source_text, "sentence_destination": "Дом."}],
+    )
+
+    lookup_path = "/lookup?text=Das+Haus.&language=de&target-lang=ru&bypass-lang-check=true"
+    expected_csp = "frame-ancestors gdlookup: gdprg: gdweb: gdau: gdobj: bres: qrc: iframe-http: iframe-https:"
+    qt_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) QtWebEngine/6.7.0 Chrome/118.0.0.0 Safari/537.36"
+    )
+
+    # 1. Cross-site top-level Sec-Fetch-Dest: document navigations reject 403 even with QtWebEngine UA
+    for extra_hdrs in ({}, {"Referer": "gdlookup://localhost/"}):
+        hdrs = {
+            "User-Agent": qt_ua,
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Site": "cross-site",
+            **extra_hdrs,
+        }
+        st, resp_hdrs, body = _http_call(server, "GET", lookup_path, headers=hdrs)
+        assert st == 403, (extra_hdrs, st, body[:200])
+        assert resp_hdrs.get("content-security-policy") == "frame-ancestors 'none'"
+        assert server.api_key not in body
+
+    # 2. Positive controls: iframe/cross-site, document/none, and document/same-origin remain admitted
+    for dest, site in (("iframe", "cross-site"), ("document", "none"), ("document", "same-origin")):
+        st, resp_hdrs, body = _http_call(
+            server,
+            "GET",
+            lookup_path,
+            headers={
+                "User-Agent": qt_ua,
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": dest,
+                "Sec-Fetch-Site": site,
+            },
+        )
+        assert st == 200, (dest, site, st)
+        assert resp_hdrs.get("content-security-policy") == expected_csp
+        assert extract_dict_article_config(body).get("api_token") == server.api_key
+
+    # 3. Single sort_rows_by_frequency execution per session Dict lookup request
+    sort_calls = []
+    orig_sort = desk.sort_rows_by_frequency
+
+    def counting_sort(*args, **kwargs):
+        sort_calls.append(1)
+        return orig_sort(*args, **kwargs)
+
+    monkeypatch.setattr(desk, "sort_rows_by_frequency", counting_sort)
+    for route_path in (f"/?session_zid={zid}&view=goldendict", f"/api/v1/lookup?session_zid={zid}&language=de"):
+        sort_calls.clear()
+        st, _, _ = _http_call(server, "GET", route_path, headers={"X-API-Token": server.api_key})
+        assert st == 200
+        assert len(sort_calls) == 1, (route_path, len(sort_calls))
+
+    # 4. ?disable-css=false / 0 overrides [goldendict] disable_css = true without breaking CLI default
+    monkeypatch.setitem(server.goldendict, "disable_css", True)
+    base_q = "text=Das+Haus.&language=de&target-lang=ru&bypass-lang-check=true"
+    for route_prefix, is_json in (("/lookup", False), ("/api/v1/lookup", True)):
+        st_def, _, raw_def = _http_call(server, "GET", f"{route_prefix}?{base_q}", headers={"X-API-Token": server.api_key})
+        assert st_def == 200
+        html_def = json.loads(raw_def)["data"]["html"] if is_json else raw_def
+        assert '<style class="kw-dict-article-style">' not in html_def
+        assert '<style class="kw-dict-document-style">' not in html_def
+
+        for flag_val in ("false", "0"):
+            st_ov, _, raw_ov = _http_call(
+                server,
+                "GET",
+                f"{route_prefix}?{base_q}&disable-css={flag_val}",
+                headers={"X-API-Token": server.api_key},
+            )
+            assert st_ov == 200
+            html_ov = json.loads(raw_ov)["data"]["html"] if is_json else raw_ov
+            assert '<style class="kw-dict-article-style">' in html_ov
+            assert '<style class="kw-dict-document-style">' in html_ov
+
+    assert server.goldendict["disable_css"] is True
+    cli_res = desk.core_lookup(
+        text=source_text,
+        language="de",
+        target_lang="ru",
+        disable_css=False,
+        config=server.config,
+        resolved_paths=server.resolved_paths,
+        goldendict=dict(server.goldendict),
+        bypass_lang_check=True,
+    )
+    assert '<style class="kw-dict-article-style">' not in cli_res["html"]
+
+    # 5. Unified _parse_query_flag handling for bypass-lang-check and force-language
+    seen_bypass = []
+    monkeypatch.setattr(
+        controller,
+        "core_lookup",
+        lambda *args, **kwargs: (seen_bypass.append(kwargs.get("bypass_lang_check")), {"html": "<html></html>"})[1],
+    )
+    for flag_query, expected_flag in (
+        ("bypass-lang-check=yes", True),
+        ("force-language=on", True),
+        ("bypass-lang-check=false", False),
+    ):
+        seen_bypass.clear()
+        st_f, _, _ = _http_call(
+            server,
+            "GET",
+            f"/lookup?text=Das+Haus.&language=de&{flag_query}",
+            headers={"X-API-Token": server.api_key},
+        )
+        assert st_f == 200
+        assert seen_bypass == [expected_flag], (flag_query, seen_bypass)
+
+
+def test_article_js_hygiene_midbatch_retry_export_error_preview_skip_and_polish_cc(page, tmp_path, running_controller):
+    import kardenwort_controller as controller
+
+    article_js_path = ROOT / "web" / "dict" / "article.js"
+    article_js_src = article_js_path.read_text(encoding="utf-8")
+    assert "hadTagError" not in article_js_src
+    node_chk = subprocess.run(["node", "--check", str(article_js_path)], capture_output=True, text=True, check=False)
+    assert node_chk.returncode == 0, node_chk.stderr
+
+    _, server, adapter = running_controller
+    fav_dir = _configure_export_world(server, adapter, tmp_path)
+
+    page_errors = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    # 1. Full mid-batch failed-checkbox retry recovery clears lastTagError once retried box succeeds
+    zid1 = "20261207010003"
+    rows1 = [
+        ["Zebra", "Zebra", "Zebra", "зебра", "", "", "n.", "f", "1", "Zebra.", "Зебра.", "0", "0"],
+        ["Alpha", "Alpha", "Alpha", "альфа", "", "", "n.", "f", "2", "Alpha.", "Альфа.", "0", "0"],
+    ]
+    adapter.save_session(
+        session_zid=zid1,
+        slug="retry-full-recovery",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Zebra.\nAlpha.",
+        headers=HEADERS,
+        data_rows=rows1,
+        sentences=[
+            {"session_zid": zid1, "sentence_index": 1, "sentence_source": "Zebra.", "sentence_destination": "Зебра."},
+            {"session_zid": zid1, "sentence_index": 2, "sentence_source": "Alpha.", "sentence_destination": "Альфа."},
+        ],
+    )
+    doc1 = _render_dict_html(
+        text="Zebra.\nAlpha.",
+        server_enabled=True,
+        server_port=server.server_port,
+        api_token=server.api_key,
+        session_zid=zid1,
+        fingerprint=desk.compute_content_fingerprint(adapter.restore_session(zid1)["data_rows"]),
+        data_rows=rows1,
+        config=server.config,
+        resolved_paths=server.resolved_paths,
+    )
+    held1 = []
+    page.route("**/api/v1/tag", lambda route: held1.append(route))
+    try:
+        with _serve_host_html(doc1) as host_url1:
+            page.goto(host_url1, wait_until="domcontentloaded")
+            page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
+            cb_zebra1 = page.locator(".kw-lemmas-table tbody tr", has_text="Zebra").locator(".kw-tag-checkbox")
+            cb_alpha1 = page.locator(".kw-lemmas-table tbody tr", has_text="Alpha").locator(".kw-tag-checkbox")
+            status1 = page.locator(".kw-interactive-status")
+
+            cb_zebra1.click()
+            wait_for_held(page, held1, 1)
+            cb_alpha1.click()
+
+            held1.pop(0).fulfill(
+                status=409,
+                content_type="application/json",
+                body=json.dumps({"status": "error", "error_code": "ROW_BUSY", "message": "Busy"}),
+            )
+            wait_for_held(page, held1, 1)
+            expect(cb_zebra1).not_to_be_checked()
+            expect(status1).to_contain_text("409 ROW_BUSY")
+
+            # Retry failed Zebra mid-batch while Alpha is still in flight
+            cb_zebra1.click()
+
+            resp_a1 = held1[0].fetch()
+            assert resp_a1.status == 200
+            held1.pop(0).fulfill(response=resp_a1)
+
+            wait_for_held(page, held1, 1)
+            expect(status1).to_have_class(re.compile(r"\bis-error\b"))
+            assert "Saved" not in status1.inner_text()
+
+            resp_z1 = held1[0].fetch()
+            assert resp_z1.status == 200
+            held1.pop(0).fulfill(response=resp_z1)
+
+            expect(cb_zebra1).to_be_checked()
+            expect(cb_alpha1).to_be_checked()
+            expect(status1).to_have_class(re.compile(r"\bis-success\b"))
+            expect(status1).to_contain_text("Saved")
+            assert {w["lemma"]: w["selected"] for w in adapter.db.get_words_by_session(zid1)} == {"Zebra": 1, "Alpha": 1}
+    finally:
+        page.unroute("**/api/v1/tag")
+
+    # 2. Partial mid-batch retry preserves error banner when an un-retried failed sibling remains
+    zid2 = "20261207010004"
+    rows2 = [
+        ["Zebra", "Zebra", "Zebra", "зебра", "", "", "n.", "f", "1", "Zebra.", "Зебра.", "0", "0"],
+        ["Beta", "Beta", "Beta", "бета", "", "", "n.", "f", "2", "Beta.", "Бета.", "0", "0"],
+        ["Alpha", "Alpha", "Alpha", "альфа", "", "", "n.", "f", "3", "Alpha.", "Альфа.", "0", "0"],
+    ]
+    adapter.save_session(
+        session_zid=zid2,
+        slug="retry-partial-preserves-error",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Zebra.\nBeta.\nAlpha.",
+        headers=HEADERS,
+        data_rows=rows2,
+        sentences=[
+            {"session_zid": zid2, "sentence_index": 1, "sentence_source": "Zebra.", "sentence_destination": "Зебра."},
+            {"session_zid": zid2, "sentence_index": 2, "sentence_source": "Beta.", "sentence_destination": "Бета."},
+            {"session_zid": zid2, "sentence_index": 3, "sentence_source": "Alpha.", "sentence_destination": "Альфа."},
+        ],
+    )
+    doc2 = _render_dict_html(
+        text="Zebra.\nBeta.\nAlpha.",
+        server_enabled=True,
+        server_port=server.server_port,
+        api_token=server.api_key,
+        session_zid=zid2,
+        fingerprint=desk.compute_content_fingerprint(adapter.restore_session(zid2)["data_rows"]),
+        data_rows=rows2,
+        config=server.config,
+        resolved_paths=server.resolved_paths,
+    )
+    held2 = []
+    page.route("**/api/v1/tag", lambda route: held2.append(route))
+    try:
+        with _serve_host_html(doc2) as host_url2:
+            page.goto(host_url2, wait_until="domcontentloaded")
+            page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
+            cb_zebra2 = page.locator(".kw-lemmas-table tbody tr", has_text="Zebra").locator(".kw-tag-checkbox")
+            cb_beta2 = page.locator(".kw-lemmas-table tbody tr", has_text="Beta").locator(".kw-tag-checkbox")
+            cb_alpha2 = page.locator(".kw-lemmas-table tbody tr", has_text="Alpha").locator(".kw-tag-checkbox")
+            status2 = page.locator(".kw-interactive-status")
+
+            cb_zebra2.click()
+            wait_for_held(page, held2, 1)
+            cb_beta2.click()
+            cb_alpha2.click()
+
+            held2.pop(0).fulfill(
+                status=409,
+                content_type="application/json",
+                body=json.dumps({"status": "error", "error_code": "ROW_BUSY", "message": "Busy"}),
+            )
+            wait_for_held(page, held2, 1)
+            held2.pop(0).fulfill(
+                status=409,
+                content_type="application/json",
+                body=json.dumps({"status": "error", "error_code": "ROW_STALE", "message": "Stale"}),
+            )
+            wait_for_held(page, held2, 1)
+            expect(cb_zebra2).not_to_be_checked()
+            expect(cb_beta2).not_to_be_checked()
+            expect(status2).to_contain_text("409 ROW_STALE")
+
+            # Retry only Zebra while Beta remains un-retried and Alpha is in flight
+            cb_zebra2.click()
+
+            resp_a2 = held2[0].fetch()
+            assert resp_a2.status == 200
+            held2.pop(0).fulfill(response=resp_a2)
+
+            wait_for_held(page, held2, 1)
+            resp_z2 = held2[0].fetch()
+            assert resp_z2.status == 200
+            held2.pop(0).fulfill(response=resp_z2)
+
+            expect(cb_zebra2).to_be_checked()
+            expect(cb_alpha2).to_be_checked()
+            expect(cb_beta2).not_to_be_checked()
+            expect(status2).to_have_class(re.compile(r"\bis-visible\b"))
+            expect(status2).to_have_class(re.compile(r"\bis-error\b"))
+            expect(status2).to_contain_text("409 ROW_STALE")
+            assert "Saved" not in status2.inner_text()
+            assert {w["lemma"]: w["selected"] for w in adapter.db.get_words_by_session(zid2)} == {
+                "Zebra": 1,
+                "Beta": 0,
+                "Alpha": 1,
+            }
+    finally:
+        page.unroute("**/api/v1/tag")
+
+    # 3. Post-export queued tag cannot overwrite "Export failed: ..." with "Saved"
+    zid3 = "20261207010005"
+    rows3 = [
+        ["Zebra", "Zebra", "Zebra", "зебра", "", "", "n.", "f", "1", "Zebra.", "Зебра.", "0", "1"],
+        ["Alpha", "Alpha", "Alpha", "альфа", "", "", "n.", "f", "2", "Alpha.", "Альфа.", "0", "0"],
+    ]
+    adapter.save_session(
+        session_zid=zid3,
+        slug="export-error-sticky",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Zebra.\nAlpha.",
+        headers=HEADERS,
+        data_rows=rows3,
+        sentences=[
+            {"session_zid": zid3, "sentence_index": 1, "sentence_source": "Zebra.", "sentence_destination": "Зебра."},
+            {"session_zid": zid3, "sentence_index": 2, "sentence_source": "Alpha.", "sentence_destination": "Альфа."},
+        ],
+    )
+    doc3 = _render_dict_html(
+        text="Zebra.\nAlpha.",
+        server_enabled=True,
+        server_port=server.server_port,
+        api_token=server.api_key,
+        session_zid=zid3,
+        fingerprint=desk.compute_content_fingerprint(adapter.restore_session(zid3)["data_rows"]),
+        data_rows=rows3,
+        config=server.config,
+        resolved_paths=server.resolved_paths,
+    )
+    held_exp3 = []
+    held_tag3 = []
+    page.route("**/api/v1/export", lambda route: held_exp3.append(route))
+    page.route("**/api/v1/tag", lambda route: held_tag3.append(route))
+    try:
+        with _serve_host_html(doc3) as host_url3:
+            page.goto(host_url3, wait_until="domcontentloaded")
+            page.wait_for_selector('.kw-lookup-container[data-kw-article-bound="1"]')
+            cb_alpha3 = page.locator(".kw-lemmas-table tbody tr", has_text="Alpha").locator(".kw-tag-checkbox")
+            btn3 = page.locator(".kw-export-btn")
+            status3 = page.locator(".kw-interactive-status")
+
+            btn3.click()
+            wait_for_held(page, held_exp3, 1)
+            cb_alpha3.click()
+
+            held_exp3.pop(0).fulfill(
+                status=500,
+                content_type="application/json",
+                body=json.dumps({"status": "error", "error_code": "EXPORT_ERR", "message": "Anki unavailable"}),
+            )
+            wait_for_held(page, held_tag3, 1)
+            with page.expect_response("**/api/v1/tag") as tag_ok3:
+                resp_t3 = held_tag3[0].fetch()
+                assert resp_t3.status == 200
+                held_tag3.pop(0).fulfill(response=resp_t3)
+            assert tag_ok3.value.status == 200
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+
+            expect(cb_alpha3).to_be_checked()
+            expect(btn3).to_be_enabled()
+            expect(status3).to_have_class(re.compile(r"\bis-visible\b"))
+            expect(status3).to_have_class(re.compile(r"\bis-error\b"))
+            expect(status3).to_contain_text("Export failed: Anki unavailable")
+            assert "Saved" not in status3.inner_text()
+            assert {w["lemma"]: w["selected"] for w in adapter.db.get_words_by_session(zid3)} == {"Zebra": 1, "Alpha": 1}
+
+            btn3.click()
+            wait_for_held(page, held_exp3, 1)
+            resp_e3 = held_exp3[0].fetch()
+            assert resp_e3.status == 200
+            held_exp3.pop(0).fulfill(response=resp_e3)
+            expect(status3).to_have_class(re.compile(r"\bis-success\b"))
+            expect(status3).to_contain_text("Exported 2 cards")
+            assert {r["WordSource"] for r in _read_exported_tsv(fav_dir)} == {"Zebra", "Alpha"}
+    finally:
+        page.unroute("**/api/v1/export")
+        page.unroute("**/api/v1/tag")
+
+    # 4. Co-hosted read-only preview roots (via attribute or JSON config) are skipped by initAllArticles()
+    live_cfg = json.dumps({"article_id": "art-live", "server_url": f"http://127.0.0.1:{server.server_port}", "session_zid": zid1, "api_token": server.api_key, "language": "de"})
+    prev_attr_cfg = json.dumps({"article_id": "art-prev-attr", "server_url": f"http://127.0.0.1:{server.server_port}", "session_zid": zid1, "api_token": "", "language": "de", "read_only_preview": True})
+    prev_json_cfg = json.dumps({"article_id": "art-prev-cfg", "server_url": f"http://127.0.0.1:{server.server_port}", "session_zid": zid1, "api_token": "", "language": "de", "read_only_preview": True})
+    cohost_html = (
+        "<!DOCTYPE html><html><head><meta charset='utf-8'></head><body>"
+        f'<div id="art-live" class="kw-lookup-container" data-kw-article-id="art-live"><script type="application/json" class="kw-article-config">{live_cfg}</script></div>'
+        f'<div id="art-prev-attr" class="kw-lookup-container" data-kw-read-only-preview="1" data-kw-article-id="art-prev-attr"><script type="application/json" class="kw-article-config">{prev_attr_cfg}</script></div>'
+        f'<div id="art-prev-cfg" class="kw-lookup-container" data-kw-article-id="art-prev-cfg"><script type="application/json" class="kw-article-config">{prev_json_cfg}</script></div>'
+        f"<script>{article_js_src}</script></body></html>"
+    )
+    with _serve_host_html(cohost_html) as host_url4:
+        page.goto(host_url4, wait_until="domcontentloaded")
+        page.wait_for_selector('#art-live[data-kw-article-bound="1"]', state="attached")
+        assert page.locator("#art-prev-attr").get_attribute("data-kw-article-bound") is None
+        assert page.locator("#art-prev-cfg").get_attribute("data-kw-article-bound") is None
+
+    assert page_errors == []
+
+    # 5. AST CC <= 7 enforcement on all new and modified Python and JS helpers
+    desk_tree = ast.parse((ROOT / "kardenwort_desk.py").read_text(encoding="utf-8"))
+    desk_polish = {
+        "_classification_column_candidates",
+        "_column_has_data",
+        "_first_populated_column",
+        "_resolve_generic_classification_field",
+        "_lookup_column_token_map",
+    }
+    desk_cc = {node.name: complexity(node) for node in functions(desk_tree) if node.name in desk_polish}
+    assert set(desk_cc) == desk_polish
+    assert max(desk_cc.values()) <= 7, desk_cc
+
+    lifetime_tree = ast.parse((ROOT / "kardenwort_controller_lifetime.py").read_text(encoding="utf-8"))
+    lifetime_cc = {node.name: complexity(node) for node in functions(lifetime_tree)}
+    assert "_server_address_family" in lifetime_cc
+    assert max(lifetime_cc.values()) <= 7, lifetime_cc
+
+    ctrl_tree = ast.parse((ROOT / "kardenwort_controller.py").read_text(encoding="utf-8"))
+    ctrl_polish = {
+        "_parse_optional_query_flag",
+        "_parse_query_flag",
+        "_bound_server_host",
+        "_bound_server_port",
+        "_lookup_goldendict_options",
+        "_has_valid_goldendict_fetch_metadata",
+    }
+    ctrl_cc = {node.name: complexity(node) for node in functions(ctrl_tree) if node.name in ctrl_polish}
+    assert set(ctrl_cc) == ctrl_polish
+    assert max(ctrl_cc.values()) <= 7, ctrl_cc
+
+    js_cc = _measure_js_function_complexities(article_js_path)
+    expected_js = {
+        "recordFailedCheckbox",
+        "clearRetriedCheckbox",
+        "canShowTagStatus",
+        "failExport",
+        "beginExportAttempt",
+        "isReadOnlyPreviewRoot",
+        "bindArticleControls",
+    }
+    assert expected_js.issubset(js_cc), sorted(expected_js - set(js_cc))
+    assert max(js_cc.values()) <= 7, js_cc

@@ -1,6 +1,7 @@
 """Controller-owned HTTP connections, streams, workers and shutdown signaling."""
 import errno
 from http.server import HTTPServer, ThreadingHTTPServer
+import ipaddress
 import queue
 import socket
 import subprocess
@@ -107,6 +108,17 @@ def expected_peer_disconnect(error):
     return isinstance(error, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError)) and transport_failure(error)
 
 
+def _server_address_family(server_address):
+    if not isinstance(server_address, (tuple, list)) or not server_address or not isinstance(server_address[0], str):
+        return socket.AF_INET
+    host = server_address[0].strip().strip('[]')
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return socket.AF_INET
+    return socket.AF_INET6 if addr.version == 6 else socket.AF_INET
+
+
 class ControllerHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = False
     daemon_threads = False
@@ -114,6 +126,8 @@ class ControllerHTTPServer(ThreadingHTTPServer):
     shutdown_timeout = 5.0
 
     def __init__(self, *args, **kwargs):
+        server_address = args[0] if args else kwargs.get('server_address')
+        self.address_family = _server_address_family(server_address)
         self.streams = ControllerStreams()
         self.lock = threading.Lock()
         self.close_lock = threading.Lock()

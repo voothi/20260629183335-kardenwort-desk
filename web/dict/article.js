@@ -251,9 +251,29 @@
         setRowSelected(rowEl, ack);
     }
 
+    function recordFailedCheckbox(state, checkbox) {
+        if (state.failedBoxes.indexOf(checkbox) === -1) {
+            state.failedBoxes.push(checkbox);
+        }
+    }
+
+    function clearRetriedCheckbox(state, checkbox) {
+        var idx = state.failedBoxes.indexOf(checkbox);
+        if (idx !== -1) {
+            state.failedBoxes.splice(idx, 1);
+        }
+        if (state.failedBoxes.length === 0) {
+            state.lastTagError = null;
+        }
+    }
+
+    function canShowTagStatus(state) {
+        return !state.lastTagError && !state.lastExportError && !state.exportInFlight;
+    }
+
     function failTagMutation(root, state, checkbox, rowEl, seq, errorMsg) {
         state.lastTagError = errorMsg;
-        state.hadTagError = true;
+        recordFailedCheckbox(state, checkbox);
         revertCheckboxIfCurrent(checkbox, rowEl, seq);
         setStatus(root, state, errorMsg, 'error', 0);
     }
@@ -264,7 +284,8 @@
             state.fingerprint = String(inner.fingerprint);
         }
         checkbox._kwAckChecked = newStatus;
-        if (state.pendingTagCount <= 1 && !state.lastTagError && !state.exportInFlight) {
+        clearRetriedCheckbox(state, checkbox);
+        if (state.pendingTagCount <= 1 && canShowTagStatus(state)) {
             setStatus(root, state, 'Saved', 'success', 1500);
         }
     }
@@ -318,7 +339,7 @@
     function beginTagBatchIfIdle(state) {
         if (state.pendingTagCount === 0) {
             state.lastTagError = null;
-            state.hadTagError = false;
+            state.failedBoxes = [];
         }
     }
 
@@ -333,7 +354,7 @@
             var seq = checkbox._kwTagSeq;
             beginTagBatchIfIdle(state);
             state.pendingTagCount += 1;
-            if (!state.lastTagError && !state.exportInFlight) {
+            if (canShowTagStatus(state)) {
                 setStatus(root, state, 'Saving...', 'pending', 0);
             }
             state.tagQueue = state.tagQueue.then(function () {
@@ -434,14 +455,20 @@
         }
     }
 
+    function failExport(root, state, msg) {
+        state.lastExportError = msg;
+        setStatus(root, state, msg, 'error', 0);
+    }
+
     function handleExportResponse(root, state, res) {
         return readJsonResponse(res).then(function (payload) {
             var inner = unwrapPayload(payload);
             if (isFailureResponse(res, payload)) {
                 var errMsg = formatErrorResponse(res, payload, 'Export failed');
-                setStatus(root, state, 'Export failed: ' + errMsg, 'error', 0);
+                failExport(root, state, 'Export failed: ' + errMsg);
                 return;
             }
+            state.lastExportError = null;
             if (inner.status === 'skipped') {
                 setStatus(root, state, inner.message || 'Export skipped', 'error', 2500);
                 return;
@@ -458,7 +485,7 @@
     function dispatchExport(root, state, btn) {
         var collected = collectExportTargets(root, state.sessionZid);
         if (collected.error) {
-            setStatus(root, state, collected.error, 'error', 0);
+            failExport(root, state, collected.error);
             finishExportButton(state, btn);
             return Promise.resolve();
         }
@@ -469,7 +496,7 @@
             })
             .catch(function (err) {
                 console.error('[kardenwort-dict] Export request failed:', err);
-                setStatus(root, state, 'Offline (export failed)', 'error', 0);
+                failExport(root, state, 'Offline (export failed)');
             })
             .then(function () {
                 finishExportButton(state, btn);
@@ -481,7 +508,7 @@
             return drainTagQueueAndExport(root, state, btn, true);
         }
         if (waitedForTags && state.lastTagError) {
-            setStatus(root, state, 'Export cancelled: ' + state.lastTagError, 'error', 0);
+            failExport(root, state, 'Export cancelled: ' + state.lastTagError);
             finishExportButton(state, btn);
             return Promise.resolve();
         }
@@ -499,6 +526,16 @@
         });
     }
 
+    function beginExportAttempt(root, state, btn) {
+        state.exportInFlight = true;
+        state.lastExportError = null;
+        btn.disabled = true;
+        var waitedForTags = state.pendingTagCount > 0;
+        beginTagBatchIfIdle(state);
+        setStatus(root, state, waitedForTags ? 'Saving selection...' : 'Exporting...', 'pending', 0);
+        drainTagQueueAndExport(root, state, btn, waitedForTags);
+    }
+
     function bindExportButton(root, state) {
         var btn = root.querySelector('.kw-export-btn');
         if (!btn) {
@@ -508,12 +545,7 @@
             if (state.exportInFlight) {
                 return;
             }
-            state.exportInFlight = true;
-            btn.disabled = true;
-            var waitedForTags = state.pendingTagCount > 0;
-            beginTagBatchIfIdle(state);
-            setStatus(root, state, waitedForTags ? 'Saving selection...' : 'Exporting...', 'pending', 0);
-            drainTagQueueAndExport(root, state, btn, waitedForTags);
+            beginExportAttempt(root, state, btn);
         });
     }
 
@@ -559,23 +591,18 @@
             tagQueue: Promise.resolve(),
             pendingTagCount: 0,
             lastTagError: null,
-            hadTagError: false,
+            failedBoxes: [],
+            lastExportError: null,
             exportInFlight: false,
             statusTimer: null
         };
     }
 
-    function bindArticleRoot(root) {
-        if (root.getAttribute('data-kw-article-bound') === '1') {
-            return;
-        }
-        root.setAttribute('data-kw-article-bound', '1');
-        var cfg = readArticleConfig(root);
-        if (!cfg) {
-            setStatus(root, { statusTimer: null }, 'Invalid article config', 'error', 0);
-            return;
-        }
-        var state = createArticleState(root.getAttribute('data-kw-article-id') || '', cfg);
+    function isReadOnlyPreviewRoot(root) {
+        return root.getAttribute('data-kw-read-only-preview') === '1';
+    }
+
+    function bindArticleControls(root, state) {
         var checkboxes = root.querySelectorAll('.kw-tag-checkbox');
         for (var i = 0; i < checkboxes.length; i++) {
             bindCheckbox(root, state, checkboxes[i]);
@@ -583,9 +610,29 @@
         bindExportButton(root, state);
     }
 
+    function bindArticleRoot(root) {
+        if (root.getAttribute('data-kw-article-bound') === '1' || isReadOnlyPreviewRoot(root)) {
+            return;
+        }
+        var cfg = readArticleConfig(root);
+        if (!cfg) {
+            root.setAttribute('data-kw-article-bound', '1');
+            setStatus(root, { statusTimer: null }, 'Invalid article config', 'error', 0);
+            return;
+        }
+        if (cfg.read_only_preview === true) {
+            return;
+        }
+        root.setAttribute('data-kw-article-bound', '1');
+        bindArticleControls(root, createArticleState(root.getAttribute('data-kw-article-id') || '', cfg));
+    }
+
     function initAllArticles() {
         var roots = document.querySelectorAll('.kw-lookup-container[data-kw-article-id]');
         for (var i = 0; i < roots.length; i++) {
+            if (isReadOnlyPreviewRoot(roots[i])) {
+                continue;
+            }
             bindArticleRoot(roots[i]);
         }
     }

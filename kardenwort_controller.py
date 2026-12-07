@@ -119,7 +119,6 @@ from kardenwort_desk import (
     reject_undetermined_language,
     apply_wordfill_to_rows,
     resolve_wordfill_config,
-    sort_rows_by_frequency,
     sort_session_data_rows,
     resolve_translations,
     SEC_SETTINGS,
@@ -5291,13 +5290,17 @@ def _parse_strict_bool(value: Any, field_name: str) -> bool:
 _TRUTHY_QUERY_FLAGS = frozenset(("", "1", "true", "yes", "on"))
 
 
-def _parse_query_flag(qs: dict, name: str, raw_query: str = "") -> bool:
+def _parse_optional_query_flag(qs: dict, name: str, raw_query: str = "") -> Optional[bool]:
     values = qs.get(name) if isinstance(qs, dict) else None
     if not values and raw_query:
         values = urllib.parse.parse_qs(raw_query, keep_blank_values=True).get(name)
     if not values:
-        return False
+        return None
     return str(values[0] or "").strip().lower() in _TRUTHY_QUERY_FLAGS
+
+
+def _parse_query_flag(qs: dict, name: str, raw_query: str = "") -> bool:
+    return bool(_parse_optional_query_flag(qs, name, raw_query))
 
 
 def _optional_target_lemma(raw_lemma: Any) -> Optional[str]:
@@ -5558,6 +5561,19 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
     _DEFAULT_LOOKUP_SECTIONS = ('source', 'translation', 'lemmas')
     _DEFAULT_LOOKUP_COLUMNS = ('inflected', 'lemma', 'translation', 'ipa', 'morphology', 'pos', 'gender')
 
+    def _bound_server_host(self) -> str:
+        addr = getattr(self.server, 'server_address', None)
+        host = str(addr[0]).strip() if addr else ''
+        if host not in ('', 'None', '0.0.0.0', '::'):
+            return host
+        gd = getattr(self.server, 'goldendict', None)
+        if isinstance(gd, dict):
+            val = gd.get('server_host')
+            configured = val.strip() if isinstance(val, str) else ''
+            if configured:
+                return configured
+        return '127.0.0.1'
+
     def _bound_server_port(self) -> int:
         port = getattr(self.server, 'server_port', None)
         if port:
@@ -5586,6 +5602,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         elif default_theme is not None:
             gd.setdefault('theme', default_theme)
         gd['server_enabled'] = True
+        gd['server_host'] = self._bound_server_host()
         gd['server_port'] = self._bound_server_port()
         if api_token is None:
             gd.pop('server_api_key', None)
@@ -5639,14 +5656,15 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         return urllib.parse.parse_qs(parsed.query)
 
     def _has_valid_goldendict_fetch_metadata(self) -> bool:
-        mode = self._single_header('Sec-Fetch-Mode')
+        if self._single_header('Sec-Fetch-Mode') != 'navigate':
+            return False
         dest = self._single_header('Sec-Fetch-Dest')
         site = self._single_header('Sec-Fetch-Site')
-        return (
-            mode == 'navigate'
-            and dest in ('iframe', 'document')
-            and site in ('cross-site', 'same-origin', 'none')
-        )
+        if dest == 'iframe':
+            return site in ('cross-site', 'same-origin', 'none')
+        if dest == 'document':
+            return site in ('same-origin', 'none')
+        return False
 
     def _has_valid_goldendict_iframe_proof(self, referer) -> bool:
         if self._has_valid_goldendict_fetch_metadata():
@@ -7407,21 +7425,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 elif is_single_para and sentence_translation:
                     sentence_translation = " ".join([p.strip() for p in re.split(r'[\r\n]+', sentence_translation) if p.strip()])
 
-                mapping_path = None
-                if self.server.resolved_paths and "anki_mapping_file" in self.server.resolved_paths:
-                    mapping_path = Path(self.server.resolved_paths["anki_mapping_file"])
-                elif operation_configuration(self.server.config) and hasattr(operation_configuration(self.server.config), "get"):
-                    raw_mp = operation_configuration(self.server.config).get(SEC_SETTINGS, "anki_mapping_file", fallback="./anki-mapping.ini")
-                    mapping_path = Path(raw_mp)
-                mapping = load_anki_mapping(mapping_path) if mapping_path and mapping_path.exists() else None
-                role_fields = get_role_fields(mapping, headers) if mapping else {}
-
                 fingerprint = canonical_sqlite_fingerprint(restored)
-
-                if data_rows and headers:
-                    data_rows = sort_rows_by_frequency(
-                        data_rows, headers, sess_lang, operation_configuration(self.server.config), self.server.resolved_paths, role_fields=role_fields
-                    )
 
                 req_theme = qs.get('theme', [None])[0]
                 view_mode = qs.get('view', [None])[0]
@@ -7504,11 +7508,14 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
             if text and language:
                 bypass_lang_check = (
-                    qs.get('bypass-lang-check', ['false'])[0].lower() in ('true', '1') or
-                    qs.get('force-language', ['false'])[0].lower() in ('true', '1')
+                    _parse_query_flag(qs, 'bypass-lang-check', parsed_url.query)
+                    or _parse_query_flag(qs, 'force-language', parsed_url.query)
                 )
 
                 lookup_gd = self._lookup_goldendict_options(include_defaults=False, api_token=admitted_token)
+                disable_css_flag = _parse_optional_query_flag(qs, 'disable-css', parsed_url.query)
+                if disable_css_flag is not None:
+                    lookup_gd['disable_css'] = disable_css_flag
                 res = core_lookup(
                     text=text,
                     language=language,
@@ -7519,7 +7526,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     lemma_columns=qs.get('lemma-columns', [None])[0],
                     theme=qs.get('theme', [None])[0],
                     no_headings=_parse_query_flag(qs, 'no-headings', parsed_url.query),
-                    disable_css=_parse_query_flag(qs, 'disable-css', parsed_url.query),
+                    disable_css=bool(disable_css_flag),
                     config=operation_configuration(self.server.config),
                     resolved_paths=self.server.resolved_paths,
                     goldendict=lookup_gd,
@@ -7639,21 +7646,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 if is_single_para and sentence_translation:
                     sentence_translation = " ".join([p.strip() for p in re.split(r'[\r\n]+', sentence_translation) if p.strip()])
 
-                mapping_path = None
-                if self.server.resolved_paths and "anki_mapping_file" in self.server.resolved_paths:
-                    mapping_path = Path(self.server.resolved_paths["anki_mapping_file"])
-                elif operation_configuration(self.server.config) and hasattr(operation_configuration(self.server.config), "get"):
-                    raw_mp = operation_configuration(self.server.config).get(SEC_SETTINGS, "anki_mapping_file", fallback="./anki-mapping.ini")
-                    mapping_path = Path(raw_mp)
-                mapping = load_anki_mapping(mapping_path) if mapping_path and mapping_path.exists() else None
-                role_fields = get_role_fields(mapping, headers) if mapping else {}
-
                 fingerprint = canonical_sqlite_fingerprint(restored)
-
-                if data_rows and headers:
-                    data_rows = sort_rows_by_frequency(
-                        data_rows, headers, sess_lang, operation_configuration(self.server.config), self.server.resolved_paths, role_fields=role_fields
-                    )
 
                 goldendict = self._lookup_goldendict_options(default_theme='compact', api_token=admitted_token)
 
@@ -7689,11 +7682,14 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'language' query parameter")
 
             bypass_lang_check = (
-                qs.get('bypass-lang-check', ['false'])[0].lower() in ('true', '1') or
-                qs.get('force-language', ['false'])[0].lower() in ('true', '1')
+                _parse_query_flag(qs, 'bypass-lang-check', parsed_url.query)
+                or _parse_query_flag(qs, 'force-language', parsed_url.query)
             )
 
             lookup_gd = self._lookup_goldendict_options(include_defaults=False, api_token=admitted_token)
+            disable_css_flag = _parse_optional_query_flag(qs, 'disable-css', parsed_url.query)
+            if disable_css_flag is not None:
+                lookup_gd['disable_css'] = disable_css_flag
             res = core_lookup(
                 text=text,
                 language=language,
@@ -7704,7 +7700,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 lemma_columns=qs.get('lemma-columns', [None])[0],
                 theme=qs.get('theme', [None])[0],
                 no_headings=_parse_query_flag(qs, 'no-headings', parsed_url.query),
-                disable_css=_parse_query_flag(qs, 'disable-css', parsed_url.query),
+                disable_css=bool(disable_css_flag),
                 config=operation_configuration(self.server.config),
                 resolved_paths=self.server.resolved_paths,
                 goldendict=lookup_gd,
