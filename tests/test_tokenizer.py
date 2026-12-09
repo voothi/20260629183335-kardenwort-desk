@@ -94,6 +94,14 @@ def test_split_camel_case():
     assert tok.split_camel_case("LLM's") == ["LLM's"]
     assert tok.split_camel_case("USA's") == ["USA's"]
     assert tok.split_camel_case("GPU’s") == ["GPU’s"]
+    assert tok.split_camel_case("MP3s") == ["MP3s"]
+    assert tok.split_camel_case("3Ds") == ["3Ds"]
+    assert tok.split_camel_case("B2Bs") == ["B2Bs"]
+    assert tok.split_camel_case("4Ks") == ["4Ks"]
+    assert tok.split_camel_case("5Gs") == ["5Gs"]
+    assert tok.split_camel_case("MP3's") == ["MP3's"]
+    assert tok.split_camel_case("3D's") == ["3D's"]
+    assert tok.split_camel_case("B2B's") == ["B2B's"]
 
 def test_decompose_identifier():
     assert tok.decompose_identifier("") == []
