@@ -410,14 +410,19 @@ def test_1_1_oversized_gtts_response_is_rejected_without_unbounded_publication(o
 def test_1_1_repeated_segment_timeouts_bound_workers_and_complete_with_fallback(owned_cli, gtts_server, tmp_path):
     """Repeated gTTS timeouts across multi-segment CLI use must not accumulate workers or hang shutdown."""
     gtts_server.mode = "hang"
-    owned_cli.write_donor_config({"gtts_timeout_sec": 0.2, "piper_enabled": True, "gtts_enabled": True})
-    out_file = tmp_path / "multi.media"
+    owned_cli.write_donor_config({
+        "gtts_timeout_sec": 0.2,
+        "piper_enabled": True,
+        "gtts_enabled": True,
+        "piper_cache_enabled": True,
+        "persistent_cache_enabled": True,
+    })
     piper_log = tmp_path / "piper_calls.jsonl"
 
     t0 = time.monotonic()
     try:
         result = owned_cli.run_cli(
-            ["--no-play", "--output", str(out_file), "--", "one ||| two ||| three ||| four", "en"],
+            ["--no-play", "--", "one ||| two ||| three ||| four", "en"],
             gtts_url=gtts_server.url,
             timeout=6.0,
             extra_env={"TEST_PIPER_RECORD": str(piper_log)},
@@ -431,7 +436,9 @@ def test_1_1_repeated_segment_timeouts_bound_workers_and_complete_with_fallback(
     assert elapsed < 5.5, f"Multi-segment timeouts took too long: {elapsed:.2f}s"
     calls = [json.loads(line) for line in piper_log.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert [c["text"] for c in calls] == ["one", "two", "three", "four"]
-    assert media_type(out_file.read_bytes()) == "audio/wav"
+    wav_files = sorted(owned_cli.cache_dir.glob("tts_*.wav"))
+    assert len(wav_files) == 4, f"Expected 4 cached Piper WAV files, got {wav_files}"
+    assert all(media_type(p.read_bytes()) == "audio/wav" for p in wav_files)
     assert not list(owned_cli.cache_dir.glob("*.temp*"))
 
 
