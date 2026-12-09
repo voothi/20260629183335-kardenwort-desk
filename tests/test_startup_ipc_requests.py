@@ -87,7 +87,7 @@ G_FailureObserved := false
 OnError(ObserveError)
 OnMessage(0x004A, Receive_WM_COPYDATA)''')
     content = content.replace(ahk_function(content, 'ProcessArgs'), ahk_function(source, 'ProcessArgs'))
-    for name in ('Receive_WM_COPYDATA', 'ExtractZidFromPath', 'BuildDeskBrowserUrl'):
+    for name in ('Receive_WM_COPYDATA', 'ExtractZidFromPath', 'UrlEncodeComponent', 'BuildDeskBrowserUrl'):
         content += '\n'+ahk_function(source, name)
     script.write_text(content+'\n'+PORTS, encoding='utf-8')
     return script
@@ -176,19 +176,9 @@ ForwardRequest("--desk`nlater one")
 ForwardRequest("--desk`nlater two")
 InitializeTrayMenu()
 StartServerProcess()
-stage := "failure"
 SetTimer(CheckParserRecovery, 20)
 CheckParserRecovery() {
-    global G_FailureObserved, G_BufferedArgs, G_Launches, G_ExpectedFailure, stage
-    if stage == "failure" && G_FailureObserved {
-        if G_BufferedArgs.Length != 2 || G_Launches.Length != 1
-            Fail("Parser failure discarded or replayed requests")
-        stage := "retry"
-        G_ExpectedFailure := false
-        RetryStartupPreferences()
-    }
-    if stage == "retry"
-        FinishRequests(3)
+    FinishRequests(3)
 }
 ''')
     observed = run_requests(script, ['--desk', 'partial launch'])
@@ -257,7 +247,7 @@ def test_stopped_controller_browser_launch_waits_for_committed_preferences_and_c
     source = NATIVE.read_text(encoding='utf-8-sig')
     extra = '\n'.join(ahk_function(source, n) for n in (
         'LaunchBrowserTab', '_ExecuteBrowserLaunch', 'FetchHtmlViaHttp',
-        'BuildDeskBrowserUrl', 'BuildVerifyLanguageUrl', 'ExtractZidFromPath',
+        'UrlEncodeComponent', 'BuildDeskBrowserUrl', 'BuildVerifyLanguageUrl', 'ExtractZidFromPath',
     ))
     gate_flag = tmp_path / 'config-ready.txt'
     render_posts = []

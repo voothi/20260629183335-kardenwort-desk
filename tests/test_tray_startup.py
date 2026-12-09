@@ -85,12 +85,17 @@ def startup_gate(target, ready, config_reply=None, shutdown=None, release=None, 
 
 
 FUNCTIONS = [
-    'ResolveControllerEndpoint', 'InitializeTrayMenu', 'StartServerProcess', 'EnsureControllerProcess',
-    'StopStartupReadiness', 'RetryStartupPreferences', 'CompleteStartupInitialization', 'UpdateTrayMenu', 'UpdateTrayIcon',
-    'CreateIconFromText', 'LoadCommittedPreferences', 'CommittedPrimitive',
-    'ProjectCommittedTheme', 'SendControllerRequest', 'CheckServerHealth',
-    'RestartServerProcess', 'LoadServerConfig', 'ShutdownServerHttp',
-    'SetLanguage', 'JSON_Stringify',
+    'ExtractParentDir', 'StripIniComment', 'FormatHttpHost', 'BuildEndpointBaseUrl',
+    'SanitizeDiagnostic', 'ResolveDeskConfigPath', 'ResolveControllerEndpoint',
+    'InitializeTrayMenu', 'StartServerProcess', 'EnsureControllerProcess',
+    'CancelPendingRestart', '_IsProcessAlive', '_FinishRestartStatus',
+    'StopStartupReadiness', 'RetryStartupPreferences', 'CompleteStartupInitialization',
+    'UpdateTrayMenu', 'UpdateTrayIcon', 'CreateIconFromText',
+    '_ExtractHttpErrorCode', '_ExtractConfigEnvelope', '_RequireStringPref',
+    '_RequireIntPref', '_RequireBoolPref', '_ParseCommittedLanguageAck',
+    'LoadCommittedPreferences', 'ProjectCommittedTheme', 'SendControllerRequest',
+    'CheckServerHealth', 'RestartServerProcess', 'PollRestartPortRelease',
+    'LoadServerConfig', 'ShutdownServerHttp', 'SetLanguage', 'JSON_Stringify',
 ]
 
 
@@ -100,7 +105,11 @@ def native_script(tmp_path, port, body, *, deadline=8000, token='test-controller
     source = NATIVE.read_text(encoding='utf-8-sig')
     functions = '\n'.join(ahk_function(source, name) for name in FUNCTIONS if '\n'+name+'(' in source)
     startup = NATIVE.parents[1]/'Lib/DeskStartup.ahk'
+    json_parser = NATIVE.parents[1]/'Lib/JsonParser.ahk'
     definitions = startup.read_text(encoding='utf-8-sig') if startup.exists() else ''
+    if json_parser.exists():
+        jp_text = re.sub(r'^#Requires[^\r\n]*\r?\n?', '', json_parser.read_text(encoding='utf-8-sig'))
+        definitions = definitions + '\n' + jp_text
     marker = tmp_path/'launched.txt'
     launcher = tmp_path/'owned-controller.py'
     launcher.write_text('import os,threading\nfrom pathlib import Path\n'
@@ -127,6 +136,10 @@ G_DeskPythonPath := "{sys.executable}"
 G_DeskScriptPath := "{launcher}"
 G_Startup := 0
 G_StartupGen := 0
+G_RestartTimer := 0
+G_LastControllerError := ""
+G_DeliveryMode := "container"
+G_WebTabMode := "container"
 G_PendingBrowserLaunches := []
 G_BrowserLaunches := []
 G_StartupTimeoutMs := {deadline}

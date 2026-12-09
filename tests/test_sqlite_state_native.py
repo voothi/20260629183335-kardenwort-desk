@@ -42,9 +42,16 @@ def test_native_language_commits_before_projection_and_has_no_ini_fallback(prefe
     url, server, path = preference_world
     store = preference_store(server.config, server.resolved_paths)
     source = NATIVE.read_text(encoding='utf-8-sig')
-    names = ['ResolveControllerEndpoint', 'SendControllerRequest', 'CommittedPrimitive', 'LoadCommittedPreferences',
+    names = ['FormatHttpHost', 'SanitizeDiagnostic', '_ExtractHttpErrorCode', 'ResolveControllerEndpoint',
+             'SendControllerRequest', '_ExtractConfigEnvelope', '_RequireStringPref', '_RequireIntPref',
+             '_RequireBoolPref', '_ParseCommittedLanguageAck', 'LoadCommittedPreferences',
              'ProjectCommittedTheme', 'SetLanguage', 'JSON_Stringify']
-    script = '\n'.join(ahk_function(source, name) for name in names)
+    json_parser = NATIVE.parents[1]/'Lib/JsonParser.ahk'
+    jp_text = '\n'.join(
+        line for line in json_parser.read_text(encoding='utf-8-sig').splitlines()
+        if not line.strip().startswith('#Requires')
+    )
+    script = '\n'.join(ahk_function(source, name) for name in names) + '\n' + jp_text
     before = path.read_bytes(), path.stat().st_mtime_ns
     harness = tmp_path/'committed-preferences.ahk'
     harness.write_text('''#Requires AutoHotkey v2.0
@@ -53,6 +60,7 @@ G_ServerHost := "127.0.0.1"
 G_ServerPort := PORT
 G_ControllerPort := PORT
 G_ServerApiKey := "test-controller-api-key"
+G_LastControllerError := ""
 G_CurrentLang := "en"
 G_DefaultLanguage := "en"
 G_ServerStatus := "Running"
