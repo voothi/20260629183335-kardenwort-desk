@@ -5886,6 +5886,34 @@ class SqliteStorageAdapter(StorageAdapter):
             return cls._cast_gender_value(value)
         return value
 
+    UPDATE_WORD_FIELD_MAPPING: Dict[str, str] = {
+        "quotation": "quotation",
+        "wordsource": "lemma",
+        "lemma": "lemma",
+        "wordsource2": "wordsource2",
+        "wordsourceinflectedform": "inflected_form",
+        "wordsourceinflectedform2": "wordsourceinflectedform2",
+        "inflectedform": "inflected_form",
+        "worddestination": "word_destination",
+        "worddestinationinflectedform": "word_destination_inflected",
+        "worddestinationinflected": "word_destination_inflected",
+        "wordsourcemorphologyai": "morphology",
+        "morphology": "morphology",
+        "wordsourceipa": "ipa",
+        "ipa": "ipa",
+        "deskselected": "selected",
+        "selected": "selected",
+        "leitnerbox": "leitner_box",
+        "leitnerdue": "leitner_due",
+        "deck": "deck",
+        "classificationoxford": "classification_oxford",
+        "classificationgoethe": "classification_goethe",
+        "wordsourcepos": "pos",
+        "pos": "pos",
+        "wordsourcegender": "gender",
+        "gender": "gender",
+    }
+
     def update_word(
         self,
         session_zid: str,
@@ -5902,41 +5930,8 @@ class SqliteStorageAdapter(StorageAdapter):
         """
         Pinpoint atomic SQL update for a single word token cell.
         """
-        field_mapping = {
-            "quotation": "quotation",
-            "wordsource": "lemma",
-            "lemma": "lemma",
-            "wordsource2": "wordsource2",
-            "wordsourceinflectedform": "inflected_form",
-            "wordsourceinflectedform2": "wordsourceinflectedform2",
-            "inflectedform": "inflected_form",
-            "inflected_form": "inflected_form",
-            "worddestination": "word_destination",
-            "word_destination": "word_destination",
-            "worddestinationinflectedform": "word_destination_inflected",
-            "word_destination_inflected": "word_destination_inflected",
-            "wordsourcemorphologyai": "morphology",
-            "morphology": "morphology",
-            "wordsourceipa": "ipa",
-            "ipa": "ipa",
-            "deskselected": "selected",
-            "selected": "selected",
-            "leitnerbox": "leitner_box",
-            "leitner_box": "leitner_box",
-            "leitnerdue": "leitner_due",
-            "leitner_due": "leitner_due",
-            "deck": "deck",
-            "classificationoxford": "classification_oxford",
-            "classification_oxford": "classification_oxford",
-            "classificationgoethe": "classification_goethe",
-            "classification_goethe": "classification_goethe",
-            "wordsourcepos": "pos",
-            "pos": "pos",
-            "wordsourcegender": "gender",
-            "gender": "gender",
-        }
         f_norm = field.strip().lower().replace("_", "")
-        db_col = field_mapping.get(f_norm)
+        db_col = self.UPDATE_WORD_FIELD_MAPPING.get(f_norm)
         if db_col is None:
             role_to_db = {
                 "lemma": "lemma",
@@ -6236,29 +6231,34 @@ class SqliteStorageAdapter(StorageAdapter):
                          (value, provenance, session_zid, index))
 
     @staticmethod
+    def _strip_stale_retext_fields(raw_extra_fields: str) -> Tuple[bool, Optional[str]]:
+        """Remove legacy SentenceDestination keys from one word's extra_fields JSON."""
+        try:
+            fields = json.loads(raw_extra_fields)
+        except (TypeError, ValueError):
+            return False, None
+        if not isinstance(fields, dict):
+            return False, None
+        before = len(fields)
+        fields.pop("SentenceDestination", None)
+        fields.pop("SentenceDestination2", None)
+        if len(fields) == before:
+            return False, None
+        return True, (json.dumps(fields, ensure_ascii=False) if fields else None)
+
+    @staticmethod
     def _persist_retext_context(conn, session_zid, main, padded):
         """Remove legacy SentenceDestination bloat from words.extra_fields; sentences table owns translations."""
         words = conn.execute(
-            "SELECT sentence_index, token_order, extra_fields FROM words WHERE session_zid = ? AND extra_fields IS NOT NULL AND extra_fields != ''",
+            "SELECT id, extra_fields FROM words WHERE session_zid = ? AND extra_fields IS NOT NULL AND extra_fields != ''",
             (session_zid,),
         ).fetchall()
         for word in words:
-            try:
-                fields = json.loads(word['extra_fields'] or '{}')
-            except Exception:
-                continue
-            if not isinstance(fields, dict):
-                continue
-            removed = False
-            for stale_key in ('SentenceDestination', 'SentenceDestination2'):
-                if stale_key in fields:
-                    fields.pop(stale_key, None)
-                    removed = True
+            removed, new_val = SqliteStorageAdapter._strip_stale_retext_fields(word['extra_fields'])
             if removed:
-                new_val = json.dumps(fields, ensure_ascii=False) if fields else None
                 conn.execute(
-                    "UPDATE words SET extra_fields = ? WHERE session_zid = ? AND sentence_index = ? AND token_order = ?",
-                    (new_val, session_zid, word['sentence_index'], word['token_order']),
+                    "UPDATE words SET extra_fields = ? WHERE id = ?",
+                    (new_val, word['id']),
                 )
 
     def update_sentence_translation(
@@ -10201,6 +10201,27 @@ def run_headless_intellifiller(tsv_path, prompt_name, config, resolved_paths, se
             selected_rows, reprocess, zid=zid, trace_id=trace_id, produced_fields=fields)
         return reword.ProviderResult(success, fields) if fields else success
 
+def _redact_cli_secret_args(
+    cmd: List[str], secret_flags: Tuple[str, ...] = ("--api-key",)
+) -> List[str]:
+    """Return a redacted copy of CLI arguments with secret flag values masked."""
+    redacted: List[str] = []
+    mask_next = False
+    for raw_arg in cmd:
+        arg = str(raw_arg)
+        if mask_next:
+            redacted.append("[redacted]")
+            mask_next = False
+        elif arg in secret_flags:
+            redacted.append(arg)
+            mask_next = True
+        elif "=" in arg and arg.split("=", 1)[0] in secret_flags:
+            redacted.append(f"{arg.split('=', 1)[0]}=[redacted]")
+        else:
+            redacted.append(arg)
+    return redacted
+
+
 def _run_headless_intellifiller_impl(tsv_path, prompt_name, config, resolved_paths, selected_rows=None, reprocess=False, zid=None, trace_id=None, produced_fields=None):
     lock_target = Path(str(tsv_path) + ".intellifiller.lock")
     with file_lock(lock_target):
@@ -10394,7 +10415,7 @@ def _run_headless_intellifiller_impl(tsv_path, prompt_name, config, resolved_pat
                 logger.warning(f"Skipping --target-field resolution for headless IntelliFiller CLI: {map_err}")
 
             timeout = config.getint(SEC_TIMEOUTS, 'intellifiller_timeout', fallback=120)
-            logger.info(f"Running headless IntelliFiller command: {' '.join(cmd)}")
+            logger.info(f"Running headless IntelliFiller command: {' '.join(_redact_cli_secret_args(cmd))}")
 
             res = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', timeout=timeout)
             if res.returncode == 0:

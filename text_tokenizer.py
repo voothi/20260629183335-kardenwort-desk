@@ -7,6 +7,15 @@ CYRILLIC_LOWER = "абвгдеёжзийклмнопрстуфхцчшщъыьэ
 CYRILLIC_MAP = {CYRILLIC_UPPER[i]: CYRILLIC_LOWER[i] for i in range(len(CYRILLIC_UPPER))}
 WORD_CHARS = set(CYRILLIC_UPPER + CYRILLIC_LOWER)
 APOSTROPHE_CHARS = {"'", "’", "‘", "`", "´", "ʼ"}
+UPPER_CHAR_CLASS = "A-Z" + CYRILLIC_UPPER
+LOWER_CHAR_CLASS = "a-z" + CYRILLIC_LOWER
+APOSTROPHE_CHAR_CLASS = "'’‘`´ʼ"
+_ACRONYM_RE = re.compile(rf"^[{UPPER_CHAR_CLASS}]{{2,}}(?:[{APOSTROPHE_CHAR_CLASS}]s|s)?$")
+_CAMEL_CASE_RE = re.compile(
+    rf"[{UPPER_CHAR_CLASS}0-9]+(?=[{UPPER_CHAR_CLASS}][{LOWER_CHAR_CLASS}])"
+    rf"|[{UPPER_CHAR_CLASS}]?[{LOWER_CHAR_CLASS}{APOSTROPHE_CHAR_CLASS}]+[0-9]*"
+    rf"|[{UPPER_CHAR_CLASS}0-9]+"
+)
 INVISIBLE_CHARS_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]+")
 
 
@@ -94,6 +103,14 @@ def split_informal_contraction(s: str) -> list:
         return [s[:split_idx], s[split_idx:]]
     return []
 
+def _sub_logical_idx(base_logical_idx: int, sub_step: int) -> float:
+    """Return a strictly increasing sub-token logical_idx in (base, base + 1)."""
+    if sub_step <= 9:
+        return round(base_logical_idx + sub_step * 0.1, 4)
+    extra = sub_step - 9
+    return base_logical_idx + 0.9 + 0.1 * (extra / (extra + 1))
+
+
 def build_word_list_internal(text: str, keep_spaces: bool = False) -> list:
     """Scanner-parser: tokenizes text into atoms matching Lua text_utils.lua build_word_list_internal."""
     tokens = []
@@ -105,7 +122,7 @@ def build_word_list_internal(text: str, keep_spaces: bool = False) -> list:
     i = 0
     n = len(chars)
     curr_logical_idx = 1
-    curr_sub_idx = 0.1
+    curr_sub_step = 0
     curr_visual_idx = 1
     curr_compound_id = 1
 
@@ -134,8 +151,8 @@ def build_word_list_internal(text: str, keep_spaces: bool = False) -> list:
                 i += 1
             if keep_spaces:
                 token["text"] = "".join(chars[start:i])
-                token["logical_idx"] = float(f"{curr_logical_idx - 1 + curr_sub_idx:.4f}")
-                curr_sub_idx += 0.1
+                curr_sub_step += 1
+                token["logical_idx"] = _sub_logical_idx(curr_logical_idx - 1, curr_sub_step)
             else:
                 token = None
 
@@ -179,21 +196,21 @@ def build_word_list_internal(text: str, keep_spaces: bool = False) -> list:
                 tokens.append(sub_tok)
                 curr_logical_idx += 1
                 curr_visual_idx += 1
-                curr_sub_idx = 0.1
+                curr_sub_step = 0
             token = None
 
         # 5. Handle Line Breaks (Atomize \N, \n, \h)
         elif c == "\\" and i + 1 < n and chars[i + 1] in ("N", "n", "h"):
             token["text"] = c + chars[i + 1]
-            token["logical_idx"] = float(f"{curr_logical_idx - 1 + curr_sub_idx:.4f}")
-            curr_sub_idx += 0.1
+            curr_sub_step += 1
+            token["logical_idx"] = _sub_logical_idx(curr_logical_idx - 1, curr_sub_step)
             i += 2
 
         # 6. Handle Punctuation/Misc (Atomic Separator)
         else:
             token["text"] = c
-            token["logical_idx"] = float(f"{curr_logical_idx - 1 + curr_sub_idx:.4f}")
-            curr_sub_idx += 0.1
+            curr_sub_step += 1
+            token["logical_idx"] = _sub_logical_idx(curr_logical_idx - 1, curr_sub_step)
             i += 1
 
         if token:
@@ -284,10 +301,9 @@ def split_camel_case(s: str) -> list:
     s = strip_invisible_chars(s)
     if not s:
         return []
-    if re.match(r'^[A-ZА-ЯÄÖÜ]{2,}(?:[\'’‘`´ʼ]s|s)?$', s):
+    if _ACRONYM_RE.match(s):
         return [s]
-    parts = re.findall(r'[A-ZА-ЯÄÖÜ0-9]+(?=[A-ZА-ЯÄÖÜ][a-zа-яäöüß])|[A-ZА-ЯÄÖÜ]?[a-zа-яäöüß\'’‘`´ʼ]+[0-9]*|[A-ZА-ЯÄÖÜ0-9]+', s)
-    return [p for p in parts if p]
+    return [p for p in _CAMEL_CASE_RE.findall(s) if p]
 
 def decompose_identifier(s: str) -> list:
     """

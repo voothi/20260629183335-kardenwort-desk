@@ -2941,6 +2941,36 @@ class KardenwortDB:
         )
         return updated
 
+    BATCH_WORD_FIELD_MAPPING: Dict[str, str] = {
+        "quotation": "quotation",
+        "wordsource": "lemma",
+        "lemma": "lemma",
+        "wordsourceinflectedform": "inflected_form",
+        "inflectedform": "inflected_form",
+        "worddestination": "word_destination",
+        "worddestinationinflectedform": "word_destination_inflected",
+        "worddestinationinflected": "word_destination_inflected",
+        "wordsourcemorphologyai": "morphology",
+        "morphologyai": "morphology",
+        "morphology": "morphology",
+        "wordsourceipa": "ipa",
+        "ipa": "ipa",
+        "deskselected": "selected",
+        "selected": "selected",
+        "leitnerbox": "leitner_box",
+        "leitnerdue": "leitner_due",
+        "deck": "deck",
+        "classificationoxford": "classification_oxford",
+        "classificationgoethe": "classification_goethe",
+        "wordsourcepos": "pos",
+        "pos": "pos",
+        "wordsourcegender": "gender",
+        "gender": "gender",
+        "wordprovenance": "word_provenance",
+        "provenance": "word_provenance",
+        "extrafields": "extra_fields",
+    }
+
     def batch_update_words(
         self,
         session_zid: str,
@@ -2959,43 +2989,7 @@ class KardenwortDB:
         if not updates_list:
             return 0
 
-        field_mapping = {
-            "quotation": "quotation",
-            "wordsource": "lemma",
-            "lemma": "lemma",
-            "wordsourceinflectedform": "inflected_form",
-            "inflectedform": "inflected_form",
-            "inflected_form": "inflected_form",
-            "worddestination": "word_destination",
-            "word_destination": "word_destination",
-            "worddestinationinflectedform": "word_destination_inflected",
-            "word_destination_inflected": "word_destination_inflected",
-            "wordsourcemorphologyai": "morphology",
-            "morphologyai": "morphology",
-            "morphology": "morphology",
-            "wordsourceipa": "ipa",
-            "ipa": "ipa",
-            "deskselected": "selected",
-            "selected": "selected",
-            "leitnerbox": "leitner_box",
-            "leitner_box": "leitner_box",
-            "leitnerdue": "leitner_due",
-            "leitner_due": "leitner_due",
-            "deck": "deck",
-            "classificationoxford": "classification_oxford",
-            "classification_oxford": "classification_oxford",
-            "classificationgoethe": "classification_goethe",
-            "classification_goethe": "classification_goethe",
-            "wordsourcepos": "pos",
-            "pos": "pos",
-            "wordsourcegender": "gender",
-            "gender": "gender",
-            "word_provenance": "word_provenance",
-            "wordprovenance": "word_provenance",
-            "provenance": "word_provenance",
-            "extrafields": "extra_fields",
-            "extra_fields": "extra_fields",
-        }
+        field_mapping = self.BATCH_WORD_FIELD_MAPPING
 
         updated_count = 0
         with (nullcontext(connection) if connection is not None else self.get_connection(zid=zid)) as conn:
