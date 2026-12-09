@@ -409,7 +409,7 @@ def test_1_1_passive_project_get_aliases_no_write_no_provider_no_tokenizer(
         f"{server_url}{path_template.format(pid=pid)}",
         headers=headers,
     )
-    if blank_key and alias_name == "api_lookup_project":
+    if blank_key and alias_name in ("api_lookup_project", "admin_synthesize_get"):
         assert status == 403, f"[{alias_name}/blank={blank_key}] expected 403 TOKEN_NOT_CONFIGURED, got {status}: {body[:200]}"
         assert json.loads(body).get("error_code") == "TOKEN_NOT_CONFIGURED"
     else:

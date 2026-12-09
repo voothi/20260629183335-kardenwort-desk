@@ -17,7 +17,7 @@ def owned_configuration(tmp_path, monkeypatch):
     monkeypatch.setattr(audit, 'OUT', tmp_path)
     monkeypatch.setattr(desk, 'load_config', lambda config_path=None: audit.load_owned_config(config_path, tmp_path / 'config-owner'))
     monkeypatch.setattr(controller, 'load_config', desk.load_config)
-    monkeypatch.setattr(controller, 'persist_config_value', audit.guarded_config_persistence)
+    monkeypatch.setattr(desk, 'persist_config_value', audit.guarded_config_persistence)
 
 
 def test_http_preference_persists_only_to_owned_config(running_controller):
@@ -44,5 +44,5 @@ def test_audit_rejects_protected_config_write_before_effect():
     protected = Path(__file__).resolve().parents[1] / 'config.ini'
     before = protected.read_bytes()
     with pytest.raises(AssertionError, match='configuration persistence outside'):
-        controller.persist_config_value('rendering', 'filter_selected_only', 'true', base_dir=protected.parent)
+        desk.persist_config_value('rendering', 'filter_selected_only', 'true', base_dir=protected.parent)
     assert protected.read_bytes() == before

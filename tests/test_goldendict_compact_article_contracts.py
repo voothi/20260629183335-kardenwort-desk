@@ -1220,7 +1220,7 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
     assert cfg_ref.get("api_token") == server.api_key
     assert cfg_ref.get("server_url") == f"http://127.0.0.1:{server.server_port}"
 
-    # 2. QtWebEngine/GoldenDict User-Agent without Referer is admitted identically
+    # 2. Bare QtWebEngine User-Agent cross-site iframe without Referer is rejected (403)
     st_ua, hdrs_ua, body_ua = _http_call(
         server,
         "GET",
@@ -1232,9 +1232,9 @@ def test_goldendict_website_iframe_lookup_allows_interactive_tagging_and_blocks_
             "User-Agent": qt_ua,
         },
     )
-    assert st_ua == 200
-    assert hdrs_ua.get("content-security-policy") == expected_csp
-    assert extract_dict_article_config(body_ua).get("api_token") == server.api_key
+    assert st_ua == 403
+    assert hdrs_ua.get("content-security-policy") == "frame-ancestors 'none'"
+    assert server.api_key not in body_ua
 
     # 2b. GoldenDict-ng WebUrlRequestInterceptor rewrites Origin/Referer to own controller URL and sets GoldenDict/WebEngine UA
     gd_ng_ua = (
@@ -2411,8 +2411,12 @@ def test_goldendict_cross_site_document_rejection_and_disable_css_false_override
         assert resp_hdrs.get("content-security-policy") == "frame-ancestors 'none'"
         assert server.api_key not in body
 
-    # 2. Positive controls: iframe/cross-site, document/none, and document/same-origin remain admitted
-    for dest, site in (("iframe", "cross-site"), ("document", "none"), ("document", "same-origin")):
+    # 2. Positive controls: iframe/cross-site (with trusted GoldenDict Referer), document/none, and document/same-origin remain admitted
+    for dest, site, extra_hdrs in (
+        ("iframe", "cross-site", {"Referer": "gdlookup://localhost/"}),
+        ("document", "none", {}),
+        ("document", "same-origin", {}),
+    ):
         st, resp_hdrs, body = _http_call(
             server,
             "GET",
@@ -2422,11 +2426,28 @@ def test_goldendict_cross_site_document_rejection_and_disable_css_false_override
                 "Sec-Fetch-Mode": "navigate",
                 "Sec-Fetch-Dest": dest,
                 "Sec-Fetch-Site": site,
+                **extra_hdrs,
             },
         )
         assert st == 200, (dest, site, st)
         assert resp_hdrs.get("content-security-policy") == expected_csp
         assert extract_dict_article_config(body).get("api_token") == server.api_key
+
+    # 2b. Negative control: cross-site no-referrer iframe with bare QtWebEngine UA rejects 403
+    st_nr, hdrs_nr, body_nr = _http_call(
+        server,
+        "GET",
+        lookup_path,
+        headers={
+            "User-Agent": qt_ua,
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "iframe",
+            "Sec-Fetch-Site": "cross-site",
+        },
+    )
+    assert st_nr == 403
+    assert hdrs_nr.get("content-security-policy") == "frame-ancestors 'none'"
+    assert server.api_key not in body_nr
 
     # 3. Single sort_rows_by_frequency execution per session Dict lookup request
     sort_calls = []

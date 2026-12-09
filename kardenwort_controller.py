@@ -27,8 +27,6 @@ import json
 import time
 from kardenwort_save_receipts import SaveReceipt, SaveReceiptError
 import queue
-import configparser
-import socket
 import logging
 import threading
 import traceback
@@ -41,7 +39,7 @@ import ipaddress
 import concurrent.futures
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, List, Optional, Tuple, Union
+from typing import Dict, Any, List, Optional, Tuple
 from http.server import BaseHTTPRequestHandler
 from b64util import encode
 
@@ -50,7 +48,6 @@ from kardenwort_translation_validation import is_stored_translation_failure, is_
 from kardenwort_desk import (
     load_config,
     resolve_ui_config,
-    SEC_UI,
     load_kardenwort_config,
     load_classification_dictionaries_for_language,
     resolve_results_dir,
@@ -61,12 +58,10 @@ from kardenwort_desk import (
     save_tsv_rows_safely,
     compute_content_fingerprint,
     canonical_sqlite_fingerprint,
-    file_lock,
     check_coordination_busy,
     core_lookup,
     core_export,
     core_edit_save,
-    resolve_occurrence_rows,
     resolve_reword_request,
     reword_descriptors,
     reword_scratch_rows,
@@ -79,10 +74,7 @@ from kardenwort_desk import (
     _word_occurrence_map_key,
     commit_reword_sqlite,
     commit_reword_tsv,
-    query_spacy_server,
-    query_translation_server,
     query_intellifiller_server,
-    tokenize_text_with_fallback,
     translate_lemmas_fast_path,
     translate_source_text,
     resolve_provider_chain,
@@ -91,7 +83,6 @@ from kardenwort_desk import (
     ErrorCode,
     generate_unique_zid,
     find_working_tsv,
-    extract_zid,
     generate_slug,
     get_storage_adapter,
     storage_backend_setting,
@@ -102,7 +93,6 @@ from kardenwort_desk import (
     verify_language,
     synthesize_project_materials,
     aggregate_project_materials,
-    resolve_project_deck_path,
     safe_write_update_js,
     get_session_active_providers,
     register_failover_callback,
@@ -113,7 +103,6 @@ from kardenwort_desk import (
     is_provider_cooled_down,
     format_translated_html,
     format_update_rows_dict,
-    SessionLogger,
     find_wordfill_match,
     is_blended_wordfill_match_for_single_occurrence,
     reject_undetermined_language,
@@ -129,8 +118,6 @@ from kardenwort_desk import (
     SEC_TRANSLATION,
     SEC_TIMEOUTS,
     SEC_CLASSIFICATION,
-    persist_default_language,
-    persist_config_value,
     spawn_ahk,
 )
 
@@ -497,8 +484,17 @@ def _reword_has_lemmas(selection, rows, column):
 
 
 ERROR_STATUS_MATRIX = {
-    "TIMEOUT": 504,
+    # Core & process lifecycle errors
+    "UNHANDLED_EXCEPTION": 500,
     "INTERRUPTED": 409,
+    "TIMEOUT": 504,
+    "DESK_FAILED": 500,
+    "KARDENWORT_FAILED": 500,
+    "UNRAISABLE_EXCEPTION": 500,
+    "DEPENDENCY_MISSING": 500,
+    "INVALID_STATE": 500,
+    "CONFIGURATION_ERROR": 500,
+    # HTTP Server & API diagnostic error codes
     "INVALID_PAYLOAD": 400,
     "MISSING_FIELD": 400,
     "UNAUTHORIZED": 403,
@@ -507,11 +503,51 @@ ERROR_STATUS_MATRIX = {
     "METHOD_NOT_ALLOWED": 405,
     "ROW_STALE": 409,
     "ROW_BUSY": 409,
-    "LANGUAGE_MISMATCH": 422,
     "SERVER_ERROR": 500,
-    "DESK_FAILED": 500,
-    "CONFIGURATION_ERROR": 500,
-    "INVALID_STATE": 500,
+    "LANGUAGE_MISMATCH": 422,
+    # Anki export & import pipeline error codes
+    "ERR_ANKI_NOT_RUNNING": 503,
+    "ERR_ANKICONNECT_DISABLED": 503,
+    "ERR_DECK_NOT_FOUND": 404,
+    "ERR_NOTE_TYPE_MISMATCH": 422,
+    # Database diagnostics error codes
+    "MUTATION_NOT_ALLOWED": 403,
+    "QUERY_FAILED": 500,
+    "MIGRATION_FAILED": 500,
+    "AMBIGUOUS_OCCURRENCE": 409,
+    # Translation provider, network, and rate-limit error codes
+    "ERR_CONNECTION_FAILED": 502,
+    "ERR_DEEPL_AUTH": 502,
+    "ERR_DEEPL_QUOTA": 429,
+    "ERR_DEPENDENCY_MISSING": 503,
+    "ERR_DNS_FAILED": 502,
+    "ERR_GOOGLE_RATE_LIMIT": 429,
+    "ERR_HOST_UNREACHABLE": 502,
+    "ERR_NETWORK_ERROR": 502,
+    "ERR_NETWORK_UNREACHABLE": 503,
+    "ERR_PROVIDER_COOLDOWN": 503,
+    "ERR_QUOTA_EXCEEDED": 429,
+    "ERR_RATE_LIMIT": 429,
+    "ERR_TIMEOUT": 504,
+    "ERR_TOO_MANY_REQUESTS": 429,
+    "ERR_TRANSLATION_FAILED": 502,
+    # Enrichment & IntelliFiller pipeline error codes
+    "ERR_ENRICHMENT_FAILED": 502,
+    "ERR_INTELLIFILLER_CRASH": 502,
+    "ERR_INTELLIFILLER_FAILED": 502,
+    # Reprocess, retext, and source artifact error codes
+    "ERR_REPROCESS_FAILED": 500,
+    "ERR_RETEXT_FAILED": 500,
+    "ERR_SOURCE_FILE_MISSING": 404,
+    # Progressive completion and persistence error codes
+    "ERR_PROGRESSIVE_FINALIZATION_FAILED": 500,
+    "ERR_PROGRESSIVE_STARTUP_FAILED": 500,
+    "ERR_PROGRESSIVE_TASK_FAILED": 500,
+    "ERR_PROGRESSIVE_WORKER_FAILED": 500,
+    "ERR_SENTENCE_PERSISTENCE_FAILED": 500,
+    "ERR_SENTENCE_TRANSLATION_FAILED": 502,
+    "ERR_SESSION_DELETED": 404,
+    "ERR_TRANSLATION_PERSISTENCE_FAILED": 500,
 }
 
 _DRAFT_SESSIONS: Dict[str, dict] = {}
@@ -908,6 +944,7 @@ def _format_http_host(host: str) -> str:
 
 class SidecarService:
     def __init__(self, name: str, port: int, launch_cmd: List[str], cwd: Optional[Path] = None, health_path: str = "/health", host: str = "127.0.0.1"):
+        self._lock = threading.RLock()
         self.name = name
         self.host = host
         self.port = port
@@ -925,6 +962,72 @@ class SidecarService:
 
     def url(self) -> str:
         return f"http://{_format_http_host(self.host)}:{self.port}"
+
+    def record_health(self, is_healthy: bool, health_data: Optional[Dict[str, Any]], checked_at: float) -> None:
+        with self._lock:
+            self.is_healthy = is_healthy
+            self.health_data = copy.deepcopy(health_data) if isinstance(health_data, dict) else None
+            self.last_check = checked_at
+
+    def reset_failures(self) -> None:
+        with self._lock:
+            self.consecutive_failures = 0
+
+    def mark_started(self, proc: subprocess.Popen, started_at: float) -> None:
+        with self._lock:
+            self.process = proc
+            self.managed_by_supervisor = True
+            self.spawn_time = started_at
+            self.consecutive_failures = 0
+
+    def managed_process(self) -> Optional[subprocess.Popen]:
+        with self._lock:
+            return self.process if self.managed_by_supervisor else None
+
+    def reuse_if_healthy(self) -> bool:
+        with self._lock:
+            self.managed_by_supervisor = bool(
+                self.managed_by_supervisor and self.process is not None and self.process.poll() is None
+            )
+            return self.managed_by_supervisor
+
+    def increment_restart(self) -> None:
+        with self._lock:
+            self.restart_count += 1
+            self.consecutive_failures = 0
+
+    def record_failure_if_past_grace(self, now: float, grace_seconds: float = 20.0) -> int:
+        with self._lock:
+            if now - self.spawn_time < grace_seconds:
+                return 0
+            self.consecutive_failures += 1
+            return self.consecutive_failures
+
+    @staticmethod
+    def _extract_argos_status(health_data: Optional[Dict[str, Any]], is_healthy: bool) -> Optional[str]:
+        if isinstance(health_data, dict):
+            providers = health_data.get("providers")
+            if isinstance(providers, dict) and providers.get("argos"):
+                return providers.get("argos")
+        return "available" if is_healthy else None
+
+    def snapshot_status(self, *, include_details: bool = False) -> Dict[str, Any]:
+        with self._lock:
+            entry: Dict[str, Any] = {
+                "port": self.port,
+                "healthy": self.is_healthy,
+                "managed": self.managed_by_supervisor,
+            }
+            if include_details:
+                pid = self.process.pid if self.process and self.process.poll() is None else None
+                entry["pid"] = pid
+                entry["restart_count"] = self.restart_count
+                entry["last_check"] = self.last_check
+            if self.name == "translation":
+                argos_status = self._extract_argos_status(self.health_data, self.is_healthy)
+                if argos_status:
+                    entry["argos"] = argos_status
+            return entry
 
 
 class _SupervisorState(Enum):
@@ -1136,17 +1239,14 @@ class ProcessSupervisor:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status == 200:
                     try:
-                        service.health_data = json.loads(resp.read().decode('utf-8'))
+                        parsed = json.loads(resp.read().decode('utf-8'))
                     except Exception:
-                        service.health_data = {}
-                    service.is_healthy = True
-                    service.last_check = time.time()
+                        parsed = {}
+                    service.record_health(True, parsed if isinstance(parsed, dict) else {}, time.time())
                     return True
         except Exception:
             pass
-        service.is_healthy = False
-        service.health_data = None
-        service.last_check = time.time()
+        service.record_health(False, None, time.time())
         return False
 
     def _active_stop_event(self, stop_event: Optional[threading.Event]) -> threading.Event:
@@ -1212,16 +1312,15 @@ class ProcessSupervisor:
         generation: Optional[int],
         stop_event: threading.Event,
     ) -> bool:
-        if service.managed_by_supervisor and service.process is not None:
-            stop_owned_process(service.process)
+        proc = service.managed_process()
+        if proc is not None:
+            stop_owned_process(proc)
         if self._is_generation_cancelled(generation, stop_event):
             return False
         return self._launch_service(service, generation=generation, stop_event=stop_event)
 
     def _reuse_healthy_service(self, service):
-        service.managed_by_supervisor = bool(service.managed_by_supervisor and service.process is not None
-                                             and service.process.poll() is None)
-        owner = 'managed' if service.managed_by_supervisor else 'external'
+        owner = 'managed' if service.reuse_if_healthy() else 'external'
         logger.info(f"Sidecar '{service.name}' on port {service.port} is already running ({owner}).")
         return True
 
@@ -1257,10 +1356,7 @@ class ProcessSupervisor:
             cwd=str(service.cwd) if service.cwd else None,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=creationflags, close_fds=True, env=env)
-        service.process = proc
-        service.managed_by_supervisor = True
-        service.spawn_time = time.time()
-        service.consecutive_failures = 0
+        service.mark_started(proc, time.time())
         self.job.assign_process(proc)
         logger.info(f"Spawned sidecar '{service.name}' (PID: {proc.pid}) on port {service.port}")
 
@@ -1284,8 +1380,9 @@ class ProcessSupervisor:
         active_event = self._active_stop_event(stop_event)
         deadline = time.monotonic() + 15.0
         while not self._is_generation_cancelled(generation, active_event) and time.monotonic() < deadline:
-            if service.process.poll() is not None:
-                logger.warning(f"Sidecar '{service.name}' exited with code {service.process.returncode}.")
+            proc = service.managed_process()
+            if proc is not None and proc.poll() is not None:
+                logger.warning(f"Sidecar '{service.name}' exited with code {proc.returncode}.")
                 return False
             if self.probe_health(service, timeout=0.5):
                 return self._confirm_healthy_service(service, generation, active_event)
@@ -1385,24 +1482,23 @@ class ProcessSupervisor:
         stop_event: Optional[threading.Event] = None,
     ):
         if self.probe_health(svc, timeout=1.5):
-            svc.consecutive_failures = 0
+            svc.reset_failures()
             return
-        if not svc.managed_by_supervisor:
+        with svc._lock:
+            managed = svc.managed_by_supervisor
+            proc = svc.process
+        if not managed:
             return
-        if svc.process is None or svc.process.poll() is not None:
-            exit_code = getattr(svc.process, 'returncode', None)
+        if proc is None or proc.poll() is not None:
+            exit_code = getattr(proc, 'returncode', None)
             logger.warning(f"Managed sidecar '{svc.name}' process exited (exit code: {exit_code}). Restarting...")
-            svc.restart_count += 1
-            svc.consecutive_failures = 0
+            svc.increment_restart()
             self.spawn_service(svc, generation=generation, stop_event=stop_event)
             return
-        if time.time() - getattr(svc, 'spawn_time', 0.0) < 20.0:
-            return
-        svc.consecutive_failures = getattr(svc, 'consecutive_failures', 0) + 1
-        if svc.consecutive_failures >= 3:
-            logger.warning(f"Health probe failed {svc.consecutive_failures} consecutive times for managed sidecar '{svc.name}' on port {svc.port}. Restarting...")
-            svc.restart_count += 1
-            svc.consecutive_failures = 0
+        failures = svc.record_failure_if_past_grace(time.time(), 20.0)
+        if failures >= 3:
+            logger.warning(f"Health probe failed {failures} consecutive times for managed sidecar '{svc.name}' on port {svc.port}. Restarting...")
+            svc.increment_restart()
             self.spawn_service(svc, generation=generation, stop_event=stop_event)
 
     def _begin_stop(self) -> Tuple[bool, Optional[threading.Thread]]:
@@ -1432,8 +1528,7 @@ class ProcessSupervisor:
 
     def _stop_services(self):
         with self._lock:
-            processes = [svc.process for svc in self.services.values()
-                         if svc.managed_by_supervisor and svc.process is not None]
+            processes = [proc for svc in self.services.values() if (proc := svc.managed_process()) is not None]
         errors = run_cleanup([lambda process=process: stop_owned_process(process) for process in processes])
         if errors:
             raise BaseExceptionGroup('Managed sidecar disposal failed', errors)
@@ -1463,53 +1558,13 @@ class ProcessSupervisor:
         self.stop()
 
     def get_status_report(self) -> Dict[str, Any]:
-        report = {}
-        for name, svc in self.services.items():
-            pid = svc.process.pid if svc.process and svc.process.poll() is None else None
-            entry = {
-                "port": svc.port,
-                "healthy": svc.is_healthy,
-                "pid": pid,
-                "managed": svc.managed_by_supervisor,
-                "restart_count": svc.restart_count,
-                "last_check": svc.last_check
-            }
-            if name == "translation":
-                argos_status = None
-                if svc.health_data and isinstance(svc.health_data, dict):
-                    providers = svc.health_data.get("providers", {})
-                    if isinstance(providers, dict):
-                        argos_status = providers.get("argos")
-                if argos_status:
-                    entry["argos"] = argos_status
-                elif svc.is_healthy:
-                    entry["argos"] = "available"
-            report[name] = entry
-        return report
+        return {name: svc.snapshot_status(include_details=True) for name, svc in self.services.items()}
 
     def get_service_status(self) -> Dict[str, Any]:
         """
         Returns a structured dictionary of sidecar health and ports.
         """
-        status = {}
-        for name, svc in self.services.items():
-            entry = {
-                "port": svc.port,
-                "healthy": svc.is_healthy,
-                "managed": svc.managed_by_supervisor,
-            }
-            if name == "translation":
-                argos_status = None
-                if svc.health_data and isinstance(svc.health_data, dict):
-                    providers = svc.health_data.get("providers", {})
-                    if isinstance(providers, dict):
-                        argos_status = providers.get("argos")
-                if argos_status:
-                    entry["argos"] = argos_status
-                elif svc.is_healthy:
-                    entry["argos"] = "available"
-            status[name] = entry
-        return status
+        return {name: svc.snapshot_status(include_details=False) for name, svc in self.services.items()}
 
 
 @dataclass
@@ -2684,8 +2739,8 @@ class EnrichmentQueue:
         if is_sqlite and hasattr(storage_adapter, 'db'):
             try:
                 storage_adapter.db.update_worker_heartbeat(session_zid, heartbeat_at=datetime.now(timezone.utc).isoformat())
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Lemma worker heartbeat update failed for session %s: %s", session_zid, exc)
 
     def _translate_single_lemma_chunk(self, chunk: List[str], sess_lang: str, sess_target: str,
                                       active_prov: str, session_zid: str) -> Tuple[Any, Optional[str], Optional[Dict[str, Any]]]:
@@ -4014,6 +4069,278 @@ class SessionArbiter:
             raise StructuredError(ErrorCode.DESK_FAILED, 'Re-text committed; update delivery failed', details={'committed': True, 'retext_request_id': result.get('retext_request_id'), 'session_zid': result['session_zid'], 'fingerprint': result['fingerprint'], 'recovery_url': f"/session/status?zid={result['session_zid']}&committed=1"}) from exc
         return payload
 
+    @staticmethod
+    def _apply_cache_provenances_locked(sess: Dict[str, Any], row_provenances: Optional[Dict[Any, Any]], merge_provenances: bool) -> None:
+        if row_provenances is None:
+            return
+        if merge_provenances:
+            sess.setdefault("row_provenances", {}).update(row_provenances)
+        else:
+            sess["row_provenances"] = dict(row_provenances)
+
+    def _reload_sqlite_session_rows(self, adapter, session_zid: str):
+        try:
+            restored = adapter.restore_session(session_zid)
+        except StructuredError as exc:
+            if exc.error_code == ErrorCode.NOT_FOUND:
+                self.evict_session_cache(session_zid)
+            return None
+        headers, rows = reword.restored_manifest_rows(restored)
+        return list(headers), [list(r) for r in rows], canonical_sqlite_fingerprint(restored)
+
+    @staticmethod
+    def _reload_tsv_session_rows(adapter, session_zid: str, tsv_path, role_fields: Dict[str, str]):
+        if not tsv_path or not Path(tsv_path).is_file():
+            return None
+        with adapter.file_lock(tsv_path):
+            _, headers, rows = adapter.load_tsv_rows(tsv_path)
+        fp = _session_fingerprint(adapter, session_zid, rows, headers, role_fields)
+        return list(headers), [list(r) for r in rows], fp
+
+    def _reload_authoritative_session_rows(self, adapter, session_zid: str, tsv_path, role_fields: Dict[str, str]):
+        if getattr(adapter, 'backend_name', '') == 'sqlite':
+            return self._reload_sqlite_session_rows(adapter, session_zid)
+        return self._reload_tsv_session_rows(adapter, session_zid, tsv_path, role_fields)
+
+    def _store_session_cache_if_revision(
+        self, session_zid: str, base_rev: int, headers: List[str], data_rows: List[List[str]], fingerprint: str,
+        *, row_provenances: Optional[Dict[Any, Any]] = None, merge_provenances: bool = False,
+        extra_fields: Optional[Dict[str, Any]] = None,
+    ) -> Optional[int]:
+        with self._lock:
+            sess = self.sessions.get(session_zid)
+            if sess is None:
+                return None
+            cur_rev = self._session_revisions.get(session_zid, 0)
+            if cur_rev != base_rev:
+                return cur_rev
+            sess["data_rows"] = data_rows
+            sess["headers"] = headers
+            sess["fingerprint"] = fingerprint
+            self._apply_cache_provenances_locked(sess, row_provenances, merge_provenances)
+            if extra_fields:
+                sess.update(extra_fields)
+            self._bump_session_revision_locked(session_zid)
+            return None
+
+    def _publish_revision_guarded_cache(
+        self, adapter, session_zid: str, base_rev: int, headers: List[str], data_rows: List[List[str]],
+        fingerprint: str, role_fields: Dict[str, str], *, tsv_path=None,
+        row_provenances: Optional[Dict[Any, Any]] = None, merge_provenances: bool = False,
+        extra_fields: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[List[str], List[List[str]], str]:
+        expected_rev = base_rev
+        cur_headers, cur_rows, cur_fp = headers, data_rows, fingerprint
+        for _ in range(3):
+            raced_rev = self._store_session_cache_if_revision(
+                session_zid, expected_rev, cur_headers, cur_rows, cur_fp,
+                row_provenances=row_provenances, merge_provenances=merge_provenances, extra_fields=extra_fields,
+            )
+            if raced_rev is None:
+                return cur_headers, cur_rows, cur_fp
+            reloaded = self._reload_authoritative_session_rows(adapter, session_zid, tsv_path, role_fields)
+            if reloaded is None:
+                return cur_headers, cur_rows, cur_fp
+            cur_headers, cur_rows, cur_fp = reloaded
+            expected_rev = raced_rev
+        return cur_headers, cur_rows, cur_fp
+
+    @staticmethod
+    def _resolve_role_col(headers: List[str], role_fields: Dict[str, str], role_key: str, fallback_col: str) -> int:
+        mapped = role_fields.get(role_key)
+        if mapped and mapped in headers:
+            return headers.index(mapped)
+        return headers.index(fallback_col) if fallback_col in headers else -1
+
+    @staticmethod
+    def _ensure_header_column(headers: List[str], data_rows: List[List[str]], field_name: str) -> int:
+        if field_name not in headers:
+            headers.append(field_name)
+            for dr in data_rows:
+                dr.append("")
+        return headers.index(field_name)
+
+    @staticmethod
+    def _pad_row_to_col(row: List[str], col_idx: int) -> None:
+        while len(row) <= col_idx:
+            row.append("")
+
+    @classmethod
+    def _apply_enrichment_fields_to_row(cls, row: List[str], headers: List[str], data_rows: List[List[str]], enrich_dict: Dict[str, str]) -> bool:
+        row_modified = False
+        for field_name, val in enrich_dict.items():
+            if not val or field_name == "word_provenance":
+                continue
+            col_idx = cls._ensure_header_column(headers, data_rows, field_name)
+            cls._pad_row_to_col(row, col_idx)
+            if is_unfinished_translation(row[col_idx]):
+                row[col_idx] = str(val)
+                row_modified = True
+        return row_modified
+
+    @classmethod
+    def _apply_enrichment_to_disk_rows(
+        cls, disk_rows: List[List[str]], disk_headers: List[str], col_lemma: int, col_tok: int,
+        enriched_lemmas: Dict[str, Dict[str, str]],
+    ) -> Tuple[Dict[Any, Any], bool]:
+        allow_alias = progressive._row_token_aliases_safe(disk_rows, col_tok)
+        disk_provs: Dict[Any, Any] = {}
+        modified = False
+        for row_id, row in enumerate(disk_rows):
+            if len(row) <= col_lemma:
+                continue
+            enrich_dict = enriched_lemmas.get(row[col_lemma].strip())
+            if enrich_dict and cls._apply_enrichment_fields_to_row(row, disk_headers, disk_rows, enrich_dict):
+                modified = True
+                prov_val = enrich_dict.get("word_provenance", "live:intellifiller")
+                progressive._record_row_provenance(row, row_id, col_tok, prov_val, disk_provs, allow_token_alias=allow_alias)
+        return disk_provs, modified
+
+    def _merge_enrichment_tsv_locked(self, storage_adapter, sib_zid: str, sib_tsv, enriched_lemmas: Dict[str, Dict[str, str]], role_fields: Dict[str, str]):
+        with self._session_io_gate(sib_zid), storage_adapter.file_lock(sib_tsv):
+            comments, disk_headers, disk_rows = storage_adapter.load_tsv_rows(sib_tsv)
+            col_lemma = self._resolve_role_col(disk_headers, role_fields, 'lemma', 'WordSource')
+            if col_lemma == -1:
+                return disk_headers, disk_rows, {}, False
+            col_tok = disk_headers.index("TokenOrder") if "TokenOrder" in disk_headers else -1
+            disk_provs, modified = self._apply_enrichment_to_disk_rows(disk_rows, disk_headers, col_lemma, col_tok, enriched_lemmas)
+            if modified:
+                storage_adapter.save_tsv_rows_safely(sib_tsv, comments, disk_headers, disk_rows)
+            return disk_headers, disk_rows, disk_provs, modified
+
+    @classmethod
+    def _apply_translation_to_row(cls, row: List[str], col_lemma: int, col_word_dest: int, lemma_translations: Dict[str, str]) -> Optional[str]:
+        if len(row) <= col_lemma:
+            return None
+        lemma_val = row[col_lemma].strip()
+        trans_val = lemma_translations.get(lemma_val)
+        if not trans_val or is_unfinished_translation(trans_val):
+            return None
+        cls._pad_row_to_col(row, col_word_dest)
+        if not is_unfinished_translation(row[col_word_dest]):
+            return None
+        row[col_word_dest] = trans_val
+        return lemma_val
+
+    @classmethod
+    def _apply_translations_to_disk_rows(
+        cls, disk_rows: List[List[str]], col_lemma: int, col_dest: int,
+        lemma_translations: Dict[str, str], lemma_provenances: Optional[Dict[str, str]],
+    ) -> Tuple[Dict[Any, Any], bool]:
+        disk_provs: Dict[Any, Any] = {}
+        modified = False
+        for row_idx, row in enumerate(disk_rows):
+            lemma_val = cls._apply_translation_to_row(row, col_lemma, col_dest, lemma_translations)
+            if lemma_val is not None:
+                modified = True
+                prov = (lemma_provenances or {}).get(lemma_val)
+                if prov:
+                    disk_provs[row_idx] = prov
+                    disk_provs[str(row_idx)] = prov
+        return disk_provs, modified
+
+    def _merge_translations_tsv_locked(self, storage_adapter, sib_zid: str, sib_tsv, lemma_translations: Dict[str, str], lemma_provenances: Optional[Dict[str, str]], role_fields: Dict[str, str]):
+        with self._session_io_gate(sib_zid), storage_adapter.file_lock(sib_tsv):
+            comments, disk_headers, disk_rows = storage_adapter.load_tsv_rows(sib_tsv)
+            col_lemma = self._resolve_role_col(disk_headers, role_fields, 'lemma', 'WordSource')
+            col_dest = self._resolve_role_col(disk_headers, role_fields, 'word_translation', 'WordDestination')
+            if col_lemma == -1 or col_dest == -1:
+                return disk_headers, disk_rows, {}, False
+            disk_provs, modified = self._apply_translations_to_disk_rows(disk_rows, col_lemma, col_dest, lemma_translations, lemma_provenances)
+            if modified:
+                storage_adapter.save_tsv_rows_safely(sib_tsv, comments, disk_headers, disk_rows)
+            return disk_headers, disk_rows, disk_provs, modified
+
+    @classmethod
+    def _apply_retry_map_to_disk_rows(
+        cls, disk_rows: List[List[str]], target_indices: List[int], col_lemma: int, col_dest: int,
+        translated_map: Dict[str, str],
+    ) -> None:
+        if col_lemma == -1:
+            return
+        for row_idx in target_indices:
+            if not (0 <= row_idx < len(disk_rows)) or len(disk_rows[row_idx]) <= col_lemma:
+                continue
+            t_val = translated_map.get(disk_rows[row_idx][col_lemma].strip())
+            if t_val and str(t_val).strip():
+                cls._pad_row_to_col(disk_rows[row_idx], col_dest)
+                disk_rows[row_idx][col_dest] = t_val
+
+    def _merge_retry_tsv_locked(self, storage_adapter, session_zid: str, tsv_path, target_indices: List[int], translated_map: Dict[str, str], role_fields: Dict[str, str]):
+        with self._session_io_gate(session_zid), storage_adapter.file_lock(tsv_path):
+            comments, disk_headers, disk_rows = storage_adapter.load_tsv_rows(tsv_path)
+            col_lemma = self._resolve_role_col(disk_headers, role_fields, 'lemma', 'WordSource')
+            col_dest = self._resolve_role_col(disk_headers, role_fields, 'word_translation', 'WordDestination')
+            if col_dest == -1:
+                col_dest = self._ensure_header_column(disk_headers, disk_rows, role_fields.get('word_translation', 'WordDestination'))
+            self._apply_retry_map_to_disk_rows(disk_rows, target_indices, col_lemma, col_dest, translated_map)
+            storage_adapter.save_tsv_rows_safely(tsv_path, comments, disk_headers, disk_rows)
+            return comments, disk_headers, disk_rows
+
+    def _merge_reword_classification_tsv_locked(self, storage_adapter, session_zid: str, tsv_path, class_updates: List[Dict[str, Any]], role_fields: Dict[str, str]):
+        with self._session_io_gate(session_zid), storage_adapter.file_lock(tsv_path):
+            comments, disk_headers, disk_rows = storage_adapter.load_tsv_rows(tsv_path)
+            sent_field = role_fields.get('sentence_index', 'SentenceSourceIndex')
+            disk_keys = reword.row_keys(disk_rows, disk_headers, sent_field, lemma_field=role_fields.get('lemma'))
+            by_coord = {(str(k[0]), str(k[1])): idx for idx, k in enumerate(disk_keys)}
+            for upd in class_updates:
+                col_name = upd.get("field")
+                idx = by_coord.get((str(upd.get("sentence_index")), str(upd.get("token_order"))))
+                if idx is not None and col_name in disk_headers:
+                    col_idx = disk_headers.index(col_name)
+                    while len(disk_rows[idx]) <= col_idx:
+                        disk_rows[idx].append("")
+                    disk_rows[idx][col_idx] = upd["value"]
+            storage_adapter.save_tsv_rows_safely(tsv_path, comments, disk_headers, disk_rows)
+            return comments, disk_headers, disk_rows
+
+    @staticmethod
+    def _remap_surviving_selection(ordered_keys, selection):
+        selected_key_set = set(selection.keys)
+        surviving_rows = [idx for idx, key in enumerate(ordered_keys) if key in selected_key_set]
+        surviving_keys = {idx: key for idx, key in enumerate(ordered_keys) if key in selected_key_set}
+        return surviving_rows, surviving_keys
+
+    @staticmethod
+    def _sanitize_reconciled_row(key, row, orig_by_key, original_headers, output_headers, source_field):
+        orig_row = orig_by_key.get(key)
+        src_idx = original_headers.index(source_field) if (orig_row is not None and source_field in original_headers) else -1
+        return [
+            orig_row[src_idx] if (name == source_field and src_idx != -1 and len(orig_row) > src_idx)
+            else sanitize_bracketed_field(val)
+            for name, val in zip(output_headers, row)
+        ]
+
+    @classmethod
+    def _reconcile_sqlite_drifted_rows(
+        cls, original_rows, original_headers, output_rows, output_headers, orig_keys, out_keys, role_fields, selection,
+    ):
+        orig_by_key = dict(zip(orig_keys, original_rows))
+        out_by_key = dict(zip(out_keys, output_rows))
+        ordered_keys = [k for k in orig_keys if k in out_by_key] + [k for k in out_keys if k not in orig_by_key]
+        source_field = role_fields.get('sentence', 'SentenceSource')
+        reconciled_rows = [
+            cls._sanitize_reconciled_row(k, out_by_key[k], orig_by_key, original_headers, output_headers, source_field)
+            for k in ordered_keys
+        ]
+        surviving_rows, surviving_keys = cls._remap_surviving_selection(ordered_keys, selection)
+        return output_headers, reconciled_rows, surviving_rows, surviving_keys
+
+    @classmethod
+    def _reconcile_post_commit_reword_rows(cls, original_rows, original_headers, output_rows, output_headers, role_fields, selection, is_sqlite: bool):
+        sent_field = role_fields.get('sentence_index', 'SentenceSourceIndex')
+        lemma_field = role_fields.get('lemma')
+        orig_keys = reword.row_keys(original_rows, original_headers, sent_field, lemma_field=lemma_field)
+        out_keys = reword.row_keys(output_rows, output_headers, sent_field, lemma_field=lemma_field) if is_sqlite else orig_keys
+        if not is_sqlite or set(out_keys) == set(orig_keys):
+            output = checked_provider_rows(original_rows, original_headers, output_rows, output_headers, role_fields)
+            return output_headers, [output[key] for key in orig_keys], list(selection.rows), dict(zip(selection.rows, selection.keys))
+        if not out_keys:
+            return output_headers, [], [], {}
+        return cls._reconcile_sqlite_drifted_rows(
+            original_rows, original_headers, output_rows, output_headers, orig_keys, out_keys, role_fields, selection,
+        )
+
     def propagate_enrichment_to_siblings(
         self,
         enriched_lemmas: Dict[str, Dict[str, str]],
@@ -4042,6 +4369,7 @@ class SessionArbiter:
                 sess_lang = sess.get("language") or language
                 if sess_lang != language:
                     continue
+                base_rev = self._session_revisions.get(sib_zid, 0)
                 data_rows = [list(r) for r in sess.get("data_rows", [])]
                 headers = list(sess.get("headers", []))
                 role_fields = dict(sess.get("role_fields", {}))
@@ -4055,6 +4383,7 @@ class SessionArbiter:
                 continue
 
             col_token_order = headers.index("TokenOrder") if "TokenOrder" in headers else -1
+            allow_alias = progressive._row_token_aliases_safe(data_rows, col_token_order)
 
             stored_session = storage_adapter.db.get_session(sib_zid, include_deleted=True) if is_sqlite else None
             if is_sqlite and stored_session is not None and stored_session.get("deleted_at") is not None:
@@ -4100,33 +4429,28 @@ class SessionArbiter:
                                 sentence_index=keys[row_id][0], token_order=keys[row_id][1],
                                 target_lemma=lemma_val, field='word_provenance', value=prov_val,
                             ))
-                        sib_row_provs[row_id] = prov_val
-                        sib_row_provs[str(row_id)] = prov_val
-                        if col_token_order != -1 and len(row) > col_token_order and str(row[col_token_order]).strip():
-                            t_ord_str = str(row[col_token_order]).strip()
-                            sib_row_provs[t_ord_str] = prov_val
-                            if t_ord_str.isdigit():
-                                sib_row_provs[int(t_ord_str)] = prov_val
+                        progressive._record_row_provenance(
+                            row, row_id, col_token_order, prov_val, sib_row_provs, allow_token_alias=allow_alias,
+                        )
 
             if modified:
+                sib_tsv = None
                 if is_sqlite:
                     if updates:
                         storage_adapter.batch_update_words(session_zid=sib_zid, updates_list=updates, zid=sib_zid)
                 else:
                     sib_tsv = find_working_tsv(results_dir, sib_zid, sess_lang, storage_adapter=storage_adapter)
                     if sib_tsv:
-                        with storage_adapter.file_lock(sib_tsv):
-                            comments, _, _ = storage_adapter.load_tsv_rows(sib_tsv)
-                            storage_adapter.save_tsv_rows_safely(sib_tsv, comments, headers, data_rows)
+                        headers, data_rows, disk_provs, _ = self._merge_enrichment_tsv_locked(
+                            storage_adapter, sib_zid, sib_tsv, enriched_lemmas, role_fields,
+                        )
+                        sib_row_provs.update(disk_provs)
 
                 new_fp = _session_fingerprint(storage_adapter, sib_zid, data_rows, headers, role_fields)
-                with self._lock:
-                    if sib_zid in self.sessions:
-                        self.sessions[sib_zid]["data_rows"] = data_rows
-                        self.sessions[sib_zid]["headers"] = headers
-                        self.sessions[sib_zid]["fingerprint"] = new_fp
-                        self.sessions[sib_zid]["row_provenances"] = sib_row_provs
-                        self._bump_session_revision_locked(sib_zid)
+                headers, data_rows, new_fp = self._publish_revision_guarded_cache(
+                    storage_adapter, sib_zid, base_rev, headers, data_rows, new_fp, role_fields,
+                    tsv_path=sib_tsv, row_provenances=sib_row_provs,
+                )
 
                 structured_rows = format_update_rows_dict(data_rows, headers, role_fields, row_provenances=sib_row_provs)
                 self.emit_event(sib_zid, {
@@ -4220,20 +4544,68 @@ class SessionArbiter:
             return False
         return not queue._is_progressive_superseded(session_zid, generation)
 
-    def _cache_reword_session_state(
-        self, session_zid, data_rows, headers, new_fp, existing_row_provs,
-        progressive_automatic, queue, generation,
+    def _commit_reconciled_progressive_reword(
+        self, session_zid, reloaded, existing_row_provs, queue, generation, raced_rev,
     ) -> bool:
-        if not progressive_automatic:
-            with self._lock:
-                self._store_reword_session_locked(session_zid, data_rows, headers, new_fp, existing_row_provs)
-            return True
+        auth_headers, auth_rows, auth_fp = reloaded
         with queue._lock:
             if generation is not None and queue._progressive_generations.get(session_zid) != generation:
                 return False
             with self._lock:
-                self._store_reword_session_locked(session_zid, data_rows, headers, new_fp, existing_row_provs)
+                if self._session_revisions.get(session_zid, 0) == raced_rev:
+                    self._store_reword_session_locked(session_zid, auth_rows, auth_headers, auth_fp, existing_row_provs)
         return True
+
+    def _try_store_progressive_reword(
+        self, session_zid, data_rows, headers, new_fp, existing_row_provs, queue, generation, base_rev,
+    ) -> Tuple[Optional[bool], Optional[int]]:
+        with queue._lock:
+            if generation is not None and queue._progressive_generations.get(session_zid) != generation:
+                return False, None
+            with self._lock:
+                cur_rev = self._session_revisions.get(session_zid, 0)
+                if base_rev is None or cur_rev == base_rev:
+                    self._store_reword_session_locked(session_zid, data_rows, headers, new_fp, existing_row_provs)
+                    return True, None
+                return None, cur_rev
+
+    def _cache_progressive_reword_state(
+        self, session_zid, data_rows, headers, new_fp, existing_row_provs,
+        queue, generation, base_rev, storage_adapter, tsv_path, role_fields,
+    ) -> bool:
+        outcome, raced_rev = self._try_store_progressive_reword(
+            session_zid, data_rows, headers, new_fp, existing_row_provs, queue, generation, base_rev,
+        )
+        if outcome is not None:
+            return outcome
+        if storage_adapter is None:
+            return True
+        reloaded = self._reload_authoritative_session_rows(storage_adapter, session_zid, tsv_path, role_fields or {})
+        if reloaded is None:
+            return True
+        return self._commit_reconciled_progressive_reword(
+            session_zid, reloaded, existing_row_provs, queue, generation, raced_rev,
+        )
+
+    def _cache_reword_session_state(
+        self, session_zid, data_rows, headers, new_fp, existing_row_provs,
+        progressive_automatic, queue, generation,
+        *, base_rev=None, storage_adapter=None, tsv_path=None, role_fields=None,
+    ) -> bool:
+        if not progressive_automatic:
+            if base_rev is not None and storage_adapter is not None:
+                self._publish_revision_guarded_cache(
+                    storage_adapter, session_zid, base_rev, headers, data_rows, new_fp, role_fields or {},
+                    tsv_path=tsv_path, row_provenances=existing_row_provs,
+                )
+                return True
+            with self._lock:
+                self._store_reword_session_locked(session_zid, data_rows, headers, new_fp, existing_row_provs)
+            return True
+        return self._cache_progressive_reword_state(
+            session_zid, data_rows, headers, new_fp, existing_row_provs,
+            queue, generation, base_rev, storage_adapter, tsv_path, role_fields,
+        )
 
     def _store_reword_session_locked(self, session_zid, data_rows, headers, new_fp, existing_row_provs):
         if session_zid in self.sessions:
@@ -4296,6 +4668,7 @@ class SessionArbiter:
         # Preserve the active render's row order only for a complete row snapshot.
         # Status delivery may cache projected rows without its headers contract.
         with self._lock:
+            base_rev = self._session_revisions.get(session_zid, 0)
             cached_lang = self.sessions.get(session_zid, {}).get("language")
             if session_zid in self.sessions and self.sessions[session_zid].get("data_rows") and self.sessions[session_zid].get("headers"):
                 data_rows = [list(r) for r in self.sessions[session_zid]["data_rows"]]
@@ -4339,6 +4712,7 @@ class SessionArbiter:
                                                    row_provenances=existing_row_provs)}
         selected_row_indices = set(selection.rows)
         selected_keys = dict(zip(selection.rows, selection.keys))
+        affected_count = len(selection.rows)
         is_master_overview = sentence_idx is None or sentence_idx == 0
 
         if selected_row_indices and provider != 'none':
@@ -4376,14 +4750,14 @@ class SessionArbiter:
                         output_headers, output_rows = enrich_reword_tsv(
                             tsv_path, comments, headers, data_rows, role_fields, selection, source_text,
                             prompt_name, self.config, self.resolved_paths, run_headless_intellifiller, req_zid)
-                    output = checked_provider_rows(original_rows, original_headers,
-                                                   output_rows, output_headers, role_fields)
-                    keys = reword.row_keys(original_rows, original_headers,
-                        role_fields.get('sentence_index', 'SentenceSourceIndex'),
-                        lemma_field=role_fields.get('lemma'))
-                    headers, data_rows = output_headers, [output[key] for key in keys]
+                    headers, data_rows, surviving_rows, surviving_keys = self._reconcile_post_commit_reword_rows(
+                        original_rows, original_headers, output_rows, output_headers, role_fields, selection, is_sqlite,
+                    )
+                    selected_row_indices = set(surviving_rows)
+                    selected_keys = surviving_keys
+                    affected_count = len(surviving_rows)
                     if not progressive_automatic:
-                        for index in selection.rows:
+                        for index in surviving_rows:
                             row = data_rows[index]
                             lemma = row[col_lemma].strip()
                             item = {}
@@ -4456,11 +4830,12 @@ class SessionArbiter:
                             else:
                                 commit_reword_tsv(tsv_path, changes, role_fields)
                             _, output_headers, output_rows = storage_adapter.load_tsv_rows(tsv_path)
-                            output = checked_provider_rows(data_rows, headers, output_rows, output_headers, role_fields)
-                            keys = reword.row_keys(data_rows, headers,
-                                role_fields.get('sentence_index', 'SentenceSourceIndex'),
-                                lemma_field=role_fields.get('lemma'))
-                            headers, data_rows = output_headers, [output[key] for key in keys]
+                            headers, data_rows, surviving_rows, surviving_keys = self._reconcile_post_commit_reword_rows(
+                                data_rows, headers, output_rows, output_headers, role_fields, selection, is_sqlite,
+                            )
+                            selected_row_indices = set(surviving_rows)
+                            selected_keys = surviving_keys
+                            affected_count = len(surviving_rows)
 
                             if is_master_overview:
                                 self.propagate_translations_to_siblings(translated_map, exclude_session_zid=session_zid,
@@ -4503,8 +4878,9 @@ class SessionArbiter:
                                 if class_updates:
                                     storage_adapter.batch_update_words(session_zid=session_zid, updates_list=class_updates, zid=req_zid)
                             else:
-                                with storage_adapter.file_lock(tsv_path):
-                                    storage_adapter.save_tsv_rows_safely(tsv_path, comments, headers, data_rows)
+                                comments, headers, data_rows = self._merge_reword_classification_tsv_locked(
+                                    storage_adapter, session_zid, tsv_path, class_updates, role_fields,
+                                )
             except Exception as e_class:
                 logger.error(f"Failed to update classification fields during reword: {e_class}")
 
@@ -4532,8 +4908,16 @@ class SessionArbiter:
         if not self._cache_reword_session_state(
             session_zid, data_rows, headers, new_fp, existing_row_provs,
             progressive_automatic, eff_progressive_queue, progressive_generation,
+            base_rev=base_rev, storage_adapter=storage_adapter,
+            tsv_path=None if is_sqlite else tsv_path, role_fields=role_fields,
         ):
             return {"status": "superseded", "session_zid": session_zid}
+        with self._lock:
+            cached_reword = self.sessions.get(session_zid)
+            if cached_reword is not None:
+                data_rows = [list(r) for r in cached_reword.get("data_rows", data_rows)]
+                headers = list(cached_reword.get("headers", headers))
+                new_fp = cached_reword.get("fingerprint", new_fp)
 
         row_occurrences = reword_query_occurrences(storage_adapter, session_zid)
         with committed_delivery(session_zid, new_fp):
@@ -4577,7 +4961,7 @@ class SessionArbiter:
             "status": "success",
             "session_zid": session_zid,
             "trace_id": req_zid + ":reword",
-            "affected_count": len(selection.rows),
+            "affected_count": affected_count,
             "fingerprint": new_fp,
             "data_rows": data_rows,
             "rows": structured_rows,
@@ -4636,6 +5020,7 @@ class SessionArbiter:
                 sess_lang = sess.get("language") or language
                 if sess_lang != language:
                     continue
+                base_rev = self._session_revisions.get(sib_zid, 0)
                 data_rows = [list(r) for r in sess.get("data_rows", [])]
                 headers = list(sess.get("headers", []))
                 role_fields = dict(sess.get("role_fields", {}))
@@ -4689,23 +5074,23 @@ class SessionArbiter:
                                     ))
 
             if modified:
+                sib_tsv = None
                 if is_sqlite:
                     if updates:
                         storage_adapter.batch_update_words(session_zid=sib_zid, updates_list=updates, zid=sib_zid)
                 else:
                     sib_tsv = find_working_tsv(results_dir, sib_zid, sess_lang, storage_adapter=storage_adapter)
                     if sib_tsv:
-                        with storage_adapter.file_lock(sib_tsv):
-                            comments, _, _ = storage_adapter.load_tsv_rows(sib_tsv)
-                            storage_adapter.save_tsv_rows_safely(sib_tsv, comments, headers, data_rows)
+                        headers, data_rows, disk_provs, _ = self._merge_translations_tsv_locked(
+                            storage_adapter, sib_zid, sib_tsv, lemma_translations, lemma_provenances, role_fields,
+                        )
+                        row_provenances.update(disk_provs)
 
                 new_fp = _session_fingerprint(storage_adapter, sib_zid, data_rows, headers, role_fields)
-                with self._lock:
-                    if sib_zid in self.sessions:
-                        self.sessions[sib_zid]["data_rows"] = data_rows
-                        self.sessions[sib_zid]["fingerprint"] = new_fp
-                        self.sessions[sib_zid]['row_provenances'] = row_provenances
-                        self._bump_session_revision_locked(sib_zid)
+                headers, data_rows, new_fp = self._publish_revision_guarded_cache(
+                    storage_adapter, sib_zid, base_rev, headers, data_rows, new_fp, role_fields,
+                    tsv_path=sib_tsv, row_provenances=row_provenances,
+                )
 
                 sorted_rows = sort_session_data_rows(data_rows, headers, sess_lang, self.config, self.resolved_paths, role_fields=role_fields)
                 sentence_field = role_fields.get('sentence_index', 'SentenceSourceIndex')
@@ -4802,6 +5187,7 @@ class SessionArbiter:
 
         # If session is active in-memory, preserve its coherent headers/data_rows order; otherwise sort initial load
         with self._lock:
+            base_rev = self._session_revisions.get(session_zid, 0)
             warm_sess = self.sessions.get(session_zid)
             warm_headers = list(warm_sess["headers"]) if (warm_sess and warm_sess.get("headers")) else []
             warm_manifest_ok = (not is_sqlite) or ('TokenOrder' in warm_headers or 'token_order' in warm_headers)
@@ -4921,8 +5307,9 @@ class SessionArbiter:
                                 ))
 
             if not is_sqlite:
-                with storage_adapter.file_lock(tsv_path):
-                    storage_adapter.save_tsv_rows_safely(tsv_path, comments, headers, data_rows)
+                comments, headers, data_rows = self._merge_retry_tsv_locked(
+                    storage_adapter, session_zid, tsv_path, target_indices, translated_map, role_fields,
+                )
                 sib_provs = {lemma: fast_prov for lemma in translated_map} if fast_prov else None
                 self.propagate_translations_to_siblings(
                     translated_map, exclude_session_zid=session_zid, language=lang, lemma_provenances=sib_provs,
@@ -4986,16 +5373,13 @@ class SessionArbiter:
 
         retried_row_provenances = {}
         if fast_prov:
+            allow_alias = progressive._row_token_aliases_safe(data_rows, col_token_order)
             for row_idx in target_indices:
                 if 0 <= row_idx < len(data_rows):
-                    row = data_rows[row_idx]
-                    retried_row_provenances[row_idx] = fast_prov
-                    retried_row_provenances[str(row_idx)] = fast_prov
-                    if col_token_order != -1 and len(row) > col_token_order and str(row[col_token_order]).strip():
-                        t_ord_str = str(row[col_token_order]).strip()
-                        retried_row_provenances[t_ord_str] = fast_prov
-                        if t_ord_str.isdigit():
-                            retried_row_provenances[int(t_ord_str)] = fast_prov
+                    progressive._record_row_provenance(
+                        data_rows[row_idx], row_idx, col_token_order, fast_prov,
+                        retried_row_provenances, allow_token_alias=allow_alias,
+                    )
 
         effective_text_prov = retry_text_plan[2] if retry_text_plan else (f"live:{text_provider}" if (need_sentence_trans and translated_text_res) else None)
         refreshed_sentences = None
@@ -5011,26 +5395,23 @@ class SessionArbiter:
                 self.propagate_translations_to_siblings(
                     translated_map, exclude_session_zid=session_zid, language=lang, lemma_provenances=sib_provs,
                 )
-        with self._lock:
-            if session_zid in self.sessions:
-                sess_entry = self.sessions[session_zid]
-                sess_entry["data_rows"] = data_rows
-                sess_entry["headers"] = headers
-                sess_entry["role_fields"] = dict(role_fields)
-                sess_entry["fingerprint"] = new_fp
-                if retried_row_provenances:
-                    if "row_provenances" not in sess_entry:
-                        sess_entry["row_provenances"] = {}
-                    sess_entry["row_provenances"].update(retried_row_provenances)
-                if translated_text_res is not None:
-                    sess_entry["translated_text"] = translated_text_res
-                    sess_entry["translatedText"] = translated_text_res
-                if effective_text_prov:
-                    sess_entry["text_provenance"] = effective_text_prov
-                    sess_entry["textProvenance"] = effective_text_prov
-                if refreshed_sentences is not None:
-                    sess_entry["sentences"] = refreshed_sentences
-                self._bump_session_revision_locked(session_zid)
+        retry_extra_fields: Dict[str, Any] = {"role_fields": dict(role_fields)}
+        if translated_text_res is not None:
+            retry_extra_fields["translated_text"] = translated_text_res
+            retry_extra_fields["translatedText"] = translated_text_res
+        if effective_text_prov:
+            retry_extra_fields["text_provenance"] = effective_text_prov
+            retry_extra_fields["textProvenance"] = effective_text_prov
+        if refreshed_sentences is not None:
+            retry_extra_fields["sentences"] = refreshed_sentences
+
+        headers, data_rows, new_fp = self._publish_revision_guarded_cache(
+            storage_adapter, session_zid, base_rev, headers, data_rows, new_fp, role_fields,
+            tsv_path=None if is_sqlite else tsv_path,
+            row_provenances=retried_row_provenances or None,
+            merge_provenances=True,
+            extra_fields=retry_extra_fields,
+        )
 
         with self._lock:
             is_active_session = (session_zid in self.sessions)
@@ -5397,8 +5778,22 @@ def _sync_request_language(req_cfg, shared_cfg, lang_res):
 
 
 _URL_TOKEN_PARAM_RE = re.compile(
-    r'([?&#](?:token|api_token)=)([^&#\s"\']+)',
+    r'([?&#](?:token|api_token|api_key)=)([^&#\s"\']+)',
     re.IGNORECASE,
+)
+_BEARER_TOKEN_RE = re.compile(
+    r'\b(authorization\s*[:=]\s*)?(bearer\s+)([^\s"\',;]+)',
+    re.IGNORECASE,
+)
+_SECRET_KV_RE = re.compile(
+    r'''\b(x-api-token|x-api-key|api[-_]?key|api[-_]?token|password|secret)\b(["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)''',
+    re.IGNORECASE,
+)
+_WIN_PATH_RE = re.compile(
+    r'[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n]+\\)*[^\s"\'<>|:,;)]+'
+)
+_POSIX_PATH_RE = re.compile(
+    r'(?<![A-Za-z0-9_:])/(?:[A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+)*/)+[A-Za-z0-9._-]+'
 )
 
 
@@ -5406,6 +5801,32 @@ def _redact_url_tokens(text: str) -> str:
     if not text:
         return ""
     return _URL_TOKEN_PARAM_RE.sub(r'\1[REDACTED]', str(text))
+
+
+def _controller_error_secrets(server: Any) -> Tuple[str, ...]:
+    if server is None:
+        return ()
+    secrets: List[str] = []
+    api_key = str(getattr(server, 'api_key', '') or '').strip()
+    if api_key:
+        secrets.append(api_key)
+    cfg = getattr(server, 'config', None)
+    if cfg is not None and hasattr(cfg, 'sections'):
+        secrets.extend(_reword_secrets(cfg))
+    return tuple(secrets)
+
+
+def _redact_unhandled_error(text: str, secrets: Tuple[str, ...] = ()) -> str:
+    if not text:
+        return ""
+    redacted = _redact_url_tokens(str(text))
+    redacted = _BEARER_TOKEN_RE.sub(lambda m: f"{m.group(1) or ''}{m.group(2)}[REDACTED]", redacted)
+    redacted = _SECRET_KV_RE.sub(r'\1\2[REDACTED]', redacted)
+    redacted = _WIN_PATH_RE.sub('[PATH]', redacted)
+    redacted = _POSIX_PATH_RE.sub('[PATH]', redacted)
+    if secrets:
+        redacted = provider_diagnostics.redact_values(redacted, secrets)
+    return redacted
 
 
 def _is_expected_sse_disconnect(exc: BaseException) -> bool:
@@ -5666,8 +6087,20 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             return site in ('same-origin', 'none')
         return False
 
+    def _has_trusted_cross_site_goldendict_referer(self, referer, user_agent) -> bool:
+        if not isinstance(referer, str) or not referer.strip():
+            return False
+        if self._is_goldendict_article_origin(referer.strip()):
+            return True
+        ua_l = user_agent.lower() if isinstance(user_agent, str) else ''
+        return self._is_own_controller_origin(referer) and 'goldendict' in ua_l
+
     def _has_valid_goldendict_iframe_proof(self, referer) -> bool:
         if self._has_valid_goldendict_fetch_metadata():
+            if self._single_header('Sec-Fetch-Site') == 'cross-site':
+                return self._has_trusted_cross_site_goldendict_referer(
+                    referer, self._single_header('User-Agent')
+                )
             return True
         if any(self._single_header(h) is not None for h in ('Sec-Fetch-Mode', 'Sec-Fetch-Dest', 'Sec-Fetch-Site')):
             return False
@@ -5697,7 +6130,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if origin and not self._origin_allowed(origin):
             raise StructuredError(ErrorCode.UNAUTHORIZED, 'Article origin is not allowed')
         if self._requires_origin_token(origin) and self.command != 'OPTIONS':
-            self._authenticate_token(capture_preferences=False)
+            self._authenticate_token(require_configured=True, capture_preferences=False)
 
     def _is_credential_bearing_request(self) -> bool:
         raw_path = getattr(self, 'path', '') or ''
@@ -5833,6 +6266,26 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             data, content_type = result
             self._send_bytes(200, data, content_type)
 
+    def _send_state_conflict_json(self, current):
+        conflict_data = {"ok": False, "error_code": ErrorCode.ROW_STALE.value, "current": current}
+        payload = {
+            "status": "error",
+            "ok": False,
+            "error_code": ErrorCode.ROW_STALE.value,
+            "message": "State revision conflict",
+            "zid": generate_server_zid(self.server),
+            "current": current,
+            "data": conflict_data,
+        }
+        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        self._send_bytes(
+            409,
+            body,
+            'application/json; charset=utf-8',
+            credential_bearing=self._is_credential_bearing_request(),
+            allow_opaque_cors=False,
+        )
+
     def _state_request(self, path, method):
         body = self._read_json_body() if method == 'POST' else {}
         if method != 'GET':
@@ -5842,7 +6295,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 self.server.ui_cfg = resolve_ui_config(self.server.config)
             result = dispatch_state(self.server, path, method, body)
         except (PreferenceConflict, ClientViewConflict) as error:
-            self._send_json(409, dict(ok=False, error_code='ROW_STALE', current=error.current))
+            self._send_state_conflict_json(error.current)
             return
         except ValueError as error:
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(error)) from error
@@ -5971,12 +6424,12 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
         api_key = str(getattr(self.server, 'api_key', '') or '').strip()
         if not api_key:
-            if not allow_browser_nav:
+            if allow_browser_nav and self._is_valid_browser_document_navigation(method, host_val):
+                self._enter_admitted_preferences()
+                return ""
+            if not allow_browser_nav or allow_goldendict_iframe:
                 raise StructuredError(ErrorCode.TOKEN_NOT_CONFIGURED, "Controller authentication token is not configured")
-            if not self._is_valid_browser_document_navigation(method, host_val):
-                raise StructuredError(ErrorCode.UNAUTHORIZED, "Document request requires own-origin browser navigation")
-            self._enter_admitted_preferences()
-            return ""
+            raise StructuredError(ErrorCode.UNAUTHORIZED, "Document request requires own-origin browser navigation")
 
         provided_token = self._extract_provided_token(body_data=body_data, query_params=query_params)
         if provided_token:
@@ -6066,9 +6519,11 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(status_code, se.error_code, se.message, se.details)
         except Exception as e:
             self._drain_small_unread_body()
+            secrets = _controller_error_secrets(getattr(self, 'server', None))
             safe_path = _redact_url_tokens(getattr(self, 'path', ''))
-            safe_err = _redact_url_tokens(str(e))
-            logger.error(f"Unhandled Controller error on {method} {safe_path}: {safe_err}\n{_redact_url_tokens(traceback.format_exc())}")
+            safe_err = _redact_unhandled_error(str(e), secrets)
+            safe_tb = _redact_unhandled_error(traceback.format_exc(), secrets)
+            logger.error(f"Unhandled Controller error on {method} {safe_path}: {safe_err}\n{safe_tb}")
             self._send_error_json(500, ErrorCode.SERVER_ERROR, f"Internal server error: {safe_err}")
         finally:
             self._pref_stack = None
@@ -6266,7 +6721,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             db_status = {}
             try:
                 from kardenwort_db import KardenwortDB
-                db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+                db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
                 db_status = db.get_status()
             except Exception as e:
                 db_status = {"ok": False, "error": str(e)}
@@ -6303,7 +6758,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if path in ('/events', '/api/v1/events'):
             if method != 'GET':
                 raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            self._authenticate_token()
+            self._authenticate_token(require_configured=True)
             stream_id_raw = (qs.get('stream_id', [''])[0] or '').strip()
             if not stream_id_raw:
                 zid = qs.get('session', [''])[0] or qs.get('zid', [''])[0]
@@ -6328,7 +6783,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             if method != 'POST':
                 raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
             body = self._read_json_body()
-            self._authenticate_token(body)
+            self._authenticate_token(body, require_configured=True)
             if 'stream_id' not in body:
                 raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'stream_id' in payload")
             stream_id = _validate_sse_id(body.get('stream_id'), 'stream_id')
@@ -6561,7 +7016,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
             is_authed = True
             try:
-                self._authenticate_token(query_params=qs)
+                self._authenticate_token(query_params=qs, require_configured=True)
             except StructuredError:
                 is_authed = False
             res = self.server.arbiter.get_queue_status()
@@ -6574,10 +7029,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if worker_status_match:
             if method != 'GET':
                 raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            self._authenticate_token(query_params=qs)
+            self._authenticate_token(query_params=qs, require_configured=True)
             target_zid = worker_status_match.group(1)
             from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
             status_dict = db.get_worker_status(target_zid)
             self._send_json(200, status_dict)
             return
@@ -6585,7 +7040,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if path == '/session/status':
             if method != 'GET':
                 raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            self._authenticate_token()
+            self._authenticate_token(require_configured=True)
             zid = qs.get('zid', [''])[0]
             if not zid:
                 raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'zid' query parameter")
@@ -8106,15 +8561,16 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         # 6. Admin Project Tree REST API Endpoints
         if path == '/api/v1/admin/projects':
             from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
             if method == 'GET':
-                self._authenticate_token(query_params=qs)
+                self._authenticate_token(query_params=qs, require_configured=True)
+                db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
                 tree = db.get_project_tree()
                 self._send_json(200, {"ok": True, "projects": tree})
                 return
             elif method == 'POST':
                 body = self._read_json_body()
                 self._authenticate_token(body, require_configured=True)
+                db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
                 title = body.get('title')
                 if not title:
                     raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'title' in project payload")
@@ -8301,7 +8757,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 enrich_headings = bool(body.get('enrich_headings', False))
                 requested_session_zid = body.get('session_zid') or body.get('zid')
             else:
-                self._authenticate_token(query_params=qs)
+                self._authenticate_token(query_params=qs, require_configured=True)
                 project_id = qs.get('project_id', [None])[0] or qs.get('project', [None])[0]
                 lang = qs.get('language', [None])[0]
 
@@ -8401,7 +8857,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if path == '/api/v1/admin/sessions':
             if method != 'GET':
                 raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            self._authenticate_token(query_params=qs)
+            self._authenticate_token(query_params=qs, require_configured=True)
 
             query = qs.get('query', [None])[0] or qs.get('q', [None])[0]
             language = qs.get('language', [None])[0] or qs.get('lang', [None])[0]
@@ -8415,7 +8871,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             project_id = _parse_strict_int(project_id_raw, 'project_id', min_value=1, allow_str=True) if project_id_raw is not None and str(project_id_raw).strip() != '' else None
 
             from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
             sessions, total_count = db.search_sessions(
                 query=query,
                 language=language,
@@ -8488,9 +8944,9 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if session_tsv_match:
             if method != 'GET':
                 raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            self._authenticate_token(query_params=qs)
+            self._authenticate_token(query_params=qs, require_configured=True)
             target_zid = session_tsv_match.group(1)
-            adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths)
+            adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
             try:
                 restored = adapter.restore_session(target_zid)
             except (sqlite3.Error, QueryExecutionError) as db_err:
@@ -8515,7 +8971,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
             tsv_data = output.getvalue().encode('utf-8')
             from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
             sess = db.get_session(str(target_zid)) or {}
             slug = sess.get("slug") or restored.get("slug") or restored.get("session", {}).get("slug", "") or ""
             lang = sess.get("source_language") or sess.get("source_lang") or restored.get("language") or ""
@@ -8599,9 +9055,9 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if path == '/api/v1/admin/trash':
             if method != 'GET':
                 raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            self._authenticate_token(query_params=qs)
+            self._authenticate_token(query_params=qs, require_configured=True)
             from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
             del_sessions = db.get_deleted_sessions()
             del_projects = db.get_deleted_projects()
             self._send_json(200, {
@@ -8679,10 +9135,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if path == '/api/v1/admin/backup/dump.sql':
             if method != 'GET':
                 raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            self._authenticate_token(query_params=qs)
+            self._authenticate_token(query_params=qs, require_configured=True)
             req_zid = generate_server_zid(self.server)
             from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
             sql_dump = db.get_sql_dump(zid=req_zid).encode('utf-8')
 
             self._send_bytes(
@@ -8717,10 +9173,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if path == '/api/v1/admin/telemetry':
             if method != 'GET':
                 raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            self._authenticate_token(query_params=qs)
+            self._authenticate_token(query_params=qs, require_configured=True)
             req_zid = generate_server_zid(self.server)
             from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
             db_telemetry = db.get_telemetry(zid=req_zid)
 
             uptime = round(time.time() - getattr(self.server, 'start_time', time.time()), 2)

@@ -410,7 +410,6 @@ def owned_runtime(owner, isolation):
         patches.setattr(desk, 'load_config', lambda config_path=None: load_owned_config(config_path, owner))
         patches.setattr(kardenwort_controller, 'load_config', desk.load_config)
         patches.setattr(desk, 'persist_config_value', guarded_config_persistence)
-        patches.setattr(kardenwort_controller, 'persist_config_value', guarded_config_persistence)
         patches.setattr(kardenwort_db.KardenwortDB, 'get_connection', guarded_connection)
         with isolation.owned_network(patches):
             yield

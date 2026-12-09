@@ -254,26 +254,34 @@ def test_unconfigured_key_rejects_effectful_get_render_even_with_navigation_head
 def test_unconfigured_key_preserves_readonly_get_and_opaque_origin_health(
     tmp_path, running_controller, key_mode
 ):
-    """Read-only GET endpoints and Origin: null /api/v1/health must retain existing contracts without enabling mutation."""
+    """Unconfigured key keeps public health/config/queue readable while failing closed on Origin: null and sensitive GETs."""
     server_url, server, adapter = running_controller
     _seed_session(server, adapter, tmp_path)
     _set_unconfigured_key(server, key_mode)
 
-    # 1. Health without Origin and with Origin: null
-    for headers in ({}, {"Origin": "null"}):
-        status, resp = _http_json(f"{server_url}/api/v1/health", method="GET", headers=headers)
-        assert status == 200
-        assert resp["data"]["ok"] is True
+    # 1. Bare /api/v1/health stays 200; Origin: null fails closed with 403 TOKEN_NOT_CONFIGURED
+    status, resp = _http_json(f"{server_url}/api/v1/health", method="GET")
+    assert status == 200
+    assert resp["data"]["ok"] is True
 
-    # 2. Read-only GET routes
-    for path in (
-        "/api/v1/config",
-        "/api/v1/queue/status",
-        f"/session/status?zid={SESSION_ZID}",
-        "/api/v1/admin/projects",
-    ):
+    opaque_status, opaque_resp = _http_json(
+        f"{server_url}/api/v1/health", method="GET", headers={"Origin": "null"}
+    )
+    assert opaque_status == 403
+    assert opaque_resp.get("error_code") == "TOKEN_NOT_CONFIGURED"
+
+    # 2. Public read-only GET routes remain 200 (with active_progressive_sessions stripped on queue/status)
+    for path in ("/api/v1/config", "/api/v1/queue/status"):
         status, resp = _http_json(f"{server_url}{path}", method="GET")
-        assert status == 200, f"Read-only GET {path} ({key_mode}) failed with {status}: {resp}"
+        assert status == 200, f"Public GET {path} ({key_mode}) failed with {status}: {resp}"
+        if path == "/api/v1/queue/status":
+            assert "active_progressive_sessions" not in resp["data"]
+
+    # 2b. Sensitive session/admin GET routes fail closed with 403 TOKEN_NOT_CONFIGURED
+    for path in (f"/session/status?zid={SESSION_ZID}", "/api/v1/admin/projects"):
+        status, resp = _http_json(f"{server_url}{path}", method="GET")
+        assert status == 403, f"Sensitive GET {path} ({key_mode}) expected 403, got {status}: {resp}"
+        assert resp.get("error_code") == "TOKEN_NOT_CONFIGURED"
 
     # 3. Readiness does not unlock subsequent mutation
     mut_status, mut_resp = _http_json(

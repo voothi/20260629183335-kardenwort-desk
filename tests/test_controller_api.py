@@ -214,7 +214,6 @@ def test_set_language_endpoint(running_controller, monkeypatch, tmp_path):
 
     monkeypatch.setattr(kardenwort_desk, "spawn_ahk", lambda args, base_dir=None: spawn_calls.append((args, base_dir)))
     monkeypatch.setattr("kardenwort_controller.spawn_ahk", lambda args, base_dir=None: spawn_calls.append((args, base_dir)))
-    monkeypatch.setattr("kardenwort_controller.persist_default_language", lambda language, base_dir=None: True)
 
     req_body = {"language": "de"}
     req_data = json.dumps(req_body).encode("utf-8")

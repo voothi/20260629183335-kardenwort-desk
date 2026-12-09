@@ -7,7 +7,6 @@ from contextvars import ContextVar
 from functools import wraps
 import sqlite3
 from pathlib import Path
-from urllib.parse import urlparse
 
 from kardenwort_db import KardenwortDB
 from kardenwort_sqlite_preferences import PreferencesAdapter, read_snapshot
