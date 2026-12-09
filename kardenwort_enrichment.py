@@ -1,6 +1,7 @@
 """Structured IntelliFiller dispatch and complete-batch validation; no file protocol."""
 import logging
 import kardenwort_reword as reword
+from kardenwort_grammar import normalize_gender_code
 
 
 logger = logging.getLogger(__name__)
@@ -65,45 +66,45 @@ def _trailing_missing_rows(chunk_rows, items):
     return list(chunk_rows[len(returned_ids):])
 
 
-def _validated_chunk_patches(items, chunk_rows):
+def _validated_chunk_patches(items, chunk_rows, roles=None):
     originals = {reword.index_value(row['row_id']): row for row in chunk_rows}
     patches = {}
     for item in items:
         idx = reword.index_value(item['row_id'])
-        patches[idx] = checked_fields(item, originals[idx], set(item) - _METADATA_FIELDS)
+        patches[idx] = checked_fields(item, originals[idx], set(item) - _METADATA_FIELDS, roles=roles)
     return patches
 
 
-def _retry_truncated_rows(missing_rows, send_chunk):
+def _retry_truncated_rows(missing_rows, send_chunk, roles=None):
     if len(missing_rows) <= 1:
-        return _request_chunk_with_split(missing_rows, send_chunk)
+        return _request_chunk_with_split(missing_rows, send_chunk, roles=roles)
     mid = len(missing_rows) // 2
-    combined = _request_chunk_with_split(missing_rows[:mid], send_chunk)
-    combined.update(_request_chunk_with_split(missing_rows[mid:], send_chunk))
+    combined = _request_chunk_with_split(missing_rows[:mid], send_chunk, roles=roles)
+    combined.update(_request_chunk_with_split(missing_rows[mid:], send_chunk, roles=roles))
     return combined
 
 
-def _request_chunk_with_split(chunk_rows, send_chunk):
+def _request_chunk_with_split(chunk_rows, send_chunk, roles=None):
     items = send_chunk(chunk_rows)
     missing_rows = _trailing_missing_rows(chunk_rows, items)
-    patches = _validated_chunk_patches(items, chunk_rows)
+    patches = _validated_chunk_patches(items, chunk_rows, roles=roles)
     if missing_rows:
-        patches.update(_retry_truncated_rows(missing_rows, send_chunk))
+        patches.update(_retry_truncated_rows(missing_rows, send_chunk, roles=roles))
     return patches
 
 
-def execute_chunked_batch(rows, batch_size, send_chunk):
+def execute_chunked_batch(rows, batch_size, send_chunk, roles=None):
     """Execute structured enrichment in bounded chunks, splitting and retrying truncated tails."""
     if not rows:
         return {}
     size = max(1, int(batch_size))
     patches = {}
     for start in range(0, len(rows), size):
-        patches.update(_request_chunk_with_split(rows[start:start + size], send_chunk))
+        patches.update(_request_chunk_with_split(rows[start:start + size], send_chunk, roles=roles))
     return patches
 
 
-def request_batch(rows, prompt, language, config, query, zid=None, trace_id=None):
+def request_batch(rows, prompt, language, config, query, zid=None, trace_id=None, roles=None):
     url = config.get('services', 'intellifiller_server_url', fallback='').strip()
     if not url:
         raise EnrichmentFailure({'diagnostic_kind': 'configuration'})
@@ -116,28 +117,56 @@ def request_batch(rows, prompt, language, config, query, zid=None, trace_id=None
             raise EnrichmentFailure(response)
         return response.get('enriched_rows')
 
-    return execute_chunked_batch(rows, resolve_intellifiller_batch_size(config), _send_chunk)
+    return execute_chunked_batch(rows, resolve_intellifiller_batch_size(config), _send_chunk, roles=roles)
 
 
-def checked_fields(item, original, fields):
+def _norm_col(name):
+    return str(name or '').strip().lower().replace('_', '')
+
+
+def _role_translation_cols(roles):
+    base = {'worddestination'}
+    col = (roles or {}).get('word_translation')
+    return base | {_norm_col(col)} if col else base
+
+
+def _role_gender_cols(roles):
+    base = {'gender', 'wordsourcegender'}
+    col = (roles or {}).get('gender')
+    return base | {_norm_col(col)} if col else base
+
+
+def _role_identity_fields(roles):
+    base = {'TokenOrder', 'token_order', 'SentenceSourceIndex', 'sentence_index'}
+    col = (roles or {}).get('sentence_index')
+    return base | {col} if col else base
+
+
+def _assert_unchanged_identity(result, original, roles):
+    for name in _role_identity_fields(roles):
+        if name in result and result[name] != str(original.get(name, '')):
+            raise reword.InvalidRewordTarget('IntelliFiller changed occurrence identity')
+
+
+def checked_fields(item, original, fields, roles=None):
     if not fields:
         raise reword.InvalidRewordTarget('IntelliFiller returned no produced fields')
     if item.get('status') in ('error', 'failed'):
         raise reword.InvalidRewordTarget('IntelliFiller returned a failed row')
-    result = {name: checked_value(name, item[name]) for name in fields}
-    for name in ('TokenOrder', 'token_order', 'SentenceSourceIndex', 'sentence_index'):
-        if name in result and result[name] != str(original.get(name, '')):
-            raise reword.InvalidRewordTarget('IntelliFiller changed occurrence identity')
+    result = {name: checked_value(name, item[name], roles=roles) for name in fields}
+    _assert_unchanged_identity(result, original, roles)
     return result
 
 
-def checked_value(name, value):
-    if value is not None and not isinstance(value, str):
+def checked_value(name, value, roles=None):
+    if value is None:
+        value = ''
+    elif not isinstance(value, str):
         raise reword.InvalidRewordTarget('IntelliFiller field must be text or null')
-    value = '' if value is None else value
-    if name.lower().replace('_', '') == 'worddestination' and invalid_translation(value):
+    norm = _norm_col(name)
+    if norm in _role_translation_cols(roles) and invalid_translation(value):
         raise reword.InvalidRewordTarget('IntelliFiller returned an empty or failed translation')
-    if name in ('gender', 'WordSourceGender'):
+    if norm in _role_gender_cols(roles):
         return normalized_gender(value)
     return value
 
@@ -147,8 +176,7 @@ def invalid_translation(value):
 
 
 def normalized_gender(value):
-    value = value.strip().lower()
-    return value if value in ('m', 'f', 'n') else ''
+    return normalize_gender_code(value) or ''
 
 
 PROMPT_TARGET_ROLES = {
@@ -225,7 +253,7 @@ def eligible_selection(rows, headers, selection, roles, prompt='', reprocess=Fal
 
 def enrich_rows(rows, headers, selection, language, prompt, config, query, zid=None, trace_id=None, roles=None):
     batch = [dict(zip(headers, rows[index]), row_id=index) for index in selection.rows]
-    patches = request_batch(batch, prompt, language, config, query, zid, trace_id)
+    patches = request_batch(batch, prompt, language, config, query, zid, trace_id, roles=roles)
     changes = {key: patches[index] for index, key in zip(selection.rows, selection.keys)}
     sentence_field = (roles or {}).get('sentence_index', 'SentenceSourceIndex')
     lemma_field = (roles or {}).get('lemma')

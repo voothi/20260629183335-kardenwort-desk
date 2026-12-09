@@ -200,6 +200,18 @@
       "resolution": "Check query syntax and schema validity."
     },
     {
+      "code": "MIGRATION_FAILED",
+      "category": "runtime",
+      "description": "Applying a forward-only SQLite database schema migration failed.",
+      "resolution": "Inspect migration logs and database integrity diagnostics before retrying."
+    },
+    {
+      "code": "AMBIGUOUS_OCCURRENCE",
+      "category": "input",
+      "description": "An occurrence mutation matched multiple word records and requires explicit word_id or target_lemma disambiguation.",
+      "resolution": "Provide an explicit word_id or target_lemma alongside (sentence_index, token_order) coordinates."
+    },
+    {
       "code": "ERR_CONNECTION_FAILED",
       "category": "runtime",
       "description": "A network connection to an external translation provider could not be established.",

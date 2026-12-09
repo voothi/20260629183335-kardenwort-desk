@@ -235,6 +235,8 @@ def test_sqlite_restore_golden_parity(tmp_path):
                              "sentencedestinationcontextleft", "sentencedestinationcontextright",
                              "sentencedestination2contextleft", "sentencedestination2contextright"):
                 row.append("")  # Single sentence -> contexts are empty
+            elif h_lower == "wordsourcegender":
+                row.append(("m", "f", "n")[row_idx - 1])
             else:
                 row.append(f"val_{col_idx}_{row_idx}")
         data_rows.append(row)

@@ -17,10 +17,16 @@ import threading
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Dict, Any, List, Optional, Tuple, Union, Generator
+from typing import Dict, Any, List, Optional, Set, Tuple, Union, Generator
 from kardenwort_translation_validation import is_stored_translation_failure
+from kardenwort_grammar import normalize_gender_code
 
 logger = logging.getLogger("kardenwort.desk.db")
+_SQL_NON_CODE_RE = re.compile(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|--[^\n]*|/\*[\s\S]*?\*/")
+
+
+def _strip_sql_literals_and_comments(sql: str) -> str:
+    return _SQL_NON_CODE_RE.sub(" ", sql)
 
 
 def _wal_size(path: Path) -> int:
@@ -79,8 +85,8 @@ class DBLogger:
                 # Retain the last 50% of the log lines
                 with open(self.log_path, "w", encoding="utf-8") as f:
                     f.writelines(lines[len(lines) // 2:])
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.debug("DB log rotation failed for %s: %s", self.log_path, exc)
 
     def log(
         self,
@@ -104,8 +110,8 @@ class DBLogger:
                 self._rotate_if_needed()
                 with open(self.log_path, "a", encoding="utf-8") as f:
                     f.write(line)
-            except Exception:
-                pass
+            except OSError as exc:
+                logger.debug("DB log write failed for %s: %s", self.log_path, exc)
 
 
 # Global singleton instance of DBLogger
@@ -740,14 +746,16 @@ class KardenwortDB:
         if not clean_sql:
             return []
 
-        # Prevent semicolon-chained multiple statements
-        sql_without_trailing = clean_sql.rstrip(";\t\r\n ")
+        # Prevent semicolon-chained multiple statements (ignoring semicolons inside literals/comments)
+        code_only = _strip_sql_literals_and_comments(clean_sql)
+        sql_without_trailing = code_only.rstrip(";\t\r\n ")
         if ";" in sql_without_trailing:
             self.logger.log("WARN", f"Multiple SQL statements rejected in query_readonly: {sql}", zid=zid)
             raise QuerySecurityError("MUTATION_NOT_ALLOWED", "Chained multiple SQL statements are not permitted.")
 
         # Upfront rejection of non-read-only SQL statements
-        first_token = clean_sql.split(None, 1)[0].upper()
+        code_trimmed = code_only.strip() or clean_sql
+        first_token = code_trimmed.split(None, 1)[0].upper()
         disallowed_tokens = {
             "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE",
             "ATTACH", "DETACH", "REPLACE", "TRUNCATE", "VACUUM", "REINDEX",
@@ -1257,15 +1265,17 @@ class KardenwortDB:
     ) -> None:
         if not target_zids:
             return
-        tables = self._existing_tables(conn, ("client_view_state", "session_provider_state"))
+        tables = self._existing_tables(conn, ("client_view_state", "session_provider_state", "save_receipts"))
         params = [(z,) for z in target_zids]
         if "client_view_state" in tables:
             conn.executemany("DELETE FROM client_view_state WHERE session_zid = ?;", params)
         if "session_provider_state" in tables:
             conn.executemany("DELETE FROM session_provider_state WHERE session_zid = ?;", params)
+        if "save_receipts" in tables:
+            conn.executemany("DELETE FROM save_receipts WHERE session_zid = ?;", params)
 
     def _purge_orphan_runtime_state_in_conn(self, conn: KardenwortConnection) -> int:
-        tables = self._existing_tables(conn, ("client_view_state", "session_provider_state"))
+        tables = self._existing_tables(conn, ("client_view_state", "session_provider_state", "save_receipts"))
         removed = 0
         if "client_view_state" in tables:
             cur = conn.execute(
@@ -1277,6 +1287,12 @@ class KardenwortDB:
             cur = conn.execute(
                 "DELETE FROM session_provider_state WHERE NOT EXISTS ("
                 "SELECT 1 FROM sessions s WHERE s.zid = session_provider_state.session_zid AND s.deleted_at IS NULL);"
+            )
+            removed += cur.rowcount or 0
+        if "save_receipts" in tables:
+            cur = conn.execute(
+                "DELETE FROM save_receipts WHERE NOT EXISTS ("
+                "SELECT 1 FROM sessions s WHERE s.zid = save_receipts.session_zid AND s.deleted_at IS NULL);"
             )
             removed += cur.rowcount or 0
         return removed
@@ -2289,10 +2305,15 @@ class KardenwortDB:
 
     def delete_sentence(self, session_zid: str, sentence_index: int, zid: Optional[str] = None) -> bool:
         """
-        Deletes a specific sentence. Associated words are cascade deleted.
+        Deletes a specific sentence. Associated words and orphaned overview selections are removed.
         """
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
+            if "overview_selections" in self._existing_tables(conn, ("overview_selections",)):
+                cursor.execute(
+                    "DELETE FROM overview_selections WHERE session_zid = ? AND sentence_index = ?;",
+                    (session_zid, sentence_index),
+                )
             cursor.execute(
                 "DELETE FROM sentences WHERE session_zid = ? AND sentence_index = ?;",
                 (session_zid, sentence_index),
@@ -2304,6 +2325,33 @@ class KardenwortDB:
         dest = str(row_dict.get("sentence_destination") or "").strip()
         return bool(dest) and not is_stored_translation_failure(dest)
 
+    def _row_matches_lookup(self, row_dict: Dict[str, Any], seen: set, predicate) -> bool:
+        key = (row_dict.get("session_zid"), row_dict.get("sentence_index"))
+        if key in seen or not self._is_valid_lookup_sentence_row(row_dict):
+            return False
+        if predicate is not None and not predicate(row_dict):
+            return False
+        seen.add(key)
+        return True
+
+    def _collect_valid_lookup_rows(
+        self,
+        cursor,
+        limit: int,
+        predicate=None,
+        seen_keys: Optional[set] = None,
+    ) -> List[Dict[str, Any]]:
+        matched: List[Dict[str, Any]] = []
+        seen = seen_keys if seen_keys is not None else set()
+        for r in cursor:
+            row_dict = dict(r)
+            if not self._row_matches_lookup(row_dict, seen, predicate):
+                continue
+            matched.append(row_dict)
+            if len(matched) >= limit:
+                break
+        return matched
+
     def find_sentence_by_strategy(
         self,
         sentence_text: str,
@@ -2314,13 +2362,14 @@ class KardenwortDB:
         exclude_zid: Optional[str] = None,
         limit: int = 10,
         zid: Optional[str] = None,
+        max_scan: int = 5000,
     ) -> List[Dict[str, Any]]:
         """
         Searches sentences table according to the chosen strategy:
         - 'none': Returns empty list.
-        - 'checksum': Exact match on sentence_source. If allow_fallback=True and no match found, falls back to normalized.
-        - 'normalized': Normalized text matching (ignoring markdown headings, whitespace variances, quote punctuation differences).
-        - 'contextual': Substring / window search matching sentence within broader text context.
+        - 'checksum': Exact indexed match on sentence_source. Falls back to normalized if allow_fallback=True.
+        - 'normalized': Indexed exact fast-path followed by bounded normalized scan.
+        - 'contextual': Bounded substring/window search matching sentence within broader text context.
         """
         if not sentence_text or not sentence_text.strip():
             return []
@@ -2361,21 +2410,17 @@ class KardenwortDB:
             base_sql += " AND s.zid != ?"
             params.append(exclude_zid)
 
+        eff_limit = max(1, int(limit))
+        scan_cap = max(eff_limit * 50, max(1, int(max_scan)))
+        exact_cap = max(eff_limit * 5, 50)
+
         if strat == "checksum":
-            chk_sql = base_sql + " AND snt.sentence_source = ? ORDER BY s.created_at DESC;"
-            chk_params = list(params) + [sentence_text]
+            chk_sql = base_sql + " AND snt.sentence_source = ? ORDER BY s.created_at DESC LIMIT ?;"
+            chk_params = list(params) + [sentence_text, exact_cap]
             with self.get_connection(read_only=True, zid=zid) as conn:
                 cursor = conn.cursor()
                 cursor.execute(chk_sql, chk_params)
-                rows = cursor.fetchall()
-
-            results: List[Dict[str, Any]] = []
-            for r in rows:
-                row_dict = dict(r)
-                if self._is_valid_lookup_sentence_row(row_dict):
-                    results.append(row_dict)
-                    if len(results) >= limit:
-                        break
+                results = self._collect_valid_lookup_rows(cursor, eff_limit)
 
             if results:
                 return results
@@ -2384,43 +2429,38 @@ class KardenwortDB:
             strat = "normalized"
 
         if strat == "normalized":
-            norm_sql = base_sql + " ORDER BY s.created_at DESC;"
+            seen: set = set()
+            matched: List[Dict[str, Any]] = []
+            exact_sql = base_sql + " AND snt.sentence_source = ? ORDER BY s.created_at DESC LIMIT ?;"
             with self.get_connection(read_only=True, zid=zid) as conn:
                 cursor = conn.cursor()
-                cursor.execute(norm_sql, params)
-                rows = cursor.fetchall()
-
-            matched: List[Dict[str, Any]] = []
-            for r in rows:
-                row_dict = dict(r)
-                if (
-                    self._is_valid_lookup_sentence_row(row_dict)
-                    and _normalize_sentence_text(row_dict.get("sentence_source", "")) == norm_query
-                ):
-                    matched.append(row_dict)
-                    if len(matched) >= limit:
-                        break
+                cursor.execute(exact_sql, list(params) + [sentence_text, exact_cap])
+                matched.extend(self._collect_valid_lookup_rows(cursor, eff_limit, seen_keys=seen))
+                if len(matched) < eff_limit:
+                    norm_sql = base_sql + " ORDER BY s.created_at DESC LIMIT ?;"
+                    cursor.execute(norm_sql, list(params) + [scan_cap])
+                    matched.extend(
+                        self._collect_valid_lookup_rows(
+                            cursor,
+                            eff_limit - len(matched),
+                            predicate=lambda rd: _normalize_sentence_text(rd.get("sentence_source", "")) == norm_query,
+                            seen_keys=seen,
+                        )
+                    )
             return matched
 
         if strat == "contextual":
-            ctx_sql = base_sql + " ORDER BY s.created_at DESC;"
+            ctx_sql = base_sql + " ORDER BY s.created_at DESC LIMIT ?;"
+            norm_lower = norm_query.lower()
+
+            def _ctx_match(rd: Dict[str, Any]) -> bool:
+                row_norm_lower = _normalize_sentence_text(rd.get("sentence_source", "")).lower()
+                return norm_lower == row_norm_lower or norm_lower in row_norm_lower or row_norm_lower in norm_lower
+
             with self.get_connection(read_only=True, zid=zid) as conn:
                 cursor = conn.cursor()
-                cursor.execute(ctx_sql, params)
-                rows = cursor.fetchall()
-
-            matched: List[Dict[str, Any]] = []
-            norm_lower = norm_query.lower()
-            for r in rows:
-                row_dict = dict(r)
-                if not self._is_valid_lookup_sentence_row(row_dict):
-                    continue
-                row_norm_lower = _normalize_sentence_text(row_dict.get("sentence_source", "")).lower()
-                if norm_lower == row_norm_lower or norm_lower in row_norm_lower or row_norm_lower in norm_lower:
-                    matched.append(row_dict)
-                    if len(matched) >= limit:
-                        break
-            return matched
+                cursor.execute(ctx_sql, list(params) + [scan_cap])
+                return self._collect_valid_lookup_rows(cursor, eff_limit, predicate=_ctx_match)
 
         return []
 
@@ -2445,8 +2485,8 @@ class KardenwortDB:
                 if isinstance(parsed, dict):
                     parsed = sanitize_extra_fields(parsed)
                     return json.dumps(parsed, ensure_ascii=False)
-            except Exception:
-                pass
+            except (ValueError, TypeError) as exc:
+                self.logger.log("WARN", f"Failed parsing extra_fields JSON string during serialization: {exc}")
         return str(extra_fields)
 
     def _deserialize_extra_fields(self, record: Dict[str, Any]) -> Dict[str, Any]:
@@ -2492,7 +2532,7 @@ class KardenwortDB:
                         w.get("inflected_form"),
                         w["lemma"],
                         w.get("pos"),
-                        w.get("gender"),
+                        self._cast_gender(w.get("gender")),
                         w.get("morphology"),
                         w.get("ipa"),
                         w.get("word_destination"),
@@ -2724,8 +2764,7 @@ class KardenwortDB:
                 if k == "extra_fields":
                     valid_updates[k] = self._serialize_extra_fields(v)
                 elif k == "gender":
-                    g_clean = str(v).strip().lower() if v is not None else ""
-                    valid_updates[k] = g_clean if g_clean in ("m", "f", "n") else None
+                    valid_updates[k] = self._cast_gender(v)
                 else:
                     valid_updates[k] = v
 
@@ -2901,8 +2940,7 @@ class KardenwortDB:
 
     @staticmethod
     def _cast_gender(f_v: Any) -> Optional[str]:
-        g_clean = "" if f_v is None else str(f_v).strip().lower()
-        return g_clean if g_clean in ("m", "f", "n") else None
+        return normalize_gender_code(f_v)
 
     @classmethod
     def _cast_direct_batch_field(cls, col_name: str, f_v: Any, serialize_fn) -> Any:
@@ -3194,7 +3232,7 @@ class KardenwortDB:
                         w.get("inflected_form"),
                         w["lemma"],
                         w.get("pos"),
-                        w.get("gender"),
+                        self._cast_gender(w.get("gender")),
                         w.get("morphology"),
                         w.get("ipa"),
                         w.get("word_destination"),
@@ -3211,6 +3249,18 @@ class KardenwortDB:
                     for w in words
                 ]
                 conn.executemany(word_sql, word_records)
+
+            # 5. Prune orphaned overview_selections when session words/sentences are rewritten
+            if (words or sentences) and "overview_selections" in self._existing_tables(conn, ("overview_selections",)):
+                conn.execute(
+                    "DELETE FROM overview_selections "
+                    "WHERE session_zid = ? AND NOT EXISTS ("
+                    "SELECT 1 FROM words w "
+                    "WHERE w.session_zid = overview_selections.session_zid "
+                    "AND w.sentence_index = overview_selections.sentence_index "
+                    "AND w.token_order = overview_selections.token_order);",
+                    (session_zid,),
+                )
 
         return session_zid
 

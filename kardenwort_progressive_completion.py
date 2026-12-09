@@ -55,7 +55,6 @@ def current_value(row, index):
 
 
 from kardenwort_translation_validation import (
-    is_stored_rate_limit_failure as _is_rate_limit_failure,
     is_stored_translation_failure as _default_failure,
     is_unfinished_translation as _is_unfinished_cell,
 )

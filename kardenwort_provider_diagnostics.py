@@ -42,7 +42,7 @@ def safe_message(value, fallback, secrets=(), sources=()):
 def safe_trace(value, fallback='', secrets=(), sources=()):
     if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,96}', value):
         return fallback
-    if redact_values(value, tuple(secrets) + tuple(sources)) != value:
+    if redact_sources(redact_values(value, secrets), sources) != value:
         return fallback
     return value
 

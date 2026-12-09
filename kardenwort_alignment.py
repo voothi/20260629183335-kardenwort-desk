@@ -42,7 +42,6 @@ def normalize_sentence_result(raw, single_unit=False):
 
 
 from kardenwort_translation_validation import (
-    is_stored_rate_limit_failure as _is_rate_limit_failure,
     is_stored_translation_failure as _is_stored_translation_failure,
 )
 
@@ -145,7 +144,7 @@ def column_index(headers, name):
 
 def row_sentence_index(row, column, main):
     if column is None:
-        return next(iter(main))
+        return next(iter(main), None)
     if column >= len(row):
         return None
     value = str(row[column]).strip()

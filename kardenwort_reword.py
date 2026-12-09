@@ -275,15 +275,26 @@ def _check_visual_sentences(keys, indices, visuals, constraints):
             )
 
 
+def _manifest_lemmas(rows, headers, lemma_field=None):
+    lemma_col = _lemma_column(headers, lemma_field)
+    if lemma_col < 0:
+        return None
+    return tuple(
+        str(row[lemma_col]).strip().lower() if len(row) > lemma_col and row[lemma_col] is not None else ''
+        for row in rows
+    )
+
+
 def resolve_selection(rows, headers, targets=None, selected_rows=None, token_orders=None,
                       visual_indices=None, visual_manifest=None, all_rows=False,
                       sentence_field='SentenceSourceIndex', lemma_field=None):
     targets = descriptors(targets)
     keys = row_keys(rows, headers, sentence_field, lemma_field=lemma_field)
+    row_lemmas = _manifest_lemmas(rows, headers, lemma_field=lemma_field)
     selected = token_indices(keys, token_orders, list_indices(selected_rows, len(rows)))
     visuals = request_visuals(targets, visual_indices)
     visual_sentences = _visual_sentence_constraints(targets)
-    requested = occurrence_indices(targets, keys)
+    requested = occurrence_indices(targets, keys, row_lemmas=row_lemmas)
     requested, visual_keys = resolve_visual_selection(
         keys, requested, selected, visuals, visual_manifest, visual_sentences=visual_sentences
     )
@@ -312,33 +323,43 @@ def _target_occurrence_key(item):
     return (sentence_idx, token_order, target_lemma) if target_lemma else (sentence_idx, token_order)
 
 
-def occurrence_indices(targets, keys):
+def occurrence_indices(targets, keys, row_lemmas=None):
     if not targets or descriptor_kind(targets[0]) == 'visual':
         return None
     wanted = [_target_occurrence_key(item) for item in targets]
-    return lookup_occurrences(wanted, keys)
+    return lookup_occurrences(wanted, keys, row_lemmas=row_lemmas)
 
 
-def _lookup_fallback_index(item, matches, keys):
-    if len(item) == 3 and len(matches) == 1 and len(keys[matches[0]]) == 2:
+def _is_unique_pair_fallback(item, matches, keys):
+    return len(item) == 3 and len(matches) == 1 and len(keys[matches[0]]) == 2
+
+
+def _fallback_lemma_matches(item, idx, row_lemmas):
+    if row_lemmas is None or idx >= len(row_lemmas) or not row_lemmas[idx]:
+        return True
+    return row_lemmas[idx] == item[2]
+
+
+def _lookup_fallback_index(item, matches, keys, row_lemmas=None):
+    if _is_unique_pair_fallback(item, matches, keys) and _fallback_lemma_matches(item, matches[0], row_lemmas):
         return matches[0]
     if len(item) == 2 and len(matches) > 1:
         raise InvalidRewordTarget('Ambiguous shared occurrence target requires target_lemma or explicit row selection')
     raise InvalidRewordTarget('Requested occurrence absent from the session manifest')
 
 
-def _resolve_lookup_key(item, exact, by_pair, keys):
+def _resolve_lookup_key(item, exact, by_pair, keys, row_lemmas=None):
     if item in exact:
         return exact[item]
-    return _lookup_fallback_index(item, by_pair.get((item[0], item[1]), ()), keys)
+    return _lookup_fallback_index(item, by_pair.get((item[0], item[1]), ()), keys, row_lemmas=row_lemmas)
 
 
-def lookup_occurrences(wanted, keys):
+def lookup_occurrences(wanted, keys, row_lemmas=None):
     exact = {key: index for index, key in enumerate(keys)}
     by_pair = {}
     for index, key in enumerate(keys):
         by_pair.setdefault((key[0], key[1]), []).append(index)
-    return tuple(dict.fromkeys(_resolve_lookup_key(item, exact, by_pair, keys) for item in wanted))
+    return tuple(dict.fromkeys(_resolve_lookup_key(item, exact, by_pair, keys, row_lemmas=row_lemmas) for item in wanted))
 
 
 def agree(first, second):
@@ -575,7 +596,7 @@ def project_rows(rows, headers, fields, occurrences, sentence_field='SentenceSou
         projection = _row_occurrence_projection(occurrences, key)
         values.update({fields[field]: value for field, value in projection.items()
                        if value})
-        result.append([values[name] for name in headers])
+        result.append([values.get(name, '') for name in headers])
     return result
 
 
@@ -587,12 +608,12 @@ def manifest_occurrence_targets(manifest_rows, manifest_headers, selected_rows,
     return tuple(_key_descriptor(keys[index]) for index in indices)
 
 
-def export_explicit_targets(keys, targets=None, visual_indices=None, visual_manifest=None):
+def export_explicit_targets(keys, targets=None, visual_indices=None, visual_manifest=None, row_lemmas=None):
     """Resolve explicit occurrence or visual target descriptors against restored session keys."""
     target_list = descriptors(targets)
     visuals = request_visuals(target_list, visual_indices)
     visual_sentences = _visual_sentence_constraints(target_list)
-    requested = occurrence_indices(target_list, keys)
+    requested = occurrence_indices(target_list, keys, row_lemmas=row_lemmas)
     if visuals:
         requested, _ = resolve_visual_selection(
             keys, requested, None, visuals, visual_manifest, visual_sentences=visual_sentences
@@ -601,14 +622,14 @@ def export_explicit_targets(keys, targets=None, visual_indices=None, visual_mani
 
 
 def export_manifest_indices(keys, selected_rows, rendered_manifest, sentence_field,
-                            allow_unmapped_indices, lemma_field=None):
+                            allow_unmapped_indices, lemma_field=None, row_lemmas=None):
     """Resolve visual selected_rows via an authoritative rendered manifest or unmapped check."""
     if rendered_manifest is not None:
         m_headers, m_rows = rendered_manifest
         m_targets = manifest_occurrence_targets(
             m_rows, m_headers, selected_rows, sentence_field, lemma_field=lemma_field
         )
-        return occurrence_indices(list(m_targets), keys)
+        return occurrence_indices(list(m_targets), keys, row_lemmas=row_lemmas)
     indices = list_indices(selected_rows, len(keys))
     if indices and not allow_unmapped_indices:
         raise InvalidRewordTarget(
@@ -643,7 +664,8 @@ def resolve_export_selection(rows, headers, targets=None, selected_rows=None, to
     zero selections. Pass ``None`` for implicit persisted selection mode.
     """
     keys = row_keys(rows, headers, sentence_field, lemma_field=lemma_field)
-    requested = export_explicit_targets(keys, targets, visual_indices, visual_manifest)
+    row_lemmas = _manifest_lemmas(rows, headers, lemma_field=lemma_field)
+    requested = export_explicit_targets(keys, targets, visual_indices, visual_manifest, row_lemmas=row_lemmas)
     if requested is not None:
         return requested
     if targets is not None or visual_indices is not None:
@@ -651,7 +673,7 @@ def resolve_export_selection(rows, headers, targets=None, selected_rows=None, to
     if selected_rows is not None:
         return export_manifest_indices(
             keys, selected_rows, rendered_manifest, sentence_field, allow_unmapped_indices,
-            lemma_field=lemma_field,
+            lemma_field=lemma_field, row_lemmas=row_lemmas,
         )
     if token_orders is not None:
         return export_token_indices(keys, token_orders)

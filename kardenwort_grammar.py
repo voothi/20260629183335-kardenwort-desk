@@ -214,7 +214,7 @@ def _allows_german_article(clean_lemma: str, pos: Optional[str]) -> bool:
         return False
     if pos:
         return _pos_is_nominal(str(pos))
-    return not clean_lemma[0].islower() and lower_lemma not in GERMAN_PRONOUNS
+    return clean_lemma[0].isupper() and lower_lemma not in GERMAN_PRONOUNS
 
 
 def format_lemma_article_tooltip(

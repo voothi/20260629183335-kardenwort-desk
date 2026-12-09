@@ -91,15 +91,27 @@ def sentence_states(sentences):
             for record in sentences]
 
 
+def _unresolved_buckets(states):
+    buckets = {}
+    for state in ('failed', 'missing', 'unknown'):
+        indices = [index for index, actual in states if actual == state]
+        if indices:
+            buckets[state] = indices
+    return buckets
+
+
 def text_work(sentences):
     states = sentence_states(sentences)
     if not states:
         return dict(state='unknown', sentence_indices=[])
-    for state in ('failed', 'missing', 'unknown'):
-        indices = [index for index, actual in states if actual == state]
-        if indices:
-            return dict(state=state, sentence_indices=indices)
-    return dict(state='complete', sentence_indices=[])
+    buckets = _unresolved_buckets(states)
+    if not buckets:
+        return dict(state='complete', sentence_indices=[])
+    primary = next(iter(buckets))
+    if len(buckets) == 1:
+        return dict(state=primary, sentence_indices=buckets[primary])
+    indices = sorted(index for group in buckets.values() for index in group)
+    return dict(state=primary, sentence_indices=indices, buckets=buckets)
 
 
 def stored_work(restored, roles):
