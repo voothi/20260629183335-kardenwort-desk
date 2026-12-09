@@ -3572,8 +3572,11 @@ def _normalize_selection_pos(pos: Any) -> str:
     return str(pos).strip().lower() if pos is not None else ""
 
 
-def _occurrence_selection_key(sentence_index: int, token_order: int) -> str:
-    return f"{int(sentence_index)}:{int(token_order)}"
+def _occurrence_selection_key(sentence_index: int, token_order: int, target_lemma: Optional[str] = None) -> str:
+    base = f"{int(sentence_index)}:{int(token_order)}"
+    if target_lemma:
+        return f"{base}:{target_lemma}"
+    return base
 
 
 def _normalize_overview_selection_slots(overview_selections) -> Dict[str, Dict[str, Any]]:
@@ -3638,17 +3641,24 @@ def project_shared_selection(records, overview_selections=(), *, allow_blank_lem
         selected_bool = selection_is_selected(raw_selected)
         parsed.append((s_idx, t_ord, lemma_norm, pos_norm, selected_bool))
 
-    parsed.sort(key=lambda item: (item[0], item[1]))
+    parsed.sort(key=lambda item: (item[0], item[1], item[2]))
+    pair_counts: Dict[Tuple[int, int], int] = {}
+    for s_idx, t_ord, _lem, _pos, _sel in parsed:
+        pair_counts[(s_idx, t_ord)] = pair_counts.get((s_idx, t_ord), 0) + 1
     occurrences: Dict[str, Dict[str, Any]] = {}
     for s_idx, t_ord, lemma_norm, pos_norm, selected_bool in parsed:
-        key = _occurrence_selection_key(s_idx, t_ord)
-        occurrences[key] = {
+        shared = pair_counts[(s_idx, t_ord)] > 1
+        key = _occurrence_selection_key(s_idx, t_ord, lemma_norm if shared else None)
+        entry: Dict[str, Any] = {
             "sentence_index": s_idx,
             "token_order": t_ord,
             "lemma": lemma_norm,
             "pos": pos_norm,
             "selected": selected_bool,
         }
+        if shared:
+            entry["target_lemma"] = lemma_norm
+        occurrences[key] = entry
 
     return {
         "occurrences": occurrences,
@@ -4640,6 +4650,18 @@ class SqliteStorageAdapter(StorageAdapter):
             "UPDATE words SET sentence_index = 1 WHERE session_zid = ? AND sentence_index = 0;",
             (session_zid,),
         ).rowcount
+        conn.execute(
+            "INSERT INTO overview_selections (session_zid, sentence_index, token_order, selected) "
+            "SELECT session_zid, 1, token_order, selected FROM overview_selections "
+            "WHERE session_zid = ? AND sentence_index = 0 "
+            "ON CONFLICT(session_zid, sentence_index, token_order) DO UPDATE SET "
+            "selected = MAX(overview_selections.selected, excluded.selected);",
+            (session_zid,),
+        )
+        conn.execute(
+            "DELETE FROM overview_selections WHERE session_zid = ? AND sentence_index = 0;",
+            (session_zid,),
+        )
         conn.execute(
             "DELETE FROM sentences WHERE session_zid = ? AND sentence_index = 0;",
             (session_zid,),
@@ -7406,8 +7428,11 @@ def synthesize_project_materials(
             if sess_meta and sess_meta.get("source_language") == "und" and lang in ("en", "de"):
                 continue
             restored = adapter.restore_session(s_zid, include_overview_selections=True)
-            if not headers and restored.get("headers"):
-                headers = list(restored["headers"])
+            sess_headers = list(restored.get("headers") or [])
+            if sess_headers:
+                added_cols = _extend_synthesis_headers(headers, sess_headers, all_data_rows)
+                if added_cols and not headers:
+                    headers.extend(sess_headers)
 
             sess_rows = restored.get("data_rows", [])
             sess_sents = restored.get("sentences", [])
@@ -7415,11 +7440,21 @@ def synthesize_project_materials(
             if sess_text:
                 source_texts.append(sess_text)
 
-            deck_idx = headers.index("Deck") if "Deck" in headers else -1
-            sent_idx_col = headers.index("SentenceSourceIndex") if "SentenceSourceIndex" in headers else -1
+            sess_roles = adapter._role_fields(headers) if headers else {}
+            deck_idx = _resolve_header_index(headers, sess_roles, ("deck",), ("Deck",)) if headers else -1
+            sent_idx_col = _resolve_header_index(headers, sess_roles, ("sentence_index",), ("SentenceSourceIndex",)) if headers else -1
 
-            for row in sess_rows:
-                row_copy = list(row)
+            remapped_rows = [
+                _remap_synthesis_row(row, sess_headers, headers) if (sess_headers and headers) else list(row)
+                for row in sess_rows
+            ]
+            has_zero_sent = any(s.get("sentence_index") == 0 for s in sess_sents) or (
+                sent_idx_col != -1
+                and any(len(r) > sent_idx_col and str(r[sent_idx_col]).strip() == "0" for r in remapped_rows)
+            )
+            zero_shift = 1 if has_zero_sent else 0
+
+            for row_copy in remapped_rows:
                 if deck_idx != -1:
                     if len(row_copy) > deck_idx:
                         row_copy[deck_idx] = deck_path
@@ -7429,21 +7464,21 @@ def synthesize_project_materials(
 
                 if sent_idx_col != -1 and len(row_copy) > sent_idx_col:
                     raw_s = str(row_copy[sent_idx_col]).strip()
-                    if raw_s.isdigit():
-                        row_copy[sent_idx_col] = str(int(raw_s) + global_sentence_offset)
+                    if raw_s.isascii() and raw_s.isdigit():
+                        row_copy[sent_idx_col] = str(int(raw_s) + zero_shift + global_sentence_offset)
 
                 all_data_rows.append(row_copy)
 
             if sess_sents:
                 for sent in sess_sents:
                     sent_copy = dict(sent)
-                    orig_s_idx = sent_copy.get("sentence_index", 1)
+                    orig_s_idx = int(sent_copy.get("sentence_index", 1))
                     sent_copy["session_zid"] = target_synth_zid
-                    sent_copy["sentence_index"] = orig_s_idx + global_sentence_offset
+                    sent_copy["sentence_index"] = orig_s_idx + zero_shift + global_sentence_offset
                     sent_copy["project_id"] = p_id
                     sent_copy["deck"] = deck_path
                     all_sentences.append(sent_copy)
-                max_s = max(s.get("sentence_index", 1) for s in sess_sents)
+                max_s = max(int(s.get("sentence_index", 1)) + zero_shift for s in sess_sents)
                 global_sentence_offset += max_s
             elif sess_rows:
                 all_sentences.append({
@@ -7511,9 +7546,12 @@ def synthesize_project_materials(
                 all_data_rows.append(h_row)
 
     combined_text = "\n".join(t.strip() for t in source_texts if t.strip())
-    all_data_rows = sort_rows_by_frequency(all_data_rows, headers, lang, config, resolved_paths)
+    final_roles = adapter._role_fields(headers) if headers else {}
+    all_data_rows = sort_rows_by_frequency(
+        all_data_rows, headers, lang, config, resolved_paths, role_fields=final_roles
+    )
 
-    col_lem = headers.index("WordSource") if "WordSource" in headers else -1
+    col_lem = _resolve_header_index(headers, final_roles, ("lemma",), ("WordSource",)) if headers else -1
     unique_lemmas = {
         r[col_lem].strip().lower()
         for r in all_data_rows
@@ -8830,11 +8868,40 @@ class ProvenanceString(str):
         res = super().rstrip(*args, **kwargs)
         return ProvenanceString(res, provenance=getattr(self, 'provenance', None))
 
+def _extend_synthesis_headers(
+    headers: List[str], sess_headers: List[str], all_data_rows: List[List[str]]
+) -> int:
+    """Append newly discovered member-session headers and pad previously collected rows."""
+    added = 0
+    for col in sess_headers:
+        if col not in headers:
+            headers.append(col)
+            added += 1
+    if added and all_data_rows:
+        pad = [""] * added
+        for existing in all_data_rows:
+            existing.extend(pad)
+    return added
+
+
+def _remap_synthesis_row(row: List[Any], sess_headers: List[str], target_headers: List[str]) -> List[str]:
+    """Remap a member session row from its local header positions into the unioned synthesis headers."""
+    remapped = [""] * len(target_headers)
+    col_positions = {name: idx for idx, name in enumerate(target_headers)}
+    for idx, col in enumerate(sess_headers):
+        if idx < len(row) and col in col_positions:
+            remapped[col_positions[col]] = row[idx]
+    return remapped
+
+
 class ProvenanceDict(dict):
-    def __init__(self, *args, provenance=None, **kwargs):
+    def __init__(self, *args, provenance=None, error=None, envelope=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.provenance = provenance
         self._provenance = provenance
+        self.error = error
+        resolved_env = envelope if isinstance(envelope, dict) and envelope else getattr(error, 'envelope', None)
+        self.envelope = dict(resolved_env) if isinstance(resolved_env, dict) and resolved_env else None
 
 def format_provenance_tooltip(prov, zid=None):
     if not prov:
@@ -8968,8 +9035,14 @@ def translate_lemmas_fast_path(lemmas, source, target, config, resolved_paths, p
         chunks = [lemmas[i:i + batch_size] for i in range(0, len(lemmas), batch_size)]
         chunk_prov = prov_tag
         chunk_visited = set(visited)
+        last_error = None
+        last_envelope = None
         for chunk in chunks:
             chunk_result = translate_lemmas_fast_path(chunk, source, target, config, resolved_paths, active_provider, zid=zid, on_failover=on_failover, visited_providers=chunk_visited, **kwargs)
+            if getattr(chunk_result, 'error', None) is not None:
+                last_error = chunk_result.error
+            if isinstance(getattr(chunk_result, 'envelope', None), dict) and chunk_result.envelope:
+                last_envelope = chunk_result.envelope
             this_chunk_prov = getattr(chunk_result, 'provenance', None) or chunk_prov
             if hasattr(chunk_result, 'provenance') and chunk_result.provenance:
                 chunk_prov = chunk_result.provenance
@@ -8981,7 +9054,7 @@ def translate_lemmas_fast_path(lemmas, source, target, config, resolved_paths, p
             for k_lem, v_tr in chunk_result.items():
                 v_prov = getattr(v_tr, 'provenance', None) or this_chunk_prov
                 translations[k_lem] = ProvenanceString(str(v_tr), provenance=v_prov)
-        return ProvenanceDict(translations, provenance=chunk_prov)
+        return ProvenanceDict(translations, provenance=chunk_prov, error=last_error, envelope=last_envelope)
 
     if strategy == 'offline_fallback' and check_ips and active_provider != 'argos' and 'argos' in OFFLINE_TRANSLATION_PROVIDERS:
         if not is_network_online_multi(hosts=check_ips):
@@ -9051,10 +9124,21 @@ def translate_lemmas_fast_path(lemmas, source, target, config, resolved_paths, p
             notify_provider_failover('lemma', active_provider, fallback_provider, zid=zid, config=config, resolved_paths=resolved_paths, on_failover=on_failover)
             return translate_lemmas_fast_path(lemmas, source, target, config, resolved_paths, fallback_provider, zid=zid, on_failover=on_failover, visited_providers=next_visited, **kwargs)
 
-        return ProvenanceDict({lemma: "" for lemma in lemmas}, provenance=prov_tag)
+        err_obj = exc if isinstance(exc, TranslationException) else None
+        raw_env = getattr(exc, 'envelope', None)
+        err_env = raw_env if isinstance(raw_env, dict) and raw_env else None
+        return ProvenanceDict(
+            {lemma: "" for lemma in lemmas},
+            provenance=prov_tag,
+            error=err_obj,
+            envelope=err_env,
+        )
+
+    tier3_errors: List[Exception] = []
 
     def _translate_single(lemma):
         p_idx = 0
+        last_structured_exc: Optional[Exception] = None
         while p_idx < len(provider_order):
             candidate = provider_order[p_idx]
             if strategy == 'chain' and is_provider_cooled_down(candidate, config=config, resolved_paths=resolved_paths, task_type='lemma'):
@@ -9074,6 +9158,8 @@ def translate_lemmas_fast_path(lemmas, source, target, config, resolved_paths, p
             except Exception as exc:
                 failed = True
                 last_exc = exc
+                if isinstance(exc, TranslationException) or isinstance(getattr(exc, 'envelope', None), dict):
+                    last_structured_exc = exc
                 if is_rate_limit_exception(exc):
                     record_provider_cooldown(candidate, config=config, resolved_paths=resolved_paths, task_type='lemma')
                 else:
@@ -9123,8 +9209,12 @@ def translate_lemmas_fast_path(lemmas, source, target, config, resolved_paths, p
                 if val_str:
                     return lemma, val_str, "live:argos"
             except Exception as ex_argos:
+                if isinstance(ex_argos, TranslationException) or isinstance(getattr(ex_argos, 'envelope', None), dict):
+                    last_structured_exc = ex_argos
                 logger.error(f"Argos terminal fallback failed for lemma '{lemma}': {ex_argos}")
 
+        if last_structured_exc is not None:
+            tier3_errors.append(last_structured_exc)
         logger.warning(f"All candidate providers failed for lemma '{lemma}'")
         return lemma, "", prov_tag
 
@@ -9231,7 +9321,9 @@ def translate_lemmas_fast_path(lemmas, source, target, config, resolved_paths, p
         if cand_p and cand_p != active_provider:
             notify_provider_failover('lemma', active_provider, cand_p, zid=zid, config=config, resolved_paths=resolved_paths, on_failover=on_failover)
 
-    return ProvenanceDict(translations, provenance=tier3_prov)
+    has_empty_tier3 = any(not str(v).strip() for v in translations.values())
+    tier3_err = tier3_errors[-1] if (has_empty_tier3 and tier3_errors) else None
+    return ProvenanceDict(translations, provenance=tier3_prov, error=tier3_err)
 
 
 
@@ -11115,7 +11207,7 @@ def _authoritative_source_sentences(text, text_mode, config):
     if _effective_text_mode(text, text_mode) != 'single':
         return [line.strip() for line in text.splitlines() if line.strip()]
     boundaries = SentenceBoundaryConfig.from_config(config)
-    wrap_max = config.getint(SEC_SETTINGS, 'wrap_max_chars', fallback=0) if config else 0
+    wrap_max = config.getint(SEC_TRANSLATION, 'translation_wrap_max_chars', fallback=90) if config else 90
     return split_single_mode_text(text, wrap_max, abbrevs=boundaries.abbrev_set,
         terminators=boundaries.terminators, punctuation_marks=boundaries.punctuation_marks)
 
@@ -15622,6 +15714,52 @@ def _resolve_sentence_translation_indices(
     return _remap_sentence_entries(raw_entries, abs_to_compact if use_abs else None)
 
 
+def _lookup_cached_sentence_translation(
+    storage_adapter,
+    text: str,
+    language: str,
+    target_lang: Optional[str],
+    text_mode: str,
+    config,
+    effective_strategy: str,
+    effective_allow_fallback: bool,
+    zid: str,
+) -> Tuple[Optional[Dict[Any, str]], Optional[str]]:
+    """Reuse a validated single-sentence DB match without leaking blank targets or collapsing multi-sentence lookups."""
+    clean_target = str(target_lang or "").strip()
+    if effective_strategy == "none" or not clean_target or not hasattr(storage_adapter, "find_sentence_by_strategy"):
+        return None, None
+    if len(_authoritative_source_sentences(text, text_mode, config)) > 1:
+        return None, None
+    try:
+        matches = storage_adapter.find_sentence_by_strategy(
+            sentence_text=text,
+            language=language,
+            target_language=clean_target,
+            strategy=effective_strategy,
+            allow_fallback=effective_allow_fallback,
+            exclude_zid=zid,
+            limit=1,
+            zid=zid,
+        )
+    except Exception as e:
+        logger.debug(f"Strategy sentence search failed: {e}")
+        return None, None
+    return _validated_lookup_sentence_match(matches)
+
+
+def _validated_lookup_sentence_match(
+    matches: Optional[List[Dict[str, Any]]],
+) -> Tuple[Optional[Dict[Any, str]], Optional[str]]:
+    if not matches:
+        return None, None
+    matched_dest = str(matches[0].get("sentence_destination") or "").strip()
+    if not matched_dest or is_stored_translation_failure(matched_dest):
+        return None, None
+    prov = _coalesce_lookup_text(matches[0].get("text_provenance"), default="cached:sqlite")
+    return {0: matched_dest, "FULL_TEXT": matched_dest}, prov
+
+
 def run_lookup_flow(
     text, language, target_lang, fmt, config, resolved_paths, goldendict, zid,
     text_mode='single', wordfill_cfg=None, sentence_match_strategy=None,
@@ -15662,27 +15800,17 @@ def run_lookup_flow(
     if storage_adapter.backend_name == 'sqlite':
         working_tsv_path = str(zid)
 
-    sentence_translations = None
-    matched_text_provenance = None
-    if effective_strategy != "none" and hasattr(storage_adapter, 'find_sentence_by_strategy'):
-        try:
-            matches = storage_adapter.find_sentence_by_strategy(
-                sentence_text=text,
-                language=language,
-                target_language=target_lang,
-                strategy=effective_strategy,
-                allow_fallback=effective_allow_fallback,
-                exclude_zid=zid,
-                limit=1,
-                zid=zid,
-            )
-            if matches and matches[0].get("sentence_destination"):
-                matched_dest = str(matches[0]["sentence_destination"]).strip()
-                if matched_dest:
-                    sentence_translations = {0: matched_dest, "FULL_TEXT": matched_dest}
-                    matched_text_provenance = _coalesce_lookup_text(matches[0].get("text_provenance"), default="cached:sqlite")
-        except Exception as e:
-            logger.debug(f"Strategy sentence search failed: {e}")
+    sentence_translations, matched_text_provenance = _lookup_cached_sentence_translation(
+        storage_adapter,
+        text,
+        language,
+        target_lang,
+        text_mode,
+        config,
+        effective_strategy,
+        effective_allow_fallback,
+        zid,
+    )
 
     if sentence_translations is None:
         text_chain, _ = resolve_provider_chain(config, task_type='text')
@@ -19240,7 +19368,30 @@ def _resolve_cli_progressive_occurrence_keys(data_rows, headers, role_fields, is
     if not is_sqlite:
         return None
     sentence_field = role_fields.get('sentence_index', 'SentenceSourceIndex')
-    return reword.row_keys(data_rows, headers, sentence_field, min_sentence=0)
+    lemma_field = role_fields.get('lemma') if isinstance(role_fields, dict) else None
+    return reword.row_keys(data_rows, headers, sentence_field, min_sentence=0, lemma_field=lemma_field)
+
+
+def _word_pair_counts(db_words):
+    counts = {}
+    for w in db_words:
+        pair = (str(w.get("sentence_index", "")), str(w.get("token_order", "")))
+        counts[pair] = counts.get(pair, 0) + 1
+    return counts
+
+
+def _record_seeded_word_provenance(provenances, w, pair_counts):
+    w_prov = w.get("word_provenance")
+    if not w_prov:
+        return
+    pair = (str(w.get("sentence_index", "")), str(w.get("token_order", "")))
+    lemma = str(w.get("lemma") or "").strip().lower()
+    if pair_counts.get(pair, 0) > 1 and lemma:
+        provenances[(*pair, lemma)] = w_prov
+        return
+    provenances[pair] = w_prov
+    if lemma:
+        provenances[(*pair, lemma)] = w_prov
 
 
 def _seed_cli_occurrence_provenances(storage_adapter, zid, is_sqlite):
@@ -19249,13 +19400,19 @@ def _seed_cli_occurrence_provenances(storage_adapter, zid, is_sqlite):
         return provenances
     try:
         db_words = storage_adapter.db.get_words_by_session(zid)
-        for w in db_words:
-            w_prov = w.get("word_provenance")
-            if w_prov:
-                provenances[(str(w.get("sentence_index", "")), str(w.get("token_order", "")))] = w_prov
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning(f"Failed to seed CLI occurrence provenances for session {zid}: {exc}")
+        raise
+    pair_counts = _word_pair_counts(db_words)
+    for w in db_words:
+        _record_seeded_word_provenance(provenances, w, pair_counts)
     return provenances
+
+
+def _sorted_row_coord_pair(row, row_idx, col_index, col_token_order):
+    s_val = str(row[col_index]).strip() if col_index != -1 and len(row) > col_index and str(row[col_index]).strip() else "1"
+    t_val = str(row[col_token_order]).strip() if col_token_order != -1 and len(row) > col_token_order and str(row[col_token_order]).strip() else str(row_idx)
+    return (s_val, t_val)
 
 
 def _project_sorted_row_provenances(sorted_rows, headers, role_fields, occurrence_provenances):
@@ -19266,11 +19423,18 @@ def _project_sorted_row_provenances(sorted_rows, headers, role_fields, occurrenc
     )
     sent_field = role_fields.get('sentence_index', 'SentenceSourceIndex') if role_fields else 'SentenceSourceIndex'
     col_index = headers.index(sent_field) if sent_field in headers else -1
+    lemma_field = role_fields.get('lemma', 'WordSource') if role_fields else 'WordSource'
+    col_lemma = headers.index(lemma_field) if lemma_field in headers else -1
+    pairs = [_sorted_row_coord_pair(row, idx, col_index, col_token_order) for idx, row in enumerate(sorted_rows)]
+    counts: Dict[Tuple[str, str], int] = {}
+    for pair in pairs:
+        counts[pair] = counts.get(pair, 0) + 1
     keys = []
-    for row_idx, row in enumerate(sorted_rows):
-        s_val = str(row[col_index]).strip() if col_index != -1 and len(row) > col_index and str(row[col_index]).strip() else "1"
-        t_val = str(row[col_token_order]).strip() if col_token_order != -1 and len(row) > col_token_order and str(row[col_token_order]).strip() else str(row_idx)
-        keys.append((s_val, t_val))
+    for row, pair in zip(sorted_rows, pairs):
+        if counts[pair] > 1 and col_lemma != -1 and len(row) > col_lemma and str(row[col_lemma]).strip():
+            keys.append((*pair, str(row[col_lemma]).strip().lower()))
+        else:
+            keys.append(pair)
     return progressive.indexed_provenances(keys, occurrence_provenances)
 
 
@@ -19580,6 +19744,22 @@ def _progressive_worker_stage_translation_impl(tsv_path, args, config, resolved_
                                     )
                                     if ok_pad is False:
                                         raise RuntimeError(f"Sentence {s_idx} (sentence_destination2) was not updated in SQLite")
+                            elif col_sentence_dest2 != -1:
+                                storage_adapter.update_sentence_translation(
+                                    zid, s_idx, trans, target_field="sentence_destination2", zid=zid, provenance=active_text_prov
+                                )
+                    elif is_sqlite and isinstance(sentence_translations_raw, str) and sentence_translations_raw.strip() and not is_stored_translation_failure(sentence_translations_raw):
+                        clean_single = sentence_translations_raw.strip()
+                        ok_sent = storage_adapter.update_sentence_translation(
+                            zid, 1, clean_single, target_field="sentence_destination", zid=zid, provenance=active_text_prov
+                        )
+                        if ok_sent is False:
+                            raise RuntimeError("Sentence 1 (sentence_destination) was not updated in SQLite")
+                        if col_sentence_dest2 != -1:
+                            storage_adapter.update_sentence_translation(
+                                zid, 1, clean_single, target_field="sentence_destination2", zid=zid, provenance=active_text_prov
+                            )
+                        updated_sentence_count = 1
                     elif isinstance(sentence_translations_raw, dict):
                         updated_sentence_count = sum(
                             1
@@ -19600,23 +19780,6 @@ def _progressive_worker_stage_translation_impl(tsv_path, args, config, resolved_
                             col_sentence_dest2=col_sentence_dest2,
                             persist=(not is_sqlite), return_single=False
                         )
-                        if is_sqlite and data_rows:
-                            slug_match = re.match(r'^\d{14}-(.*?)(?:\.[a-z]{2})?\.tsv$', tsv_path.name, re.IGNORECASE)
-                            slug_val = slug_match.group(1) if slug_match else ""
-                            storage_adapter.save_session(
-                                session_zid=zid,
-                                slug=slug_val,
-                                source_language=getattr(args, 'language', 'en'),
-                                target_language=args.target_lang,
-                                text_mode=getattr(args, 'text_mode', 'single'),
-                                source_raw_text=text,
-                                comments=c,
-                                headers=h,
-                                data_rows=data_rows,
-                                working_tsv_path=tsv_path,
-                                text_provenance=active_text_prov,
-                                zid=zid,
-                            )
 
                     sorted_rows = sort_rows_by_frequency(data_rows, headers, lang, config, resolved_paths, role_fields=role_fields)
                     projected_provs = _project_sorted_row_provenances(sorted_rows, headers, role_fields, occurrence_provenances) if is_sqlite else row_provenances
@@ -19762,6 +19925,31 @@ def _progressive_worker_stage_translation_impl(tsv_path, args, config, resolved_
         safe_write_update_js(tsv_path, sorted_rows, headers, role_fields, stage="translated", status="failed", error=err_obj, zid=zid, trace_id=trace_id, row_provenances=projected_provs, occurrence_provenances=occurrence_provenances if is_sqlite else None, config=config, resolved_paths=resolved_paths, storage_adapter=storage_adapter)
     return StageTranslationResult(data_rows, active_text_prov, stage_error)
 
+def _parse_strict_ascii_int(row_obj: List[Any], col_idx: int, label: str, minimum: int) -> int:
+    if col_idx < 0 or len(row_obj) <= col_idx:
+        raise ValueError(f"Missing required {label} coordinate column for SQLite enrichment")
+    raw = str(row_obj[col_idx]).strip()
+    if not raw or not raw.isascii() or not raw.isdigit():
+        raise ValueError(f"Invalid non-ASCII or non-integer {label} coordinate: {raw!r}")
+    val = int(raw)
+    if val < minimum:
+        raise ValueError(f"Out-of-range {label} coordinate: {val}")
+    return val
+
+
+def _build_sqlite_enrichment_target(
+    zid: str, row_obj: List[Any], col_sent_idx: int, col_token_order: int, source_idx: int
+) -> Dict[str, Any]:
+    s_val = _parse_strict_ascii_int(row_obj, col_sent_idx, "sentence_index", 1)
+    t_val = _parse_strict_ascii_int(row_obj, col_token_order, "token_order", 0)
+    target: Dict[str, Any] = {"session_zid": zid, "sentence_idx": s_val, "token_order": t_val}
+    if source_idx >= 0 and len(row_obj) > source_idx:
+        lemma_val = str(row_obj[source_idx]).strip()
+        if lemma_val:
+            target["target_lemma"] = lemma_val
+    return target
+
+
 def _progressive_worker_stage_enrichment(tsv_path, args, config, resolved_paths, data_rows, headers, role_fields, stage_name="enrichment", selected_rows=None):
     m = re.match(r'^(\d{14})', tsv_path.name)
     zid = getattr(args, 'zid', None) or (m.group(1) if m else "unknown")
@@ -19820,12 +20008,10 @@ def _progressive_worker_stage_enrichment(tsv_path, args, config, resolved_paths,
         record_worker_heartbeat(zid, getattr(storage_adapter, 'db', None), min_interval_seconds=hb_interval)
 
         if is_sqlite:
-            target_coordinates = []
-            for r_i in selected_rows:
-                row_obj = data_rows[r_i]
-                s_val = int(str(row_obj[col_sent_idx]).strip()) if (col_sent_idx != -1 and len(row_obj) > col_sent_idx and str(row_obj[col_sent_idx]).strip().isdigit()) else 1
-                t_val = int(str(row_obj[col_token_order]).strip()) if (col_token_order != -1 and len(row_obj) > col_token_order and str(row_obj[col_token_order]).strip().isdigit()) else r_i
-                target_coordinates.append({"session_zid": zid, "sentence_idx": s_val, "token_order": t_val})
+            target_coordinates = [
+                _build_sqlite_enrichment_target(zid, data_rows[r_i], col_sent_idx, col_token_order, source_idx)
+                for r_i in selected_rows
+            ]
             storage_adapter.enrich_session_intellifiller(
                 session_zid=zid,
                 prompt_name=prompt_val,
@@ -19861,7 +20047,12 @@ def _progressive_worker_stage_enrichment(tsv_path, args, config, resolved_paths,
         if zid and results_dir:
             sess_logger = SessionLogger(zid, results_dir, trace_id=trace_id)
             sess_logger.error(f"Enrichment stage failed: [{err_obj.get('code')}] {err_obj.get('message')}")
-        occ_provs = _seed_cli_occurrence_provenances(storage_adapter, zid, is_sqlite) if is_sqlite else None
+        occ_provs = None
+        if is_sqlite:
+            try:
+                occ_provs = _seed_cli_occurrence_provenances(storage_adapter, zid, True)
+            except Exception as seed_err:
+                logger.warning(f"Failed seeding provenances during enrichment error emit for {zid}: {seed_err}")
         sorted_rows = sort_rows_by_frequency(data_rows, headers, lang, config, resolved_paths, role_fields=role_fields)
         proj_provs = _project_sorted_row_provenances(sorted_rows, headers, role_fields, occ_provs) if is_sqlite else None
         safe_write_update_js(tsv_path, sorted_rows, headers, role_fields, stage=stage_name, status="failed", error=err_obj, zid=zid, trace_id=trace_id, row_provenances=proj_provs, occurrence_provenances=occ_provs, config=config, resolved_paths=resolved_paths, storage_adapter=storage_adapter)
@@ -20065,8 +20256,17 @@ def cmd_retext_worker(args):
             adapter=storage_adapter, config=config, resolved_paths=resolved_paths
         )
         if is_sqlite:
-            storage_adapter.save_session(session_zid=zid, comments=comments, headers=headers, data_rows=data_rows,
-                text_provenance=getattr(sentence_translations, 'provenance', None), zid=zid)
+            main_map = _authoritative_translation_map(text, text_mode, sentence_translations)
+            padded_raw = sentence_translations.get('PADDED') if isinstance(sentence_translations, dict) else None
+            padded_map = (
+                _authoritative_translation_map(text, text_mode, padded_raw)
+                if isinstance(padded_raw, dict) and padded_raw
+                else dict(main_map)
+            )
+            retext_prov = getattr(sentence_translations, 'provenance', None) or (
+                f"live:{text_reprocess_provider}" if text_reprocess_provider else None
+            )
+            storage_adapter.persist_retext(zid, main_map, padded_map, provenance=retext_prov, zid=zid)
         if sess_logger:
             sess_logger.info("Retext completed successfully")
     except Exception as e:
@@ -20246,6 +20446,95 @@ def wait_for_older_siblings_enrichment_in_batch(working_tsv_path, data_rows_coun
     return
 
 
+def _row_cell_str(row: List[Any], col_idx: int) -> str:
+    if col_idx < 0 or len(row) <= col_idx:
+        return ""
+    return str(row[col_idx]).strip()
+
+
+def _cross_pollination_coord_item(
+    row: List[str], fields: Dict[str, Any], col_sent: int, col_tok: int, col_lemma: int
+) -> Optional[Dict[str, Any]]:
+    raw_s = _row_cell_str(row, col_sent)
+    raw_t = _row_cell_str(row, col_tok)
+    if not (raw_s.isascii() and raw_s.isdigit() and raw_t.isascii() and raw_t.isdigit()):
+        return None
+    item: Dict[str, Any] = {"sentence_index": int(raw_s), "token_order": int(raw_t), "updates": fields}
+    lemma_val = _row_cell_str(row, col_lemma)
+    if lemma_val:
+        item["target_lemma"] = lemma_val
+    return item
+
+
+def _cross_pollination_coord_updates(
+    row_field_updates: Dict[int, Dict[str, Any]],
+    data_rows: List[List[str]],
+    col_sent: int,
+    col_tok: int,
+    col_lemma: int,
+) -> List[Dict[str, Any]]:
+    updates_list: List[Dict[str, Any]] = []
+    for row_idx, fields in row_field_updates.items():
+        item = _cross_pollination_coord_item(data_rows[row_idx], fields, col_sent, col_tok, col_lemma)
+        if item is not None:
+            updates_list.append(item)
+    return updates_list
+
+
+def _word_lemma_text(word: Dict[str, Any]) -> str:
+    raw = word.get("lemma")
+    return str(raw).strip() if raw is not None else ""
+
+
+def _matching_word_ids(
+    row_idx: int, lemma_val: str, db_words: List[Dict[str, Any]], same_len: bool
+) -> List[int]:
+    if not lemma_val:
+        return []
+    if same_len and _word_lemma_text(db_words[row_idx]) == lemma_val:
+        return [db_words[row_idx]["id"]]
+    return [w["id"] for w in db_words if _word_lemma_text(w) == lemma_val]
+
+
+def _cross_pollination_id_updates(
+    row_field_updates: Dict[int, Dict[str, Any]],
+    data_rows: List[List[str]],
+    col_lemma: int,
+    db_words: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    updates_list: List[Dict[str, Any]] = []
+    same_len = len(db_words) == len(data_rows)
+    for row_idx, fields in row_field_updates.items():
+        lemma_val = _row_cell_str(data_rows[row_idx], col_lemma)
+        for wid in _matching_word_ids(row_idx, lemma_val, db_words, same_len):
+            updates_list.append({"id": wid, "updates": fields})
+    return updates_list
+
+
+def _persist_sqlite_cross_pollination(
+    storage_adapter,
+    db,
+    my_zid: str,
+    data_rows: List[List[str]],
+    headers: List[str],
+    role_fields: Optional[Dict[str, str]],
+    col_lemma: int,
+    row_field_updates: Dict[int, Dict[str, Any]],
+) -> None:
+    if not row_field_updates or not storage_adapter:
+        return
+    col_sent = _resolve_header_index(headers, role_fields or {}, ("sentence_index",), ("SentenceSourceIndex",))
+    col_tok = _resolve_header_index(headers, {}, (), ("TokenOrder", "token_order"))
+    if col_sent != -1 and col_tok != -1:
+        updates_list = _cross_pollination_coord_updates(row_field_updates, data_rows, col_sent, col_tok, col_lemma)
+    else:
+        updates_list = _cross_pollination_id_updates(
+            row_field_updates, data_rows, col_lemma, db.get_words_by_session(my_zid)
+        )
+    if updates_list:
+        storage_adapter.batch_update_words(session_zid=my_zid, updates_list=updates_list, zid=my_zid)
+
+
 def cross_pollinate_from_siblings(working_tsv_path, data_rows, headers, role_fields, storage_adapter=None, is_sqlite=False):
     if not data_rows:
         return data_rows
@@ -20290,7 +20579,7 @@ def cross_pollinate_from_siblings(working_tsv_path, data_rows, headers, role_fie
                 cur_meta = cursor.fetchone()
                 cur_src_lang = cur_meta["source_language"] if cur_meta else None
                 cur_tgt_lang = cur_meta["target_language"] if cur_meta else None
-                sib_conds = ["deleted_at IS NULL", "zid != ?"]
+                sib_conds = ["deleted_at IS NULL", "synthesized_project_id IS NULL", "zid != ?"]
                 sib_params: List[Any] = [my_zid]
                 if cur_src_lang:
                     sib_conds.append("source_language = ?")
@@ -20313,6 +20602,7 @@ def cross_pollinate_from_siblings(working_tsv_path, data_rows, headers, role_fie
         except Exception as e:
             logger.warning(f"Failed to query SQLite sibling sessions for cross-pollination: {e}")
 
+        row_field_updates: Dict[int, Dict[str, Any]] = {}
         for sib_zid, _ in sibling_zids:
             try:
                 sib_words = db.get_words_by_session(sib_zid, parse_json=True)
@@ -20352,13 +20642,16 @@ def cross_pollinate_from_siblings(working_tsv_path, data_rows, headers, role_fie
                                 target_val = target_row[target_c].strip()
                                 if is_unfinished_translation(target_val):
                                     target_row[target_c] = sib_val_str
+                                    row_field_updates.setdefault(target_row_idx, {})[col_name] = sib_val_str
                                     modified = True
             except Exception as e:
                 logger.warning(f"Failed to cross-pollinate from SQLite sibling {sib_zid}: {e}")
 
         if modified and storage_adapter:
             try:
-                storage_adapter.save_session(session_zid=my_zid, headers=headers, data_rows=data_rows)
+                _persist_sqlite_cross_pollination(
+                    storage_adapter, db, my_zid, data_rows, headers, role_fields, col_lemma, row_field_updates
+                )
             except Exception as e:
                 logger.warning(f"Failed to save cross-pollinated SQLite session {my_zid}: {e}")
 

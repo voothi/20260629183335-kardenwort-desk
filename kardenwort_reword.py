@@ -430,11 +430,24 @@ def validate_provider_columns(rows, headers):
         raise InvalidRewordTarget('Incomplete provider result row')
 
 
+def _raise_unfinished_fast_provider(values):
+    err_obj = getattr(values, 'error', None)
+    if isinstance(err_obj, Exception):
+        envelope = getattr(err_obj, 'envelope', None)
+        if isinstance(envelope, dict) and envelope:
+            raise err_obj
+    envelope = getattr(values, 'envelope', None)
+    exc = InvalidRewordTarget('Fast provider returned an incomplete translation batch')
+    if isinstance(envelope, dict) and envelope:
+        exc.envelope = dict(envelope)
+    raise exc
+
+
 def fast_provider_results(lemmas, values):
     if not isinstance(values, dict) or set(values) != set(lemmas):
         raise InvalidRewordTarget('Fast provider changed the requested lemma batch')
     if any(not isinstance(value, str) or is_unfinished_translation(value) for value in values.values()):
-        raise InvalidRewordTarget('Fast provider returned an incomplete translation batch')
+        _raise_unfinished_fast_provider(values)
     return values
 
 

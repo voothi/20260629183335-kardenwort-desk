@@ -60,8 +60,18 @@ def tsv_sentence_projection(headers, rows, roles):
                 sentence_translation='\n'.join(item['sentence_destination'] for item in records))
 
 
+def _lemma_work_item(sentence, token, state, lemma):
+    item = dict(sentence_idx=coordinate(sentence, 1),
+                token_order=coordinate(token, 0), state=state)
+    clean_lemma = str(lemma).strip() if lemma is not None else ''
+    if clean_lemma:
+        item['target_lemma'] = clean_lemma
+    return item
+
+
 def lemma_work(headers, rows, roles, provenances):
     output = []
+    lemma_col = roles.get('lemma', 'WordSource')
     for index, row in enumerate(rows):
         state = value_state(cell(row, headers, roles.get('word_translation', 'WordDestination')),
                             provenances.get(index, provenances.get(str(index), '')))
@@ -71,8 +81,7 @@ def lemma_work(headers, rows, roles, provenances):
         token = cell(row, headers, 'TokenOrder')
         if sentence is None or token is None:
             continue  # Missing identity cannot authorize mutation.
-        output.append(dict(sentence_idx=coordinate(sentence, 1),
-                           token_order=coordinate(token, 0), state=state))
+        output.append(_lemma_work_item(sentence, token, state, cell(row, headers, lemma_col)))
     return output
 
 
@@ -119,8 +128,8 @@ def project_sqlite_work(bundle):
     if not bundle or any(record['sentence_index'] == 0 for record in bundle['sentences']):
         return unavailable_work()
     words = bundle['words']
-    restored = dict(headers=['TokenOrder', 'SentenceSourceIndex', 'WordDestination'],
-        data_rows=[[word['token_order'], word['sentence_index'], word.get('word_destination')] for word in words],
+    restored = dict(headers=['TokenOrder', 'SentenceSourceIndex', 'WordSource', 'WordDestination'],
+        data_rows=[[word['token_order'], word['sentence_index'], word.get('lemma'), word.get('word_destination')] for word in words],
         row_provenances={index: word.get('word_provenance', '') for index, word in enumerate(words)},
         sentences=bundle['sentences'], session=bundle['session'])
     return project_work(restored, {})

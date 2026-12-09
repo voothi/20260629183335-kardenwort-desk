@@ -105,23 +105,49 @@ def wordfill_patch(row, headers, roles, match, is_failure=_default_failure, prov
     return patch
 
 
+def _shared_coord_pairs(occurrence_keys):
+    counts = {}
+    shared = set()
+    for key in occurrence_keys or ():
+        pair = (str(key[0]), str(key[1]))
+        counts[pair] = counts.get(pair, 0) + 1
+        if len(key) > 2 or counts[pair] > 1:
+            shared.add(pair)
+    return shared
+
+
+def _store_wordfill_prov(occurrence_provs, item, shared_pairs):
+    wf_prov = item['updates'].get('word_provenance')
+    if not wf_prov:
+        return
+    pair = (str(item['sentence_index']), str(item['token_order']))
+    lemma = str(item.get('target_lemma') or '').strip().lower()
+    if lemma:
+        occurrence_provs[(*pair, lemma)] = wf_prov
+    if pair not in shared_pairs or not lemma:
+        occurrence_provs[pair] = wf_prov
+
+
 def _apply_sqlite_wordfill_provenances(updates, existing_provenances, occurrence_keys, sess_row_provs, occurrence_provs):
     for key, value in (existing_provenances or {}).items():
         if value:
             occurrence_provs[key] = value
+    shared_pairs = _shared_coord_pairs(occurrence_keys)
     for item in updates:
-        wf_prov = item['updates'].get('word_provenance')
-        if wf_prov:
-            occurrence_provs[(str(item['sentence_index']), str(item['token_order']))] = wf_prov
+        _store_wordfill_prov(occurrence_provs, item, shared_pairs)
     sess_row_provs.update(indexed_provenances(occurrence_keys, occurrence_provs))
 
 
 def _apply_tsv_wordfill_provenances(updates, data_rows, col_token_order, sess_row_provs):
+    allow_alias = _row_token_aliases_safe(data_rows, col_token_order)
     for item in updates:
         wf_prov = item['updates'].get('word_provenance')
         row_idx = item['token_order']
         if wf_prov and 0 <= row_idx < len(data_rows):
-            _record_row_provenance(data_rows[row_idx], row_idx, col_token_order, wf_prov, sess_row_provs)
+            _record_row_provenance(
+                data_rows[row_idx], row_idx, col_token_order, wf_prov, sess_row_provs,
+                allow_token_alias=allow_alias,
+            )
 
 
 def apply_wordfill_provenances(updates, existing_provenances, data_rows, occurrence_keys,
@@ -422,11 +448,39 @@ def extract_untranslated_lemmas(data_rows, col_lemma, col_word_dest):
     return lemmas
 
 
-def _record_row_provenance(row, row_idx, col_token_order, chunk_prov, sess_row_provs, key=None, occurrence_provs=None):
-    t_ord = current_value(row, col_token_order) or str(row_idx)
+def _row_token_aliases_safe(data_rows, col_token_order):
+    keys = [
+        (index, current_value(row, col_token_order) or str(index))
+        for index, row in enumerate(data_rows)
+    ]
+    return _token_aliases_safe(keys)
+
+
+def _record_token_alias(sess_row_provs, t_ord, chunk_prov):
     sess_row_provs[t_ord] = chunk_prov
     if t_ord.isascii() and t_ord.isdigit():
         sess_row_provs[int(t_ord)] = chunk_prov
+
+
+def _token_alias_allowed(t_ord, row_idx, sess_row_provs, allow_token_alias):
+    if allow_token_alias is not None:
+        return bool(allow_token_alias)
+    if t_ord == str(row_idx):
+        return True
+    if t_ord.isascii() and t_ord.isdigit() and int(t_ord) < row_idx:
+        return False
+    return t_ord not in sess_row_provs
+
+
+def _record_row_provenance(
+    row, row_idx, col_token_order, chunk_prov, sess_row_provs,
+    key=None, occurrence_provs=None, allow_token_alias=None,
+):
+    sess_row_provs[row_idx] = chunk_prov
+    sess_row_provs[str(row_idx)] = chunk_prov
+    t_ord = current_value(row, col_token_order) or str(row_idx)
+    if _token_alias_allowed(t_ord, row_idx, sess_row_provs, allow_token_alias):
+        _record_token_alias(sess_row_provs, t_ord, chunk_prov)
     if occurrence_provs is not None and key is not None:
         occurrence_provs[tuple(map(str, key))] = chunk_prov
 
@@ -487,11 +541,15 @@ def build_candidate_rows(data_rows, patches, col_word_dest):
 
 
 def apply_committed_chunk_patches(data_rows, patches, col_word_dest, col_token_order, chunk_prov, sess_row_provs, occurrence_provs=None):
+    allow_alias = _row_token_aliases_safe(data_rows, col_token_order)
     for row_idx, trans_val, key in patches:
         row = data_rows[row_idx]
         item_prov = getattr(trans_val, 'provenance', None) or chunk_prov
         _set_row_cell(row, col_word_dest, str(trans_val))
-        _record_row_provenance(row, row_idx, col_token_order, item_prov, sess_row_provs, key=key, occurrence_provs=occurrence_provs)
+        _record_row_provenance(
+            row, row_idx, col_token_order, item_prov, sess_row_provs,
+            key=key, occurrence_provs=occurrence_provs, allow_token_alias=allow_alias,
+        )
 
 
 def translated_stage_event(rows, fingerprint, provenances, error, provider=None, sentences=None, text_provenance=None):
