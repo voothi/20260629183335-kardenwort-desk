@@ -1106,3 +1106,17 @@ body {
     box-shadow: inset 3px 0 #f5b700;
 }
 
+.is-hidden {
+    display: none !important;
+}
+
+.session-item-lang,
+.trash-item-meta {
+    font-size: 12px;
+}
+
+.session-badge-selected {
+    font-size: 11px;
+    margin-left: 4px;
+}
+

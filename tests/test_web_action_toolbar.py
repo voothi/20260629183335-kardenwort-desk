@@ -490,7 +490,7 @@ def test_toolbar_api_token_propagation(page, tmp_path):
     assert len(fetches) == 1
     assert fetches[0]["url"] == "/session/save"
     assert fetches[0]["options"]["headers"]["X-API-Token"] == "secret-test-token-42"
-    assert fetches[0]["body"]["token"] == "secret-test-token-42"
+    assert "token" not in fetches[0]["body"]
 
     # 2. Test Retext
     retext_btn = page.locator("#kw-btn-retext")
@@ -501,7 +501,7 @@ def test_toolbar_api_token_propagation(page, tmp_path):
     assert len(fetches) == 2
     assert fetches[1]["url"] == "/session/retext"
     assert fetches[1]["options"]["headers"]["X-API-Token"] == "secret-test-token-42"
-    assert fetches[1]["body"]["token"] == "secret-test-token-42"
+    assert "token" not in fetches[1]["body"]
 
     # 3. Test Reword
     page.locator("tr[data-row-id='0']").click()
@@ -515,7 +515,7 @@ def test_toolbar_api_token_propagation(page, tmp_path):
     assert fetches[2]["options"]["headers"]["X-API-Token"] == "secret-test-token-42"
     assert fetches[3]["url"] == "/session/reword"
     assert fetches[3]["options"]["headers"]["X-API-Token"] == "secret-test-token-42"
-    assert fetches[3]["body"]["token"] == "secret-test-token-42"
+    assert "token" not in fetches[3]["body"]
 
     # 4. Test Export
     export_btn = page.locator("#kw-btn-export")
@@ -526,7 +526,7 @@ def test_toolbar_api_token_propagation(page, tmp_path):
     assert len(fetches) == 5
     assert fetches[4]["url"] == "/session/export"
     assert fetches[4]["options"]["headers"]["X-API-Token"] == "secret-test-token-42"
-    assert fetches[4]["body"]["token"] == "secret-test-token-42"
+    assert "token" not in fetches[4]["body"]
 
 def test_toolbar_button_loading_states(page, tmp_path):
     # Inject a delayed mock fetch to observe in-flight loading text & disabled state

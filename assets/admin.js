@@ -30,7 +30,6 @@ const state = {
     token: initialToken,
     activeTab: 'tab-tree',
     projectTree: [],
-    allSessions: [],
     deletedSessions: [],
     deletedProjects: [],
     telemetry: null,
@@ -109,7 +108,7 @@ function triggerBlobDownload(blob, filename) {
         const link = document.createElement('a');
         link.href = objectUrl;
         link.download = filename;
-        link.style.display = 'none';
+        link.className = 'is-hidden';
         document.body.appendChild(link);
         link.click();
         link.remove();
@@ -157,6 +156,15 @@ async function downloadAuthenticatedBlob(endpoint, filename, maxBytes = MAX_ADMI
     triggerBlobDownload(blob, resolveDownloadFilename(response, filename));
 }
 
+let authErrorToastShown = false;
+
+function handleAdminActionError(context, err) {
+    console.error(`[Admin] ${context}:`, err);
+    if (!err || !err._toastShown) {
+        showToast(`${context}: ${err && err.message ? err.message : 'Unknown error'}`, 'error');
+    }
+}
+
 // Helper: HTTP Request with API Token (header-only; never append URL tokens)
 async function apiFetch(endpoint, options = {}) {
     const headers = Object.assign({}, options.headers || {});
@@ -169,8 +177,11 @@ async function apiFetch(endpoint, options = {}) {
         const response = await fetch(endpoint, { ...options, headers });
         if (!response.ok) {
             const errMsg = await parseResponseErrorMessage(response);
-            throw new Error(errMsg);
+            const httpErr = new Error(errMsg);
+            httpErr.status = response.status;
+            throw httpErr;
         }
+        authErrorToastShown = false;
         const rawText = typeof response.text === 'function' ? await response.text() : '';
         if (!rawText || !rawText.trim()) {
             return {};
@@ -186,7 +197,15 @@ async function apiFetch(endpoint, options = {}) {
         if ((err && err.name === 'AbortError') || (options && options.signal && options.signal.aborted)) {
             throw err;
         }
-        showToast(err.message, 'error');
+        const isAuthErr = Boolean(err && (err.status === 401 || err.status === 403));
+        if (isAuthErr) {
+            if (!authErrorToastShown) {
+                authErrorToastShown = true;
+                showToast(err.message, 'error');
+            }
+        } else {
+            showToast(err.message, 'error');
+        }
         if (err && typeof err === 'object') {
             err._toastShown = true;
         }
@@ -237,17 +256,26 @@ function initAuthToken() {
     const tokenInput = document.getElementById('api-token-input');
     const saveTokenBtn = document.getElementById('save-token-btn');
 
-    if (state.token) {
+    if (tokenInput && state.token) {
         tokenInput.value = state.token;
     }
 
-    saveTokenBtn.addEventListener('click', () => {
-        state.token = tokenInput.value.trim();
-        localStorage.setItem('kardenwort_api_token', state.token);
-        showToast('Token saved', 'success');
-        checkServerHealth();
-        refreshCurrentTab();
-    });
+    if (saveTokenBtn) {
+        saveTokenBtn.addEventListener('click', () => {
+            state.token = tokenInput ? tokenInput.value.trim() : '';
+            authErrorToastShown = false;
+            try {
+                if (typeof localStorage !== 'undefined') {
+                    localStorage.setItem('kardenwort_api_token', state.token);
+                }
+            } catch (e) {
+                console.debug('[Admin] localStorage token save skipped:', e);
+            }
+            showToast('Token saved', 'success');
+            checkServerHealth();
+            refreshCurrentTab();
+        });
+    }
 }
 
 async function checkServerHealth() {
@@ -359,8 +387,8 @@ function createNodeElement(node) {
     card.querySelector('.node-toggle').addEventListener('click', (e) => {
         const childrenDiv = nodeWrapper.querySelector('.node-children-wrapper');
         if (childrenDiv) {
-            const isHidden = childrenDiv.style.display === 'none';
-            childrenDiv.style.display = isHidden ? 'block' : 'none';
+            const isHidden = childrenDiv.classList.contains('is-hidden');
+            childrenDiv.classList.toggle('is-hidden', !isHidden);
             e.target.textContent = isHidden ? '▼' : '▶';
         }
     });
@@ -412,8 +440,8 @@ function createSessionElement(session, projectId, index, total) {
         <div class="session-item-info">
             <span class="session-badge">${escapeHtml(session.session_zid)}</span>
             <span class="session-slug">${escapeHtml(session.slug || 'untitled')}</span>
-            <span class="text-muted" style="font-size: 12px;">(${escapeHtml(session.source_language || '')})</span>
-            <span class="session-badge-selected text-muted" title="Selected Words" style="font-size: 11px; margin-left: 4px;">${selCount} sel</span>
+            <span class="text-muted session-item-lang">(${escapeHtml(session.source_language || '')})</span>
+            <span class="session-badge-selected text-muted" title="Selected Words">${selCount} sel</span>
         </div>
         <div class="session-actions">
             <button class="btn btn-icon btn-move-up" ${index === 0 ? 'disabled' : ''} title="Move Up">▲</button>
@@ -462,7 +490,9 @@ async function moveSessionOrder(projectId, currentIndex, delta) {
         });
         showToast('Session order updated', 'success');
         loadProjectTree();
-    } catch (e) {}
+    } catch (e) {
+        handleAdminActionError('Failed to reorder sessions', e);
+    }
 }
 
 async function unlinkSession(projectId, sessionZid) {
@@ -481,7 +511,9 @@ async function unlinkSession(projectId, sessionZid) {
         });
         showToast('Session unlinked', 'success');
         loadProjectTree();
-    } catch (e) {}
+    } catch (e) {
+        handleAdminActionError('Failed to unlink session', e);
+    }
 }
 
 async function deleteProject(projectId, title) {
@@ -498,7 +530,9 @@ async function deleteProject(projectId, title) {
         showToast(`Project moved to Recycle Bin`, 'success');
         loadProjectTree();
         loadTrash();
-    } catch (e) {}
+    } catch (e) {
+        handleAdminActionError('Failed to delete project', e);
+    }
 }
 
 async function exportProjectDeck(projectId, title) {
@@ -700,7 +734,9 @@ async function saveProjectModal() {
         }
         document.getElementById('project-modal').classList.add('hidden');
         loadProjectTree();
-    } catch (e) {}
+    } catch (e) {
+        handleAdminActionError('Failed to save project', e);
+    }
 }
 
 async function openLinkSessionModal(projectId) {
@@ -749,7 +785,9 @@ async function saveLinkSessionModal() {
         document.getElementById('link-session-modal').classList.add('hidden');
         loadProjectTree();
         loadSessionsExplorer();
-    } catch (e) {}
+    } catch (e) {
+        handleAdminActionError('Failed to link session', e);
+    }
 }
 
 function flattenProjectTree(nodes, prefix = '') {
@@ -896,7 +934,9 @@ async function saveAssignProjectModal() {
             }
             await loadSessionsExplorer();
             loadProjectTree();
-        } catch (e) {}
+        } catch (e) {
+            handleAdminActionError('Failed to batch-assign sessions', e);
+        }
         return;
     }
 
@@ -918,7 +958,9 @@ async function saveAssignProjectModal() {
         }
         loadSessionsExplorer();
         loadProjectTree();
-    } catch (e) {}
+    } catch (e) {
+        handleAdminActionError('Failed to assign session', e);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1248,7 +1290,9 @@ async function deleteBatchSelectedSessions() {
         loadSessionsExplorer();
         loadTrash();
         loadProjectTree();
-    } catch (e) {}
+    } catch (e) {
+        handleAdminActionError('Failed to delete selected sessions', e);
+    }
 }
 
 async function handleTsvFileUpload(files) {
@@ -1332,7 +1376,8 @@ async function openTsvInspectorModal(session) {
     const tsvEndpoint = `/api/v1/sessions/${encodeURIComponent(session.zid)}/tsv`;
     const slugPart = session.slug ? `-${session.slug}` : '';
     const langPart = (session.source_language || session.source_lang) ? `.${session.source_language || session.source_lang}` : '';
-    const tsvFilename = `${session.zid}${slugPart}${langPart}.tsv`;
+    const rawFilename = `${session.zid}${slugPart}${langPart}.tsv`;
+    const tsvFilename = rawFilename.replace(/[\\/:*?"<>|\r\n]+/g, '_');
     downloadBtn.setAttribute('href', '#download-tsv');
     downloadBtn.setAttribute('download', tsvFilename);
     let loadedTsvText = null;
@@ -1416,9 +1461,15 @@ async function loadSessionsExplorer(force = false) {
         state.sessionsExplorer.sessions = res.sessions || [];
         state.sessionsExplorer.totalCount = res.total_count || 0;
 
+        const totalPages = Math.max(1, Math.ceil(state.sessionsExplorer.totalCount / pageSize));
+        if (page > totalPages) {
+            state.sessionsExplorer.page = totalPages;
+            if (sessionsExplorerAbort === controller) sessionsExplorerAbort = null;
+            return loadSessionsExplorer(force);
+        }
+
         renderSessionsExplorerTable(state.sessionsExplorer.sessions);
 
-        const totalPages = Math.ceil(state.sessionsExplorer.totalCount / pageSize) || 1;
         pageInfo.textContent = `Page ${page} of ${totalPages}`;
         totalInfo.textContent = `Total: ${state.sessionsExplorer.totalCount} sessions`;
         prevBtn.disabled = page <= 1;
@@ -1594,10 +1645,15 @@ async function deleteSessionFromLibrary(zid) {
             body: JSON.stringify({ session_zid: zid })
         });
         showToast('Session moved to Recycle Bin', 'success');
+        state.sessionsExplorer.selectedZids.delete(zid);
+        state.sessionsExplorer.excludedZids.delete(zid);
+        updateSelectionUI();
         loadSessionsExplorer();
         loadTrash();
         loadProjectTree();
-    } catch (e) {}
+    } catch (e) {
+        handleAdminActionError('Failed to delete session', e);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1631,8 +1687,7 @@ function createTrashItemElement(titleText, metaText, restoreType, restoreId) {
     info.appendChild(strong);
 
     const meta = document.createElement('span');
-    meta.className = 'text-muted';
-    meta.style.fontSize = '12px';
+    meta.className = 'text-muted trash-item-meta';
     meta.textContent = String(metaText || '');
     info.appendChild(meta);
 
@@ -1671,60 +1726,69 @@ async function loadTrash() {
         }
 
         // Render deleted sessions via safe DOM nodes + delegated events
-        sessionsList.textContent = '';
-        if (state.deletedSessions.length === 0) {
-            const empty = document.createElement('div');
-            empty.className = 'empty-state';
-            empty.textContent = 'No deleted sessions';
-            sessionsList.appendChild(empty);
-        } else {
-            const frag = document.createDocumentFragment();
-            for (const s of state.deletedSessions) {
-                frag.appendChild(
-                    createTrashItemElement(
-                        s.zid,
-                        `${s.slug || 'Untitled'} \u2022 Deleted: ${s.deleted_at || ''}`,
-                        'session',
-                        s.zid
-                    )
-                );
+        if (sessionsList) {
+            sessionsList.textContent = '';
+            if (state.deletedSessions.length === 0) {
+                const empty = document.createElement('div');
+                empty.className = 'empty-state';
+                empty.textContent = 'No deleted sessions';
+                sessionsList.appendChild(empty);
+            } else {
+                const frag = document.createDocumentFragment();
+                for (const s of state.deletedSessions) {
+                    frag.appendChild(
+                        createTrashItemElement(
+                            s.zid,
+                            `${s.slug || 'Untitled'} \u2022 Deleted: ${s.deleted_at || ''}`,
+                            'session',
+                            s.zid
+                        )
+                    );
+                }
+                sessionsList.appendChild(frag);
             }
-            sessionsList.appendChild(frag);
         }
 
         // Render deleted projects via safe DOM nodes + delegated events
-        projectsList.textContent = '';
-        if (state.deletedProjects.length === 0) {
-            const empty = document.createElement('div');
-            empty.className = 'empty-state';
-            empty.textContent = 'No deleted projects';
-            projectsList.appendChild(empty);
-        } else {
-            const frag = document.createDocumentFragment();
-            for (const p of state.deletedProjects) {
-                frag.appendChild(
-                    createTrashItemElement(
-                        p.title,
-                        `ID: ${p.id} \u2022 Deleted: ${p.deleted_at || ''}`,
-                        'project',
-                        p.id
-                    )
-                );
+        if (projectsList) {
+            projectsList.textContent = '';
+            if (state.deletedProjects.length === 0) {
+                const empty = document.createElement('div');
+                empty.className = 'empty-state';
+                empty.textContent = 'No deleted projects';
+                projectsList.appendChild(empty);
+            } else {
+                const frag = document.createDocumentFragment();
+                for (const p of state.deletedProjects) {
+                    frag.appendChild(
+                        createTrashItemElement(
+                            p.title,
+                            `ID: ${p.id} \u2022 Deleted: ${p.deleted_at || ''}`,
+                            'project',
+                            p.id
+                        )
+                    );
+                }
+                projectsList.appendChild(frag);
             }
-            projectsList.appendChild(frag);
         }
     } catch (e) {
-        sessionsList.textContent = '';
-        const errS = document.createElement('div');
-        errS.className = 'empty-state';
-        errS.textContent = 'Error loading trash';
-        sessionsList.appendChild(errS);
+        console.error('[Admin] Failed to load trash:', e);
+        if (sessionsList) {
+            sessionsList.textContent = '';
+            const errS = document.createElement('div');
+            errS.className = 'empty-state';
+            errS.textContent = 'Error loading trash';
+            sessionsList.appendChild(errS);
+        }
 
-        projectsList.textContent = '';
-        const errP = document.createElement('div');
-        errP.className = 'empty-state';
-        errP.textContent = 'Error loading trash';
-        projectsList.appendChild(errP);
+        if (projectsList) {
+            projectsList.textContent = '';
+            const errP = document.createElement('div');
+            errP.className = 'empty-state';
+            errP.textContent = 'Error loading trash';
+            projectsList.appendChild(errP);
+        }
     }
 }
 
@@ -1738,21 +1802,28 @@ window.restoreTrash = async function(type, id) {
         showToast(`Restored ${type}`, 'success');
         loadTrash();
         loadProjectTree();
-    } catch (e) {}
+    } catch (e) {
+        handleAdminActionError(`Failed to restore ${type}`, e);
+    }
 };
 
-document.getElementById('btn-purge-trash').addEventListener('click', async () => {
-    const ok = await showConfirmDialog('Permanently purge all deleted records from Recycle Bin?', {
-        title: 'Purge Recycle Bin',
-        okLabel: 'Purge All'
+const btnPurgeTrash = document.getElementById('btn-purge-trash');
+if (btnPurgeTrash) {
+    btnPurgeTrash.addEventListener('click', async () => {
+        const ok = await showConfirmDialog('Permanently purge all deleted records from Recycle Bin?', {
+            title: 'Purge Recycle Bin',
+            okLabel: 'Purge All'
+        });
+        if (!ok) return;
+        try {
+            const res = await apiFetch('/api/v1/admin/trash/purge', { method: 'POST', body: JSON.stringify({}) });
+            showToast(`Purged ${res.purged_sessions || 0} sessions, ${res.purged_projects || 0} projects`, 'success');
+            loadTrash();
+        } catch (e) {
+            handleAdminActionError('Failed to purge Recycle Bin', e);
+        }
     });
-    if (!ok) return;
-    try {
-        const res = await apiFetch('/api/v1/admin/trash/purge', { method: 'POST', body: JSON.stringify({}) });
-        showToast(`Purged ${res.purged_sessions || 0} sessions, ${res.purged_projects || 0} projects`, 'success');
-        loadTrash();
-    } catch (e) {}
-});
+}
 
 // ---------------------------------------------------------------------------
 // 6. Database Maintenance Suite

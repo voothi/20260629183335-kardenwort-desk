@@ -648,16 +648,24 @@
         if (window.submitLookupExport) window.submitLookupExport();
     };
 
-    function resolveInitSseToken() {
-        if (typeof window.getApiToken === 'function') return window.getApiToken();
-        if (API_TOKEN && API_TOKEN !== '__API_TOKEN__') return API_TOKEN;
-        if (window.API_TOKEN) return window.API_TOKEN;
+    function getApiToken() {
+        if (typeof API_TOKEN !== 'undefined' && API_TOKEN && API_TOKEN !== '__API_TOKEN__') {
+            return API_TOKEN;
+        }
+        if (typeof window.API_TOKEN !== 'undefined' && window.API_TOKEN) {
+            return window.API_TOKEN;
+        }
         var boot = window.__BOOTSTRAP__ || (window.AppState && window.AppState.bootstrap);
         if (boot) {
             if (boot.session_data && boot.session_data.api_token) return boot.session_data.api_token;
             if (boot.api_token) return boot.api_token;
         }
-        return '';
+        return "";
+    }
+    window.getApiToken = getApiToken;
+
+    function resolveInitSseToken() {
+        return getApiToken();
     }
 
     /** @param {string} sessionZid */
@@ -1363,6 +1371,30 @@
         }
         return null;
     }
+    window.findSemanticCell = findSemanticCell;
+
+    /** @param {string} text @returns {string} */
+    function sanitizeSpokenText(text) {
+        if (!text) return "";
+        var s = String(text);
+        if (s.indexOf('|||') !== -1) {
+            var parts = s.split('|||');
+            var cleanParts = [];
+            for (var i = 0; i < parts.length; i++) {
+                var p = sanitizeSpokenText(parts[i]);
+                if (p) cleanParts.push(p);
+            }
+            return cleanParts.join(' ||| ');
+        }
+        // Strip 14-digit ZIDs
+        s = s.replace(/(^|[^0-9])[0-9]{14}(?![0-9])/g, '$1 ');
+        // Replace path separators, colons, and underscore delimiters with spaces
+        s = s.replace(/[\/\\_:]/g, ' ');
+        // Strip standalone numeric tokens
+        s = s.replace(/(^|\s)[0-9]+(?=\s|$)/g, ' ');
+        return s.replace(/\s+/g, ' ').trim();
+    }
+    window.sanitizeSpokenText = sanitizeSpokenText;
 
     function validOrderMap(val) {
         return (val && typeof val === 'object' && !Array.isArray(val)) ? val : null;
@@ -2333,7 +2365,6 @@
     window.detectGermanGenderSuffix = detectGermanGenderSuffix;
     window.formatClassificationTooltip = formatClassificationTooltip;
     window.formatGenderBadge = formatGenderBadge;
-    window.formatProviderSkeletonLabel = formatProviderSkeletonLabel;
 
     function getTextBaseProvider() {
         var el = document.getElementById('text-base-provider');
@@ -2489,11 +2520,8 @@
     window.getLemmaBaseProvider = getLemmaBaseProvider;
     window.updateActiveProvider = updateActiveProvider;
 
-     var mvpBookmarks = [];
-     var sourceSpansArray = [];
-     var transSpansArray = [];
+    var mvpBookmarks = [];
     var mvpN = 3;
-    var isMvpIndexBuilt = false;
     var mvpRainbowMode = true;
     var mvpHighlightEnabled = true;
 
@@ -4278,6 +4306,8 @@
                                     var clsTip = formatClassificationTooltip(val, class_name);
                                     if (clsTip) {
                                         cell.setAttribute('title', String(clsTip));
+                                    } else {
+                                        cell.removeAttribute('title');
                                     }
                                 }
                             }
@@ -4317,6 +4347,8 @@
                             var posTip = formatPosTooltip(rawPos || normPos);
                             if (posTip) {
                                 posCell.setAttribute('title', String(posTip));
+                            } else {
+                                posCell.removeAttribute('title');
                             }
                             var unrolledPosHtml = normPos ? String(normPos).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;") : "";
                             posCell.setAttribute('data-orig-html', String(unrolledPosHtml));
@@ -4966,8 +4998,6 @@
                         }, remaining);
                     }
                 };
-
-                var WORKER_STALE_THRESHOLD_SECONDS = 10;
 
                 function stripSkeletonPlaceholderNode(el) {
                     if (!el) return;
@@ -7033,29 +7063,6 @@
         var audioAnkiTtsCli = ((window.__CONFIG__ && window.__CONFIG__.audio_anki_tts_cli) || "");
         var audioPythonExe = ((window.__CONFIG__ && window.__CONFIG__.audio_python_exe) || "");
 
-        /** @param {string} text @returns {string} */
-        function sanitizeSpokenText(text) {
-            if (!text) return "";
-            var s = String(text);
-            if (s.indexOf('|||') !== -1) {
-                var parts = s.split('|||');
-                var cleanParts = [];
-                for (var i = 0; i < parts.length; i++) {
-                    var p = sanitizeSpokenText(parts[i]);
-                    if (p) cleanParts.push(p);
-                }
-                return cleanParts.join(' ||| ');
-            }
-            // Strip 14-digit ZIDs
-            s = s.replace(/(^|[^0-9])[0-9]{14}(?![0-9])/g, '$1 ');
-            // Replace path separators, colons, and underscore delimiters with spaces
-            s = s.replace(/[\/\\_:]/g, ' ');
-            // Strip standalone numeric tokens
-            s = s.replace(/(^|\s)[0-9]+(?=\s|$)/g, ' ');
-            return s.replace(/\s+/g, ' ').trim();
-        }
-        window.sanitizeSpokenText = sanitizeSpokenText;
-
         var browserAudio = null;
         var browserSpeech = null;
         function audioCallbacks() {
@@ -7966,7 +7973,7 @@
         window.rebindTokenSpans = rebindTokenSpans;
         rebindTokenSpans();
 
-        var sourceContainer = document.getElementById('source-container');
+        sourceContainer = document.getElementById('source-container');
         if (sourceContainer) {
             addEvent(sourceContainer, 'contextmenu', /** @param {MouseEvent} e */ function(e) {
                 if (window.__selectableTextMode) return;
@@ -7976,8 +7983,8 @@
             });
         }
 
-        var lemmaTable = document.getElementById('lemma-table');
-     var tableRows = [];
+        lemmaTable = document.getElementById('lemma-table');
+        tableRows = [];
     function detectHasHighlightCol() {
         if (window.__CONFIG__ && window.__CONFIG__.has_highlight_col !== undefined) {
             return !!(window.__CONFIG__.has_highlight_col === true || window.__CONFIG__.has_highlight_col === 'true');
@@ -8024,7 +8031,7 @@
         }
         return false;
     }
-    var hasHighlightCol = detectHasHighlightCol();
+    hasHighlightCol = detectHasHighlightCol();
 
     /** @param {HTMLElement} row */
     function wireTableRowEvents(row) {
@@ -9079,13 +9086,11 @@
                 var row = tableRows[i];
                 var rowId = parseInt(String(row.getAttribute('data-row-id')), 10);
                 if (rowId === focusedRowId) {
-                    row.style.outline = '1px solid #58a6ff';
                     row.classList.add('focused-row');
                     if (reveal && row.scrollIntoView) {
                         row.scrollIntoView({ block: 'nearest' });
                     }
                 } else {
-                    row.style.outline = 'none';
                     row.classList.remove('focused-row');
                 }
             }
@@ -11107,9 +11112,10 @@
             return states;
         }
         function dismissActionFeedback(action,id) {
-            document.getElementById(id).hidden = true;
+            var el = document.getElementById(id);
+            if (el) el.hidden = true;
             delete actionFeedback[action];
-            window.projectRewordTitle();
+            if (window.projectRewordTitle) window.projectRewordTitle();
         }
         var rewordBaseTitle = document.title;
         var rewordOperation = window.RewordOperation.create({
@@ -11257,22 +11263,6 @@
         }
         window.getSessionTargetLang = getSessionTargetLang;
 
-        function getApiToken() {
-            if (typeof API_TOKEN !== 'undefined' && API_TOKEN && API_TOKEN !== '__API_TOKEN__') {
-                return API_TOKEN;
-            }
-            if (typeof window.API_TOKEN !== 'undefined' && window.API_TOKEN) {
-                return window.API_TOKEN;
-            }
-            var boot = window.__BOOTSTRAP__ || (window.AppState && window.AppState.bootstrap);
-            if (boot) {
-                if (boot.session_data && boot.session_data.api_token) return boot.session_data.api_token;
-                if (boot.api_token) return boot.api_token;
-            }
-            return "";
-        }
-        window.getApiToken = getApiToken;
-
         function hasHttpServerUrl() {
             var url = String(SERVER_URL || '');
             return url.indexOf('http://') === 0 || url.indexOf('https://') === 0;
@@ -11331,15 +11321,26 @@
                 window.showToast('Retry unavailable: ' + error.message, 'error');
                 return;
             }
-             var cellDiv = null;
+            var transCell = null;
+            var cellDiv = null;
             if (tr) {
                 var cell = tr.querySelector('td.col-translation, td[data-col="WordDestination"], td[data-col="word_translation"]');
                 if (cell) {
+                    transCell = cell;
                     cellDiv = (cell.querySelector('.scrollable-cell')) || cell;
                 }
             }
             if (btnElement) {
                 btnElement.disabled = true;
+            }
+            if (transCell) {
+                transCell.removeAttribute('title');
+                transCell.removeAttribute('data-provenance');
+                transCell.removeAttribute('data-orig-title');
+            }
+            if (cellDiv && cellDiv !== transCell) {
+                cellDiv.removeAttribute('title');
+                cellDiv.removeAttribute('data-orig-title');
             }
             if (cellDiv) {
                 var retryProv = (typeof getLemmaBaseProvider === 'function') ? getLemmaBaseProvider() : '';
@@ -11359,7 +11360,7 @@
             };
             if (token) headers['X-API-Token'] = token;
 
-            fetch(resolveBackendUrl('/session/retry'), {
+            return fetch(resolveBackendUrl('/session/retry'), {
                 method: 'POST',
                 headers: headers,
                 body: JSON.stringify(retryPayload)
@@ -11372,7 +11373,7 @@
                 if (data && data.rows && window.receiveUpdate) {
                     window.receiveUpdate(data);
                 } else if (data && data.status === 'success') {
-                    readSessionStatus(curZid, {method: 'GET'})
+                    return readSessionStatus(curZid, {method: 'GET'})
                         .then(function(r) { if (!r.ok) throw new Error(formatErrorWithTrace(r,'View unavailable')); return r.data; })
                         .then(function(d) {
                             var statusData = (d && d.data) ? d.data : d;
@@ -11385,9 +11386,22 @@
             .catch(function(err) {
                 if (cellDiv) {
                     cellDiv.innerHTML = '';
+                    cellDiv.removeAttribute('title');
+                    cellDiv.removeAttribute('data-orig-title');
+                }
+                if (transCell) {
+                    transCell.removeAttribute('title');
+                    transCell.removeAttribute('data-provenance');
+                    transCell.removeAttribute('data-orig-title');
+                    transCell.setAttribute('data-orig-html', '');
                 }
                 if (typeof window.showToast === 'function') {
                     window.showToast("Retry failed: " + formatErrorWithTrace(err,'Operation failed'), "error");
+                }
+            })
+            .finally(function() {
+                if (btnElement) {
+                    btnElement.disabled = false;
                 }
             });
         }
@@ -11815,19 +11829,19 @@
                     Array.prototype.map.call(bytes, function(b) { return ('0' + b.toString(16)).slice(-2); }).join('');
                 unresolvedDeletionSave = {body: bodyObj, origin: context};
             }
-            var body = JSON.stringify(token ? Object.assign({}, bodyObj, {token: token}) : bodyObj);
             var request;
             if (window.ahkCall && (document.documentMode || typeof fetch === 'undefined')) {
+                var nativeBody = JSON.stringify(token ? Object.assign({}, bodyObj, {token: token}) : bodyObj);
                 request = Promise.resolve().then(function() {
                     if (!window.ahkCall) throw new Error('Native bridge is no longer attached');
-                    var data = JSON.parse(window.ahkCall('persist_selection', body));
+                    var data = JSON.parse(window.ahkCall('persist_selection', nativeBody));
                     return {ok: data.ok !== false && !data.error, status: data.ok !== false && !data.error ? 200 : 400, json: function() { return Promise.resolve(data); }};
                 });
             } else {
                 request = fetch(resolveBackendUrl('/session/save'), {
                     method: 'POST',
                     headers: headers,
-                    body: body
+                    body: JSON.stringify(bodyObj)
                 });
             }
             return request.then(function(res) {
@@ -11865,7 +11879,7 @@
             return fetch(resolveBackendUrl('/session/save-receipt'), {
                 method: 'POST',
                 headers: headers,
-                body: JSON.stringify(Object.assign({}, pending.body, {token: token}))
+                body: JSON.stringify(pending.body)
             }).then(function(response) {
                 return readJsonResponse(response, 'Save recovery failed');
             }).then(function(parsed) {
@@ -12055,7 +12069,8 @@
             } catch(e) {
                 if (navigator && navigator.sendBeacon) {
                     try {
-                        var blob = new Blob([bodyStr], { type: 'application/json' });
+                        var beaconPayload = tok ? Object.assign({}, bodyPayload, { token: tok }) : bodyPayload;
+                        var blob = new Blob([JSON.stringify(beaconPayload)], { type: 'application/json' });
                         navigator.sendBeacon(resolveBackendUrl('/session/save'), blob);
                     } catch(e2) { console.debug("[Diagnostic] Handled exception:", e2); }
                 }
@@ -12193,7 +12208,7 @@
         function sendRetext(origin) {
             statusRead = null;
             var payload = {session_zid:origin.session, language:origin.language,
-                token:getApiToken(), retext_request_id:origin.id};
+                retext_request_id:origin.id};
             return fetch(resolveBackendUrl('/session/retext'), {method:'POST',
                 headers:{'Content-Type':'application/json','X-API-Token':getApiToken()},body:JSON.stringify(payload)})
                 .then(function(response) { return readJsonResponse(response,'Re-text failed'); });
@@ -12433,7 +12448,6 @@
                 var visualTargets = targetCoordinates.filter(function(c) { return c.visual_idx !== undefined && c.visual_idx !== null; });
                 if (visualTargets.length) bodyPayload.visual_indices = visualTargets.map(function(c) { return c.visual_idx; });
             }
-            if (tok) bodyPayload.token = tok;
 
             var origin = {session: sZid, count: rows.length, scope: curSentIdx, targets: bodyPayload,
                 manifest: captureRewordManifest()};
@@ -12455,9 +12469,11 @@
                 button.textContent = window.ExportOperation.busy(item.state) ? 'Exporting...' : button.getAttribute('data-default-text');
             }
             var status = document.getElementById('kw-export-status');
-            status.hidden = ['failed','unknown','partial','skipped'].indexOf(item.state.phase) === -1;
-            document.getElementById('kw-export-message').textContent = item.state.message;
-            document.getElementById('kw-export-resend').hidden = !window.ExportOperation.risky(item.state);
+            if (status) status.hidden = ['failed','unknown','partial','skipped'].indexOf(item.state.phase) === -1;
+            var msgEl = document.getElementById('kw-export-message');
+            if (msgEl) msgEl.textContent = item.state.message;
+            var resendEl = document.getElementById('kw-export-resend');
+            if (resendEl) resendEl.hidden = !window.ExportOperation.risky(item.state);
             if (item.command.lookup) setStatusMessage(item.state.message,item.state.phase !== 'succeeded');
         }
         function sendExport(item) {
@@ -12475,8 +12491,10 @@
             observe:function(error) { console.debug('Export outcome retained:',safeOperationError(error)); },
             dismiss:function() { dismissActionFeedback('Export','kw-export-status'); }
         });
-        document.getElementById('kw-export-resend').onclick = exportOperation.resend;
-        document.getElementById('kw-export-dismiss').onclick = exportOperation.dismiss;
+        var exportResendBtn = document.getElementById('kw-export-resend');
+        if (exportResendBtn) exportResendBtn.onclick = exportOperation.resend;
+        var exportDismissBtn = document.getElementById('kw-export-dismiss');
+        if (exportDismissBtn) exportDismissBtn.onclick = exportOperation.dismiss;
         function startExport(path,lookup) {
             return exportOperation.submit({origin:operationOrigin(),path:path,payload:null,lookup:lookup});
         }
@@ -12632,7 +12650,6 @@
             }
             var payload = {row_ids:selection.rows,selected_row_ids:selection.rows,token_orders:selection.orders};
             if (targets.length) payload.target_coordinates = targets;
-            if (getApiToken()) payload.token = getApiToken();
             return payload;
         }
         function captureMainExport() {
@@ -12888,6 +12905,36 @@
                 });
             });
         }
+        function decodeBase64Utf8(b64) {
+            var binary = atob(b64);
+            var bytes = new Uint8Array(binary.length);
+            for (var i = 0; i < binary.length; i++) {
+                bytes[i] = binary.charCodeAt(i);
+            }
+            if (typeof TextDecoder === 'function') {
+                return new TextDecoder('utf-8').decode(bytes);
+            }
+            var hex = '';
+            for (var j = 0; j < bytes.length; j++) {
+                hex += '%' + ('00' + bytes[j].toString(16)).slice(-2);
+            }
+            return decodeURIComponent(hex);
+        }
+        function showLangModalError(message) {
+            var bodyEl = document.getElementById('kw-lang-modal-body');
+            if (bodyEl) {
+                var errEl = bodyEl.querySelector('.kw-lang-modal-error');
+                if (!errEl) {
+                    errEl = document.createElement('div');
+                    errEl.className = 'kw-lang-modal-error';
+                    bodyEl.appendChild(errEl);
+                }
+                errEl.textContent = String(message || 'Render failed');
+            }
+            if (typeof window.showToast === 'function') {
+                window.showToast(String(message || 'Render failed'), 'error');
+            }
+        }
         window.onLangYes = function() {
             var yesBtn = (document.getElementById('kw-btn-lang-yes'));
             if (yesBtn && yesBtn.disabled) return;
@@ -12952,7 +12999,7 @@
                         if (childrenList && childrenList.length > 0) {
                             spawnChildTabs(childrenList);
                         }
-                        var html = payload.html || (payload.html_b64 ? decodeURIComponent(escape(atob(payload.html_b64))) : null);
+                        var html = payload.html || (payload.html_b64 ? decodeBase64Utf8(payload.html_b64) : null);
                         if (html) {
                             document.open();
                             document.write(html);
@@ -12979,9 +13026,6 @@
             if (isServerDisabled()) {
                 window.showToast("Action unavailable: server interaction is disabled", "warning");
                 return;
-            }
-            if (typeof window.hideLanguageVerificationModal === 'function') {
-                window.hideLanguageVerificationModal();
             }
 
             var info = window.__langMismatchInfo || {};
@@ -13030,14 +13074,14 @@
                 })
                 .then(function(resObj) {
                     setLangModalLoading(false);
-                    window.hideLanguageVerificationModal();
                     if (resObj.ok && resObj.data) {
+                        window.hideLanguageVerificationModal();
                         var payload = resObj.data.data || resObj.data;
                         var childrenList = payload.children || [];
                         if (childrenList && childrenList.length > 0) {
                             spawnChildTabs(childrenList);
                         }
-                        var html = payload.html || (payload.html_b64 ? decodeURIComponent(escape(atob(payload.html_b64))) : null);
+                        var html = payload.html || (payload.html_b64 ? decodeBase64Utf8(payload.html_b64) : null);
                         if (html) {
                             document.open();
                             document.write(html);
@@ -13046,13 +13090,11 @@
                         }
                         return;
                     }
-                    if (!resObj.ok) {
-                        window.location.href = resolveBackendUrl('/session/render?session_zid=' + encodeURIComponent(sZid) + '&language=' + encodeURIComponent(expLang) + '&bypass_lang_check=true');
-                    }
+                    showLangModalError("Render failed: " + formatErrorWithTrace(resObj.data || resObj, 'Render failed'));
                 })
                 .catch(function(err) {
                     setLangModalLoading(false);
-                    window.showToast("Render failed: " + (err instanceof Error ? err.message : String(err)), "error");
+                    showLangModalError("Render failed: " + (err instanceof Error ? err.message : String(err)));
                 });
             } else {
                 setLangModalLoading(false);

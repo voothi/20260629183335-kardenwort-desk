@@ -61,6 +61,28 @@
         return { list: list, byLc: byLc };
     }
 
+    function parseStrictBool(val) {
+        if (typeof val === 'boolean') return val;
+        if (typeof val === 'number') return val !== 0;
+        if (typeof val === 'string') {
+            var norm = val.trim().toLowerCase();
+            if (norm === '' || norm === 'false' || norm === '0' || norm === 'no' || norm === 'off') return false;
+            if (norm === 'true' || norm === '1' || norm === 'yes' || norm === 'on') return true;
+        }
+        return false;
+    }
+
+    function resolveAudioRmbPlay(w) {
+        var cfg = w && w.__CONFIG__;
+        if (cfg && cfg.audio_rmb_play !== undefined) return parseStrictBool(cfg.audio_rmb_play);
+        if (cfg && cfg.ui_config && cfg.ui_config.audio_rmb_play !== undefined) {
+            return parseStrictBool(cfg.ui_config.audio_rmb_play);
+        }
+        var bootUi = w && w.AppState && w.AppState.bootstrap && w.AppState.bootstrap.ui_config;
+        if (bootUi && bootUi.audio_rmb_play !== undefined) return parseStrictBool(bootUi.audio_rmb_play);
+        return false;
+    }
+
     /**
      * SourceViewer component projection
      */
@@ -154,8 +176,7 @@
                         e.preventDefault();
                         return;
                     }
-                    var uiCfg = (w.AppState && w.AppState.bootstrap && w.AppState.bootstrap.ui_config) || w.__CONFIG__ || {};
-                    if (uiCfg.audio_rmb_play) {
+                    if (resolveAudioRmbPlay(w)) {
                         e.preventDefault();
                         var text = span.getAttribute('data-word') || span.textContent || '';
                         var lang = (typeof w.getSessionLang === 'function') ? w.getSessionLang() : (w.AppState && (w.AppState.language || (w.AppState.bootstrap && w.AppState.bootstrap.language))) || '';

@@ -578,14 +578,14 @@ def test_skeleton_loader_proportions_unified(mock_clean_context_env):
     assert "min-height: 1.6em;" in base_css
     assert "height: 1.6em;" in base_css
 
-    # 2. Compact text indicators match the table typography and height.
+    # 2. Text-container skeleton indicators inherit design system font-size-md and 1.6em metrics.
     tc_match = re.search(r'#translation-container\s+\.skeleton-loader\s*\{([^}]+)\}', html)
     assert tc_match is not None
     tc_css = tc_match.group(1)
-    assert "min-height: 21px;" in tc_css
-    assert "height: 21px;" in tc_css
-    assert "font-size: 11px;" in tc_css
-    assert "line-height: 21px;" in tc_css
+    assert "min-height: 1.6em;" in tc_css
+    assert "height: 1.6em;" in tc_css
+    assert "font-size: var(--font-size-md, 16px);" in tc_css
+    assert "line-height: 1.6;" in tc_css
     assert "max-width: 500px" not in tc_css
     assert "vertical-align: top;" in tc_css
 

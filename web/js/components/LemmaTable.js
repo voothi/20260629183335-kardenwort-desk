@@ -119,6 +119,9 @@
     }
 
     function findRoleCell(row, className, configuredName, aliases) {
+        if (typeof window !== 'undefined' && typeof window.findSemanticCell === 'function') {
+            return window.findSemanticCell(row, className, configuredName, aliases);
+        }
         if (!row) return null;
         var tds = row.getElementsByTagName('td');
         var normConfigured = (configuredName && String(configuredName).trim()) ? String(configuredName).trim().toLowerCase() : '';

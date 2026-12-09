@@ -452,8 +452,9 @@ def test_keyboard_row_navigation_and_space_toggle(page, tmp_path):
     row0 = page.locator("tr[data-row-id='0']")
     row1 = page.locator("tr[data-row-id='1']")
 
-    # Verify row 0 is focused (has outline style set)
-    assert "solid" in row0.evaluate("el => el.style.outline")
+    # Verify row 0 is focused (uses .focused-row CSS class rather than inline style.outline)
+    assert "focused-row" in (row0.get_attribute("class") or "")
+    assert row0.evaluate("el => el.style.outline") == ""
 
     # Press Space to toggle selection of row 0
     page.keyboard.press("Space")
@@ -461,7 +462,9 @@ def test_keyboard_row_navigation_and_space_toggle(page, tmp_path):
 
     # Press ArrowDown to navigate to row 1
     page.keyboard.press("ArrowDown")
-    assert "solid" in row1.evaluate("el => el.style.outline")
+    assert "focused-row" in (row1.get_attribute("class") or "")
+    assert "focused-row" not in (row0.get_attribute("class") or "")
+    assert row1.evaluate("el => el.style.outline") == ""
 
     # Press Space to toggle selection of row 1
     page.keyboard.press("Space")

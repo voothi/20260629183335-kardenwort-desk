@@ -415,7 +415,7 @@
                 var dock = tabTabBar.querySelector('.kw-tab-dock-top');
                 if (!dock) {
                     dock = document.createElement('div');
-                    dock.className = 'kw-tab-dock-top';
+                    dock.className = 'kw-workspace-tab-bar kw-tab-dock-top';
                     tabTabBar.appendChild(dock);
                 }
                 var pBtn = (document.getElementById('kw-tab-prev'));
@@ -508,7 +508,10 @@
                 });
             }
             if (track) {
-                addEvent(track, 'scroll', updateNavButtons);
+                if (!track._kwScrollBound) {
+                    track._kwScrollBound = true;
+                    addEvent(track, 'scroll', updateNavButtons);
+                }
                 if (tabTabBar && ! (tabTabBar)._kwWheelBound) {
                      (tabTabBar)._kwWheelBound = true;
                     /**
@@ -530,7 +533,10 @@
                         addEvent(tabTabBar, 'wheel', handleTabWheel);
                     }
                 }
-                addEvent(window, 'resize', updateNavButtons);
+                if (!w._kwTabResizeBound) {
+                    w._kwTabResizeBound = true;
+                    addEvent(window, 'resize', updateNavButtons);
+                }
                 if (typeof w.syncActionToolbarHeight === 'function') w.syncActionToolbarHeight();
                 updateNavButtons();
             }
