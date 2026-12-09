@@ -423,6 +423,7 @@
         var syncDirty = false;
         var livenessTimer = null;
         var leaderTerminal = false;
+        var leaderLocalPoison = false;
         var leaderHasPendingReconnect = false;
         var knownLeaderId = null;
         var pendingReconnect = null;
@@ -478,9 +479,22 @@
             });
         }
 
-        function forceTransportReconnect() {
-            if (!transport || closed) return;
+        function notifyReconnectingForForcedReconnect(reason) {
+            var message = reason || 'Reconnecting multiplexed event stream';
             transportConnected = false;
+            proxy.readyState = 0;
+            postToBus(channel, {
+                type: 'leader_status',
+                leaderId: tabId,
+                status: 'reconnecting',
+                message: message
+            });
+            emitProxyError(message, false, false);
+        }
+
+        function forceTransportReconnect(reason) {
+            if (!transport || closed) return;
+            notifyReconnectingForForcedReconnect(reason);
             if (transport.readyState === 1) transport.readyState = 0;
             transport.reconnectNow(true);
         }
@@ -511,7 +525,7 @@
                 emitProxyError('Authenticated event stream unauthorized (' + response.status + ')', true, false);
                 return;
             }
-            forceTransportReconnect();
+            forceTransportReconnect('Subscription sync rejected (' + response.status + ')');
         }
 
         function scheduleSubscriptionSync() {
@@ -541,7 +555,7 @@
                 handleSyncResponse(response, desired);
             }).catch(function(err) {
                 console.warn('[SSE] Subscription sync failed; reconnecting multiplexed stream:', err);
-                forceTransportReconnect();
+                forceTransportReconnect('Subscription sync failed; reconnecting stream');
             }).finally(function() {
                 syncInFlight = false;
                 if (syncDirty && !closed && role === 'leader' && transportConnected) {
@@ -565,20 +579,33 @@
             return found;
         }
 
+        function invokeLeaderLocalMessage(ev) {
+            if (!proxy.onmessage) return;
+            if (followers.size > 0) {
+                try {
+                    proxy.onmessage(ev);
+                } catch (err) {
+                    console.error('[SSE] Isolated leader local handler failure; preserving shared stream for followers:', err);
+                }
+                return;
+            }
+            proxy.onmessage(ev);
+        }
+
         function handleLeaderMessage(ev) {
             var classified = classifyStreamEvent(ev.data);
             if (classified.parseError) {
-                if (proxy.onmessage) proxy.onmessage(ev);
+                invokeLeaderLocalMessage(ev);
                 return;
             }
             if (classified.kind === 'ignore') return;
             if (classified.kind === 'connected') {
-                if (proxy.onmessage) proxy.onmessage(ev);
+                invokeLeaderLocalMessage(ev);
                 return;
             }
             if (classified.kind === 'global') {
                 postToBus(channel, { type: 'event', leaderId: tabId, targetZid: '*', rawData: ev.data });
-                if (proxy.onmessage) proxy.onmessage(ev);
+                invokeLeaderLocalMessage(ev);
                 return;
             }
             if (classified.targetZid && hasFollowerForZid(classified.targetZid)) {
@@ -590,7 +617,7 @@
                 });
             }
             if (!classified.targetZid || classified.targetZid === sessionZid) {
-                if (proxy.onmessage) proxy.onmessage(ev);
+                invokeLeaderLocalMessage(ev);
             }
         }
 
@@ -598,6 +625,11 @@
             if (msg.type === 'subscribe' && msg.tabId && msg.sessionZid) {
                 followers.set(msg.tabId, { sessionZid: String(msg.sessionZid), lastSeen: Date.now() });
                 ensureLivenessTimer();
+                if (leaderLocalPoison && transport) {
+                    leaderLocalPoison = false;
+                    forceTransportReconnect('Reopening shared stream for follower after local leader error');
+                    return;
+                }
                 if (transportConnected && syncedSessions.indexOf(String(msg.sessionZid)) !== -1) {
                     notifyFollowerSessionOpen(msg.tabId, String(msg.sessionZid));
                 } else {
@@ -616,8 +648,11 @@
                 return;
             }
             if (msg.type === 'reconnect_request' && transport) {
-                if (msg.force && transport.readyState === 1) transport.readyState = 0;
-                transport.reconnectNow(Boolean(msg.force));
+                if (msg.force) {
+                    forceTransportReconnect('Forced multiplexed stream reconnect');
+                } else {
+                    transport.reconnectNow(false);
+                }
             }
         }
 
@@ -660,6 +695,13 @@
                 handleFollowerOpen(null);
                 return;
             }
+            if (msg.type === 'leader_status' && msg.status === 'reconnecting') {
+                knownLeaderId = msg.leaderId || knownLeaderId;
+                leaderTerminal = false;
+                leaderHasPendingReconnect = true;
+                emitProxyError(msg.message || 'Reconnecting multiplexed event stream', false, false);
+                return;
+            }
             if (msg.type === 'leader_status' && msg.status === 'open') {
                 knownLeaderId = msg.leaderId || knownLeaderId;
                 handleFollowerOpen(msg.sessions);
@@ -671,7 +713,13 @@
                 return;
             }
             if (msg.type === 'event' && (msg.targetZid === '*' || msg.targetZid === sessionZid)) {
-                if (proxy.onmessage) proxy.onmessage({ data: msg.rawData });
+                if (proxy.onmessage) {
+                    try {
+                        proxy.onmessage({ data: msg.rawData });
+                    } catch (err) {
+                        console.error('[SSE] Follower local event handler failed:', err);
+                    }
+                }
                 return;
             }
             if (msg.type === 'liveness_ping') {
@@ -716,14 +764,19 @@
                 if (closed || role !== 'leader') return;
                 transportConnected = false;
                 proxy.readyState = transport.readyState;
-                postToBus(channel, {
-                    type: 'leader_error',
-                    leaderId: tabId,
-                    readyState: transport.readyState,
-                    terminal: Boolean(err && err.terminal),
-                    isPoison: Boolean(err && err.isPoison),
-                    message: (err && err.message) || 'Event stream failed'
-                });
+                var isLocalHandlerFault = Boolean(err && (err.isHandlerError || err.isPoison));
+                if (isLocalHandlerFault) {
+                    leaderLocalPoison = Boolean(err && err.isPoison);
+                } else {
+                    postToBus(channel, {
+                        type: 'leader_error',
+                        leaderId: tabId,
+                        readyState: transport.readyState,
+                        terminal: Boolean(err && err.terminal),
+                        isPoison: false,
+                        message: (err && err.message) || 'Event stream failed'
+                    });
+                }
                 if (proxy.onerror) proxy.onerror(err);
             };
             transport.onmessage = function(ev) {
@@ -755,6 +808,23 @@
             return new Promise(function(resolve) { releaseLock = resolve; });
         }
 
+        function activateDirectLeaderFallback(reason) {
+            role = 'leader';
+            standbyAbort = null;
+            if (proxy.readyState === 1) emitProxyError(reason || 'Fallback to direct stream; resynchronizing', false, false);
+            flushEarlyMessages(handleBusAsLeader);
+            attachTransport();
+            if (pendingReconnect) {
+                var req = pendingReconnect;
+                pendingReconnect = null;
+                if (req.force) {
+                    forceTransportReconnect('Pending forced reconnect after lock fallback');
+                } else {
+                    transport.reconnectNow(false);
+                }
+            }
+        }
+
         function requestStandbyLock() {
             if (closed || typeof AbortController === 'undefined') return;
             standbyAbort = new AbortController();
@@ -768,8 +838,7 @@
                 }
                 console.warn('[SSE] Standby lock acquisition failed; falling back to direct stream:', err);
                 if (!closed && role === 'follower') {
-                    role = 'leader';
-                    attachTransport();
+                    activateDirectLeaderFallback('Standby lock fallback; resynchronizing');
                 }
             });
         }
@@ -794,8 +863,7 @@
         }).catch(function(err) {
             console.warn('[SSE] Hub lock election failed; falling back to direct stream:', err);
             if (!closed && role === 'electing') {
-                role = 'leader';
-                attachTransport();
+                activateDirectLeaderFallback('Hub lock election fallback; resynchronizing');
             }
         });
 
@@ -817,6 +885,14 @@
         };
         proxy.getRole = function() { return role; };
         proxy.getStreamId = function() { return streamId; };
+        proxy.flushEarlyMessages = function() {
+            flushEarlyMessages(role === 'follower' ? handleBusAsFollower : handleBusAsLeader);
+        };
+        Object.defineProperty(proxy, 'pendingReconnect', {
+            get: function() { return pendingReconnect; },
+            enumerable: true,
+            configurable: true
+        });
         proxy.reconnectNow = function(force) {
             if (closed) return;
             if (role === 'electing') {
@@ -824,8 +900,9 @@
                 return;
             }
             if (role === 'leader' && transport) {
-                if (force && proxy.readyState !== 1 && transport.readyState === 1) {
-                    transport.readyState = 0;
+                if (force && (proxy.readyState === 1 || transport.readyState === 1)) {
+                    forceTransportReconnect('Forced multiplexed stream reconnect');
+                    return;
                 }
                 transport.reconnectNow(Boolean(force));
                 return;
@@ -1154,7 +1231,7 @@
                 if (data && (data.type === 'ping' || data.type === 'heartbeat')) return;
                 if (data && data.type === 'resync_required') {
                     disconnect();
-                    connect(sessionZid, serverUrl, token, true);
+                    connect(sessionZid, serverUrl, resolveReconnectToken(explicitAtConnect, initialLiveAtConnect), true);
                     return;
                 }
                 if (data && data.type === 'disconnected') {

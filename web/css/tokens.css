@@ -68,17 +68,6 @@ body.theme-compact #translation-container span.word:hover {
     border-radius: 4px;
 }
 
-/* Flipped Word State (RMB Flip) */
-span.word.flipped,
-.source-text span.word.flipped,
-#source-container span.word.flipped,
-#translation-container span.word.flipped {
-    background-color: var(--flipped-bg, rgba(56, 166, 255, 0.22));
-    color: var(--flipped-text, #a5d6ff);
-    box-shadow: inset 0 0 0 1px var(--flipped-border, rgba(165, 214, 255, 0.6));
-    border-radius: var(--radius-sm, 3px);
-}
-
 /* Base Classification Highlights - Transparent By Default (R1) */
 .highlight-orange,
 span.word.highlight-orange,
@@ -195,121 +184,46 @@ span.hl-mvp-hover {
     border-radius: 4px !important;
 }
 
-/* Dark Theme Rainbow Pin Levels 0..7 (R2) */
-body.theme-dark #source-container span.word.hl-mvp-pin-0,
-body.theme-dark #translation-container span.word.hl-mvp-pin-0,
-.theme-dark span.word.hl-mvp-pin-0 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px #39d353 !important; border-radius: 4px !important; }
+/* Theme-Aware Rainbow Pin Levels 0..7 via Design Tokens (R2) */
+:is(body.theme-dark, body.theme-light, body.theme-white, body.theme-compact) :is(#source-container, #translation-container) span.word.hl-mvp-pin-0,
+:is(.theme-dark, .theme-light, .theme-white, .theme-compact) span.word.hl-mvp-pin-0,
+span.word.hl-mvp-pin-0,
+span.hl-mvp-pin-0 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px var(--hl-rainbow-0, #39d353) !important; border-radius: 4px !important; }
 
-body.theme-dark #source-container span.word.hl-mvp-pin-1,
-body.theme-dark #translation-container span.word.hl-mvp-pin-1,
-.theme-dark span.word.hl-mvp-pin-1 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px #b78cf7 !important; border-radius: 4px !important; }
+:is(body.theme-dark, body.theme-light, body.theme-white, body.theme-compact) :is(#source-container, #translation-container) span.word.hl-mvp-pin-1,
+:is(.theme-dark, .theme-light, .theme-white, .theme-compact) span.word.hl-mvp-pin-1,
+span.word.hl-mvp-pin-1,
+span.hl-mvp-pin-1 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px var(--hl-rainbow-1, #b78cf7) !important; border-radius: 4px !important; }
 
-body.theme-dark #source-container span.word.hl-mvp-pin-2,
-body.theme-dark #translation-container span.word.hl-mvp-pin-2,
-.theme-dark span.word.hl-mvp-pin-2 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px #ff9c3a !important; border-radius: 4px !important; }
+:is(body.theme-dark, body.theme-light, body.theme-white, body.theme-compact) :is(#source-container, #translation-container) span.word.hl-mvp-pin-2,
+:is(.theme-dark, .theme-light, .theme-white, .theme-compact) span.word.hl-mvp-pin-2,
+span.word.hl-mvp-pin-2,
+span.hl-mvp-pin-2 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px var(--hl-rainbow-2, #ff9c3a) !important; border-radius: 4px !important; }
 
-body.theme-dark #source-container span.word.hl-mvp-pin-3,
-body.theme-dark #translation-container span.word.hl-mvp-pin-3,
-.theme-dark span.word.hl-mvp-pin-3 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px #ff79c6 !important; border-radius: 4px !important; }
+:is(body.theme-dark, body.theme-light, body.theme-white, body.theme-compact) :is(#source-container, #translation-container) span.word.hl-mvp-pin-3,
+:is(.theme-dark, .theme-light, .theme-white, .theme-compact) span.word.hl-mvp-pin-3,
+span.word.hl-mvp-pin-3,
+span.hl-mvp-pin-3 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px var(--hl-rainbow-3, #ff79c6) !important; border-radius: 4px !important; }
 
-body.theme-dark #source-container span.word.hl-mvp-pin-4,
-body.theme-dark #translation-container span.word.hl-mvp-pin-4,
-.theme-dark span.word.hl-mvp-pin-4 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px #f2ca30 !important; border-radius: 4px !important; }
+:is(body.theme-dark, body.theme-light, body.theme-white, body.theme-compact) :is(#source-container, #translation-container) span.word.hl-mvp-pin-4,
+:is(.theme-dark, .theme-light, .theme-white, .theme-compact) span.word.hl-mvp-pin-4,
+span.word.hl-mvp-pin-4,
+span.hl-mvp-pin-4 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px var(--hl-rainbow-4, #f2ca30) !important; border-radius: 4px !important; }
 
-body.theme-dark #source-container span.word.hl-mvp-pin-5,
-body.theme-dark #translation-container span.word.hl-mvp-pin-5,
-.theme-dark span.word.hl-mvp-pin-5 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px #39c5ff !important; border-radius: 4px !important; }
+:is(body.theme-dark, body.theme-light, body.theme-white, body.theme-compact) :is(#source-container, #translation-container) span.word.hl-mvp-pin-5,
+:is(.theme-dark, .theme-light, .theme-white, .theme-compact) span.word.hl-mvp-pin-5,
+span.word.hl-mvp-pin-5,
+span.hl-mvp-pin-5 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px var(--hl-rainbow-5, #39c5ff) !important; border-radius: 4px !important; }
 
-body.theme-dark #source-container span.word.hl-mvp-pin-6,
-body.theme-dark #translation-container span.word.hl-mvp-pin-6,
-.theme-dark span.word.hl-mvp-pin-6 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px #ff7b72 !important; border-radius: 4px !important; }
+:is(body.theme-dark, body.theme-light, body.theme-white, body.theme-compact) :is(#source-container, #translation-container) span.word.hl-mvp-pin-6,
+:is(.theme-dark, .theme-light, .theme-white, .theme-compact) span.word.hl-mvp-pin-6,
+span.word.hl-mvp-pin-6,
+span.hl-mvp-pin-6 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px var(--hl-rainbow-6, #ff7b72) !important; border-radius: 4px !important; }
 
-body.theme-dark #source-container span.word.hl-mvp-pin-7,
-body.theme-dark #translation-container span.word.hl-mvp-pin-7,
-.theme-dark span.word.hl-mvp-pin-7 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px #a5b4fc !important; border-radius: 4px !important; }
-
-/* Light, White & Compact Theme Rainbow Pin Levels 0..7 (R2) */
-body.theme-light #source-container span.word.hl-mvp-pin-0,
-body.theme-light #translation-container span.word.hl-mvp-pin-0,
-body.theme-white #source-container span.word.hl-mvp-pin-0,
-body.theme-white #translation-container span.word.hl-mvp-pin-0,
-body.theme-compact #source-container span.word.hl-mvp-pin-0,
-body.theme-compact #translation-container span.word.hl-mvp-pin-0,
-.theme-light span.word.hl-mvp-pin-0,
-.theme-compact span.word.hl-mvp-pin-0 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px #1a7f37 !important; border-radius: 4px !important; }
-
-body.theme-light #source-container span.word.hl-mvp-pin-1,
-body.theme-light #translation-container span.word.hl-mvp-pin-1,
-body.theme-white #source-container span.word.hl-mvp-pin-1,
-body.theme-white #translation-container span.word.hl-mvp-pin-1,
-body.theme-compact #source-container span.word.hl-mvp-pin-1,
-body.theme-compact #translation-container span.word.hl-mvp-pin-1,
-.theme-light span.word.hl-mvp-pin-1,
-.theme-compact span.word.hl-mvp-pin-1 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px #8250df !important; border-radius: 4px !important; }
-
-body.theme-light #source-container span.word.hl-mvp-pin-2,
-body.theme-light #translation-container span.word.hl-mvp-pin-2,
-body.theme-white #source-container span.word.hl-mvp-pin-2,
-body.theme-white #translation-container span.word.hl-mvp-pin-2,
-body.theme-compact #source-container span.word.hl-mvp-pin-2,
-body.theme-compact #translation-container span.word.hl-mvp-pin-2,
-.theme-light span.word.hl-mvp-pin-2,
-.theme-compact span.word.hl-mvp-pin-2 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px #bc4c00 !important; border-radius: 4px !important; }
-
-body.theme-light #source-container span.word.hl-mvp-pin-3,
-body.theme-light #translation-container span.word.hl-mvp-pin-3,
-body.theme-white #source-container span.word.hl-mvp-pin-3,
-body.theme-white #translation-container span.word.hl-mvp-pin-3,
-body.theme-compact #source-container span.word.hl-mvp-pin-3,
-body.theme-compact #translation-container span.word.hl-mvp-pin-3,
-.theme-light span.word.hl-mvp-pin-3,
-.theme-compact span.word.hl-mvp-pin-3 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px #cf222e !important; border-radius: 4px !important; }
-
-body.theme-light #source-container span.word.hl-mvp-pin-4,
-body.theme-light #translation-container span.word.hl-mvp-pin-4,
-body.theme-white #source-container span.word.hl-mvp-pin-4,
-body.theme-white #translation-container span.word.hl-mvp-pin-4,
-body.theme-compact #source-container span.word.hl-mvp-pin-4,
-body.theme-compact #translation-container span.word.hl-mvp-pin-4,
-.theme-light span.word.hl-mvp-pin-4,
-.theme-compact span.word.hl-mvp-pin-4 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px #b08800 !important; border-radius: 4px !important; }
-
-body.theme-light #source-container span.word.hl-mvp-pin-5,
-body.theme-light #translation-container span.word.hl-mvp-pin-5,
-body.theme-white #source-container span.word.hl-mvp-pin-5,
-body.theme-white #translation-container span.word.hl-mvp-pin-5,
-body.theme-compact #source-container span.word.hl-mvp-pin-5,
-body.theme-compact #translation-container span.word.hl-mvp-pin-5,
-.theme-light span.word.hl-mvp-pin-5,
-.theme-compact span.word.hl-mvp-pin-5 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px #0891b2 !important; border-radius: 4px !important; }
-
-body.theme-light #source-container span.word.hl-mvp-pin-6,
-body.theme-light #translation-container span.word.hl-mvp-pin-6,
-body.theme-white #source-container span.word.hl-mvp-pin-6,
-body.theme-white #translation-container span.word.hl-mvp-pin-6,
-body.theme-compact #source-container span.word.hl-mvp-pin-6,
-body.theme-compact #translation-container span.word.hl-mvp-pin-6,
-.theme-light span.word.hl-mvp-pin-6,
-.theme-compact span.word.hl-mvp-pin-6 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px #e11d48 !important; border-radius: 4px !important; }
-
-body.theme-light #source-container span.word.hl-mvp-pin-7,
-body.theme-light #translation-container span.word.hl-mvp-pin-7,
-body.theme-white #source-container span.word.hl-mvp-pin-7,
-body.theme-white #translation-container span.word.hl-mvp-pin-7,
-body.theme-compact #source-container span.word.hl-mvp-pin-7,
-body.theme-compact #translation-container span.word.hl-mvp-pin-7,
-.theme-light span.word.hl-mvp-pin-7,
-.theme-compact span.word.hl-mvp-pin-7 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px #7c3aed !important; border-radius: 4px !important; }
-
-/* Generic Rainbow Pin Fallbacks 0..7 */
-span.word.hl-mvp-pin-0, span.hl-mvp-pin-0 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px var(--hl-rainbow-0, #39d353) !important; border-radius: 4px !important; }
-span.word.hl-mvp-pin-1, span.hl-mvp-pin-1 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px var(--hl-rainbow-1, #b78cf7) !important; border-radius: 4px !important; }
-span.word.hl-mvp-pin-2, span.hl-mvp-pin-2 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px var(--hl-rainbow-2, #ff9c3a) !important; border-radius: 4px !important; }
-span.word.hl-mvp-pin-3, span.hl-mvp-pin-3 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px var(--hl-rainbow-3, #ff79c6) !important; border-radius: 4px !important; }
-span.word.hl-mvp-pin-4, span.hl-mvp-pin-4 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px var(--hl-rainbow-4, #f2ca30) !important; border-radius: 4px !important; }
-span.word.hl-mvp-pin-5, span.hl-mvp-pin-5 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px var(--hl-rainbow-5, #39c5ff) !important; border-radius: 4px !important; }
-span.word.hl-mvp-pin-6, span.hl-mvp-pin-6 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px var(--hl-rainbow-6, #ff7b72) !important; border-radius: 4px !important; }
-span.word.hl-mvp-pin-7, span.hl-mvp-pin-7 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px var(--hl-rainbow-7, #a5b4fc) !important; border-radius: 4px !important; }
+:is(body.theme-dark, body.theme-light, body.theme-white, body.theme-compact) :is(#source-container, #translation-container) span.word.hl-mvp-pin-7,
+:is(.theme-dark, .theme-light, .theme-white, .theme-compact) span.word.hl-mvp-pin-7,
+span.word.hl-mvp-pin-7,
+span.hl-mvp-pin-7 { border: none !important; margin: 0 !important; box-shadow: 0 0 0 2px var(--hl-rainbow-7, #a5b4fc) !important; border-radius: 4px !important; }
 
 /* Interactive Token States (R2) */
 .source-text span.word.active-subtoken,
@@ -323,6 +237,22 @@ span.word.active-subtoken {
 span.word.lemma-peer-highlight {
     background-color: rgba(210, 153, 34, 0.25) !important;
     outline: 1px dashed rgba(210, 153, 34, 0.5) !important;
+}
+
+/* Flipped Word State (RMB Flip) - Authoritative over highlight/pin states, zero-reflow */
+:is(body.theme-dark, body.theme-light, body.theme-white, body.theme-compact) :is(#source-container, #translation-container) span.word.flipped,
+:is(body.theme-dark, body.theme-light, body.theme-white, body.theme-compact) :is(#source-container, #translation-container) span.word:is(.highlight-orange-active, .highlight-purple-active, .lemma-peer-highlight, .hl-mvp-pin, .hl-mvp-hover, [class*="hl-mvp-pin-"]).flipped,
+:is(body.theme-dark, body.theme-light, body.theme-white, body.theme-compact) :is(#source-container, #translation-container) span.word:is(.highlight-orange-active, .highlight-purple-active, .lemma-peer-highlight, .hl-mvp-pin, .hl-mvp-hover, [class*="hl-mvp-pin-"]).flipped:hover,
+:is(#source-container, #translation-container) span.word.flipped,
+:is(#source-container, #translation-container) span.word:is(.highlight-orange-active, .highlight-purple-active, .lemma-peer-highlight, .hl-mvp-pin, .hl-mvp-hover, [class*="hl-mvp-pin-"]).flipped,
+:is(#source-container, #translation-container) span.word:is(.highlight-orange-active, .highlight-purple-active, .lemma-peer-highlight, .hl-mvp-pin, .hl-mvp-hover, [class*="hl-mvp-pin-"]).flipped:hover,
+span.word:is(.highlight-orange-active, .highlight-purple-active, .lemma-peer-highlight, .hl-mvp-pin, .hl-mvp-hover, [class*="hl-mvp-pin-"]).flipped,
+.source-text span.word.flipped,
+span.word.flipped {
+    background-color: var(--flipped-bg, rgba(56, 166, 255, 0.22)) !important;
+    color: var(--flipped-text, #a5d6ff) !important;
+    box-shadow: inset 0 0 0 1px var(--flipped-border, rgba(165, 214, 255, 0.6)) !important;
+    border-radius: var(--radius-sm, 3px);
 }
 
 .source-text span.not-connected,

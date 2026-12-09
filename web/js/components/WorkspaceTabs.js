@@ -352,7 +352,7 @@
                 return escapeHtml(clean);
             }
             var isFailed = (w.AppState && (w.AppState.textTranslationFailed || w.AppState.textTranslationStatus === 'failed'));
-            if (w.AppState && (w.AppState.isFinished || isFailed)) {
+            if ((w.AppState && (w.AppState.isFinished || isFailed)) || w._kwWatchdogResolved) {
                 return '';
             }
             var pLabel = formatProviderSkeletonLabel(getTextBaseProvider());
@@ -1091,6 +1091,10 @@
                 }
             }
             if (!targetCard) return;
+
+            if (typeof w.commitActiveEdit === 'function') {
+                w.commitActiveEdit();
+            }
 
             if (!isImmediate && typeof w.settleActiveTokenDrag === 'function') {
                 w.settleActiveTokenDrag(false);

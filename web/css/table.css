@@ -404,6 +404,7 @@ td.col-pos {
 /* Scrollable Cell & Layout Bounds (R2) */
 .scrollable-cell {
     width: 100%;
+    min-height: calc(var(--font-size-base, 14px) * 1.5);
     box-sizing: border-box;
     -ms-overflow-style: none;
     scrollbar-width: none;
