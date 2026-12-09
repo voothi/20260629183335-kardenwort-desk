@@ -1,7 +1,6 @@
 """
-@deprecated Compatibility shim for Kardenwort Desk HTTP Server (frozen / maintenance-only).
-Canonical HTTP/SSE daemon is kardenwort_controller.py ('controller' subcommand).
-Delegates all request dispatching and lifecycle execution to kardenwort_controller.
+Compatibility shim for Kardenwort Desk HTTP Server.
+Delegates request dispatching and lifecycle execution to kardenwort_controller ('controller' / 'server' subcommands).
 """
 import sys
 import os
@@ -67,9 +66,8 @@ def run_render_flow(*args, **kwargs):
 
 def cmd_server(args=None):
     """
-    @deprecated Legacy 'server' subcommand entrypoint (frozen / maintenance-only).
-    Subcommand entrypoint to start the Kardenwort Desk HTTP background server.
-    Delegates directly to canonical run_controller.
+    Supported 'server' subcommand entrypoint to start the Kardenwort Desk HTTP background server.
+    Delegates directly to run_controller.
     """
     return run_controller(args)
 

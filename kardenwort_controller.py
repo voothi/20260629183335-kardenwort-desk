@@ -7997,7 +7997,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             })
             return
 
-        # Canonical synthesis and explicitly deprecated host-play aliases.
+        # Browser synthesis endpoint and retained host-play compatibility aliases.
         if path in ('/api/v1/audio/synthesize', '/api/v1/audio/play', '/session/play'):
             if method != 'POST':
                 raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")

@@ -3873,10 +3873,8 @@ class StorageAdapter:
 
 class TsvStorageAdapter(StorageAdapter):
     """
-    @deprecated Legacy flat-file TSV storage adapter (frozen / maintenance-only).
-    Canonical storage architecture uses SqliteStorageAdapter (backend = sqlite).
-    Legacy flat-file TSV storage adapter preserving existing file I/O, file locks,
-    and results/*.tsv directory caching behavior.
+    Supported flat-file TSV storage adapter preserving file I/O, file locks,
+    and results/*.tsv directory caching behavior alongside SqliteStorageAdapter (backend = sqlite).
     """
     backend_name: str = "tsv"
 
@@ -17717,7 +17715,7 @@ def cmd_lookup(args):
         sys.exit(1)
 
 def cmd_render(args):
-    """@deprecated Legacy standalone file-based HTML render subcommand for native AHK GUI (frozen / maintenance-only)."""
+    """Standalone file-based HTML render subcommand for native AHK GUI."""
     logger.info("Render subcommand invoked", extra={"zid": args.zid})
     config, resolved_paths, goldendict, _wordfill = load_config(args.config)
 
@@ -17985,7 +17983,7 @@ def core_export(
 
 
 def cmd_export(args):
-    """@deprecated Legacy file-manifest export CLI subcommand (frozen / maintenance-only). Superseded by HTTP POST /session/export."""
+    """File-manifest export CLI subcommand (HTTP counterpart: POST /session/export)."""
     logger.info("Export subcommand invoked")
     config, resolved_paths, goldendict, _wordfill = load_config(args.config)
     manifest_path = Path(args.selection_manifest).resolve()
@@ -18333,15 +18331,15 @@ def execute_selected_pipeline(args, force_send_to_anki: bool):
         input("\nPress Enter to exit...")
 
 def cmd_export_selected(args):
-    """@deprecated Legacy TSV-file export-selected CLI subcommand (frozen / maintenance-only)."""
+    """TSV-file export-selected CLI subcommand."""
     execute_selected_pipeline(args, force_send_to_anki=False)
 
 def cmd_import_selected(args):
-    """@deprecated Legacy TSV-file import-selected CLI subcommand (frozen / maintenance-only)."""
+    """TSV-file import-selected CLI subcommand."""
     execute_selected_pipeline(args, force_send_to_anki=True)
 
 def cmd_reprocess(args):
-    """@deprecated Legacy file-manifest reprocess CLI subcommand (frozen / maintenance-only). Superseded by HTTP POST /session/reword."""
+    """File-manifest reprocess CLI subcommand (HTTP counterpart: POST /session/reword)."""
     logger.info("Reprocess subcommand invoked")
     config, resolved_paths, goldendict, _wordfill = load_config(args.config)
     kardenwort_workspace = resolved_paths['kardenwort_workspace']
@@ -18620,7 +18618,7 @@ def _reprocess_worker_stage_intellifiller(tsv_path, args, config, resolved_paths
     return data_rows
 
 def cmd_reprocess_worker(args):
-    """@deprecated Legacy TSV-file batch-worker CLI subcommand (frozen / maintenance-only)."""
+    """TSV-file batch-worker CLI subcommand."""
     config, resolved_paths, goldendict, _wordfill = load_config(args.config)
     tsv_path = Path(args.tsv)
 
@@ -19849,7 +19847,7 @@ def _progressive_worker_stage_enrichment(tsv_path, args, config, resolved_paths,
     return StageTranslationResult(data_rows, None, stage_error)
 
 def cmd_retext(args):
-    """@deprecated Legacy file-manifest retext CLI subcommand (frozen / maintenance-only). Superseded by HTTP POST /session/retext."""
+    """File-manifest retext CLI subcommand (HTTP counterpart: POST /session/retext)."""
     logger.info("Retext subcommand invoked")
     config, resolved_paths, goldendict, _wordfill = load_config(args.config)
     kardenwort_workspace = resolved_paths['kardenwort_workspace']
@@ -19947,7 +19945,7 @@ def cmd_retext(args):
         sys.exit(1)
 
 def cmd_retext_worker(args):
-    """@deprecated Legacy TSV-file retext-worker CLI subcommand (frozen / maintenance-only)."""
+    """TSV-file retext-worker CLI subcommand."""
     config, resolved_paths, goldendict, _wordfill = load_config(args.config)
     tsv_path = Path(args.tsv)
     language = args.language
@@ -20221,7 +20219,7 @@ def wait_for_older_siblings_in_batch(working_tsv_path, mapping, lemma_base_provi
 
 def wait_for_older_siblings_enrichment_in_batch(working_tsv_path, data_rows_count=0, is_sqlite=False, timeout=0.0):
     """
-    Deprecated: Sibling enrichment coordination is handled via centralized controller
+    No-op compatibility stub: sibling enrichment coordination is handled via centralized controller
     deduplication and opportunistic cross-pollination, eliminating blocking file watcher loops.
     """
     return
@@ -20408,7 +20406,7 @@ def _raise_cli_worker_errors(errors: List[BaseException]) -> None:
 
 
 def cmd_progressive_worker(args):
-    """@deprecated Legacy TSV-file progressive-worker CLI subcommand (frozen / maintenance-only). Canonical mode uses Controller worker pool + SQLite."""
+    """TSV-file progressive-worker CLI subcommand (Controller mode uses worker pool + SQLite)."""
     config, resolved_paths, goldendict, _wordfill = progressive_runtime_inputs(args)
     tsv_path = Path(args.tsv)
     lock_target = Path(str(tsv_path) + ".worker.lock")
@@ -21402,7 +21400,7 @@ def core_edit_save(
 
 
 def cmd_edit_save(args):
-    """@deprecated Legacy file-deltas edit-save CLI subcommand (frozen / maintenance-only). Superseded by HTTP POST /session/edit."""
+    """File-deltas edit-save CLI subcommand (HTTP counterpart: POST /session/edit)."""
     logger.info("Edit-save subcommand invoked", extra={"zid": getattr(args, 'zid', None)})
     config, resolved_paths, goldendict, _wordfill = load_config(args.config)
     deltas_path = Path(args.deltas).resolve()
@@ -21456,7 +21454,7 @@ def clear_progress_bar():
     sys.stdout.flush()
 
 def cmd_merge(args):
-    """@deprecated Legacy TSV-file merge CLI subcommand (frozen / maintenance-only). Superseded by SQLite project/deck management."""
+    """TSV-file batch merge CLI subcommand (SQLite counterpart: project/deck management)."""
     os.system("") # Enable ANSI on Windows
     print("Kardenwort Desk: Merging files...\n")
     logger.info("Merge subcommand invoked")
@@ -21891,7 +21889,7 @@ def get_ahk_executable():
 
 def persist_default_language(language: str, base_dir=None) -> bool:
     """
-    Deprecated file-host helper; canonical language commands use SQLite.
+    File-host INI helper; primary browser language commands use SQLite.
     Preserves comments and formatting via regex substitution.
     """
     if not language:
@@ -21917,7 +21915,7 @@ def persist_default_language(language: str, base_dir=None) -> bool:
 
 def persist_config_value(section: str, key: str, value: Any, base_dir=None) -> bool:
     """
-    Deprecated file-host helper; canonical preference commands use SQLite.
+    File-host INI helper; primary browser preference commands use SQLite.
     Preserves comments, formatting, and section scoping via regex patching.
     """
     if not section or not key:
@@ -22000,7 +21998,7 @@ def spawn_ahk(args_list, base_dir=None):
         return success
 
 def cmd_restore(args):
-    """@deprecated Legacy file-based restore CLI subcommand (frozen / maintenance-only). Superseded by browser /session/<zid> and /admin."""
+    """File-based restore CLI subcommand (browser counterparts: /session/<zid> and /admin)."""
     logger.info("Restore subcommand invoked")
     config, resolved_paths, goldendict, _wordfill = load_config(args.config)
 
@@ -22957,7 +22955,7 @@ def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid:
 
 
 def cmd_migrate_tsvs_to_db(args):
-    """@deprecated Legacy one-time TSV-to-SQLite migration CLI subcommand (frozen / maintenance-only)."""
+    """TSV-to-SQLite migration CLI subcommand."""
     config_path = getattr(args, 'config', None)
     config, resolved_paths, _, _ = load_config(config_path)
     kardenwort_workspace = resolved_paths.get('kardenwort_workspace')
@@ -23343,11 +23341,11 @@ def main():
     p_vacuum = subparsers.add_parser("vacuum-db")
     p_vacuum.add_argument("--json", dest="json_output", action="store_true", help="Output in JSON format")
 
-    # migrate-tsvs-to-db [DEPRECATED]
+    # migrate-tsvs-to-db
     p_migrate = subparsers.add_parser(
         "migrate-tsvs-to-db",
-        help="[DEPRECATED] Migrate legacy TSV files to SQLite database",
-        description="[DEPRECATED] Legacy one-time TSV-to-SQLite migration utility (frozen / maintenance-only).",
+        help="Migrate TSV files to SQLite database",
+        description="TSV-to-SQLite migration utility.",
     )
     p_migrate.add_argument("--json", dest="json_output", action="store_true", help="Output in JSON format")
 
@@ -23375,11 +23373,11 @@ def main():
     p_lookup.add_argument("--trace-id", default=None, help="Trace correlation ID")
 
 
-    # render [DEPRECATED]
+    # render
     p_render = subparsers.add_parser(
         "render",
-        help="[DEPRECATED] Legacy standalone HTML file renderer for native AHK GUI",
-        description="[DEPRECATED] Legacy standalone HTML file renderer for native AHK GUI (frozen / maintenance-only).",
+        help="Standalone HTML file renderer for native AHK GUI",
+        description="Standalone HTML file renderer for native AHK GUI.",
     )
     p_render.add_argument("--text", help="Selected text")
     p_render.add_argument("--language", required=True, help="Language code")
@@ -23393,11 +23391,11 @@ def main():
     p_render.add_argument("--seq-num", type=int, default=None, help="Parent window sequence number")
     p_render.add_argument("--bypass-lang-check", "--force-language", dest="bypass_lang_check", action="store_true", help="Bypass pre-flight language verification")
 
-    # export [DEPRECATED]
+    # export
     p_export = subparsers.add_parser(
         "export",
-        help="[DEPRECATED] Legacy file-manifest export for native AHK GUI",
-        description="[DEPRECATED] Legacy file-manifest export subcommand (frozen / maintenance-only).",
+        help="File-manifest export for native AHK GUI",
+        description="File-manifest export subcommand.",
     )
     p_export.add_argument("--selection-manifest", required=True, help="Selection manifest path")
     p_export.add_argument("--language", required=True, help="Language code")
@@ -23406,8 +23404,8 @@ def main():
 
     p_export_selected = subparsers.add_parser(
         "export-selected",
-        help="[DEPRECATED] Legacy TSV-file export-selected utility",
-        description="[DEPRECATED] Legacy TSV-file export-selected subcommand (frozen / maintenance-only).",
+        help="TSV-file export-selected utility",
+        description="TSV-file export-selected subcommand.",
     )
     p_export_selected.add_argument("--files", nargs="+", required=True, help="Paths to TSV files")
     p_export_selected.add_argument("--language", default=None, help="Language code")
@@ -23417,8 +23415,8 @@ def main():
 
     p_import_selected = subparsers.add_parser(
         "import-selected",
-        help="[DEPRECATED] Legacy TSV-file import-selected utility",
-        description="[DEPRECATED] Legacy TSV-file import-selected subcommand (frozen / maintenance-only).",
+        help="TSV-file import-selected utility",
+        description="TSV-file import-selected subcommand.",
     )
     p_import_selected.add_argument("--files", nargs="+", required=True, help="Paths to TSV files")
     p_import_selected.add_argument("--language", default=None, help="Language code")
@@ -23426,22 +23424,22 @@ def main():
     p_import_selected.add_argument("--zid", default=None, help="Session ZID")
     p_import_selected.add_argument("--trace-id", default=None, help="Trace correlation ID")
 
-    # reprocess [DEPRECATED]
+    # reprocess
     p_reprocess = subparsers.add_parser(
         "reprocess",
-        help="[DEPRECATED] Legacy file-manifest reprocess for native AHK GUI",
-        description="[DEPRECATED] Legacy file-manifest reprocess subcommand (frozen / maintenance-only).",
+        help="File-manifest reprocess for native AHK GUI",
+        description="File-manifest reprocess subcommand.",
     )
     p_reprocess.add_argument("--selection-manifest", required=True, help="Selection manifest path")
     p_reprocess.add_argument("--language", required=True, help="Language code")
     p_reprocess.add_argument("--zid", default=None, help="Session ZID")
     p_reprocess.add_argument("--trace-id", default=None, help="Trace correlation ID")
 
-    # retext [DEPRECATED]
+    # retext
     p_retext = subparsers.add_parser(
         "retext",
-        help="[DEPRECATED] Legacy file-manifest retext for native AHK GUI",
-        description="[DEPRECATED] Legacy file-manifest retext subcommand (frozen / maintenance-only).",
+        help="File-manifest retext for native AHK GUI",
+        description="File-manifest retext subcommand.",
     )
     p_retext.add_argument("--selection-manifest", required=True, help="Selection manifest path")
     p_retext.add_argument("--language", required=True, help="Language code")
@@ -23449,11 +23447,11 @@ def main():
     p_retext.add_argument("--zid", default=None, help="Session ZID")
     p_retext.add_argument("--trace-id", default=None, help="Trace correlation ID")
 
-    # batch-worker [DEPRECATED]
+    # batch-worker
     p_batch_worker = subparsers.add_parser(
         "batch-worker",
-        help="[DEPRECATED] Legacy TSV-file batch-worker subcommand",
-        description="[DEPRECATED] Legacy TSV-file batch-worker subcommand (frozen / maintenance-only).",
+        help="TSV-file batch-worker subcommand",
+        description="TSV-file batch-worker subcommand.",
     )
     p_batch_worker.add_argument("--tsv", required=True, help="Explicit TSV path")
     p_batch_worker.add_argument("--prompt", required=True, help="Prompt name")
@@ -23461,11 +23459,11 @@ def main():
     p_batch_worker.add_argument("--zid", default=None, help="Session ZID")
     p_batch_worker.add_argument("--trace-id", default=None, help="Trace correlation ID")
 
-    # retext-worker [DEPRECATED]
+    # retext-worker
     p_retext_worker = subparsers.add_parser(
         "retext-worker",
-        help="[DEPRECATED] Legacy TSV-file retext-worker subcommand",
-        description="[DEPRECATED] Legacy TSV-file retext-worker subcommand (frozen / maintenance-only).",
+        help="TSV-file retext-worker subcommand",
+        description="TSV-file retext-worker subcommand.",
     )
     p_retext_worker.add_argument("--tsv", required=True, help="Explicit TSV path")
     p_retext_worker.add_argument("--language", required=True, help="Language code")
@@ -23473,11 +23471,11 @@ def main():
     p_retext_worker.add_argument("--zid", default=None, help="Session ZID")
     p_retext_worker.add_argument("--trace-id", default=None, help="Trace correlation ID")
 
-    # progressive-worker [DEPRECATED]
+    # progressive-worker
     p_prog_worker = subparsers.add_parser(
         "progressive-worker",
-        help="[DEPRECATED] Legacy TSV-file progressive-worker subcommand",
-        description="[DEPRECATED] Legacy TSV-file progressive-worker subcommand (frozen / maintenance-only).",
+        help="TSV-file progressive-worker subcommand",
+        description="TSV-file progressive-worker subcommand.",
     )
     p_prog_worker.add_argument("--runtime-stdin", action="store_true", help=argparse.SUPPRESS)
     p_prog_worker.add_argument("--tsv", required=True, help="Explicit TSV path")
@@ -23491,11 +23489,11 @@ def main():
     p_prog_worker.add_argument("--zid", default=None, help="Session ZID")
     p_prog_worker.add_argument("--trace-id", default=None, help="Trace correlation ID")
 
-    # edit-save [DEPRECATED]
+    # edit-save
     p_edit = subparsers.add_parser(
         "edit-save",
-        help="[DEPRECATED] Legacy file-deltas edit-save for native AHK GUI",
-        description="[DEPRECATED] Legacy file-deltas edit-save subcommand (frozen / maintenance-only).",
+        help="File-deltas edit-save for native AHK GUI",
+        description="File-deltas edit-save subcommand.",
     )
     p_edit.add_argument("--deltas", required=True, help="Deltas JSON file path")
     p_edit.add_argument("--zid", required=True, help="Session ZID")
@@ -23503,11 +23501,11 @@ def main():
     p_edit.add_argument("--language", help="Language code")
     p_edit.add_argument("--tsv", help="Explicit TSV path")
 
-    # merge [DEPRECATED]
+    # merge
     p_merge = subparsers.add_parser(
         "merge",
-        help="[DEPRECATED] Legacy TSV-file batch merge utility",
-        description="[DEPRECATED] Legacy TSV-file batch merge subcommand (frozen / maintenance-only).",
+        help="TSV-file batch merge utility",
+        description="TSV-file batch merge subcommand.",
     )
     p_merge.add_argument("--files", nargs="+", required=True, help="List of TSV files to merge")
     p_merge.add_argument("--target", default="new", help="Merge target path, new, or first")
@@ -23516,11 +23514,11 @@ def main():
     p_merge.add_argument("--sort-frequency", action="store_true", help="Sort the merged TSV rows by lemma frequency from Kardenwort Core")
     p_merge.add_argument("--pause", action="store_true", help="Pause on exit to keep console window open")
 
-    # restore [DEPRECATED]
+    # restore
     p_restore = subparsers.add_parser(
         "restore",
-        help="[DEPRECATED] Legacy file-based session restore utility",
-        description="[DEPRECATED] Legacy file-based session restore subcommand (frozen / maintenance-only).",
+        help="File-based session restore utility",
+        description="File-based session restore subcommand.",
     )
     p_restore.add_argument("--file", nargs="*", default=None, help="Session file to restore")
     p_restore.add_argument("--zid", default=None, help="Session ZID to restore")
@@ -23549,11 +23547,11 @@ def main():
     p_wordfill.add_argument("--word", required=True, help="Word to look up (lemma or inflected form)")
     p_wordfill.add_argument("--language", required=True, help="Source language code (e.g. en, de)")
 
-    # server [DEPRECATED]
+    # server
     p_server = subparsers.add_parser(
         "server",
-        help="[DEPRECATED] Legacy HTTP server alias (use 'controller' instead)",
-        description="[DEPRECATED] Legacy HTTP server subcommand (frozen / maintenance-only; use 'controller').",
+        help="Unified HTTP controller daemon alias (equivalent to 'controller')",
+        description="Unified HTTP controller daemon subcommand (routes to run_controller, equivalent to 'controller').",
     )
     p_server.add_argument("--host", default=None, help="Host address to bind to (overrides config)")
     p_server.add_argument("--port", type=int, default=None, help="Port number to bind to (overrides config)")

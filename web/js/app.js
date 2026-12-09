@@ -1852,14 +1852,14 @@
     }
     window.hydrateSession = hydrateSession;
 
-    /** @deprecated Native AHK GUI host detection is deprecated; canonical host is launch_in_browser = true. */
+    /** Detect whether the page is hosted inside the native AHK GUI webview (launch_in_browser = false). */
     function isNativeAhkHost() {
         return window.location.protocol === 'file:' ||
                typeof window.ahkCall !== 'undefined' ||
                (window.external && typeof window.external.ahkCall !== 'undefined') ||
                !!(document.documentMode || window.ActiveXObject);
     }
-    /** @deprecated Native AHK GUI class marker is deprecated; canonical host is launch_in_browser = true. */
+    /** Apply the native AHK GUI host marker class when running inside the AHK webview host. */
     function checkAhkHost() {
         if (isNativeAhkHost()) {
             if (document.body && document.body.classList) {
@@ -9534,7 +9534,7 @@
             });
         }
 
-        /** @deprecated Legacy token-order projection; canonical mutations carry occurrence coordinates. */
+        /** Token-order projection helper for legacy callers; occurrence-aware mutations carry explicit coordinates. */
         function selectedTokenOrder(rowId) {
             var row = document.querySelector('tr[data-row-id="' + rowId + '"]');
             var value = row && row.getAttribute('data-token-order');
@@ -9549,7 +9549,7 @@
         window.getSelectedRowsArray = getSelectedRowsArray;
         window.getSelectedTokenOrdersArray = getSelectedTokenOrdersArray;
 
-        /** @deprecated Native AHK selection bridge is deprecated; canonical selection sync uses HTTP/SSE. */
+        /** Sync selection state to session persistence and native AHK host bridge when present. */
         function notifyAHKSelection() {
             if (!workspaceCommandsReady()) return;
             scheduleSelectionSave();
