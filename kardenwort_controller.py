@@ -20,6 +20,7 @@ from kardenwort_state_runtime import project_preferences, refresh_preferences, p
 from kardenwort_audio import AudioError
 from kardenwort_audio_runtime import execute_audio
 from kardenwort_controller_lifetime import ControllerHTTPServer, run_cleanup, stop_owned_process
+from kardenwort_delivery import format_http_host
 import os
 import re
 import inspect
@@ -930,16 +931,7 @@ class WindowsJobObject:
 # Sidecar Process Supervisor
 # ---------------------------------------------------------------------------
 def _format_http_host(host: str) -> str:
-    text = str(host or "127.0.0.1").strip()
-    if not text:
-        return "127.0.0.1"
-    if text.startswith("[") and text.endswith("]"):
-        return text
-    try:
-        addr = ipaddress.ip_address(text)
-    except ValueError:
-        return text
-    return f"[{text}]" if addr.version == 6 else text
+    return format_http_host(host)
 
 
 class SidecarService:
@@ -3413,7 +3405,7 @@ def pair_sentence_records(records: List[Dict[str, Any]]) -> Tuple[List[str], Lis
 # ---------------------------------------------------------------------------
 # In-Memory Session Arbiter & SSE Event Dispatcher
 # ---------------------------------------------------------------------------
-from kardenwort_events import EventDispatcher
+from kardenwort_events import EventDispatcher, STREAM_CLOSED
 
 
 # ---------------------------------------------------------------------------
@@ -6565,6 +6557,9 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             while stopping is None or not stopping.is_set():
                 try:
                     event = q.get(timeout=10.0)
+                    if event is STREAM_CLOSED:
+                        self.close_connection = True
+                        break
                     msg = f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                     self.wfile.write(msg.encode('utf-8'))
                     self.wfile.flush()
@@ -6595,7 +6590,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             "type": "connected",
             "stream_id": stream_id,
             "sessions": zids,
-            "session_zid": zids[0],
+            "session_zid": zids[0] if zids else "",
             "time": time.time(),
         }
         self._stream_sse_queue(
@@ -8336,7 +8331,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
             # Construct URLs for browser tabs
             port = getattr(self.server, 'server_port', None) or (self.server.server_address[1] if hasattr(self.server, 'server_address') else 18335)
-            host = self.server.server_address[0] if hasattr(self.server, 'server_address') and self.server.server_address[0] not in ('0.0.0.0', '') else '127.0.0.1'
+            host = self.server.server_address[0] if hasattr(self.server, 'server_address') and self.server.server_address[0] not in ('0.0.0.0', '::', '') else '127.0.0.1'
             formatted_host = _format_http_host(host)
             theme = draft.get("theme", "dark")
 
@@ -8429,7 +8424,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                             raw_urls.append(c)
 
             port = getattr(self.server, 'server_port', None) or (self.server.server_address[1] if hasattr(self.server, 'server_address') else 18335)
-            host = self.server.server_address[0] if hasattr(self.server, 'server_address') and self.server.server_address[0] not in ('0.0.0.0', '') else '127.0.0.1'
+            host = self.server.server_address[0] if hasattr(self.server, 'server_address') and self.server.server_address[0] not in ('0.0.0.0', '::', '') else '127.0.0.1'
             base_url = f"http://{_format_http_host(host)}:{port}"
 
             allowed_hosts = self._allowed_controller_hosts()

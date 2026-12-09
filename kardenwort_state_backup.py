@@ -2,6 +2,7 @@
 from contextlib import closing
 import errno
 import os
+import shutil
 import sqlite3
 import threading
 from uuid import uuid4
@@ -154,6 +155,30 @@ def _hardlink_unsupported(error):
     return error.errno in unsupported
 
 
+def _write_exclusive_copy(fd, staging):
+    with os.fdopen(fd, 'wb') as destination, staging.open('rb') as src_file:
+        shutil.copyfileobj(src_file, destination)
+        destination.flush()
+        os.fsync(destination.fileno())
+
+
+def _copy_fd_exclusive(staging, target):
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_BINARY', 0)
+    fd = os.open(target, flags, 0o600)
+    try:
+        _write_exclusive_copy(fd, staging)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+
+
+def _commit_fallback_exclusive(staging, target, source):
+    try:
+        _copy_fd_exclusive(staging, target)
+    except FileExistsError:
+        _verify_existing_backup(source, target)
+
+
 def _commit_staged_backup(staging, target, source):
     try:
         os.link(staging, target)
@@ -162,10 +187,7 @@ def _commit_staged_backup(staging, target, source):
     except OSError as error:
         if not _hardlink_unsupported(error):
             raise
-        if target.exists():
-            _verify_existing_backup(source, target)
-            return
-        os.replace(staging, target)
+        _commit_fallback_exclusive(staging, target, source)
 
 
 def backup_preference_migration(db, migration):

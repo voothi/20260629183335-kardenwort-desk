@@ -1,9 +1,24 @@
 """Explicit stage sinks and authenticated producer handoff."""
+import ipaddress
 import json
 from contextvars import ContextVar
 from contextlib import contextmanager
+import urllib.request
 
 _PRODUCER_INGRESS = ContextVar("producer_ingress", default=False)
+
+
+def format_http_host(host: str) -> str:
+    text = str(host or "").strip()
+    if not text:
+        return "127.0.0.1"
+    if text.startswith("[") and text.endswith("]"):
+        return text
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return text
+    return f"[{text}]" if addr.version == 6 else text
 
 
 @contextmanager
@@ -13,8 +28,6 @@ def controller_producer():
         yield
     finally:
         _PRODUCER_INGRESS.reset(token)
-
-import urllib.request
 
 
 def delivery_sinks(config, diskless=False):
@@ -38,11 +51,13 @@ def deliver_stage(config, session_zid, payload, dispatcher):
     if dispatcher.controller_owned or not _PRODUCER_INGRESS.get():
         dispatcher.publish(session_zid, payload)
         return
-    host = config.get('server', 'host', fallback='127.0.0.1')
+    raw_host = (config.get('server', 'host', fallback='127.0.0.1') or '').strip()
+    host = '127.0.0.1' if raw_host in ('', '0.0.0.0', '::') else raw_host
+    formatted_host = format_http_host(host)
     port = config.getint('server', 'controller_port', fallback=config.getint('server', 'port', fallback=18335))
     token = config.get('server', 'api_key', fallback='')
     request = urllib.request.Request(
-        f'http://{host}:{port}/internal/stage', method='POST',
+        f'http://{formatted_host}:{port}/internal/stage', method='POST',
         data=json.dumps({'session_zid': session_zid, 'event': payload}).encode('utf-8'),
         headers={'Content-Type': 'application/json', 'X-API-Token': token})
     try:

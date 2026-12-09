@@ -106,15 +106,21 @@ def _require_expected_revision(expected):
         raise ValueError('Invalid client view revision')
 
 
+def purge_expired_views(connection, now=None):
+    stamp = int(time.time() if now is None else now)
+    connection.execute('DELETE FROM client_view_state WHERE touched_at < ?', (stamp - RETENTION_SECONDS,))
+    return stamp
+
+
 def write_view(connection, zid, client, active_card, tokens, expected=None, now=None):
     client = client_identity(client)
     _require_expected_revision(expected)
     active_card, serialized = checked_view(connection, zid, active_card, tokens)
+    stamp = purge_expired_views(connection, now)
     row = fetch_view_row(connection, zid, client)
     revision = row['revision'] if row else 0
     if expected is not None and expected != revision:
         raise ClientViewConflict(_current_view_snapshot(row))
-    stamp = int(time.time() if now is None else now)
     connection.execute('INSERT INTO client_view_state(session_zid,client_id,active_card,active_tokens,revision,touched_at) '
         'VALUES(?,?,?,?,1,?) ON CONFLICT(session_zid,client_id) DO UPDATE SET active_card=excluded.active_card,'
         'active_tokens=excluded.active_tokens,revision=client_view_state.revision+1,touched_at=excluded.touched_at',
@@ -206,7 +212,7 @@ class ClientViewAdapter:
         now = self._now()
         with self.db.get_connection() as connection:
             require_session(connection, zid)
-            connection.execute('DELETE FROM client_view_state WHERE touched_at < ?', (now - RETENTION_SECONDS,))
+            purge_expired_views(connection, now)
             revision = write_view(connection, zid, client, active_card, tokens, expected_revision, now=now)
             imported = fetch_browser_imported(connection, client, include_import)
         return with_import_flag(dict(active_card=active_card, active_tokens=list(tokens),

@@ -6,6 +6,9 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional, Any
 
 
+STREAM_CLOSED = object()
+
+
 class SubscriberQueue(queue.Queue):
     """The queued gap marker is the sole backlog state until the consumer reads it."""
 
@@ -18,9 +21,24 @@ class SubscriberQueue(queue.Queue):
             return dict(type='resync_required', session_zid=session_zid, scope='stream')
         return dict(type='resync_required', session_zid=session_zid)
 
+    def _head_blocks_publish(self):
+        if not self.queue:
+            return False
+        head = self.queue[0]
+        return head is STREAM_CLOSED or head.get('type') == 'resync_required'
+
+    def close(self):
+        with self.not_empty:
+            self.unfinished_tasks -= self._qsize()
+            self.queue.clear()
+            self.not_full.notify_all()
+            self._put(STREAM_CLOSED)
+            self.unfinished_tasks += 1
+            self.not_empty.notify_all()
+
     def publish(self, payload):
         with self.not_empty:
-            if self.queue and self.queue[0].get('type') == 'resync_required':
+            if self._head_blocks_publish():
                 return
             if self.maxsize > 0 and self._qsize() >= self.maxsize:
                 self.unfinished_tasks -= self._qsize()
@@ -106,13 +124,17 @@ class EventDispatcher:
             raise ValueError("stream_id must be a non-empty string")
         zids = self._normalize_zids(session_zids)
         q = SubscriberQueue(maxsize=1000, multiplexed=True)
+        previous_queue = None
         with self._lock:
             previous = self._streams.pop(stream_id, None)
             if previous is not None:
-                self._detach_stream_locked(previous[0], previous[1])
+                previous_queue = previous[0]
+                self._detach_stream_locked(previous_queue, previous[1])
             for zid in zids:
                 self._attach_queue_locked(zid, q)
             self._streams[stream_id] = (q, set(zids))
+        if previous_queue is not None:
+            previous_queue.close()
         return q
 
     def update_stream_sessions(self, stream_id: str, session_zids) -> bool:
@@ -181,6 +203,8 @@ class EventDispatcher:
                 event = channel.get_nowait()
             except queue.Empty:
                 return events
+            if event is STREAM_CLOSED:
+                return events
             if event.get('type') == 'resync_required':
                 return [event]
             events.append(event)
@@ -209,10 +233,13 @@ class EventDispatcher:
     def publish_global(self, event_data):
         with self._lock:
             snapshots = [(session, list(queues)) for session, queues in self._subscribers.items()]
+            stream_queues = [q for q, _ in self._streams.values()]
         seen_queues = set()
         for session, queues in snapshots:
             payload = self._build_payload(session, event_data)
             self._deliver_unique_queues(queues, payload, seen_queues)
+        global_payload = self._build_payload("", event_data)
+        self._deliver_unique_queues(stream_queues, global_payload, seen_queues)
 
     def publish(self, session_zid: str, event_data: Dict[str, Any]):
         payload = self._build_payload(session_zid, event_data)

@@ -5,10 +5,12 @@ import re
 import tempfile
 import threading
 
-from kardenwort_configuration import patch_ini_value
+from kardenwort_configuration import patch_ini_value, replacement_line, section_bounds
 
 
 WRITE_LOCK = threading.RLock()
+_LANGUAGE_SECTIONS = ('settings', 'ui')
+_LANGUAGE_KEY_RE = re.compile(r'^([ \t]*default_language[ \t]*=[ \t]*)[^\r\n]*(\r?\n)?$', re.IGNORECASE)
 
 
 def replace_configuration(path, content):
@@ -34,13 +36,25 @@ def write_legacy_value(section, key, value, base_dir):
     return True
 
 
+def _patch_section_key(lines, section, pattern, value):
+    start, end = section_bounds(lines, section)
+    if start is None:
+        return False
+    for index in range(start, end):
+        match = pattern.match(lines[index])
+        if match:
+            lines[index] = replacement_line(match, value)
+            return True
+    return False
+
+
 def write_legacy_language(language, base_dir):
+    if '\n' in language or '\r' in language:
+        raise ValueError('INI preference values must occupy one line')
     path = Path(base_dir)/'config.ini'
     with WRITE_LOCK:
-        content = path.read_bytes().decode('utf-8-sig')
-        pattern = re.compile(r'(?im)^([ \t]*default_language)[ \t]*=[^\r\n]*(\r?\n|$)')
-        if not pattern.search(content):
+        lines = path.read_bytes().decode('utf-8').splitlines(keepends=True)
+        if not any(_patch_section_key(lines, section, _LANGUAGE_KEY_RE, language) for section in _LANGUAGE_SECTIONS):
             return False
-        changed = pattern.sub(lambda match: match.group(1)+' = '+language+match.group(2), content)
-        replace_configuration(path, changed.encode('utf-8'))
+        replace_configuration(path, ''.join(lines).encode('utf-8'))
     return True

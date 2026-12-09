@@ -326,7 +326,7 @@ def release_media(owner):
             owner.cleanup()
             return
         except PermissionError as error:
-            if error.winerror != 32 or time.monotonic() >= deadline:
+            if getattr(error, 'winerror', None) not in (5, 32) or time.monotonic() >= deadline:
                 raise
             threading.Event().wait(0.005)
 

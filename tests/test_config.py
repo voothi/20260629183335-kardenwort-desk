@@ -686,7 +686,7 @@ def test_load_config_with_utf8_bom(tmp_path):
 
 
 def test_persist_config_with_utf8_bom(tmp_path):
-    """Verifies that persist_default_language and persist_config_value strip BOM and rewrite cleanly."""
+    """Verifies that persist_default_language and persist_config_value preserve UTF-8 BOM and rewrite cleanly."""
     desk_dir = tmp_path / "kardenwort-desk"
     desk_dir.mkdir()
     desk_config = desk_dir / "config.ini"
@@ -704,16 +704,16 @@ def test_persist_config_with_utf8_bom(tmp_path):
     # Update default_language
     ok = kardenwort_desk.persist_default_language("en", base_dir=desk_dir)
     assert ok is True
-    # The updated file must not start with BOM
+    # The updated file must preserve any leading UTF-8 BOM
     raw_bytes = desk_config.read_bytes()
-    assert not raw_bytes.startswith(b"\xef\xbb\xbf")
-    assert "default_language = en" in desk_config.read_text(encoding="utf-8")
+    assert raw_bytes.startswith(b"\xef\xbb\xbf")
+    assert "default_language = en" in desk_config.read_text(encoding="utf-8-sig")
 
     # Update config value
     ok = kardenwort_desk.persist_config_value("rendering", "theme", "light", base_dir=desk_dir)
     assert ok is True
-    assert not desk_config.read_bytes().startswith(b"\xef\xbb\xbf")
-    assert "theme = light" in desk_config.read_text(encoding="utf-8")
+    assert desk_config.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert "theme = light" in desk_config.read_text(encoding="utf-8-sig")
 
 
 

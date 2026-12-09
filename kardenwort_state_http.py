@@ -1,5 +1,5 @@
 """Authenticated controller effects for preferences, imports, and client views."""
-from kardenwort_client_views import ClientViewAdapter, ClientViewConflict, write_view
+from kardenwort_client_views import ClientViewAdapter, ClientViewConflict, purge_expired_views, write_view
 from kardenwort_events import EventDispatcher
 from kardenwort_preference_contract import parse_preference_command
 from kardenwort_sqlite_preferences import PreferenceConflict
@@ -62,15 +62,22 @@ def _import_conflict_snapshot(store, zid, client, view_requested, error):
     return dict(values=prefs['values'], revisions=prefs['revisions'], view=current_view)
 
 
+def _import_view_callback(zid, client, view):
+    if view is None:
+        return None
+    if not isinstance(view, dict) or not {'active_card', 'active_tokens'} <= view.keys():
+        raise ValueError('Invalid browser view')
+    def _apply(connection):
+        purge_expired_views(connection)
+        return write_view(connection, zid, client, view['active_card'], view['active_tokens'], view.get('expected_revision'))
+    return _apply
+
+
 def import_browser(server, body):
     store = store_for(server)
     zid, client = body.get('session_zid'), body.get('client_id')
     view = body.get('view')
-    callback = None
-    if view is not None:
-        if not isinstance(view, dict) or not {'active_card', 'active_tokens'} <= view.keys():
-            raise ValueError('Invalid browser view')
-        callback = lambda connection: write_view(connection, zid, client, view['active_card'], view['active_tokens'], view.get('expected_revision'))
+    callback = _import_view_callback(zid, client, view)
     try:
         result = store.import_browser(client, body.get('preferences', {}), body.get('revisions', {}), callback)
     except (PreferenceConflict, ClientViewConflict) as error:
