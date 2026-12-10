@@ -198,13 +198,26 @@ def test_blocked_gtts_paths_release_worker_slots_and_never_starve(monkeypatch, s
             monkeypatch.setattr(mod, "gTTS", _PreparedReqStub)
             monkeypatch.setattr(mod.requests, "Session", _FakeSession)
 
-        # Exceed MAX_GTTS_WORKERS (2) with 3 consecutive timed-out calls
-        for _ in range(mod.MAX_GTTS_WORKERS + 1):
+        # First MAX_GTTS_WORKERS hung calls time out while holding live worker slots
+        for expected_active in range(1, mod.MAX_GTTS_WORKERS + 1):
             with pytest.raises(TimeoutError):
                 mod._synthesize_gtts_bytes_bounded("Haus", "de", 0.08)
-            assert mod._GTTS_ACTIVE_WORKERS == 0
+            assert mod._GTTS_ACTIVE_WORKERS == expected_active
 
-        # Subsequent healthy synthesis MUST NOT be starved
+        # While MAX_GTTS_WORKERS hung threads remain alive, excess calls MUST fail fast without spawning more threads
+        with pytest.raises(RuntimeError, match="worker ceiling"):
+            mod._synthesize_gtts_bytes_bounded("Haus", "de", 0.08)
+        assert mod._GTTS_ACTIVE_WORKERS == mod.MAX_GTTS_WORKERS
+
+        # Once hung workers finish, slots drain cleanly back to 0 and healthy synthesis succeeds
+        unblock.set()
+        wait_event = threading.Event()
+        for _ in range(200):
+            if mod._GTTS_ACTIVE_WORKERS == 0:
+                break
+            wait_event.wait(0.01)
+        assert mod._GTTS_ACTIVE_WORKERS == 0
+
         mode["hang"] = False
         if stub_kind == "blocked_connect":
             monkeypatch.setattr(mod, "gTTS", _WriteToFpStub)

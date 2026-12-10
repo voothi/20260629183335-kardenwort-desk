@@ -5,7 +5,7 @@ import copy
 import math
 import sys
 from collections import deque
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
 import sqlite3
@@ -20,7 +20,7 @@ from kardenwort_state_runtime import project_preferences, refresh_preferences, p
 from kardenwort_audio import AudioError
 from kardenwort_audio_runtime import execute_audio
 from kardenwort_controller_lifetime import ControllerHTTPServer, run_cleanup, stop_owned_process
-from kardenwort_delivery import format_http_host
+from kardenwort_delivery import format_http_host, normalize_loopback_connect_host
 import os
 import re
 import inspect
@@ -1949,6 +1949,7 @@ class EnrichmentQueue:
             "morphology": "WordSourceMorphologyAI",
             "pos": "WordSourcePOS",
             "gender": "WordSourceGender",
+            "sentence_index": "SentenceSourceIndex",
         }
         mp = None
         if self.resolved_paths and self.resolved_paths.get("anki_mapping_file"):
@@ -1980,7 +1981,7 @@ class EnrichmentQueue:
         batch = [{'row_id': 0, cols['lemma']: lemma.strip()}]
         try:
             result = request_batch(batch, prompt, language, self.config,
-                                   query_intellifiller_server, zid, trace_id)[0]
+                                   query_intellifiller_server, zid, trace_id, roles=cols)[0]
         except ValueError as exc:
             raise StructuredError(ErrorCode.DESK_FAILED, str(exc)) from exc
         with self._lock:
@@ -2142,7 +2143,7 @@ class EnrichmentQueue:
             return False
 
     def _acquire_progressive_batch_future(
-        self, request_key, batch, prompt, language, config, session_zid, generation, zid, trace_id
+        self, request_key, batch, prompt, language, config, session_zid, generation, zid, trace_id, roles=None,
     ) -> concurrent.futures.Future:
         subscriber = (session_zid, generation)
         with self._lock:
@@ -2156,7 +2157,7 @@ class EnrichmentQueue:
             holder: List[Optional[concurrent.futures.Future]] = [None]
             fut = self._executor.submit(
                 self._execute_progressive_batch,
-                request_key, holder, subscribers, batch, prompt, language, config, zid, trace_id,
+                request_key, holder, subscribers, batch, prompt, language, config, zid, trace_id, roles,
             )
             holder[0] = fut
             self._inflight_progressive_batches[request_key] = _InFlightProgressiveBatch(fut, subscribers)
@@ -2164,13 +2165,13 @@ class EnrichmentQueue:
         return fut
 
     def _execute_progressive_batch(
-        self, request_key, holder, subscribers, batch, prompt, language, config, zid, trace_id
+        self, request_key, holder, subscribers, batch, prompt, language, config, zid, trace_id, roles=None,
     ) -> Dict[int, Dict[str, str]]:
         try:
             if not self._claim_batch_execution_or_retire(request_key, holder, subscribers):
                 raise concurrent.futures.CancelledError("All progressive enrichment subscribers were superseded")
             return _enrichment_core.request_batch(
-                batch, prompt, language, config, _desk_module.query_intellifiller_server, zid, trace_id,
+                batch, prompt, language, config, _desk_module.query_intellifiller_server, zid, trace_id, roles=roles,
             )
         finally:
             self._retire_progressive_batch(request_key, holder[0])
@@ -2186,9 +2187,10 @@ class EnrichmentQueue:
         generation: Optional[int],
         zid: Optional[str] = None,
         trace_id: Optional[str] = None,
+        roles: Optional[Dict[str, str]] = None,
     ) -> Dict[int, Dict[str, str]]:
         future = self._acquire_progressive_batch_future(
-            request_key, batch, prompt, language, config, session_zid, generation, zid, trace_id,
+            request_key, batch, prompt, language, config, session_zid, generation, zid, trace_id, roles=roles,
         )
         return future.result()
 
@@ -3408,6 +3410,19 @@ def pair_sentence_records(records: List[Dict[str, Any]]) -> Tuple[List[str], Lis
 from kardenwort_events import EventDispatcher, STREAM_CLOSED
 
 
+_SESSION_DELETED = object()
+_SESSION_EVICTED = object()
+
+
+@dataclass(frozen=True)
+class _CachePublishResult:
+    headers: List[str]
+    rows: List[List[str]]
+    fingerprint: str
+    row_provenances: Dict[Any, Any]
+    deleted: bool = False
+
+
 # ---------------------------------------------------------------------------
 class SessionArbiter:
     """
@@ -3803,6 +3818,14 @@ class SessionArbiter:
         fp = canonical_sqlite_fingerprint(restored)
         self._apply_save_cache_if_current(session_zid, pre_gen, pre_id, observed_rev, fp, headers, rows)
 
+    def _reconcile_raced_tsv_cache(self, adapter, session_zid, pre_gen, pre_id, observed_rev, tsv_path) -> None:
+        with self._session_io_gate(session_zid):
+            reloaded = self._reload_tsv_session_rows(adapter, session_zid, tsv_path, {})
+        if reloaded is None:
+            return
+        headers, rows, fp, _ = reloaded
+        self._apply_save_cache_if_current(session_zid, pre_gen, pre_id, observed_rev, fp, headers, rows)
+
     def _publish_save_snapshot(self, adapter, session_zid, res, committed_snapshot, pre_gen, pre_id, pre_rev, memo_path) -> None:
         if pre_id is None:
             return
@@ -3810,8 +3833,12 @@ class SessionArbiter:
         raced_rev = self._apply_save_cache_if_current(
             session_zid, pre_gen, pre_id, pre_rev, res["fingerprint"], headers, rows,
         )
-        if raced_rev is not None and adapter.backend_name == "sqlite":
+        if raced_rev is None:
+            return
+        if adapter.backend_name == "sqlite":
             self._reconcile_raced_sqlite_cache(adapter, session_zid, pre_gen, pre_id, raced_rev)
+        else:
+            self._reconcile_raced_tsv_cache(adapter, session_zid, pre_gen, pre_id, raced_rev, memo_path or res.get("tsv_path"))
 
     def save_session(
         self,
@@ -3914,9 +3941,16 @@ class SessionArbiter:
         except (ValueError, AttributeError) as exc:
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
 
+    def _tsv_or_noop_gate(self, adapter, session_zid: str):
+        return nullcontext() if getattr(adapter, 'backend_name', '') == 'sqlite' else self._session_io_gate(session_zid)
+
+    def _current_session_revision(self, session_zid: str) -> int:
+        with self._lock:
+            return self._session_revisions.get(session_zid, 0)
+
     def _persist_retext_rows(self, adapter, path, session_zid, memo, main, padded, provenance, req_zid):
         from kardenwort_alignment import patch_translation_rows
-        with adapter.file_lock(path):
+        with self._tsv_or_noop_gate(adapter, session_zid), adapter.file_lock(path):
             comments, headers, rows = adapter.load_tsv_rows(path)
             roles = memo.get('role_fields') or get_role_fields(load_anki_mapping(self.resolved_paths['anki_mapping_file']), headers)
             try:
@@ -3945,26 +3979,42 @@ class SessionArbiter:
         provider = active_text_provider or str(provenance).removeprefix('live:')
         if translated_text is None:
             translated_text = format_translated_html(sentence_trans, text_mode=memo.get('text_mode', 'single'), text=memo.get('text', ''), config=self.config)
+        base_rev = self._current_session_revision(session_zid)
         comments, headers, rows, roles = self._persist_retext_rows(adapter, path, session_zid, memo, main, padded, provenance, req_zid)
         result = dict(status='success', session_zid=session_zid, comments=comments, headers=headers,
                       data_rows=rows, role_fields=roles, fingerprint=self._retext_fingerprint(adapter, session_zid, rows),
                       tsv_path=path, translated_text=translated_text, translatedText=translated_text,
                       text_provenance=provenance, textProvenance=provenance, active_text_provider=provider)
-        self._cache_retext_result(session_zid, result, sentence_trans)
+        self._cache_retext_result(session_zid, result, sentence_trans, adapter=adapter, base_rev=base_rev)
         return result
 
-    def _cache_retext_result(self, session_zid, result, raw):
-        with self._lock:
-            session = self.sessions.get(session_zid)
-            if session is None:
-                return
-            session.update({key: result[key] for key in ('data_rows', 'fingerprint', 'translated_text', 'translatedText', 'text_provenance', 'textProvenance', 'active_text_provider')})
-            if result.get('headers'):
-                session['headers'] = result['headers']
-            session['sentence_translation'] = raw
-            session['active_provider'] = result['active_text_provider']
-            session.pop('sentences', None)
-            self._bump_session_revision_locked(session_zid)
+    @staticmethod
+    def _retext_extra_fields(result, raw) -> Dict[str, Any]:
+        return {
+            'translated_text': result['translated_text'],
+            'translatedText': result['translatedText'],
+            'text_provenance': result['text_provenance'],
+            'textProvenance': result['textProvenance'],
+            'active_text_provider': result['active_text_provider'],
+            'active_provider': result['active_text_provider'],
+            'sentence_translation': raw,
+        }
+
+    def _retext_cache_inputs(self, session_zid, result, adapter, base_rev):
+        eff_adapter = adapter or getattr(self, 'storage_adapter', None) or get_storage_adapter(self.config, self.resolved_paths)
+        rev = self._current_session_revision(session_zid) if base_rev is None else base_rev
+        tsv_path = None if getattr(eff_adapter, 'backend_name', '') == 'sqlite' else result.get('tsv_path')
+        return eff_adapter, rev, tsv_path
+
+    def _cache_retext_result(self, session_zid, result, raw, *, adapter=None, base_rev=None):
+        eff_adapter, rev, tsv_path = self._retext_cache_inputs(session_zid, result, adapter, base_rev)
+        pub = self._publish_revision_guarded_cache(
+            eff_adapter, session_zid, rev,
+            result.get('headers') or [], result['data_rows'], result['fingerprint'],
+            result.get('role_fields') or {}, tsv_path=tsv_path,
+            extra_fields=self._retext_extra_fields(result, raw), pop_keys=('sentences',),
+        )
+        result['headers'], result['data_rows'], result['fingerprint'] = pub.headers, pub.rows, pub.fingerprint
 
     @staticmethod
     def _read_retext_sentences(adapter, session_zid):
@@ -4070,15 +4120,36 @@ class SessionArbiter:
         else:
             sess["row_provenances"] = dict(row_provenances)
 
+    @staticmethod
+    def _word_provenance_value(word: Any) -> str:
+        raw = word.get("word_provenance") if isinstance(word, dict) else None
+        return str(raw).strip() if raw else ""
+
+    @classmethod
+    def _restored_row_provenances(cls, restored: Dict[str, Any], row_count: int) -> Dict[Any, Any]:
+        words = restored.get("words")
+        if not isinstance(words, list) or len(words) != row_count:
+            return {}
+        provs: Dict[Any, Any] = {}
+        for idx, word in enumerate(words):
+            val = cls._word_provenance_value(word)
+            if val:
+                provs[idx] = val
+                provs[str(idx)] = val
+        return provs
+
     def _reload_sqlite_session_rows(self, adapter, session_zid: str):
         try:
             restored = adapter.restore_session(session_zid)
         except StructuredError as exc:
             if exc.error_code == ErrorCode.NOT_FOUND:
                 self.evict_session_cache(session_zid)
+                return _SESSION_DELETED
             return None
         headers, rows = reword.restored_manifest_rows(restored)
-        return list(headers), [list(r) for r in rows], canonical_sqlite_fingerprint(restored)
+        row_list = [list(r) for r in rows]
+        provs = self._restored_row_provenances(restored, len(row_list))
+        return list(headers), row_list, canonical_sqlite_fingerprint(restored), provs
 
     @staticmethod
     def _reload_tsv_session_rows(adapter, session_zid: str, tsv_path, role_fields: Dict[str, str]):
@@ -4087,55 +4158,90 @@ class SessionArbiter:
         with adapter.file_lock(tsv_path):
             _, headers, rows = adapter.load_tsv_rows(tsv_path)
         fp = _session_fingerprint(adapter, session_zid, rows, headers, role_fields)
-        return list(headers), [list(r) for r in rows], fp
+        return list(headers), [list(r) for r in rows], fp, None
 
     def _reload_authoritative_session_rows(self, adapter, session_zid: str, tsv_path, role_fields: Dict[str, str]):
         if getattr(adapter, 'backend_name', '') == 'sqlite':
             return self._reload_sqlite_session_rows(adapter, session_zid)
         return self._reload_tsv_session_rows(adapter, session_zid, tsv_path, role_fields)
 
+    @staticmethod
+    def _apply_session_extra_fields_locked(
+        sess: Dict[str, Any], extra_fields: Optional[Dict[str, Any]], pop_keys: Tuple[str, ...],
+    ) -> None:
+        if extra_fields:
+            sess.update(extra_fields)
+        for key in pop_keys:
+            sess.pop(key, None)
+
     def _store_session_cache_if_revision(
         self, session_zid: str, base_rev: int, headers: List[str], data_rows: List[List[str]], fingerprint: str,
         *, row_provenances: Optional[Dict[Any, Any]] = None, merge_provenances: bool = False,
-        extra_fields: Optional[Dict[str, Any]] = None,
-    ) -> Optional[int]:
+        extra_fields: Optional[Dict[str, Any]] = None, pop_keys: Tuple[str, ...] = (),
+    ) -> Tuple[Any, Optional[Dict[Any, Any]]]:
         with self._lock:
             sess = self.sessions.get(session_zid)
             if sess is None:
-                return None
+                return _SESSION_EVICTED, None
             cur_rev = self._session_revisions.get(session_zid, 0)
             if cur_rev != base_rev:
-                return cur_rev
+                return cur_rev, None
             sess["data_rows"] = data_rows
-            sess["headers"] = headers
+            if headers:
+                sess["headers"] = headers
             sess["fingerprint"] = fingerprint
             self._apply_cache_provenances_locked(sess, row_provenances, merge_provenances)
-            if extra_fields:
-                sess.update(extra_fields)
+            self._apply_session_extra_fields_locked(sess, extra_fields, pop_keys)
             self._bump_session_revision_locked(session_zid)
-            return None
+            return None, dict(sess.get("row_provenances", {}))
+
+    @staticmethod
+    def _is_evicted_session_deleted(adapter, session_zid: str) -> bool:
+        return getattr(adapter, 'backend_name', '') == 'sqlite' and not _sqlite_session_active(adapter, session_zid)
+
+    @staticmethod
+    def _next_raced_provenances(auth_provs, cur_provs, cur_merge):
+        if auth_provs is not None:
+            return auth_provs, False
+        return (cur_provs, True) if cur_merge else (None, True)
+
+    @staticmethod
+    def _cache_publish_result(
+        headers: List[str], rows: List[List[str]], fingerprint: str,
+        provs: Optional[Dict[Any, Any]], *, deleted: bool = False,
+    ) -> _CachePublishResult:
+        final_provs = {} if deleted else dict(provs or {})
+        return _CachePublishResult(headers, rows, fingerprint, final_provs, deleted=deleted)
 
     def _publish_revision_guarded_cache(
         self, adapter, session_zid: str, base_rev: int, headers: List[str], data_rows: List[List[str]],
         fingerprint: str, role_fields: Dict[str, str], *, tsv_path=None,
         row_provenances: Optional[Dict[Any, Any]] = None, merge_provenances: bool = False,
-        extra_fields: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[List[str], List[List[str]], str]:
+        extra_fields: Optional[Dict[str, Any]] = None, pop_keys: Tuple[str, ...] = (),
+    ) -> _CachePublishResult:
         expected_rev = base_rev
         cur_headers, cur_rows, cur_fp = headers, data_rows, fingerprint
+        cur_provs, cur_merge, cur_extra = row_provenances, merge_provenances, extra_fields
         for _ in range(3):
-            raced_rev = self._store_session_cache_if_revision(
+            status, stored_provs = self._store_session_cache_if_revision(
                 session_zid, expected_rev, cur_headers, cur_rows, cur_fp,
-                row_provenances=row_provenances, merge_provenances=merge_provenances, extra_fields=extra_fields,
+                row_provenances=cur_provs, merge_provenances=cur_merge,
+                extra_fields=cur_extra, pop_keys=pop_keys,
             )
-            if raced_rev is None:
-                return cur_headers, cur_rows, cur_fp
+            if status is None:
+                return self._cache_publish_result(cur_headers, cur_rows, cur_fp, stored_provs)
+            if status is _SESSION_EVICTED:
+                deleted = self._is_evicted_session_deleted(adapter, session_zid)
+                return self._cache_publish_result(cur_headers, cur_rows, cur_fp, cur_provs, deleted=deleted)
             reloaded = self._reload_authoritative_session_rows(adapter, session_zid, tsv_path, role_fields)
-            if reloaded is None:
-                return cur_headers, cur_rows, cur_fp
-            cur_headers, cur_rows, cur_fp = reloaded
-            expected_rev = raced_rev
-        return cur_headers, cur_rows, cur_fp
+            if reloaded is _SESSION_DELETED or reloaded is None:
+                return self._cache_publish_result(
+                    cur_headers, cur_rows, cur_fp, cur_provs, deleted=(reloaded is _SESSION_DELETED),
+                )
+            cur_headers, cur_rows, cur_fp, auth_provs = reloaded
+            cur_provs, cur_merge = self._next_raced_provenances(auth_provs, cur_provs, cur_merge)
+            cur_extra, expected_rev = None, status
+        return self._cache_publish_result(cur_headers, cur_rows, cur_fp, cur_provs)
 
     @staticmethod
     def _resolve_role_col(headers: List[str], role_fields: Dict[str, str], role_key: str, fallback_col: str) -> int:
@@ -4269,19 +4375,55 @@ class SessionArbiter:
             storage_adapter.save_tsv_rows_safely(tsv_path, comments, disk_headers, disk_rows)
             return comments, disk_headers, disk_rows
 
+    @staticmethod
+    def _tsv_row_lemma_key(row: List[str], key: Any, col_lemma: int) -> str:
+        if len(key) >= 3:
+            return str(key[2]).strip().lower()
+        if col_lemma != -1 and len(row) > col_lemma:
+            return str(row[col_lemma]).strip().lower()
+        return ""
+
+    @classmethod
+    def _index_tsv_classification_rows(
+        cls, disk_rows: List[List[str]], disk_headers: List[str], disk_keys: List[Any], role_fields: Dict[str, str],
+    ) -> Tuple[Dict[Tuple[str, str, str], int], Dict[Tuple[str, str], int]]:
+        col_lemma = cls._resolve_role_col(disk_headers, role_fields, 'lemma', 'WordSource')
+        by_triple: Dict[Tuple[str, str, str], int] = {}
+        coord_counts: Dict[Tuple[str, str], int] = {}
+        coord_first: Dict[Tuple[str, str], int] = {}
+        for idx, key in enumerate(disk_keys):
+            coord = (str(key[0]), str(key[1]))
+            coord_counts[coord] = coord_counts.get(coord, 0) + 1
+            coord_first[coord] = idx
+            lemma = cls._tsv_row_lemma_key(disk_rows[idx], key, col_lemma)
+            if lemma:
+                by_triple[(coord[0], coord[1], lemma)] = idx
+        by_coord = {coord: idx for coord, idx in coord_first.items() if coord_counts[coord] == 1}
+        return by_triple, by_coord
+
+    @staticmethod
+    def _resolve_classification_row_idx(
+        upd: Dict[str, Any], by_triple: Dict[Tuple[str, str, str], int], by_coord: Dict[Tuple[str, str], int],
+    ) -> Optional[int]:
+        sent = str(upd.get("sentence_index"))
+        tok = str(upd.get("token_order"))
+        target_lemma = str(upd.get("target_lemma") or "").strip().lower()
+        if target_lemma:
+            return by_triple.get((sent, tok, target_lemma))
+        return by_coord.get((sent, tok))
+
     def _merge_reword_classification_tsv_locked(self, storage_adapter, session_zid: str, tsv_path, class_updates: List[Dict[str, Any]], role_fields: Dict[str, str]):
         with self._session_io_gate(session_zid), storage_adapter.file_lock(tsv_path):
             comments, disk_headers, disk_rows = storage_adapter.load_tsv_rows(tsv_path)
             sent_field = role_fields.get('sentence_index', 'SentenceSourceIndex')
             disk_keys = reword.row_keys(disk_rows, disk_headers, sent_field, lemma_field=role_fields.get('lemma'))
-            by_coord = {(str(k[0]), str(k[1])): idx for idx, k in enumerate(disk_keys)}
+            by_triple, by_coord = self._index_tsv_classification_rows(disk_rows, disk_headers, disk_keys, role_fields)
             for upd in class_updates:
                 col_name = upd.get("field")
-                idx = by_coord.get((str(upd.get("sentence_index")), str(upd.get("token_order"))))
+                idx = self._resolve_classification_row_idx(upd, by_triple, by_coord)
                 if idx is not None and col_name in disk_headers:
                     col_idx = disk_headers.index(col_name)
-                    while len(disk_rows[idx]) <= col_idx:
-                        disk_rows[idx].append("")
+                    self._pad_row_to_col(disk_rows[idx], col_idx)
                     disk_rows[idx][col_idx] = upd["value"]
             storage_adapter.save_tsv_rows_safely(tsv_path, comments, disk_headers, disk_rows)
             return comments, disk_headers, disk_rows
@@ -4386,6 +4528,7 @@ class SessionArbiter:
                 lemma_field=role_fields.get('lemma'),
             ) if stored_session else None
             updates = []
+            added_provs: Dict[Any, Any] = {}
             modified = False
             for row_id, row in enumerate(data_rows):
                 if len(row) <= col_lemma:
@@ -4422,6 +4565,9 @@ class SessionArbiter:
                                 target_lemma=lemma_val, field='word_provenance', value=prov_val,
                             ))
                         progressive._record_row_provenance(
+                            row, row_id, col_token_order, prov_val, added_provs, allow_token_alias=allow_alias,
+                        )
+                        progressive._record_row_provenance(
                             row, row_id, col_token_order, prov_val, sib_row_provs, allow_token_alias=allow_alias,
                         )
 
@@ -4436,13 +4582,17 @@ class SessionArbiter:
                         headers, data_rows, disk_provs, _ = self._merge_enrichment_tsv_locked(
                             storage_adapter, sib_zid, sib_tsv, enriched_lemmas, role_fields,
                         )
+                        added_provs = dict(disk_provs)
                         sib_row_provs.update(disk_provs)
 
                 new_fp = _session_fingerprint(storage_adapter, sib_zid, data_rows, headers, role_fields)
-                headers, data_rows, new_fp = self._publish_revision_guarded_cache(
+                pub = self._publish_revision_guarded_cache(
                     storage_adapter, sib_zid, base_rev, headers, data_rows, new_fp, role_fields,
-                    tsv_path=sib_tsv, row_provenances=sib_row_provs,
+                    tsv_path=sib_tsv, row_provenances=added_provs or None, merge_provenances=True,
                 )
+                if pub.deleted:
+                    continue
+                headers, data_rows, new_fp, sib_row_provs = pub.headers, pub.rows, pub.fingerprint, pub.row_provenances
 
                 structured_rows = format_update_rows_dict(data_rows, headers, role_fields, row_provenances=sib_row_provs)
                 self.emit_event(sib_zid, {
@@ -4517,7 +4667,7 @@ class SessionArbiter:
             patches_by_pos = queue.enrich_progressive_batch(
                 request_key=request_key, batch=batch, prompt=prompt_name, language=sql_lang,
                 config=self.config, session_zid=session_zid, generation=progressive_generation,
-                zid=req_zid, trace_id=f"{req_zid}:progressive:enrichment",
+                zid=req_zid, trace_id=f"{req_zid}:progressive:enrichment", roles=sql_roles,
             )
         except concurrent.futures.CancelledError:
             if queue._is_progressive_superseded(session_zid, progressive_generation):
@@ -4539,17 +4689,20 @@ class SessionArbiter:
     def _commit_reconciled_progressive_reword(
         self, session_zid, reloaded, existing_row_provs, queue, generation, raced_rev,
     ) -> bool:
-        auth_headers, auth_rows, auth_fp = reloaded
+        auth_headers, auth_rows, auth_fp, auth_provs = reloaded
         with queue._lock:
             if generation is not None and queue._progressive_generations.get(session_zid) != generation:
                 return False
             with self._lock:
                 if self._session_revisions.get(session_zid, 0) == raced_rev:
-                    self._store_reword_session_locked(session_zid, auth_rows, auth_headers, auth_fp, existing_row_provs)
+                    self._store_reword_session_locked(
+                        session_zid, auth_rows, auth_headers, auth_fp, auth_provs,
+                    )
         return True
 
     def _try_store_progressive_reword(
         self, session_zid, data_rows, headers, new_fp, existing_row_provs, queue, generation, base_rev,
+        *, merge_provenances: bool = False,
     ) -> Tuple[Optional[bool], Optional[int]]:
         with queue._lock:
             if generation is not None and queue._progressive_generations.get(session_zid) != generation:
@@ -4557,22 +4710,29 @@ class SessionArbiter:
             with self._lock:
                 cur_rev = self._session_revisions.get(session_zid, 0)
                 if base_rev is None or cur_rev == base_rev:
-                    self._store_reword_session_locked(session_zid, data_rows, headers, new_fp, existing_row_provs)
+                    self._store_reword_session_locked(
+                        session_zid, data_rows, headers, new_fp, existing_row_provs,
+                        merge_provenances=merge_provenances,
+                    )
                     return True, None
                 return None, cur_rev
 
     def _cache_progressive_reword_state(
         self, session_zid, data_rows, headers, new_fp, existing_row_provs,
         queue, generation, base_rev, storage_adapter, tsv_path, role_fields,
+        *, merge_provenances: bool = False,
     ) -> bool:
         outcome, raced_rev = self._try_store_progressive_reword(
             session_zid, data_rows, headers, new_fp, existing_row_provs, queue, generation, base_rev,
+            merge_provenances=merge_provenances,
         )
         if outcome is not None:
             return outcome
         if storage_adapter is None:
             return True
         reloaded = self._reload_authoritative_session_rows(storage_adapter, session_zid, tsv_path, role_fields or {})
+        if reloaded is _SESSION_DELETED:
+            return False
         if reloaded is None:
             return True
         return self._commit_reconciled_progressive_reword(
@@ -4583,29 +4743,41 @@ class SessionArbiter:
         self, session_zid, data_rows, headers, new_fp, existing_row_provs,
         progressive_automatic, queue, generation,
         *, base_rev=None, storage_adapter=None, tsv_path=None, role_fields=None,
+        merge_provenances: bool = False,
     ) -> bool:
         if not progressive_automatic:
             if base_rev is not None and storage_adapter is not None:
-                self._publish_revision_guarded_cache(
+                pub = self._publish_revision_guarded_cache(
                     storage_adapter, session_zid, base_rev, headers, data_rows, new_fp, role_fields or {},
-                    tsv_path=tsv_path, row_provenances=existing_row_provs,
+                    tsv_path=tsv_path, row_provenances=existing_row_provs, merge_provenances=merge_provenances,
                 )
-                return True
+                return not pub.deleted
             with self._lock:
-                self._store_reword_session_locked(session_zid, data_rows, headers, new_fp, existing_row_provs)
+                self._store_reword_session_locked(
+                    session_zid, data_rows, headers, new_fp, existing_row_provs,
+                    merge_provenances=merge_provenances,
+                )
             return True
         return self._cache_progressive_reword_state(
             session_zid, data_rows, headers, new_fp, existing_row_provs,
             queue, generation, base_rev, storage_adapter, tsv_path, role_fields,
+            merge_provenances=merge_provenances,
         )
 
-    def _store_reword_session_locked(self, session_zid, data_rows, headers, new_fp, existing_row_provs):
+    def _store_reword_session_locked(
+        self, session_zid, data_rows, headers, new_fp, existing_row_provs, *, merge_provenances: bool = False,
+    ):
         if session_zid in self.sessions:
             self.sessions[session_zid]["data_rows"] = data_rows
             self.sessions[session_zid]["fingerprint"] = new_fp
-            self.sessions[session_zid]["row_provenances"] = existing_row_provs
+            self._apply_cache_provenances_locked(self.sessions[session_zid], existing_row_provs, merge_provenances)
             self.sessions[session_zid]['headers'] = headers
             self._bump_session_revision_locked(session_zid)
+
+    @staticmethod
+    def _reword_lemma_col(headers: List[str], role_fields: Dict[str, str]) -> int:
+        lemma_col = role_fields.get('lemma')
+        return headers.index(lemma_col) if lemma_col and lemma_col in headers else -1
 
     @operation_preferences
     def reword_session(
@@ -4675,7 +4847,7 @@ class SessionArbiter:
                 reject_undetermined_language(comment_lang, context="reword")
                 break
 
-        col_lemma = headers.index(role_fields['lemma']) if 'lemma' in role_fields and role_fields['lemma'] in headers else -1
+        col_lemma = self._reword_lemma_col(headers, role_fields)
         existing_row_provs = {}
         source_text = ''
         with self._lock:
@@ -4707,9 +4879,9 @@ class SessionArbiter:
         affected_count = len(selection.rows)
         is_master_overview = sentence_idx is None or sentence_idx == 0
 
+        new_reword_provs: Dict[Any, Any] = {}
         if selected_row_indices and provider != 'none':
             reword_prov_tag = f"live:{provider}"
-            new_reword_provs = {}
             for r_idx in selected_row_indices:
                 new_reword_provs[r_idx] = reword_prov_tag
                 new_reword_provs[str(r_idx)] = reword_prov_tag
@@ -4745,12 +4917,15 @@ class SessionArbiter:
                     headers, data_rows, surviving_rows, surviving_keys = self._reconcile_post_commit_reword_rows(
                         original_rows, original_headers, output_rows, output_headers, role_fields, selection, is_sqlite,
                     )
+                    col_lemma = self._reword_lemma_col(headers, role_fields)
                     selected_row_indices = set(surviving_rows)
                     selected_keys = surviving_keys
                     affected_count = len(surviving_rows)
                     if not progressive_automatic:
                         for index in surviving_rows:
                             row = data_rows[index]
+                            if col_lemma == -1 or len(row) <= col_lemma:
+                                continue
                             lemma = row[col_lemma].strip()
                             item = {}
                             for role, field in [('word_translation', 'WordDestination'), ('ipa', 'WordSourceIPA'),
@@ -4814,6 +4989,8 @@ class SessionArbiter:
                                     continue
                                 changes[key] = {role_fields['word_translation']: translated_map[lemma],
                                                 'word_provenance': translated_provenances[lemma]}
+                                new_reword_provs[r_idx] = translated_provenances[lemma]
+                                new_reword_provs[str(r_idx)] = translated_provenances[lemma]
                                 existing_row_provs[r_idx] = translated_provenances[lemma]
                                 existing_row_provs[str(r_idx)] = translated_provenances[lemma]
                             if is_sqlite:
@@ -4825,6 +5002,7 @@ class SessionArbiter:
                             headers, data_rows, surviving_rows, surviving_keys = self._reconcile_post_commit_reword_rows(
                                 data_rows, headers, output_rows, output_headers, role_fields, selection, is_sqlite,
                             )
+                            col_lemma = self._reword_lemma_col(headers, role_fields)
                             selected_row_indices = set(surviving_rows)
                             selected_keys = surviving_keys
                             affected_count = len(surviving_rows)
@@ -4873,24 +5051,26 @@ class SessionArbiter:
                                 comments, headers, data_rows = self._merge_reword_classification_tsv_locked(
                                     storage_adapter, session_zid, tsv_path, class_updates, role_fields,
                                 )
+                                col_lemma = self._reword_lemma_col(headers, role_fields)
             except Exception as e_class:
                 logger.error(f"Failed to update classification fields during reword: {e_class}")
 
-        occ_keys = reword.row_keys(
-            data_rows, headers, role_fields.get('sentence_index', 'SentenceSourceIndex'),
-            lemma_field=role_fields.get('lemma'),
-        )
-        occurrence_provenances = reword_query_provenances(storage_adapter, session_zid) if is_sqlite else {
-            tuple(map(str, key)): existing_row_provs.get(index, existing_row_provs.get(str(index), ''))
-            for index, key in enumerate(occ_keys)}
-        if is_sqlite:
-            existing_row_provs = {
-                index: (
-                    occurrence_provenances.get(tuple(map(str, key)))
-                    or occurrence_provenances.get((str(key[0]), str(key[1])), '')
-                )
-                for index, key in enumerate(occ_keys)}
         new_fp = _session_fingerprint(storage_adapter, session_zid, data_rows, headers, role_fields)
+        if is_sqlite:
+            pre_occ_keys = reword.row_keys(
+                data_rows, headers, role_fields.get('sentence_index', 'SentenceSourceIndex'),
+                lemma_field=role_fields.get('lemma'),
+            )
+            pre_occ_provs = reword_query_provenances(storage_adapter, session_zid)
+            pre_cache_provs: Optional[Dict[Any, Any]] = {
+                index: (
+                    pre_occ_provs.get(tuple(map(str, key)))
+                    or pre_occ_provs.get((str(key[0]), str(key[1])), '')
+                )
+                for index, key in enumerate(pre_occ_keys)
+            }
+        else:
+            pre_cache_provs = new_reword_provs or None
 
         if progressive_automatic and not self._can_publish_progressive_reword(
             storage_adapter, is_sqlite, eff_progressive_queue, session_zid, progressive_generation,
@@ -4898,18 +5078,41 @@ class SessionArbiter:
             return {"status": "superseded", "session_zid": session_zid}
 
         if not self._cache_reword_session_state(
-            session_zid, data_rows, headers, new_fp, existing_row_provs,
+            session_zid, data_rows, headers, new_fp, pre_cache_provs,
             progressive_automatic, eff_progressive_queue, progressive_generation,
             base_rev=base_rev, storage_adapter=storage_adapter,
             tsv_path=None if is_sqlite else tsv_path, role_fields=role_fields,
+            merge_provenances=(not is_sqlite),
         ):
-            return {"status": "superseded", "session_zid": session_zid}
+            if progressive_automatic:
+                return {"status": "superseded", "session_zid": session_zid}
+            raise StructuredError(ErrorCode.NOT_FOUND, f"Session {session_zid} was deleted during reword")
         with self._lock:
             cached_reword = self.sessions.get(session_zid)
             if cached_reword is not None:
                 data_rows = [list(r) for r in cached_reword.get("data_rows", data_rows)]
                 headers = list(cached_reword.get("headers", headers))
                 new_fp = cached_reword.get("fingerprint", new_fp)
+                existing_row_provs = dict(cached_reword.get("row_provenances", existing_row_provs))
+
+        occ_keys = reword.row_keys(
+            data_rows, headers, role_fields.get('sentence_index', 'SentenceSourceIndex'),
+            lemma_field=role_fields.get('lemma'),
+        )
+        if is_sqlite:
+            occurrence_provenances = reword_query_provenances(storage_adapter, session_zid)
+            existing_row_provs = {
+                index: (
+                    occurrence_provenances.get(tuple(map(str, key)))
+                    or occurrence_provenances.get((str(key[0]), str(key[1])), '')
+                )
+                for index, key in enumerate(occ_keys)
+            }
+        else:
+            occurrence_provenances = {
+                tuple(map(str, key)): existing_row_provs.get(index, existing_row_provs.get(str(index), ''))
+                for index, key in enumerate(occ_keys)
+            }
 
         row_occurrences = reword_query_occurrences(storage_adapter, session_zid)
         with committed_delivery(session_zid, new_fp):
@@ -5023,7 +5226,6 @@ class SessionArbiter:
 
             col_lemma = headers.index(role_fields['lemma']) if 'lemma' in role_fields and role_fields['lemma'] in headers else (headers.index('WordSource') if 'WordSource' in headers else -1)
             col_word_dest = headers.index(role_fields['word_translation']) if 'word_translation' in role_fields and role_fields['word_translation'] in headers else (headers.index('WordDestination') if 'WordDestination' in headers else -1)
-            col_token_order = headers.index("TokenOrder") if "TokenOrder" in headers else -1
 
             if col_lemma == -1 or col_word_dest == -1:
                 continue
@@ -5038,6 +5240,7 @@ class SessionArbiter:
             ) if stored_session else None
             modified = False
             updates = []
+            added_provs: Dict[Any, Any] = {}
             for row_idx, row in enumerate(data_rows):
                 if len(row) <= col_lemma:
                     continue
@@ -5052,6 +5255,8 @@ class SessionArbiter:
                             modified = True
                             provenance = (lemma_provenances or {}).get(lemma_val)
                             if provenance:
+                                added_provs[row_idx] = provenance
+                                added_provs[str(row_idx)] = provenance
                                 row_provenances[row_idx] = provenance
                                 row_provenances[str(row_idx)] = provenance
                             if keys is not None:
@@ -5076,13 +5281,17 @@ class SessionArbiter:
                         headers, data_rows, disk_provs, _ = self._merge_translations_tsv_locked(
                             storage_adapter, sib_zid, sib_tsv, lemma_translations, lemma_provenances, role_fields,
                         )
+                        added_provs = dict(disk_provs)
                         row_provenances.update(disk_provs)
 
                 new_fp = _session_fingerprint(storage_adapter, sib_zid, data_rows, headers, role_fields)
-                headers, data_rows, new_fp = self._publish_revision_guarded_cache(
+                pub = self._publish_revision_guarded_cache(
                     storage_adapter, sib_zid, base_rev, headers, data_rows, new_fp, role_fields,
-                    tsv_path=sib_tsv, row_provenances=row_provenances,
+                    tsv_path=sib_tsv, row_provenances=added_provs or None, merge_provenances=True,
                 )
+                if pub.deleted:
+                    continue
+                headers, data_rows, new_fp, row_provenances = pub.headers, pub.rows, pub.fingerprint, pub.row_provenances
 
                 sorted_rows = sort_session_data_rows(data_rows, headers, sess_lang, self.config, self.resolved_paths, role_fields=role_fields)
                 sentence_field = role_fields.get('sentence_index', 'SentenceSourceIndex')
@@ -5120,6 +5329,23 @@ class SessionArbiter:
             if text_plan:
                 main, padded, provenance = text_plan
                 adapter.persist_retext(session_zid, main, padded, provenance, req_zid, connection=conn)
+
+    def _merge_retry_sentences_tsv_locked(
+        self, storage_adapter, session_zid: str, tsv_path, source_raw_text: str, text_mode: str,
+        sentence_translations_raw: Any, role_fields: Dict[str, str],
+    ):
+        with self._session_io_gate(session_zid), storage_adapter.file_lock(tsv_path):
+            comments, disk_headers, disk_rows = storage_adapter.load_tsv_rows(tsv_path)
+            col_sent_dest = self._resolve_role_col(disk_headers, role_fields, 'sentence_destination', 'SentenceDestination')
+            col_sent_dest2 = self._resolve_role_col(disk_headers, role_fields, 'sentence_destination2', 'SentenceDestination2')
+            col_sent_idx = self._resolve_role_col(disk_headers, role_fields, 'sentence_index', 'SentenceSourceIndex')
+            resolve_translations(
+                source_raw_text, text_mode, disk_rows, col_sent_idx, col_sent_dest,
+                sentence_translations_raw, tsv_path, comments, disk_headers,
+                col_sentence_dest2=col_sent_dest2, persist=False, return_single=False,
+            )
+            storage_adapter.save_tsv_rows_safely(tsv_path, comments, disk_headers, disk_rows)
+            return comments, disk_headers, disk_rows
 
     @operation_preferences
     def retry_session_rows(
@@ -5350,10 +5576,10 @@ class SessionArbiter:
                     else:
                         sentence_translations_raw = translate_source_text(
                             source_raw_text, lang, target_l, text_mode, self.config, self.resolved_paths, text_provider, zid=req_zid, trace_id=eff_trace_id)
-                        resolve_translations(
-                            source_raw_text, text_mode, data_rows, col_sentence_index, col_sentence_dest,
-                            sentence_translations_raw, tsv_path, comments, headers,
-                            col_sentence_dest2=col_sentence_dest2, persist=True, return_single=False)
+                        comments, headers, data_rows = self._merge_retry_sentences_tsv_locked(
+                            storage_adapter, session_zid, tsv_path, source_raw_text, text_mode,
+                            sentence_translations_raw, role_fields,
+                        )
                         translated_text_res = format_translated_html(sentence_translations_raw, text_mode=text_mode, text=source_raw_text, config=self.config)
                 except Exception as text_err:
                     if is_sqlite:
@@ -5397,13 +5623,14 @@ class SessionArbiter:
         if refreshed_sentences is not None:
             retry_extra_fields["sentences"] = refreshed_sentences
 
-        headers, data_rows, new_fp = self._publish_revision_guarded_cache(
+        pub = self._publish_revision_guarded_cache(
             storage_adapter, session_zid, base_rev, headers, data_rows, new_fp, role_fields,
             tsv_path=None if is_sqlite else tsv_path,
             row_provenances=retried_row_provenances or None,
             merge_provenances=True,
             extra_fields=retry_extra_fields,
         )
+        headers, data_rows, new_fp = pub.headers, pub.rows, pub.fingerprint
 
         with self._lock:
             is_active_session = (session_zid in self.sessions)
@@ -5781,11 +6008,24 @@ _SECRET_KV_RE = re.compile(
     r'''\b(x-api-token|x-api-key|api[-_]?key|api[-_]?token|password|secret)\b(["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)''',
     re.IGNORECASE,
 )
+_POSIX_PATH_ROOTS = r'/(?:home|Users|tmp|var|etc|opt|usr|mnt|srv|private)/'
+_PATH_END_BOUND = r'(?=$|[\s\'",;)\]:]|\.(?:$|[\s\'",;)\]]))'
+_PATH_EXT_STOP = r'\.[A-Za-z0-9]{1,8}' + _PATH_END_BOUND
+_PATH_DIR_GUARD = rf'(?!{_PATH_EXT_STOP}|(?i:\bhttps?/)|\s[/\\])'
+_WIN_DIR_SEG = rf'(?:{_PATH_DIR_GUARD}[^/\\:*?"<>|\r\n\'",;])+[/\\]'
+_WIN_FILE_EXT = rf'[^\s/\\:*?"<>|\r\n\'",;)]+(?: [^\s/\\:*?"<>|\r\n\'",;)]+)*?{_PATH_EXT_STOP}'
+_WIN_FILE_PLAIN = r'[^\s/\\:*?"<>|\r\n\'",;)]+'
+_POSIX_DIR_SEG = rf'(?:{_PATH_DIR_GUARD}[^/\r\n\'",;:])+/'
+_POSIX_FILE_EXT = rf'[^\s/\r\n\'",;:)]+(?: [^\s/\r\n\'",;:)]+)*?{_PATH_EXT_STOP}'
+_POSIX_FILE_PLAIN = r'[^\s/\r\n\'",;:)]+'
+
 _WIN_PATH_RE = re.compile(
-    r'[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n]+\\)*[^\s"\'<>|:,;)]+'
+    rf'(?<=[\'"])[A-Za-z]:[/\\][^\'"\r\n]+(?=[\'"])'
+    rf'|[A-Za-z]:[/\\](?:{_WIN_DIR_SEG})*(?:{_WIN_FILE_EXT}|{_WIN_FILE_PLAIN})'
 )
 _POSIX_PATH_RE = re.compile(
-    r'(?<![A-Za-z0-9_:])/(?:[A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+)*/)+[A-Za-z0-9._-]+'
+    rf'(?<=[\'"]){_POSIX_PATH_ROOTS}[^\'"\r\n]+(?=[\'"])'
+    rf'|(?<![A-Za-z0-9_:])(?:{_POSIX_PATH_ROOTS})(?:{_POSIX_DIR_SEG})*(?:{_POSIX_FILE_EXT}|{_POSIX_FILE_PLAIN})'
 )
 
 
@@ -5974,18 +6214,17 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
     _DEFAULT_LOOKUP_SECTIONS = ('source', 'translation', 'lemmas')
     _DEFAULT_LOOKUP_COLUMNS = ('inflected', 'lemma', 'translation', 'ipa', 'morphology', 'pos', 'gender')
 
+    def _configured_goldendict_host(self) -> str:
+        gd = getattr(self.server, 'goldendict', None)
+        val = gd.get('server_host') if isinstance(gd, dict) else None
+        return val.strip() if isinstance(val, str) else ''
+
     def _bound_server_host(self) -> str:
         addr = getattr(self.server, 'server_address', None)
         host = str(addr[0]).strip() if addr else ''
-        if host not in ('', 'None', '0.0.0.0', '::'):
-            return host
-        gd = getattr(self.server, 'goldendict', None)
-        if isinstance(gd, dict):
-            val = gd.get('server_host')
-            configured = val.strip() if isinstance(val, str) else ''
-            if configured:
-                return configured
-        return '127.0.0.1'
+        if host in ('', 'None', '0.0.0.0'):
+            return normalize_loopback_connect_host(self._configured_goldendict_host() or host)
+        return normalize_loopback_connect_host(host)
 
     def _bound_server_port(self) -> int:
         port = getattr(self.server, 'server_port', None)
@@ -8331,8 +8570,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
             # Construct URLs for browser tabs
             port = getattr(self.server, 'server_port', None) or (self.server.server_address[1] if hasattr(self.server, 'server_address') else 18335)
-            host = self.server.server_address[0] if hasattr(self.server, 'server_address') and self.server.server_address[0] not in ('0.0.0.0', '::', '') else '127.0.0.1'
-            formatted_host = _format_http_host(host)
+            raw_host = self.server.server_address[0] if hasattr(self.server, 'server_address') else ''
+            formatted_host = _format_http_host(normalize_loopback_connect_host(raw_host))
             theme = draft.get("theme", "dark")
 
             def build_browser_url(s_zid, s_num):
@@ -8424,8 +8663,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                             raw_urls.append(c)
 
             port = getattr(self.server, 'server_port', None) or (self.server.server_address[1] if hasattr(self.server, 'server_address') else 18335)
-            host = self.server.server_address[0] if hasattr(self.server, 'server_address') and self.server.server_address[0] not in ('0.0.0.0', '::', '') else '127.0.0.1'
-            base_url = f"http://{_format_http_host(host)}:{port}"
+            raw_host = self.server.server_address[0] if hasattr(self.server, 'server_address') else ''
+            base_url = f"http://{_format_http_host(normalize_loopback_connect_host(raw_host))}:{port}"
 
             allowed_hosts = self._allowed_controller_hosts()
             sanitized_urls = [

@@ -2354,19 +2354,32 @@ def test_ipv6_controller_bind_and_live_bound_server_host_propagation(tmp_path):
     assert opts_localhost["server_host"] == "localhost"
     assert desk._resolve_lookup_server_url(opts_localhost) == "http://localhost:19456"
 
-    for wildcard in ("0.0.0.0", "::"):
+    fake_handler.server = SimpleNamespace(
+        server_address=("0.0.0.0", 19456),
+        server_port=19456,
+        goldendict={"server_host": "localhost", "server_port": 18335},
+    )
+    assert fake_handler._bound_server_host() == "localhost"
+    fake_handler.server = SimpleNamespace(
+        server_address=("0.0.0.0", 19456),
+        server_port=19456,
+        goldendict={},
+    )
+    assert fake_handler._bound_server_host() == "127.0.0.1"
+
+    for ipv6_wildcard in ("::", "[::]"):
         fake_handler.server = SimpleNamespace(
-            server_address=(wildcard, 19456),
+            server_address=(ipv6_wildcard, 19456),
             server_port=19456,
-            goldendict={"server_host": "localhost", "server_port": 18335},
+            goldendict={"server_host": "127.0.0.1", "server_port": 18335},
         )
-        assert fake_handler._bound_server_host() == "localhost"
+        assert fake_handler._bound_server_host() == "::1"
         fake_handler.server = SimpleNamespace(
-            server_address=(wildcard, 19456),
+            server_address=(ipv6_wildcard, 19456),
             server_port=19456,
             goldendict={},
         )
-        assert fake_handler._bound_server_host() == "127.0.0.1"
+        assert fake_handler._bound_server_host() == "::1"
 
 
 def test_goldendict_cross_site_document_rejection_and_disable_css_false_override(running_controller, monkeypatch):

@@ -212,7 +212,6 @@ class ClientViewAdapter:
         now = self._now()
         with self.db.get_connection() as connection:
             require_session(connection, zid)
-            purge_expired_views(connection, now)
             revision = write_view(connection, zid, client, active_card, tokens, expected_revision, now=now)
             imported = fetch_browser_imported(connection, client, include_import)
         return with_import_flag(dict(active_card=active_card, active_tokens=list(tokens),

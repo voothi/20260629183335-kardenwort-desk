@@ -1,5 +1,5 @@
 """Authenticated controller effects for preferences, imports, and client views."""
-from kardenwort_client_views import ClientViewAdapter, ClientViewConflict, purge_expired_views, write_view
+from kardenwort_client_views import ClientViewAdapter, ClientViewConflict, write_view
 from kardenwort_events import EventDispatcher
 from kardenwort_preference_contract import parse_preference_command
 from kardenwort_sqlite_preferences import PreferenceConflict
@@ -68,7 +68,6 @@ def _import_view_callback(zid, client, view):
     if not isinstance(view, dict) or not {'active_card', 'active_tokens'} <= view.keys():
         raise ValueError('Invalid browser view')
     def _apply(connection):
-        purge_expired_views(connection)
         return write_view(connection, zid, client, view['active_card'], view['active_tokens'], view.get('expected_revision'))
     return _apply
 

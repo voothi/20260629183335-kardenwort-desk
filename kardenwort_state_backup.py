@@ -1,10 +1,11 @@
 """An owned, verified pre-migration SQLite snapshot, never a fallback owner."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import errno
 import os
 import shutil
 import sqlite3
 import threading
+import time
 from uuid import uuid4
 
 
@@ -155,28 +156,77 @@ def _hardlink_unsupported(error):
     return error.errno in unsupported
 
 
-def _write_exclusive_copy(fd, staging):
-    with os.fdopen(fd, 'wb') as destination, staging.open('rb') as src_file:
-        shutil.copyfileobj(src_file, destination)
-        destination.flush()
-        os.fsync(destination.fileno())
+_LOCK_TIMEOUT_SECONDS = 10.0
+_STALE_LOCK_SECONDS = 60.0
 
 
-def _copy_fd_exclusive(staging, target):
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_BINARY', 0)
-    fd = os.open(target, flags, 0o600)
+def _prepare_fallback_temp(staging, target):
+    temp = target.with_name(
+        f'{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid4().hex}.promote.tmp'
+    )
     try:
-        _write_exclusive_copy(fd, staging)
+        with staging.open('rb') as src_file, temp.open('wb') as dst_file:
+            shutil.copyfileobj(src_file, dst_file)
+            dst_file.flush()
+            os.fsync(dst_file.fileno())
     except BaseException:
-        target.unlink(missing_ok=True)
+        temp.unlink(missing_ok=True)
         raise
+    return temp
+
+
+def _is_stale_lock(lock_path, now):
+    try:
+        return (now - lock_path.stat().st_mtime) >= _STALE_LOCK_SECONDS
+    except OSError:
+        return False
+
+
+def _try_acquire_lock_once(lock_path):
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_BINARY', 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except FileExistsError:
+        return False
+    os.close(fd)
+    return True
+
+
+@contextmanager
+def _fallback_commit_lock(target):
+    lock_path = target.with_name(target.name + '.lock')
+    deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+    while not _try_acquire_lock_once(lock_path):
+        if _is_stale_lock(lock_path, time.time()):
+            lock_path.unlink(missing_ok=True)
+            continue
+        if time.monotonic() >= deadline:
+            raise TimeoutError('Timed out waiting for pre-migration backup lock')
+        threading.Event().wait(0.01)
+    try:
+        yield lock_path
+    finally:
+        lock_path.unlink(missing_ok=True)
+
+
+def _promote_without_overwrite(temp, target):
+    if target.exists():
+        raise FileExistsError(errno.EEXIST, 'Pre-migration backup already exists', str(target))
+    if os.name == 'nt':
+        os.rename(temp, target)
+    else:
+        os.replace(temp, target)
 
 
 def _commit_fallback_exclusive(staging, target, source):
+    temp = _prepare_fallback_temp(staging, target)
     try:
-        _copy_fd_exclusive(staging, target)
+        with _fallback_commit_lock(target):
+            _promote_without_overwrite(temp, target)
     except FileExistsError:
         _verify_existing_backup(source, target)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _commit_staged_backup(staging, target, source):

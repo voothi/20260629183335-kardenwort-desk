@@ -1271,7 +1271,7 @@ def test_audio_play_endpoint_success_and_validation(audio_server):
         assert res["ok"] is True
         assert res["status"] == "completed"
         assert res["playback_confirmed"] is False
-        assert res["deprecated"] is True
+        assert "deprecated" not in res
         assert res["text"] == "Guten Tag"
         assert res["language"] == "de"
 

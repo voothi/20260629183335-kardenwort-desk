@@ -96,7 +96,8 @@ def _http_json(url, *, method="GET", headers=None, body=None):
     [
         ("::1", "http://[::1]:18335/internal/stage"),
         ("[::1]", "http://[::1]:18335/internal/stage"),
-        ("::", "http://127.0.0.1:18335/internal/stage"),
+        ("::", "http://[::1]:18335/internal/stage"),
+        ("[::]", "http://[::1]:18335/internal/stage"),
         ("0.0.0.0", "http://127.0.0.1:18335/internal/stage"),
         ("", "http://127.0.0.1:18335/internal/stage"),
     ],
@@ -153,7 +154,7 @@ def test_controller_url_builders_exclude_ipv6_wildcard(running_controller, monke
             body={"urls": [f"/session/render?session_zid={SESSION_ZID}"]},
         )
         assert st_tabs == 200, resp_tabs
-        assert spawned == [f"http://127.0.0.1:{server.server_port}/session/render?session_zid={SESSION_ZID}"]
+        assert spawned == [f"http://[::1]:{server.server_port}/session/render?session_zid={SESSION_ZID}"]
 
         # 2. /api/v1/confirm-language
         spawned.clear()
@@ -178,8 +179,9 @@ def test_controller_url_builders_exclude_ipv6_wildcard(running_controller, monke
         )
         assert st_conf == 200, resp_conf
         assert len(spawned) == 1
-        assert spawned[0].startswith(f"http://127.0.0.1:{server.server_port}/?session_zid={SESSION_ZID}")
+        assert spawned[0].startswith(f"http://[::1]:{server.server_port}/?session_zid={SESSION_ZID}")
         assert "[::]" not in spawned[0]
+        assert "127.0.0.1" not in spawned[0]
     finally:
         server.server_address = orig_addr
         with controller._DRAFT_SESSIONS_LOCK:
@@ -389,20 +391,25 @@ def _make_pre_ddl_db(tmp_path, name):
 
 def test_backup_non_hardlink_fallback_eliminates_toctou_race(tmp_path, monkeypatch):
     # Case 1: Concurrent writer creates corrupt target in the exact TOCTOU window
-    # after any target.exists() check and right before the fallback commit syscall.
+    # after any target.exists() check and right before atomic fallback promotion.
     db1 = _make_pre_ddl_db(tmp_path, "race_corrupt")
     target1 = db1.db_path.with_name(db1.db_path.name + ".before-preferences.sqlite")
+    lock1 = target1.with_name(target1.name + ".lock")
     corrupt_bytes = b"raced-foreign-corrupt-backup"
     orig_open = state_backup.os.open
+    orig_rename = state_backup.os.rename
     orig_replace = state_backup.os.replace
     exclusive_flags_seen = []
 
     def raced_open(path, flags, *args, **kwargs):
-        if str(path) == str(target1):
+        if str(path) == str(lock1):
             exclusive_flags_seen.append(flags)
-            if not target1.exists():
-                target1.write_bytes(corrupt_bytes)
         return orig_open(path, flags, *args, **kwargs)
+
+    def raced_rename(src, dst):
+        if str(dst) == str(target1) and not target1.exists():
+            target1.write_bytes(corrupt_bytes)
+        return orig_rename(src, dst)
 
     def raced_replace(src, dst):
         if str(dst) == str(target1) and not target1.exists():
@@ -411,33 +418,41 @@ def test_backup_non_hardlink_fallback_eliminates_toctou_race(tmp_path, monkeypat
 
     monkeypatch.setattr(state_backup.os, "link", lambda s, d: (_ for _ in ()).throw(OSError(errno.EXDEV, "cross-device")))
     monkeypatch.setattr(state_backup.os, "open", raced_open)
+    monkeypatch.setattr(state_backup.os, "rename", raced_rename)
     monkeypatch.setattr(state_backup.os, "replace", raced_replace)
     with pytest.raises(sqlite3.DatabaseError):
         state_backup.backup_preference_migration(db1, state_backup.MIGRATION)
     assert target1.read_bytes() == corrupt_bytes, "Non-hardlink fallback must never overwrite raced target"
     assert exclusive_flags_seen and all((f & state_backup.os.O_CREAT) and (f & state_backup.os.O_EXCL) for f in exclusive_flags_seen)
+    assert not lock1.exists()
+    assert not list(tmp_path.glob("race_corrupt.db.before-preferences.sqlite.*.tmp"))
 
-    # Case 2: Valid backup created concurrently right before exclusive open
+    # Case 2: Valid backup created concurrently right before promotion
     db2 = _make_pre_ddl_db(tmp_path, "race_valid")
     target2 = db2.db_path.with_name(db2.db_path.name + ".before-preferences.sqlite")
+    lock2 = target2.with_name(target2.name + ".lock")
 
-    def raced_valid_open(path, flags, *args, **kwargs):
-        if str(path) == str(target2) and not target2.exists():
+    def raced_valid_rename(src, dst):
+        if str(dst) == str(target2) and not target2.exists():
             with sqlite3.connect(db2.db_path) as src_conn, sqlite3.connect(target2) as dst_conn:
                 src_conn.backup(dst_conn)
-        return orig_open(path, flags, *args, **kwargs)
+        return orig_rename(src, dst)
 
-    monkeypatch.setattr(state_backup.os, "open", raced_valid_open)
+    monkeypatch.setattr(state_backup.os, "open", orig_open)
+    monkeypatch.setattr(state_backup.os, "rename", raced_valid_rename)
     monkeypatch.setattr(state_backup.os, "replace", orig_replace)
     out2 = state_backup.backup_preference_migration(db2, state_backup.MIGRATION)
     assert out2 == target2 and target2.is_file()
+    assert not lock2.exists()
+    assert not list(tmp_path.glob("race_valid.db.before-preferences.sqlite.*.tmp"))
 
-    # Case 3: Clean EXDEV fallback creates backup atomically via O_CREAT|O_EXCL and cleans up staging
+    # Case 3: Clean EXDEV fallback promotes atomically via sibling temp + lock and cleans up staging
     db3 = _make_pre_ddl_db(tmp_path, "clean_exdev")
     target3 = db3.db_path.with_name(db3.db_path.name + ".before-preferences.sqlite")
-    monkeypatch.setattr(state_backup.os, "open", orig_open)
+    monkeypatch.setattr(state_backup.os, "rename", orig_rename)
     out3 = state_backup.backup_preference_migration(db3, state_backup.MIGRATION)
     assert out3 == target3 and target3.is_file()
+    assert not target3.with_name(target3.name + ".lock").exists()
     assert not list(tmp_path.glob("clean_exdev.db.before-preferences.sqlite.*.tmp"))
 
 

@@ -47,19 +47,33 @@ def delivery_sinks(config, diskless=False):
     return modes[mode]
 
 
+def normalize_loopback_connect_host(raw_host: str) -> str:
+    host = str(raw_host or "").strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1].strip()
+    if host in ("", "0.0.0.0"):
+        return "127.0.0.1"
+    return "::1" if host == "::" else host
+
+
+def _build_stage_request(config, session_zid, payload):
+    raw_host = config.get('server', 'host', fallback='127.0.0.1')
+    formatted_host = format_http_host(normalize_loopback_connect_host(raw_host))
+    port = config.getint('server', 'controller_port', fallback=config.getint('server', 'port', fallback=18335))
+    token = config.get('server', 'api_key', fallback='')
+    return urllib.request.Request(
+        f'http://{formatted_host}:{port}/internal/stage',
+        method='POST',
+        data=json.dumps({'session_zid': session_zid, 'event': payload}).encode('utf-8'),
+        headers={'Content-Type': 'application/json', 'X-API-Token': token},
+    )
+
+
 def deliver_stage(config, session_zid, payload, dispatcher):
     if dispatcher.controller_owned or not _PRODUCER_INGRESS.get():
         dispatcher.publish(session_zid, payload)
         return
-    raw_host = (config.get('server', 'host', fallback='127.0.0.1') or '').strip()
-    host = '127.0.0.1' if raw_host in ('', '0.0.0.0', '::') else raw_host
-    formatted_host = format_http_host(host)
-    port = config.getint('server', 'controller_port', fallback=config.getint('server', 'port', fallback=18335))
-    token = config.get('server', 'api_key', fallback='')
-    request = urllib.request.Request(
-        f'http://{formatted_host}:{port}/internal/stage', method='POST',
-        data=json.dumps({'session_zid': session_zid, 'event': payload}).encode('utf-8'),
-        headers={'Content-Type': 'application/json', 'X-API-Token': token})
+    request = _build_stage_request(config, session_zid, payload)
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
             if response.status != 200:

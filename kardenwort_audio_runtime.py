@@ -379,7 +379,7 @@ def execute_owned(python, script, text, language, directory, timeout, connection
         wait_process(process, connection, timeout, output)
     if output is None:
         return {'ok': True, 'status': 'completed', 'playback_confirmed': False,
-                'deprecated': True, 'text': text, 'language': language}
+                'text': text, 'language': language}
     if not output.is_file():
         raise AudioError('Audio process returned no media')
     with output.open('rb') as stream:
