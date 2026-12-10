@@ -741,8 +741,8 @@
             }
         };
 
-        function attachTransport() {
-            transport = authenticatedSource(buildLeaderUrl, tokenResolver, { immediate: true });
+        function attachTransport(forceImmediate) {
+            transport = authenticatedSource(buildLeaderUrl, tokenResolver, { immediate: true, force: Boolean(forceImmediate) });
             Object.keys(listeners).forEach(function(type) {
                 listeners[type].forEach(function(fn) { transport.addEventListener(type, fn); });
             });
@@ -797,14 +797,12 @@
             standbyAbort = null;
             if (proxy.readyState === 1) emitProxyError('Promoted to stream leader; resynchronizing', false, false);
             flushEarlyMessages(handleBusAsLeader);
-            attachTransport();
+            var req = pendingReconnect;
+            pendingReconnect = null;
+            var forceInit = Boolean(req && req.force);
+            if (forceInit) proxy.recoveryMode = 'committed';
+            attachTransport(forceInit);
             postToBus(channel, { type: 'leader_elected', leaderId: tabId });
-            if (pendingReconnect) {
-                var req = pendingReconnect;
-                pendingReconnect = null;
-                if (req.force && transport.readyState === 1) transport.readyState = 0;
-                transport.reconnectNow(Boolean(req.force));
-            }
             return new Promise(function(resolve) { releaseLock = resolve; });
         }
 
@@ -886,6 +884,7 @@
         proxy.getRole = function() { return role; };
         proxy.getStreamId = function() { return streamId; };
         proxy.flushEarlyMessages = function() {
+            if (closed || role === 'electing' || role === 'closed') return;
             flushEarlyMessages(role === 'follower' ? handleBusAsFollower : handleBusAsLeader);
         };
         Object.defineProperty(proxy, 'pendingReconnect', {

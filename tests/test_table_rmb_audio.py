@@ -414,7 +414,7 @@ def test_browser_tts_engine_bypasses_backend_and_sequences_segments(page, tmp_pa
     assert errors == []
 
 
-def test_generated_document_deprecated_native_ahk_bridge_boundary(page, tmp_path):
+def test_generated_document_native_ahk_bridge_boundary(page, tmp_path):
     html = _render_haus_document(tmp_path, lmb_source="inflection", rmb_source="word_translation", rmb_play=True)
     device_head = f"<script>({DEVICE})();\nwindow.EventSource = class {{ close() {{}} }};</script>"
     errors = []

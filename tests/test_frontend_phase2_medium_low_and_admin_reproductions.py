@@ -11,6 +11,7 @@ import pytest
 from playwright.sync_api import expect
 
 from tests.controller_test_support import controller_world  # noqa: F401
+from tests.release_projection_support import checked_controller as running_controller  # noqa: F401
 from tests.test_admin_persisted_controls import admin_contract  # noqa: F401
 from tests.test_phase2_frontend_hygiene_watchdog_ux import _render_real_desk_html
 from tests.test_web_action_toolbar import get_desk_page_html
@@ -540,3 +541,406 @@ def test_fe_l1_l2_l3_l5_app_js_hygiene_dedup_and_token_transport(page, tmp_path)
     beacon_idx = app_js.index("sendBeacon(")
     beacon_window = app_js[max(0, beacon_idx - 400):beacon_idx + 120]
     assert "token" in beacon_window, "navigator.sendBeacon must retain token in payload"
+
+
+def test_hydrate_session_resets_watchdog_resolved_and_rearms_skeletons(page):
+    """Task 2.1: Dynamic hydrateSession() resets window._kwWatchdogResolved, renders pending text skeletons, and re-arms watchdog."""
+    from tests.test_container_watchdog_lifecycle import make_container_html
+    from tests.test_ui_interactions import extract_desk_js
+
+    initial_cards = [
+        {
+            "seq_num": 1,
+            "sentence_idx": 0,
+            "translated_text": "Done.",
+            "words": [
+                {
+                    "row_id": "0",
+                    "token_order": 0,
+                    "sentence_idx": 1,
+                    "lemma": "Haus",
+                    "inflected": "Haus",
+                    "translation": "house",
+                    "is_pending": False,
+                    "row_html": None,
+                }
+            ],
+        },
+        {
+            "seq_num": 2,
+            "sentence_idx": 1,
+            "translated_text": "Done.",
+            "words": [
+                {
+                    "row_id": "0",
+                    "token_order": 0,
+                    "sentence_idx": 1,
+                    "lemma": "Haus",
+                    "inflected": "Haus",
+                    "translation": "house",
+                    "is_pending": False,
+                    "row_html": None,
+                }
+            ],
+        },
+    ]
+    page.set_content(make_container_html("20261210083101", cards=initial_cards, dom_trans="Done."))
+    page.evaluate(
+        """() => {
+            window.fetch = function() {
+                return Promise.resolve({
+                    ok: true,
+                    status: 200,
+                    json: async () => ({ status: 'success', data: { stage: 'translating', is_finished: false } }),
+                    text: async () => ''
+                });
+            };
+        }"""
+    )
+    page.evaluate(extract_desk_js())
+
+    res = page.evaluate(
+        """() => {
+            window._kwWatchdogResolved = true;
+            window.AppState.isFinished = true;
+            const boot = document.getElementById('kardenwort-bootstrap') || (() => {
+                const s = document.createElement('script');
+                s.id = 'kardenwort-bootstrap';
+                s.type = 'application/json';
+                document.body.appendChild(s);
+                return s;
+            })();
+            const nextCards = [
+                {
+                    seq_num: 1,
+                    sentence_idx: 0,
+                    label: '[1]',
+                    source_text: 'Der Baum.',
+                    translated_text: '',
+                    words: [{ row_id: '0', token_order: 0, sentence_idx: 1, lemma: 'Baum', inflected: 'Baum', translation: '', is_pending: true, pending_provider: 'google', row_html: null }]
+                },
+                {
+                    seq_num: 2,
+                    sentence_idx: 1,
+                    label: '1',
+                    source_text: 'Der Baum.',
+                    translated_text: '',
+                    words: [{ row_id: '0', token_order: 0, sentence_idx: 1, lemma: 'Baum', inflected: 'Baum', translation: '', is_pending: true, pending_provider: 'google', row_html: null }]
+                }
+            ];
+            boot.textContent = JSON.stringify({
+                session_zid: '20261210083102',
+                server_enabled: true,
+                language: 'de',
+                target_language: 'en',
+                text_mode: 'multi',
+                is_finished: false,
+                ui_config: { text_base_provider: 'google', sentences_mode: { enabled: true, delivery_mode: 'container' } },
+                sentence_cards: nextCards,
+            });
+            const tc = document.getElementById('translation-container');
+            if (tc) tc.innerHTML = '';
+            const origInitWatchdog = window.initWatchdog;
+            let watchdogArmedCount = 0;
+            window.initWatchdog = function() {
+                watchdogArmedCount += 1;
+                return origInitWatchdog.apply(this, arguments);
+            };
+            try {
+                window.hydrateSession(false);
+                if (window.WorkspaceTabs && window.WorkspaceTabs.updateActiveTabTranslation) {
+                    window.WorkspaceTabs.updateActiveTabTranslation();
+                }
+            } finally {
+                window.initWatchdog = origInitWatchdog;
+            }
+            const resObj = {
+                watchdogResolved: window._kwWatchdogResolved,
+                watchdogArmedCount,
+                hasTransSkeleton: Boolean(document.querySelector('#translation-container .skeleton-loader, #translation-container [data-pending="true"]')),
+                pendingCount: window.countPendingSkeletons ? window.countPendingSkeletons() : -1,
+            };
+            if (window._kwSkeletonPollTimer) clearInterval(window._kwSkeletonPollTimer);
+            if (window._kwWatchdogMaxTimer) clearTimeout(window._kwWatchdogMaxTimer);
+            if (window.SSEBridge && window.SSEBridge.disconnect) window.SSEBridge.disconnect();
+            return resObj;
+        }"""
+    )
+    assert res["watchdogResolved"] is False, f"hydrateSession() did not reset _kwWatchdogResolved: {res}"
+    assert res["hasTransSkeleton"] is True, f"hydrateSession() did not render pending text skeletons: {res}"
+    assert res["watchdogArmedCount"] >= 1, f"hydrateSession() did not re-arm watchdog: {res}"
+    assert res["pendingCount"] > 0, f"Pending skeleton count remained 0 after re-hydration: {res}"
+
+
+def test_on_lang_yes_keeps_modal_open_on_failure_and_clears_error_on_retry(page, tmp_path):
+    """Task 2.2: onLangYes keeps modal open with .kw-lang-modal-error on non-OK/network failure and setLangModalLoading(true) clears prior error on retry."""
+    mismatch = {
+        "is_mismatch": True,
+        "detected_language": "de",
+        "expected_language": "en",
+        "detected_name": "German",
+        "expected_name": "English",
+        "text": "Das ist ein deutsches Haus.",
+        "session_zid": "20261210083201",
+    }
+    html = get_modal_test_page_html(tmp_path, mismatch_info=mismatch)
+    page.set_content(html, wait_until="domcontentloaded")
+    expect(page.locator("#kw-lang-modal")).to_be_visible()
+
+    page.evaluate(
+        """() => {
+            window.__renderAttempts = 0;
+            window.__releaseSecondRender = null;
+            window.fetch = function(url) {
+                const u = String(url);
+                if (u.includes('/api/v1/set-language')) {
+                    return Promise.resolve({
+                        ok: true,
+                        status: 200,
+                        json: () => Promise.resolve({ ok: true, persisted: true, language: 'de', revision: 1 })
+                    });
+                }
+                window.__renderAttempts += 1;
+                if (window.__renderAttempts === 1) {
+                    return Promise.resolve({
+                        ok: false,
+                        status: 500,
+                        json: () => Promise.resolve({ ok: false, error: 'Render pipeline failed on Yes' })
+                    });
+                }
+                return new Promise((resolve) => {
+                    window.__releaseSecondRender = () => resolve({
+                        ok: true,
+                        status: 200,
+                        json: () => Promise.resolve({ ok: true, html: '<!doctype html><html><body>ok</body></html>' })
+                    });
+                });
+            };
+        }"""
+    )
+
+    page.locator("#kw-btn-lang-yes").click()
+    page.wait_for_function("window.__renderAttempts === 1 && !document.getElementById('kw-btn-lang-yes').disabled")
+    assert page.locator("#kw-lang-modal").is_visible(), "onLangYes prematurely hid modal on HTTP 500"
+    err_locator = page.locator("#kw-lang-modal-body .kw-lang-modal-error")
+    expect(err_locator).to_be_visible()
+    assert "Render pipeline failed on Yes" in err_locator.inner_text()
+
+    # Clicking retry enters setLangModalLoading(true) and must clear the prior .kw-lang-modal-error immediately.
+    page.locator("#kw-btn-lang-yes").click()
+    page.wait_for_function("document.getElementById('kw-btn-lang-yes').disabled === true")
+    assert page.locator("#kw-lang-modal-body .kw-lang-modal-error").count() == 0, (
+        "setLangModalLoading(true) did not clear prior .kw-lang-modal-error on retry"
+    )
+
+
+def test_standalone_source_text_flipped_hover_precedence_zero_reflow(page, tmp_path):
+    """Task 2.3: .source-text span.word.flipped overrides hover orange/purple/pin highlights without #source-container with 0px reflow."""
+    variables_css = (ROOT / "web/css/variables.css").read_text(encoding="utf-8")
+    tokens_css = (ROOT / "web/css/tokens.css").read_text(encoding="utf-8")
+    doc = f"""<!doctype html>
+    <html><head><style>{variables_css}\n{tokens_css}</style></head>
+    <body class="theme-dark">
+      <div class="source-text">
+        <span id="w-ref" class="word flipped">Eins</span>
+        <span id="w-orange" class="word highlight-orange-active flipped">Zwei</span>
+        <span id="w-purple" class="word highlight-purple-active hl-mvp-pin hl-mvp-pin-0 flipped">Drei</span>
+        <span id="w-tail" class="word">Vier</span>
+      </div>
+    </body></html>"""
+    page.set_viewport_size({"width": 800, "height": 400})
+    page.set_content(doc, wait_until="domcontentloaded")
+
+    before_rects = page.evaluate(
+        """() => Array.from(document.querySelectorAll('.source-text span.word')).map(el => {
+            const r = el.getBoundingClientRect();
+            return [r.x, r.y, r.width, r.height];
+        })"""
+    )
+    expected = page.evaluate(
+        """() => {
+            const cs = getComputedStyle(document.getElementById('w-ref'));
+            return { bg: cs.backgroundColor, color: cs.color, boxShadow: cs.boxShadow };
+        }"""
+    )
+
+    page.locator("#w-orange").hover()
+    orange_hover = page.evaluate(
+        """() => {
+            const cs = getComputedStyle(document.getElementById('w-orange'));
+            return { bg: cs.backgroundColor, color: cs.color, boxShadow: cs.boxShadow };
+        }"""
+    )
+    assert orange_hover == expected, (
+        f"Standalone .source-text orange hover beat .flipped: actual={orange_hover} expected={expected}"
+    )
+
+    page.locator("#w-purple").hover()
+    purple_hover = page.evaluate(
+        """() => {
+            const cs = getComputedStyle(document.getElementById('w-purple'));
+            return { bg: cs.backgroundColor, color: cs.color, boxShadow: cs.boxShadow };
+        }"""
+    )
+    assert purple_hover == expected, (
+        f"Standalone .source-text purple/pin hover beat .flipped: actual={purple_hover} expected={expected}"
+    )
+
+    after_rects = page.evaluate(
+        """() => Array.from(document.querySelectorAll('.source-text span.word')).map(el => {
+            const r = el.getBoundingClientRect();
+            return [r.x, r.y, r.width, r.height];
+        })"""
+    )
+    for idx, (before, after) in enumerate(zip(before_rects, after_rects)):
+        for axis, (b_val, a_val) in enumerate(zip(before, after)):
+            assert abs(a_val - b_val) < 0.01, f"Token {idx} shifted on axis {axis}: {b_val} -> {a_val}"
+
+    # Hand Tool mode must still clear highlights in standalone .source-text container.
+    hand_tool = page.evaluate(
+        """() => {
+            document.body.classList.add('text-selection-mode-active');
+            const cs = getComputedStyle(document.getElementById('w-orange'));
+            const out = { bg: cs.backgroundColor, shadow: cs.boxShadow };
+            document.body.classList.remove('text-selection-mode-active');
+            return out;
+        }"""
+    )
+    assert hand_tool["bg"] in ("rgba(0, 0, 0, 0)", "transparent")
+    assert hand_tool["shadow"] == "none"
+
+
+def test_sse_electing_flush_guard_and_single_fetch_become_leader(page, tmp_path, running_controller):
+    """Task 2.4: proxy.flushEarlyMessages() no-ops while electing, and becomeLeader() with pendingReconnect.force opens a single fetch with zero aborted fetch."""
+    from tests.test_frontend_sse_lifecycle_contracts import _serve_minimal_sse_harness
+
+    url, _server, _adapter = running_controller
+    _serve_minimal_sse_harness(page, url)
+
+    res = page.evaluate(
+        """([baseUrl]) => {
+            let resolveLock;
+            let busInstance = null;
+            const OrigBC = window.BroadcastChannel;
+            window.BroadcastChannel = function(name) {
+                const ch = new OrigBC(name);
+                busInstance = ch;
+                return ch;
+            };
+            navigator.locks.request = function(_name, _opts, cb) {
+                return new Promise((resolve) => {
+                    resolveLock = () => resolve(cb({ name: 'test-lock' }));
+                });
+            };
+            const fetchLog = [];
+            window.fetch = function(u, opts) {
+                const entry = { url: String(u), aborted: false };
+                if (opts && opts.signal) {
+                    opts.signal.addEventListener('abort', () => { entry.aborted = true; });
+                }
+                fetchLog.push(entry);
+                return Promise.resolve({
+                    ok: true,
+                    status: 200,
+                    headers: new Headers({'Content-Type': 'text/event-stream'}),
+                    body: {
+                        getReader() {
+                            return {
+                                read() { return new Promise(() => {}); },
+                                cancel() { return Promise.resolve(); }
+                            };
+                        }
+                    }
+                });
+            };
+
+            const proxy = window.SSEBridge.connect('20261210083301', baseUrl, 'tok-leader');
+            const roleBefore = proxy.getRole();
+            if (busInstance && typeof busInstance.onmessage === 'function') {
+                busInstance.onmessage({
+                    data: { type: 'subscribe', tabId: 'early-f1', sessionZid: '20261210083399' }
+                });
+            }
+            // Must no-op while role === 'electing' (must NOT discard early messages).
+            proxy.flushEarlyMessages();
+            proxy.reconnectNow(true);
+            const pendingBefore = proxy.pendingReconnect;
+
+            // Now grant Web Lock -> becomeLeader() runs.
+            resolveLock();
+
+            return Promise.resolve().then(() => Promise.resolve()).then(() => {
+                const out = {
+                    roleBefore,
+                    roleAfter: proxy.getRole(),
+                    pendingBefore,
+                    pendingAfter: proxy.pendingReconnect,
+                    recoveryMode: proxy.recoveryMode,
+                    fetchCount: fetchLog.length,
+                    fetchUrls: fetchLog.map(f => f.url),
+                    abortedCount: fetchLog.filter(f => f.aborted).length,
+                };
+                window.SSEBridge.disconnect();
+                return out;
+            });
+        }""",
+        [url],
+    )
+    assert res["roleBefore"] == "electing"
+    assert res["roleAfter"] == "leader"
+    assert res["pendingBefore"] == {"force": True}
+    assert res["pendingAfter"] is None
+    assert res["recoveryMode"] == "committed"
+    assert res["fetchCount"] == 1, f"becomeLeader() started redundant fetches instead of 1: {res}"
+    assert res["abortedCount"] == 0, f"becomeLeader() aborted an initial fetch: {res}"
+    assert "20261210083399" in res["fetchUrls"][0], (
+        f"flushEarlyMessages() during electing discarded queued subscriber before leader promotion: {res}"
+    )
+
+
+@pytest.mark.parametrize("controller_world", [{"backend": "sqlite", "seed_cache": False}], indirect=True)
+def test_admin_auth_toast_recovers_after_dismissal_and_user_action(admin_contract):
+    """Task 2.5: Admin authErrorToastShown resets after toast dismissal and on subsequent user-initiated actions."""
+    page, _db = admin_contract
+
+    page.route(
+        "**/api/v1/admin/test-auth-recover-*",
+        lambda route: route.fulfill(status=403, content_type="application/json", body='{"error":"Forbidden"}'),
+    )
+    page.route(
+        "**/api/v1/admin/projects",
+        lambda route: route.fulfill(status=403, content_type="application/json", body='{"error":"Forbidden"}'),
+    )
+    try:
+        page.evaluate("document.getElementById('toast-container').innerHTML = ''")
+        page.evaluate(
+            """async () => {
+                await Promise.allSettled([
+                    apiFetch('/api/v1/admin/test-auth-recover-1'),
+                    apiFetch('/api/v1/admin/test-auth-recover-2'),
+                    apiFetch('/api/v1/admin/test-auth-recover-3'),
+                ]);
+            }"""
+        )
+        assert page.locator("#toast-container .toast.error").count() == 1
+
+        # Click the auth toast to dismiss it -> next unauthenticated action must surface a fresh toast.
+        page.locator("#toast-container .toast.error").first.click()
+        assert page.locator("#toast-container .toast.error").count() == 0
+
+        page.evaluate(
+            """async () => {
+                await Promise.allSettled([apiFetch('/api/v1/admin/test-auth-recover-4')]);
+            }"""
+        )
+        assert page.locator("#toast-container .toast.error").count() == 1, (
+            "Auth error toast did not resurface after dismissal"
+        )
+
+        # User-initiated button click while a previous toast is visible must also allow a fresh auth error toast.
+        with page.expect_response(lambda r: "/api/v1/admin/projects" in r.url):
+            page.locator("#btn-refresh-tree").click()
+        expect(page.locator("#toast-container .toast.error")).to_have_count(2)
+    finally:
+        page.unroute("**/api/v1/admin/test-auth-recover-*")
+        page.unroute("**/api/v1/admin/projects")

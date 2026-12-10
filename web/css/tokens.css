@@ -246,8 +246,12 @@ span.word.lemma-peer-highlight {
 :is(#source-container, #translation-container) span.word.flipped,
 :is(#source-container, #translation-container) span.word:is(.highlight-orange-active, .highlight-purple-active, .lemma-peer-highlight, .hl-mvp-pin, .hl-mvp-hover, [class*="hl-mvp-pin-"]).flipped,
 :is(#source-container, #translation-container) span.word:is(.highlight-orange-active, .highlight-purple-active, .lemma-peer-highlight, .hl-mvp-pin, .hl-mvp-hover, [class*="hl-mvp-pin-"]).flipped:hover,
+:is(.source-text, .kw-source-text) span.word:is(.highlight-orange-active, .highlight-purple-active, .lemma-peer-highlight, .hl-mvp-pin, .hl-mvp-hover, [class*="hl-mvp-pin-"]).flipped,
+:is(.source-text, .kw-source-text) span.word:is(.highlight-orange-active, .highlight-purple-active, .lemma-peer-highlight, .hl-mvp-pin, .hl-mvp-hover, [class*="hl-mvp-pin-"]).flipped:hover,
 span.word:is(.highlight-orange-active, .highlight-purple-active, .lemma-peer-highlight, .hl-mvp-pin, .hl-mvp-hover, [class*="hl-mvp-pin-"]).flipped,
+span.word:is(.highlight-orange-active, .highlight-purple-active, .lemma-peer-highlight, .hl-mvp-pin, .hl-mvp-hover, [class*="hl-mvp-pin-"]).flipped:hover,
 .source-text span.word.flipped,
+.source-text span.word.flipped:hover,
 span.word.flipped {
     background-color: var(--flipped-bg, rgba(56, 166, 255, 0.22)) !important;
     color: var(--flipped-text, #a5d6ff) !important;
@@ -304,7 +308,7 @@ body.text-selection-mode-active span.flipped,
     body.theme-light.text-selection-mode-active,
     body.theme-white.text-selection-mode-active,
     body.theme-compact.text-selection-mode-active
-) :is(#source-container, #translation-container) span.word:is(
+) :is(#source-container, #translation-container, .source-text, .kw-source-text) span.word:is(
     .highlight-orange-active,
     .highlight-purple-active,
     .hl-mvp-pin,
@@ -320,7 +324,7 @@ body.text-selection-mode-active span.flipped,
     body.theme-light.text-selection-mode-active,
     body.theme-white.text-selection-mode-active,
     body.theme-compact.text-selection-mode-active
-) :is(#source-container, #translation-container) span.word:is(
+) :is(#source-container, #translation-container, .source-text, .kw-source-text) span.word:is(
     .highlight-orange-active,
     .highlight-purple-active,
     .hl-mvp-pin,

@@ -157,6 +157,21 @@ async function downloadAuthenticatedBlob(endpoint, filename, maxBytes = MAX_ADMI
 }
 
 let authErrorToastShown = false;
+let activeAuthToastEl = null;
+
+function clearAuthErrorToastState() {
+    authErrorToastShown = false;
+    activeAuthToastEl = null;
+}
+
+function isAuthErrorToastActive() {
+    if (!authErrorToastShown) return false;
+    if (activeAuthToastEl && !activeAuthToastEl.isConnected) {
+        clearAuthErrorToastState();
+        return false;
+    }
+    return true;
+}
 
 function handleAdminActionError(context, err) {
     console.error(`[Admin] ${context}:`, err);
@@ -181,7 +196,7 @@ async function apiFetch(endpoint, options = {}) {
             httpErr.status = response.status;
             throw httpErr;
         }
-        authErrorToastShown = false;
+        clearAuthErrorToastState();
         const rawText = typeof response.text === 'function' ? await response.text() : '';
         if (!rawText || !rawText.trim()) {
             return {};
@@ -199,9 +214,16 @@ async function apiFetch(endpoint, options = {}) {
         }
         const isAuthErr = Boolean(err && (err.status === 401 || err.status === 403));
         if (isAuthErr) {
-            if (!authErrorToastShown) {
+            if (!isAuthErrorToastActive()) {
                 authErrorToastShown = true;
-                showToast(err.message, 'error');
+                activeAuthToastEl = showToast(err.message, 'error', {
+                    isAuthError: true,
+                    onDismiss: () => {
+                        if (!activeAuthToastEl || !activeAuthToastEl.isConnected) {
+                            clearAuthErrorToastState();
+                        }
+                    }
+                });
             }
         } else {
             showToast(err.message, 'error');
@@ -214,16 +236,24 @@ async function apiFetch(endpoint, options = {}) {
 }
 
 // Toast Notifications (Minimalist & Plaintext)
-function showToast(message, type = 'info') {
+function showToast(message, type = 'info', options = {}) {
     const container = document.getElementById('toast-container');
+    if (!container) return null;
     const toast = document.createElement('div');
     toast.className = `toast ${type}`;
+    if (options && options.isAuthError) {
+        toast.dataset.toastKind = 'auth-error';
+    }
     const prefix = type === 'success' ? '[OK]' : type === 'error' ? '[ERR]' : '[INFO]';
     toast.innerHTML = `<span>${prefix}</span> <span>${escapeHtml(message)}</span>`;
+    const dismiss = () => {
+        if (toast.isConnected) toast.remove();
+        if (options && typeof options.onDismiss === 'function') options.onDismiss();
+    };
+    toast.addEventListener('click', dismiss);
     container.appendChild(toast);
-    setTimeout(() => {
-        toast.remove();
-    }, 4000);
+    setTimeout(dismiss, 4000);
+    return toast;
 }
 
 function escapeHtml(str) {
@@ -240,6 +270,11 @@ document.addEventListener('DOMContentLoaded', () => {
     initModals();
     initSessionsExplorer();
     initMaintenance();
+    document.addEventListener('click', (e) => {
+        if (e.target && e.target.closest && e.target.closest('button, .nav-tab') && !e.target.closest('#toast-container')) {
+            clearAuthErrorToastState();
+        }
+    }, true);
     
     // Initial Load
     checkServerHealth();
@@ -263,7 +298,7 @@ function initAuthToken() {
     if (saveTokenBtn) {
         saveTokenBtn.addEventListener('click', () => {
             state.token = tokenInput ? tokenInput.value.trim() : '';
-            authErrorToastShown = false;
+            clearAuthErrorToastState();
             try {
                 if (typeof localStorage !== 'undefined') {
                     localStorage.setItem('kardenwort_api_token', state.token);

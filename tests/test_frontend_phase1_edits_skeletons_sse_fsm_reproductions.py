@@ -928,3 +928,477 @@ def test_fe_h5_multiplex_sse_forced_reconnect_recovery_isolation_resync_token_an
                     p.close()
         subscriber_barrier.flush_closed_peers(z_leader, 0)
         subscriber_barrier.flush_closed_peers(z_follower, 0)
+
+
+def test_overview_merged_row_rollup_preserves_siblings_on_ssr_sparse_appstate(
+    page, tmp_path, running_controller, subscriber_barrier
+):
+    """Task 1.1: Editing occurrence #1 in an SSR session with sparse AppState.rows must preserve sibling translation, morphology, and pos on Overview."""
+    url, server, adapter = running_controller
+    _configure_sqlite_world(server, adapter, tmp_path)
+    zid = "20261210083001"
+    server.config.read_dict(
+        {
+            "sentences_mode": {"enabled": "true", "delivery_mode": "container"},
+            "rendering": {
+                "highlight_same_lemma": "false",
+                "filter_selected_only": "false",
+                "auto_save_on_edit": "false",
+            },
+            "triggers": {
+                "run_text_translation": "manual",
+                "run_lemma_base_translation": "manual",
+                "run_lemma_enrichment": "manual",
+            },
+            "settings": {
+                "unify_article_pronoun_lemmas": "false",
+                "deduplicate_pos_aware": "false",
+            },
+        }
+    )
+    headers = [
+        "TokenOrder",
+        "Quotation",
+        "WordSource",
+        "WordSourceInflectedForm",
+        "WordSourcePOS",
+        "WordSourceMorphologyAI",
+        "WordDestination",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "SentenceDestination",
+        "DeskSelected",
+    ]
+    s1 = "Das Haus ist groß."
+    s2 = "Im Haus wohnt er."
+    rows = [
+        ["1", "Haus", "Haus", "Haus", "NOUN", "Nom.Sg", "house", "1", s1, "The house is big.", "0"],
+        ["1", "Haus", "Haus", "Haus", "NOUN", "Dat.Sg", "home", "2", s2, "He lives at home.", "0"],
+    ]
+    adapter.save_session(
+        session_zid=zid,
+        source_language="de",
+        target_language="en",
+        source_raw_text=f"{s1}\n{s2}",
+        text_mode="multi",
+        headers=headers,
+        data_rows=rows,
+        sentences=[
+            {
+                "session_zid": zid,
+                "sentence_index": 1,
+                "sentence_source": s1,
+                "sentence_destination": "The house is big.",
+                "sentence_destination2": "The house is big.",
+                "text_provenance": "live:google",
+            },
+            {
+                "session_zid": zid,
+                "sentence_index": 2,
+                "sentence_source": s2,
+                "sentence_destination": "He lives at home.",
+                "sentence_destination2": "He lives at home.",
+                "text_provenance": "live:google",
+            },
+        ],
+    )
+
+    page_errors = []
+    page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+    page.context.set_extra_http_headers({"X-API-Token": server.api_key})
+
+    try:
+        page.goto(f"{url}/?session_zid={zid}&seq_num=1", wait_until="domcontentloaded")
+        page.wait_for_function("window.__stateReady !== undefined")
+        page.evaluate("window.__stateReady")
+
+        # Pure helper unit contract: sparse AppState.rows with only occurrence #1 ("10") preserves sibling "20" across translation, morphology, pos.
+        helper_res = page.evaluate(
+            """() => {
+                const wordObj = {
+                    row_id: '10',
+                    all_row_ids: ['10', '20'],
+                    lemma: 'Haus',
+                    occurrence_data: {
+                        '1': { form: 'Haus', trans: 'house', morph: 'Nom.Sg', pos: 'NOUN' },
+                        '5': { form: 'Haus', trans: 'home', morph: 'Dat.Sg', pos: 'PROPN' },
+                    },
+                    translation: 'house, home',
+                    morphology: 'Nom.Sg; Dat.Sg',
+                    pos: 'NOUN, PROPN',
+                };
+                const sparseRows = {
+                    '10': { row_id: '10', lemma: 'Haus', trans: 'mansion', morphology: 'Acc.Sg', pos: 'VERB' },
+                };
+                return {
+                    trans: window.resolveMergedOverviewFieldValues(wordObj, sparseRows, 'translation'),
+                    morph: window.resolveMergedOverviewFieldValues(wordObj, sparseRows, 'morphology'),
+                    pos: window.resolveMergedOverviewFieldValues(wordObj, sparseRows, 'pos'),
+                };
+            }"""
+        )
+        assert helper_res == {
+            "trans": "mansion, home",
+            "morph": "Acc.Sg; Dat.Sg",
+            "pos": "VERB, PROPN",
+        }, f"resolveMergedOverviewFieldValues truncated siblings: {helper_res}"
+
+        # Simulate SSR finished session where AppState.rows starts empty, then edit occurrence #1 on Sentence 1 and switch to Overview.
+        page.evaluate("() => { window.AppState.rows = {}; }")
+        page.evaluate("WorkspaceTabs.switchToTab(2)")
+        haus_row_s1 = page.locator('#lemma-table tbody tr[data-row-id]', has_text="Haus").first
+        trans_td_s1 = haus_row_s1.locator("td.col-translation")
+        trans_td_s1.dblclick()
+        editor = trans_td_s1.locator("input.cell-editor")
+        editor.fill("mansion")
+        editor.press("Enter")
+
+        page.evaluate("() => window.onSaveClick(false)")
+        page.wait_for_function("() => !window.isDirty()")
+
+        sparse_info = page.evaluate(
+            """() => {
+                const keys = Object.keys(window.AppState.rows || {});
+                const firstRow = keys.length ? window.AppState.rows[keys[0]] : null;
+                return { keys, seededLemma: firstRow ? firstRow.lemma : null };
+            }"""
+        )
+        assert len(sparse_info["keys"]) == 1, f"Expected sparse AppState.rows with 1 edited occurrence, got {sparse_info}"
+        assert sparse_info["seededLemma"] == "Haus", f"Expected syncCommittedDeltaToAppRows to seed lemma: {sparse_info}"
+
+        # Switch to Overview -> bindCardWordsToTbody must merge sparse AppState.rows with sibling occurrence_data without truncating "home", morphology, or pos.
+        page.evaluate("WorkspaceTabs.switchToTab(1)")
+        ov_cells = page.evaluate(
+            """() => {
+                const tr = document.querySelector('#lemma-table tbody tr[data-all-row-ids]');
+                return {
+                    trans: tr.querySelector('td.col-translation .scrollable-cell').textContent.trim(),
+                    morph: tr.querySelector('td.col-morphology .scrollable-cell').textContent.trim(),
+                    pos: tr.querySelector('td.col-pos .scrollable-cell').textContent.trim(),
+                };
+            }"""
+        )
+        assert ov_cells["trans"] == "mansion, home", f"Overview translation truncated sibling: {ov_cells}"
+        assert "Nom.Sg" in ov_cells["morph"] and "Dat.Sg" in ov_cells["morph"], (
+            f"Overview morphology truncated sibling: {ov_cells}"
+        )
+        assert ov_cells["pos"], f"Overview pos unexpectedly cleared: {ov_cells}"
+        assert page_errors == [], f"Unexpected page errors: {page_errors}"
+    finally:
+        _cleanup_page_streams(page)
+        subscriber_barrier.flush_closed_peers(zid, 0)
+
+
+def test_async_sentence2_save_updates_live_merged_overview_row_and_lemma_ipa(
+    page, tmp_path, running_controller, subscriber_barrier
+):
+    """Task 1.2: Async save from Sentence 2+ resolving after switching to Overview updates merged Overview <tr> via data-all-row-ids including col-lemma & col-ipa."""
+    url, server, adapter = running_controller
+    _configure_sqlite_world(server, adapter, tmp_path)
+    zid = "20261210083002"
+    server.config.read_dict(
+        {
+            "sentences_mode": {"enabled": "true", "delivery_mode": "container"},
+            "rendering": {
+                "highlight_same_lemma": "false",
+                "filter_selected_only": "false",
+                "auto_save_on_edit": "false",
+            },
+            "triggers": {
+                "run_text_translation": "manual",
+                "run_lemma_base_translation": "manual",
+                "run_lemma_enrichment": "manual",
+            },
+            "settings": {
+                "unify_article_pronoun_lemmas": "false",
+                "deduplicate_pos_aware": "true",
+            },
+        }
+    )
+    headers = [
+        "TokenOrder",
+        "Quotation",
+        "WordSource",
+        "WordSourceInflectedForm",
+        "WordSourceIPA",
+        "WordSourcePOS",
+        "WordDestination",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "SentenceDestination",
+        "DeskSelected",
+    ]
+    s1 = "Das Haus ist groß."
+    s2 = "Das Haus ist neu."
+    rows = [
+        ["1", "Haus", "Haus", "Haus", "/haʊs/", "NOUN", "house", "1", s1, "House 1.", "0"],
+        ["1", "Haus", "Haus", "Haus", "/haʊs/", "NOUN", "home", "2", s2, "House 2.", "0"],
+    ]
+    adapter.save_session(
+        session_zid=zid,
+        source_language="de",
+        target_language="en",
+        source_raw_text=f"{s1}\n{s2}",
+        text_mode="multi",
+        headers=headers,
+        data_rows=rows,
+        sentences=[
+            {
+                "session_zid": zid,
+                "sentence_index": 1,
+                "sentence_source": s1,
+                "sentence_destination": "House 1.",
+                "sentence_destination2": "House 1.",
+                "text_provenance": "live:google",
+            },
+            {
+                "session_zid": zid,
+                "sentence_index": 2,
+                "sentence_source": s2,
+                "sentence_destination": "House 2.",
+                "sentence_destination2": "House 2.",
+                "text_provenance": "live:google",
+            },
+        ],
+    )
+
+    page_errors = []
+    page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+    page.context.set_extra_http_headers({"X-API-Token": server.api_key})
+
+    try:
+        page.goto(f"{url}/?session_zid={zid}&seq_num=1", wait_until="domcontentloaded")
+        page.wait_for_function("window.__stateReady !== undefined")
+        page.evaluate("window.__stateReady")
+
+        # Hold /session/save responses in flight until we explicitly release them after switching to Overview.
+        page.evaluate(
+            """() => {
+                const origFetch = window.fetch.bind(window);
+                window.__pendingSaveGates = [];
+                window.fetch = function(u, opts) {
+                    if (String(u).indexOf('/session/save') !== -1) {
+                        const realPromise = origFetch(u, opts);
+                        return new Promise((resolve, reject) => {
+                            window.__pendingSaveGates.push(() => realPromise.then(resolve, reject));
+                        });
+                    }
+                    return origFetch(u, opts);
+                };
+            }"""
+        )
+
+        # Edit secondary occurrence (Sentence 2, tab seq 3): change translation ("home" -> "cabin") and lemma ("Haus" -> "Heim").
+        page.evaluate("WorkspaceTabs.switchToTab(3)")
+        s2_row = page.locator('#lemma-table tbody tr[data-row-id]', has_text="Haus").first
+        s2_row_id = s2_row.get_attribute("data-row-id")
+        trans_td_s2 = s2_row.locator("td.col-translation")
+        trans_td_s2.dblclick()
+        trans_td_s2.locator("input.cell-editor").fill("cabin")
+        trans_td_s2.locator("input.cell-editor").press("Enter")
+
+        lemma_td_s2 = s2_row.locator("td.col-lemma")
+        lemma_td_s2.dblclick()
+        lemma_td_s2.locator("input.cell-editor").fill("Heim")
+        lemma_td_s2.locator("input.cell-editor").press("Enter")
+
+        # Start async save and IMMEDIATELY switch to Overview before /session/save resolves.
+        page.evaluate("() => { window.__savePromise = window.onSaveClick(false); }")
+        page.wait_for_function("() => window.__pendingSaveGates.length === 1")
+        page.evaluate("WorkspaceTabs.switchToTab(1)")
+
+        # Verify Overview row's primary data-row-id != s2_row_id while data-all-row-ids contains s2_row_id.
+        ov_ids = page.evaluate(
+            """() => {
+                const tr = document.querySelector('#lemma-table tbody tr[data-all-row-ids]');
+                return { primary: tr.getAttribute('data-row-id'), all: tr.getAttribute('data-all-row-ids') };
+            }"""
+        )
+        assert ov_ids["primary"] != s2_row_id and s2_row_id in ov_ids["all"].split(","), (
+            f"Expected secondary row_id {s2_row_id} in data-all-row-ids: {ov_ids}"
+        )
+
+        # Now release the in-flight /session/save while viewing Overview!
+        page.evaluate("() => { window.__pendingSaveGates.shift()(); }")
+        page.wait_for_function("() => !window.isDirty()")
+
+        live_ov = page.evaluate(
+            """() => {
+                const tr = document.querySelector('#lemma-table tbody tr[data-all-row-ids]');
+                const transTd = tr.querySelector('td.col-translation');
+                const lemmaTd = tr.querySelector('td.col-lemma');
+                const ipaTd = tr.querySelector('td.col-ipa');
+                return {
+                    transText: transTd.querySelector('.scrollable-cell').textContent.trim(),
+                    transOrigHtml: transTd.getAttribute('data-orig-html'),
+                    occJson: JSON.parse(tr.getAttribute('data-occ') || '{}'),
+                    lemmaText: lemmaTd.querySelector('.scrollable-cell').textContent.trim(),
+                    lemmaOrigText: lemmaTd.getAttribute('data-orig-text'),
+                    ipaText: ipaTd.querySelector('.scrollable-cell').textContent.trim(),
+                };
+            }"""
+        )
+        assert live_ov["transText"] == "house, cabin", f"Live Overview translation did not update: {live_ov}"
+        assert live_ov["transOrigHtml"] == "house, cabin", f"Live Overview data-orig-html stale: {live_ov}"
+        assert any(v.get("trans") == "cabin" for v in live_ov["occJson"].values()), (
+            f"Live Overview data-occ was not synced for Sentence 2: {live_ov}"
+        )
+        assert live_ov["lemmaText"] == "Heim", f"Live Overview col-lemma textContent stayed stale: {live_ov}"
+        assert live_ov["lemmaOrigText"] == "Heim", f"Live Overview col-lemma data-orig-text stayed stale: {live_ov}"
+
+        # Also verify col-ipa live textContent refresh when a Sentence 2 IPA delta acknowledges while viewing Overview.
+        ipa_live = page.evaluate(
+            """([secRowId]) => {
+                // Inject an IPA edit delta targeting secondary occurrence and commit via mocked /session/save ack.
+                const tr = document.querySelector('#lemma-table tbody tr[data-all-row-ids]');
+                const ipaTd = tr.querySelector('td.col-ipa');
+                const origFetch = window.fetch;
+                window.fetch = function(u) {
+                    if (String(u).indexOf('/session/save') !== -1) {
+                        return Promise.resolve({
+                            ok: true,
+                            status: 200,
+                            json: async () => ({ ok: true, status: 'success', revision: 99 })
+                        });
+                    }
+                    return origFetch.apply(this, arguments);
+                };
+                // Simulate editing IPA on Sentence 2 by switching, marking via makeEditable on Sentence 2 IPA cell, saving, and immediately switching to Overview.
+                window.WorkspaceTabs.switchToTab(3);
+                const s2Tr = document.querySelector('#lemma-table tbody tr[data-row-id="' + secRowId + '"]');
+                const s2IpaTd = s2Tr.querySelector('td.col-ipa');
+                window.makeEditable(s2IpaTd);
+                const inp = s2IpaTd.querySelector('input.cell-editor');
+                inp.value = '/haɪm/';
+                inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+                const p = window.onSaveClick(false);
+                window.WorkspaceTabs.switchToTab(1);
+                return p.then(() => {
+                    const ovTr = document.querySelector('#lemma-table tbody tr[data-all-row-ids]');
+                    const ovIpaTd = ovTr.querySelector('td.col-ipa');
+                    return {
+                        ipaText: ovIpaTd.querySelector('.scrollable-cell').textContent.trim(),
+                        ipaOrigHtml: ovIpaTd.getAttribute('data-orig-html'),
+                        ipaTitle: ovIpaTd.getAttribute('title'),
+                    };
+                });
+            }""",
+            [s2_row_id],
+        )
+        assert ipa_live["ipaText"] == "/haɪm/", f"Live Overview col-ipa textContent stayed stale: {ipa_live}"
+        assert ipa_live["ipaOrigHtml"] == "/haɪm/", f"Live Overview col-ipa data-orig-html stale: {ipa_live}"
+        assert ipa_live["ipaTitle"] == "/haɪm/", f"Live Overview col-ipa title stale: {ipa_live}"
+        assert page_errors == [], f"Unexpected page errors: {page_errors}"
+    finally:
+        _cleanup_page_streams(page)
+        subscriber_barrier.flush_closed_peers(zid, 0)
+
+
+def test_normalize_shared_membership_preserves_three_part_constituent_keys(page, tmp_path):
+    """Task 1.3: normalizeSharedMembership preserves 's:t:lemma' constituent keys without overwriting '1:2:zu' with '1:2:dem'."""
+    html = _render_real_desk_html(
+        tmp_path,
+        text="Ich gehe zum Haus.",
+        tsv_header="Quotation\tWordSource\tWordSourceInflectedForm\tWordDestination\tSentenceSourceIndex\tTokenOrder\tDeskSelected",
+        tsv_rows=[
+            "zum\tzu\tzum\tto\t1\t2\t0",
+            "zum\tdem\tzum\tthe\t1\t2\t0",
+            "Haus\tHaus\tHaus\thouse\t1\t3\t0",
+        ],
+        zid="20261210083003",
+    )
+    page.set_content(html.replace("<head>", "<head>" + TRANSPORT))
+    result = page.evaluate(
+        """() => {
+            const payload = {
+                occurrences: {
+                    '1:2:zu': { sentence_index: 1, token_order: 2, lemma: 'zu', target_lemma: 'zu', pos: 'ADP', selected: true },
+                    '1:2:dem': { sentence_index: 1, token_order: 2, lemma: 'dem', target_lemma: 'dem', pos: 'DET', selected: false },
+                    '1:3': { sentence_index: 1, token_order: 3, lemma: 'haus', pos: 'NOUN', selected: true },
+                },
+                overview_selections: {},
+            };
+            const normalized = window.normalizeSharedMembership(payload);
+            window.applySharedSelection(payload);
+            const rows = Array.from(document.querySelectorAll('#lemma-table tbody tr[data-row-id]'));
+            const rowStates = {};
+            rows.forEach(tr => {
+                const lem = tr.querySelector('td.col-lemma .scrollable-cell').textContent.trim().toLowerCase();
+                rowStates[lem] = tr.classList.contains('selected');
+            });
+            return {
+                normalizedOcc: normalized.occurrences,
+                stateOcc: Object.assign({}, window.AppState.selectedOccurrences),
+                rowStates,
+            };
+        }"""
+    )
+    assert result["normalizedOcc"] == {
+        "1:2:zu": True,
+        "1:2:dem": False,
+        "1:3": True,
+    }, f"normalizeSharedMembership collapsed shared keys: {result}"
+    assert result["rowStates"]["zu"] is True, f"Shared constituent 'zu' lost selection: {result}"
+    assert result["rowStates"]["dem"] is False, f"Shared constituent 'dem' incorrectly selected: {result}"
+    assert result["rowStates"]["haus"] is True, f"Single-lemma '1:3' selection broken: {result}"
+    assert result["stateOcc"].get("1:2:zu") is True and not result["stateOcc"].get("1:2:dem")
+    assert result["stateOcc"].get("1:3") is True
+
+
+def test_strip_skeleton_placeholder_node_preserves_td_and_scrollable_cell(page, tmp_path):
+    """Task 1.4: stripSkeletonPlaceholderNode must strip data-pending and nested placeholder spans without deleting <td> or .scrollable-cell."""
+    html = _render_real_desk_html(
+        tmp_path,
+        text="Das Haus.",
+        tsv_header="Quotation\tWordSource\tWordSourceInflectedForm\tWordDestination\tWordSourceIPA\tSentenceSourceIndex\tTokenOrder\tDeskSelected",
+        tsv_rows=["Haus\tHaus\tHaus\t\t\t1\t1\t0"],
+        zid="20261210083004",
+    )
+    page.set_content(html.replace("<head>", "<head>" + TRANSPORT))
+    result = page.evaluate(
+        """() => {
+            const tr = document.querySelector('#lemma-table tbody tr[data-row-id="0"]');
+            const transTd = tr.querySelector('td.col-translation');
+            const ipaTd = tr.querySelector('td.col-ipa');
+            const ipaScroll = ipaTd.querySelector('.scrollable-cell');
+
+            // Case 1: <td> itself carries data-pending="true" and has nested .skeleton-loader span
+            transTd.setAttribute('data-pending', 'true');
+            transTd.setAttribute('title', 'Google...');
+            transTd.setAttribute('data-provenance', 'stale:google');
+            transTd.querySelector('.scrollable-cell').innerHTML =
+                '<span class="skeleton-loader kw-skeleton-cell" data-pending="true">Google...</span>';
+
+            // Case 2: .scrollable-cell carries data-pending="true"
+            ipaScroll.setAttribute('data-pending', 'true');
+            ipaScroll.setAttribute('title', 'IntelliFiller...');
+            ipaScroll.innerHTML =
+                '<span class="skeleton-loader kw-skeleton-cell" data-pending="true">IntelliFiller...</span>';
+
+            window.stripSkeletonPlaceholderNode(transTd);
+            window.stripSkeletonPlaceholderNode(ipaScroll);
+
+            return {
+                transTdAttached: tr.contains(transTd),
+                transTdPending: transTd.getAttribute('data-pending'),
+                transTdTitle: transTd.getAttribute('title'),
+                transTdSkels: transTd.querySelectorAll('.skeleton-loader, [data-pending="true"]').length,
+                transScrollAttached: transTd.contains(transTd.querySelector('.scrollable-cell')),
+                ipaTdAttached: tr.contains(ipaTd),
+                ipaScrollAttached: ipaTd.contains(ipaScroll),
+                ipaScrollPending: ipaScroll.getAttribute('data-pending'),
+                ipaScrollTitle: ipaScroll.getAttribute('title'),
+                ipaSkels: ipaTd.querySelectorAll('.skeleton-loader, [data-pending="true"]').length,
+            };
+        }"""
+    )
+    assert result["transTdAttached"] is True, f"stripSkeletonPlaceholderNode removed <td> from <tr>: {result}"
+    assert result["transScrollAttached"] is True, f"stripSkeletonPlaceholderNode removed .scrollable-cell: {result}"
+    assert result["transTdPending"] is None
+    assert result["transTdTitle"] is None
+    assert result["transTdSkels"] == 0
+    assert result["ipaTdAttached"] is True
+    assert result["ipaScrollAttached"] is True, f"stripSkeletonPlaceholderNode removed .scrollable-cell: {result}"
+    assert result["ipaScrollPending"] is None
+    assert result["ipaScrollTitle"] is None
+    assert result["ipaSkels"] == 0

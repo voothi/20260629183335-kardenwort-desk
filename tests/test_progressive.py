@@ -113,7 +113,7 @@ def _write_worker_tsv(path):
 
 
 def run_tsv_cli_worker(owner, invalid_chunk=False):
-    """Actual deprecated TSV CLI inputs retain marker-order and failure contracts."""
+    """Actual TSV CLI inputs retain marker-order and failure contracts."""
     from tests.controller_test_support import owned_configuration, translation_service, DeterministicTranslationHandler
     translation_order = []
 

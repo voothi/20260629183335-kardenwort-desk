@@ -366,7 +366,7 @@ def test_performance_tracing_records_local_ollama_provider(enrichment_env):
     resolved_paths = dict(enrichment_env["resolved_paths"])
     results_dir = enrichment_env["results_dir"]
 
-    # This contract exercises the declared deprecated file/CLI diagnostic edge.
+    # This contract exercises the supported TSV file/CLI diagnostic edge.
     config.set('storage', 'backend', 'tsv')
     resolved_paths['storage_backend'] = 'tsv'
 

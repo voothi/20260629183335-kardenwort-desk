@@ -703,6 +703,154 @@
             return transResolved || ipaResolved || morphResolved;
         }
 
+        var OVERVIEW_FIELD_SPECS = {
+            translation: {
+                appKeys: ['trans', 'WordDestination', 'word_translation'],
+                occKey: 'trans',
+                wordKey: 'translation',
+                sep: ', ',
+                skipUnfinished: true
+            },
+            morphology: {
+                appKeys: ['morphology', 'morph', 'WordSourceMorphologyAI'],
+                occKey: 'morph',
+                wordKey: 'morphology',
+                sep: '; ',
+                skipUnfinished: false
+            },
+            pos: {
+                appKeys: ['pos', 'WordSourcePOS'],
+                occKey: 'pos',
+                wordKey: 'pos',
+                sep: ', ',
+                skipUnfinished: false
+            }
+        };
+
+        function readFirstNonEmptyProp(obj, keys) {
+            if (!obj || !keys) return '';
+            for (var i = 0; i < keys.length; i++) {
+                var raw = obj[keys[i]];
+                if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+                    return String(raw).trim();
+                }
+            }
+            return '';
+        }
+
+        function findWordInCardByRowId(card, subId) {
+            if (!card || Number(card.sentence_idx) === 0 || !Array.isArray(card.words)) return null;
+            for (var i = 0; i < card.words.length; i++) {
+                if (String(card.words[i].row_id) === subId) return card.words[i];
+            }
+            return null;
+        }
+
+        function findSentenceCardWordByRowId(sentenceCards, subId) {
+            if (!Array.isArray(sentenceCards)) return null;
+            for (var c = 0; c < sentenceCards.length; c++) {
+                var hit = findWordInCardByRowId(sentenceCards[c], subId);
+                if (hit) return hit;
+            }
+            return null;
+        }
+
+        function isAppRowLemmaMismatch(appRows, subId, parentLem) {
+            if (!appRows || !appRows[subId] || !parentLem) return false;
+            var subLem = (appRows[subId].lemma || '').trim().toLowerCase();
+            return Boolean(subLem && subLem !== parentLem);
+        }
+
+        function readAppRowFieldValue(appRows, subId, parentLem, spec) {
+            if (!appRows || !appRows[subId]) return '';
+            if (isAppRowLemmaMismatch(appRows, subId, parentLem)) return '';
+            return readFirstNonEmptyProp(appRows[subId], spec.appKeys);
+        }
+
+        function readOccurrenceBaselineFieldValue(wordObj, subId, aidx, occKeys, spec, sentenceCards) {
+            var occData = wordObj && wordObj.occurrence_data;
+            if (occData && typeof occData === 'object') {
+                var entry = occData[subId] || (occKeys && aidx < occKeys.length ? occData[occKeys[aidx]] : null);
+                var occVal = (entry && entry[spec.occKey] !== undefined && entry[spec.occKey] !== null)
+                    ? String(entry[spec.occKey]).trim()
+                    : '';
+                if (occVal) return occVal;
+            }
+            var cardWord = findSentenceCardWordByRowId(sentenceCards, subId);
+            if (cardWord && cardWord[spec.wordKey] !== undefined && cardWord[spec.wordKey] !== null) {
+                return String(cardWord[spec.wordKey]).trim();
+            }
+            return '';
+        }
+
+        function resolveMergedOverviewFieldValues(wordObj, appRows, fieldKind, sentenceCards) {
+            var spec = OVERVIEW_FIELD_SPECS[fieldKind];
+            if (!spec || !wordObj || !Array.isArray(wordObj.all_row_ids) || wordObj.all_row_ids.length < 2) {
+                return null;
+            }
+            var parentLem = (wordObj.lemma || '').trim().toLowerCase();
+            var occData = wordObj.occurrence_data;
+            var occKeys = (occData && typeof occData === 'object')
+                ? Object.keys(occData).sort(function(a, b) { return parseInt(a, 10) - parseInt(b, 10); })
+                : [];
+            var fallbackCards = Array.isArray(sentenceCards) ? sentenceCards : cards;
+            var vals = [];
+            for (var aidx = 0; aidx < wordObj.all_row_ids.length; aidx++) {
+                var subId = String(wordObj.all_row_ids[aidx]);
+                if (isAppRowLemmaMismatch(appRows, subId, parentLem)) continue;
+                var val = readAppRowFieldValue(appRows, subId, parentLem, spec) ||
+                    readOccurrenceBaselineFieldValue(wordObj, subId, aidx, occKeys, spec, fallbackCards);
+                if (!val) continue;
+                if (spec.skipUnfinished && (isUnfinishedTranslationValue(val) || val === '-' || val === '--')) continue;
+                if (vals.indexOf(val) === -1) vals.push(val);
+            }
+            return vals.length > 0 ? vals.join(spec.sep) : null;
+        }
+
+        function hasMergedAppRowOverride(wordObj, appRows, fieldKind) {
+            var spec = OVERVIEW_FIELD_SPECS[fieldKind];
+            if (!spec || !appRows || !wordObj || !Array.isArray(wordObj.all_row_ids) || wordObj.all_row_ids.length < 2) {
+                return false;
+            }
+            var parentLem = (wordObj.lemma || '').trim().toLowerCase();
+            for (var i = 0; i < wordObj.all_row_ids.length; i++) {
+                if (readAppRowFieldValue(appRows, String(wordObj.all_row_ids[i]), parentLem, spec) !== '') {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        function applyMergedOverviewOverrides(wordObj, appRows, fallbackCards) {
+            var mutated = false;
+            if (hasMergedAppRowOverride(wordObj, appRows, 'translation')) {
+                var mergedTr = resolveMergedOverviewFieldValues(wordObj, appRows, 'translation', fallbackCards);
+                if (mergedTr && (wordObj.is_pending || wordObj.pending_provider !== null || wordObj.translation !== mergedTr)) {
+                    wordObj.is_pending = false;
+                    wordObj.pending_provider = null;
+                    wordObj.translation = mergedTr;
+                    mutated = true;
+                }
+            }
+            if (hasMergedAppRowOverride(wordObj, appRows, 'morphology')) {
+                var mergedMorph = resolveMergedOverviewFieldValues(wordObj, appRows, 'morphology', fallbackCards);
+                if (mergedMorph && (wordObj.morphology !== mergedMorph || wordObj.is_morph_pending)) {
+                    wordObj.morphology = mergedMorph;
+                    wordObj.is_morph_pending = false;
+                    mutated = true;
+                }
+            }
+            if (hasMergedAppRowOverride(wordObj, appRows, 'pos')) {
+                var mergedPos = resolveMergedOverviewFieldValues(wordObj, appRows, 'pos', fallbackCards);
+                if (mergedPos && wordObj.pos !== mergedPos) {
+                    wordObj.pos = mergedPos;
+                    mutated = true;
+                }
+            }
+            if (mutated) wordObj.row_html = null;
+            return mutated;
+        }
+
         function bindCardWordsToTbody(tbody, words, selectedMap, selectedIds) {
             if (!tbody || !words) return;
             var w = (window);
@@ -739,6 +887,7 @@
                         }
                     }
                 }
+                var isMergedWord = Boolean(wordObj.all_row_ids && wordObj.all_row_ids.length > 1);
                 if (appRow) {
                     var appLem = (appRow.lemma || '').trim().toLowerCase();
                     var itemLem = (wordObj.lemma || '').trim().toLowerCase();
@@ -749,27 +898,17 @@
                         ? String(wordObj.sentence_idx) === String(appRow.sentence_idx) && appOrd === tOrdStr
                         : (appLem && itemLem && appLem === itemLem) || !appLem);
                     if (isMatchingRow) {
-                        var updatedTrans = (appRow.trans !== undefined && appRow.trans !== "") ? appRow.trans : ((appRow.WordDestination !== undefined && appRow.WordDestination !== "") ? appRow.WordDestination : appRow.word_translation);
-                        if (wordObj.all_row_ids && wordObj.all_row_ids.length > 1 && w.AppState && w.AppState.rows) {
-
-                            var rolledTrans = [];
-                            var parentLem = (wordObj.lemma || (appRow ? appRow.lemma : '') || '').trim().toLowerCase();
-                            for (var aidx = 0; aidx < wordObj.all_row_ids.length; aidx++) {
-                                var subRow = w.AppState.rows[String(wordObj.all_row_ids[aidx])];
-                                if (subRow) {
-                                    var subLem = (subRow.lemma || '').trim().toLowerCase();
-                                    if (subLem && parentLem && subLem !== parentLem) {
-                                        continue;
-                                    }
-                                    var subTr = (subRow.trans !== undefined && subRow.trans !== "") ? subRow.trans : ((subRow.WordDestination !== undefined && subRow.WordDestination !== "") ? subRow.WordDestination : subRow.word_translation);
-                                    if (subTr && !isUnfinishedTranslationValue(subTr) && subTr !== '-' && subTr !== '--') {
-                                        if (rolledTrans.indexOf(subTr) === -1) rolledTrans.push(subTr);
-                                    }
-                                }
+                        var updatedTrans;
+                        if (isMergedWord && w.AppState && w.AppState.rows) {
+                            updatedTrans = hasMergedAppRowOverride(wordObj, w.AppState.rows, 'translation')
+                                ? resolveMergedOverviewFieldValues(wordObj, w.AppState.rows, 'translation', cards)
+                                : undefined;
+                            if (updatedTrans === null) {
+                                var primTr = (appRow.trans !== undefined && appRow.trans !== "") ? appRow.trans : ((appRow.WordDestination !== undefined && appRow.WordDestination !== "") ? appRow.WordDestination : appRow.word_translation);
+                                updatedTrans = isStoredTranslationFailure(primTr) ? primTr : undefined;
                             }
-                            if (rolledTrans.length > 0) {
-                                updatedTrans = rolledTrans.join(', ');
-                            }
+                        } else {
+                            updatedTrans = (appRow.trans !== undefined && appRow.trans !== "") ? appRow.trans : ((appRow.WordDestination !== undefined && appRow.WordDestination !== "") ? appRow.WordDestination : appRow.word_translation);
                         }
                         var rowMutated = false;
                         if (updatedTrans !== undefined && updatedTrans !== "") {
@@ -805,14 +944,22 @@
                             wordObj.is_ipa_pending = false;
                             rowMutated = true;
                         }
-                        var updatedMorph = (appRow.morphology !== undefined && appRow.morphology !== "") ? appRow.morphology : ((appRow.morph !== undefined && appRow.morph !== "") ? appRow.morph : appRow.WordSourceMorphologyAI);
-                        if (updatedMorph !== undefined && updatedMorph !== "" && (wordObj.morphology !== updatedMorph || wordObj.is_morph_pending)) {
+                        var updatedMorph = (isMergedWord && w.AppState && w.AppState.rows)
+                            ? (hasMergedAppRowOverride(wordObj, w.AppState.rows, 'morphology')
+                                ? resolveMergedOverviewFieldValues(wordObj, w.AppState.rows, 'morphology', cards)
+                                : undefined)
+                            : ((appRow.morphology !== undefined && appRow.morphology !== "") ? appRow.morphology : ((appRow.morph !== undefined && appRow.morph !== "") ? appRow.morph : appRow.WordSourceMorphologyAI));
+                        if (updatedMorph !== undefined && updatedMorph !== null && updatedMorph !== "" && (wordObj.morphology !== updatedMorph || wordObj.is_morph_pending)) {
                             wordObj.morphology = updatedMorph;
                             wordObj.is_morph_pending = false;
                             rowMutated = true;
                         }
-                        var updatedPos = (appRow.pos !== undefined) ? appRow.pos : appRow.WordSourcePOS;
-                        if (updatedPos !== undefined && wordObj.pos !== updatedPos) {
+                        var updatedPos = (isMergedWord && w.AppState && w.AppState.rows)
+                            ? (hasMergedAppRowOverride(wordObj, w.AppState.rows, 'pos')
+                                ? resolveMergedOverviewFieldValues(wordObj, w.AppState.rows, 'pos', cards)
+                                : undefined)
+                            : ((appRow.pos !== undefined) ? appRow.pos : appRow.WordSourcePOS);
+                        if (updatedPos !== undefined && updatedPos !== null && wordObj.pos !== updatedPos) {
                             wordObj.pos = updatedPos;
                             rowMutated = true;
                         }
@@ -829,6 +976,8 @@
                             wordObj.row_html = null;
                         }
                     }
+                } else if (isMergedWord && w.AppState && w.AppState.rows) {
+                    applyMergedOverviewOverrides(wordObj, w.AppState.rows, cards);
                 }
                 if (wordObj.row_html && (wordObj.row_html.indexOf('skeleton-loader') !== -1 || wordObj.row_html.indexOf('data-pending') !== -1)) {
                     if (hasResolvedSkeletonFields(wordObj)) {
@@ -1519,6 +1668,7 @@
             updateSentences: updateSentences,
             rebindActiveTab: rebindActiveTab,
             bindCardWordsToTbody: bindCardWordsToTbody,
+            resolveMergedOverviewFieldValues: resolveMergedOverviewFieldValues,
             syncSelectionsToCardsAndState: syncSelectionsToCardsAndState
         };
     })();
@@ -1526,6 +1676,7 @@
     // Expose on global window object
      (window).WorkspaceTabs = WorkspaceTabs;
      (window).bindCardWordsToTbody = WorkspaceTabs.bindCardWordsToTbody;
+     (window).resolveMergedOverviewFieldValues = WorkspaceTabs.resolveMergedOverviewFieldValues;
 
     if (typeof module !== 'undefined' && module.exports) {
         module.exports = WorkspaceTabs;

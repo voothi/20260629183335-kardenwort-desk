@@ -220,7 +220,7 @@ def test_lookup_utf8_stdout(monkeypatch, lookup_cli_world):
 
 
 def run_lookup_worker_profile(server, monkeypatch, profile):
-    """Actual deprecated worker stages with owned TSV inputs and unmanaged HTTP engines."""
+    """Actual TSV worker stages with owned TSV inputs and unmanaged HTTP engines."""
     import types
     from tests.enrichment_test_support import enrichment_engine
     from translate_server import TranslationServerException

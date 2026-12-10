@@ -1662,6 +1662,10 @@
                 window.AppState.source_text = session.source_text;
             }
 
+            var sessZidEl = document.getElementById('session-zid');
+            if (sessZidEl && SESSION_ZID) {
+                sessZidEl.textContent = SESSION_ZID;
+            }
             var sLangEl = document.getElementById('session-lang');
             if (sLangEl && LANGUAGE && !sLangEl.textContent.trim()) {
                 sLangEl.textContent = LANGUAGE;
@@ -1819,6 +1823,14 @@
                 }
             }
 
+            // Reset watchdog resolution state before re-evaluating skeletons on dynamic re-hydration
+            window._kwWatchdogResolved = false;
+            if (session.is_finished !== undefined || (bootstrapPayload && bootstrapPayload.is_finished !== undefined)) {
+                window.AppState.isFinished = Boolean(
+                    session.is_finished !== undefined ? session.is_finished : bootstrapPayload.is_finished
+                );
+            }
+
             // Invoke WorkspaceTabs.init() if multi-sentence session data is present (R9)
             var cardList = (bootstrapPayload && bootstrapPayload.sentence_cards) || (sessionPayload && sessionPayload.sentence_cards) || (window.AppState && window.AppState.sentenceCards);
             var cardScript = document.getElementById('sentence-cards');
@@ -1834,10 +1846,13 @@
             if (typeof window.rebindTokenSpans === 'function') window.rebindTokenSpans();
             if (typeof window.rebindTableRows === 'function') window.rebindTableRows();
             if (!skipTabsInit && hasMultiSentence && window.WorkspaceTabs && typeof window.WorkspaceTabs.init === 'function') {
-                window.WorkspaceTabs.init();
+                window.WorkspaceTabs.init(cardList && cardList.length > 0 ? cardList : undefined);
             }
 
             if (SERVER_ENABLED && SESSION_ZID) {
+                if (typeof window.initWatchdog === 'function') {
+                    window.initWatchdog();
+                }
                 initSSE(SESSION_ZID);
             }
 
@@ -2781,6 +2796,17 @@
         return srcSpan.getAttribute('data-row-id');
     }
 
+    function isCoordSelectedInMap(map, baseKey) {
+        if (!map || !baseKey) return false;
+        if (map[baseKey]) return true;
+        var prefix = baseKey + ':';
+        var keys = Object.keys(map);
+        for (var i = 0; i < keys.length; i++) {
+            if (keys[i].indexOf(prefix) === 0 && map[keys[i]]) return true;
+        }
+        return false;
+    }
+
     function pruneMvpBookmarksByMembership(membershipProjection) {
         if (!mvpBookmarks || mvpBookmarks.length === 0) return false;
         var before = mvpBookmarks.length;
@@ -2798,7 +2824,7 @@
             var tOrd = td.token_order != null ? td.token_order : b.srcSpan.getAttribute('data-token-order');
             if (sIdx == null || tOrd == null || String(sIdx) === '' || String(tOrd) === '') return true;
             var key = Number(sIdx) + ':' + Number(tOrd);
-            return Boolean(isOverview ? ovMap[key] : occMap[key]);
+            return isCoordSelectedInMap(isOverview ? ovMap : occMap, key);
         });
         if (mvpBookmarks.length !== before) {
             refreshBookmarkClasses();
@@ -4814,6 +4840,9 @@
             if (!curZid && document.body && document.body.getAttribute('data-zid')) {
                 curZid = document.body.getAttribute('data-zid') || '';
             }
+            if (!curZid && SESSION_ZID) {
+                curZid = SESSION_ZID;
+            }
             if (!isWebMode || !curZid) return;
 
             var isRunning = Boolean(window._kwSkeletonPollTimer);
@@ -4886,6 +4915,75 @@
             return bootMs || readBootstrapDomTimeoutMs();
         }
 
+        function isTableCellOrScrollWrapper(el) {
+            if (!el) return false;
+            var tagName = el.tagName ? String(el.tagName).toUpperCase() : '';
+            if (tagName === 'TD' || tagName === 'TH') return true;
+            return Boolean(el.classList && el.classList.contains('scrollable-cell'));
+        }
+
+        function clearEmptyCellSkeletonMeta(cellTarget, scrollTarget) {
+            if (scrollTarget && !(scrollTarget.textContent || '').trim()) {
+                scrollTarget.removeAttribute('title');
+                scrollTarget.removeAttribute('data-provenance');
+            }
+            if (cellTarget && !(cellTarget.textContent || '').trim()) {
+                cellTarget.removeAttribute('title');
+                cellTarget.removeAttribute('data-provenance');
+                cellTarget.removeAttribute('data-orig-html');
+                cellTarget.removeAttribute('data-orig-title');
+            }
+        }
+
+        function stripNestedSkeletonNodes(container) {
+            if (!container || !container.querySelectorAll) return;
+            var nested = container.querySelectorAll('.skeleton-loader, .kw-skeleton-cell, [data-pending="true"]');
+            for (var n = 0; n < nested.length; n++) {
+                var child = nested[n];
+                if (child === container) continue;
+                if (isTableCellOrScrollWrapper(child)) {
+                    child.classList.remove("skeleton-loader");
+                    child.classList.remove("kw-skeleton-cell");
+                    child.removeAttribute("data-pending");
+                } else if (child.parentNode) {
+                    child.parentNode.removeChild(child);
+                }
+            }
+        }
+
+        function stripSkeletonPlaceholderNode(el) {
+            if (!el) return;
+            el.classList.remove("skeleton-loader");
+            el.classList.remove("kw-skeleton-cell");
+            el.removeAttribute("data-pending");
+            var isTextContainer = (el.id === 'translation-container' || el.id === 'source-container');
+            if (isTextContainer) {
+                el.removeAttribute("title");
+                if (!el.querySelector('span.word') && /\.\.\.$/.test((el.textContent || '').trim())) {
+                    el.textContent = '';
+                }
+                return;
+            }
+            if (isTableCellOrScrollWrapper(el)) {
+                stripNestedSkeletonNodes(el);
+                if (!el.children.length && /\.\.\.$/.test((el.textContent || '').trim())) {
+                    el.textContent = '';
+                }
+                var tag = el.tagName ? String(el.tagName).toUpperCase() : '';
+                var cellTarget = (tag === 'TD' || tag === 'TH') ? el : (el.closest ? el.closest('td, th') : null);
+                var scrollTarget = (el.classList && el.classList.contains('scrollable-cell')) ? el : (el.querySelector ? el.querySelector('.scrollable-cell') : null);
+                clearEmptyCellSkeletonMeta(cellTarget, scrollTarget);
+                return;
+            }
+            var parentTd = el.closest ? el.closest('td') : null;
+            var parentScroll = (el.parentNode && el.parentNode.classList && el.parentNode.classList.contains('scrollable-cell')) ? el.parentNode : null;
+            el.removeAttribute("title");
+            el.textContent = '';
+            if (el.parentNode) el.parentNode.removeChild(el);
+            clearEmptyCellSkeletonMeta(parentTd, parentScroll);
+        }
+        window.stripSkeletonPlaceholderNode = stripSkeletonPlaceholderNode;
+
         // Progressive Skeleton Auto-Resolution Hook (SSE + Short-interval Watchdog Polling + Config-Driven Budget)
         function initWatchdog() {
             if (isServerDisabled()) return;
@@ -4912,6 +5010,9 @@
             }
             if (!curZid && document.body && document.body.getAttribute('data-zid')) {
                 curZid = document.body.getAttribute('data-zid') || '';
+            }
+            if (!curZid && SESSION_ZID) {
+                curZid = SESSION_ZID;
             }
 
             var hasSkeletons = countPendingSkeletons() > 0;
@@ -4998,36 +5099,6 @@
                         }, remaining);
                     }
                 };
-
-                function stripSkeletonPlaceholderNode(el) {
-                    if (!el) return;
-                    el.classList.remove("skeleton-loader");
-                    el.classList.remove("kw-skeleton-cell");
-                    el.removeAttribute("data-pending");
-                    var isTextContainer = (el.id === 'translation-container' || el.id === 'source-container');
-                    if (isTextContainer) {
-                        el.removeAttribute("title");
-                        if (!el.querySelector('span.word') && /\.\.\.$/.test((el.textContent || '').trim())) {
-                            el.textContent = '';
-                        }
-                        return;
-                    }
-                    var parentTd = el.closest ? el.closest('td') : null;
-                    var parentScroll = (el.parentNode && el.parentNode.classList && el.parentNode.classList.contains('scrollable-cell')) ? el.parentNode : null;
-                    el.removeAttribute("title");
-                    el.textContent = '';
-                    if (el.parentNode) el.parentNode.removeChild(el);
-                    if (parentScroll && !(parentScroll.textContent || '').trim()) {
-                        parentScroll.removeAttribute('title');
-                        parentScroll.removeAttribute('data-provenance');
-                    }
-                    if (parentTd && !(parentTd.textContent || '').trim()) {
-                        parentTd.removeAttribute('title');
-                        parentTd.removeAttribute('data-provenance');
-                        parentTd.removeAttribute('data-orig-html');
-                        parentTd.removeAttribute('data-orig-title');
-                    }
-                }
 
                 var executeCleanSkeletonStrip = function() {
                     if (resolved) return;
@@ -5588,6 +5659,26 @@
             return keys;
         }
 
+        function countCardWordCoords(words, card) {
+            var counts = {};
+            (words || []).forEach(function(word) {
+                getWordOccurrenceKeys(word, card).forEach(function(k) {
+                    counts[k] = (counts[k] || 0) + 1;
+                });
+            });
+            return counts;
+        }
+
+        function countDomRowCoords(rows) {
+            var counts = {};
+            for (var i = 0; i < rows.length; i++) {
+                getDomRowOccurrenceKeys(rows[i]).forEach(function(k) {
+                    counts[k] = (counts[k] || 0) + 1;
+                });
+            }
+            return counts;
+        }
+
         function syncSelectionsToCardsAndState() {
             if (!window.AppState) window.AppState = {rows: {}, selectedOccurrences: {}, overviewSelections: {}, activeTokenSelections: []};
             var nextOccurrences = {};
@@ -5606,13 +5697,19 @@
                     var isOvCard = Number(card.sentence_idx) === 0;
                     var cardSelMap = {};
                     (card.selected_ids || []).forEach(function(id) { cardSelMap[String(id)] = true; });
+                    var coordCounts = isOvCard ? {} : countCardWordCoords(card.words, card);
                     (card.words || []).forEach(function(word) {
                         var isWordSel = cardSelMap.hasOwnProperty(String(word.row_id)) ||
                             (Array.isArray(word.all_row_ids) && word.all_row_ids.some(function(aid) { return cardSelMap.hasOwnProperty(String(aid)); }));
                         if (!isWordSel) return;
+                        var wLemNorm = String(word.lemma || '').trim().toLowerCase();
                         getWordOccurrenceKeys(word, card).forEach(function(k) {
-                            if (isOvCard) nextOverview[k] = true;
-                            else nextOccurrences[k] = true;
+                            if (isOvCard) {
+                                nextOverview[k] = true;
+                            } else {
+                                var outKey = (coordCounts[k] > 1 && wLemNorm) ? (k + ':' + wLemNorm) : k;
+                                nextOccurrences[outKey] = true;
+                            }
                         });
                     });
                 });
@@ -5620,13 +5717,16 @@
                 var rows = (typeof tableRows !== 'undefined' && tableRows && tableRows.length > 0)
                     ? tableRows
                     : document.querySelectorAll('#lemma-table tbody tr[data-row-id], #lemma-table tr[data-row-id]');
+                var domCoordCounts = countDomRowCoords(rows);
                 for (var i = 0; i < rows.length; i++) {
                     var r = rows[i];
                     var pIds = getRowGroupIds(r);
                     var isRowSel = pIds.some(function(id) { return selectedRowIdsMap.hasOwnProperty(id); });
                     if (!isRowSel) continue;
+                    var rowLemNorm = String(readRowTargetLemma(r) || '').trim().toLowerCase();
                     getDomRowOccurrenceKeys(r).forEach(function(k) {
-                        nextOccurrences[k] = true;
+                        var outKey = (domCoordCounts[k] > 1 && rowLemNorm) ? (k + ':' + rowLemNorm) : k;
+                        nextOccurrences[outKey] = true;
                     });
                 }
             }
@@ -5652,7 +5752,10 @@
                 var stateMap = isOv
                     ? ((window.AppState && window.AppState.overviewSelections) || {})
                     : ((window.AppState && window.AppState.selectedOccurrences) || {});
-                targetMap[key] = Boolean(stateMap[key]);
+                var dLem = delta.target_lemma ? String(delta.target_lemma).trim().toLowerCase() : '';
+                var qualifiedKey = dLem ? (key + ':' + dLem) : '';
+                var effectiveKey = (qualifiedKey && Object.prototype.hasOwnProperty.call(stateMap, qualifiedKey)) ? qualifiedKey : key;
+                targetMap[effectiveKey] = Boolean(stateMap[effectiveKey]);
             }
             return overlay;
         }
@@ -5664,10 +5767,10 @@
             var key = occurrenceCoordKey(sIdx, tOrd);
             if (!key) return true;
             var isOvToken = item && item.card_sentence_idx !== undefined && item.card_sentence_idx !== null && Number(item.card_sentence_idx) === 0;
-            if (isOvToken) {
-                return Boolean(membershipProjection && membershipProjection.overview_selections && membershipProjection.overview_selections[key]);
-            }
-            return Boolean(membershipProjection && membershipProjection.occurrences && membershipProjection.occurrences[key]);
+            var map = isOvToken
+                ? (membershipProjection && membershipProjection.overview_selections)
+                : (membershipProjection && membershipProjection.occurrences);
+            return isCoordSelectedInMap(map, key);
         }
 
         function matchesTagEventRow(row, data) {
@@ -5869,23 +5972,56 @@
             return overview;
         }
 
+        function countSharedCoordBuckets(rawMap) {
+            var counts = {};
+            Object.keys(rawMap || {}).forEach(function(k) {
+                var entry = rawMap[k];
+                if (entry && typeof entry === 'object' && entry.sentence_index !== undefined && entry.token_order !== undefined) {
+                    var base = occurrenceCoordKey(entry.sentence_index, entry.token_order);
+                    if (base) counts[base] = (counts[base] || 0) + 1;
+                }
+            });
+            return counts;
+        }
+
+        function extractSharedLemmaQualifier(rawKey, entry, isSharedCoord) {
+            if (entry && typeof entry === 'object' && entry.target_lemma) {
+                return String(entry.target_lemma).trim().toLowerCase();
+            }
+            var m = String(rawKey || '').match(/^\d+:\d+:(.+)$/);
+            if (m && m[1]) return m[1].trim().toLowerCase();
+            if (isSharedCoord && entry && typeof entry === 'object' && entry.lemma) {
+                return String(entry.lemma).trim().toLowerCase();
+            }
+            return '';
+        }
+
+        function resolveSharedMembershipKey(rawKey, entry, coordCounts) {
+            var base = (entry && typeof entry === 'object' && entry.sentence_index !== undefined && entry.token_order !== undefined)
+                ? occurrenceCoordKey(entry.sentence_index, entry.token_order)
+                : '';
+            var isShared = Boolean(base && coordCounts && coordCounts[base] > 1);
+            var lem = extractSharedLemmaQualifier(rawKey, entry, isShared);
+            if (base && lem) return base + ':' + lem;
+            if (base) return base;
+            return String(rawKey);
+        }
+
         function normalizeSharedMembership(membership) {
             var out = { occurrences: {}, overview_selections: {} };
             if (!membership || typeof membership !== 'object') return out;
             var rawOcc = membership.occurrences || {};
+            var occCounts = countSharedCoordBuckets(rawOcc);
             Object.keys(rawOcc).forEach(function(k) {
                 var entry = rawOcc[k];
-                var key = (entry && entry.sentence_index !== undefined && entry.token_order !== undefined)
-                    ? occurrenceCoordKey(entry.sentence_index, entry.token_order)
-                    : String(k);
+                var key = resolveSharedMembershipKey(k, entry, occCounts);
                 if (key) out.occurrences[key] = Boolean(entry && typeof entry === 'object' ? entry.selected : entry);
             });
             var rawOv = membership.overview_selections || {};
+            var ovCounts = countSharedCoordBuckets(rawOv);
             Object.keys(rawOv).forEach(function(k) {
                 var entry = rawOv[k];
-                var key = (entry && entry.sentence_index !== undefined && entry.token_order !== undefined)
-                    ? occurrenceCoordKey(entry.sentence_index, entry.token_order)
-                    : String(k);
+                var key = resolveSharedMembershipKey(k, entry, ovCounts);
                 var isSel = (entry && typeof entry === 'object') ? (entry.selected === undefined ? true : Boolean(entry.selected)) : Boolean(entry);
                 if (key && isSel) out.overview_selections[key] = true;
             });
@@ -5893,6 +6029,24 @@
                 out.overview_selections = projectFlatTsvOverviewSelections(out.occurrences);
             }
             return out;
+        }
+        window.normalizeSharedMembership = normalizeSharedMembership;
+
+        function hasOverlayForKeys(overlayMap, keys, lemmaNorm) {
+            var hasOwn = Object.prototype.hasOwnProperty;
+            return keys.some(function(k) {
+                var q = lemmaNorm ? (k + ':' + lemmaNorm) : '';
+                return (q && hasOwn.call(overlayMap, q)) || hasOwn.call(overlayMap, k);
+            });
+        }
+
+        function isSelectedInMembershipMap(map, keys, lemmaNorm) {
+            var hasOwn = Object.prototype.hasOwnProperty;
+            return keys.some(function(k) {
+                var q = lemmaNorm ? (k + ':' + lemmaNorm) : '';
+                if (q && hasOwn.call(map, q)) return Boolean(map[q]);
+                return Boolean(map[k]);
+            });
         }
 
         function mergeOverlaySection(committedMap, overlayMap) {
@@ -5930,8 +6084,9 @@
                     if (isActive) selectedRowIdsMap = {};
                     (card.words || []).forEach(function(word) {
                         var keys = getWordOccurrenceKeys(word, card);
-                        var hasOverlay = keys.some(function(k) { return Object.prototype.hasOwnProperty.call(overlayMap, k); });
-                        var committedSel = keys.some(function(k) { return Boolean(committedMap[k]); });
+                        var lemmaNorm = String(word.lemma || '').trim().toLowerCase();
+                        var hasOverlay = hasOverlayForKeys(overlayMap, keys, lemmaNorm);
+                        var committedSel = isSelectedInMembershipMap(committedMap, keys, lemmaNorm);
                         if (!hasOverlay) {
                             word.selected = committedSel ? '1' : '0';
                             if (isActive) {
@@ -5939,7 +6094,7 @@
                                 (word.all_row_ids || []).forEach(function(aid) { initialHighlights[String(aid)] = committedSel; });
                             }
                         }
-                        var projSel = keys.some(function(k) { return Boolean(projMap[k]); });
+                        var projSel = isSelectedInMembershipMap(projMap, keys, lemmaNorm);
                         if (projSel) {
                             nextSelectedIds.push(String(word.row_id));
                             if (isActive) {
@@ -5954,13 +6109,14 @@
                 selectedRowIdsMap = {};
                 tableRows.forEach(function(row) {
                     var keys = getDomRowOccurrenceKeys(row);
-                    var hasOverlay = keys.some(function(k) { return Object.prototype.hasOwnProperty.call(overlay.occurrences, k); });
+                    var rowLemNorm = String(readRowTargetLemma(row) || '').trim().toLowerCase();
+                    var hasOverlay = hasOverlayForKeys(overlay.occurrences, keys, rowLemNorm);
                     var groupIds = getRowGroupIds(row);
                     if (!hasOverlay) {
-                        var committedSel = keys.some(function(k) { return Boolean(normalized.occurrences[k]); });
+                        var committedSel = isSelectedInMembershipMap(normalized.occurrences, keys, rowLemNorm);
                         groupIds.forEach(function(id) { initialHighlights[id] = committedSel; });
                     }
-                    var projSel = keys.some(function(k) { return Boolean(projection.occurrences[k]); });
+                    var projSel = isSelectedInMembershipMap(projection.occurrences, keys, rowLemNorm);
                     if (projSel) {
                         groupIds.forEach(function(id) { selectedRowIdsMap[id] = true; });
                     }
@@ -10469,7 +10625,7 @@
             return false;
         }
 
-        function syncCommittedDeltaToAppRows(matchedSentenceRowIds, delta, meta, val) {
+        function syncCommittedDeltaToAppRows(matchedSentenceRowIds, delta, meta, val, knownLemma) {
             if (!window.AppState) return;
             if (!window.AppState.rows) window.AppState.rows = {};
             var idsToUpdate = matchedSentenceRowIds.slice();
@@ -10482,6 +10638,9 @@
                     (String(existing.sentence_idx) === String(delta.sentence_idx) && String(existing.token_order) === String(delta.token_order));
                 if (sameCoord) idsToUpdate.push(rIdStr);
             }
+            var seedLem = (knownLemma !== undefined && knownLemma !== null && String(knownLemma).trim() !== '')
+                ? String(knownLemma).trim()
+                : (delta.target_lemma ? String(delta.target_lemma).trim() : '');
             for (var i = 0; i < idsToUpdate.length; i++) {
                 var id = idsToUpdate[i];
                 if (!window.AppState.rows[id]) {
@@ -10491,10 +10650,63 @@
                         token_order: delta.token_order
                     };
                 }
+                if (seedLem && !window.AppState.rows[id].lemma) {
+                    window.AppState.rows[id].lemma = seedLem;
+                }
                 for (var k = 0; k < meta.appKeys.length; k++) {
                     window.AppState.rows[id][meta.appKeys[k]] = val;
                 }
             }
+        }
+
+        function trHasOccurrenceTarget(tr, sentenceIdx, tokenOrder) {
+            var targetsAttr = tr ? tr.getAttribute('data-occurrence-targets') : null;
+            if (!targetsAttr) return false;
+            try {
+                var parsed = JSON.parse(targetsAttr);
+                if (!Array.isArray(parsed)) return false;
+                for (var i = 0; i < parsed.length; i++) {
+                    var t = parsed[i];
+                    if (t && String(t.sentence_idx) === String(sentenceIdx) && String(t.token_order) === String(tokenOrder)) {
+                        return true;
+                    }
+                }
+            } catch (err) {
+                console.error('[Occurrence] Failed to parse data-occurrence-targets:', err);
+                return false;
+            }
+            return false;
+        }
+
+        function liveDomRowMatchesDelta(tr, delta) {
+            if (!tr || !delta) return false;
+            if (historyTargetMatches(tr, delta)) return true;
+            var normTargetLem = delta.target_lemma ? String(delta.target_lemma).trim().toLowerCase() : '';
+            if (normTargetLem) {
+                var rowLem = readRowTargetLemma(tr).toLowerCase();
+                if (rowLem && rowLem !== normTargetLem) return false;
+            }
+            var rIdStr = (delta.row_id !== undefined && delta.row_id !== null && String(delta.row_id) !== '') ? String(delta.row_id) : '';
+            if (rIdStr && (String(tr.getAttribute('data-row-id')) === rIdStr || getRowGroupIds(tr).indexOf(rIdStr) !== -1)) {
+                return true;
+            }
+            if (Number(delta.sentence_idx) > 0 && delta.token_order !== '' && delta.token_order !== undefined && delta.token_order !== null) {
+                return trHasOccurrenceTarget(tr, delta.sentence_idx, delta.token_order);
+            }
+            return false;
+        }
+
+        function computeMergedValueFromOccObj(occObj, meta) {
+            if (!occObj || !meta || !meta.occKey) return null;
+            var keys = Object.keys(occObj).sort(function(a, b) { return parseInt(a, 10) - parseInt(b, 10); });
+            var vals = [];
+            for (var i = 0; i < keys.length; i++) {
+                var ov = occObj[keys[i]];
+                var s = (ov && ov[meta.occKey] !== undefined && ov[meta.occKey] !== null) ? String(ov[meta.occKey]).trim() : '';
+                if (s && vals.indexOf(s) === -1) vals.push(s);
+            }
+            if (vals.length === 0) return null;
+            return vals.join(meta.wordKey === 'morphology' ? '; ' : ', ');
         }
 
         function syncCommittedDeltaToLiveDom(delta, meta, val, overviewMergedVal) {
@@ -10505,7 +10717,7 @@
             } else {
                 var domRows = document.querySelectorAll('#lemma-table tbody tr[data-row-id]');
                 for (var r = 0; r < domRows.length; r++) {
-                    if (historyTargetMatches(domRows[r], delta) || String(domRows[r].getAttribute('data-row-id')) === String(delta.row_id)) {
+                    if (liveDomRowMatchesDelta(domRows[r], delta)) {
                         rows.push(domRows[r]);
                     }
                 }
@@ -10520,8 +10732,9 @@
                 var origDisplayVal = val;
                 if (hasOcc) {
                     touchedOccRow = true;
+                    var occObj = null;
                     try {
-                        var occObj = JSON.parse(tr.getAttribute('data-occ') || 'null');
+                        occObj = JSON.parse(tr.getAttribute('data-occ') || 'null');
                         if (occObj && updateOccurrenceObjectForDelta(occObj, meta, delta, val)) {
                             tr.setAttribute('data-occ', JSON.stringify(occObj));
                         }
@@ -10530,9 +10743,20 @@
                     }
                     if (overviewMergedVal !== null && overviewMergedVal !== undefined) {
                         origDisplayVal = overviewMergedVal;
+                    } else if (occObj && meta.occKey) {
+                        var mergedFromOcc = computeMergedValueFromOccObj(occObj, meta);
+                        if (mergedFromOcc !== null) origDisplayVal = mergedFromOcc;
                     }
+                } else if (tr.getAttribute('data-sentence-idx') === '0' && overviewMergedVal !== null && overviewMergedVal !== undefined) {
+                    origDisplayVal = overviewMergedVal;
                 }
                 td.setAttribute('data-orig-html', escapeHtml(origDisplayVal));
+                if (!td.classList.contains('editing') && !td.classList.contains('dirty')) {
+                    cellDiv.textContent = origDisplayVal;
+                }
+                if (meta.colClass === 'col-lemma' && origDisplayVal) {
+                    td.setAttribute('data-orig-text', origDisplayVal);
+                }
                 var tokOrd = tr.getAttribute('data-token-order') || delta.token_order || '';
                 var origTip = '';
                 if (meta.colClass === 'col-translation') {
@@ -10557,7 +10781,11 @@
                     td.removeAttribute('data-orig-title');
                     if (cellDiv !== td) cellDiv.removeAttribute('data-orig-title');
                 }
-                applyEditableCellTooltip(tr, td, cellDiv, delta.column, val, tokOrd);
+                applyEditableCellTooltip(tr, td, cellDiv, delta.column, origDisplayVal, tokOrd);
+                if (!td.classList.contains('editing') && !td.classList.contains('dirty') &&
+                    (meta.colClass === 'col-ipa' || meta.colClass === 'col-morphology' || meta.colClass === 'col-pos' || meta.colClass === 'col-gender')) {
+                    setCellTooltipPair(td, cellDiv, origTip);
+                }
             }
             return touchedOccRow;
         }
@@ -10569,6 +10797,7 @@
             var normTargetLem = delta.target_lemma ? String(delta.target_lemma).trim().toLowerCase() : '';
             var cards = getCardModels() || [];
             var matchedSentenceRowIds = [];
+            var matchedLemma = delta.target_lemma ? String(delta.target_lemma).trim() : '';
             for (var c = 0; c < cards.length; c++) {
                 var card = cards[c];
                 if (!card || !card.words || Number(card.sentence_idx) === 0) continue;
@@ -10579,13 +10808,14 @@
                     clearWordPendingForField(word, meta.wordKey);
                     if (word.occurrence_data) updateOccurrenceObjectForDelta(word.occurrence_data, meta, delta, val);
                     word.row_html = null;
+                    if (!matchedLemma && word.lemma) matchedLemma = String(word.lemma).trim();
                     if (word.row_id !== undefined && word.row_id !== null) {
                         var wIdStr = String(word.row_id);
                         if (matchedSentenceRowIds.indexOf(wIdStr) === -1) matchedSentenceRowIds.push(wIdStr);
                     }
                 }
             }
-            syncCommittedDeltaToAppRows(matchedSentenceRowIds, delta, meta, val);
+            syncCommittedDeltaToAppRows(matchedSentenceRowIds, delta, meta, val, matchedLemma);
 
             var overviewMergedVal = null;
             for (var oc = 0; oc < cards.length; oc++) {
@@ -12774,6 +13004,11 @@
             if (yesBtn) yesBtn.disabled = !!loading;
             if (noBtn) noBtn.disabled = !!loading;
             if (cancelBtn) cancelBtn.disabled = !!loading;
+            if (loading) {
+                var bodyEl = document.getElementById('kw-lang-modal-body');
+                var prevErr = bodyEl ? bodyEl.querySelector('.kw-lang-modal-error') : null;
+                if (prevErr && prevErr.parentNode) prevErr.parentNode.removeChild(prevErr);
+            }
         }
 
         /** @param {string|Array<string|ChildSession>} children */
@@ -12992,26 +13227,30 @@
                 })
                 .then(function(resObj) {
                     setLangModalLoading(false);
-                    window.hideLanguageVerificationModal();
-                    if (resObj.ok && resObj.data) {
-                        var payload = resObj.data.data || resObj.data;
-                        var childrenList = payload.children || [];
-                        if (childrenList && childrenList.length > 0) {
-                            spawnChildTabs(childrenList);
+                    if (resObj && resObj.ok) {
+                        window.hideLanguageVerificationModal();
+                        if (resObj.data) {
+                            var payload = resObj.data.data || resObj.data;
+                            var childrenList = payload.children || [];
+                            if (childrenList && childrenList.length > 0) {
+                                spawnChildTabs(childrenList);
+                            }
+                            var html = payload.html || (payload.html_b64 ? decodeBase64Utf8(payload.html_b64) : null);
+                            if (html) {
+                                document.open();
+                                document.write(html);
+                                document.close();
+                                return;
+                            }
                         }
-                        var html = payload.html || (payload.html_b64 ? decodeBase64Utf8(payload.html_b64) : null);
-                        if (html) {
-                            document.open();
-                            document.write(html);
-                            document.close();
-                            return;
-                        }
+                        window.location.href = resolveBackendUrl('/session/render?session_zid=' + encodeURIComponent(sZid) + '&language=' + encodeURIComponent(detLang || '') + '&bypass_lang_check=true');
+                        return;
                     }
-                    window.location.href = resolveBackendUrl('/session/render?session_zid=' + encodeURIComponent(sZid) + '&language=' + encodeURIComponent(detLang || '') + '&bypass_lang_check=true');
+                    showLangModalError("Language switch failed: " + formatErrorWithTrace((resObj && resObj.data) || resObj, 'Language switch failed'));
                 })
                 .catch(function(err) {
                     setLangModalLoading(false);
-                    window.showToast("Language switch failed: " + (err instanceof Error ? err.message : String(err)), "error");
+                    showLangModalError("Language switch failed: " + (err instanceof Error ? err.message : String(err)));
                 });
             } else {
                 setLangModalLoading(false);

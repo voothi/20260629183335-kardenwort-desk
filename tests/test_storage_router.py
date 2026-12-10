@@ -329,7 +329,7 @@ def test_sqlite_load_tsv_rows_no_disk_fallback_or_slug_masking(tmp_path):
     assert exc_missing.value.error_code == desk.ErrorCode.NOT_FOUND
     assert adapter.load_session(missing_zid, working_tsv_path=stale_tsv) is None
 
-    # 2. Existing session whose DB slug differs from deprecated TSV filename -> INVALID_STATE, never reads disk TSV
+    # 2. Existing session whose DB slug differs from TSV filename -> INVALID_STATE, never reads disk TSV
     real_zid = "20261116210202"
     adapter.save_session(
         session_zid=real_zid,
