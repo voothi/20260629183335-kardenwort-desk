@@ -1585,72 +1585,40 @@ class SentenceBoundaryConfig:
         translated_max_words = 0
         context_mode = "single"
 
-        if config and hasattr(config, "get"):
+        if config and hasattr(config, "get") and not isinstance(config, dict):
             try:
                 abbrev_str = config.get(SEC_SETTINGS, 'anki_abbrev_list', fallback="")
                 if abbrev_str.strip():
                     abbrev_set = frozenset(a.lower().rstrip('.') for a in abbrev_str.split())
-            except Exception:
+            except Exception as exc:
+                logger.debug(f"Could not read anki_abbrev_list from config: {exc}")
                 abbrev_str = ""
                 abbrev_set = None
 
-            try:
-                t_val = None
-                if hasattr(config, "has_section") and config.has_section(SEC_SENTENCES_MODE):
-                    t_val = config.get(SEC_SENTENCES_MODE, 'terminators', fallback=None)
-                if t_val is None:
-                    t_val = config.get(SEC_SETTINGS, 'anki_sentence_terminators', fallback=".!?:")
-                if t_val:
-                    t_val = str(t_val).strip('"')
-                if t_val and t_val.strip():
-                    terminators = t_val
-                else:
-                    terminators = ".!?:"
-            except Exception:
-                terminators = ".!?:"
+            t_val = _read_sbc_str_opt(config, SEC_SENTENCES_MODE, 'terminators')
+            if t_val is None:
+                t_val = _read_sbc_str_opt(config, SEC_SETTINGS, 'anki_sentence_terminators')
+            terminators = ".!?:" if t_val is None else str(t_val).strip('"')
 
-            try:
-                p_val = None
-                if hasattr(config, "has_section") and config.has_section(SEC_SENTENCES_MODE):
-                    p_val = config.get(SEC_SENTENCES_MODE, 'punctuation_marks', fallback=None)
-                if p_val is None:
-                    p_val = ".,;:!?()\"[]{}—–"
-                else:
-                    p_val = str(p_val).strip('"')
-                punctuation_marks = p_val
-            except Exception:
-                punctuation_marks = ".,;:!?()\"[]{}—–"
+            p_val = _read_sbc_str_opt(config, SEC_SENTENCES_MODE, 'punctuation_marks')
+            punctuation_marks = ".,;:!?()\"[]{}—–" if p_val is None else str(p_val).strip('"')
 
-            try:
-                context_mode = str(config.get(SEC_SETTINGS, 'anki_context_mode', fallback='single')).lower()
-            except Exception:
-                context_mode = 'single'
+            cm_val = _read_sbc_str_opt(config, SEC_SETTINGS, 'anki_context_mode')
+            context_mode = "single" if cm_val is None else str(cm_val).strip().lower()
 
         if config and hasattr(config, "getint"):
-            try:
-                words_before = config.getint(SEC_SETTINGS, 'anki_context_words_before', fallback=0)
-            except Exception:
-                words_before = 0
-            try:
-                words_after = config.getint(SEC_SETTINGS, 'anki_context_words_after', fallback=0)
-            except Exception:
-                words_after = 0
-            try:
-                max_words = config.getint(SEC_SETTINGS, 'anki_context_max_words', fallback=0)
-            except Exception:
-                max_words = 0
-            try:
-                translated_words_before = config.getint(SEC_SETTINGS, 'anki_translated_context_words_before', fallback=0)
-            except Exception:
-                translated_words_before = 0
-            try:
-                translated_words_after = config.getint(SEC_SETTINGS, 'anki_translated_context_words_after', fallback=0)
-            except Exception:
-                translated_words_after = 0
-            try:
-                translated_max_words = config.getint(SEC_SETTINGS, 'anki_translated_context_max_words', fallback=0)
-            except Exception:
-                translated_max_words = 0
+            words_before = _read_sbc_int_opt(config, 'anki_context_words_before', 'words_before')
+            words_after = _read_sbc_int_opt(config, 'anki_context_words_after', 'words_after')
+            max_words = _read_sbc_int_opt(config, 'anki_context_max_words', 'max_words')
+            translated_words_before = _read_sbc_int_opt(
+                config, 'anki_translated_context_words_before', 'translated_words_before'
+            )
+            translated_words_after = _read_sbc_int_opt(
+                config, 'anki_translated_context_words_after', 'translated_words_after'
+            )
+            translated_max_words = _read_sbc_int_opt(
+                config, 'anki_translated_context_max_words', 'translated_max_words'
+            )
 
         _validate_sentence_boundary_values(
             terminators=terminators,
@@ -1681,13 +1649,30 @@ class SentenceBoundaryConfig:
         )
 
 
+def _read_sbc_str_opt(config: Any, section: str, option: str) -> Optional[str]:
+    if hasattr(config, "has_section") and not config.has_section(section):
+        return None
+    return config.get(section, option, fallback=None)
+
+
+def _read_sbc_int_opt(config: Any, option: str, field_name: str, default: int = 0) -> int:
+    if not (config and hasattr(config, "getint")):
+        return default
+    try:
+        return config.getint(SEC_SETTINGS, option, fallback=default)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(
+            f"SentenceBoundaryConfig.{field_name} must be an integer >= 0"
+        ) from exc
+
+
 def _validate_non_negative_int(field_name: str, val: Any) -> None:
     if isinstance(val, bool) or not isinstance(val, int) or val < 0:
         raise ValueError(f"SentenceBoundaryConfig.{field_name} must be an integer >= 0, got {val!r}")
 
 
 def _validate_non_empty_str(field_name: str, val: Any) -> None:
-    if not isinstance(val, str) or not val:
+    if not isinstance(val, str) or not val.strip():
         raise ValueError(f"SentenceBoundaryConfig.{field_name} must be a non-empty string")
 
 
@@ -1700,8 +1685,8 @@ def _validate_sentence_boundary_values(
 ) -> None:
     _validate_non_empty_str("terminators", terminators)
     _validate_non_empty_str("punctuation_marks", punctuation_marks)
-    if context_mode not in ("single", "both"):
-        raise ValueError(f"SentenceBoundaryConfig.context_mode must be 'single' or 'both', got {context_mode!r}")
+    if context_mode not in ("single", "multi", "both"):
+        raise ValueError(f"SentenceBoundaryConfig.context_mode must be 'single', 'multi', or 'both', got {context_mode!r}")
     for field_name, val in counts.items():
         _validate_non_negative_int(field_name, val)
 
@@ -3891,6 +3876,7 @@ class StorageAdapter:
         session_zid: str,
         updates_list: List[Dict[str, Any]],
         zid: Optional[str] = None,
+        role_fields: Optional[Dict[str, str]] = None,
     ) -> int:
         return 0
 
@@ -4165,6 +4151,20 @@ class TsvStorageAdapter(StorageAdapter):
                 os.remove(lock_file_path)
             except Exception:
                 pass
+
+
+def _has_stored_failure_in_fields(record: Dict[str, Any], fields: Tuple[str, ...]) -> bool:
+    return any(is_stored_translation_failure(record.get(f)) for f in fields)
+
+
+def _bundle_has_stored_translation_failure(bundle: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(bundle, dict):
+        return True
+    sent_fields = ("sentence_destination", "sentence_destination2")
+    word_fields = ("word_destination", "word_destination_inflected", "morphology", "ipa")
+    if any(_has_stored_failure_in_fields(s, sent_fields) for s in (bundle.get("sentences") or ())):
+        return True
+    return any(_has_stored_failure_in_fields(w, word_fields) for w in (bundle.get("words") or ()))
 
 
 class SqliteStorageAdapter(StorageAdapter):
@@ -5594,6 +5594,23 @@ class SqliteStorageAdapter(StorageAdapter):
                 restored_payload["overview_selections"] = set(overview_selected_coords)
             return restored_payload
 
+    def _load_valid_cached_bundle(
+        self, session_zid: str, zid: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        bundle = self.db.get_session_bundle(session_zid, zid=zid)
+        if not bundle or _bundle_has_stored_translation_failure(bundle):
+            return None
+        return bundle
+
+    def _first_valid_cached_bundle(
+        self, rows: List[Dict[str, Any]], zid: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        for row in rows:
+            bundle = self._load_valid_cached_bundle(row["zid"], zid=zid)
+            if bundle is not None:
+                return bundle
+        return None
+
     def get_cached_session(
         self,
         slug: str,
@@ -5613,82 +5630,86 @@ class SqliteStorageAdapter(StorageAdapter):
         if strategy == "none":
             return None
 
+        clean_target: Optional[str] = None
+        if target_language is not None:
+            clean_target = str(target_language).strip()
+            if not clean_target:
+                return None
+
+        base_conditions = [
+            "deleted_at IS NULL",
+            "synthesized_project_id IS NULL",
+            "target_language IS NOT NULL",
+            "trim(target_language) != ''",
+            "source_language = ?",
+        ]
+        base_params: List[Any] = [source_language]
+        if clean_target is not None:
+            base_conditions.append("target_language = ?")
+            base_params.append(clean_target)
+        if text_mode:
+            base_conditions.append("text_mode = ?")
+            base_params.append(text_mode)
+
         raw_text = source_raw_text or kwargs.get("text") or ""
         if raw_text:
             normalized_raw = raw_text.strip()
-            conditions = ["deleted_at IS NULL", "synthesized_project_id IS NULL", "TRIM(source_raw_text) = ?", "source_language = ?"]
-            params: List[Any] = [normalized_raw, source_language]
-            if target_language:
-                conditions.append("target_language = ?")
-                params.append(target_language)
-            if text_mode:
-                conditions.append("text_mode = ?")
-                params.append(text_mode)
-            params.append(lookup_ttl_seconds)
+            conditions = list(base_conditions) + ["TRIM(source_raw_text) = ?"]
+            params: List[Any] = list(base_params) + [normalized_raw, lookup_ttl_seconds]
 
             sql = f"""
                 SELECT zid, slug, source_language, target_language, text_mode, source_raw_text, created_at, updated_at
                 FROM sessions
                 WHERE {' AND '.join(conditions)}
                   AND (julianday('now') - julianday(created_at)) * 86400 <= ?
-                ORDER BY created_at DESC LIMIT 1;
+                ORDER BY created_at DESC, zid DESC;
             """
             rows = self.db.query_readonly(sql, tuple(params), zid=zid)
-            if rows:
-                cached_zid = rows[0]["zid"]
-                return self.db.get_session_bundle(cached_zid, zid=zid)
+            exact_bundle = self._first_valid_cached_bundle(rows, zid=zid)
+            if exact_bundle is not None:
+                return exact_bundle
 
             # Strategy fallback for normalized or contextual
             if strategy in ("normalized", "contextual"):
-                cand_conditions = ["deleted_at IS NULL", "synthesized_project_id IS NULL", "source_language = ?"]
-                cand_params: List[Any] = [source_language]
-                if target_language:
-                    cand_conditions.append("target_language = ?")
-                    cand_params.append(target_language)
-                if text_mode:
-                    cand_conditions.append("text_mode = ?")
-                    cand_params.append(text_mode)
-                cand_params.append(lookup_ttl_seconds)
+                norm_query = normalize_sentence_for_lookup(raw_text)
+                if not norm_query:
+                    return None
+                cand_params: List[Any] = list(base_params) + [lookup_ttl_seconds]
                 cand_sql = f"""
                     SELECT zid, slug, source_language, target_language, text_mode, source_raw_text, created_at, updated_at
                     FROM sessions
-                    WHERE {' AND '.join(cand_conditions)}
+                    WHERE {' AND '.join(base_conditions)}
                       AND (julianday('now') - julianday(created_at)) * 86400 <= ?
-                    ORDER BY created_at DESC;
+                    ORDER BY created_at DESC, zid DESC;
                 """
                 cand_rows = self.db.query_readonly(cand_sql, tuple(cand_params), zid=zid)
-                norm_query = normalize_sentence_for_lookup(raw_text)
                 for cr in cand_rows:
                     cand_text = cr.get("source_raw_text") or ""
                     cand_norm = normalize_sentence_for_lookup(cand_text)
-                    if strategy == "normalized" and cand_norm == norm_query:
-                        return self.db.get_session_bundle(cr["zid"], zid=zid)
-                    elif strategy == "contextual":
-                        if norm_query == cand_norm or norm_query in cand_norm or cand_norm in norm_query:
-                            return self.db.get_session_bundle(cr["zid"], zid=zid)
+                    if not cand_norm:
+                        continue
+                    is_match = (
+                        cand_norm == norm_query
+                        if strategy == "normalized"
+                        else (norm_query == cand_norm or norm_query in cand_norm or cand_norm in norm_query)
+                    )
+                    if is_match:
+                        bundle = self._load_valid_cached_bundle(cr["zid"], zid=zid)
+                        if bundle is not None:
+                            return bundle
             return None
 
-        slug_conditions = ["deleted_at IS NULL", "synthesized_project_id IS NULL", "slug = ?", "source_language = ?"]
-        slug_params: List[Any] = [slug, source_language]
-        if target_language:
-            slug_conditions.append("target_language = ?")
-            slug_params.append(target_language)
-        if text_mode:
-            slug_conditions.append("text_mode = ?")
-            slug_params.append(text_mode)
-        slug_params.append(lookup_ttl_seconds)
+        slug_conditions = list(base_conditions) + ["slug = ?"]
+        slug_params: List[Any] = list(base_params) + [slug, lookup_ttl_seconds]
         sql = f"""
             SELECT zid, slug, source_language, target_language, text_mode, source_raw_text, created_at, updated_at
             FROM sessions
             WHERE {' AND '.join(slug_conditions)}
               AND (julianday('now') - julianday(created_at)) * 86400 <= ?
-            ORDER BY created_at DESC LIMIT 1;
+            ORDER BY created_at DESC, zid DESC;
         """
         rows = self.db.query_readonly(sql, tuple(slug_params), zid=zid)
-        if rows:
-            cached_zid = rows[0]["zid"]
-            return self.db.get_session_bundle(cached_zid, zid=zid)
-        return None
+        return self._first_valid_cached_bundle(rows, zid=zid)
 
     def find_sentence_by_strategy(
         self,
@@ -6391,15 +6412,38 @@ class SqliteStorageAdapter(StorageAdapter):
                 )
             return cursor.rowcount > 0
 
+    def _default_role_fields_from_mapping(self) -> Dict[str, str]:
+        mapping_path = (self.resolved_paths or {}).get("anki_mapping_file")
+        if not mapping_path:
+            return {}
+        try:
+            mapping = load_anki_mapping(mapping_path)
+        except Exception as exc:
+            logger.debug(
+                f"Could not load anki_mapping_file '{mapping_path}' for batch_update_words role mapping: {exc}"
+            )
+            return {}
+        if not mapping or "desk_columns" not in mapping:
+            return {}
+        return {
+            str(role).strip(): str(field).strip()
+            for field, role in mapping["desk_columns"].items()
+            if field and role
+        }
+
     def batch_update_words(
         self,
         session_zid: str,
         updates_list: List[Dict[str, Any]],
         zid: Optional[str] = None,
+        role_fields: Optional[Dict[str, str]] = None,
     ) -> int:
         """
         Batch update word fields across multiple rows in a single atomic SQL transaction.
         """
+        eff_roles = role_fields if role_fields is not None else self._default_role_fields_from_mapping()
+        if eff_roles and updates_list:
+            updates_list = [_canonicalize_batch_update_item(item, eff_roles) for item in updates_list]
         return self.db.batch_update_words(session_zid, updates_list, zid=zid)
 
     def enrich_session_intellifiller(
@@ -7511,9 +7555,7 @@ def synthesize_project_materials(
             restored = adapter.restore_session(s_zid, include_overview_selections=True)
             sess_headers = list(restored.get("headers") or [])
             if sess_headers:
-                added_cols = _extend_synthesis_headers(headers, sess_headers, all_data_rows)
-                if added_cols and not headers:
-                    headers.extend(sess_headers)
+                _extend_synthesis_headers(headers, sess_headers, all_data_rows)
 
             sess_rows = restored.get("data_rows", [])
             sess_sents = restored.get("sentences", [])
@@ -8376,8 +8418,8 @@ def _get_shared_cooldown_file_path(config=None, resolved_paths=None) -> Path:
     results_dir = resolve_results_dir(resolved_paths, config) if 'resolve_results_dir' in globals() else Path('results').resolve()
     try:
         results_dir.mkdir(parents=True, exist_ok=True)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug(f"Could not ensure cooldown directory '{results_dir}': {exc}")
     return results_dir / _COOLDOWN_FILE_NAME
 
 def _load_shared_cooldowns(config=None, resolved_paths=None) -> Dict[str, float]:
@@ -8389,8 +8431,8 @@ def _load_shared_cooldowns(config=None, resolved_paths=None) -> Dict[str, float]
             data = json.load(f)
             if isinstance(data, dict):
                 return {str(k).strip().lower(): float(v) for k, v in data.items()}
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug(f"Failed loading shared provider cooldowns from '{p}': {exc}")
     return {}
 
 def _save_shared_cooldowns(cooldowns: Dict[str, float], config=None, resolved_paths=None) -> None:
@@ -8400,8 +8442,8 @@ def _save_shared_cooldowns(cooldowns: Dict[str, float], config=None, resolved_pa
         with open(temp_p, 'w', encoding='utf-8') as f:
             json.dump(cooldowns, f)
         temp_p.replace(p)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning(f"Failed saving shared provider cooldowns to '{p}': {exc}")
 
 def record_provider_cooldown(provider: str, duration: Optional[float] = None, config = None, resolved_paths = None, task_type: Optional[str] = None) -> None:
     """Record that a translation provider is in cooldown until time.time() + duration, synced across processes."""
@@ -8460,8 +8502,8 @@ def is_provider_cooled_down(provider: str, config=None, resolved_paths=None, tas
                         if sexp > now:
                             _provider_cooldowns[sk] = sexp
                     exp = _provider_cooldowns.get(k)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(f"Failed reading shared provider cooldowns for '{k}': {exc}")
             return exp
 
         if scoped_key:
@@ -8520,8 +8562,8 @@ def get_provider_cooldown_remaining(provider: str, config=None, resolved_paths=N
                         if sexp > now:
                             _provider_cooldowns[sk] = sexp
                     exp = _provider_cooldowns.get(k)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(f"Failed reading shared provider cooldown remaining for '{k}': {exc}")
             return exp
 
         if scoped_key:
@@ -9326,7 +9368,7 @@ def translate_lemmas_fast_path(lemmas, source, target, config, resolved_paths, p
                     translations[lemma] = ProvenanceString(val, provenance=single_p or eff_prov)
                 else:
                     translations[lemma] = val
-            return ProvenanceDict(translations, provenance=eff_prov)
+            return ProvenanceDict(translations, provenance=eff_prov, error=(tier3_errors[-1] if tier3_errors else None))
         else:
             logger.debug(f"Fast-path semicolon alignment failed ({n} lemmas), trying numbered prefix.")
     except Exception as e:
@@ -9353,7 +9395,7 @@ def translate_lemmas_fast_path(lemmas, source, target, config, resolved_paths, p
                         translations[lemma] = ProvenanceString(val, provenance=single_p or eff_prov)
                     else:
                         translations[lemma] = val
-                return ProvenanceDict(translations, provenance=eff_prov)
+                return ProvenanceDict(translations, provenance=eff_prov, error=(tier3_errors[-1] if tier3_errors else None))
             else:
                 logger.debug(f"Fast-path numbered tier produced echo response ({n} lemmas), trying newline join.")
         else:
@@ -9382,7 +9424,7 @@ def translate_lemmas_fast_path(lemmas, source, target, config, resolved_paths, p
                         translations[lemma] = ProvenanceString(val, provenance=single_p or eff_prov)
                     else:
                         translations[lemma] = val
-                return ProvenanceDict(translations, provenance=eff_prov)
+                return ProvenanceDict(translations, provenance=eff_prov, error=(tier3_errors[-1] if tier3_errors else None))
             else:
                 logger.debug(f"Fast-path newline tier produced echo response ({n} lemmas), falling back to concurrent individual calls.")
         else:
@@ -10635,9 +10677,15 @@ def _run_headless_intellifiller_impl(tsv_path, prompt_name, config, resolved_pat
                 logger.warning(f"Skipping --target-field resolution for headless IntelliFiller CLI: {map_err}")
 
             timeout = config.getint(SEC_TIMEOUTS, 'intellifiller_timeout', fallback=120)
-            logger.info(f"Running headless IntelliFiller command: {' '.join(_redact_cli_secret_args(cmd))}")
+            redacted_cmd = _redact_cli_secret_args(cmd)
+            logger.info(f"Running headless IntelliFiller command: {' '.join(redacted_cmd)}")
 
-            res = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', timeout=timeout)
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                raise subprocess.TimeoutExpired(
+                    redacted_cmd, exc.timeout, output=exc.output, stderr=exc.stderr
+                ) from None
             if res.returncode == 0:
                 if temp_tsv_path.exists():
                     comments, headers, data_rows = load_tsv_rows(temp_tsv_path)
@@ -15888,6 +15936,13 @@ def _validated_lookup_sentence_match(
     return {0: matched_dest, "FULL_TEXT": matched_dest}, prov
 
 
+def _parse_row_nonneg_int(row_obj: List[Any], col_idx: int, default: int) -> int:
+    if col_idx < 0 or len(row_obj) <= col_idx:
+        return default
+    raw = str(row_obj[col_idx]).strip()
+    return int(raw) if raw.isascii() and raw.isdigit() else default
+
+
 def run_lookup_flow(
     text, language, target_lang, fmt, config, resolved_paths, goldendict, zid,
     text_mode='single', wordfill_cfg=None, sentence_match_strategy=None,
@@ -15951,7 +16006,7 @@ def run_lookup_flow(
 
     cached = False
     with storage_adapter.file_lock(working_tsv_path):
-        if ttl_seconds > 0 and effective_strategy != "none":
+        if ttl_seconds > 0 and effective_strategy != "none" and str(target_lang or "").strip():
             cached_res = storage_adapter.get_cached_session(
                 slug, language, ttl_seconds,
                 results_dir=results_dir,
@@ -15998,10 +16053,8 @@ def run_lookup_flow(
 
     def _lookup_row_coord(r_idx: int, lemma_str: str) -> Tuple[int, int, str]:
         row_obj = data_rows[r_idx]
-        raw_s = str(row_obj[col_index]).strip() if (col_index != -1 and len(row_obj) > col_index) else ""
-        raw_t = str(row_obj[col_token_order]).strip() if (col_token_order != -1 and len(row_obj) > col_token_order) else ""
-        s_val = int(raw_s) if (raw_s.isascii() and raw_s.isdigit()) else 1
-        t_val = int(raw_t) if (raw_t.isascii() and raw_t.isdigit()) else r_idx
+        s_val = _parse_row_nonneg_int(row_obj, col_index, 1)
+        t_val = _parse_row_nonneg_int(row_obj, col_token_order, r_idx)
         return (s_val, t_val, lemma_str.strip().lower())
 
     # --- Word-fill early pre-fill step ---
@@ -16111,6 +16164,7 @@ def run_lookup_flow(
                             row_provenances[coord_key] = eff_row_prov
                             row_provenances[r_idx] = eff_row_prov
 
+    already_persisted_sqlite = False
     if run_intellifiller:
         if is_sqlite:
             storage_adapter.save_session(
@@ -16136,6 +16190,7 @@ def run_lookup_flow(
                 zid=zid,
             )
             comments, headers, data_rows = storage_adapter.load_tsv_rows(working_tsv_path)
+            already_persisted_sqlite = True
         else:
             with storage_adapter.file_lock(working_tsv_path):
                 storage_adapter.save_tsv_rows_safely(working_tsv_path, comments, headers, data_rows)
@@ -16166,25 +16221,26 @@ def run_lookup_flow(
                         row[col_idx] = ""
 
     # Persist session to active storage backend (fail-fast: never return a non-existent session ZID)
-    try:
-        storage_adapter.save_session(
-            session_zid=zid,
-            slug=slug,
-            source_language=language,
-            target_language=target_lang,
-            text_mode=text_mode,
-            source_raw_text=text,
-            comments=comments,
-            headers=headers,
-            data_rows=data_rows,
-            working_tsv_path=working_tsv_path,
-            zid=zid,
-            row_provenances=row_provenances,
-            text_provenance=sent_prov,
-        )
-    except Exception as save_err:
-        logger.error(f"Failed persisting lookup session '{zid}' to storage adapter: {save_err}")
-        raise
+    if not already_persisted_sqlite:
+        try:
+            storage_adapter.save_session(
+                session_zid=zid,
+                slug=slug,
+                source_language=language,
+                target_language=target_lang,
+                text_mode=text_mode,
+                source_raw_text=text,
+                comments=comments,
+                headers=headers,
+                data_rows=data_rows,
+                working_tsv_path=working_tsv_path,
+                zid=zid,
+                row_provenances=row_provenances,
+                text_provenance=sent_prov,
+            )
+        except Exception as save_err:
+            logger.error(f"Failed persisting lookup session '{zid}' to storage adapter: {save_err}")
+            raise
 
     return LookupResultTuple(comments, headers, data_rows, sentence_translation, working_tsv_path, text_provenance=sent_prov)
 
@@ -19692,7 +19748,8 @@ def _plan_cli_wordfill_matches(data_rows, headers, role_fields, col_lemma, col_w
 
 
 def _record_cli_wordfill_provenance(row, row_idx, key, committed_prov, col_token_order,
-                                    row_provenances, occurrence_provenances, is_sqlite):
+                                    row_provenances, occurrence_provenances, is_sqlite,
+                                    token_aliases_safe=None):
     if not committed_prov:
         return
     if is_sqlite and key is not None:
@@ -19700,11 +19757,14 @@ def _record_cli_wordfill_provenance(row, row_idx, key, committed_prov, col_token
         return
     t_ord = progressive.current_value(row, col_token_order) or str(row_idx)
     row_provenances[row_idx] = committed_prov
-    row_provenances[t_ord] = committed_prov
+    row_provenances[str(row_idx)] = committed_prov
+    if progressive._token_alias_allowed(t_ord, row_idx, row_provenances, token_aliases_safe):
+        row_provenances[t_ord] = committed_prov
 
 
 def _apply_cli_wordfill_entries(data_rows, headers, matched_entries, col_token_order,
                                 row_provenances, occurrence_provenances, occurrence_keys, is_sqlite):
+    token_aliases_safe = None if is_sqlite else progressive._row_token_aliases_safe(data_rows, col_token_order)
     for row_idx, patch, committed_prov, key in matched_entries:
         row = data_rows[row_idx]
         for _, col_idx, val in patch:
@@ -19712,6 +19772,7 @@ def _apply_cli_wordfill_entries(data_rows, headers, matched_entries, col_token_o
         _record_cli_wordfill_provenance(
             row, row_idx, key, committed_prov, col_token_order,
             row_provenances, occurrence_provenances, is_sqlite,
+            token_aliases_safe=token_aliases_safe,
         )
     if is_sqlite:
         _sync_cli_row_provenances(row_provenances, occurrence_keys, occurrence_provenances)
@@ -20668,6 +20729,67 @@ def _cross_pollination_id_updates(
     return updates_list
 
 
+_BATCH_UPDATE_ROLE_TO_CANONICAL_COL: Dict[str, str] = {
+    "quotation": "quotation",
+    "lemma": "lemma",
+    "inflected": "inflected_form",
+    "word_translation": "word_destination",
+    "word_destination_inflected": "word_destination_inflected",
+    "morphology": "morphology",
+    "ipa": "ipa",
+    "pos": "pos",
+    "gender": "gender",
+    "selected": "selected",
+    "deck": "deck",
+    "oxford": "classification_oxford",
+    "goethe": "classification_goethe",
+}
+
+
+def _build_role_header_to_canonical_map(
+    role_fields: Optional[Dict[str, str]],
+) -> Dict[str, str]:
+    if not isinstance(role_fields, dict):
+        return {}
+    header_map: Dict[str, str] = {}
+    for role, header_name in role_fields.items():
+        canonical = _BATCH_UPDATE_ROLE_TO_CANONICAL_COL.get(str(role).strip().lower())
+        if canonical and header_name:
+            header_map[str(header_name).strip().lower()] = canonical
+    return header_map
+
+
+def _canonicalize_batch_update_fields(
+    fields_dict: Dict[str, Any],
+    role_fields: Optional[Dict[str, str]],
+) -> Dict[str, Any]:
+    if not fields_dict or not role_fields:
+        return dict(fields_dict or {})
+    header_map = _build_role_header_to_canonical_map(role_fields)
+    if not header_map:
+        return dict(fields_dict)
+    out: Dict[str, Any] = {}
+    for key, value in fields_dict.items():
+        canonical = header_map.get(str(key).strip().lower())
+        out[canonical or key] = value
+    return out
+
+
+def _canonicalize_batch_update_item(
+    item: Dict[str, Any],
+    role_fields: Optional[Dict[str, str]],
+) -> Dict[str, Any]:
+    if not isinstance(item, dict) or not role_fields:
+        return item
+    if isinstance(item.get("updates"), dict):
+        return {**item, "updates": _canonicalize_batch_update_fields(item["updates"], role_fields)}
+    if "field" in item and "value" in item:
+        mapped = _canonicalize_batch_update_fields({item["field"]: item["value"]}, role_fields)
+        new_field, new_val = next(iter(mapped.items()))
+        return {**item, "field": new_field, "value": new_val}
+    return item
+
+
 def _persist_sqlite_cross_pollination(
     storage_adapter,
     db,
@@ -20680,13 +20802,17 @@ def _persist_sqlite_cross_pollination(
 ) -> None:
     if not row_field_updates or not storage_adapter:
         return
+    canonical_row_updates = {
+        row_idx: _canonicalize_batch_update_fields(fields, role_fields)
+        for row_idx, fields in row_field_updates.items()
+    }
     col_sent = _resolve_header_index(headers, role_fields or {}, ("sentence_index",), ("SentenceSourceIndex",))
     col_tok = _resolve_header_index(headers, {}, (), ("TokenOrder", "token_order"))
     if col_sent != -1 and col_tok != -1:
-        updates_list = _cross_pollination_coord_updates(row_field_updates, data_rows, col_sent, col_tok, col_lemma)
+        updates_list = _cross_pollination_coord_updates(canonical_row_updates, data_rows, col_sent, col_tok, col_lemma)
     else:
         updates_list = _cross_pollination_id_updates(
-            row_field_updates, data_rows, col_lemma, db.get_words_by_session(my_zid)
+            canonical_row_updates, data_rows, col_lemma, db.get_words_by_session(my_zid)
         )
     if updates_list:
         storage_adapter.batch_update_words(session_zid=my_zid, updates_list=updates_list, zid=my_zid)
@@ -21695,13 +21821,7 @@ def core_edit_save(
                         ):
                             raise StructuredError(ErrorCode.NOT_FOUND, "Selection occurrence not found")
                     else:
-                        gender_role_col = ""
-                        if mapping and "desk_columns" in mapping:
-                            gender_role_col = next(
-                                (k for k, v in mapping["desk_columns"].items() if v == "gender"),
-                                "",
-                            ).strip().lower()
-                        if col_name.strip().lower() in ({"gender", "wordsourcegender", gender_role_col} - {""}):
+                        if _is_gender_edit_column(col_name, mapping):
                             val = _grammar_normalize_gender_code(val)
                         if not save_inline_word(
                             storage_adapter, session_zid, sentence_idx, token_order,
@@ -21856,6 +21976,8 @@ def core_edit_save(
                     raise StructuredError(ErrorCode.DESK_FAILED, f"Row index {row_id} is out of bounds (total rows: {len(data_rows)})")
 
             if data_rows[target_row_idx] is not None:
+                if _is_gender_edit_column(col_name, mapping):
+                    val = _grammar_normalize_gender_code(val) or ""
                 while len(data_rows[target_row_idx]) <= col_idx:
                     data_rows[target_row_idx].append("")
                 data_rows[target_row_idx][col_idx] = val
@@ -21885,6 +22007,16 @@ def core_edit_save(
     if tsv_shared_selection is not None:
         result["shared_selection"] = tsv_shared_selection
     return result
+
+
+def _is_gender_edit_column(col_name: str, mapping: Any) -> bool:
+    gender_role_col = ""
+    if mapping and "desk_columns" in mapping:
+        gender_role_col = next(
+            (k for k, v in mapping["desk_columns"].items() if v == "gender"),
+            "",
+        ).strip().lower()
+    return str(col_name or "").strip().lower() in ({"gender", "wordsourcegender", gender_role_col} - {""})
 
 
 def cmd_edit_save(args):
@@ -23012,6 +23144,163 @@ def _parse_tsv_token_order(raw_val: str, row_idx: int) -> int:
     )
 
 
+_TSV_BUNDLE_KNOWN_COLS: FrozenSet[str] = frozenset({
+    "tokenorder", "token_order",
+    "quotation", "wordsource", "wordsourceinflectedform",
+    "worddestination", "worddestinationinflectedform",
+    "wordsourcemorphologyai", "wordsourceipa", "deskselected", "leitnerbox",
+    "leitnerdue", "deck", "classificationoxford", "classificationgoethe",
+    "sentencesourceindex", "sentencesource", "sentencedestination",
+    "sentencedestination2", "sentencesourceipa", "sentencesourceaudio",
+    "sentencesourcecontextleft", "sentencesourcecontextright",
+    "sentencedestinationcontextleft", "sentencedestinationcontextright",
+    "sentencedestination2contextleft", "sentencedestination2contextright",
+    "sentencesourcewordlist", "sentencesourcecloze",
+    "wordsource2", "wordsourceinflectedform2",
+    "wordsourcepos", "pos", "wordsourcegender", "gender",
+    "textsource", "textdestination", "textsourceurl", "source", "sourceurl",
+    "separatoraudio", "note", "note id", "togglealwaysemptyfield",
+})
+
+
+def _tsv_bundle_column_spec(role_fields: Dict[str, str]) -> Dict[str, str]:
+    return {
+        "sent_idx": role_fields.get("sentence_index", "SentenceSourceIndex"),
+        "sent_src": role_fields.get("sentence_source") or role_fields.get("sentence") or "SentenceSource",
+        "sent_dst": role_fields.get("sentence_destination", "SentenceDestination"),
+        "sent_dst2": role_fields.get("sentence_destination2", "SentenceDestination2"),
+        "lemma": role_fields.get("lemma", "WordSource"),
+        "inflected": role_fields.get("inflected", "WordSourceInflectedForm"),
+        "morph": role_fields.get("morphology", "WordSourceMorphologyAI"),
+        "ipa": role_fields.get("ipa", "WordSourceIPA"),
+        "w_dest": role_fields.get("word_translation", "WordDestination"),
+        "selected": role_fields.get("selected", "DeskSelected"),
+        "pos": role_fields.get("pos", "WordSourcePOS"),
+        "gender": role_fields.get("gender", "WordSourceGender"),
+        "deck": role_fields.get("deck", "Deck"),
+        "quot": role_fields.get("quotation", "Quotation"),
+    }
+
+
+def _tsv_bundle_known_cols(role_fields: Dict[str, str]) -> FrozenSet[str]:
+    return _TSV_BUNDLE_KNOWN_COLS | {str(v).strip().lower() for v in role_fields.values() if v}
+
+
+def _tsv_row_col_val(row: List[str], headers_lower: Dict[str, int], *col_names: str) -> str:
+    for col_name in col_names:
+        if not col_name:
+            continue
+        idx = headers_lower.get(col_name.lower())
+        if idx is not None and idx < len(row) and row[idx] != "":
+            return row[idx]
+    return ""
+
+
+def _nonempty_or_none(val: str) -> Optional[str]:
+    return val if val else None
+
+
+def _parse_tsv_int_or_default(raw: str, default: int) -> int:
+    clean = raw.strip()
+    return int(clean) if clean.isascii() and clean.isdigit() else default
+
+
+def _resolve_tsv_sentence_index(raw_s_val: str, sent_src_text: str, raw_map: Dict[Any, int]) -> int:
+    key = raw_s_val or sent_src_text
+    if not key:
+        return 1
+    if key not in raw_map:
+        raw_map[key] = len(raw_map) + 1
+    return raw_map[key]
+
+
+def _build_tsv_sentence_record(
+    row: List[str],
+    headers_lower: Dict[str, int],
+    col_spec: Dict[str, str],
+    file_zid: str,
+    norm_s_idx: int,
+    sent_src_text: str,
+) -> Dict[str, Any]:
+    return {
+        "session_zid": file_zid,
+        "sentence_index": norm_s_idx,
+        "sentence_source": sent_src_text,
+        "sentence_destination": _clean_tsv_translation_cell(
+            _tsv_row_col_val(row, headers_lower, col_spec["sent_dst"], "sentencedestination")
+        ),
+        "sentence_destination2": _clean_tsv_translation_cell(
+            _tsv_row_col_val(row, headers_lower, col_spec["sent_dst2"], "sentencedestination2")
+        ),
+        "sentence_source_ipa": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, "sentencesourceipa")),
+        "sentence_source_audio": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, "sentencesourceaudio")),
+    }
+
+
+def _tsv_word_core_fields(
+    row: List[str],
+    row_idx: int,
+    headers_lower: Dict[str, int],
+    col_spec: Dict[str, str],
+    strict_lemma: bool,
+) -> Dict[str, Any]:
+    token_order = _parse_tsv_token_order(_tsv_row_col_val(row, headers_lower, "tokenorder", "token_order"), row_idx)
+    quotation = _tsv_row_col_val(
+        row, headers_lower, col_spec["quot"], "quotation",
+        col_spec["inflected"], "wordsourceinflectedform", col_spec["lemma"], "wordsource",
+    )
+    raw_lemma = _tsv_row_col_val(row, headers_lower, col_spec["lemma"], "wordsource") or quotation
+    lemma = require_import_lemma(raw_lemma, row_idx + 1) if strict_lemma else raw_lemma
+    return {
+        "token_order": token_order,
+        "quotation": quotation,
+        "inflected_form": _nonempty_or_none(
+            _tsv_row_col_val(row, headers_lower, col_spec["inflected"], "wordsourceinflectedform")
+        ),
+        "lemma": lemma,
+        "pos": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, col_spec["pos"], "wordsourcepos", "pos")),
+        "gender": _grammar_normalize_gender_code(
+            _nonempty_or_none(_tsv_row_col_val(row, headers_lower, col_spec["gender"], "wordsourcegender", "gender"))
+        ),
+        "morphology": _nonempty_or_none(
+            _tsv_row_col_val(row, headers_lower, col_spec["morph"], "wordsourcemorphologyai")
+        ),
+        "ipa": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, col_spec["ipa"], "wordsourceipa")),
+    }
+
+
+def _tsv_word_study_fields(
+    row: List[str],
+    headers_lower: Dict[str, int],
+    col_spec: Dict[str, str],
+) -> Dict[str, Any]:
+    sel_raw = _tsv_row_col_val(row, headers_lower, col_spec["selected"], "deskselected")
+    return {
+        "word_destination": _clean_tsv_translation_cell(
+            _tsv_row_col_val(row, headers_lower, col_spec["w_dest"], "worddestination")
+        ),
+        "word_destination_inflected": _clean_tsv_translation_cell(
+            _tsv_row_col_val(row, headers_lower, "worddestinationinflectedform")
+        ),
+        "selected": 1 if str(sel_raw).strip() in ("1", "true", "True") else 0,
+        "leitner_box": _parse_tsv_int_or_default(_tsv_row_col_val(row, headers_lower, "leitnerbox"), 1),
+        "leitner_due": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, "leitnerdue")),
+        "deck": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, col_spec["deck"], "deck")),
+        "classification_oxford": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, "classificationoxford")),
+        "classification_goethe": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, "classificationgoethe")),
+    }
+
+
+def _extract_tsv_row_extra_fields(
+    headers: List[str], row: List[str], known_cols: FrozenSet[str]
+) -> Optional[Dict[str, Any]]:
+    extra: Dict[str, Any] = {}
+    for h_idx, h_name in enumerate(headers):
+        if h_name.lower() not in known_cols and h_idx < len(row) and row[h_idx]:
+            extra[h_name] = row[h_idx]
+    return extra or None
+
+
 def _extract_tsv_rows_bundle_parts(
     headers: List[str],
     data_rows: List[List[str]],
@@ -23022,129 +23311,27 @@ def _extract_tsv_rows_bundle_parts(
 ) -> Tuple[Dict[int, Dict[str, Any]], List[Dict[str, Any]]]:
     headers_lower = {h.lower(): idx for idx, h in enumerate(headers)}
     role_fields = _resolve_tsv_role_fields(headers, resolved_paths)
-
-    def get_col_val(r: List[str], *col_names: str, default: str = "") -> str:
-        for col_name in col_names:
-            if not col_name:
-                continue
-            idx = headers_lower.get(col_name.lower())
-            if idx is not None and idx < len(r) and r[idx] != "":
-                return r[idx]
-        return default
-
-    sent_idx_col = role_fields.get("sentence_index", "SentenceSourceIndex")
-    sent_src_col = role_fields.get("sentence_source") or role_fields.get("sentence") or "SentenceSource"
-    sent_dst_col = role_fields.get("sentence_destination", "SentenceDestination")
-    sent_dst2_col = role_fields.get("sentence_destination2", "SentenceDestination2")
-    lemma_col = role_fields.get("lemma", "WordSource")
-    inflected_col = role_fields.get("inflected", "WordSourceInflectedForm")
-    morph_col = role_fields.get("morphology", "WordSourceMorphologyAI")
-    ipa_col = role_fields.get("ipa", "WordSourceIPA")
-    w_dest_col = role_fields.get("word_translation", "WordDestination")
-    selected_col = role_fields.get("selected", "DeskSelected")
-    pos_col = role_fields.get("pos", "WordSourcePOS")
-    gender_col = role_fields.get("gender", "WordSourceGender")
-    deck_col = role_fields.get("deck", "Deck")
-    quot_col = role_fields.get("quotation", "Quotation")
-
-    known_cols = {
-        "tokenorder", "token_order",
-        "quotation", "wordsource", "wordsourceinflectedform",
-        "worddestination", "worddestinationinflectedform",
-        "wordsourcemorphologyai", "wordsourceipa", "deskselected", "leitnerbox",
-        "leitnerdue", "deck", "classificationoxford", "classificationgoethe",
-        "sentencesourceindex", "sentencesource", "sentencedestination",
-        "sentencedestination2", "sentencesourceipa", "sentencesourceaudio",
-        "sentencesourcecontextleft", "sentencesourcecontextright",
-        "sentencedestinationcontextleft", "sentencedestinationcontextright",
-        "sentencedestination2contextleft", "sentencedestination2contextright",
-        "sentencesourcewordlist", "sentencesourcecloze",
-        "wordsource2", "wordsourceinflectedform2",
-        "wordsourcepos", "pos", "wordsourcegender", "gender",
-        "textsource", "textdestination", "textsourceurl", "source", "sourceurl",
-        "separatoraudio", "note", "note id", "togglealwaysemptyfield",
-    }
-    known_cols.update(str(v).strip().lower() for v in role_fields.values() if v)
+    col_spec = _tsv_bundle_column_spec(role_fields)
+    known_cols = _tsv_bundle_known_cols(role_fields)
 
     raw_sentence_index_map: Dict[Any, int] = {}
-    seq_counter = 1
     sent_map: Dict[int, Dict[str, Any]] = {}
     word_list: List[Dict[str, Any]] = []
 
     for row_idx, row in enumerate(data_rows):
-        raw_s_val = get_col_val(row, sent_idx_col, "sentencesourceindex")
-        sent_src_text = get_col_val(row, sent_src_col, "sentencesource")
-        if raw_s_val:
-            if raw_s_val not in raw_sentence_index_map:
-                raw_sentence_index_map[raw_s_val] = seq_counter
-                seq_counter += 1
-            norm_s_idx = raw_sentence_index_map[raw_s_val]
-        elif sent_src_text:
-            if sent_src_text not in raw_sentence_index_map:
-                raw_sentence_index_map[sent_src_text] = seq_counter
-                seq_counter += 1
-            norm_s_idx = raw_sentence_index_map[sent_src_text]
-        else:
-            norm_s_idx = 1
-
+        raw_s_val = _tsv_row_col_val(row, headers_lower, col_spec["sent_idx"], "sentencesourceindex")
+        sent_src_text = _tsv_row_col_val(row, headers_lower, col_spec["sent_src"], "sentencesource")
+        norm_s_idx = _resolve_tsv_sentence_index(raw_s_val, sent_src_text, raw_sentence_index_map)
         if norm_s_idx not in sent_map:
-            sent_map[norm_s_idx] = {
-                "session_zid": file_zid,
-                "sentence_index": norm_s_idx,
-                "sentence_source": sent_src_text,
-                "sentence_destination": _clean_tsv_translation_cell(get_col_val(row, sent_dst_col, "sentencedestination")),
-                "sentence_destination2": _clean_tsv_translation_cell(get_col_val(row, sent_dst2_col, "sentencedestination2")),
-                "sentence_source_ipa": get_col_val(row, "sentencesourceipa") or None,
-                "sentence_source_audio": get_col_val(row, "sentencesourceaudio") or None,
-            }
-
-        token_order = _parse_tsv_token_order(get_col_val(row, "tokenorder", "token_order"), row_idx)
-        quotation = get_col_val(row, quot_col, "quotation", inflected_col, "wordsourceinflectedform", lemma_col, "wordsource")
-        raw_lemma = get_col_val(row, lemma_col, "wordsource") or quotation
-        lemma = require_import_lemma(raw_lemma, row_idx + 1) if strict_lemma else raw_lemma
-        inflected = get_col_val(row, inflected_col, "wordsourceinflectedform")
-        morph = get_col_val(row, morph_col, "wordsourcemorphologyai")
-        ipa = get_col_val(row, ipa_col, "wordsourceipa")
-        w_dest = _clean_tsv_translation_cell(get_col_val(row, w_dest_col, "worddestination"))
-        w_dest_inf = _clean_tsv_translation_cell(get_col_val(row, "worddestinationinflectedform"))
-        sel_raw = get_col_val(row, selected_col, "deskselected")
-        selected = 1 if str(sel_raw).strip() in ("1", "true", "True") else 0
-        box_raw = get_col_val(row, "leitnerbox").strip()
-        box = int(box_raw) if (box_raw.isascii() and box_raw.isdigit()) else 1
-        due = get_col_val(row, "leitnerdue") or None
-        deck = get_col_val(row, deck_col, "deck") or None
-        oxford = get_col_val(row, "classificationoxford") or None
-        goethe = get_col_val(row, "classificationgoethe") or None
-        pos_val = get_col_val(row, pos_col, "wordsourcepos", "pos") or None
-        gender_val = _grammar_normalize_gender_code(get_col_val(row, gender_col, "wordsourcegender", "gender") or None)
-
-        extra: Dict[str, Any] = {}
-        for h_idx, h_name in enumerate(headers):
-            if h_name.lower() not in known_cols and h_idx < len(row):
-                val = row[h_idx]
-                if val:
-                    extra[h_name] = val
-
+            sent_map[norm_s_idx] = _build_tsv_sentence_record(
+                row, headers_lower, col_spec, file_zid, norm_s_idx, sent_src_text
+            )
         word_list.append({
             "session_zid": file_zid,
             "sentence_index": norm_s_idx,
-            "token_order": token_order,
-            "quotation": quotation,
-            "inflected_form": inflected or None,
-            "lemma": lemma,
-            "pos": pos_val,
-            "gender": gender_val,
-            "morphology": morph or None,
-            "ipa": ipa or None,
-            "word_destination": w_dest,
-            "word_destination_inflected": w_dest_inf,
-            "selected": selected,
-            "leitner_box": box,
-            "leitner_due": due,
-            "deck": deck,
-            "classification_oxford": oxford,
-            "classification_goethe": goethe,
-            "extra_fields": extra if extra else None,
+            **_tsv_word_core_fields(row, row_idx, headers_lower, col_spec, strict_lemma),
+            **_tsv_word_study_fields(row, headers_lower, col_spec),
+            "extra_fields": _extract_tsv_row_extra_fields(headers, row, known_cols),
         })
 
     return sent_map, word_list
@@ -23361,8 +23548,10 @@ def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid:
             if txt_candidates:
                 try:
                     source_raw_text = txt_candidates[0].read_text(encoding="utf-8", errors="replace")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning(
+                        f"Failed reading companion source text '{txt_candidates[0]}' during TSV migration: {exc}"
+                    )
 
             sent_map, word_list = _extract_tsv_rows_bundle_parts(
                 headers, data_rows, file_zid, resolved_paths, strict_lemma=False

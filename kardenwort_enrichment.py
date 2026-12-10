@@ -137,14 +137,25 @@ def _role_gender_cols(roles):
 
 
 def _role_identity_fields(roles):
-    base = {'TokenOrder', 'token_order', 'SentenceSourceIndex', 'sentence_index'}
+    base = {'tokenorder', 'sentencesourceindex', 'sentenceindex'}
     col = (roles or {}).get('sentence_index')
-    return base | {col} if col else base
+    return base | {_norm_col(col)} if col else base
+
+
+def _identity_text(value):
+    return '' if value is None else str(value)
+
+
+def _original_identity_map(original):
+    return {_norm_col(name): _identity_text(val) for name, val in (original or {}).items()}
 
 
 def _assert_unchanged_identity(result, original, roles):
-    for name in _role_identity_fields(roles):
-        if name in result and result[name] != str(original.get(name, '')):
+    identity_cols = _role_identity_fields(roles)
+    orig_by_norm = _original_identity_map(original)
+    for name, value in result.items():
+        norm = _norm_col(name)
+        if norm in identity_cols and _identity_text(value) != orig_by_norm.get(norm, ''):
             raise reword.InvalidRewordTarget('IntelliFiller changed occurrence identity')
 
 

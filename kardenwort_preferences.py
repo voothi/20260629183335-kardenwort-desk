@@ -54,7 +54,11 @@ def write_legacy_language(language, base_dir):
     path = Path(base_dir)/'config.ini'
     with WRITE_LOCK:
         lines = path.read_bytes().decode('utf-8').splitlines(keepends=True)
-        if not any(_patch_section_key(lines, section, _LANGUAGE_KEY_RE, language) for section in _LANGUAGE_SECTIONS):
+        patched = False
+        for section in _LANGUAGE_SECTIONS:
+            if _patch_section_key(lines, section, _LANGUAGE_KEY_RE, language):
+                patched = True
+        if not patched:
             return False
         replace_configuration(path, ''.join(lines).encode('utf-8'))
     return True

@@ -1441,9 +1441,9 @@ class KardenwortDB:
         self, limit: Optional[int] = None, offset: int = 0, zid: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         """
-        Retrieves all soft-deleted sessions.
+        Retrieves all soft-deleted user sessions (excluding internal synthesized project snapshots).
         """
-        sql = "SELECT * FROM sessions WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC"
+        sql = "SELECT * FROM sessions WHERE deleted_at IS NOT NULL AND synthesized_project_id IS NULL ORDER BY deleted_at DESC"
         params: List[Any] = []
         if limit is not None:
             sql += " LIMIT ? OFFSET ?"
@@ -1780,10 +1780,18 @@ class KardenwortDB:
         """
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
+            synth_zids = [
+                row[0]
+                for row in cursor.execute(
+                    f"SELECT zid FROM sessions WHERE synthesized_project_id IN ({subtree_sql});",
+                    (project_id,),
+                ).fetchall()
+            ]
             cursor.execute(
                 f"UPDATE sessions SET deleted_at = ? WHERE synthesized_project_id IN ({subtree_sql}) AND deleted_at IS NULL;",
                 (now_iso, project_id),
             )
+            self._cleanup_session_runtime_state(conn, synth_zids)
             cursor.execute(
                 f"UPDATE projects SET deleted_at = ? WHERE id IN ({subtree_sql}) AND deleted_at IS NULL;",
                 (now_iso, project_id),
@@ -1795,41 +1803,63 @@ class KardenwortDB:
     ) -> bool:
         """
         Restores a soft-deleted project and its descendants, and optionally restores parent chain.
+        Hard-deletes stale soft-deleted synthesized snapshots for restored projects so no
+        stranded snapshots remain in Trash.
         """
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
-            cursor.execute(
-                """
-                UPDATE projects SET deleted_at = NULL
-                WHERE id IN (
-                    WITH RECURSIVE project_subtree(id, depth) AS (
-                        SELECT id, 0 FROM projects WHERE id = ?
-                        UNION ALL
-                        SELECT p.id, ps.depth + 1 FROM projects p JOIN project_subtree ps ON p.parent_id = ps.id WHERE ps.depth < 100
-                    )
-                    SELECT id FROM project_subtree
-                ) AND deleted_at IS NOT NULL;
-                """,
-                (project_id,),
-            )
-            count = cursor.rowcount
-
-            if restore_parents:
-                cursor.execute(
+            restored_subtree = [
+                row[0]
+                for row in cursor.execute(
                     """
                     UPDATE projects SET deleted_at = NULL
                     WHERE id IN (
-                        WITH RECURSIVE project_ancestors(parent_id, depth) AS (
-                            SELECT parent_id, 0 FROM projects WHERE id = ?
+                        WITH RECURSIVE project_subtree(id, depth) AS (
+                            SELECT id, 0 FROM projects WHERE id = ?
                             UNION ALL
-                            SELECT p.parent_id, pa.depth + 1 FROM projects p JOIN project_ancestors pa ON p.id = pa.parent_id WHERE pa.depth < 100 AND p.parent_id IS NOT NULL
+                            SELECT p.id, ps.depth + 1 FROM projects p JOIN project_subtree ps ON p.parent_id = ps.id WHERE ps.depth < 100
                         )
-                        SELECT parent_id FROM project_ancestors WHERE parent_id IS NOT NULL
-                    ) AND deleted_at IS NOT NULL;
+                        SELECT id FROM project_subtree
+                    ) AND deleted_at IS NOT NULL
+                    RETURNING id;
                     """,
                     (project_id,),
-                )
-            return count > 0
+                ).fetchall()
+            ]
+            restored_ids = list(restored_subtree)
+
+            if restore_parents:
+                restored_ancestors = [
+                    row[0]
+                    for row in cursor.execute(
+                        """
+                        UPDATE projects SET deleted_at = NULL
+                        WHERE id IN (
+                            WITH RECURSIVE project_ancestors(parent_id, depth) AS (
+                                SELECT parent_id, 0 FROM projects WHERE id = ?
+                                UNION ALL
+                                SELECT p.parent_id, pa.depth + 1 FROM projects p JOIN project_ancestors pa ON p.id = pa.parent_id WHERE pa.depth < 100 AND p.parent_id IS NOT NULL
+                            )
+                            SELECT parent_id FROM project_ancestors WHERE parent_id IS NOT NULL
+                        ) AND deleted_at IS NOT NULL
+                        RETURNING id;
+                        """,
+                        (project_id,),
+                    ).fetchall()
+                ]
+                restored_ids.extend(restored_ancestors)
+
+            if restored_ids:
+                placeholders = ",".join(["?"] * len(restored_ids))
+                stale_zids = [
+                    row[0]
+                    for row in cursor.execute(
+                        f"DELETE FROM sessions WHERE synthesized_project_id IN ({placeholders}) AND deleted_at IS NOT NULL RETURNING zid;",
+                        restored_ids,
+                    ).fetchall()
+                ]
+                self._cleanup_session_runtime_state(conn, stale_zids)
+            return len(restored_subtree) > 0
 
     def delete_project(self, project_id: int, zid: Optional[str] = None) -> bool:
         """
@@ -1837,22 +1867,21 @@ class KardenwortDB:
         """
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
-            cursor.execute(
-                """
-                DELETE FROM sessions
-                WHERE synthesized_project_id IN (
-                    WITH RECURSIVE project_subtree(id, depth) AS (
-                        SELECT id, 0 FROM projects WHERE id = ?
-                        UNION ALL
-                        SELECT p.id, ps.depth + 1 FROM projects p JOIN project_subtree ps ON p.parent_id = ps.id WHERE ps.depth < 100
-                    )
-                    SELECT id FROM project_subtree
-                );
-                """,
-                (project_id,),
-            )
             cursor.execute("DELETE FROM projects WHERE id = ?;", (project_id,))
-            return cursor.rowcount > 0
+            deleted = cursor.rowcount > 0
+            synth_zids = [
+                row[0]
+                for row in cursor.execute(
+                    """
+                    DELETE FROM sessions
+                    WHERE synthesized_project_id IS NOT NULL
+                      AND synthesized_project_id NOT IN (SELECT id FROM projects)
+                    RETURNING zid;
+                    """
+                ).fetchall()
+            ]
+            self._cleanup_session_runtime_state(conn, synth_zids)
+            return deleted
 
     def get_deleted_projects(
         self, limit: Optional[int] = None, offset: int = 0, zid: Optional[str] = None
@@ -1875,7 +1904,8 @@ class KardenwortDB:
         self, older_than_days: Optional[float] = None, zid: Optional[str] = None
     ) -> int:
         """
-        Permanently hard-deletes soft-deleted projects and their synthesized snapshot sessions.
+        Permanently hard-deletes soft-deleted projects and their synthesized snapshot sessions
+        (including cascaded descendant projects and associated runtime state).
         """
         where_clause = "deleted_at IS NOT NULL"
         params: List[Any] = []
@@ -1885,16 +1915,21 @@ class KardenwortDB:
 
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
-            cursor.execute(
-                f"""
-                DELETE FROM sessions
-                WHERE synthesized_project_id IN (SELECT id FROM projects WHERE {where_clause})
-                   OR (synthesized_project_id IS NOT NULL AND synthesized_project_id NOT IN (SELECT id FROM projects));
-                """,
-                params,
-            )
             cursor.execute(f"DELETE FROM projects WHERE {where_clause};", params)
-            return cursor.rowcount
+            purged_count = cursor.rowcount
+            orphan_zids = [
+                row[0]
+                for row in cursor.execute(
+                    """
+                    DELETE FROM sessions
+                    WHERE synthesized_project_id IS NOT NULL
+                      AND synthesized_project_id NOT IN (SELECT id FROM projects)
+                    RETURNING zid;
+                    """
+                ).fetchall()
+            ]
+            self._cleanup_session_runtime_state(conn, orphan_zids)
+            return purged_count
 
     def get_project_path(
         self, project_id: int, include_deleted: bool = False, zid: Optional[str] = None
@@ -2352,6 +2387,36 @@ class KardenwortDB:
                 break
         return matched
 
+    def _collect_exact_lookup_rows(
+        self,
+        cursor,
+        base_sql: str,
+        params: List[Any],
+        sentence_text: str,
+        eff_limit: int,
+        page_size: int,
+        seen_keys: Optional[set] = None,
+    ) -> List[Dict[str, Any]]:
+        seen = seen_keys if seen_keys is not None else set()
+        matched: List[Dict[str, Any]] = []
+        offset = 0
+        exact_sql = (
+            base_sql
+            + " AND snt.sentence_source = ? ORDER BY s.created_at DESC, s.zid DESC LIMIT ? OFFSET ?;"
+        )
+        while len(matched) < eff_limit:
+            cursor.execute(exact_sql, list(params) + [sentence_text, page_size, offset])
+            batch = cursor.fetchall()
+            if not batch:
+                break
+            matched.extend(
+                self._collect_valid_lookup_rows(batch, eff_limit - len(matched), seen_keys=seen)
+            )
+            if len(batch) < page_size:
+                break
+            offset += len(batch)
+        return matched
+
     def find_sentence_by_strategy(
         self,
         sentence_text: str,
@@ -2415,12 +2480,11 @@ class KardenwortDB:
         exact_cap = max(eff_limit * 5, 50)
 
         if strat == "checksum":
-            chk_sql = base_sql + " AND snt.sentence_source = ? ORDER BY s.created_at DESC LIMIT ?;"
-            chk_params = list(params) + [sentence_text, exact_cap]
             with self.get_connection(read_only=True, zid=zid) as conn:
                 cursor = conn.cursor()
-                cursor.execute(chk_sql, chk_params)
-                results = self._collect_valid_lookup_rows(cursor, eff_limit)
+                results = self._collect_exact_lookup_rows(
+                    cursor, base_sql, params, sentence_text, eff_limit, exact_cap
+                )
 
             if results:
                 return results
@@ -2431,11 +2495,13 @@ class KardenwortDB:
         if strat == "normalized":
             seen: set = set()
             matched: List[Dict[str, Any]] = []
-            exact_sql = base_sql + " AND snt.sentence_source = ? ORDER BY s.created_at DESC LIMIT ?;"
             with self.get_connection(read_only=True, zid=zid) as conn:
                 cursor = conn.cursor()
-                cursor.execute(exact_sql, list(params) + [sentence_text, exact_cap])
-                matched.extend(self._collect_valid_lookup_rows(cursor, eff_limit, seen_keys=seen))
+                matched.extend(
+                    self._collect_exact_lookup_rows(
+                        cursor, base_sql, params, sentence_text, eff_limit, exact_cap, seen_keys=seen
+                    )
+                )
                 if len(matched) < eff_limit:
                     norm_sql = base_sql + " ORDER BY s.created_at DESC LIMIT ?;"
                     cursor.execute(norm_sql, list(params) + [scan_cap])
@@ -2455,6 +2521,8 @@ class KardenwortDB:
 
             def _ctx_match(rd: Dict[str, Any]) -> bool:
                 row_norm_lower = _normalize_sentence_text(rd.get("sentence_source", "")).lower()
+                if not row_norm_lower:
+                    return False
                 return norm_lower == row_norm_lower or norm_lower in row_norm_lower or row_norm_lower in norm_lower
 
             with self.get_connection(read_only=True, zid=zid) as conn:

@@ -60,9 +60,9 @@
     },
     "context_mode": {
       "type": "string",
-      "enum": ["single", "both"],
+      "enum": ["single", "multi", "both"],
       "default": "single",
-      "description": "Sentence context expansion direction: 'single' (one-directional) or 'both' (bidirectional)."
+      "description": "Text mode(s) where Anki sentence boundary context applies: 'single', 'multi', or 'both'."
     }
   },
   "required": [

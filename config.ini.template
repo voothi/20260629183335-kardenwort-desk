@@ -725,7 +725,7 @@ intellifiller_server_url = http://127.0.0.1:8083
 [storage]
 ; [CANONICAL] backend = sqlite is the canonical storage backend.
 ; Supported alternative: backend = tsv (flat-file storage adapter).
-; Storage backend for persistence and caching: sqlite (relational DB, default) or tsv (flat-file)
+; Storage backend for persistence and caching: sqlite (relational DB, template default) or tsv (flat-file, runtime fallback if omitted)
 backend = sqlite
 
 ; Path to the SQLite database file (relative to workspace or absolute)
@@ -734,8 +734,7 @@ sqlite_db_path = data/kardenwort.db
 ; SQLite session lookup cache TTL in seconds (falls back to [settings].lookup_ttl_seconds if omitted; 0 disables TTL cache)
 cache_ttl_seconds = 86400
 
-; Fallback to TSV if SQLite operation encounters an unrecoverable failure
-; Supported compatibility fallback from SQLite to TSV when enabled.
+; Compatibility configuration key retained for legacy callers; SQLite storage operations fail fast rather than silently falling back to TSV
 fallback_to_tsv = true
 
 ; [intellifiller]
