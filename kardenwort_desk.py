@@ -11865,6 +11865,108 @@ def _extract_row_occurrence_anchor(row, col_index, col_token_order):
     return (sent_val, ord_val)
 
 
+def _has_compound_marker(text: str) -> bool:
+    if not text:
+        return False
+    if any(ch in text for ch in ('_', '-', '.', '/', '\\', ':', '#', '@')):
+        return True
+    return any(len(tok.split_camel_case(w)) > 1 for w in text.split())
+
+
+def _strip_apostrophe_suffix(clean_token: str, apo_set: Set[str]) -> str:
+    if not clean_token or not apo_set:
+        return clean_token
+    apo_chars = "".join(re.escape(c) for c in sorted(apo_set))
+    pattern = rf"(?:n[{apo_chars}]t|[{apo_chars}](?:s|ve|ll|d|re|m)?)$"
+    return re.sub(pattern, "", clean_token, flags=re.IGNORECASE)
+
+
+def _matches_direct_candidate(lower_clean: str, stem: str, direct_cands: Set[str]) -> bool:
+    if lower_clean in direct_cands:
+        return True
+    return bool(stem and stem in direct_cands)
+
+
+def _row_original_lemma(row, col_word_source2):
+    if col_word_source2 == -1 or len(row) <= col_word_source2:
+        return ""
+    return str(row[col_word_source2]).strip()
+
+
+def _narrow_candidates_by_visual(valid_rows, bound_visual_by_row, visual_idx):
+    if not bound_visual_by_row or visual_idx is None:
+        return valid_rows
+    bound_matches = [
+        r_idx
+        for r_idx in valid_rows
+        if visual_idx in bound_visual_by_row.get(str(r_idx), bound_visual_by_row.get(r_idx, ()))
+    ]
+    return bound_matches or valid_rows
+
+
+def _row_matches_sentence(row, col_index, target_sent):
+    return len(row) > col_index and str(row[col_index]).strip() == target_sent
+
+
+def _narrow_candidates_by_sentence(valid_rows, data_rows, col_index, source_sentence_idx):
+    if col_index == -1 or source_sentence_idx is None:
+        return valid_rows
+    target_sent = str(source_sentence_idx)
+    sent_matches = [
+        r_idx for r_idx in valid_rows if _row_matches_sentence(data_rows[r_idx], col_index, target_sent)
+    ]
+    return sent_matches or valid_rows
+
+
+def _narrow_candidates_by_composite_origin(valid_rows, data_rows, col_word_source2):
+    if col_word_source2 == -1:
+        return valid_rows
+    composite_origin = [
+        r_idx
+        for r_idx in valid_rows
+        if _has_compound_marker(_row_original_lemma(data_rows[r_idx], col_word_source2))
+    ]
+    if 0 < len(composite_origin) < len(valid_rows):
+        return composite_origin
+    return valid_rows
+
+
+def _has_any_composite_origin(valid_rows, data_rows, col_word_source2):
+    return any(
+        _has_compound_marker(_row_original_lemma(data_rows[r_idx], col_word_source2))
+        for r_idx in valid_rows
+    )
+
+
+def _row_matches_subtoken_origin(row, col_word_source2, lower_clean, comp_clean, apo_set):
+    ws2 = _row_original_lemma(row, col_word_source2)
+    if not ws2:
+        return False
+    return _compound_subtoken_matches_lemma(
+        lower_clean,
+        _clean_alnum_lower(ws2, apo_set),
+        comp_clean,
+        False,
+    )
+
+
+def _narrow_candidates_by_subtoken_origin(
+    valid_rows, data_rows, col_word_source2, lower_clean, comp_clean, apo_set
+):
+    if col_word_source2 == -1 or not lower_clean:
+        return valid_rows
+    if _has_any_composite_origin(valid_rows, data_rows, col_word_source2):
+        return valid_rows
+    matches = [
+        r_idx
+        for r_idx in valid_rows
+        if _row_matches_subtoken_origin(data_rows[r_idx], col_word_source2, lower_clean, comp_clean, apo_set)
+    ]
+    if 0 < len(matches) < len(valid_rows):
+        return matches
+    return valid_rows
+
+
 def _narrow_compound_anchor_candidates(
     compound_cand_rows,
     data_rows,
@@ -11872,31 +11974,26 @@ def _narrow_compound_anchor_candidates(
     source_sentence_idx,
     bound_visual_by_row,
     visual_idx,
+    *,
+    col_word_source2=-1,
+    lower_clean="",
+    comp_clean="",
+    apo_set=frozenset(),
 ):
-    """Narrow compound candidate rows using unambiguous local visual or sentence bindings."""
+    """Narrow compound candidate rows using unambiguous local visual, sentence, or origin bindings."""
     valid_rows = [r_idx for r_idx in compound_cand_rows if 0 <= r_idx < len(data_rows)]
-    if len(valid_rows) <= 1:
-        return valid_rows
-
-    if bound_visual_by_row and visual_idx is not None:
-        bound_matches = [
-            r_idx for r_idx in valid_rows
-            if visual_idx in bound_visual_by_row.get(str(r_idx), bound_visual_by_row.get(r_idx, ()))
-        ]
-        if bound_matches:
-            valid_rows = bound_matches
-            if len(valid_rows) == 1:
-                return valid_rows
-
-    if col_index != -1 and source_sentence_idx is not None:
-        sent_matches = [
-            r_idx for r_idx in valid_rows
-            if len(data_rows[r_idx]) > col_index
-            and str(data_rows[r_idx][col_index]).strip() == str(source_sentence_idx)
-        ]
-        if sent_matches:
-            valid_rows = sent_matches
-
+    steps = (
+        lambda rows: _narrow_candidates_by_visual(rows, bound_visual_by_row, visual_idx),
+        lambda rows: _narrow_candidates_by_sentence(rows, data_rows, col_index, source_sentence_idx),
+        lambda rows: _narrow_candidates_by_composite_origin(rows, data_rows, col_word_source2),
+        lambda rows: _narrow_candidates_by_subtoken_origin(
+            rows, data_rows, col_word_source2, lower_clean, comp_clean, apo_set
+        ),
+    )
+    for step in steps:
+        if len(valid_rows) <= 1:
+            break
+        valid_rows = step(valid_rows)
     return valid_rows
 
 
@@ -11909,6 +12006,10 @@ def resolve_compound_only_occurrence_anchor(
     source_sentence_idx=None,
     bound_visual_by_row=None,
     visual_idx=None,
+    col_word_source2=-1,
+    lower_clean="",
+    comp_clean="",
+    apo_set=frozenset(),
 ):
     """Resolve canonical (sentence_idx, token_order) for a compound-only token.
 
@@ -11923,6 +12024,10 @@ def resolve_compound_only_occurrence_anchor(
         source_sentence_idx,
         bound_visual_by_row,
         visual_idx,
+        col_word_source2=col_word_source2,
+        lower_clean=lower_clean,
+        comp_clean=comp_clean,
+        apo_set=apo_set,
     )
     anchors = {}
     for r_idx in candidates:
@@ -12638,19 +12743,21 @@ def _partition_token_rows(
     row_direct_candidates: Dict[int, Set[str]],
     row_primary_lemmas: Dict[int, str],
     has_comp_marker_fn: Callable[[str], bool],
+    stem: str = "",
 ) -> Tuple[List[int], List[int]]:
     atomic_rows: List[int] = []
     compound_cand_rows: List[int] = []
     for r_idx in filtered_rows:
-        if r_idx in compound_rows:
-            if lower_clean in row_direct_candidates.get(r_idx, set()) and not has_comp_marker_fn(
-                row_primary_lemmas.get(r_idx, "")
-            ):
-                atomic_rows.append(r_idx)
-            else:
-                compound_cand_rows.append(r_idx)
-        else:
+        if r_idx not in compound_rows:
             atomic_rows.append(r_idx)
+            continue
+        direct_cands = row_direct_candidates.get(r_idx, set())
+        if _matches_direct_candidate(lower_clean, stem, direct_cands) and not has_comp_marker_fn(
+            row_primary_lemmas.get(r_idx, "")
+        ):
+            atomic_rows.append(r_idx)
+        else:
+            compound_cand_rows.append(r_idx)
     return atomic_rows, compound_cand_rows
 
 
@@ -12667,11 +12774,13 @@ def _filter_compound_candidate_rows(
 ) -> List[int]:
     if not comp_clean:
         return compound_cand_rows
+    comp_stem = _strip_apostrophe_suffix(comp_clean, apo_set)
+    comp_keys = {comp_clean} | ({comp_stem} if comp_stem else set())
     return [
         r_idx
         for r_idx in compound_cand_rows
-        if comp_clean
-        in _row_compound_clean_strings(
+        if comp_keys
+        & _row_compound_clean_strings(
             r_idx, row_primary_lemmas, data_rows, col_inflected, col_inflected2, col_quotation, col_lemma, apo_set
         )
     ]
@@ -14135,13 +14244,7 @@ html, body {{
     token_cfg = RuntimeTokenConfig.from_config(config)
     apo_set = set(c.strip() for c in token_cfg.apostrophe_chars.split(',') if c.strip())
     apo_regex = r"[\w" + "".join(re.escape(c) for c in sorted(apo_set)) + r"]+"
-
-    def _has_comp_marker(s):
-        if not s:
-            return False
-        if any(ch in s for ch in ('_', '-', '.', '/', '\\', ':', '#', '@')):
-            return True
-        return any(len(tok.split_camel_case(w)) > 1 for w in s.split())
+    col_lemma2 = _resolve_header_index(headers, role_fields, ('lemma2', 'lemma_2'), ('WordSource2',))
 
     token_to_rows = {}
     row_candidates = {}
@@ -14179,13 +14282,13 @@ html, body {{
             c_form = tok.utf8_to_lower("".join(ch for ch in form if ch.isalnum() or ch in apo_set))
             if c_form:
                 direct_cands.add(c_form)
-                c_stem = re.sub(r"(?:n[" + "".join(re.escape(c) for c in apo_set) + r"]t|[" + "".join(re.escape(c) for c in apo_set) + r"](?:s|ve|ll|d|re|m)?)$", "", c_form, flags=re.IGNORECASE)
+                c_stem = _strip_apostrophe_suffix(c_form, apo_set)
                 if c_stem:
                     direct_cands.add(c_stem)
         row_direct_candidates[row_id] = direct_cands
 
-        has_compound = any(_has_comp_marker(f) for f in forms)
-        is_composite_row = bool(clean_lemma and _has_comp_marker(clean_lemma))
+        has_compound = any(_has_compound_marker(f) for f in forms)
+        is_composite_row = bool(clean_lemma and _has_compound_marker(clean_lemma))
         if has_compound or is_composite_row:
             compound_rows.add(row_id)
 
@@ -14223,13 +14326,13 @@ html, body {{
                                     _add_cand(clean_sub)
                                     if not is_composite_row:
                                         direct_cands.add(clean_sub)
-                                        clean_sub_stem = re.sub(r"(?:n[" + "".join(re.escape(c) for c in apo_set) + r"]t|[" + "".join(re.escape(c) for c in apo_set) + r"](?:s|ve|ll|d|re|m)?)$", "", clean_sub, flags=re.IGNORECASE)
+                                        clean_sub_stem = _strip_apostrophe_suffix(clean_sub, apo_set)
                                         if clean_sub_stem and clean_sub_stem != clean_sub:
                                             direct_cands.add(clean_sub_stem)
                 else:
                     clean_val = tok.utf8_to_lower("".join(ch for ch in val if ch.isalnum() or ch in apo_set))
                     _add_cand(clean_val)
-                    clean_val_stem = re.sub(r"(?:n[" + "".join(re.escape(c) for c in apo_set) + r"]t|[" + "".join(re.escape(c) for c in apo_set) + r"](?:s|ve|ll|d|re|m)?)$", "", clean_val, flags=re.IGNORECASE)
+                    clean_val_stem = _strip_apostrophe_suffix(clean_val, apo_set)
                     if clean_val_stem and clean_val_stem != clean_val:
                         _add_cand(clean_val_stem)
                     subtokens = tok.decompose_identifier(val)
@@ -14242,7 +14345,7 @@ html, body {{
                             _add_cand(clean_sub)
                             if not is_composite_row:
                                 direct_cands.add(clean_sub)
-                                clean_sub_stem = re.sub(r"(?:n[" + "".join(re.escape(c) for c in apo_set) + r"]t|[" + "".join(re.escape(c) for c in apo_set) + r"](?:s|ve|ll|d|re|m)?)$", "", clean_sub, flags=re.IGNORECASE)
+                                clean_sub_stem = _strip_apostrophe_suffix(clean_sub, apo_set)
                                 if clean_sub_stem and clean_sub_stem != clean_sub:
                                     direct_cands.add(clean_sub_stem)
                     if any(c.isspace() for c in val):
@@ -14387,11 +14490,10 @@ html, body {{
 
         if token["is_word"]:
             lower_clean = token.get("lower_clean", "")
+            tok_stem = _strip_apostrophe_suffix(lower_clean, apo_set)
             mapped_rows = token_to_rows.get(lower_clean, [])
-            if not mapped_rows:
-                stem = re.sub(r"(?:n[" + "".join(re.escape(c) for c in apo_set) + r"]t|[" + "".join(re.escape(c) for c in apo_set) + r"](?:s|ve|ll|d|re|m)?)$", "", lower_clean, flags=re.IGNORECASE)
-                if stem and stem in token_to_rows:
-                    mapped_rows = token_to_rows[stem]
+            if not mapped_rows and tok_stem and tok_stem in token_to_rows:
+                mapped_rows = token_to_rows[tok_stem]
 
             if eff_mode not in ('single', 'multi') and col_index != -1:
                 curr_c_idx = absolute_to_c_idx.get(current_a_idx, -1)
@@ -14405,7 +14507,7 @@ html, body {{
             filtered_cand_rows = []
             for r_idx in mapped_rows:
                 if r_idx in compound_rows and not is_in_comp:
-                    if lower_clean in row_direct_candidates.get(r_idx, set()):
+                    if _matches_direct_candidate(lower_clean, tok_stem, row_direct_candidates.get(r_idx, set())):
                         filtered_cand_rows.append(r_idx)
                 else:
                     filtered_cand_rows.append(r_idx)
@@ -14419,7 +14521,8 @@ html, body {{
                 filtered_rows, lower_clean, token_mappings, data_rows, col_lemma, col_inflected, col_inflected2, col_quotation
             )
             atomic_rows, compound_cand_rows = _partition_token_rows(
-                filtered_rows, lower_clean, compound_rows, row_direct_candidates, row_primary_lemmas, _has_comp_marker
+                filtered_rows, lower_clean, compound_rows, row_direct_candidates, row_primary_lemmas,
+                _has_compound_marker, stem=tok_stem,
             )
             if is_in_comp:
                 comp_text = token.get("compound_text", "")
@@ -14838,6 +14941,8 @@ html, body {{
                         if col_pos != -1 and len(r_prim) > col_pos and str(r_prim[col_pos]).strip():
                             tok_data["pos"] = str(r_prim[col_pos]).strip()
                 elif compound_cand_rows:
+                    comp_text = token.get("compound_text", "")
+                    comp_clean = _clean_alnum_lower(comp_text, apo_set) if comp_text else ""
                     comp_anchor = resolve_compound_only_occurrence_anchor(
                         compound_cand_rows,
                         data_rows,
@@ -14846,6 +14951,10 @@ html, body {{
                         source_sentence_idx=tok_data.get("source_sentence_idx"),
                         bound_visual_by_row=tok_data.get("bound_visual_idxs_by_row"),
                         visual_idx=tok_data.get("visual_idx"),
+                        col_word_source2=col_lemma2,
+                        lower_clean=lower_clean,
+                        comp_clean=comp_clean,
+                        apo_set=apo_set,
                     )
                     if comp_anchor is not None:
                         comp_sent, comp_ord = comp_anchor

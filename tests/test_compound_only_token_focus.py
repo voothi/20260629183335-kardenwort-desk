@@ -407,3 +407,190 @@ def test_ambiguous_compound_anchor_fails_render_before_any_view_persistence(pref
     with adapter.db.get_connection(read_only=True) as connection:
         assert connection.execute('SELECT COUNT(*) FROM client_view_state WHERE session_zid=?', (zid,)).fetchone()[0] == 0
     assert not any(occ['selected'] for occ in adapter.get_shared_selection(zid)['occurrences'].values())
+
+
+def test_compound_anchor_narrows_relemmatized_subtoken_via_wordsource2():
+    # Columns: [0]=inflected, [1]=WordSource, [2]=WordSource2, [3]=SentenceSourceIndex, [4]=TokenOrder
+    rows = [
+        ['Cutting-edge', 'cutting-edge', 'cut', '2', '4'],
+        ['Cutting-edge', 'cutting-edge', 'cutting-edge', '2', '12'],
+        ['Cutting-edge', 'cutting-edge', 'edge', '2', '8'],
+        ['multi-token', 'multi-token', 'multi-token', '1', '0'],
+        ['multi-token', 'multi-token', 'multi-token', '1', '5'],
+    ]
+
+    # Re-lemmatized subtoken row ('cut' -> 'cutting-edge') alongside original composite row resolves to composite.
+    assert desk.resolve_compound_only_occurrence_anchor(
+        [0, 1],
+        rows,
+        col_index=3,
+        col_token_order=4,
+        source_sentence_idx=2,
+        visual_idx=11,
+        col_word_source2=2,
+        lower_clean='cutting',
+        comp_clean='cuttingedge',
+    ) == (2, '12')
+
+    # When no composite-origin row exists, subtoken-origin WordSource2 disambiguates each constituent cleanly.
+    assert desk.resolve_compound_only_occurrence_anchor(
+        [0, 2],
+        rows,
+        col_index=3,
+        col_token_order=4,
+        source_sentence_idx=2,
+        visual_idx=11,
+        col_word_source2=2,
+        lower_clean='cutting',
+        comp_clean='cuttingedge',
+    ) == (2, '4')
+    assert desk.resolve_compound_only_occurrence_anchor(
+        [0, 2],
+        rows,
+        col_index=3,
+        col_token_order=4,
+        source_sentence_idx=2,
+        visual_idx=13,
+        col_word_source2=2,
+        lower_clean='edge',
+        comp_clean='cuttingedge',
+    ) == (2, '8')
+
+    # Two distinct composite-origin occurrences with no local visual binding remain fail-fast ambiguous.
+    with pytest.raises(ValueError, match='Ambiguous compound occurrence anchor'):
+        desk.resolve_compound_only_occurrence_anchor(
+            [3, 4],
+            rows,
+            col_index=3,
+            col_token_order=4,
+            source_sentence_idx=1,
+            visual_idx=0,
+            col_word_source2=2,
+            lower_clean='multi',
+            comp_clean='multitoken',
+        )
+
+
+def test_relemmatized_compound_subtoken_renders_and_persists_focus_in_real_browser(page, preference_world):
+    url, server, _ = preference_world
+    zid = '20261210095599'
+    sent1 = 'Build with Gemini 4 Hydrogen'
+    sent2 = 'Cutting-edge intelligence, with speed and efficiency for everyday coding and agentic workflows.'
+    source_text = f'{sent1}\n{sent2}'
+    headers = [
+        'WordSourceInflectedForm',
+        'WordSource',
+        'WordSource2',
+        'WordSourcePOS',
+        'WordDestination',
+        'DeskSelected',
+        'SentenceSource',
+        'SentenceSourceIndex',
+        'TokenOrder',
+    ]
+    rows = [
+        ['Build', 'build', 'build', 'v.', 'создавать', '0', sent1, '1', '5'],
+        ['Cutting-edge', 'cutting-edge', 'cut', 'v.', 'передовой', '0', sent2, '2', '4'],
+        ['intelligence', 'intelligence', 'intelligence', 'n.', 'интеллект', '0', sent2, '2', '7'],
+        ['Cutting-edge', 'edge', 'edge', 'n.', 'край', '0', sent2, '2', '8'],
+        ['Cutting-edge', 'cutting-edge', 'cutting-edge', 'n.', 'передовой', '0', sent2, '2', '12'],
+    ]
+    adapter = desk.get_storage_adapter(server.config, server.resolved_paths)
+    server.arbiter.storage_adapter = adapter
+    adapter.save_session(
+        session_zid=zid,
+        source_language='en',
+        target_language='ru',
+        source_raw_text=source_text,
+        text_mode='multi',
+        headers=headers,
+        data_rows=rows,
+    )
+
+    page.context.set_extra_http_headers({'X-API-Token': server.api_key})
+    response = page.goto(f'{url}/?session_zid={zid}&seq_num=2&theme=dark')
+    assert response is not None and response.status == 200
+    _ready(page)
+
+    manifest = _token_map(page)
+    cutting_tok = next(t for t in manifest if t.get('lower_clean') == 'cutting')
+    edge_tok = next(t for t in manifest if t.get('lower_clean') == 'edge')
+    assert cutting_tok['atomic_row_ids'] == []
+    assert len(cutting_tok['compound_row_ids']) == 2
+    assert cutting_tok['sentence_idx'] == 2
+    assert cutting_tok['token_order'] == '12'
+    assert len(edge_tok['atomic_row_ids']) == 1
+    assert edge_tok['token_order'] == '8'
+
+    # Switch to Sentence 2 tab where Cutting-edge is rendered and click Cutting.
+    sent2_tab = page.locator('.kw-tab-chip[data-sentence-idx="2"]')
+    if sent2_tab.count() > 0:
+        sent2_tab.click()
+    cutting_span = page.locator(f'#source-container span.word[data-word-idx="{cutting_tok["visual_idx"]}"]')
+    with page.expect_response(_is_client_view_write) as resp_info:
+        cutting_span.click()
+    write = _response_record(resp_info.value)
+    page.evaluate('flushPendingSaves().catch(() => null)')
+
+    assert write['status'] == 200, f'Cutting subtoken click failed client-view save: {write}'
+    assert _active_visual_indices(page) == [cutting_tok['visual_idx']]
+    assert _selected_rows(page) == []
+    assert not any(occ['selected'] for occ in adapter.get_shared_selection(zid)['occurrences'].values())
+
+    page.reload()
+    _ready(page)
+    assert [item['visual_idx'] for item in page.evaluate('AppState.activeTokenSelections')] == [cutting_tok['visual_idx']]
+    assert _active_visual_indices(page) == [cutting_tok['visual_idx']]
+    assert _selected_rows(page) == []
+    assert not any(occ['selected'] for occ in adapter.get_shared_selection(zid)['occurrences'].values())
+
+
+@pytest.mark.parametrize(
+    'zid, source_text, rows, target_lower, expected_tok_order, expected_lemma',
+    [
+        (
+            '20261206155299',
+            "Allow interactive lookup inside GoldenDict's iframe.",
+            [
+                ["GoldenDict's", 'golden', 'золотой', '0', "Allow interactive lookup inside GoldenDict's iframe.", '1', '17'],
+                ["GoldenDict's", 'Dict', 'Дикт', '0', "Allow interactive lookup inside GoldenDict's iframe.", '1', '92'],
+                ["goldendict-http-interactivity, GoldenDict's", 'GoldenDict', 'ГолденДикт', '0', "Allow interactive lookup inside GoldenDict's iframe.", '1', '101'],
+            ],
+            "dict's",
+            '92',
+            'Dict',
+        ),
+        (
+            '20261129115299',
+            "DeepMind's new exam.",
+            [
+                ["DeepMind's", 'deep', 'глубокий', '0', "DeepMind's new exam.", '1', '10'],
+                ["DeepMind's", 'mind', 'разум', '0', "DeepMind's new exam.", '1', '50'],
+                ["DeepMind's", 'DeepMind', 'ДипМайнд', '0', "DeepMind's new exam.", '1', '87'],
+            ],
+            "mind's",
+            '50',
+            'mind',
+        ),
+    ],
+)
+def test_possessive_camelcase_compound_subtokens_bind_atomically_without_anchor_ambiguity(
+    preference_world, zid, source_text, rows, target_lower, expected_tok_order, expected_lemma
+):
+    from urllib.request import Request, urlopen
+    from tests.sqlite_document_support import island
+
+    url, server, _ = preference_world
+    _seed_sqlite_session(server, zid, source_text, rows)
+
+    request = Request(f'{url}/?session_zid={zid}&seq_num=1', headers={'X-API-Token': server.api_key})
+    with urlopen(request, timeout=10) as resp:
+        assert resp.status == 200
+        html_body = resp.read().decode('utf-8')
+
+    manifest = island(html_body, 'token-map')
+    tok_entry = next(t for t in manifest if t.get('lower_clean') == target_lower)
+    assert len(tok_entry['atomic_row_ids']) == 1
+    assert len(tok_entry['compound_row_ids']) == 1
+    assert tok_entry['token_order'] == expected_tok_order
+    assert tok_entry['lemma'] == expected_lemma
