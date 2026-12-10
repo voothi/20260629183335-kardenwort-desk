@@ -5887,6 +5887,60 @@ def _parse_strict_bool(value: Any, field_name: str) -> bool:
     return value
 
 
+_RENDER_RESPONSE_MODES = frozenset(("full", "html_b64", "metadata"))
+
+
+def _extract_render_response_mode(body: dict, qs: dict) -> Any:
+    if isinstance(body, dict):
+        for key in ("response_mode", "response-mode"):
+            if key in body:
+                return body[key]
+    if isinstance(qs, dict):
+        for key in ("response_mode", "response-mode"):
+            values = qs.get(key)
+            if values:
+                return values[0]
+    return None
+
+
+def _parse_render_response_mode(body: dict, qs: dict) -> str:
+    raw_mode = _extract_render_response_mode(body, qs)
+    if raw_mode is None:
+        return "full"
+    if not isinstance(raw_mode, str):
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            "Field 'response_mode' must be a string ('full', 'html_b64', or 'metadata')",
+        )
+    normalized = raw_mode.strip().lower()
+    if normalized not in _RENDER_RESPONSE_MODES:
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            f"Invalid response_mode {raw_mode!r}: expected 'full', 'html_b64', or 'metadata'",
+        )
+    return normalized
+
+
+def _build_render_response_payload(
+    resolved_zid: str,
+    html_result: str,
+    child_args: Any,
+    response_mode: str,
+) -> dict:
+    payload = {
+        "ok": True,
+        "zid": resolved_zid,
+        "session_zid": resolved_zid,
+        "children": child_args or [],
+    }
+    if response_mode == "metadata":
+        return payload
+    payload["html_b64"] = encode(html_result)
+    if response_mode == "full":
+        payload["html"] = html_result
+    return payload
+
+
 _TRUTHY_QUERY_FLAGS = frozenset(("", "1", "true", "yes", "on"))
 
 
@@ -7686,6 +7740,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             server_api_key = self._require_credential_admission(
                 method, body_data=body, query_params=qs, allow_browser_nav=False
             )
+            response_mode = _parse_render_response_mode(body, qs)
 
             session_zid = body.get('session_zid') or body.get('zid') or qs.get('session_zid', [None])[0] or qs.get('zid', [None])[0]
             language = body.get('language') or body.get('lang') or qs.get('language', [None])[0] or qs.get('lang', [None])[0]
@@ -7901,15 +7956,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
             resolved_zid = _resolve_rendered_session_zid(html_result, active_zid)
             _remember_session_alias(active_zid, resolved_zid)
-            b64_html = encode(html_result)
-            self._send_json(200, {
-                "ok": True,
-                "zid": resolved_zid,
-                "session_zid": resolved_zid,
-                "html_b64": b64_html,
-                "html": html_result,
-                "children": child_args or [],
-            }, credential_bearing=True)
+            response_payload = _build_render_response_payload(
+                resolved_zid, html_result, child_args, response_mode
+            )
+            self._send_json(200, response_payload, credential_bearing=True)
             return
 
         # Verification page endpoint
