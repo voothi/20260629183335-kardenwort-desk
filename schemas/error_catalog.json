@@ -302,6 +302,12 @@
       "resolution": "Inspect error details for provider stderr output and retry with a valid provider."
     },
     {
+      "code": "ERR_UNSUPPORTED_PROVIDER",
+      "category": "input",
+      "description": "The requested translation provider identifier is not recognized or supported by the translation service.",
+      "resolution": "Configure a supported translation provider (such as google, deepl, or argos) in config.ini and retry."
+    },
+    {
       "code": "ERR_ENRICHMENT_FAILED",
       "category": "runtime",
       "description": "An IntelliFiller enrichment stage raised an unexpected failure during token enrichment.",

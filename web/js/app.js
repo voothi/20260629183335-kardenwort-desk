@@ -5958,12 +5958,14 @@
             return changed || pruned.activePruned || pruned.bookmarksPruned;
         }
 
-        function updateFocusAfterSharedSelection(isInitialSync, activeChanged, activeCardHasSelection) {
+        function updateFocusAfterSharedSelection(isInitialSync, activeChanged, activeCardHasSelection, focusPruned) {
             if (!isInitialSync && activeChanged && activeCardHasSelection) {
                 hasInteractiveFocus = true;
                 return;
             }
-            resetFocusWhenSelectionEmpty(activeCardHasSelection);
+            if (activeChanged || focusPruned) {
+                resetFocusWhenSelectionEmpty(activeCardHasSelection);
+            }
         }
 
         function usesFlatTsvSelectionPlane() {
@@ -6147,7 +6149,7 @@
             syncSelectionsToCardsAndState();
             var activeChanged = hasMapChanged(prevActiveRows, selectedRowIdsMap);
             var activeCardHasSelection = Object.keys(selectedRowIdsMap).length > 0;
-            updateFocusAfterSharedSelection(isInitialSync, activeChanged, activeCardHasSelection);
+            updateFocusAfterSharedSelection(isInitialSync, activeChanged, activeCardHasSelection, pruned.activePruned);
             if (!shouldProjectSharedSelection(changed, pruned)) { updateToolbarState(); return; }
             updateRowStyles();
             updateBidirectionalHighlights();

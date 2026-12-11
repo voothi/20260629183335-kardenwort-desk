@@ -904,6 +904,49 @@ def test_ctrl_a_and_space_set_interactive_focus_across_tab_switches(page, prefer
         other.close()
 
 
+def test_noop_empty_shared_selection_snapshot_preserves_keyboard_row_focus(page, preference_world):
+    """Delayed no-op SSE snapshot or unrelated card sync must not clear focusedRowId before Space."""
+    url, server, _ = preference_world
+    zid = "20261211094501"
+    s1 = "Der Mann geht."
+    s2 = "Der Hund läuft."
+    text = f"{s1}\n{s2}"
+    rows = [
+        ["Der", "der", "Der", "ART", "этот", "1", s1, "Мужчина идет.", "0"],
+        ["Mann", "Mann", "Mann", "NOUN", "мужчина", "1", s1, "Мужчина идет.", "0"],
+        ["Der", "der", "Der", "ART", "этот", "2", s2, "Собака бежит.", "0"],
+        ["Hund", "Hund", "Hund", "NOUN", "собака", "2", s2, "Собака бежит.", "0"],
+    ]
+    _seed_sqlite_multi(server, zid, text, rows)
+    _open_session(page, url, server, zid)
+    _switch_highlight_sentence(page, 1)
+
+    page.keyboard.press("ArrowDown")
+    assert page.evaluate("getFocusedRowId()") == 0
+
+    # Simulate a delayed initial empty SSE snapshot arriving between ArrowDown and Space.
+    page.evaluate(
+        "() => window.applySharedSelection({ occurrences: {}, overview_selections: {} }, { fromInitialSync: true })"
+    )
+    assert page.evaluate("getFocusedRowId()") == 0
+
+    # Simulate an unrelated card (sentence 2) selection update arriving while navigating Card 2.
+    page.evaluate(
+        """() => window.applySharedSelection({
+            occurrences: { '2:0': { sentence_index: 2, token_order: 0, lemma: 'der', pos: 'ART', selected: true } },
+            overview_selections: {}
+        })"""
+    )
+    assert page.evaluate("getFocusedRowId()") == 0
+
+    page.keyboard.press("Space")
+    page.evaluate("flushPendingSaves()")
+    card2_der = page.locator('#source-container .kw-sentence-chunk[data-sentence-idx="1"] span.word[data-lower-clean="der"]').first
+    assert "highlight-orange-active" in (card2_der.get_attribute("class") or ""), (
+        "No-op or unrelated shared_selection sync cleared keyboard focus before Space selection"
+    )
+
+
 def test_apply_tag_updated_false_prunes_active_tokens_pins_and_overview_card(page, preference_world):
     """applyTagUpdatedEvent(status=false) on Card 2 prunes Card 2's active tokens/pins/highlights while keeping Overview isolated."""
     url, server, _ = preference_world
