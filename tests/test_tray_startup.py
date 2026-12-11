@@ -93,6 +93,7 @@ FUNCTIONS = [
     'UpdateTrayMenu', 'UpdateTrayIcon', 'CreateIconFromText',
     '_ExtractHttpErrorCode', '_ExtractConfigEnvelope', '_RequireStringPref',
     '_RequireIntPref', '_RequireBoolPref', '_ParseCommittedLanguageAck',
+    '_ParseOptionalSplitGapLimit',
     'LoadCommittedPreferences', 'ProjectCommittedTheme', 'SendControllerRequest',
     'CheckServerHealth', 'RestartServerProcess', 'PollRestartPortRelease',
     'LoadServerConfig', 'ShutdownServerHttp', 'SetLanguage', 'JSON_Stringify',
@@ -137,6 +138,8 @@ G_DeskScriptPath := "{launcher}"
 G_Startup := 0
 G_StartupGen := 0
 G_RestartTimer := 0
+G_RestartTimerGen := 0
+G_RenderJsonMaxBytes := 67108864
 G_LastControllerError := ""
 G_DeliveryMode := "container"
 G_WebTabMode := "container"

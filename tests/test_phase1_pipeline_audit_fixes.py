@@ -38,14 +38,15 @@ def test_multiline_http_429_classifiers_agree():
     assert validation.is_stored_rate_limit_failure(sample) is False
     assert validation.is_stored_translation_failure(sample) is False
     assert reword.is_stored_rate_limit_failure(sample) is False
-    assert alignment._is_rate_limit_failure(sample) is False
-    assert completion._is_rate_limit_failure(sample) is False
+    assert alignment.failed_sentence_text(sample) is False
+    assert completion.incoming_value({"WordDestination": sample}, ("WordDestination",)) == sample
 
     exact = "Error calling Google: HTTP 429 Too Many Requests"
     assert validation.is_stored_rate_limit_failure(exact) is True
+    assert validation.is_stored_translation_failure(exact) is True
     assert reword.is_stored_rate_limit_failure(exact) is True
-    assert alignment._is_rate_limit_failure(exact) is True
-    assert completion._is_rate_limit_failure(exact) is True
+    assert alignment.failed_sentence_text(exact) is True
+    assert completion.incoming_value({"WordDestination": exact}, ("WordDestination",)) == ""
 
 
 def test_initial_multi_sentence_save_does_not_bleed_token_order_provenance(tmp_path):

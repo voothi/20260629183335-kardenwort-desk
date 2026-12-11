@@ -586,7 +586,7 @@ def test_ctrl_l13_current_view_snapshot_validates_stored_occurrence_shapes(tmp_p
             (zid, client_id, json.dumps([{"bad_shape": 1}])),
         )
         with pytest.raises(sqlite3.DatabaseError):
-            write_view(conn, zid, client_id, 1, [], expected=0)
+            write_view(conn, zid, client_id, 1, [], expected=0, now=1700000000)
 
 
 # ---------------------------------------------------------------------------

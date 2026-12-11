@@ -596,7 +596,7 @@ def test_progressive_worker_sqlite_mode_exception_non_destructive(monkeypatch, c
 
     failed_events = [e for e in written_events if e.get("status") == "failed"]
     assert len(failed_events) >= 1
-    assert failed_events[0]["error"]["code"] == "ERR_TRANSLATION_FAILED"
+    assert failed_events[0]["error"]["code"] == "ERR_NETWORK_UNREACHABLE"
     assert failed_events[0]["error"]["retryable"] is True
 
 

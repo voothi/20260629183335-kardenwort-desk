@@ -4935,17 +4935,21 @@
             }
         }
 
+        function isSkeletonPlaceholderText(text) {
+            var cleaned = String(text || '').trim();
+            return !cleaned || /\.\.\.$/.test(cleaned);
+        }
+
         function stripNestedSkeletonNodes(container) {
             if (!container || !container.querySelectorAll) return;
             var nested = container.querySelectorAll('.skeleton-loader, .kw-skeleton-cell, [data-pending="true"]');
             for (var n = 0; n < nested.length; n++) {
                 var child = nested[n];
                 if (child === container) continue;
-                if (isTableCellOrScrollWrapper(child)) {
-                    child.classList.remove("skeleton-loader");
-                    child.classList.remove("kw-skeleton-cell");
-                    child.removeAttribute("data-pending");
-                } else if (child.parentNode) {
+                child.classList.remove("skeleton-loader");
+                child.classList.remove("kw-skeleton-cell");
+                child.removeAttribute("data-pending");
+                if (!isTableCellOrScrollWrapper(child) && child.parentNode && isSkeletonPlaceholderText(child.textContent)) {
                     child.parentNode.removeChild(child);
                 }
             }
@@ -4978,8 +4982,10 @@
             var parentTd = el.closest ? el.closest('td') : null;
             var parentScroll = (el.parentNode && el.parentNode.classList && el.parentNode.classList.contains('scrollable-cell')) ? el.parentNode : null;
             el.removeAttribute("title");
-            el.textContent = '';
-            if (el.parentNode) el.parentNode.removeChild(el);
+            if (isSkeletonPlaceholderText(el.textContent)) {
+                el.textContent = '';
+                if (el.parentNode) el.parentNode.removeChild(el);
+            }
             clearEmptyCellSkeletonMeta(parentTd, parentScroll);
         }
         window.stripSkeletonPlaceholderNode = stripSkeletonPlaceholderNode;
@@ -12690,20 +12696,26 @@
             });
         };
 
+        function projectExportButton(state) {
+            var button = document.getElementById('kw-btn-export') || document.getElementById('kw-export-btn');
+            if (!button) return;
+            if (!button.hasAttribute('data-default-text')) button.setAttribute('data-default-text',button.textContent);
+            var busy = window.ExportOperation.busy(state);
+            button.disabled = busy;
+            button.textContent = busy ? 'Exporting...' : button.getAttribute('data-default-text');
+        }
+        function projectExportBanner(state) {
+            var status = document.getElementById('kw-export-status');
+            if (status) status.hidden = ['failed','unknown','partial','skipped'].indexOf(state.phase) === -1;
+            var msgEl = document.getElementById('kw-export-message');
+            if (msgEl) msgEl.textContent = state.message;
+            var resendEl = document.getElementById('kw-export-resend');
+            if (resendEl) resendEl.hidden = !window.ExportOperation.risky(state);
+        }
         function projectExport(item) {
             recordActionFeedback('Export',item.state);
-            var button = document.getElementById('kw-btn-export') || document.getElementById('kw-export-btn');
-            if (button) {
-                if (!button.hasAttribute('data-default-text')) button.setAttribute('data-default-text',button.textContent);
-                button.disabled = window.ExportOperation.busy(item.state);
-                button.textContent = window.ExportOperation.busy(item.state) ? 'Exporting...' : button.getAttribute('data-default-text');
-            }
-            var status = document.getElementById('kw-export-status');
-            if (status) status.hidden = ['failed','unknown','partial','skipped'].indexOf(item.state.phase) === -1;
-            var msgEl = document.getElementById('kw-export-message');
-            if (msgEl) msgEl.textContent = item.state.message;
-            var resendEl = document.getElementById('kw-export-resend');
-            if (resendEl) resendEl.hidden = !window.ExportOperation.risky(item.state);
+            projectExportButton(item.state);
+            projectExportBanner(item.state);
             if (item.command.lookup) setStatusMessage(item.state.message,item.state.phase !== 'succeeded');
         }
         function sendExport(item) {

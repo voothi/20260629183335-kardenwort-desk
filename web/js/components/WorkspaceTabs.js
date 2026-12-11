@@ -418,6 +418,9 @@
                     dock.className = 'kw-workspace-tab-bar kw-tab-dock-top';
                     tabTabBar.appendChild(dock);
                 }
+                if (document.body && dock.classList && dock.classList.contains('kw-tab-dock-top')) {
+                    document.body.classList.add('has-dock-top');
+                }
                 var pBtn = (document.getElementById('kw-tab-prev'));
                 if (!pBtn) {
                     pBtn = (document.createElement('button'));

@@ -16783,7 +16783,7 @@ def get_bundled_css(web_dir=None) -> str:
     for css_file in ("variables.css", "tokens.css", "table.css", "main.css"):
         p_css = web_dir / "css" / css_file
         if not p_css.is_file():
-            raise FileNotFoundError(f"Required CSS asset not found: {p_css}")
+            raise FileNotFoundError(f"Required CSS asset not found: {p_css.name} ({p_css})")
         css_text = p_css.read_text(encoding="utf-8")
         css_text = re.sub(r'@import\s+url\([^)]+\);\s*', '', css_text)
         css_parts.append(css_text)
@@ -16812,7 +16812,7 @@ def get_translation_view_js(web_dir=None, reload=False) -> str:
 def read_required_asset(path):
     path = Path(path)
     if not path.is_file():
-        raise FileNotFoundError(f"Required web asset not found: {path}")
+        raise FileNotFoundError(f"Required web asset not found: {path.name} ({path})")
     return path.read_text(encoding="utf-8")
 
 
@@ -19678,8 +19678,23 @@ class StageTranslationResult(list):
         self.error = error
 
 
+_NON_RETRYABLE_TRANSLATION_CODES = frozenset({
+    "ERR_DEEPL_AUTH",
+    "ERR_UNSUPPORTED_PROVIDER",
+    "MISSING_FIELD",
+})
+
+
 def _translation_stage_error(error, failed_lemmas=()):
-    return getattr(error, 'envelope', None) or {
+    env = getattr(error, 'envelope', None)
+    if isinstance(env, dict):
+        result = dict(env)
+        result.setdefault('retryable', result.get('code') not in _NON_RETRYABLE_TRANSLATION_CODES)
+        details = dict(result.get('details') or {})
+        details.setdefault('failed_lemmas', list(failed_lemmas))
+        result['details'] = details
+        return result
+    return {
         'code': 'ERR_TRANSLATION_FAILED', 'message': str(error),
         'provider': 'desk', 'retryable': True,
         'details': {'failed_lemmas': list(failed_lemmas)},
@@ -23331,15 +23346,17 @@ def _build_tsv_sentence_record(
     norm_s_idx: int,
     sent_src_text: str,
 ) -> Dict[str, Any]:
+    sent_dst_col = "sentencedestination" if "sentencedestination" in headers_lower else col_spec["sent_dst"]
+    sent_dst2_col = "sentencedestination2" if "sentencedestination2" in headers_lower else col_spec["sent_dst2"]
     return {
         "session_zid": file_zid,
         "sentence_index": norm_s_idx,
         "sentence_source": sent_src_text,
         "sentence_destination": _clean_tsv_translation_cell(
-            _tsv_row_col_val(row, headers_lower, col_spec["sent_dst"], "sentencedestination")
+            _tsv_row_col_val(row, headers_lower, sent_dst_col)
         ),
         "sentence_destination2": _clean_tsv_translation_cell(
-            _tsv_row_col_val(row, headers_lower, col_spec["sent_dst2"], "sentencedestination2")
+            _tsv_row_col_val(row, headers_lower, sent_dst2_col)
         ),
         "sentence_source_ipa": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, "sentencesourceipa")),
         "sentence_source_audio": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, "sentencesourceaudio")),

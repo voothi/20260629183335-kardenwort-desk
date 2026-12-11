@@ -4098,7 +4098,7 @@ def test_intermediate_empty_status_preserves_skeleton_loader(page):
       <tr data-row-id="0">
         <td><div class="scrollable-cell">Haus</div></td>
         <td><div class="scrollable-cell">Haus</div></td>
-        <td><div class="scrollable-cell"><span class="skeleton-loader" data-pending="true">...</span></div></td>
+        <td class="col-translation" data-col="WordDestination"><div class="scrollable-cell"><span class="skeleton-loader" data-pending="true">...</span></div></td>
         <td><div class="scrollable-cell"></div></td>
         <td><div class="scrollable-cell"></div></td>
       </tr>
