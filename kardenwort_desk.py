@@ -11200,7 +11200,8 @@ def _prepare_lookup_tsv_impl(text, language, target_lang, config, resolved_paths
                 "--anki-field-mapping", json.dumps(field_mapping),
                 "--output-file", str(out_file_to_pass),
                 "--text1-file", str(text_file_to_pass),
-                "--tts-destination-lang", target_lang
+                "--tts-destination-lang", target_lang,
+                "--preserve-line-units",
             ]
 
             if is_sqlite:
@@ -11340,10 +11341,8 @@ def _prepare_lookup_tsv_impl(text, language, target_lang, config, resolved_paths
                 if is_sqlite:
                     slug_match = re.match(r'^\d{14}-(.*?)(?:\.[a-z]{2})?\.tsv$', cache_key, re.IGNORECASE)
                     slug_val = slug_match.group(1) if slug_match else generate_slug(text)
-                    empty_sentences = (
-                        _build_authoritative_sentences(zid, text, text_mode, config)
-                        if not data_rows
-                        else None
+                    authoritative_sentences = (
+                        _build_authoritative_sentences(zid, text, text_mode, config) or None
                     )
                     storage_adapter.save_session(
                         session_zid=zid,
@@ -11352,7 +11351,7 @@ def _prepare_lookup_tsv_impl(text, language, target_lang, config, resolved_paths
                         target_language=target_lang,
                         text_mode=text_mode,
                         source_raw_text=text,
-                        sentences=empty_sentences,
+                        sentences=authoritative_sentences,
                         comments=comments,
                         headers=headers,
                         data_rows=data_rows,
@@ -11426,6 +11425,29 @@ def _build_authoritative_sentences(
             "sentence_destination2": dst2,
             "text_provenance": getattr(dst, 'provenance', provenance) if dst else None,
         })
+    return records
+
+
+def _monolithic_authoritative_sentences(
+    session_zid: str,
+    text: str,
+    text_mode: str,
+    config: Optional[Any],
+    translations_raw: Any,
+    provenance: Optional[str] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    records = _build_authoritative_sentences(
+        session_zid, text, text_mode, config,
+        translations_raw=translations_raw,
+        provenance=provenance,
+    )
+    if not records:
+        return None
+    if isinstance(translations_raw, dict) and 'PADDED' in translations_raw:
+        return records
+    for rec in records:
+        if rec.get("sentence_destination"):
+            rec["sentence_destination2"] = rec["sentence_destination"]
     return records
 
 
@@ -13864,14 +13886,10 @@ html, body {{
                 )
                 if is_sqlite:
                     sync_text_prov = getattr(sentence_translations_raw, 'provenance', f"live:{main_text_provider}")
-                    empty_sentences = (
-                        _build_authoritative_sentences(
-                            zid, text, text_mode, config,
-                            translations_raw=sentence_translations_raw,
-                            provenance=sync_text_prov,
-                        )
-                        if not data_rows
-                        else None
+                    authoritative_sentences = _monolithic_authoritative_sentences(
+                        zid, text, text_mode, config,
+                        sentence_translations_raw,
+                        provenance=sync_text_prov,
                     )
                     storage_adapter.save_session(
                         session_zid=zid,
@@ -13880,7 +13898,7 @@ html, body {{
                         target_language=target_lang,
                         text_mode=text_mode,
                         source_raw_text=text,
-                        sentences=empty_sentences,
+                        sentences=authoritative_sentences,
                         comments=comments,
                         headers=headers,
                         data_rows=data_rows,
@@ -13906,13 +13924,8 @@ html, body {{
                 col_sentence_dest2=col_sentence_dest2, persist=(not is_sqlite), return_single=False
             )
             if is_sqlite:
-                partial_empty_sentences = (
-                    _build_authoritative_sentences(
-                        zid, text, text_mode, config,
-                        translations_raw=sentence_translations_raw,
-                    )
-                    if not data_rows
-                    else None
+                partial_sentences = _monolithic_authoritative_sentences(
+                    zid, text, text_mode, config, sentence_translations_raw,
                 )
                 storage_adapter.save_session(
                     session_zid=zid,
@@ -13921,7 +13934,7 @@ html, body {{
                     target_language=target_lang,
                     text_mode=text_mode,
                     source_raw_text=text,
-                    sentences=partial_empty_sentences,
+                    sentences=partial_sentences,
                     comments=comments,
                     headers=headers,
                     data_rows=data_rows,
