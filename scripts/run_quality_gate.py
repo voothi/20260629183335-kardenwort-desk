@@ -1,0 +1,555 @@
+"""Unified echeloned quality gate CLI (E0..E7, holdout, entropy, canonical, legacy)."""
+from __future__ import annotations
+
+import argparse
+import compileall
+import concurrent.futures
+import os
+import py_compile
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests.static import CANONICAL_TEST_MANIFEST, FROZEN_LEGACY_TEST_FILES  # noqa: E402
+
+
+TIER_CHOICES = (
+    "E0",
+    "E1",
+    "E2",
+    "E3",
+    "E4",
+    "E5",
+    "E6",
+    "E7",
+    "holdout",
+    "entropy",
+    "canonical",
+    "legacy",
+)
+CANONICAL_TARGETS = (
+    "tests/static",
+    "tests/unit",
+    "tests/integration",
+    "tests/e2e",
+    "tests/ahk",
+    "scripts/run_quality_gate.py",
+)
+EXTRA_TOPLEVEL_MODULES = ("text_tokenizer.py", "b64util.py", "http_server.py")
+KNOWN_PRE_STEP6_FATAL = (("kardenwort_desk.py", "F821", "undefined name 'KardenwortDB'"),)
+HOLDOUT_ENV_VAR = "KARDENWORT_HOLDOUT_ROOT"
+COMPACT_FAIL_MARKERS = (
+    "FAILED ",
+    "ERROR ",
+    "RULE:",
+    "BECAUSE:",
+    "FIX:",
+    "E   ",
+    "AssertionError",
+    "SyntaxError",
+    ": E",
+    ": F",
+)
+
+_JS_FUNC_RE = re.compile(r"^\s*(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(", re.M)
+_JS_WIN_EXPORT_RE = re.compile(r"\bwindow\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=")
+_JS_CATCH_DEBUG_RE = re.compile(r"catch\s*(?:\([^)]*\))?\s*\{[^{}]{0,260}console\.debug\s*\(", re.S)
+_JS_IDENT_RE = re.compile(r"\b[A-Za-z_$][A-Za-z0-9_$]*\b")
+
+
+@dataclass(frozen=True)
+class StepOutcome:
+    """Result record for one quality-gate step."""
+
+    name: str
+    ok: bool
+    elapsed: float
+    summary: str
+    details: str = ""
+    skipped: bool = False
+
+
+def _last_non_empty_line(text: str, fallback: str) -> str:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[-1] if lines else fallback
+
+
+def _compact_failure_lines(details: str) -> str:
+    lines = [line for line in details.splitlines() if line.strip()]
+    filtered = [line for line in lines if any(marker in line for marker in COMPACT_FAIL_MARKERS)]
+    chosen = filtered if filtered else lines[-20:]
+    return "\n".join(chosen[:60])
+
+
+def _outcome_tag(outcome: StepOutcome) -> str:
+    if outcome.skipped:
+        return "SKIP"
+    return "PASS" if outcome.ok else "FAIL"
+
+
+def _print_outcome(outcome: StepOutcome, compact: bool) -> None:
+    print(f"[{_outcome_tag(outcome)}] {outcome.name} ({outcome.elapsed:.2f}s): {outcome.summary}")
+    if not outcome.details:
+        return
+    if outcome.ok:
+        if not compact or outcome.details.startswith("[INFO]"):
+            print(outcome.details)
+        return
+    body = _compact_failure_lines(outcome.details) if compact else outcome.details
+    if body:
+        print(body)
+
+
+def _run_subprocess(
+    name: str,
+    command: list[str],
+    *,
+    timeout: int = 1800,
+    ok_codes: tuple[int, ...] = (0,),
+) -> StepOutcome:
+    t0 = time.perf_counter()
+    proc = subprocess.run(
+        command,
+        cwd=REPO_ROOT,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    elapsed = time.perf_counter() - t0
+    combined = "\n".join(part.strip() for part in (proc.stdout, proc.stderr) if part.strip())
+    ok = proc.returncode in ok_codes
+    summary = _last_non_empty_line(combined, f"exit {proc.returncode}")
+    return StepOutcome(name=name, ok=ok, elapsed=elapsed, summary=summary, details=combined)
+
+
+def _desk_python_files() -> list[Path]:
+    top = sorted(REPO_ROOT.glob("kardenwort_*.py"))
+    extras = [REPO_ROOT / name for name in EXTRA_TOPLEVEL_MODULES if (REPO_ROOT / name).is_file()]
+    return top + extras
+
+
+def _canonical_python_files() -> list[Path]:
+    found = [REPO_ROOT / "scripts" / "run_quality_gate.py"]
+    for tier in CANONICAL_TEST_MANIFEST:
+        tier_dir = REPO_ROOT / "tests" / tier
+        if tier_dir.is_dir():
+            found.extend(sorted(tier_dir.glob("*.py")))
+    return found
+
+
+def _compile_error_for_file(path: Path) -> str | None:
+    if compileall.compile_file(str(path), force=False, quiet=2):
+        return None
+    try:
+        py_compile.compile(str(path), doraise=True)
+    except py_compile.PyCompileError as exc:
+        return str(exc)
+    return f"compile failed: {path}"
+
+
+def _step_py_compile() -> StepOutcome:
+    t0 = time.perf_counter()
+    targets = _desk_python_files() + _canonical_python_files()
+    errors = [err for path in targets for err in (_compile_error_for_file(path),) if err is not None]
+    elapsed = time.perf_counter() - t0
+    if errors:
+        return StepOutcome("py_compile", False, elapsed, f"{len(errors)} syntax error(s)", "\n".join(errors))
+    return StepOutcome("py_compile", True, elapsed, f"{len(targets)} Python files compiled cleanly")
+
+
+def _resolve_flake8_cmd() -> list[str] | None:
+    binary = shutil.which("flake8")
+    if binary:
+        return [binary]
+    probe = subprocess.run(
+        [sys.executable, "-m", "flake8", "--version"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    return [sys.executable, "-m", "flake8"] if probe.returncode == 0 else None
+
+
+def _step_flake8_canonical() -> StepOutcome:
+    t0 = time.perf_counter()
+    cmd = _resolve_flake8_cmd()
+    if cmd is None:
+        return StepOutcome("flake8:canonical", False, time.perf_counter() - t0, "flake8 not found on PATH")
+    outcome = _run_subprocess("flake8:canonical", [*cmd, "--jobs=1", *CANONICAL_TARGETS], timeout=120)
+    if outcome.ok:
+        return StepOutcome(outcome.name, True, outcome.elapsed, "0 lint issues across canonical suites")
+    return outcome
+
+
+def _is_known_pre_step6_fatal(line: str) -> bool:
+    return any(fname in line and code in line and msg in line for fname, code, msg in KNOWN_PRE_STEP6_FATAL)
+
+
+def _fatal_lint_targets() -> list[str]:
+    script_files = sorted((REPO_ROOT / "scripts").glob("*.py"))
+    return [str(p.relative_to(REPO_ROOT)) for p in _desk_python_files() + script_files]
+
+
+def _partition_fatal_lines(raw_output: str) -> tuple[list[str], list[str]]:
+    lines = [line.strip() for line in raw_output.splitlines() if line.strip()]
+    unexpected = [line for line in lines if not _is_known_pre_step6_fatal(line)]
+    known = [line for line in lines if _is_known_pre_step6_fatal(line)]
+    return unexpected, known
+
+
+def _step_flake8_fatal() -> StepOutcome:
+    t0 = time.perf_counter()
+    cmd = _resolve_flake8_cmd()
+    if cmd is None:
+        return StepOutcome("flake8:fatal", False, time.perf_counter() - t0, "flake8 not found on PATH")
+    targets = _fatal_lint_targets()
+    proc = subprocess.run(
+        [*cmd, "--select=E9,F63,F7,F82", *targets],
+        cwd=REPO_ROOT,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    elapsed = time.perf_counter() - t0
+    unexpected, known = _partition_fatal_lines(proc.stdout + "\n" + proc.stderr)
+    if unexpected:
+        return StepOutcome(
+            "flake8:fatal",
+            False,
+            elapsed,
+            f"{len(unexpected)} fatal lint error(s)",
+            "\n".join(unexpected),
+        )
+    note = f"[INFO] {len(known)} known pre-Step-6 F821 baseline ({known[0]})" if known else ""
+    summary = f"0 unexpected fatal errors across {len(targets)} files"
+    return StepOutcome("flake8:fatal", True, elapsed, summary, details=note)
+
+
+def _check_single_js(path: Path) -> tuple[Path, int, str]:
+    proc = subprocess.run(
+        ["node", "--check", str(path)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    return path, proc.returncode, proc.stderr.strip()
+
+
+def _step_node_check() -> StepOutcome:
+    t0 = time.perf_counter()
+    js_files = sorted(list((REPO_ROOT / "web").rglob("*.js")) + list((REPO_ROOT / "assets").rglob("*.js")))
+    if not shutil.which("node"):
+        return StepOutcome("node --check", False, time.perf_counter() - t0, "node not found on PATH")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_check_single_js, js_files))
+    failures = [f"{p.relative_to(REPO_ROOT).as_posix()}: {err}" for p, rc, err in results if rc != 0]
+    elapsed = time.perf_counter() - t0
+    if failures:
+        return StepOutcome("node --check", False, elapsed, f"{len(failures)} JS syntax error(s)", "\n".join(failures))
+    return StepOutcome("node --check", True, elapsed, f"{len(js_files)} JS files passed syntax check")
+
+
+def _resolve_openspec_cmd() -> list[str] | None:
+    openspec_bin = shutil.which("openspec")
+    if not openspec_bin:
+        return None
+    bin_path = Path(openspec_bin)
+    if sys.platform == "win32" and bin_path.suffix.lower() in {".cmd", ".bat"}:
+        ps1_path = bin_path.with_suffix(".ps1")
+        if ps1_path.is_file():
+            return [
+                "powershell",
+                "-NoProfile",
+                "-InputFormat",
+                "None",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(ps1_path),
+            ]
+    return [openspec_bin]
+
+
+def _step_openspec_validate() -> StepOutcome:
+    t0 = time.perf_counter()
+    cmd = _resolve_openspec_cmd()
+    if not (REPO_ROOT / "openspec").exists() or cmd is None:
+        return StepOutcome(
+            "openspec:validate",
+            True,
+            time.perf_counter() - t0,
+            "openspec directory or CLI not present; skipped",
+            skipped=True,
+        )
+    return _run_subprocess("openspec:validate", [*cmd, "validate", "--all", "--strict"], timeout=120)
+
+
+def _run_optional_ruff() -> list[StepOutcome]:
+    ruff_bin = shutil.which("ruff")
+    if not ruff_bin:
+        return []
+    return [
+        _run_subprocess("ruff:check", [ruff_bin, "check", *CANONICAL_TARGETS], timeout=120),
+        _run_subprocess("ruff:format", [ruff_bin, "format", "--check", *CANONICAL_TARGETS], timeout=120),
+    ]
+
+
+def _run_optional_mypy() -> list[StepOutcome]:
+    mypy_bin = shutil.which("mypy")
+    if not mypy_bin:
+        return []
+    return [_run_subprocess("mypy", [mypy_bin, "tests/static", "scripts/run_quality_gate.py"], timeout=180)]
+
+
+def _run_optional_js_linter() -> list[StepOutcome]:
+    biome_bin = shutil.which("biome")
+    if biome_bin:
+        return [_run_subprocess("biome:check", [biome_bin, "check", "web", "assets"], timeout=120)]
+    eslint_bin = shutil.which("eslint")
+    prettier_bin = shutil.which("prettier")
+    outcomes: list[StepOutcome] = []
+    if eslint_bin:
+        outcomes.append(_run_subprocess("eslint", [eslint_bin, "web", "assets"], timeout=120))
+    if prettier_bin:
+        outcomes.append(_run_subprocess("prettier", [prettier_bin, "--check", "web", "assets"], timeout=120))
+    return outcomes
+
+
+def _step_optional_modern_linters() -> list[StepOutcome]:
+    t0 = time.perf_counter()
+    outcomes = _run_optional_ruff() + _run_optional_mypy() + _run_optional_js_linter()
+    missing = [tool for tool in ("ruff", "mypy", "biome") if not shutil.which(tool)]
+    if missing:
+        outcomes.append(
+            StepOutcome(
+                "optional:linters",
+                True,
+                time.perf_counter() - t0,
+                f"not installed (permission-gated): {', '.join(missing)}",
+                skipped=True,
+            )
+        )
+    return outcomes
+
+
+def _step_pytest_static() -> StepOutcome:
+    return _run_subprocess(
+        "pytest:static",
+        [sys.executable, "-m", "pytest", "-c", "pytest-canonical.ini", "-m", "static", "-q", "--tb=short"],
+        timeout=120,
+    )
+
+
+def _run_e0_parallel_checks() -> list[StepOutcome]:
+    steps: tuple[Callable[[], StepOutcome], ...] = (
+        _step_flake8_canonical,
+        _step_flake8_fatal,
+        _step_node_check,
+        _step_pytest_static,
+        _step_openspec_validate,
+    )
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(steps)) as pool:
+        futures = [pool.submit(fn) for fn in steps]
+        return [fut.result() for fut in futures]
+
+
+def _run_e0(compact: bool) -> int:
+    compile_outcome = _step_py_compile()
+    _print_outcome(compile_outcome, compact)
+    if not compile_outcome.ok:
+        return 1
+    for outcome in _run_e0_parallel_checks() + _step_optional_modern_linters():
+        _print_outcome(outcome, compact)
+        if not outcome.ok:
+            return 1
+    return 0
+
+
+def _run_pytest_tier(name: str, args: list[str], compact: bool) -> int:
+    outcome = _run_subprocess(name, [sys.executable, "-m", "pytest", *args], timeout=3600)
+    _print_outcome(outcome, compact)
+    return 0 if outcome.ok else 1
+
+
+def _run_holdout(compact: bool) -> int:
+    t0 = time.perf_counter()
+    raw = os.environ.get(HOLDOUT_ENV_VAR, "").strip()
+    if not raw:
+        _print_outcome(
+            StepOutcome(
+                "holdout",
+                True,
+                time.perf_counter() - t0,
+                f"{HOLDOUT_ENV_VAR} not set; skipping external black-box acceptance",
+                skipped=True,
+            ),
+            compact,
+        )
+        return 0
+    holdout_dir = Path(raw).resolve()
+    if not holdout_dir.is_dir():
+        _print_outcome(
+            StepOutcome("holdout", False, time.perf_counter() - t0, f"directory not found: {holdout_dir}"),
+            compact,
+        )
+        return 1
+    return _run_pytest_tier("holdout", [str(holdout_dir), "-q", "--tb=short"], compact)
+
+
+def _run_e7(compact: bool) -> int:
+    for name, script in (
+        ("E7:benchmarks", "scripts/benchmark_release_interactions.py"),
+        ("E7:goldens", "profiling/run_goldens.py"),
+    ):
+        outcome = _run_subprocess(name, [sys.executable, script], timeout=1800)
+        _print_outcome(outcome, compact)
+        if not outcome.ok:
+            return 1
+    return 0
+
+
+def _entropy_untracked_clutter() -> tuple[int, list[str]]:
+    proc = subprocess.run(
+        ["git", "status", "--porcelain", "--", "scratch", "tmp", "debug.log"],
+        cwd=REPO_ROOT,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    items = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    return len(items), items
+
+
+def _unlisted_canonical_files(tests_dir: Path) -> list[str]:
+    extra: list[str] = []
+    for tier, allowed in CANONICAL_TEST_MANIFEST.items():
+        tier_dir = tests_dir / tier
+        if tier_dir.is_dir():
+            extra.extend(f"tests/{tier}/{p.name}" for p in sorted(tier_dir.glob("*.py")) if p.name not in allowed)
+    return extra
+
+
+def _entropy_unlisted_tests() -> tuple[int, list[str]]:
+    tests_dir = REPO_ROOT / "tests"
+    legacy_paths = sorted(tests_dir.glob("test_*.py"))
+    unlisted = [f"tests/{p.name}" for p in legacy_paths if p.name not in FROZEN_LEGACY_TEST_FILES]
+    unlisted.extend(_unlisted_canonical_files(tests_dir))
+    if (tests_dir / "holdout").exists():
+        unlisted.append("tests/holdout/")
+    return len(unlisted), unlisted
+
+
+def _collect_js_entropy_data() -> tuple[dict[str, set[str]], dict[str, set[str]], list[str], list[str]]:
+    js_files = sorted(list((REPO_ROOT / "web").rglob("*.js")) + list((REPO_ROOT / "assets").rglob("*.js")))
+    func_defs: dict[str, set[str]] = {}
+    win_exports: dict[str, set[str]] = {}
+    debug_catches: list[str] = []
+    chunks: list[str] = []
+    for path in js_files:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        chunks.append(text)
+        for name in _JS_FUNC_RE.findall(text):
+            func_defs.setdefault(name, set()).add(rel)
+        for name in _JS_WIN_EXPORT_RE.findall(text):
+            win_exports.setdefault(name, set()).add(rel)
+        for match in _JS_CATCH_DEBUG_RE.finditer(text):
+            line_no = text.count("\n", 0, match.start()) + 1
+            debug_catches.append(f"{rel}:{line_no}")
+    return func_defs, win_exports, debug_catches, chunks
+
+
+def _dead_window_exports(win_exports: dict[str, set[str]], chunks: list[str]) -> list[str]:
+    extras = [REPO_ROOT / "web" / "index.html", REPO_ROOT / "kardenwort_desk.py"]
+    extra_texts = [p.read_text(encoding="utf-8", errors="ignore") for p in extras if p.is_file()]
+    corpus = "\n".join(chunks + extra_texts)
+    ident_counts = Counter(_JS_IDENT_RE.findall(corpus))
+    assign_counts = Counter(_JS_WIN_EXPORT_RE.findall(corpus))
+    return [
+        f"window.{name} ({', '.join(sorted(files))})"
+        for name, files in sorted(win_exports.items())
+        if ident_counts[name] <= assign_counts[name]
+    ]
+
+
+def _run_entropy(compact: bool) -> int:
+    t0 = time.perf_counter()
+    clutter_n, clutter = _entropy_untracked_clutter()
+    unlisted_n, unlisted = _entropy_unlisted_tests()
+    func_defs, win_exports, debug_catches, chunks = _collect_js_entropy_data()
+    dup_helpers = [f"{name}: {', '.join(sorted(files))}" for name, files in sorted(func_defs.items()) if len(files) > 1]
+    dead_wins = _dead_window_exports(win_exports, chunks)
+    elapsed = time.perf_counter() - t0
+    report = (
+        ("entropy:clutter", f"{clutter_n} untracked scratch/tmp/debug.log entries", clutter),
+        ("entropy:test_manifest", f"{unlisted_n} unlisted test files outside manifests", unlisted),
+        ("entropy:js_duplicates", f"{len(dup_helpers)} duplicate JS helper names across files", dup_helpers),
+        ("entropy:dead_window", f"{len(dead_wins)} potentially unreferenced window.* exports", dead_wins),
+        ("entropy:console_debug", f"{len(debug_catches)} catch blocks logging console.debug", debug_catches),
+    )
+    for name, summary, items in report:
+        details = "\n".join(f"  - {item}" for item in items[:50])
+        _print_outcome(StepOutcome(name, True, elapsed, summary, details=details), compact)
+    return 0
+
+
+def _dispatch_tier(tier: str, compact: bool) -> int:
+    pytest_tiers: dict[str, list[str]] = {
+        "E1": ["-c", "pytest-canonical.ini", "-m", "unit", "-q", "--tb=short"],
+        "E2": ["-c", "pytest-canonical.ini", "-m", "static or smoke", "-q", "--tb=short"],
+        "E3": ["-c", "pytest-canonical.ini", "-m", "integration", "-q", "--tb=short"],
+        "E4": ["-c", "pytest-canonical.ini", "-m", "e2e", "-q", "--tb=short"],
+        "E5": ["-c", "pytest-canonical.ini", "-m", "ahk", "-q", "--tb=short"],
+        "E6": [
+            "verification/test_live_reliability.py",
+            "verification/test_live_translation_provider.py",
+            "-q",
+            "--tb=short",
+        ],
+        "legacy": ["-m", "legacy", "-q", "--tb=short"],
+    }
+    if tier in pytest_tiers:
+        return _run_pytest_tier(tier, pytest_tiers[tier], compact)
+    handlers: dict[str, Callable[[bool], int]] = {
+        "E0": _run_e0,
+        "E7": _run_e7,
+        "holdout": _run_holdout,
+        "entropy": _run_entropy,
+        "canonical": lambda c: _run_e0(c) or _run_pytest_tier(
+            "canonical:pytest", ["-c", "pytest-canonical.ini", "-m", "not ahk", "-q", "--tb=short"], c
+        ),
+    }
+    return handlers[tier](compact)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Echeloned quality gate runner for Kardenwort Desk.")
+    parser.add_argument("--tier", required=True, choices=TIER_CHOICES, help="Quality gate echelon to run.")
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="Compress passing checks to 1 line and emit only failing node IDs and diffs on failure.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    return _dispatch_tier(args.tier, args.compact)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

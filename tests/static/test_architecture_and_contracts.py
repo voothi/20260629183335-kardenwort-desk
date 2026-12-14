@@ -603,7 +603,12 @@ def test_extracted_modules_meet_cyclomatic_complexity_ceiling(ast_cache: AstPars
     )
 
 
-def _check_slice_file(ast_cache: AstParseCache, repo_root: Path, filename: str, expected_names: frozenset[str]) -> tuple[list[str], list[str]]:
+def _check_slice_file(
+    ast_cache: AstParseCache,
+    repo_root: Path,
+    filename: str,
+    expected_names: frozenset[str],
+) -> tuple[list[str], list[str]]:
     tree = ast_cache.parse(repo_root / filename)
     measured = {f.name: _cyclomatic_complexity(f) for f in _module_functions(tree) if f.name in expected_names}
     missing = [f"{filename}:{name}" for name in sorted(expected_names - set(measured))]

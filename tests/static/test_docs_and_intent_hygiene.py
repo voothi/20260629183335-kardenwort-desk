@@ -150,7 +150,13 @@ def test_wiki_product_layer1_has_zero_implementation_leakage_and_covers_all_ucs(
             leaks.append(f"{md_path.name}: {hits}")
     missing_ucs = sorted(EXPECTED_UC_IDS - found_ucs)
     assert not leaks and not missing_ucs, format_violation(
-        rule="Layer-1 wiki/product/ docs MUST stay stack-portable (zero code/DB/CSS/config leaks) and cover UC-01..UC-12.",
+        rule=(
+            "Layer-1 wiki/product/ docs MUST stay stack-portable (zero code/DB/CSS/config leaks) "
+            "and cover UC-01..UC-12."
+        ),
         because=f"leaks={leaks}, missing_ucs={missing_ucs}.",
-        fix="Move implementation details into Layer 2 (contracts/) or Layer 3 (architecture/) and cover all UC-01..UC-12.",
+        fix=(
+            "Move implementation details into Layer 2 (contracts/) or Layer 3 (architecture/) "
+            "and cover all UC-01..UC-12."
+        ),
     )
