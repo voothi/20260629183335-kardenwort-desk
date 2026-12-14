@@ -1,0 +1,909 @@
+"""Canonical integration & property suite for SQLite storage, CQRS, preferences, and backup safety.
+
+Covers UC-01, UC-04, and UC-09 against real isolated SQLite databases with zero DB mocks
+and zero sleeps, including Seeded Property Test #2 (CQRS & Occurrence Isolation).
+"""
+from __future__ import annotations
+
+import configparser
+import errno
+from pathlib import Path
+import random
+import sqlite3
+import time
+from typing import Any
+
+import pytest
+
+from kardenwort_db import KardenwortDB
+import kardenwort_desk as desk
+from kardenwort_desk import ErrorCode, SqliteStorageAdapter, StructuredError
+import kardenwort_preferences as legacy_preferences
+from kardenwort_save_receipts import SaveReceipt, SaveReceiptError
+from kardenwort_sqlite_preferences import PreferenceConflict, PreferencesAdapter
+import kardenwort_state_backup as state_backup
+
+
+DEFAULT_MAPPING = (
+    "[fields]\n"
+    "TokenOrder\n"
+    "SentenceSourceIndex\n"
+    "SentenceSourceContextLeft\n"
+    "SentenceSource\n"
+    "SentenceSourceContextRight\n"
+    "SentenceDestinationContextLeft\n"
+    "SentenceDestination\n"
+    "SentenceDestinationContextRight\n"
+    "Quotation\n"
+    "WordSource\n"
+    "WordSourceInflectedForm\n"
+    "WordDestination\n"
+    "WordSourceMorphologyAI\n"
+    "WordSourceIPA\n"
+    "WordSourcePOS\n"
+    "WordSourceGender\n"
+    "DeskSelected\n\n"
+    "[desk_columns]\n"
+    "Quotation=quotation\n"
+    "WordSource=lemma\n"
+    "WordSourceInflectedForm=inflected\n"
+    "SentenceSourceIndex=sentence_index\n"
+    "SentenceSource=sentence_source\n"
+    "SentenceDestination=sentence_destination\n"
+    "WordDestination=word_translation\n"
+    "WordSourceMorphologyAI=morphology\n"
+    "WordSourceIPA=ipa\n"
+    "WordSourcePOS=pos\n"
+    "WordSourceGender=gender\n"
+    "DeskSelected=selected\n\n"
+    "[desk_editable]\n"
+    "editable_columns=WordSource,WordDestination,WordSourceGender,DeskSelected\n"
+)
+
+
+def _make_sqlite_env(
+    tmp_path: Path,
+    *,
+    mapping_text: str | None = None,
+    context_window_left: int = 1,
+    context_window_right: int = 1,
+) -> tuple[configparser.ConfigParser, dict[str, Any], SqliteStorageAdapter]:
+    db_path = tmp_path / "kardenwort.db"
+    results_dir = tmp_path / "results"
+    results_dir.mkdir(exist_ok=True)
+    mapping_path = tmp_path / "anki-mapping.ini"
+    mapping_path.write_text(mapping_text or DEFAULT_MAPPING, encoding="utf-8")
+
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict(
+        {
+            "storage": {
+                "backend": "sqlite",
+                "sqlite_db_path": str(db_path),
+                "fallback_to_tsv": "false",
+                "cache_ttl_seconds": "86400",
+            },
+            "settings": {
+                "default_language": "de",
+                "default_target_language": "ru",
+                "anki_mapping_file": str(mapping_path),
+                "lookup_ttl_seconds": "300",
+                "context_window_left": str(context_window_left),
+                "context_window_right": str(context_window_right),
+            },
+            "pipeline": {
+                "text_provider_chain": "google",
+                "lemma_provider_chain": "google",
+                "lemma_base_provider": "google",
+                "failover_strategy": "strict",
+            },
+        }
+    )
+    resolved_paths: dict[str, Any] = {
+        "base_dir": tmp_path,
+        "results_dir": results_dir,
+        "sqlite_db_path": db_path,
+        "anki_mapping_file": mapping_path,
+    }
+    adapter = SqliteStorageAdapter(config=cfg, resolved_paths=resolved_paths, db_path=db_path)
+    return cfg, resolved_paths, adapter
+
+
+def _seed_three_sentence_session(adapter: SqliteStorageAdapter, zid: str = "20261214100001") -> str:
+    sentences = [
+        {"sentence_index": 1, "sentence_source": "Das Haus ist alt.", "sentence_destination": "Dom staryi."},
+        {"sentence_index": 2, "sentence_source": "Im Haus wohnt Anna.", "sentence_destination": "V dome zhivet Anna."},
+        {"sentence_index": 3, "sentence_source": "Ein Haus am See.", "sentence_destination": "Dom u ozera."},
+    ]
+    words = [
+        {
+            "sentence_index": 1,
+            "token_order": 0,
+            "quotation": "Haus",
+            "lemma": "Haus",
+            "inflected_form": "Haus",
+            "word_destination": "dom-1",
+            "pos": "NOUN",
+            "gender": "n",
+            "selected": 0,
+        },
+        {
+            "sentence_index": 1,
+            "token_order": 1,
+            "quotation": "alt",
+            "lemma": "alt",
+            "inflected_form": "alt",
+            "word_destination": "staryi",
+            "pos": "ADJ",
+            "gender": "",
+            "selected": 0,
+        },
+        {
+            "sentence_index": 2,
+            "token_order": 0,
+            "quotation": "Haus",
+            "lemma": "Haus",
+            "inflected_form": "Haus",
+            "word_destination": "dom-2",
+            "pos": "NOUN",
+            "gender": "n",
+            "selected": 0,
+        },
+        {
+            "sentence_index": 3,
+            "token_order": 0,
+            "quotation": "Haus",
+            "lemma": "Haus",
+            "inflected_form": "Haus",
+            "word_destination": "dom-3",
+            "pos": "NOUN",
+            "gender": "n",
+            "selected": 0,
+        },
+    ]
+    adapter.save_session(
+        session_zid=zid,
+        slug="das-haus-multi",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Das Haus ist alt. Im Haus wohnt Anna. Ein Haus am See.",
+        sentences=sentences,
+        words=words,
+    )
+    return zid
+
+
+def _make_pre_ddl_db(tmp_path: Path, name: str) -> KardenwortDB:
+    db_path = tmp_path / f"{name}.db"
+    db = KardenwortDB(db_path=db_path)
+    with db.get_connection() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS _migrations (filename TEXT PRIMARY KEY, applied_at TEXT)")
+        conn.execute("CREATE TABLE IF NOT EXISTS sessions (zid TEXT PRIMARY KEY, slug TEXT)")
+        conn.execute("INSERT OR REPLACE INTO sessions(zid, slug) VALUES ('20261214101010', 'pre-ddl')")
+    return db
+
+
+# =============================================================================
+# 1. Migrations, Integrity & WAL Pragmas
+# =============================================================================
+
+def test_sqlite_migrations_idempotent_and_wal_readonly_pragmas(tmp_path: Path):
+    db_path = tmp_path / "pragmas.db"
+    db = KardenwortDB(db_path=db_path, resolved_paths={"results_dir": tmp_path / "results"})
+
+    first = db.run_migrations()
+    assert len(first["applied"]) > 0
+    second = db.run_migrations()
+    assert second["applied"] == []
+
+    with db.get_connection() as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] > 0
+
+    with db.get_connection(read_only=True) as ro_conn:
+        assert ro_conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        with pytest.raises(sqlite3.OperationalError):
+            ro_conn.execute(
+                "INSERT INTO sessions(zid, slug, source_language, source_raw_text) "
+                "VALUES ('20261214100099', 'ro-fail', 'de', 'Nope')"
+            )
+
+
+# =============================================================================
+# 2. CQRS Single-Row Write Integrity, Case A Selection Isolation & Cascade Delete
+# =============================================================================
+
+def test_cqrs_single_row_write_isolation_and_stale_fingerprint_rejection(tmp_path: Path):
+    cfg, resolved_paths, adapter = _make_sqlite_env(tmp_path)
+    zid = _seed_three_sentence_session(adapter)
+
+    # Single-row update_word mutates strictly sentence 1, token 0
+    ok = adapter.update_word(zid, sentence_idx=1, token_order=0, field="word_destination", value="house-s1")
+    assert ok is True
+
+    by_coord = {(w["sentence_index"], w["token_order"]): w for w in adapter.db.get_words_by_session(zid)}
+    assert by_coord[(1, 0)]["word_destination"] == "house-s1"
+    assert by_coord[(2, 0)]["word_destination"] == "dom-2"
+    assert by_coord[(3, 0)]["word_destination"] == "dom-3"
+    assert "," not in by_coord[(1, 0)]["word_destination"]
+
+    # core_edit_save mutates strictly sentence 2, token 0 without bleeding into sentences 1 or 3
+    desk.core_edit_save(
+        zid,
+        [{"row_id": 2, "sentence_idx": 2, "token_order": 0, "column": "WordDestination", "value": "house-s2"}],
+        cfg,
+        resolved_paths,
+        language="de",
+    )
+    by_coord = {(w["sentence_index"], w["token_order"]): w for w in adapter.db.get_words_by_session(zid)}
+    assert by_coord[(1, 0)]["word_destination"] == "house-s1"
+    assert by_coord[(2, 0)]["word_destination"] == "house-s2"
+    assert by_coord[(3, 0)]["word_destination"] == "dom-3"
+
+    # Stale fingerprint fails fast with ROW_STALE and leaves DB unchanged
+    with pytest.raises(StructuredError) as exc_info:
+        desk.core_edit_save(
+            zid,
+            [{"row_id": 3, "sentence_idx": 3, "token_order": 0, "column": "WordDestination", "value": "no-commit"}],
+            cfg,
+            resolved_paths,
+            fingerprint="stale-fingerprint-value",
+            language="de",
+        )
+    assert exc_info.value.error_code == ErrorCode.ROW_STALE
+    by_coord = {(w["sentence_index"], w["token_order"]): w for w in adapter.db.get_words_by_session(zid)}
+    assert by_coord[(3, 0)]["word_destination"] == "dom-3"
+
+
+def test_case_a_selection_plane_isolation_and_cascading_session_delete(tmp_path: Path):
+    _, _, adapter = _make_sqlite_env(tmp_path)
+    zid = _seed_three_sentence_session(adapter, zid="20261214100002")
+
+    # Overview selection via overview=True and via sentence_idx=0 must NOT mutate words.selected
+    assert adapter.update_word_selection(zid, 1, 0, True, overview=True) is True
+    assert adapter.update_word_selection(zid, 0, 1, True) is True
+
+    words_after_overview = {
+        (w["sentence_index"], w["token_order"]): w["selected"]
+        for w in adapter.db.get_words_by_session(zid)
+    }
+    assert all(selected == 0 for selected in words_after_overview.values())
+    overview_coords = adapter.get_overview_selection_coords(zid)
+    assert (1, 0) in overview_coords
+    assert (1, 1) in overview_coords
+
+    # Sentence-scoped selection updates words.selected strictly for sentence 2, token 0
+    assert adapter.update_word_selection(zid, 2, 0, True, overview=False) is True
+    words_after_sent = {
+        (w["sentence_index"], w["token_order"]): w["selected"]
+        for w in adapter.db.get_words_by_session(zid)
+    }
+    assert words_after_sent[(2, 0)] == 1
+    assert words_after_sent[(1, 0)] == 0
+    assert words_after_sent[(3, 0)] == 0
+    assert (2, 0) not in adapter.get_overview_selection_coords(zid)
+
+    # Seed runtime tables and verify delete_session cascades completely
+    with adapter.db.get_connection() as conn:
+        conn.execute("INSERT INTO client_view_state(session_zid, client_id) VALUES (?, ?)", (zid, "a" * 32))
+    assert adapter.db.delete_session(zid) is True
+
+    with adapter.db.get_connection(read_only=True) as conn:
+        for table in ("sessions", "sentences", "words", "overview_selections", "client_view_state"):
+            col = "zid" if table == "sessions" else "session_zid"
+            assert conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {col} = ?", (zid,)).fetchone()[0] == 0
+
+
+# =============================================================================
+# 3. Session Restore & Error Contracts
+# =============================================================================
+
+def test_session_restore_dynamic_context_and_missing_invalid_zid_errors(tmp_path: Path):
+    _, _, adapter = _make_sqlite_env(tmp_path, context_window_left=2, context_window_right=2)
+    zid = "20261214100003"
+    sentences = [
+        {"sentence_index": 1, "sentence_source": "S1.", "sentence_destination": "T1."},
+        {"sentence_index": 2, "sentence_source": "S2.", "sentence_destination": "T2."},
+        {"sentence_index": 3, "sentence_source": "S3.", "sentence_destination": "T3."},
+        {"sentence_index": 4, "sentence_source": "S4.", "sentence_destination": "T4."},
+    ]
+    words = [
+        {"sentence_index": 3, "token_order": 0, "quotation": "S3", "lemma": "S3", "selected": 1},
+    ]
+    adapter.save_session(
+        session_zid=zid,
+        slug="ctx-window",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="S1. S2. S3. S4.",
+        sentences=sentences,
+        words=words,
+    )
+    adapter.update_word_selection(zid, 3, 0, True, overview=True)
+
+    restored = adapter.restore_session(zid, include_overview_selections=True)
+    headers = restored["headers"]
+    row = restored["data_rows"][0]
+    assert row[headers.index("SentenceSourceIndex")] == "3"
+    assert row[headers.index("SentenceSourceContextLeft")] == "S1. S2."
+    assert row[headers.index("SentenceSource")] == "S3."
+    assert row[headers.index("SentenceSourceContextRight")] == "S4."
+    assert row[headers.index("SentenceDestinationContextLeft")] == "T1. T2."
+    assert row[headers.index("SentenceDestination")] == "T3."
+    assert row[headers.index("SentenceDestinationContextRight")] == "T4."
+    assert row[headers.index("DeskSelected")] == "1"
+    assert (3, 0) in set(restored.get("overview_selections") or set())
+
+    with pytest.raises(StructuredError) as missing_exc:
+        adapter.restore_session("20990101000000")
+    assert missing_exc.value.error_code == ErrorCode.NOT_FOUND
+
+    for invalid_zid in ("", "00000000000000"):
+        with pytest.raises(StructuredError) as invalid_exc:
+            adapter.restore_session(invalid_zid)
+        assert invalid_exc.value.error_code == ErrorCode.INVALID_STATE
+
+
+# =============================================================================
+# 4. SQLite PreferencesAdapter & Legacy Dual-Section Sync
+# =============================================================================
+
+def test_sqlite_preferences_adapter_revisions_conflicts_and_browser_import(tmp_path: Path):
+    db = KardenwortDB(db_path=tmp_path / "prefs.db", resolved_paths={"results_dir": tmp_path / "results"})
+    db.run_migrations()
+    store = PreferencesAdapter(db)
+
+    # Invalid initial config rolls back completely without completion marker
+    bad_cfg = configparser.ConfigParser()
+    bad_cfg.read_dict({"rendering": {"filter_selected_only": "not-a-bool"}})
+    with pytest.raises(ValueError):
+        store.initialize(bad_cfg)
+    with db.get_connection(read_only=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM preferences").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM preference_metadata").fetchone()[0] == 0
+
+    # Valid static import is atomic and idempotent on repeat calls
+    cfg = configparser.ConfigParser()
+    cfg.read_dict({"rendering": {"filter_selected_only": "true"}, "settings": {"default_language": "de"}})
+    store.initialize(cfg)
+    snap0 = store.snapshot()
+    assert snap0["values"]["filter_selected_only"] is True
+    assert snap0["revisions"]["filter_selected_only"] == 0
+
+    updated = store.set("filter_selected_only", False, expected_revision=0)
+    assert updated["revision"] == 1
+
+    # Re-initializing with original config does not overwrite committed edit
+    store.initialize(cfg)
+    assert store.get("filter_selected_only") is False
+
+    # Stale expected_revision raises PreferenceConflict with live snapshot
+    with pytest.raises(PreferenceConflict) as conflict_exc:
+        store.set("filter_selected_only", True, expected_revision=0)
+    assert conflict_exc.value.current["values"]["filter_selected_only"] is False
+    assert conflict_exc.value.current["revisions"]["filter_selected_only"] == 1
+
+    # Browser import: atomic rollback on conflict, single commit on valid revisions, idempotent on retry
+    client_id = "c" * 32
+    with pytest.raises(PreferenceConflict):
+        store.import_browser(
+            client_id,
+            {"filter_selected_only": True, "theme": "light"},
+            {"filter_selected_only": 0, "theme": 0},
+        )
+    assert store.get("theme") != "light"
+
+    first_import = store.import_browser(
+        client_id,
+        {"filter_selected_only": True, "theme": "light"},
+        {"filter_selected_only": 1, "theme": 0},
+    )
+    assert first_import["imported"] is True
+    assert first_import["values"]["filter_selected_only"] is True
+    assert first_import["values"]["theme"] == "light"
+
+    retry_import = store.import_browser(
+        client_id,
+        {"filter_selected_only": False, "theme": "dark"},
+        {"filter_selected_only": 99, "theme": 99},
+    )
+    assert retry_import["imported"] is False
+    assert retry_import["values"]["theme"] == "light"
+
+
+def test_legacy_write_language_patches_both_sections_and_rejects_multiline(tmp_path: Path):
+    cfg_path = tmp_path / "config.ini"
+    original = (
+        "; Top comment\n"
+        "[settings]\n"
+        "default_language = de\n"
+        "default_target_language = ru\n\n"
+        "[ui]\n"
+        "theme = dark\n"
+        "default_language = de\n"
+    )
+    cfg_path.write_text(original, encoding="utf-8")
+
+    assert legacy_preferences.write_legacy_language("en", tmp_path) is True
+    parsed = configparser.ConfigParser(interpolation=None)
+    parsed.read(cfg_path, encoding="utf-8")
+    assert parsed.get("settings", "default_language") == "en"
+    assert parsed.get("ui", "default_language") == "en"
+    assert parsed.get("settings", "default_target_language") == "ru"
+    assert "; Top comment" in cfg_path.read_text(encoding="utf-8")
+
+    before_bad = cfg_path.read_text(encoding="utf-8")
+    with pytest.raises(ValueError):
+        legacy_preferences.write_legacy_language("en\n[injected]\nx=1", tmp_path)
+    assert cfg_path.read_text(encoding="utf-8") == before_bad
+
+
+# =============================================================================
+# 5. Custom anki-mapping.ini Role Column Canonicalization
+# =============================================================================
+
+def test_custom_role_columns_canonicalize_in_cross_pollinate_and_batch_update(tmp_path: Path):
+    custom_mapping = (
+        "[fields]\n"
+        "TokenOrder\n"
+        "SentenceSourceIndex\n"
+        "SentenceSource\n"
+        "Quotation\n"
+        "CustomLemma\n"
+        "CustomInflected\n"
+        "CustomTrans\n"
+        "CustomMorph\n"
+        "CustomIPA\n"
+        "CustomPOS\n"
+        "CustomGender\n"
+        "CustomNote\n\n"
+        "[desk_columns]\n"
+        "Quotation=quotation\n"
+        "CustomLemma=lemma\n"
+        "CustomInflected=inflected\n"
+        "SentenceSourceIndex=sentence_index\n"
+        "SentenceSource=sentence_source\n"
+        "CustomTrans=word_translation\n"
+        "CustomMorph=morphology\n"
+        "CustomIPA=ipa\n"
+        "CustomPOS=pos\n"
+        "CustomGender=gender\n"
+    )
+    _, resolved_paths, adapter = _make_sqlite_env(tmp_path, mapping_text=custom_mapping)
+    db = adapter.db
+
+    sib_zid = "20261214102001"
+    target_zid = "20261214102002"
+    db.save_session_bundle(
+        session={
+            "zid": sib_zid,
+            "slug": "sibling",
+            "source_language": "de",
+            "target_language": "ru",
+            "text_mode": "single",
+            "source_raw_text": "Baum.",
+        },
+        sentences=[{"session_zid": sib_zid, "sentence_index": 1, "sentence_source": "Baum."}],
+        words=[
+            {
+                "session_zid": sib_zid,
+                "sentence_index": 1,
+                "token_order": 0,
+                "quotation": "Baum",
+                "lemma": "Baum",
+                "word_destination": "derevo",
+                "morphology": "der Baum, die Baeume",
+                "ipa": "/baum/",
+                "pos": "NOUN",
+                "gender": "m",
+            }
+        ],
+    )
+    db.save_session_bundle(
+        session={
+            "zid": target_zid,
+            "slug": "target",
+            "source_language": "de",
+            "target_language": "ru",
+            "text_mode": "single",
+            "source_raw_text": "Baum.",
+        },
+        sentences=[{"session_zid": target_zid, "sentence_index": 1, "sentence_source": "Baum."}],
+        words=[
+            {
+                "session_zid": target_zid,
+                "sentence_index": 1,
+                "token_order": 0,
+                "quotation": "Baum",
+                "lemma": "Baum",
+            }
+        ],
+    )
+
+    headers = [
+        "TokenOrder",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "Quotation",
+        "CustomLemma",
+        "CustomInflected",
+        "CustomTrans",
+        "CustomMorph",
+        "CustomIPA",
+        "CustomPOS",
+        "CustomGender",
+        "CustomNote",
+    ]
+    data_rows = [["0", "1", "Baum.", "Baum", "Baum", "", "", "", "", "", "", ""]]
+    mapping = desk.load_anki_mapping(resolved_paths["anki_mapping_file"])
+    role_fields = desk.get_role_fields(mapping, headers)
+
+    desk.cross_pollinate_from_siblings(
+        resolved_paths["results_dir"] / f"{target_zid}-target.de.tsv",
+        data_rows,
+        headers,
+        role_fields,
+        storage_adapter=adapter,
+        is_sqlite=True,
+    )
+
+    words = db.get_words_by_session(target_zid, parse_json=True)
+    assert words[0]["word_destination"] == "derevo"
+    assert words[0]["morphology"] == "der Baum, die Baeume"
+    assert words[0]["ipa"] == "/baum/"
+    assert not words[0].get("extra_fields")
+
+    updated = adapter.batch_update_words(
+        session_zid=target_zid,
+        updates_list=[
+            {
+                "sentence_index": 1,
+                "token_order": 0,
+                "updates": {
+                    "CustomTrans": "tree-updated",
+                    "CustomInflected": "Baeume",
+                    "CustomPOS": "NOUN",
+                    "CustomGender": "m",
+                    "CustomMorph": "Nom Pl",
+                    "CustomIPA": "/bɔʏmə/",
+                    "CustomNote": "custom-extra-note",
+                },
+            }
+        ],
+        role_fields=role_fields,
+    )
+    assert updated == 1
+
+    after = db.get_words_by_session(target_zid, parse_json=True)[0]
+    assert after["word_destination"] == "tree-updated"
+    assert after["inflected_form"] == "Baeume"
+    assert after["pos"] == "NOUN"
+    assert after["gender"] == "m"
+    assert after["morphology"] == "Nom Pl"
+    assert after["ipa"] == "/bɔʏmə/"
+    assert after["extra_fields"] == {"CustomNote": "custom-extra-note"}
+
+
+# =============================================================================
+# 6. kardenwort_state_backup Atomic Non-Hardlink Fallback & TOCTOU Protection
+# =============================================================================
+
+def test_state_backup_verified_snapshot_corrupt_guard_and_exdev_fallback(tmp_path: Path, monkeypatch):
+    # Case 1: Clean pre-DDL snapshot via normal path
+    db_clean = _make_pre_ddl_db(tmp_path, "clean_normal")
+    target_clean = state_backup.backup_preference_migration(db_clean, state_backup.MIGRATION)
+    assert target_clean is not None and target_clean.is_file()
+    with sqlite3.connect(target_clean) as bak_conn:
+        assert bak_conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert bak_conn.execute("SELECT slug FROM sessions").fetchone()[0] == "pre-ddl"
+
+    # Case 2: Existing corrupt backup must fail fast and never be overwritten
+    db_corrupt = _make_pre_ddl_db(tmp_path, "existing_corrupt")
+    corrupt_target = db_corrupt.db_path.with_name(db_corrupt.db_path.name + ".before-preferences.sqlite")
+    corrupt_target.write_bytes(b"corrupt-owned-snapshot")
+    with pytest.raises(sqlite3.DatabaseError):
+        state_backup.backup_preference_migration(db_corrupt, state_backup.MIGRATION)
+    assert corrupt_target.read_bytes() == b"corrupt-owned-snapshot"
+
+    # Case 3: EXDEV fallback clean promotion with zero temp/lock residue
+    def _raise_exdev(src, dst):
+        raise OSError(errno.EXDEV, "cross-device link", str(src), None, str(dst))
+
+    monkeypatch.setattr(state_backup.os, "link", _raise_exdev)
+    db_exdev = _make_pre_ddl_db(tmp_path, "clean_exdev")
+    target_exdev = state_backup.backup_preference_migration(db_exdev, state_backup.MIGRATION)
+    assert target_exdev is not None and target_exdev.is_file()
+    assert not target_exdev.with_name(target_exdev.name + ".lock").exists()
+    assert not list(tmp_path.glob("clean_exdev.db.before-preferences.sqlite.*.tmp"))
+
+    # Case 4: EXDEV TOCTOU race with corrupt target appearing before rename/replace
+    db_race_bad = _make_pre_ddl_db(tmp_path, "race_corrupt")
+    target_bad = db_race_bad.db_path.with_name(db_race_bad.db_path.name + ".before-preferences.sqlite")
+    lock_bad = target_bad.with_name(target_bad.name + ".lock")
+    raced_bytes = b"raced-corrupt-target"
+    orig_open = state_backup.os.open
+    orig_rename = state_backup.os.rename
+    orig_replace = state_backup.os.replace
+    lock_flags: list[int] = []
+
+    def _spy_open(path, flags, *args, **kwargs):
+        if str(path) == str(lock_bad):
+            lock_flags.append(flags)
+        return orig_open(path, flags, *args, **kwargs)
+
+    def _raced_corrupt_rename(src, dst):
+        if str(dst) == str(target_bad) and not target_bad.exists():
+            target_bad.write_bytes(raced_bytes)
+        return orig_rename(src, dst)
+
+    def _raced_corrupt_replace(src, dst):
+        if str(dst) == str(target_bad) and not target_bad.exists():
+            target_bad.write_bytes(raced_bytes)
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(state_backup.os, "open", _spy_open)
+    monkeypatch.setattr(state_backup.os, "rename", _raced_corrupt_rename)
+    monkeypatch.setattr(state_backup.os, "replace", _raced_corrupt_replace)
+    with pytest.raises(sqlite3.DatabaseError):
+        state_backup.backup_preference_migration(db_race_bad, state_backup.MIGRATION)
+    assert target_bad.read_bytes() == raced_bytes
+    assert lock_flags and all((f & state_backup.os.O_CREAT) and (f & state_backup.os.O_EXCL) for f in lock_flags)
+    assert not lock_bad.exists()
+    assert not list(tmp_path.glob("race_corrupt.db.before-preferences.sqlite.*.tmp"))
+
+    # Case 5: EXDEV TOCTOU race where valid identical snapshot appears before rename
+    db_race_ok = _make_pre_ddl_db(tmp_path, "race_valid")
+    target_ok = db_race_ok.db_path.with_name(db_race_ok.db_path.name + ".before-preferences.sqlite")
+
+    def _raced_valid_rename(src, dst):
+        if str(dst) == str(target_ok) and not target_ok.exists():
+            with sqlite3.connect(db_race_ok.db_path) as s_conn, sqlite3.connect(target_ok) as d_conn:
+                s_conn.backup(d_conn)
+        return orig_rename(src, dst)
+
+    monkeypatch.setattr(state_backup.os, "open", orig_open)
+    monkeypatch.setattr(state_backup.os, "rename", _raced_valid_rename)
+    monkeypatch.setattr(state_backup.os, "replace", orig_replace)
+    out_ok = state_backup.backup_preference_migration(db_race_ok, state_backup.MIGRATION)
+    assert out_ok == target_ok and target_ok.is_file()
+    assert not target_ok.with_name(target_ok.name + ".lock").exists()
+    assert not list(tmp_path.glob("race_valid.db.before-preferences.sqlite.*.tmp"))
+
+
+# =============================================================================
+# 7. Seeded Property Test #2: CQRS & Occurrence Isolation (220+ randomized ops)
+# =============================================================================
+
+def _build_property_session(adapter: SqliteStorageAdapter, zid: str) -> dict[tuple[int, int], dict[str, Any]]:
+    shared_lemmas = ["Haus", "Weg", "Zeit", "Licht"]
+    sentences = [
+        {
+            "sentence_index": s_idx,
+            "sentence_source": f"Satz {s_idx} Haus Weg Zeit.",
+            "sentence_destination": f"T{s_idx}",
+        }
+        for s_idx in range(1, 5)
+    ]
+    words: list[dict[str, Any]] = []
+    model: dict[tuple[int, int], dict[str, Any]] = {}
+    for s_idx in range(1, 5):
+        token_count = 4 if s_idx % 2 == 1 else 3
+        for t_idx in range(token_count):
+            lemma = shared_lemmas[(s_idx + t_idx) % len(shared_lemmas)]
+            dest = f"init_s{s_idx}_t{t_idx}"
+            words.append(
+                {
+                    "sentence_index": s_idx,
+                    "token_order": t_idx,
+                    "quotation": lemma,
+                    "lemma": lemma,
+                    "inflected_form": lemma,
+                    "word_destination": dest,
+                    "pos": "NOUN",
+                    "gender": "n",
+                    "selected": 0,
+                }
+            )
+            model[(s_idx, t_idx)] = {
+                "alive": True,
+                "lemma": lemma,
+                "word_destination": dest,
+                "gender": "n",
+                "sentence_selected": False,
+                "overview_selected": False,
+            }
+    adapter.save_session(
+        session_zid=zid,
+        slug="cqrs-property",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text=" ".join(s["sentence_source"] for s in sentences),
+        sentences=sentences,
+        words=words,
+    )
+    return model
+
+
+def _assert_sqlite_matches_model(
+    adapter: SqliteStorageAdapter,
+    zid: str,
+    model: dict[tuple[int, int], dict[str, Any]],
+) -> None:
+    db_words = {(w["sentence_index"], w["token_order"]): w for w in adapter.db.get_words_by_session(zid)}
+    expected_alive = {coord for coord, state in model.items() if state["alive"]}
+    assert set(db_words.keys()) == expected_alive
+
+    for coord, state in model.items():
+        if not state["alive"]:
+            continue
+        row = db_words[coord]
+        assert row["word_destination"] == state["word_destination"]
+        assert "," not in (row["word_destination"] or "")
+        assert (row["gender"] or "") == state["gender"]
+        assert bool(row["selected"]) is state["sentence_selected"]
+
+    db_overview = adapter.get_overview_selection_coords(zid)
+    expected_overview = {
+        coord for coord, state in model.items() if state["alive"] and state["overview_selected"]
+    }
+    # Overview table retains coordinates for rows that were selected while alive; check alive rows strictly.
+    alive_overview = db_overview & expected_alive
+    assert alive_overview == expected_overview
+
+
+def _next_receipt_id(rng: random.Random, epoch_now: int) -> str:
+    return f"{epoch_now:010d}-{rng.getrandbits(128):032x}"
+
+
+def test_property_cqrs_occurrence_isolation_seeded(tmp_path: Path):
+    """Seeded Property Test #2: 240 randomized CQRS edit/select/delete/undo/reload ops."""
+    cfg, resolved_paths, adapter = _make_sqlite_env(tmp_path)
+    zid = "20261214109999"
+    model = _build_property_session(adapter, zid)
+    rng = random.Random(202612142)
+    epoch_now = int(time.time())
+    deleted_receipts: dict[tuple[int, int], str] = {}
+    gender_choices = ["m", "f", "n", ""]
+
+    for step in range(240):
+        alive_coords = sorted(c for c, st in model.items() if st["alive"])
+        deleted_coords = sorted(deleted_receipts.keys())
+        op = rng.choices(
+            ["edit_word", "edit_gender", "toggle_sentence_select", "toggle_overview_select",
+             "delete_row", "undo_delete", "reload_cold"],
+            weights=[30, 10, 20, 20, 10, 10, 10],
+            k=1,
+        )[0]
+
+        if op == "edit_word" and alive_coords:
+            s_idx, t_idx = rng.choice(alive_coords)
+            new_val = f"v{step}_s{s_idx}_t{t_idx}"
+            desk.core_edit_save(
+                zid,
+                [
+                    {
+                        "row_id": t_idx,
+                        "sentence_idx": s_idx,
+                        "token_order": t_idx,
+                        "column": "WordDestination",
+                        "value": new_val,
+                    }
+                ],
+                cfg,
+                resolved_paths,
+                language="de",
+            )
+            model[(s_idx, t_idx)]["word_destination"] = new_val
+
+        elif op == "edit_gender" and alive_coords:
+            s_idx, t_idx = rng.choice(alive_coords)
+            new_gender = rng.choice(gender_choices)
+            desk.core_edit_save(
+                zid,
+                [
+                    {
+                        "row_id": t_idx,
+                        "sentence_idx": s_idx,
+                        "token_order": t_idx,
+                        "column": "WordSourceGender",
+                        "value": new_gender,
+                    }
+                ],
+                cfg,
+                resolved_paths,
+                language="de",
+            )
+            model[(s_idx, t_idx)]["gender"] = new_gender
+
+        elif op == "toggle_sentence_select" and alive_coords:
+            s_idx, t_idx = rng.choice(alive_coords)
+            new_flag = not model[(s_idx, t_idx)]["sentence_selected"]
+            assert adapter.update_word_selection(zid, s_idx, t_idx, new_flag, overview=False) is True
+            model[(s_idx, t_idx)]["sentence_selected"] = new_flag
+
+        elif op == "toggle_overview_select" and alive_coords:
+            s_idx, t_idx = rng.choice(alive_coords)
+            new_flag = not model[(s_idx, t_idx)]["overview_selected"]
+            assert adapter.update_word_selection(zid, s_idx, t_idx, new_flag, overview=True) is True
+            model[(s_idx, t_idx)]["overview_selected"] = new_flag
+
+        elif op == "delete_row" and len(alive_coords) > 2:
+            s_idx, t_idx = rng.choice(alive_coords)
+            delta = {
+                "row_id": t_idx,
+                "sentence_idx": s_idx,
+                "token_order": t_idx,
+                "column": "_delete",
+                "value": True,
+            }
+            req_id = _next_receipt_id(rng, epoch_now)
+            receipt = SaveReceipt.from_snapshot(req_id, zid, [delta], None, "de")
+            desk.core_edit_save(zid, [delta], cfg, resolved_paths, language="de", receipt=receipt)
+            model[(s_idx, t_idx)]["alive"] = False
+            deleted_receipts[(s_idx, t_idx)] = req_id
+
+        elif op == "undo_delete" and deleted_coords:
+            s_idx, t_idx = rng.choice(deleted_coords)
+            orig_req_id = deleted_receipts.pop((s_idx, t_idx))
+            delta = {
+                "row_id": t_idx,
+                "sentence_idx": s_idx,
+                "token_order": t_idx,
+                "column": "_delete",
+                "value": False,
+                "restore_receipt": orig_req_id,
+            }
+            undo_req_id = _next_receipt_id(rng, epoch_now)
+            undo_receipt = SaveReceipt.from_snapshot(undo_req_id, zid, [delta], None, "de")
+            desk.core_edit_save(zid, [delta], cfg, resolved_paths, language="de", receipt=undo_receipt)
+            model[(s_idx, t_idx)]["alive"] = True
+
+        elif op == "reload_cold":
+            fresh_adapter = SqliteStorageAdapter(
+                config=cfg,
+                resolved_paths=resolved_paths,
+                db_path=resolved_paths["sqlite_db_path"],
+            )
+            restored_sent = fresh_adapter.restore_session(zid, include_overview_selections=False)
+            restored_ov = fresh_adapter.restore_session(zid, include_overview_selections=True)
+            headers = restored_sent["headers"]
+            s_col = headers.index("SentenceSourceIndex")
+            t_col = headers.index("TokenOrder")
+            d_col = headers.index("WordDestination")
+            sel_col = headers.index("DeskSelected")
+            restored_map = {
+                (int(r[s_col]), int(r[t_col])): (r[d_col], r[sel_col] == "1")
+                for r in restored_sent["data_rows"]
+            }
+            expected_alive = {c for c, st in model.items() if st["alive"]}
+            assert set(restored_map.keys()) == expected_alive
+            for coord in expected_alive:
+                assert restored_map[coord] == (
+                    model[coord]["word_destination"],
+                    model[coord]["sentence_selected"],
+                )
+            ov_coords = set(restored_ov.get("overview_selections") or set()) & expected_alive
+            expected_ov = {c for c in expected_alive if model[c]["overview_selected"]}
+            assert ov_coords == expected_ov
+
+        _assert_sqlite_matches_model(adapter, zid, model)
+
+    # Confirm invalid restoration receipt fails cleanly with SaveReceiptError
+    with pytest.raises(SaveReceiptError):
+        bad_delta = {
+            "row_id": 0,
+            "sentence_idx": 1,
+            "token_order": 0,
+            "column": "_delete",
+            "value": False,
+            "restore_receipt": _next_receipt_id(rng, epoch_now),
+        }
+        bad_receipt = SaveReceipt.from_snapshot(_next_receipt_id(rng, epoch_now), zid, [bad_delta], None, "de")
+        desk.core_edit_save(zid, [bad_delta], cfg, resolved_paths, language="de", receipt=bad_receipt)

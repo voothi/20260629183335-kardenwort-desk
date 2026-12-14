@@ -1,0 +1,760 @@
+"""Canonical integration suite for translation failover, circuit breakers, enrichment, and lookup.
+
+Covers UC-05, UC-06, and UC-11 over real loopback HTTP Digital Twins (`tests/fixtures/sidecar_twins.py`)
+and real isolated SQLite databases with zero DB mocks and zero sleeps.
+"""
+from __future__ import annotations
+
+import configparser
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import subprocess
+import time
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from kardenwort_db import KardenwortDB
+import kardenwort_desk as desk
+from kardenwort_desk import SqliteStorageAdapter, TranslationException
+from tests.fixtures.sidecar_twins import (
+    digital_twin_suite,
+    intellifiller_twin,
+    translation_twin,
+)
+
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+MIGRATIONS_DIR = ROOT_DIR / "schemas" / "migrations"
+
+LOOKUP_MAPPING = (
+    "[fields]\n"
+    "TokenOrder\n"
+    "SentenceSourceIndex\n"
+    "SentenceSource\n"
+    "SentenceDestination\n"
+    "Quotation\n"
+    "WordSource\n"
+    "WordSourceInflectedForm\n"
+    "WordDestination\n"
+    "WordSourceMorphologyAI\n"
+    "WordSourceIPA\n"
+    "WordSourcePOS\n"
+    "WordSourceGender\n"
+    "DeskSelected\n\n"
+    "[desk_columns]\n"
+    "Quotation=quotation\n"
+    "WordSource=lemma\n"
+    "WordSourceInflectedForm=inflected\n"
+    "SentenceSourceIndex=sentence_index\n"
+    "SentenceSource=sentence_source\n"
+    "SentenceDestination=sentence_destination\n"
+    "WordDestination=word_translation\n"
+    "WordSourceMorphologyAI=morphology\n"
+    "WordSourceIPA=ipa\n"
+    "WordSourcePOS=pos\n"
+    "WordSourceGender=gender\n"
+    "DeskSelected=selected\n"
+)
+
+
+def _write_deepl_credentials(tmp_path: Path) -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    settings_path = tmp_path / "deepl-settings.ini"
+    secrets_path = tmp_path / "secrets.ini"
+    settings_path.write_text("[Security]\nSecretsPath=secrets.ini\n", encoding="utf-8")
+    secrets_path.write_text("[DeepL]\nKey=dGVzdC1rZXk=\n", encoding="utf-8")
+    return settings_path
+
+
+def _make_translation_config(
+    tmp_path: Path,
+    *,
+    translation_url: str,
+    text_chain: str = "google, deepl, argos",
+    lemma_chain: str = "deepl, google, argos",
+    strategy: str = "chain",
+    check_ips: str = "8.8.8.8",
+    cooldown_seconds: str = "60.0",
+) -> tuple[configparser.ConfigParser, dict[str, Any]]:
+    deepl_settings = _write_deepl_credentials(tmp_path)
+    results_dir = tmp_path / "results"
+    results_dir.mkdir(exist_ok=True)
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict(
+        {
+            "services": {"translation_server_url": translation_url},
+            "pipeline": {
+                "text_provider_chain": text_chain,
+                "lemma_provider_chain": lemma_chain,
+                "failover_strategy": strategy,
+                "fast_connectivity_check_ips": check_ips,
+                "provider_cooldown_seconds": cooldown_seconds,
+                "provider_call_timeout": "5.0",
+            },
+            "environment": {"deepl_settings_file": str(deepl_settings)},
+            "timeouts": {"translation_timeout": "5"},
+        }
+    )
+    resolved_paths: dict[str, Any] = {
+        "base_dir": tmp_path,
+        "results_dir": results_dir,
+        "deepl_settings_file": deepl_settings,
+    }
+    return cfg, resolved_paths
+
+
+def _make_sqlite_lookup_env(
+    tmp_path: Path,
+    *,
+    translation_url: str = "",
+    intellifiller_url: str = "",
+) -> tuple[configparser.ConfigParser, dict[str, Any], SqliteStorageAdapter]:
+    db_path = tmp_path / "lookup.db"
+    results_dir = tmp_path / "results"
+    results_dir.mkdir(exist_ok=True)
+    kw_ws = tmp_path / "kw_ws"
+    kw_ws.mkdir(exist_ok=True)
+    (kw_ws / "config.ini").write_text("[settings]\ndefault_language = de\n", encoding="utf-8")
+
+    mapping_path = tmp_path / "anki-mapping.ini"
+    mapping_path.write_text(LOOKUP_MAPPING, encoding="utf-8")
+    deepl_settings = _write_deepl_credentials(tmp_path)
+
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict(
+        {
+            "storage": {
+                "backend": "sqlite",
+                "sqlite_db_path": str(db_path),
+                "fallback_to_tsv": "false",
+                "cache_ttl_seconds": "86400",
+            },
+            "settings": {
+                "default_language": "de",
+                "default_target_language": "ru",
+                "anki_mapping_file": str(mapping_path),
+                "lookup_ttl_seconds": "300",
+            },
+            "pipeline": {
+                "text_provider_chain": "google",
+                "lemma_provider_chain": "google",
+                "lemma_base_provider": "google",
+                "failover_strategy": "strict",
+                "fast_connectivity_check_ips": "",
+            },
+            "languages": {
+                "de_prompt": "de_default",
+                "en_prompt": "en_default",
+            },
+            "services": {
+                "translation_server_url": translation_url,
+                "intellifiller_server_url": intellifiller_url,
+            },
+            "environment": {"deepl_settings_file": str(deepl_settings)},
+            "timeouts": {
+                "translation_timeout": "5",
+                "intellifiller_timeout": "5",
+            },
+        }
+    )
+    resolved_paths: dict[str, Any] = {
+        "base_dir": tmp_path,
+        "results_dir": results_dir,
+        "sqlite_db_path": db_path,
+        "anki_mapping_file": mapping_path,
+        "kardenwort_workspace": kw_ws,
+        "deepl_settings_file": deepl_settings,
+    }
+    adapter = SqliteStorageAdapter(config=cfg, resolved_paths=resolved_paths, db_path=db_path)
+    return cfg, resolved_paths, adapter
+
+
+# =============================================================================
+# 1. Orthogonal Text vs Lemma Provider Chains & Failover Strategies
+# =============================================================================
+
+def test_orthogonal_text_and_lemma_chains_single_owner_failover_via_twin(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(desk, "is_network_online_multi", lambda *a, **kw: True)
+    with translation_twin(semicolon_split=True) as twin:
+        cfg, paths = _make_translation_config(
+            tmp_path,
+            translation_url=twin.url,
+            text_chain="google, deepl, argos",
+            lemma_chain="deepl, google, argos",
+            strategy="chain",
+        )
+        text_chain, text_strat = desk.resolve_provider_chain(cfg, "text")
+        lemma_chain, lemma_strat = desk.resolve_provider_chain(cfg, "lemma")
+        assert text_chain == ["google", "deepl", "argos"] and text_strat == "chain"
+        assert lemma_chain == ["deepl", "google", "argos"] and lemma_strat == "chain"
+
+        # Text chain: google 429 -> deepl succeeds without revisiting google
+        twin.set_provider_mode("google", "429")
+        res_text = desk.translate_text("Guten Morgen.", "de", "ru", cfg, paths, task_type="text")
+        assert str(res_text) == "deepl: Guten Morgen."
+        assert [p for p, *_ in twin.provider_calls] == ["google", "deepl"]
+
+        # Text chain with both google (429) and deepl (quota) -> reaches argos once
+        desk.clear_provider_cooldowns(config=cfg, resolved_paths=paths)
+        twin.provider_calls.clear()
+        twin.set_provider_mode("deepl", "quota")
+        res_argos = desk.translate_text("Gute Nacht.", "de", "ru", cfg, paths, task_type="text")
+        assert str(res_argos) == "argos: Gute Nacht."
+        assert [p for p, *_ in twin.provider_calls] == ["google", "deepl", "argos"]
+
+        # Lemma chain starts at deepl -> fails over to google (now ok) without calling argos
+        desk.clear_provider_cooldowns(config=cfg, resolved_paths=paths)
+        twin.provider_calls.clear()
+        twin.set_provider_mode("google", "ok")
+        twin.set_provider_mode("deepl", "429")
+        lemma_res = desk.translate_lemmas_fast_path(["Haus", "Baum"], "de", "ru", cfg, paths, "deepl")
+        assert str(lemma_res["Haus"]) == "google: Haus"
+        assert str(lemma_res["Baum"]) == "google: Baum"
+        called_providers = [p for p, *_ in twin.provider_calls]
+        assert called_providers[0] == "deepl"
+        assert "google" in called_providers
+        assert "argos" not in called_providers
+
+
+def test_strict_and_offline_fallback_policies_never_silently_jump_to_argos_online(tmp_path: Path, monkeypatch):
+    with translation_twin() as twin:
+        # 1. strict mode stays on google and never calls deepl/argos on 429 or 503
+        cfg_strict, paths_strict = _make_translation_config(
+            tmp_path / "strict",
+            translation_url=twin.url,
+            text_chain="google, deepl, argos",
+            strategy="strict",
+        )
+        (tmp_path / "strict").mkdir(exist_ok=True)
+        for fault in ("429", "503"):
+            desk.clear_provider_cooldowns(config=cfg_strict, resolved_paths=paths_strict)
+            twin.provider_calls.clear()
+            twin.set_provider_mode("google", fault)
+            with pytest.raises(TranslationException):
+                desk.translate_text("Hallo.", "de", "ru", cfg_strict, paths_strict, task_type="text")
+            assert [p for p, *_ in twin.provider_calls] == ["google"]
+
+        # 2. offline_fallback while ONLINE: 429/503 must NOT silently invoke argos
+        cfg_off, paths_off = _make_translation_config(
+            tmp_path / "offline_fb",
+            translation_url=twin.url,
+            text_chain="google, argos",
+            strategy="offline_fallback",
+        )
+        (tmp_path / "offline_fb").mkdir(exist_ok=True)
+        monkeypatch.setattr(desk, "is_network_online_multi", lambda *a, **kw: True)
+        for fault in ("429", "503"):
+            desk.clear_provider_cooldowns(config=cfg_off, resolved_paths=paths_off)
+            twin.provider_calls.clear()
+            twin.set_provider_mode("google", fault)
+            with pytest.raises(TranslationException):
+                desk.translate_text("Hallo.", "de", "ru", cfg_off, paths_off, task_type="text")
+            assert "argos" not in [p for p, *_ in twin.provider_calls]
+
+        # 3. offline_fallback while CONFIRMED OFFLINE: routes cleanly to argos
+        desk.clear_provider_cooldowns(config=cfg_off, resolved_paths=paths_off)
+        twin.provider_calls.clear()
+        monkeypatch.setattr(desk, "is_network_online_multi", lambda *a, **kw: False)
+        res_offline = desk.translate_text("Hallo.", "de", "ru", cfg_off, paths_off, task_type="text")
+        assert str(res_offline) == "argos: Hallo."
+        assert [p for p, *_ in twin.provider_calls] == ["argos"]
+
+
+# =============================================================================
+# 2. Task-Scoped 429 Circuit Breaker & Offline Port 59999 Fast-Fail
+# =============================================================================
+
+def test_task_scoped_cooldown_isolation_clock_expiry_and_offline_port_fast_fail(tmp_path: Path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(
+        desk,
+        "time",
+        SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic, perf_counter=time.perf_counter),
+    )
+    monkeypatch.setattr(desk, "is_network_online_multi", lambda *a, **kw: True)
+
+    with translation_twin() as twin:
+        cfg, paths = _make_translation_config(
+            tmp_path,
+            translation_url=twin.url,
+            text_chain="google, deepl",
+            lemma_chain="google, deepl",
+            strategy="chain",
+        )
+        desk.clear_provider_cooldowns(config=cfg, resolved_paths=paths)
+
+        # Cooling text:google does NOT cool lemma:google
+        desk.record_provider_failover("google", duration=60.0, config=cfg, resolved_paths=paths, task_type="text")
+        assert desk.is_provider_cooled_down("google", config=cfg, resolved_paths=paths, task_type="text") is True
+        assert desk.get_provider_cooldown_remaining("google", config=cfg, resolved_paths=paths, task_type="text") > 0
+        assert desk.is_provider_cooled_down("google", config=cfg, resolved_paths=paths, task_type="lemma") is False
+
+        # Subsequent text call skips google -> deepl; lemma call still hits google
+        res_text = desk.translate_text("Text.", "de", "ru", cfg, paths, task_type="text")
+        assert str(res_text) == "deepl: Text."
+        res_lemma = desk.translate_text("Haus", "de", "ru", cfg, paths, task_type="lemma")
+        assert str(res_lemma) == "google: Haus"
+        assert [p for p, *_ in twin.provider_calls] == ["deepl", "google"]
+
+        # Symmetric check: advance clock past text cooldown, cool lemma:google only
+        clock[0] += 65.0
+        assert desk.is_provider_cooled_down("google", config=cfg, resolved_paths=paths, task_type="text") is False
+
+        desk.record_provider_failover("google", duration=30.0, config=cfg, resolved_paths=paths, task_type="lemma")
+        assert desk.is_provider_cooled_down("google", config=cfg, resolved_paths=paths, task_type="lemma") is True
+        assert desk.is_provider_cooled_down("google", config=cfg, resolved_paths=paths, task_type="text") is False
+
+        clock[0] += 35.0
+        assert desk.is_provider_cooled_down("google", config=cfg, resolved_paths=paths, task_type="lemma") is False
+
+    # Offline port 59999 fast-fail returns None cleanly for all three sidecar query functions
+    offline_url = "http://127.0.0.1:59999"
+    assert desk.query_spacy_server("Haus", server_url=offline_url, connect_timeout=0.1, timeout=0.2) is None
+    assert (
+        desk.query_translation_server(
+            "Haus", "de", "ru", server_url=offline_url, connect_timeout=0.1, timeout=0.2
+        )
+        is None
+    )
+    assert (
+        desk.query_intellifiller_server(
+            [{"row_id": 0, "WordSource": "Haus"}],
+            prompt="de_default",
+            server_url=offline_url,
+            connect_timeout=0.1,
+            timeout=0.2,
+        )
+        is None
+    )
+
+
+# =============================================================================
+# 3. WordFill Corpus Scoping & Failure Healing
+# =============================================================================
+
+def test_wordfill_target_language_isolation_and_failure_marker_healing(tmp_path: Path):
+    db = KardenwortDB(db_path=tmp_path / "wordfill.db", migrations_dir=MIGRATIONS_DIR)
+    db.run_migrations()
+
+    for zid, tgt, trans in (
+        ("20261214120001", "en", "house"),
+        ("20261214120002", "ru", "dom"),
+    ):
+        db.save_session_bundle(
+            session={
+                "zid": zid,
+                "slug": f"haus-{tgt}",
+                "source_language": "de",
+                "target_language": tgt,
+                "source_raw_text": "Das Haus.",
+            },
+            sentences=[{"session_zid": zid, "sentence_index": 1, "sentence_source": "Das Haus."}],
+            words=[
+                {
+                    "session_zid": zid,
+                    "sentence_index": 1,
+                    "token_order": 0,
+                    "quotation": "Haus",
+                    "lemma": "Haus",
+                    "word_destination": trans,
+                }
+            ],
+        )
+
+    ru_candidates = db.find_wordfill_candidates("Haus", language="de", target_language="ru")
+    assert [c["word_destination"] for c in ru_candidates] == ["dom"]
+    en_candidates = db.find_wordfill_candidates("Haus", language="de", target_language="en")
+    assert [c["word_destination"] for c in en_candidates] == ["house"]
+
+    headers = ["WordSource", "WordDestination"]
+    rows = [
+        ["Haus", "[FAILED]"],
+        ["Haus", "HTTP 429 Too Many Requests"],
+        ["Haus", "[Translation Error: timeout]"],
+        ["Haus", '<span class="skeleton-loader"></span>'],
+        ["Haus", "existing-valid-translation"],
+    ]
+    desk.apply_wordfill_to_rows(rows, headers, {"WordSource": "Haus", "WordDestination": "dom"})
+    assert [r[1] for r in rows] == ["dom", "dom", "dom", "dom", "existing-valid-translation"]
+
+
+# =============================================================================
+# 4. run_lookup_flow SQLite IntelliFiller Single-Save Provenance Preservation
+# =============================================================================
+
+def test_run_lookup_flow_sqlite_intellifiller_single_save_and_provenance(tmp_path: Path, monkeypatch):
+    def _enrich_rows(rows: list[dict[str, Any]], payload: dict[str, Any]) -> list[dict[str, Any]]:
+        _ = payload
+        return [
+            {
+                "row_id": r.get("row_id", 0),
+                "WordDestination": "zdanie (AI)",
+                "WordSourceMorphologyAI": "das Haus, die Haeuser",
+                "WordSourceIPA": "/haʊs/",
+            }
+            for r in rows
+        ]
+
+    with digital_twin_suite(
+        translation_kwargs={"semicolon_split": True},
+        intellifiller_kwargs={"enrich_fn": _enrich_rows},
+    ) as twins:
+        cfg, resolved_paths, adapter = _make_sqlite_lookup_env(
+            tmp_path,
+            translation_url=twins.translation_url,
+            intellifiller_url=twins.intellifiller_url,
+        )
+        zid = "20261214121001"
+
+        # Seed initial extracted session as prepare_lookup_tsv produces in SQLite mode
+        adapter.db.save_session_bundle(
+            session={
+                "zid": zid,
+                "slug": "das-haus-ist-gross",
+                "source_language": "de",
+                "target_language": "ru",
+                "text_mode": "single",
+                "source_raw_text": "Das Haus ist gross.",
+            },
+            sentences=[{"session_zid": zid, "sentence_index": 1, "sentence_source": "Das Haus ist gross."}],
+            words=[
+                {
+                    "session_zid": zid,
+                    "sentence_index": 1,
+                    "token_order": 0,
+                    "quotation": "Haus",
+                    "inflected_form": "Haus",
+                    "lemma": "Haus",
+                    "pos": "NOUN",
+                    "gender": "n",
+                }
+            ],
+        )
+
+        # Attach real SQLite audit trigger to count save_session commits without mocking any DB class
+        with adapter.db.get_connection() as conn:
+            conn.execute("CREATE TABLE _audit_session_saves (id INTEGER PRIMARY KEY AUTOINCREMENT, zid TEXT)")
+            conn.execute(
+                "CREATE TRIGGER trg_audit_session_save AFTER UPDATE ON sessions "
+                "BEGIN INSERT INTO _audit_session_saves(zid) VALUES (NEW.zid); END;"
+            )
+
+        # Single external substitution: prepare_lookup_tsv returns the pre-seeded session ZID
+        monkeypatch.setattr(desk, "prepare_lookup_tsv", lambda *a, **kw: zid)
+
+        result = desk.run_lookup_flow(
+            text="Das Haus ist gross.",
+            language="de",
+            target_lang="ru",
+            fmt="plain",
+            config=cfg,
+            resolved_paths=resolved_paths,
+            goldendict={"lookup_ttl_seconds": 0, "run_intellifiller": True},
+            zid=zid,
+            text_mode="single",
+            wordfill_cfg={"enabled": False},
+            no_checksum_lookup=True,
+        )
+
+        with adapter.db.get_connection(read_only=True) as conn:
+            save_count = conn.execute("SELECT COUNT(*) FROM _audit_session_saves WHERE zid = ?", (zid,)).fetchone()[0]
+        assert save_count == 1, f"Expected save_session once, observed {save_count}"
+        assert len(twins.intellifiller.requests) >= 1
+
+        words = adapter.db.get_words_by_session(zid)
+        assert len(words) == 1
+        assert words[0]["word_destination"] == "zdanie (AI)"
+        assert words[0]["morphology"] == "das Haus, die Haeuser"
+        assert words[0]["ipa"] == "/haʊs/"
+        assert words[0]["word_provenance"] == "live:intellifiller"
+
+        _, res_headers, res_rows, res_sent_trans = result
+        assert res_rows[0][res_headers.index("WordDestination")] == "zdanie (AI)"
+        assert "Das Haus ist gross." in res_sent_trans
+        assert result.working_tsv_path == zid
+        assert result.text_provenance == "live:google"
+
+
+# =============================================================================
+# 5. _run_headless_intellifiller_impl (HTTP Twin + CLI --api-key Redaction)
+# =============================================================================
+
+def test_headless_intellifiller_http_twin_non_noun_gender_and_truncated_chunk_retry(tmp_path: Path):
+    tsv_path = tmp_path / "20261214122001-batch.de.tsv"
+    tsv_path.write_text(
+        "TokenOrder\tSentenceSourceIndex\tQuotation\tWordSource\tWordSourcePOS\t"
+        "WordSourceGender\tWordDestination\tWordSourceIPA\n"
+        "0\t1\tHaus\tHaus\tNOUN\t\t\t\n"
+        "1\t1\tlaufen\tlaufen\tVERB\t\t\t\n"
+        "2\t1\tBaum\tBaum\tNOUN\t\t\t\n",
+        encoding="utf-8",
+    )
+    mapping_path = tmp_path / "anki-mapping.ini"
+    mapping_path.write_text(LOOKUP_MAPPING, encoding="utf-8")
+
+    call_counter = [0]
+
+    def _enrich_with_truncation(rows: list[dict[str, Any]], payload: dict[str, Any]) -> list[dict[str, Any]]:
+        _ = payload
+        call_counter[0] += 1
+        # First call returns only the first 2 rows (simulating truncated batch), forcing tail retry for row 2
+        subset = rows[:2] if call_counter[0] == 1 and len(rows) == 3 else rows
+        gender_by_word = {"Haus": "Masculine", "laufen": "none", "Baum": "Feminine"}
+        out = []
+        for r in subset:
+            word = str(r.get("WordSource") or "")
+            out.append(
+                {
+                    "row_id": r.get("row_id", 0),
+                    "WordDestination": f"ai_{word}",
+                    "WordSourceIPA": f"/{word}/",
+                    "WordSourceGender": gender_by_word[word],
+                }
+            )
+        return out
+
+    with intellifiller_twin(enrich_fn=_enrich_with_truncation) as twin:
+        cfg = configparser.ConfigParser(interpolation=None)
+        cfg.read_dict(
+            {
+                "services": {"intellifiller_server_url": twin.url},
+                "intellifiller": {"batch_size": "10"},
+                "timeouts": {"intellifiller_timeout": "5"},
+            }
+        )
+        resolved_paths = {"anki_mapping_file": mapping_path, "base_dir": tmp_path}
+        ok = desk._run_headless_intellifiller_impl(
+            tsv_path,
+            prompt_name="de_default",
+            config=cfg,
+            resolved_paths=resolved_paths,
+            reprocess=True,
+            language="de",
+        )
+        assert ok is True
+        assert call_counter[0] == 2
+
+    _, headers, rows = desk.load_tsv_rows(tsv_path)
+    dest_idx = headers.index("WordDestination")
+    gender_idx = headers.index("WordSourceGender")
+    assert [r[dest_idx] for r in rows] == ["ai_Haus", "ai_laufen", "ai_Baum"]
+    assert [r[gender_idx] for r in rows] == ["m", "", "f"]
+
+
+def test_headless_intellifiller_cli_timeout_and_helper_redact_api_key(tmp_path: Path, monkeypatch):
+    # Direct redaction helper verification (both space-separated and '=' forms)
+    redacted = desk._redact_cli_secret_args(
+        ["python", "cli.py", "--api-key", "sk-secret-1", "--api-key=sk-secret-2", "--other", "ok"]
+    )
+    assert "sk-secret-1" not in " ".join(redacted)
+    assert "sk-secret-2" not in " ".join(redacted)
+    assert redacted.count("[redacted]") >= 1
+    assert "--api-key=[redacted]" in redacted or "[redacted]" in redacted
+
+    tsv_path = tmp_path / "20261214122002-timeout.de.tsv"
+    tsv_path.write_text(
+        "TokenOrder\tSentenceSourceIndex\tWordSource\tWordDestination\n0\t1\tHaus\t\n",
+        encoding="utf-8",
+    )
+    fake_script = tmp_path / "headless_entrypoint.py"
+    fake_script.write_text("# stub\n", encoding="utf-8")
+
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict(
+        {
+            "intellifiller": {
+                "model": "gpt-4o-mini",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "api_key": "sk-super-secret-xyz",
+            },
+            "timeouts": {"intellifiller_timeout": "5"},
+        }
+    )
+    resolved_paths = {"intellifiller_headless": fake_script, "kardenwort_python": Path("python")}
+
+    def _timeout_run(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 5))
+
+    monkeypatch.setattr(subprocess, "run", _timeout_run)
+
+    with pytest.raises(subprocess.TimeoutExpired) as exc_info:
+        desk._run_headless_intellifiller_impl(
+            tsv_path,
+            prompt_name="de_default",
+            config=cfg,
+            resolved_paths=resolved_paths,
+            reprocess=True,
+            language="de",
+        )
+
+    exc = exc_info.value
+    assert "[redacted]" in str(exc).lower()
+    assert "sk-super-secret-xyz" not in str(exc)
+    assert "sk-super-secret-xyz" not in repr(exc.cmd)
+    assert exc.__cause__ is None
+    assert exc.__suppress_context__ is True
+
+
+# =============================================================================
+# 6. GoldenDict Lookup Cache Guards
+# =============================================================================
+
+def test_goldendict_cache_and_strategy_reject_blank_target_failures_and_empty_contextual(tmp_path: Path):
+    _, _, adapter = _make_sqlite_lookup_env(tmp_path)
+    db = adapter.db
+
+    now_utc = datetime.now(timezone.utc)
+    z_valid = "20261214123000"
+    db.save_session_bundle(
+        session={
+            "zid": z_valid,
+            "slug": "cat-sat",
+            "source_language": "en",
+            "target_language": "ru",
+            "text_mode": "single",
+            "source_raw_text": "The cat sat.",
+            "created_at": (now_utc - timedelta(seconds=120)).isoformat(),
+        },
+        sentences=[
+            {
+                "session_zid": z_valid,
+                "sentence_index": 1,
+                "sentence_source": "The cat sat.",
+                "sentence_destination": "Kot sel.",
+            }
+        ],
+        words=[{"session_zid": z_valid, "sentence_index": 1, "token_order": 0, "quotation": "cat", "lemma": "cat"}],
+    )
+
+    # 60 newer failed sessions (> exact_cap of 50) on the same sentence, all inside TTL
+    for idx in range(1, 61):
+        fzid = f"20261214123{idx:03d}"
+        if idx % 3 == 0:
+            marker = "[FAILED]"
+        elif idx % 3 == 1:
+            marker = "HTTP 429 Too Many Requests"
+        else:
+            marker = "[Translation Error: timeout]"
+        db.save_session_bundle(
+            session={
+                "zid": fzid,
+                "slug": "cat-sat",
+                "source_language": "en",
+                "target_language": "ru",
+                "text_mode": "single",
+                "source_raw_text": "The cat sat.",
+                "created_at": (now_utc - timedelta(seconds=61 - idx)).isoformat(),
+            },
+            sentences=[
+                {
+                    "session_zid": fzid,
+                    "sentence_index": 1,
+                    "sentence_source": "The cat sat.",
+                    "sentence_destination": marker,
+                }
+            ],
+            words=[],
+        )
+
+    # Blank target_language session + punctuation-only rows normalizing to ""
+    db.save_session_bundle(
+        session={
+            "zid": "20261214123901",
+            "slug": "blank-target",
+            "source_language": "en",
+            "target_language": "",
+            "text_mode": "single",
+            "source_raw_text": "Blank target text.",
+        },
+        sentences=[
+            {
+                "session_zid": "20261214123901",
+                "sentence_index": 1,
+                "sentence_source": "Blank target text.",
+                "sentence_destination": "Perevod.",
+            }
+        ],
+        words=[],
+    )
+    for p_idx, punct in enumerate(("...", "???"), start=2):
+        pzid = f"2026121412390{p_idx}"
+        db.save_session_bundle(
+            session={
+                "zid": pzid,
+                "slug": f"punct-{p_idx}",
+                "source_language": "en",
+                "target_language": "ru",
+                "text_mode": "single",
+                "source_raw_text": punct,
+            },
+            sentences=[
+                {
+                    "session_zid": pzid,
+                    "sentence_index": 1,
+                    "sentence_source": punct,
+                    "sentence_destination": "Punctuation.",
+                }
+            ],
+            words=[],
+        )
+
+    # Reject blank target_language inputs on both get_cached_session and find_sentence_by_strategy
+    for blank in ("", "   "):
+        assert (
+            adapter.get_cached_session(
+                "cat-sat", "en", 86400, source_raw_text="The cat sat.", target_language=blank, text_mode="single"
+            )
+            is None
+        )
+        assert db.find_sentence_by_strategy("The cat sat.", language="en", target_language=blank) == []
+
+    assert (
+        adapter.get_cached_session(
+            "blank-target", "en", 86400, source_raw_text="Blank target text.", text_mode="single"
+        )
+        is None
+    )
+
+    # Scans past 60 newer stored-failure rows and returns oldest valid match
+    cached_hit = adapter.get_cached_session(
+        "cat-sat", "en", 86400, source_raw_text="The cat sat.", target_language="ru", text_mode="single"
+    )
+    assert cached_hit is not None and cached_hit["session"]["zid"] == z_valid
+
+    strat_hits = db.find_sentence_by_strategy(
+        "The cat sat.",
+        language="en",
+        target_language="ru",
+        strategy="checksum",
+        allow_fallback=False,
+        limit=1,
+    )
+    assert len(strat_hits) == 1
+    assert strat_hits[0]["session_zid"] == z_valid
+    assert strat_hits[0]["sentence_destination"] == "Kot sel."
+
+    # Contextual mode never matches punctuation-only rows normalizing to ""
+    assert (
+        adapter.get_cached_session(
+            "unrelated",
+            "en",
+            86400,
+            source_raw_text="Completely unrelated query.",
+            target_language="ru",
+            text_mode="single",
+            sentence_match_strategy="contextual",
+        )
+        is None
+    )
+    assert (
+        db.find_sentence_by_strategy(
+            "Completely unrelated query.",
+            language="en",
+            target_language="ru",
+            strategy="contextual",
+            limit=5,
+        )
+        == []
+    )
