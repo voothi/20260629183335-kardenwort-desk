@@ -1,3 +1,4 @@
+from pathlib import Path
 import sys
 import socket
 import urllib.parse
@@ -27,6 +28,35 @@ def owned_default_configuration(tmp_path, monkeypatch, pytestconfig):
 def pytest_unconfigure(config):
     config._owned_default_patch.undo()
     config._owned_default_directory.cleanup()
+
+
+CANONICAL_TIER_MARKERS = frozenset({"static", "unit", "integration", "e2e", "ahk"})
+TESTS_ROOT = Path(__file__).resolve().parent
+
+
+def _resolve_tier_marker(item_path: Path, tests_root: Path) -> str | None:
+    try:
+        rel_parts = item_path.resolve().relative_to(tests_root).parts
+    except ValueError:
+        return None
+    if len(rel_parts) == 1:
+        filename = rel_parts[0]
+        if filename.startswith("test_") and filename.endswith(".py"):
+            return "legacy"
+        return None
+    tier = rel_parts[0]
+    if tier in CANONICAL_TIER_MARKERS:
+        return tier
+    return None
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        marker_name = _resolve_tier_marker(Path(item.path), TESTS_ROOT)
+        if marker_name and not item.get_closest_marker(marker_name):
+            item.add_marker(getattr(pytest.mark, marker_name))
+
 
 LIVE_DAEMON_PORTS = {8081, 8082, 8083, 59999}
 
