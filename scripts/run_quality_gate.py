@@ -410,11 +410,12 @@ def _run_holdout(compact: bool) -> int:
 
 
 def _run_e7(compact: bool) -> int:
-    for name, script in (
-        ("E7:benchmarks", "scripts/benchmark_release_interactions.py"),
-        ("E7:goldens", "profiling/run_goldens.py"),
-    ):
-        outcome = _run_subprocess(name, [sys.executable, script], timeout=1800)
+    commands = (
+        ("E7:benchmarks", [sys.executable, "scripts/benchmark_release_interactions.py"]),
+        ("E7:goldens", [sys.executable, "profiling/run_goldens.py", "--isolated"]),
+    )
+    for name, cmd in commands:
+        outcome = _run_subprocess(name, cmd, timeout=1800)
         _print_outcome(outcome, compact)
         if not outcome.ok:
             return 1

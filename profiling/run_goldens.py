@@ -1,12 +1,182 @@
+import contextlib
+import hashlib
 import os
 import shutil
+import socket
 import sys
 import subprocess
+import tempfile
 import time
 import json
 import re
 import configparser
 from pathlib import Path
+from typing import Any
+
+
+def _sha256_if_exists(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _allocate_ephemeral_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _resolve_relative_entries(cfg: configparser.ConfigParser, repo_root: Path) -> None:
+    sections_keys: list[tuple[str, str]] = []
+    if cfg.has_section("environment"):
+        sections_keys.extend(("environment", k) for k in list(cfg["environment"].keys()))
+    if cfg.has_option("settings", "anki_mapping_file"):
+        sections_keys.append(("settings", "anki_mapping_file"))
+    for section, key in sections_keys:
+        raw_val = (cfg.get(section, key, fallback="") or "").strip()
+        if not raw_val:
+            continue
+        candidate = Path(raw_val)
+        if candidate.is_absolute():
+            continue
+        resolved = (repo_root / candidate).resolve()
+        if resolved.exists():
+            cfg.set(section, key, str(resolved))
+
+
+def _build_isolated_config(
+    repo_root: Path,
+    base_config_path: Path,
+    iso_dir: Path,
+) -> tuple[Path, Path, Path, Path]:
+    iso_dir.mkdir(parents=True, exist_ok=True)
+    results_dir = iso_dir / "results"
+    favorites_dir = iso_dir / "favorites"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    favorites_dir.mkdir(parents=True, exist_ok=True)
+    db_path = iso_dir / "isolated.db"
+    port = _allocate_ephemeral_port()
+
+    cfg = configparser.ConfigParser(allow_no_value=True, interpolation=None)
+    cfg.read(base_config_path, encoding="utf-8-sig")
+    _resolve_relative_entries(cfg, repo_root)
+
+    for sec in ("storage", "project_structure", "settings", "server", "pipeline", "triggers"):
+        if not cfg.has_section(sec):
+            cfg.add_section(sec)
+
+    cfg.set("storage", "backend", "sqlite")
+    cfg.set("storage", "sqlite_db_path", str(db_path))
+    cfg.set("storage", "fallback_to_tsv", "false")
+    cfg.set("project_structure", "generated_results_dir", str(results_dir))
+    cfg.set("settings", "favorites_output_dir", str(favorites_dir))
+    cfg.set("server", "port", str(port))
+    cfg.set("server", "controller_port", str(port))
+
+    iso_cfg_path = iso_dir / "config.ini"
+    with iso_cfg_path.open("w", encoding="utf-8") as handle:
+        cfg.write(handle)
+    return iso_cfg_path, db_path, results_dir, favorites_dir
+
+
+def _run_isolated_goldens(
+    repo_root: Path,
+    runs: list[dict[str, Any]],
+    kardenwort_desk: Any,
+    *,
+    isolated_dir: str | None = None,
+    dry_run: bool = False,
+) -> int:
+    live_cfg_path = repo_root / "config.ini"
+    live_db_path = repo_root / "data" / "kardenwort.db"
+    live_backup_path = repo_root / "config.ini.backup"
+
+    before_cfg = _sha256_if_exists(live_cfg_path)
+    before_db = _sha256_if_exists(live_db_path)
+    backup_existed = live_backup_path.exists()
+    template_cfg = repo_root / "config.ini.template"
+
+    summary_entries: list[dict[str, Any]] = []
+    failed = False
+
+    try:
+        with contextlib.ExitStack() as stack:
+            if isolated_dir:
+                iso_root = Path(isolated_dir).resolve()
+                iso_root.mkdir(parents=True, exist_ok=True)
+            else:
+                iso_root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="kardenwort-e7-goldens-")))
+
+            for idx, run in enumerate(runs, start=1):
+                run_dir = iso_root / f"{idx:02d}-{run['dir'].name}"
+                if run["config"].exists():
+                    source_cfg = run["config"]
+                elif live_cfg_path.exists():
+                    source_cfg = live_cfg_path
+                else:
+                    source_cfg = template_cfg
+
+                iso_cfg, iso_db, iso_results, _ = _build_isolated_config(repo_root, source_cfg, run_dir)
+                cfg, resolved_paths, _, _ = kardenwort_desk.load_config(iso_cfg)
+                source_text = run["file"].read_text(encoding="utf-8")
+                sentences, _, smc = kardenwort_desk.parse_source_sentences(source_text, "multi", cfg)
+                expected_windows = smc.get_expected_window_count(len(sentences))
+
+                t0 = time.perf_counter()
+                if not dry_run:
+                    kardenwort_desk.run_render_flow(
+                        text=source_text,
+                        language=run["lang"],
+                        zid=run["zid"],
+                        text_mode="multi",
+                        config=cfg,
+                        resolved_paths=resolved_paths,
+                        spawn_children=False,
+                    )
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                summary_entries.append(
+                    {
+                        "fixture": run["dir"].name,
+                        "zid": run["zid"],
+                        "language": run["lang"],
+                        "sentence_count": len(sentences),
+                        "expected_windows": expected_windows,
+                        "isolated_db": str(iso_db),
+                        "isolated_results": str(iso_results),
+                        "dry_run": dry_run,
+                        "elapsed_ms": elapsed_ms,
+                    }
+                )
+
+            summary_path = iso_root / "isolated_golden_summary.json"
+            summary_path.write_text(
+                json.dumps({"dry_run": dry_run, "runs": summary_entries}, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+    except Exception as exc:
+        failed = True
+        print(f"[FAIL] isolated goldens error: {exc}")
+    finally:
+        after_cfg = _sha256_if_exists(live_cfg_path)
+        after_db = _sha256_if_exists(live_db_path)
+        backup_now = live_backup_path.exists()
+        if after_cfg != before_cfg or after_db != before_db or backup_now != backup_existed:
+            print(
+                "[FAIL] isolated goldens tamper check failed: "
+                f"config_changed={after_cfg != before_cfg}, "
+                f"db_changed={after_db != before_db}, "
+                f"backup_changed={backup_now != backup_existed}"
+            )
+            return 1
+
+    if failed:
+        return 1
+
+    print(
+        f"[PASS] isolated goldens ({len(summary_entries)} fixture(s), dry_run={dry_run}): "
+        "live config.ini and data/kardenwort.db untouched."
+    )
+    return 0
 
 def main():
     repo_root = Path(__file__).parent.parent.resolve()
@@ -34,6 +204,9 @@ def main():
     parser.add_argument("--exclude", nargs="+", help="Skip fixtures matching these ZIDs or names")
     parser.add_argument("--count", type=int, default=1, help="Number of times to repeat the suite")
     parser.add_argument("--no-sidecars", action="store_true", help="Disable automatic microservice sidecar supervision (force fallback benchmarking)")
+    parser.add_argument("--isolated", action="store_true", help="Run strictly against an isolated temporary config, SQLite DB, and results directory without touching live checkout config.ini or data/kardenwort.db")
+    parser.add_argument("--isolated-dir", default=None, help="Optional explicit directory for --isolated outputs")
+    parser.add_argument("--dry-run", action="store_true", help="In --isolated mode, validate isolated config/DB/sentence setup and live tamper check without running full render")
     args = parser.parse_args()
     
     includes = args.include if args.include else []
@@ -75,6 +248,17 @@ def main():
             })
 
     runs = runs * args.count
+
+    if args.isolated:
+        sys.exit(
+            _run_isolated_goldens(
+                repo_root,
+                runs,
+                kardenwort_desk,
+                isolated_dir=args.isolated_dir,
+                dry_run=args.dry_run,
+            )
+        )
 
     config_path = repo_root / "config.ini"
     config_backup = repo_root / "config.ini.backup"
