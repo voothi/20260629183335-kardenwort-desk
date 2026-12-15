@@ -1,0 +1,794 @@
+"""Canonical native AutoHotkey v2 E5 suite: tray startup, language hotkey, WM_COPYDATA IPC, and SQLite bridge."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Callable, Iterator
+from urllib.request import Request, urlopen
+
+import pytest
+
+from kardenwort_controller import ControllerRequestHandler, ProcessSupervisor, SessionArbiter, _controller_runtime
+import kardenwort_desk as desk
+from kardenwort_state_runtime import preference_store
+from tests.browser_test_server import create_browser_test_server
+
+
+pytestmark = pytest.mark.ahk
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+AHK_TOKEN = "ahk-canonical-api-token"
+ORIGINAL_INI = (
+    b"; retain static comment\r\n"
+    b"[rendering]\r\n"
+    b"highlight_same_lemma = false\r\n"
+    b"filter_selected_only = false\r\n"
+    b"[unrelated]\r\n"
+    b"value = untouched\r\n"
+)
+
+BASE_AHK_FUNCTIONS: tuple[str, ...] = (
+    "ExtractParentDir",
+    "StripIniComment",
+    "FormatHttpHost",
+    "BuildEndpointBaseUrl",
+    "SanitizeDiagnostic",
+    "ResolveDeskConfigPath",
+    "ResolveControllerEndpoint",
+    "InitializeTrayMenu",
+    "StartServerProcess",
+    "EnsureControllerProcess",
+    "CancelPendingRestart",
+    "_IsProcessAlive",
+    "_FinishRestartStatus",
+    "StopStartupReadiness",
+    "RetryStartupPreferences",
+    "CompleteStartupInitialization",
+    "UpdateTrayMenu",
+    "UpdateTrayIcon",
+    "CreateIconFromText",
+    "_ExtractHttpErrorCode",
+    "_ExtractConfigEnvelope",
+    "_RequireStringPref",
+    "_RequireIntPref",
+    "_RequireBoolPref",
+    "_ParseCommittedLanguageAck",
+    "_ParseOptionalSplitGapLimit",
+    "LoadCommittedPreferences",
+    "ProjectCommittedTheme",
+    "SendControllerRequest",
+    "CheckServerHealth",
+    "RestartServerProcess",
+    "PollRestartPortRelease",
+    "LoadServerConfig",
+    "ShutdownServerHttp",
+    "SetLanguage",
+    "JSON_Stringify",
+)
+
+AHK_HARNESS_HELPERS = r"""
+Cleanup(*) {
+    global G_ServerPID, G_Startup
+    if IsObject(G_Startup)
+        G_Startup.Stop()
+    if G_ServerPID {
+        try ProcessClose(G_ServerPID)
+    }
+}
+Fail(message) {
+    FileAppend(message, "*")
+    ExitApp(1)
+}
+Watchdog() {
+    global G_CurrentLang, G_ServerStatus, G_Startup
+    phase := IsObject(G_Startup) ? G_Startup.phase : "legacy"
+    Fail("Native watchdog expired; lang=" G_CurrentLang "; status=" G_ServerStatus "; phase=" phase)
+}
+MenuLanguage() {
+    textBuffer := Buffer(512)
+    DllCall("GetMenuStringW", "Ptr", A_TrayMenu.Handle, "UInt", 0, "Ptr", textBuffer, "Int", 256, "UInt", 0x400)
+    return StrGet(textBuffer)
+}
+IconPixels(icon) {
+    dc := DllCall("GetDC", "Ptr", 0, "Ptr")
+    memory := DllCall("CreateCompatibleDC", "Ptr", dc, "Ptr")
+    bitmap := DllCall("CreateCompatibleBitmap", "Ptr", dc, "Int", 16, "Int", 16, "Ptr")
+    old := DllCall("SelectObject", "Ptr", memory, "Ptr", bitmap, "Ptr")
+    DllCall(
+        "DrawIconEx",
+        "Ptr", memory, "Int", 0, "Int", 0, "Ptr", icon,
+        "Int", 16, "Int", 16, "UInt", 0, "Ptr", 0, "UInt", 3
+    )
+    pixels := ""
+    loop 16 {
+        y := A_Index - 1
+        loop 16
+            pixels .= DllCall("GetPixel", "Ptr", memory, "Int", A_Index - 1, "Int", y, "UInt") ","
+    }
+    DllCall("SelectObject", "Ptr", memory, "Ptr", old)
+    DllCall("DeleteObject", "Ptr", bitmap)
+    DllCall("DeleteDC", "Ptr", memory)
+    DllCall("ReleaseDC", "Ptr", 0, "Ptr", dc)
+    return pixels
+}
+AssertCommitted(language := "de") {
+    global G_CurrentLang, G_CurrentHIcon
+    if G_CurrentLang != language || MenuLanguage() != "Current Language: " language
+        Fail("Committed menu language mismatch: " MenuLanguage())
+    icons := Map("de", {text: "De", bg: 0x8B0000, fg: 0xFFFFFF}, "fr", {text: "Fr", bg: 0x008000, fg: 0xFFFFFF})
+    info := icons[language]
+    expected := CreateIconFromText(info.text, info.bg, info.fg)
+    matches := IconPixels(expected) == IconPixels(G_CurrentHIcon)
+    DllCall("DestroyIcon", "Ptr", expected)
+    if !matches
+        Fail("Tray icon pixels do not match committed language label/color")
+}
+OpenAdminPanel(*) {
+}
+OpenServerLogsDir(*) {
+}
+_ExecuteBrowserLaunch(text, mode, zid) {
+    global G_BrowserLaunches, G_CurrentLang
+    G_BrowserLaunches.Push("browser|" text "|" mode "|" zid "|" G_CurrentLang)
+}
+ProcessArgs(args) {
+    global G_CurrentLang, G_HandledArgs
+    if G_CurrentLang == ""
+        Fail("Startup request dispatched with empty language")
+    G_HandledArgs.Push(args)
+}
+KardenMsgBox(message, *) {
+    Fail(message)
+}
+"""
+
+IPC_PORTS_AHK = r"""
+ForwardRequest(payload) {
+    data := Buffer(3 * A_PtrSize, 0)
+    NumPut("Ptr", 1, data, 0)
+    NumPut("UInt", (StrLen(payload) + 1) * 2, data, A_PtrSize)
+    NumPut("Ptr", StrPtr(payload), data, 2 * A_PtrSize)
+    DetectHiddenWindows True
+    if SendMessage(0x004A, 0, data.Ptr, , "ahk_id " A_ScriptHwnd) != 1
+        throw Error("IPC WM_COPYDATA request was not acknowledged")
+}
+LaunchDesk(text, mode) {
+    global G_OverrideSeqNum, G_OverrideZID, G_OverrideLanguage, G_Launches, G_Startup
+    if G_Startup.phase != "ready"
+        throw Error("Unready startup dispatched a desk request")
+    G_Launches.Push("desk|" text "|" mode "|" G_OverrideSeqNum "|" G_OverrideZID "|" G_OverrideLanguage)
+    G_OverrideSeqNum := ""
+    G_OverrideZID := ""
+    G_OverrideLanguage := ""
+    return 0
+}
+LaunchRestore(target) {
+    global G_OverrideSeqNum, G_OverrideZID, G_OverrideLanguage, G_Launches
+    G_Launches.Push("restore|" target "|" G_OverrideSeqNum "|" G_OverrideZID "|" G_OverrideLanguage)
+    G_OverrideSeqNum := ""
+    G_OverrideZID := ""
+    G_OverrideLanguage := ""
+    return 0
+}
+LaunchBrowserTab(*) {
+    throw Error("Unexpected browser launch during native IPC test")
+}
+FinishRequests(expected) {
+    global G_Launches, G_BufferedArgs, G_Initialized
+    if !G_Initialized || G_Launches.Length != expected
+        return
+    if G_BufferedArgs.Length
+        Fail("Ready startup left unprocessed buffered IPC requests")
+    AssertCommitted("de")
+    for launch in G_Launches
+        FileAppend(launch "`n", A_ScriptDir "\requests.txt", "UTF-8-RAW")
+    ExitApp(0)
+}
+"""
+
+
+@dataclass(frozen=True)
+class AhkEnv:
+    exe: Path
+    native_script: Path
+    source: str
+
+
+@dataclass
+class AhkWorld:
+    url: str
+    port: int
+    token: str
+    server: Any
+    config_file: Path
+    tmp_path: Path
+    env: AhkEnv
+
+
+def _extract_ahk_function(source: str, name: str) -> str:
+    start = source.index("\n" + name + "(") + 1
+    opening = source.index("{", start)
+    depth = 1
+    quote: str | None = None
+    escaped = False
+    for index in range(opening + 1, len(source)):
+        char = source[index]
+        if escaped:
+            escaped = False
+            continue
+        if char == "`":
+            escaped = True
+            continue
+        if quote:
+            if char == quote:
+                quote = None
+            continue
+        if char in ('"', "'"):
+            quote = char
+            continue
+        depth += (char == "{") - (char == "}")
+        if depth == 0:
+            return source[start:index + 1]
+    raise AssertionError(f"Could not extract AHK function: {name}")
+
+
+@contextmanager
+def _startup_gate(
+    target_url: str,
+    ready_fn: Callable[[], bool],
+    *,
+    config_reply: Callable[[], tuple[int, bytes] | None] | None = None,
+    post_reply: Callable[[str, Any, bytes], tuple[int, bytes] | None] | None = None,
+) -> Iterator[Any]:
+    class GateHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            override = config_reply() if (config_reply and self.path == "/api/v1/config") else None
+            if override is not None:
+                status, body = override
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if not ready_fn():
+                self.send_response(503)
+                self.end_headers()
+                return
+            req = Request(
+                target_url + self.path,
+                headers={"X-API-Token": self.headers.get("X-API-Token", "")},
+            )
+            try:
+                resp = urlopen(req, timeout=5)
+            except Exception as exc:
+                if not hasattr(exc, "code"):
+                    raise
+                resp = exc
+            with resp:
+                body = resp.read()
+                self.send_response(resp.status)
+                self.end_headers()
+                self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            if post_reply is not None:
+                override = post_reply(self.path, self.headers, raw)
+                if override is not None:
+                    status, body = override
+                    self.send_response(status)
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+            self.send_response(405)
+            self.end_headers()
+
+        def log_message(self, *_args: Any) -> None:
+            return
+
+    server = create_browser_test_server(GateHandler)
+    server.start()
+    try:
+        yield server
+    finally:
+        server.server_close()
+
+
+def _build_native_harness(
+    ahk_env: AhkEnv,
+    work_dir: Path,
+    port: int,
+    body: str,
+    *,
+    deadline: int = 8000,
+    token: str = AHK_TOKEN,
+    extra_functions: tuple[str, ...] = (),
+    extra_code: str = "",
+    replace_process_args: bool = False,
+) -> tuple[Path, Path]:
+    native_dir = work_dir / "native"
+    native_dir.mkdir(parents=True, exist_ok=True)
+    source = ahk_env.source
+
+    func_names = list(BASE_AHK_FUNCTIONS) + [fn for fn in extra_functions if fn not in BASE_AHK_FUNCTIONS]
+    extracted = "\n".join(_extract_ahk_function(source, name) for name in func_names if f"\n{name}(" in source)
+
+    startup_lib = ahk_env.native_script.parents[1] / "Lib" / "DeskStartup.ahk"
+    json_lib = ahk_env.native_script.parents[1] / "Lib" / "JsonParser.ahk"
+    definitions = startup_lib.read_text(encoding="utf-8-sig") if startup_lib.exists() else ""
+    if json_lib.exists():
+        jp_text = re.sub(r"^#Requires[^\r\n]*\r?\n?", "", json_lib.read_text(encoding="utf-8-sig"))
+        definitions = definitions + "\n" + jp_text
+
+    marker = native_dir / "launched.txt"
+    launcher = native_dir / "owned-controller.py"
+    launcher.write_text(
+        "import os, threading\n"
+        "from pathlib import Path\n"
+        "os.close(1)\n"
+        "os.close(2)\n"
+        f"with Path({str(marker)!r}).open('a') as stream:\n"
+        "    stream.write(str(os.getpid()) + '\\n')\n"
+        "threading.Event().wait()\n",
+        encoding="utf-8",
+    )
+    (native_dir / "config.ini").write_text(
+        "[Languages]\n"
+        "de=German\n"
+        "fr=French,Fr,0x008000,0xFFFFFF\n"
+        "[server]\n"
+        "enabled=true\n"
+        "host=127.0.0.1\n"
+        f"port={port}\n"
+        f"controller_port={port}\n"
+        f"api_key={token}\n",
+        encoding="utf-8",
+    )
+
+    header = f"""#Requires AutoHotkey v2.0
+#NoTrayIcon
+G_CurrentLang := ""
+G_DefaultLanguage := ""
+G_CurrentHIcon := 0
+langCodes := []
+langNames := Map()
+langInfo := Map()
+G_ServerEnabled := true
+G_ServerPID := 0
+G_ServerHost := "127.0.0.1"
+G_ServerPort := {port}
+G_ControllerPort := {port}
+G_ServerApiKey := "{token}"
+G_ServerStatus := "Offline"
+G_DeskPythonPath := "{sys.executable}"
+G_DeskScriptPath := "{launcher}"
+G_Startup := 0
+G_StartupGen := 0
+G_RestartTimer := 0
+G_RestartTimerGen := 0
+G_RenderJsonMaxBytes := 67108864
+G_LastControllerError := ""
+G_DeliveryMode := "container"
+G_WebTabMode := "container"
+G_PendingBrowserLaunches := []
+G_BrowserLaunches := []
+G_StartupTimeoutMs := {deadline}
+G_StartupPollMs := 30
+G_Initialized := false
+G_BufferedArgs := [["queued-request"]]
+G_HandledArgs := []
+G_Theme := "dark"
+G_DefaultZoom := 100
+G_AutoUpdate := 0
+G_AutoSave := 0
+G_AutoSaveOnClose := 0
+G_GuiBgColor := ""
+G_GuiTextColor := ""
+G_DwmDark := 1
+OnExit(Cleanup)
+SetTimer(Watchdog, -15000)
+try {{
+{body}
+}} catch as err {{
+    Fail(err.Message)
+}}
+"""
+    helpers_text = AHK_HARNESS_HELPERS
+    if replace_process_args:
+        helpers_text = helpers_text.replace(
+            _extract_ahk_function("\n" + helpers_text, "ProcessArgs"),
+            _extract_ahk_function(source, "ProcessArgs"),
+        )
+    content = header + helpers_text + extracted + "\n" + definitions + "\n" + extra_code
+    script = native_dir / "harness.ahk"
+    script.write_text(content, encoding="utf-8")
+    return script, marker
+
+
+def _run_ahk(ahk_exe: Path, script_path: Path, args: tuple[str, ...] = ()) -> None:
+    result = subprocess.run(
+        [str(ahk_exe), "/ErrorStdOut", str(script_path), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.fixture(scope="module")
+def ahk_env() -> AhkEnv:
+    exe_raw = desk.get_ahk_executable()
+    if not exe_raw or not Path(exe_raw).is_file():
+        pytest.skip("AutoHotkey64 v2 executable is unavailable on this machine.")
+    native_root = Path(
+        os.environ.get("KARDENWORT_NATIVE_REPO", Path(__file__).resolve().parents[3] / "20240411110510-autohotkey")
+    )
+    native_script = native_root / "kardenwort-window" / "kardenwort-window.ahk"
+    if not native_script.is_file():
+        pytest.skip(f"Native AutoHotkey script not found: {native_script}")
+    return AhkEnv(
+        exe=Path(exe_raw),
+        native_script=native_script,
+        source=native_script.read_text(encoding="utf-8-sig"),
+    )
+
+
+@pytest.fixture
+def ahk_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ahk_env: AhkEnv) -> Iterator[AhkWorld]:
+    """Isolated ephemeral controller + SQLite DB with live desktop tray spawning strictly disabled."""
+    monkeypatch.delenv("KARDENWORT_NATIVE_REPO", raising=False)
+    results_dir = tmp_path / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "ahk.db"
+    config, paths, goldendict, _ = desk.load_config(REPO_ROOT / "config.ini")
+    if config.has_section("environment"):
+        for key in list(config["environment"].keys()):
+            if key in paths:
+                config.set("environment", key, str(paths[key]))
+    config.set("environment", "kardenwort_workspace", str(tmp_path))
+    config.read_dict(
+        {
+            "storage": {"backend": "sqlite", "sqlite_db_path": str(db_path), "fallback_to_tsv": "false"},
+            "project_structure": {"generated_results_dir": str(results_dir)},
+            "rendering": {"highlight_same_lemma": "false", "filter_selected_only": "false"},
+            "server": {"enabled": "true", "host": "127.0.0.1", "api_key": AHK_TOKEN, "update_delivery": "controller"},
+            "wordfill": {"enabled": "false"},
+            "classification": {"enabled": "false"},
+        }
+    )
+    paths.update(
+        base_dir=tmp_path,
+        kardenwort_workspace=tmp_path,
+        results_dir=results_dir,
+        generated_results_dir=results_dir,
+        sqlite_db_path=db_path,
+        storage_backend="sqlite",
+    )
+    static_ini = tmp_path / "config.ini"
+    static_ini.write_bytes(ORIGINAL_INI)
+
+    with _controller_runtime(create_browser_test_server(ControllerRequestHandler)) as server:
+        port = server.server_port
+        config.set("server", "port", str(port))
+        config.set("server", "controller_port", str(port))
+        goldendict = dict(goldendict, server_enabled=True, server_port=port, server_api_key=AHK_TOKEN)
+        server.config = config
+        server.resolved_paths = paths
+        server.goldendict = goldendict
+        server.api_key = AHK_TOKEN
+        server.ui_cfg = desk.resolve_ui_config(config)
+        server.seq_counter = 0
+        server.seq_lock = threading.Lock()
+        server.start_time = time.time()
+        arbiter = SessionArbiter(config, paths, wordfill_cfg={"enabled": False})
+        arbiter.goldendict = goldendict
+        server.arbiter = arbiter
+        server.supervisor = ProcessSupervisor(config, paths, enabled=False)
+        server.start()
+        yield AhkWorld(
+            url=f"http://127.0.0.1:{port}",
+            port=port,
+            token=AHK_TOKEN,
+            server=server,
+            config_file=static_ini,
+            tmp_path=tmp_path,
+            env=ahk_env,
+        )
+
+
+@pytest.mark.parametrize("readiness", ["warm", "cold"])
+def test_ahk_tray_startup_warm_and_cold_projects_committed_menu_and_icon(
+    ahk_world: AhkWorld,
+    readiness: str,
+) -> None:
+    """Warm startup reuses controller without duplicate spawn; cold spawns once and projects icon/menu."""
+    store = preference_store(ahk_world.server.config, ahk_world.server.resolved_paths)
+    store.set("default_language", "de")
+    before_ini = ahk_world.config_file.read_bytes(), ahk_world.config_file.stat().st_mtime_ns
+    marker = ahk_world.tmp_path / "native" / "launched.txt"
+
+    def ready() -> bool:
+        return True if readiness == "warm" else marker.exists()
+
+    with _startup_gate(ahk_world.url, ready) as gate:
+        script, marker = _build_native_harness(
+            ahk_world.env,
+            ahk_world.tmp_path,
+            gate.server_port,
+            """
+InitializeTrayMenu()
+StartServerProcess()
+SetTimer(CheckReady, 20)
+CheckReady() {
+    global G_CurrentLang, G_HandledArgs, G_Startup
+    if G_CurrentLang != "de"
+        return
+    if IsObject(G_Startup) && G_HandledArgs.Length != 1
+        return
+    AssertCommitted("de")
+    ExitApp(0)
+}
+""",
+        )
+        _run_ahk(ahk_world.env.exe, script)
+
+    assert marker.exists() is (readiness == "cold")
+    if readiness == "cold":
+        assert len(marker.read_text(encoding="utf-8").splitlines()) == 1
+    assert (ahk_world.config_file.read_bytes(), ahk_world.config_file.stat().st_mtime_ns) == before_ini
+
+
+@pytest.mark.parametrize("failure", ["offline", "auth", "malformed"])
+def test_ahk_tray_startup_failure_and_explicit_retry_recovery(
+    ahk_world: AhkWorld,
+    failure: str,
+) -> None:
+    """Failed startup exposes explicit Unavailable tray state and recovers cleanly on RetryStartupPreferences."""
+    store = preference_store(ahk_world.server.config, ahk_world.server.resolved_paths)
+    store.set("default_language", "de")
+    failure_flag = ahk_world.tmp_path / "native" / "failure.txt"
+    failure_flag.parent.mkdir(parents=True, exist_ok=True)
+    failure_flag.touch()
+
+    def config_reply() -> tuple[int, bytes] | None:
+        if not failure_flag.exists():
+            return None
+        return {"auth": (403, b"{}"), "malformed": (200, b'{"invalid":true}')}.get(failure)
+
+    with _startup_gate(
+        ahk_world.url,
+        lambda: failure != "offline" or not failure_flag.exists(),
+        config_reply=config_reply,
+    ) as gate:
+        script, _ = _build_native_harness(
+            ahk_world.env,
+            ahk_world.tmp_path,
+            gate.server_port,
+            """
+stage := "failure"
+InitializeTrayMenu()
+StartServerProcess()
+SetTimer(CheckFailureAndRetry, 20)
+CheckFailureAndRetry() {
+    global G_Startup, G_CurrentLang, G_ServerStatus, stage
+    if stage == "failure" && G_Startup.phase == "failed" {
+        if G_CurrentLang != "" || G_ServerStatus == "Running"
+            Fail("Failed startup projected fabricated language or Running status")
+        if MenuLanguage() != "Current Language: Unavailable"
+            Fail("Failed startup did not show explicit Unavailable menu label: " MenuLanguage())
+        FileDelete(A_ScriptDir "\\failure.txt")
+        stage := "retry"
+        RetryStartupPreferences()
+        return
+    }
+    if stage == "retry" && G_Startup.phase == "ready" {
+        AssertCommitted("de")
+        ExitApp(0)
+    }
+}
+""",
+            deadline=400,
+        )
+        _run_ahk(ahk_world.env.exe, script)
+
+    assert store.get("default_language") == "de"
+
+
+def test_ahk_language_hotkey_failure_aborts_capture_without_stale_language_or_render(
+    ahk_world: AhkWorld,
+) -> None:
+    """Language hotkey failure aborts capture with zero stale render; valid token commits fr to SQLite."""
+    store = preference_store(ahk_world.server.config, ahk_world.server.resolved_paths)
+    store.set("default_language", "de")
+    render_calls: list[str] = []
+
+    def handle_post(path: str, headers: Any, raw: bytes) -> tuple[int, bytes] | None:
+        if path == "/api/v1/render":
+            render_calls.append(raw.decode("utf-8"))
+            return 200, b'{"html_b64":"b2s="}'
+        if path == "/api/v1/set-language":
+            if headers.get("X-API-Token") != AHK_TOKEN:
+                return 403, b"{}"
+            body = json.loads(raw.decode("utf-8"))
+            store.set("default_language", body["language"])
+            return 200, json.dumps({"ok": True, "language": body["language"]}).encode("utf-8")
+        return None
+
+    stubs = """
+SmartCopy(*) {
+    global G_SmartCopyCalls
+    G_SmartCopyCalls += 1
+    A_Clipboard := "Haus"
+    return true
+}
+LaunchKardenwortWindow(*) {
+    global G_LaunchCalls
+    G_LaunchCalls += 1
+    return 0
+}
+LaunchBrowserTab(*) {
+    global G_LaunchCalls
+    G_LaunchCalls += 1
+    return 0
+}
+TrayTip(*) {
+}
+"""
+    with _startup_gate(ahk_world.url, lambda: True, post_reply=handle_post) as gate:
+        script, _ = _build_native_harness(
+            ahk_world.env,
+            ahk_world.tmp_path,
+            gate.server_port,
+            f"""
+G_PressCount := 0
+G_CapturedText := ""
+G_TapSingleMode := "single"
+G_TapDoubleMode := "multi"
+G_MultiTapTimeout := 50
+G_LaunchInBrowser := 0
+G_SplitGapLimit := 60
+G_WindowCount := 0
+G_SmartCopyCalls := 0
+G_LaunchCalls := 0
+G_CurrentLang := "de"
+G_DefaultLanguage := "de"
+G_ServerApiKey := "wrong-token"
+if TriggerLanguageCapture("fr") || G_CurrentLang != "de" || G_SmartCopyCalls != 0
+    Fail("Language failure did not abort capture or mutated active language")
+G_CurrentLang := ""
+outB64 := "", errJSON := ""
+if FetchHtmlViaHttp("", "20261215091000", "single", "Haus", "", 1, false, &outB64, &errJSON) != 1
+    Fail("FetchHtmlViaHttp accepted empty language")
+G_ServerApiKey := "{AHK_TOKEN}"
+if !TriggerLanguageCapture("fr") || G_CurrentLang != "fr" || G_SmartCopyCalls != 1
+    Fail("Valid TriggerLanguageCapture did not commit fr and trigger capture")
+ExitApp(0)
+""",
+            extra_functions=("TriggerLanguageCapture", "TriggerSmartAction", "HandleSmartAction", "FetchHtmlViaHttp"),
+            extra_code=stubs,
+        )
+        _run_ahk(ahk_world.env.exe, script)
+
+    assert render_calls == []
+    assert store.get("default_language") == "fr"
+
+
+def test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries(
+    ahk_world: AhkWorld,
+) -> None:
+    """WM_COPYDATA IPC holds requests across startup failure and drains FIFO with isolated flags on retry."""
+    store = preference_store(ahk_world.server.config, ahk_world.server.resolved_paths)
+    store.set("default_language", "de")
+    before_ini = ahk_world.config_file.read_bytes()
+
+    with _startup_gate(ahk_world.url, lambda: True, config_reply=lambda: (403, b"{}")) as rejected:
+        script, _ = _build_native_harness(
+            ahk_world.env,
+            ahk_world.tmp_path,
+            rejected.server_port,
+            f"""
+G_BufferedArgs := []
+G_LaunchInBrowser := 0
+G_OverrideSeqNum := ""
+G_OverrideZID := ""
+G_OverrideLanguage := ""
+G_Launches := []
+OnMessage(0x004A, Receive_WM_COPYDATA)
+if (A_Args.Length > 0)
+    G_BufferedArgs.Push(A_Args)
+ForwardRequest("--set-language`nde`n--seq-num`n7`n--zid`n20261215091002`n--language`nfr`n--restore`nowned restore")
+ForwardRequest("--desk`nindependent request")
+InitializeTrayMenu()
+StartServerProcess()
+old := G_Startup
+stage := "failure"
+SetTimer(CheckRetry, 20)
+CheckRetry() {{
+    global G_Startup, G_ControllerPort, G_Launches, G_Initialized, old, stage
+    if stage == "failure" && G_Startup.phase == "failed" {{
+        if G_Launches.Length != 0
+            Fail("Failed startup dispatched buffered IPC requests prematurely")
+        stage := "retry"
+        G_ControllerPort := {ahk_world.port}
+        RetryStartupPreferences()
+        return
+    }}
+    if stage == "retry" && G_Initialized {{
+        old.NotifyReady()
+        FinishRequests(3)
+    }}
+}}
+""",
+            deadline=400,
+            extra_functions=("Receive_WM_COPYDATA", "ExtractZidFromPath", "UrlEncodeComponent", "BuildDeskBrowserUrl"),
+            extra_code=IPC_PORTS_AHK,
+            replace_process_args=True,
+        )
+        _run_ahk(
+            ahk_world.env.exe,
+            script,
+            args=(
+                "--text-mode",
+                "single",
+                "--seq-num",
+                "4",
+                "--zid",
+                "20261215091001",
+                "--language",
+                "de",
+                "--desk",
+                "initial text",
+            ),
+        )
+
+    observed = (script.parent / "requests.txt").read_text(encoding="utf-8").splitlines()
+    assert observed == [
+        "desk|initial text|single|4|20261215091001|de",
+        "restore|owned restore|7|20261215091002|fr",
+        "desk|independent request|multi|||",
+    ]
+    assert ahk_world.config_file.read_bytes() == before_ini
+
+
+def test_ahk_native_sqlite_preference_bridge_commits_without_ini_fallback(
+    ahk_world: AhkWorld,
+) -> None:
+    """Native SetLanguage commits to real SQLite over HTTP, fails closed on bad token, and has zero INI fallback."""
+    store = preference_store(ahk_world.server.config, ahk_world.server.resolved_paths)
+    before_ini = ahk_world.config_file.read_bytes(), ahk_world.config_file.stat().st_mtime_ns
+    proof_path = ahk_world.tmp_path / "native-bridge-proof.txt"
+
+    script, _ = _build_native_harness(
+        ahk_world.env,
+        ahk_world.tmp_path,
+        ahk_world.port,
+        """
+G_CurrentLang := "en"
+G_DefaultLanguage := "en"
+G_ServerStatus := "Running"
+if !SetLanguage("fr") || G_CurrentLang != "fr"
+    Fail("Committed language was not projected")
+G_ServerApiKey := "invalid-token"
+if SetLanguage("de") || G_CurrentLang != "fr"
+    Fail("Failed SetLanguage projected or fell back to INI")
+FileAppend("verified", A_Args[1], "UTF-8-RAW")
+ExitApp(0)
+""",
+    )
+    _run_ahk(ahk_world.env.exe, script, args=(str(proof_path),))
+
+    assert proof_path.read_text(encoding="utf-8") == "verified"
+    assert store.get("default_language") == "fr"
+    assert (ahk_world.config_file.read_bytes(), ahk_world.config_file.stat().st_mtime_ns) == before_ini
+    assert "IniRead" not in _extract_ahk_function(ahk_world.env.source, "LoadCommittedPreferences")
+    assert "PersistIniLanguage" not in _extract_ahk_function(ahk_world.env.source, "SetLanguage")
