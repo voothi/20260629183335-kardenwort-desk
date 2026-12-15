@@ -20,6 +20,13 @@ from kardenwort_state_runtime import project_preferences, refresh_preferences, p
 from kardenwort_audio import AudioError
 from kardenwort_audio_runtime import execute_audio
 from kardenwort_controller_lifetime import ControllerHTTPServer, run_cleanup, stop_owned_process
+from kardenwort_controller_routes import (
+    ROUTE_ALLOWED_METHODS,
+    SESSION_TSV_RE,
+    WORKER_STATUS_RE,
+    allowed_methods_for_path,
+    resolve_route,
+)
 from kardenwort_delivery import format_http_host, normalize_loopback_connect_host
 import os
 import re
@@ -5760,77 +5767,9 @@ def request_preference_scope(path):
     )
 
 
-_ROUTE_ALLOWED_METHODS = {
-    '/health': ('GET', 'OPTIONS'),
-    '/api/v1/health': ('GET', 'OPTIONS'),
-    '/events': ('GET', 'OPTIONS'),
-    '/api/v1/events': ('GET', 'OPTIONS'),
-    '/api/v1/events/subscriptions': ('POST', 'OPTIONS'),
-    '/api/v1/queue/status': ('GET', 'OPTIONS'),
-    '/session/queue/status': ('GET', 'OPTIONS'),
-    '/queue/status': ('GET', 'OPTIONS'),
-    '/session/status': ('GET', 'OPTIONS'),
-    '/verify-language': ('GET', 'OPTIONS'),
-    '/lookup': ('GET', 'OPTIONS'),
-    '/session/render': ('GET', 'OPTIONS'),
-    '/api/v1/lookup': ('GET', 'OPTIONS'),
-    '/admin': ('GET', 'OPTIONS'),
-    '/admin/': ('GET', 'OPTIONS'),
-    '/admin.css': ('GET', 'OPTIONS'),
-    '/admin.js': ('GET', 'OPTIONS'),
-    '/': ('GET', 'OPTIONS'),
-    '/index.html': ('GET', 'OPTIONS'),
-    '/favicon.ico': ('GET', 'OPTIONS'),
-    '/api/v1/admin/sessions': ('GET', 'OPTIONS'),
-    '/api/v1/admin/trash': ('GET', 'OPTIONS'),
-    '/api/v1/admin/backup/dump.sql': ('GET', 'OPTIONS'),
-    '/api/v1/admin/telemetry': ('GET', 'OPTIONS'),
-    '/session/create': ('POST', 'OPTIONS'),
-    '/internal/selection': ('POST', 'OPTIONS'),
-    '/internal/stage': ('POST', 'OPTIONS'),
-    '/session/save': ('POST', 'OPTIONS'),
-    '/session/save-receipt': ('POST', 'OPTIONS'),
-    '/session/retext': ('POST', 'OPTIONS'),
-    '/session/reword': ('POST', 'OPTIONS'),
-    '/session/retry': ('POST', 'OPTIONS'),
-    '/session/export': ('POST', 'OPTIONS'),
-    '/session/progressive/enqueue': ('POST', 'OPTIONS'),
-    '/api/v1/tag': ('POST', 'OPTIONS'),
-    '/api/v1/export': ('POST', 'OPTIONS'),
-    '/api/v1/confirm-language': ('POST', 'OPTIONS'),
-    '/api/v1/spawn-tabs': ('POST', 'OPTIONS'),
-    '/api/v1/audio/synthesize': ('POST', 'OPTIONS'),
-    '/api/v1/audio/play': ('POST', 'OPTIONS'),
-    '/session/play': ('POST', 'OPTIONS'),
-    '/api/v1/client-view': ('POST', 'OPTIONS'),
-    '/api/v1/browser-state/import': ('POST', 'OPTIONS'),
-    '/api/v1/set-language': ('POST', 'OPTIONS'),
-    '/api/v1/admin/projects/update': ('POST', 'OPTIONS'),
-    '/api/v1/admin/projects/delete': ('POST', 'OPTIONS'),
-    '/api/v1/admin/projects/link': ('POST', 'OPTIONS'),
-    '/api/v1/admin/projects/batch-link': ('POST', 'OPTIONS'),
-    '/api/v1/admin/projects/unlink': ('POST', 'OPTIONS'),
-    '/api/v1/admin/projects/reorder': ('POST', 'OPTIONS'),
-    '/api/v1/admin/projects/export-deck': ('POST', 'OPTIONS'),
-    '/api/v1/admin/sessions/delete': ('POST', 'OPTIONS'),
-    '/api/v1/admin/sessions/batch-delete': ('POST', 'OPTIONS'),
-    '/api/v1/sessions/import-tsv': ('POST', 'OPTIONS'),
-    '/api/v1/admin/sessions/import-tsv': ('POST', 'OPTIONS'),
-    '/api/v1/admin/trash/restore': ('POST', 'OPTIONS'),
-    '/api/v1/admin/trash/purge': ('POST', 'OPTIONS'),
-    '/api/v1/admin/backup/snapshot': ('POST', 'OPTIONS'),
-    '/api/v1/admin/db/vacuum': ('POST', 'OPTIONS'),
-    '/api/v1/shutdown': ('POST', 'OPTIONS'),
-    '/admin/shutdown': ('POST', 'OPTIONS'),
-    '/api/v1/config': ('GET', 'POST', 'OPTIONS'),
-    '/api/v1/render': ('GET', 'POST', 'OPTIONS'),
-    '/render': ('GET', 'POST', 'OPTIONS'),
-    '/api/v1/admin/projects': ('GET', 'POST', 'OPTIONS'),
-    '/api/v1/admin/projects/synthesize': ('GET', 'POST', 'OPTIONS'),
-}
-
-_WORKER_STATUS_RE = re.compile(r"^/(?:api/v1/)?session(?:s)?/([0-9a-zA-Z_\-]+)/worker_status$")
-_SESSION_TSV_RE = re.compile(r"^/(?:api/v1/admin/sessions|api/v1/sessions|sessions)/([0-9a-zA-Z_\-]+)/tsv$")
+_ROUTE_ALLOWED_METHODS = ROUTE_ALLOWED_METHODS
+_WORKER_STATUS_RE = WORKER_STATUS_RE
+_SESSION_TSV_RE = SESSION_TSV_RE
 _STRICT_ASCII_INT_RE = re.compile(r"^-?[0-9]+$")
 _SSE_TOKEN_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _MAX_SSE_STREAM_SESSIONS = 256
@@ -5870,15 +5809,7 @@ def _content_disposition_attachment(filename: str) -> str:
     return f'attachment; filename="{ascii_safe}"; filename*=UTF-8\'\'{encoded}'
 
 
-def _allowed_methods_for_path(path: str) -> Optional[Tuple[str, ...]]:
-    direct = _ROUTE_ALLOWED_METHODS.get(path)
-    if direct is not None:
-        return direct
-    if path.startswith(('/assets/', '/css/', '/js/', '/web/')):
-        return ('GET', 'OPTIONS')
-    if _WORKER_STATUS_RE.match(path) or _SESSION_TSV_RE.match(path):
-        return ('GET', 'OPTIONS')
-    return None
+_allowed_methods_for_path = allowed_methods_for_path
 
 
 def _parse_strict_int(
@@ -7005,6 +6936,14 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         )
         self._send_json(200, res)
 
+    def _resolve_render_flow_fn(self):
+        ctrl_mod = sys.modules.get('kardenwort_controller')
+        http_mod = sys.modules.get('http_server')
+        render_flow_fn = ctrl_mod.run_render_flow if (ctrl_mod and hasattr(ctrl_mod, 'run_render_flow')) else run_render_flow
+        if http_mod and hasattr(http_mod, 'run_render_flow') and getattr(http_mod.run_render_flow, '__module__', None) != 'http_server':
+            return http_mod.run_render_flow
+        return render_flow_fn
+
     def _dispatch_route(self, method: str):
         self._validate_request_origin()
         EventDispatcher.get_instance().controller_owned = True
@@ -7021,961 +6960,825 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             )
         if path in STATE_ROUTES:
             return self._state_request(path, method)
+        resolved = resolve_route(path, qs)
+        if resolved is None:
+            raise StructuredError(ErrorCode.NOT_FOUND, f"Unknown API endpoint: {path}")
+        return getattr(self, resolved.handler_name)(method, path, qs, resolved.match)
 
-        ctrl_mod = sys.modules.get('kardenwort_controller')
-        http_mod = sys.modules.get('http_server')
-        render_flow_fn = ctrl_mod.run_render_flow if (ctrl_mod and hasattr(ctrl_mod, 'run_render_flow')) else run_render_flow
-        if http_mod and hasattr(http_mod, 'run_render_flow') and getattr(http_mod.run_render_flow, '__module__', None) != 'http_server':
-            render_flow_fn = http_mod.run_render_flow
+    def _route_health(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'GET':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        uptime = round(time.time() - getattr(self.server, 'start_time', time.time()), 2)
+        services_status = {}
+        supervisor_report = {}
+        if hasattr(self.server, 'supervisor') and self.server.supervisor:
+            if hasattr(self.server.supervisor, 'get_service_status'):
+                services_status = self.server.supervisor.get_service_status()
+            if hasattr(self.server.supervisor, 'get_status_report'):
+                supervisor_report = self.server.supervisor.get_status_report()
 
-        # 1. Health Probe (Controller + Supervisor Sidecars + Database)
-        if path in ('/health', '/api/v1/health'):
-            if method != 'GET':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            uptime = round(time.time() - getattr(self.server, 'start_time', time.time()), 2)
-            services_status = {}
-            supervisor_report = {}
-            if hasattr(self.server, 'supervisor') and self.server.supervisor:
-                if hasattr(self.server.supervisor, 'get_service_status'):
-                    services_status = self.server.supervisor.get_service_status()
-                if hasattr(self.server.supervisor, 'get_status_report'):
-                    supervisor_report = self.server.supervisor.get_status_report()
-
-            db_status = {}
-            try:
-                from kardenwort_db import KardenwortDB
-                db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
-                db_status = db.get_status()
-            except Exception as e:
-                db_status = {"ok": False, "error": str(e)}
-
-            ctrl_port = getattr(self.server, 'server_port', None)
-            if ctrl_port is None:
-                ctrl_port = self.server.server_address[1] if hasattr(self.server, 'server_address') else 18335
-
-            # Extract argos warmup status from translation service if available
-            argos_warmup = "unavailable"
-            trans_svc = services_status.get("translation", {})
-            if isinstance(trans_svc, dict) and trans_svc.get("argos"):
-                argos_warmup = trans_svc["argos"]
-            elif isinstance(trans_svc, dict) and trans_svc.get("healthy"):
-                argos_warmup = "available"
-
-            self._send_json(200, {
-                "ok": True,
-                "status": "running",
-                "controller": {
-                    "port": ctrl_port,
-                    "uptime_seconds": uptime
-                },
-                "services": services_status,
-                "models": {
-                    "argos": argos_warmup
-                },
-                "sidecars": supervisor_report,
-                "database": db_status
-            })
-            return
-
-        # 2. Server-Sent Events (SSE) Stream & Multiplexed Subscriptions
-        if path in ('/events', '/api/v1/events'):
-            if method != 'GET':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            self._authenticate_token(require_configured=True)
-            stream_id_raw = (qs.get('stream_id', [''])[0] or '').strip()
-            if not stream_id_raw:
-                zid = qs.get('session', [''])[0] or qs.get('zid', [''])[0]
-                if not zid:
-                    raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'session' or 'zid' query parameter for SSE stream")
-                self._handle_sse_events(zid)
-                return
-            stream_id = _validate_sse_id(stream_id_raw, 'stream_id')
-            sessions_param = (qs.get('sessions', [''])[0] or '').strip()
-            if sessions_param:
-                raw_zids = [part.strip() for part in sessions_param.split(',') if part.strip()]
-            else:
-                single_zid = (qs.get('session', [''])[0] or qs.get('zid', [''])[0] or '').strip()
-                raw_zids = [single_zid] if single_zid else []
-            if not raw_zids:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'session', 'zid', or 'sessions' query parameter for SSE stream")
-            zids = _parse_sse_session_list(raw_zids)
-            self._handle_multiplexed_sse_events(stream_id, zids)
-            return
-
-        if path == '/api/v1/events/subscriptions':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-            if 'stream_id' not in body:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'stream_id' in payload")
-            stream_id = _validate_sse_id(body.get('stream_id'), 'stream_id')
-            if 'sessions' not in body:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'sessions' in payload")
-            sessions = _parse_sse_session_list(body.get('sessions'))
-            updated = self._event_dispatcher().update_stream_sessions(stream_id, sessions)
-            if not updated:
-                raise StructuredError(ErrorCode.NOT_FOUND, f"Unknown SSE stream_id: {stream_id}")
-            self._send_json(200, {"ok": True, "stream_id": stream_id, "sessions": sessions})
-            return
-
-        # 3. Session Endpoints
-        if path == '/session/create':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._require_credential_admission(method, body_data=body, allow_browser_nav=False)
-
-            text = body.get('text', '')
-            language = body.get('language', '')
-            if not text:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'text' in payload")
-            if not language:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'language' in payload")
-
-            res = self.server.arbiter.create_session(
-                text=text,
-                language=language,
-                target_lang=body.get('target_lang'),
-                text_mode=body.get('text_mode', 'single'),
-                sections=body.get('sections'),
-                theme=body.get('theme'),
-                zid=body.get('zid'),
-                bypass_lang_check=body.get('bypass_lang_check', False)
-            )
-            self._send_json(200, res, credential_bearing=True)
-            return
-
-        if path == '/internal/selection':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, 'Selection query requires POST')
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-            if not isinstance(body, dict):
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Selection query requires an object')
-            session_zid = body.get('session_zid')
-            if not isinstance(session_zid, str) or len(session_zid) != 14 or not session_zid.isascii() or not session_zid.isdigit() or session_zid == '0' * 14:
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Selection query requires a session')
-            membership = {}
-            if not body.get('close'):
-                adapter = getattr(self.server.arbiter, 'storage_adapter', None) or get_storage_adapter(
-                    operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
-                membership = adapter.get_shared_selection(session_zid)
-            events = []
-            client_id = body.get('client_id')
-            if client_id:
-                events = EventDispatcher.get_instance().poll_events(
-                    session_zid, str(client_id), accept=body.get('accept_updates', True), close=body.get('close', False))
-            result = {'ok': True, 'shared_selection': membership, 'events': events}
-            if body.get('recover') and not body.get('close'):
-                result['snapshot'] = committed_recovery_snapshot(self.server.arbiter, session_zid)
-            self._send_json(200, result)
-            return
-
-        if path == '/internal/stage':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, 'Stage ingress requires POST')
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-            session_zid = body.get('session_zid')
-            event = body.get('event')
-            if not session_zid or not isinstance(event, dict):
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Stage ingress requires a session and event')
-            if event.get('session_zid', session_zid) != session_zid:
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Stage session identity mismatch')
-            self.server.arbiter.emit_event(session_zid, event)
-            self._send_json(200, {'ok': True})
-            return
-
-        if path in ('/session/save', '/session/save-receipt'):
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-
-            session_zid = body.get('session_zid')
-            deltas = body.get('deltas', [])
-            if not session_zid:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
-            if not isinstance(deltas, list) or any(not isinstance(item, dict) for item in deltas):
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'deltas' must be a list of delta objects")
-
-            params = dict(
-                session_zid=session_zid,
-                deltas=deltas,
-                fingerprint=body.get('fingerprint'),
-                language=body.get('language'),
-                zid=body.get('zid')
-            )
-            try:
-                if 'save_request_id' in body or path == '/session/save-receipt':
-                    receipt = SaveReceipt.from_snapshot(body.get('save_request_id'), session_zid, deltas,
-                                                        params['fingerprint'], params['language'])
-                    if path == '/session/save-receipt':
-                        self._send_json(200, self.server.arbiter.resolve_save_receipt(receipt))
-                        return
-                    params['receipt'] = receipt
-                res = self.server.arbiter.save_session(**params)
-            except SaveReceiptError as exc:
-                raise StructuredError(ErrorCode.ROW_STALE, str(exc)) from exc
-            self._send_json(200, res)
-            return
-
-        if path == '/session/retext':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-
-            session_zid = body.get('session_zid')
-            if not session_zid:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
-
-            params = dict(session_zid=session_zid, language=body.get('language'),
-                          text_mode=body.get('text_mode', 'single'), zid=body.get('zid'))
-            if 'retext_request_id' in body:
-                params['request_id'] = validated_retext_request_id(body['retext_request_id'])
-            res = self.server.arbiter.retext_session(**params)
-            self._send_json(200, res)
-            return
-
-        if path == '/session/reword':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-
-            session_zid = body.get('session_zid')
-            selected_rows = body.get('row_ids') or body.get('selected_rows') or []
-            token_orders = body.get('token_orders')
-            target_coordinates = body.get('target_coordinates')
-            visual_indices = body.get('visual_indices')
-            if not session_zid:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
-
-            request_zid = generate_unique_zid()
-            try:
-                res = self.server.arbiter.reword_session(
-                    session_zid=session_zid,
-                    selected_rows=selected_rows,
-                    prompt=body.get('prompt'),
-                    language=body.get('language'),
-                    zid=request_zid,
-                    token_orders=token_orders,
-                    target_coordinates=target_coordinates,
-                    visual_indices=visual_indices,
-                    sentence_idx=body.get('sentence_idx'),
-                )
-            except StructuredError as error:
-                secrets = _reword_secrets(self.server.config)
-                message = provider_diagnostics.safe_message(error.message, 'Re-word request failed', secrets)
-                details = dict(error.details)
-                details['trace_id'] = provider_diagnostics.safe_trace(details.get('trace_id'), request_zid + ':reword', secrets)
-                raise StructuredError(error.error_code, message, details) from error
-            if res.get('outcome') == 'skipped':
-                res = dict(res, status='skipped')
-            self._send_json(200, res)
-            return
-
-        if path == '/session/retry':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-
-            session_zid = body.get('session_zid') or body.get('zid')
-            if not session_zid:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
-
-            row_ids = _parse_retry_row_ids(body.get('row_ids', body.get('selected_rows')))
-            token_orders = body.get('token_orders')
-
-            res = self.server.arbiter.retry_session_rows(
-                session_zid=session_zid,
-                row_ids=row_ids,
-                language=body.get('language'),
-                target_lang=body.get('target_lang'),
-                zid=body.get('zid'),
-                trace_id=body.get('trace_id'),
-                token_orders=token_orders,
-                target_coordinates=body.get('target_coordinates'),
-            )
-            self._send_json(200, res)
-            return
-
-        if path == '/session/export':
-            self._handle_export_request(method, path, require_selected_field=False)
-            return
-
-        if path == '/session/progressive/enqueue':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-
-            from kardenwort_desk import progressive_storage_owner
-            if 'storage_owner' in body and body['storage_owner'] != progressive_storage_owner(operation_configuration(self.server.config), self.server.resolved_paths):
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Progressive storage owner differs from controller')
-
-            session_zid = body.get('session_zid') or body.get('zid')
-            if not session_zid:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
-
-            res = self.server.arbiter.enqueue_progressive_translation(
-                session_zid=session_zid,
-                language=body.get('language') or 'de',
-                target_lang=body.get('target_lang') or 'ru',
-                text_mode=body.get('text_mode', 'single'),
-                prompt_name=body.get('prompt', ''),
-                skip_intellifiller=body.get('skip_intellifiller', False),
-                zid=body.get('zid'),
-                trace_id=body.get('trace_id'),
-            )
-            self._send_json(200, res)
-            return
-
-        if path in ('/api/v1/queue/status', '/session/queue/status', '/queue/status'):
-            if method != 'GET':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            is_authed = True
-            try:
-                self._authenticate_token(query_params=qs, require_configured=True)
-            except StructuredError:
-                is_authed = False
-            res = self.server.arbiter.get_queue_status()
-            if not is_authed and isinstance(res, dict):
-                res = {k: v for k, v in res.items() if k != 'active_progressive_sessions'}
-            self._send_json(200, res)
-            return
-
-        worker_status_match = _WORKER_STATUS_RE.match(path)
-        if worker_status_match:
-            if method != 'GET':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            self._authenticate_token(query_params=qs, require_configured=True)
-            target_zid = worker_status_match.group(1)
+        db_status = {}
+        try:
             from kardenwort_db import KardenwortDB
             db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
-            status_dict = db.get_worker_status(target_zid)
-            self._send_json(200, status_dict)
+            db_status = db.get_status()
+        except Exception as e:
+            db_status = {"ok": False, "error": str(e)}
+
+        ctrl_port = getattr(self.server, 'server_port', None)
+        if ctrl_port is None:
+            ctrl_port = self.server.server_address[1] if hasattr(self.server, 'server_address') else 18335
+
+        # Extract argos warmup status from translation service if available
+        argos_warmup = "unavailable"
+        trans_svc = services_status.get("translation", {})
+        if isinstance(trans_svc, dict) and trans_svc.get("argos"):
+            argos_warmup = trans_svc["argos"]
+        elif isinstance(trans_svc, dict) and trans_svc.get("healthy"):
+            argos_warmup = "available"
+
+        self._send_json(200, {
+            "ok": True,
+            "status": "running",
+            "controller": {
+                "port": ctrl_port,
+                "uptime_seconds": uptime
+            },
+            "services": services_status,
+            "models": {
+                "argos": argos_warmup
+            },
+            "sidecars": supervisor_report,
+            "database": db_status
+        })
+        return
+
+    def _route_events(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'GET':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        self._authenticate_token(require_configured=True)
+        stream_id_raw = (qs.get('stream_id', [''])[0] or '').strip()
+        if not stream_id_raw:
+            zid = qs.get('session', [''])[0] or qs.get('zid', [''])[0]
+            if not zid:
+                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'session' or 'zid' query parameter for SSE stream")
+            self._handle_sse_events(zid)
+            return
+        stream_id = _validate_sse_id(stream_id_raw, 'stream_id')
+        sessions_param = (qs.get('sessions', [''])[0] or '').strip()
+        if sessions_param:
+            raw_zids = [part.strip() for part in sessions_param.split(',') if part.strip()]
+        else:
+            single_zid = (qs.get('session', [''])[0] or qs.get('zid', [''])[0] or '').strip()
+            raw_zids = [single_zid] if single_zid else []
+        if not raw_zids:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'session', 'zid', or 'sessions' query parameter for SSE stream")
+        zids = _parse_sse_session_list(raw_zids)
+        self._handle_multiplexed_sse_events(stream_id, zids)
+        return
+
+    def _route_events_subscriptions(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        if 'stream_id' not in body:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'stream_id' in payload")
+        stream_id = _validate_sse_id(body.get('stream_id'), 'stream_id')
+        if 'sessions' not in body:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'sessions' in payload")
+        sessions = _parse_sse_session_list(body.get('sessions'))
+        updated = self._event_dispatcher().update_stream_sessions(stream_id, sessions)
+        if not updated:
+            raise StructuredError(ErrorCode.NOT_FOUND, f"Unknown SSE stream_id: {stream_id}")
+        self._send_json(200, {"ok": True, "stream_id": stream_id, "sessions": sessions})
+        return
+
+    def _route_session_create(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._require_credential_admission(method, body_data=body, allow_browser_nav=False)
+
+        text = body.get('text', '')
+        language = body.get('language', '')
+        if not text:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'text' in payload")
+        if not language:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'language' in payload")
+
+        res = self.server.arbiter.create_session(
+            text=text,
+            language=language,
+            target_lang=body.get('target_lang'),
+            text_mode=body.get('text_mode', 'single'),
+            sections=body.get('sections'),
+            theme=body.get('theme'),
+            zid=body.get('zid'),
+            bypass_lang_check=body.get('bypass_lang_check', False)
+        )
+        self._send_json(200, res, credential_bearing=True)
+        return
+
+    def _route_internal_selection(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, 'Selection query requires POST')
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        if not isinstance(body, dict):
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Selection query requires an object')
+        session_zid = body.get('session_zid')
+        if not isinstance(session_zid, str) or len(session_zid) != 14 or not session_zid.isascii() or not session_zid.isdigit() or session_zid == '0' * 14:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Selection query requires a session')
+        membership = {}
+        if not body.get('close'):
+            adapter = getattr(self.server.arbiter, 'storage_adapter', None) or get_storage_adapter(
+                operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
+            membership = adapter.get_shared_selection(session_zid)
+        events = []
+        client_id = body.get('client_id')
+        if client_id:
+            events = EventDispatcher.get_instance().poll_events(
+                session_zid, str(client_id), accept=body.get('accept_updates', True), close=body.get('close', False))
+        result = {'ok': True, 'shared_selection': membership, 'events': events}
+        if body.get('recover') and not body.get('close'):
+            result['snapshot'] = committed_recovery_snapshot(self.server.arbiter, session_zid)
+        self._send_json(200, result)
+        return
+
+    def _route_internal_stage(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, 'Stage ingress requires POST')
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        session_zid = body.get('session_zid')
+        event = body.get('event')
+        if not session_zid or not isinstance(event, dict):
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Stage ingress requires a session and event')
+        if event.get('session_zid', session_zid) != session_zid:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Stage session identity mismatch')
+        self.server.arbiter.emit_event(session_zid, event)
+        self._send_json(200, {'ok': True})
+        return
+
+    def _route_session_save(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+
+        session_zid = body.get('session_zid')
+        deltas = body.get('deltas', [])
+        if not session_zid:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+        if not isinstance(deltas, list) or any(not isinstance(item, dict) for item in deltas):
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'deltas' must be a list of delta objects")
+
+        params = dict(
+            session_zid=session_zid,
+            deltas=deltas,
+            fingerprint=body.get('fingerprint'),
+            language=body.get('language'),
+            zid=body.get('zid')
+        )
+        try:
+            if 'save_request_id' in body or path == '/session/save-receipt':
+                receipt = SaveReceipt.from_snapshot(body.get('save_request_id'), session_zid, deltas,
+                                                    params['fingerprint'], params['language'])
+                if path == '/session/save-receipt':
+                    self._send_json(200, self.server.arbiter.resolve_save_receipt(receipt))
+                    return
+                params['receipt'] = receipt
+            res = self.server.arbiter.save_session(**params)
+        except SaveReceiptError as exc:
+            raise StructuredError(ErrorCode.ROW_STALE, str(exc)) from exc
+        self._send_json(200, res)
+        return
+
+    def _route_session_retext(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+
+        session_zid = body.get('session_zid')
+        if not session_zid:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+
+        params = dict(session_zid=session_zid, language=body.get('language'),
+                      text_mode=body.get('text_mode', 'single'), zid=body.get('zid'))
+        if 'retext_request_id' in body:
+            params['request_id'] = validated_retext_request_id(body['retext_request_id'])
+        res = self.server.arbiter.retext_session(**params)
+        self._send_json(200, res)
+        return
+
+    def _route_session_reword(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+
+        session_zid = body.get('session_zid')
+        selected_rows = body.get('row_ids') or body.get('selected_rows') or []
+        token_orders = body.get('token_orders')
+        target_coordinates = body.get('target_coordinates')
+        visual_indices = body.get('visual_indices')
+        if not session_zid:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+
+        request_zid = generate_unique_zid()
+        try:
+            res = self.server.arbiter.reword_session(
+                session_zid=session_zid,
+                selected_rows=selected_rows,
+                prompt=body.get('prompt'),
+                language=body.get('language'),
+                zid=request_zid,
+                token_orders=token_orders,
+                target_coordinates=target_coordinates,
+                visual_indices=visual_indices,
+                sentence_idx=body.get('sentence_idx'),
+            )
+        except StructuredError as error:
+            secrets = _reword_secrets(self.server.config)
+            message = provider_diagnostics.safe_message(error.message, 'Re-word request failed', secrets)
+            details = dict(error.details)
+            details['trace_id'] = provider_diagnostics.safe_trace(details.get('trace_id'), request_zid + ':reword', secrets)
+            raise StructuredError(error.error_code, message, details) from error
+        if res.get('outcome') == 'skipped':
+            res = dict(res, status='skipped')
+        self._send_json(200, res)
+        return
+
+    def _route_session_retry(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+
+        session_zid = body.get('session_zid') or body.get('zid')
+        if not session_zid:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+
+        row_ids = _parse_retry_row_ids(body.get('row_ids', body.get('selected_rows')))
+        token_orders = body.get('token_orders')
+
+        res = self.server.arbiter.retry_session_rows(
+            session_zid=session_zid,
+            row_ids=row_ids,
+            language=body.get('language'),
+            target_lang=body.get('target_lang'),
+            zid=body.get('zid'),
+            trace_id=body.get('trace_id'),
+            token_orders=token_orders,
+            target_coordinates=body.get('target_coordinates'),
+        )
+        self._send_json(200, res)
+        return
+
+    def _route_session_export(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        self._handle_export_request(method, path, require_selected_field=False)
+        return
+
+    def _route_progressive_enqueue(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+
+        from kardenwort_desk import progressive_storage_owner
+        if 'storage_owner' in body and body['storage_owner'] != progressive_storage_owner(operation_configuration(self.server.config), self.server.resolved_paths):
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Progressive storage owner differs from controller')
+
+        session_zid = body.get('session_zid') or body.get('zid')
+        if not session_zid:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+
+        res = self.server.arbiter.enqueue_progressive_translation(
+            session_zid=session_zid,
+            language=body.get('language') or 'de',
+            target_lang=body.get('target_lang') or 'ru',
+            text_mode=body.get('text_mode', 'single'),
+            prompt_name=body.get('prompt', ''),
+            skip_intellifiller=body.get('skip_intellifiller', False),
+            zid=body.get('zid'),
+            trace_id=body.get('trace_id'),
+        )
+        self._send_json(200, res)
+        return
+
+    def _route_queue_status(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'GET':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        is_authed = True
+        try:
+            self._authenticate_token(query_params=qs, require_configured=True)
+        except StructuredError:
+            is_authed = False
+        res = self.server.arbiter.get_queue_status()
+        if not is_authed and isinstance(res, dict):
+            res = {k: v for k, v in res.items() if k != 'active_progressive_sessions'}
+        self._send_json(200, res)
+        return
+
+    def _route_worker_status(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        worker_status_match = match
+        if method != 'GET':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        self._authenticate_token(query_params=qs, require_configured=True)
+        target_zid = worker_status_match.group(1)
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
+        status_dict = db.get_worker_status(target_zid)
+        self._send_json(200, status_dict)
+        return
+
+    def _route_session_status(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'GET':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        self._authenticate_token(require_configured=True)
+        zid = qs.get('zid', [''])[0]
+        if not zid:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'zid' query parameter")
+        if qs.get('committed') == ['1']:
+            self._send_json(200, committed_recovery_snapshot(self.server.arbiter, zid))
             return
 
-        if path == '/session/status':
-            if method != 'GET':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            self._authenticate_token(require_configured=True)
-            zid = qs.get('zid', [''])[0]
-            if not zid:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'zid' query parameter")
-            if qs.get('committed') == ['1']:
-                self._send_json(200, committed_recovery_snapshot(self.server.arbiter, zid))
-                return
+        mapping_path = None
+        if self.server.resolved_paths and "anki_mapping_file" in self.server.resolved_paths:
+            mapping_path = Path(self.server.resolved_paths["anki_mapping_file"])
+        elif operation_configuration(self.server.config) and hasattr(operation_configuration(self.server.config), "get"):
+            raw_mp = operation_configuration(self.server.config).get(SEC_SETTINGS, "anki_mapping_file", fallback="./anki-mapping.ini")
+            mapping_path = Path(raw_mp)
+        mapping = load_anki_mapping(mapping_path) if mapping_path and mapping_path.exists() else None
 
-            mapping_path = None
-            if self.server.resolved_paths and "anki_mapping_file" in self.server.resolved_paths:
-                mapping_path = Path(self.server.resolved_paths["anki_mapping_file"])
-            elif operation_configuration(self.server.config) and hasattr(operation_configuration(self.server.config), "get"):
-                raw_mp = operation_configuration(self.server.config).get(SEC_SETTINGS, "anki_mapping_file", fallback="./anki-mapping.ini")
-                mapping_path = Path(raw_mp)
-            mapping = load_anki_mapping(mapping_path) if mapping_path and mapping_path.exists() else None
-
-            safe_sess = None
-            if hasattr(self.server, 'arbiter') and self.server.arbiter:
-                with self.server.arbiter._lock:
-                    sess = self.server.arbiter.sessions.get(zid)
-                    if sess is not None:
-                        safe_sess = {k: v for k, v in sess.items() if k != "lock"}
-                        if isinstance(safe_sess.get("headers"), list):
-                            safe_sess["headers"] = list(safe_sess["headers"])
-                        if isinstance(safe_sess.get("data_rows"), list):
-                            safe_sess["data_rows"] = [list(r) for r in safe_sess["data_rows"]]
-                        if isinstance(safe_sess.get("row_provenances"), dict):
-                            safe_sess["row_provenances"] = dict(safe_sess["row_provenances"])
-                        if isinstance(safe_sess.get("sentences"), list):
-                            safe_sess["sentences"] = [dict(s) if isinstance(s, dict) else s for s in safe_sess["sentences"]]
-            if safe_sess is not None:
-                headers = safe_sess.get("headers", [])
-                data_rows = safe_sess.get("data_rows", [])
-                sess_lang = safe_sess.get("language") or safe_sess.get("lang") or "de"
-                role_fields = get_role_fields(mapping, headers) if mapping else {}
-                sess_row_provs = safe_sess.get("row_provenances")
-                if sess_row_provs is None:
-                    sess_row_provs = {}
-                storage_adapter = getattr(self.server.arbiter, 'storage_adapter', None) or get_storage_adapter(
-                    operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
-                safe_sess["rows"] = format_storage_update_rows(storage_adapter, zid, data_rows, headers,
-                    role_fields, sess_row_provs)
-                safe_sess["row_provenances"] = sess_row_provs
-                safe_sess["rowProvenances"] = sess_row_provs
-                # Cold-cache status fallback: read missing SQLite sentence fields from one read-only snapshot.
-                warm_db_sents = None
-                need_warm_sents = (
-                    (not safe_sess.get("text_provenance") and not safe_sess.get("textProvenance"))
-                    or (("translatedText" not in safe_sess or not safe_sess["translatedText"]) and not safe_sess.get("sentence_translation"))
-                    or ("sentences" not in safe_sess or not safe_sess["sentences"])
-                )
-                if need_warm_sents and getattr(storage_adapter, 'backend_name', '') == 'sqlite' and hasattr(storage_adapter, 'db'):
-                    try:
-                        with storage_adapter.db.get_connection(read_only=True) as ro_conn:
-                            bundle = storage_adapter.db.get_session_bundle(zid, connection=ro_conn)
-                            if isinstance(bundle, dict) and isinstance(bundle.get("sentences"), list):
-                                warm_db_sents = bundle["sentences"]
-                            elif hasattr(storage_adapter.db, "get_sentences_by_session"):
-                                sents = storage_adapter.db.get_sentences_by_session(zid)
-                                warm_db_sents = sents if isinstance(sents, list) else []
-                            else:
-                                warm_db_sents = []
-                    except Exception:
-                        warm_db_sents = None
-                if not safe_sess.get("text_provenance") and not safe_sess.get("textProvenance") and warm_db_sents:
-                    eff_prov = next((s.get("text_provenance") for s in warm_db_sents if s.get("text_provenance")), None)
-                    if eff_prov:
-                        safe_sess["text_provenance"] = eff_prov
-                        safe_sess["textProvenance"] = eff_prov
-
-                if safe_sess.get("text_provenance"):
-                    safe_sess["textProvenance"] = safe_sess["text_provenance"]
-                elif safe_sess.get("textProvenance"):
-                    safe_sess["text_provenance"] = safe_sess["textProvenance"]
-                else:
-                    safe_sess["text_provenance"] = None
-                    safe_sess["textProvenance"] = None
-                if "translatedText" not in safe_sess or not safe_sess["translatedText"]:
-                    st = safe_sess.get("sentence_translation")
-                    if st:
-                        safe_sess["translatedText"] = format_translated_html(
-                            st,
-                            text_mode=safe_sess.get("text_mode", "single"),
-                            text=safe_sess.get("text", ""),
-                            config=operation_configuration(self.server.config),
-                        )
-                    else:
-                        if warm_db_sents:
-                            s_srcs, s_dests = pair_sentence_records(warm_db_sents)
-                            if s_dests:
-                                st_mode = "multi" if len(s_dests) >= 2 else safe_sess.get("text_mode", "single")
-                                st_text = "\n".join(s_srcs) if len(s_srcs) >= 2 else (safe_sess.get("text", "") or " ".join(s_srcs))
-                                safe_sess["translatedText"] = format_translated_html(
-                                    s_dests,
-                                    text_mode=st_mode,
-                                    text=st_text,
-                                    config=operation_configuration(self.server.config),
-                                )
-                        if not safe_sess.get("translatedText"):
-                            safe_sess["translatedText"] = ""
-
-                is_busy = False
-                if hasattr(self.server, 'arbiter') and self.server.arbiter:
-                    eq = getattr(self.server.arbiter, 'enrichment_queue', None)
-                    if eq and hasattr(eq, '_active_progressive_sessions'):
-                        with eq._lock:
-                            if zid in eq._active_progressive_sessions:
-                                is_busy = True
-                safe_sess["ok"] = True
-                safe_sess["zid"] = zid
-                safe_sess["session_zid"] = zid
-                safe_sess["is_finished"] = not is_busy
-                safe_sess["stage"] = "translating" if is_busy else "finished"
-
-                stored_provs = get_session_active_providers(zid, config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths) if 'get_session_active_providers' in globals() else {}
-                active_text_p = safe_sess.get("active_text_provider") or stored_provs.get("active_text_provider")
-                active_lemma_p = safe_sess.get("active_lemma_provider") or stored_provs.get("active_lemma_provider")
-                active_p = safe_sess.get("active_provider") or stored_provs.get("active_provider")
-
-                if not active_text_p:
-                    tp = safe_sess.get("text_provenance") or safe_sess.get("textProvenance")
-                    if tp and str(tp).startswith("live:"):
-                        active_text_p = str(tp)[5:].strip().lower()
-                if not active_lemma_p:
-                    for rp in sess_row_provs.values():
-                        if rp and str(rp).startswith("live:"):
-                            active_lemma_p = str(rp)[5:].strip().lower()
-                            break
-                if not active_p:
-                    active_p = active_lemma_p or active_text_p
-
-                safe_sess["active_text_provider"] = active_text_p
-                safe_sess["active_lemma_provider"] = active_lemma_p
-                safe_sess["active_provider"] = active_p
-                safe_sess["status"] = {
-                    "is_finished": not is_busy,
-                    "stage": "translating" if is_busy else "finished",
-                    "active_provider": active_p,
-                    "active_text_provider": active_text_p,
-                    "active_lemma_provider": active_lemma_p,
-                }
-
-                if "sentences" not in safe_sess or not safe_sess["sentences"]:
-                    s_list = []
-                    if warm_db_sents:
-                        for s in sorted(warm_db_sents, key=lambda x: x.get("sentence_index", 1)):
-                            s_list.append({
-                                "sentence_index": s.get("sentence_index", 1),
-                                "sentence_source": str(s.get("sentence_source") or "").strip(),
-                                "sentence_destination": str(s.get("sentence_destination") or "").strip(),
-                            })
-                    if not s_list:
-                        st = safe_sess.get("sentence_translation")
-                        if isinstance(st, dict):
-                            for s_idx_raw, trans_val in sorted(st.items(), key=lambda x: int(x[0]) if (isinstance(x[0], int) or str(x[0]).isdigit()) else 1):
-                                s_idx = (int(s_idx_raw) + 1) if (isinstance(s_idx_raw, int) or str(s_idx_raw).isdigit()) else 1
-                                s_list.append({
-                                    "sentence_index": s_idx,
-                                    "sentence_source": "",
-                                    "sentence_destination": str(trans_val).strip() if trans_val else "",
-                                })
-                    safe_sess["sentences"] = s_list
-
-                safe_sess['unresolved_work'] = read_unresolved_work(self.server.arbiter, zid)
-                self._send_json(200, safe_sess)
-                return
-
-            # Fallback: check persistent storage (SQLite single read-only snapshot or TSV)
-            results_dir = resolve_results_dir(self.server.resolved_paths, operation_configuration(self.server.config))
-            storage_adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
-            is_sqlite = (getattr(storage_adapter, 'backend_name', '') == 'sqlite')
-
-            tsv_path = find_working_tsv(results_dir, zid) if results_dir and not is_sqlite else None
-            session_found = False
-            is_busy = False
-            restored = None
-
-            if is_sqlite and hasattr(storage_adapter, 'db'):
+        safe_sess = None
+        if hasattr(self.server, 'arbiter') and self.server.arbiter:
+            with self.server.arbiter._lock:
+                sess = self.server.arbiter.sessions.get(zid)
+                if sess is not None:
+                    safe_sess = {k: v for k, v in sess.items() if k != "lock"}
+                    if isinstance(safe_sess.get("headers"), list):
+                        safe_sess["headers"] = list(safe_sess["headers"])
+                    if isinstance(safe_sess.get("data_rows"), list):
+                        safe_sess["data_rows"] = [list(r) for r in safe_sess["data_rows"]]
+                    if isinstance(safe_sess.get("row_provenances"), dict):
+                        safe_sess["row_provenances"] = dict(safe_sess["row_provenances"])
+                    if isinstance(safe_sess.get("sentences"), list):
+                        safe_sess["sentences"] = [dict(s) if isinstance(s, dict) else s for s in safe_sess["sentences"]]
+        if safe_sess is not None:
+            headers = safe_sess.get("headers", [])
+            data_rows = safe_sess.get("data_rows", [])
+            sess_lang = safe_sess.get("language") or safe_sess.get("lang") or "de"
+            role_fields = get_role_fields(mapping, headers) if mapping else {}
+            sess_row_provs = safe_sess.get("row_provenances")
+            if sess_row_provs is None:
+                sess_row_provs = {}
+            storage_adapter = getattr(self.server.arbiter, 'storage_adapter', None) or get_storage_adapter(
+                operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
+            safe_sess["rows"] = format_storage_update_rows(storage_adapter, zid, data_rows, headers,
+                role_fields, sess_row_provs)
+            safe_sess["row_provenances"] = sess_row_provs
+            safe_sess["rowProvenances"] = sess_row_provs
+            # Cold-cache status fallback: read missing SQLite sentence fields from one read-only snapshot.
+            warm_db_sents = None
+            need_warm_sents = (
+                (not safe_sess.get("text_provenance") and not safe_sess.get("textProvenance"))
+                or (("translatedText" not in safe_sess or not safe_sess["translatedText"]) and not safe_sess.get("sentence_translation"))
+                or ("sentences" not in safe_sess or not safe_sess["sentences"])
+            )
+            if need_warm_sents and getattr(storage_adapter, 'backend_name', '') == 'sqlite' and hasattr(storage_adapter, 'db'):
                 try:
                     with storage_adapter.db.get_connection(read_only=True) as ro_conn:
-                        restored = storage_adapter.restore_session(zid, results_dir=results_dir, connection=ro_conn)
-                    if restored:
-                        session_found = True
-                except (sqlite3.Error, QueryExecutionError) as db_err:
-                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
+                        bundle = storage_adapter.db.get_session_bundle(zid, connection=ro_conn)
+                        if isinstance(bundle, dict) and isinstance(bundle.get("sentences"), list):
+                            warm_db_sents = bundle["sentences"]
+                        elif hasattr(storage_adapter.db, "get_sentences_by_session"):
+                            sents = storage_adapter.db.get_sentences_by_session(zid)
+                            warm_db_sents = sents if isinstance(sents, list) else []
+                        else:
+                            warm_db_sents = []
                 except Exception:
-                    session_found = False
-            elif tsv_path and tsv_path.exists():
-                session_found = True
-                is_busy = check_coordination_busy(tsv_path)
-                try:
-                    restored = storage_adapter.restore_session(zid, results_dir=results_dir)
-                except Exception:
-                    try:
-                        comments, headers, data_rows = storage_adapter.load_tsv_rows(tsv_path)
-                        restored = {
-                            "session_zid": zid,
-                            "headers": headers,
-                            "data_rows": data_rows,
-                            "tsv_path": tsv_path,
-                        }
-                    except Exception:
-                        pass
+                    warm_db_sents = None
+            if not safe_sess.get("text_provenance") and not safe_sess.get("textProvenance") and warm_db_sents:
+                eff_prov = next((s.get("text_provenance") for s in warm_db_sents if s.get("text_provenance")), None)
+                if eff_prov:
+                    safe_sess["text_provenance"] = eff_prov
+                    safe_sess["textProvenance"] = eff_prov
+
+            if safe_sess.get("text_provenance"):
+                safe_sess["textProvenance"] = safe_sess["text_provenance"]
+            elif safe_sess.get("textProvenance"):
+                safe_sess["text_provenance"] = safe_sess["textProvenance"]
             else:
-                try:
-                    restored = storage_adapter.restore_session(zid, results_dir=results_dir)
-                    if restored:
-                        session_found = True
-                        if not is_sqlite and results_dir and results_dir.exists():
-                            possible_locks = list(results_dir.glob(f"{zid}*.lock"))
-                            for lk in possible_locks:
-                                if check_coordination_busy(lk):
-                                    is_busy = True
-                                    break
-                except (sqlite3.Error, QueryExecutionError) as db_err:
-                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
-                except Exception:
-                    session_found = False
+                safe_sess["text_provenance"] = None
+                safe_sess["textProvenance"] = None
+            if "translatedText" not in safe_sess or not safe_sess["translatedText"]:
+                st = safe_sess.get("sentence_translation")
+                if st:
+                    safe_sess["translatedText"] = format_translated_html(
+                        st,
+                        text_mode=safe_sess.get("text_mode", "single"),
+                        text=safe_sess.get("text", ""),
+                        config=operation_configuration(self.server.config),
+                    )
+                else:
+                    if warm_db_sents:
+                        s_srcs, s_dests = pair_sentence_records(warm_db_sents)
+                        if s_dests:
+                            st_mode = "multi" if len(s_dests) >= 2 else safe_sess.get("text_mode", "single")
+                            st_text = "\n".join(s_srcs) if len(s_srcs) >= 2 else (safe_sess.get("text", "") or " ".join(s_srcs))
+                            safe_sess["translatedText"] = format_translated_html(
+                                s_dests,
+                                text_mode=st_mode,
+                                text=st_text,
+                                config=operation_configuration(self.server.config),
+                            )
+                    if not safe_sess.get("translatedText"):
+                        safe_sess["translatedText"] = ""
 
-            if not session_found:
-                raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{zid}' not active in arbiter memory or persistent storage")
-
-            # Extract headers, data_rows, and translatedText from the single restored snapshot
-            headers = []
-            data_rows = []
-            sentence_translation = ""
-            source_text = ""
-            text_mode = "single"
-            sess_lang = "de"
-
-            if restored:
-                headers, data_rows = reword.restored_manifest_rows(restored)
-                source_text = restored.get("source_text", "")
-                sentence_translation = restored.get("sentence_translation", "")
-                sess_lang = restored.get("source_language") or restored.get("language") or restored.get("lang") or "de"
-                if restored.get("session") and isinstance(restored["session"], dict):
-                    text_mode = restored["session"].get("text_mode", "single")
-                    if not sess_lang:
-                        sess_lang = restored["session"].get("source_language") or restored["session"].get("language") or "de"
-
-            # If sentence_translation not found directly, try extracting from TSV columns or snapshot sentences
-            role_fields = get_role_fields(mapping, headers) if mapping else {}
-            is_single_para = (text_mode == 'single' and '\n' not in (source_text or '').strip() and '\r' not in (source_text or '').strip())
-            joiner = " " if is_single_para else "\n"
-            if is_single_para and sentence_translation:
-                sentence_translation = " ".join([p.strip() for p in re.split(r'[\r\n]+', sentence_translation) if p.strip()])
-            if not sentence_translation and data_rows and headers:
-                col_sent_dest = headers.index(role_fields['sentence_destination']) if 'sentence_destination' in role_fields and role_fields['sentence_destination'] in headers else -1
-                col_sent_idx = headers.index(role_fields['sentence_index']) if 'sentence_index' in role_fields and role_fields['sentence_index'] in headers else (headers.index('SentenceSourceIndex') if 'SentenceSourceIndex' in headers else -1)
-                if col_sent_dest != -1:
-                    seen_idx = set()
-                    sent_trans_list = []
-                    for r in data_rows:
-                        if len(r) > col_sent_dest and r[col_sent_dest].strip():
-                            idx = r[col_sent_idx] if col_sent_idx != -1 and len(r) > col_sent_idx else len(sent_trans_list)
-                            if idx not in seen_idx:
-                                seen_idx.add(idx)
-                                sent_trans_list.append(r[col_sent_dest].strip())
-                    if sent_trans_list:
-                        sentence_translation = joiner.join(sent_trans_list)
-
-            sentences_list = []
-            snapshot_sents = (restored or {}).get("sentences") or []
-            if is_sqlite and snapshot_sents:
-                for s in sorted(snapshot_sents, key=lambda x: x.get("sentence_index", 1)):
-                    s_dest = s.get("sentence_destination")
-                    s_src = s.get("sentence_source")
-                    entry = {
-                        "sentence_index": s.get("sentence_index", 1),
-                        "sentence_source": str(s_src).strip() if s_src else "",
-                        "sentence_destination": str(s_dest).strip() if s_dest else "",
-                    }
-                    if s.get("text_provenance"):
-                        entry["text_provenance"] = s.get("text_provenance")
-                    sentences_list.append(entry)
-                if not sentence_translation:
-                    clean_translations = [s["sentence_destination"] for s in sentences_list if s["sentence_destination"]]
-                    if clean_translations:
-                        sentence_translation = joiner.join(clean_translations)
-
-            if is_sqlite:
-                sess_row = (restored or {}).get("session") or {}
-                worker_state = sess_row.get("worker_status") if isinstance(sess_row, dict) else None
-                is_busy = worker_state in ('queued', 'running')
-
-            # Semantic completion check: if untranslated lemmas remain and session is recent or locked.
-            # Use 1800s (30 min) recency window - Argos can take many minutes for large texts.
-            is_recent = False
-            try:
-                if len(zid) >= 14 and zid[:14].isdigit():
-                    yr, mo, dy = int(zid[0:4]), int(zid[4:6]), int(zid[6:8])
-                    hr, mn, sc = int(zid[8:10]), int(zid[10:12]), int(zid[12:14])
-                    dt = datetime(yr, mo, dy, hr, mn, min(sc, 59)) + timedelta(seconds=max(0, sc - 59))
-                    now = datetime.now()
-                    age_sec = (now - dt).total_seconds()
-                    if abs(age_sec) <= 1800:
-                        is_recent = True
-            except Exception:
-                pass
-            # If the progressive worker is still actively registered, the session is busy
-            # regardless of age. This prevents premature Retry badges during slow Argos runs.
-            if not is_busy and hasattr(self.server, 'arbiter') and self.server.arbiter:
+            is_busy = False
+            if hasattr(self.server, 'arbiter') and self.server.arbiter:
                 eq = getattr(self.server.arbiter, 'enrichment_queue', None)
                 if eq and hasattr(eq, '_active_progressive_sessions'):
                     with eq._lock:
                         if zid in eq._active_progressive_sessions:
                             is_busy = True
-
-            has_untranslated_lemmas = False
-            if data_rows and headers:
-                col_lemma = headers.index(role_fields['lemma']) if 'lemma' in role_fields and role_fields['lemma'] in headers else (headers.index('WordSource') if 'WordSource' in headers else -1)
-                col_word_dest = headers.index(role_fields['word_translation']) if 'word_translation' in role_fields and role_fields['word_translation'] in headers else (headers.index('WordDestination') if 'WordDestination' in headers else -1)
-                if col_lemma != -1 and col_word_dest != -1:
-                    for r in data_rows:
-                        if len(r) > col_lemma and r[col_lemma].strip():
-                            dest_val = r[col_word_dest].strip() if len(r) > col_word_dest else ""
-                            if is_unfinished_translation(dest_val):
-                                has_untranslated_lemmas = True
-                                break
-
-            session_is_busy = is_busy or (has_untranslated_lemmas and is_recent)
-
-            fallback_row_provs = {}
-            if is_sqlite:
-                for w in (restored or {}).get("words") or []:
-                    w_prov = w.get("word_provenance")
-                    if w_prov:
-                        t_ord = str(w.get("token_order", ""))
-                        if t_ord:
-                            fallback_row_provs[t_ord] = w_prov
-                            if t_ord.isdigit():
-                                fallback_row_provs[int(t_ord)] = w_prov
-
-            if is_sqlite:
-                snapshot_meta = restored_occurrence_metadata(restored or {}) if ('TokenOrder' in headers and role_fields.get('sentence_index', 'SentenceSourceIndex') in headers) else {}
-                rows_dict = format_update_rows_dict(data_rows, headers, role_fields, row_provenances=fallback_row_provs, **snapshot_meta)
-            else:
-                rows_dict = format_storage_update_rows(storage_adapter, zid, data_rows, headers, role_fields, fallback_row_provs)
-
-            if len(sentences_list) >= 2:
-                s_srcs, s_dests = pair_sentence_records(sentences_list)
-                eff_status_mode = "multi" if len(s_dests) >= 2 else text_mode
-                eff_status_text = "\n".join(s_srcs) if len(s_srcs) >= 2 else (source_text or " ".join(s_srcs))
-                translated_html = format_translated_html(
-                    s_dests,
-                    text_mode=eff_status_mode,
-                    text=eff_status_text,
-                    config=operation_configuration(self.server.config)
-                ) if s_dests else ""
-            else:
-                translated_html = format_translated_html(
-                    sentence_translation,
-                    text_mode=text_mode,
-                    text=source_text,
-                    config=operation_configuration(self.server.config)
-                ) if sentence_translation else ""
-
-            eff_text_prov = None
-            if is_sqlite and snapshot_sents:
-                eff_text_prov = next((s.get("text_provenance") for s in snapshot_sents if s.get("text_provenance")), None)
+            safe_sess["ok"] = True
+            safe_sess["zid"] = zid
+            safe_sess["session_zid"] = zid
+            safe_sess["is_finished"] = not is_busy
+            safe_sess["stage"] = "translating" if is_busy else "finished"
 
             stored_provs = get_session_active_providers(zid, config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths) if 'get_session_active_providers' in globals() else {}
-            active_text_p = stored_provs.get("active_text_provider")
-            active_lemma_p = stored_provs.get("active_lemma_provider")
-            active_p = stored_provs.get("active_provider")
+            active_text_p = safe_sess.get("active_text_provider") or stored_provs.get("active_text_provider")
+            active_lemma_p = safe_sess.get("active_lemma_provider") or stored_provs.get("active_lemma_provider")
+            active_p = safe_sess.get("active_provider") or stored_provs.get("active_provider")
 
-            if not active_text_p and eff_text_prov and str(eff_text_prov).startswith("live:"):
-                active_text_p = str(eff_text_prov)[5:].strip().lower()
+            if not active_text_p:
+                tp = safe_sess.get("text_provenance") or safe_sess.get("textProvenance")
+                if tp and str(tp).startswith("live:"):
+                    active_text_p = str(tp)[5:].strip().lower()
             if not active_lemma_p:
-                for rp in fallback_row_provs.values():
+                for rp in sess_row_provs.values():
                     if rp and str(rp).startswith("live:"):
                         active_lemma_p = str(rp)[5:].strip().lower()
                         break
             if not active_p:
                 active_p = active_lemma_p or active_text_p
 
-            self._send_json(200, {
-                "ok": True,
-                "zid": zid,
-                "session_zid": zid,
+            safe_sess["active_text_provider"] = active_text_p
+            safe_sess["active_lemma_provider"] = active_lemma_p
+            safe_sess["active_provider"] = active_p
+            safe_sess["status"] = {
+                "is_finished": not is_busy,
+                "stage": "translating" if is_busy else "finished",
+                "active_provider": active_p,
+                "active_text_provider": active_text_p,
+                "active_lemma_provider": active_lemma_p,
+            }
+
+            if "sentences" not in safe_sess or not safe_sess["sentences"]:
+                s_list = []
+                if warm_db_sents:
+                    for s in sorted(warm_db_sents, key=lambda x: x.get("sentence_index", 1)):
+                        s_list.append({
+                            "sentence_index": s.get("sentence_index", 1),
+                            "sentence_source": str(s.get("sentence_source") or "").strip(),
+                            "sentence_destination": str(s.get("sentence_destination") or "").strip(),
+                        })
+                if not s_list:
+                    st = safe_sess.get("sentence_translation")
+                    if isinstance(st, dict):
+                        for s_idx_raw, trans_val in sorted(st.items(), key=lambda x: int(x[0]) if (isinstance(x[0], int) or str(x[0]).isdigit()) else 1):
+                            s_idx = (int(s_idx_raw) + 1) if (isinstance(s_idx_raw, int) or str(s_idx_raw).isdigit()) else 1
+                            s_list.append({
+                                "sentence_index": s_idx,
+                                "sentence_source": "",
+                                "sentence_destination": str(trans_val).strip() if trans_val else "",
+                            })
+                safe_sess["sentences"] = s_list
+
+            safe_sess['unresolved_work'] = read_unresolved_work(self.server.arbiter, zid)
+            self._send_json(200, safe_sess)
+            return
+
+        # Fallback: check persistent storage (SQLite single read-only snapshot or TSV)
+        results_dir = resolve_results_dir(self.server.resolved_paths, operation_configuration(self.server.config))
+        storage_adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
+        is_sqlite = (getattr(storage_adapter, 'backend_name', '') == 'sqlite')
+
+        tsv_path = find_working_tsv(results_dir, zid) if results_dir and not is_sqlite else None
+        session_found = False
+        is_busy = False
+        restored = None
+
+        if is_sqlite and hasattr(storage_adapter, 'db'):
+            try:
+                with storage_adapter.db.get_connection(read_only=True) as ro_conn:
+                    restored = storage_adapter.restore_session(zid, results_dir=results_dir, connection=ro_conn)
+                if restored:
+                    session_found = True
+            except (sqlite3.Error, QueryExecutionError) as db_err:
+                raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
+            except Exception:
+                session_found = False
+        elif tsv_path and tsv_path.exists():
+            session_found = True
+            is_busy = check_coordination_busy(tsv_path)
+            try:
+                restored = storage_adapter.restore_session(zid, results_dir=results_dir)
+            except Exception:
+                try:
+                    comments, headers, data_rows = storage_adapter.load_tsv_rows(tsv_path)
+                    restored = {
+                        "session_zid": zid,
+                        "headers": headers,
+                        "data_rows": data_rows,
+                        "tsv_path": tsv_path,
+                    }
+                except Exception:
+                    pass
+        else:
+            try:
+                restored = storage_adapter.restore_session(zid, results_dir=results_dir)
+                if restored:
+                    session_found = True
+                    if not is_sqlite and results_dir and results_dir.exists():
+                        possible_locks = list(results_dir.glob(f"{zid}*.lock"))
+                        for lk in possible_locks:
+                            if check_coordination_busy(lk):
+                                is_busy = True
+                                break
+            except (sqlite3.Error, QueryExecutionError) as db_err:
+                raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
+            except Exception:
+                session_found = False
+
+        if not session_found:
+            raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{zid}' not active in arbiter memory or persistent storage")
+
+        # Extract headers, data_rows, and translatedText from the single restored snapshot
+        headers = []
+        data_rows = []
+        sentence_translation = ""
+        source_text = ""
+        text_mode = "single"
+        sess_lang = "de"
+
+        if restored:
+            headers, data_rows = reword.restored_manifest_rows(restored)
+            source_text = restored.get("source_text", "")
+            sentence_translation = restored.get("sentence_translation", "")
+            sess_lang = restored.get("source_language") or restored.get("language") or restored.get("lang") or "de"
+            if restored.get("session") and isinstance(restored["session"], dict):
+                text_mode = restored["session"].get("text_mode", "single")
+                if not sess_lang:
+                    sess_lang = restored["session"].get("source_language") or restored["session"].get("language") or "de"
+
+        # If sentence_translation not found directly, try extracting from TSV columns or snapshot sentences
+        role_fields = get_role_fields(mapping, headers) if mapping else {}
+        is_single_para = (text_mode == 'single' and '\n' not in (source_text or '').strip() and '\r' not in (source_text or '').strip())
+        joiner = " " if is_single_para else "\n"
+        if is_single_para and sentence_translation:
+            sentence_translation = " ".join([p.strip() for p in re.split(r'[\r\n]+', sentence_translation) if p.strip()])
+        if not sentence_translation and data_rows and headers:
+            col_sent_dest = headers.index(role_fields['sentence_destination']) if 'sentence_destination' in role_fields and role_fields['sentence_destination'] in headers else -1
+            col_sent_idx = headers.index(role_fields['sentence_index']) if 'sentence_index' in role_fields and role_fields['sentence_index'] in headers else (headers.index('SentenceSourceIndex') if 'SentenceSourceIndex' in headers else -1)
+            if col_sent_dest != -1:
+                seen_idx = set()
+                sent_trans_list = []
+                for r in data_rows:
+                    if len(r) > col_sent_dest and r[col_sent_dest].strip():
+                        idx = r[col_sent_idx] if col_sent_idx != -1 and len(r) > col_sent_idx else len(sent_trans_list)
+                        if idx not in seen_idx:
+                            seen_idx.add(idx)
+                            sent_trans_list.append(r[col_sent_dest].strip())
+                if sent_trans_list:
+                    sentence_translation = joiner.join(sent_trans_list)
+
+        sentences_list = []
+        snapshot_sents = (restored or {}).get("sentences") or []
+        if is_sqlite and snapshot_sents:
+            for s in sorted(snapshot_sents, key=lambda x: x.get("sentence_index", 1)):
+                s_dest = s.get("sentence_destination")
+                s_src = s.get("sentence_source")
+                entry = {
+                    "sentence_index": s.get("sentence_index", 1),
+                    "sentence_source": str(s_src).strip() if s_src else "",
+                    "sentence_destination": str(s_dest).strip() if s_dest else "",
+                }
+                if s.get("text_provenance"):
+                    entry["text_provenance"] = s.get("text_provenance")
+                sentences_list.append(entry)
+            if not sentence_translation:
+                clean_translations = [s["sentence_destination"] for s in sentences_list if s["sentence_destination"]]
+                if clean_translations:
+                    sentence_translation = joiner.join(clean_translations)
+
+        if is_sqlite:
+            sess_row = (restored or {}).get("session") or {}
+            worker_state = sess_row.get("worker_status") if isinstance(sess_row, dict) else None
+            is_busy = worker_state in ('queued', 'running')
+
+        # Semantic completion check: if untranslated lemmas remain and session is recent or locked.
+        # Use 1800s (30 min) recency window - Argos can take many minutes for large texts.
+        is_recent = False
+        try:
+            if len(zid) >= 14 and zid[:14].isdigit():
+                yr, mo, dy = int(zid[0:4]), int(zid[4:6]), int(zid[6:8])
+                hr, mn, sc = int(zid[8:10]), int(zid[10:12]), int(zid[12:14])
+                dt = datetime(yr, mo, dy, hr, mn, min(sc, 59)) + timedelta(seconds=max(0, sc - 59))
+                now = datetime.now()
+                age_sec = (now - dt).total_seconds()
+                if abs(age_sec) <= 1800:
+                    is_recent = True
+        except Exception:
+            pass
+        # If the progressive worker is still actively registered, the session is busy
+        # regardless of age. This prevents premature Retry badges during slow Argos runs.
+        if not is_busy and hasattr(self.server, 'arbiter') and self.server.arbiter:
+            eq = getattr(self.server.arbiter, 'enrichment_queue', None)
+            if eq and hasattr(eq, '_active_progressive_sessions'):
+                with eq._lock:
+                    if zid in eq._active_progressive_sessions:
+                        is_busy = True
+
+        has_untranslated_lemmas = False
+        if data_rows and headers:
+            col_lemma = headers.index(role_fields['lemma']) if 'lemma' in role_fields and role_fields['lemma'] in headers else (headers.index('WordSource') if 'WordSource' in headers else -1)
+            col_word_dest = headers.index(role_fields['word_translation']) if 'word_translation' in role_fields and role_fields['word_translation'] in headers else (headers.index('WordDestination') if 'WordDestination' in headers else -1)
+            if col_lemma != -1 and col_word_dest != -1:
+                for r in data_rows:
+                    if len(r) > col_lemma and r[col_lemma].strip():
+                        dest_val = r[col_word_dest].strip() if len(r) > col_word_dest else ""
+                        if is_unfinished_translation(dest_val):
+                            has_untranslated_lemmas = True
+                            break
+
+        session_is_busy = is_busy or (has_untranslated_lemmas and is_recent)
+
+        fallback_row_provs = {}
+        if is_sqlite:
+            for w in (restored or {}).get("words") or []:
+                w_prov = w.get("word_provenance")
+                if w_prov:
+                    t_ord = str(w.get("token_order", ""))
+                    if t_ord:
+                        fallback_row_provs[t_ord] = w_prov
+                        if t_ord.isdigit():
+                            fallback_row_provs[int(t_ord)] = w_prov
+
+        if is_sqlite:
+            snapshot_meta = restored_occurrence_metadata(restored or {}) if ('TokenOrder' in headers and role_fields.get('sentence_index', 'SentenceSourceIndex') in headers) else {}
+            rows_dict = format_update_rows_dict(data_rows, headers, role_fields, row_provenances=fallback_row_provs, **snapshot_meta)
+        else:
+            rows_dict = format_storage_update_rows(storage_adapter, zid, data_rows, headers, role_fields, fallback_row_provs)
+
+        if len(sentences_list) >= 2:
+            s_srcs, s_dests = pair_sentence_records(sentences_list)
+            eff_status_mode = "multi" if len(s_dests) >= 2 else text_mode
+            eff_status_text = "\n".join(s_srcs) if len(s_srcs) >= 2 else (source_text or " ".join(s_srcs))
+            translated_html = format_translated_html(
+                s_dests,
+                text_mode=eff_status_mode,
+                text=eff_status_text,
+                config=operation_configuration(self.server.config)
+            ) if s_dests else ""
+        else:
+            translated_html = format_translated_html(
+                sentence_translation,
+                text_mode=text_mode,
+                text=source_text,
+                config=operation_configuration(self.server.config)
+            ) if sentence_translation else ""
+
+        eff_text_prov = None
+        if is_sqlite and snapshot_sents:
+            eff_text_prov = next((s.get("text_provenance") for s in snapshot_sents if s.get("text_provenance")), None)
+
+        stored_provs = get_session_active_providers(zid, config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths) if 'get_session_active_providers' in globals() else {}
+        active_text_p = stored_provs.get("active_text_provider")
+        active_lemma_p = stored_provs.get("active_lemma_provider")
+        active_p = stored_provs.get("active_provider")
+
+        if not active_text_p and eff_text_prov and str(eff_text_prov).startswith("live:"):
+            active_text_p = str(eff_text_prov)[5:].strip().lower()
+        if not active_lemma_p:
+            for rp in fallback_row_provs.values():
+                if rp and str(rp).startswith("live:"):
+                    active_lemma_p = str(rp)[5:].strip().lower()
+                    break
+        if not active_p:
+            active_p = active_lemma_p or active_text_p
+
+        self._send_json(200, {
+            "ok": True,
+            "zid": zid,
+            "session_zid": zid,
+            "is_finished": not session_is_busy,
+            "stage": "translating" if session_is_busy else "finished",
+            "active_provider": active_p,
+            "active_text_provider": active_text_p,
+            "active_lemma_provider": active_lemma_p,
+            "status": {
                 "is_finished": not session_is_busy,
                 "stage": "translating" if session_is_busy else "finished",
                 "active_provider": active_p,
                 "active_text_provider": active_text_p,
                 "active_lemma_provider": active_lemma_p,
-                "status": {
-                    "is_finished": not session_is_busy,
-                    "stage": "translating" if session_is_busy else "finished",
-                    "active_provider": active_p,
-                    "active_text_provider": active_text_p,
-                    "active_lemma_provider": active_lemma_p,
-                },
-                "rows": rows_dict,
-                "row_provenances": fallback_row_provs,
-                "rowProvenances": fallback_row_provs,
-                "text_provenance": eff_text_prov,
-                "textProvenance": eff_text_prov,
-                "translatedText": translated_html,
-                "sentences": sentences_list,
-                "unresolved_work": read_unresolved_work(self.server.arbiter, zid, restored),
-            })
-            return
+            },
+            "rows": rows_dict,
+            "row_provenances": fallback_row_provs,
+            "rowProvenances": fallback_row_provs,
+            "text_provenance": eff_text_prov,
+            "textProvenance": eff_text_prov,
+            "translatedText": translated_html,
+            "sentences": sentences_list,
+            "unresolved_work": read_unresolved_work(self.server.arbiter, zid, restored),
+        })
+        return
 
-        # Render endpoint (HTTP Fast-Path for AutoHotkey & Client UI)
-        if path in ('/api/v1/render', '/render'):
-            if method not in ('GET', 'POST'):
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+    def _route_api_render(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        render_flow_fn = self._resolve_render_flow_fn()
+        if method not in ('GET', 'POST'):
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
 
-            body = self._read_json_body() if method == 'POST' else {}
-            server_api_key = self._require_credential_admission(
-                method, body_data=body, query_params=qs, allow_browser_nav=False
-            )
-            response_mode = _parse_render_response_mode(body, qs)
+        body = self._read_json_body() if method == 'POST' else {}
+        server_api_key = self._require_credential_admission(
+            method, body_data=body, query_params=qs, allow_browser_nav=False
+        )
+        response_mode = _parse_render_response_mode(body, qs)
 
-            session_zid = body.get('session_zid') or body.get('zid') or qs.get('session_zid', [None])[0] or qs.get('zid', [None])[0]
-            language = body.get('language') or body.get('lang') or qs.get('language', [None])[0] or qs.get('lang', [None])[0]
-            text = body.get('text') or qs.get('text', [None])[0]
-            text_mode = body.get('text_mode') or body.get('text-mode') or qs.get('text_mode', ['single'])[0]
-            theme = body.get('theme') or qs.get('theme', [operation_configuration(self.server.config).get('ui', 'theme', fallback='dark')])[0]
-            zoom = body.get('zoom') or qs.get('zoom', [operation_configuration(self.server.config).get('rendering', 'default_zoom', fallback='100')])[0]
-            seq_num = body.get('seq_num') if 'seq_num' in body else (body.get('seq-num') if 'seq-num' in body else qs.get('seq_num', [None])[0])
-            split_gap = body.get('split_gap_limit') if 'split_gap_limit' in body else (body.get('split-gap-limit') if 'split-gap-limit' in body else qs.get('split_gap_limit', [None])[0])
-            parsed_seq_num = _parse_strict_int(seq_num, 'seq_num', min_value=1, allow_str=True) if (seq_num is not None and str(seq_num).strip() != '') else None
-            parsed_split_gap = _parse_strict_int(split_gap, 'split_gap_limit', min_value=0, allow_str=True) if (split_gap is not None and str(split_gap).strip() != '') else None
-            tsv_path = body.get('tsv') or qs.get('tsv', [None])[0]
-            raw_bypass = body.get('bypass_lang_check')
-            if raw_bypass is None:
-                raw_bypass = body.get('bypass-lang-check')
-            if raw_bypass is None:
-                raw_bypass = body.get('force_language')
-            if raw_bypass is None:
-                raw_bypass = body.get('force-language')
+        session_zid = body.get('session_zid') or body.get('zid') or qs.get('session_zid', [None])[0] or qs.get('zid', [None])[0]
+        language = body.get('language') or body.get('lang') or qs.get('language', [None])[0] or qs.get('lang', [None])[0]
+        text = body.get('text') or qs.get('text', [None])[0]
+        text_mode = body.get('text_mode') or body.get('text-mode') or qs.get('text_mode', ['single'])[0]
+        theme = body.get('theme') or qs.get('theme', [operation_configuration(self.server.config).get('ui', 'theme', fallback='dark')])[0]
+        zoom = body.get('zoom') or qs.get('zoom', [operation_configuration(self.server.config).get('rendering', 'default_zoom', fallback='100')])[0]
+        seq_num = body.get('seq_num') if 'seq_num' in body else (body.get('seq-num') if 'seq-num' in body else qs.get('seq_num', [None])[0])
+        split_gap = body.get('split_gap_limit') if 'split_gap_limit' in body else (body.get('split-gap-limit') if 'split-gap-limit' in body else qs.get('split_gap_limit', [None])[0])
+        parsed_seq_num = _parse_strict_int(seq_num, 'seq_num', min_value=1, allow_str=True) if (seq_num is not None and str(seq_num).strip() != '') else None
+        parsed_split_gap = _parse_strict_int(split_gap, 'split_gap_limit', min_value=0, allow_str=True) if (split_gap is not None and str(split_gap).strip() != '') else None
+        tsv_path = body.get('tsv') or qs.get('tsv', [None])[0]
+        raw_bypass = body.get('bypass_lang_check')
+        if raw_bypass is None:
+            raw_bypass = body.get('bypass-lang-check')
+        if raw_bypass is None:
+            raw_bypass = body.get('force_language')
+        if raw_bypass is None:
+            raw_bypass = body.get('force-language')
 
-            if raw_bypass is not None:
-                if isinstance(raw_bypass, bool):
-                    bypass_lang_check = raw_bypass
-                elif isinstance(raw_bypass, (int, float)):
-                    bypass_lang_check = bool(raw_bypass)
-                elif isinstance(raw_bypass, str):
-                    bypass_lang_check = raw_bypass.strip().lower() in ('true', '1', 'yes')
-                else:
-                    bypass_lang_check = bool(raw_bypass)
+        if raw_bypass is not None:
+            if isinstance(raw_bypass, bool):
+                bypass_lang_check = raw_bypass
+            elif isinstance(raw_bypass, (int, float)):
+                bypass_lang_check = bool(raw_bypass)
+            elif isinstance(raw_bypass, str):
+                bypass_lang_check = raw_bypass.strip().lower() in ('true', '1', 'yes')
             else:
-                bypass_lang_check = (
-                    qs.get('bypass-lang-check', ['false'])[0].lower() in ('true', '1', 'yes') or
-                    qs.get('bypass_lang_check', ['false'])[0].lower() in ('true', '1', 'yes') or
-                    qs.get('force-language', ['false'])[0].lower() in ('true', '1', 'yes') or
-                    qs.get('force_language', ['false'])[0].lower() in ('true', '1', 'yes')
-                )
+                bypass_lang_check = bool(raw_bypass)
+        else:
+            bypass_lang_check = (
+                qs.get('bypass-lang-check', ['false'])[0].lower() in ('true', '1', 'yes') or
+                qs.get('bypass_lang_check', ['false'])[0].lower() in ('true', '1', 'yes') or
+                qs.get('force-language', ['false'])[0].lower() in ('true', '1', 'yes') or
+                qs.get('force_language', ['false'])[0].lower() in ('true', '1', 'yes')
+            )
 
-            if not language and not session_zid:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'language' or 'session_zid'")
+        if not language and not session_zid:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'language' or 'session_zid'")
 
-            html_result = ""
-            child_args = []
-            active_zid = session_zid or generate_unique_zid()
+        html_result = ""
+        child_args = []
+        active_zid = session_zid or generate_unique_zid()
 
-            if session_zid:
-                adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths)
-                try:
-                    restored = adapter.restore_session(session_zid)
-                    source_text = restored.get("source_text", "")
-                    sess_lang = restored.get("source_language") or language or "de"
-                    t_mode = restored.get("text_mode") or text_mode or "single"
-                    slug = restored.get("slug") or restored.get("session", {}).get("slug", "") or (generate_slug(source_text) if source_text else "")
-                    results_dir = resolve_results_dir(self.server.resolved_paths, operation_configuration(self.server.config))
-                    slug_suffix = f"-{slug}" if slug else ""
-                    resolved_tsv = Path(tsv_path) if tsv_path else (results_dir / f"{session_zid}{slug_suffix}.{sess_lang}.tsv")
-
-                    render_out = render_flow_fn(
-                        text=source_text,
-                        language=sess_lang,
-                        zid=session_zid,
-                        text_mode=t_mode,
-                        config=operation_configuration(self.server.config),
-                        resolved_paths=self.server.resolved_paths,
-                        zoom_level=str(zoom),
-                        theme=theme,
-                        tsv_path=resolved_tsv,
-                        split_gap_limit=parsed_split_gap,
-                        seq_num=parsed_seq_num,
-                        trace_id=f"{session_zid}:render:init",
-                        spawn_children=False,
-                        return_children=True,
-                        api_token=server_api_key,
-                        server_enabled=True,
-                    )
-                    if isinstance(render_out, tuple):
-                        html_result, child_args = render_out
-                    else:
-                        html_result = render_out
-                        child_args = getattr(render_out, 'children', [])
-                except StructuredError as restore_err:
-                    if restore_err.error_code == ErrorCode.NOT_FOUND and text and language:
-                        if not bypass_lang_check:
-                            lang_res = verify_language(text, language, operation_configuration(self.server.config), bypass=False)
-                            if not lang_res.is_match:
-                                if lang_res.action in ("block", "prompt"):
-                                    _store_draft_session(
-                                        active_zid,
-                                        {
-                                            "text": text,
-                                            "language": language,
-                                            "text_mode": text_mode,
-                                            "theme": theme,
-                                            "zoom": zoom,
-                                            "tsv_path": tsv_path,
-                                            "seq_num": seq_num,
-                                            "mismatch_info": {
-                                                "is_mismatch": True,
-                                                "detected_language": lang_res.detected_lang,
-                                                "expected_language": lang_res.expected_lang,
-                                                "confidence": lang_res.confidence,
-                                                "action": lang_res.action,
-                                                "text": text,
-                                                "session_zid": active_zid,
-                                            },
-                                        },
-                                        config=operation_configuration(self.server.config),
-                                    )
-                                    raise StructuredError(
-                                        ErrorCode.LANGUAGE_MISMATCH,
-                                        lang_res.message,
-                                        details={
-                                            "detected_language": lang_res.detected_lang,
-                                            "expected_language": lang_res.expected_lang,
-                                            "confidence": lang_res.confidence,
-                                            "action": lang_res.action,
-                                            "session_zid": active_zid,
-                                        }
-                                    )
-                                elif lang_res.action == "warn":
-                                    logger.warning(lang_res.message)
-
-                        render_out = render_flow_fn(
-                            text=text,
-                            language=language,
-                            zid=active_zid,
-                            text_mode=text_mode,
-                            config=operation_configuration(self.server.config),
-                            resolved_paths=self.server.resolved_paths,
-                            zoom_level=str(zoom),
-                            theme=theme,
-                            tsv_path=Path(tsv_path) if tsv_path else None,
-                            split_gap_limit=parsed_split_gap,
-                            seq_num=parsed_seq_num,
-                            trace_id=f"{active_zid}:render:init",
-                            spawn_children=False,
-                            return_children=True,
-                            api_token=server_api_key,
-                            server_enabled=True,
-                        )
-                        if isinstance(render_out, tuple):
-                            html_result, child_args = render_out
-                        else:
-                            html_result = render_out
-                            child_args = getattr(render_out, 'children', [])
-                    else:
-                        raise
-            elif text and language:
-                if not bypass_lang_check:
-                    lang_res = verify_language(text, language, operation_configuration(self.server.config), bypass=False)
-                    if not lang_res.is_match:
-                        if lang_res.action in ("block", "prompt"):
-                            _store_draft_session(
-                                active_zid,
-                                {
-                                    "text": text,
-                                    "language": language,
-                                    "text_mode": text_mode,
-                                    "theme": theme,
-                                    "zoom": zoom,
-                                    "tsv_path": tsv_path,
-                                    "seq_num": seq_num,
-                                    "mismatch_info": {
-                                        "is_mismatch": True,
-                                        "detected_language": lang_res.detected_lang,
-                                        "expected_language": lang_res.expected_lang,
-                                        "confidence": lang_res.confidence,
-                                        "action": lang_res.action,
-                                        "text": text,
-                                        "session_zid": active_zid,
-                                    },
-                                },
-                                config=operation_configuration(self.server.config),
-                            )
-                            raise StructuredError(
-                                ErrorCode.LANGUAGE_MISMATCH,
-                                lang_res.message,
-                                details={
-                                    "detected_language": lang_res.detected_lang,
-                                    "expected_language": lang_res.expected_lang,
-                                    "confidence": lang_res.confidence,
-                                    "action": lang_res.action,
-                                    "session_zid": active_zid,
-                                }
-                            )
-                        elif lang_res.action == "warn":
-                            logger.warning(lang_res.message)
+        if session_zid:
+            adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths)
+            try:
+                restored = adapter.restore_session(session_zid)
+                source_text = restored.get("source_text", "")
+                sess_lang = restored.get("source_language") or language or "de"
+                t_mode = restored.get("text_mode") or text_mode or "single"
+                slug = restored.get("slug") or restored.get("session", {}).get("slug", "") or (generate_slug(source_text) if source_text else "")
+                results_dir = resolve_results_dir(self.server.resolved_paths, operation_configuration(self.server.config))
+                slug_suffix = f"-{slug}" if slug else ""
+                resolved_tsv = Path(tsv_path) if tsv_path else (results_dir / f"{session_zid}{slug_suffix}.{sess_lang}.tsv")
 
                 render_out = render_flow_fn(
-                    text=text,
-                    language=language,
-                    zid=active_zid,
-                    text_mode=text_mode,
+                    text=source_text,
+                    language=sess_lang,
+                    zid=session_zid,
+                    text_mode=t_mode,
                     config=operation_configuration(self.server.config),
                     resolved_paths=self.server.resolved_paths,
                     zoom_level=str(zoom),
                     theme=theme,
-                    tsv_path=Path(tsv_path) if tsv_path else None,
+                    tsv_path=resolved_tsv,
                     split_gap_limit=parsed_split_gap,
                     seq_num=parsed_seq_num,
-                    trace_id=f"{active_zid}:render:init",
+                    trace_id=f"{session_zid}:render:init",
                     spawn_children=False,
                     return_children=True,
                     api_token=server_api_key,
@@ -7986,387 +7789,236 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 else:
                     html_result = render_out
                     child_args = getattr(render_out, 'children', [])
-            else:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'text' or 'session_zid'")
+            except StructuredError as restore_err:
+                if restore_err.error_code == ErrorCode.NOT_FOUND and text and language:
+                    if not bypass_lang_check:
+                        lang_res = verify_language(text, language, operation_configuration(self.server.config), bypass=False)
+                        if not lang_res.is_match:
+                            if lang_res.action in ("block", "prompt"):
+                                _store_draft_session(
+                                    active_zid,
+                                    {
+                                        "text": text,
+                                        "language": language,
+                                        "text_mode": text_mode,
+                                        "theme": theme,
+                                        "zoom": zoom,
+                                        "tsv_path": tsv_path,
+                                        "seq_num": seq_num,
+                                        "mismatch_info": {
+                                            "is_mismatch": True,
+                                            "detected_language": lang_res.detected_lang,
+                                            "expected_language": lang_res.expected_lang,
+                                            "confidence": lang_res.confidence,
+                                            "action": lang_res.action,
+                                            "text": text,
+                                            "session_zid": active_zid,
+                                        },
+                                    },
+                                    config=operation_configuration(self.server.config),
+                                )
+                                raise StructuredError(
+                                    ErrorCode.LANGUAGE_MISMATCH,
+                                    lang_res.message,
+                                    details={
+                                        "detected_language": lang_res.detected_lang,
+                                        "expected_language": lang_res.expected_lang,
+                                        "confidence": lang_res.confidence,
+                                        "action": lang_res.action,
+                                        "session_zid": active_zid,
+                                    }
+                                )
+                            elif lang_res.action == "warn":
+                                logger.warning(lang_res.message)
 
-            resolved_zid = _resolve_rendered_session_zid(html_result, active_zid)
-            _remember_session_alias(active_zid, resolved_zid)
-            response_payload = _build_render_response_payload(
-                resolved_zid, html_result, child_args, response_mode
-            )
-            self._send_json(200, response_payload, credential_bearing=True)
-            return
-
-        # Verification page endpoint
-        if path == '/verify-language':
-            if method != 'GET':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            admitted_token = self._require_credential_admission(
-                method, query_params=qs, allow_browser_nav=True
-            )
-            session_zid = qs.get('session_zid', [None])[0] or qs.get('zid', [None])[0]
-            req_theme = qs.get('theme', [None])[0] or 'dark'
-            with _DRAFT_SESSIONS_LOCK:
-                draft = _DRAFT_SESSIONS.get(session_zid)
-            mismatch_info = draft.get("mismatch_info") if draft else {
-                "session_zid": session_zid,
-                "is_mismatch": False,
-            }
-            html = render_verify_language_html(
-                mismatch_info=mismatch_info,
-                theme=req_theme,
-                api_token=admitted_token,
-                session_zid=session_zid or "",
-            )
-            self._send_credential_html(html)
-            return
-
-        # 4. Consolidated Legacy & Reader Endpoints (from http_server.py & web reader)
-        # GoldenDict HTML lookup rendering (/lookup and view_mode='goldendict').
-        if path in ('/lookup', '/session/render') or (path == '/' and (qs.get('text', [None])[0] or qs.get('session_zid', [None])[0] or qs.get('zid', [None])[0] or qs.get('project_id', [None])[0] or qs.get('project', [None])[0])):
-            if method != 'GET':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-
-            session_zid = qs.get('session_zid', [None])[0] or qs.get('zid', [None])[0]
-            project_id = qs.get('project_id', [None])[0] or qs.get('project', [None])[0]
-            text = qs.get('text', [None])[0]
-            language = qs.get('language', [None])[0]
-
-            # Effectful text-to-new-session lookup requires explicit configured-key auth;
-            # passive browser navigation must never authorize creation/translation effects.
-            is_effectful_text_get = bool(not project_id and not session_zid and text)
-            is_gd_website_frame = self._is_goldendict_website_lookup(path, method, qs)
-            admitted_token = self._require_credential_admission(
-                method,
-                query_params=qs,
-                allow_browser_nav=not is_effectful_text_get,
-                allow_goldendict_iframe=is_gd_website_frame,
-            )
-            frame_ancestors = self._GOLDENDICT_FRAME_ANCESTORS if is_gd_website_frame else "'none'"
-
-            if project_id:
-                pid_int = _parse_strict_int(project_id, 'project_id', min_value=1, allow_str=True)
-                req_zid = f"project_{pid_int}"
-                try:
-                    synthesized = synthesize_project_materials(
-                        project_id=pid_int,
-                        config=operation_configuration(self.server.config),
-                        resolved_paths=self.server.resolved_paths,
+                    render_out = render_flow_fn(
+                        text=text,
                         language=language,
-                        zid=req_zid,
-                        read_only=True,
-                        enrich_headings=False,
-                    )
-                except StructuredError as se:
-                    if se.error_code == ErrorCode.CONFIGURATION_ERROR:
-                        raise
-                    raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials preview failed: {se}")
-                except (sqlite3.Error, QueryExecutionError) as db_err:
-                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
-                except Exception as e:
-                    raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials preview failed: {e}")
-
-                source_text = synthesized.get("source_text", "")
-                sess_lang = synthesized.get("source_language") or language or "de"
-                target_lang = synthesized.get("target_language") or qs.get('target-lang', ['ru'])[0]
-                data_rows = synthesized.get("data_rows", [])
-                headers = synthesized.get("headers", [])
-                comments = synthesized.get("comments", [])
-                sentence_translation = ""
-                if synthesized.get("sentences"):
-                    is_single_para = ((synthesized.get("text_mode") or "single") == 'single' and '\n' not in (source_text or '').strip() and '\r' not in (source_text or '').strip())
-                    joiner = " " if is_single_para else "\n"
-                    sentence_translation = joiner.join([
-                        (str(s.get("sentence_destination") or "").strip() or str(s.get("sentence_destination2") or "").strip() or str(s.get("sentence_source") or "").strip())
-                        for s in synthesized["sentences"]
-                    ])
-                fingerprint = compute_content_fingerprint(data_rows)
-                req_theme = qs.get('theme', [None])[0]
-                view_mode = qs.get('view', [None])[0]
-                synth_zid = synthesized.get("session_zid") or req_zid
-                # GoldenDict view mode.
-                if view_mode == 'goldendict':
-                    goldendict = self._lookup_goldendict_options(theme=req_theme or 'dark')
-
-                    html = render_lookup_html(
-                        text=source_text,
-                        language=sess_lang,
-                        target_lang=target_lang,
-                        config=operation_configuration(self.server.config),
-                        resolved_paths=self.server.resolved_paths,
-                        zid=synth_zid,
-                        goldendict=goldendict,
-                        comments=comments,
-                        headers=headers,
-                        data_rows=data_rows,
-                        sentence_translation=sentence_translation,
-                        session_zid=synth_zid,
-                        api_token="",
-                        server_enabled=False,
-                        fingerprint=fingerprint,
-                        read_only_preview=True,
-                    )
-                else:
-                    html = render_flow_fn(
-                        text=source_text,
-                        language=sess_lang,
-                        zid=synth_zid,
-                        text_mode="multi",
-                        config=operation_configuration(self.server.config),
-                        resolved_paths=self.server.resolved_paths,
-                        theme=req_theme,
-                        tsv_path=None,
-                        api_token=admitted_token,
-                        server_enabled=True,
-                        read_only=True,
-                        preloaded_bundle=dict(synthesized, fingerprint=fingerprint),
-                        read_only_preview=True,
-                        preview_project_id=pid_int,
-                    )
-                self._send_credential_html(html, frame_ancestors=frame_ancestors)
-                return
-
-            if session_zid:
-                adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
-                if getattr(adapter, 'backend_name', '') == 'sqlite' and not adapter.db.db_path.exists():
-                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage database is unavailable: {adapter.db.db_path}")
-                try:
-                    restored = adapter.restore_session(session_zid)
-                except (sqlite3.Error, QueryExecutionError) as db_err:
-                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
-                except Exception as e:
-                    aliased_zid = _lookup_session_alias(session_zid)
-                    if aliased_zid and aliased_zid != session_zid:
-                        split_url = urllib.parse.urlsplit(self.path)
-                        params = urllib.parse.parse_qsl(split_url.query, keep_blank_values=True)
-                        rewritten = [
-                            (k, aliased_zid if k in ('session_zid', 'zid') else v)
-                            for k, v in params
-                            if k.lower() not in ('token', 'api_token')
-                        ]
-                        location = urllib.parse.urlunsplit(('', '', split_url.path, urllib.parse.urlencode(rewritten), ''))
-                        self.send_response(302)
-                        self.send_header('Cache-Control', 'no-store')
-                        self.send_header('Content-Security-Policy', "frame-ancestors 'none'")
-                        self.send_header('Referrer-Policy', 'no-referrer')
-                        self.send_header('Location', location)
-                        self.send_header('Content-Length', '0')
-                        self.end_headers()
-                        return
-                    with _DRAFT_SESSIONS_LOCK:
-                        draft = _DRAFT_SESSIONS.get(session_zid)
-                    if draft:
-                        req_theme = qs.get('theme', [None])[0] or draft.get("theme", "dark")
-                        seq_num = qs.get('seq_num', [None])[0] or qs.get('seq-num', [None])[0] or draft.get("seq_num")
-                        parsed_draft_seq = (
-                            _parse_strict_int(seq_num, 'seq_num', min_value=1, allow_str=True)
-                            if seq_num is not None and str(seq_num).strip() != ''
-                            else None
-                        )
-                        html = render_flow_fn(
-                            text=draft.get("text", ""),
-                            language=draft.get("language", language or "en"),
-                            zid=session_zid,
-                            text_mode=draft.get("text_mode", "single"),
-                            config=operation_configuration(self.server.config),
-                            resolved_paths=self.server.resolved_paths,
-                            theme=req_theme,
-                            seq_num=parsed_draft_seq,
-                            mismatch_info=draft.get("mismatch_info"),
-                            api_token=admitted_token,
-                            server_enabled=True,
-                            read_only=True,
-                        )
-                        self._send_credential_html(html, frame_ancestors=frame_ancestors)
-                        return
-                    raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{session_zid}' not found: {e}")
-
-                source_text = restored.get("source_text", "")
-                sess_lang = restored.get("source_language") or language or "de"
-                target_lang = restored.get("target_language") or qs.get('target-lang', ['ru'])[0]
-                headers, data_rows = reword.restored_manifest_rows(restored)
-                comments = restored.get("comments", [])
-                sentence_translation = restored.get("sentence_translation", "")
-                text_mode_val = restored.get("text_mode") or (restored.get("session") or {}).get("text_mode") or "single"
-                is_single_para = (text_mode_val == 'single' and '\n' not in (source_text or '').strip() and '\r' not in (source_text or '').strip())
-                joiner = " " if is_single_para else "\n"
-                if not sentence_translation and restored.get("sentences"):
-                    sentence_translation = joiner.join([
-                        (str(s.get("sentence_destination") or "").strip() or str(s.get("sentence_destination2") or "").strip())
-                        for s in restored["sentences"]
-                        if (str(s.get("sentence_destination") or "").strip() or str(s.get("sentence_destination2") or "").strip())
-                    ])
-                elif is_single_para and sentence_translation:
-                    sentence_translation = " ".join([p.strip() for p in re.split(r'[\r\n]+', sentence_translation) if p.strip()])
-
-                fingerprint = canonical_sqlite_fingerprint(restored)
-
-                req_theme = qs.get('theme', [None])[0]
-                view_mode = qs.get('view', [None])[0]
-                slug = restored.get("slug") or restored.get("session", {}).get("slug", "") or (generate_slug(source_text) if source_text else "")
-                text_mode = restored.get("text_mode") or "single"
-
-                # GoldenDict view mode.
-                if view_mode == 'goldendict':
-                    goldendict = self._lookup_goldendict_options(theme=req_theme or 'dark')
-
-                    html = render_lookup_html(
-                        text=source_text,
-                        language=sess_lang,
-                        target_lang=target_lang,
-                        config=operation_configuration(self.server.config),
-                        resolved_paths=self.server.resolved_paths,
-                        zid=session_zid,
-                        goldendict=goldendict,
-                        comments=comments,
-                        headers=headers,
-                        data_rows=data_rows,
-                        sentence_translation=sentence_translation,
-                        session_zid=session_zid,
-                        api_token=admitted_token,
-                        server_enabled=True,
-                        fingerprint=fingerprint,
-                    )
-                else:
-                    if getattr(adapter, 'backend_name', '') == 'sqlite':
-                        tsv_path = str(session_zid)
-                    else:
-                        results_dir = resolve_results_dir(self.server.resolved_paths, operation_configuration(self.server.config))
-                        slug_suffix = f"-{slug}" if slug else ""
-                        tsv_path = results_dir / f"{session_zid}{slug_suffix}.{sess_lang}.tsv"
-                    seq_num = qs.get('seq_num', [None])[0] or qs.get('seq-num', [None])[0]
-
-                    delivery_mode = "container"
-                    if hasattr(self.server, 'config') and operation_configuration(self.server.config) and operation_configuration(self.server.config).has_section("sentences_mode"):
-                        raw_delivery = operation_configuration(self.server.config).get("sentences_mode", "delivery_mode", fallback=None)
-                        if raw_delivery is not None:
-                            del_val = raw_delivery.strip().lower()
-                            delivery_mode = del_val if del_val in ("container", "multi_window") else "container"
-                        else:
-                            raw_wtm = operation_configuration(self.server.config).get("sentences_mode", "web_tab_mode", fallback="container").strip().lower()
-                            delivery_mode = "multi_window" if raw_wtm == "tabs" else "container"
-
-                    has_multi_sentences = len(restored.get("sentences") or []) > 1
-                    if not has_multi_sentences and source_text:
-                        sents_split = [s for s in re.split(r'[\r\n]+', source_text.strip()) if s.strip()]
-                        if len(sents_split) > 1:
-                            has_multi_sentences = True
-
-                    parsed_seq_num = (
-                        _parse_strict_int(seq_num, 'seq_num', min_value=1, allow_str=True)
-                        if (seq_num is not None and str(seq_num).strip() != '')
-                        else None
-                    )
-                    if delivery_mode == "container" and has_multi_sentences and parsed_seq_num in (None, 1):
-                        resolved_seq_num = 2
-                    else:
-                        resolved_seq_num = parsed_seq_num
-
-                    html = render_flow_fn(
-                        text=source_text,
-                        language=sess_lang,
-                        zid=session_zid,
+                        zid=active_zid,
                         text_mode=text_mode,
                         config=operation_configuration(self.server.config),
                         resolved_paths=self.server.resolved_paths,
-                        theme=req_theme,
-                        tsv_path=tsv_path,
-                        seq_num=resolved_seq_num,
-                        api_token=admitted_token,
+                        zoom_level=str(zoom),
+                        theme=theme,
+                        tsv_path=Path(tsv_path) if tsv_path else None,
+                        split_gap_limit=parsed_split_gap,
+                        seq_num=parsed_seq_num,
+                        trace_id=f"{active_zid}:render:init",
+                        spawn_children=False,
+                        return_children=True,
+                        api_token=server_api_key,
                         server_enabled=True,
-                        read_only=True,
-                        fingerprint=fingerprint,
                     )
-                self._send_credential_html(html, frame_ancestors=frame_ancestors)
-                return
+                    if isinstance(render_out, tuple):
+                        html_result, child_args = render_out
+                    else:
+                        html_result = render_out
+                        child_args = getattr(render_out, 'children', [])
+                else:
+                    raise
+        elif text and language:
+            if not bypass_lang_check:
+                lang_res = verify_language(text, language, operation_configuration(self.server.config), bypass=False)
+                if not lang_res.is_match:
+                    if lang_res.action in ("block", "prompt"):
+                        _store_draft_session(
+                            active_zid,
+                            {
+                                "text": text,
+                                "language": language,
+                                "text_mode": text_mode,
+                                "theme": theme,
+                                "zoom": zoom,
+                                "tsv_path": tsv_path,
+                                "seq_num": seq_num,
+                                "mismatch_info": {
+                                    "is_mismatch": True,
+                                    "detected_language": lang_res.detected_lang,
+                                    "expected_language": lang_res.expected_lang,
+                                    "confidence": lang_res.confidence,
+                                    "action": lang_res.action,
+                                    "text": text,
+                                    "session_zid": active_zid,
+                                },
+                            },
+                            config=operation_configuration(self.server.config),
+                        )
+                        raise StructuredError(
+                            ErrorCode.LANGUAGE_MISMATCH,
+                            lang_res.message,
+                            details={
+                                "detected_language": lang_res.detected_lang,
+                                "expected_language": lang_res.expected_lang,
+                                "confidence": lang_res.confidence,
+                                "action": lang_res.action,
+                                "session_zid": active_zid,
+                            }
+                        )
+                    elif lang_res.action == "warn":
+                        logger.warning(lang_res.message)
 
-            if text and language:
-                bypass_lang_check = (
-                    _parse_query_flag(qs, 'bypass-lang-check', parsed_url.query)
-                    or _parse_query_flag(qs, 'force-language', parsed_url.query)
-                )
+            render_out = render_flow_fn(
+                text=text,
+                language=language,
+                zid=active_zid,
+                text_mode=text_mode,
+                config=operation_configuration(self.server.config),
+                resolved_paths=self.server.resolved_paths,
+                zoom_level=str(zoom),
+                theme=theme,
+                tsv_path=Path(tsv_path) if tsv_path else None,
+                split_gap_limit=parsed_split_gap,
+                seq_num=parsed_seq_num,
+                trace_id=f"{active_zid}:render:init",
+                spawn_children=False,
+                return_children=True,
+                api_token=server_api_key,
+                server_enabled=True,
+            )
+            if isinstance(render_out, tuple):
+                html_result, child_args = render_out
+            else:
+                html_result = render_out
+                child_args = getattr(render_out, 'children', [])
+        else:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'text' or 'session_zid'")
 
-                lookup_gd = self._lookup_goldendict_options(include_defaults=False, api_token=admitted_token)
-                disable_css_flag = _parse_optional_query_flag(qs, 'disable-css', parsed_url.query)
-                if disable_css_flag is not None:
-                    lookup_gd['disable_css'] = disable_css_flag
-                res = core_lookup(
-                    text=text,
-                    language=language,
-                    target_lang=qs.get('target-lang', [None])[0],
-                    fmt=qs.get('format', ['html'])[0],
-                    text_mode=qs.get('text-mode', ['single'])[0],
-                    sections=qs.get('sections', [None])[0],
-                    lemma_columns=qs.get('lemma-columns', [None])[0],
-                    theme=qs.get('theme', [None])[0],
-                    no_headings=_parse_query_flag(qs, 'no-headings', parsed_url.query),
-                    disable_css=bool(disable_css_flag),
+        resolved_zid = _resolve_rendered_session_zid(html_result, active_zid)
+        _remember_session_alias(active_zid, resolved_zid)
+        response_payload = _build_render_response_payload(
+            resolved_zid, html_result, child_args, response_mode
+        )
+        self._send_json(200, response_payload, credential_bearing=True)
+        return
+
+    def _route_verify_language(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'GET':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        admitted_token = self._require_credential_admission(
+            method, query_params=qs, allow_browser_nav=True
+        )
+        session_zid = qs.get('session_zid', [None])[0] or qs.get('zid', [None])[0]
+        req_theme = qs.get('theme', [None])[0] or 'dark'
+        with _DRAFT_SESSIONS_LOCK:
+            draft = _DRAFT_SESSIONS.get(session_zid)
+        mismatch_info = draft.get("mismatch_info") if draft else {
+            "session_zid": session_zid,
+            "is_mismatch": False,
+        }
+        html = render_verify_language_html(
+            mismatch_info=mismatch_info,
+            theme=req_theme,
+            api_token=admitted_token,
+            session_zid=session_zid or "",
+        )
+        self._send_credential_html(html)
+        return
+
+    def _route_lookup_or_session_render(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        render_flow_fn = self._resolve_render_flow_fn()
+        if method != 'GET':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+
+        session_zid = qs.get('session_zid', [None])[0] or qs.get('zid', [None])[0]
+        project_id = qs.get('project_id', [None])[0] or qs.get('project', [None])[0]
+        text = qs.get('text', [None])[0]
+        language = qs.get('language', [None])[0]
+
+        # Effectful text-to-new-session lookup requires explicit configured-key auth;
+        # passive browser navigation must never authorize creation/translation effects.
+        is_effectful_text_get = bool(not project_id and not session_zid and text)
+        is_gd_website_frame = self._is_goldendict_website_lookup(path, method, qs)
+        admitted_token = self._require_credential_admission(
+            method,
+            query_params=qs,
+            allow_browser_nav=not is_effectful_text_get,
+            allow_goldendict_iframe=is_gd_website_frame,
+        )
+        frame_ancestors = self._GOLDENDICT_FRAME_ANCESTORS if is_gd_website_frame else "'none'"
+
+        if project_id:
+            pid_int = _parse_strict_int(project_id, 'project_id', min_value=1, allow_str=True)
+            req_zid = f"project_{pid_int}"
+            try:
+                synthesized = synthesize_project_materials(
+                    project_id=pid_int,
                     config=operation_configuration(self.server.config),
                     resolved_paths=self.server.resolved_paths,
-                    goldendict=lookup_gd,
-                    bypass_lang_check=bypass_lang_check,
+                    language=language,
+                    zid=req_zid,
+                    read_only=True,
+                    enrich_headings=False,
                 )
-                self._send_credential_html(res["html"], frame_ancestors=frame_ancestors)
-                return
+            except StructuredError as se:
+                if se.error_code == ErrorCode.CONFIGURATION_ERROR:
+                    raise
+                raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials preview failed: {se}")
+            except (sqlite3.Error, QueryExecutionError) as db_err:
+                raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
+            except Exception as e:
+                raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials preview failed: {e}")
 
-
-            if not text:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'text' or 'session_zid' or 'project_id' query parameter")
-            if not language:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'language' query parameter")
-
-        # GoldenDict JSON lookup endpoint (/api/v1/lookup).
-        if path == '/api/v1/lookup':
-            if method != 'GET':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            admitted_token = self._require_credential_admission(
-                method, query_params=qs, allow_browser_nav=False
-            )
-            session_zid = qs.get('session_zid', [None])[0] or qs.get('zid', [None])[0]
-            project_id = qs.get('project_id', [None])[0] or qs.get('project', [None])[0]
-            text = qs.get('text', [None])[0]
-            language = qs.get('language', [None])[0]
-
-            if project_id:
-                pid_int = _parse_strict_int(project_id, 'project_id', min_value=1, allow_str=True)
-                req_zid = f"project_{pid_int}"
-                try:
-                    synthesized = synthesize_project_materials(
-                        project_id=pid_int,
-                        config=operation_configuration(self.server.config),
-                        resolved_paths=self.server.resolved_paths,
-                        language=language,
-                        zid=req_zid,
-                        read_only=True,
-                        enrich_headings=False,
-                    )
-                except StructuredError as se:
-                    if se.error_code == ErrorCode.CONFIGURATION_ERROR:
-                        raise
-                    raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials synthesis failed: {se}")
-                except (sqlite3.Error, QueryExecutionError) as db_err:
-                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
-                except Exception as e:
-                    raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials synthesis failed: {e}")
-
-                source_text = synthesized.get("source_text", "")
-                sess_lang = synthesized.get("source_language") or language or "de"
-                target_lang = synthesized.get("target_language") or qs.get('target-lang', ['ru'])[0]
-                data_rows = synthesized.get("data_rows", [])
-                headers = synthesized.get("headers", [])
-                comments = synthesized.get("comments", [])
-                sentence_translation = ""
-                if synthesized.get("sentences"):
-                    is_single_para = ((synthesized.get("text_mode") or "single") == 'single' and '\n' not in (source_text or '').strip() and '\r' not in (source_text or '').strip())
-                    joiner = " " if is_single_para else "\n"
-                    sentence_translation = joiner.join([
-                        (str(s.get("sentence_destination") or "").strip() or str(s.get("sentence_destination2") or "").strip() or str(s.get("sentence_source") or "").strip())
-                        for s in synthesized["sentences"]
-                    ])
-                fingerprint = compute_content_fingerprint(data_rows)
-                synth_zid = synthesized.get("session_zid") or f"project_{project_id}"
-
-                goldendict = self._lookup_goldendict_options(default_theme='compact')
+            source_text = synthesized.get("source_text", "")
+            sess_lang = synthesized.get("source_language") or language or "de"
+            target_lang = synthesized.get("target_language") or qs.get('target-lang', ['ru'])[0]
+            data_rows = synthesized.get("data_rows", [])
+            headers = synthesized.get("headers", [])
+            comments = synthesized.get("comments", [])
+            sentence_translation = ""
+            if synthesized.get("sentences"):
+                is_single_para = ((synthesized.get("text_mode") or "single") == 'single' and '\n' not in (source_text or '').strip() and '\r' not in (source_text or '').strip())
+                joiner = " " if is_single_para else "\n"
+                sentence_translation = joiner.join([
+                    (str(s.get("sentence_destination") or "").strip() or str(s.get("sentence_destination2") or "").strip() or str(s.get("sentence_source") or "").strip())
+                    for s in synthesized["sentences"]
+                ])
+            fingerprint = compute_content_fingerprint(data_rows)
+            req_theme = qs.get('theme', [None])[0]
+            view_mode = qs.get('view', [None])[0]
+            synth_zid = synthesized.get("session_zid") or req_zid
+            # GoldenDict view mode.
+            if view_mode == 'goldendict':
+                goldendict = self._lookup_goldendict_options(theme=req_theme or 'dark')
 
                 html = render_lookup_html(
                     text=source_text,
@@ -8386,43 +8038,109 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     fingerprint=fingerprint,
                     read_only_preview=True,
                 )
-                self._send_json(200, {
-                    "ok": True,
-                    "html": html,
-                    "project_id": int(project_id),
-                    "session_zid": synth_zid,
-                    "language": sess_lang,
-                    "fingerprint": fingerprint,
-                    "total_sessions": synthesized.get("total_sessions", 0),
-                    "total_words": synthesized.get("total_words", 0),
-                }, credential_bearing=True)
-                return
+            else:
+                html = render_flow_fn(
+                    text=source_text,
+                    language=sess_lang,
+                    zid=synth_zid,
+                    text_mode="multi",
+                    config=operation_configuration(self.server.config),
+                    resolved_paths=self.server.resolved_paths,
+                    theme=req_theme,
+                    tsv_path=None,
+                    api_token=admitted_token,
+                    server_enabled=True,
+                    read_only=True,
+                    preloaded_bundle=dict(synthesized, fingerprint=fingerprint),
+                    read_only_preview=True,
+                    preview_project_id=pid_int,
+                )
+            self._send_credential_html(html, frame_ancestors=frame_ancestors)
+            return
 
-            if session_zid:
-                adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
-                if getattr(adapter, 'backend_name', '') == 'sqlite' and not adapter.db.db_path.exists():
-                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage database is unavailable: {adapter.db.db_path}")
-                try:
-                    restored = adapter.restore_session(session_zid)
-                except (sqlite3.Error, QueryExecutionError) as db_err:
-                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
-                except Exception as e:
-                    raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{session_zid}' not found: {e}")
+        if session_zid:
+            adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
+            if getattr(adapter, 'backend_name', '') == 'sqlite' and not adapter.db.db_path.exists():
+                raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage database is unavailable: {adapter.db.db_path}")
+            try:
+                restored = adapter.restore_session(session_zid)
+            except (sqlite3.Error, QueryExecutionError) as db_err:
+                raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
+            except Exception as e:
+                aliased_zid = _lookup_session_alias(session_zid)
+                if aliased_zid and aliased_zid != session_zid:
+                    split_url = urllib.parse.urlsplit(self.path)
+                    params = urllib.parse.parse_qsl(split_url.query, keep_blank_values=True)
+                    rewritten = [
+                        (k, aliased_zid if k in ('session_zid', 'zid') else v)
+                        for k, v in params
+                        if k.lower() not in ('token', 'api_token')
+                    ]
+                    location = urllib.parse.urlunsplit(('', '', split_url.path, urllib.parse.urlencode(rewritten), ''))
+                    self.send_response(302)
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Content-Security-Policy', "frame-ancestors 'none'")
+                    self.send_header('Referrer-Policy', 'no-referrer')
+                    self.send_header('Location', location)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                with _DRAFT_SESSIONS_LOCK:
+                    draft = _DRAFT_SESSIONS.get(session_zid)
+                if draft:
+                    req_theme = qs.get('theme', [None])[0] or draft.get("theme", "dark")
+                    seq_num = qs.get('seq_num', [None])[0] or qs.get('seq-num', [None])[0] or draft.get("seq_num")
+                    parsed_draft_seq = (
+                        _parse_strict_int(seq_num, 'seq_num', min_value=1, allow_str=True)
+                        if seq_num is not None and str(seq_num).strip() != ''
+                        else None
+                    )
+                    html = render_flow_fn(
+                        text=draft.get("text", ""),
+                        language=draft.get("language", language or "en"),
+                        zid=session_zid,
+                        text_mode=draft.get("text_mode", "single"),
+                        config=operation_configuration(self.server.config),
+                        resolved_paths=self.server.resolved_paths,
+                        theme=req_theme,
+                        seq_num=parsed_draft_seq,
+                        mismatch_info=draft.get("mismatch_info"),
+                        api_token=admitted_token,
+                        server_enabled=True,
+                        read_only=True,
+                    )
+                    self._send_credential_html(html, frame_ancestors=frame_ancestors)
+                    return
+                raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{session_zid}' not found: {e}")
 
-                source_text = restored.get("source_text", "")
-                sess_lang = restored.get("source_language") or language or "de"
-                target_lang = restored.get("target_language") or qs.get('target-lang', ['ru'])[0]
-                headers, data_rows = reword.restored_manifest_rows(restored)
-                comments = restored.get("comments", [])
-                sentence_translation = restored.get("sentence_translation", "")
-                text_mode_val = restored.get("text_mode") or (restored.get("session") or {}).get("text_mode") or "single"
-                is_single_para = (text_mode_val == 'single' and '\n' not in (source_text or '').strip() and '\r' not in (source_text or '').strip())
-                if is_single_para and sentence_translation:
-                    sentence_translation = " ".join([p.strip() for p in re.split(r'[\r\n]+', sentence_translation) if p.strip()])
+            source_text = restored.get("source_text", "")
+            sess_lang = restored.get("source_language") or language or "de"
+            target_lang = restored.get("target_language") or qs.get('target-lang', ['ru'])[0]
+            headers, data_rows = reword.restored_manifest_rows(restored)
+            comments = restored.get("comments", [])
+            sentence_translation = restored.get("sentence_translation", "")
+            text_mode_val = restored.get("text_mode") or (restored.get("session") or {}).get("text_mode") or "single"
+            is_single_para = (text_mode_val == 'single' and '\n' not in (source_text or '').strip() and '\r' not in (source_text or '').strip())
+            joiner = " " if is_single_para else "\n"
+            if not sentence_translation and restored.get("sentences"):
+                sentence_translation = joiner.join([
+                    (str(s.get("sentence_destination") or "").strip() or str(s.get("sentence_destination2") or "").strip())
+                    for s in restored["sentences"]
+                    if (str(s.get("sentence_destination") or "").strip() or str(s.get("sentence_destination2") or "").strip())
+                ])
+            elif is_single_para and sentence_translation:
+                sentence_translation = " ".join([p.strip() for p in re.split(r'[\r\n]+', sentence_translation) if p.strip()])
 
-                fingerprint = canonical_sqlite_fingerprint(restored)
+            fingerprint = canonical_sqlite_fingerprint(restored)
 
-                goldendict = self._lookup_goldendict_options(default_theme='compact', api_token=admitted_token)
+            req_theme = qs.get('theme', [None])[0]
+            view_mode = qs.get('view', [None])[0]
+            slug = restored.get("slug") or restored.get("session", {}).get("slug", "") or (generate_slug(source_text) if source_text else "")
+            text_mode = restored.get("text_mode") or "single"
+
+            # GoldenDict view mode.
+            if view_mode == 'goldendict':
+                goldendict = self._lookup_goldendict_options(theme=req_theme or 'dark')
 
                 html = render_lookup_html(
                     text=source_text,
@@ -8441,1092 +8159,1290 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     server_enabled=True,
                     fingerprint=fingerprint,
                 )
-                self._send_json(200, {
-                    "ok": True,
-                    "html": html,
-                    "session_zid": session_zid,
-                    "language": sess_lang,
-                    "fingerprint": fingerprint
-                }, credential_bearing=True)
-                return
+            else:
+                if getattr(adapter, 'backend_name', '') == 'sqlite':
+                    tsv_path = str(session_zid)
+                else:
+                    results_dir = resolve_results_dir(self.server.resolved_paths, operation_configuration(self.server.config))
+                    slug_suffix = f"-{slug}" if slug else ""
+                    tsv_path = results_dir / f"{session_zid}{slug_suffix}.{sess_lang}.tsv"
+                seq_num = qs.get('seq_num', [None])[0] or qs.get('seq-num', [None])[0]
 
-            if not text:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'text' or 'project_id' query parameter")
-            if not language:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'language' query parameter")
+                delivery_mode = "container"
+                if hasattr(self.server, 'config') and operation_configuration(self.server.config) and operation_configuration(self.server.config).has_section("sentences_mode"):
+                    raw_delivery = operation_configuration(self.server.config).get("sentences_mode", "delivery_mode", fallback=None)
+                    if raw_delivery is not None:
+                        del_val = raw_delivery.strip().lower()
+                        delivery_mode = del_val if del_val in ("container", "multi_window") else "container"
+                    else:
+                        raw_wtm = operation_configuration(self.server.config).get("sentences_mode", "web_tab_mode", fallback="container").strip().lower()
+                        delivery_mode = "multi_window" if raw_wtm == "tabs" else "container"
 
+                has_multi_sentences = len(restored.get("sentences") or []) > 1
+                if not has_multi_sentences and source_text:
+                    sents_split = [s for s in re.split(r'[\r\n]+', source_text.strip()) if s.strip()]
+                    if len(sents_split) > 1:
+                        has_multi_sentences = True
+
+                parsed_seq_num = (
+                    _parse_strict_int(seq_num, 'seq_num', min_value=1, allow_str=True)
+                    if (seq_num is not None and str(seq_num).strip() != '')
+                    else None
+                )
+                if delivery_mode == "container" and has_multi_sentences and parsed_seq_num in (None, 1):
+                    resolved_seq_num = 2
+                else:
+                    resolved_seq_num = parsed_seq_num
+
+                html = render_flow_fn(
+                    text=source_text,
+                    language=sess_lang,
+                    zid=session_zid,
+                    text_mode=text_mode,
+                    config=operation_configuration(self.server.config),
+                    resolved_paths=self.server.resolved_paths,
+                    theme=req_theme,
+                    tsv_path=tsv_path,
+                    seq_num=resolved_seq_num,
+                    api_token=admitted_token,
+                    server_enabled=True,
+                    read_only=True,
+                    fingerprint=fingerprint,
+                )
+            self._send_credential_html(html, frame_ancestors=frame_ancestors)
+            return
+
+        if text and language:
+            raw_query = urllib.parse.urlparse(self.path).query
             bypass_lang_check = (
-                _parse_query_flag(qs, 'bypass-lang-check', parsed_url.query)
-                or _parse_query_flag(qs, 'force-language', parsed_url.query)
+                _parse_query_flag(qs, 'bypass-lang-check', raw_query)
+                or _parse_query_flag(qs, 'force-language', raw_query)
             )
 
             lookup_gd = self._lookup_goldendict_options(include_defaults=False, api_token=admitted_token)
-            disable_css_flag = _parse_optional_query_flag(qs, 'disable-css', parsed_url.query)
+            disable_css_flag = _parse_optional_query_flag(qs, 'disable-css', raw_query)
             if disable_css_flag is not None:
                 lookup_gd['disable_css'] = disable_css_flag
             res = core_lookup(
                 text=text,
                 language=language,
                 target_lang=qs.get('target-lang', [None])[0],
-                fmt='html',
+                fmt=qs.get('format', ['html'])[0],
                 text_mode=qs.get('text-mode', ['single'])[0],
                 sections=qs.get('sections', [None])[0],
                 lemma_columns=qs.get('lemma-columns', [None])[0],
                 theme=qs.get('theme', [None])[0],
-                no_headings=_parse_query_flag(qs, 'no-headings', parsed_url.query),
+                no_headings=_parse_query_flag(qs, 'no-headings', raw_query),
                 disable_css=bool(disable_css_flag),
                 config=operation_configuration(self.server.config),
                 resolved_paths=self.server.resolved_paths,
                 goldendict=lookup_gd,
                 bypass_lang_check=bypass_lang_check,
             )
-            self._send_json(200, res, credential_bearing=True)
+            self._send_credential_html(res["html"], frame_ancestors=frame_ancestors)
             return
 
-        if path == '/api/v1/tag':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
 
-            for req_field in ('session_zid', 'language', 'row_id', 'status', 'fingerprint'):
-                if req_field not in body:
-                    raise StructuredError(ErrorCode.MISSING_FIELD, f"Missing required payload field: '{req_field}'")
+        if not text:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'text' or 'session_zid' or 'project_id' query parameter")
+        if not language:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'language' query parameter")
 
-            tag_status = _parse_strict_bool(body["status"], "status")
-            row_id_val = _parse_strict_int(body["row_id"], "row_id", min_value=0)
-            token_order_val = (
-                _parse_strict_int(body["token_order"], "token_order", min_value=0)
-                if "token_order" in body and body["token_order"] is not None
-                else row_id_val
-            )
-            occurrence_targets = _parse_tag_occurrence_targets(body.get("occurrence_targets"))
-            session_zid_val = str(body["session_zid"]).strip()
-            cfg = operation_configuration(self.server.config)
-            mapping_file = self.server.resolved_paths.get('anki_mapping_file') if self.server.resolved_paths else None
-            mapping = load_anki_mapping(mapping_file) if mapping_file else None
-            selected_col = resolve_selected_column(mapping)
+    def _route_api_lookup(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'GET':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        admitted_token = self._require_credential_admission(
+            method, query_params=qs, allow_browser_nav=False
+        )
+        session_zid = qs.get('session_zid', [None])[0] or qs.get('zid', [None])[0]
+        project_id = qs.get('project_id', [None])[0] or qs.get('project', [None])[0]
+        text = qs.get('text', [None])[0]
+        language = qs.get('language', [None])[0]
 
-            if "sentence_idx" in body and body["sentence_idx"] is not None:
-                sentence_idx_val = _parse_strict_int(body["sentence_idx"], "sentence_idx", min_value=1)
-            elif occurrence_targets is not None:
-                sentence_idx_val = occurrence_targets[0]["sentence_idx"]
-            else:
-                adapter_ro = getattr(self.server.arbiter, 'storage_adapter', None) or get_storage_adapter(
-                    cfg, self.server.resolved_paths, read_only=True
-                )
-                distinct_sentences = set()
-                if getattr(adapter_ro, 'backend_name', '') == 'sqlite' and hasattr(adapter_ro, 'db'):
-                    for w in adapter_ro.db.get_words_by_session(session_zid_val):
-                        if w.get("sentence_index") is not None:
-                            distinct_sentences.add(int(w["sentence_index"]))
-                if len(distinct_sentences) > 1:
-                    raise StructuredError(
-                        ErrorCode.INVALID_PAYLOAD,
-                        "Explicit 'sentence_idx' is required when tagging a multi-sentence session",
-                    )
-                sentence_idx_val = next(iter(distinct_sentences), 1)
-
-            req_zid = generate_server_zid(self.server)
-            deltas = _build_tag_deltas(
-                row_id_val,
-                token_order_val,
-                sentence_idx_val,
-                selected_col,
-                tag_status,
-                occurrence_targets,
-            )
-            res = self.server.arbiter.save_session(
-                session_zid=session_zid_val,
-                deltas=deltas,
-                fingerprint=body["fingerprint"],
-                language=body["language"],
-                zid=req_zid,
-            )
-            self._send_json(200, {
-                "zid": res["zid"],
-                "session_zid": res["session_zid"],
-                "fingerprint": res["fingerprint"],
-            })
-            return
-
-        if path == '/api/v1/export':
-            self._handle_export_request(method, path, require_selected_field=True)
-            return
-
-        # Atomic Language Confirmation & Session Tab Spawning
-        if path == '/api/v1/confirm-language':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-            session_zid = body.get('session_zid') or body.get('zid')
-            action = body.get('action')
-            if not session_zid:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required payload field: 'session_zid'")
-            if not action or action not in ('process', 'switch', 'keep', 'cancel'):
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid or missing required payload field 'action': '{action}'. Must be 'process', 'switch', 'keep', or 'cancel'")
-
-            if action == 'cancel':
-                _cancel_draft_session(session_zid)
-                self._send_json(200, {
-                    "ok": True,
-                    "action": "cancel",
-                    "session_zid": session_zid,
-                })
-                return
-
-            draft, claim_token, committed_lang, draft_busy = _claim_draft_session(
-                session_zid, config=operation_configuration(self.server.config)
-            )
-            if draft_busy:
-                raise StructuredError(ErrorCode.ROW_BUSY, f"Draft session '{session_zid}' is currently being confirmed")
-            if not draft:
-                raise StructuredError(ErrorCode.NOT_FOUND, f"Draft session '{session_zid}' not found or already confirmed")
-
+        if project_id:
+            pid_int = _parse_strict_int(project_id, 'project_id', min_value=1, allow_str=True)
+            req_zid = f"project_{pid_int}"
             try:
-                if action == 'process':
-                    raw_lang = body.get('chosen_source_lang') or body.get('selected_language') or body.get('target_language') or draft.get("language") or "und"
-                    if not isinstance(raw_lang, str):
-                        raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Invalid concrete study language')
-                    chosen_source_lang = raw_lang.strip().lower() if raw_lang else "und"
-                elif action == 'switch':
-                    raw_detected = draft.get("mismatch_info", {}).get("detected_language") or draft.get("language")
-                    chosen_source_lang = raw_detected.strip().lower() if raw_detected else "en"
-                elif action == 'keep':
-                    raw_exp = draft.get("language") or "en"
-                    chosen_source_lang = raw_exp.strip().lower() if raw_exp else "en"
-                else:
-                    raw_exp = draft.get("language") or "en"
-                    chosen_source_lang = raw_exp.strip().lower() if raw_exp else "en"
-
-                # Commit concrete language once before launching a tray or session effect.
-                if chosen_source_lang and chosen_source_lang != 'und' and committed_lang != chosen_source_lang:
-                    try:
-                        current = preference_store(self.server.config, self.server.resolved_paths).get('default_language')
-                        if chosen_source_lang != current:
-                            lang_res = set_language(self.server, chosen_source_lang)
-                            _sync_request_language(operation_configuration(self.server.config), self.server.config, lang_res)
-                            spawn_ahk(['--set-language', chosen_source_lang], base_dir=self.server.resolved_paths.get('base_dir'))
-                        _mark_draft_language_committed(session_zid, claim_token, chosen_source_lang)
-                    except ValueError as error:
-                        raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(error)) from error
-                    except (sqlite3.Error, QueryExecutionError) as error:
-                        raise StructuredError(ErrorCode.CONFIGURATION_ERROR, 'SQLite state is unavailable') from error
-
-                raw_tsv = draft.get("tsv_path")
-                if raw_tsv and chosen_source_lang != draft.get("language"):
-                    tsv_path_arg = None
-                else:
-                    tsv_path_arg = Path(raw_tsv) if raw_tsv else None
-
-                # Execute run_render_flow
-                api_token = getattr(self.server, 'api_key', '')
-                render_out = render_flow_fn(
-                    text=draft.get("text", ""),
-                    language=chosen_source_lang,
-                    zid=session_zid,
-                    text_mode=draft.get("text_mode", "single"),
+                synthesized = synthesize_project_materials(
+                    project_id=pid_int,
                     config=operation_configuration(self.server.config),
                     resolved_paths=self.server.resolved_paths,
-                    zoom_level=str(draft.get("zoom", "100")),
-                    theme=draft.get("theme", "dark"),
-                    tsv_path=tsv_path_arg,
-                    seq_num=int(draft["seq_num"]) if draft.get("seq_num") else None,
-                    spawn_children=False,
-                    return_children=True,
-                    api_token=api_token,
-                    server_enabled=True,
-                )
-            except BaseException:
-                _release_draft_claim(session_zid, claim_token, draft)
-                raise
-
-            _complete_draft_session(session_zid, claim_token, draft)
-            if isinstance(render_out, tuple):
-                html_result, child_args = render_out
-            else:
-                html_result = render_out
-                child_args = getattr(render_out, 'children', [])
-
-            resolved_session_zid = _resolve_rendered_session_zid(html_result, session_zid)
-            _remember_session_alias(session_zid, resolved_session_zid)
-            session_zid = resolved_session_zid
-
-            # Construct URLs for browser tabs
-            port = getattr(self.server, 'server_port', None) or (self.server.server_address[1] if hasattr(self.server, 'server_address') else 18335)
-            raw_host = self.server.server_address[0] if hasattr(self.server, 'server_address') else ''
-            formatted_host = _format_http_host(normalize_loopback_connect_host(raw_host))
-            theme = draft.get("theme", "dark")
-
-            def build_browser_url(s_zid, s_num):
-                return f"http://{formatted_host}:{port}/?session_zid={urllib.parse.quote(str(s_zid))}&seq_num={urllib.parse.quote(str(s_num))}&theme={urllib.parse.quote(str(theme))}"
-
-            parent_mode = "full"
-            delivery_mode = "container"
-            if hasattr(self.server, 'config') and operation_configuration(self.server.config) and operation_configuration(self.server.config).has_section("sentences_mode"):
-                parent_mode = operation_configuration(self.server.config).get("sentences_mode", "parent_mode", fallback="full").lower()
-                raw_delivery = operation_configuration(self.server.config).get("sentences_mode", "delivery_mode", fallback=None)
-                if raw_delivery is not None:
-                    del_val = raw_delivery.strip().lower()
-                    delivery_mode = del_val if del_val in ("container", "multi_window") else "container"
-                else:
-                    raw_wtm = operation_configuration(self.server.config).get("sentences_mode", "web_tab_mode", fallback="container").strip().lower()
-                    delivery_mode = "multi_window" if raw_wtm == "tabs" else "container"
-
-            child_items = []
-            i = 0
-            curr_seq = 2
-            while i < len(child_args):
-                arg = child_args[i]
-                if arg == "--seq-num" and i + 1 < len(child_args):
-                    try:
-                        curr_seq = int(child_args[i + 1])
-                    except Exception:
-                        pass
-                    i += 2
-                elif arg == "--restore" and i + 1 < len(child_args):
-                    t_path = child_args[i + 1]
-                    m_zid = re.search(r'(\d{14}(?:-\d+)?)', Path(str(t_path)).name)
-                    c_zid = m_zid.group(1) if m_zid else session_zid
-                    child_items.append((curr_seq, c_zid))
-                    i += 2
-                else:
-                    i += 1
-
-            spawn_urls = []
-            if parent_mode != 'stub' or not child_items:
-                spawn_urls.append(build_browser_url(session_zid, 1))
-
-            if delivery_mode != 'container':
-                for c_seq, c_zid in child_items:
-                    spawn_urls.append(build_browser_url(c_zid, c_seq))
-
-            spawned_urls = []
-            for u in spawn_urls:
-                try:
-                    webbrowser.open_new_tab(u)
-                    spawned_urls.append(u)
-                    time.sleep(0.05)
-                except Exception as e:
-                    logger.warning(f"Failed to spawn browser tab for {u}: {e}")
-
-            self._send_json(200, {
-                "ok": True,
-                "action": action,
-                "language": chosen_source_lang,
-                "session_zid": session_zid,
-                "urls": spawned_urls,
-            })
-            return
-
-        # Browser tab spawning endpoint (bypasses browser popup blocking)
-        if path == '/api/v1/spawn-tabs':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-            if 'urls' in body:
-                raw_urls = body.get('urls')
-                if not isinstance(raw_urls, list):
-                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'urls' must be a list of URL strings")
-            else:
-                raw_urls = []
-
-            if not raw_urls and 'children' in body:
-                children = body.get('children')
-                if children is not None and not isinstance(children, list):
-                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'children' must be a list")
-                if isinstance(children, list):
-                    for c in children:
-                        if isinstance(c, dict):
-                            z = c.get('zid') or c.get('session_zid')
-                            s = c.get('seq_num', '1')
-                            if z:
-                                raw_urls.append(f"/session/render?session_zid={urllib.parse.quote(str(z))}&seq_num={urllib.parse.quote(str(s))}&bypass_lang_check=true")
-                        elif isinstance(c, str):
-                            raw_urls.append(c)
-
-            port = getattr(self.server, 'server_port', None) or (self.server.server_address[1] if hasattr(self.server, 'server_address') else 18335)
-            raw_host = self.server.server_address[0] if hasattr(self.server, 'server_address') else ''
-            base_url = f"http://{_format_http_host(normalize_loopback_connect_host(raw_host))}:{port}"
-
-            allowed_hosts = self._allowed_controller_hosts()
-            sanitized_urls = [
-                _sanitize_spawn_tab_url(u, base_url, allowed_hosts)
-                for u in raw_urls
-            ]
-            spawned_urls = []
-            for full_url in sanitized_urls:
-                try:
-                    webbrowser.open_new_tab(full_url)
-                    spawned_urls.append(full_url)
-                except Exception as e:
-                    logger.warning(f"Failed to spawn tab for url {_redact_url_tokens(full_url)}: {_redact_url_tokens(str(e))}")
-
-            self._send_json(200, {
-                "ok": True,
-                "spawned": len(spawned_urls),
-                "urls": spawned_urls
-            })
-            return
-
-        # Browser synthesis endpoint and retained host-play compatibility aliases.
-        if path in ('/api/v1/audio/synthesize', '/api/v1/audio/play', '/session/play'):
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            self._audio_request(path)
-            return
-
-        # 5. Admin Panel UI & Static Assets
-        if path in ('/admin', '/admin/'):
-            if method != 'GET':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            admitted_token = self._require_credential_admission(
-                method, query_params=qs, allow_browser_nav=True
-            )
-            desk_dir = Path(__file__).resolve().parent
-            admin_html_path = desk_dir / "assets" / "admin.html"
-            if not admin_html_path.exists():
-                raise StructuredError(ErrorCode.NOT_FOUND, "Admin panel HTML not found")
-            from kardenwort_desk import serialize_json_island
-            admin_html = admin_html_path.read_text(encoding='utf-8')
-            bootstrap_tag = (
-                '<script id="kardenwort-admin-bootstrap" type="application/json">'
-                + serialize_json_island({"api_token": admitted_token})
-                + '</script>\n    '
-            )
-            if '<script src="/assets/admin.js"></script>' in admin_html:
-                admin_html = admin_html.replace(
-                    '<script src="/assets/admin.js"></script>',
-                    bootstrap_tag + '<script src="/assets/admin.js"></script>',
-                    1,
-                )
-            else:
-                admin_html = admin_html.replace('</body>', bootstrap_tag + '</body>', 1)
-            self._send_credential_html(admin_html)
-            return
-
-        if path.startswith('/assets/') or path in ('/admin.css', '/admin.js'):
-            if method != 'GET':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            desk_dir = Path(__file__).resolve().parent
-            assets_dir = (desk_dir / "assets").resolve()
-            if path in ('/admin.css', '/admin.js'):
-                req_rel = path.lstrip('/')
-            else:
-                req_rel = path[len('/assets/'):]
-
-            from kardenwort_assets import resolve_static_asset
-            native_root = getattr(self.server, 'resolved_paths', {}).get('autohotkey_dir')
-            try:
-                target_path = resolve_static_asset(assets_dir, req_rel, native_root)
-            except ValueError as exc:
-                raise StructuredError(ErrorCode.UNAUTHORIZED, "Path traversal forbidden") from exc
-            except FileNotFoundError as exc:
-                raise StructuredError(ErrorCode.NOT_FOUND, f"Static asset '{req_rel}' not found") from exc
-
-            self._serve_static_file(target_path)
-            return
-
-        # 5.1 Static Web Shell & Assets (web/ directory: /, /index.html, /css/*, /js/*, /favicon.ico)
-        if (
-            path in ('/', '/index.html', '/favicon.ico')
-            or path.startswith('/css/')
-            or path.startswith('/js/')
-            or path.startswith('/web/')
-        ):
-            if method != 'GET':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            desk_dir = Path(__file__).resolve().parent
-            web_dir = (desk_dir / "web").resolve()
-
-            if path in ('/', '/index.html'):
-                target_path = (web_dir / "index.html").resolve()
-            elif path == '/favicon.ico':
-                target_path = (web_dir / "favicon.ico").resolve()
-                if not target_path.exists():
-                    target_path = (desk_dir / "assets" / "favicon.ico").resolve()
-                if not target_path.exists():
-                    target_path = (desk_dir / "assets" / "numbers" / "1.ico").resolve()
-            elif path.startswith('/web/'):
-                req_rel = path[len('/web/'):]
-                target_path = (web_dir / req_rel).resolve()
-            else:
-                req_rel = path.lstrip('/')
-                target_path = (web_dir / req_rel).resolve()
-
-            allowed = False
-            try:
-                target_path.relative_to(web_dir)
-                allowed = True
-            except ValueError:
-                if path == '/favicon.ico':
-                    try:
-                        target_path.relative_to((desk_dir / "assets").resolve())
-                        allowed = True
-                    except ValueError:
-                        pass
-
-            if not allowed:
-                raise StructuredError(ErrorCode.UNAUTHORIZED, "Path traversal forbidden")
-
-            if not target_path.exists() or not target_path.is_file():
-                raise StructuredError(ErrorCode.NOT_FOUND, f"Static asset '{path}' not found")
-
-            self._serve_static_file(target_path)
-            return
-
-        # 6. Admin Project Tree REST API Endpoints
-        if path == '/api/v1/admin/projects':
-            from kardenwort_db import KardenwortDB
-            if method == 'GET':
-                self._authenticate_token(query_params=qs, require_configured=True)
-                db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
-                tree = db.get_project_tree()
-                self._send_json(200, {"ok": True, "projects": tree})
-                return
-            elif method == 'POST':
-                body = self._read_json_body()
-                self._authenticate_token(body, require_configured=True)
-                db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
-                title = body.get('title')
-                if not title:
-                    raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'title' in project payload")
-                slug = body.get('slug')
-                parent_id = body.get('parent_id')
-                description = body.get('description', '')
-                project_id = db.create_project(
-                    title=title,
-                    slug=slug,
-                    parent_id=_parse_strict_int(parent_id, 'parent_id', min_value=1) if parent_id is not None else None,
-                    description=description
-                )
-                self._send_json(200, {"ok": True, "project_id": project_id})
-                return
-            else:
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-
-        if path == '/api/v1/admin/projects/update':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-            project_id = body.get('project_id')
-            if project_id is None:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload")
-            pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
-            updates = {k: v for k, v in body.items() if k in ('title', 'slug', 'description', 'parent_id', 'order_index')}
-            if updates.get('parent_id') is not None:
-                updates['parent_id'] = _parse_strict_int(updates['parent_id'], 'parent_id', min_value=1)
-            if updates.get('order_index') is not None:
-                updates['order_index'] = _parse_strict_int(updates['order_index'], 'order_index', min_value=0)
-            from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
-            ok = db.update_project(pid_int, updates)
-            self._send_json(200, {"ok": ok, "project_id": pid_int})
-            return
-
-        if path == '/api/v1/admin/projects/delete':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-            project_id = body.get('project_id')
-            if project_id is None:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload")
-            pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
-            from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
-            ok = db.soft_delete_project(pid_int)
-            self._send_json(200, {"ok": ok, "project_id": pid_int})
-            return
-
-        if path == '/api/v1/admin/projects/link':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-            project_id = body.get('project_id')
-            session_zid = body.get('session_zid')
-            if project_id is None:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload")
-            if not session_zid:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
-            pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
-            from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
-            try:
-                ok = db.link_session_to_project(pid_int, str(session_zid))
-            except QuerySecurityError as sec_err:
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(sec_err)) from sec_err
-            self._send_json(200, {"ok": ok, "project_id": pid_int, "session_zid": session_zid})
-            return
-
-        if path == '/api/v1/admin/projects/batch-link':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-            project_id = body.get('project_id')
-            if project_id is None:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload")
-            pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
-
-            mode = body.get('mode', 'explicit')
-            session_zids = body.get('session_zids') or body.get('zids') or []
-            filter_params, filter_pid, excluded_zids = _parse_batch_scope(body)
-
-            from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
-
-            try:
-                if mode == 'all_matching' or (not session_zids and body.get('all_matching')):
-                    linked_count = db.link_sessions_batch(
-                        project_id=pid_int,
-                        session_zids=None,
-                        query=filter_params.get('query'),
-                        language=filter_params.get('language'),
-                        assigned=filter_params.get('assigned'),
-                        filter_project_id=filter_pid,
-                        excluded_zids=excluded_zids,
-                    )
-                else:
-                    if not isinstance(session_zids, list) or len(session_zids) == 0:
-                        raise StructuredError(ErrorCode.MISSING_FIELD, "Missing or empty 'session_zids' in payload")
-                    clean_list = [str(z) for z in session_zids if str(z) not in excluded_zids]
-                    linked_count = db.link_sessions_batch(
-                        project_id=pid_int,
-                        session_zids=clean_list,
-                    )
-            except QuerySecurityError as sec_err:
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(sec_err)) from sec_err
-            self._send_json(200, {"ok": True, "project_id": pid_int, "linked_count": linked_count})
-            return
-
-        if path == '/api/v1/admin/projects/unlink':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-            project_id = body.get('project_id')
-            session_zid = body.get('session_zid')
-            if project_id is None:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload")
-            if not session_zid:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
-            pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
-            from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
-            ok = db.unlink_session_from_project(pid_int, str(session_zid))
-            self._send_json(200, {"ok": ok, "project_id": pid_int, "session_zid": session_zid})
-            return
-
-        if path == '/api/v1/admin/projects/reorder':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-            project_id = body.get('project_id')
-            session_zids = body.get('session_zids', [])
-            if project_id is None:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload")
-            pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
-            if not isinstance(session_zids, list):
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, "'session_zids' must be a list")
-            from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
-            ok = db.reorder_project_sessions(pid_int, session_zids)
-            self._send_json(200, {"ok": ok, "project_id": pid_int, "session_zids": session_zids})
-            return
-
-        if path == '/api/v1/admin/projects/export-deck':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-            project_id = body.get('project_id')
-            if project_id is None:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload")
-            pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
-            lang = body.get('language')
-            req_zid = generate_server_zid(self.server)
-            res = aggregate_project_materials(
-                project_id=pid_int,
-                config=operation_configuration(self.server.config),
-                resolved_paths=self.server.resolved_paths,
-                language=lang,
-                zid=req_zid,
-            )
-            self._send_json(200, res)
-            return
-
-        if path == '/api/v1/admin/projects/synthesize':
-            if method not in ('GET', 'POST'):
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            materialize = False
-            enrich_headings = False
-            requested_session_zid = None
-            if method == 'POST':
-                body = self._read_json_body()
-                self._authenticate_token(body, require_configured=True)
-                project_id = body.get('project_id')
-                lang = body.get('language')
-                materialize = bool(body.get('materialize', False))
-                enrich_headings = bool(body.get('enrich_headings', False))
-                requested_session_zid = body.get('session_zid') or body.get('zid')
-            else:
-                self._authenticate_token(query_params=qs, require_configured=True)
-                project_id = qs.get('project_id', [None])[0] or qs.get('project', [None])[0]
-                lang = qs.get('language', [None])[0]
-
-            if project_id is None:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload/parameters")
-            pid_int = _parse_strict_int(project_id, 'project_id', min_value=1, allow_str=(method == 'GET'))
-
-            cfg = operation_configuration(self.server.config)
-            if not materialize:
-                req_zid = generate_server_zid(self.server)
-                res = synthesize_project_materials(
-                    project_id=pid_int,
-                    config=cfg,
-                    resolved_paths=self.server.resolved_paths,
-                    language=lang,
+                    language=language,
                     zid=req_zid,
                     read_only=True,
                     enrich_headings=False,
                 )
-                self._send_json(200, res)
-                return
+            except StructuredError as se:
+                if se.error_code == ErrorCode.CONFIGURATION_ERROR:
+                    raise
+                raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials synthesis failed: {se}")
+            except (sqlite3.Error, QueryExecutionError) as db_err:
+                raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
+            except Exception as e:
+                raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials synthesis failed: {e}")
 
-            # Explicit authenticated materialization mode (POST with materialize=true)
-            if requested_session_zid is not None:
-                req_zid_str = str(requested_session_zid).strip()
-                if len(req_zid_str) != 14 or not req_zid_str.isascii() or not req_zid_str.isdigit() or req_zid_str == '0' * 14:
-                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Invalid 'session_zid' for project materialization (expected 14-digit ZID)")
-                target_zid = req_zid_str
-            else:
-                target_zid = generate_unique_zid()
+            source_text = synthesized.get("source_text", "")
+            sess_lang = synthesized.get("source_language") or language or "de"
+            target_lang = synthesized.get("target_language") or qs.get('target-lang', ['ru'])[0]
+            data_rows = synthesized.get("data_rows", [])
+            headers = synthesized.get("headers", [])
+            comments = synthesized.get("comments", [])
+            sentence_translation = ""
+            if synthesized.get("sentences"):
+                is_single_para = ((synthesized.get("text_mode") or "single") == 'single' and '\n' not in (source_text or '').strip() and '\r' not in (source_text or '').strip())
+                joiner = " " if is_single_para else "\n"
+                sentence_translation = joiner.join([
+                    (str(s.get("sentence_destination") or "").strip() or str(s.get("sentence_destination2") or "").strip() or str(s.get("sentence_source") or "").strip())
+                    for s in synthesized["sentences"]
+                ])
+            fingerprint = compute_content_fingerprint(data_rows)
+            synth_zid = synthesized.get("session_zid") or f"project_{project_id}"
 
-            adapter = get_storage_adapter(cfg, self.server.resolved_paths)
-            project_marker = f"(ID: {pid_int})"
-            existing = adapter.db.get_session(target_zid) if getattr(adapter, 'backend_name', '') == 'sqlite' else None
+            goldendict = self._lookup_goldendict_options(default_theme='compact')
 
-            if existing is not None:
-                proj_meta = adapter.db.get_project(pid_int)
-                expected_slug = (proj_meta.get("slug") or f"project_{pid_int}") if proj_meta else f"project_{pid_int}"
-                if existing.get("synthesized_project_id") == pid_int:
-                    restored_existing = adapter.restore_session(target_zid)
-                    self._send_json(200, {
-                        "ok": True,
-                        "materialized": True,
-                        "reused": True,
-                        "session_zid": target_zid,
-                        "project_id": pid_int,
-                        "slug": restored_existing.get("slug") or expected_slug,
-                        "source_language": restored_existing.get("source_language") or lang or "de",
-                        "target_language": restored_existing.get("target_language") or "ru",
-                        "fingerprint": canonical_sqlite_fingerprint(restored_existing),
-                    })
-                    return
-                raise StructuredError(
-                    ErrorCode.ROW_STALE,
-                    f"Session ZID '{target_zid}' already belongs to another session",
-                )
-
-            res = synthesize_project_materials(
-                project_id=pid_int,
-                config=cfg,
+            html = render_lookup_html(
+                text=source_text,
+                language=sess_lang,
+                target_lang=target_lang,
+                config=operation_configuration(self.server.config),
                 resolved_paths=self.server.resolved_paths,
-                language=lang,
-                zid=target_zid,
-                read_only=False,
-                enrich_headings=enrich_headings,
-            )
-            sess_lang = res.get("source_language") or lang or "de"
-            target_lang = res.get("target_language") or cfg.get(SEC_SETTINGS, "default_target_language", fallback="ru")
-            slug = res.get("slug") or f"project_{pid_int}"
-            source_text = res.get("source_text", "")
-            headers = res.get("headers", [])
-            data_rows = res.get("data_rows", [])
-            comments = list(res.get("comments") or [])
-            if not any(project_marker in str(c) for c in comments):
-                comments.append(f"# Synthesized Project Session: {res.get('project_title', '')} {project_marker}")
-            sentences_payload = res.get("sentences")
-            adapter.save_session(
-                session_zid=target_zid,
-                slug=slug,
-                source_language=sess_lang,
-                target_language=target_lang,
-                text_mode="multi",
-                source_raw_text=source_text,
+                zid=synth_zid,
+                goldendict=goldendict,
                 comments=comments,
                 headers=headers,
                 data_rows=data_rows,
-                sentences=sentences_payload,
-                synthesized_project_id=pid_int,
-            )
-            payload = dict(res)
-            payload["session_zid"] = target_zid
-            payload["materialized"] = True
-            payload["reused"] = False
-            self._send_json(200, payload)
-            return
-
-        if path == '/api/v1/admin/sessions':
-            if method != 'GET':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            self._authenticate_token(query_params=qs, require_configured=True)
-
-            query = qs.get('query', [None])[0] or qs.get('q', [None])[0]
-            language = qs.get('language', [None])[0] or qs.get('lang', [None])[0]
-            assigned_raw = qs.get('assigned', [None])[0]
-            project_id_raw = qs.get('project_id', [None])[0]
-            limit_raw = qs.get('limit', [None])[0]
-            offset_raw = qs.get('offset', [None])[0]
-
-            limit = _parse_strict_int(limit_raw, 'limit', min_value=1, max_value=1000, allow_str=True) if limit_raw is not None else 50
-            offset = _parse_strict_int(offset_raw, 'offset', min_value=0, allow_str=True) if offset_raw is not None else 0
-            project_id = _parse_strict_int(project_id_raw, 'project_id', min_value=1, allow_str=True) if project_id_raw is not None and str(project_id_raw).strip() != '' else None
-
-            from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
-            sessions, total_count = db.search_sessions(
-                query=query,
-                language=language,
-                assigned=assigned_raw,
-                project_id=project_id,
-                limit=limit,
-                offset=offset,
+                sentence_translation=sentence_translation,
+                session_zid=synth_zid,
+                api_token="",
+                server_enabled=False,
+                fingerprint=fingerprint,
+                read_only_preview=True,
             )
             self._send_json(200, {
                 "ok": True,
-                "sessions": sessions,
-                "total_count": total_count,
-                "limit": limit,
-                "offset": offset,
+                "html": html,
+                "project_id": int(project_id),
+                "session_zid": synth_zid,
+                "language": sess_lang,
+                "fingerprint": fingerprint,
+                "total_sessions": synthesized.get("total_sessions", 0),
+                "total_words": synthesized.get("total_words", 0),
+            }, credential_bearing=True)
+            return
+
+        if session_zid:
+            adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
+            if getattr(adapter, 'backend_name', '') == 'sqlite' and not adapter.db.db_path.exists():
+                raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage database is unavailable: {adapter.db.db_path}")
+            try:
+                restored = adapter.restore_session(session_zid)
+            except (sqlite3.Error, QueryExecutionError) as db_err:
+                raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
+            except Exception as e:
+                raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{session_zid}' not found: {e}")
+
+            source_text = restored.get("source_text", "")
+            sess_lang = restored.get("source_language") or language or "de"
+            target_lang = restored.get("target_language") or qs.get('target-lang', ['ru'])[0]
+            headers, data_rows = reword.restored_manifest_rows(restored)
+            comments = restored.get("comments", [])
+            sentence_translation = restored.get("sentence_translation", "")
+            text_mode_val = restored.get("text_mode") or (restored.get("session") or {}).get("text_mode") or "single"
+            is_single_para = (text_mode_val == 'single' and '\n' not in (source_text or '').strip() and '\r' not in (source_text or '').strip())
+            if is_single_para and sentence_translation:
+                sentence_translation = " ".join([p.strip() for p in re.split(r'[\r\n]+', sentence_translation) if p.strip()])
+
+            fingerprint = canonical_sqlite_fingerprint(restored)
+
+            goldendict = self._lookup_goldendict_options(default_theme='compact', api_token=admitted_token)
+
+            html = render_lookup_html(
+                text=source_text,
+                language=sess_lang,
+                target_lang=target_lang,
+                config=operation_configuration(self.server.config),
+                resolved_paths=self.server.resolved_paths,
+                zid=session_zid,
+                goldendict=goldendict,
+                comments=comments,
+                headers=headers,
+                data_rows=data_rows,
+                sentence_translation=sentence_translation,
+                session_zid=session_zid,
+                api_token=admitted_token,
+                server_enabled=True,
+                fingerprint=fingerprint,
+            )
+            self._send_json(200, {
+                "ok": True,
+                "html": html,
+                "session_zid": session_zid,
+                "language": sess_lang,
+                "fingerprint": fingerprint
+            }, credential_bearing=True)
+            return
+
+        if not text:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'text' or 'project_id' query parameter")
+        if not language:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required 'language' query parameter")
+
+        raw_query = urllib.parse.urlparse(self.path).query
+        bypass_lang_check = (
+            _parse_query_flag(qs, 'bypass-lang-check', raw_query)
+            or _parse_query_flag(qs, 'force-language', raw_query)
+        )
+
+        lookup_gd = self._lookup_goldendict_options(include_defaults=False, api_token=admitted_token)
+        disable_css_flag = _parse_optional_query_flag(qs, 'disable-css', raw_query)
+        if disable_css_flag is not None:
+            lookup_gd['disable_css'] = disable_css_flag
+        res = core_lookup(
+            text=text,
+            language=language,
+            target_lang=qs.get('target-lang', [None])[0],
+            fmt='html',
+            text_mode=qs.get('text-mode', ['single'])[0],
+            sections=qs.get('sections', [None])[0],
+            lemma_columns=qs.get('lemma-columns', [None])[0],
+            theme=qs.get('theme', [None])[0],
+            no_headings=_parse_query_flag(qs, 'no-headings', raw_query),
+            disable_css=bool(disable_css_flag),
+            config=operation_configuration(self.server.config),
+            resolved_paths=self.server.resolved_paths,
+            goldendict=lookup_gd,
+            bypass_lang_check=bypass_lang_check,
+        )
+        self._send_json(200, res, credential_bearing=True)
+        return
+
+    def _route_api_tag(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+
+        for req_field in ('session_zid', 'language', 'row_id', 'status', 'fingerprint'):
+            if req_field not in body:
+                raise StructuredError(ErrorCode.MISSING_FIELD, f"Missing required payload field: '{req_field}'")
+
+        tag_status = _parse_strict_bool(body["status"], "status")
+        row_id_val = _parse_strict_int(body["row_id"], "row_id", min_value=0)
+        token_order_val = (
+            _parse_strict_int(body["token_order"], "token_order", min_value=0)
+            if "token_order" in body and body["token_order"] is not None
+            else row_id_val
+        )
+        occurrence_targets = _parse_tag_occurrence_targets(body.get("occurrence_targets"))
+        session_zid_val = str(body["session_zid"]).strip()
+        cfg = operation_configuration(self.server.config)
+        mapping_file = self.server.resolved_paths.get('anki_mapping_file') if self.server.resolved_paths else None
+        mapping = load_anki_mapping(mapping_file) if mapping_file else None
+        selected_col = resolve_selected_column(mapping)
+
+        if "sentence_idx" in body and body["sentence_idx"] is not None:
+            sentence_idx_val = _parse_strict_int(body["sentence_idx"], "sentence_idx", min_value=1)
+        elif occurrence_targets is not None:
+            sentence_idx_val = occurrence_targets[0]["sentence_idx"]
+        else:
+            adapter_ro = getattr(self.server.arbiter, 'storage_adapter', None) or get_storage_adapter(
+                cfg, self.server.resolved_paths, read_only=True
+            )
+            distinct_sentences = set()
+            if getattr(adapter_ro, 'backend_name', '') == 'sqlite' and hasattr(adapter_ro, 'db'):
+                for w in adapter_ro.db.get_words_by_session(session_zid_val):
+                    if w.get("sentence_index") is not None:
+                        distinct_sentences.add(int(w["sentence_index"]))
+            if len(distinct_sentences) > 1:
+                raise StructuredError(
+                    ErrorCode.INVALID_PAYLOAD,
+                    "Explicit 'sentence_idx' is required when tagging a multi-sentence session",
+                )
+            sentence_idx_val = next(iter(distinct_sentences), 1)
+
+        req_zid = generate_server_zid(self.server)
+        deltas = _build_tag_deltas(
+            row_id_val,
+            token_order_val,
+            sentence_idx_val,
+            selected_col,
+            tag_status,
+            occurrence_targets,
+        )
+        res = self.server.arbiter.save_session(
+            session_zid=session_zid_val,
+            deltas=deltas,
+            fingerprint=body["fingerprint"],
+            language=body["language"],
+            zid=req_zid,
+        )
+        self._send_json(200, {
+            "zid": res["zid"],
+            "session_zid": res["session_zid"],
+            "fingerprint": res["fingerprint"],
+        })
+        return
+
+    def _route_api_export(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        self._handle_export_request(method, path, require_selected_field=True)
+        return
+
+    def _route_confirm_language(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        render_flow_fn = self._resolve_render_flow_fn()
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        session_zid = body.get('session_zid') or body.get('zid')
+        action = body.get('action')
+        if not session_zid:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required payload field: 'session_zid'")
+        if not action or action not in ('process', 'switch', 'keep', 'cancel'):
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid or missing required payload field 'action': '{action}'. Must be 'process', 'switch', 'keep', or 'cancel'")
+
+        if action == 'cancel':
+            _cancel_draft_session(session_zid)
+            self._send_json(200, {
+                "ok": True,
+                "action": "cancel",
+                "session_zid": session_zid,
             })
             return
 
-        if path == '/api/v1/admin/sessions/delete':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-            session_zid = body.get('session_zid') or body.get('zid')
-            if not session_zid:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
-            from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
-            ok = db.soft_delete_session(str(session_zid))
-            if ok and hasattr(self.server, 'arbiter') and self.server.arbiter:
-                self.server.arbiter.invalidate_deleted_sessions([str(session_zid)])
-            self._send_json(200, {"ok": ok, "session_zid": session_zid})
+        draft, claim_token, committed_lang, draft_busy = _claim_draft_session(
+            session_zid, config=operation_configuration(self.server.config)
+        )
+        if draft_busy:
+            raise StructuredError(ErrorCode.ROW_BUSY, f"Draft session '{session_zid}' is currently being confirmed")
+        if not draft:
+            raise StructuredError(ErrorCode.NOT_FOUND, f"Draft session '{session_zid}' not found or already confirmed")
+
+        try:
+            if action == 'process':
+                raw_lang = body.get('chosen_source_lang') or body.get('selected_language') or body.get('target_language') or draft.get("language") or "und"
+                if not isinstance(raw_lang, str):
+                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Invalid concrete study language')
+                chosen_source_lang = raw_lang.strip().lower() if raw_lang else "und"
+            elif action == 'switch':
+                raw_detected = draft.get("mismatch_info", {}).get("detected_language") or draft.get("language")
+                chosen_source_lang = raw_detected.strip().lower() if raw_detected else "en"
+            elif action == 'keep':
+                raw_exp = draft.get("language") or "en"
+                chosen_source_lang = raw_exp.strip().lower() if raw_exp else "en"
+            else:
+                raw_exp = draft.get("language") or "en"
+                chosen_source_lang = raw_exp.strip().lower() if raw_exp else "en"
+
+            # Commit concrete language once before launching a tray or session effect.
+            if chosen_source_lang and chosen_source_lang != 'und' and committed_lang != chosen_source_lang:
+                try:
+                    current = preference_store(self.server.config, self.server.resolved_paths).get('default_language')
+                    if chosen_source_lang != current:
+                        lang_res = set_language(self.server, chosen_source_lang)
+                        _sync_request_language(operation_configuration(self.server.config), self.server.config, lang_res)
+                        spawn_ahk(['--set-language', chosen_source_lang], base_dir=self.server.resolved_paths.get('base_dir'))
+                    _mark_draft_language_committed(session_zid, claim_token, chosen_source_lang)
+                except ValueError as error:
+                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(error)) from error
+                except (sqlite3.Error, QueryExecutionError) as error:
+                    raise StructuredError(ErrorCode.CONFIGURATION_ERROR, 'SQLite state is unavailable') from error
+
+            raw_tsv = draft.get("tsv_path")
+            if raw_tsv and chosen_source_lang != draft.get("language"):
+                tsv_path_arg = None
+            else:
+                tsv_path_arg = Path(raw_tsv) if raw_tsv else None
+
+            # Execute run_render_flow
+            api_token = getattr(self.server, 'api_key', '')
+            render_out = render_flow_fn(
+                text=draft.get("text", ""),
+                language=chosen_source_lang,
+                zid=session_zid,
+                text_mode=draft.get("text_mode", "single"),
+                config=operation_configuration(self.server.config),
+                resolved_paths=self.server.resolved_paths,
+                zoom_level=str(draft.get("zoom", "100")),
+                theme=draft.get("theme", "dark"),
+                tsv_path=tsv_path_arg,
+                seq_num=int(draft["seq_num"]) if draft.get("seq_num") else None,
+                spawn_children=False,
+                return_children=True,
+                api_token=api_token,
+                server_enabled=True,
+            )
+        except BaseException:
+            _release_draft_claim(session_zid, claim_token, draft)
+            raise
+
+        _complete_draft_session(session_zid, claim_token, draft)
+        if isinstance(render_out, tuple):
+            html_result, child_args = render_out
+        else:
+            html_result = render_out
+            child_args = getattr(render_out, 'children', [])
+
+        resolved_session_zid = _resolve_rendered_session_zid(html_result, session_zid)
+        _remember_session_alias(session_zid, resolved_session_zid)
+        session_zid = resolved_session_zid
+
+        # Construct URLs for browser tabs
+        port = getattr(self.server, 'server_port', None) or (self.server.server_address[1] if hasattr(self.server, 'server_address') else 18335)
+        raw_host = self.server.server_address[0] if hasattr(self.server, 'server_address') else ''
+        formatted_host = _format_http_host(normalize_loopback_connect_host(raw_host))
+        theme = draft.get("theme", "dark")
+
+        def build_browser_url(s_zid, s_num):
+            return f"http://{formatted_host}:{port}/?session_zid={urllib.parse.quote(str(s_zid))}&seq_num={urllib.parse.quote(str(s_num))}&theme={urllib.parse.quote(str(theme))}"
+
+        parent_mode = "full"
+        delivery_mode = "container"
+        if hasattr(self.server, 'config') and operation_configuration(self.server.config) and operation_configuration(self.server.config).has_section("sentences_mode"):
+            parent_mode = operation_configuration(self.server.config).get("sentences_mode", "parent_mode", fallback="full").lower()
+            raw_delivery = operation_configuration(self.server.config).get("sentences_mode", "delivery_mode", fallback=None)
+            if raw_delivery is not None:
+                del_val = raw_delivery.strip().lower()
+                delivery_mode = del_val if del_val in ("container", "multi_window") else "container"
+            else:
+                raw_wtm = operation_configuration(self.server.config).get("sentences_mode", "web_tab_mode", fallback="container").strip().lower()
+                delivery_mode = "multi_window" if raw_wtm == "tabs" else "container"
+
+        child_items = []
+        i = 0
+        curr_seq = 2
+        while i < len(child_args):
+            arg = child_args[i]
+            if arg == "--seq-num" and i + 1 < len(child_args):
+                try:
+                    curr_seq = int(child_args[i + 1])
+                except Exception:
+                    pass
+                i += 2
+            elif arg == "--restore" and i + 1 < len(child_args):
+                t_path = child_args[i + 1]
+                m_zid = re.search(r'(\d{14}(?:-\d+)?)', Path(str(t_path)).name)
+                c_zid = m_zid.group(1) if m_zid else session_zid
+                child_items.append((curr_seq, c_zid))
+                i += 2
+            else:
+                i += 1
+
+        spawn_urls = []
+        if parent_mode != 'stub' or not child_items:
+            spawn_urls.append(build_browser_url(session_zid, 1))
+
+        if delivery_mode != 'container':
+            for c_seq, c_zid in child_items:
+                spawn_urls.append(build_browser_url(c_zid, c_seq))
+
+        spawned_urls = []
+        for u in spawn_urls:
+            try:
+                webbrowser.open_new_tab(u)
+                spawned_urls.append(u)
+                time.sleep(0.05)
+            except Exception as e:
+                logger.warning(f"Failed to spawn browser tab for {u}: {e}")
+
+        self._send_json(200, {
+            "ok": True,
+            "action": action,
+            "language": chosen_source_lang,
+            "session_zid": session_zid,
+            "urls": spawned_urls,
+        })
+        return
+
+    def _route_spawn_tabs(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        if 'urls' in body:
+            raw_urls = body.get('urls')
+            if not isinstance(raw_urls, list):
+                raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'urls' must be a list of URL strings")
+        else:
+            raw_urls = []
+
+        if not raw_urls and 'children' in body:
+            children = body.get('children')
+            if children is not None and not isinstance(children, list):
+                raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'children' must be a list")
+            if isinstance(children, list):
+                for c in children:
+                    if isinstance(c, dict):
+                        z = c.get('zid') or c.get('session_zid')
+                        s = c.get('seq_num', '1')
+                        if z:
+                            raw_urls.append(f"/session/render?session_zid={urllib.parse.quote(str(z))}&seq_num={urllib.parse.quote(str(s))}&bypass_lang_check=true")
+                    elif isinstance(c, str):
+                        raw_urls.append(c)
+
+        port = getattr(self.server, 'server_port', None) or (self.server.server_address[1] if hasattr(self.server, 'server_address') else 18335)
+        raw_host = self.server.server_address[0] if hasattr(self.server, 'server_address') else ''
+        base_url = f"http://{_format_http_host(normalize_loopback_connect_host(raw_host))}:{port}"
+
+        allowed_hosts = self._allowed_controller_hosts()
+        sanitized_urls = [
+            _sanitize_spawn_tab_url(u, base_url, allowed_hosts)
+            for u in raw_urls
+        ]
+        spawned_urls = []
+        for full_url in sanitized_urls:
+            try:
+                webbrowser.open_new_tab(full_url)
+                spawned_urls.append(full_url)
+            except Exception as e:
+                logger.warning(f"Failed to spawn tab for url {_redact_url_tokens(full_url)}: {_redact_url_tokens(str(e))}")
+
+        self._send_json(200, {
+            "ok": True,
+            "spawned": len(spawned_urls),
+            "urls": spawned_urls
+        })
+        return
+
+    def _route_audio(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        self._audio_request(path)
+        return
+
+    def _route_admin_page(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'GET':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        admitted_token = self._require_credential_admission(
+            method, query_params=qs, allow_browser_nav=True
+        )
+        desk_dir = Path(__file__).resolve().parent
+        admin_html_path = desk_dir / "assets" / "admin.html"
+        if not admin_html_path.exists():
+            raise StructuredError(ErrorCode.NOT_FOUND, "Admin panel HTML not found")
+        from kardenwort_desk import serialize_json_island
+        admin_html = admin_html_path.read_text(encoding='utf-8')
+        bootstrap_tag = (
+            '<script id="kardenwort-admin-bootstrap" type="application/json">'
+            + serialize_json_island({"api_token": admitted_token})
+            + '</script>\n    '
+        )
+        if '<script src="/assets/admin.js"></script>' in admin_html:
+            admin_html = admin_html.replace(
+                '<script src="/assets/admin.js"></script>',
+                bootstrap_tag + '<script src="/assets/admin.js"></script>',
+                1,
+            )
+        else:
+            admin_html = admin_html.replace('</body>', bootstrap_tag + '</body>', 1)
+        self._send_credential_html(admin_html)
+        return
+
+    def _route_static_assets(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'GET':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        desk_dir = Path(__file__).resolve().parent
+        assets_dir = (desk_dir / "assets").resolve()
+        if path in ('/admin.css', '/admin.js'):
+            req_rel = path.lstrip('/')
+        else:
+            req_rel = path[len('/assets/'):]
+
+        from kardenwort_assets import resolve_static_asset
+        native_root = getattr(self.server, 'resolved_paths', {}).get('autohotkey_dir')
+        try:
+            target_path = resolve_static_asset(assets_dir, req_rel, native_root)
+        except ValueError as exc:
+            raise StructuredError(ErrorCode.UNAUTHORIZED, "Path traversal forbidden") from exc
+        except FileNotFoundError as exc:
+            raise StructuredError(ErrorCode.NOT_FOUND, f"Static asset '{req_rel}' not found") from exc
+
+        self._serve_static_file(target_path)
+        return
+
+    def _route_static_web(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'GET':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        desk_dir = Path(__file__).resolve().parent
+        web_dir = (desk_dir / "web").resolve()
+
+        if path in ('/', '/index.html'):
+            target_path = (web_dir / "index.html").resolve()
+        elif path == '/favicon.ico':
+            target_path = (web_dir / "favicon.ico").resolve()
+            if not target_path.exists():
+                target_path = (desk_dir / "assets" / "favicon.ico").resolve()
+            if not target_path.exists():
+                target_path = (desk_dir / "assets" / "numbers" / "1.ico").resolve()
+        elif path.startswith('/web/'):
+            req_rel = path[len('/web/'):]
+            target_path = (web_dir / req_rel).resolve()
+        else:
+            req_rel = path.lstrip('/')
+            target_path = (web_dir / req_rel).resolve()
+
+        allowed = False
+        try:
+            target_path.relative_to(web_dir)
+            allowed = True
+        except ValueError:
+            if path == '/favicon.ico':
+                try:
+                    target_path.relative_to((desk_dir / "assets").resolve())
+                    allowed = True
+                except ValueError:
+                    pass
+
+        if not allowed:
+            raise StructuredError(ErrorCode.UNAUTHORIZED, "Path traversal forbidden")
+
+        if not target_path.exists() or not target_path.is_file():
+            raise StructuredError(ErrorCode.NOT_FOUND, f"Static asset '{path}' not found")
+
+        self._serve_static_file(target_path)
+        return
+
+    def _route_admin_projects(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        from kardenwort_db import KardenwortDB
+        if method == 'GET':
+            self._authenticate_token(query_params=qs, require_configured=True)
+            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
+            tree = db.get_project_tree()
+            self._send_json(200, {"ok": True, "projects": tree})
             return
-
-        if path == '/api/v1/admin/sessions/batch-delete':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        elif method == 'POST':
             body = self._read_json_body()
             self._authenticate_token(body, require_configured=True)
-            mode = body.get('mode', 'explicit')
-            session_zids = body.get('session_zids') or body.get('zids') or []
-            filter_params, filter_pid, excluded_zids = _parse_batch_scope(body)
-
-            from kardenwort_db import KardenwortDB
             db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+            title = body.get('title')
+            if not title:
+                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'title' in project payload")
+            slug = body.get('slug')
+            parent_id = body.get('parent_id')
+            description = body.get('description', '')
+            project_id = db.create_project(
+                title=title,
+                slug=slug,
+                parent_id=_parse_strict_int(parent_id, 'parent_id', min_value=1) if parent_id is not None else None,
+                description=description
+            )
+            self._send_json(200, {"ok": True, "project_id": project_id})
+            return
+        else:
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
 
+    def _route_admin_projects_update(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        project_id = body.get('project_id')
+        if project_id is None:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload")
+        pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
+        updates = {k: v for k, v in body.items() if k in ('title', 'slug', 'description', 'parent_id', 'order_index')}
+        if updates.get('parent_id') is not None:
+            updates['parent_id'] = _parse_strict_int(updates['parent_id'], 'parent_id', min_value=1)
+        if updates.get('order_index') is not None:
+            updates['order_index'] = _parse_strict_int(updates['order_index'], 'order_index', min_value=0)
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+        ok = db.update_project(pid_int, updates)
+        self._send_json(200, {"ok": ok, "project_id": pid_int})
+        return
+
+    def _route_admin_projects_delete(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        project_id = body.get('project_id')
+        if project_id is None:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload")
+        pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+        ok = db.soft_delete_project(pid_int)
+        self._send_json(200, {"ok": ok, "project_id": pid_int})
+        return
+
+    def _route_admin_projects_link(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        project_id = body.get('project_id')
+        session_zid = body.get('session_zid')
+        if project_id is None:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload")
+        if not session_zid:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+        pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+        try:
+            ok = db.link_session_to_project(pid_int, str(session_zid))
+        except QuerySecurityError as sec_err:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(sec_err)) from sec_err
+        self._send_json(200, {"ok": ok, "project_id": pid_int, "session_zid": session_zid})
+        return
+
+    def _route_admin_projects_batch_link(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        project_id = body.get('project_id')
+        if project_id is None:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload")
+        pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
+
+        mode = body.get('mode', 'explicit')
+        session_zids = body.get('session_zids') or body.get('zids') or []
+        filter_params, filter_pid, excluded_zids = _parse_batch_scope(body)
+
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+
+        try:
             if mode == 'all_matching' or (not session_zids and body.get('all_matching')):
-                deleted_zids = db.soft_delete_sessions_batch_returning(
+                linked_count = db.link_sessions_batch(
+                    project_id=pid_int,
                     session_zids=None,
                     query=filter_params.get('query'),
                     language=filter_params.get('language'),
                     assigned=filter_params.get('assigned'),
-                    project_id=filter_pid,
+                    filter_project_id=filter_pid,
                     excluded_zids=excluded_zids,
                 )
             else:
                 if not isinstance(session_zids, list) or len(session_zids) == 0:
                     raise StructuredError(ErrorCode.MISSING_FIELD, "Missing or empty 'session_zids' in payload")
                 clean_list = [str(z) for z in session_zids if str(z) not in excluded_zids]
-                deleted_zids = db.soft_delete_sessions_batch_returning(
-                    session_zids=clean_list
+                linked_count = db.link_sessions_batch(
+                    project_id=pid_int,
+                    session_zids=clean_list,
                 )
-            if deleted_zids and hasattr(self.server, 'arbiter') and self.server.arbiter:
-                self.server.arbiter.invalidate_deleted_sessions(deleted_zids)
-            deleted_count = len(deleted_zids)
-            self._send_json(200, {"ok": True, "deleted_count": deleted_count})
-            return
+        except QuerySecurityError as sec_err:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(sec_err)) from sec_err
+        self._send_json(200, {"ok": True, "project_id": pid_int, "linked_count": linked_count})
+        return
 
-        # 6.1 TSV Virtualization: Dynamic Export
-        session_tsv_match = _SESSION_TSV_RE.match(path)
-        if session_tsv_match:
-            if method != 'GET':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+    def _route_admin_projects_unlink(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        project_id = body.get('project_id')
+        session_zid = body.get('session_zid')
+        if project_id is None:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload")
+        if not session_zid:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+        pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+        ok = db.unlink_session_from_project(pid_int, str(session_zid))
+        self._send_json(200, {"ok": ok, "project_id": pid_int, "session_zid": session_zid})
+        return
+
+    def _route_admin_projects_reorder(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        project_id = body.get('project_id')
+        session_zids = body.get('session_zids', [])
+        if project_id is None:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload")
+        pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
+        if not isinstance(session_zids, list):
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, "'session_zids' must be a list")
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+        ok = db.reorder_project_sessions(pid_int, session_zids)
+        self._send_json(200, {"ok": ok, "project_id": pid_int, "session_zids": session_zids})
+        return
+
+    def _route_admin_projects_export_deck(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        project_id = body.get('project_id')
+        if project_id is None:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload")
+        pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
+        lang = body.get('language')
+        req_zid = generate_server_zid(self.server)
+        res = aggregate_project_materials(
+            project_id=pid_int,
+            config=operation_configuration(self.server.config),
+            resolved_paths=self.server.resolved_paths,
+            language=lang,
+            zid=req_zid,
+        )
+        self._send_json(200, res)
+        return
+
+    def _route_admin_projects_synthesize(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method not in ('GET', 'POST'):
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        materialize = False
+        enrich_headings = False
+        requested_session_zid = None
+        if method == 'POST':
+            body = self._read_json_body()
+            self._authenticate_token(body, require_configured=True)
+            project_id = body.get('project_id')
+            lang = body.get('language')
+            materialize = bool(body.get('materialize', False))
+            enrich_headings = bool(body.get('enrich_headings', False))
+            requested_session_zid = body.get('session_zid') or body.get('zid')
+        else:
             self._authenticate_token(query_params=qs, require_configured=True)
-            target_zid = session_tsv_match.group(1)
-            adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
-            try:
-                restored = adapter.restore_session(target_zid)
-            except (sqlite3.Error, QueryExecutionError) as db_err:
-                raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
-            except StructuredError:
-                raise
-            except Exception as e:
-                raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{target_zid}' not found: {e}")
-
-            import io
-            import csv
-            output = io.StringIO()
-            writer = csv.writer(output, delimiter='\t', lineterminator='\n')
-            for comment in restored.get("comments", []):
-                output.write(f"{comment}\n")
-            headers = restored.get("headers", [])
-            if headers:
-                writer.writerow(headers)
-            for row in restored.get("data_rows", []):
-                sanitized_row = [str(cell).replace('\r\n', ' ').replace('\n', ' ').replace('\r', ' ') for cell in row]
-                writer.writerow(sanitized_row)
-
-            tsv_data = output.getvalue().encode('utf-8')
-            from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
-            sess = db.get_session(str(target_zid)) or {}
-            slug = sess.get("slug") or restored.get("slug") or restored.get("session", {}).get("slug", "") or ""
-            lang = sess.get("source_language") or sess.get("source_lang") or restored.get("language") or ""
-
-            slug_part = f"-{slug}" if slug else ""
-            lang_part = f".{lang}" if lang else ""
-            filename = f"{target_zid}{slug_part}{lang_part}.tsv"
-            self._send_bytes(
-                200,
-                tsv_data,
-                'text/tab-separated-values; charset=utf-8',
-                extra_headers={'Content-Disposition': _content_disposition_attachment(filename)},
-            )
-            return
-
-        # 6.2 TSV Virtualization: Drag-and-Drop / Ingestion
-        if path in ('/api/v1/sessions/import-tsv', '/api/v1/admin/sessions/import-tsv'):
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-
-            content_type = self.headers.get('Content-Type', '')
-            filename = qs.get('filename', [None])[0]
-            session_zid = qs.get('session_zid', [None])[0] or qs.get('zid', [None])[0]
+            project_id = qs.get('project_id', [None])[0] or qs.get('project', [None])[0]
             lang = qs.get('language', [None])[0]
-            slug = qs.get('slug', [None])[0]
 
-            if 'application/json' in content_type:
-                body = self._read_json_body()
-                self._authenticate_token(body, require_configured=True)
-                tsv_content = body.get('tsv_content') or body.get('content') or body.get('tsv')
-                filename = body.get('filename') or filename
-                session_zid = body.get('session_zid') or body.get('zid') or session_zid
-                lang = body.get('language') or lang
-                slug = body.get('slug') or slug
-            else:
-                self._authenticate_token(query_params=qs, require_configured=True)
-                tsv_bytes = self._read_bounded_body(MAX_IMPORT_TSV_BYTES)
-                tsv_content = tsv_bytes.decode('utf-8', errors='replace')
+        if project_id is None:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload/parameters")
+        pid_int = _parse_strict_int(project_id, 'project_id', min_value=1, allow_str=(method == 'GET'))
 
-            if not tsv_content:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'tsv_content' in payload")
-            if not isinstance(tsv_content, str):
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, "'tsv_content' must be a string")
-
-            from kardenwort_db import KardenwortDB
+        cfg = operation_configuration(self.server.config)
+        if not materialize:
             req_zid = generate_server_zid(self.server)
-            bundle = parse_tsv_to_bundle(
-                tsv_content_or_path=tsv_content,
-                filename=filename,
-                session_zid=session_zid,
-                language=lang,
-                slug=slug,
-                config=operation_configuration(self.server.config),
+            res = synthesize_project_materials(
+                project_id=pid_int,
+                config=cfg,
                 resolved_paths=self.server.resolved_paths,
+                language=lang,
                 zid=req_zid,
-                allow_path=False,
+                read_only=True,
+                enrich_headings=False,
             )
-
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
-            db.run_migrations(zid=req_zid)
-            created_zid = db.save_session_bundle(
-                session=bundle["session"],
-                sentences=bundle["sentences"],
-                words=bundle["words"],
-                zid=req_zid,
-            )
-
-            self._send_json(200, {
-                "ok": True,
-                "session_zid": created_zid,
-                "slug": bundle["session"].get("slug", ""),
-                "source_language": bundle["session"].get("source_language", ""),
-                "sentences_count": len(bundle["sentences"]),
-                "words_count": len(bundle["words"]),
-                "zid": req_zid
-            })
+            self._send_json(200, res)
             return
 
+        # Explicit authenticated materialization mode (POST with materialize=true)
+        if requested_session_zid is not None:
+            req_zid_str = str(requested_session_zid).strip()
+            if len(req_zid_str) != 14 or not req_zid_str.isascii() or not req_zid_str.isdigit() or req_zid_str == '0' * 14:
+                raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Invalid 'session_zid' for project materialization (expected 14-digit ZID)")
+            target_zid = req_zid_str
+        else:
+            target_zid = generate_unique_zid()
 
-        # 7. Admin Trash & Soft Deletion Endpoints
-        if path == '/api/v1/admin/trash':
-            if method != 'GET':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            self._authenticate_token(query_params=qs, require_configured=True)
-            from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
-            del_sessions = db.get_deleted_sessions()
-            del_projects = db.get_deleted_projects()
-            self._send_json(200, {
-                "ok": True,
-                "sessions": del_sessions,
-                "projects": del_projects,
-            })
-            return
+        adapter = get_storage_adapter(cfg, self.server.resolved_paths)
+        project_marker = f"(ID: {pid_int})"
+        existing = adapter.db.get_session(target_zid) if getattr(adapter, 'backend_name', '') == 'sqlite' else None
 
-        if path == '/api/v1/admin/trash/restore':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-            from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
-
-            if 'zid' in body and body['zid']:
-                session_zid = str(body['zid']).strip()
-                ok = db.restore_session(session_zid)
-                if ok and hasattr(self.server, 'arbiter') and self.server.arbiter:
-                    self.server.arbiter.evict_session_cache(session_zid)
-                self._send_json(200, {"ok": ok, "restored_type": "session", "zid": session_zid})
+        if existing is not None:
+            proj_meta = adapter.db.get_project(pid_int)
+            expected_slug = (proj_meta.get("slug") or f"project_{pid_int}") if proj_meta else f"project_{pid_int}"
+            if existing.get("synthesized_project_id") == pid_int:
+                restored_existing = adapter.restore_session(target_zid)
+                self._send_json(200, {
+                    "ok": True,
+                    "materialized": True,
+                    "reused": True,
+                    "session_zid": target_zid,
+                    "project_id": pid_int,
+                    "slug": restored_existing.get("slug") or expected_slug,
+                    "source_language": restored_existing.get("source_language") or lang or "de",
+                    "target_language": restored_existing.get("target_language") or "ru",
+                    "fingerprint": canonical_sqlite_fingerprint(restored_existing),
+                })
                 return
-            elif 'project_id' in body and body['project_id'] is not None:
-                project_id = _parse_strict_int(body['project_id'], 'project_id', min_value=1)
-                ok = db.restore_project(project_id)
-                self._send_json(200, {"ok": ok, "restored_type": "project", "project_id": project_id})
-                return
-            else:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'zid' or 'project_id' in restore payload")
-
-        if path == '/api/v1/admin/trash/purge':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-            older_than_days = body.get('older_than_days')
-            if older_than_days is not None:
-                older_than_days = _parse_strict_non_negative_float(older_than_days, 'older_than_days')
-
-            from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
-            purged_zids = db.purge_deleted_sessions_returning(older_than_days=older_than_days)
-            if purged_zids and hasattr(self.server, 'arbiter') and self.server.arbiter:
-                self.server.arbiter.invalidate_deleted_sessions(purged_zids)
-            purged_sessions = len(purged_zids)
-            purged_projects = db.purge_deleted_projects(older_than_days=older_than_days)
-            self._send_json(200, {
-                "ok": True,
-                "purged_sessions": purged_sessions,
-                "purged_projects": purged_projects
-            })
-            return
-
-        # 8. Admin Database Maintenance & Telemetry Endpoints
-        if path == '/api/v1/admin/backup/snapshot':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-            req_zid = generate_server_zid(self.server)
-            from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
-            target_path = db.backup_snapshot(zid=req_zid)
-            self._send_json(200, {
-                "ok": True,
-                "filename": target_path.name,
-                "path": str(target_path),
-                "bytes": target_path.stat().st_size if target_path.exists() else 0,
-                "zid": req_zid
-            })
-            return
-
-        if path == '/api/v1/admin/backup/dump.sql':
-            if method != 'GET':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            self._authenticate_token(query_params=qs, require_configured=True)
-            req_zid = generate_server_zid(self.server)
-            from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
-            sql_dump = db.get_sql_dump(zid=req_zid).encode('utf-8')
-
-            self._send_bytes(
-                200,
-                sql_dump,
-                'text/plain; charset=utf-8',
-                extra_headers={'Content-Disposition': _content_disposition_attachment('kardenwort-dump.sql')},
+            raise StructuredError(
+                ErrorCode.ROW_STALE,
+                f"Session ZID '{target_zid}' already belongs to another session",
             )
-            return
 
-        if path == '/api/v1/admin/db/vacuum':
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        res = synthesize_project_materials(
+            project_id=pid_int,
+            config=cfg,
+            resolved_paths=self.server.resolved_paths,
+            language=lang,
+            zid=target_zid,
+            read_only=False,
+            enrich_headings=enrich_headings,
+        )
+        sess_lang = res.get("source_language") or lang or "de"
+        target_lang = res.get("target_language") or cfg.get(SEC_SETTINGS, "default_target_language", fallback="ru")
+        slug = res.get("slug") or f"project_{pid_int}"
+        source_text = res.get("source_text", "")
+        headers = res.get("headers", [])
+        data_rows = res.get("data_rows", [])
+        comments = list(res.get("comments") or [])
+        if not any(project_marker in str(c) for c in comments):
+            comments.append(f"# Synthesized Project Session: {res.get('project_title', '')} {project_marker}")
+        sentences_payload = res.get("sentences")
+        adapter.save_session(
+            session_zid=target_zid,
+            slug=slug,
+            source_language=sess_lang,
+            target_language=target_lang,
+            text_mode="multi",
+            source_raw_text=source_text,
+            comments=comments,
+            headers=headers,
+            data_rows=data_rows,
+            sentences=sentences_payload,
+            synthesized_project_id=pid_int,
+        )
+        payload = dict(res)
+        payload["session_zid"] = target_zid
+        payload["materialized"] = True
+        payload["reused"] = False
+        self._send_json(200, payload)
+        return
+
+    def _route_admin_sessions(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'GET':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        self._authenticate_token(query_params=qs, require_configured=True)
+
+        query = qs.get('query', [None])[0] or qs.get('q', [None])[0]
+        language = qs.get('language', [None])[0] or qs.get('lang', [None])[0]
+        assigned_raw = qs.get('assigned', [None])[0]
+        project_id_raw = qs.get('project_id', [None])[0]
+        limit_raw = qs.get('limit', [None])[0]
+        offset_raw = qs.get('offset', [None])[0]
+
+        limit = _parse_strict_int(limit_raw, 'limit', min_value=1, max_value=1000, allow_str=True) if limit_raw is not None else 50
+        offset = _parse_strict_int(offset_raw, 'offset', min_value=0, allow_str=True) if offset_raw is not None else 0
+        project_id = _parse_strict_int(project_id_raw, 'project_id', min_value=1, allow_str=True) if project_id_raw is not None and str(project_id_raw).strip() != '' else None
+
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
+        sessions, total_count = db.search_sessions(
+            query=query,
+            language=language,
+            assigned=assigned_raw,
+            project_id=project_id,
+            limit=limit,
+            offset=offset,
+        )
+        self._send_json(200, {
+            "ok": True,
+            "sessions": sessions,
+            "total_count": total_count,
+            "limit": limit,
+            "offset": offset,
+        })
+        return
+
+    def _route_admin_sessions_delete(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        session_zid = body.get('session_zid') or body.get('zid')
+        if not session_zid:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+        ok = db.soft_delete_session(str(session_zid))
+        if ok and hasattr(self.server, 'arbiter') and self.server.arbiter:
+            self.server.arbiter.invalidate_deleted_sessions([str(session_zid)])
+        self._send_json(200, {"ok": ok, "session_zid": session_zid})
+        return
+
+    def _route_admin_sessions_batch_delete(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        mode = body.get('mode', 'explicit')
+        session_zids = body.get('session_zids') or body.get('zids') or []
+        filter_params, filter_pid, excluded_zids = _parse_batch_scope(body)
+
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+
+        if mode == 'all_matching' or (not session_zids and body.get('all_matching')):
+            deleted_zids = db.soft_delete_sessions_batch_returning(
+                session_zids=None,
+                query=filter_params.get('query'),
+                language=filter_params.get('language'),
+                assigned=filter_params.get('assigned'),
+                project_id=filter_pid,
+                excluded_zids=excluded_zids,
+            )
+        else:
+            if not isinstance(session_zids, list) or len(session_zids) == 0:
+                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing or empty 'session_zids' in payload")
+            clean_list = [str(z) for z in session_zids if str(z) not in excluded_zids]
+            deleted_zids = db.soft_delete_sessions_batch_returning(
+                session_zids=clean_list
+            )
+        if deleted_zids and hasattr(self.server, 'arbiter') and self.server.arbiter:
+            self.server.arbiter.invalidate_deleted_sessions(deleted_zids)
+        deleted_count = len(deleted_zids)
+        self._send_json(200, {"ok": True, "deleted_count": deleted_count})
+        return
+
+    def _route_session_tsv(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        session_tsv_match = match
+        if method != 'GET':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        self._authenticate_token(query_params=qs, require_configured=True)
+        target_zid = session_tsv_match.group(1)
+        adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
+        try:
+            restored = adapter.restore_session(target_zid)
+        except (sqlite3.Error, QueryExecutionError) as db_err:
+            raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
+        except StructuredError:
+            raise
+        except Exception as e:
+            raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{target_zid}' not found: {e}")
+
+        import io
+        import csv
+        output = io.StringIO()
+        writer = csv.writer(output, delimiter='\t', lineterminator='\n')
+        for comment in restored.get("comments", []):
+            output.write(f"{comment}\n")
+        headers = restored.get("headers", [])
+        if headers:
+            writer.writerow(headers)
+        for row in restored.get("data_rows", []):
+            sanitized_row = [str(cell).replace('\r\n', ' ').replace('\n', ' ').replace('\r', ' ') for cell in row]
+            writer.writerow(sanitized_row)
+
+        tsv_data = output.getvalue().encode('utf-8')
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
+        sess = db.get_session(str(target_zid)) or {}
+        slug = sess.get("slug") or restored.get("slug") or restored.get("session", {}).get("slug", "") or ""
+        lang = sess.get("source_language") or sess.get("source_lang") or restored.get("language") or ""
+
+        slug_part = f"-{slug}" if slug else ""
+        lang_part = f".{lang}" if lang else ""
+        filename = f"{target_zid}{slug_part}{lang_part}.tsv"
+        self._send_bytes(
+            200,
+            tsv_data,
+            'text/tab-separated-values; charset=utf-8',
+            extra_headers={'Content-Disposition': _content_disposition_attachment(filename)},
+        )
+        return
+
+    def _route_import_tsv(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+
+        content_type = self.headers.get('Content-Type', '')
+        filename = qs.get('filename', [None])[0]
+        session_zid = qs.get('session_zid', [None])[0] or qs.get('zid', [None])[0]
+        lang = qs.get('language', [None])[0]
+        slug = qs.get('slug', [None])[0]
+
+        if 'application/json' in content_type:
             body = self._read_json_body()
             self._authenticate_token(body, require_configured=True)
-            req_zid = generate_server_zid(self.server)
-
-            # The threaded HTTP server already owns this worker and its disposal.
-            from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
-            db.vacuum(zid=req_zid)
-
-            self._send_json(200, {
-                "ok": True,
-                "status": "dispatched",
-                "completed": True,
-                "message": "Database VACUUM and PRAGMA optimize completed",
-                "zid": req_zid
-            })
-            return
-
-        if path == '/api/v1/admin/telemetry':
-            if method != 'GET':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+            tsv_content = body.get('tsv_content') or body.get('content') or body.get('tsv')
+            filename = body.get('filename') or filename
+            session_zid = body.get('session_zid') or body.get('zid') or session_zid
+            lang = body.get('language') or lang
+            slug = body.get('slug') or slug
+        else:
             self._authenticate_token(query_params=qs, require_configured=True)
-            req_zid = generate_server_zid(self.server)
-            from kardenwort_db import KardenwortDB
-            db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
-            db_telemetry = db.get_telemetry(zid=req_zid)
+            tsv_bytes = self._read_bounded_body(MAX_IMPORT_TSV_BYTES)
+            tsv_content = tsv_bytes.decode('utf-8', errors='replace')
 
-            uptime = round(time.time() - getattr(self.server, 'start_time', time.time()), 2)
-            sidecar_report = self.server.supervisor.get_status_report() if hasattr(self.server, 'supervisor') else {}
+        if not tsv_content:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'tsv_content' in payload")
+        if not isinstance(tsv_content, str):
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, "'tsv_content' must be a string")
 
-            self._send_json(200, {
-                "ok": True,
-                "database": db_telemetry,
-                "controller": {
-                    "port": self.server.server_port,
-                    "uptime_seconds": uptime
-                },
-                "sidecars": sidecar_report,
-                "zid": req_zid
-            })
+        from kardenwort_db import KardenwortDB
+        req_zid = generate_server_zid(self.server)
+        bundle = parse_tsv_to_bundle(
+            tsv_content_or_path=tsv_content,
+            filename=filename,
+            session_zid=session_zid,
+            language=lang,
+            slug=slug,
+            config=operation_configuration(self.server.config),
+            resolved_paths=self.server.resolved_paths,
+            zid=req_zid,
+            allow_path=False,
+        )
+
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+        db.run_migrations(zid=req_zid)
+        created_zid = db.save_session_bundle(
+            session=bundle["session"],
+            sentences=bundle["sentences"],
+            words=bundle["words"],
+            zid=req_zid,
+        )
+
+        self._send_json(200, {
+            "ok": True,
+            "session_zid": created_zid,
+            "slug": bundle["session"].get("slug", ""),
+            "source_language": bundle["session"].get("source_language", ""),
+            "sentences_count": len(bundle["sentences"]),
+            "words_count": len(bundle["words"]),
+            "zid": req_zid
+        })
+        return
+
+    def _route_admin_trash(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'GET':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        self._authenticate_token(query_params=qs, require_configured=True)
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
+        del_sessions = db.get_deleted_sessions()
+        del_projects = db.get_deleted_projects()
+        self._send_json(200, {
+            "ok": True,
+            "sessions": del_sessions,
+            "projects": del_projects,
+        })
+        return
+
+    def _route_admin_trash_restore(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+
+        if 'zid' in body and body['zid']:
+            session_zid = str(body['zid']).strip()
+            ok = db.restore_session(session_zid)
+            if ok and hasattr(self.server, 'arbiter') and self.server.arbiter:
+                self.server.arbiter.evict_session_cache(session_zid)
+            self._send_json(200, {"ok": ok, "restored_type": "session", "zid": session_zid})
             return
-
-        # 9. Shutdown Endpoint
-        if path in ('/api/v1/shutdown', '/admin/shutdown'):
-            if method != 'POST':
-                raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-
-            req_zid = generate_server_zid(self.server)
-            self._send_json(200, {"zid": req_zid, "message": "Shutting down controller and sidecars."})
-
-            self.server.request_shutdown()
+        elif 'project_id' in body and body['project_id'] is not None:
+            project_id = _parse_strict_int(body['project_id'], 'project_id', min_value=1)
+            ok = db.restore_project(project_id)
+            self._send_json(200, {"ok": ok, "restored_type": "project", "project_id": project_id})
             return
+        else:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'zid' or 'project_id' in restore payload")
 
-        raise StructuredError(ErrorCode.NOT_FOUND, f"Unknown API endpoint: {path}")
+    def _route_admin_trash_purge(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        older_than_days = body.get('older_than_days')
+        if older_than_days is not None:
+            older_than_days = _parse_strict_non_negative_float(older_than_days, 'older_than_days')
+
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+        purged_zids = db.purge_deleted_sessions_returning(older_than_days=older_than_days)
+        if purged_zids and hasattr(self.server, 'arbiter') and self.server.arbiter:
+            self.server.arbiter.invalidate_deleted_sessions(purged_zids)
+        purged_sessions = len(purged_zids)
+        purged_projects = db.purge_deleted_projects(older_than_days=older_than_days)
+        self._send_json(200, {
+            "ok": True,
+            "purged_sessions": purged_sessions,
+            "purged_projects": purged_projects
+        })
+        return
+
+    def _route_backup_snapshot(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        req_zid = generate_server_zid(self.server)
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+        target_path = db.backup_snapshot(zid=req_zid)
+        self._send_json(200, {
+            "ok": True,
+            "filename": target_path.name,
+            "path": str(target_path),
+            "bytes": target_path.stat().st_size if target_path.exists() else 0,
+            "zid": req_zid
+        })
+        return
+
+    def _route_backup_dump_sql(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'GET':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        self._authenticate_token(query_params=qs, require_configured=True)
+        req_zid = generate_server_zid(self.server)
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
+        sql_dump = db.get_sql_dump(zid=req_zid).encode('utf-8')
+
+        self._send_bytes(
+            200,
+            sql_dump,
+            'text/plain; charset=utf-8',
+            extra_headers={'Content-Disposition': _content_disposition_attachment('kardenwort-dump.sql')},
+        )
+        return
+
+    def _route_db_vacuum(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+        req_zid = generate_server_zid(self.server)
+
+        # The threaded HTTP server already owns this worker and its disposal.
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+        db.vacuum(zid=req_zid)
+
+        self._send_json(200, {
+            "ok": True,
+            "status": "dispatched",
+            "completed": True,
+            "message": "Database VACUUM and PRAGMA optimize completed",
+            "zid": req_zid
+        })
+        return
+
+    def _route_admin_telemetry(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'GET':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        self._authenticate_token(query_params=qs, require_configured=True)
+        req_zid = generate_server_zid(self.server)
+        from kardenwort_db import KardenwortDB
+        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
+        db_telemetry = db.get_telemetry(zid=req_zid)
+
+        uptime = round(time.time() - getattr(self.server, 'start_time', time.time()), 2)
+        sidecar_report = self.server.supervisor.get_status_report() if hasattr(self.server, 'supervisor') else {}
+
+        self._send_json(200, {
+            "ok": True,
+            "database": db_telemetry,
+            "controller": {
+                "port": self.server.server_port,
+                "uptime_seconds": uptime
+            },
+            "sidecars": sidecar_report,
+            "zid": req_zid
+        })
+        return
+
+    def _route_shutdown(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        body = self._read_json_body()
+        self._authenticate_token(body, require_configured=True)
+
+        req_zid = generate_server_zid(self.server)
+        self._send_json(200, {"zid": req_zid, "message": "Shutting down controller and sidecars."})
+
+        self.server.request_shutdown()
+        return
+
 
 
 # ---------------------------------------------------------------------------

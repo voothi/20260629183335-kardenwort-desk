@@ -1,6 +1,8 @@
 import sys
 import kardenwort_reword as reword
 import kardenwort_progressive_completion as progressive
+import kardenwort_lookup_flow as lookup_flow
+import kardenwort_lemma_routing as lemma_routing
 from kardenwort_alignment import display_sentence_text
 from kardenwort_restore_projection import case_insensitive_fields
 from kardenwort_theme import resolve_theme_colors, theme_style
@@ -9143,366 +9145,333 @@ def _parse_lemma_batch_size(config: Any, default: int = 15) -> int:
         raise ValueError(f"Invalid [{SEC_TRANSLATION}].lemma_batch_size: {raw!r} (expected integer)") from exc
 
 
-def translate_lemmas_fast_path(lemmas, source, target, config, resolved_paths, provider, zid=None, on_failover=None, visited_providers=None, **kwargs):
-    """
-    Translate a list of lemmas using a multi-tier batch strategy.
+@dataclass
+class _LemmaFastPathCtx:
+    """Imperative shell context for translate_lemmas_fast_path."""
 
-    Tier 0 (semicolon join): "Haus; Buch; ..." - fastest single request, works for providers that preserve semicolons.
-    Tier 1 (numbered prefix): "1. Haus\n2. Buch\n..." - robust against Argos semicolon mutations.
-    Tier 2 (plain newline join): "Haus\nBuch\n..." - fallback for providers that strip digit prefixes.
-    Tier 3 (concurrent individual calls): ThreadPoolExecutor(max_workers=4) - bounded parallel pool.
-    """
-    import concurrent.futures
+    source: str
+    target: str
+    config: Any
+    resolved_paths: Any
+    zid: Any
+    on_failover: Any
+    strategy: str
+    candidates: List[str]
+    active_provider: str
+    prov_tag: str
+    visited: Set[str]
+    check_ips: List[str]
+    provider_order: List[str]
+    extra_kwargs: Dict[str, Any]
 
-    if visited_providers is None:
-        visited_providers = kwargs.pop('visited_providers', None)
-    visited = set(visited_providers or ())
 
-    chain, strategy = resolve_provider_chain(config, task_type='lemma')
-    raw_providers = [p.strip().lower() for p in str(provider or "").split(",") if p.strip()]
-    if not raw_providers or raw_providers == ['default']:
-        candidates = list(chain)
-        active_provider = chain[0] if chain else 'google'
-    elif len(raw_providers) > 1:
-        candidates = list(dict.fromkeys(raw_providers + [p for p in chain if p not in raw_providers]))
-        active_provider = candidates[0]
+def _fast_path_check_ips(config: Any) -> List[str]:
+    if not (config and config.has_section(SEC_PIPELINE)):
+        return []
+    fallback_ip = config.get(SEC_PIPELINE, 'fast_connectivity_check_ip', fallback='8.8.8.8, 1.1.1.1')
+    raw_ips = config.get(SEC_PIPELINE, 'fast_connectivity_check_ips', fallback=fallback_ip)
+    return lemma_routing.parse_check_ips(raw_ips)
+
+
+def _fast_path_is_cooled(ctx: _LemmaFastPathCtx, provider_name: str) -> bool:
+    return is_provider_cooled_down(provider_name, config=ctx.config, resolved_paths=ctx.resolved_paths, task_type='lemma')
+
+
+def _fast_path_is_host_offline(ctx: _LemmaFastPathCtx) -> bool:
+    return bool(ctx.check_ips) and not is_network_online_multi(hosts=ctx.check_ips)
+
+
+def _fast_path_call_translate_text(ctx: _LemmaFastPathCtx, text_val: str, p_name: str) -> Any:
+    kwargs_call: Dict[str, Any] = {"provider": p_name, "task_type": "lemma"}
+    if ctx.zid is not None:
+        kwargs_call["zid"] = ctx.zid
+    if ctx.on_failover is not None:
+        kwargs_call["on_failover"] = ctx.on_failover
+    try:
+        return translate_text(text_val, ctx.source, ctx.target, ctx.config, ctx.resolved_paths, **kwargs_call)
+    except TypeError as te:
+        return _fast_path_retry_legacy_translate_text(ctx, text_val, p_name, te)
+
+
+def _fast_path_retry_legacy_translate_text(ctx: _LemmaFastPathCtx, text_val: str, p_name: str, te: TypeError) -> Any:
+    msg = str(te)
+    compat_tokens = ("unexpected keyword argument", "zid", "on_failover", "task_type")
+    if not any(tok in msg for tok in compat_tokens):
+        raise te
+    try:
+        return translate_text(text_val, ctx.source, ctx.target, ctx.config, ctx.resolved_paths, provider=p_name)
+    except TypeError:
+        return translate_text(text_val, ctx.source, ctx.target, ctx.config, ctx.resolved_paths, p_name)
+
+
+def _fast_path_record_failure(ctx: _LemmaFastPathCtx, provider_name: str, exc: Exception) -> None:
+    if is_rate_limit_exception(exc):
+        record_provider_cooldown(provider_name, config=ctx.config, resolved_paths=ctx.resolved_paths, task_type='lemma')
     else:
-        norm_p = raw_providers[0]
-        if chain and norm_p == chain[0]:
-            candidates = list(chain)
-            active_provider = chain[0]
-        else:
-            candidates = [norm_p] + [p for p in chain if p != norm_p]
-            active_provider = norm_p
+        record_provider_failover(provider_name, config=ctx.config, resolved_paths=ctx.resolved_paths, task_type='lemma')
 
-    if active_provider in visited:
-        logger.warning(f"Fast-path cycle detected for provider '{active_provider}' (visited: {visited}). Terminating fast-path recursion.")
-        unvisited = [c for c in candidates if c not in visited and not is_provider_cooled_down(c, config=config, resolved_paths=resolved_paths, task_type='lemma')]
-        if unvisited and strategy == 'chain':
-            active_provider = unvisited[0]
-        else:
-            prov_tag = f"live:{active_provider}" if active_provider else "live:unknown"
-            return ProvenanceDict({}, provenance=prov_tag)
 
-    check_ips_str = config.get(SEC_PIPELINE, 'fast_connectivity_check_ips', fallback=config.get(SEC_PIPELINE, 'fast_connectivity_check_ip', fallback='8.8.8.8, 1.1.1.1')) if config and config.has_section(SEC_PIPELINE) else ''
-    check_ips = [ip.strip() for ip in check_ips_str.split(',') if ip.strip()]
-
-    if strategy == 'chain' and is_provider_cooled_down(active_provider, config=config, resolved_paths=resolved_paths, task_type='lemma'):
-        for cand in candidates:
-            if cand not in visited and not is_provider_cooled_down(cand, config=config, resolved_paths=resolved_paths, task_type='lemma'):
-                logger.warning(f"Lemma provider '{active_provider}' is in cooldown. Switching fast-path to '{cand}'...")
-                notify_provider_failover('lemma', active_provider, cand, zid=zid, config=config, resolved_paths=resolved_paths, on_failover=on_failover)
-                active_provider = cand
-                break
-
-    prov_tag = f"live:{active_provider}" if active_provider else "live:unknown"
-    if not lemmas:
-        return ProvenanceDict({}, provenance=prov_tag)
-
-    # Read optional batch size from config (default 15).
-    batch_size = _parse_lemma_batch_size(config, default=15)
-
-    # Process in chunks when list exceeds batch_size.
-    if batch_size > 0 and len(lemmas) > batch_size:
-        translations = {}
-        chunks = [lemmas[i:i + batch_size] for i in range(0, len(lemmas), batch_size)]
-        chunk_prov = prov_tag
-        chunk_visited = set(visited)
-        last_error = None
-        last_envelope = None
-        for chunk in chunks:
-            chunk_result = translate_lemmas_fast_path(chunk, source, target, config, resolved_paths, active_provider, zid=zid, on_failover=on_failover, visited_providers=chunk_visited, **kwargs)
-            if getattr(chunk_result, 'error', None) is not None:
-                last_error = chunk_result.error
-            if isinstance(getattr(chunk_result, 'envelope', None), dict) and chunk_result.envelope:
-                last_envelope = chunk_result.envelope
-            this_chunk_prov = getattr(chunk_result, 'provenance', None) or chunk_prov
-            if hasattr(chunk_result, 'provenance') and chunk_result.provenance:
-                chunk_prov = chunk_result.provenance
-                if str(chunk_prov).startswith("live:"):
-                    cand_p = str(chunk_prov)[5:].strip().lower()
-                    if cand_p and cand_p != active_provider:
-                        chunk_visited.add(active_provider)
-                        active_provider = cand_p
-            for k_lem, v_tr in chunk_result.items():
-                v_prov = getattr(v_tr, 'provenance', None) or this_chunk_prov
-                translations[k_lem] = ProvenanceString(str(v_tr), provenance=v_prov)
-        return ProvenanceDict(translations, provenance=chunk_prov, error=last_error, envelope=last_envelope)
-
-    if strategy == 'offline_fallback' and check_ips and active_provider != 'argos' and 'argos' in OFFLINE_TRANSLATION_PROVIDERS:
-        if not is_network_online_multi(hosts=check_ips):
-            logger.warning(f"Fast connectivity check to {check_ips} failed. Bypassing online lemma providers and switching to Argos.")
-            from_lp = active_provider
-            for p in candidates:
-                if p != 'argos':
-                    record_provider_failover(p, config=config, resolved_paths=resolved_paths, task_type='lemma')
-            notify_provider_failover('lemma', from_lp, 'argos', zid=zid, config=config, resolved_paths=resolved_paths, on_failover=on_failover)
-            active_provider = 'argos'
-            prov_tag = "live:argos"
-
-    if strategy in ('strict', 'offline_fallback'):
-        provider_order = [active_provider]
-    else:
-        provider_order = [active_provider] + [p for p in candidates if p != active_provider and p not in visited]
-
-    def _call_translate_text(text_val, p_name):
-        kwargs_call = {"provider": p_name, "task_type": "lemma"}
-        if zid is not None:
-            kwargs_call["zid"] = zid
-        if on_failover is not None:
-            kwargs_call["on_failover"] = on_failover
-        try:
-            return translate_text(text_val, source, target, config, resolved_paths, **kwargs_call)
-        except TypeError as te:
-            msg = str(te)
-            if "unexpected keyword argument" in msg or "zid" in msg or "on_failover" in msg or "task_type" in msg:
-                kwargs_call.pop("on_failover", None)
-                kwargs_call.pop("zid", None)
-                kwargs_call.pop("task_type", None)
-                try:
-                    return translate_text(text_val, source, target, config, resolved_paths, **kwargs_call)
-                except TypeError:
-                    return translate_text(text_val, source, target, config, resolved_paths, p_name)
-            raise
-
-    def _handle_tier_exception(tier_name, exc):
-        is_rate = is_rate_limit_exception(exc)
-        if is_rate:
-            record_provider_cooldown(active_provider, config=config, resolved_paths=resolved_paths, task_type='lemma')
-        else:
-            record_provider_failover(active_provider, config=config, resolved_paths=resolved_paths, task_type='lemma')
-
-        fallback_provider = None
-        is_net = is_network_failure_exception(exc)
-        next_visited = set(visited) | {active_provider}
-        if strategy == 'offline_fallback':
-            if active_provider != 'argos' and 'argos' not in next_visited and check_ips and not is_network_online_multi(hosts=check_ips):
-                fallback_provider = 'argos'
-        elif strategy == 'chain':
-            if is_net and check_ips and not is_network_online_multi(hosts=check_ips):
-                # Confirmed host network failure: short-circuit directly to first offline provider in candidates
-                for cand in candidates:
-                    if cand != active_provider and cand not in next_visited and cand in OFFLINE_TRANSLATION_PROVIDERS and not is_provider_cooled_down(cand, config=config, resolved_paths=resolved_paths, task_type='lemma'):
-                        fallback_provider = cand
-                        break
-            if not fallback_provider:
-                # Sequential fallback if host is online, no offline provider available or for rate limit / api errors
-                for cand in candidates:
-                    if cand != active_provider and cand not in next_visited and not is_provider_cooled_down(cand, config=config, resolved_paths=resolved_paths, task_type='lemma'):
-                        fallback_provider = cand
-                        break
-
-        if fallback_provider:
-            logger.warning(f"Fast-path {tier_name} failed for '{active_provider}' ({exc}). Short-circuiting to fallback provider '{fallback_provider}'...")
-            notify_provider_failover('lemma', active_provider, fallback_provider, zid=zid, config=config, resolved_paths=resolved_paths, on_failover=on_failover)
-            return translate_lemmas_fast_path(lemmas, source, target, config, resolved_paths, fallback_provider, zid=zid, on_failover=on_failover, visited_providers=next_visited, **kwargs)
-
-        err_obj = exc if isinstance(exc, TranslationException) else None
-        raw_env = getattr(exc, 'envelope', None)
-        err_env = raw_env if isinstance(raw_env, dict) and raw_env else None
-        return ProvenanceDict(
-            {lemma: "" for lemma in lemmas},
-            provenance=prov_tag,
-            error=err_obj,
-            envelope=err_env,
+def _fast_path_handle_tier_exception(ctx: _LemmaFastPathCtx, lemmas: List[str], tier_name: str, exc: Exception) -> ProvenanceDict:
+    _fast_path_record_failure(ctx, ctx.active_provider, exc)
+    is_net = is_network_failure_exception(exc)
+    next_visited = set(ctx.visited) | {ctx.active_provider}
+    needs_probe = (ctx.strategy == 'offline_fallback') or (ctx.strategy == 'chain' and is_net)
+    host_offline = _fast_path_is_host_offline(ctx) if needs_probe else False
+    fallback_provider = lemma_routing.select_tier_fallback_provider(
+        ctx.strategy,
+        ctx.active_provider,
+        ctx.candidates,
+        next_visited,
+        is_net,
+        host_offline,
+        OFFLINE_TRANSLATION_PROVIDERS,
+        lambda p: _fast_path_is_cooled(ctx, p),
+    )
+    if fallback_provider:
+        logger.warning(f"Fast-path {tier_name} failed for '{ctx.active_provider}' ({exc}). Short-circuiting to fallback provider '{fallback_provider}'...")
+        notify_provider_failover('lemma', ctx.active_provider, fallback_provider, zid=ctx.zid, config=ctx.config, resolved_paths=ctx.resolved_paths, on_failover=ctx.on_failover)
+        return translate_lemmas_fast_path(
+            lemmas, ctx.source, ctx.target, ctx.config, ctx.resolved_paths, fallback_provider,
+            zid=ctx.zid, on_failover=ctx.on_failover, visited_providers=next_visited, **ctx.extra_kwargs,
         )
+    err_obj = exc if isinstance(exc, TranslationException) else None
+    err_env = lemma_routing.extract_error_envelope(exc)
+    return ProvenanceDict({lemma: "" for lemma in lemmas}, provenance=ctx.prov_tag, error=err_obj, envelope=err_env)
 
-    tier3_errors: List[Exception] = []
 
-    def _translate_single(lemma):
-        p_idx = 0
-        last_structured_exc: Optional[Exception] = None
-        while p_idx < len(provider_order):
-            candidate = provider_order[p_idx]
-            if strategy == 'chain' and is_provider_cooled_down(candidate, config=config, resolved_paths=resolved_paths, task_type='lemma'):
-                p_idx += 1
-                continue
-            cand_prov_tag = f"live:{candidate}"
-            failed = False
-            last_exc = None
-            try:
-                val = _call_translate_text(lemma, candidate)
-                p = getattr(val, 'provenance', cand_prov_tag)
-                val_str = (str(val) if val is not None else "").strip()
-                if val_str:
-                    return lemma, val_str, p
-                logger.debug(f"Candidate provider '{candidate}' returned empty translation for lemma '{lemma}'")
-                failed = True
-            except Exception as exc:
-                failed = True
-                last_exc = exc
-                if isinstance(exc, TranslationException) or isinstance(getattr(exc, 'envelope', None), dict):
-                    last_structured_exc = exc
-                if is_rate_limit_exception(exc):
-                    record_provider_cooldown(candidate, config=config, resolved_paths=resolved_paths, task_type='lemma')
-                else:
-                    record_provider_failover(candidate, config=config, resolved_paths=resolved_paths, task_type='lemma')
-                logger.debug(f"Candidate provider '{candidate}' failed for lemma '{lemma}': {exc}")
+def _fast_path_try_single_candidate(ctx: _LemmaFastPathCtx, lemma: str, candidate: str) -> Tuple[bool, str, str, Optional[Exception]]:
+    cand_prov_tag = lemma_routing.format_live_provenance(candidate)
+    try:
+        val = _fast_path_call_translate_text(ctx, lemma, candidate)
+        prov = getattr(val, 'provenance', cand_prov_tag)
+        val_str = (str(val) if val is not None else "").strip()
+        if val_str:
+            return True, val_str, prov, None
+        logger.debug(f"Candidate provider '{candidate}' returned empty translation for lemma '{lemma}'")
+        return False, "", prov, None
+    except Exception as exc:
+        _fast_path_record_failure(ctx, candidate, exc)
+        logger.debug(f"Candidate provider '{candidate}' failed for lemma '{lemma}': {exc}")
+        return False, "", cand_prov_tag, exc
 
-            if failed and strategy == 'chain':
-                if last_exc and is_network_failure_exception(last_exc) and check_ips and not is_network_online_multi(hosts=check_ips):
-                    # Short-circuit to first offline provider in provider_order only on confirmed host network failure
-                    off_idx = None
-                    for future_idx in range(p_idx + 1, len(provider_order)):
-                        if provider_order[future_idx] in OFFLINE_TRANSLATION_PROVIDERS:
-                            off_idx = future_idx
-                            break
-                    if off_idx is not None:
-                        next_cand = provider_order[off_idx]
-                        notify_provider_failover('lemma', candidate, next_cand, zid=zid, config=config, resolved_paths=resolved_paths, on_failover=on_failover)
-                        p_idx = off_idx
-                        continue
 
-                # Advance to next candidate
-                next_idx = p_idx + 1
-                while next_idx < len(provider_order) and is_provider_cooled_down(provider_order[next_idx], config=config, resolved_paths=resolved_paths, task_type='lemma'):
-                    next_idx += 1
-                if next_idx < len(provider_order):
-                    next_cand = provider_order[next_idx]
-                    notify_provider_failover('lemma', candidate, next_cand, zid=zid, config=config, resolved_paths=resolved_paths, on_failover=on_failover)
-                    p_idx = next_idx
-                    continue
+def _fast_path_advance_single_index(ctx: _LemmaFastPathCtx, candidate: str, p_idx: int, last_exc: Optional[Exception]) -> int:
+    if ctx.strategy != 'chain':
+        return p_idx + 1
+    is_net = bool(last_exc and is_network_failure_exception(last_exc))
+    host_offline = _fast_path_is_host_offline(ctx) if is_net else False
+    next_idx = lemma_routing.find_next_single_provider_index(
+        ctx.provider_order,
+        p_idx,
+        ctx.strategy,
+        is_net,
+        host_offline,
+        OFFLINE_TRANSLATION_PROVIDERS,
+        lambda p: _fast_path_is_cooled(ctx, p),
+    )
+    if next_idx is None:
+        return p_idx + 1
+    notify_provider_failover('lemma', candidate, ctx.provider_order[next_idx], zid=ctx.zid, config=ctx.config, resolved_paths=ctx.resolved_paths, on_failover=ctx.on_failover)
+    return next_idx
 
+
+def _fast_path_try_terminal_argos(ctx: _LemmaFastPathCtx, lemma: str) -> Tuple[bool, str, str, Optional[Exception]]:
+    host_offline = _fast_path_is_host_offline(ctx) if (ctx.strategy == 'offline_fallback' and ctx.check_ips) else False
+    if not lemma_routing.should_try_terminal_argos(ctx.strategy, ctx.active_provider, ctx.provider_order, OFFLINE_TRANSLATION_PROVIDERS, ctx.check_ips, host_offline):
+        return False, "", ctx.prov_tag, None
+    try:
+        last_prov = ctx.provider_order[-1] if ctx.provider_order else ctx.active_provider
+        logger.warning(f"Terminal fallback to offline Argos for lemma '{lemma}'")
+        notify_provider_failover('lemma', last_prov, 'argos', zid=ctx.zid, config=ctx.config, resolved_paths=ctx.resolved_paths, on_failover=ctx.on_failover)
+        val = _fast_path_call_translate_text(ctx, lemma, 'argos')
+        val_str = "" if val is None else str(val).strip()
+        return (bool(val_str), val_str, "live:argos", None)
+    except Exception as ex_argos:
+        logger.error(f"Argos terminal fallback failed for lemma '{lemma}': {ex_argos}")
+        return False, "", ctx.prov_tag, ex_argos
+
+
+def _fast_path_finalize_single_failure(ctx: _LemmaFastPathCtx, lemma: str, last_structured_exc: Optional[Exception], tier3_errors: List[Exception]) -> Tuple[str, str, str]:
+    ok_argos, val_argos, prov_argos, exc_argos = _fast_path_try_terminal_argos(ctx, lemma)
+    if ok_argos:
+        return lemma, val_argos, prov_argos
+    if exc_argos is not None and lemma_routing.has_structured_error_payload(exc_argos, TranslationException):
+        last_structured_exc = exc_argos
+    if last_structured_exc is not None:
+        tier3_errors.append(last_structured_exc)
+    logger.warning(f"All candidate providers failed for lemma '{lemma}'")
+    return lemma, "", ctx.prov_tag
+
+
+def _fast_path_translate_single(ctx: _LemmaFastPathCtx, lemma: str, tier3_errors: List[Exception]) -> Tuple[str, str, str]:
+    p_idx = 0
+    last_structured_exc: Optional[Exception] = None
+    while p_idx < len(ctx.provider_order):
+        candidate = ctx.provider_order[p_idx]
+        if ctx.strategy == 'chain' and _fast_path_is_cooled(ctx, candidate):
             p_idx += 1
+            continue
+        ok, val_str, prov, exc = _fast_path_try_single_candidate(ctx, lemma, candidate)
+        if ok:
+            return lemma, val_str, prov
+        if exc is not None and lemma_routing.has_structured_error_payload(exc, TranslationException):
+            last_structured_exc = exc
+        p_idx = _fast_path_advance_single_index(ctx, candidate, p_idx, exc)
+    return _fast_path_finalize_single_failure(ctx, lemma, last_structured_exc, tier3_errors)
 
-        # Terminal resolution through offline Argos only when offline_fallback confirms failed host connectivity probes
-        allow_terminal_argos = (
-            strategy == 'offline_fallback'
-            and active_provider != 'argos'
-            and bool(check_ips)
-            and not is_network_online_multi(hosts=check_ips)
-        )
-        if allow_terminal_argos and 'argos' in OFFLINE_TRANSLATION_PROVIDERS and 'argos' not in provider_order:
-            try:
-                last_prov = provider_order[-1] if provider_order else active_provider
-                logger.warning(f"Terminal fallback to offline Argos for lemma '{lemma}'")
-                notify_provider_failover('lemma', last_prov, 'argos', zid=zid, config=config, resolved_paths=resolved_paths, on_failover=on_failover)
-                val = _call_translate_text(lemma, 'argos')
-                val_str = (str(val) if val is not None else "").strip()
-                if val_str:
-                    return lemma, val_str, "live:argos"
-            except Exception as ex_argos:
-                if isinstance(ex_argos, TranslationException) or isinstance(getattr(ex_argos, 'envelope', None), dict):
-                    last_structured_exc = ex_argos
-                logger.error(f"Argos terminal fallback failed for lemma '{lemma}': {ex_argos}")
 
-        if last_structured_exc is not None:
-            tier3_errors.append(last_structured_exc)
-        logger.warning(f"All candidate providers failed for lemma '{lemma}'")
-        return lemma, "", prov_tag
+def _fast_path_fill_aligned_parts(ctx: _LemmaFastPathCtx, lemmas: List[str], parts: List[str], eff_prov: str, tier3_errors: List[Exception]) -> ProvenanceDict:
+    translations: Dict[str, Any] = {}
+    for idx, lemma in enumerate(lemmas):
+        val = parts[idx]
+        if not val:
+            _, val, single_p = _fast_path_translate_single(ctx, lemma, tier3_errors)
+            translations[lemma] = ProvenanceString(val, provenance=single_p or eff_prov)
+        else:
+            translations[lemma] = val
+    return ProvenanceDict(translations, provenance=eff_prov, error=(tier3_errors[-1] if tier3_errors else None))
 
+
+def _fast_path_try_tier0_semicolon(ctx: _LemmaFastPathCtx, lemmas: List[str], tier3_errors: List[Exception]) -> Optional[ProvenanceDict]:
     n = len(lemmas)
-    translations = {}
-
-    # --- Tier 0: Semicolon join (fastest, works for providers that preserve punctuation) ---
     try:
-        semicolon_input = "; ".join(lemmas)
-        translated_sc = _call_translate_text(semicolon_input, active_provider)
-        sc_parts = [p.strip() for p in translated_sc.split(';') if p.strip()]
-        if len(sc_parts) != n:
-            # Try secondary delimiters from the semicolon response before giving up on Tier 0
-            nl_parts = [p.strip() for p in translated_sc.splitlines() if p.strip()]
-            if len(nl_parts) == n:
-                sc_parts = nl_parts
-            else:
-                sc_parts = []
-        if len(sc_parts) == n:
+        translated_sc = _fast_path_call_translate_text(ctx, "; ".join(lemmas), ctx.active_provider)
+        sc_parts = lemma_routing.parse_semicolon_batch(translated_sc, n)
+        if sc_parts is not None:
             logger.info(f"Fast-path lemma translation (semicolon, {n} lemmas) aligned successfully.")
-            eff_prov = getattr(translated_sc, 'provenance', prov_tag)
-            for i, lemma in enumerate(lemmas):
-                val = sc_parts[i]
-                if not val:
-                    _, val, single_p = _translate_single(lemma)
-                    translations[lemma] = ProvenanceString(val, provenance=single_p or eff_prov)
-                else:
-                    translations[lemma] = val
-            return ProvenanceDict(translations, provenance=eff_prov, error=(tier3_errors[-1] if tier3_errors else None))
-        else:
-            logger.debug(f"Fast-path semicolon alignment failed ({n} lemmas), trying numbered prefix.")
-    except Exception as e:
-        logger.warning(f"Fast-path semicolon batch failed: {e}")
-        tier_fallback = _handle_tier_exception("semicolon batch", e)
-        if tier_fallback is not None:
-            return tier_fallback
+            eff_prov = getattr(translated_sc, 'provenance', ctx.prov_tag)
+            return _fast_path_fill_aligned_parts(ctx, lemmas, sc_parts, eff_prov, tier3_errors)
+        logger.debug(f"Fast-path semicolon alignment failed ({n} lemmas), trying numbered prefix.")
+        return None
+    except Exception as exc:
+        logger.warning(f"Fast-path semicolon batch failed: {exc}")
+        return _fast_path_handle_tier_exception(ctx, lemmas, "semicolon batch", exc)
 
-    # --- Tier 1: Numbered prefix batch (robust against Argos semicolon mutations) ---
+
+def _fast_path_try_tier1_numbered(ctx: _LemmaFastPathCtx, lemmas: List[str], tier3_errors: List[Exception]) -> Optional[ProvenanceDict]:
+    n = len(lemmas)
     try:
-        numbered_input = "\n".join(f"{i + 1}. {lemma}" for i, lemma in enumerate(lemmas))
-        translated_numbered = _call_translate_text(numbered_input, active_provider)
+        numbered_input = lemma_routing.format_numbered_batch_input(lemmas)
+        translated_numbered = _fast_path_call_translate_text(ctx, numbered_input, ctx.active_provider)
         parsed = _parse_numbered_response(translated_numbered, n)
-        if parsed is not None:
-            # Echo guard: if every translation is identical to its source lemma, the engine echoed the input.
-            is_echo = all(parsed[i].strip() == lemmas[i].strip() for i in range(n))
-            if not is_echo:
-                logger.info(f"Fast-path lemma translation (numbered, {n} lemmas) aligned successfully.")
-                eff_prov = getattr(translated_numbered, 'provenance', prov_tag)
-                for i, lemma in enumerate(lemmas):
-                    val = parsed[i]
-                    if not val:
-                        _, val, single_p = _translate_single(lemma)
-                        translations[lemma] = ProvenanceString(val, provenance=single_p or eff_prov)
-                    else:
-                        translations[lemma] = val
-                return ProvenanceDict(translations, provenance=eff_prov, error=(tier3_errors[-1] if tier3_errors else None))
-            else:
-                logger.debug(f"Fast-path numbered tier produced echo response ({n} lemmas), trying newline join.")
-        else:
-            logger.debug(f"Fast-path numbered alignment failed ({n} lemmas), trying newline join.")
-    except Exception as e:
-        logger.warning(f"Fast-path numbered batch failed: {e}")
-        tier_fallback = _handle_tier_exception("numbered batch", e)
-        if tier_fallback is not None:
-            return tier_fallback
+        if parsed is not None and not lemma_routing.is_echo_batch(lemmas, parsed, strip_both=True):
+            logger.info(f"Fast-path lemma translation (numbered, {n} lemmas) aligned successfully.")
+            eff_prov = getattr(translated_numbered, 'provenance', ctx.prov_tag)
+            return _fast_path_fill_aligned_parts(ctx, lemmas, parsed, eff_prov, tier3_errors)
+        logger.debug(f"Fast-path numbered tier misaligned or echoed ({n} lemmas), trying newline join.")
+        return None
+    except Exception as exc:
+        logger.warning(f"Fast-path numbered batch failed: {exc}")
+        return _fast_path_handle_tier_exception(ctx, lemmas, "numbered batch", exc)
 
-    # --- Tier 2: Plain newline join ---
+
+def _fast_path_try_tier2_newline(ctx: _LemmaFastPathCtx, lemmas: List[str], tier3_errors: List[Exception]) -> Optional[ProvenanceDict]:
+    n = len(lemmas)
     try:
-        newline_input = "\n".join(lemmas)
-        translated_newline = _call_translate_text(newline_input, active_provider)
-        parts = [p.strip() for p in translated_newline.splitlines() if p.strip()]
-        if len(parts) == n:
-            # Echo guard: if every translation is identical to its source lemma, the engine echoed the input.
-            is_echo = all(parts[i] == lemmas[i] for i in range(n))
-            if not is_echo:
-                logger.info(f"Fast-path lemma translation (newline join, {n} lemmas) aligned successfully.")
-                eff_prov = getattr(translated_newline, 'provenance', prov_tag)
-                for i, lemma in enumerate(lemmas):
-                    val = parts[i]
-                    if not val:
-                        _, val, single_p = _translate_single(lemma)
-                        translations[lemma] = ProvenanceString(val, provenance=single_p or eff_prov)
-                    else:
-                        translations[lemma] = val
-                return ProvenanceDict(translations, provenance=eff_prov, error=(tier3_errors[-1] if tier3_errors else None))
-            else:
-                logger.debug(f"Fast-path newline tier produced echo response ({n} lemmas), falling back to concurrent individual calls.")
-        else:
-            logger.debug(f"Fast-path newline alignment failed (got {len(parts)} parts for {n} lemmas), falling back to concurrent individual calls.")
-    except Exception as e:
-        logger.warning(f"Fast-path newline batch failed: {e}")
-        tier_fallback = _handle_tier_exception("newline batch", e)
-        if tier_fallback is not None:
-            return tier_fallback
+        translated_newline = _fast_path_call_translate_text(ctx, "\n".join(lemmas), ctx.active_provider)
+        parts = lemma_routing.parse_newline_batch(translated_newline, lemmas)
+        if parts is not None:
+            logger.info(f"Fast-path lemma translation (newline join, {n} lemmas) aligned successfully.")
+            eff_prov = getattr(translated_newline, 'provenance', ctx.prov_tag)
+            return _fast_path_fill_aligned_parts(ctx, lemmas, parts, eff_prov, tier3_errors)
+        logger.debug(f"Fast-path newline alignment failed or echoed ({n} lemmas), falling back to concurrent individual calls.")
+        return None
+    except Exception as exc:
+        logger.warning(f"Fast-path newline batch failed: {exc}")
+        return _fast_path_handle_tier_exception(ctx, lemmas, "newline batch", exc)
 
-    # --- Tier 3: Concurrent individual calls (bounded pool, max 4 workers) ---
+
+def _fast_path_run_tier3_concurrent(ctx: _LemmaFastPathCtx, lemmas: List[str], tier3_errors: List[Exception]) -> ProvenanceDict:
+    n = len(lemmas)
     logger.warning(f"Fast-path alignment failed for all batch strategies ({n} lemmas). Using concurrent individual calls.")
-    max_workers = min(4, n)
-    tier3_prov = prov_tag
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(_translate_single, lemma): lemma for lemma in lemmas}
+    translations: Dict[str, Any] = {}
+    tier3_prov = ctx.prov_tag
+    with ThreadPoolExecutor(max_workers=min(4, n)) as pool:
+        futures = {pool.submit(_fast_path_translate_single, ctx, lemma, tier3_errors): lemma for lemma in lemmas}
         for future in concurrent.futures.as_completed(futures):
-            lemma, val, p = future.result()
-            translations[lemma] = ProvenanceString(val, provenance=p or prov_tag)
-            if p:
-                tier3_prov = p
-
-    if tier3_prov and str(tier3_prov).startswith("live:"):
-        cand_p = str(tier3_prov)[5:].strip().lower()
-        if cand_p and cand_p != active_provider:
-            notify_provider_failover('lemma', active_provider, cand_p, zid=zid, config=config, resolved_paths=resolved_paths, on_failover=on_failover)
-
-    has_empty_tier3 = any(not str(v).strip() for v in translations.values())
-    tier3_err = tier3_errors[-1] if (has_empty_tier3 and tier3_errors) else None
+            lemma, val, prov = future.result()
+            translations[lemma] = ProvenanceString(val, provenance=prov or ctx.prov_tag)
+            if prov:
+                tier3_prov = prov
+    cand_p = lemma_routing.extract_live_provider_name(tier3_prov)
+    if cand_p and cand_p != ctx.active_provider:
+        notify_provider_failover('lemma', ctx.active_provider, cand_p, zid=ctx.zid, config=ctx.config, resolved_paths=ctx.resolved_paths, on_failover=ctx.on_failover)
+    tier3_err = lemma_routing.select_tier3_error(translations, tier3_errors)
     return ProvenanceDict(translations, provenance=tier3_prov, error=tier3_err)
+
+
+def _fast_path_run_chunked(lemmas: List[str], batch_size: int, ctx: _LemmaFastPathCtx) -> ProvenanceDict:
+    chunks = lemma_routing.chunk_lemmas(lemmas, batch_size)
+    acc = lemma_routing.ChunkAccumulator(active_provider=ctx.active_provider, chunk_prov=ctx.prov_tag, visited=set(ctx.visited))
+    for chunk in chunks:
+        chunk_res = translate_lemmas_fast_path(
+            chunk, ctx.source, ctx.target, ctx.config, ctx.resolved_paths, acc.active_provider,
+            zid=ctx.zid, on_failover=ctx.on_failover, visited_providers=acc.visited, **ctx.extra_kwargs,
+        )
+        lemma_routing.merge_chunk_result(acc, chunk_res, lambda val, prov: ProvenanceString(val, provenance=prov))
+    return ProvenanceDict(acc.translations, provenance=acc.chunk_prov, error=acc.last_error, envelope=acc.last_envelope)
+
+
+def _fast_path_apply_offline_precheck(ctx: _LemmaFastPathCtx) -> None:
+    if not lemma_routing.should_preempt_to_offline_argos(ctx.strategy, ctx.check_ips, ctx.active_provider, OFFLINE_TRANSLATION_PROVIDERS):
+        return
+    if not _fast_path_is_host_offline(ctx):
+        return
+    logger.warning(f"Fast connectivity check to {ctx.check_ips} failed. Bypassing online lemma providers and switching to Argos.")
+    from_lp = ctx.active_provider
+    for p in ctx.candidates:
+        if p != 'argos':
+            record_provider_failover(p, config=ctx.config, resolved_paths=ctx.resolved_paths, task_type='lemma')
+    notify_provider_failover('lemma', from_lp, 'argos', zid=ctx.zid, config=ctx.config, resolved_paths=ctx.resolved_paths, on_failover=ctx.on_failover)
+    ctx.active_provider = 'argos'
+    ctx.prov_tag = "live:argos"
+
+
+def _fast_path_resolve_initial_provider(provider: Any, config: Any, resolved_paths: Any, zid: Any, on_failover: Any, visited: Set[str]) -> Tuple[List[str], str, str, bool]:
+    chain, strategy = resolve_provider_chain(config, task_type='lemma')
+    candidates, active_provider = lemma_routing.resolve_lemma_candidates(provider, chain)
+    is_cooled = lambda p: is_provider_cooled_down(p, config=config, resolved_paths=resolved_paths, task_type='lemma')
+    recovered, cycled = lemma_routing.resolve_cycle_recovery_provider(active_provider, candidates, visited, strategy, is_cooled)
+    if cycled:
+        logger.warning(f"Fast-path cycle detected for provider '{active_provider}' (visited: {visited}). Terminating fast-path recursion.")
+        if recovered is None:
+            return candidates, active_provider, strategy, True
+        active_provider = recovered
+    replacement = lemma_routing.select_cooldown_replacement(active_provider, candidates, visited, strategy, is_cooled)
+    if replacement is not None:
+        logger.warning(f"Lemma provider '{active_provider}' is in cooldown. Switching fast-path to '{replacement}'...")
+        notify_provider_failover('lemma', active_provider, replacement, zid=zid, config=config, resolved_paths=resolved_paths, on_failover=on_failover)
+        active_provider = replacement
+    return candidates, active_provider, strategy, False
+
+
+def _fast_path_run_batch_tiers(ctx: _LemmaFastPathCtx, lemmas: List[str]) -> ProvenanceDict:
+    tier3_errors: List[Exception] = []
+    for tier_runner in (_fast_path_try_tier0_semicolon, _fast_path_try_tier1_numbered, _fast_path_try_tier2_newline):
+        tier_res = tier_runner(ctx, lemmas, tier3_errors)
+        if tier_res is not None:
+            return tier_res
+    return _fast_path_run_tier3_concurrent(ctx, lemmas, tier3_errors)
+
+
+def translate_lemmas_fast_path(lemmas, source, target, config, resolved_paths, provider, zid=None, on_failover=None, visited_providers=None, **kwargs):
+    """Translate a list of lemmas using a 4-tier batch strategy with pure routing helpers."""
+    visited = set(visited_providers if visited_providers is not None else (kwargs.pop('visited_providers', None) or ()))
+    candidates, active_provider, strategy, terminated = _fast_path_resolve_initial_provider(provider, config, resolved_paths, zid, on_failover, visited)
+    prov_tag = lemma_routing.format_live_provenance(active_provider)
+    if terminated or not lemmas:
+        return ProvenanceDict({}, provenance=prov_tag)
+    ctx = _LemmaFastPathCtx(
+        source=source, target=target, config=config, resolved_paths=resolved_paths, zid=zid, on_failover=on_failover,
+        strategy=strategy, candidates=candidates, active_provider=active_provider, prov_tag=prov_tag, visited=visited,
+        check_ips=_fast_path_check_ips(config), provider_order=[], extra_kwargs=dict(kwargs),
+    )
+    batch_size = _parse_lemma_batch_size(config, default=15)
+    if batch_size > 0 and len(lemmas) > batch_size:
+        return _fast_path_run_chunked(lemmas, batch_size, ctx)
+    _fast_path_apply_offline_precheck(ctx)
+    ctx.provider_order = lemma_routing.build_provider_order(ctx.active_provider, ctx.candidates, ctx.visited, ctx.strategy)
+    return _fast_path_run_batch_tiers(ctx, lemmas)
 
 
 
@@ -16128,6 +16097,241 @@ def _parse_row_nonneg_int(row_obj: List[Any], col_idx: int, default: int) -> int
     return int(raw) if raw.isascii() and raw.isdigit() else default
 
 
+def _lookup_row_coord(
+    data_rows: List[List[Any]],
+    r_idx: int,
+    lemma_str: str,
+    col_index: int,
+    col_token_order: int,
+) -> Tuple[int, int, str]:
+    return lookup_flow.build_lookup_row_coord(data_rows, r_idx, lemma_str, col_index, col_token_order)
+
+
+def _lookup_resolve_config_options(config, goldendict, sentence_match_strategy, allow_checksum_fallback, no_checksum_lookup):
+    ttl_seconds = goldendict.get('lookup_ttl_seconds', 300) if isinstance(goldendict, dict) else 300
+    run_intellifiller = goldendict.get('run_intellifiller', False) if isinstance(goldendict, dict) else False
+    has_lookup_sec = hasattr(config, 'get') and config.has_section(SEC_LOOKUP)
+    cfg_strategy = config.get(SEC_LOOKUP, 'sentence_match_strategy', fallback='normalized') if has_lookup_sec else 'normalized'
+    has_bool_sec = hasattr(config, 'getboolean') and config.has_section(SEC_LOOKUP)
+    cfg_allow = config.getboolean(SEC_LOOKUP, 'allow_checksum_fallback', fallback=True) if has_bool_sec else True
+    eff_strategy = lookup_flow.resolve_lookup_strategy(goldendict, cfg_strategy, sentence_match_strategy, no_checksum_lookup)
+    eff_allow = lookup_flow.resolve_allow_checksum_fallback(goldendict, cfg_allow, allow_checksum_fallback)
+    return ttl_seconds, run_intellifiller, eff_strategy, eff_allow
+
+
+def _lookup_fetch_sentence_translations(
+    storage_adapter, text, language, target_lang, text_mode, config, resolved_paths,
+    effective_strategy, effective_allow_fallback, zid,
+):
+    sentence_translations, matched_text_provenance = _lookup_cached_sentence_translation(
+        storage_adapter, text, language, target_lang, text_mode, config,
+        effective_strategy, effective_allow_fallback, zid,
+    )
+    if sentence_translations is not None:
+        return sentence_translations, matched_text_provenance
+    text_chain, _ = resolve_provider_chain(config, task_type='text')
+    main_text_provider = text_chain[0] if text_chain else 'google'
+    try:
+        translated = translate_source_text(text, language, target_lang, text_mode, config, resolved_paths, main_text_provider, zid=zid)
+    except TranslationAlignmentError as tae:
+        logger.error(f"Lookup translation alignment error: {tae}")
+        translated = tae.partial_dict
+    return translated, matched_text_provenance
+
+
+def _lookup_try_restore_cached(
+    storage_adapter, slug, language, ttl_seconds, results_dir, text, target_lang,
+    text_mode, zid, effective_strategy, effective_allow_fallback,
+):
+    if not lookup_flow.should_probe_lookup_cache(ttl_seconds, effective_strategy, target_lang):
+        return None, None
+    cached_res = storage_adapter.get_cached_session(
+        slug, language, ttl_seconds, results_dir=results_dir, source_raw_text=text,
+        target_language=target_lang, text_mode=text_mode, zid=zid,
+        sentence_match_strategy=effective_strategy, allow_checksum_fallback=effective_allow_fallback,
+    )
+    if isinstance(cached_res, Path):
+        return None, cached_res
+    cached_zid = lookup_flow.extract_cached_sqlite_zid(cached_res)
+    if not cached_zid:
+        return None, None
+    try:
+        restored = storage_adapter.restore_session(cached_zid)
+        if restored and restored.get("data_rows"):
+            return LookupResultTuple(
+                restored.get("comments", []),
+                *reword.restored_manifest_rows(restored),
+                restored.get("sentence_translation", ""),
+                str(cached_zid),
+                text_provenance=_extract_restored_text_provenance(restored),
+            ), None
+    except Exception as exc:
+        logger.warning(f"Could not restore cached SQLite session '{cached_zid}': {exc}")
+    return None, None
+
+
+def _lookup_acquire_working_rows(
+    storage_adapter, working_tsv_path, slug, language, ttl_seconds, results_dir,
+    text, target_lang, text_mode, config, resolved_paths, zid, cache_key,
+    effective_strategy, effective_allow_fallback,
+):
+    with storage_adapter.file_lock(working_tsv_path):
+        restored_tuple, cached_path = _lookup_try_restore_cached(
+            storage_adapter, slug, language, ttl_seconds, results_dir, text,
+            target_lang, text_mode, zid, effective_strategy, effective_allow_fallback,
+        )
+        if restored_tuple is not None:
+            return restored_tuple, working_tsv_path, [], [], []
+        if cached_path is not None:
+            working_tsv_path = cached_path
+        else:
+            working_tsv_path = prepare_lookup_tsv(
+                text, language, target_lang, config, resolved_paths, zid,
+                ttl_seconds=0, cache_key=cache_key, text_mode=text_mode,
+            )
+        comments, headers, data_rows = storage_adapter.load_tsv_rows(working_tsv_path)
+    return None, working_tsv_path, comments, headers, data_rows
+
+
+def _record_wordfill_changes(data_rows, eligible, before_rows, lemma_val, cols, wf_prov, filled_row_indices, row_provenances):
+    for r_idx in eligible:
+        if data_rows[r_idx] != before_rows[r_idx]:
+            filled_row_indices.add(r_idx)
+            coord_key = _lookup_row_coord(data_rows, r_idx, lemma_val, cols.col_index, cols.col_token_order)
+            row_provenances[coord_key] = wf_prov
+            row_provenances[r_idx] = wf_prov
+
+
+def _lookup_apply_wordfill_for_lemma(
+    lemma_val, row_indices, data_rows, headers, role_fields, cols, language,
+    effective_wf_cfg, working_tsv_path, filled_row_indices, row_provenances,
+):
+    match = find_wordfill_match(lemma_val, language, effective_wf_cfg, exclude_path=working_tsv_path)
+    if not match:
+        return
+    eligible = [
+        r_idx for r_idx in row_indices
+        if not is_blended_wordfill_match_for_single_occurrence(data_rows[r_idx], headers, role_fields, lemma_val, match)
+    ]
+    if not eligible:
+        logger.info(f"wordfill: skipped blended corpus match for single-occurrence lemma '{lemma_val}'.")
+        return
+    before_rows = {r_idx: list(data_rows[r_idx]) for r_idx in eligible}
+    apply_wordfill_to_rows([data_rows[i] for i in eligible], headers, match)
+    wf_prov = match.get('_provenance', 'corpus:wordfill')
+    _record_wordfill_changes(data_rows, eligible, before_rows, lemma_val, cols, wf_prov, filled_row_indices, row_provenances)
+    logger.info(f"wordfill: pre-filled {len(match)} field(s) for lemma '{lemma_val}' from corpus.")
+
+
+def _lookup_apply_wordfill(
+    data_rows, headers, role_fields, cols, language, target_lang, wordfill_cfg, working_tsv_path, row_provenances,
+):
+    filled_row_indices: Set[int] = set()
+    if not (wordfill_cfg and wordfill_cfg.get('enabled', False)):
+        return filled_row_indices
+    try:
+        col_lemma_wf = lookup_flow.resolve_wordfill_lemma_col(headers, cols.col_lemma)
+        if col_lemma_wf == -1:
+            return filled_row_indices
+        seen_lemmas = lookup_flow.collect_unique_wordfill_lemmas(data_rows, col_lemma_wf)
+        effective_wf_cfg = dict(wordfill_cfg)
+        if target_lang:
+            effective_wf_cfg['target_language'] = target_lang
+        for lemma_val, row_indices in seen_lemmas.items():
+            _lookup_apply_wordfill_for_lemma(
+                lemma_val, row_indices, data_rows, headers, role_fields, cols, language,
+                effective_wf_cfg, working_tsv_path, filled_row_indices, row_provenances,
+            )
+    except Exception as wf_err:
+        logger.warning(f"wordfill: early pre-fill step failed, continuing: {wf_err}")
+    return filled_row_indices
+
+
+def _lookup_persist_sentence_stage(
+    storage_adapter, is_sqlite, text, text_mode, sentence_translations, sent_prov,
+    zid, config, results_dir, slug, target_lang,
+):
+    if is_sqlite and isinstance(sentence_translations, dict):
+        for _raw, _raw_int, s_idx, trans in _resolve_sentence_translation_indices(text, text_mode, sentence_translations):
+            updated = storage_adapter.update_sentence_translation(zid, s_idx, trans, zid=zid, provenance=sent_prov)
+            if updated is False:
+                raise StructuredError(ErrorCode.DESK_FAILED, f"Failed to persist sentence {s_idx} translation for session '{zid}'")
+    elif not is_sqlite:
+        save_flag = config.getboolean(SEC_SETTINGS, 'save_translation_text', fallback=False)
+        translation_text_path = results_dir / f"{zid}-{slug}.{target_lang}.txt"
+        eff_mode = _effective_text_mode(text, text_mode)
+        _write_translation_txt(text, eff_mode, sentence_translations, translation_text_path, save_flag=save_flag, overwrite=True)
+
+
+def _lookup_translate_missing_lemmas(data_rows, cols, language, target_lang, config, resolved_paths, row_provenances):
+    if cols.col_lemma == -1 or cols.col_word_dest == -1:
+        return
+    unique_lemmas = lookup_flow.collect_untranslated_lemmas(data_rows, cols.col_lemma, cols.col_word_dest, is_field_empty)
+    if not unique_lemmas:
+        return
+    lemmas_provider = config.get(SEC_PIPELINE, 'lemma_base_provider', fallback='google')
+    translations = translate_lemmas_fast_path(unique_lemmas, language, target_lang, config, resolved_paths, lemmas_provider)
+    fast_prov = getattr(translations, 'provenance', f"live:{lemmas_provider}")
+    new_provs = lookup_flow.apply_fast_translations_to_rows(
+        data_rows,
+        cols,
+        translations,
+        fast_prov,
+        is_field_empty,
+        is_unfinished_translation,
+        lambda r_idx, lem: _lookup_row_coord(data_rows, r_idx, lem, cols.col_index, cols.col_token_order),
+    )
+    row_provenances.update(new_provs)
+
+
+def _lookup_save_session_checked(
+    storage_adapter, zid, slug, language, target_lang, text_mode, text,
+    comments, headers, data_rows, working_tsv_path, row_provenances, sent_prov, *, log_errors: bool = False,
+):
+    try:
+        storage_adapter.save_session(
+            session_zid=zid, slug=slug, source_language=language, target_language=target_lang,
+            text_mode=text_mode, source_raw_text=text, comments=comments, headers=headers,
+            data_rows=data_rows, working_tsv_path=working_tsv_path, zid=zid,
+            row_provenances=row_provenances, text_provenance=sent_prov,
+        )
+    except Exception as save_err:
+        if log_errors:
+            logger.error(f"Failed persisting lookup session '{zid}' to storage adapter: {save_err}")
+        raise
+
+
+def _lookup_run_enrichment_and_save(
+    plan, storage_adapter, config, resolved_paths, zid, slug, language, target_lang, text_mode,
+    text, comments, headers, data_rows, working_tsv_path, row_provenances, sent_prov, filled_row_indices,
+):
+    if plan.save_before_intellifiller:
+        _lookup_save_session_checked(
+            storage_adapter, zid, slug, language, target_lang, text_mode, text,
+            comments, headers, data_rows, working_tsv_path, row_provenances, sent_prov,
+        )
+    if plan.run_sqlite_intellifiller:
+        prompt_name = config.get(SEC_LANGUAGES, f'{language}_prompt', fallback='')
+        storage_adapter.enrich_session_intellifiller(session_zid=zid, prompt_name=prompt_name, reprocess=True, zid=zid)
+        comments, headers, data_rows = storage_adapter.load_tsv_rows(working_tsv_path)
+    elif plan.run_tsv_intellifiller:
+        with storage_adapter.file_lock(working_tsv_path):
+            storage_adapter.save_tsv_rows_safely(working_tsv_path, comments, headers, data_rows)
+        prompt_name = config.get(SEC_LANGUAGES, f'{language}_prompt', fallback='')
+        run_headless_intellifiller(working_tsv_path, prompt_name, config, resolved_paths, reprocess=True, language=language)
+        comments, headers, data_rows = storage_adapter.load_tsv_rows(working_tsv_path)
+    elif plan.clear_enrichment_cols:
+        mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
+        col_indices = lookup_flow.resolve_enrichment_clear_columns(headers, mapping['desk_columns'])
+        lookup_flow.clear_unfilled_enrichment_columns(data_rows, col_indices, filled_row_indices)
+    if plan.save_at_end:
+        _lookup_save_session_checked(
+            storage_adapter, zid, slug, language, target_lang, text_mode, text,
+            comments, headers, data_rows, working_tsv_path, row_provenances, sent_prov, log_errors=True,
+        )
+    return comments, headers, data_rows
+
+
 def run_lookup_flow(
     text, language, target_lang, fmt, config, resolved_paths, goldendict, zid,
     text_mode='single', wordfill_cfg=None, sentence_match_strategy=None,
@@ -16136,297 +16340,46 @@ def run_lookup_flow(
     """GoldenDict lookup flow orchestrating extraction, translation, and article rendering."""
     if wordfill_cfg is None and config is not None:
         wordfill_cfg = resolve_wordfill_config(config, resolved_paths, target_language=target_lang)
-    if text: text = text.replace('\u200b', '').replace('\u200c', '').replace('\u200d', '').replace('\ufeff', '')
-    import hashlib
-    import time
-
-    kardenwort_workspace = resolved_paths['kardenwort_workspace']
-    kw_config = load_kardenwort_config(kardenwort_workspace)
+    text = lookup_flow.strip_invisible_lookup_chars(text)
+    kw_config = load_kardenwort_config(resolved_paths['kardenwort_workspace'])
     results_dir = resolve_results_dir(resolved_paths, kw_config)
-
     slug = generate_slug(text)
     cache_key = f"{zid}-{slug}.{language}.tsv"
-
-    working_tsv_path = results_dir / cache_key
-
-    ttl_seconds = goldendict.get('lookup_ttl_seconds', 300) if isinstance(goldendict, dict) else 300
-    run_intellifiller = goldendict.get('run_intellifiller', False) if isinstance(goldendict, dict) else False
-
-    if no_checksum_lookup:
-        effective_strategy = "none"
-    elif sentence_match_strategy is not None:
-        effective_strategy = sentence_match_strategy.value if isinstance(sentence_match_strategy, SentenceMatchStrategy) else str(sentence_match_strategy).lower()
-    else:
-        effective_strategy = goldendict.get('sentence_match_strategy') or (config.get(SEC_LOOKUP, 'sentence_match_strategy', fallback='normalized').lower() if hasattr(config, 'get') and config.has_section(SEC_LOOKUP) else 'normalized')
-
-    if allow_checksum_fallback is None:
-        effective_allow_fallback = goldendict.get('allow_checksum_fallback', config.getboolean(SEC_LOOKUP, 'allow_checksum_fallback', fallback=True) if hasattr(config, 'getboolean') and config.has_section(SEC_LOOKUP) else True)
-    else:
-        effective_allow_fallback = bool(allow_checksum_fallback)
-
+    ttl_seconds, run_intellifiller, eff_strategy, eff_allow = _lookup_resolve_config_options(
+        config, goldendict, sentence_match_strategy, allow_checksum_fallback, no_checksum_lookup,
+    )
     storage_adapter = get_storage_adapter(config, resolved_paths)
-    if storage_adapter.backend_name == 'sqlite':
-        working_tsv_path = str(zid)
-
-    sentence_translations, matched_text_provenance = _lookup_cached_sentence_translation(
-        storage_adapter,
-        text,
-        language,
-        target_lang,
-        text_mode,
-        config,
-        effective_strategy,
-        effective_allow_fallback,
-        zid,
-    )
-
-    if sentence_translations is None:
-        text_chain, _ = resolve_provider_chain(config, task_type='text')
-        main_text_provider = text_chain[0] if text_chain else 'google'
-        try:
-            sentence_translations = translate_source_text(text, language, target_lang, text_mode, config, resolved_paths, main_text_provider, zid=zid)
-        except TranslationAlignmentError as tae:
-            logger.error(f"Lookup translation alignment error: {tae}")
-            sentence_translations = tae.partial_dict
-
-    cached = False
-    with storage_adapter.file_lock(working_tsv_path):
-        if ttl_seconds > 0 and effective_strategy != "none" and str(target_lang or "").strip():
-            cached_res = storage_adapter.get_cached_session(
-                slug, language, ttl_seconds,
-                results_dir=results_dir,
-                source_raw_text=text,
-                target_language=target_lang,
-                text_mode=text_mode,
-                zid=zid,
-                sentence_match_strategy=effective_strategy,
-                allow_checksum_fallback=effective_allow_fallback,
-            )
-            if cached_res is not None:
-                if isinstance(cached_res, dict):
-                    cached_zid = cached_res.get("session", {}).get("zid") or cached_res.get("zid")
-                    if cached_zid:
-                        try:
-                            restored = storage_adapter.restore_session(cached_zid)
-                            if restored and restored.get("data_rows"):
-                                cached_tsv_path = str(cached_zid)
-                                return LookupResultTuple(
-                                    restored.get("comments", []),
-                                    *reword.restored_manifest_rows(restored),
-                                    restored.get("sentence_translation", ""),
-                                    cached_tsv_path,
-                                    text_provenance=_extract_restored_text_provenance(restored),
-                                )
-                        except Exception as e:
-                            logger.warning(f"Could not restore cached SQLite session '{cached_zid}': {e}")
-                elif isinstance(cached_res, Path):
-                    working_tsv_path = cached_res
-                    cached = True
-
-        if not cached:
-            working_tsv_path = prepare_lookup_tsv(text, language, target_lang, config, resolved_paths, zid, ttl_seconds=0, cache_key=cache_key, text_mode=text_mode)
-
-        comments, headers, data_rows = storage_adapter.load_tsv_rows(working_tsv_path)
-
-    mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
-    role_fields = get_role_fields(mapping, headers)
-    col_lemma = headers.index(role_fields['lemma']) if 'lemma' in role_fields and role_fields['lemma'] in headers else -1
-    col_word_dest = headers.index(role_fields['word_translation']) if 'word_translation' in role_fields and role_fields['word_translation'] in headers else -1
-    col_index = headers.index(role_fields.get('sentence_index', 'SentenceSourceIndex')) if role_fields.get('sentence_index', 'SentenceSourceIndex') in headers else -1
-    col_token_order = headers.index('TokenOrder') if 'TokenOrder' in headers else -1
-    row_provenances: Dict[Any, str] = {}
-
-    def _lookup_row_coord(r_idx: int, lemma_str: str) -> Tuple[int, int, str]:
-        row_obj = data_rows[r_idx]
-        s_val = _parse_row_nonneg_int(row_obj, col_index, 1)
-        t_val = _parse_row_nonneg_int(row_obj, col_token_order, r_idx)
-        return (s_val, t_val, lemma_str.strip().lower())
-
-    # --- Word-fill early pre-fill step ---
-    # Runs at the start so that existing translations are filled before slow translations run.
-    filled_row_indices: Set[int] = set()
-    if wordfill_cfg and wordfill_cfg.get('enabled', False):
-        try:
-            col_lemma_wf = col_lemma if col_lemma != -1 else (headers.index('WordSource') if 'WordSource' in headers else -1)
-            if col_lemma_wf != -1:
-                # Collect unique lemmas
-                seen_lemmas = {}
-                for i, row in enumerate(data_rows):
-                    if len(row) > col_lemma_wf:
-                        lemma_val = row[col_lemma_wf].strip()
-                        if lemma_val:
-                            seen_lemmas.setdefault(lemma_val, []).append(i)
-                # Query and apply per unique lemma
-                effective_lookup_wf_cfg = dict(wordfill_cfg)
-                if target_lang:
-                    effective_lookup_wf_cfg['target_language'] = target_lang
-                for lemma_val, row_indices in seen_lemmas.items():
-                    match = find_wordfill_match(lemma_val, language, effective_lookup_wf_cfg, exclude_path=working_tsv_path)
-                    if match:
-                        eligible_indices = [
-                            r_idx for r_idx in row_indices
-                            if not is_blended_wordfill_match_for_single_occurrence(
-                                data_rows[r_idx], headers, role_fields, lemma_val, match
-                            )
-                        ]
-                        if not eligible_indices:
-                            logger.info(
-                                f"wordfill: skipped blended corpus match for single-occurrence lemma '{lemma_val}'."
-                            )
-                            continue
-                        before_rows = {r_idx: list(data_rows[r_idx]) for r_idx in eligible_indices}
-                        lemma_rows = [data_rows[i] for i in eligible_indices]
-                        apply_wordfill_to_rows(lemma_rows, headers, match)
-                        wf_prov = match.get('_provenance', 'corpus:wordfill')
-                        for r_idx in eligible_indices:
-                            if data_rows[r_idx] != before_rows[r_idx]:
-                                filled_row_indices.add(r_idx)
-                                coord_key = _lookup_row_coord(r_idx, lemma_val)
-                                row_provenances[coord_key] = wf_prov
-                                row_provenances[r_idx] = wf_prov
-                        logger.info(
-                            f"wordfill: pre-filled {len(match)} field(s) for lemma '{lemma_val}' "
-                            f"from corpus."
-                        )
-                # In-memory wordfill pre-fill complete; deferred to final save_session
-        except Exception as wf_err:
-            logger.warning(f"wordfill: early pre-fill step failed, continuing: {wf_err}")
-
-    col_sentence_dest = headers.index(role_fields['sentence_destination']) if 'sentence_destination' in role_fields and role_fields['sentence_destination'] in headers else -1
-
-    sentence_translation = resolve_translations(
-        text, text_mode, data_rows, col_index, col_sentence_dest,
-        sentence_translations, working_tsv_path, comments, headers,
-        persist=False, return_single=True
-    )
-
-    sent_prov = _coalesce_lookup_text(getattr(sentence_translations, 'provenance', None), matched_text_provenance) or None
     is_sqlite = (getattr(storage_adapter, 'backend_name', '') == 'sqlite')
-    if is_sqlite and isinstance(sentence_translations, dict):
-        for _s_idx_raw, _raw_int, s_idx, trans in _resolve_sentence_translation_indices(text, text_mode, sentence_translations):
-            updated = storage_adapter.update_sentence_translation(
-                zid, s_idx, trans, zid=zid, provenance=sent_prov
-            )
-            if updated is False:
-                raise StructuredError(
-                    ErrorCode.DESK_FAILED,
-                    f"Failed to persist sentence {s_idx} translation for session '{zid}'",
-                )
-
-    if not is_sqlite:
-        save_translation_text = config.getboolean(SEC_SETTINGS, 'save_translation_text', fallback=False)
-        translation_text_path = results_dir / f"{zid}-{slug}.{target_lang}.txt"
-        eff_mode = _effective_text_mode(text, text_mode)
-        _write_translation_txt(text, eff_mode, sentence_translations, translation_text_path, save_flag=save_translation_text, overwrite=True)
-
-    col_lemma = headers.index(role_fields['lemma']) if 'lemma' in role_fields and role_fields['lemma'] in headers else -1
-    col_word_dest = headers.index(role_fields['word_translation']) if 'word_translation' in role_fields and role_fields['word_translation'] in headers else -1
-    if col_lemma != -1 and col_word_dest != -1:
-        lemmas_provider = config.get(SEC_PIPELINE, 'lemma_base_provider', fallback='google')
-        lemmas_to_translate = []
-        for row in data_rows:
-            if len(row) > col_lemma and row[col_lemma].strip():
-                if is_field_empty(row, col_word_dest):
-                    lemmas_to_translate.append(row[col_lemma].strip())
-
-        if lemmas_to_translate:
-            unique_lemmas = list(dict.fromkeys(lemmas_to_translate))
-            translations = translate_lemmas_fast_path(unique_lemmas, language, target_lang, config, resolved_paths, lemmas_provider)
-            fast_prov = getattr(translations, 'provenance', f"live:{lemmas_provider}")
-
-            for r_idx, row in enumerate(data_rows):
-                if len(row) > col_lemma and row[col_lemma].strip():
-                    lemma = row[col_lemma].strip()
-                    if is_field_empty(row, col_word_dest):
-                        raw_trans = translations.get(lemma, "")
-                        trans_str = str(raw_trans) if raw_trans is not None else ""
-                        if not is_unfinished_translation(trans_str):
-                            while len(row) <= col_word_dest:
-                                row.append("")
-                            row[col_word_dest] = trans_str
-                            eff_row_prov = getattr(raw_trans, 'provenance', None) or fast_prov
-                            coord_key = _lookup_row_coord(r_idx, lemma)
-                            row_provenances[coord_key] = eff_row_prov
-                            row_provenances[r_idx] = eff_row_prov
-
-    already_persisted_sqlite = False
-    if run_intellifiller:
-        if is_sqlite:
-            storage_adapter.save_session(
-                session_zid=zid,
-                slug=slug,
-                source_language=language,
-                target_language=target_lang,
-                text_mode=text_mode,
-                source_raw_text=text,
-                comments=comments,
-                headers=headers,
-                data_rows=data_rows,
-                working_tsv_path=working_tsv_path,
-                zid=zid,
-                row_provenances=row_provenances,
-                text_provenance=sent_prov,
-            )
-            prompt_name = config.get(SEC_LANGUAGES, f'{language}_prompt', fallback='')
-            storage_adapter.enrich_session_intellifiller(
-                session_zid=zid,
-                prompt_name=prompt_name,
-                reprocess=True,
-                zid=zid,
-            )
-            comments, headers, data_rows = storage_adapter.load_tsv_rows(working_tsv_path)
-            already_persisted_sqlite = True
-        else:
-            with storage_adapter.file_lock(working_tsv_path):
-                storage_adapter.save_tsv_rows_safely(working_tsv_path, comments, headers, data_rows)
-            prompt_name = config.get(SEC_LANGUAGES, f'{language}_prompt', fallback='')
-            # Base translation already filled destinations; requested enrichment must still run.
-            run_headless_intellifiller(working_tsv_path, prompt_name, config, resolved_paths, reprocess=True, language=language)
-            comments, headers, data_rows = storage_adapter.load_tsv_rows(working_tsv_path)
-    else:
-        mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
-        role_fields = {role: field for field, role in mapping['desk_columns'].items() if field in headers}
-
-        cols_to_remove = []
-        if 'morphology' in role_fields:
-            cols_to_remove.append(role_fields['morphology'])
-        elif 'WordSourceMorphologyAI' in headers:
-            cols_to_remove.append('WordSourceMorphologyAI')
-
-        if 'ipa' in role_fields:
-            cols_to_remove.append(role_fields['ipa'])
-        elif 'WordSourceIPA' in headers:
-            cols_to_remove.append('WordSourceIPA')
-
-        for col_name in cols_to_remove:
-            if col_name in headers:
-                col_idx = headers.index(col_name)
-                for r_idx, row in enumerate(data_rows):
-                    if len(row) > col_idx and r_idx not in filled_row_indices:
-                        row[col_idx] = ""
-
-    # Persist session to active storage backend (fail-fast: never return a non-existent session ZID)
-    if not already_persisted_sqlite:
-        try:
-            storage_adapter.save_session(
-                session_zid=zid,
-                slug=slug,
-                source_language=language,
-                target_language=target_lang,
-                text_mode=text_mode,
-                source_raw_text=text,
-                comments=comments,
-                headers=headers,
-                data_rows=data_rows,
-                working_tsv_path=working_tsv_path,
-                zid=zid,
-                row_provenances=row_provenances,
-                text_provenance=sent_prov,
-            )
-        except Exception as save_err:
-            logger.error(f"Failed persisting lookup session '{zid}' to storage adapter: {save_err}")
-            raise
-
+    working_tsv_path = str(zid) if is_sqlite else (results_dir / cache_key)
+    sentence_translations, matched_text_prov = _lookup_fetch_sentence_translations(
+        storage_adapter, text, language, target_lang, text_mode, config, resolved_paths, eff_strategy, eff_allow, zid,
+    )
+    restored_tuple, working_tsv_path, comments, headers, data_rows = _lookup_acquire_working_rows(
+        storage_adapter, working_tsv_path, slug, language, ttl_seconds, results_dir,
+        text, target_lang, text_mode, config, resolved_paths, zid, cache_key, eff_strategy, eff_allow,
+    )
+    if restored_tuple is not None:
+        return restored_tuple
+    role_fields = get_role_fields(load_anki_mapping(resolved_paths['anki_mapping_file']), headers)
+    cols = lookup_flow.resolve_lookup_columns(headers, role_fields)
+    row_provenances: Dict[Any, str] = {}
+    filled_row_indices = _lookup_apply_wordfill(
+        data_rows, headers, role_fields, cols, language, target_lang, wordfill_cfg, working_tsv_path, row_provenances,
+    )
+    sentence_translation = resolve_translations(
+        text, text_mode, data_rows, cols.col_index, cols.col_sentence_dest,
+        sentence_translations, working_tsv_path, comments, headers, persist=False, return_single=True,
+    )
+    sent_prov = _coalesce_lookup_text(getattr(sentence_translations, 'provenance', None), matched_text_prov) or None
+    _lookup_persist_sentence_stage(
+        storage_adapter, is_sqlite, text, text_mode, sentence_translations, sent_prov, zid, config, results_dir, slug, target_lang,
+    )
+    _lookup_translate_missing_lemmas(data_rows, cols, language, target_lang, config, resolved_paths, row_provenances)
+    plan = lookup_flow.plan_lookup_enrichment_and_persistence(run_intellifiller, is_sqlite)
+    comments, headers, data_rows = _lookup_run_enrichment_and_save(
+        plan, storage_adapter, config, resolved_paths, zid, slug, language, target_lang, text_mode,
+        text, comments, headers, data_rows, working_tsv_path, row_provenances, sent_prov, filled_row_indices,
+    )
     return LookupResultTuple(comments, headers, data_rows, sentence_translation, working_tsv_path, text_provenance=sent_prov)
 
 

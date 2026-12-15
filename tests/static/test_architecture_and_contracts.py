@@ -5,6 +5,7 @@ import ast
 import concurrent.futures
 import configparser
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -52,6 +53,9 @@ PURE_DOMAIN_MODULES = (
     "kardenwort_configuration",
     "kardenwort_translation_validation",
     "kardenwort_theme",
+    "kardenwort_lookup_flow",
+    "kardenwort_lemma_routing",
+    "kardenwort_controller_routes",
     "text_tokenizer",
     "b64util",
 )
@@ -87,11 +91,14 @@ BOUNDED_EXTRACTED_MODULES = (
     "kardenwort_client_views",
     "kardenwort_configuration",
     "kardenwort_controller_lifetime",
+    "kardenwort_controller_routes",
     "kardenwort_delivery",
     "kardenwort_enrichment",
     "kardenwort_events",
     "kardenwort_extraction",
     "kardenwort_grammar",
+    "kardenwort_lemma_routing",
+    "kardenwort_lookup_flow",
     "kardenwort_preference_contract",
     "kardenwort_preferences",
     "kardenwort_progressive_completion",
@@ -129,8 +136,45 @@ GOVERNED_SHELL_SLICES: dict[str, frozenset[str]] = {
         "_parse_lemma_batch_size",
         "_load_optional_anki_mapping",
         "_parse_hover_highlight_config",
+        "run_lookup_flow",
+        "translate_lemmas_fast_path",
+        "_lookup_row_coord",
+        "_lookup_resolve_config_options",
+        "_lookup_fetch_sentence_translations",
+        "_lookup_try_restore_cached",
+        "_lookup_acquire_working_rows",
+        "_record_wordfill_changes",
+        "_lookup_apply_wordfill_for_lemma",
+        "_lookup_apply_wordfill",
+        "_lookup_persist_sentence_stage",
+        "_lookup_translate_missing_lemmas",
+        "_lookup_save_session_checked",
+        "_lookup_run_enrichment_and_save",
+        "_fast_path_check_ips",
+        "_fast_path_is_cooled",
+        "_fast_path_is_host_offline",
+        "_fast_path_call_translate_text",
+        "_fast_path_retry_legacy_translate_text",
+        "_fast_path_record_failure",
+        "_fast_path_handle_tier_exception",
+        "_fast_path_try_single_candidate",
+        "_fast_path_advance_single_index",
+        "_fast_path_try_terminal_argos",
+        "_fast_path_finalize_single_failure",
+        "_fast_path_translate_single",
+        "_fast_path_fill_aligned_parts",
+        "_fast_path_try_tier0_semicolon",
+        "_fast_path_try_tier1_numbered",
+        "_fast_path_try_tier2_newline",
+        "_fast_path_run_tier3_concurrent",
+        "_fast_path_run_chunked",
+        "_fast_path_apply_offline_precheck",
+        "_fast_path_resolve_initial_provider",
+        "_fast_path_run_batch_tiers",
     }),
     "kardenwort_controller.py": frozenset({
+        "_dispatch_route",
+        "_resolve_render_flow_fn",
         "_state_request",
         "committed_delivery",
         "_execute_enrich_lemma",
@@ -1045,6 +1089,117 @@ def test_frontend_skeleton_and_workspace_tabs_hashimoto_guards(repo_root: Path) 
         rule="WorkspaceTabs.formatProviderSkeletonLabel MUST delegate fail-fast with zero inline fallback map.",
         because=f"has_throw={has_throw}, forbidden_inline_map_keys={forbidden_keys}.",
         fix="Delete inline provider label map and throw Error when window.formatProviderSkeletonLabel is absent.",
+    )
+
+
+_CORE_DOCUMENTED_API_ROUTES: tuple[str, ...] = (
+    "/api/v1/health",
+    "/api/v1/shutdown",
+    "/session/render",
+    "/api/v1/render",
+    "/session/status",
+    "/events",
+    "/api/v1/events",
+    "/session/save",
+    "/session/save-receipt",
+    "/session/reword",
+    "/session/retext",
+    "/session/export",
+    "/api/v1/export",
+    "/api/v1/client-view",
+    "/api/v1/config",
+    "/api/v1/set-language",
+    "/api/v1/browser-state/import",
+    "/internal/selection",
+    "/verify-language",
+    "/api/v1/confirm-language",
+    "/api/v1/audio/synthesize",
+    "/lookup",
+    "/api/v1/lookup",
+    "/api/v1/tag",
+    "/admin",
+    "/api/v1/admin/sessions*",
+    "/api/v1/admin/projects*",
+    "/api/v1/admin/projects/synthesize",
+    "/api/v1/admin/sessions/batch-delete",
+)
+_CONTRACT_ROUTE_TOKEN_RE = re.compile(r"`(/[a-zA-Z0-9_/*.\-]+)`")
+
+
+def _controller_handler_methods(ast_cache: AstParseCache, repo_root: Path) -> set[str]:
+    tree = ast_cache.parse(repo_root / "kardenwort_controller.py")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "ControllerRequestHandler":
+            return {
+                item.name
+                for item in node.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+    return set()
+
+
+def _route_covered_by_exact_paths(endpoint: str, exact_paths: frozenset[str]) -> bool:
+    if endpoint.endswith("*"):
+        prefix = endpoint[:-1]
+        return any(path.startswith(prefix) for path in exact_paths)
+    return endpoint in exact_paths
+
+
+def _wiki_documented_api_routes() -> list[str]:
+    wiki_root = os.environ.get("KARDENWORT_WIKI_ROOT", "").strip()
+    if not wiki_root:
+        return []
+    contract_path = Path(wiki_root) / "contracts" / "20261213181510-service-api-sse-and-error-contracts.md"
+    if not contract_path.is_file():
+        return []
+    text = contract_path.read_text(encoding="utf-8")
+    section_match = re.search(r"## 2\. Canonical HTTP REST Surface(.*?)## 3\.", text, re.S)
+    if section_match is None:
+        return []
+    return _CONTRACT_ROUTE_TOKEN_RE.findall(section_match.group(1))
+
+
+def test_controller_declarative_route_table_parity(ast_cache: AstParseCache, repo_root: Path) -> None:
+    import kardenwort_controller_routes as routes
+    from kardenwort_state_http import STATE_ROUTES
+
+    exact_paths = routes.all_declared_exact_paths()
+    assert len(routes.EXACT_ROUTE_TABLE) == len(routes.EXACT_ROUTES_BY_PATH), format_violation(
+        rule="EXACT_ROUTE_TABLE MUST NOT contain duplicate path entries.",
+        because=f"table_len={len(routes.EXACT_ROUTE_TABLE)}, unique_len={len(routes.EXACT_ROUTES_BY_PATH)}.",
+        fix="Deduplicate path entries in kardenwort_controller_routes.EXACT_ROUTE_TABLE.",
+    )
+    handler_methods = _controller_handler_methods(ast_cache, repo_root)
+    missing_handlers = sorted(routes.all_declared_handler_names() - handler_methods)
+    assert not missing_handlers, format_violation(
+        rule="Every handler referenced by kardenwort_controller_routes MUST exist on ControllerRequestHandler.",
+        because=f"Missing ControllerRequestHandler methods: {missing_handlers}.",
+        fix="Implement or align each missing handler method on ControllerRequestHandler.",
+    )
+    missing_state_routes = sorted(set(STATE_ROUTES) - exact_paths)
+    assert not missing_state_routes, format_violation(
+        rule="Every STATE_ROUTES entry MUST be declared in kardenwort_controller_routes.EXACT_ROUTE_TABLE.",
+        because=f"Unregistered STATE_ROUTES: {missing_state_routes}.",
+        fix="Add the missing state routes to kardenwort_controller_routes.EXACT_ROUTE_TABLE.",
+    )
+    unresolved = [
+        path
+        for path in sorted(exact_paths)
+        if routes.allowed_methods_for_path(path) is None or routes.resolve_route(path, {}) is None
+    ]
+    assert not unresolved, format_violation(
+        rule="Every declared exact route MUST resolve allowed methods and a target handler cleanly.",
+        because=f"Unresolved exact routes: {unresolved}.",
+        fix="Ensure EXACT_ROUTE_TABLE, ROUTE_ALLOWED_METHODS, and resolve_route remain consistent.",
+    )
+    expected_contract_routes = sorted(set(_CORE_DOCUMENTED_API_ROUTES) | set(_wiki_documented_api_routes()))
+    missing_contract_routes = [
+        ep for ep in expected_contract_routes if not _route_covered_by_exact_paths(ep, exact_paths)
+    ]
+    assert not missing_contract_routes, format_violation(
+        rule="Declarative controller route table MUST cover every canonical documented HTTP API route.",
+        because=f"Missing documented routes in EXACT_ROUTE_TABLE: {missing_contract_routes}.",
+        fix="Register missing endpoints in kardenwort_controller_routes.EXACT_ROUTE_TABLE.",
     )
 
 

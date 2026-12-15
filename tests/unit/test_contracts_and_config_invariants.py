@@ -8,7 +8,10 @@ from pathlib import Path
 import pytest
 
 import kardenwort_configuration as cfg_patch
+import kardenwort_controller_routes as ctrl_routes
 import kardenwort_desk as desk
+import kardenwort_lemma_routing as lemma_routing
+import kardenwort_lookup_flow as lookup_flow
 from kardenwort_preference_contract import configured_preferences, parse_preference_command
 import kardenwort_restore_projection as restore_proj
 import kardenwort_state_contract as state_contract
@@ -587,3 +590,217 @@ def test_owner_checklist_config_provenance_and_schema_alignments():
     bad_cp.read_dict({"rendering": {"hover_highlight_bookmarks": "0"}})
     with pytest.raises(ValueError, match="hover_highlight_bookmarks"):
         desk.HoverHighlightConfig.from_config(bad_cp)
+
+
+# ---------------------------------------------------------------------------
+# 6. Pure extracted slices: lookup_flow, lemma_routing, controller_routes
+# ---------------------------------------------------------------------------
+
+
+def test_lookup_flow_pure_core_planning_and_row_helpers():
+    """Step 7/7 Task 2.1: Pure lookup-flow normalization, cache policy, row application, and persist plans."""
+    assert lookup_flow.strip_invisible_lookup_chars("\ufeffHello\u200b\u200c\u200d") == "Hello"
+    assert lookup_flow.strip_invisible_lookup_chars("") == ""
+
+    assert (
+        lookup_flow.resolve_lookup_strategy({"sentence_match_strategy": "checksum"}, "normalized", None, True)
+        == "none"
+    )
+    assert (
+        lookup_flow.resolve_lookup_strategy({}, "normalized", desk.SentenceMatchStrategy.CHECKSUM, False)
+        == "checksum"
+    )
+    assert (
+        lookup_flow.resolve_lookup_strategy({"sentence_match_strategy": "EXACT"}, "normalized", None, False)
+        == "exact"
+    )
+    assert lookup_flow.resolve_lookup_strategy({}, None, None, False) == "normalized"
+
+    assert lookup_flow.resolve_allow_checksum_fallback({"allow_checksum_fallback": False}, True, True) is True
+    assert lookup_flow.resolve_allow_checksum_fallback({"allow_checksum_fallback": False}, True, None) is False
+    assert lookup_flow.resolve_allow_checksum_fallback({}, True, None) is True
+
+    assert lookup_flow.should_probe_lookup_cache(60, "normalized", "de") is True
+    assert lookup_flow.should_probe_lookup_cache(0, "normalized", "de") is False
+    assert lookup_flow.should_probe_lookup_cache(60, "none", "de") is False
+    assert lookup_flow.should_probe_lookup_cache(60, "normalized", "   ") is False
+
+    assert lookup_flow.extract_cached_sqlite_zid({"session": {"zid": "20260101000001"}}) == "20260101000001"
+    assert lookup_flow.extract_cached_sqlite_zid({"zid": "20260101000002"}) == "20260101000002"
+    assert lookup_flow.extract_cached_sqlite_zid(None) is None
+
+    headers = [
+        "WordSource",
+        "WordDestination",
+        "SentenceSourceIndex",
+        "TokenOrder",
+        "SentenceDestination",
+        "WordSourceMorphologyAI",
+        "WordSourceIPA",
+    ]
+    role_fields = {
+        "lemma": "WordSource",
+        "word_translation": "WordDestination",
+        "sentence_destination": "SentenceDestination",
+    }
+    cols = lookup_flow.resolve_lookup_columns(headers, role_fields)
+    assert cols == lookup_flow.LookupColumns(0, 1, 2, 3, 4)
+
+    rows = [
+        ["Haus", "", "2", "5", "", "noun", "/haʊs/"],
+        ["Baum", "tree", "bad", "", "", "noun", "/baʊm/"],
+        ["Haus", "", "2", "9", "", "noun", "/haʊs/"],
+    ]
+    assert lookup_flow.build_lookup_row_coord(rows, 0, "Haus", cols.col_index, cols.col_token_order) == (2, 5, "haus")
+    assert lookup_flow.build_lookup_row_coord(rows, 1, "Baum", cols.col_index, cols.col_token_order) == (1, 1, "baum")
+    assert lookup_flow.collect_unique_wordfill_lemmas(rows, cols.col_lemma) == {"Haus": [0, 2], "Baum": [1]}
+
+    def is_empty(row, idx):
+        return idx < 0 or len(row) <= idx or not str(row[idx]).strip()
+
+    assert lookup_flow.collect_untranslated_lemmas(rows, cols.col_lemma, cols.col_word_dest, is_empty) == ["Haus"]
+
+    class _TaggedStr(str):
+        def __new__(cls, text, provenance):
+            obj = super().__new__(cls, text)
+            obj.provenance = provenance
+            return obj
+
+    provs = lookup_flow.apply_fast_translations_to_rows(
+        rows,
+        cols,
+        {"Haus": _TaggedStr("house", "live:google")},
+        "live:fallback",
+        is_empty,
+        lambda val: not val.strip(),
+        lambda r_i, lem: lookup_flow.build_lookup_row_coord(rows, r_i, lem, cols.col_index, cols.col_token_order),
+    )
+    assert rows[0][1] == "house" and rows[2][1] == "house" and rows[1][1] == "tree"
+    assert provs[(2, 5, "haus")] == "live:google" and provs[0] == "live:google"
+
+    clear_cols = lookup_flow.resolve_enrichment_clear_columns(
+        headers,
+        {"WordSourceMorphologyAI": "morphology", "WordSourceIPA": "ipa"},
+    )
+    assert clear_cols == [5, 6]
+    lookup_flow.clear_unfilled_enrichment_columns(rows, clear_cols, {1})
+    assert rows[0][5] == "" and rows[0][6] == ""
+    assert rows[1][5] == "noun" and rows[1][6] == "/baʊm/"
+
+    plan_sql = lookup_flow.plan_lookup_enrichment_and_persistence(run_intellifiller=True, is_sqlite=True)
+    assert plan_sql == lookup_flow.LookupPersistPlan(True, True, False, False, False)
+    plan_tsv = lookup_flow.plan_lookup_enrichment_and_persistence(run_intellifiller=True, is_sqlite=False)
+    assert plan_tsv == lookup_flow.LookupPersistPlan(False, False, True, False, True)
+    plan_std = lookup_flow.plan_lookup_enrichment_and_persistence(run_intellifiller=False, is_sqlite=True)
+    assert plan_std == lookup_flow.LookupPersistPlan(False, False, False, True, True)
+
+
+def test_lemma_routing_pure_core_failover_and_batch_parsing():
+    """Step 7/7 Task 2.1: Pure lemma candidate resolution, cooldown/offline routing, and batch parsing."""
+    assert lemma_routing.resolve_lemma_candidates("default", ["deepl", "google", "argos"]) == (
+        ["deepl", "google", "argos"],
+        "deepl",
+    )
+    assert lemma_routing.resolve_lemma_candidates("google, argos", ["deepl", "google"]) == (
+        ["google", "argos", "deepl"],
+        "google",
+    )
+    assert lemma_routing.resolve_lemma_candidates("argos", ["deepl", "google"]) == (
+        ["argos", "deepl", "google"],
+        "argos",
+    )
+
+    assert lemma_routing.resolve_cycle_recovery_provider(
+        "deepl", ["deepl", "google", "argos"], {"deepl"}, "chain", lambda p: p == "google"
+    ) == ("argos", True)
+    assert lemma_routing.resolve_cycle_recovery_provider(
+        "deepl", ["deepl", "google"], {"deepl"}, "strict", lambda _p: False
+    ) == (None, True)
+
+    assert (
+        lemma_routing.select_cooldown_replacement(
+            "deepl", ["deepl", "google", "argos"], set(), "chain", lambda p: p == "deepl"
+        )
+        == "google"
+    )
+    assert lemma_routing.chunk_lemmas(["a", "b", "c", "d", "e"], 2) == [["a", "b"], ["c", "d"], ["e"]]
+    assert lemma_routing.chunk_lemmas(["a", "b"], 0) == [["a", "b"]]
+
+    assert lemma_routing.build_provider_order("deepl", ["deepl", "google", "argos"], {"google"}, "chain") == [
+        "deepl",
+        "argos",
+    ]
+    assert lemma_routing.build_provider_order("deepl", ["deepl", "google"], set(), "strict") == ["deepl"]
+
+    assert (
+        lemma_routing.select_tier_fallback_provider(
+            "chain", "deepl", ["deepl", "google", "argos"], set(), True, True, {"argos"}, lambda _p: False
+        )
+        == "argos"
+    )
+    assert (
+        lemma_routing.select_tier_fallback_provider(
+            "offline_fallback", "deepl", ["deepl", "google"], set(), True, True, {"argos"}, lambda _p: False
+        )
+        == "argos"
+    )
+    assert (
+        lemma_routing.find_next_single_provider_index(
+            ["deepl", "google", "argos"], 0, "chain", True, True, {"argos"}, lambda _p: False
+        )
+        == 2
+    )
+    assert (
+        lemma_routing.should_try_terminal_argos("offline_fallback", "deepl", ["deepl"], {"argos"}, ["1.1.1.1"], True)
+        is True
+    )
+
+    assert lemma_routing.parse_semicolon_batch("house; tree", 2) == ["house", "tree"]
+    assert lemma_routing.parse_semicolon_batch("house\ntree", 2) == ["house", "tree"]
+    assert lemma_routing.parse_semicolon_batch("only_one", 2) is None
+    assert lemma_routing.parse_newline_batch("house\ntree", ["Haus", "Baum"]) == ["house", "tree"]
+    assert lemma_routing.parse_newline_batch("Haus\nBaum", ["Haus", "Baum"]) is None
+    assert lemma_routing.is_echo_batch(["Haus"], [" Haus "], strip_both=True) is True
+
+    class _ChunkDict(dict):
+        provenance = "live:google"
+        error = "partial_err"
+        envelope = {"code": "ERR_GOOGLE_RATE_LIMIT"}
+
+    acc = lemma_routing.ChunkAccumulator(active_provider="deepl", chunk_prov="live:deepl", visited=set())
+    lemma_routing.merge_chunk_result(acc, _ChunkDict(Haus="house"), lambda val, prov: f"{val}@{prov}")
+    assert acc.active_provider == "google"
+    assert "deepl" in acc.visited
+    assert acc.translations == {"Haus": "house@live:google"}
+    assert acc.last_error == "partial_err"
+    assert acc.last_envelope == {"code": "ERR_GOOGLE_RATE_LIMIT"}
+    assert lemma_routing.select_tier3_error({"Haus": "house", "Baum": ""}, ["err1", "err2"]) == "err2"
+    assert lemma_routing.select_tier3_error({"Haus": "house"}, ["err1"]) is None
+
+
+def test_controller_routes_declarative_resolution_and_methods():
+    """Step 7/7 Task 2.2: Declarative route resolution for exact, root-query, prefix, pattern, and unknown paths."""
+    assert ctrl_routes.resolve_route("/api/v1/health", {}) == ctrl_routes.ResolvedRoute("_route_health", "health")
+    assert ctrl_routes.resolve_route("/", {}) == ctrl_routes.ResolvedRoute("_route_static_web", "static")
+    for key in ("text", "session_zid", "zid", "project_id", "project"):
+        assert ctrl_routes.resolve_route("/", {key: ["val"]}) == ctrl_routes.ResolvedRoute(
+            "_route_lookup_or_session_render", "lookup"
+        )
+    assert ctrl_routes.resolve_route("/js/app.js", {}) == ctrl_routes.ResolvedRoute("_route_static_web", "static")
+    assert ctrl_routes.resolve_route("/assets/logo.svg", {}) == ctrl_routes.ResolvedRoute(
+        "_route_static_assets", "static"
+    )
+
+    ws_hit = ctrl_routes.resolve_route("/api/v1/sessions/20260101000001/worker_status", {})
+    assert ws_hit is not None and ws_hit.handler_name == "_route_worker_status" and ws_hit.match is not None
+    assert ws_hit.match.group(1) == "20260101000001"
+
+    tsv_hit = ctrl_routes.resolve_route("/api/v1/admin/sessions/20260101000002/tsv", {})
+    assert tsv_hit is not None and tsv_hit.handler_name == "_route_session_tsv" and tsv_hit.match is not None
+    assert tsv_hit.match.group(1) == "20260101000002"
+
+    assert ctrl_routes.resolve_route("/api/v1/nonexistent", {}) is None
+    assert ctrl_routes.allowed_methods_for_path("/api/v1/nonexistent") is None
+    assert ctrl_routes.allowed_methods_for_path("/api/v1/config") == ("GET", "POST", "OPTIONS")
+    assert ctrl_routes.allowed_methods_for_path("/api/v1/sessions/abc/worker_status") == ("GET", "OPTIONS")
+    assert "/api/v1/admin/projects/synthesize" in ctrl_routes.all_declared_exact_paths()
