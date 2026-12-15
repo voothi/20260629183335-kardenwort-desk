@@ -12303,22 +12303,22 @@ body {{
 </style>
 </head>
 <body class="{theme_class}">
-<div class="kw-verify-card" id="kw-lang-modal">
-    <div class="kw-verify-title" id="kw-lang-modal-title">Language Verification</div>
-    <div class="kw-verify-body" id="kw-lang-modal-body">{html.escape(prompt_text)}</div>
-    <select id="kw-verify-lang-select" class="kw-select">
+<div class="kw-verify-card" id="kw-lang-modal" role="dialog" aria-modal="true" aria-labelledby="kw-lang-modal-title" data-testid="kw-lang-modal">
+    <div class="kw-verify-title" id="kw-lang-modal-title" data-testid="kw-lang-modal-title">Language Verification</div>
+    <div class="kw-verify-body" id="kw-lang-modal-body" data-testid="kw-lang-modal-body">{html.escape(prompt_text)}</div>
+    <select id="kw-verify-lang-select" class="kw-select" data-testid="kw-verify-lang-select" aria-label="Session language">
         <option value="und"{' selected="selected"' if default_selected == "und" else ""}>{html.escape(und_label)}</option>
         <option value="en"{' selected="selected"' if default_selected == "en" else ""}>English (en)</option>
         <option value="de"{' selected="selected"' if default_selected == "de" else ""}>Deutsch (de)</option>
     </select>
     <div class="kw-verify-actions">
-        <button id="kw-btn-verify-process" class="kw-btn kw-btn-process" onclick="submitChoice('process')">Process Session</button>
-        <button id="kw-btn-verify-cancel" class="kw-btn kw-btn-cancel" onclick="submitChoice('cancel')">Cancel</button>
-        <button id="kw-btn-lang-yes" class="kw-btn kw-btn-yes" style="display:none;" onclick="submitChoice('switch')">Yes</button>
-        <button id="kw-btn-lang-no" class="kw-btn kw-btn-no" style="display:none;" onclick="submitChoice('keep')">No</button>
-        <button id="kw-btn-lang-cancel" class="kw-btn kw-btn-cancel" style="display:none;" onclick="submitChoice('cancel')">Cancel</button>
+        <button id="kw-btn-verify-process" class="kw-btn kw-btn-process" data-testid="kw-btn-verify-process" onclick="submitChoice('process')">Process Session</button>
+        <button id="kw-btn-verify-cancel" class="kw-btn kw-btn-cancel" data-testid="kw-btn-verify-cancel" onclick="submitChoice('cancel')">Cancel</button>
+        <button id="kw-btn-lang-yes" class="kw-btn kw-btn-yes" data-testid="kw-btn-lang-yes" style="display:none;" onclick="submitChoice('switch')">Yes</button>
+        <button id="kw-btn-lang-no" class="kw-btn kw-btn-no" data-testid="kw-btn-lang-no" style="display:none;" onclick="submitChoice('keep')">No</button>
+        <button id="kw-btn-lang-cancel" class="kw-btn kw-btn-cancel" data-testid="kw-btn-lang-cancel" style="display:none;" onclick="submitChoice('cancel')">Cancel</button>
     </div>
-    <div id="kw-status-msg" class="kw-status-msg"></div>
+    <div id="kw-status-msg" class="kw-status-msg" data-testid="kw-verify-status-msg" role="status"></div>
 </div>
 <script id="verify-language-bootstrap" type="application/json">{verify_bootstrap_json}</script>
 <script>
@@ -14571,7 +14571,7 @@ html, body {{
             word_span = (
                 f'<span{compound_attr} class="{classes_str}" data-word-idx="{token["visual_idx"]}" '
                 f'data-line-idx="{current_a_idx}" '
-                f'data-lower-clean="{lower_clean_escaped}"{sent_attr}>{text_escaped}</span>'
+                f'data-lower-clean="{lower_clean_escaped}"{sent_attr} data-testid="kw-source-token">{text_escaped}</span>'
             )
             if is_multi_sentence:
                 current_chunk_elements.append(word_span)
@@ -14784,8 +14784,8 @@ html, body {{
         gender_tooltip = format_gender_tooltip(gender_raw, lemma=lemma_val, provenance=prov_val)
         gender_title_attr = f' title="{html.escape(gender_tooltip, quote=True)}"' if gender_tooltip else ''
 
-        pos_td = f'<td class="col-pos" data-col="{pos_col_attr}"{pos_title_attr}><div class="scrollable-cell">{html.escape(pos_val)}</div></td>'
-        gender_td = f'<td class="col-gender" data-col="{gender_col_attr}"{gender_title_attr}><div class="scrollable-cell">{gender_badge}</div></td>'
+        pos_td = f'<td class="col-pos" data-col="{pos_col_attr}" data-testid="kw-cell-pos"{pos_title_attr}><div class="scrollable-cell">{html.escape(pos_val)}</div></td>'
+        gender_td = f'<td class="col-gender" data-col="{gender_col_attr}" data-testid="kw-cell-gender"{gender_title_attr}><div class="scrollable-cell">{gender_badge}</div></td>'
 
         dynamic_tds = ""
         for role, d_idx in zip(dynamic_roles, dynamic_cols_indices):
@@ -14871,12 +14871,12 @@ html, body {{
         tok_ord_attr = html.escape(str(token_order_val), quote=True)
         sent_idx_attr = html.escape(str(sent_idx_val), quote=True)
         row_html_line = (
-            f'<tr data-row-id="{row_id}" data-token-order="{tok_ord_attr}"{occ_attr} data-occurrence-targets="{targets_attr}" data-sentence-idx="{sent_idx_attr}" data-selected="{is_selected}" class="{row_highlight_class}">'
-            f'<td class="{inflected_class} col-inflected" data-col="{inflected_col_attr}"{inflected_title_attr}><div class="scrollable-cell">{html.escape(inflected_val)}</div></td>'
-            f'<td class="{lemma_class} col-lemma" data-col="{lemma_col_attr}"{lemma_title_attr}><div class="scrollable-cell">{html.escape(lemma_val)}</div></td>'
-            f'<td class="{trans_class} col-translation" data-col="{trans_col_attr}"{prov_attr}><div class="scrollable-cell"{prov_attr}>{trans_cell_html}</div></td>'
-            f'<td class="col-ipa" data-col="{ipa_col_attr}"{ipa_title_attr}><div class="scrollable-cell">{ipa_cell_html}</div></td>'
-            f'<td class="col-morphology" data-col="{morph_col_attr}"{morph_title_attr}><div class="scrollable-cell">{morph_cell_html}</div></td>'
+            f'<tr data-row-id="{row_id}" data-token-order="{tok_ord_attr}"{occ_attr} data-occurrence-targets="{targets_attr}" data-sentence-idx="{sent_idx_attr}" data-selected="{is_selected}" data-testid="kw-lemma-row" class="{row_highlight_class}">'
+            f'<td class="{inflected_class} col-inflected" data-col="{inflected_col_attr}" data-testid="kw-cell-inflected"{inflected_title_attr}><div class="scrollable-cell">{html.escape(inflected_val)}</div></td>'
+            f'<td class="{lemma_class} col-lemma" data-col="{lemma_col_attr}" data-testid="kw-cell-lemma"{lemma_title_attr}><div class="scrollable-cell">{html.escape(lemma_val)}</div></td>'
+            f'<td class="{trans_class} col-translation" data-col="{trans_col_attr}" data-testid="kw-cell-translation"{prov_attr}><div class="scrollable-cell"{prov_attr}>{trans_cell_html}</div></td>'
+            f'<td class="col-ipa" data-col="{ipa_col_attr}" data-testid="kw-cell-ipa"{ipa_title_attr}><div class="scrollable-cell">{ipa_cell_html}</div></td>'
+            f'<td class="col-morphology" data-col="{morph_col_attr}" data-testid="kw-cell-morphology"{morph_title_attr}><div class="scrollable-cell">{morph_cell_html}</div></td>'
             f'{pos_td}'
             f'{gender_td}'
             f'{dynamic_tds}'
@@ -15287,8 +15287,8 @@ html, body {{
             ov_gender_tooltip = format_gender_tooltip(ov_gender_raw, lemma=ov_lemma, provenance=ov_prov_val)
             ov_gender_title = f' title="{html.escape(ov_gender_tooltip, quote=True)}"' if ov_gender_tooltip else ''
 
-            ov_pos_td = f'<td class="col-pos" data-col="{pos_col_attr}"{ov_pos_title}><div class="scrollable-cell">{html.escape(ov_pos)}</div></td>'
-            ov_gender_td = f'<td class="col-gender" data-col="{gender_col_attr}"{ov_gender_title}><div class="scrollable-cell">{ov_gender}</div></td>'
+            ov_pos_td = f'<td class="col-pos" data-col="{pos_col_attr}" data-testid="kw-cell-pos"{ov_pos_title}><div class="scrollable-cell">{html.escape(ov_pos)}</div></td>'
+            ov_gender_td = f'<td class="col-gender" data-col="{gender_col_attr}" data-testid="kw-cell-gender"{ov_gender_title}><div class="scrollable-cell">{ov_gender}</div></td>'
 
             ov_dynamic_tds = ""
             for role, d_idx in zip(dynamic_roles, dynamic_cols_indices):
@@ -15443,12 +15443,12 @@ html, body {{
             targets_attr = html.escape(json.dumps(overview_targets), quote=True)
             ov_tok_ord_attr = html.escape(str(ov_token_order), quote=True)
             ov_row_html = (
-                f'<tr data-row-id="{primary_id}"{all_ids_attr} data-token-order="{ov_tok_ord_attr}"{ov_occ_attr} data-occurrence-targets="{targets_attr}" data-sentence-idx="0" data-selected="{ov_is_sel}" class="{ov_hl_class}">'
-                f'<td class="{inflected_class} col-inflected" data-col="{inflected_col_attr}"{ov_inf_title}><div class="scrollable-cell">{html.escape(ov_inflected)}</div></td>'
-                f'<td class="{lemma_class} col-lemma" data-col="{lemma_col_attr}"{ov_lemma_title}><div class="scrollable-cell">{html.escape(ov_lemma)}</div></td>'
-                f'<td class="{trans_class} col-translation" data-col="{trans_col_attr}"{ov_prov_attr}><div class="scrollable-cell"{ov_prov_attr}>{ov_trans_html}</div></td>'
-                f'<td class="col-ipa" data-col="{ipa_col_attr}"{ov_ipa_title}><div class="scrollable-cell">{ov_ipa_html}</div></td>'
-                f'<td class="col-morphology" data-col="{morph_col_attr}"{ov_morph_title}><div class="scrollable-cell">{ov_morph_html}</div></td>'
+                f'<tr data-row-id="{primary_id}"{all_ids_attr} data-token-order="{ov_tok_ord_attr}"{ov_occ_attr} data-occurrence-targets="{targets_attr}" data-sentence-idx="0" data-selected="{ov_is_sel}" data-testid="kw-lemma-row" class="{ov_hl_class}">'
+                f'<td class="{inflected_class} col-inflected" data-col="{inflected_col_attr}" data-testid="kw-cell-inflected"{ov_inf_title}><div class="scrollable-cell">{html.escape(ov_inflected)}</div></td>'
+                f'<td class="{lemma_class} col-lemma" data-col="{lemma_col_attr}" data-testid="kw-cell-lemma"{ov_lemma_title}><div class="scrollable-cell">{html.escape(ov_lemma)}</div></td>'
+                f'<td class="{trans_class} col-translation" data-col="{trans_col_attr}" data-testid="kw-cell-translation"{ov_prov_attr}><div class="scrollable-cell"{ov_prov_attr}>{ov_trans_html}</div></td>'
+                f'<td class="col-ipa" data-col="{ipa_col_attr}" data-testid="kw-cell-ipa"{ov_ipa_title}><div class="scrollable-cell">{ov_ipa_html}</div></td>'
+                f'<td class="col-morphology" data-col="{morph_col_attr}" data-testid="kw-cell-morphology"{ov_morph_title}><div class="scrollable-cell">{ov_morph_html}</div></td>'
                 f'{ov_pos_td}'
                 f'{ov_gender_td}'
                 f'{ov_dynamic_tds}'
@@ -15646,16 +15646,17 @@ html, body {{
             if active_c and active_c.get("words"):
                 table_rows_html = "\n".join(w["row_html"] for w in active_c["words"])
             elif active_c and active_c.get("words") is not None and len(active_c.get("words")) == 0:
-                table_rows_html = '<tr class="kw-empty-table-row"><td colspan="10" class="kw-empty-cell" style="text-align: center; padding: 24px; color: var(--color-fg-muted, #8b949e); font-style: italic;">No vocabulary words in this section</td></tr>'
+                table_rows_html = '<tr class="kw-empty-table-row" data-testid="kw-empty-table-row"><td colspan="10" class="kw-empty-cell" style="text-align: center; padding: 24px; color: var(--color-fg-muted, #8b949e); font-style: italic;">No vocabulary words in this section</td></tr>'
 
     dock_body_class = ""
     if len(sentence_cards) > 1 and smc.delivery_mode == "container":
         chips = []
         for c in sentence_cards:
             active_cls = " active" if c["seq_num"] == active_seq_num else ""
+            aria_selected = "true" if active_cls else "false"
             chip_label = html.escape(str(c["label"]))
             chips.append(
-                f'<button type="button" class="kw-tab-chip{active_cls}" data-tab-seq="{c["seq_num"]}" data-sentence-idx="{c["sentence_idx"]}" title="Ctrl+{min(c["seq_num"], 9)}: Sentence {c["sentence_idx"] if c["sentence_idx"] > 0 else "All"}">{chip_label}</button>'
+                f'<button type="button" class="kw-tab-chip{active_cls}" data-tab-seq="{c["seq_num"]}" data-sentence-idx="{c["sentence_idx"]}" role="tab" aria-selected="{aria_selected}" data-testid="kw-tab-chip-{c["seq_num"]}" title="Ctrl+{min(c["seq_num"], 9)}: Sentence {c["sentence_idx"] if c["sentence_idx"] > 0 else "All"}">{chip_label}</button>'
             )
         dock_pos = smc.tab_bar_position if smc.tab_bar_position in ("top", "bottom", "inline") else "top"
         dock_class = f" kw-tab-dock-{dock_pos}"
@@ -15665,10 +15666,10 @@ html, body {{
             dock_body_class = " has-dock-bottom"
         workspace_tab_bar_html = (
             f'<div class="kw-workspace-tab-bar{dock_class}" id="kw-workspace-tab-bar">'
-            '<button type="button" class="kw-tab-nav kw-tab-nav-prev" id="kw-tab-prev" title="Scroll Left (Shift+Wheel)">&lt;</button>'
+            '<button type="button" class="kw-tab-nav kw-tab-nav-prev" id="kw-tab-prev" data-testid="kw-tab-prev" aria-label="Previous tab" title="Scroll Left (Shift+Wheel)">&lt;</button>'
             f'<div class="kw-tab-track" id="kw-tab-track">{"".join(chips)}</div>'
-            '<button type="button" class="kw-tab-nav kw-tab-nav-next" id="kw-tab-next" title="Scroll Right (Shift+Wheel)">&gt;</button>'
-            '<span id="sse-status-indicator" class="kw-sse-status" aria-live="polite" hidden></span>'
+            '<button type="button" class="kw-tab-nav kw-tab-nav-next" id="kw-tab-next" data-testid="kw-tab-next" aria-label="Next tab" title="Scroll Right (Shift+Wheel)">&gt;</button>'
+            '<span id="sse-status-indicator" class="kw-sse-status" data-testid="kw-sse-status" aria-live="polite" hidden></span>'
             '</div>'
         )
     else:
@@ -16553,18 +16554,18 @@ def render_section(token, ctx):
         heading = make_heading("source", "Source Text")
         normalized_text = normalize_blank_lines(ctx["text"])
         safe_text = html.escape(normalized_text.replace('\r', ''))
-        html_output += f'<section class="kw-section source-section" id="source-section">{heading}<div class="kw-source-text source-text" id="source-container">{safe_text}</div></section>\n'
+        html_output += f'<section class="kw-section source-section" id="source-section">{heading}<div class="kw-source-text source-text" id="source-container" data-testid="kw-dict-source">{safe_text}</div></section>\n'
 
     elif token == "translation":
         heading = make_heading("translation", "Translation")
         normalized_trans = normalize_blank_lines(ctx.get("sentence_translation", ""))
         safe_trans = html.escape(normalized_trans.replace('\r', ''))
-        html_output += f'<section class="kw-section translation-section" id="translation-section">{heading}<div class="kw-translation translation-text" id="translation-container">{safe_trans}</div></section>\n'
+        html_output += f'<section class="kw-section translation-section" id="translation-section">{heading}<div class="kw-translation translation-text" id="translation-container" data-testid="kw-dict-translation">{safe_trans}</div></section>\n'
 
     elif token == "lemmas":
         heading = make_heading("lemmas", "Lemmas")
         html_output += f'<div class="kw-section">{heading}'
-        html_output += '<div class="kw-table-container"><table class="kw-lemmas-table lemma-table" id="lemma-table">\n'
+        html_output += '<div class="kw-table-container"><table class="kw-lemmas-table lemma-table" id="lemma-table" data-testid="kw-dict-lemma-table" aria-label="Lookup vocabulary">\n'
 
         role_fields = ctx.get('role_fields', {})
         server_enabled = ctx.get('server_enabled', False)
@@ -16676,10 +16677,10 @@ def render_section(token, ctx):
             targets = ctx.get('occurrence_targets', {}).get(id(row), [])
             targets_attr = html.escape(json.dumps(targets, separators=(',', ':')), quote=True)
             selected_attr = ' data-selected="1"' if is_checked_bool else ' data-selected="0"'
-            html_output += f'<tr data-row-id="{row_id}" data-token-order="{token_order_val}" data-sentence-idx="{sent_idx_val}" data-occurrence-targets="{targets_attr}"{all_ids_attr}{occ_attr}{selected_attr}{row_cls}>'
+            html_output += f'<tr data-row-id="{row_id}" data-token-order="{token_order_val}" data-sentence-idx="{sent_idx_val}" data-occurrence-targets="{targets_attr}"{all_ids_attr}{occ_attr}{selected_attr} data-testid="kw-dict-row"{row_cls}>'
             if server_enabled:
                 checked_attr = " checked" if is_checked_bool else ""
-                html_output += f'<td class="kw-tag-control"><input type="checkbox" class="kw-tag-checkbox" data-row-id="{row_id}" data-token-order="{token_order_val}" data-sentence-idx="{sent_idx_val}" data-occurrence-targets="{targets_attr}"{all_ids_attr}{occ_attr}{checked_attr}></td>'
+                html_output += f'<td class="kw-tag-control"><input type="checkbox" class="kw-tag-checkbox" data-testid="kw-dict-tag-checkbox" aria-label="Select row {row_id}" data-row-id="{row_id}" data-token-order="{token_order_val}" data-sentence-idx="{sent_idx_val}" data-occurrence-targets="{targets_attr}"{all_ids_attr}{occ_attr}{checked_attr}></td>'
             for t in valid_tokens:
                 idx = col_indices[t]
                 field_attr = html.escape(COLUMN_TOKEN_MAP[t], quote=True)
@@ -16766,7 +16767,7 @@ def render_section(token, ctx):
         html_output += '</tbody></table></div>\n'
 
         if server_enabled:
-            html_output += '<div class="kw-actions-bar"><button type="button" class="kw-export-btn">Export to Anki</button><span class="kw-interactive-status" role="status" aria-live="polite"></span></div>\n'
+            html_output += '<div class="kw-actions-bar" data-testid="kw-dict-actions-bar"><button type="button" class="kw-export-btn" data-testid="kw-dict-export-btn">Export to Anki</button><span class="kw-interactive-status" data-testid="kw-dict-status" role="status" aria-live="polite"></span></div>\n'
         html_output += '</div>\n'
 
     return html_output
@@ -16843,7 +16844,7 @@ _SAFE_DATA_IMAGE_RE = re.compile(
 
 def _make_skeleton_span(label, *, tag="span", extra_cls=" kw-skeleton-cell"):
     safe_label = html.escape(str(label or ""), quote=True)
-    return f'<{tag} class="skeleton-loader{extra_cls}" data-pending="true" title="{safe_label}">{safe_label}</{tag}>'
+    return f'<{tag} class="skeleton-loader{extra_cls}" data-pending="true" data-testid="kw-skeleton-cell" title="{safe_label}">{safe_label}</{tag}>'
 
 
 def _sanitize_favicon_href(href) -> str:
@@ -16947,15 +16948,17 @@ def render_declarative_web_shell(
         zoom_float = 100.0
     factor = zoom_float / 100.0
     zoom_style = f"zoom: {zoom_float:g}%; max-width: calc(100% / {factor:.4g}); width: calc(100% / {factor:.4g});"
-    if '<div class="kw-lookup-container container">' in base_html:
+    if '<div class="kw-lookup-container container"' in base_html:
         base_html = base_html.replace(
-            '<div class="kw-lookup-container container">',
-            f'<div class="kw-lookup-container container" style="{zoom_style}">'
+            '<div class="kw-lookup-container container"',
+            f'<div class="kw-lookup-container container" style="{zoom_style}"',
+            1,
         )
     else:
         base_html = base_html.replace(
-            '<div class="kw-lookup-container">',
-            f'<div class="kw-lookup-container" style="{zoom_style}">'
+            '<div class="kw-lookup-container"',
+            f'<div class="kw-lookup-container" style="{zoom_style}"',
+            1,
         )
 
     # State serialization
@@ -17237,7 +17240,7 @@ def render_declarative_web_shell(
         if '<table id="lemma-table" class="' in base_html:
             base_html = base_html.replace('<table id="lemma-table" class="', '<table id="lemma-table" class="kw-filter-selected-only ')
         else:
-            base_html = base_html.replace('<table id="lemma-table">', '<table id="lemma-table" class="kw-filter-selected-only">')
+            base_html = base_html.replace('<table id="lemma-table"', '<table id="lemma-table" class="kw-filter-selected-only"', 1)
     else:
         base_html = base_html.replace('id="kw-btn-filter-selected"', 'id="kw-btn-filter-selected" class=""')
 
@@ -17488,7 +17491,7 @@ def _build_dict_article_document(
     resolved_web_dir = Path(web_dir) if web_dir is not None else Path(__file__).resolve().parent / "web"
     style_block = _load_dict_style_block(resolved_web_dir, disable_css)
 
-    container_attrs = f'class="kw-lookup-container kw-theme-{safe_theme}" data-kw-theme="{safe_theme}"'
+    container_attrs = f'class="kw-lookup-container kw-theme-{safe_theme}" data-kw-theme="{safe_theme}" data-testid="kw-dict-article" role="article"'
     if read_only_preview:
         container_attrs += ' data-kw-read-only-preview="1"'
     config_island = ""

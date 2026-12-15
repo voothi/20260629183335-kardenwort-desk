@@ -356,7 +356,7 @@
                 return '';
             }
             var pLabel = formatProviderSkeletonLabel(getTextBaseProvider());
-            return '<span class="skeleton-loader kw-skeleton-cell" data-pending="true" title="' + escapeHtml(pLabel) + '">' + escapeHtml(pLabel) + '</span>';
+            return '<span class="skeleton-loader kw-skeleton-cell" data-pending="true" data-testid="kw-skeleton-cell" title="' + escapeHtml(pLabel) + '">' + escapeHtml(pLabel) + '</span>';
         }
 
         /** @param {Array<WorkspaceCard>} [explicitCards] */
@@ -416,6 +416,7 @@
                 if (!dock) {
                     dock = document.createElement('div');
                     dock.className = 'kw-workspace-tab-bar kw-tab-dock-top';
+                    dock.setAttribute('data-testid', 'kw-workspace-tab-bar');
                     tabTabBar.appendChild(dock);
                 }
                 if (document.body && dock.classList && dock.classList.contains('kw-tab-dock-top')) {
@@ -427,6 +428,7 @@
                     pBtn.type = 'button';
                     pBtn.id = 'kw-tab-prev';
                     pBtn.className = 'kw-tab-nav';
+                    pBtn.setAttribute('data-testid', 'kw-tab-prev');
                     pBtn.setAttribute('aria-label', 'Previous tab');
                     pBtn.disabled = true;
                     pBtn.innerHTML = '&lsaquo;';
@@ -436,6 +438,9 @@
                     track = document.createElement('div');
                     track.className = 'kw-tab-track';
                     track.id = 'kw-tab-track';
+                    track.setAttribute('role', 'tablist');
+                    track.setAttribute('aria-label', 'Sentence cards');
+                    track.setAttribute('data-testid', 'kw-tab-track');
                     dock.appendChild(track);
                 }
                 var nBtn = (document.getElementById('kw-tab-next'));
@@ -444,6 +449,7 @@
                     nBtn.type = 'button';
                     nBtn.id = 'kw-tab-next';
                     nBtn.className = 'kw-tab-nav';
+                    nBtn.setAttribute('data-testid', 'kw-tab-next');
                     nBtn.setAttribute('aria-label', 'Next tab');
                     nBtn.disabled = true;
                     nBtn.innerHTML = '&rsaquo;';
@@ -464,8 +470,9 @@
                         }
                         var sTitle = 'Ctrl+' + Math.min(sSeq, 9) + ': Sentence ' + (sIdx > 0 ? sIdx : 'All');
                         var activeCls = (cIdx === defaultActiveIdx) ? ' active' : '';
+                        var ariaSel = (cIdx === defaultActiveIdx) ? 'true' : 'false';
                         chipsHtml.push(
-                            '<button type="button" class="kw-tab-chip' + activeCls + '" data-tab-seq="' + sSeq + '" data-sentence-idx="' + sIdx + '" title="' + escapeHtml(sTitle) + '">' +
+                            '<button type="button" class="kw-tab-chip' + activeCls + '" data-tab-seq="' + sSeq + '" data-sentence-idx="' + sIdx + '" role="tab" aria-selected="' + ariaSel + '" data-testid="kw-tab-chip-' + sSeq + '" title="' + escapeHtml(sTitle) + '">' +
                             escapeHtml(sLabel) +
                             '</button>'
                         );
@@ -474,11 +481,37 @@
                 }
             }
 
+            var ssrTabBar = document.getElementById('kw-workspace-tab-bar');
+            if (ssrTabBar && !ssrTabBar.getAttribute('data-testid')) {
+                ssrTabBar.setAttribute('data-testid', 'kw-workspace-tab-bar');
+            }
+            var ssrTrack = document.getElementById('kw-tab-track');
+            if (ssrTrack) {
+                if (!ssrTrack.getAttribute('role')) ssrTrack.setAttribute('role', 'tablist');
+                if (!ssrTrack.getAttribute('aria-label')) ssrTrack.setAttribute('aria-label', 'Sentence cards');
+                if (!ssrTrack.getAttribute('data-testid')) ssrTrack.setAttribute('data-testid', 'kw-tab-track');
+            }
+            var ssrPrev = document.getElementById('kw-tab-prev');
+            if (ssrPrev) {
+                if (!ssrPrev.getAttribute('data-testid')) ssrPrev.setAttribute('data-testid', 'kw-tab-prev');
+                if (!ssrPrev.getAttribute('aria-label')) ssrPrev.setAttribute('aria-label', 'Previous tab');
+            }
+            var ssrNext = document.getElementById('kw-tab-next');
+            if (ssrNext) {
+                if (!ssrNext.getAttribute('data-testid')) ssrNext.setAttribute('data-testid', 'kw-tab-next');
+                if (!ssrNext.getAttribute('aria-label')) ssrNext.setAttribute('aria-label', 'Next tab');
+            }
+
             var srcContainer = document.getElementById('source-container');
             if (srcContainer && !masterSourceHtml) masterSourceHtml = srcContainer.innerHTML;
 
             var tabButtons = document.querySelectorAll('.kw-tab-chip');
             for (var i = 0; i < tabButtons.length; i++) {
+                var chipBtn = tabButtons[i];
+                var chipSeq = chipBtn.getAttribute('data-tab-seq') || String(i + 1);
+                if (!chipBtn.getAttribute('role')) chipBtn.setAttribute('role', 'tab');
+                if (!chipBtn.getAttribute('data-testid')) chipBtn.setAttribute('data-testid', 'kw-tab-chip-' + chipSeq);
+                chipBtn.setAttribute('aria-selected', chipBtn.classList && chipBtn.classList.contains('active') ? 'true' : 'false');
                 if ( (tabButtons[i])._kwBound) continue;
                  (tabButtons[i])._kwBound = true;
                 (function(btn) {
@@ -1013,7 +1046,7 @@
                     if (isSkel) {
                         var effProv = wordObj.pending_provider || (typeof w.getLemmaBaseProvider === 'function' ? w.getLemmaBaseProvider() : (getTextBaseProvider() || 'google'));
                         var lLabel2 = formatProviderSkeletonLabel(effProv);
-                        transDisplay = '<span class="skeleton-loader kw-skeleton-cell" data-pending="true" title="' + escapeHtml(lLabel2) + '">' + escapeHtml(lLabel2) + '</span>';
+                        transDisplay = '<span class="skeleton-loader kw-skeleton-cell" data-pending="true" data-testid="kw-skeleton-cell" title="' + escapeHtml(lLabel2) + '">' + escapeHtml(lLabel2) + '</span>';
                     } else {
                         transDisplay = escapeHtml(wordObj.translation || '');
                     }
@@ -1021,10 +1054,10 @@
                     var isMorphSkel = Boolean(wordObj.is_morph_pending);
                     var enrichLabel2 = (isIpaSkel || isMorphSkel) ? formatProviderSkeletonLabel(wordObj.enrich_pending_provider || 'intellifiller') : '';
                     var ipaDisplay = isIpaSkel
-                        ? ('<span class="skeleton-loader kw-skeleton-cell" data-pending="true" title="' + escapeHtml(enrichLabel2) + '">' + escapeHtml(enrichLabel2) + '</span>')
+                        ? ('<span class="skeleton-loader kw-skeleton-cell" data-pending="true" data-testid="kw-skeleton-cell" title="' + escapeHtml(enrichLabel2) + '">' + escapeHtml(enrichLabel2) + '</span>')
                         : escapeHtml(wordObj.ipa || '');
                     var morphDisplay = isMorphSkel
-                        ? ('<span class="skeleton-loader kw-skeleton-cell" data-pending="true" title="' + escapeHtml(enrichLabel2) + '">' + escapeHtml(enrichLabel2) + '</span>')
+                        ? ('<span class="skeleton-loader kw-skeleton-cell" data-pending="true" data-testid="kw-skeleton-cell" title="' + escapeHtml(enrichLabel2) + '">' + escapeHtml(enrichLabel2) + '</span>')
                         : escapeHtml(wordObj.morphology || '');
                     var posDisplay = escapeHtml(wordObj.pos || '');
 
@@ -1056,14 +1089,14 @@
                         ? (' data-occurrence-targets="' + escapeHtml(JSON.stringify(wordObj.occurrence_targets)) + '"') : '';
 
                     htmlParts.push(
-                        '<tr data-row-id="' + escapeHtml(rIdStr) + '"' + allIdsAttr + ' data-token-order="' + escapeHtml(tOrdStr) + '"' + occAttr + targetsAttr + ' data-sentence-idx="' + escapeHtml(String(wordObj.sentence_idx === undefined ? 1 : wordObj.sentence_idx)) + '" data-selected="' + selAttr + '" data-filter-hidden="' + (isSel ? '0' : '1') + '" class="' + escapeHtml(hlClass) + '">' +
-                        '<td class="editable col-inflected" data-col="WordSourceInflectedForm"' + infTitleAttr + '><div class="scrollable-cell">' + escapeHtml(wordObj.inflected || '') + '</div></td>' +
-                        '<td class="editable col-lemma" data-col="WordSource"' + lemTitleAttr + '><div class="scrollable-cell">' + escapeHtml(wordObj.lemma || '') + '</div></td>' +
-                        '<td class="editable col-translation" data-col="WordDestination"' + provAttr + '><div class="scrollable-cell"' + provAttr + '>' + transDisplay + '</div></td>' +
-                        '<td class="col-ipa" data-col="WordSourceIPA"' + ipaTitleAttr + '><div class="scrollable-cell">' + ipaDisplay + '</div></td>' +
-                        '<td class="col-morphology" data-col="WordSourceMorphologyAI"' + morphTitleAttr + '><div class="scrollable-cell">' + morphDisplay + '</div></td>' +
-                        '<td class="col-pos" data-col="WordSourcePOS"' + posTitleAttr + '><div class="scrollable-cell">' + posDisplay + '</div></td>' +
-                        '<td class="col-gender" data-col="WordSourceGender"' + genTitleAttr + '><div class="scrollable-cell">' + formatGenderBadge(wordObj.gender) + '</div></td>' +
+                        '<tr data-row-id="' + escapeHtml(rIdStr) + '"' + allIdsAttr + ' data-token-order="' + escapeHtml(tOrdStr) + '"' + occAttr + targetsAttr + ' data-sentence-idx="' + escapeHtml(String(wordObj.sentence_idx === undefined ? 1 : wordObj.sentence_idx)) + '" data-selected="' + selAttr + '" data-filter-hidden="' + (isSel ? '0' : '1') + '" data-testid="kw-lemma-row" class="' + escapeHtml(hlClass) + '">' +
+                        '<td class="editable col-inflected" data-col="WordSourceInflectedForm" data-testid="kw-cell-inflected"' + infTitleAttr + '><div class="scrollable-cell">' + escapeHtml(wordObj.inflected || '') + '</div></td>' +
+                        '<td class="editable col-lemma" data-col="WordSource" data-testid="kw-cell-lemma"' + lemTitleAttr + '><div class="scrollable-cell">' + escapeHtml(wordObj.lemma || '') + '</div></td>' +
+                        '<td class="editable col-translation" data-col="WordDestination" data-testid="kw-cell-translation"' + provAttr + '><div class="scrollable-cell"' + provAttr + '>' + transDisplay + '</div></td>' +
+                        '<td class="col-ipa" data-col="WordSourceIPA" data-testid="kw-cell-ipa"' + ipaTitleAttr + '><div class="scrollable-cell">' + ipaDisplay + '</div></td>' +
+                        '<td class="col-morphology" data-col="WordSourceMorphologyAI" data-testid="kw-cell-morphology"' + morphTitleAttr + '><div class="scrollable-cell">' + morphDisplay + '</div></td>' +
+                        '<td class="col-pos" data-col="WordSourcePOS" data-testid="kw-cell-pos"' + posTitleAttr + '><div class="scrollable-cell">' + posDisplay + '</div></td>' +
+                        '<td class="col-gender" data-col="WordSourceGender" data-testid="kw-cell-gender"' + genTitleAttr + '><div class="scrollable-cell">' + formatGenderBadge(wordObj.gender) + '</div></td>' +
                         (wordObj.dynamic_tds || '') +
                         '</tr>'
                     );
@@ -1278,9 +1311,11 @@
                 var bSeq = parseInt(tabButtons[i2].getAttribute('data-tab-seq') || '', 10);
                 if (bSeq === activeTabSeq) {
                     addClass(tabButtons[i2], 'active');
+                    tabButtons[i2].setAttribute('aria-selected', 'true');
                     activeBtn = tabButtons[i2];
                 } else {
                     removeClass(tabButtons[i2], 'active');
+                    tabButtons[i2].setAttribute('aria-selected', 'false');
                 }
             }
             var srcContainer = document.getElementById('source-container');
@@ -1344,7 +1379,7 @@
             if (tbody && targetCard.words && targetCard.words.length > 0) {
                 bindCardWordsToTbody(tbody, targetCard.words, selectedRowIdsMap);
             } else if (tbody && targetCard.words && targetCard.words.length === 0) {
-                tbody.innerHTML = '<tr class="kw-empty-table-row"><td colspan="8" class="kw-empty-cell">No vocabulary words in this section</td></tr>';
+                tbody.innerHTML = '<tr class="kw-empty-table-row" data-testid="kw-empty-table-row"><td colspan="8" class="kw-empty-cell">No vocabulary words in this section</td></tr>';
                 if (typeof w.rebindTableRows === 'function') {
                     w.rebindTableRows();
                 }

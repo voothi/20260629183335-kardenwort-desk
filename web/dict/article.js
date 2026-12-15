@@ -2,6 +2,12 @@
 (function () {
     'use strict';
 
+    function ensureAttr(el, name, value) {
+        if (el && !el.getAttribute(name)) {
+            el.setAttribute(name, value);
+        }
+    }
+
     function parseNonNegInt(raw) {
         var str = raw === null || raw === undefined ? '' : String(raw).trim();
         if (!/^\d+$/.test(str)) {
@@ -151,6 +157,8 @@
         if (!statusEl) {
             return;
         }
+        ensureAttr(statusEl, 'data-testid', 'kw-dict-status');
+        ensureAttr(statusEl, 'role', 'status');
         clearStatusTimer(state);
         statusEl.textContent = msg || '';
         statusEl.classList.remove('is-visible', 'is-success', 'is-error', 'is-pending');
@@ -348,6 +356,7 @@
     }
 
     function bindCheckbox(root, state, checkbox) {
+        ensureAttr(checkbox, 'data-testid', 'kw-dict-tag-checkbox');
         checkbox._kwAckChecked = Boolean(checkbox.checked);
         checkbox._kwTagSeq = 0;
         checkbox.addEventListener('change', function () {
@@ -545,6 +554,7 @@
         if (!btn) {
             return;
         }
+        ensureAttr(btn, 'data-testid', 'kw-dict-export-btn');
         btn.addEventListener('click', function () {
             if (state.exportInFlight) {
                 return;
@@ -618,6 +628,8 @@
         if (root.getAttribute('data-kw-article-bound') === '1' || isReadOnlyPreviewRoot(root)) {
             return;
         }
+        ensureAttr(root, 'data-testid', 'kw-dict-article');
+        ensureAttr(root, 'role', 'article');
         var cfg = readArticleConfig(root);
         if (!cfg) {
             root.setAttribute('data-kw-article-bound', '1');

@@ -13,62 +13,62 @@
         </div>
         <div class="header-controls">
             <div class="token-container">
-                <input type="password" id="api-token-input" placeholder="X-API-Token" title="API Authentication Token" autocomplete="off" />
-                <button id="save-token-btn" class="btn btn-secondary btn-sm">Save</button>
+                <input type="password" id="api-token-input" data-testid="admin-token-input" aria-label="API token" placeholder="X-API-Token" title="API Authentication Token" autocomplete="off" />
+                <button id="save-token-btn" data-testid="admin-save-token-btn" class="btn btn-secondary btn-sm">Save</button>
             </div>
-            <div class="status-pill" id="server-status-pill">
+            <div class="status-pill" id="server-status-pill" data-testid="admin-server-status" role="status">
                 <span class="status-dot"></span>
                 <span id="server-status-text">Checking...</span>
             </div>
         </div>
     </header>
 
-    <nav class="admin-nav">
-        <button class="nav-tab active" data-tab="tab-tree">Project Tree</button>
-        <button class="nav-tab" data-tab="tab-sessions">Sessions Library</button>
-        <button class="nav-tab" data-tab="tab-trash">Recycle Bin</button>
-        <button class="nav-tab" data-tab="tab-maintenance">Database Maintenance</button>
-        <button class="nav-tab" data-tab="tab-telemetry">Telemetry and Stats</button>
+    <nav class="admin-nav" role="tablist" aria-label="Admin sections" data-testid="admin-nav">
+        <button class="nav-tab active" role="tab" data-tab="tab-tree" data-testid="admin-tab-tree">Project Tree</button>
+        <button class="nav-tab" role="tab" data-tab="tab-sessions" data-testid="admin-tab-sessions">Sessions Library</button>
+        <button class="nav-tab" role="tab" data-tab="tab-trash" data-testid="admin-tab-trash">Recycle Bin</button>
+        <button class="nav-tab" role="tab" data-tab="tab-maintenance" data-testid="admin-tab-maintenance">Database Maintenance</button>
+        <button class="nav-tab" role="tab" data-tab="tab-telemetry" data-testid="admin-tab-telemetry">Telemetry and Stats</button>
     </nav>
 
     <main class="admin-content">
         <!-- Notification Container -->
-        <div id="toast-container" class="toast-container"></div>
+        <div id="toast-container" class="toast-container" role="region" aria-label="Admin notifications" data-testid="admin-toast-container"></div>
 
         <!-- TAB 1: Project Tree -->
-        <section id="tab-tree" class="tab-pane active">
+        <section id="tab-tree" class="tab-pane active" data-testid="admin-pane-tree">
             <div class="section-toolbar">
                 <div class="toolbar-actions">
-                    <button id="btn-new-root-project" class="btn btn-primary">+ Root Node</button>
-                    <button id="btn-refresh-tree" class="btn btn-secondary">Refresh</button>
+                    <button id="btn-new-root-project" data-testid="admin-new-root-project" class="btn btn-primary">+ Root Node</button>
+                    <button id="btn-refresh-tree" data-testid="admin-refresh-tree" class="btn btn-secondary">Refresh</button>
                 </div>
             </div>
 
-            <div class="tree-container" id="project-tree-container">
+            <div class="tree-container" id="project-tree-container" data-testid="admin-project-tree">
                 <div class="loading-spinner">Loading project tree...</div>
             </div>
         </section>
 
         <!-- TAB 2: Sessions Library -->
-        <section id="tab-sessions" class="tab-pane">
+        <section id="tab-sessions" class="tab-pane" data-testid="admin-pane-sessions">
             <div class="section-toolbar sessions-toolbar">
                 <div class="toolbar-search">
-                    <input type="text" id="sessions-search-input" class="form-input" placeholder="Search by ZID, slug, or content..." />
+                    <input type="text" id="sessions-search-input" data-testid="admin-sessions-search" aria-label="Search sessions" class="form-input" placeholder="Search by ZID, slug, or content..." />
                 </div>
                 <div class="toolbar-filters">
-                    <select id="sessions-lang-filter" class="form-input form-select">
+                    <select id="sessions-lang-filter" data-testid="admin-sessions-lang-filter" aria-label="Filter by language" class="form-input form-select">
                         <option value="">All Languages</option>
                         <option value="de">German (de)</option>
                         <option value="en">English (en)</option>
                         <option value="ru">Russian (ru)</option>
                         <option value="fr">French (fr)</option>
                     </select>
-                    <select id="sessions-assign-filter" class="form-input form-select">
+                    <select id="sessions-assign-filter" data-testid="admin-sessions-assign-filter" aria-label="Filter by assignment" class="form-input form-select">
                         <option value="">All Sessions</option>
                         <option value="unassigned">Unassigned Only</option>
                         <option value="assigned">Assigned Only</option>
                     </select>
-                    <button id="btn-refresh-sessions" class="btn btn-secondary">Refresh</button>
+                    <button id="btn-refresh-sessions" data-testid="admin-refresh-sessions" class="btn btn-secondary">Refresh</button>
                 </div>
             </div>
 
@@ -76,21 +76,21 @@
             <div id="sessions-drop-zone" class="drop-zone">
                 <div class="drop-zone-content">
                     <span class="drop-zone-icon">&#8681;</span>
-                    <span class="drop-zone-text">Drag &amp; drop <code>.tsv</code> session files here or <button type="button" id="btn-browse-tsv" class="btn btn-secondary btn-sm">Browse Files</button></span>
+                    <span class="drop-zone-text">Drag &amp; drop <code>.tsv</code> session files here or <button type="button" id="btn-browse-tsv" data-testid="admin-browse-tsv" class="btn btn-secondary btn-sm">Browse Files</button></span>
                     <input type="file" id="tsv-file-input" accept=".tsv,.txt" multiple style="display: none;" />
                 </div>
                 <div id="drop-zone-status" class="drop-zone-status hidden"></div>
             </div>
 
             <!-- Batch Action Toolbar & Selection Banner -->
-            <div id="sessions-batch-toolbar" class="batch-toolbar hidden">
+            <div id="sessions-batch-toolbar" data-testid="admin-batch-toolbar" class="batch-toolbar hidden">
                 <div class="batch-toolbar-info">
                     <span id="sessions-selected-count" class="batch-count-badge">0 selected</span>
                 </div>
                 <div class="batch-toolbar-actions">
-                    <button id="btn-batch-assign-sessions" class="btn btn-primary btn-sm">+ Assign to Node</button>
-                    <button id="btn-batch-delete-sessions" class="btn btn-danger btn-sm">Delete Selected</button>
-                    <button id="btn-batch-clear-selection" class="btn btn-secondary btn-sm">Clear Selection</button>
+                    <button id="btn-batch-assign-sessions" data-testid="admin-batch-assign" class="btn btn-primary btn-sm">+ Assign to Node</button>
+                    <button id="btn-batch-delete-sessions" data-testid="admin-batch-delete" class="btn btn-danger btn-sm">Delete Selected</button>
+                    <button id="btn-batch-clear-selection" data-testid="admin-batch-clear" class="btn btn-secondary btn-sm">Clear Selection</button>
                 </div>
             </div>
 
@@ -100,12 +100,12 @@
             </div>
 
             <div class="sessions-table-container">
-                <table class="data-table" id="sessions-data-table">
+                <table class="data-table" id="sessions-data-table" data-testid="admin-sessions-table">
                     <thead>
                         <tr>
                             <th style="width: 48px;" class="th-checkbox">
                                 <div class="checkbox-dropdown-container">
-                                    <input type="checkbox" id="master-sessions-checkbox" title="Select all on this page" />
+                                    <input type="checkbox" id="master-sessions-checkbox" data-testid="admin-master-checkbox" aria-label="Select all sessions on page" title="Select all on this page" />
                                     <button type="button" id="btn-master-dropdown-toggle" class="btn-dropdown-arrow" title="Selection options">&#9662;</button>
                                     <div id="master-dropdown-menu" class="select-dropdown-menu hidden">
                                         <button type="button" class="dropdown-item" data-select="all">All</button>
@@ -125,7 +125,7 @@
                             <th style="width: 220px;">Actions</th>
                         </tr>
                     </thead>
-                    <tbody id="sessions-table-body">
+                    <tbody id="sessions-table-body" data-testid="admin-sessions-tbody">
                         <tr>
                             <td colspan="9" class="loading-spinner">Loading sessions library...</td>
                         </tr>
@@ -135,9 +135,9 @@
 
             <div class="sessions-pagination-bar">
                 <div class="pagination-controls">
-                    <button id="btn-sessions-prev" class="btn btn-secondary btn-sm" disabled>&laquo; Prev</button>
+                    <button id="btn-sessions-prev" data-testid="admin-sessions-prev" class="btn btn-secondary btn-sm" disabled>&laquo; Prev</button>
                     <span id="sessions-page-info" class="pagination-info">Page 1 of 1</span>
-                    <button id="btn-sessions-next" class="btn btn-secondary btn-sm" disabled>Next &raquo;</button>
+                    <button id="btn-sessions-next" data-testid="admin-sessions-next" class="btn btn-secondary btn-sm" disabled>Next &raquo;</button>
                 </div>
                 <div class="pagination-stats" id="sessions-total-info">
                     Total: 0 sessions
@@ -146,11 +146,11 @@
         </section>
 
         <!-- TAB 2: Recycle Bin -->
-        <section id="tab-trash" class="tab-pane">
+        <section id="tab-trash" class="tab-pane" data-testid="admin-pane-trash">
             <div class="section-toolbar">
                 <div class="toolbar-actions">
-                    <button id="btn-purge-trash" class="btn btn-secondary">Purge All</button>
-                    <button id="btn-refresh-trash" class="btn btn-secondary">Refresh</button>
+                    <button id="btn-purge-trash" data-testid="admin-purge-trash" class="btn btn-secondary">Purge All</button>
+                    <button id="btn-refresh-trash" data-testid="admin-refresh-trash" class="btn btn-secondary">Refresh</button>
                 </div>
             </div>
 
@@ -159,7 +159,7 @@
                     <div class="panel-header">
                         <h3>Deleted Sessions</h3>
                     </div>
-                    <div class="panel-body" id="deleted-sessions-list">
+                    <div class="panel-body" id="deleted-sessions-list" data-testid="admin-deleted-sessions">
                         <div class="empty-state">No deleted sessions</div>
                     </div>
                 </div>
@@ -168,7 +168,7 @@
                     <div class="panel-header">
                         <h3>Deleted Projects</h3>
                     </div>
-                    <div class="panel-body" id="deleted-projects-list">
+                    <div class="panel-body" id="deleted-projects-list" data-testid="admin-deleted-projects">
                         <div class="empty-state">No deleted projects</div>
                     </div>
                 </div>
@@ -176,7 +176,7 @@
         </section>
 
         <!-- TAB 3: Database Maintenance -->
-        <section id="tab-maintenance" class="tab-pane">
+        <section id="tab-maintenance" class="tab-pane" data-testid="admin-pane-maintenance">
             <div class="maintenance-table-container">
                 <table class="data-table">
                     <thead>
@@ -191,7 +191,7 @@
                             <td>Physical SQLite Snapshot</td>
                             <td class="text-muted">Online binary backup into the <code>backup/</code> directory using SQLite native backup API.</td>
                             <td>
-                                <button id="btn-snapshot-backup" class="btn btn-primary btn-sm">Snapshot</button>
+                                <button id="btn-snapshot-backup" data-testid="admin-snapshot-backup" class="btn btn-primary btn-sm">Snapshot</button>
                                 <span id="snapshot-status" class="status-msg"></span>
                             </td>
                         </tr>
@@ -199,14 +199,14 @@
                             <td>Logical SQL Dump</td>
                             <td class="text-muted">Direct streaming SQL schema and data export for archiving.</td>
                             <td>
-                                <button id="btn-sql-dump" class="btn btn-secondary btn-sm">Download SQL</button>
+                                <button id="btn-sql-dump" data-testid="admin-sql-dump" class="btn btn-secondary btn-sm">Download SQL</button>
                             </td>
                         </tr>
                         <tr>
                             <td>Vacuum and Optimize</td>
                             <td class="text-muted">Reclaims unused disk pages and runs <code>PRAGMA optimize</code> in a worker thread.</td>
                             <td>
-                                <button id="btn-vacuum-db" class="btn btn-secondary btn-sm">Optimize</button>
+                                <button id="btn-vacuum-db" data-testid="admin-vacuum-db" class="btn btn-secondary btn-sm">Optimize</button>
                                 <span id="vacuum-status" class="status-msg"></span>
                             </td>
                         </tr>
@@ -216,10 +216,10 @@
         </section>
 
         <!-- TAB 4: Telemetry -->
-        <section id="tab-telemetry" class="tab-pane">
+        <section id="tab-telemetry" class="tab-pane" data-testid="admin-pane-telemetry">
             <div class="section-toolbar">
                 <div class="toolbar-actions">
-                    <button id="btn-refresh-telemetry" class="btn btn-secondary">Refresh</button>
+                    <button id="btn-refresh-telemetry" data-testid="admin-refresh-telemetry" class="btn btn-secondary">Refresh</button>
                 </div>
             </div>
 
@@ -251,14 +251,14 @@
                     <h3>Raw Telemetry Payload</h3>
                 </div>
                 <div class="panel-body">
-                    <pre id="raw-telemetry-json" class="code-block">Loading telemetry...</pre>
+                    <pre id="raw-telemetry-json" data-testid="admin-raw-telemetry" class="code-block">Loading telemetry...</pre>
                 </div>
             </div>
         </section>
     </main>
 
     <!-- Modal for Project Creation / Edit -->
-    <div id="project-modal" class="modal-overlay hidden">
+    <div id="project-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-project-title" data-testid="admin-project-modal">
         <div class="modal-card">
             <div class="modal-header">
                 <h3 id="modal-project-title">Create Project</h3>
@@ -270,26 +270,26 @@
                 
                 <div class="form-group">
                     <label for="project-title-input">Title <span class="req">*</span></label>
-                    <input type="text" id="project-title-input" class="form-input" required />
+                    <input type="text" id="project-title-input" data-testid="admin-project-title-input" class="form-input" required />
                 </div>
                 <div class="form-group">
                     <label for="project-slug-input">Slug (optional)</label>
-                    <input type="text" id="project-slug-input" class="form-input" />
+                    <input type="text" id="project-slug-input" data-testid="admin-project-slug-input" class="form-input" />
                 </div>
                 <div class="form-group">
                     <label for="project-desc-input">Description</label>
-                    <textarea id="project-desc-input" class="form-input" rows="3"></textarea>
+                    <textarea id="project-desc-input" data-testid="admin-project-desc-input" class="form-input" rows="3"></textarea>
                 </div>
             </div>
             <div class="modal-footer">
-                <button id="btn-modal-cancel" class="btn btn-secondary">Cancel</button>
-                <button id="btn-modal-save" class="btn btn-primary">Save</button>
+                <button id="btn-modal-cancel" data-testid="admin-project-cancel" class="btn btn-secondary">Cancel</button>
+                <button id="btn-modal-save" data-testid="admin-project-save" class="btn btn-primary">Save</button>
             </div>
         </div>
     </div>
 
     <!-- Modal for Linking Session -->
-    <div id="link-session-modal" class="modal-overlay hidden">
+    <div id="link-session-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" data-testid="admin-link-modal">
         <div class="modal-card">
             <div class="modal-header">
                 <h3>Link Session</h3>
@@ -299,20 +299,20 @@
                 <input type="hidden" id="link-modal-project-id" />
                 <div class="form-group">
                     <label for="link-session-select">Select Active Session <span class="req">*</span></label>
-                    <select id="link-session-select" class="form-input">
+                    <select id="link-session-select" data-testid="admin-link-select" class="form-input">
                         <option value="">Loading sessions...</option>
                     </select>
                 </div>
             </div>
             <div class="modal-footer">
-                <button id="btn-link-modal-cancel" class="btn btn-secondary">Cancel</button>
-                <button id="btn-link-modal-save" class="btn btn-primary">Link</button>
+                <button id="btn-link-modal-cancel" data-testid="admin-link-cancel" class="btn btn-secondary">Cancel</button>
+                <button id="btn-link-modal-save" data-testid="admin-link-save" class="btn btn-primary">Link</button>
             </div>
         </div>
     </div>
 
     <!-- Modal for Assigning Session to Project (from Sessions Library) -->
-    <div id="assign-project-modal" class="modal-overlay hidden">
+    <div id="assign-project-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="assign-modal-title" data-testid="admin-assign-modal">
         <div class="modal-card">
             <div class="modal-header">
                 <h3 id="assign-modal-title">Assign Session to Project</h3>
@@ -327,41 +327,41 @@
                 </div>
                 <div class="form-group">
                     <label for="assign-project-select">Target Node <span class="req">*</span></label>
-                    <select id="assign-project-select" class="form-input">
+                    <select id="assign-project-select" data-testid="admin-assign-select" class="form-input">
                         <option value="">Loading projects...</option>
                     </select>
                 </div>
             </div>
             <div class="modal-footer">
-                <button id="btn-assign-modal-cancel" class="btn btn-secondary">Cancel</button>
-                <button id="btn-assign-modal-save" class="btn btn-primary">Assign</button>
+                <button id="btn-assign-modal-cancel" data-testid="admin-assign-cancel" class="btn btn-secondary">Cancel</button>
+                <button id="btn-assign-modal-save" data-testid="admin-assign-save" class="btn btn-primary">Assign</button>
             </div>
         </div>
     </div>
 
     <!-- Generic Confirmation Modal -->
-    <div id="confirm-modal" class="modal-overlay hidden">
+    <div id="confirm-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title" data-testid="admin-confirm-modal">
         <div class="modal-card modal-card-sm">
             <div class="modal-header">
                 <h3 id="confirm-modal-title">Confirm Action</h3>
                 <button class="modal-close" id="btn-confirm-modal-close">[x]</button>
             </div>
             <div class="modal-body">
-                <p id="confirm-modal-message" class="confirm-message">Are you sure?</p>
+                <p id="confirm-modal-message" data-testid="admin-confirm-message" class="confirm-message">Are you sure?</p>
             </div>
             <div class="modal-footer">
-                <button id="btn-confirm-cancel" class="btn btn-secondary">Cancel</button>
-                <button id="btn-confirm-ok" class="btn btn-danger">Confirm</button>
+                <button id="btn-confirm-cancel" data-testid="admin-confirm-cancel" class="btn btn-secondary">Cancel</button>
+                <button id="btn-confirm-ok" data-testid="admin-confirm-ok" class="btn btn-danger">Confirm</button>
             </div>
         </div>
     </div>
 
     <!-- Modal for TSV Inspector & Raw View -->
-    <div id="tsv-inspector-modal" class="modal-overlay hidden">
+    <div id="tsv-inspector-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="tsv-modal-title" data-testid="admin-tsv-modal">
         <div class="modal-card modal-card-lg">
             <div class="modal-header">
                 <h3 id="tsv-modal-title">Session TSV Inspector</h3>
-                <button class="modal-close" id="btn-tsv-modal-close">[x]</button>
+                <button class="modal-close" id="btn-tsv-modal-close" data-testid="admin-tsv-close">[x]</button>
             </div>
             <div class="modal-body">
                 <div class="tsv-modal-toolbar">
@@ -371,7 +371,7 @@
                         <a id="btn-tsv-download" class="btn btn-primary btn-sm" download>Download .tsv</a>
                     </div>
                 </div>
-                <textarea id="tsv-raw-viewer" class="tsv-viewer-textarea" readonly spellcheck="false" placeholder="Loading TSV..."></textarea>
+                <textarea id="tsv-raw-viewer" data-testid="admin-tsv-viewer" class="tsv-viewer-textarea" readonly spellcheck="false" placeholder="Loading TSV..."></textarea>
             </div>
             <div class="modal-footer">
                 <button id="btn-tsv-modal-dismiss" class="btn btn-secondary">Close</button>

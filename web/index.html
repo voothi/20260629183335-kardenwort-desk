@@ -12,34 +12,34 @@
     <link rel="stylesheet" href="/css/workspace.css">
 </head>
 <body>
-    <div class="kw-lookup-container container">
+    <div class="kw-lookup-container container" data-testid="kw-workspace-root">
         <!-- Workspace Tab Navigation -->
-        <nav id="workspace-tab-bar" class="kw-tab-bar"><!-- WORKSPACE_TAB_BAR --></nav>
-        <div id="kw-workspace-status" hidden role="status" aria-label="Workspace readiness">
-            <span id="kw-workspace-message"></span>
-            <button type="button" id="kw-workspace-retry">Retry workspace</button>
+        <nav id="workspace-tab-bar" class="kw-tab-bar" data-testid="kw-workspace-tab-nav" aria-label="Workspace tabs"><!-- WORKSPACE_TAB_BAR --></nav>
+        <div id="kw-workspace-status" data-testid="kw-workspace-status" hidden role="status" aria-label="Workspace readiness">
+            <span id="kw-workspace-message" data-testid="kw-workspace-message"></span>
+            <button type="button" id="kw-workspace-retry" data-testid="kw-workspace-retry">Retry workspace</button>
         </div>
 
         <!-- Source Text Container -->
         <!-- SECTION_SOURCE_START -->
-        <div class="section source-section" id="source-section">
-            <div class="source-text" id="source-container"><!-- SOURCE_TEXT --></div>
+        <div class="section source-section" id="source-section" data-testid="kw-source-section">
+            <div class="source-text" id="source-container" data-testid="kw-source-container" role="region" aria-label="Source text"><!-- SOURCE_TEXT --></div>
             <span hidden class="kw-view-placeholder kw-workspace-loading" role="status" aria-label="Restoring source">Restoring...</span>
         </div>
         <!-- SECTION_SOURCE_END -->
 
         <!-- Translation Container -->
         <!-- SECTION_TRANSLATION_START -->
-        <div class="section translation-section" id="translation-section">
-            <div class="translation-text" id="translation-container"><!-- TRANSLATION_TEXT --></div>
+        <div class="section translation-section" id="translation-section" data-testid="kw-translation-section">
+            <div class="translation-text" id="translation-container" data-testid="kw-translation-container" role="region" aria-label="Translation text"><!-- TRANSLATION_TEXT --></div>
             <span hidden class="kw-view-placeholder kw-workspace-loading" role="status" aria-label="Restoring translation">Restoring...</span>
         </div>
         <!-- SECTION_TRANSLATION_END -->
 
         <!-- Lemma Extraction Table -->
         <!-- SECTION_LEMMAS_START -->
-        <div class="section lemmas-section" id="lemmas-section">
-            <table id="lemma-table">
+        <div class="section lemmas-section" id="lemmas-section" data-testid="kw-lemmas-section">
+            <table id="lemma-table" data-testid="kw-lemma-table" aria-label="Vocabulary table">
                 <thead>
                     <tr>
                         <th class="col-inflected">Inflected</th>
@@ -58,53 +58,53 @@
         <!-- SECTION_LEMMAS_END -->
 
         <!-- Action Toolbar Controls -->
-        <div class="kw-action-toolbar" id="kw-action-toolbar">
-            <button type="button" id="kw-btn-same-lemma" class="btn-toggle" title="Toggle Lemma-wide highlighting">Lemma</button>
-            <button type="button" id="kw-btn-filter-selected" title="Toggle view: show only selected words">Selected</button>
-            <button type="button" id="kw-btn-save" class="btn-primary" disabled title="Save changes (Ctrl+S)">Save (Ctrl+S)</button>
-            <button type="button" id="kw-btn-update" title="Update / Re-render view (F5)">Update</button>
-            <button type="button" id="kw-btn-retext" title="Re-translate text">Re-text</button>
-            <button type="button" id="kw-btn-reword" title="Re-process selected words">Re-word</button>
-            <button type="button" id="kw-btn-export" title="Send selected rows to Anki">Send to Anki</button>
-            <button type="button" id="kw-btn-hand-tool" title="Toggle Text Selection / Hand Tool (Ctrl+Shift+A)">Hand Tool</button>
-            <button type="button" id="kw-btn-delete" class="btn-danger" title="Delete selected rows (Delete)">Delete</button>
+        <div class="kw-action-toolbar" id="kw-action-toolbar" role="toolbar" aria-label="Workspace actions" data-testid="kw-action-toolbar">
+            <button type="button" id="kw-btn-same-lemma" class="btn-toggle" data-testid="kw-btn-same-lemma" title="Toggle Lemma-wide highlighting">Lemma</button>
+            <button type="button" id="kw-btn-filter-selected" data-testid="kw-btn-filter-selected" title="Toggle view: show only selected words">Selected</button>
+            <button type="button" id="kw-btn-save" class="btn-primary" data-testid="kw-btn-save" disabled title="Save changes (Ctrl+S)">Save (Ctrl+S)</button>
+            <button type="button" id="kw-btn-update" data-testid="kw-btn-update" title="Update / Re-render view (F5)">Update</button>
+            <button type="button" id="kw-btn-retext" data-testid="kw-btn-retext" title="Re-translate text">Re-text</button>
+            <button type="button" id="kw-btn-reword" data-testid="kw-btn-reword" title="Re-process selected words">Re-word</button>
+            <button type="button" id="kw-btn-export" data-testid="kw-btn-export" title="Send selected rows to Anki">Send to Anki</button>
+            <button type="button" id="kw-btn-hand-tool" data-testid="kw-btn-hand-tool" title="Toggle Text Selection / Hand Tool (Ctrl+Shift+A)">Hand Tool</button>
+            <button type="button" id="kw-btn-delete" class="btn-danger" data-testid="kw-btn-delete" title="Delete selected rows (Delete)">Delete</button>
         </div>
 
         <!-- Language Verification Modal -->
-        <div class="kw-modal-backdrop" id="kw-lang-modal" style="display: none;">
+        <div class="kw-modal-backdrop" id="kw-lang-modal" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="kw-lang-modal-title" data-testid="kw-lang-modal">
             <div class="kw-modal-box">
-                <div class="kw-modal-header" id="kw-lang-modal-title">Language Verification</div>
-                <div class="kw-modal-body" id="kw-lang-modal-body"></div>
+                <div class="kw-modal-header" id="kw-lang-modal-title" data-testid="kw-lang-modal-title">Language Verification</div>
+                <div class="kw-modal-body" data-testid="kw-lang-modal-body" id="kw-lang-modal-body"></div>
                 <div class="kw-modal-actions">
-                    <button type="button" id="kw-btn-lang-yes" class="btn-primary">Yes</button>
-                    <button type="button" id="kw-btn-lang-no">No</button>
-                    <button type="button" id="kw-btn-lang-cancel">Cancel</button>
+                    <button type="button" id="kw-btn-lang-yes" class="btn-primary" data-testid="kw-btn-lang-yes">Yes</button>
+                    <button type="button" id="kw-btn-lang-no" data-testid="kw-btn-lang-no">No</button>
+                    <button type="button" id="kw-btn-lang-cancel" data-testid="kw-btn-lang-cancel">Cancel</button>
                 </div>
             </div>
         </div>
 
         <!-- Toast Notifications -->
-        <div class="kw-toast-container" id="kw-toast-container" role="region" aria-label="Action notifications">
-            <div id="kw-export-status" class="kw-reword-status" hidden role="status" aria-label="Export status">
-                <span id="kw-export-message"></span>
-                <button type="button" id="kw-export-resend" hidden>Resend export (may duplicate)</button>
-                <button type="button" id="kw-export-dismiss">Dismiss</button>
+        <div class="kw-toast-container" id="kw-toast-container" data-testid="kw-toast-container" role="region" aria-label="Action notifications">
+            <div id="kw-export-status" data-testid="kw-export-status" class="kw-reword-status" hidden role="status" aria-label="Export status">
+                <span id="kw-export-message" data-testid="kw-export-message"></span>
+                <button type="button" id="kw-export-resend" data-testid="kw-export-resend" hidden>Resend export (may duplicate)</button>
+                <button type="button" id="kw-export-dismiss" data-testid="kw-export-dismiss">Dismiss</button>
             </div>
-            <div id="kw-retext-status" class="kw-reword-status" hidden role="status" aria-label="Re-text status">
-                <span id="kw-retext-message"></span>
-                <button type="button" id="kw-retext-refresh">Refresh view</button>
-                <button type="button" id="kw-retext-dismiss">Dismiss</button>
+            <div id="kw-retext-status" data-testid="kw-retext-status" class="kw-reword-status" hidden role="status" aria-label="Re-text status">
+                <span id="kw-retext-message" data-testid="kw-retext-message"></span>
+                <button type="button" id="kw-retext-refresh" data-testid="kw-retext-refresh">Refresh view</button>
+                <button type="button" id="kw-retext-dismiss" data-testid="kw-retext-dismiss">Dismiss</button>
             </div>
-            <div id="kw-update-status" class="kw-reword-status" hidden role="status" aria-label="Update status">
-                <span id="kw-update-message"></span>
-                <button type="button" id="kw-update-refresh">Refresh view</button>
-                <button type="button" id="kw-update-reload">Reload after saving</button>
-                <button type="button" id="kw-update-dismiss">Dismiss</button>
+            <div id="kw-update-status" data-testid="kw-update-status" class="kw-reword-status" hidden role="status" aria-label="Update status">
+                <span id="kw-update-message" data-testid="kw-update-message"></span>
+                <button type="button" id="kw-update-refresh" data-testid="kw-update-refresh">Refresh view</button>
+                <button type="button" id="kw-update-reload" data-testid="kw-update-reload">Reload after saving</button>
+                <button type="button" id="kw-update-dismiss" data-testid="kw-update-dismiss">Dismiss</button>
             </div>
-            <div id="kw-reword-status" class="kw-reword-status" hidden role="status" aria-label="Re-word status">
-                <span id="kw-reword-message"></span>
-                <button type="button" id="kw-reword-refresh">Refresh view</button>
-                <button type="button" id="kw-reword-dismiss">Dismiss</button>
+            <div id="kw-reword-status" data-testid="kw-reword-status" class="kw-reword-status" hidden role="status" aria-label="Re-word status">
+                <span id="kw-reword-message" data-testid="kw-reword-message"></span>
+                <button type="button" id="kw-reword-refresh" data-testid="kw-reword-refresh">Refresh view</button>
+                <button type="button" id="kw-reword-dismiss" data-testid="kw-reword-dismiss">Dismiss</button>
             </div>
         </div>
     </div>

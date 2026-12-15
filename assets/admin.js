@@ -241,6 +241,8 @@ function showToast(message, type = 'info', options = {}) {
     if (!container) return null;
     const toast = document.createElement('div');
     toast.className = `toast ${type}`;
+    toast.setAttribute('data-testid', 'admin-toast');
+    toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
     if (options && options.isAuthError) {
         toast.dataset.toastKind = 'auth-error';
     }
@@ -395,6 +397,7 @@ function createNodeElement(node) {
     const nodeWrapper = document.createElement('div');
     nodeWrapper.className = 'tree-node';
     nodeWrapper.setAttribute('data-id', node.id);
+    nodeWrapper.setAttribute('data-testid', 'admin-project-node');
 
     const hasChildren = (node.children && node.children.length > 0) || (node.sessions && node.sessions.length > 0);
 
@@ -402,19 +405,19 @@ function createNodeElement(node) {
     card.className = 'node-card';
     card.innerHTML = `
         <div class="node-info">
-            <span class="node-toggle" data-id="${node.id}">${hasChildren ? '▼' : '·'}</span>
+            <span class="node-toggle" role="button" data-testid="admin-project-toggle" data-id="${node.id}">${hasChildren ? '▼' : '·'}</span>
             <span class="node-title">${escapeHtml(node.title)}</span>
             <span class="node-slug">${escapeHtml(node.slug)}</span>
             ${node.description ? `<span class="node-desc">${escapeHtml(node.description)}</span>` : ''}
         </div>
         <div class="node-actions">
-            <button class="btn btn-primary btn-sm btn-open-desk" data-id="${node.id}" title="Open Desk View">Desk</button>
-            <button class="btn btn-secondary btn-sm btn-open-dict" data-id="${node.id}" title="Open Dict View">Dict</button>
-            <button class="btn btn-secondary btn-sm btn-export-deck" data-id="${node.id}" title="Export Deck">Export Deck</button>
-            <button class="btn btn-secondary btn-sm btn-add-child" data-id="${node.id}" title="Add Child Node">+ Child</button>
-            <button class="btn btn-secondary btn-sm btn-link-session" data-id="${node.id}" title="Link Session">+ Link</button>
-            <button class="btn btn-secondary btn-sm btn-edit-node" data-id="${node.id}" title="Edit Node">Edit</button>
-            <button class="btn btn-danger btn-sm btn-delete-node" data-id="${node.id}" title="Delete Node">Delete</button>
+            <button class="btn btn-primary btn-sm btn-open-desk" data-testid="admin-project-open-desk" data-id="${node.id}" title="Open Desk View">Desk</button>
+            <button class="btn btn-secondary btn-sm btn-open-dict" data-testid="admin-project-open-dict" data-id="${node.id}" title="Open Dict View">Dict</button>
+            <button class="btn btn-secondary btn-sm btn-export-deck" data-testid="admin-project-export-deck" data-id="${node.id}" title="Export Deck">Export Deck</button>
+            <button class="btn btn-secondary btn-sm btn-add-child" data-testid="admin-project-add-child" data-id="${node.id}" title="Add Child Node">+ Child</button>
+            <button class="btn btn-secondary btn-sm btn-link-session" data-testid="admin-project-link-session" data-id="${node.id}" title="Link Session">+ Link</button>
+            <button class="btn btn-secondary btn-sm btn-edit-node" data-testid="admin-project-edit" data-id="${node.id}" title="Edit Node">Edit</button>
+            <button class="btn btn-danger btn-sm btn-delete-node" data-testid="admin-project-delete" data-id="${node.id}" title="Delete Node">Delete</button>
         </div>
     `;
 
@@ -470,6 +473,7 @@ function createSessionElement(session, projectId, index, total) {
     const item = document.createElement('div');
     item.className = 'session-item';
     item.setAttribute('data-zid', session.session_zid);
+    item.setAttribute('data-testid', 'admin-linked-session');
     const selCount = session.selected_count || 0;
     item.innerHTML = `
         <div class="session-item-info">
@@ -479,9 +483,9 @@ function createSessionElement(session, projectId, index, total) {
             <span class="session-badge-selected text-muted" title="Selected Words">${selCount} sel</span>
         </div>
         <div class="session-actions">
-            <button class="btn btn-icon btn-move-up" ${index === 0 ? 'disabled' : ''} title="Move Up">▲</button>
-            <button class="btn btn-icon btn-move-down" ${index === total - 1 ? 'disabled' : ''} title="Move Down">▼</button>
-            <button class="btn btn-icon btn-unlink" title="Unlink">Unlink</button>
+            <button class="btn btn-icon btn-move-up" data-testid="admin-session-move-up" ${index === 0 ? 'disabled' : ''} title="Move Up">▲</button>
+            <button class="btn btn-icon btn-move-down" data-testid="admin-session-move-down" ${index === total - 1 ? 'disabled' : ''} title="Move Down">▼</button>
+            <button class="btn btn-icon btn-unlink" data-testid="admin-session-unlink" title="Unlink">Unlink</button>
         </div>
     `;
 
@@ -1530,6 +1534,7 @@ function renderSessionsExplorerTable(sessions) {
         const tr = document.createElement('tr');
         tr.setAttribute('data-zid', s.zid);
         tr.setAttribute('data-index', idx);
+        tr.setAttribute('data-testid', 'admin-session-row');
 
         // Projects badge
         let projectsHtml = '<span class="text-dim">—</span>';
@@ -1545,7 +1550,7 @@ function renderSessionsExplorerTable(sessions) {
 
         tr.innerHTML = `
             <td class="td-checkbox">
-                <input type="checkbox" class="session-row-checkbox" data-zid="${escapeHtml(s.zid)}" data-index="${idx}" />
+                <input type="checkbox" class="session-row-checkbox" data-testid="admin-session-checkbox" aria-label="Select session ${escapeHtml(s.zid)}" data-zid="${escapeHtml(s.zid)}" data-index="${idx}" />
             </td>
             <td><code class="session-badge">${escapeHtml(s.zid)}</code></td>
             <td>
@@ -1559,11 +1564,11 @@ function renderSessionsExplorerTable(sessions) {
             <td>${projectsHtml}</td>
             <td>
                 <div class="table-actions">
-                    <button class="btn btn-secondary btn-sm btn-view-tsv" title="View & Download TSV">TSV</button>
-                    <button class="btn btn-secondary btn-sm btn-assign-proj" title="Assign to Node">+ Assign</button>
-                    <button class="btn btn-secondary btn-sm btn-open-desk" title="Open Desk View">Desk</button>
-                    <button class="btn btn-secondary btn-sm btn-open-dict" title="Open Dict View">Dict</button>
-                    <button class="btn btn-danger btn-sm btn-delete-sess" title="Delete Session">Del</button>
+                    <button class="btn btn-secondary btn-sm btn-view-tsv" data-testid="admin-session-tsv" title="View & Download TSV">TSV</button>
+                    <button class="btn btn-secondary btn-sm btn-assign-proj" data-testid="admin-session-assign" title="Assign to Node">+ Assign</button>
+                    <button class="btn btn-secondary btn-sm btn-open-desk" data-testid="admin-session-open-desk" title="Open Desk View">Desk</button>
+                    <button class="btn btn-secondary btn-sm btn-open-dict" data-testid="admin-session-open-dict" title="Open Dict View">Dict</button>
+                    <button class="btn btn-danger btn-sm btn-delete-sess" data-testid="admin-session-delete" title="Delete Session">Del</button>
                 </div>
             </td>
         `;
@@ -1713,6 +1718,9 @@ function wireDelegatedTrashRestore(listEl) {
 function createTrashItemElement(titleText, metaText, restoreType, restoreId) {
     const item = document.createElement('div');
     item.className = 'trash-item';
+    item.setAttribute('data-testid', 'admin-trash-item');
+    item.setAttribute('data-trash-type', String(restoreType));
+    item.setAttribute('data-trash-id', String(restoreId));
 
     const info = document.createElement('div');
     info.className = 'trash-item-info';
@@ -1734,6 +1742,7 @@ function createTrashItemElement(titleText, metaText, restoreType, restoreId) {
     btn.className = 'btn btn-secondary btn-sm';
     btn.dataset.restoreType = restoreType;
     btn.dataset.restoreId = String(restoreId);
+    btn.setAttribute('data-testid', 'admin-trash-restore');
     btn.textContent = 'Restore';
     actions.appendChild(btn);
 

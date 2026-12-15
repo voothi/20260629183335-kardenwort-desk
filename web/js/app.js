@@ -973,7 +973,7 @@
                 var attrTokOrd = resolveTokenAttr(prev && prev.tokenOrder, tm && tm.token_order, String(wordIdx));
                 var attrCompound = resolveTokenAttr(prev && prev.compoundId, tm && tm.compound_id, '');
                 var compoundAttr = attrCompound ? (' data-compound-id="' + escapeHtml(attrCompound) + '"') : '';
-                html += '<span' + compoundAttr + ' class="' + wordCls + '" data-word="' + escapeHtml(part) + '" data-word-idx="' + escapeHtml(attrWordIdx) + '" data-order="' + wordIdx + '" data-token-order="' + escapeHtml(attrTokOrd) + '" data-lower-clean="' + escapeHtml(lc) + '" data-line-idx="0" data-sentence-idx="' + escapeHtml(attrSentIdx) + '">' + escapeHtml(part) + '</span>';
+                html += '<span' + compoundAttr + ' class="' + wordCls + '" data-word="' + escapeHtml(part) + '" data-word-idx="' + escapeHtml(attrWordIdx) + '" data-order="' + wordIdx + '" data-token-order="' + escapeHtml(attrTokOrd) + '" data-lower-clean="' + escapeHtml(lc) + '" data-line-idx="0" data-sentence-idx="' + escapeHtml(attrSentIdx) + '" data-testid="kw-source-token">' + escapeHtml(part) + '</span>';
                 wordIdx++;
             } else {
                 html += escapeHtml(part);
@@ -1034,6 +1034,7 @@
                         if (!span.getAttribute('data-sentence-idx')) span.setAttribute('data-sentence-idx', String(tcSentIdx));
                         if (!span.getAttribute('data-word')) span.setAttribute('data-word', String((span.textContent || '').trim()));
                         if (!span.getAttribute('data-order')) span.setAttribute('data-order', String(j));
+                        if (!span.getAttribute('data-testid')) span.setAttribute('data-testid', 'kw-translation-token');
                     }
                 }
             } else {
@@ -1047,7 +1048,7 @@
                     if (!part) continue;
                     if (k % 2 === 1) {
                         var lc = part.toLowerCase();
-                        html += '<span class="word hl-mvp" data-word="' + escapeHtml(part) + '" data-order="' + wordCounter + '" data-lower-clean="' + escapeHtml(lc) + '" data-line-idx="' + escapeHtml(tcLineIdx) + '" data-sentence-idx="' + curSent + '">' + escapeHtml(part) + '</span>';
+                        html += '<span class="word hl-mvp" data-word="' + escapeHtml(part) + '" data-order="' + wordCounter + '" data-lower-clean="' + escapeHtml(lc) + '" data-line-idx="' + escapeHtml(tcLineIdx) + '" data-sentence-idx="' + curSent + '" data-testid="kw-translation-token">' + escapeHtml(part) + '</span>';
                         wordCounter++;
                     } else {
                         if (hasMultiSent && (/[.!?]/.test(part) || part.indexOf('\n') !== -1 || part.indexOf('\r') !== -1)) {
@@ -1071,6 +1072,7 @@
                         if (!span.getAttribute('data-sentence-idx')) span.setAttribute('data-sentence-idx', '1');
                         if (!span.getAttribute('data-word')) span.setAttribute('data-word', String((span.textContent || '').trim()));
                         if (!span.getAttribute('data-order')) span.setAttribute('data-order', String(j));
+                        if (!span.getAttribute('data-testid')) span.setAttribute('data-testid', 'kw-translation-token');
                     }
                 }
             } else {
@@ -1084,7 +1086,7 @@
                     if (!part) continue;
                     if (k % 2 === 1) {
                         var lc = part.toLowerCase();
-                        html += '<span class="word hl-mvp" data-word="' + escapeHtml(part) + '" data-order="' + wordCounter + '" data-lower-clean="' + escapeHtml(lc) + '" data-line-idx="0" data-sentence-idx="' + curSent + '">' + escapeHtml(part) + '</span>';
+                        html += '<span class="word hl-mvp" data-word="' + escapeHtml(part) + '" data-order="' + wordCounter + '" data-lower-clean="' + escapeHtml(lc) + '" data-line-idx="0" data-sentence-idx="' + curSent + '" data-testid="kw-translation-token">' + escapeHtml(part) + '</span>';
                         wordCounter++;
                     } else {
                         if (hasMultiSent && (/[.!?]/.test(part) || part.indexOf('\n') !== -1 || part.indexOf('\r') !== -1)) {
@@ -1113,6 +1115,7 @@
                             if (!span.getAttribute('data-sentence-idx')) span.setAttribute('data-sentence-idx', String(divSentIdx));
                             if (!span.getAttribute('data-word')) span.setAttribute('data-word', String((span.textContent || '').trim()));
                             if (!span.getAttribute('data-order')) span.setAttribute('data-order', String(globalWordCounter++));
+                            if (!span.getAttribute('data-testid')) span.setAttribute('data-testid', 'kw-translation-token');
                         }
                     }
                 } else {
@@ -1124,7 +1127,7 @@
                         if (!part) continue;
                         if (k % 2 === 1) {
                             var lc = part.toLowerCase();
-                            html += '<span class="word hl-mvp" data-word="' + escapeHtml(part) + '" data-order="' + globalWordCounter + '" data-lower-clean="' + escapeHtml(lc) + '" data-line-idx="' + i + '" data-sentence-idx="' + escapeHtml(divSentIdx) + '">' + escapeHtml(part) + '</span>';
+                            html += '<span class="word hl-mvp" data-word="' + escapeHtml(part) + '" data-order="' + globalWordCounter + '" data-lower-clean="' + escapeHtml(lc) + '" data-line-idx="' + i + '" data-sentence-idx="' + escapeHtml(divSentIdx) + '" data-testid="kw-translation-token">' + escapeHtml(part) + '</span>';
                             globalWordCounter++;
                         } else {
                             html += escapeHtml(part);
@@ -1162,6 +1165,7 @@
                 }
                 span.setAttribute('data-mvp-idx', String(sourceSpansArray.length));
                 span.setAttribute('data-mvp-type', 'source');
+                if (!span.getAttribute('data-testid')) span.setAttribute('data-testid', 'kw-source-token');
                 var sentIdx = span.getAttribute('data-sentence-idx');
                 if (!sentIdx && chunk && chunk.getAttribute) {
                     sentIdx = chunk.getAttribute('data-sentence-idx');
@@ -1182,6 +1186,7 @@
                 }
                 span.setAttribute('data-mvp-idx', String(transSpansArray.length));
                 span.setAttribute('data-mvp-type', 'trans');
+                if (!span.getAttribute('data-testid')) span.setAttribute('data-testid', 'kw-translation-token');
                 var spanSentIdx = span.getAttribute('data-sentence-idx');
                 if (!spanSentIdx) {
                     if (chunk && chunk.getAttribute && chunk.getAttribute('data-sentence-idx')) {
@@ -1735,11 +1740,22 @@
                     var cols = hydratedPlan.cols;
                     var fragment = document.createDocumentFragment();
 
+                    var cellTestIds = {
+                        'col-inflected': 'kw-cell-inflected',
+                        'col-lemma': 'kw-cell-lemma',
+                        'col-translation': 'kw-cell-translation',
+                        'col-ipa': 'kw-cell-ipa',
+                        'col-morphology': 'kw-cell-morphology',
+                        'col-pos': 'kw-cell-pos',
+                        'col-gender': 'kw-cell-gender'
+                    };
+
                     /** @param {string} cls @param {string} colName @param {string|Node} text @param {boolean} isEditable */
                     function makeCell(cls, colName, text, isEditable) {
                         var td = document.createElement('td');
                         td.className = (isEditable ? 'editable ' : '') + cls;
                         if (colName) td.setAttribute('data-col', String(colName));
+                        if (cellTestIds[cls]) td.setAttribute('data-testid', cellTestIds[cls]);
                         var scrollDiv = document.createElement('div');
                         scrollDiv.className = 'scrollable-cell';
                         var nodeVal = text;
@@ -1764,6 +1780,7 @@
                         if (spec.occVal) tr.setAttribute('data-occ', spec.occVal);
                         tr.setAttribute('data-selected', spec.isInitSel ? '1' : '0');
                         tr.setAttribute('data-filter-hidden', spec.isInitSel ? '0' : '1');
+                        tr.setAttribute('data-testid', 'kw-lemma-row');
                         if (spec.isInitSel) {
                             tr.classList.add('selected', 'kw-row-selected');
                         }
@@ -1774,6 +1791,7 @@
                             var cb = document.createElement('input');
                             cb.type = 'checkbox';
                             cb.className = 'kw-tag-checkbox';
+                            cb.setAttribute('data-testid', 'kw-tag-checkbox');
                             cb.setAttribute('data-row-id', String(idx));
                             cb.setAttribute('data-token-order', spec.tokOrderVal);
                             cb.setAttribute('data-sentence-idx', spec.sentIdxVal);
@@ -8487,6 +8505,7 @@
         acceptRenderedSelection(tableRows, selectedIds);
         for (var i = 0; i < tableRows.length; i++) {
             var r = tableRows[i];
+            if (!r.getAttribute('data-testid')) r.setAttribute('data-testid', 'kw-lemma-row');
             var rIdStr = String(r.getAttribute('data-row-id'));
             var isHl = (r.getAttribute('data-selected') === '1' || r.classList.contains('selected') || r.classList.contains('kw-row-selected'));
             if (!initialHighlights.hasOwnProperty(rIdStr)) {
@@ -9152,10 +9171,11 @@
                     emptyRow = document.createElement('tr');
                     emptyRow.id = 'kw-empty-selection-row';
                     emptyRow.className = 'kw-empty-selection-row kw-empty-visible';
+                    emptyRow.setAttribute('data-testid', 'kw-empty-selection-row');
                     emptyRow.innerHTML = (
                         '<td colspan="100" class="kw-empty-selection-cell">' +
                         '<span>No items selected. Click words in the text above to select them, or ' +
-                        '<button type="button" id="kw-btn-empty-clear-filter" class="kw-empty-clear-filter-btn">show all words</button>.</span>' +
+                        '<button type="button" id="kw-btn-empty-clear-filter" data-testid="kw-btn-empty-clear-filter" class="kw-empty-clear-filter-btn">show all words</button>.</span>' +
                         '</td>'
                     );
                     tbody.appendChild(emptyRow);
@@ -10015,6 +10035,8 @@
             var input = document.createElement('input');
             input.type = 'text';
             input.className = 'edit-input cell-editor';
+            input.setAttribute('data-testid', 'kw-cell-editor');
+            input.setAttribute('aria-label', 'Edit ' + String(colName || 'cell'));
             input.value = originalValue;
 
             cell.innerHTML = '';
@@ -11293,6 +11315,7 @@
                 container = document.createElement('div');
                 container.id = 'kw-toast-container';
                 container.className = 'kw-toast-container';
+                container.setAttribute('data-testid', 'kw-toast-container');
                 container.setAttribute('role', 'region');
                 container.setAttribute('aria-label', 'Action notifications');
                 document.body.appendChild(container);
@@ -11300,6 +11323,8 @@
             if (!container) return;
             var toast = document.createElement('div');
             toast.className = 'kw-toast kw-toast-' + type;
+            toast.setAttribute('data-testid', 'kw-toast');
+            toast.setAttribute('data-toast-type', String(type));
             toast.setAttribute('role', 'button');
             toast.setAttribute('tabindex', '0');
             toast.setAttribute('aria-label', (typeof onClick === 'function' ? 'Activate notification: ' : 'Dismiss notification: ') + msg);
@@ -11856,8 +11881,11 @@
                 indicator = document.createElement('span');
                 indicator.id = 'sse-status-indicator';
                 indicator.className = 'kw-sse-status';
+                indicator.setAttribute('data-testid', 'kw-sse-status');
                 var tabs = document.querySelector('.kw-workspace-tab-bar .kw-tab-track');
                 (header || (tabs && tabs.parentNode) || document.body).appendChild(indicator);
+            } else if (!indicator.getAttribute('data-testid')) {
+                indicator.setAttribute('data-testid', 'kw-sse-status');
             }
             if (status) {
                 indicator.setAttribute('data-sync', status);
@@ -13176,6 +13204,8 @@
                 if (!errEl) {
                     errEl = document.createElement('div');
                     errEl.className = 'kw-lang-modal-error';
+                    errEl.setAttribute('data-testid', 'kw-lang-modal-error');
+                    errEl.setAttribute('role', 'alert');
                     bodyEl.appendChild(errEl);
                 }
                 errEl.textContent = String(message || 'Render failed');
