@@ -5,6 +5,7 @@ and loopback Digital Twins (`tests/fixtures/sidecar_twins.py`) with zero DB mock
 """
 from __future__ import annotations
 
+import configparser
 from contextlib import contextmanager
 import hashlib
 import json
@@ -12,6 +13,7 @@ import logging
 from pathlib import Path
 import re
 import socket
+import sqlite3
 import threading
 import time
 from typing import Any, Iterator
@@ -851,3 +853,132 @@ def test_err_unsupported_provider_and_error_status_matrix_parity(tmp_path: Path,
         assert conf["ok"] is False
         assert conf["error_code"] == "ROW_STALE"
         assert "current" in conf and "current" in conf["data"]
+
+
+# =============================================================================
+# 7. Translation Sidecar Config Fail-Fast & SQLite Provenance Diagnostics
+# =============================================================================
+
+def test_translation_sidecar_config_fails_fast_and_preserves_valid_flags():
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.add_section("services")
+    cfg.set("services", "translation_server_url", "http://127.0.0.1:8082")
+    cfg.add_section("translation")
+    cfg.set("translation", "google_max_concurrency", "2")
+    cfg.set("translation", "google_request_delay", "0.25")
+    cfg.set("translation", "enable_translation_cache", "false")
+    cfg.set("translation", "cache_size", "4096")
+    cfg.set("translation", "auto_provider_failover", "true")
+    cfg.set("translation", "warmup_argos", "false")
+    cfg.set("translation", "argos_concurrency", "3")
+
+    sup = ProcessSupervisor(cfg, {}, enabled=False)
+    try:
+        cmd = sup.services["translation"].launch_cmd
+        assert cmd[cmd.index("--google-concurrency") + 1] == "2"
+        assert cmd[cmd.index("--google-delay") + 1] == "0.25"
+        assert "--no-cache" in cmd
+        assert cmd[cmd.index("--cache-size") + 1] == "4096"
+        assert "--auto-failover" in cmd
+        assert "--no-warmup-argos" in cmd
+        assert "--warmup-argos" not in cmd
+        assert cmd[cmd.index("--argos-concurrency") + 1] == "3"
+    finally:
+        sup.job.close()
+
+    zero_delay_cfg = configparser.ConfigParser(interpolation=None)
+    zero_delay_cfg.add_section("translation")
+    zero_delay_cfg.set("translation", "google_request_delay", "0")
+    sup_zero = ProcessSupervisor(zero_delay_cfg, {}, enabled=False)
+    try:
+        zero_cmd = sup_zero.services["translation"].launch_cmd
+        assert zero_cmd[zero_cmd.index("--google-delay") + 1] == "0"
+    finally:
+        sup_zero.job.close()
+
+    empty_sup = ProcessSupervisor(configparser.ConfigParser(interpolation=None), {}, enabled=False)
+    try:
+        empty_cmd = empty_sup.services["translation"].launch_cmd
+        assert "--auto-failover" in empty_cmd
+        assert "--warmup-argos" in empty_cmd
+        assert empty_cmd[empty_cmd.index("--argos-concurrency") + 1] == "2"
+        for omitted in ("--google-concurrency", "--google-delay", "--cache-size", "--no-cache"):
+            assert omitted not in empty_cmd
+    finally:
+        empty_sup.job.close()
+
+    malformed_cases = (
+        ("google_max_concurrency", "not-an-int"),
+        ("google_max_concurrency", "0"),
+        ("google_request_delay", "fast"),
+        ("google_request_delay", "-0.5"),
+        ("google_request_delay", "nan"),
+        ("enable_translation_cache", "maybe"),
+        ("cache_size", "huge"),
+        ("cache_size", "0"),
+        ("auto_provider_failover", "sometimes"),
+        ("warmup_argos", "later"),
+        ("argos_concurrency", "two"),
+        ("argos_concurrency", "-1"),
+    )
+    for key, bad_val in malformed_cases:
+        bad_cfg = configparser.ConfigParser(interpolation=None)
+        bad_cfg.add_section("translation")
+        bad_cfg.set("translation", key, bad_val)
+        with pytest.raises(ValueError, match=re.escape(key)):
+            ProcessSupervisor(bad_cfg, {}, enabled=False)
+
+    assert controller._build_translation_sidecar_args(None) == []
+
+
+def test_session_provenance_sqlite_errors_log_warnings_instead_of_silent_pass(
+    tmp_path: Path, monkeypatch, caplog
+):
+    with _controller_world(tmp_path) as (_, server, adapter, _):
+        raw_conn = sqlite3.connect(adapter.db.db_path)
+        try:
+            raw_conn.execute("DROP TABLE words;")
+            raw_conn.execute("DROP TABLE sentences;")
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+
+        target_zid = "20261215183001"
+        monkeypatch.setattr(
+            controller,
+            "core_lookup",
+            lambda **kwargs: {
+                "session_zid": target_zid,
+                "tsv_path": None,
+                "comments": [],
+                "headers": list(HEADERS),
+                "data_rows": [
+                    [
+                        "0", "Haus", "Haus", "Haus", "1", "Das Haus ist alt.", "house",
+                        "house", "", "", "n.", "n", "", "", "0",
+                    ]
+                ],
+                "sentence_translation": "house",
+                "fingerprint": "fp-prov-test",
+            },
+        )
+
+        with caplog.at_level(logging.WARNING, logger="kardenwort.desk.controller"):
+            res = server.arbiter.create_session(
+                text="Das Haus ist alt.",
+                language="de",
+                target_lang="ru",
+                zid=target_zid,
+                bypass_lang_check=True,
+            )
+
+        assert res["session_zid"] == target_zid
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(
+            "word" in msg.lower() and target_zid in msg and "no such table: words" in msg
+            for msg in warnings
+        ), warnings
+        assert any(
+            "text" in msg.lower() and target_zid in msg and "no such table: sentences" in msg
+            for msg in warnings
+        ), warnings

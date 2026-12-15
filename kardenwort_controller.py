@@ -1023,6 +1023,91 @@ class SidecarService:
             return entry
 
 
+_CONFIG_BOOL_STATES = {
+    "1": True,
+    "yes": True,
+    "true": True,
+    "on": True,
+    "0": False,
+    "no": False,
+    "false": False,
+    "off": False,
+}
+
+
+def _parse_positive_int_option(
+    config: Any,
+    section: str,
+    option: str,
+    default: Optional[str] = None,
+) -> Optional[str]:
+    raw = config.get(section, option, fallback=default)
+    if raw is None or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    try:
+        value = int(text)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid [{section}].{option}: {raw!r} (expected positive integer)") from exc
+    if value <= 0:
+        raise ValueError(f"Invalid [{section}].{option}: {raw!r} (expected positive integer)")
+    return str(value)
+
+
+def _parse_non_negative_float_option(config: Any, section: str, option: str) -> Optional[str]:
+    raw = config.get(section, option, fallback=None)
+    if raw is None or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    try:
+        value = float(text)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid [{section}].{option}: {raw!r} (expected non-negative float)") from exc
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(f"Invalid [{section}].{option}: {raw!r} (expected non-negative float)")
+    return text
+
+
+def _parse_bool_option(config: Any, section: str, option: str, default: bool) -> bool:
+    raw = config.get(section, option, fallback=None)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    normalized = str(raw).strip().lower()
+    if normalized not in _CONFIG_BOOL_STATES:
+        raise ValueError(f"Invalid [{section}].{option}: {raw!r} (expected boolean)")
+    return _CONFIG_BOOL_STATES[normalized]
+
+
+_TRANSLATION_SIDECAR_VALUE_SPECS = (
+    ("google_max_concurrency", "--google-concurrency", _parse_positive_int_option, (None,)),
+    ("google_request_delay", "--google-delay", _parse_non_negative_float_option, ()),
+    ("cache_size", "--cache-size", _parse_positive_int_option, (None,)),
+    ("argos_concurrency", "--argos-concurrency", _parse_positive_int_option, ("2",)),
+)
+_TRANSLATION_SIDECAR_BOOL_SPECS = (
+    ("enable_translation_cache", True, ("--no-cache", None)),
+    ("auto_provider_failover", True, (None, "--auto-failover")),
+    ("warmup_argos", True, ("--no-warmup-argos", "--warmup-argos")),
+)
+
+
+def _build_translation_sidecar_args(config: Any) -> List[str]:
+    if not config:
+        return []
+    args: List[str] = []
+    for option, flag, parser, extra in _TRANSLATION_SIDECAR_VALUE_SPECS:
+        value = parser(config, SEC_TRANSLATION, option, *extra)
+        if value is not None:
+            args.extend((flag, value))
+    for option, default, flag_pair in _TRANSLATION_SIDECAR_BOOL_SPECS:
+        flag = flag_pair[_parse_bool_option(config, SEC_TRANSLATION, option, default)]
+        if flag:
+            args.append(flag)
+    return args
+
+
 class _SupervisorState(Enum):
     IDLE = "idle"
     STARTING = "starting"
@@ -1121,66 +1206,7 @@ class ProcessSupervisor:
                 trans_script = trans_fork
 
         trans_cmd = [str(trans_python), str(trans_script), "--port", str(trans_port)]
-        if self.config:
-            try:
-                g_conc = self.config.get(SEC_TRANSLATION, 'google_max_concurrency', fallback=None)
-                if g_conc is not None and str(g_conc).strip():
-                    trans_cmd.extend(["--google-concurrency", str(g_conc).strip()])
-            except Exception:
-                pass
-
-            try:
-                g_delay = self.config.get(SEC_TRANSLATION, 'google_request_delay', fallback=None)
-                if g_delay is not None and str(g_delay).strip():
-                    trans_cmd.extend(["--google-delay", str(g_delay).strip()])
-            except Exception:
-                pass
-
-            try:
-                if hasattr(self.config, 'getboolean'):
-                    enable_cache = self.config.getboolean(SEC_TRANSLATION, 'enable_translation_cache', fallback=True)
-                else:
-                    enable_cache = True
-                if not enable_cache:
-                    trans_cmd.append("--no-cache")
-            except Exception:
-                pass
-
-            try:
-                cache_sz = self.config.get(SEC_TRANSLATION, 'cache_size', fallback=None)
-                if cache_sz is not None and str(cache_sz).strip():
-                    trans_cmd.extend(["--cache-size", str(cache_sz).strip()])
-            except Exception:
-                pass
-
-            try:
-                if hasattr(self.config, 'getboolean'):
-                    auto_fail = self.config.getboolean(SEC_TRANSLATION, 'auto_provider_failover', fallback=True)
-                else:
-                    auto_fail = True
-                if auto_fail:
-                    trans_cmd.append("--auto-failover")
-            except Exception:
-                pass
-
-            try:
-                if hasattr(self.config, 'getboolean'):
-                    warmup_argos = self.config.getboolean(SEC_TRANSLATION, 'warmup_argos', fallback=True)
-                else:
-                    warmup_argos = True
-                if warmup_argos:
-                    trans_cmd.append("--warmup-argos")
-                else:
-                    trans_cmd.append("--no-warmup-argos")
-            except Exception:
-                pass
-
-            try:
-                argos_conc = self.config.get(SEC_TRANSLATION, 'argos_concurrency', fallback='2')
-                if argos_conc is not None and str(argos_conc).strip():
-                    trans_cmd.extend(["--argos-concurrency", str(argos_conc).strip()])
-            except Exception:
-                pass
+        trans_cmd.extend(_build_translation_sidecar_args(self.config))
 
         self.services["translation"] = SidecarService(
             name="translation",
@@ -3659,8 +3685,12 @@ class SessionArbiter:
                             stored_provs[t_ord] = w_prov
                             if t_ord.isdigit():
                                 stored_provs[int(t_ord)] = w_prov
-            except Exception:
-                pass
+            except sqlite3.Error as exc:
+                logger.warning(
+                    "Failed loading stored word provenances from SQLite for session %s: %s",
+                    session_zid,
+                    exc,
+                )
 
         if stored_provs:
             init_row_provenances.update(stored_provs)
@@ -3671,8 +3701,12 @@ class SessionArbiter:
                 db_sents = storage_adapter.db.get_sentences_by_session(session_zid)
                 if db_sents:
                     init_text_prov = next((s.get("text_provenance") for s in db_sents if s.get("text_provenance")), None)
-            except Exception:
-                pass
+            except sqlite3.Error as exc:
+                logger.warning(
+                    "Failed loading stored text provenance from SQLite for session %s: %s",
+                    session_zid,
+                    exc,
+                )
         text_chain, text_strat = resolve_provider_chain(self.config, task_type='text') if self.config else (['google'], 'chain')
         main_text_provider = text_chain[0] if text_chain else 'google'
         lemma_chain, lemma_strat = resolve_provider_chain(self.config, task_type='lemma') if self.config else (['google'], 'chain')
