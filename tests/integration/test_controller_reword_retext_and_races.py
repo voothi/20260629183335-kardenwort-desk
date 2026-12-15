@@ -582,15 +582,16 @@ def test_multi_lemma_tsv_three_tuple_disambiguation_preserves_shared_coordinates
             "settings": {
                 "default_language": "de",
                 "default_target_language": "ru",
-                "storage_backend": "tsv",
                 "results_dir": str(results_dir),
             },
+            "storage": {"backend": "tsv"},
             "server": {"api_key": TOKEN},
         }
     )
     resolved_paths = {
         "base_dir": str(tmp_path),
         "results_dir": str(results_dir),
+        "storage_backend": "tsv",
         "anki_mapping_file": str(ROOT_DIR / "anki-mapping.ini"),
         "kardenwort_workspace": str(tmp_path),
     }

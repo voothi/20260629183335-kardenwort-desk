@@ -128,6 +128,7 @@ GOVERNED_SHELL_SLICES: dict[str, frozenset[str]] = {
         "_dispatch_intellifiller_request",
         "_parse_lemma_batch_size",
         "_load_optional_anki_mapping",
+        "_parse_hover_highlight_config",
     }),
     "kardenwort_controller.py": frozenset({
         "_state_request",
@@ -804,17 +805,17 @@ def test_config_template_and_runtime_default_parity(repo_root: Path, tmp_path: P
         fix="Restore canonical defaults in config.ini.template.",
     )
     _assert_loaded_template_owner_defaults(repo_root, tmp_path)
-    # Pre-Step-6 runtime fallback ratchet (Step 6/7 Task 3.3 tightens each set to the single Owner 11A value).
+    # Owner Item 11A strict runtime fallback parity (empty config matches config.ini.template defaults).
     min_cfg, min_paths, min_gd, _ = desk.load_config(_write_minimal_empty_defaults_config(tmp_path))
     fallback_checks = {
-        "default_language": (min_cfg.get("settings", "default_language", fallback="de"), {"en", "de"}),
-        "run_lemma_enrichment": (min_cfg.get("triggers", "run_lemma_enrichment", fallback=""), {"manual", "auto"}),
-        "storage.backend": (min_paths.get("storage_backend"), {"sqlite", "tsv"}),
-        "server.enabled": (min_gd.get("server_enabled"), {True, False}),
+        "default_language": (min_cfg.get("settings", "default_language", fallback=""), {"en"}),
+        "run_lemma_enrichment": (min_cfg.get("triggers", "run_lemma_enrichment", fallback=""), {"manual"}),
+        "storage.backend": (min_paths.get("storage_backend"), {"sqlite"}),
+        "server.enabled": (min_gd.get("server_enabled"), {True}),
     }
     unexpected = {k: val for k, (val, allowed) in fallback_checks.items() if val not in allowed}
     assert not unexpected, format_violation(
-        rule="Empty-config runtime fallback defaults MUST NOT drift outside the Owner Item 11A ratchet.",
+        rule="Empty-config runtime fallback defaults MUST match Owner Item 11A (en, manual, sqlite, True).",
         because=f"Unexpected empty-config runtime fallback values: {unexpected}.",
         fix="Align empty-config runtime fallbacks to Owner Item 11A (en, manual, sqlite, True).",
     )
@@ -1020,6 +1021,30 @@ def test_silent_except_scanner_catches_forbidden_handlers() -> None:
         rule="Hashimoto silent-except scanner MUST flag broad pass/continue handlers and allow narrowed logged ones.",
         because=f"Expected exactly 3 flagged handlers in synthetic probe, got lines={flagged}.",
         fix="Verify _is_broad_silent_except_handler catches Exception/BaseException/bare pass/continue only.",
+    )
+
+
+def test_frontend_skeleton_and_workspace_tabs_hashimoto_guards(repo_root: Path) -> None:
+    app_js = (repo_root / "web" / "js" / "app.js").read_text(encoding="utf-8")
+    assert r"/\.\.\.$/" not in app_js, format_violation(
+        rule="web/js/app.js MUST NOT detect skeleton placeholders using trailing-ellipsis regex `/\\.\\.\\.$/`.",
+        because="Found `/\\.\\.\\.$/` heuristic in web/js/app.js, risking deletion of real ellipsis translations.",
+        fix="Use explicit `data-skeleton-placeholder=\"true\"` markers and bounded legacy label allowlist.",
+    )
+    tabs_js = (repo_root / "web" / "js" / "components" / "WorkspaceTabs.js").read_text(encoding="utf-8")
+    match = re.search(r"function\s+formatProviderSkeletonLabel\s*\([^)]*\)\s*\{[^}]*\}", tabs_js, re.S)
+    assert match is not None, format_violation(
+        rule="WorkspaceTabs.js MUST define formatProviderSkeletonLabel delegating fail-fast to window.",
+        because="Could not locate function formatProviderSkeletonLabel in web/js/components/WorkspaceTabs.js.",
+        fix="Restore canonical fail-fast formatProviderSkeletonLabel delegator in WorkspaceTabs.js.",
+    )
+    body = match.group(0)
+    forbidden_keys = [k for k in ("'argos':", "'google':", "'deepl':", "'intellifiller':") if k in body]
+    has_throw = "throw new Error('Required canonical formatProviderSkeletonLabel helper is unavailable')" in body
+    assert has_throw and not forbidden_keys, format_violation(
+        rule="WorkspaceTabs.formatProviderSkeletonLabel MUST delegate fail-fast with zero inline fallback map.",
+        because=f"has_throw={has_throw}, forbidden_inline_map_keys={forbidden_keys}.",
+        fix="Delete inline provider label map and throw Error when window.formatProviderSkeletonLabel is absent.",
     )
 
 

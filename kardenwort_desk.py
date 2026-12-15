@@ -1779,6 +1779,32 @@ class SentencesModeConfig:
         )
 
 
+def _parse_hover_highlight_config(config: Any) -> "HoverHighlightConfig":
+    if isinstance(config, HoverHighlightConfig):
+        return config
+    if not isinstance(config, configparser.RawConfigParser):
+        return HoverHighlightConfig()
+    enabled = config.getboolean(SEC_RENDERING, "hover_highlight", fallback=True)
+    bookmarks = config.getint(SEC_RENDERING, "hover_highlight_bookmarks", fallback=3)
+    rainbow = config.getboolean(SEC_RENDERING, "hover_highlight_rainbow", fallback=True)
+    return HoverHighlightConfig(enabled=enabled, bookmarks=bookmarks, rainbow=rainbow)
+
+
+@dataclass(frozen=True)
+class HoverHighlightConfig:
+    enabled: bool = True
+    bookmarks: int = 3
+    rainbow: bool = True
+
+    def __post_init__(self) -> None:
+        if isinstance(self.bookmarks, bool) or not isinstance(self.bookmarks, int) or self.bookmarks < 1:
+            raise ValueError(f"hover_highlight_bookmarks must be >= 1, got {self.bookmarks}")
+
+    @classmethod
+    def from_config(cls, config: Any) -> "HoverHighlightConfig":
+        return _parse_hover_highlight_config(config)
+
+
 class OperationalMode(Enum):
     MONOLITHIC_LIVE = auto()
     MULTI_SENTENCE_LOCAL_DEDUP = auto()
@@ -2149,7 +2175,7 @@ def _migrate_config(config):
 
     if run_lemma_base is None or run_lemma_enrich is None or run_text is None:
         mapped_base = 'auto'
-        mapped_enrich = 'auto'
+        mapped_enrich = 'manual'
         if legacy_lazy is not None:
             _warn_deprecated('lazy_processing', "lazy_processing is deprecated; map it to triggers.run_lemma_base_translation and triggers.run_lemma_enrichment.")
             lazy_val = legacy_lazy.lower()
@@ -2192,6 +2218,9 @@ def _migrate_config(config):
 
     if not config.has_section(SEC_SETTINGS):
         config.add_section(SEC_SETTINGS)
+    raw_default_lang = config.get(SEC_SETTINGS, 'default_language', fallback=None)
+    if raw_default_lang is None or not str(raw_default_lang).strip():
+        config.set(SEC_SETTINGS, 'default_language', 'en')
     raw_gap = config.get(SEC_SETTINGS, 'split_gap_limit', fallback=None)
     val_gap = 60
     if raw_gap is not None:
@@ -2234,12 +2263,12 @@ def resolve_wordfill_config(config, resolved_paths=None, target_language=None):
     if isinstance(resolved_paths, dict) and 'base_dir' in resolved_paths and resolved_paths['base_dir']:
         base_dir = Path(resolved_paths['base_dir'])
 
-    storage_backend = 'tsv'
+    storage_backend = 'sqlite'
     if isinstance(resolved_paths, dict) and 'storage_backend' in resolved_paths and resolved_paths['storage_backend']:
         storage_backend = str(resolved_paths['storage_backend']).strip().lower()
     elif config is not None and SEC_STORAGE in config:
         st = config[SEC_STORAGE]
-        storage_backend = str(st.get('backend', 'tsv') if hasattr(st, 'get') else st.get('backend', 'tsv')).strip().lower()
+        storage_backend = str(st.get('backend', 'sqlite') if hasattr(st, 'get') else st.get('backend', 'sqlite')).strip().lower()
 
     resolved_target_lang = str(target_language).strip() if target_language else None
     if not resolved_target_lang and config is not None:
@@ -2431,12 +2460,12 @@ def load_config(config_path=None):
 
     if SEC_SERVER in config:
         srv = config[SEC_SERVER]
-        goldendict['server_enabled'] = srv.getboolean('enabled', fallback=False)
+        goldendict['server_enabled'] = srv.getboolean('enabled', fallback=True)
         goldendict['server_host'] = srv.get('host', '127.0.0.1').strip()
         goldendict['server_port'] = srv.getint('port', fallback=18335)
         goldendict['server_api_key'] = srv.get('api_key', '').strip()
     else:
-        goldendict['server_enabled'] = False
+        goldendict['server_enabled'] = True
         goldendict['server_host'] = '127.0.0.1'
         goldendict['server_port'] = 18335
         goldendict['server_api_key'] = ''
@@ -2452,18 +2481,16 @@ def load_config(config_path=None):
     # 4. Storage configuration
     if SEC_STORAGE in config:
         st = config[SEC_STORAGE]
-        backend = st.get('backend', 'tsv').strip().lower()
+        backend = st.get('backend', 'sqlite').strip().lower()
         db_p = st.get('sqlite_db_path', st.get('sqlite_path', 'data/kardenwort.db')).strip()
         if not Path(db_p).is_absolute():
             resolved_paths['sqlite_db_path'] = (base_dir / db_p).resolve()
         else:
             resolved_paths['sqlite_db_path'] = Path(db_p).resolve()
         resolved_paths['storage_backend'] = backend
-        resolved_paths['storage_fallback_to_tsv'] = st.getboolean('fallback_to_tsv', fallback=True)
     else:
-        resolved_paths['storage_backend'] = 'tsv'
+        resolved_paths['storage_backend'] = 'sqlite'
         resolved_paths['sqlite_db_path'] = (base_dir / 'data' / 'kardenwort.db').resolve()
-        resolved_paths['storage_fallback_to_tsv'] = True
 
     wordfill = resolve_wordfill_config(config, resolved_paths)
 
@@ -2530,7 +2557,7 @@ def resolve_ui_config(config: Optional[configparser.ConfigParser] = None) -> Dic
 
     ui_cfg['split_gap_limit'] = _resolve_split_gap_limit(config)
 
-    backend_name = config.get(SEC_STORAGE, 'backend', fallback='tsv').strip().lower()
+    backend_name = config.get(SEC_STORAGE, 'backend', fallback='sqlite').strip().lower()
     ui_cfg['storage_backend'] = backend_name
     ui_cfg['client_view_enabled'] = backend_name == 'sqlite'
 
@@ -5535,7 +5562,7 @@ class SqliteStorageAdapter(StorageAdapter):
                         t_ord_int = int(t_ord) if (t_ord is not None and str(t_ord).strip().isdigit()) else None
                         s_idx_int = int(s_idx) if (s_idx is not None and str(s_idx).strip().isdigit()) else 1
                         is_sel = 1 if (word.get("selected", 0) or (include_overview_selections and t_ord_int is not None and (s_idx_int, t_ord_int) in overview_selected_coords)) else 0
-                        row_cells.append(str(is_sel))
+                        row_cells.append("1" if is_sel else "")
                     elif h_lower in ("leitnerbox", "leitner_box"):
                         row_cells.append(str(word.get("leitner_box", 1)))
                     elif h_lower in ("leitnerdue", "leitner_due"):
@@ -7454,9 +7481,9 @@ def synthesize_project_materials(
                 break
 
     lang = language or inferred_lang or (
-        config.get(SEC_SETTINGS, "default_language", fallback="de")
+        config.get(SEC_SETTINGS, "default_language", fallback="en")
         if config and hasattr(config, "get")
-        else "de"
+        else "en"
     )
 
     all_data_rows: List[List[str]] = []
@@ -7722,19 +7749,14 @@ def synthesize_project_materials(
 
 class StorageRouter:
     """
-    Unified storage router coordinating SQLite and legacy TSV backends,
-    supporting automatic fallback and seamless restore operations.
+    Unified storage router coordinating SQLite and TSV backends
+    with explicit backend selection and fail-fast operations.
     """
     def __init__(self, config=None, resolved_paths=None, storage_override=None):
         self.config = config
         self.resolved_paths = resolved_paths or {}
         self.storage_override = storage_override
         self.adapter = get_storage_adapter(config, resolved_paths, storage_override)
-        self.fallback_to_tsv = True
-        if resolved_paths and "storage_fallback_to_tsv" in resolved_paths:
-            self.fallback_to_tsv = resolved_paths["storage_fallback_to_tsv"]
-        elif config and hasattr(config, "getboolean"):
-            self.fallback_to_tsv = config.getboolean(SEC_STORAGE, "fallback_to_tsv", fallback=True)
 
     def save_session(self, *args, **kwargs):
         return self.adapter.save_session(*args, **kwargs)
@@ -7803,10 +7825,10 @@ _DEFAULT_TSV_ADAPTER = TsvStorageAdapter()
 
 def storage_backend_setting(config, resolved_paths):
     if resolved_paths and "storage_backend" in resolved_paths:
-        return str(resolved_paths["storage_backend"] or "tsv").strip().lower()
+        return str(resolved_paths["storage_backend"] or "sqlite").strip().lower()
     if config and hasattr(config, "get"):
-        return config.get(SEC_STORAGE, "backend", fallback="tsv").strip().lower()
-    return "tsv"
+        return config.get(SEC_STORAGE, "backend", fallback="sqlite").strip().lower()
+    return "sqlite"
 
 
 def get_storage_adapter(config=None, resolved_paths=None, storage_override=None, read_only=False) -> StorageAdapter:
@@ -7815,7 +7837,7 @@ def get_storage_adapter(config=None, resolved_paths=None, storage_override=None,
     based on CLI override, config.ini [storage] section, or defaults.
     """
     backend = storage_override or storage_backend_setting(config, resolved_paths)
-    backend = (backend or "tsv").strip().lower()
+    backend = (backend or "sqlite").strip().lower()
     if read_only and backend not in ('sqlite', 'tsv'):
         raise StructuredError(ErrorCode.CONFIGURATION_ERROR, 'Unsupported selection storage backend')
     if backend == "sqlite":
@@ -10447,7 +10469,7 @@ def _language_from_tsv_path(tsv_path: Any) -> Optional[str]:
 
 def _language_from_config(config: Any) -> Optional[str]:
     if config and hasattr(config, "get"):
-        cfg_lang = config.get(SEC_SETTINGS, "default_language", fallback="de")
+        cfg_lang = config.get(SEC_SETTINGS, "default_language", fallback="en")
         if cfg_lang and str(cfg_lang).strip():
             return str(cfg_lang).strip()
     return None
@@ -10465,7 +10487,7 @@ def _resolve_headless_language(
         or _language_from_comments(comments)
         or _language_from_tsv_path(tsv_path)
         or _language_from_config(config)
-        or "de"
+        or "en"
     )
 
 
@@ -12949,7 +12971,18 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
     progressive_timeout_seconds = config.getint(SEC_PIPELINE, 'progressive_timeout_seconds', fallback=15)
     children_tsv_paths = []
     ahk_args = []
-    storage_adapter = get_storage_adapter(config, resolved_paths, read_only=read_only)
+    _has_explicit_storage = bool(
+        (isinstance(resolved_paths, dict) and any(resolved_paths.get(k) for k in ("storage_backend", "sqlite_db_path", "db_path")))
+        or (config is not None and hasattr(config, "has_section") and config.has_section(SEC_STORAGE))
+    )
+    _render_storage_override = (
+        "tsv"
+        if (not _has_explicit_storage and tsv_path is not None and Path(tsv_path).is_file())
+        else None
+    )
+    storage_adapter = get_storage_adapter(
+        config, resolved_paths, storage_override=_render_storage_override, read_only=read_only
+    )
     is_sqlite = (getattr(storage_adapter, 'backend_name', '') == 'sqlite')
 
     if tsv_path and not is_sqlite:
@@ -13182,7 +13215,7 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
         if apply_translated_padding:
             padded_translated_sentences = pad_translated_sentences(translated_sentences, sbc.translated_words_before, sbc.translated_words_after, max_words=sbc.translated_max_words)
 
-        storage_adapter = get_storage_adapter(config, resolved_paths)
+        storage_adapter = get_storage_adapter(config, resolved_paths, storage_override=_render_storage_override)
         comments, headers, data_rows = storage_adapter.load_tsv_rows(master_tsv_path)
         mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
         role_fields = get_role_fields(mapping, headers)
@@ -13257,7 +13290,7 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
 
         # STRICT CONTRACT WARNING: DO NOT append `# Children` tags or any other arbitrary metadata to `comments` here!
         # The TSV format must remain clean. Child relationships are strictly resolved via filenames.
-        storage_adapter = get_storage_adapter(config, resolved_paths)
+        storage_adapter = get_storage_adapter(config, resolved_paths, storage_override=_render_storage_override)
         is_sqlite = (getattr(storage_adapter, 'backend_name', '') == 'sqlite')
 
         if is_sqlite:
@@ -13471,7 +13504,7 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
                         logger.debug(f"Failed removing stub artifact '{stub_file}': {exc}")
             _remove_compatibility_updates(master_tsv_path, config)
             try:
-                storage_adapter = get_storage_adapter(config, resolved_paths)
+                storage_adapter = get_storage_adapter(config, resolved_paths, storage_override=_render_storage_override)
                 if storage_adapter.backend_name == 'sqlite':
                     storage_adapter.delete_session(zid)
             except Exception as e:
@@ -13829,15 +13862,18 @@ html, body {{
         except OSError as exc:
             logger.debug(f"Could not inspect progressive updates directory '{updates_dir}': {exc}")
     auto_inject_updates = config.getboolean(SEC_RENDERING, 'auto_inject_updates', fallback=True)
-    hover_highlight_enabled = config.getboolean(SEC_RENDERING, 'hover_highlight', fallback=True)
-    hover_highlight_bookmarks = config.getint(SEC_RENDERING, 'hover_highlight_bookmarks', fallback=3)
-    hover_highlight_rainbow = config.getboolean(SEC_RENDERING, 'hover_highlight_rainbow', fallback=True)
+    hover_cfg = HoverHighlightConfig.from_config(config)
+    hover_highlight_enabled = hover_cfg.enabled
+    hover_highlight_bookmarks = hover_cfg.bookmarks
+    hover_highlight_rainbow = hover_cfg.rainbow
     run_base = config.get(SEC_TRIGGERS, 'run_lemma_base_translation', fallback='auto')
-    run_enrich = config.get(SEC_TRIGGERS, 'run_lemma_enrichment', fallback='auto')
+    run_enrich = config.get(SEC_TRIGGERS, 'run_lemma_enrichment', fallback='manual')
     base_provider = lemma_base_provider
     enrich_provider = config.get(SEC_PIPELINE, 'lemma_reprocess_provider', fallback='intellifiller')
 
-    storage_adapter = get_storage_adapter(config, resolved_paths, read_only=read_only)
+    storage_adapter = get_storage_adapter(
+        config, resolved_paths, storage_override=_render_storage_override, read_only=read_only
+    )
     is_sqlite = (getattr(storage_adapter, 'backend_name', '') == 'sqlite')
 
     source_text_path = None if is_sqlite else working_tsv_path.with_suffix('.txt')
@@ -16081,7 +16117,7 @@ def _validated_lookup_sentence_match(
     matched_dest = str(matches[0].get("sentence_destination") or "").strip()
     if not matched_dest or is_stored_translation_failure(matched_dest):
         return None, None
-    prov = _coalesce_lookup_text(matches[0].get("text_provenance"), default="cached:sqlite")
+    prov = _coalesce_lookup_text(matches[0].get("text_provenance")) or None
     return {0: matched_dest, "FULL_TEXT": matched_dest}, prov
 
 
@@ -16869,7 +16905,7 @@ _SAFE_DATA_IMAGE_RE = re.compile(
 
 def _make_skeleton_span(label, *, tag="span", extra_cls=" kw-skeleton-cell"):
     safe_label = html.escape(str(label or ""), quote=True)
-    return f'<{tag} class="skeleton-loader{extra_cls}" data-pending="true" data-testid="kw-skeleton-cell" title="{safe_label}">{safe_label}</{tag}>'
+    return f'<{tag} class="skeleton-loader{extra_cls}" data-pending="true" data-skeleton-placeholder="true" data-testid="kw-skeleton-cell" title="{safe_label}">{safe_label}</{tag}>'
 
 
 def _sanitize_favicon_href(href) -> str:
@@ -17796,7 +17832,7 @@ def find_wordfill_match(word, language, wordfill_cfg, exclude_path=None):
     target_fallback = wordfill_cfg.get('target_fallback', True)
 
     target_quality_tier = {'any': 0, 'partial': 1, 'full': 2}.get(target_quality, 0)
-    backend = str(wordfill_cfg.get('storage_backend') or wordfill_cfg.get('backend') or 'tsv').strip().lower()
+    backend = str(wordfill_cfg.get('storage_backend') or wordfill_cfg.get('backend') or 'sqlite').strip().lower()
 
     word_lower = word.strip().lower()
     if not word_lower:
@@ -18358,11 +18394,11 @@ def core_export(
     if zid is None:
         zid = generate_unique_zid()
 
-    storage_backend = "tsv"
+    storage_backend = "sqlite"
     if resolved_paths and "storage_backend" in resolved_paths:
         storage_backend = resolved_paths["storage_backend"]
     elif config and hasattr(config, "get"):
-        storage_backend = config.get(SEC_STORAGE, "backend", fallback="tsv")
+        storage_backend = config.get(SEC_STORAGE, "backend", fallback="sqlite")
 
     if storage_backend == "sqlite":
         p = None
@@ -18748,11 +18784,11 @@ def execute_selected_pipeline(args, force_send_to_anki: bool):
         logger.warning("No files provided for selected pipeline.")
         return
 
-    storage_backend = "tsv"
+    storage_backend = "sqlite"
     if resolved_paths and "storage_backend" in resolved_paths:
         storage_backend = resolved_paths["storage_backend"]
     elif config and hasattr(config, "get"):
-        storage_backend = config.get(SEC_STORAGE, "backend", fallback="tsv")
+        storage_backend = config.get(SEC_STORAGE, "backend", fallback="sqlite")
 
     if storage_backend == "sqlite":
         adapter = get_storage_adapter(config, resolved_paths)
@@ -18974,7 +19010,7 @@ def cmd_reprocess(args):
                 save_tsv_rows_safely(tsv_path, comments, headers, data_rows)
 
         role_fields = get_role_fields(mapping, headers)
-        run_enrich = config.get(SEC_TRIGGERS, 'run_lemma_enrichment', fallback='auto')
+        run_enrich = config.get(SEC_TRIGGERS, 'run_lemma_enrichment', fallback='manual')
         if run_enrich == 'auto':
             safe_write_update_js(tsv_path, data_rows, headers, role_fields, zid=zid, trace_id=trace_id, config=config, resolved_paths=resolved_paths, storage_adapter=storage_adapter)
     except Exception as e:
@@ -19072,7 +19108,7 @@ def _reprocess_worker_stage_fast_path(tsv_path, config, resolved_paths, data_row
                                     row[col_word_dest] = lemma_translations[lemma_val]
                     storage_adapter.save_tsv_rows_safely(tsv_path, comments, headers, data_rows)
 
-            run_enrich = config.get(SEC_TRIGGERS, 'run_lemma_enrichment', fallback='auto')
+            run_enrich = config.get(SEC_TRIGGERS, 'run_lemma_enrichment', fallback='manual')
             if run_enrich == 'auto':
                 sorted_rows = sort_session_data_rows(data_rows, headers, language, config, resolved_paths, role_fields=role_fields)
                 safe_write_update_js(tsv_path, sorted_rows, headers, role_fields, zid=zid, trace_id=trace_id, config=config, resolved_paths=resolved_paths, storage_adapter=storage_adapter)
@@ -19116,7 +19152,7 @@ def _reprocess_worker_stage_intellifiller(tsv_path, args, config, resolved_paths
             with file_lock(tsv_path):
                 comments, headers, data_rows = load_tsv_rows(tsv_path)
             sorted_rows = sort_session_data_rows(data_rows, headers, lang, config, resolved_paths, role_fields=role_fields)
-            run_enrich = config.get(SEC_TRIGGERS, 'run_lemma_enrichment', fallback='auto')
+            run_enrich = config.get(SEC_TRIGGERS, 'run_lemma_enrichment', fallback='manual')
             if run_enrich == 'auto':
                 safe_write_update_js(tsv_path, sorted_rows, headers, role_fields, zid=zid, trace_id=batch_trace_id, config=config, resolved_paths=resolved_paths, storage_adapter=storage_adapter)
             data_rows = sorted_rows
@@ -21287,7 +21323,7 @@ def cmd_progressive_worker(args):
 
             run_base = config.get(SEC_TRIGGERS, 'run_lemma_base_translation', fallback='auto')
             run_text = config.get(SEC_TRIGGERS, 'run_text_translation', fallback='auto')
-            run_enrich = config.get(SEC_TRIGGERS, 'run_lemma_enrichment', fallback='auto')
+            run_enrich = config.get(SEC_TRIGGERS, 'run_lemma_enrichment', fallback='manual')
             enrich_provider = config.get(SEC_PIPELINE, 'lemma_reprocess_provider', fallback='intellifiller')
 
             # 1. Base Translation Stage (runs for pending sentences even when data_rows is empty)
@@ -22144,6 +22180,8 @@ def core_edit_save(
             if data_rows[target_row_idx] is not None:
                 if _is_gender_edit_column(col_name, mapping):
                     val = _grammar_normalize_gender_code(val) or ""
+                elif is_selected_column(col_name, selected_column=selected_col_name):
+                    val = "1" if selection_is_selected(val) else ""
                 while len(data_rows[target_row_idx]) <= col_idx:
                     data_rows[target_row_idx].append("")
                 data_rows[target_row_idx][col_idx] = val
@@ -23603,9 +23641,9 @@ def parse_tsv_to_bundle(
 
     if not detected_lang:
         detected_lang = (
-            config.get(SEC_SETTINGS, "default_language", fallback="de")
+            config.get(SEC_SETTINGS, "default_language", fallback="en")
             if config and hasattr(config, "get")
-            else "de"
+            else "en"
         )
 
     sent_map, word_list = _extract_tsv_rows_bundle_parts(

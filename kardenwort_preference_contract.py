@@ -37,7 +37,7 @@ PREFERENCES = {
     'auto_inject_updates': ('rendering', True, 'bool'),
     'theme': ('ui', 'dark', 'theme'),
     'default_zoom': ('rendering', 100, 'zoom'),
-    'default_language': ('settings', 'de', 'language'),
+    'default_language': ('settings', 'en', 'language'),
 }
 
 

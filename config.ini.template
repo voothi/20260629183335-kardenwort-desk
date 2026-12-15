@@ -107,6 +107,15 @@ highlight_same_lemma = false
 ; Whether to filter table to show only selected rows by default
 filter_selected_only = false
 
+; Enable hover highlight bookmarks in the source text and lemma table
+hover_highlight = true
+
+; Number of simultaneous hover highlight bookmark slots (integer >= 1)
+hover_highlight_bookmarks = 3
+
+; Cycle distinct rainbow colors across active hover highlight bookmarks
+hover_highlight_rainbow = true
+
 [ui]
 ; Auto-save session deltas immediately after every inline cell edit
 auto_save_on_edit = false
@@ -574,13 +583,11 @@ rmb_chain_mode = separate
 
 [sentences_mode]
 ; Enable the sentences analysis mode. When enabled, a paragraph of multiple
-; sentences is translated entirely (to preserve context) and then split into
-; individual sentence windows.
-; NOTE: Because the backend must finalize the complete translation before slicing
-; it into child windows, this mode is fundamentally incompatible with progressive
-; streaming. When enabled = true, both `display_mode = progressive` and 
-; `progressive_text_translation = true` will be automatically overridden to
-; monolithic/false internally.
+; sentences is decomposed into sentence cards inside a single workspace container
+; (delivery_mode = container) or individual child windows (delivery_mode = multi_window).
+; NOTE: Container mode supports progressive streaming (`display_mode = progressive`)
+; via SQLite + SSE. Only legacy `delivery_mode = multi_window` finalizes holistic
+; translation before slicing into child windows.
 enabled = true
 
 ; If true, allows standard multi-mode to spawn child windows for each decomposed sentence,
@@ -725,7 +732,7 @@ intellifiller_server_url = http://127.0.0.1:8083
 [storage]
 ; [CANONICAL] backend = sqlite is the canonical storage backend.
 ; Supported alternative: backend = tsv (flat-file storage adapter).
-; Storage backend for persistence and caching: sqlite (relational DB, template default) or tsv (flat-file, runtime fallback if omitted)
+; Storage backend for persistence and caching: sqlite (relational DB, default) or tsv (flat-file)
 backend = sqlite
 
 ; Path to the SQLite database file (relative to workspace or absolute)
@@ -733,9 +740,6 @@ sqlite_db_path = data/kardenwort.db
 
 ; SQLite session lookup cache TTL in seconds (falls back to [settings].lookup_ttl_seconds if omitted; 0 disables TTL cache)
 cache_ttl_seconds = 86400
-
-; Compatibility configuration key retained for legacy callers; SQLite storage operations fail fast rather than silently falling back to TSV
-fallback_to_tsv = true
 
 ; [intellifiller]
 ; ; Model identifier for headless vocabulary enrichment (e.g. qwen2.5:3b, llama3.2:3b, gpt-4o-mini)

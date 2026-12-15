@@ -115,3 +115,35 @@ def test_e2e_03_separable_verb_purple_anchor_and_compound_subtoken_isolation(
         assert abs(after["y"] - before["y"]) < 0.5
     hand_btn.click()
     assert e2e_page.evaluate("() => document.body.classList.contains('text-selection-mode-active')") is False
+
+
+def test_e2e_03_pre_20261002_overview_uses_unified_primary_and_muted_peer_highlights(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Task 3.3 (Owner Item 2A): pre-20261002 Master Overview uses unified primary + muted-peer highlighting."""
+    zid = e2e_world.seed_two_sentence_session("20260930101427", repeated_lemma=True)
+    e2e_world.open_desk(e2e_page, zid)
+
+    overview_tab = e2e_page.get_by_test_id("kw-tab-chip-1")
+    overview_tab.click()
+    expect(overview_tab).to_have_attribute("aria-selected", "true")
+
+    assert e2e_page.evaluate("() => window.isLegacyOverviewContext()") is False
+
+    haus_tokens = e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="haus"]')
+    assert haus_tokens.count() == 2
+
+    # Same-Lemma OFF: clicking first Haus highlights only clicked primary occurrence, not peer.
+    haus_tokens.first.click()
+    first_cls = haus_tokens.first.get_attribute("class") or ""
+    peer_cls_off = haus_tokens.nth(1).get_attribute("class") or ""
+    assert "highlight-orange-active" in first_cls
+    assert "highlight-orange-active" not in peer_cls_off
+    assert "lemma-peer-highlight" not in peer_cls_off
+
+    # Same-Lemma ON: peer occurrence gets muted lemma-peer-highlight (never legacy primary orange).
+    e2e_page.get_by_test_id("kw-btn-same-lemma").click()
+    peer_cls_on = haus_tokens.nth(1).get_attribute("class") or ""
+    assert "lemma-peer-highlight" in peer_cls_on
+    assert "highlight-orange-active" not in peer_cls_on

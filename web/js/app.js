@@ -1697,7 +1697,7 @@
                 try {
                     var mParsed = JSON.parse(mismEl.textContent || '{}');
                     if (mParsed && mParsed.is_mismatch) isMismatch = true;
-                } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+                } catch(e) { console.error("[Bootstrap] Malformed #mismatch-info JSON:", e); }
             }
             if (!isMismatch && bootstrapPayload && bootstrapPayload.mismatch_info && bootstrapPayload.mismatch_info.is_mismatch) isMismatch = true;
             if (!isMismatch && session && session.mismatch_info && session.mismatch_info.is_mismatch) isMismatch = true;
@@ -3129,16 +3129,12 @@
             cleared = true;
             for (var i = 0; i < mvpBookmarks.length; i++) {
                 var entry = mvpBookmarks[i];
-                try {
-                    if (entry.srcSpan && isAttached(entry.srcSpan)) {
-                        removeClass(entry.srcSpan, 'hl-mvp-hover');
-                    }
-                } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
-                try {
-                    if (entry.transSpan && isAttached(entry.transSpan)) {
-                        removeClass(entry.transSpan, 'hl-mvp-hover');
-                    }
-                } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+                if (entry.srcSpan && isAttached(entry.srcSpan)) {
+                    removeClass(entry.srcSpan, 'hl-mvp-hover');
+                }
+                if (entry.transSpan && isAttached(entry.transSpan)) {
+                    removeClass(entry.transSpan, 'hl-mvp-hover');
+                }
             }
             mvpBookmarks = [];
             refreshBookmarkClasses();
@@ -3339,20 +3335,22 @@
         var POS_DISPLAY_ORDER_MAP = getConfiguredPosDisplayOrder();
         window.POS_DISPLAY_ORDER_MAP = POS_DISPLAY_ORDER_MAP;
          var tokenMap = [];
-        try {
-            var tokenMapEl = (document.getElementById('token-map'));
-            if (!tokenMapEl) throw new Error('Missing token-map element');
-            var jsonStr = tokenMapEl.text || tokenMapEl.textContent || tokenMapEl.innerHTML || "[]";
-            tokenMap = JSON.parse(jsonStr);
-        } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+        var tokenMapEl = (document.getElementById('token-map'));
+        if (tokenMapEl) {
+            try {
+                var jsonStr = tokenMapEl.text || tokenMapEl.textContent || tokenMapEl.innerHTML || "[]";
+                tokenMap = JSON.parse(jsonStr);
+            } catch(e) {
+                console.error("[Init] Malformed #token-map JSON:", e);
+                throw e;
+            }
+        }
 
         var isProgressive = false;
-        try {
-            var progEl = document.getElementById('display-mode');
-            if (progEl && (progEl.textContent || progEl.innerText).trim() === 'progressive') {
-                isProgressive = true;
-            }
-        } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+        var progEl = document.getElementById('display-mode');
+        if (progEl && String(progEl.textContent || progEl.innerText || '').trim() === 'progressive') {
+            isProgressive = true;
+        }
 
         var initialSameLemma = (window.__CONFIG__ && window.__CONFIG__.highlight_same_lemma) ? true : false;
         var initialFilterSelectedOnly = !!(window.__CONFIG__ && window.__CONFIG__.filter_selected_only);
@@ -3428,11 +3426,9 @@
                 var isTerminal = (data.stage === 'finished' || data.status === 'failed' || data.status === 'partial_persisted');
                 if (isTerminal) {
                     window.AppState.isFinished = true;
-                    try {
-                        if (document.body) {
-                            document.body.setAttribute('data-worker-status', 'finished');
-                        }
-                    } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+                    if (document.body) {
+                        document.body.setAttribute('data-worker-status', 'finished');
+                    }
                 }
 
                 if (data.stage) {
@@ -3956,7 +3952,10 @@
                 if (isTerminal && window.ahkCall) {
                     try {
                         window.ahkCall('finished', '');
-                    } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+                    } catch(e) {
+                        // Non-fatal: AHK host bridge may be absent or already closing during terminal notification.
+                        console.debug("[AHK] Host finished notification unavailable:", e);
+                    }
                 }
             };
 
@@ -4464,15 +4463,13 @@
             }
         };
 
-        try {
-            var spEl = document.getElementById('sentence-provenance');
-            var initialSentenceProv = spEl ? (spEl.textContent || spEl.innerText || "").trim() : "";
-            if (initialSentenceProv) {
-                window.AppState.textProvenance = initialSentenceProv;
-                var tcInit = document.getElementById('translation-container');
-                if (tcInit) applyTextProvenance(tcInit);
-            }
-        } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+        var spEl = document.getElementById('sentence-provenance');
+        var initialSentenceProv = spEl ? (spEl.textContent || spEl.innerText || "").trim() : "";
+        if (initialSentenceProv) {
+            window.AppState.textProvenance = initialSentenceProv;
+            var tcInit = document.getElementById('translation-container');
+            if (tcInit) applyTextProvenance(tcInit);
+        }
 
         function buildAppRowsCoordIndex() {
             var idx = { byCoord: {}, byComposite: {}, byProvCoord: {}, byProvComposite: {}, byProvNoSentTok: {}, byProvTok: {} };
@@ -4584,19 +4581,17 @@
             return null;
         }
 
-        try {
-            var initRows = (document.querySelectorAll('tr[data-row-id]'));
-            for (var ir = 0; ir < initRows.length; ir++) {
-                var rEl = initRows[ir];
-                var rId = rEl.getAttribute('data-row-id');
-                var transTd = (rEl.querySelector('td.col-translation, td[data-col="WordDestination"]'));
-                var rProv = transTd ? transTd.getAttribute('data-provenance') : null;
-                if (rProv && rId) {
-                    if (!window.AppState.rows[rId]) window.AppState.rows[rId] = {};
-                    window.AppState.rows[rId].provenance = rProv;
-                }
+        var initRows = (document.querySelectorAll('tr[data-row-id]'));
+        for (var ir = 0; ir < initRows.length; ir++) {
+            var rEl = initRows[ir];
+            var rId = rEl.getAttribute('data-row-id');
+            var transTd = (rEl.querySelector('td.col-translation, td[data-col="WordDestination"]'));
+            var rProv = transTd ? transTd.getAttribute('data-provenance') : null;
+            if (rProv && rId) {
+                if (!window.AppState.rows[rId]) window.AppState.rows[rId] = {};
+                window.AppState.rows[rId].provenance = rProv;
             }
-        } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+        }
 
          var _cachedSentenceCards = null;
         function getCardModels() {
@@ -4851,7 +4846,7 @@
             var isWebMode = (window.location.protocol !== 'file:') || (document.body && document.body.getAttribute('data-web-mode') === 'true');
             var sessZidEl = document.getElementById('session-zid');
             var curZid = sessZidEl ? (sessZidEl.textContent || sessZidEl.innerText || "").trim() : "";
-            if (!curZid) {
+            if (!curZid && typeof URLSearchParams === 'function') {
                 var params = new URLSearchParams(window.location.search);
                 curZid = params.get('session_zid') || params.get('zid') || "";
             }
@@ -4953,21 +4948,44 @@
             }
         }
 
-        function isSkeletonPlaceholderText(text) {
-            var cleaned = String(text || '').trim();
-            return !cleaned || /\.\.\.$/.test(cleaned);
+        var LEGACY_SKELETON_LABELS = {
+            '...': true,
+            'loading...': true,
+            'translating...': true,
+            'loading translation...': true,
+            'retrying...': true,
+            'google...': true,
+            'deepl...': true,
+            'argos...': true,
+            'intellifiller...': true
+        };
+
+        function isSkeletonPlaceholderNode(el, hadSkeletonClass) {
+            if (!el) return false;
+            if (el.getAttribute && el.getAttribute('data-skeleton-placeholder') === 'true') {
+                return true;
+            }
+            var cleaned = String(el.textContent || '').trim();
+            if (!cleaned) return true;
+            if (hadSkeletonClass && Object.prototype.hasOwnProperty.call(LEGACY_SKELETON_LABELS, cleaned.toLowerCase())) {
+                return true;
+            }
+            return false;
         }
 
         function stripNestedSkeletonNodes(container) {
             if (!container || !container.querySelectorAll) return;
-            var nested = container.querySelectorAll('.skeleton-loader, .kw-skeleton-cell, [data-pending="true"]');
+            var nested = container.querySelectorAll('.skeleton-loader, .kw-skeleton-cell, [data-pending="true"], [data-skeleton-placeholder="true"]');
             for (var n = 0; n < nested.length; n++) {
                 var child = nested[n];
                 if (child === container) continue;
+                var childHadSkel = Boolean(child.classList && (child.classList.contains('skeleton-loader') || child.classList.contains('kw-skeleton-cell')));
+                var childIsPlaceholder = isSkeletonPlaceholderNode(child, childHadSkel);
                 child.classList.remove("skeleton-loader");
                 child.classList.remove("kw-skeleton-cell");
                 child.removeAttribute("data-pending");
-                if (!isTableCellOrScrollWrapper(child) && child.parentNode && isSkeletonPlaceholderText(child.textContent)) {
+                child.removeAttribute("data-skeleton-placeholder");
+                if (!isTableCellOrScrollWrapper(child) && child.parentNode && childIsPlaceholder) {
                     child.parentNode.removeChild(child);
                 }
             }
@@ -4975,20 +4993,26 @@
 
         function stripSkeletonPlaceholderNode(el) {
             if (!el) return;
+            var hadSkel = Boolean(el.classList && (el.classList.contains('skeleton-loader') || el.classList.contains('kw-skeleton-cell')));
+            var isPlaceholder = isSkeletonPlaceholderNode(el, hadSkel);
             el.classList.remove("skeleton-loader");
             el.classList.remove("kw-skeleton-cell");
             el.removeAttribute("data-pending");
+            el.removeAttribute("data-skeleton-placeholder");
             var isTextContainer = (el.id === 'translation-container' || el.id === 'source-container');
             if (isTextContainer) {
-                el.removeAttribute("title");
-                if (!el.querySelector('span.word') && /\.\.\.$/.test((el.textContent || '').trim())) {
-                    el.textContent = '';
+                stripNestedSkeletonNodes(el);
+                if (isPlaceholder) {
+                    el.removeAttribute("title");
+                    if (!el.querySelector('span.word')) {
+                        el.textContent = '';
+                    }
                 }
                 return;
             }
             if (isTableCellOrScrollWrapper(el)) {
                 stripNestedSkeletonNodes(el);
-                if (!el.children.length && /\.\.\.$/.test((el.textContent || '').trim())) {
+                if (!el.children.length && isPlaceholder) {
                     el.textContent = '';
                 }
                 var tag = el.tagName ? String(el.tagName).toUpperCase() : '';
@@ -4999,8 +5023,8 @@
             }
             var parentTd = el.closest ? el.closest('td') : null;
             var parentScroll = (el.parentNode && el.parentNode.classList && el.parentNode.classList.contains('scrollable-cell')) ? el.parentNode : null;
-            el.removeAttribute("title");
-            if (isSkeletonPlaceholderText(el.textContent)) {
+            if (isPlaceholder) {
+                el.removeAttribute("title");
                 el.textContent = '';
                 if (el.parentNode) el.parentNode.removeChild(el);
             }
@@ -5028,7 +5052,7 @@
             var isWebMode = (window.location.protocol !== 'file:') || (document.body && document.body.getAttribute('data-web-mode') === 'true');
             var sessZidEl = document.getElementById('session-zid');
             var curZid = sessZidEl ? (sessZidEl.textContent || sessZidEl.innerText || "").trim() : "";
-            if (!curZid) {
+            if (!curZid && typeof URLSearchParams === 'function') {
                 var params = new URLSearchParams(window.location.search);
                 curZid = params.get('session_zid') || params.get('zid') || "";
             }
@@ -5133,7 +5157,7 @@
                     window._kwWatchdogResolved = true;
                     watchdogState.resolved = true;
                     stopWatchdogTimers();
-                    var pendings = (document.querySelectorAll('.skeleton-loader, [data-pending="true"]'));
+                    var pendings = (document.querySelectorAll('.skeleton-loader, [data-pending="true"], [data-skeleton-placeholder="true"]'));
                     if (pendings.length > 0) {
                         for (var i = 0; i < pendings.length; i++) {
                             stripSkeletonPlaceholderNode(pendings[i]);
@@ -5154,7 +5178,8 @@
                                     window.receiveUpdate(data);
                                 }
                             })
-                            .catch(function(err) { console.debug("[Async] Non-fatal operation caught:", err); });
+                            // Non-fatal: best-effort post-timeout status fetch may abort or be superseded.
+                            .catch(function(err) { console.debug("[Watchdog] Post-timeout status probe skipped:", err); });
                     }
                 };
 
@@ -5422,6 +5447,7 @@
                             window.SSEBridge.connect(curZid, SERVER_URL, getApiToken());
                         }
                     } catch (sseErr) {
+                        // Non-fatal: EventSource transport unavailable; watchdog polling fallback remains active.
                         console.debug("[SSE] Watchdog stream attach failed:", sseErr);
                     }
                 };
@@ -5488,15 +5514,13 @@
         window.initWatchdog = initWatchdog;
         try {
             initWatchdog();
-        } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+        } catch(e) { console.error("[Watchdog] initWatchdog failed:", e); }
 
         var workerLaunched = false;
-        try {
-            var wlEl = document.getElementById('worker-launched');
-            if (wlEl && (wlEl.textContent || wlEl.innerText).trim() === 'true') {
-                workerLaunched = true;
-            }
-        } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+        var wlEl = document.getElementById('worker-launched');
+        if (wlEl && String(wlEl.textContent || wlEl.innerText || '').trim() === 'true') {
+            workerLaunched = true;
+        }
 
         var sourceContainer = document.getElementById('source-container');
         var spans = sourceContainer ? sourceContainer.getElementsByTagName('span') : [];
@@ -6510,20 +6534,10 @@
         window.getRowGroupIds = getRowGroupIds;
         window.getExtraRowIds = getExtraRowIds;
 
-        var LEGACY_OVERVIEW_CUTOFF_ZID = '20261002000000';
+        // Legacy pre-20261002 Master Overview highlight cutoff removed (Owner Item 2A);
+        // keep stable export returning false for unified highlighting across all ZIDs.
         function isLegacyOverviewContext() {
-            if (!window.WorkspaceTabs || typeof window.WorkspaceTabs.getActiveCard !== 'function') return false;
-            var activeCard = window.WorkspaceTabs.getActiveCard();
-            var isOverviewTab = !!(activeCard && activeCard.index === 0);
-            var cardZid = '';
-            if (activeCard && activeCard.zid) {
-                cardZid = String(activeCard.zid);
-            } else if (typeof SESSION_ZID !== 'undefined' && SESSION_ZID && SESSION_ZID !== '__SESSION_ZID__') {
-                cardZid = String(SESSION_ZID);
-            } else if (window.__CONFIG__ && window.__CONFIG__.zid) {
-                cardZid = String(window.__CONFIG__.zid);
-            }
-            return !!(isOverviewTab && cardZid && cardZid < LEGACY_OVERVIEW_CUTOFF_ZID);
+            return false;
         }
         window.isLegacyOverviewContext = isLegacyOverviewContext;
 
@@ -7308,7 +7322,10 @@
                 var escapedText = sanitizedText.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
                 try {
                     window.ahkCall('play', audioPythonExe + "\\n" + audioAnkiTtsCli + "\\n" + lang + "\\n" + escapedText);
-                } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+                } catch(e) {
+                    // Non-fatal: AHK host audio bridge may be absent or disconnected.
+                    console.debug("[AHK] Host audio playback call failed:", e);
+                }
             } else {
                 clientAudio().play(clean, lang);
             }
@@ -8185,9 +8202,10 @@
             }
         }
         var bEl = document.getElementById('kardenwort-bootstrap');
-        if (bEl && bEl.textContent) {
+        var rawBootstrap = bEl ? String(bEl.textContent || '').trim() : '';
+        if (rawBootstrap && rawBootstrap !== '{}') {
             try {
-                var bData = JSON.parse(bEl.textContent);
+                var bData = JSON.parse(rawBootstrap);
                 if (bData.ui_config && bData.ui_config.has_highlight_col !== undefined) {
                     return !!bData.ui_config.has_highlight_col;
                 }
@@ -8197,19 +8215,20 @@
                         if (hk === 'deskselected' || hk === 'selected' || hk === 'highlight') return true;
                     }
                 }
-            } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+            } catch(e) { console.error("[Init] Malformed #kardenwort-bootstrap JSON:", e); }
         }
         var sessEl = document.getElementById('session-data');
-        if (sessEl && sessEl.textContent) {
+        var rawSess = sessEl ? String(sessEl.textContent || '').trim() : '';
+        if (rawSess && rawSess !== '{}') {
             try {
-                var sData = JSON.parse(sessEl.textContent);
+                var sData = JSON.parse(rawSess);
                 if (sData.headers && Array.isArray(sData.headers)) {
                     for (var j = 0; j < sData.headers.length; j++) {
                         var hj = String(sData.headers[j]).toLowerCase();
                         if (hj === 'deskselected' || hj === 'selected' || hj === 'highlight') return true;
                     }
                 }
-            } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+            } catch(e) { console.error("[Init] Malformed #session-data JSON:", e); }
         }
         return false;
     }
@@ -8862,7 +8881,10 @@
                     } else if (document.selection && document.selection.empty) {
                         document.selection.empty();
                     }
-                } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+                } catch(e) {
+                    // Non-fatal: browser selection clearing can throw in detached/embedded WebView ranges.
+                    console.debug("[Selection] Browser selection clear skipped:", e);
+                }
                 if (window.clearMVPBookmarks) {
                     var bCleared = window.clearMVPBookmarks();
                     if (bCleared) {
@@ -9637,7 +9659,7 @@
         }
 
         function updateBidirectionalHighlights() {
-            try { applyOccurrenceView(); } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+            applyOccurrenceView();
             var tokByVidx = {},  spanByVidx = {},  sentByRowId = {},  spanEntries = [];
             for (var m = 0; m < tokenMap.length; m++) {
                 var t = tokenMap[m];
@@ -9654,17 +9676,14 @@
                 var sk = String(span.getAttribute('data-word-idx'));
                 spanEntries.push({ span: span, visual: sk });
                 if (!spanByVidx.hasOwnProperty(sk)) spanByVidx[sk] = span;
-                try {
-                    removeClass(span, 'highlight-orange-active');
-                    removeClass(span, 'highlight-purple-active');
-                    removeClass(span, 'active-subtoken');
-                    removeClass(span, 'lemma-peer-highlight');
-                } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+                removeClass(span, 'highlight-orange-active');
+                removeClass(span, 'highlight-purple-active');
+                removeClass(span, 'active-subtoken');
+                removeClass(span, 'lemma-peer-highlight');
             }
 
-            var isLegacyOverview = isLegacyOverviewContext();
-            var visibleActiveTokens = isLegacyOverview ? [] : getVisibleActiveTokenSelections(tokByVidx);
-            var hasActiveTokens = !isLegacyOverview && visibleActiveTokens.length > 0;
+            var visibleActiveTokens = getVisibleActiveTokenSelections(tokByVidx);
+            var hasActiveTokens = visibleActiveTokens.length > 0;
             var isSameLemmaOn = !!(window.AppState && window.AppState.highlightSameLemma);
             var displayActiveFocus = !(window.__CONFIG__ && window.__CONFIG__.state_authority === 'sqlite') ||
                 hasActiveTokens || lastClickedRowId !== null || focusedRowId !== null || hasInteractiveFocus;
@@ -9781,24 +9800,6 @@
             }
             if (window.AppState) window.AppState.activeLemmas = activeLemmas;
 
-            if (isLegacyOverview) {
-                if (displayActiveFocus && selectedHighlightGroups.length > 0) {
-                    var legacyLemmas = {};
-                    for (var lg = 0; lg < selectedHighlightGroups.length; lg++) {
-                        selectedHighlightGroups[lg].lemmas.forEach(function(l) {
-                            if (l) legacyLemmas[l] = true;
-                        });
-                    }
-                    for (var lIdx = 0; lIdx < tokenSpans.length; lIdx++) {
-                        var ls = tokenSpans[lIdx];
-                        if (!sourceSpanIsRendered(ls)) continue;
-                        var lsLem = (getWordLemma(ls) || '').trim().toLowerCase();
-                        if (lsLem && legacyLemmas[lsLem]) applyRowHighlightRole(ls, 'primary');
-                    }
-                }
-                return;
-            }
-
             if (!displayActiveFocus) return;
 
             var rowOnlyGroups = hasActiveTokens
@@ -9846,12 +9847,10 @@
 
             if (mousedownTargetSpan && mousedownTargetSpan.classList &&
                 (mousedownTargetSpan.classList.contains('highlight-orange-active') || mousedownTargetSpan.classList.contains('highlight-purple-active'))) {
-                try {
-                    var isCompoundSubtoken = typeof findCompoundSiblingSpans === 'function' && findCompoundSiblingSpans(mousedownTargetSpan).length > 1;
-                    if (isCompoundSubtoken) {
-                        mousedownTargetSpan.classList.add('active-subtoken');
-                    }
-                } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+                var isCompoundSubtoken = typeof findCompoundSiblingSpans === 'function' && findCompoundSiblingSpans(mousedownTargetSpan).length > 1;
+                if (isCompoundSubtoken) {
+                    mousedownTargetSpan.classList.add('active-subtoken');
+                }
             }
         }
         window.updateBidirectionalHighlights = updateBidirectionalHighlights;
@@ -9910,10 +9909,15 @@
                 updateToolbarState();
             }
             if (window.ahkCall) {
+                var selectedCsv = getSelectedRowsArray().join(',');
+                var dirtyFlag = window.isDirty() ? 'true' : 'false';
                 try {
-                    window.ahkCall('selection', getSelectedRowsArray().join(','));
-                    window.ahkCall('dirty', window.isDirty() ? 'true' : 'false');
-                } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+                    window.ahkCall('selection', selectedCsv);
+                    window.ahkCall('dirty', dirtyFlag);
+                } catch(e) {
+                    // Non-fatal: AHK host selection/dirty bridge may be absent or disconnected.
+                    console.debug("[AHK] Host selection notification failed:", e);
+                }
             }
         }
         window.notifyAHKSelection = notifyAHKSelection;
@@ -10047,7 +10051,10 @@
             input.focus();
             try {
                 input.select();
-            } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+            } catch(e) {
+                // Non-fatal: input.select() can throw on hidden/detached inputs in legacy WebViews.
+                console.debug("[Edit] Input text selection skipped:", e);
+            }
 
             window.cancelActiveEdit = function() {
                 window.cancelActiveEdit = null;
@@ -10147,19 +10154,27 @@
         };
 
         window.setSelectedRows = function(rowsJsonStr) {
+            var arr;
             try {
-                var arr = JSON.parse(rowsJsonStr);
-                selectedRowIdsMap = {};
-                selectedOrphanWordIdxsMap = {};
-                for (var i = 0; i < arr.length; i++) {
-                    var rId = String(arr[i]);
-                    selectedRowIdsMap[rId] = true;
-                }
-                syncSelectionsToCardsAndState();
-                updateRowStyles();
-                updateBidirectionalHighlights();
-                if (window.forceRepaint) window.forceRepaint();
-            } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+                arr = JSON.parse(rowsJsonStr);
+            } catch(e) {
+                console.error("[Selection] Invalid rowsJsonStr in setSelectedRows:", e);
+                return;
+            }
+            if (!Array.isArray(arr)) {
+                console.error("[Selection] Expected JSON array in setSelectedRows");
+                return;
+            }
+            selectedRowIdsMap = {};
+            selectedOrphanWordIdxsMap = {};
+            for (var i = 0; i < arr.length; i++) {
+                var rId = String(arr[i]);
+                selectedRowIdsMap[rId] = true;
+            }
+            syncSelectionsToCardsAndState();
+            updateRowStyles();
+            updateBidirectionalHighlights();
+            if (window.forceRepaint) window.forceRepaint();
         };
 
         function scalarDeletionTarget(row) {
@@ -11103,7 +11118,10 @@
             if (window.ahkCall) {
                 try {
                     window.ahkCall('dirty', 'false');
-                } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+                } catch(e) {
+                    // Non-fatal: AHK host bridge may be absent or disconnected.
+                    console.debug("[AHK] Host clearDirty notification failed:", e);
+                }
             }
             if (typeof updateToolbarState === 'function') updateToolbarState();
         };
@@ -11200,7 +11218,10 @@
         window.copySelection = function() {
             try {
                 document.execCommand('copy');
-            } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+            } catch(e) {
+                // Non-fatal: deprecated clipboard execCommand may be blocked by browser permissions.
+                console.debug("[Clipboard] execCommand copy unavailable:", e);
+            }
         };
 
         function updateToolbarState() {
@@ -11473,7 +11494,10 @@
                 try {
                     var urlParams = new URLSearchParams(window.location.search);
                     zidVal = urlParams.get('zid') || urlParams.get('session_zid') || "";
-                } catch(e) { console.debug("[Diagnostic] Handled exception:", e); }
+                } catch(e) {
+                    // Non-fatal: URLSearchParams may be unavailable in restricted/legacy WebView contexts; DOM fallbacks follow.
+                    console.debug("[URL] Query parameter probe unavailable:", e);
+                }
             }
             if (!zidVal && SESSION_ZID) {
                 zidVal = SESSION_ZID;
@@ -11611,6 +11635,9 @@
                 var skelSpan = document.createElement('span');
                 skelSpan.className = 'skeleton-loader kw-skeleton-cell';
                 skelSpan.setAttribute('data-pending', 'true');
+                skelSpan.setAttribute('data-skeleton-placeholder', 'true');
+                skelSpan.setAttribute('data-testid', 'kw-skeleton-cell');
+                skelSpan.setAttribute('title', retryLabel);
                 skelSpan.textContent = retryLabel;
                 cellDiv.innerHTML = '';
                 cellDiv.appendChild(skelSpan);
@@ -12008,6 +12035,7 @@
             if (!indicator || indicator.getAttribute('data-status') !== 'connected') return;
             reconcileStreamMembership({session: bridge.getActiveZid(), connectionId: bridge.getActiveConnectionId(),
                 serverUrl: bridge.getServerUrl()}).catch(function(error) {
+                // Non-fatal: stream membership recovery intentionally cancels when superseded by save/navigation.
                 console.debug('[SSE] Mounted recovery stopped:', error.message);
             });
         }
@@ -12331,6 +12359,7 @@
                     headers: headers,
                     body: bodyStr,
                     keepalive: true
+                // Non-fatal: keepalive fetch routinely aborts during page unload/tab close.
                 }).catch(function(err) { console.debug('[AutoSave] Keepalive save request rejected on close:', err); });
             } catch(e) {
                 if (navigator && navigator.sendBeacon) {
@@ -12338,7 +12367,10 @@
                         var beaconPayload = tok ? Object.assign({}, bodyPayload, { token: tok }) : bodyPayload;
                         var blob = new Blob([JSON.stringify(beaconPayload)], { type: 'application/json' });
                         navigator.sendBeacon(resolveBackendUrl('/session/save'), blob);
-                    } catch(e2) { console.debug("[Diagnostic] Handled exception:", e2); }
+                    } catch(e2) {
+                        // Non-fatal: sendBeacon fallback may be blocked or unavailable during page teardown.
+                        console.debug("[AutoSave] sendBeacon fallback unavailable on close:", e2);
+                    }
                 }
             }
         }
@@ -12521,6 +12553,7 @@
             read:function(origin) { return readSessionStatus(origin.session,{method:'GET',committed:true}); },
             recovery:retextRecovery,error:safeOperationError,
             notify:function(message,kind) { window.showToast(message,kind); },
+            // Non-fatal observer: RetextOperation already projects visible failure banner/toast before invoking observe.
             observe:function(error) { console.debug('Re-text outcome retained:',safeOperationError(error)); },
             dismiss:function() { dismissActionFeedback('Re-text','kw-retext-status'); }
         });
@@ -12760,6 +12793,7 @@
             current:currentOperation,project:projectExport,save:function() { return window.flushPendingSaves(); },
             send:sendExport,prepare:prepareExport,error:safeOperationError,
             notify:function(message,kind) { window.showToast(message,kind); },
+            // Non-fatal observer: ExportOperation already projects visible failure banner/toast before invoking observe.
             observe:function(error) { console.debug('Export outcome retained:',safeOperationError(error)); },
             dismiss:function() { dismissActionFeedback('Export','kw-export-status'); }
         });
@@ -13784,6 +13818,7 @@
             });
         }
         window.__stateReady = stateClient.start().then(reconcileRestoredActiveTokens);
+        // Non-fatal observer: stateClient.start() already reports failures via visible banner/toast.
         window.__stateReady.then(undefined, function(err) { console.debug('[State] Initial state synchronization settled with error:', err); });
         if (window.__CONFIG__ && window.__CONFIG__.read_only_preview) {
             if (window.WorkspacePresentation && typeof window.WorkspacePresentation.project === 'function') {

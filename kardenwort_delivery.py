@@ -37,7 +37,7 @@ def delivery_sinks(config, diskless=False):
         return ('desktop_file',)
     if config.getboolean('server', 'diskless_updates', fallback=False):
         return ('controller',)
-    backend = config.get('storage', 'backend', fallback='tsv')
+    backend = config.get('storage', 'backend', fallback='sqlite')
     default = 'controller' if backend == 'sqlite' else 'desktop_file'
     mode = config.get('server', 'update_delivery', fallback=default)
     modes = {'controller': ('controller',), 'desktop_file': ('desktop_file',),

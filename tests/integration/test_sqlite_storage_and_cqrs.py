@@ -1040,3 +1040,111 @@ def test_reprocess_provenance_sqlite_error_and_corrupt_sibling_tsv_log_warnings(
 
     sib_warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert any(corrupt_sib.name in msg for msg in sib_warnings), sib_warnings
+
+
+def test_owner_checklist_runtime_defaults_provenance_and_tsv_deskselected_serialization(tmp_path: Path):
+    """Task 3.3 (Owner Items 10A, 11A, 12A, 18A): runtime defaults, router, lookup provenance, and TSV selection."""
+    # Items 11A & 12A: minimal config defaults match config.ini.template and omit dead fallback_to_tsv
+    min_root = tmp_path / "min_cfg"
+    min_root.mkdir()
+    (min_root / "anki-mapping.ini").write_text(DEFAULT_MAPPING, encoding="utf-8")
+    min_ini = min_root / "config.ini"
+    min_ini.write_text("[settings]\nanki_mapping_file = ./anki-mapping.ini\n", encoding="utf-8")
+
+    cfg, paths, gd, _ = desk.load_config(min_ini)
+    assert cfg.get("settings", "default_language", fallback="") == "en"
+    assert cfg.get("triggers", "run_lemma_enrichment", fallback="") == "manual"
+    assert paths.get("storage_backend") == "sqlite"
+    assert gd.get("server_enabled") is True
+    assert "storage_fallback_to_tsv" not in paths
+    router = desk.StorageRouter(config=cfg, resolved_paths=paths)
+    assert not hasattr(router, "fallback_to_tsv")
+
+    # Item 10A & 18A: SQLite provenance stays None when missing; SQLite words.selected stays 0/1
+    # while restore_session serializes unchecked DeskSelected as "" (never "0")
+    sq_root = tmp_path / "sq_env"
+    sq_root.mkdir()
+    sq_cfg, sq_paths, adapter = _make_sqlite_env(sq_root)
+    zid = "20261215193301"
+    headers = [
+        "TokenOrder",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "SentenceDestination",
+        "WordSource",
+        "WordSourceInflectedForm",
+        "WordDestination",
+        "DeskSelected",
+    ]
+    rows = [
+        ["0", "1", "Das Haus.", "Dom.", "Haus", "Haus", "dom", "1"],
+        ["1", "1", "Das Haus.", "Dom.", "Baum", "Baum", "derevo", "0"],
+    ]
+    adapter.save_session(
+        session_zid=zid,
+        slug="owner-checklist",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Das Haus.",
+        headers=headers,
+        data_rows=rows,
+        text_provenance=None,
+        sentences=[
+            {
+                "session_zid": zid,
+                "sentence_index": 1,
+                "sentence_source": "Das Haus.",
+                "sentence_destination": "Dom.",
+                "sentence_destination2": "Dom.",
+                "text_provenance": None,
+            }
+        ],
+    )
+    matches = adapter.find_sentence_by_strategy(
+        sentence_text="Das Haus.",
+        language="de",
+        target_language="ru",
+        strategy="normalized",
+        allow_fallback=True,
+        exclude_zid="99999999999999",
+        limit=1,
+    )
+    sent_map, prov = desk._validated_lookup_sentence_match(matches)
+    assert sent_map == {0: "Dom.", "FULL_TEXT": "Dom."}
+    assert prov is None
+
+    raw_selected = [w["selected"] for w in adapter.load_session(zid)["words"]]
+    assert raw_selected == [1, 0]
+
+    restored = adapter.restore_session(zid)
+    sel_idx = restored["headers"].index("DeskSelected")
+    assert [r[sel_idx] for r in restored["data_rows"]] == ["1", ""]
+
+    # Item 18A: TSV core_edit_save normalizes unchecked DeskSelected ("0") to "" on disk
+    tsv_root = tmp_path / "tsv_env"
+    tsv_root.mkdir()
+    tsv_mapping = tsv_root / "anki-mapping.ini"
+    tsv_mapping.write_text(DEFAULT_MAPPING, encoding="utf-8")
+    tsv_results = tsv_root / "results"
+    tsv_results.mkdir()
+    tsv_ini = tsv_root / "config.ini"
+    tsv_ini.write_text(
+        "[storage]\nbackend = tsv\n[settings]\nanki_mapping_file = ./anki-mapping.ini\n"
+        "[project_structure]\ngenerated_results_dir = ./results\n",
+        encoding="utf-8",
+    )
+    tsv_cfg, tsv_paths, _, _ = desk.load_config(tsv_ini)
+    tsv_paths["results_dir"] = tsv_results
+    tsv_file = tsv_results / f"{zid}-owner.de.tsv"
+    desk.save_tsv_rows_safely(tsv_file, [], headers, [["0", "1", "Das Haus.", "Dom.", "Haus", "Haus", "dom", "1"]])
+
+    desk.core_edit_save(
+        tsv_file,
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "DeskSelected", "value": "0"}],
+        tsv_cfg,
+        tsv_paths,
+        language="de",
+    )
+    _, loaded_headers, loaded_rows = desk.load_tsv_rows(tsv_file)
+    assert loaded_rows[0][loaded_headers.index("DeskSelected")] == ""

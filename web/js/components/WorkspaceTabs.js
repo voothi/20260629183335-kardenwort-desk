@@ -176,20 +176,8 @@
          */
         function formatProviderSkeletonLabel(provider) {
             var w = (window);
-            if (typeof w.formatProviderSkeletonLabel === 'function') {
-                return w.formatProviderSkeletonLabel(provider);
-            }
-            if (!provider) return "Loading...";
-            var name = String(provider).trim().toLowerCase();
-
-            var map = {
-                'argos': 'Argos...',
-                'google': 'Google...',
-                'deepl': 'DeepL...',
-                'intellifiller': 'IntelliFiller...'
-            };
-            if (map[name]) return map[name];
-            return name.charAt(0).toUpperCase() + name.slice(1) + '...';
+            if (typeof w.formatProviderSkeletonLabel !== 'function') throw new Error('Required canonical formatProviderSkeletonLabel helper is unavailable');
+            return w.formatProviderSkeletonLabel(provider);
         }
 
         /**
@@ -356,7 +344,7 @@
                 return '';
             }
             var pLabel = formatProviderSkeletonLabel(getTextBaseProvider());
-            return '<span class="skeleton-loader kw-skeleton-cell" data-pending="true" data-testid="kw-skeleton-cell" title="' + escapeHtml(pLabel) + '">' + escapeHtml(pLabel) + '</span>';
+            return '<span class="skeleton-loader kw-skeleton-cell" data-pending="true" data-skeleton-placeholder="true" data-testid="kw-skeleton-cell" title="' + escapeHtml(pLabel) + '">' + escapeHtml(pLabel) + '</span>';
         }
 
         /** @param {Array<WorkspaceCard>} [explicitCards] */
@@ -1046,7 +1034,7 @@
                     if (isSkel) {
                         var effProv = wordObj.pending_provider || (typeof w.getLemmaBaseProvider === 'function' ? w.getLemmaBaseProvider() : (getTextBaseProvider() || 'google'));
                         var lLabel2 = formatProviderSkeletonLabel(effProv);
-                        transDisplay = '<span class="skeleton-loader kw-skeleton-cell" data-pending="true" data-testid="kw-skeleton-cell" title="' + escapeHtml(lLabel2) + '">' + escapeHtml(lLabel2) + '</span>';
+                        transDisplay = '<span class="skeleton-loader kw-skeleton-cell" data-pending="true" data-skeleton-placeholder="true" data-testid="kw-skeleton-cell" title="' + escapeHtml(lLabel2) + '">' + escapeHtml(lLabel2) + '</span>';
                     } else {
                         transDisplay = escapeHtml(wordObj.translation || '');
                     }
@@ -1054,10 +1042,10 @@
                     var isMorphSkel = Boolean(wordObj.is_morph_pending);
                     var enrichLabel2 = (isIpaSkel || isMorphSkel) ? formatProviderSkeletonLabel(wordObj.enrich_pending_provider || 'intellifiller') : '';
                     var ipaDisplay = isIpaSkel
-                        ? ('<span class="skeleton-loader kw-skeleton-cell" data-pending="true" data-testid="kw-skeleton-cell" title="' + escapeHtml(enrichLabel2) + '">' + escapeHtml(enrichLabel2) + '</span>')
+                        ? ('<span class="skeleton-loader kw-skeleton-cell" data-pending="true" data-skeleton-placeholder="true" data-testid="kw-skeleton-cell" title="' + escapeHtml(enrichLabel2) + '">' + escapeHtml(enrichLabel2) + '</span>')
                         : escapeHtml(wordObj.ipa || '');
                     var morphDisplay = isMorphSkel
-                        ? ('<span class="skeleton-loader kw-skeleton-cell" data-pending="true" data-testid="kw-skeleton-cell" title="' + escapeHtml(enrichLabel2) + '">' + escapeHtml(enrichLabel2) + '</span>')
+                        ? ('<span class="skeleton-loader kw-skeleton-cell" data-pending="true" data-skeleton-placeholder="true" data-testid="kw-skeleton-cell" title="' + escapeHtml(enrichLabel2) + '">' + escapeHtml(enrichLabel2) + '</span>')
                         : escapeHtml(wordObj.morphology || '');
                     var posDisplay = escapeHtml(wordObj.pos || '');
 

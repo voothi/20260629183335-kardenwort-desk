@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "schemas/config/hover_highlight_config.json",
+  "title": "HoverHighlightConfig",
+  "description": "Schema contract for the HoverHighlightConfig frozen dataclass governing hover-highlight rendering options.",
+  "type": "object",
+  "properties": {
+    "enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Whether hover highlight bookmarks are enabled in the Desk UI."
+    },
+    "bookmarks": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 3,
+      "description": "Maximum number of simultaneous hover highlight bookmark slots."
+    },
+    "rainbow": {
+      "type": "boolean",
+      "default": true,
+      "description": "Whether to cycle distinct rainbow highlight colors across active bookmarks."
+    }
+  },
+  "required": [
+    "enabled",
+    "bookmarks",
+    "rainbow"
+  ],
+  "additionalProperties": false
+}

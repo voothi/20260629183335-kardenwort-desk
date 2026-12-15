@@ -73,17 +73,22 @@ def test_e2e_02_multitab_sse_sync_and_non_destructive_orphan_cleanup(
     # Row 0 already has a completed translation; sentence 1 translation is still pending.
     e2e_world.adapter.update_word(zid, 1, 0, "word_destination", "дом")
 
-    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    eq = e2e_world.server.arbiter.enrichment_queue
+    with eq._lock:
+        eq._active_progressive_sessions[zid] = True
     tab2 = e2e_page.context.new_page()
     tab2.set_default_timeout(8000)
     tab2_errors: list[str] = []
     tab2.on("pageerror", lambda err: tab2_errors.append(str(err)))
     try:
+        e2e_world.open_desk(e2e_page, zid, wait_sse=True)
         e2e_world.open_desk(tab2, zid, wait_sse=True)
         expect(e2e_page.get_by_test_id("kw-skeleton-cell").first).to_be_visible()
         expect(tab2.get_by_test_id("kw-skeleton-cell").first).to_be_visible()
 
         e2e_world.adapter.update_sentence_translation(zid, 1, "Дом большой.")
+        with eq._lock:
+            eq._active_progressive_sessions.pop(zid, None)
         EventDispatcher.get_instance().publish(
             zid,
             {
@@ -100,5 +105,72 @@ def test_e2e_02_multitab_sse_sync_and_non_destructive_orphan_cleanup(
             expect(tab.get_by_test_id("kw-translation-container")).to_contain_text("Дом большой.")
             expect(tab.get_by_test_id("kw-cell-translation").first).to_have_text("дом")
     finally:
+        with eq._lock:
+            eq._active_progressive_sessions.pop(zid, None)
         tab2.close()
         assert tab2_errors == [], f"Unexpected tab2 pageerror(s): {tab2_errors}"
+
+
+def test_e2e_02_ellipsis_translations_survive_orphan_cleanup_and_workspace_tabs_fails_fast(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Ellipsis-terminated translations survive orphan cleanup; WorkspaceTabs fails fast if uninitialized."""
+    e2e_world.config.set("rendering", "display_mode", "progressive")
+    e2e_world.config.set("pipeline", "progressive_text_translation", "true")
+    e2e_world.config.set("triggers", "run_text_translation", "auto")
+    e2e_world.config.set("triggers", "run_lemma_base_translation", "auto")
+
+    zid = e2e_world.seed_two_sentence_session("20261215060203", empty_translations=True)
+    eq = e2e_world.server.arbiter.enrichment_queue
+    with eq._lock:
+        eq._active_progressive_sessions[zid] = True
+    try:
+        e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+
+        assert e2e_page.locator('[data-testid="kw-skeleton-cell"][data-skeleton-placeholder="true"]').count() >= 1
+
+        probe = e2e_page.evaluate(
+            """() => {
+                const orig = window.formatProviderSkeletonLabel;
+                try {
+                    window.formatProviderSkeletonLabel = undefined;
+                    try {
+                        window.WorkspaceTabs.getTranslationHtml({ index: 1, seq_num: 1, translated_text: '' });
+                        return { threw: false, message: '' };
+                    } catch (err) {
+                        return { threw: true, message: String((err && err.message) || err) };
+                    }
+                } finally {
+                    window.formatProviderSkeletonLabel = orig;
+                }
+            }"""
+        )
+        assert probe["threw"] is True, probe
+        assert "Required canonical formatProviderSkeletonLabel helper is unavailable" in probe["message"]
+
+        e2e_page.evaluate(
+            """() => {
+                const tc = document.getElementById('translation-container');
+                tc.textContent = 'Wait...';
+                tc.classList.add('skeleton-loader');
+                tc.setAttribute('data-pending', 'true');
+                tc.removeAttribute('data-skeleton-placeholder');
+
+                const firstCell = document.querySelector('[data-testid="kw-cell-translation"]');
+                const holder = firstCell.querySelector('.scrollable-cell') || firstCell;
+                holder.innerHTML = '<span class="skeleton-loader" data-pending="true">usw...</span>';
+            }"""
+        )
+
+        with eq._lock:
+            eq._active_progressive_sessions.pop(zid, None)
+        e2e_page.evaluate("() => window.cleanupOrphanSkeletons()")
+
+        expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("Wait...")
+        expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("usw...")
+        expect(e2e_page.locator('[data-skeleton-placeholder="true"]')).to_have_count(0)
+        expect(e2e_page.locator('.skeleton-loader, [data-pending="true"]')).to_have_count(0)
+    finally:
+        with eq._lock:
+            eq._active_progressive_sessions.pop(zid, None)

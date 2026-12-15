@@ -686,20 +686,30 @@ def test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity(t
     mapping_path = tmp_path / "anki-mapping.ini"
     mapping_path.write_text(EXPORT_MAPPING, encoding="utf-8")
 
-    # 1. Default backend is TSV; explicit SQLite config selects SqliteStorageAdapter; override takes precedence
+    # 1. Default backend is SQLite (Owner Item 11A); explicit TSV selects TsvStorageAdapter; override takes precedence
     cfg_default_path = tmp_path / "default.ini"
     cfg_default_path.write_text(
         "[settings]\ndefault_target_language = ru\nanki_mapping_file = ./anki-mapping.ini\n",
         encoding="utf-8",
     )
     cfg_default, paths_default, _, _ = desk.load_config(cfg_default_path)
-    assert isinstance(get_storage_adapter(cfg_default, paths_default), TsvStorageAdapter)
-    assert isinstance(get_storage_adapter(cfg_default, paths_default, storage_override="sqlite"), SqliteStorageAdapter)
+    assert isinstance(get_storage_adapter(cfg_default, paths_default), SqliteStorageAdapter)
+    assert isinstance(get_storage_adapter(cfg_default, paths_default, storage_override="tsv"), TsvStorageAdapter)
+
+    cfg_tsv_path = tmp_path / "tsv.ini"
+    cfg_tsv_path.write_text(
+        "[settings]\ndefault_target_language = ru\nanki_mapping_file = ./anki-mapping.ini\n\n"
+        "[storage]\nbackend = tsv\n",
+        encoding="utf-8",
+    )
+    cfg_tsv, paths_tsv, _, _ = desk.load_config(cfg_tsv_path)
+    assert isinstance(get_storage_adapter(cfg_tsv, paths_tsv), TsvStorageAdapter)
+    assert isinstance(get_storage_adapter(cfg_tsv, paths_tsv, storage_override="sqlite"), SqliteStorageAdapter)
 
     cfg_sqlite_path = tmp_path / "sqlite.ini"
     cfg_sqlite_path.write_text(
         "[settings]\ndefault_target_language = ru\nanki_mapping_file = ./anki-mapping.ini\n\n"
-        "[storage]\nbackend = sqlite\nsqlite_db_path = ./router.db\nfallback_to_tsv = false\n",
+        "[storage]\nbackend = sqlite\nsqlite_db_path = ./router.db\n",
         encoding="utf-8",
     )
     cfg_sqlite, paths_sqlite, _, _ = desk.load_config(cfg_sqlite_path)
@@ -717,9 +727,9 @@ def test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity(t
     results_dir = tmp_path / "parity_results"
     results_dir.mkdir(exist_ok=True)
     paths_sqlite["results_dir"] = results_dir
-    paths_default["results_dir"] = results_dir
+    paths_tsv["results_dir"] = results_dir
     paths_sqlite["anki_mapping_file"] = mapping_path
-    paths_default["anki_mapping_file"] = mapping_path
+    paths_tsv["anki_mapping_file"] = mapping_path
 
     headers = [
         "TokenOrder",
@@ -743,7 +753,7 @@ def test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity(t
     tsv_file = results_dir / f"{zid}-parity-test.de.tsv"
 
     sqlite_router = StorageRouter(config=cfg_sqlite, resolved_paths=paths_sqlite)
-    tsv_router = StorageRouter(config=cfg_default, resolved_paths=paths_default)
+    tsv_router = StorageRouter(config=cfg_tsv, resolved_paths=paths_tsv)
 
     sqlite_router.save_session(
         session_zid=zid,
@@ -787,7 +797,7 @@ def test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity(t
         {"row_id": 2, "sentence_idx": 1, "token_order": 2, "column": "WordSourceGender", "value": "none"},
     ]
     desk.core_edit_save(zid, deltas, cfg_sqlite, paths_sqlite, language="de")
-    desk.core_edit_save(tsv_file, deltas, cfg_default, paths_default, language="de")
+    desk.core_edit_save(tsv_file, deltas, cfg_tsv, paths_tsv, language="de")
 
     sq_after = sqlite_router.restore_session(zid)
     sq_g_idx = sq_after["headers"].index("WordSourceGender")

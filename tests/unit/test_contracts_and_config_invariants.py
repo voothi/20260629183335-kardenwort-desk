@@ -13,6 +13,7 @@ from kardenwort_preference_contract import configured_preferences, parse_prefere
 import kardenwort_restore_projection as restore_proj
 import kardenwort_state_contract as state_contract
 import kardenwort_theme as theme_contract
+from tests.schema_validator import assert_dataclass_schema_parity, validate_dataclass
 
 
 # ---------------------------------------------------------------------------
@@ -545,3 +546,44 @@ def test_ui_provider_chain_lookup_helpers_and_restore_projection():
 
     indexed = restore_proj.case_insensitive_fields({"WordSource": None, "wordsource": "fallback", "POS": "n."})
     assert indexed == {"wordsource": None, "pos": "n."}
+
+
+def test_owner_checklist_config_provenance_and_schema_alignments():
+    """Task 3.3 (Owner Items 5A, 10A, 11A, 12A, 13A): template, provenance, defaults, and HoverHighlightConfig."""
+    repo_root = Path(__file__).resolve().parents[2]
+    tpl_text = (repo_root / "config.ini.template").read_text(encoding="utf-8-sig")
+
+    # Item 5A: stale monolithic-incompatibility comment updated for container progressive streaming
+    assert "fundamentally incompatible with progressive" not in tpl_text
+
+    # Item 10A: no fabricated cached:sqlite provenance when text_provenance is absent
+    sent_map, prov = desk._validated_lookup_sentence_match(
+        [{"sentence_destination": "Dom.", "text_provenance": None}]
+    )
+    assert sent_map == {0: "Dom.", "FULL_TEXT": "Dom."}
+    assert prov is None
+
+    # Item 11A: empty-config preference and storage defaults match config.ini.template
+    empty_cp = configparser.ConfigParser(interpolation=None)
+    assert configured_preferences(empty_cp)["default_language"] == "en"
+    assert desk.storage_backend_setting(empty_cp, {}) == "sqlite"
+
+    # Item 12A: dead fallback_to_tsv removed from [storage] in config.ini.template
+    tpl_cp = configparser.ConfigParser(allow_no_value=True, interpolation=None)
+    tpl_cp.read_string(tpl_text)
+    assert not tpl_cp.has_option("storage", "fallback_to_tsv")
+
+    # Item 13A: hover_highlight* documented in [rendering] and validated by HoverHighlightConfig + JSON Schema
+    assert tpl_cp.get("rendering", "hover_highlight") == "true"
+    assert tpl_cp.get("rendering", "hover_highlight_bookmarks") == "3"
+    assert tpl_cp.get("rendering", "hover_highlight_rainbow") == "true"
+
+    parsed = desk.HoverHighlightConfig.from_config(tpl_cp)
+    assert parsed == desk.HoverHighlightConfig(enabled=True, bookmarks=3, rainbow=True)
+    assert_dataclass_schema_parity(desk.HoverHighlightConfig)
+    validate_dataclass(parsed)
+
+    bad_cp = configparser.ConfigParser(interpolation=None)
+    bad_cp.read_dict({"rendering": {"hover_highlight_bookmarks": "0"}})
+    with pytest.raises(ValueError, match="hover_highlight_bookmarks"):
+        desk.HoverHighlightConfig.from_config(bad_cp)
