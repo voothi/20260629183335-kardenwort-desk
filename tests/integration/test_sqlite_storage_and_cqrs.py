@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import configparser
 import errno
+import logging
 from pathlib import Path
 import random
 import sqlite3
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -907,3 +909,134 @@ def test_property_cqrs_occurrence_isolation_seeded(tmp_path: Path):
         }
         bad_receipt = SaveReceipt.from_snapshot(_next_receipt_id(rng, epoch_now), zid, [bad_delta], None, "de")
         desk.core_edit_save(zid, [bad_delta], cfg, resolved_paths, language="de", receipt=bad_receipt)
+
+
+# =============================================================================
+# 9. Malformed Anki Mapping Fail-Fast & Reprocess / Sibling Diagnostics
+# =============================================================================
+
+def test_malformed_anki_mapping_fails_fast_in_export_and_selected_pipeline(tmp_path: Path):
+    bad_mapping = tmp_path / "bad-anki-mapping.ini"
+    bad_mapping.write_text("bare line without section header\n", encoding="utf-8")
+
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    fav_dir = tmp_path / "favorites"
+    fav_dir.mkdir()
+    kw_ws = tmp_path / "kw_ws"
+    kw_ws.mkdir()
+    (kw_ws / "config.ini").write_text("[settings]\ndefault_language = de\n", encoding="utf-8")
+
+    zid = "20261215190201"
+    tsv_path = results_dir / f"{zid}-sample.de.tsv"
+    tsv_path.write_text("TokenOrder\tWordSource\tDeskSelected\n0\tHaus\t1\n", encoding="utf-8")
+
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict(
+        {
+            "settings": {
+                "save_to_favorites_on_export": "true",
+                "copy_source_txt_to_favorites_on_export": "false",
+                "send_to_anki_after_export": "false",
+            }
+        }
+    )
+
+    with pytest.raises(ValueError, match=r"anki_mapping_file"):
+        desk.execute_export(
+            tsv_path,
+            [0],
+            cfg,
+            {"anki_mapping_file": bad_mapping, "favorites_output_dir": fav_dir},
+            results_dir,
+            zid,
+            "de",
+            False,
+            [["0", "Haus", "1"]],
+            ["TokenOrder", "WordSource", "DeskSelected"],
+            [],
+            save_to_favorites_override=True,
+            send_to_anki_override=False,
+        )
+
+    cfg_path = tmp_path / "config.ini"
+    cfg_path.write_text(
+        f"[environment]\nkardenwort_workspace = {kw_ws}\n"
+        f"[project_structure]\ngenerated_results_dir = {results_dir}\n"
+        f"[storage]\nbackend = tsv\n"
+        f"[settings]\ndefault_language = de\nfavorites_output_dir = {fav_dir}\n"
+        f"anki_mapping_file = {bad_mapping}\nsend_to_anki_after_export = false\n",
+        encoding="utf-8",
+    )
+    args = SimpleNamespace(config=cfg_path, language="de", files=[str(tsv_path)], trace_id=None, pause=False)
+    with pytest.raises(ValueError, match=r"anki_mapping_file"):
+        desk.execute_selected_pipeline(args, force_send_to_anki=False)
+
+    assert desk._load_optional_anki_mapping({"anki_mapping_file": tmp_path / "missing.ini"}) is None
+
+
+def test_reprocess_provenance_sqlite_error_and_corrupt_sibling_tsv_log_warnings(tmp_path: Path, caplog):
+    reproc_root = tmp_path / "reproc"
+    reproc_root.mkdir()
+    _, resolved_paths, adapter = _make_sqlite_env(reproc_root)
+    zid = "20261215190301"
+    _seed_three_sentence_session(adapter, zid=zid)
+
+    tsv_path = resolved_paths["results_dir"] / f"{zid}-sample.de.tsv"
+    tsv_path.write_text(
+        "TokenOrder\tWordSource\tWordDestination\tSentenceSourceIndex\n0\tHaus\tdom-1\t1\n",
+        encoding="utf-8",
+    )
+    cfg_path = reproc_root / "config.ini"
+    cfg_path.write_text(
+        f"[storage]\nbackend = sqlite\nsqlite_db_path = {resolved_paths['sqlite_db_path']}\n"
+        f"[settings]\ndefault_language = de\ndefault_target_language = ru\n"
+        f"anki_mapping_file = {resolved_paths['anki_mapping_file']}\n"
+        f"[project_structure]\ngenerated_results_dir = {resolved_paths['results_dir']}\n"
+        f"[pipeline]\nlemma_reprocess_provider = none\nrun_lemmatizer = false\n"
+        f"[classification]\nenabled = false\n"
+        f"[wordfill]\nenabled = false\n",
+        encoding="utf-8",
+    )
+
+    raw_conn = sqlite3.connect(adapter.db.db_path)
+    try:
+        raw_conn.execute("DROP TABLE words;")
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+
+    reproc_args = SimpleNamespace(
+        config=cfg_path,
+        tsv=str(tsv_path),
+        rows="0",
+        zid=zid,
+        trace_id=f"{zid}:reproc",
+        language="de",
+    )
+    with caplog.at_level(logging.WARNING, logger="kardenwort_desk"):
+        desk.cmd_reprocess_worker(reproc_args)
+
+    reproc_warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(zid in msg and "no such table: words" in msg for msg in reproc_warnings), reproc_warnings
+
+    caplog.clear()
+    sib_dir = tmp_path / "siblings"
+    sib_dir.mkdir()
+    working_tsv = sib_dir / "20261215190310-current.de.tsv"
+    corrupt_sib = sib_dir / "20261215190311-corrupt.de.tsv"
+    working_tsv.write_text("TokenOrder\tWordSource\tWordDestination\n0\tHaus\t\n", encoding="utf-8")
+    corrupt_sib.write_bytes(b"\xff\xfe\x80\x81")
+
+    with caplog.at_level(logging.WARNING, logger="kardenwort_desk"):
+        desk.cross_pollinate_from_siblings(
+            working_tsv,
+            [["0", "Haus", ""]],
+            ["TokenOrder", "WordSource", "WordDestination"],
+            {"lemma": "WordSource", "word_translation": "WordDestination"},
+            storage_adapter=None,
+            is_sqlite=False,
+        )
+
+    sib_warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(corrupt_sib.name in msg for msg in sib_warnings), sib_warnings

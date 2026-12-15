@@ -126,6 +126,8 @@ GOVERNED_SHELL_SLICES: dict[str, frozenset[str]] = {
         "persist_retext",
         "query_intellifiller_server",
         "_dispatch_intellifiller_request",
+        "_parse_lemma_batch_size",
+        "_load_optional_anki_mapping",
     }),
     "kardenwort_controller.py": frozenset({
         "_state_request",
@@ -138,6 +140,10 @@ GOVERNED_SHELL_SLICES: dict[str, frozenset[str]] = {
         "_reword_sources",
         "_reword_skip",
         "_reword_has_lemmas",
+        "_build_translation_sidecar_args",
+        "_parse_positive_int_option",
+        "_parse_non_negative_float_option",
+        "_parse_bool_option",
         "run_controller",
         "_controller_binding",
         "_initialize_controller",
@@ -211,6 +217,27 @@ COMPILER_COUPLING_MARKERS = (
     "import('",
     'import("',
 )
+REMEDIATED_FAIL_FAST_FUNCTIONS: dict[str, frozenset[str]] = {
+    "kardenwort_controller.py": frozenset({
+        "_build_translation_sidecar_args",
+        "_parse_positive_int_option",
+        "_parse_non_negative_float_option",
+        "_parse_bool_option",
+        "_setup_service_definitions",
+        "create_session",
+    }),
+    "kardenwort_desk.py": frozenset({
+        "record_session_active_provider",
+        "get_session_active_providers",
+        "_parse_lemma_batch_size",
+        "translate_lemmas_fast_path",
+        "_load_optional_anki_mapping",
+        "execute_export",
+        "execute_selected_pipeline",
+        "cmd_reprocess_worker",
+        "cross_pollinate_from_siblings",
+    }),
+}
 
 _DRAFT_2020_12_URI = "https://json-schema.org/draft/2020-12/schema"
 _FSM_SCHEMA_URI = "https://kardenwort.dev/schemas/fsm/v1"
@@ -905,6 +932,94 @@ def test_canonical_hygiene_scanner_catches_forbidden_patterns() -> None:
         rule="Canonical test-hygiene AST scanner MUST detect sleep, wait_for_timeout, DB mocks, and > 3 mocks.",
         because=f"Scanner missed one or more synthetic violations: {findings}.",
         fix="Verify _audit_canonical_test_tree checks all four prohibited test patterns.",
+    )
+
+
+def _is_broad_silent_except_handler(handler: ast.ExceptHandler) -> bool:
+    if len(handler.body) != 1 or not isinstance(handler.body[0], (ast.Pass, ast.Continue)):
+        return False
+    if handler.type is None:
+        return True
+    return any(
+        isinstance(node, ast.Name) and node.id in {"Exception", "BaseException"}
+        for node in ast.walk(handler.type)
+    )
+
+
+def _find_silent_except_violations(
+    ast_cache: AstParseCache,
+    repo_root: Path,
+    filename: str,
+    target_funcs: frozenset[str],
+) -> tuple[list[str], list[str]]:
+    tree = ast_cache.parse(repo_root / filename)
+    found: set[str] = set()
+    violations: list[str] = []
+    for func in _module_functions(tree):
+        if func.name not in target_funcs:
+            continue
+        found.add(func.name)
+        for node in ast.walk(func):
+            if isinstance(node, ast.ExceptHandler) and _is_broad_silent_except_handler(node):
+                violations.append(f"{filename}:{node.lineno} in {func.name}")
+    missing = [f"{filename}:{name}" for name in sorted(target_funcs - found)]
+    return missing, violations
+
+
+def test_remediated_controller_and_desk_functions_have_no_silent_except_pass(
+    ast_cache: AstParseCache,
+    repo_root: Path,
+) -> None:
+    missing: list[str] = []
+    violations: list[str] = []
+    for filename, target_funcs in REMEDIATED_FAIL_FAST_FUNCTIONS.items():
+        file_missing, file_hits = _find_silent_except_violations(ast_cache, repo_root, filename, target_funcs)
+        missing.extend(file_missing)
+        violations.extend(file_hits)
+    assert not missing and not violations, format_violation(
+        rule=(
+            "Remediated controller/desk functions MUST NOT silently swallow exceptions "
+            "with `except Exception: pass/continue`."
+        ),
+        because=f"missing={missing}, silent_swallowers={violations}.",
+        fix=(
+            "Fail fast with ValueError on invalid explicit config/mapping, "
+            "or narrow exception types and log via logger.warning."
+        ),
+    )
+
+
+def test_silent_except_scanner_catches_forbidden_handlers() -> None:
+    sample = (
+        "def bad():\n"
+        "    try:\n"
+        "        pass\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    for _ in range(1):\n"
+        "        try:\n"
+        "            pass\n"
+        "        except Exception:\n"
+        "            continue\n"
+        "    try:\n"
+        "        pass\n"
+        "    except:\n"
+        "        pass\n"
+        "    try:\n"
+        "        pass\n"
+        "    except ValueError as exc:\n"
+        "        logger.warning('%s', exc)\n"
+    )
+    tree = ast.parse(sample, filename="probe_silent.py")
+    flagged = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ExceptHandler) and _is_broad_silent_except_handler(node)
+    ]
+    assert len(flagged) == 3, format_violation(
+        rule="Hashimoto silent-except scanner MUST flag broad pass/continue handlers and allow narrowed logged ones.",
+        because=f"Expected exactly 3 flagged handlers in synthetic probe, got lines={flagged}.",
+        fix="Verify _is_broad_silent_except_handler catches Exception/BaseException/bare pass/continue only.",
     )
 
 

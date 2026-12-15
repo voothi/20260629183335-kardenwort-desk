@@ -2708,6 +2708,21 @@ def load_anki_mapping(mapping_path):
     mapping.read(mapping_path, encoding='utf-8')
     return mapping
 
+
+def _load_optional_anki_mapping(resolved_paths: Optional[Dict[str, Any]]):
+    mapping_path = resolved_paths.get('anki_mapping_file') if isinstance(resolved_paths, dict) else None
+    if not mapping_path:
+        logger.debug("Optional anki_mapping_file not configured; using default mapping.")
+        return None
+    mapping_file = Path(mapping_path)
+    if not mapping_file.exists():
+        logger.debug("Optional anki_mapping_file %s does not exist; using default mapping.", mapping_file)
+        return None
+    try:
+        return load_anki_mapping(mapping_file)
+    except (configparser.Error, UnicodeDecodeError, OSError) as exc:
+        raise ValueError(f"Malformed or unreadable anki_mapping_file '{mapping_file}': {exc}") from exc
+
 def build_field_mapping(mapping, mode):
     field_mapping = dict(mapping[f'fields_mapping.{mode}'])
     if 'tts' in mapping:
@@ -8741,8 +8756,8 @@ def record_session_active_provider(
             with open(tmp_path, 'w', encoding='utf-8') as f:
                 json.dump(entry, f)
             tmp_path.replace(meta_path)
-    except Exception:
-        pass
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning("Failed persisting active provider metadata for session %s: %s", zid, exc)
 
 def get_session_active_providers(zid: str, config=None, resolved_paths=None) -> Dict[str, str]:
     if not zid:
@@ -8765,8 +8780,8 @@ def get_session_active_providers(zid: str, config=None, resolved_paths=None) -> 
                             with _session_providers_lock:
                                 _active_session_providers[str(zid)] = data
                             return data
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Failed reading active provider metadata for session %s: %s", zid, exc)
     return entry
 
 def notify_provider_failover(task: str, from_provider: str, to_provider: str, zid: Optional[str] = None, config=None, resolved_paths=None, on_failover=None) -> None:
@@ -9091,6 +9106,21 @@ def _parse_numbered_response(response_text, n):
     return None
 
 
+def _parse_lemma_batch_size(config: Any, default: int = 15) -> int:
+    if not isinstance(config, configparser.RawConfigParser):
+        return default
+    raw = config.get(SEC_TRANSLATION, "lemma_batch_size", fallback=None)
+    if raw is None:
+        return default
+    text = str(raw).strip()
+    if not text:
+        raise ValueError(f"Invalid [{SEC_TRANSLATION}].lemma_batch_size: {raw!r} (expected integer)")
+    try:
+        return int(text)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid [{SEC_TRANSLATION}].lemma_batch_size: {raw!r} (expected integer)") from exc
+
+
 def translate_lemmas_fast_path(lemmas, source, target, config, resolved_paths, provider, zid=None, on_failover=None, visited_providers=None, **kwargs):
     """
     Translate a list of lemmas using a multi-tier batch strategy.
@@ -9148,12 +9178,7 @@ def translate_lemmas_fast_path(lemmas, source, target, config, resolved_paths, p
         return ProvenanceDict({}, provenance=prov_tag)
 
     # Read optional batch size from config (default 15).
-    batch_size = 15
-    if config:
-        try:
-            batch_size = int(config.getint(SEC_TRANSLATION, 'lemma_batch_size', fallback=15))
-        except Exception:
-            pass
+    batch_size = _parse_lemma_batch_size(config, default=15)
 
     # Process in chunks when list exceeds batch_size.
     if batch_size > 0 and len(lemmas) > batch_size:
@@ -18566,12 +18591,10 @@ def execute_export(tsv_path, actual_export_rows, config, resolved_paths, results
 
     # Resolve the selected column name from mapping config.
     selected_col_name = 'DeskSelected'
-    try:
-        mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
+    mapping = _load_optional_anki_mapping(resolved_paths)
+    if mapping is not None:
         _rf = get_role_fields(mapping, headers)
         selected_col_name = _rf.get('selected', selected_col_name)
-    except Exception:
-        pass
 
     selected_col_idx = headers.index(selected_col_name) if selected_col_name in headers else -1
 
@@ -18754,11 +18777,7 @@ def execute_selected_pipeline(args, force_send_to_anki: bool):
                 input("\nPress Enter to exit...")
             return
 
-    mapping = None
-    try:
-        mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
-    except Exception:
-        pass
+    mapping = _load_optional_anki_mapping(resolved_paths)
 
     for tsv_path_str in args.files:
         tsv_path = Path(tsv_path_str).resolve()
@@ -19288,8 +19307,12 @@ def cmd_reprocess_worker(args):
                             reprocess_provenances[t_ord] = w_prov
                             if t_ord.isdigit():
                                 reprocess_provenances[int(t_ord)] = w_prov
-                except Exception:
-                    pass
+                except sqlite3.Error as exc:
+                    logger.warning(
+                        "Failed loading reprocess word provenances from SQLite for session %s: %s",
+                        zid,
+                        exc,
+                    )
             sorted_rows = sort_session_data_rows(data_rows, headers, language, config, resolved_paths, role_fields=role_fields)
             safe_write_update_js(tsv_path, sorted_rows, headers, role_fields, stage="finished", status=status_val, class_cols=class_cols, error=worker_error, zid=zid, trace_id=trace_id, row_provenances=reprocess_provenances, config=config, resolved_paths=resolved_paths, storage_adapter=storage_adapter)
             if sess_logger:
@@ -21020,7 +21043,8 @@ def cross_pollinate_from_siblings(working_tsv_path, data_rows, headers, role_fie
                         dt_sib = datetime.strptime(str(szid)[:14], '%Y%m%d%H%M%S')
                         if abs((dt_sib - dt_my).total_seconds()) <= 120:
                             sibling_zids.append((str(szid), dt_sib))
-                    except Exception:
+                    except ValueError as exc:
+                        logger.debug("Skipping sibling session with non-timestamp ZID %s: %s", szid, exc)
                         continue
             sibling_zids.sort(key=lambda x: x[0])
         except Exception as e:
@@ -21096,7 +21120,8 @@ def cross_pollinate_from_siblings(working_tsv_path, data_rows, headers, role_fie
             try:
                 with file_lock(sibling):
                     sib_comments, sib_headers, sib_rows = load_tsv_rows(sibling)
-            except Exception:
+            except (OSError, UnicodeDecodeError, csv.Error, ValueError) as exc:
+                logger.warning("Skipping unreadable sibling TSV %s during cross-pollination: %s", sibling, exc)
                 continue
 
             sib_col_lemma = sib_headers.index(role_fields.get('lemma', 'WordSource')) if role_fields and role_fields.get('lemma', 'WordSource') in sib_headers else -1

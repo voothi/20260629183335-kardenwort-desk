@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import configparser
 from datetime import datetime, timedelta, timezone
+import logging
 from pathlib import Path
 import subprocess
 import time
@@ -758,3 +759,64 @@ def test_goldendict_cache_and_strategy_reject_blank_target_failures_and_empty_co
         )
         == []
     )
+
+
+# =============================================================================
+# 6. Translation Batch-Size Fail-Fast & Active-Provider JSON Diagnostics
+# =============================================================================
+
+def test_translate_lemmas_fast_path_fails_fast_on_invalid_lemma_batch_size(tmp_path: Path):
+    with translation_twin(semicolon_split=True) as twin:
+        cfg, resolved_paths = _make_translation_config(
+            tmp_path,
+            translation_url=twin.url,
+            lemma_chain="google",
+            strategy="strict",
+            check_ips="",
+        )
+        if not cfg.has_section("translation"):
+            cfg.add_section("translation")
+
+        for bad_val in ("not-an-int", "3.5", ""):
+            cfg.set("translation", "lemma_batch_size", bad_val)
+            with pytest.raises(ValueError, match=r"lemma_batch_size"):
+                desk.translate_lemmas_fast_path(["Haus"], "de", "ru", cfg, resolved_paths, "google")
+
+        for non_pos in ("0", "-3"):
+            cfg.set("translation", "lemma_batch_size", non_pos)
+            res = desk.translate_lemmas_fast_path(["Haus"], "de", "ru", cfg, resolved_paths, "google")
+            assert "Haus" in res and res["Haus"]
+
+        assert desk._parse_lemma_batch_size(configparser.ConfigParser(interpolation=None)) == 15
+
+
+def test_active_provider_json_io_and_corruption_log_warnings(tmp_path: Path, caplog):
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict({"storage": {"backend": "tsv"}})
+    zid_write = "20261215190101"
+    zid_read = "20261215190102"
+    try:
+        blocked = tmp_path / "blocked_results"
+        blocked.write_text("file", encoding="utf-8")
+        bad_paths = {"results_dir": blocked, "base_dir": tmp_path, "storage_backend": "tsv"}
+        with caplog.at_level(logging.WARNING, logger="kardenwort_desk"):
+            desk.record_session_active_provider(zid_write, "text", "google", config=cfg, resolved_paths=bad_paths)
+
+        write_warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(zid_write in msg for msg in write_warnings), write_warnings
+
+        caplog.clear()
+        res_dir = tmp_path / "results"
+        res_dir.mkdir()
+        (res_dir / f"{zid_read}.active_provider.json").write_text("{corrupt json", encoding="utf-8")
+        desk._active_session_providers.pop(zid_read, None)
+        read_paths = {"results_dir": res_dir, "base_dir": tmp_path, "storage_backend": "tsv"}
+        with caplog.at_level(logging.WARNING, logger="kardenwort_desk"):
+            got = desk.get_session_active_providers(zid_read, config=cfg, resolved_paths=read_paths)
+
+        assert got == {}
+        read_warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(zid_read in msg for msg in read_warnings), read_warnings
+    finally:
+        desk._active_session_providers.pop(zid_write, None)
+        desk._active_session_providers.pop(zid_read, None)
