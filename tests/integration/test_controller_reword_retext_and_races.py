@@ -1,0 +1,1125 @@
+"""Canonical integration & property suite for HTTP Re-word, Re-text, IPv6 delivery, and SessionArbiter races.
+
+Covers UC-04, UC-05, and UC-06 over real loopback HTTP controllers, real isolated SQLite & TSV storage,
+and loopback Digital Twins (`tests/fixtures/sidecar_twins.py`), including Seeded Property Test #3
+(SessionArbiter Race & Save-Receipt Invariant).
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import configparser
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import queue
+import random
+import socket
+import threading
+import time
+from typing import Any, Iterator
+import urllib.error
+import urllib.request
+
+import pytest
+
+from kardenwort_controller import ControllerRequestHandler, ProcessSupervisor, SessionArbiter, _controller_runtime
+from kardenwort_controller_lifetime import ControllerHTTPServer
+import kardenwort_delivery as delivery
+import kardenwort_desk as desk
+from kardenwort_desk import ErrorCode, StructuredError
+import kardenwort_events as events
+from kardenwort_save_receipts import SaveReceipt
+from kardenwort_state_runtime import refresh_preferences
+from tests.browser_test_server import create_browser_test_server
+from tests.fixtures.sidecar_twins import (
+    IntelliFillerTwin,
+    TranslationTwin,
+    intellifiller_twin,
+    translation_twin,
+)
+
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+TOKEN = "phase3-reword-secret-token"
+ZID = "20261214140001"
+SIBLING_ZID = "20261214140002"
+
+REWORD_MAPPING = (
+    "[fields]\n"
+    "TokenOrder\n"
+    "Quotation\n"
+    "WordSource\n"
+    "WordDestination\n"
+    "SentenceSourceIndex\n"
+    "SentenceSource\n"
+    "SentenceDestination\n"
+    "WordSourceIPA\n"
+    "WordSourceMorphologyAI\n"
+    "DeskSelected\n\n"
+    "[desk_columns]\n"
+    "Quotation=quotation\n"
+    "WordSource=lemma\n"
+    "WordDestination=word_translation\n"
+    "SentenceSourceIndex=sentence_index\n"
+    "SentenceSource=sentence_source\n"
+    "SentenceDestination=sentence_destination\n"
+    "WordSourceIPA=ipa\n"
+    "WordSourceMorphologyAI=morphology\n"
+    "DeskSelected=selected\n\n"
+    "[desk_editable]\n"
+    "editable_columns=WordSource,WordDestination,DeskSelected\n"
+)
+
+HEADERS = [
+    "TokenOrder",
+    "Quotation",
+    "WordSource",
+    "WordDestination",
+    "SentenceSourceIndex",
+    "SentenceSource",
+    "SentenceDestination",
+    "WordSourceIPA",
+    "WordSourceMorphologyAI",
+    "DeskSelected",
+]
+
+BASE_ROWS = [
+    ["0", "Haus", "Haus", "house", "1", "Haus.", "Old one.", "/haus/", "noun", "0"],
+    ["0", "Baum", "Baum", "tree", "2", "Baum.", "Old two.", "/baum/", "noun", "0"],
+]
+
+
+class _Http10Handler(ControllerRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+
+def _drain(channel: queue.Queue[Any]) -> list[Any]:
+    out: list[Any] = []
+    while True:
+        try:
+            out.append(channel.get_nowait())
+        except queue.Empty:
+            return out
+
+
+def _post_json(
+    port: int,
+    path: str,
+    body: dict[str, Any],
+    *,
+    token: str = TOKEN,
+) -> tuple[int, dict[str, Any]]:
+    conn = HTTPConnection("127.0.0.1", port, timeout=10.0)
+    try:
+        conn.request(
+            "POST",
+            path,
+            body=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-API-Token": token},
+        )
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        return resp.status, json.loads(raw)
+    finally:
+        conn.close()
+
+
+def _get_json(port: int, path: str, *, token: str = TOKEN) -> tuple[int, dict[str, Any]]:
+    conn = HTTPConnection("127.0.0.1", port, timeout=10.0)
+    try:
+        conn.request("GET", path, headers={"X-API-Token": token})
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        return resp.status, json.loads(raw)
+    finally:
+        conn.close()
+
+
+class _RewordEnv:
+    """Self-contained loopback controller + SQLite/TSV storage + Digital Twins."""
+
+    def __init__(
+        self,
+        owner: Path,
+        *,
+        backend: str,
+        provider: str,
+        server: Any,
+        adapter: Any,
+        trans_twin: TranslationTwin,
+        ai_twin: IntelliFillerTwin,
+    ) -> None:
+        self.owner = owner
+        self.backend = backend
+        self.provider = provider
+        self.server = server
+        self.port = server.server_port
+        self.config = server.config
+        self.paths = server.resolved_paths
+        self.arbiter = server.arbiter
+        self.adapter = adapter
+        self.trans_twin = trans_twin
+        self.ai_twin = ai_twin
+        self.zids: list[str] = []
+        self._subs: list[tuple[str, queue.Queue[Any]]] = []
+
+    def tsv_path(self, zid: str) -> Path:
+        return self.owner / f"{zid}.de.tsv"
+
+    def seed(
+        self,
+        zid: str,
+        rows: list[list[str]],
+        *,
+        text: str = "Haus.\nBaum.",
+        language: str = "de",
+        target_language: str = "ru",
+        text_mode: str = "multi",
+    ) -> None:
+        copied = [list(r) for r in rows]
+        sents_by_idx: dict[int, dict[str, Any]] = {}
+        for r in copied:
+            s_idx = int(r[4])
+            if s_idx not in sents_by_idx:
+                sents_by_idx[s_idx] = {
+                    "session_zid": zid,
+                    "sentence_index": s_idx,
+                    "sentence_source": r[5],
+                    "sentence_destination": r[6],
+                    "sentence_destination2": r[6],
+                }
+        sentences = [sents_by_idx[idx] for idx in sorted(sents_by_idx)]
+        working = self.tsv_path(zid)
+        self.adapter.save_session(
+            session_zid=zid,
+            slug=f"sess-{zid}",
+            source_language=language,
+            target_language=target_language,
+            text_mode=text_mode,
+            source_raw_text=text,
+            headers=list(HEADERS),
+            data_rows=copied,
+            comments=[],
+            working_tsv_path=working,
+            row_provenances={idx: "fixture:initial" for idx in range(len(copied))},
+            sentences=sentences,
+        )
+        if self.backend == "tsv":
+            working.with_suffix(".txt").write_text(text, encoding="utf-8")
+        comments, cached_headers, cached_rows = self.adapter.load_tsv_rows(working)
+        mapping = desk.load_anki_mapping(self.paths["anki_mapping_file"])
+        with self.arbiter._lock:
+            self.arbiter.sessions[zid] = {
+                "session_zid": zid,
+                "language": language,
+                "target_lang": target_language,
+                "text": text,
+                "text_mode": text_mode,
+                "headers": cached_headers,
+                "data_rows": cached_rows,
+                "comments": comments,
+                "tsv_path": str(working),
+                "role_fields": desk.get_role_fields(mapping, cached_headers),
+                "row_provenances": {idx: "fixture:initial" for idx in range(len(copied))},
+                "lock": threading.RLock(),
+            }
+            self.arbiter._bump_session_revision_locked(zid)
+        if zid not in self.zids:
+            self.zids.append(zid)
+
+    def values(self, zid: str = ZID) -> dict[tuple[int, int], str]:
+        _, headers, rows = self.adapter.load_tsv_rows(self.tsv_path(zid))
+        s_col = headers.index("SentenceSourceIndex")
+        t_col = headers.index("TokenOrder")
+        d_col = headers.index("WordDestination")
+        return {(int(r[s_col]), int(r[t_col])): r[d_col] for r in rows}
+
+    def snapshot(self) -> Any:
+        if self.backend == "sqlite":
+            return {zid: self.adapter.db.get_session_bundle(zid) for zid in self.zids}
+        return {p.name: p.read_bytes() for p in sorted(self.owner.glob("*.tsv"))}
+
+    def visual_idx(self, word: str, text: str = "Haus.\nBaum.") -> int:
+        tokens = desk.tok.build_word_list_internal(text, keep_spaces=True)
+        return next(int(t["visual_idx"]) for t in tokens if t.get("text") == word)
+
+    def target_payload(self, shape: str = "complete", **overrides: Any) -> dict[str, Any]:
+        if shape == "visual":
+            targets: Any = [{"visual_idx": self.visual_idx("Haus"), "sentence_idx": 1}]
+        elif shape == "complete":
+            targets = [{"sentence_idx": 1, "token_order": 0}]
+        elif shape == "legacy":
+            targets = None
+        else:
+            raise AssertionError(f"Unknown target shape: {shape}")
+        body: dict[str, Any] = {
+            "session_zid": ZID,
+            "language": "de",
+            "row_ids": [0],
+            "target_coordinates": targets,
+        }
+        body.update(overrides)
+        return body
+
+    def subscribe(self, zid: str) -> queue.Queue[Any]:
+        ch = self.arbiter.register_subscriber(zid)
+        self._subs.append((zid, ch))
+        return ch
+
+    def cleanup_subscribers(self) -> None:
+        for zid, ch in self._subs:
+            self.arbiter.unregister_subscriber(zid, ch)
+        self._subs.clear()
+
+
+@contextmanager
+def _reword_world(
+    tmp_path: Path,
+    *,
+    backend: str = "sqlite",
+    provider: str = "google",
+    failover_strategy: str = "strict",
+    text_chain: str = "google, deepl",
+    lemma_chain: str = "google, deepl",
+    ai_enrich_fn: Any = None,
+    ai_gated: bool = False,
+) -> Iterator[_RewordEnv]:
+    owner = tmp_path / f"world_{backend}_{provider}"
+    owner.mkdir(parents=True, exist_ok=True)
+    mapping = owner / "anki-mapping.ini"
+    mapping.write_text(REWORD_MAPPING, encoding="utf-8")
+    deepl_settings = owner / "deepl-settings.ini"
+    deepl_secrets = owner / "deepl-secrets.ini"
+    deepl_settings.write_text("[Security]\nSecretsPath=deepl-secrets.ini\n", encoding="utf-8")
+    deepl_secrets.write_text("[DeepL]\nKey=dGVzdC1rZXk=\n", encoding="utf-8")
+
+    with (
+        translation_twin(semicolon_split=True) as trans_twin,
+        intellifiller_twin(enrich_fn=ai_enrich_fn, gated=ai_gated) as ai_twin,
+    ):
+        db_path = owner / "reword.db"
+        cfg = configparser.ConfigParser(interpolation=None)
+        cfg.read_dict(
+            {
+                "storage": {
+                    "backend": backend,
+                    "sqlite_db_path": str(db_path),
+                    "fallback_to_tsv": "false",
+                },
+                "settings": {
+                    "default_language": "de",
+                    "default_target_language": "ru",
+                    "anki_mapping_file": str(mapping),
+                },
+                "pipeline": {
+                    "text_provider_chain": text_chain,
+                    "lemma_provider_chain": lemma_chain,
+                    "text_base_provider": "google",
+                    "lemma_base_provider": "google",
+                    "text_reprocess_provider": "google",
+                    "lemma_reprocess_provider": provider,
+                    "failover_strategy": failover_strategy,
+                    "fast_connectivity_check_ips": "",
+                    "progressive_text_translation": "false",
+                    "provider_call_timeout": "5.0",
+                },
+                "languages": {"de_prompt": "de_default", "en_prompt": "en_default"},
+                "classification": {"enabled": "false"},
+                "wordfill": {"enabled": "false"},
+                "sentences_mode": {"delivery_mode": "container"},
+                "triggers": {
+                    "run_text_translation": "manual",
+                    "run_lemma_base_translation": "manual",
+                    "run_lemma_enrichment": "manual",
+                },
+                "services": {
+                    "translation_server_url": trans_twin.url,
+                    "intellifiller_server_url": ai_twin.url,
+                    "spacy_server_url": "",
+                },
+                "environment": {
+                    "kardenwort_workspace": str(owner),
+                    "deepl_settings_file": str(deepl_settings),
+                },
+                "timeouts": {"translation_timeout": "5", "intellifiller_timeout": "5"},
+                "server": {"api_key": TOKEN, "update_delivery": "controller"},
+            }
+        )
+        paths: dict[str, Any] = {
+            "sqlite_db_path": db_path,
+            "storage_backend": backend,
+            "results_dir": owner,
+            "generated_results_dir": owner,
+            "base_dir": owner,
+            "anki_mapping_file": mapping,
+            "kardenwort_workspace": owner,
+            "deepl_settings_file": deepl_settings,
+        }
+        adapter_cls = desk.SqliteStorageAdapter if backend == "sqlite" else desk.TsvStorageAdapter
+        adapter = adapter_cls(cfg, paths)
+        with _controller_runtime(create_browser_test_server(_Http10Handler)) as server:
+            cfg.set("server", "port", str(server.server_port))
+            cfg.set("server", "controller_port", str(server.server_port))
+            server.config = cfg
+            server.resolved_paths = paths
+            server.goldendict = {"run_intellifiller": False, "server_api_key": TOKEN}
+            server.api_key = TOKEN
+            server.seq_counter = 0
+            server.seq_lock = threading.Lock()
+            server.start_time = time.time()
+            server.arbiter = SessionArbiter(cfg, paths, wordfill_cfg={"enabled": False})
+            server.arbiter.storage_adapter = adapter
+            server.arbiter.goldendict = server.goldendict
+            server.supervisor = ProcessSupervisor(cfg, paths, enabled=False)
+            server.wordfill = {"enabled": False}
+            if backend == "sqlite":
+                refresh_preferences(cfg, paths)
+            server.ui_cfg = desk.resolve_ui_config(cfg)
+            server.start()
+
+            env = _RewordEnv(
+                owner,
+                backend=backend,
+                provider=provider,
+                server=server,
+                adapter=adapter,
+                trans_twin=trans_twin,
+                ai_twin=ai_twin,
+            )
+            env.seed(ZID, BASE_ROWS)
+            try:
+                yield env
+            finally:
+                env.cleanup_subscribers()
+
+
+# =============================================================================
+# 1. Real HTTP Re-word Matrix (SQLite & TSV, Fast & AI, Selectors, Scope, Reorder, Rollback)
+# =============================================================================
+
+@pytest.mark.parametrize("backend", ["sqlite", "tsv"])
+@pytest.mark.parametrize("provider", ["google", "intellifiller"])
+@pytest.mark.parametrize("shape", ["complete", "visual", "legacy"])
+def test_http_reword_matrix_preserves_exact_occurrence_across_backends_and_shapes(
+    tmp_path: Path, backend: str, provider: str, shape: str
+):
+    with _reword_world(tmp_path, backend=backend, provider=provider) as env:
+        before = env.snapshot()
+        st, payload = _post_json(env.port, "/session/reword", env.target_payload(shape, sentence_idx=1))
+        assert st == 200, payload
+        expected_haus = "google: Haus" if provider == "google" else "trans_Haus"
+        assert env.values() == {(1, 0): expected_haus, (2, 0): "tree"}
+
+        twin = env.trans_twin if provider == "google" else env.ai_twin
+        assert len(twin.requests) == 1
+        if backend == "sqlite":
+            other_before = next(w for w in before[ZID]["words"] if w["sentence_index"] == 2)
+            other_after = next(w for w in env.snapshot()[ZID]["words"] if w["sentence_index"] == 2)
+            assert other_after == other_before
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "tsv"])
+@pytest.mark.parametrize("scope", [None, 0, 2], ids=["omitted-master", "explicit-master", "child"])
+def test_http_reword_master_vs_child_sibling_propagation_scope(
+    tmp_path: Path, backend: str, scope: int | None
+):
+    with _reword_world(tmp_path, backend=backend, provider="intellifiller") as env:
+        env.seed(
+            SIBLING_ZID,
+            [
+                ["7", "Haus", "Haus", "", "1", "Haus.", "", "", "", "0"],
+                ["8", "Fremd", "Fremd", "keep-unrelated", "1", "Fremd.", "", "", "", "0"],
+            ],
+            text="Haus.",
+            text_mode="single",
+        )
+        populated_zid = "20261214140003"
+        foreign_zid = "20261214140004"
+        env.seed(
+            populated_zid,
+            [["9", "Haus", "Haus", "keep-existing", "1", "Haus.", "", "", "", "0"]],
+            text="Haus.",
+            text_mode="single",
+        )
+        env.seed(
+            foreign_zid,
+            [["9", "Haus", "Haus", "", "1", "Haus.", "", "", "", "0"]],
+            text="Haus.",
+            language="en",
+            text_mode="single",
+        )
+        sib_ch = env.subscribe(SIBLING_ZID)
+        body = env.target_payload("complete")
+        if scope is not None:
+            body["sentence_idx"] = scope
+        st, payload = _post_json(env.port, "/session/reword", body)
+        assert st == 200, payload
+        assert env.values() == {(1, 0): "trans_Haus", (2, 0): "tree"}
+
+        is_master = scope in (None, 0)
+        assert env.values(SIBLING_ZID) == {(1, 7): ("trans_Haus" if is_master else ""), (1, 8): "keep-unrelated"}
+        assert env.values(populated_zid) == {(1, 9): "keep-existing"}
+        assert env.values(foreign_zid) == {(1, 9): ""}
+        assert len(_drain(sib_ch)) == (1 if is_master else 0)
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "tsv"])
+def test_http_reword_reordered_rows_and_reversed_ai_output_preserve_target(tmp_path: Path, backend: str):
+    def _reversed_enrich(rows: list[dict[str, Any]], payload: dict[str, Any]) -> list[dict[str, Any]]:
+        _ = payload
+        enriched = [
+            {
+                "row_id": r.get("row_id", 0),
+                "WordDestination": f"ai_{r.get('WordSource')}",
+                "WordSourceIPA": f"/{r.get('WordSource')}/",
+                "WordSourceMorphologyAI": "Noun",
+            }
+            for r in rows
+        ]
+        return list(reversed(enriched))
+
+    with _reword_world(tmp_path, backend=backend, provider="intellifiller", ai_enrich_fn=_reversed_enrich) as env:
+        env.arbiter.sessions[ZID]["data_rows"].reverse()
+        st, payload = _post_json(
+            env.port,
+            "/session/reword",
+            env.target_payload("complete", row_ids=[1], sentence_idx=1),
+        )
+        assert st == 200, payload
+        assert env.values() == {(1, 0): "ai_Haus", (2, 0): "tree"}
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "tsv"])
+@pytest.mark.parametrize("provider", ["google", "intellifiller"])
+@pytest.mark.parametrize(
+    "invalid_kind",
+    ["false", "mapping", "visual-mismatch", "visual-absent", "partial", "later-unknown", "contradictory-row"],
+)
+def test_http_reword_invalid_targets_reject_before_provider_or_storage(
+    tmp_path: Path, backend: str, provider: str, invalid_kind: str
+):
+    with _reword_world(tmp_path, backend=backend, provider=provider) as env:
+        valid = {"sentence_idx": 1, "token_order": 0}
+        targets = {
+            "false": False,
+            "mapping": {},
+            "visual-mismatch": [{"visual_idx": env.visual_idx("Baum"), "sentence_idx": 1}],
+            "visual-absent": [{"visual_idx": 99999}],
+            "partial": [{"sentence_idx": 1}],
+            "later-unknown": [valid, {"sentence_idx": 99, "token_order": 0}],
+            "contradictory-row": [{"sentence_idx": 2, "token_order": 0}],
+        }[invalid_kind]
+        before = env.snapshot()
+        st, payload = _post_json(
+            env.port,
+            "/session/reword",
+            env.target_payload(target_coordinates=targets, sentence_idx=1),
+        )
+        assert st >= 400, payload
+        assert env.trans_twin.requests == []
+        assert env.ai_twin.requests == []
+        assert env.snapshot() == before
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "tsv"])
+def test_http_reword_invalid_provider_batch_rolls_back_zero_effect(tmp_path: Path, backend: str):
+    # 1. AI provider returns empty WordDestination for row 1 of a 2-row batch -> zero effect
+    def _broken_ai(rows: list[dict[str, Any]], payload: dict[str, Any]) -> list[dict[str, Any]]:
+        _ = payload
+        return [
+            {
+                "row_id": r.get("row_id", 0),
+                "WordDestination": "ai_Haus" if r.get("WordSource") == "Haus" else "",
+            }
+            for r in rows
+        ]
+
+    with _reword_world(tmp_path / "ai_bad", backend=backend, provider="intellifiller", ai_enrich_fn=_broken_ai) as env:
+        ch = env.subscribe(ZID)
+        before = env.snapshot()
+        st, _ = _post_json(
+            env.port,
+            "/session/reword",
+            env.target_payload(
+                row_ids=[0, 1],
+                sentence_idx=1,
+                target_coordinates=[
+                    {"sentence_idx": 1, "token_order": 0},
+                    {"sentence_idx": 2, "token_order": 0},
+                ],
+            ),
+        )
+        assert st >= 400
+        assert env.snapshot() == before
+        assert _drain(ch) == []
+
+    # 2. Fast provider returns 503 in strict mode -> zero effect
+    with _reword_world(tmp_path / "fast_bad", backend=backend, provider="google", failover_strategy="strict") as env:
+        env.trans_twin.set_provider_mode("google", "503")
+        ch = env.subscribe(ZID)
+        before = env.snapshot()
+        st, _ = _post_json(
+            env.port,
+            "/session/reword",
+            env.target_payload(row_ids=[0], sentence_idx=1),
+        )
+        assert st >= 400
+        assert env.snapshot() == before
+        assert _drain(ch) == []
+
+
+# =============================================================================
+# 2. Multi-Lemma TSV 3-Tuple Disambiguation
+# =============================================================================
+
+def test_multi_lemma_tsv_three_tuple_disambiguation_preserves_shared_coordinates(tmp_path: Path):
+    results_dir = tmp_path / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict(
+        {
+            "settings": {
+                "default_language": "de",
+                "default_target_language": "ru",
+                "storage_backend": "tsv",
+                "results_dir": str(results_dir),
+            },
+            "server": {"api_key": TOKEN},
+        }
+    )
+    resolved_paths = {
+        "base_dir": str(tmp_path),
+        "results_dir": str(results_dir),
+        "anki_mapping_file": str(ROOT_DIR / "anki-mapping.ini"),
+        "kardenwort_workspace": str(tmp_path),
+    }
+    arbiter = SessionArbiter(cfg, resolved_paths)
+    try:
+        tsv_path = results_dir / f"{ZID}.de.tsv"
+        headers = [
+            "TokenOrder", "Quotation", "WordSource", "SentenceSourceIndex",
+            "SentenceSource", "WordDestination", "Goethe",
+        ]
+        rows = [
+            ["2", "Haustuer", "Haus", "1", "Die Haustuer klemmt.", "house", ""],
+            ["2", "Haustuer", "Tuer", "1", "Die Haustuer klemmt.", "door", ""],
+            ["3", "klemmt", "klemmen", "1", "Die Haustuer klemmt.", "jam", ""],
+        ]
+        desk.save_tsv_rows_safely(tsv_path, ["# kardenwort"], headers, rows)
+        adapter = desk.get_storage_adapter(cfg, resolved_paths)
+        roles = {"sentence_index": "SentenceSourceIndex", "lemma": "WordSource", "goethe": "Goethe"}
+
+        updates = [
+            {"sentence_index": 1, "token_order": 2, "target_lemma": "Haus", "field": "Goethe", "value": "A1"},
+            {"sentence_index": 1, "token_order": 2, "target_lemma": "Tuer", "field": "Goethe", "value": "A2"},
+            # Ambiguous 2-tuple update on shared coordinate (1, 2) must be ignored
+            {"sentence_index": 1, "token_order": 2, "field": "Goethe", "value": "COLLIDED"},
+            # Unique coordinate (1, 3) updates via 2-tuple fallback
+            {"sentence_index": 1, "token_order": 3, "field": "Goethe", "value": "B1"},
+        ]
+        _, out_headers, out_rows = arbiter._merge_reword_classification_tsv_locked(
+            adapter, ZID, tsv_path, updates, roles
+        )
+        _, disk_headers, disk_rows = desk.load_tsv_rows(tsv_path)
+        assert out_headers == disk_headers and out_rows == disk_rows
+        by_lemma = {r[disk_headers.index("WordSource")]: r[disk_headers.index("Goethe")] for r in disk_rows}
+        assert by_lemma == {"Haus": "A1", "Tuer": "A2", "klemmen": "B1"}
+    finally:
+        arbiter.enrichment_queue.shutdown()
+
+
+# =============================================================================
+# 3. Real HTTP Re-text & Failover (SQLite & TSV)
+# =============================================================================
+
+@pytest.mark.parametrize("backend", ["sqlite", "tsv"])
+def test_http_retext_auth_failover_persistence_and_cold_recovery(tmp_path: Path, backend: str, monkeypatch):
+    monkeypatch.setattr(desk, "is_network_online_multi", lambda *a, **kw: True)
+    with _reword_world(
+        tmp_path,
+        backend=backend,
+        provider="google",
+        failover_strategy="chain",
+        text_chain="google, deepl",
+    ) as env:
+        env.seed(SIBLING_ZID, BASE_ROWS)
+        before_main = env.snapshot()
+        ch = env.subscribe(ZID)
+
+        # Wrong token rejected with 403 and zero provider/storage effects
+        st_bad, _ = _post_json(
+            env.port,
+            "/session/retext",
+            {"session_zid": ZID, "language": "de", "text_mode": "multi"},
+            token="wrong-token",
+        )
+        assert st_bad == 403
+        assert env.trans_twin.provider_calls == []
+        assert env.snapshot() == before_main
+        assert _drain(ch) == []
+
+        # Google 429 fails over cleanly to DeepL
+        env.trans_twin.set_provider_mode("google", "429")
+        st_ok, body_ok = _post_json(
+            env.port,
+            "/session/retext",
+            {"session_zid": ZID, "language": "de", "text_mode": "multi"},
+        )
+        assert st_ok == 200, body_ok
+        data = body_ok["data"]
+        assert data["sentences"] == {"1": "deepl: Haus.", "2": "deepl: Baum."}
+        assert data["text_provenance"] == "live:deepl"
+        assert data["active_text_provider"] == "deepl"
+
+        # SSE broadcast delivered with stage == translated_text
+        ev = ch.get(timeout=2.0)
+        assert ev["stage"] == "translated_text"
+        assert ev["sentences"] == {1: "deepl: Haus.", 2: "deepl: Baum."}
+
+        # Words and sibling session untouched
+        assert env.values(ZID) == {(1, 0): "house", (2, 0): "tree"}
+        assert env.values(SIBLING_ZID) == {(1, 0): "house", (2, 0): "tree"}
+
+        # Cold recovery on SQLite reads live:deepl from DB after clearing in-memory cache
+        if backend == "sqlite":
+            env.arbiter.sessions.clear()
+            st_cold, cold = _get_json(env.port, f"/session/status?zid={ZID}")
+            assert st_cold == 200
+            assert cold["data"]["text_provenance"] == "live:deepl"
+            assert "deepl: Haus." in cold["data"]["translatedText"]
+            assert "deepl: Baum." in cold["data"]["translatedText"]
+
+
+# =============================================================================
+# 4. SessionArbiter Concurrent Save / Delete / Sibling Eviction Reconciliation
+# =============================================================================
+
+def test_session_arbiter_concurrent_edit_delete_and_soft_deleted_sibling_eviction(tmp_path: Path):
+    # Case A & B: Gated IntelliFillerTwin interleaves real reword_session with concurrent save_session
+    with _reword_world(tmp_path, backend="sqlite", provider="intellifiller", ai_gated=True) as env:
+        errors: list[BaseException] = []
+
+        def _run_reword_row0():
+            try:
+                env.arbiter.reword_session(
+                    ZID,
+                    selected_rows=[0],
+                    language="de",
+                    sentence_idx=1,
+                    target_coordinates=[{"sentence_idx": 1, "token_order": 0}],
+                )
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        # Case A: concurrent edit on row 1 during gated reword of row 0
+        t1 = threading.Thread(target=_run_reword_row0)
+        t1.start()
+        assert env.ai_twin.on_request_event.wait(timeout=5.0)
+        env.arbiter.save_session(
+            session_zid=ZID,
+            deltas=[
+                {
+                    "row_id": 1,
+                    "sentence_idx": 2,
+                    "token_order": 0,
+                    "column": "WordDestination",
+                    "value": "concurrent-edit",
+                },
+                {"row_id": 1, "sentence_idx": 2, "token_order": 0, "column": "DeskSelected", "value": "1"},
+            ],
+            language="de",
+        )
+        env.ai_twin.gate_event.set()
+        t1.join(timeout=5.0)
+        assert not errors, errors
+
+        assert env.values(ZID) == {(1, 0): "trans_Haus", (2, 0): "concurrent-edit"}
+        cached_rows = env.arbiter.sessions[ZID]["data_rows"]
+        cached_headers = env.arbiter.sessions[ZID]["headers"]
+        by_s = {int(r[cached_headers.index("SentenceSourceIndex")]): r for r in cached_rows}
+        assert by_s[1][cached_headers.index("WordDestination")] == "trans_Haus"
+        assert by_s[2][cached_headers.index("WordDestination")] == "concurrent-edit"
+        assert by_s[2][cached_headers.index("DeskSelected")] == "1"
+
+        # Case B: concurrent _delete on row 1 (with SaveReceipt) during gated reword of row 0 -> zero resurrection
+        env.ai_twin.gate_event.clear()
+        env.ai_twin.on_request_event.clear()
+        t2 = threading.Thread(target=_run_reword_row0)
+        t2.start()
+        assert env.ai_twin.on_request_event.wait(timeout=5.0)
+        del_delta = {"row_id": 1, "sentence_idx": 2, "token_order": 0, "column": "_delete", "value": True}
+        req_id = f"{int(time.time()):010d}-{'a' * 32}"
+        receipt = SaveReceipt.from_snapshot(req_id, ZID, [del_delta], None, "de")
+        env.arbiter.save_session(session_zid=ZID, deltas=[del_delta], language="de", receipt=receipt)
+        env.ai_twin.gate_event.set()
+        t2.join(timeout=5.0)
+        assert not errors, errors
+
+        assert env.values(ZID) == {(1, 0): "trans_Haus"}
+        db_coords = {(w["sentence_index"], w["token_order"]) for w in env.adapter.db.get_words_by_session(ZID)}
+        assert db_coords == {(1, 0)}
+
+        # Case C: soft-deleted SQLite sibling is evicted during propagate_enrichment_to_siblings with 0 SSE events
+        live_sib = "20261214140010"
+        dead_sib = "20261214140011"
+        empty_row = [["0", "Haus", "Haus", "", "1", "Haus.", "", "", "", "0"]]
+        env.seed(live_sib, empty_row, text="Haus.", text_mode="single")
+        env.seed(dead_sib, empty_row, text="Haus.", text_mode="single")
+        env.adapter.db.soft_delete_session(dead_sib)
+        dead_ch = env.subscribe(dead_sib)
+
+        env.arbiter.propagate_enrichment_to_siblings(
+            {"Haus": {"WordDestination": "dom-ai", "word_provenance": "live:intellifiller"}},
+            exclude_session_zid=ZID,
+            language="de",
+        )
+        assert env.values(live_sib) == {(1, 0): "dom-ai"}
+        assert dead_sib not in env.arbiter.sessions
+        assert _drain(dead_ch) == []
+
+
+# =============================================================================
+# 5. Real AF_INET6 IPV6_V6ONLY=1 [::1] Stage Delivery
+# =============================================================================
+
+@pytest.mark.parametrize(
+    "raw_host,expected",
+    [
+        ("", "127.0.0.1"),
+        ("   ", "127.0.0.1"),
+        ("0.0.0.0", "127.0.0.1"),
+        ("::", "::1"),
+        ("[::]", "::1"),
+        ("::1", "::1"),
+        ("[::1]", "::1"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("localhost", "localhost"),
+    ],
+)
+def test_normalize_loopback_connect_host_matrix(raw_host: str, expected: str):
+    assert delivery.normalize_loopback_connect_host(raw_host) == expected
+
+
+def test_deliver_stage_reaches_real_ipv6_wildcard_v6only_listener(tmp_path: Path):
+    stage_token = "ipv6-stage-secret-token"
+    cfg, paths, gd, _ = desk.load_config(ROOT_DIR / "config.ini")
+    db_file = tmp_path / "ipv6_stage.db"
+    results_dir = tmp_path / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    cfg.set("storage", "backend", "sqlite")
+    cfg.set("storage", "sqlite_db_path", str(db_file))
+    cfg.set("server", "host", "::")
+    cfg.set("server", "api_key", stage_token)
+    paths = dict(paths)
+    paths.update(storage_backend="sqlite", sqlite_db_path=db_file, results_dir=results_dir)
+
+    server = ControllerHTTPServer(("::", 0), _Http10Handler)
+    assert server.address_family == socket.AF_INET6
+    if os.name == "nt":
+        assert server.socket.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY) == 1
+
+    cfg.set("server", "controller_port", str(server.server_port))
+    cfg.set("server", "port", str(server.server_port))
+
+    dispatcher = events.EventDispatcher.get_instance()
+    stream_q = dispatcher.register_stream("ipv6-canonical-stream", [ZID])
+    with _controller_runtime(server):
+        server.disable_nagle_algorithm = True
+        server.config = cfg
+        server.resolved_paths = paths
+        server.goldendict = dict(gd, server_host="::", server_port=server.server_port)
+        server.api_key = stage_token
+        server.seq_counter = 0
+        server.seq_lock = threading.Lock()
+        server.start_time = 0.0
+        server.arbiter = SessionArbiter(cfg, paths)
+        server.arbiter.goldendict = server.goldendict
+        server.supervisor = ProcessSupervisor(cfg, paths, enabled=False)
+        refresh_preferences(cfg, paths)
+        server.ui_cfg = desk.resolve_ui_config(cfg)
+
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        try:
+            local_dispatcher = events.EventDispatcher()
+            local_dispatcher.controller_owned = False
+            with delivery.controller_producer():
+                delivery.deliver_stage(
+                    cfg,
+                    ZID,
+                    {"type": "update", "stage": "source", "status": "success"},
+                    local_dispatcher,
+                )
+            ev = stream_q.get(timeout=3.0)
+            assert ev["stage"] == "source" and ev["status"] == "success"
+
+            with urllib.request.urlopen(f"http://[::1]:{server.server_port}/api/v1/health", timeout=3.0) as resp:
+                assert resp.status == 200
+            if os.name == "nt":
+                with pytest.raises((urllib.error.URLError, ConnectionRefusedError, OSError)):
+                    urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/api/v1/health", timeout=1.5)
+        finally:
+            dispatcher.unregister_stream("ipv6-canonical-stream", stream_q)
+            server.shutdown()
+            thread.join(timeout=5.0)
+
+
+# =============================================================================
+# 6. Seeded Property Test #3: SessionArbiter Race & Save-Receipt Invariant
+# =============================================================================
+
+def _next_req_id(rng: random.Random, epoch_now: int) -> str:
+    return f"{epoch_now:010d}-{rng.getrandbits(128):032x}"
+
+
+def _assert_arbiter_matches_model(
+    env: _RewordEnv,
+    zid: str,
+    model: dict[tuple[int, int], dict[str, Any]],
+) -> None:
+    db_words = {(w["sentence_index"], w["token_order"]): w for w in env.adapter.db.get_words_by_session(zid)}
+    expected_alive = {c for c, st in model.items() if st["alive"]}
+    assert set(db_words.keys()) == expected_alive
+
+    for coord in expected_alive:
+        row = db_words[coord]
+        assert row["word_destination"] == model[coord]["word_destination"]
+        assert "," not in (row["word_destination"] or "")
+        assert bool(row["selected"]) is model[coord]["selected"]
+
+    if zid in env.arbiter.sessions:
+        sess = env.arbiter.sessions[zid]
+        hdrs = sess["headers"]
+        s_col = hdrs.index("SentenceSourceIndex")
+        t_col = hdrs.index("TokenOrder")
+        d_col = hdrs.index("WordDestination")
+        sel_col = hdrs.index("DeskSelected")
+        cached = {
+            (int(r[s_col]), int(r[t_col])): (r[d_col], r[sel_col] == "1")
+            for r in sess["data_rows"]
+        }
+        assert set(cached.keys()) == expected_alive
+        for coord in expected_alive:
+            assert cached[coord] == (model[coord]["word_destination"], model[coord]["selected"])
+
+
+def test_property_session_arbiter_races_and_save_receipts_seeded(tmp_path: Path):
+    """Seeded Property Test #3: 130 deterministic ops including gated concurrent races & SaveReceipts."""
+    prop_zid = "20261214149999"
+    shared_lemmas = ["Haus", "Weg", "Zeit"]
+    init_rows: list[list[str]] = []
+    model: dict[tuple[int, int], dict[str, Any]] = {}
+    for s_idx in range(1, 4):
+        sent_text = f"Satz {s_idx} Haus Weg Zeit."
+        for t_idx in range(3):
+            lemma = shared_lemmas[(s_idx + t_idx) % len(shared_lemmas)]
+            dest = f"init_s{s_idx}_t{t_idx}"
+            init_rows.append([str(t_idx), lemma, lemma, dest, str(s_idx), sent_text, f"T{s_idx}", "", "", "0"])
+            model[(s_idx, t_idx)] = {"alive": True, "lemma": lemma, "word_destination": dest, "selected": False}
+
+    rng = random.Random(202612143)
+    epoch_now = int(time.time())
+    deleted_receipts: dict[tuple[int, int], str] = {}
+
+    with _reword_world(tmp_path, backend="sqlite", provider="google", ai_gated=False) as env:
+        env.seed(
+            prop_zid,
+            init_rows,
+            text="\n".join(f"Satz {i} Haus Weg Zeit." for i in range(1, 4)),
+            text_mode="multi",
+        )
+
+        for step in range(130):
+            alive = sorted(c for c, st in model.items() if st["alive"])
+            deleted = sorted(deleted_receipts.keys())
+            op = rng.choices(
+                [
+                    "save_edit",
+                    "save_toggle_select",
+                    "save_stale",
+                    "delete_receipt",
+                    "undo_receipt",
+                    "reword_fast",
+                    "race_reword_vs_edit",
+                    "race_reword_vs_delete",
+                    "cold_reload",
+                ],
+                weights=[24, 14, 8, 10, 10, 14, 8, 6, 6],
+                k=1,
+            )[0]
+
+            if op == "save_edit" and alive:
+                s_idx, t_idx = rng.choice(alive)
+                new_val = f"ed{step}_s{s_idx}_t{t_idx}"
+                env.arbiter.save_session(
+                    prop_zid,
+                    [
+                        {
+                            "row_id": t_idx,
+                            "sentence_idx": s_idx,
+                            "token_order": t_idx,
+                            "column": "WordDestination",
+                            "value": new_val,
+                        }
+                    ],
+                    language="de",
+                )
+                model[(s_idx, t_idx)]["word_destination"] = new_val
+
+            elif op == "save_toggle_select" and alive:
+                s_idx, t_idx = rng.choice(alive)
+                new_sel = not model[(s_idx, t_idx)]["selected"]
+                env.arbiter.save_session(
+                    prop_zid,
+                    [
+                        {
+                            "row_id": t_idx,
+                            "sentence_idx": s_idx,
+                            "token_order": t_idx,
+                            "column": "DeskSelected",
+                            "value": "1" if new_sel else "0",
+                        }
+                    ],
+                    language="de",
+                )
+                model[(s_idx, t_idx)]["selected"] = new_sel
+
+            elif op == "save_stale" and alive:
+                s_idx, t_idx = rng.choice(alive)
+                with pytest.raises(StructuredError) as stale_exc:
+                    env.arbiter.save_session(
+                        prop_zid,
+                        [
+                            {
+                                "row_id": t_idx,
+                                "sentence_idx": s_idx,
+                                "token_order": t_idx,
+                                "column": "WordDestination",
+                                "value": "bad",
+                            }
+                        ],
+                        fingerprint="stale-fingerprint-xyz",
+                        language="de",
+                    )
+                assert stale_exc.value.error_code == ErrorCode.ROW_STALE
+
+            elif op == "delete_receipt" and len(alive) > 3:
+                s_idx, t_idx = rng.choice(alive)
+                delta = {
+                    "row_id": t_idx,
+                    "sentence_idx": s_idx,
+                    "token_order": t_idx,
+                    "column": "_delete",
+                    "value": True,
+                }
+                req_id = _next_req_id(rng, epoch_now)
+                receipt = SaveReceipt.from_snapshot(req_id, prop_zid, [delta], None, "de")
+                env.arbiter.save_session(prop_zid, [delta], language="de", receipt=receipt)
+                model[(s_idx, t_idx)]["alive"] = False
+                deleted_receipts[(s_idx, t_idx)] = req_id
+
+            elif op == "undo_receipt" and deleted:
+                s_idx, t_idx = rng.choice(deleted)
+                orig_req_id = deleted_receipts.pop((s_idx, t_idx))
+                delta = {
+                    "row_id": t_idx,
+                    "sentence_idx": s_idx,
+                    "token_order": t_idx,
+                    "column": "_delete",
+                    "value": False,
+                    "restore_receipt": orig_req_id,
+                }
+                undo_receipt = SaveReceipt.from_snapshot(_next_req_id(rng, epoch_now), prop_zid, [delta], None, "de")
+                env.arbiter.save_session(prop_zid, [delta], language="de", receipt=undo_receipt)
+                model[(s_idx, t_idx)]["alive"] = True
+
+            elif op == "reword_fast" and alive:
+                s_idx, t_idx = rng.choice(alive)
+                env.config.set("pipeline", "lemma_reprocess_provider", "google")
+                env.arbiter.reword_session(
+                    prop_zid,
+                    language="de",
+                    sentence_idx=s_idx,
+                    target_coordinates=[{"sentence_idx": s_idx, "token_order": t_idx}],
+                )
+                model[(s_idx, t_idx)]["word_destination"] = f"google: {model[(s_idx, t_idx)]['lemma']}"
+
+            elif op in ("race_reword_vs_edit", "race_reword_vs_delete") and len(alive) > 3:
+                coord_a, coord_b = rng.sample(alive, 2)
+                s_a, t_a = coord_a
+                s_b, t_b = coord_b
+                env.config.set("pipeline", "lemma_reprocess_provider", "intellifiller")
+                env.ai_twin.gate_event.clear()
+                env.ai_twin.on_request_event.clear()
+                race_errors: list[BaseException] = []
+
+                def _worker_ai(sa: int = s_a, ta: int = t_a) -> None:
+                    try:
+                        env.arbiter.reword_session(
+                            prop_zid,
+                            language="de",
+                            sentence_idx=sa,
+                            target_coordinates=[{"sentence_idx": sa, "token_order": ta}],
+                        )
+                    except BaseException as exc:  # noqa: BLE001
+                        race_errors.append(exc)
+
+                worker = threading.Thread(target=_worker_ai)
+                worker.start()
+                try:
+                    assert env.ai_twin.on_request_event.wait(timeout=5.0)
+                    if op == "race_reword_vs_edit":
+                        race_val = f"race{step}_s{s_b}_t{t_b}"
+                        env.arbiter.save_session(
+                            prop_zid,
+                            [
+                                {
+                                    "row_id": t_b,
+                                    "sentence_idx": s_b,
+                                    "token_order": t_b,
+                                    "column": "WordDestination",
+                                    "value": race_val,
+                                }
+                            ],
+                            language="de",
+                        )
+                        model[coord_b]["word_destination"] = race_val
+                    else:
+                        del_delta = {
+                            "row_id": t_b,
+                            "sentence_idx": s_b,
+                            "token_order": t_b,
+                            "column": "_delete",
+                            "value": True,
+                        }
+                        req_id = _next_req_id(rng, epoch_now)
+                        rcpt = SaveReceipt.from_snapshot(req_id, prop_zid, [del_delta], None, "de")
+                        env.arbiter.save_session(prop_zid, [del_delta], language="de", receipt=rcpt)
+                        model[coord_b]["alive"] = False
+                        deleted_receipts[coord_b] = req_id
+                finally:
+                    env.ai_twin.gate_event.set()
+                    worker.join(timeout=5.0)
+
+                assert not race_errors, race_errors
+                model[coord_a]["word_destination"] = f"trans_{model[coord_a]['lemma']}"
+
+            elif op == "cold_reload":
+                env.arbiter.sessions.clear()
+                restored = env.adapter.restore_session(prop_zid)
+                r_hdrs = restored["headers"]
+                r_s = r_hdrs.index("SentenceSourceIndex")
+                r_t = r_hdrs.index("TokenOrder")
+                r_d = r_hdrs.index("WordDestination")
+                r_sel = r_hdrs.index("DeskSelected")
+                restored_map = {
+                    (int(r[r_s]), int(r[r_t])): (r[r_d], r[r_sel] == "1")
+                    for r in restored["data_rows"]
+                }
+                expected_alive = {c for c, st in model.items() if st["alive"]}
+                assert set(restored_map.keys()) == expected_alive
+                for coord in expected_alive:
+                    assert restored_map[coord] == (model[coord]["word_destination"], model[coord]["selected"])
+
+            _assert_arbiter_matches_model(env, prop_zid, model)

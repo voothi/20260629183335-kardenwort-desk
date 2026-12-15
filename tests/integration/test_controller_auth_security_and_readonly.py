@@ -1,0 +1,853 @@
+"""Canonical integration suite for controller auth, CORS/CSRF, HTML escaping, redaction, and passive GETs.
+
+Covers UC-11 and UC-12 over real loopback HTTP controllers, real isolated SQLite databases,
+and loopback Digital Twins (`tests/fixtures/sidecar_twins.py`) with zero DB mocks and zero sleeps.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import hashlib
+import json
+import logging
+from pathlib import Path
+import re
+import socket
+import threading
+import time
+from typing import Any, Iterator
+import urllib.error
+import urllib.request
+
+import pytest
+
+import kardenwort_controller as controller
+from kardenwort_controller import ControllerRequestHandler, ProcessSupervisor, SessionArbiter, _controller_runtime
+import kardenwort_desk as desk
+from kardenwort_events import EventDispatcher
+from kardenwort_state_runtime import refresh_preferences
+from tests.browser_test_server import create_browser_test_server
+from tests.fixtures.sidecar_twins import DigitalTwinSuite, digital_twin_suite
+
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+TOKEN = "phase3-auth-secret-token"
+SESSION_ZID = "20261214130001"
+DONOR_ZID = "20261214130002"
+DRAFT_ZID = "20261214130003"
+
+HEADERS = [
+    "TokenOrder",
+    "Quotation",
+    "WordSource",
+    "WordSourceInflectedForm",
+    "SentenceSourceIndex",
+    "SentenceSource",
+    "SentenceDestination",
+    "WordDestination",
+    "WordSourceIPA",
+    "WordSourceMorphologyAI",
+    "WordSourcePOS",
+    "WordSourceGender",
+    "ClassificationOxford",
+    "Provenance",
+    "DeskSelected",
+]
+
+BROWSER_NAV_HEADERS = {
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Site": "none",
+}
+
+HOSTILE_LITERAL = (
+    'q"\'&<img src=x onerror=window.__xss=1></script>'
+    '<script>window.__xss=2</script> prose Uebersetzung'
+)
+SKELETON_POISON = "literal skeleton-loader <img src=x onerror=window.__xss=3>"
+
+
+class _Http10Handler(ControllerRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _http_raw(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: dict[str, Any] | None = None,
+) -> tuple[int, dict[str, str], str]:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req_headers = dict(headers or {})
+    if data is not None and "Content-Type" not in req_headers:
+        req_headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    opener = urllib.request.build_opener(_NoRedirect())
+    try:
+        resp = opener.open(req, timeout=8.0)
+    except urllib.error.HTTPError as err:
+        resp = err
+    with resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        hdrs = {k.lower(): v for k, v in resp.headers.items()}
+        return resp.status, hdrs, raw
+
+
+def _http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: dict[str, Any] | None = None,
+) -> tuple[int, dict[str, str], dict[str, Any]]:
+    status, hdrs, raw = _http_raw(url, method=method, headers=headers, body=body)
+    return status, hdrs, json.loads(raw)
+
+
+def _http_duplicate_host_request(port: int, path: str, host_a: str, host_b: str) -> tuple[int, str]:
+    lines = [
+        f"GET {path} HTTP/1.1",
+        f"Host: {host_a}",
+        f"Host: {host_b}",
+        "Connection: close",
+        "",
+        "",
+    ]
+    raw_req = "\r\n".join(lines).encode("ascii")
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.sendall(raw_req)
+        chunks: list[bytes] = []
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    status_line = text.splitlines()[0] if text else ""
+    parts = status_line.split()
+    status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+    return status_code, text
+
+
+@contextmanager
+def _controller_world(
+    tmp_path: Path,
+    *,
+    init_db: bool = True,
+    token: str = TOKEN,
+) -> Iterator[tuple[str, Any, Any, DigitalTwinSuite]]:
+    with digital_twin_suite() as twins:
+        config, paths, gd, _ = desk.load_config(ROOT_DIR / "config.ini")
+        results_dir = tmp_path / "results"
+        favorites_dir = tmp_path / "favorites"
+        results_dir.mkdir(parents=True, exist_ok=True)
+        favorites_dir.mkdir(parents=True, exist_ok=True)
+        db_path = tmp_path / "controller.db"
+
+        deepl_settings = tmp_path / "deepl-settings.ini"
+        deepl_secrets = tmp_path / "deepl-secrets.ini"
+        deepl_settings.write_text("[Security]\nSecretsPath=deepl-secrets.ini\n", encoding="utf-8")
+        deepl_secrets.write_text("[DeepL]\nKey=dGVzdC1rZXk=\n", encoding="utf-8")
+
+        config.read_dict(
+            {
+                "storage": {
+                    "backend": "sqlite",
+                    "sqlite_db_path": str(db_path),
+                    "fallback_to_tsv": "false",
+                },
+                "project_structure": {"generated_results_dir": str(results_dir)},
+                "environment": {"deepl_settings_file": str(deepl_settings)},
+                "services": {
+                    "spacy_server_url": twins.spacy_url,
+                    "translation_server_url": twins.translation_url,
+                    "intellifiller_server_url": twins.intellifiller_url,
+                },
+                "rendering": {"display_mode": "monolithic"},
+                "sentences_mode": {"enabled": "false"},
+                "wordfill": {"enabled": "false"},
+                "pipeline": {
+                    "text_provider_chain": "google",
+                    "lemma_provider_chain": "google",
+                    "failover_strategy": "strict",
+                    "fast_connectivity_check_ips": "",
+                    "progressive_text_translation": "false",
+                },
+                "server": {"update_delivery": "controller", "api_key": token},
+            }
+        )
+        paths = dict(paths)
+        paths.update(
+            base_dir=tmp_path,
+            results_dir=results_dir,
+            generated_results_dir=results_dir,
+            favorites_output_dir=favorites_dir,
+            sqlite_db_path=db_path,
+            storage_backend="sqlite",
+            deepl_settings_file=deepl_settings,
+        )
+        with _controller_runtime(create_browser_test_server(_Http10Handler)) as server:
+            config.set("server", "port", str(server.server_port))
+            config.set("server", "controller_port", str(server.server_port))
+            gd = dict(gd)
+            gd.update(
+                server_enabled=True,
+                server_api_key=token,
+                server_host="127.0.0.1",
+                server_port=server.server_port,
+                run_intellifiller=False,
+            )
+            server.config = config
+            server.resolved_paths = paths
+            server.goldendict = gd
+            server.api_key = token
+            server.seq_counter = 0
+            server.seq_lock = threading.Lock()
+            server.start_time = time.time()
+            server.arbiter = SessionArbiter(config, paths, wordfill_cfg={"enabled": False})
+            server.arbiter.goldendict = gd
+            server.supervisor = ProcessSupervisor(config, paths, enabled=False)
+            server.wordfill = desk.resolve_wordfill_config(config, paths)
+            adapter = (
+                desk.SqliteStorageAdapter(config=config, resolved_paths=paths, db_path=db_path)
+                if init_db
+                else None
+            )
+            if init_db:
+                refresh_preferences(config, paths)
+            server.ui_cfg = desk.resolve_ui_config(config)
+            server.start()
+            yield f"http://127.0.0.1:{server.server_port}", server, adapter, twins
+
+
+def _seed_session(
+    adapter: Any,
+    zid: str = SESSION_ZID,
+    *,
+    slug: str = "auth-session",
+    sentence: str = "Das Haus ist alt.",
+    word: str = "Haus",
+    trans: str = "house",
+    ipa: str = "/haʊs/",
+    morph: str = "Substantiv",
+) -> None:
+    adapter.save_session(
+        session_zid=zid,
+        slug=slug,
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text=sentence,
+        headers=list(HEADERS),
+        data_rows=[
+            [
+                "0", word, word, word, "1", sentence, trans,
+                trans, ipa, morph, "n.", "n", "3k:A1", "live:test", "1",
+            ]
+        ],
+        sentences=[
+            {
+                "session_zid": zid,
+                "sentence_index": 1,
+                "sentence_source": sentence,
+                "sentence_destination": trans,
+                "sentence_destination2": trans,
+                "text_provenance": "live:test",
+            }
+        ],
+    )
+
+
+def _set_unconfigured_key(server: Any, mode: str) -> None:
+    if mode == "absent":
+        if hasattr(server, "api_key"):
+            delattr(server, "api_key")
+        if server.config.has_option("server", "api_key"):
+            server.config.remove_option("server", "api_key")
+    elif mode == "empty":
+        server.api_key = ""
+        server.config.set("server", "api_key", "")
+    elif mode == "whitespace":
+        server.api_key = "   \t\n  "
+        server.config.set("server", "api_key", "   \t\n  ")
+    else:
+        raise ValueError(f"Unknown key mode: {mode}")
+
+
+def _snapshot_db(adapter: Any) -> dict[str, list[dict[str, Any]]]:
+    with adapter.db.get_connection(read_only=True) as conn:
+        return {
+            "sessions": [dict(r) for r in conn.execute("SELECT * FROM sessions ORDER BY zid").fetchall()],
+            "sentences": [
+                dict(r)
+                for r in conn.execute("SELECT * FROM sentences ORDER BY session_zid, sentence_index").fetchall()
+            ],
+            "words": [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM words ORDER BY session_zid, sentence_index, token_order"
+                ).fetchall()
+            ],
+            "projects": [dict(r) for r in conn.execute("SELECT * FROM projects ORDER BY id").fetchall()],
+            "project_sessions": [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM project_sessions ORDER BY project_id, order_index, session_zid"
+                ).fetchall()
+            ],
+            "overview_selections": [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM overview_selections ORDER BY session_zid, sentence_index, token_order"
+                ).fetchall()
+            ],
+        }
+
+
+def _snapshot_dir(directory: Path) -> dict[str, str]:
+    if not directory.exists():
+        return {}
+    return {
+        str(p.relative_to(directory)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(directory.rglob("*"))
+        if p.is_file() and p.name not in ("db.log", "speed_trace.jsonl")
+    }
+
+
+# =============================================================================
+# 1. Fail-Closed API Token Auth, Path Traversal & TSV Content-Disposition
+# =============================================================================
+
+@pytest.mark.parametrize("key_mode", ["empty", "whitespace", "absent"])
+def test_unconfigured_api_key_fails_closed_across_sensitive_routes(tmp_path: Path, key_mode: str):
+    with _controller_world(tmp_path) as (server_url, server, adapter, _):
+        _seed_session(adapter, SESSION_ZID)
+        pid = adapter.db.create_project(title="SecretProject", slug="secret-proj")
+        adapter.db.link_session_to_project(pid, SESSION_ZID)
+
+        dispatcher = EventDispatcher.get_instance()
+        stream_id = f"stream-unconfig-{key_mode}"
+        q = dispatcher.register_stream(stream_id, [SESSION_ZID])
+        with server.arbiter.enrichment_queue._lock:
+            server.arbiter.enrichment_queue._active_progressive_sessions[SESSION_ZID] = True
+        try:
+            _set_unconfigured_key(server, key_mode)
+
+            st, _, payload = _http_json(
+                f"{server_url}/api/v1/events/subscriptions",
+                method="POST",
+                body={"stream_id": stream_id, "sessions": [SESSION_ZID]},
+            )
+            assert st == 403 and payload.get("error_code") == "TOKEN_NOT_CONFIGURED"
+
+            st_dump, _, raw_dump = _http_raw(f"{server_url}/api/v1/admin/backup/dump.sql")
+            assert st_dump == 403
+            assert json.loads(raw_dump).get("error_code") == "TOKEN_NOT_CONFIGURED"
+            assert "CREATE TABLE" not in raw_dump
+
+            sensitive_gets = (
+                f"/api/v1/sessions/{SESSION_ZID}/tsv",
+                f"/api/v1/admin/sessions/{SESSION_ZID}/tsv",
+                f"/sessions/{SESSION_ZID}/tsv",
+                "/api/v1/admin/sessions",
+                "/api/v1/admin/trash",
+                "/api/v1/admin/telemetry",
+                "/api/v1/admin/projects",
+                f"/api/v1/admin/projects/synthesize?project_id={pid}",
+                f"/events?session={SESSION_ZID}",
+                f"/api/v1/events?session={SESSION_ZID}",
+                f"/session/status?zid={SESSION_ZID}",
+                f"/api/v1/sessions/{SESSION_ZID}/worker_status",
+            )
+            for route in sensitive_gets:
+                st_r, _, raw_r = _http_raw(f"{server_url}{route}")
+                assert st_r == 403, (route, key_mode, st_r, raw_r[:200])
+                assert json.loads(raw_r).get("error_code") == "TOKEN_NOT_CONFIGURED"
+                assert "SecretProject" not in raw_r
+                assert "Das Haus ist alt." not in raw_r
+
+            st_null, _, pay_null = _http_json(f"{server_url}/api/v1/health", headers={"Origin": "null"})
+            assert st_null == 403 and pay_null.get("error_code") == "TOKEN_NOT_CONFIGURED"
+
+            # Positive controls remain open without leaking active_progressive_sessions
+            st_h, _, pay_h = _http_json(f"{server_url}/api/v1/health")
+            assert st_h == 200 and pay_h["data"]["ok"] is True
+
+            st_c, _, pay_c = _http_json(f"{server_url}/api/v1/config")
+            assert st_c == 200 and pay_c["status"] == "success"
+
+            st_q, _, pay_q = _http_json(f"{server_url}/api/v1/queue/status")
+            assert st_q == 200 and "active_progressive_sessions" not in pay_q["data"]
+        finally:
+            dispatcher.unregister_stream(stream_id, q)
+            with server.arbiter.enrichment_queue._lock:
+                server.arbiter.enrichment_queue._active_progressive_sessions.pop(SESSION_ZID, None)
+
+
+def test_configured_token_traversal_queue_status_and_tsv_disposition(tmp_path: Path):
+    with _controller_world(tmp_path) as (server_url, server, adapter, _):
+        _seed_session(adapter, SESSION_ZID, slug='привет"мир')
+
+        # Path traversal under /web/ is rejected
+        st_trav, _, _ = _http_raw(f"{server_url}/web/../assets/admin.html")
+        assert st_trav in (401, 403)
+
+        # /api/v1/queue/status redacts active_progressive_sessions without token, includes it with valid token
+        st_no, _, pay_no = _http_json(f"{server_url}/api/v1/queue/status")
+        assert st_no == 200 and "active_progressive_sessions" not in pay_no["data"]
+
+        st_ok, _, pay_ok = _http_json(
+            f"{server_url}/api/v1/queue/status",
+            headers={"X-API-Token": server.api_key},
+        )
+        assert st_ok == 200 and "active_progressive_sessions" in pay_ok["data"]
+
+        # Wrong token on mutating route fails with 403 + no-store + no-referrer + no secret leak
+        st_wrong, hdrs_wrong, body_wrong = _http_raw(
+            f"{server_url}/session/create",
+            method="POST",
+            headers={"X-API-Token": "wrong-secret"},
+            body={"text": "Haus.", "language": "de", "bypass_lang_check": True},
+        )
+        assert st_wrong == 403
+        assert hdrs_wrong.get("cache-control") == "no-store"
+        assert hdrs_wrong.get("referrer-policy") == "no-referrer"
+        assert server.api_key not in body_wrong
+
+        # TSV download sanitizes Unicode & quotes in Content-Disposition
+        st_tsv, hdrs_tsv, body_tsv = _http_raw(
+            f"{server_url}/api/v1/sessions/{SESSION_ZID}/tsv",
+            headers={"X-API-Token": server.api_key},
+        )
+        assert st_tsv == 200
+        cd = hdrs_tsv.get("content-disposition", "")
+        assert "attachment; filename=" in cd
+        assert "filename*=UTF-8''" in cd
+        assert "\r" not in cd and "\n" not in cd
+        assert "Haus" in body_tsv
+
+
+# =============================================================================
+# 2. Hostile Origin / CORS Rejection, Duplicate Host & GoldenDict Iframe CSRF
+# =============================================================================
+
+def test_hostile_cors_duplicate_host_and_goldendict_iframe_csrf(tmp_path: Path):
+    with _controller_world(tmp_path) as (server_url, server, adapter, _):
+        _seed_session(adapter, SESSION_ZID)
+        before_db = _snapshot_db(adapter)
+        hostile_origins = ("http://127.0.0.1:59998", "http://localhost:59998", "https://evil.example")
+
+        routes = (
+            ("/session/create", "POST", {"text": "Das Haus ist alt.", "language": "de", "bypass_lang_check": True}),
+            ("/admin", "GET", None),
+            ("/admin/", "GET", None),
+            (f"/api/v1/lookup?session_zid={SESSION_ZID}&language=de", "GET", None),
+            (f"/lookup?session_zid={SESSION_ZID}", "GET", None),
+        )
+        for path, method, body in routes:
+            for origin in hostile_origins:
+                _, opt_hdrs, _ = _http_raw(
+                    f"{server_url}{path}",
+                    method="OPTIONS",
+                    headers={"Origin": origin, "Access-Control-Request-Method": method},
+                )
+                assert opt_hdrs.get("access-control-allow-origin") != origin
+
+            st_err, err_hdrs, err_body = _http_raw(
+                f"{server_url}{path}",
+                method=method,
+                headers={"Origin": "http://127.0.0.1:59998"},
+                body=body,
+            )
+            assert st_err == 403
+            assert err_hdrs.get("cache-control") == "no-store"
+            assert err_hdrs.get("referrer-policy") == "no-referrer"
+            assert err_hdrs.get("access-control-allow-origin") != "http://127.0.0.1:59998"
+            assert server.api_key not in err_body
+
+        # Duplicate Host header rejected on raw HTTP/1.1 connection
+        dup_status, _ = _http_duplicate_host_request(
+            server.server_port,
+            f"/lookup?session_zid={SESSION_ZID}",
+            f"127.0.0.1:{server.server_port}",
+            "evil.example",
+        )
+        assert dup_status in (400, 403)
+
+        # Cross-site no-referrer iframe CSRF attacks rejected with frame-ancestors 'none'
+        qt_ua = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) QtWebEngine/6.7.0 Chrome/118.0.0.0 Safari/537.36"
+        )
+        lookup_path = "/lookup?text=Das+Haus+ist+alt.&language=de&view=goldendict"
+        for bad_headers in (
+            {
+                "User-Agent": qt_ua,
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "iframe",
+                "Sec-Fetch-Site": "cross-site",
+            },
+            {
+                "User-Agent": f"{qt_ua} GoldenDict/WebEngine",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "iframe",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        ):
+            st_csrf, hdrs_csrf, body_csrf = _http_raw(f"{server_url}{lookup_path}", headers=bad_headers)
+            assert st_csrf == 403
+            assert hdrs_csrf.get("content-security-policy") == "frame-ancestors 'none'"
+            assert server.api_key not in body_csrf
+
+        assert _snapshot_db(adapter) == before_db
+
+        # Positive controls: trusted GoldenDict Referer & top-level document navigation
+        expected_csp = f"frame-ancestors {ControllerRequestHandler._GOLDENDICT_FRAME_ANCESTORS}"
+        for good_headers in (
+            {
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "iframe",
+                "Sec-Fetch-Site": "cross-site",
+                "Referer": "gdlookup://localhost/",
+            },
+            dict(BROWSER_NAV_HEADERS, **{"User-Agent": qt_ua}),
+        ):
+            st_ok, hdrs_ok, _ = _http_raw(f"{server_url}{lookup_path}", headers=good_headers)
+            assert st_ok == 200
+            assert hdrs_ok.get("content-security-policy") == expected_csp
+
+
+# =============================================================================
+# 3. HTML Escaping Sinks & Token-Free Rendering (Pure Python)
+# =============================================================================
+
+def test_html_escaping_sinks_and_lookup_token_isolation(tmp_path: Path):
+    config, paths, gd, _ = desk.load_config(ROOT_DIR / "config.ini")
+    config.set("storage", "backend", "tsv")
+    config.set("rendering", "display_mode", "monolithic")
+    config.set("sentences_mode", "enabled", "true")
+    config.set("sentences_mode", "delivery_mode", "container")
+    config.set("wordfill", "enabled", "false")
+    config.set("classification", "enabled", "true")
+
+    paths = dict(paths)
+    paths.update(
+        storage_backend="tsv",
+        sqlite_db_path=tmp_path / "escape.db",
+        results_dir=tmp_path,
+        generated_results_dir=tmp_path,
+    )
+    leaked_key = "lookup-secret-must-not-resurrect"
+    gd = dict(gd)
+    gd.update(
+        server_enabled=True,
+        server_api_key=leaked_key,
+        sections=["source", "translation", "lemmas"],
+        lemma_columns=["inflected", "lemma", "translation", "ipa", "morphology", "pos", "gender"],
+    )
+
+    hostile_rows = [
+        [
+            "0", "Haus", HOSTILE_LITERAL, HOSTILE_LITERAL, "1",
+            "Das Haus ist alt.", "Dom staryi.",
+            HOSTILE_LITERAL, HOSTILE_LITERAL, HOSTILE_LITERAL,
+            HOSTILE_LITERAL, HOSTILE_LITERAL, f"3k:{HOSTILE_LITERAL}", HOSTILE_LITERAL, "1",
+        ],
+        [
+            "1", "Baum", "Baum", "Baum", "2",
+            "Der Baum ist hoch.", "Derevo vysokoe.",
+            SKELETON_POISON, SKELETON_POISON, SKELETON_POISON,
+            "n.", "m", "5k:B2", "live:test", "0",
+        ],
+    ]
+
+    # 1. Lookup HTML with explicit api_token="" must not resurrect server_api_key or leak raw XSS
+    html_empty = desk.render_lookup_html(
+        text="Das Haus ist alt.",
+        language="de",
+        target_lang="ru",
+        config=config,
+        resolved_paths=paths,
+        zid=SESSION_ZID,
+        goldendict=gd,
+        comments=[],
+        headers=list(HEADERS),
+        data_rows=hostile_rows,
+        sentence_translation=HOSTILE_LITERAL,
+        session_zid=SESSION_ZID,
+        api_token="",
+        server_enabled=True,
+    )
+    assert leaked_key not in html_empty
+    assert '"server_api_key"' not in html_empty
+    assert "<img src=x onerror=" not in html_empty
+    assert "</script><script>" not in html_empty
+
+    # 2. Disabled lookup HTML emits zero <script> tags, zero tokens, zero duplicate title attrs
+    admitted = "admitted-token-only"
+    html_disabled = desk.render_lookup_html(
+        text="Das Haus ist alt.",
+        language="de",
+        target_lang="ru",
+        config=config,
+        resolved_paths=paths,
+        zid=SESSION_ZID,
+        goldendict=gd,
+        comments=[],
+        headers=list(HEADERS),
+        data_rows=hostile_rows,
+        sentence_translation="Dom staryi.",
+        session_zid=SESSION_ZID,
+        api_token=admitted,
+        server_enabled=False,
+    )
+    assert admitted not in html_disabled
+    assert leaked_key not in html_disabled
+    assert "<script" not in html_disabled.lower()
+    assert "<img src=x onerror=" not in html_disabled
+    dup_titles = re.findall(r'<button\b[^>]*\btitle="[^"]*"[^>]*\btitle="[^"]*"[^>]*>', html_disabled)
+    assert dup_titles == []
+
+    # 3. Full Desk HTML via run_render_flow escapes hostile payloads across cells & JSON islands
+    tsv_path = tmp_path / f"{SESSION_ZID}-hostile.de.tsv"
+    desk.save_tsv_rows_safely(tsv_path, [], list(HEADERS), hostile_rows)
+    desk_html = desk.run_render_flow(
+        text="Das Haus ist alt.\nDer Baum ist hoch.",
+        language="de",
+        zid=SESSION_ZID,
+        text_mode="multi",
+        config=config,
+        resolved_paths=paths,
+        tsv_path=tsv_path,
+        spawn_children=False,
+        api_token="",
+        server_enabled=False,
+    )
+    assert "<img src=x onerror=" not in desk_html
+    assert "</script><script>" not in desk_html
+    assert leaked_key not in desk_html
+
+
+# =============================================================================
+# 4. HTTP 500 Secret & Windows/Unix Path Redaction (/api/v1/... Preserved)
+# =============================================================================
+
+def test_http_500_redacts_secrets_and_paths_while_preserving_api_routes(
+    tmp_path: Path, monkeypatch, caplog
+):
+    direct_msg = (
+        "Failed opening C:/Users/Alice Smith/my secret.db and "
+        r"C:\Users\Alice\a b c d e.tsv and /home/alice/my dir/a b c d e.ini "
+        "on route=/api/v1/admin/sessions because http/1.1 error"
+    )
+    assert controller._redact_unhandled_error(direct_msg) == (
+        "Failed opening [PATH] and [PATH] and [PATH] "
+        "on route=/api/v1/admin/sessions because http/1.1 error"
+    )
+
+    with _controller_world(tmp_path) as (server_url, server, _, _):
+        configured_key = server.api_key
+        secret_msg = (
+            f"Unhandled failure Bearer top-bearer-secret-999 "
+            f"api_key=param-secret-888 X-API-Token: hdr-secret-777 "
+            f"raw_key={configured_key} "
+            r"win=C:\Users\Alice Smith\AppData\Local\kardenwort.db "
+            "posix=/home/alice/private dir/secret.ini "
+            "route=/api/v1/admin/sessions"
+        )
+
+        def _boom():
+            raise RuntimeError(secret_msg)
+
+        monkeypatch.setattr(server.arbiter, "get_queue_status", _boom)
+
+        with caplog.at_level(logging.ERROR, logger="kardenwort.desk.controller"):
+            st, _, payload = _http_json(
+                f"{server_url}/api/v1/queue/status",
+                headers={"X-API-Token": configured_key},
+            )
+
+        assert st == 500
+        assert payload["status"] == "error"
+        assert payload["error_code"] == "SERVER_ERROR"
+
+        log_text = "\n".join(rec.getMessage() for rec in caplog.records)
+        combined = json.dumps(payload) + "\n" + log_text
+        for forbidden in (
+            "top-bearer-secret-999",
+            "param-secret-888",
+            "hdr-secret-777",
+            configured_key,
+            "Alice Smith",
+            "kardenwort.db",
+            "/home/alice/private dir/secret.ini",
+        ):
+            assert forbidden not in combined, f"Leaked {forbidden!r} in 500 response/logs"
+        assert "/api/v1/admin/sessions" in log_text
+
+
+# =============================================================================
+# 5. Passive GET Read-Only Guarantees (SQLite Abort Triggers + Digital Twins)
+# =============================================================================
+
+def test_passive_gets_are_strictly_readonly_with_zero_db_or_provider_side_effects(tmp_path: Path):
+    with _controller_world(tmp_path) as (server_url, server, adapter, twins):
+        server.config.set("wordfill", "enabled", "true")
+        server.config.set("wordfill", "scan_roots", str(server.resolved_paths["results_dir"]))
+        server.wordfill = desk.resolve_wordfill_config(server.config, server.resolved_paths)
+
+        _seed_session(adapter, DONOR_ZID, slug="donor", ipa="/haʊs/", morph="Substantiv, n.")
+        _seed_session(adapter, SESSION_ZID, slug="target", ipa="", morph="")
+        pid = adapter.db.create_project(title="ReadOnly Project", slug="readonly-proj")
+        adapter.db.link_session_to_project(pid, SESSION_ZID, order_index=0)
+
+        # Install real SQLite write-abort triggers on core tables (zero DB mocks!)
+        guard_tables = ("sessions", "sentences", "words", "projects", "project_sessions", "overview_selections")
+        with adapter.db.get_connection() as conn:
+            for tbl in guard_tables:
+                for op in ("INSERT", "UPDATE", "DELETE"):
+                    conn.execute(
+                        f"CREATE TRIGGER trg_ro_{tbl}_{op.lower()} BEFORE {op} ON {tbl} "
+                        f"BEGIN SELECT RAISE(ABORT, 'passive GET attempted {op} on {tbl}'); END;"
+                    )
+
+        with controller._DRAFT_SESSIONS_LOCK:
+            controller._DRAFT_SESSIONS[DRAFT_ZID] = {
+                "text": "Das Haus ist alt.",
+                "language": "en",
+                "text_mode": "single",
+                "theme": "dark",
+                "zoom": "100",
+                "tsv_path": None,
+                "seq_num": None,
+                "mismatch_info": {
+                    "is_mismatch": True,
+                    "detected_language": "de",
+                    "expected_language": "en",
+                    "detected_name": "German",
+                    "expected_name": "English",
+                    "confidence": 0.99,
+                    "action": "prompt",
+                    "text": "Das Haus ist alt.",
+                    "session_zid": DRAFT_ZID,
+                },
+            }
+
+        before_db = _snapshot_db(adapter)
+        before_files = _snapshot_dir(Path(server.resolved_paths["results_dir"]))
+        try:
+            passive_requests = (
+                (f"/session/render?session_zid={SESSION_ZID}", BROWSER_NAV_HEADERS),
+                (f"/?zid={SESSION_ZID}", BROWSER_NAV_HEADERS),
+                (
+                    "/lookup?text=Das+Haus+ist+alt.&language=de&view=goldendict",
+                    {
+                        "Sec-Fetch-Mode": "navigate",
+                        "Sec-Fetch-Dest": "iframe",
+                        "Sec-Fetch-Site": "cross-site",
+                        "Referer": "gdlookup://localhost/",
+                    },
+                ),
+                (f"/api/v1/lookup?session_zid={SESSION_ZID}&language=de", {"X-API-Token": server.api_key}),
+                (f"/session/render?project_id={pid}", BROWSER_NAV_HEADERS),
+                (f"/api/v1/admin/projects/synthesize?project_id={pid}", {"X-API-Token": server.api_key}),
+                (f"/verify-language?session_zid={DRAFT_ZID}", BROWSER_NAV_HEADERS),
+            )
+            for route, hdrs in passive_requests:
+                st, _, body = _http_raw(f"{server_url}{route}", headers=hdrs)
+                assert st == 200, (route, st, body[:200])
+
+            assert _snapshot_db(adapter) == before_db
+            assert _snapshot_dir(Path(server.resolved_paths["results_dir"])) == before_files
+            assert twins.spacy.requests == []
+            assert twins.translation.requests == []
+            assert twins.intellifiller.requests == []
+        finally:
+            with controller._DRAFT_SESSIONS_LOCK:
+                controller._DRAFT_SESSIONS.pop(DRAFT_ZID, None)
+
+
+def test_passive_get_missing_sqlite_db_fails_without_creating_file(tmp_path: Path):
+    with _controller_world(tmp_path, init_db=False) as (server_url, server, _, _):
+        db_path = Path(server.resolved_paths["sqlite_db_path"])
+        assert not db_path.exists()
+        st, _, _ = _http_raw(
+            f"{server_url}/session/render?session_zid=20261214999999",
+            headers=BROWSER_NAV_HEADERS,
+        )
+        assert st >= 400
+        assert not db_path.exists(), "Passive GET must never implicitly create a missing SQLite DB"
+
+
+# =============================================================================
+# 6. ERR_UNSUPPORTED_PROVIDER & Exhaustive ERROR_STATUS_MATRIX Parity
+# =============================================================================
+
+def test_err_unsupported_provider_and_error_status_matrix_parity(tmp_path: Path, monkeypatch):
+    catalog = json.loads((ROOT_DIR / "schemas" / "error_catalog.json").read_text(encoding="utf-8"))
+    catalog_codes = {entry["code"] for entry in catalog["error_codes"]}
+    enum_codes = {member.value for member in desk.ErrorCode}
+    matrix_codes = set(controller.ERROR_STATUS_MATRIX.keys())
+
+    assert matrix_codes == enum_codes
+    assert matrix_codes == catalog_codes
+    assert controller.ERROR_STATUS_MATRIX["ERR_UNSUPPORTED_PROVIDER"] == 400
+
+    stage_err = desk._translation_stage_error(
+        desk.TranslationException("Unsupported provider", envelope={"code": "ERR_UNSUPPORTED_PROVIDER"})
+    )
+    assert stage_err["code"] == "ERR_UNSUPPORTED_PROVIDER"
+    assert stage_err["retryable"] is False
+
+    with _controller_world(tmp_path) as (server_url, server, _, _):
+        headers = {"X-API-Token": server.api_key}
+        expected_cases = (
+            (desk.ErrorCode.ERR_UNSUPPORTED_PROVIDER, 400),
+            (desk.ErrorCode.MUTATION_NOT_ALLOWED, 403),
+            (desk.ErrorCode.ERR_DECK_NOT_FOUND, 404),
+            (desk.ErrorCode.AMBIGUOUS_OCCURRENCE, 409),
+            (desk.ErrorCode.ERR_NOTE_TYPE_MISMATCH, 422),
+            (desk.ErrorCode.ERR_RATE_LIMIT, 429),
+            (desk.ErrorCode.ERR_TRANSLATION_FAILED, 502),
+            (desk.ErrorCode.ERR_ANKI_NOT_RUNNING, 503),
+            (desk.ErrorCode.ERR_TIMEOUT, 504),
+            (desk.ErrorCode.DEPENDENCY_MISSING, 500),
+        )
+        for code, expected_status in expected_cases:
+            monkeypatch.setattr(
+                server.arbiter,
+                "get_queue_status",
+                lambda c=code: (_ for _ in ()).throw(desk.StructuredError(c, f"Simulated {c.value}")),
+            )
+            st, _, payload = _http_json(f"{server_url}/api/v1/queue/status", headers=headers)
+            assert st == expected_status, (code, st, payload)
+            assert payload["error_code"] == code.value
+
+        # Verify /api/v1/config 409 ROW_STALE conflict envelope
+        st_get, _, snap = _http_json(f"{server_url}/api/v1/config", headers=headers)
+        assert st_get == 200
+        rev = snap["data"]["preferences"]["revisions"]["filter_selected_only"]
+        st_set, _, _ = _http_json(
+            f"{server_url}/api/v1/config",
+            method="POST",
+            headers=headers,
+            body={"filter_selected_only": True, "expected_revision": rev},
+        )
+        assert st_set == 200
+
+        st_conf, _, conf = _http_json(
+            f"{server_url}/api/v1/config",
+            method="POST",
+            headers=headers,
+            body={"filter_selected_only": False, "expected_revision": rev},
+        )
+        assert st_conf == 409
+        assert conf["status"] == "error"
+        assert conf["ok"] is False
+        assert conf["error_code"] == "ROW_STALE"
+        assert "current" in conf and "current" in conf["data"]
