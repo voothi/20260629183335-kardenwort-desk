@@ -350,10 +350,504 @@
         }
     };
 
+    var _SKELETON_PROVIDER_LABELS = {
+        argos: 'Argos...',
+        google: 'Google...',
+        deepl: 'DeepL...',
+        intellifiller: 'IntelliFiller...'
+    };
+
+    var _PROVENANCE_LABELS = {
+        argos: 'Translated via Argos (offline)',
+        google: 'Translated via Google',
+        deepl: 'Translated via DeepL',
+        lingva: 'Translated via Lingva',
+        intellifiller: 'Translated via IntelliFiller (AI)',
+        ai: 'Translated via IntelliFiller (AI)',
+        'corpus:wordfill': 'Pre-filled from Corpus (WordFill)',
+        'wordfill:corpus': 'Pre-filled from Corpus (WordFill)',
+        'cached:sqlite': 'Loaded from session cache (SQLite)',
+        'cached:file': 'Loaded from translation file cache'
+    };
+
+    var _GENDER_CODE_MAP = {
+        m: 'm',
+        masc: 'm',
+        masculine: 'm',
+        der: 'm',
+        f: 'f',
+        fem: 'f',
+        feminine: 'f',
+        die: 'f',
+        n: 'n',
+        neut: 'n',
+        neuter: 'n',
+        das: 'n'
+    };
+
+    var _GERMAN_ARTICLE_BY_CODE = { m: 'der', f: 'die', n: 'das' };
+    var _UNICODE_BOLD_RANGES = [[65, 90, 0x1D5D4], [97, 122, 0x1D5EE], [48, 57, 0x1D7EC]];
+
+    function formatProviderSkeletonLabel(providerName) {
+        if (!providerName) return 'Loading...';
+        var name = String(providerName).trim().toLowerCase();
+        if (_SKELETON_PROVIDER_LABELS[name]) return _SKELETON_PROVIDER_LABELS[name];
+        return name.charAt(0).toUpperCase() + name.slice(1) + '...';
+    }
+
+    function stripProvenancePrefix(original) {
+        if (original.indexOf('live:') === 0) return { value: original.substring(5), prefixed: true };
+        if (original.indexOf('provider:') === 0) return { value: original.substring(9), prefixed: true };
+        return { value: original, prefixed: false };
+    }
+
+    function formatProvenanceTooltip(prov) {
+        if (!prov) return '';
+        var original = String(prov).trim();
+        var stripped = stripProvenancePrefix(original);
+        var pLower = stripped.value.toLowerCase();
+        if (_PROVENANCE_LABELS[pLower]) return _PROVENANCE_LABELS[pLower];
+        if (pLower.indexOf('corpus:wordfill:') === 0) {
+            return 'Pre-filled from Corpus (ZID: ' + original.substring(16) + ')';
+        }
+        if (pLower.indexOf('fallback:') === 0) {
+            return 'Translated via fallback (' + original.substring(9) + ')';
+        }
+        if (stripped.prefixed) {
+            return 'Translated via ' + stripped.value.charAt(0).toUpperCase() + stripped.value.slice(1);
+        }
+        return original;
+    }
+
+    function formatTranslationCellTooltip(translation, provenance) {
+        var cleanTrans = String(translation || '').replace(/<[^>]+>/g, '').trim();
+        if (!cleanTrans || cleanTrans.indexOf('skeleton-loader') !== -1) {
+            return '';
+        }
+        var pTitle = formatProvenanceTooltip(provenance);
+        if (pTitle) {
+            return cleanTrans + ' (' + pTitle + ')';
+        }
+        return cleanTrans;
+    }
+
+    function toUnicodeBoldChar(code, ch) {
+        for (var r = 0; r < _UNICODE_BOLD_RANGES.length; r++) {
+            var spec = _UNICODE_BOLD_RANGES[r];
+            if (code >= spec[0] && code <= spec[1]) {
+                return String.fromCodePoint(spec[2] + (code - spec[0]));
+            }
+        }
+        return ch;
+    }
+
+    function toUnicodeBold(text) {
+        if (!text) return '';
+        var res = '';
+        for (var i = 0; i < text.length; i++) {
+            res += toUnicodeBoldChar(text.charCodeAt(i), text[i]);
+        }
+        return res;
+    }
+
+    function parseTargetTokenIndices(tokenOrder) {
+        var targetIndices = {};
+        if (tokenOrder === undefined || tokenOrder === null) return targetIndices;
+        var tStr = String(tokenOrder).trim();
+        if (tStr.indexOf('+') === -1) return targetIndices;
+        var parts = tStr.split('+');
+        for (var i = 0; i < parts.length; i++) {
+            var num = parseInt(String(parts[i].trim()), 10);
+            if (!isNaN(num)) targetIndices[num] = true;
+        }
+        return targetIndices;
+    }
+
+    function extractComponentWords(comp) {
+        var lower = comp.toLowerCase();
+        var compWords = lower.match(/[\p{L}\p{N}]+/gu) || lower.match(/[a-zA-Z0-9äöüÄÖÜßа-яА-ЯёЁ]+/g) || [];
+        var filtered = [];
+        for (var j = 0; j < compWords.length; j++) {
+            if (compWords[j] && !/^\d{14}$/.test(compWords[j])) {
+                filtered.push(compWords[j]);
+            }
+        }
+        return filtered;
+    }
+
+    function addWordsToMap(words, targetWords) {
+        for (var i = 0; i < words.length; i++) {
+            targetWords[words[i]] = true;
+        }
+    }
+
+    function isStemMatch(fw, lemmaClean) {
+        return fw.length >= 3 && (fw.indexOf(lemmaClean) === 0 || lemmaClean.indexOf(fw) === 0);
+    }
+
+    function collectSlugMatches(compFiltered, lemmaClean) {
+        var exact = [];
+        for (var m = 0; m < compFiltered.length; m++) {
+            if (compFiltered[m] === lemmaClean) exact.push(compFiltered[m]);
+        }
+        if (exact.length > 0) return exact;
+        var stems = [];
+        for (var s = 0; s < compFiltered.length; s++) {
+            if (isStemMatch(compFiltered[s], lemmaClean)) stems.push(compFiltered[s]);
+        }
+        return stems.length > 0 ? stems : compFiltered;
+    }
+
+    function isSlugComponent(comp) {
+        return comp.indexOf('+') === -1 && (comp.indexOf('-') !== -1 || comp.indexOf('_') !== -1 || /\b\d{14}\b/.test(comp));
+    }
+
+    function collectComponentTargetWords(comp, lemmaClean, targetWords) {
+        if (!comp) return;
+        var compFiltered = extractComponentWords(comp);
+        if (isSlugComponent(comp) && lemmaClean) {
+            addWordsToMap(collectSlugMatches(compFiltered, lemmaClean), targetWords);
+            return;
+        }
+        addWordsToMap(compFiltered, targetWords);
+    }
+
+    function collectInflectedTargetWords(inflectedVal, lemma) {
+        var targetWords = {};
+        var lemmaClean = (lemma && String(lemma).trim()) ? String(lemma).trim().toLowerCase() : null;
+        var rawComponents = String(inflectedVal || '').split(',');
+        for (var c = 0; c < rawComponents.length; c++) {
+            collectComponentTargetWords(rawComponents[c].trim(), lemmaClean, targetWords);
+        }
+        if (lemmaClean) targetWords[lemmaClean] = true;
+        return targetWords;
+    }
+
+    function splitSentenceTokens(sentenceText) {
+        var tokens = [];
+        try {
+            tokens = sentenceText.split(/([\p{L}\p{N}]+)/u);
+        } catch (e) {
+            tokens = sentenceText.split(/([a-zA-Z0-9äöüÄÖÜßа-яА-ЯёЁ]+)/);
+        }
+        if (tokens.length === 1 && sentenceText.indexOf(' ') !== -1) {
+            tokens = sentenceText.split(/([a-zA-Z0-9äöüÄÖÜßа-яА-ЯёЁ]+)/);
+        }
+        return tokens;
+    }
+
+    function isWordToken(tok) {
+        try {
+            return /[\p{L}\p{N}]/u.test(tok);
+        } catch (e) {
+            return /[a-zA-Z0-9äöüÄÖÜßа-яА-ЯёЁ]/.test(tok);
+        }
+    }
+
+    function shouldBoldToken(tok, wordIdx, hasIndices, targetIndices, targetWords) {
+        if (hasIndices && Object.prototype.hasOwnProperty.call(targetIndices, wordIdx)) {
+            return true;
+        }
+        return Object.prototype.hasOwnProperty.call(targetWords, tok.toLowerCase());
+    }
+
+    function boldSentenceTokens(sentenceText, targetIndices, targetWords) {
+        var tokens = splitSentenceTokens(sentenceText);
+        var wordIdx = 0;
+        var hasIndices = Object.keys(targetIndices).length > 0;
+        for (var k = 0; k < tokens.length; k++) {
+            if (!isWordToken(tokens[k])) continue;
+            if (shouldBoldToken(tokens[k], wordIdx, hasIndices, targetIndices, targetWords)) {
+                tokens[k] = toUnicodeBold(tokens[k]);
+            }
+            wordIdx++;
+        }
+        return tokens.join('').trim();
+    }
+
+    function formatInflectedTooltip(sentenceText, inflectedVal, tokenOrder, lemma) {
+        if (!sentenceText) return (inflectedVal || '').trim();
+        if (!inflectedVal) return sentenceText.trim();
+        var targetIndices = parseTargetTokenIndices(tokenOrder);
+        var targetWords = collectInflectedTargetWords(inflectedVal, lemma);
+        var boldSentence = boldSentenceTokens(sentenceText, targetIndices, targetWords);
+        var boldHeader = toUnicodeBold(String(inflectedVal).trim());
+        if (boldHeader && boldSentence) return boldHeader + '\n' + boldSentence;
+        return boldSentence || boldHeader;
+    }
+
+    function readBootGrammarConfig(boot) {
+        if (!boot) return null;
+        return (boot.ui_config && boot.ui_config.grammar) || boot.grammar || null;
+    }
+
+    function getGrammarConfig() {
+        if (typeof window === 'undefined') return null;
+        if (window.__CONFIG__ && window.__CONFIG__.grammar) return window.__CONFIG__.grammar;
+        return readBootGrammarConfig(window.AppState ? window.AppState.bootstrap : null);
+    }
+
+    function grammarArray(grammar, key) {
+        return (grammar && Array.isArray(grammar[key])) ? grammar[key] : [];
+    }
+
+    function normalizeGenderCode(genderVal) {
+        if (!genderVal) return '';
+        var clean = String(genderVal).trim().replace(/\.+$/, '').toLowerCase();
+        return _GENDER_CODE_MAP[clean] || '';
+    }
+
+    function hasLeadingGermanArticle(lowerLemma, grammar) {
+        var articles = grammarArray(grammar, 'german_articles');
+        for (var i = 0; i < articles.length; i++) {
+            var art = articles[i];
+            if (lowerLemma === art || lowerLemma.indexOf(art + ' ') === 0) return true;
+        }
+        return false;
+    }
+
+    function trimPosPart(p) {
+        return p.trim().replace(/\.+$/, '');
+    }
+
+    function isNonNounOnlyPos(pos, grammar) {
+        var posParts = String(pos).toLowerCase().split(',').map(trimPosPart).filter(Boolean);
+        var nounTags = grammarArray(grammar, 'noun_tags');
+        var nonNounTags = grammarArray(grammar, 'non_noun_tags');
+        var hasNoun = false;
+        var hasNonNoun = false;
+        for (var j = 0; j < posParts.length; j++) {
+            if (nounTags.indexOf(posParts[j]) !== -1) hasNoun = true;
+            if (nonNounTags.indexOf(posParts[j]) !== -1) hasNonNoun = true;
+        }
+        return hasNonNoun && !hasNoun;
+    }
+
+    function isGermanPronounOrLower(cleanLemma, lowerLemma, grammar) {
+        if (/^[a-zäöüß]/.test(cleanLemma)) return true;
+        return grammarArray(grammar, 'german_pronouns').indexOf(lowerLemma) !== -1;
+    }
+
+    function resolveTooltipLang(lang) {
+        if (lang) return String(lang).toLowerCase();
+        if (typeof window === 'undefined') return '';
+        var live = typeof window.getSessionLang === 'function' ? window.getSessionLang() : '';
+        if (live) return String(live).toLowerCase();
+        var cfgLang = window.AppConfig ? window.AppConfig.language : '';
+        return String(cfgLang || '').toLowerCase();
+    }
+
+    function formatGermanLemmaTooltip(cleanLemma, gender, pos) {
+        var grammar = getGrammarConfig();
+        var lowerLemma = cleanLemma.toLowerCase();
+        if (hasLeadingGermanArticle(lowerLemma, grammar)) return cleanLemma;
+        var skipArticle = pos
+            ? isNonNounOnlyPos(pos, grammar)
+            : isGermanPronounOrLower(cleanLemma, lowerLemma, grammar);
+        if (skipArticle) return cleanLemma;
+        var article = _GERMAN_ARTICLE_BY_CODE[normalizeGenderCode(gender)];
+        return article ? article + ' ' + cleanLemma : cleanLemma;
+    }
+
+    function formatLemmaTooltip(lemma, gender, lang, pos) {
+        if (!lemma) return '';
+        var cleanLemma = String(lemma).trim();
+        if (!cleanLemma || resolveTooltipLang(lang) !== 'de') return cleanLemma;
+        return formatGermanLemmaTooltip(cleanLemma, gender, pos);
+    }
+
+    function lookupPosFullName(pClean, posMap) {
+        if (!posMap) return pClean;
+        var direct = posMap[pClean] || posMap[pClean.toUpperCase()] || posMap[pClean.toLowerCase()];
+        if (direct) return direct;
+        var stripped = pClean.replace(/\.+$/, '').toLowerCase();
+        return posMap[stripped] || pClean;
+    }
+
+    function formatPosPart(p) {
+        return formatPosTooltip(p.trim());
+    }
+
+    function formatPosTooltip(posVal) {
+        if (!posVal) return '';
+        var pClean = String(posVal).trim();
+        if (!pClean) return '';
+        if (pClean.indexOf(',') !== -1) {
+            return pClean.split(',').map(formatPosPart).filter(Boolean).join(', ');
+        }
+        var grammar = getGrammarConfig();
+        return lookupPosFullName(pClean, grammar ? grammar.pos_full_name_map : null);
+    }
+
+    function endsWithAny(word, suffixes) {
+        for (var i = 0; i < suffixes.length; i++) {
+            if (word.endsWith(suffixes[i])) return true;
+        }
+        return false;
+    }
+
+    function mascSuffixMinLen(suf) {
+        if (suf === 'mann' || suf === 'or') return 4;
+        if (suf === 'partner') return 7;
+        return suf === 'ismus' ? 6 : 5;
+    }
+
+    function femSuffixMinLen(suf) {
+        if (suf === 'ik' || suf === 'ei') return 4;
+        return suf === 'schaft' ? 6 : 5;
+    }
+
+    function neutSuffixMinLen(suf) {
+        return (suf === 'tum' || suf === 'um') ? 4 : 5;
+    }
+
+    function matchMascSuffix(word, grammar) {
+        var list = grammarArray(grammar, 'suffixes_masculine');
+        var excluded = grammarArray(grammar, 'suffix_excluded_ent');
+        for (var i = 0; i < list.length; i++) {
+            var suf = list[i];
+            if (suf === 'ent' && endsWithAny(word, excluded)) continue;
+            if (word.length >= mascSuffixMinLen(suf) && word.endsWith(suf)) return '-' + suf;
+        }
+        return null;
+    }
+
+    function matchesFemInSuffix(word, excluded) {
+        return word.length > 4 && excluded.indexOf(word) === -1 && word.endsWith('in');
+    }
+
+    function matchFemSuffix(word, grammar) {
+        var list = grammarArray(grammar, 'suffixes_feminine');
+        var excluded = grammarArray(grammar, 'suffix_excluded_in');
+        for (var j = 0; j < list.length; j++) {
+            var suf = list[j];
+            if (suf === 'in') {
+                if (matchesFemInSuffix(word, excluded)) return '-in';
+                continue;
+            }
+            if (word.length >= femSuffixMinLen(suf) && word.endsWith(suf)) return '-' + suf;
+        }
+        return null;
+    }
+
+    function matchNeutSuffix(word, grammar) {
+        var list = grammarArray(grammar, 'suffixes_neuter');
+        for (var k = 0; k < list.length; k++) {
+            var suf = list[k];
+            if (word.length >= neutSuffixMinLen(suf) && word.endsWith(suf)) return '-' + suf;
+        }
+        return null;
+    }
+
+    function detectGermanGenderSuffix(lemma, genderCode) {
+        if (!lemma) return null;
+        var word = String(lemma).trim().toLowerCase();
+        var grammar = getGrammarConfig();
+        if (!word || !grammar) return null;
+        if (genderCode === 'm') return matchMascSuffix(word, grammar);
+        if (genderCode === 'f') return matchFemSuffix(word, grammar);
+        if (genderCode === 'n') return matchNeutSuffix(word, grammar);
+        return null;
+    }
+
+    function isAiProvenance(provenance) {
+        if (!provenance) return false;
+        var pStr = String(provenance).trim().toLowerCase();
+        return pStr.indexOf('intellifiller') !== -1 || pStr === 'ai' || pStr === 'live:ai';
+    }
+
+    function lookupGenderFullName(gClean) {
+        var grammar = getGrammarConfig();
+        if (!grammar || !grammar.gender_full_name_map || typeof grammar.gender_full_name_map !== 'object') {
+            return '';
+        }
+        return grammar.gender_full_name_map[gClean] || '';
+    }
+
+    function formatGenderTooltip(genderVal, lemma, provenance) {
+        if (!genderVal) return '';
+        var gClean = String(genderVal).trim().replace(/\.+$/, '').toLowerCase();
+        var genderName = lookupGenderFullName(gClean);
+        if (!genderName) return '';
+        var aiFlag = isAiProvenance(provenance);
+        var suffix = detectGermanGenderSuffix(lemma, normalizeGenderCode(genderVal));
+        if (aiFlag && suffix) return genderName + ' (AI: IntelliFiller · Suffix: ' + suffix + ')';
+        if (suffix) return genderName + ' (Suffix: ' + suffix + ')';
+        return aiFlag ? genderName + ' (AI: IntelliFiller)' : genderName;
+    }
+
+    function formatPrefixedClassification(valStr) {
+        var parts = valStr.split(':');
+        var prefix = parts[0].trim();
+        var level = parts.slice(1).join(':').trim();
+        return (prefix.charAt(0).toUpperCase() + prefix.slice(1)) + ': ' + level;
+    }
+
+    function formatRoleClassification(valStr, role) {
+        var r = String(role).trim();
+        if (r.toLowerCase().indexOf('classification') === 0) {
+            r = r.substring(14).trim();
+        }
+        if (!r) return valStr;
+        return (r.charAt(0).toUpperCase() + r.slice(1)) + ': ' + valStr;
+    }
+
+    function formatClassificationTooltip(classVal, role) {
+        if (!classVal) return '';
+        var valStr = String(classVal).trim();
+        if (!valStr) return '';
+        if (valStr.indexOf(':') !== -1) return formatPrefixedClassification(valStr);
+        return role ? formatRoleClassification(valStr, role) : valStr;
+    }
+
+    function normalizeExistingGenderBadge(raw) {
+        var match = raw.match(/\bkw-gender-(m|f|n)\b/i);
+        if (!match) return '';
+        var code = match[1].toLowerCase();
+        return '<span class="kw-gender kw-gender-' + code + '">' + code + '</span>';
+    }
+
+    function formatGenderBadge(genderVal) {
+        if (!genderVal) return '';
+        var g = String(genderVal).trim();
+        if (g.indexOf('<span') !== -1) return normalizeExistingGenderBadge(g);
+        var code = normalizeGenderCode(g);
+        return code ? '<span class="kw-gender kw-gender-' + code + '">' + code + '</span>' : '';
+    }
+
+    var LemmaFormatters = {
+        formatProviderSkeletonLabel: formatProviderSkeletonLabel,
+        formatProvenanceTooltip: formatProvenanceTooltip,
+        formatTranslationCellTooltip: formatTranslationCellTooltip,
+        toUnicodeBold: toUnicodeBold,
+        formatInflectedTooltip: formatInflectedTooltip,
+        readBootGrammarConfig: readBootGrammarConfig,
+        getGrammarConfig: getGrammarConfig,
+        formatLemmaTooltip: formatLemmaTooltip,
+        formatPosTooltip: formatPosTooltip,
+        detectGermanGenderSuffix: detectGermanGenderSuffix,
+        isAiProvenance: isAiProvenance,
+        formatGenderTooltip: formatGenderTooltip,
+        formatClassificationTooltip: formatClassificationTooltip,
+        formatGenderBadge: formatGenderBadge
+    };
+
     // Expose on global window object
     var w = (typeof window !== 'undefined' ? window : null);
     if (w) {
         w.LemmaTable = LemmaTable;
+        w.LemmaFormatters = LemmaFormatters;
+        w.formatProviderSkeletonLabel = formatProviderSkeletonLabel;
+        w.formatProvenanceTooltip = formatProvenanceTooltip;
+        w.formatTranslationCellTooltip = formatTranslationCellTooltip;
+        w.toUnicodeBold = toUnicodeBold;
+        w.formatInflectedTooltip = formatInflectedTooltip;
+        w.formatLemmaTooltip = formatLemmaTooltip;
+        w.formatPosTooltip = formatPosTooltip;
+        w.detectGermanGenderSuffix = detectGermanGenderSuffix;
+        w.formatGenderTooltip = formatGenderTooltip;
+        w.formatClassificationTooltip = formatClassificationTooltip;
+        w.formatGenderBadge = formatGenderBadge;
     }
 
     if (typeof module !== 'undefined' && module.exports) {

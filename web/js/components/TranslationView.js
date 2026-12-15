@@ -146,10 +146,200 @@
         }
     };
 
+    function readDomProvider(id) {
+        if (typeof document === 'undefined' || !document.getElementById) return '';
+        var el = document.getElementById(id);
+        return el ? (el.textContent || el.innerText || '').trim() : '';
+    }
+
+    function getTextBaseProvider() {
+        var domVal = readDomProvider('text-base-provider');
+        if (domVal) return domVal;
+        var st = (typeof window !== 'undefined' && window.AppState) ? window.AppState : null;
+        return (st && (st.activeTextProvider || st.active_text_provider)) || 'google';
+    }
+
+    function getLemmaBaseProvider() {
+        var domVal = readDomProvider('lemma-base-provider');
+        if (domVal) return domVal;
+        var st = (typeof window !== 'undefined' && window.AppState) ? window.AppState : null;
+        return (st && (st.activeLemmaProvider || st.active_lemma_provider)) || 'google';
+    }
+
+    function normalizeProviderName(newProvider) {
+        if (!newProvider) return '';
+        var provStr = String(newProvider).trim();
+        if (provStr.indexOf('live:') === 0) {
+            provStr = provStr.substring(5).trim();
+        }
+        var lower = provStr.toLowerCase();
+        return (!lower || lower === 'default') ? '' : lower;
+    }
+
+    function capitalizeProviderName(pLower) {
+        if (pLower === 'deepl') return 'DeepL';
+        if (pLower === 'intellifiller') return 'IntelliFiller';
+        return pLower.charAt(0).toUpperCase() + pLower.slice(1);
+    }
+
+    var _TEXT_TASK_TYPES = { text: true, sentence: true, all: true };
+    var _LEMMA_TASK_TYPES = { lemma: true, word: true, all: true };
+
+    function parseProviderTaskFlags(taskType) {
+        var tType = taskType ? String(taskType).trim().toLowerCase() : '';
+        if (!tType) return { isText: true, isLemma: true };
+        return { isText: Boolean(_TEXT_TASK_TYPES[tType]), isLemma: Boolean(_LEMMA_TASK_TYPES[tType]) };
+    }
+
+    function syncProviderState(pLower, flags) {
+        if (!window.AppState) {
+            window.AppState = { rows: {}, selectedOccurrences: {}, overviewSelections: {}, activeTokenSelections: [] };
+        }
+        if (flags.isText) {
+            var textEl = document.getElementById('text-base-provider');
+            if (textEl) textEl.textContent = pLower;
+            window.AppState.activeTextProvider = pLower;
+            window.AppState.active_text_provider = pLower;
+        }
+        if (flags.isLemma) {
+            var lemmaEl = document.getElementById('lemma-base-provider');
+            if (lemmaEl) lemmaEl.textContent = pLower;
+            window.AppState.activeLemmaProvider = pLower;
+            window.AppState.active_lemma_provider = pLower;
+        }
+        window.AppState.activeProvider = pLower;
+        window.AppState.active_provider = pLower;
+    }
+
+    function rewriteSkeletonSpanTag(openTag, safeLabel, safeCapProv) {
+        var nextTag = openTag.indexOf('title=') !== -1
+            ? openTag.replace(/title="[^"]*"/i, 'title="' + safeLabel + '"')
+            : openTag.replace(/<span/i, '<span title="' + safeLabel + '"');
+        if (nextTag.indexOf('data-tooltip=') !== -1) {
+            nextTag = nextTag.replace(/data-tooltip="[^"]*"/i, 'data-tooltip="' + safeCapProv + '"');
+        }
+        return nextTag;
+    }
+
+    function rewriteSkeletonMarkup(html, label, capProv) {
+        if (!html || html.indexOf('skeleton-loader') === -1) return html;
+        if (typeof window.escapeHtml !== 'function') {
+            throw new Error('Required canonical escapeHtml helper is unavailable');
+        }
+        var safeLabel = window.escapeHtml(label);
+        var safeCapProv = window.escapeHtml(capProv);
+        return html.replace(
+            /(<span[^>]*class="[^"]*skeleton-loader[^"]*"[^>]*>)([^]*?)(<[/]span>)/gi,
+            function (match, openTag, innerText, closeTag) {
+                return rewriteSkeletonSpanTag(openTag, safeLabel, safeCapProv) + safeLabel + closeTag;
+            }
+        );
+    }
+
+    function applySkeletonLabelToNode(node, label, capProv) {
+        if (node.textContent !== label) node.textContent = label;
+        if (node.getAttribute('title') !== String(label)) node.setAttribute('title', String(label));
+        if (node.getAttribute('data-tooltip') !== String(capProv)) node.setAttribute('data-tooltip', String(capProv));
+    }
+
+    function syncTextContainerSkeletons(label, capProv) {
+        var tc = document.getElementById('translation-container');
+        if (!tc || !translationIsPending(tc)) return;
+        var childSkels = tc.querySelectorAll('.skeleton-loader, [data-pending="true"]');
+        if (childSkels.length > 0) {
+            for (var i = 0; i < childSkels.length; i++) {
+                applySkeletonLabelToNode(childSkels[i], label, capProv);
+            }
+            return;
+        }
+        if (tc.classList.contains('skeleton-loader') || tc.getAttribute('data-pending') === 'true') {
+            applySkeletonLabelToNode(tc, label, capProv);
+        }
+    }
+
+    function getWorkspaceCards() {
+        if (!window.WorkspaceTabs || typeof window.WorkspaceTabs.getCards !== 'function') return [];
+        return window.WorkspaceTabs.getCards() || [];
+    }
+
+    function syncCardTextSkeletons(label, capProv) {
+        var cards = getWorkspaceCards();
+        for (var c = 0; c < cards.length; c++) {
+            var trans = cards[c].translated_text;
+            if (!trans || String(trans).indexOf('skeleton-loader') === -1) continue;
+            var nextCardTrans = rewriteSkeletonMarkup(trans, label, capProv);
+            if (nextCardTrans !== trans) cards[c].translated_text = nextCardTrans;
+        }
+    }
+
+    function syncLemmaTableSkeletons(label, capProv) {
+        var selector = 'td.col-translation .skeleton-loader, td.col-translation[data-pending="true"] .skeleton-loader, td[data-col="WordDestination"] .skeleton-loader, td[data-col="word_translation"] .skeleton-loader';
+        var tableSkels = document.querySelectorAll(selector);
+        for (var k = 0; k < tableSkels.length; k++) {
+            applySkeletonLabelToNode(tableSkels[k], label, capProv);
+        }
+    }
+
+    function syncCardWordSkeleton(wordObj, pLower, label, capProv) {
+        if (wordObj.is_pending) {
+            if (wordObj.pending_provider !== pLower) {
+                wordObj.pending_provider = pLower;
+                wordObj.row_html = null;
+            }
+            return;
+        }
+        if (!wordObj.translation || wordObj.translation.indexOf('skeleton-loader') === -1) return;
+        var nextWordTrans = rewriteSkeletonMarkup(wordObj.translation, label, capProv);
+        if (nextWordTrans !== wordObj.translation) {
+            wordObj.translation = nextWordTrans;
+            wordObj.row_html = null;
+        }
+    }
+
+    function syncCardWordSkeletons(pLower, label, capProv) {
+        var cards = getWorkspaceCards();
+        for (var wc = 0; wc < cards.length; wc++) {
+            var words = cards[wc].words || [];
+            for (var wi = 0; wi < words.length; wi++) {
+                syncCardWordSkeleton(words[wi], pLower, label, capProv);
+            }
+        }
+    }
+
+    function updateActiveProvider(taskType, newProvider) {
+        var pLower = normalizeProviderName(newProvider);
+        if (!pLower) return;
+        if (typeof window.formatProviderSkeletonLabel !== 'function') {
+            throw new Error('Required canonical formatProviderSkeletonLabel helper is unavailable');
+        }
+        var label = window.formatProviderSkeletonLabel(pLower);
+        var capProv = capitalizeProviderName(pLower);
+        var flags = parseProviderTaskFlags(taskType);
+        syncProviderState(pLower, flags);
+        if (flags.isText) {
+            syncTextContainerSkeletons(label, capProv);
+            syncCardTextSkeletons(label, capProv);
+        }
+        if (flags.isLemma) {
+            syncLemmaTableSkeletons(label, capProv);
+            syncCardWordSkeletons(pLower, label, capProv);
+        }
+    }
+
+    var TranslationProviderSync = {
+        getTextBaseProvider: getTextBaseProvider,
+        getLemmaBaseProvider: getLemmaBaseProvider,
+        updateActiveProvider: updateActiveProvider
+    };
+
     // Expose on global window object
     var w = (typeof window !== 'undefined' ? window : null);
     if (w) {
         w.TranslationView = TranslationView;
+        w.TranslationProviderSync = TranslationProviderSync;
+        w.getTextBaseProvider = getTextBaseProvider;
+        w.getLemmaBaseProvider = getLemmaBaseProvider;
+        w.updateActiveProvider = updateActiveProvider;
     }
 
     if (typeof module !== 'undefined' && module.exports) {

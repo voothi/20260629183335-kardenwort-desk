@@ -238,6 +238,337 @@
         this.getState = function () { return state; };
     }
 
+    function isPendingTransCell(cell) {
+        if (!cell) return true;
+        if (cell.getAttribute('data-pending') === 'true') return true;
+        if (cell.classList && cell.classList.contains('skeleton-loader')) return true;
+        return Boolean(cell.querySelector && cell.querySelector('.skeleton-loader, [data-pending="true"]'));
+    }
+
+    function requireUnfinishedValidator(cell, raw) {
+        if (typeof global.isUnfinishedTranslationText !== 'function') {
+            throw new Error('Required canonical isUnfinishedTranslationText helper is unavailable');
+        }
+        return global.isUnfinishedTranslationText(cell, raw);
+    }
+
+    function isTransColCell(td, configuredTransCol) {
+        var col = td.getAttribute('data-col');
+        if (col === configuredTransCol || col === 'WordDestination' || col === 'word_translation') return true;
+        return Boolean(td.classList && td.classList.contains('col-translation'));
+    }
+
+    function findRowTransCell(tr, configuredTransCol) {
+        if (!tr) return null;
+        var tds = tr.getElementsByTagName('td');
+        for (var i = 0; i < tds.length; i++) {
+            if (isTransColCell(tds[i], configuredTransCol)) return tds[i];
+        }
+        return null;
+    }
+
+    function getRowTranslationToPlay(tr, deps) {
+        var cell = findRowTransCell(tr, deps.getConfiguredTransColName());
+        if (isPendingTransCell(cell)) return '';
+        var raw = (cell.textContent || cell.innerText || '').trim();
+        if (requireUnfinishedValidator(cell, raw)) return '';
+        return deps.sanitizeSpokenText(raw);
+    }
+
+    function readBootUiConfig() {
+        var boot = global.AppState && global.AppState.bootstrap;
+        return (boot && boot.ui_config) || {};
+    }
+
+    function toAudioFlagBool(val) {
+        if (typeof val !== 'string') return Boolean(val);
+        var norm = val.trim().toLowerCase();
+        return norm !== '' && norm !== 'false' && norm !== '0';
+    }
+
+    function effectiveRmbSource(defaultRmbSource) {
+        var cfg = global.__CONFIG__ || {};
+        var raw = cfg.audio_rmb_source || readBootUiConfig().audio_rmb_source || defaultRmbSource;
+        return String(raw || 'word_translation').trim().toLowerCase();
+    }
+
+    function isRmbPlayEnabled(defaultRmbPlay) {
+        if (global.__CONFIG__ && global.__CONFIG__.audio_rmb_play !== undefined) {
+            return toAudioFlagBool(global.__CONFIG__.audio_rmb_play);
+        }
+        var uiCfg = readBootUiConfig();
+        if (uiCfg.audio_rmb_play !== undefined) return toAudioFlagBool(uiCfg.audio_rmb_play);
+        return defaultRmbPlay;
+    }
+
+    function cellTrimmedText(td) {
+        return (td.textContent || td.innerText || '').trim();
+    }
+
+    function readRowLemmaAndInflected(tr, deps) {
+        var tds = tr.getElementsByTagName('td');
+        var lemmaCol = deps.getConfiguredLemmaColName();
+        var infCol = deps.getConfiguredInflectedColName();
+        var pair = { lemma: '', inflected: '' };
+        for (var m = 0; m < tds.length; m++) {
+            var col = tds[m].getAttribute('data-col');
+            if (col === lemmaCol || col === 'WordSource') pair.lemma = cellTrimmedText(tds[m]);
+            else if (col === infCol || col === 'WordSourceInflectedForm') pair.inflected = cellTrimmedText(tds[m]);
+        }
+        return pair;
+    }
+
+    function getRowWordsToPlay(tr, sourceMode, deps) {
+        if (!tr) return '';
+        if (sourceMode === 'word_translation') return getRowTranslationToPlay(tr, deps);
+        var pair = readRowLemmaAndInflected(tr, deps);
+        var textToPlay = (sourceMode === 'inflection' && pair.inflected) ? pair.inflected : pair.lemma;
+        if (!textToPlay) textToPlay = pair.lemma || pair.inflected;
+        return deps.sanitizeSpokenText(textToPlay);
+    }
+
+    function resolveRowRmbAudio(row, deps) {
+        var mode = effectiveRmbSource(deps.audioRmbSource);
+        if (mode === 'word_translation') {
+            return { text: getRowTranslationToPlay(row, deps), lang: deps.getSessionTargetLang() };
+        }
+        return { text: getRowWordsToPlay(row, mode, deps), lang: deps.getSessionLang() };
+    }
+
+    function splitNonEmptyCommaParts(raw) {
+        return raw.split(',').map(function (p) { return p.trim(); }).filter(function (p) { return p.length > 0; });
+    }
+
+    function getCleanConstituentInflection(rawInflection, tokenText) {
+        if (!rawInflection) return '';
+        var parts = splitNonEmptyCommaParts(rawInflection);
+        if (parts.length <= 1) return parts.length === 1 ? parts[0] : rawInflection.trim();
+        var cleanToken = (tokenText || '').trim().toLowerCase();
+        var filtered = parts.filter(function (p) { return p.trim().toLowerCase() === cleanToken; });
+        return filtered.length > 0 ? filtered[0] : parts[0];
+    }
+
+    function getExpandedConstituentInflection(rawInflection, tokenText) {
+        var token = tokenText.trim().toLowerCase();
+        var variants = rawInflection.split(',').map(function (part) { return part.trim(); });
+        var constituents = variants.filter(function (part) { return Boolean(part && part.toLowerCase() !== token); });
+        return constituents[0] || variants[0] || '';
+    }
+
+    function hasDelimitedCompoundChars(text) {
+        return /[-_ /\\]/.test(text);
+    }
+
+    function isExactSpanRowMatch(lemmaClean, inflectedClean, spanClean) {
+        if (lemmaClean === spanClean || inflectedClean === spanClean) return true;
+        var parts = inflectedClean.split(',').map(function (f) { return f.trim(); });
+        return parts.indexOf(spanClean) !== -1;
+    }
+
+    function isStemSpanRowMatch(lemmaClean, spanClean) {
+        if (spanClean.length < 4 || lemmaClean.length < 4) return false;
+        var stemLen = Math.min(spanClean.length, lemmaClean.length, 5);
+        return spanClean.substring(0, stemLen) === lemmaClean.substring(0, stemLen);
+    }
+
+    function evaluateSpanRowCandidate(best, pair, spanClean) {
+        var lemmaClean = pair.lemma.toLowerCase();
+        var inflectedClean = pair.inflected.toLowerCase();
+        if (isExactSpanRowMatch(lemmaClean, inflectedClean, spanClean)) {
+            return { lemma: pair.lemma, inflected: pair.inflected, exact: true, done: true };
+        }
+        if (!best.exact && isStemSpanRowMatch(lemmaClean, spanClean)) {
+            return { lemma: pair.lemma, inflected: pair.inflected, exact: true, done: false };
+        }
+        if (!best.lemma && pair.lemma) {
+            return { lemma: pair.lemma, inflected: pair.inflected, exact: best.exact, done: false };
+        }
+        return best;
+    }
+
+    function findBestSpanRowMatch(rowIds, spanClean, deps) {
+        var best = { lemma: '', inflected: '', exact: false, done: false };
+        for (var j = 0; j < rowIds.length; j++) {
+            var tr = deps.findTableRowById(rowIds[j]);
+            if (!tr) continue;
+            best = evaluateSpanRowCandidate(best, readRowLemmaAndInflected(tr, deps), spanClean);
+            if (best.done) break;
+        }
+        return best;
+    }
+
+    function isCompoundMismatch(val, spanClean) {
+        return Boolean(val) && val.toLowerCase() !== spanClean && hasDelimitedCompoundChars(val);
+    }
+
+    function resolveInflectionFromRow(best, spanClean, spanText) {
+        if (!best.inflected || isCompoundMismatch(best.inflected, spanClean)) return spanText;
+        var cleanInf = getCleanConstituentInflection(best.inflected, spanClean);
+        if (cleanInf.toLowerCase() !== spanClean && !best.exact) return spanText;
+        return cleanInf || best.lemma || spanText;
+    }
+
+    function resolveLemmaFromRow(best, spanClean, spanText) {
+        var lemmaLower = best.lemma.toLowerCase();
+        if (lemmaLower !== spanClean && (!best.exact || hasDelimitedCompoundChars(best.lemma))) {
+            return spanText;
+        }
+        return best.lemma || spanText;
+    }
+
+    function readSpanTextInfo(span) {
+        var spanClean = (span.getAttribute('data-lower-clean') || span.getAttribute('data-original-text') || span.textContent || '').trim().toLowerCase();
+        var spanText = (span.getAttribute('data-original-text') || span.textContent || span.innerText || '').trim();
+        return { clean: spanClean, text: spanText };
+    }
+
+    function getSpanSpecificSpokenWord(span, sourceMode, group, deps) {
+        if (!span) return '';
+        var info = readSpanTextInfo(span);
+        var tokenData = deps.findTokenData(span);
+        if (!tokenData || !tokenData.row_ids || tokenData.row_ids.length === 0) return info.text;
+        var best = findBestSpanRowMatch(tokenData.row_ids, info.clean, deps);
+        return sourceMode === 'inflection'
+            ? resolveInflectionFromRow(best, info.clean, info.text)
+            : resolveLemmaFromRow(best, info.clean, info.text);
+    }
+
+    function pushDistinctSpoken(words, term) {
+        if (term && (words.length === 0 || words[words.length - 1] !== term)) {
+            words.push(term);
+        }
+    }
+
+    function pickRowSpokenTerm(pair, sourceMode, spanText) {
+        var primary = (sourceMode === 'inflection' && pair.inflected) ? pair.inflected : pair.lemma;
+        return primary || pair.lemma || pair.inflected || spanText;
+    }
+
+    function collectRowsSpokenTerms(rowIds, sourceMode, spanText, deps, words) {
+        for (var j = 0; j < rowIds.length; j++) {
+            var tr = deps.findTableRowById(rowIds[j]);
+            if (!tr) continue;
+            var term = pickRowSpokenTerm(readRowLemmaAndInflected(tr, deps), sourceMode, spanText);
+            pushDistinctSpoken(words, deps.sanitizeSpokenText(term));
+        }
+    }
+
+    function collectDirectMatchRows(rowIds, spanClean, deps) {
+        var matches = [];
+        for (var j = 0; j < rowIds.length; j++) {
+            var tr = deps.findTableRowById(rowIds[j]);
+            if (!tr) continue;
+            var pair = readRowLemmaAndInflected(tr, deps);
+            if (isExactSpanRowMatch(pair.lemma.toLowerCase(), pair.inflected.toLowerCase(), spanClean)) {
+                matches.push({ rowId: rowIds[j], lemma: pair.lemma, inflected: pair.inflected });
+            }
+        }
+        return matches;
+    }
+
+    function matchesExactCaseRow(r, spanText) {
+        var exactParts = String(r.inflected || '').split(',').map(function (f) { return f.trim(); });
+        return r.lemma === spanText || r.inflected === spanText || exactParts.indexOf(spanText) !== -1;
+    }
+
+    function narrowExactCaseRows(directMatchRows, spanText) {
+        if (directMatchRows.length <= 1 || !spanText) return directMatchRows;
+        var exactCaseRows = directMatchRows.filter(function (r) { return matchesExactCaseRow(r, spanText); });
+        return (exactCaseRows.length > 0 && exactCaseRows.length < directMatchRows.length) ? exactCaseRows : directMatchRows;
+    }
+
+    function resolveDirectInflectionTerm(rowObj, spanClean, spanText, isMulti) {
+        var resolver = isMulti ? getExpandedConstituentInflection : getCleanConstituentInflection;
+        var cleanInflection = resolver(rowObj.inflected, spanClean);
+        if (isCompoundMismatch(cleanInflection, spanClean)) {
+            var lemmaMatches = Boolean(rowObj.lemma) && rowObj.lemma.toLowerCase() === spanClean;
+            cleanInflection = lemmaMatches ? rowObj.lemma : spanText;
+        }
+        return cleanInflection || rowObj.lemma || spanText;
+    }
+
+    function resolveDirectMatchTerms(directMatchRows, sourceMode, spanClean, spanText, deps, words) {
+        var isMulti = directMatchRows.length > 1;
+        for (var d = 0; d < directMatchRows.length; d++) {
+            var rowObj = directMatchRows[d];
+            var raw = sourceMode === 'inflection'
+                ? resolveDirectInflectionTerm(rowObj, spanClean, spanText, isMulti)
+                : (rowObj.lemma || spanText);
+            pushDistinctSpoken(words, deps.sanitizeSpokenText(raw));
+        }
+    }
+
+    function resolveUnmatchedTokenWords(s, tokenData, sourceMode, spanText, deps, words) {
+        var group = deps.findCompoundSiblingSpans(s);
+        if ((!group || group.length <= 1) && tokenData.row_ids.length > 0) {
+            collectRowsSpokenTerms(tokenData.row_ids, sourceMode, spanText, deps, words);
+        }
+        if (words.length === 0) {
+            var term = deps.sanitizeSpokenText(getSpanSpecificSpokenWord(s, sourceMode, [s], deps));
+            if (term) words.push(term);
+        }
+    }
+
+    function hasTokenRows(tokenData) {
+        return Boolean(tokenData && tokenData.row_ids && tokenData.row_ids.length > 0);
+    }
+
+    function collectSingleTokenWords(s, tokenData, info, sourceMode, deps) {
+        var words = [];
+        if (!hasTokenRows(tokenData)) {
+            pushDistinctSpoken(words, deps.sanitizeSpokenText(info.text));
+            return words;
+        }
+        if (s.classList && s.classList.contains('highlight-purple')) {
+            collectRowsSpokenTerms(tokenData.row_ids, sourceMode, info.text, deps, words);
+            return words;
+        }
+        var directMatchRows = narrowExactCaseRows(collectDirectMatchRows(tokenData.row_ids, info.clean, deps), info.text);
+        if (directMatchRows.length > 0) {
+            resolveDirectMatchTerms(directMatchRows, sourceMode, info.clean, info.text, deps, words);
+        } else {
+            resolveUnmatchedTokenWords(s, tokenData, sourceMode, info.text, deps, words);
+        }
+        return words;
+    }
+
+    function getSingleTokenWordsToPlay(s, sourceMode, chainMode, deps) {
+        if (!s) return '';
+        var words = collectSingleTokenWords(s, deps.findTokenData(s), readSpanTextInfo(s), sourceMode, deps);
+        var delim = (chainMode === 'separate' || chainMode === 'per_word') ? ' ||| ' : ' ';
+        return words.join(delim);
+    }
+
+    function getCompoundWordsToPlay(targetSpan, sourceMode, deps) {
+        if (!targetSpan) return '';
+        var group = deps.findCompoundSiblingSpans(targetSpan);
+        if (!group || group.length === 0) group = [targetSpan];
+        var words = [];
+        for (var i = 0; i < group.length; i++) {
+            var term = getSingleTokenWordsToPlay(group[i], sourceMode, undefined, deps);
+            if (term) words.push(term);
+        }
+        return words.join(' ');
+    }
+
+    global.DeskAudioResolver = {
+        isPendingTransCell: isPendingTransCell,
+        isTransColCell: isTransColCell,
+        findRowTransCell: findRowTransCell,
+        getRowTranslationToPlay: getRowTranslationToPlay,
+        readBootUiConfig: readBootUiConfig,
+        toAudioFlagBool: toAudioFlagBool,
+        effectiveRmbSource: effectiveRmbSource,
+        isRmbPlayEnabled: isRmbPlayEnabled,
+        getRowWordsToPlay: getRowWordsToPlay,
+        resolveRowRmbAudio: resolveRowRmbAudio,
+        getCleanConstituentInflection: getCleanConstituentInflection,
+        getExpandedConstituentInflection: getExpandedConstituentInflection,
+        getSpanSpecificSpokenWord: getSpanSpecificSpokenWord,
+        getSingleTokenWordsToPlay: getSingleTokenWordsToPlay,
+        getCompoundWordsToPlay: getCompoundWordsToPlay
+    };
+
     global.DeskAudioPlayback = AudioPlayback;
     global.DeskBrowserSpeechPlayback = BrowserSpeechPlayback;
 }(window));

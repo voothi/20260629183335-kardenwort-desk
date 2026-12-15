@@ -1435,9 +1435,498 @@
         _onPageShow: handlePageShow
     };
 
+    function isWatchdogWebMode() {
+        if (window.location.protocol !== 'file:') return true;
+        return Boolean(document.body && document.body.getAttribute('data-web-mode') === 'true');
+    }
+
+    function readDomZid() {
+        var el = document.getElementById('session-zid');
+        return el ? (el.textContent || el.innerText || '').trim() : '';
+    }
+
+    function readQueryZid() {
+        if (typeof URLSearchParams !== 'function') return '';
+        var params = new URLSearchParams(window.location.search);
+        return params.get('session_zid') || params.get('zid') || '';
+    }
+
+    function readBodyZid() {
+        return (document.body && document.body.getAttribute('data-zid')) || '';
+    }
+
+    function resolveWatchdogZid(fallbackZid) {
+        return readDomZid() || readQueryZid() || readBodyZid() || fallbackZid || '';
+    }
+
+    function clearWatchdogHandles() {
+        window._kwWatchdogResolved = false;
+        if (window._kwSkeletonPollTimer) {
+            clearInterval(window._kwSkeletonPollTimer);
+            window._kwSkeletonPollTimer = null;
+        }
+        if (window._kwWatchdogMaxTimer) {
+            clearTimeout(window._kwWatchdogMaxTimer);
+            window._kwWatchdogMaxTimer = null;
+        }
+        if (window._kwWatchdogUnsubscribe) {
+            window._kwWatchdogUnsubscribe();
+            window._kwWatchdogUnsubscribe = null;
+        }
+    }
+
+    function isOfflineNavigator() {
+        return typeof navigator !== 'undefined' && navigator.onLine === false;
+    }
+
+    function isWatchdogTranslatingStage(data) {
+        if (data.stage === 'translating' || data.worker_status === 'running') return true;
+        return Boolean(data.status && data.status.stage === 'translating');
+    }
+
+    function isWatchdogDataBusy(data) {
+        if (!data || !isWatchdogTranslatingStage(data)) return false;
+        return data.is_finished !== true && (!data.status || data.status.is_finished !== true);
+    }
+
+    function isWatchdogDataFinished(data) {
+        if (!data) return false;
+        if (data.is_finished === true || data.stage === 'finished') return true;
+        if (!data.status) return false;
+        return data.status.is_finished === true || data.status.stage === 'finished';
+    }
+
+    function hasWatchdogUpdatePayload(data) {
+        return Boolean(data && (data.rows || data.translatedText || data.translated_text || data.sentences));
+    }
+
+    function readStatusProviderPair(data, snakeKey, camelKey) {
+        var direct = data[snakeKey] || data[camelKey];
+        if (direct || !data.status) return direct;
+        return data.status[snakeKey] || data.status[camelKey];
+    }
+
+    function applyGeneralWatchdogProvider(data, sTextP, sLemmaP) {
+        if (sTextP || sLemmaP) return;
+        var sGenP = readStatusProviderPair(data, 'active_provider', 'activeProvider');
+        if (sGenP) window.updateActiveProvider(null, sGenP);
+    }
+
+    function applyWatchdogStatusProviders(data) {
+        if (!data || typeof window.updateActiveProvider !== 'function') return;
+        var sTextP = readStatusProviderPair(data, 'active_text_provider', 'activeTextProvider');
+        var sLemmaP = readStatusProviderPair(data, 'active_lemma_provider', 'activeLemmaProvider');
+        if (sTextP) window.updateActiveProvider('text', sTextP);
+        if (sLemmaP) window.updateActiveProvider('lemma', sLemmaP);
+        applyGeneralWatchdogProvider(data, sTextP, sLemmaP);
+    }
+
+    function attachWatchdogVisibilityListener() {
+        if (window._kwVisibilityListenerAttached) return;
+        window._kwVisibilityListenerAttached = true;
+        document.addEventListener('visibilitychange', function () {
+            if (typeof window._kwWatchdogOnVisibility === 'function') {
+                window._kwWatchdogOnVisibility();
+            }
+        });
+    }
+
+    function onWatchdogOnline(countPending) {
+        if (countPending() <= 0) return;
+        if (typeof window._kwStartWatchdogPolling === 'function') window._kwStartWatchdogPolling(true);
+        if (typeof window._kwPollSessionStatus === 'function') window._kwPollSessionStatus();
+    }
+
+    function onWatchdogFocusTick() {
+        if (typeof window._kwStartWatchdogPolling === 'function') window._kwStartWatchdogPolling(false);
+        if (typeof window._kwPollSessionStatus === 'function') window._kwPollSessionStatus();
+        if (window.SSEBridge && typeof window.SSEBridge.reconnect === 'function') window.SSEBridge.reconnect(false);
+    }
+
+    function attachWatchdogNetworkListeners(countPending) {
+        if (window._kwNetworkListenersAttached) return;
+        window._kwNetworkListenersAttached = true;
+        window.addEventListener('online', function () { onWatchdogOnline(countPending); });
+        var focusDebounceTimer = null;
+        window.addEventListener('focus', function () {
+            if (countPending() <= 0) return;
+            if (focusDebounceTimer) clearTimeout(focusDebounceTimer);
+            focusDebounceTimer = setTimeout(onWatchdogFocusTick, 150);
+        });
+    }
+
+    function createWatchdogState(baseBudgetMs) {
+        return {
+            baseBudgetMs: baseBudgetMs,
+            maxBudgetMs: baseBudgetMs,
+            hardCeilingMs: baseBudgetMs + 60000,
+            extensionsUsed: 0,
+            resolved: false
+        };
+    }
+
+    function startWatchdogRuntime(curZid, deps) {
+        var baseBudgetMs = deps.readBootstrapTimeoutMs() || 30000;
+        var BUSY_EXTENSION_MS = 15000;
+        var hardCeilingMs = baseBudgetMs + 60000;
+        var maxBudgetMs = baseBudgetMs;
+        var totalActiveElapsedMs = 0;
+        var lastVisibleTime = (!document.hidden) ? Date.now() : null;
+        var pollIntervalMs = 1000;
+        var isPolling = false;
+        var isCleanupInFlight = false;
+        var resolved = false;
+        var watchdogState = createWatchdogState(baseBudgetMs);
+
+        function getActiveElapsedMs() {
+            if (typeof window._kwGetActiveElapsedMs === 'function' && window._kwGetActiveElapsedMs !== getActiveElapsedMs) {
+                return window._kwGetActiveElapsedMs();
+            }
+            var elapsed = totalActiveElapsedMs;
+            if (!document.hidden && lastVisibleTime) elapsed += (Date.now() - lastVisibleTime);
+            return elapsed;
+        }
+
+        function stopPolling() {
+            if (!window._kwSkeletonPollTimer) return;
+            clearInterval(window._kwSkeletonPollTimer);
+            window._kwSkeletonPollTimer = null;
+        }
+
+        function stopWatchdogTimers() {
+            stopPolling();
+            if (window._kwWatchdogMaxTimer) {
+                clearTimeout(window._kwWatchdogMaxTimer);
+                window._kwWatchdogMaxTimer = null;
+            }
+            if (window._kwWatchdogUnsubscribe) {
+                window._kwWatchdogUnsubscribe();
+                window._kwWatchdogUnsubscribe = null;
+            }
+        }
+
+        function completeWatchdog(isDone) {
+            resolved = true;
+            window._kwWatchdogResolved = true;
+            watchdogState.resolved = true;
+            stopWatchdogTimers();
+            if (isDone && typeof window.normalizeCardSkeletons === 'function') {
+                window.normalizeCardSkeletons('finished');
+            }
+            if (window.onSessionReload) window.onSessionReload();
+        }
+
+        function enterHeartbeatFallback() {
+            if (resolved || deps.countPendingSkeletons() === 0) return;
+            window._kwIsHeartbeat = true;
+            pollIntervalMs = 3000;
+            stopPolling();
+            window._kwSkeletonPollTimer = setInterval(pollSessionStatus, 3000);
+        }
+
+        function onBudgetExpired() {
+            if (resolved) return;
+            if (deps.countPendingSkeletons() > 0) {
+                enterHeartbeatFallback();
+                cleanupOrphanSkeletons();
+                return;
+            }
+            stopWatchdogTimers();
+            cleanupOrphanSkeletons();
+        }
+
+        function pauseWatchdogTimer() {
+            if (lastVisibleTime) {
+                totalActiveElapsedMs += (Date.now() - lastVisibleTime);
+                lastVisibleTime = null;
+            }
+            if (window._kwWatchdogMaxTimer) {
+                clearTimeout(window._kwWatchdogMaxTimer);
+                window._kwWatchdogMaxTimer = null;
+            }
+        }
+
+        function resumeWatchdogTimer() {
+            if (resolved || document.hidden) return;
+            if (!lastVisibleTime) lastVisibleTime = Date.now();
+            if (window._kwWatchdogMaxTimer) {
+                clearTimeout(window._kwWatchdogMaxTimer);
+                window._kwWatchdogMaxTimer = null;
+            }
+            var remaining = maxBudgetMs - getActiveElapsedMs();
+            if (remaining <= 0) {
+                onBudgetExpired();
+                return;
+            }
+            window._kwWatchdogMaxTimer = setTimeout(onBudgetExpired, remaining);
+        }
+
+        function stripDomAndCardSkeletons() {
+            var pendings = document.querySelectorAll('.skeleton-loader, [data-pending="true"], [data-skeleton-placeholder="true"]');
+            for (var i = 0; i < pendings.length; i++) {
+                deps.stripSkeletonPlaceholderNode(pendings[i]);
+            }
+            if (typeof window.normalizeCardSkeletons === 'function') window.normalizeCardSkeletons('timeout');
+            if (typeof window.showToast === 'function') {
+                window.showToast('Background loading timed out. Restored table editing.', 'warning');
+            }
+        }
+
+        function applyProbePayload(resObj) {
+            var data = (resObj && resObj.data) ? resObj.data : resObj;
+            if (hasWatchdogUpdatePayload(data) && window.receiveUpdate) window.receiveUpdate(data);
+        }
+
+        function probePostTimeoutStatus() {
+            if (typeof fetch === 'undefined' || !curZid) return;
+            deps.readSessionStatus(curZid, { method: 'GET' })
+                .then(function (res) { if (res.ok) return res.data; })
+                .then(applyProbePayload)
+                .catch(function (err) { console.debug('[Watchdog] Post-timeout status probe skipped:', err); });
+        }
+
+        function executeCleanSkeletonStrip() {
+            if (resolved || isOfflineNavigator()) return;
+            resolved = true;
+            window._kwWatchdogResolved = true;
+            watchdogState.resolved = true;
+            stopWatchdogTimers();
+            stripDomAndCardSkeletons();
+            probePostTimeoutStatus();
+        }
+
+        function extendBusyBudget() {
+            maxBudgetMs = Math.min(hardCeilingMs, maxBudgetMs + BUSY_EXTENSION_MS);
+            watchdogState.maxBudgetMs = maxBudgetMs;
+            watchdogState.extensionsUsed += 1;
+            window._kwWatchdogMaxBudgetMs = maxBudgetMs;
+            window._kwIsHeartbeat = false;
+            pollIntervalMs = 1000;
+            resumeWatchdogTimer();
+            startWatchdogPolling(true);
+        }
+
+        function unwrapStatusData(resObj) {
+            return (resObj && resObj.data) ? resObj.data : resObj;
+        }
+
+        function canExtendBusyBudget(sData) {
+            return isWatchdogDataBusy(sData) && getActiveElapsedMs() < hardCeilingMs && maxBudgetMs < hardCeilingMs;
+        }
+
+        function dispatchWatchdogUpdate(data) {
+            if (hasWatchdogUpdatePayload(data) && window.receiveUpdate) window.receiveUpdate(data);
+        }
+
+        function handleCleanupStatusData(resObj) {
+            if (resolved) return;
+            var sData = unwrapStatusData(resObj);
+            if (canExtendBusyBudget(sData)) {
+                extendBusyBudget();
+                return;
+            }
+            if (isWatchdogDataFinished(sData)) {
+                dispatchWatchdogUpdate(sData);
+                completeWatchdog(true);
+                return;
+            }
+            executeCleanSkeletonStrip();
+        }
+
+        function handleCleanupError(error) {
+            isCleanupInFlight = false;
+            if (error && error.name === 'StaleStatusRead') return;
+            if (isOfflineNavigator()) {
+                enterHeartbeatFallback();
+                return;
+            }
+            executeCleanSkeletonStrip();
+        }
+
+        function parseStatusCleanupResponse(res) {
+            isCleanupInFlight = false;
+            if (res.ok) return res.data;
+            throw new Error('status fetch failed');
+        }
+
+        function cleanupOrphanSkeletons() {
+            if (resolved || isCleanupInFlight) return;
+            if (isOfflineNavigator()) {
+                enterHeartbeatFallback();
+                return;
+            }
+            if (!curZid || typeof fetch === 'undefined') {
+                executeCleanSkeletonStrip();
+                return;
+            }
+            isCleanupInFlight = true;
+            deps.readSessionStatus(curZid, { method: 'GET' })
+                .then(parseStatusCleanupResponse)
+                .then(handleCleanupStatusData)
+                .catch(handleCleanupError);
+        }
+
+        function shouldSkipPoll() {
+            if (document.hidden || deps.isSavePending() || deps.isStreamRecoverySyncing()) return true;
+            if (resolved) {
+                stopPolling();
+                return true;
+            }
+            var lastAt = deps.getLastManualStatusAt();
+            return lastAt !== null && (Date.now() - lastAt) < pollIntervalMs;
+        }
+
+        function handlePollBudgetChecks() {
+            var currentElapsed = getActiveElapsedMs();
+            if (currentElapsed >= hardCeilingMs) {
+                if (isOfflineNavigator()) enterHeartbeatFallback();
+                else executeCleanSkeletonStrip();
+                return true;
+            }
+            if (currentElapsed < maxBudgetMs) return false;
+            var remainingPendings = deps.countPendingSkeletons();
+            if (remainingPendings > 0 && !window._kwIsHeartbeat) {
+                enterHeartbeatFallback();
+                cleanupOrphanSkeletons();
+                return true;
+            }
+            if (remainingPendings === 0) {
+                stopPolling();
+                cleanupOrphanSkeletons();
+                return true;
+            }
+            return false;
+        }
+
+        function restoreActivePollingIfBusy(data) {
+            if (!isWatchdogDataBusy(data) || !window._kwIsHeartbeat) return;
+            if (getActiveElapsedMs() >= hardCeilingMs || maxBudgetMs >= hardCeilingMs) return;
+            window._kwIsHeartbeat = false;
+            pollIntervalMs = 1000;
+            startWatchdogPolling(true);
+        }
+
+        function handlePollStatusData(resObj) {
+            var data = unwrapStatusData(resObj);
+            applyWatchdogStatusProviders(data);
+            restoreActivePollingIfBusy(data);
+            var isDone = isWatchdogDataFinished(data);
+            if (!hasWatchdogUpdatePayload(data) && !isDone) return;
+            dispatchWatchdogUpdate(data);
+            if (isDone || deps.countPendingSkeletons() === 0) completeWatchdog(isDone);
+        }
+
+        function handlePollError(err) {
+            if (err && err.name === 'StaleStatusRead') return;
+            if (isOfflineNavigator()) {
+                enterHeartbeatFallback();
+                return;
+            }
+            deps.updateSyncFeedback('failed', 'Session status unavailable: ' + err.message);
+        }
+
+        function pollSessionStatus() {
+            if (shouldSkipPoll() || handlePollBudgetChecks() || isPolling) return;
+            isPolling = true;
+            var fetchOpts = { method: 'GET', headers: deps.backendHeaders({ Accept: 'application/json' }) };
+            deps.readSessionStatus(curZid, fetchOpts)
+                .then(function (res) {
+                    if (res.ok) return res.data;
+                    throw new Error('status endpoint error');
+                })
+                .then(handlePollStatusData)
+                .catch(handlePollError)
+                .finally(function () { isPolling = false; });
+        }
+
+        function startWatchdogPolling(restart) {
+            if (resolved || typeof fetch === 'undefined' || deps.countPendingSkeletons() === 0) return;
+            if (restart) stopPolling();
+            if (!window._kwSkeletonPollTimer) {
+                window._kwSkeletonPollTimer = setInterval(pollSessionStatus, pollIntervalMs);
+                setTimeout(pollSessionStatus, 300);
+            }
+        }
+
+        function onVisibilityChange() {
+            if (document.hidden) {
+                pauseWatchdogTimer();
+                stopPolling();
+                return;
+            }
+            resumeWatchdogTimer();
+            if (deps.countPendingSkeletons() <= 0 || resolved) return;
+            startWatchdogPolling();
+            if (typeof window._kwPollSessionStatus === 'function') window._kwPollSessionStatus();
+            else pollSessionStatus();
+        }
+
+        function connectSse(forceReconnect) {
+            if (resolved || !window.SSEBridge) return;
+            try {
+                if (forceReconnect && window.SSEBridge.getActiveZid() === curZid && typeof window.SSEBridge.reconnect === 'function') {
+                    window.SSEBridge.reconnect(true);
+                } else {
+                    window.SSEBridge.connect(curZid, deps.serverUrl, deps.getApiToken());
+                }
+            } catch (sseErr) {
+                console.debug('[SSE] Watchdog stream attach failed:', sseErr);
+            }
+        }
+
+        function isRelevantWatchdogEvent(parsed) {
+            if (parsed.type === 'stage' || parsed.type === 'update') return true;
+            return Boolean(parsed.rows || parsed.stage || parsed.is_finished);
+        }
+
+        function onWatchdogStreamEvent(parsed) {
+            if (resolved || !parsed || !isRelevantWatchdogEvent(parsed)) return;
+            var isDone = isWatchdogDataFinished(parsed);
+            if (isDone || deps.countPendingSkeletons() === 0) completeWatchdog(isDone);
+        }
+
+        function bindWatchdogGlobals() {
+            window._kwWatchdog = watchdogState;
+            window._kwWatchdogMaxBudgetMs = maxBudgetMs;
+            window._kwGetActiveElapsedMs = getActiveElapsedMs;
+            window._kwAdvanceActiveElapsedMs = function (ms) { totalActiveElapsedMs += ms; };
+            window._kwEnterHeartbeatFallback = enterHeartbeatFallback;
+            window.cleanupOrphanSkeletons = cleanupOrphanSkeletons;
+            window._kwWatchdogOnVisibility = onVisibilityChange;
+            window.startPolling = startWatchdogPolling;
+            window._kwStartWatchdogPolling = startWatchdogPolling;
+            window._kwPollSessionStatus = pollSessionStatus;
+            window._kwConnectSse = connectSse;
+        }
+
+        bindWatchdogGlobals();
+        if (!document.hidden) resumeWatchdogTimer();
+        attachWatchdogVisibilityListener();
+        if (!document.hidden) startWatchdogPolling();
+        if (window.SSEBridge && typeof window.SSEBridge.subscribe === 'function') {
+            window._kwWatchdogUnsubscribe = window.SSEBridge.subscribe(onWatchdogStreamEvent);
+        }
+        connectSse(false);
+        attachWatchdogNetworkListeners(deps.countPendingSkeletons);
+    }
+
+    function initWatchdog(deps) {
+        if (!deps || deps.isServerDisabled()) return;
+        clearWatchdogHandles();
+        var curZid = resolveWatchdogZid(deps.fallbackZid);
+        if (isWatchdogWebMode() && curZid && deps.countPendingSkeletons() > 0) {
+            startWatchdogRuntime(curZid, deps);
+        }
+    }
+
+    var DeskWatchdog = {
+        init: initWatchdog
+    };
+
     var w = (typeof window !== 'undefined' ? window : null);
     if (w) {
         w.SSEBridge = SSEBridge;
+        w.DeskWatchdog = DeskWatchdog;
         w.initSSE = connect;
         if (w.addEventListener && !w.__sseLifecycleAttached) {
             w.__sseLifecycleAttached = true;

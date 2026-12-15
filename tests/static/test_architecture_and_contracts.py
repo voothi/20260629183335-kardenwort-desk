@@ -1203,6 +1203,343 @@ def test_controller_declarative_route_table_parity(ast_cache: AstParseCache, rep
     )
 
 
+_JS_NOISE_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/')
+_JS_DECISION_RE = re.compile(r"\b(?:if|for|while|case|catch)\b|&&|\|\||\?")
+_APP_JS_STRANGLED_LINE_CEILING = 12500
+_REQUIRED_APP_JS_DELEGATIONS: tuple[str, ...] = (
+    "window.LemmaFormatters",
+    "window.TranslationProviderSync",
+    "window.SkeletonLifecycle",
+    "window.DeskWatchdog",
+    "window.DeskAudioResolver",
+)
+_GOVERNED_JS_SLICES: dict[str, tuple[str, ...]] = {
+    "web/js/components/LemmaTable.js": (
+        "formatProviderSkeletonLabel",
+        "stripProvenancePrefix",
+        "formatProvenanceTooltip",
+        "formatTranslationCellTooltip",
+        "toUnicodeBoldChar",
+        "toUnicodeBold",
+        "parseTargetTokenIndices",
+        "extractComponentWords",
+        "addWordsToMap",
+        "isStemMatch",
+        "collectSlugMatches",
+        "isSlugComponent",
+        "collectComponentTargetWords",
+        "collectInflectedTargetWords",
+        "splitSentenceTokens",
+        "isWordToken",
+        "shouldBoldToken",
+        "boldSentenceTokens",
+        "formatInflectedTooltip",
+        "readBootGrammarConfig",
+        "getGrammarConfig",
+        "grammarArray",
+        "normalizeGenderCode",
+        "hasLeadingGermanArticle",
+        "trimPosPart",
+        "isNonNounOnlyPos",
+        "isGermanPronounOrLower",
+        "resolveTooltipLang",
+        "formatGermanLemmaTooltip",
+        "formatLemmaTooltip",
+        "lookupPosFullName",
+        "formatPosPart",
+        "formatPosTooltip",
+        "endsWithAny",
+        "mascSuffixMinLen",
+        "femSuffixMinLen",
+        "neutSuffixMinLen",
+        "matchMascSuffix",
+        "matchesFemInSuffix",
+        "matchFemSuffix",
+        "matchNeutSuffix",
+        "detectGermanGenderSuffix",
+        "isAiProvenance",
+        "lookupGenderFullName",
+        "formatGenderTooltip",
+        "formatPrefixedClassification",
+        "formatRoleClassification",
+        "formatClassificationTooltip",
+        "normalizeExistingGenderBadge",
+        "formatGenderBadge",
+    ),
+    "web/js/components/TranslationView.js": (
+        "readDomProvider",
+        "getTextBaseProvider",
+        "getLemmaBaseProvider",
+        "normalizeProviderName",
+        "capitalizeProviderName",
+        "parseProviderTaskFlags",
+        "syncProviderState",
+        "rewriteSkeletonSpanTag",
+        "rewriteSkeletonMarkup",
+        "applySkeletonLabelToNode",
+        "syncTextContainerSkeletons",
+        "getWorkspaceCards",
+        "syncCardTextSkeletons",
+        "syncLemmaTableSkeletons",
+        "syncCardWordSkeleton",
+        "syncCardWordSkeletons",
+        "updateActiveProvider",
+    ),
+    "web/js/translation-validation.js": (
+        "hasOwn",
+        "hasNonEmptyId",
+        "positiveSentenceKey",
+        "indexAppRowCoords",
+        "indexAppRowProvenance",
+        "getAppStateRows",
+        "indexAppRowEntry",
+        "buildAppRowsCoordIndex",
+        "lookupCompositeProvenance",
+        "hasSingleCoordProv",
+        "hasNoCoordProv",
+        "findSentencedProvenanceFallback",
+        "hasTokenOrder",
+        "findRowProvenanceFallback",
+        "sameNormLemma",
+        "candidateRowIdMatches",
+        "candidateLemmaCompatible",
+        "matchSingleCoordCandidate",
+        "matchMultiCoordByLemma",
+        "findDirectSentencedRow",
+        "lookupCompositeRow",
+        "resolveSentencedCardAppRow",
+        "isSentenceMismatch",
+        "resolveFallbackCardAppRow",
+        "resolveCardAppRow",
+        "isStatusFinishedObj",
+        "isAppStateFinished",
+        "isAppStateFailed",
+        "tdHasStoredFailure",
+        "countDomTranslationFailures",
+        "resolveActiveTabSeqFromDom",
+        "resolveActiveTabSeqFromTabs",
+        "resolveActiveTabSeq",
+        "hasSkeletonMarkup",
+        "hasWordPendingFlag",
+        "isCardWordPending",
+        "isCardTextStillPending",
+        "countInactiveCardPending",
+        "countActiveCardPending",
+        "translationContainerHasSkel",
+        "inspectTranslationContainerPending",
+        "countCardListPending",
+        "countPendingSkeletons",
+        "wordHasAnySkeleton",
+        "clearWordPendingFlags",
+        "resolveAppRowTrans",
+        "resolveAppRowMorph",
+        "applyDefinedField",
+        "applyAppRowMetaToWord",
+        "applyAppRowTransToWord",
+        "applyAppRowTextFieldsToWord",
+        "applyAppRowMorphToWord",
+        "normalizeCardWordSkeleton",
+        "normalizeCardModelSkeletons",
+        "rebindWorkspaceTabsAfterNormalize",
+        "normalizeCardSkeletons",
+        "parsePositiveSecondsMs",
+        "extractTimeoutMsFromObject",
+        "throwMalformedBootstrapJson",
+        "parseBootstrapJson",
+        "readBootstrapDomTimeoutMs",
+        "readBootstrapTimeoutMs",
+        "isTableCellOrScrollWrapper",
+        "clearEmptyCellSkeletonMeta",
+        "isSkeletonPlaceholderNode",
+        "removeSkeletonClassesAndAttrs",
+        "hasSkeletonClass",
+        "stripSingleNestedSkeletonNode",
+        "stripNestedSkeletonNodes",
+        "stripTextContainerSkeleton",
+        "resolveTableCellTarget",
+        "resolveScrollTarget",
+        "stripTableCellSkeleton",
+        "stripLeafSkeletonNode",
+        "stripSkeletonPlaceholderNode",
+    ),
+    "web/js/services/sse.js": (
+        "isWatchdogWebMode",
+        "readDomZid",
+        "readQueryZid",
+        "readBodyZid",
+        "resolveWatchdogZid",
+        "clearWatchdogHandles",
+        "isOfflineNavigator",
+        "isWatchdogTranslatingStage",
+        "isWatchdogDataBusy",
+        "isWatchdogDataFinished",
+        "hasWatchdogUpdatePayload",
+        "readStatusProviderPair",
+        "applyGeneralWatchdogProvider",
+        "applyWatchdogStatusProviders",
+        "attachWatchdogVisibilityListener",
+        "onWatchdogOnline",
+        "onWatchdogFocusTick",
+        "attachWatchdogNetworkListeners",
+        "createWatchdogState",
+        "getActiveElapsedMs",
+        "stopPolling",
+        "stopWatchdogTimers",
+        "completeWatchdog",
+        "enterHeartbeatFallback",
+        "onBudgetExpired",
+        "pauseWatchdogTimer",
+        "resumeWatchdogTimer",
+        "stripDomAndCardSkeletons",
+        "applyProbePayload",
+        "probePostTimeoutStatus",
+        "executeCleanSkeletonStrip",
+        "extendBusyBudget",
+        "unwrapStatusData",
+        "canExtendBusyBudget",
+        "dispatchWatchdogUpdate",
+        "handleCleanupStatusData",
+        "handleCleanupError",
+        "parseStatusCleanupResponse",
+        "cleanupOrphanSkeletons",
+        "shouldSkipPoll",
+        "handlePollBudgetChecks",
+        "restoreActivePollingIfBusy",
+        "handlePollStatusData",
+        "handlePollError",
+        "pollSessionStatus",
+        "startWatchdogPolling",
+        "onVisibilityChange",
+        "connectSse",
+        "isRelevantWatchdogEvent",
+        "onWatchdogStreamEvent",
+        "bindWatchdogGlobals",
+        "initWatchdog",
+    ),
+    "web/js/features/audio.js": (
+        "isPendingTransCell",
+        "requireUnfinishedValidator",
+        "isTransColCell",
+        "findRowTransCell",
+        "getRowTranslationToPlay",
+        "readBootUiConfig",
+        "toAudioFlagBool",
+        "effectiveRmbSource",
+        "isRmbPlayEnabled",
+        "cellTrimmedText",
+        "readRowLemmaAndInflected",
+        "getRowWordsToPlay",
+        "resolveRowRmbAudio",
+        "splitNonEmptyCommaParts",
+        "getCleanConstituentInflection",
+        "getExpandedConstituentInflection",
+        "hasDelimitedCompoundChars",
+        "isExactSpanRowMatch",
+        "isStemSpanRowMatch",
+        "evaluateSpanRowCandidate",
+        "findBestSpanRowMatch",
+        "isCompoundMismatch",
+        "resolveInflectionFromRow",
+        "resolveLemmaFromRow",
+        "readSpanTextInfo",
+        "getSpanSpecificSpokenWord",
+        "pushDistinctSpoken",
+        "pickRowSpokenTerm",
+        "collectRowsSpokenTerms",
+        "collectDirectMatchRows",
+        "matchesExactCaseRow",
+        "narrowExactCaseRows",
+        "resolveDirectInflectionTerm",
+        "resolveDirectMatchTerms",
+        "resolveUnmatchedTokenWords",
+        "hasTokenRows",
+        "collectSingleTokenWords",
+        "getSingleTokenWordsToPlay",
+        "getCompoundWordsToPlay",
+    ),
+    "web/js/app.js": (
+        "requireLemmaFormatters",
+        "requireTranslationProviderSync",
+        "requireSkeletonLifecycle",
+        "buildAppRowsCoordIndex",
+        "findRowProvenanceFallback",
+        "resolveCardAppRow",
+        "countPendingSkeletons",
+        "hasSkeletonMarkup",
+        "normalizeCardWordSkeleton",
+        "normalizeCardSkeletons",
+        "readBootstrapTimeoutMs",
+        "clearEmptyCellSkeletonMeta",
+        "stripSkeletonPlaceholderNode",
+        "initWatchdog",
+        "requireAudioResolver",
+        "isTranslationColumnCell",
+        "bootstrapUiConfig",
+        "effectiveAudioRmbSource",
+        "isAudioRmbEnabled",
+        "getTableRowTranslationToPlay",
+        "resolveTableRowRmbAudio",
+        "getTableRowWordsToPlay",
+        "getSpanSpecificSpokenWord",
+        "getSingleTokenWordsToPlay",
+        "getCompoundWordsToPlay",
+    ),
+}
+
+
+def _extract_js_function_body(source: str, name: str) -> str | None:
+    match = re.search(r"\bfunction\s+" + re.escape(name) + r"\s*\([^)]*\)\s*\{", source)
+    if match is None:
+        return None
+    rest = _JS_NOISE_RE.sub('""', source[match.end():])
+    depth = 1
+    for idx, ch in enumerate(rest):
+        depth += (ch == "{") - (ch == "}")
+        if depth == 0:
+            return rest[:idx]
+    return None
+
+
+def _measure_js_slice_file(repo_root: Path, rel_path: str, names: tuple[str, ...]) -> tuple[list[str], list[str]]:
+    source = (repo_root / rel_path).read_text(encoding="utf-8")
+    missing: list[str] = []
+    over_ceiling: list[str] = []
+    for name in names:
+        body = _extract_js_function_body(source, name)
+        if body is None:
+            missing.append(f"{rel_path}:{name}")
+            continue
+        complexity = 1 + len(_JS_DECISION_RE.findall(body))
+        if complexity > 7:
+            over_ceiling.append(f"{rel_path}:{name}(CC={complexity})")
+    return missing, over_ceiling
+
+
+def test_extracted_frontend_slices_enforce_cc_ceiling_and_exports(repo_root: Path) -> None:
+    missing: list[str] = []
+    over_ceiling: list[str] = []
+    for rel_path, names in _GOVERNED_JS_SLICES.items():
+        file_missing, file_over = _measure_js_slice_file(repo_root, rel_path, names)
+        missing.extend(file_missing)
+        over_ceiling.extend(file_over)
+    assert not missing and not over_ceiling, format_violation(
+        rule="All Step 7/7 extracted frontend JS slices and app.js delegators MUST stay at CC <= 7.",
+        because=f"missing={missing}, over_ceiling={over_ceiling}.",
+        fix="Decompose any extracted JS helper exceeding CC=7 into cohesive pure sub-functions.",
+    )
+    app_js = (repo_root / "web" / "js" / "app.js").read_text(encoding="utf-8")
+    app_lines = len(app_js.splitlines())
+    missing_delegations = [sym for sym in _REQUIRED_APP_JS_DELEGATIONS if sym not in app_js]
+    assert app_lines < _APP_JS_STRANGLED_LINE_CEILING and not missing_delegations, format_violation(
+        rule=(
+            "web/js/app.js MUST stay strangled below 12,500 lines and delegate to all "
+            "extracted frontend modular slices."
+        ),
+        because=f"app_js_lines={app_lines}, missing_delegations={missing_delegations}.",
+        fix="Keep extracted helpers inside registered web/js modules instead of duplicating them in app.js.",
+    )
+
+
 def test_monolith_asts_are_parsed_at_most_once_per_session(ast_cache: AstParseCache, repo_root: Path) -> None:
     desk_parses = ast_cache.parse_count(repo_root / "kardenwort_desk.py")
     ctrl_parses = ast_cache.parse_count(repo_root / "kardenwort_controller.py")
