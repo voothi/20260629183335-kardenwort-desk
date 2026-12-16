@@ -836,6 +836,10 @@ def test_controller_routes_declarative_resolution_and_methods():
     assert ctrl_routes.auth_policy_for_path("/api/v1/config") == "get_public_post_token"
     assert ctrl_routes.auth_policy_for_path("/session/save") == "token_required"
     assert ctrl_routes.auth_policy_for_path("/", {"zid": ["20260101000001"]}) == "browser_or_token"
+    for token_path in ("/session/create", "/api/v1/render", "/render", "/api/v1/lookup"):
+        assert ctrl_routes.auth_policy_for_path(token_path) == "token_required"
+    for opt_path in ("/api/v1/queue/status", "/session/queue/status", "/queue/status"):
+        assert ctrl_routes.auth_policy_for_path(opt_path) == "optional_token_redacted"
 
     ws_hit = ctrl_routes.resolve_route("/api/v1/sessions/20260101000001/worker_status", {})
     assert ws_hit is not None and ws_hit.handler_name == "_route_worker_status" and ws_hit.match is not None

@@ -1120,8 +1120,16 @@ def test_query_parameter_token_admission_rejected_across_controller_routes(tmp_p
         query_token_routes = (
             f"/api/v1/queue/status?token={secret}",
             f"/api/v1/queue/status?api_token={secret}",
+            "/api/v1/queue/status?token=",
+            "/api/v1/queue/status?api_token=",
+            "/api/v1/queue/status?token",
+            "/api/v1/queue/status?TOKEN=",
+            "/session/queue/status?token=",
+            "/queue/status?api_token=",
             f"/api/v1/sessions/{SESSION_ZID}/worker_status?token={secret}",
             f"/api/v1/sessions/{SESSION_ZID}/worker_status?api_token={secret}",
+            f"/api/v1/sessions/{SESSION_ZID}/worker_status?token=",
+            f"/api/v1/sessions/{SESSION_ZID}/worker_status?api_token=",
             f"/api/v1/admin/projects?token={secret}",
             f"/api/v1/admin/projects?api_token={secret}",
             f"/api/v1/admin/sessions?token={secret}",
@@ -1149,6 +1157,72 @@ def test_query_parameter_token_admission_rejected_across_controller_routes(tmp_p
 
         st_p, _, pay_p = _http_json(f"{server_url}/api/v1/admin/projects", headers=hdrs)
         assert st_p == 200 and pay_p["data"]["ok"] is True
+
+
+def test_health_and_structured_error_redact_secrets_and_local_paths(tmp_path: Path, monkeypatch):
+    """Step 7.6 Task 2.1: /health and StructuredError responses redact secrets and local paths."""
+    with _controller_world(tmp_path) as (server_url, server, _, _):
+        secret = server.api_key
+        ext_secret = "EXT_LLM_REDACT_PROBE_9911"
+        server.external_secrets = (ext_secret,)
+        win_path = r"C:\Users\Alice\secrets.ini"
+        posix_path = "/home/alice/.kardenwort/secrets.ini"
+        leaked_text = f"db failed {secret} {ext_secret} at {win_path} and {posix_path}"
+
+        # 1a. Pure contract: _redact_health_db_status redacts returned {"ok": False, "error": ...}
+        redacted_status = controller._redact_health_db_status({"ok": False, "error": leaked_text}, server)
+        err_h2 = redacted_status["error"]
+        for sensitive in (secret, ext_secret, win_path, posix_path):
+            assert sensitive not in err_h2
+        assert "[redacted]" in err_h2.lower() and "[PATH]" in err_h2
+
+        # 1b. Real corrupted SQLite file on /health reports ok=False with zero leaked secrets/paths
+        bad_db_path = tmp_path / "corrupt_health.db"
+        bad_db_path.write_bytes(b"not-a-valid-sqlite-database-header")
+        orig_db_path = server.resolved_paths["sqlite_db_path"]
+        server.resolved_paths["sqlite_db_path"] = bad_db_path
+        server.config.set("storage", "sqlite_db_path", str(bad_db_path))
+        try:
+            st_real, _, pay_real = _http_json(f"{server_url}/api/v1/health")
+        finally:
+            server.resolved_paths["sqlite_db_path"] = orig_db_path
+            server.config.set("storage", "sqlite_db_path", str(orig_db_path))
+        assert st_real == 200 and pay_real["data"]["database"]["ok"] is False
+        real_err = pay_real["data"]["database"].get("error", "")
+        assert real_err and str(bad_db_path) not in real_err
+
+        # 1c. /health exception branch redacts secrets and local paths over HTTP (zero DB mocks)
+        def _raise_health_err(_cfg):
+            raise RuntimeError(leaked_text)
+
+        monkeypatch.setattr(controller, "operation_configuration", _raise_health_err)
+        st_h1, _, pay_h1 = _http_json(f"{server_url}/health")
+        assert st_h1 == 200
+        err_h1 = pay_h1["data"]["database"]["error"]
+        for sensitive in (secret, ext_secret, win_path, posix_path):
+            assert sensitive not in err_h1
+        assert "[redacted]" in err_h1.lower() and "[PATH]" in err_h1
+
+        # 2. StructuredError message and details are redacted before JSON serialization
+        def _raise_structured():
+            raise desk.StructuredError(
+                desk.ErrorCode.CONFIGURATION_ERROR,
+                f"bad config {secret} at {win_path}",
+                details={"cause": f"external {ext_secret} in {posix_path}", "nested": [win_path]},
+            )
+
+        monkeypatch.setattr(server.arbiter, "get_queue_status", _raise_structured)
+        st_se, _, pay_se = _http_json(
+            f"{server_url}/api/v1/queue/status",
+            headers={"X-API-Token": secret},
+        )
+        assert st_se == 500 and pay_se["error_code"] == "CONFIGURATION_ERROR"
+        dumped = json.dumps(pay_se)
+        for sensitive in (secret, ext_secret, win_path, posix_path):
+            assert sensitive not in dumped
+        assert "[redacted]" in pay_se["message"].lower() and "[PATH]" in pay_se["message"]
+        assert "[redacted]" in pay_se["details"]["cause"].lower() and "[PATH]" in pay_se["details"]["cause"]
+        assert pay_se["details"]["nested"] == ["[PATH]"]
 
 
 def test_session_status_propagates_storage_faults_as_500_instead_of_404(tmp_path: Path, monkeypatch):

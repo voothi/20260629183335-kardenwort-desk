@@ -6095,6 +6095,33 @@ def _redact_unhandled_error(text: str, secrets: Tuple[str, ...] = ()) -> str:
     return redacted
 
 
+def _has_query_token_param(raw_path: str, qs: Optional[Dict[str, Any]] = None) -> bool:
+    if qs and any(str(k).lower() in ('token', 'api_token') for k in qs):
+        return True
+    parsed = urllib.parse.urlparse(raw_path or '')
+    raw_qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    return any(k.lower() in ('token', 'api_token') for k in raw_qs)
+
+
+def _redact_structured_details(value: Any, secrets: Tuple[str, ...]) -> Any:
+    if isinstance(value, str):
+        return _redact_unhandled_error(value, secrets)
+    if isinstance(value, dict):
+        return {k: _redact_structured_details(v, secrets) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_structured_details(v, secrets) for v in value]
+    return value
+
+
+def _redact_health_db_status(db_status: Any, server: Any) -> Any:
+    if not isinstance(db_status, dict) or "error" not in db_status:
+        return db_status
+    secrets = _controller_error_secrets(server)
+    cleaned = dict(db_status)
+    cleaned["error"] = _redact_unhandled_error(str(cleaned["error"]), secrets)
+    return cleaned
+
+
 def _is_expected_sse_disconnect(exc: BaseException) -> bool:
     if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError)):
         return True
@@ -6788,7 +6815,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         except StructuredError as se:
             self._drain_small_unread_body()
             status_code = ERROR_STATUS_MATRIX.get(se.error_code, 500)
-            self._send_error_json(status_code, se.error_code, se.message, se.details)
+            secrets = _controller_error_secrets(getattr(self, 'server', None))
+            safe_msg = _redact_unhandled_error(se.message, secrets)
+            safe_details = _redact_structured_details(se.details, secrets)
+            self._send_error_json(status_code, se.error_code, safe_msg, safe_details)
         except Exception as e:
             self._drain_small_unread_body()
             secrets = _controller_error_secrets(getattr(self, 'server', None))
@@ -7000,9 +7030,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         try:
             from kardenwort_db import KardenwortDB
             db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
-            db_status = db.get_status()
+            db_status = _redact_health_db_status(db.get_status(), getattr(self, 'server', None))
         except Exception as e:
-            db_status = {"ok": False, "error": str(e)}
+            secrets = _controller_error_secrets(getattr(self, 'server', None))
+            db_status = {"ok": False, "error": _redact_unhandled_error(str(e), secrets)}
 
         ctrl_port = getattr(self.server, 'server_port', None)
         if ctrl_port is None:
@@ -7292,7 +7323,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
     def _route_queue_status(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         if method != 'GET':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-        if qs.get('token') or qs.get('api_token'):
+        if _has_query_token_param(getattr(self, 'path', ''), qs):
             raise StructuredError(ErrorCode.UNAUTHORIZED, "Query-parameter authentication tokens are not accepted")
         is_authed = True
         try:

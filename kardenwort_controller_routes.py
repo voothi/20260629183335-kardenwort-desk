@@ -18,6 +18,7 @@ VALID_AUTH_POLICIES: FrozenSet[str] = frozenset({
     "token_required",
     "browser_or_token",
     "get_public_post_token",
+    "optional_token_redacted",
     "public",
 })
 
@@ -73,6 +74,7 @@ _AUTH_PUBLIC = "public"
 _AUTH_TOKEN = "token_required"
 _AUTH_BROWSER = "browser_or_token"
 _AUTH_GET_PUBLIC_POST_TOKEN = "get_public_post_token"
+_AUTH_OPTIONAL_REDACTED = "optional_token_redacted"
 
 
 EXACT_ROUTE_TABLE: Tuple[RouteSpec, ...] = (
@@ -91,7 +93,7 @@ EXACT_ROUTE_TABLE: Tuple[RouteSpec, ...] = (
     RouteSpec("/api/v1/browser-state/import", _POST_OPT, "_state_request", "state", _AUTH_TOKEN),
     RouteSpec("/api/v1/set-language", _POST_OPT, "_state_request", "state", _AUTH_TOKEN),
     # Session lifecycle & mutations
-    RouteSpec("/session/create", _POST_OPT, "_route_session_create", "session", _AUTH_BROWSER),
+    RouteSpec("/session/create", _POST_OPT, "_route_session_create", "session", _AUTH_TOKEN),
     RouteSpec("/internal/selection", _POST_OPT, "_route_internal_selection", "session", _AUTH_TOKEN),
     RouteSpec("/internal/stage", _POST_OPT, "_route_internal_stage", "session", _AUTH_TOKEN),
     RouteSpec("/session/save", _POST_OPT, "_route_session_save", "session", _AUTH_TOKEN),
@@ -101,17 +103,17 @@ EXACT_ROUTE_TABLE: Tuple[RouteSpec, ...] = (
     RouteSpec("/session/retry", _POST_OPT, "_route_session_retry", "session", _AUTH_TOKEN),
     RouteSpec("/session/export", _POST_OPT, "_route_session_export", "session", _AUTH_TOKEN),
     RouteSpec("/session/progressive/enqueue", _POST_OPT, "_route_progressive_enqueue", "session", _AUTH_TOKEN),
-    RouteSpec("/api/v1/queue/status", _GET_OPT, "_route_queue_status", "session", _AUTH_TOKEN),
-    RouteSpec("/session/queue/status", _GET_OPT, "_route_queue_status", "session", _AUTH_TOKEN),
-    RouteSpec("/queue/status", _GET_OPT, "_route_queue_status", "session", _AUTH_TOKEN),
+    RouteSpec("/api/v1/queue/status", _GET_OPT, "_route_queue_status", "session", _AUTH_OPTIONAL_REDACTED),
+    RouteSpec("/session/queue/status", _GET_OPT, "_route_queue_status", "session", _AUTH_OPTIONAL_REDACTED),
+    RouteSpec("/queue/status", _GET_OPT, "_route_queue_status", "session", _AUTH_OPTIONAL_REDACTED),
     RouteSpec("/session/status", _GET_OPT, "_route_session_status", "session", _AUTH_TOKEN),
     # Render, language verification, lookup & GoldenDict
-    RouteSpec("/api/v1/render", _GET_POST_OPT, "_route_api_render", "render", _AUTH_BROWSER),
-    RouteSpec("/render", _GET_POST_OPT, "_route_api_render", "render", _AUTH_BROWSER),
+    RouteSpec("/api/v1/render", _GET_POST_OPT, "_route_api_render", "render", _AUTH_TOKEN),
+    RouteSpec("/render", _GET_POST_OPT, "_route_api_render", "render", _AUTH_TOKEN),
     RouteSpec("/verify-language", _GET_OPT, "_route_verify_language", "language", _AUTH_BROWSER),
     RouteSpec("/lookup", _GET_OPT, "_route_lookup_or_session_render", "lookup", _AUTH_BROWSER),
     RouteSpec("/session/render", _GET_OPT, "_route_lookup_or_session_render", "lookup", _AUTH_BROWSER),
-    RouteSpec("/api/v1/lookup", _GET_OPT, "_route_api_lookup", "lookup", _AUTH_BROWSER),
+    RouteSpec("/api/v1/lookup", _GET_OPT, "_route_api_lookup", "lookup", _AUTH_TOKEN),
     RouteSpec("/api/v1/tag", _POST_OPT, "_route_api_tag", "lookup", _AUTH_TOKEN),
     RouteSpec("/api/v1/export", _POST_OPT, "_route_api_export", "lookup", _AUTH_TOKEN),
     RouteSpec("/api/v1/confirm-language", _POST_OPT, "_route_confirm_language", "language", _AUTH_TOKEN),

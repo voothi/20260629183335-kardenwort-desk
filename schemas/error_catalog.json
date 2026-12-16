@@ -125,7 +125,7 @@
       "code": "TOKEN_NOT_CONFIGURED",
       "category": "configuration",
       "description": "Server api_key is empty in configuration.",
-      "resolution": "Set a valid api_key in config.ini under [server]."
+      "resolution": "Set a valid [server] api_key in ~/.kardenwort/secrets.ini (or configure KARDENWORT_SECRETS_FILE / KARDENWORT_HOME)."
     },
     {
       "code": "NOT_FOUND",
@@ -221,7 +221,7 @@
       "code": "ERR_DEEPL_AUTH",
       "category": "configuration",
       "description": "DeepL API key is not configured or failed authentication resolution.",
-      "resolution": "Configure a valid DeepL API key in config.ini or environment settings and retry."
+      "resolution": "Configure a valid [deepl] api_key in ~/.kardenwort/secrets.ini (or configure KARDENWORT_SECRETS_FILE / KARDENWORT_HOME) and retry."
     },
     {
       "code": "ERR_DEEPL_QUOTA",

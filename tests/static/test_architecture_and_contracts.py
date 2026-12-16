@@ -9,7 +9,7 @@ import os
 import re
 import sqlite3
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import jsonschema
@@ -1625,16 +1625,176 @@ def _wiki_documented_api_routes() -> list[str]:
     return _CONTRACT_ROUTE_TOKEN_RE.findall(section_match.group(1))
 
 
-def _controller_handler_signatures(ast_cache: AstParseCache, repo_root: Path) -> dict[str, list[str]]:
+def _controller_handler_methods(
+    ast_cache: AstParseCache,
+    repo_root: Path,
+) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
     tree = ast_cache.parse(repo_root / "kardenwort_controller.py")
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and node.name == "ControllerRequestHandler":
             return {
-                item.name: [arg.arg for arg in item.args.args]
+                item.name: item
                 for item in node.body
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
             }
     return {}
+
+
+def _controller_handler_signatures(ast_cache: AstParseCache, repo_root: Path) -> dict[str, list[str]]:
+    return {
+        name: [arg.arg for arg in fn.args.args]
+        for name, fn in _controller_handler_methods(ast_cache, repo_root).items()
+    }
+
+
+def _call_target_name(call: ast.Call) -> tuple[bool, str | None]:
+    func = call.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "self":
+        return True, func.attr
+    if isinstance(func, ast.Name):
+        return False, func.id
+    return False, None
+
+
+def _is_allow_browser_nav_false(call: ast.Call) -> bool:
+    for kw in call.keywords:
+        if kw.arg == "allow_browser_nav":
+            return isinstance(kw.value, ast.Constant) and kw.value.value is False
+    return False
+
+
+def _except_catches_structured_error(handler: ast.ExceptHandler) -> bool:
+    exc_type = handler.type
+    if exc_type is None:
+        return True
+    if isinstance(exc_type, ast.Name) and exc_type.id == "StructuredError":
+        return True
+    if isinstance(exc_type, ast.Tuple):
+        return any(isinstance(elt, ast.Name) and elt.id == "StructuredError" for elt in exc_type.elts)
+    return False
+
+
+def _is_method_ne_get_test(test: ast.AST) -> bool:
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
+        return False
+    if not isinstance(test.ops[0], ast.NotEq):
+        return False
+    left, right = test.left, test.comparators[0]
+    return (
+        isinstance(left, ast.Name)
+        and left.id == "method"
+        and isinstance(right, ast.Constant)
+        and right.value == "GET"
+    )
+
+
+def _node_calls_self_auth_token(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            is_self, attr = _call_target_name(sub)
+            if is_self and attr == "_authenticate_token":
+                return True
+    return False
+
+
+def _analyze_handler_auth_ast(
+    handler_name: str,
+    methods: Mapping[str, ast.FunctionDef | ast.AsyncFunctionDef],
+) -> dict[str, bool]:
+    info = {
+        "has_auth_token": False,
+        "has_token_only_admission": False,
+        "has_browser_nav_admission": False,
+        "has_optional_try_auth": False,
+        "has_non_get_guarded_auth": False,
+        "rejects_query_token": False,
+    }
+    visited: set[str] = set()
+    queue_names: list[tuple[str, int]] = [(handler_name, 0)]
+    while queue_names:
+        cur_name, depth = queue_names.pop(0)
+        if cur_name in visited or cur_name not in methods:
+            continue
+        visited.add(cur_name)
+        fn = methods[cur_name]
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Try) and any(_except_catches_structured_error(h) for h in node.handlers):
+                if any(_node_calls_self_auth_token(stmt) for stmt in node.body):
+                    info["has_optional_try_auth"] = True
+            elif isinstance(node, ast.If) and _is_method_ne_get_test(node.test):
+                if any(_node_calls_self_auth_token(stmt) for stmt in node.body):
+                    info["has_non_get_guarded_auth"] = True
+            elif isinstance(node, ast.Call):
+                is_self, target = _call_target_name(node)
+                if is_self and target == "_authenticate_token":
+                    info["has_auth_token"] = True
+                elif is_self and target == "_require_credential_admission":
+                    if _is_allow_browser_nav_false(node):
+                        info["has_token_only_admission"] = True
+                    else:
+                        info["has_browser_nav_admission"] = True
+                elif target == "_has_query_token_param":
+                    info["rejects_query_token"] = True
+                elif (
+                    is_self
+                    and depth < 1
+                    and target in methods
+                    and target not in ("_authenticate_token", "_require_credential_admission")
+                ):
+                    queue_names.append((target, depth + 1))
+    return info
+
+
+def _check_route_auth_policy_matches_ast(
+    route_label: str,
+    policy: str,
+    route_methods: tuple[str, ...],
+    auth_info: Mapping[str, bool],
+) -> str | None:
+    if policy == "public":
+        if (
+            "POST" in route_methods
+            or auth_info["has_auth_token"]
+            or auth_info["has_token_only_admission"]
+            or auth_info["has_browser_nav_admission"]
+        ):
+            return f"{route_label} (declared=public, ast={dict(auth_info)})"
+        return None
+    if policy == "token_required":
+        enforces_token = auth_info["has_auth_token"] or auth_info["has_token_only_admission"]
+        skips_get = auth_info["has_non_get_guarded_auth"] and "GET" in route_methods
+        if (
+            not enforces_token
+            or auth_info["has_browser_nav_admission"]
+            or auth_info["has_optional_try_auth"]
+            or skips_get
+        ):
+            return f"{route_label} (declared=token_required, ast={dict(auth_info)})"
+        return None
+    if policy == "browser_or_token":
+        if not auth_info["has_browser_nav_admission"] or auth_info["has_optional_try_auth"]:
+            return f"{route_label} (declared=browser_or_token, ast={dict(auth_info)})"
+        return None
+    if policy == "optional_token_redacted":
+        if (
+            "POST" in route_methods
+            or not auth_info["has_optional_try_auth"]
+            or not auth_info["rejects_query_token"]
+            or auth_info["has_browser_nav_admission"]
+        ):
+            return f"{route_label} (declared=optional_token_redacted, ast={dict(auth_info)})"
+        return None
+    if policy == "get_public_post_token":
+        if (
+            "GET" not in route_methods
+            or "POST" not in route_methods
+            or not auth_info["has_non_get_guarded_auth"]
+            or auth_info["has_browser_nav_admission"]
+            or auth_info["has_optional_try_auth"]
+        ):
+            return f"{route_label} (declared=get_public_post_token, ast={dict(auth_info)})"
+        return None
+    return f"{route_label} (unknown policy={policy})"
 
 
 def test_controller_declarative_route_table_parity(ast_cache: AstParseCache, repo_root: Path) -> None:
@@ -1677,6 +1837,54 @@ def test_controller_declarative_route_table_parity(ast_cache: AstParseCache, rep
         because=f"Invalid or unsafe auth_policy on route(s): {bad_auth}.",
         fix="Assign a valid non-public auth_policy in kardenwort_controller_routes.py.",
     )
+    handler_ast_map = _controller_handler_methods(ast_cache, repo_root)
+    policy_drift: list[str] = []
+    route_checks: list[tuple[str, str, str, tuple[str, ...]]] = [
+        (
+            getattr(spec, "path", getattr(spec, "prefix", getattr(spec, "name", "?"))),
+            spec.handler_name,
+            spec.auth_policy,
+            spec.methods,
+        )
+        for spec in all_specs
+    ]
+    route_checks.append(("/ (session query)", routes.ROOT_LOOKUP_HANDLER_NAME, "browser_or_token", ("GET", "OPTIONS")))
+    for route_label, hname, policy, rmethods in route_checks:
+        auth_info = _analyze_handler_auth_ast(hname, handler_ast_map)
+        mismatch = _check_route_auth_policy_matches_ast(f"{route_label}->{hname}", policy, rmethods, auth_info)
+        if mismatch is not None:
+            policy_drift.append(mismatch)
+    assert not policy_drift, format_violation(
+        rule="Every route's declared auth_policy MUST match its ControllerRequestHandler AST auth enforcement.",
+        because=f"auth_policy drift detected: {policy_drift}.",
+        fix="Align auth_policy in kardenwort_controller_routes.py with actual handler auth calls.",
+    )
+    synthetic_src = (
+        "class FakeHandler:\n"
+        "    def h_token_only(self, method, path, qs, match=None):\n"
+        "        self._require_credential_admission(method, allow_browser_nav=False)\n"
+        "    def h_opt_no_qs_guard(self, method, path, qs, match=None):\n"
+        "        try:\n"
+        "            self._authenticate_token(require_configured=True)\n"
+        "        except StructuredError:\n"
+        "            pass\n"
+        "    def h_unprotected(self, method, path, qs, match=None):\n"
+        "        return None\n"
+    )
+    syn_cls = ast.parse(synthetic_src).body[0]
+    syn_methods = {n.name: n for n in syn_cls.body if isinstance(n, ast.FunctionDef)}
+    assert _check_route_auth_policy_matches_ast(
+        "/a", "browser_or_token", ("POST",), _analyze_handler_auth_ast("h_token_only", syn_methods)
+    ) is not None
+    assert _check_route_auth_policy_matches_ast(
+        "/b", "token_required", ("GET",), _analyze_handler_auth_ast("h_opt_no_qs_guard", syn_methods)
+    ) is not None
+    assert _check_route_auth_policy_matches_ast(
+        "/c", "token_required", ("POST",), _analyze_handler_auth_ast("h_unprotected", syn_methods)
+    ) is not None
+    assert _check_route_auth_policy_matches_ast(
+        "/d", "optional_token_redacted", ("GET",), _analyze_handler_auth_ast("h_opt_no_qs_guard", syn_methods)
+    ) is not None
     missing_state_routes = sorted(set(STATE_ROUTES) - exact_paths)
     assert not missing_state_routes, format_violation(
         rule="Every STATE_ROUTES entry MUST be declared in kardenwort_controller_routes.EXACT_ROUTE_TABLE.",
