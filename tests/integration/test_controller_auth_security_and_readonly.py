@@ -1435,3 +1435,162 @@ def test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_langua
         assert "Haus" in body
         assert hashlib.sha256(tsv_file.read_bytes()).hexdigest() == before_sha
         assert list(tsv_dir.glob("*.update.js")) == []
+
+
+def test_tsv_restore_3_and_5_char_languages_txt_io_propagation_and_api_render_parity(tmp_path: Path):
+    """Step 7.7 Task 1.2: 3/5-char TSV suffix restore, .txt IO propagation, and /api/v1/render parity."""
+    with _controller_world(tmp_path) as (server_url, server, _, _):
+        tsv_dir = tmp_path / "tsv_ws" / "results"
+        tsv_dir.mkdir(parents=True, exist_ok=True)
+        tsv_headers = [
+            "TokenOrder",
+            "Quotation",
+            "WordSource",
+            "SentenceSourceIndex",
+            "SentenceSource",
+            "SentenceDestination",
+            "WordDestination",
+            "DeskSelected",
+        ]
+
+        und_zid = "20261216120000"
+        und_tsv = tsv_dir / f"{und_zid}-hello.und.tsv"
+        und_tsv.write_text(
+            "\t".join(tsv_headers)
+            + "\n"
+            + "\t".join(["0", "HelloToken", "HelloToken", "1", "HelloToken world.", "Privet.", "privet", "1"])
+            + "\n",
+            encoding="utf-8",
+        )
+
+        reg_zid = "20261216120001"
+        reg_tsv = tsv_dir / f"{reg_zid}-bonjour.zh-CN.tsv"
+        reg_tsv.write_text(
+            "\t".join(tsv_headers)
+            + "\n"
+            + "\t".join(["0", "Nihao", "Nihao", "1", "Nihao.", "Privet.", "privet", "1"])
+            + "\n",
+            encoding="utf-8",
+        )
+
+        bad_txt_zid = "20261216120002"
+        bad_txt_tsv = tsv_dir / f"{bad_txt_zid}-badtxt.und.tsv"
+        bad_txt_tsv.write_text(
+            "\t".join(tsv_headers)
+            + "\n"
+            + "\t".join(["0", "Tok", "Tok", "1", "Tok.", "Tok.", "tok", "0"])
+            + "\n",
+            encoding="utf-8",
+        )
+        (tsv_dir / f"{bad_txt_zid}-badtxt.und.txt").write_bytes(b"\xff\xfe\x00\x80")
+
+        server.config.set("storage", "backend", "tsv")
+        server.config.set("rendering", "display_mode", "monolithic")
+        server.config.set("sentences_mode", "enabled", "false")
+        server.config.set("wordfill", "enabled", "false")
+        server.resolved_paths["storage_backend"] = "tsv"
+        server.resolved_paths["kardenwort_workspace"] = str(tmp_path / "tsv_ws")
+        server.resolved_paths["results_dir"] = str(tsv_dir)
+        server.resolved_paths["generated_results_dir"] = str(tsv_dir)
+
+        tsv_adapter = desk.TsvStorageAdapter(config=server.config, resolved_paths=server.resolved_paths)
+        restored_und = tsv_adapter.restore_session(und_zid)
+        assert restored_und["slug"] == "hello"
+        assert restored_und["source_language"] == "und"
+        assert Path(restored_und["tsv_path"]) == und_tsv
+
+        restored_reg = tsv_adapter.restore_session(reg_zid)
+        assert restored_reg["slug"] == "bonjour"
+        assert restored_reg["source_language"] == "zh-cn"
+        assert Path(restored_reg["tsv_path"]) == reg_tsv
+
+        with pytest.raises(UnicodeDecodeError):
+            tsv_adapter.restore_session(bad_txt_zid)
+
+        hdrs = {"X-API-Token": server.api_key}
+        st_api, _, pay_api = _http_json(
+            f"{server_url}/api/v1/render",
+            method="POST",
+            headers=hdrs,
+            body={"session_zid": und_zid},
+        )
+        assert st_api == 200, pay_api
+        html_out = pay_api.get("data", {}).get("html", "") if isinstance(pay_api, dict) else ""
+        assert "HelloToken" in html_out
+
+
+def test_session_status_warm_cache_and_tsv_io_faults_return_500(tmp_path: Path):
+    """Step 7.7 Task 1.2: Warm-cache SQLite faults and TSV/TXT IO faults return HTTP 500 instead of 200/404."""
+    with _controller_world(tmp_path) as (server_url, server, _, _):
+        hdrs = {"X-API-Token": server.api_key}
+
+        # 1. Warm-cache branch with corrupt SQLite DB file returns 500 CONFIGURATION_ERROR (zero DB mocks)
+        warm_zid = "20261216120100"
+        corrupt_db = tmp_path / "corrupt_warm.db"
+        corrupt_db.write_bytes(b"not a valid sqlite database payload")
+        corrupt_cfg = configparser.ConfigParser(interpolation=None)
+        corrupt_cfg.read_dict({"storage": {"backend": "sqlite", "sqlite_db_path": str(corrupt_db)}})
+        corrupt_paths = dict(server.resolved_paths, sqlite_db_path=str(corrupt_db), storage_backend="sqlite")
+        server.arbiter.storage_adapter = desk.SqliteStorageAdapter(
+            config=corrupt_cfg,
+            resolved_paths=corrupt_paths,
+            db_path=corrupt_db,
+            read_only=True,
+        )
+        with server.arbiter._lock:
+            server.arbiter.sessions[warm_zid] = {
+                "headers": ["TokenOrder", "Quotation", "WordSource"],
+                "data_rows": [["0", "Haus", "Haus"]],
+                "language": "de",
+                "text_mode": "single",
+                "text": "Das Haus.",
+            }
+        try:
+            st_warm, _, pay_warm = _http_json(
+                f"{server_url}/session/status?zid={warm_zid}",
+                headers=hdrs,
+            )
+            assert st_warm == 500, pay_warm
+            assert pay_warm["error_code"] == "CONFIGURATION_ERROR"
+        finally:
+            with server.arbiter._lock:
+                server.arbiter.sessions.pop(warm_zid, None)
+
+        # 2. TSV branch with corrupt .tsv and corrupt .txt returns 500, while absent ZID remains 404
+        tsv_dir = tmp_path / "status_tsv" / "results"
+        tsv_dir.mkdir(parents=True, exist_ok=True)
+        bad_tsv_zid = "20261216120101"
+        (tsv_dir / f"{bad_tsv_zid}-broken.de.tsv").write_bytes(b"\xff\xfe\x00\x80")
+
+        bad_txt_zid = "20261216120102"
+        (tsv_dir / f"{bad_txt_zid}-ok.de.tsv").write_text(
+            "TokenOrder\tQuotation\tWordSource\n0\tHaus\tHaus\n",
+            encoding="utf-8",
+        )
+        (tsv_dir / f"{bad_txt_zid}-ok.de.txt").write_bytes(b"\xff\xfe\x00\x80")
+
+        server.config.set("storage", "backend", "tsv")
+        server.resolved_paths["storage_backend"] = "tsv"
+        server.resolved_paths["results_dir"] = str(tsv_dir)
+        server.resolved_paths["generated_results_dir"] = str(tsv_dir)
+
+        st_bad_tsv, _, pay_bad_tsv = _http_json(
+            f"{server_url}/session/status?zid={bad_tsv_zid}",
+            headers=hdrs,
+        )
+        assert st_bad_tsv == 500, pay_bad_tsv
+        assert pay_bad_tsv["error_code"] == "CONFIGURATION_ERROR"
+
+        st_bad_txt, _, pay_bad_txt = _http_json(
+            f"{server_url}/session/status?zid={bad_txt_zid}",
+            headers=hdrs,
+        )
+        assert st_bad_txt == 500, pay_bad_txt
+        assert pay_bad_txt["error_code"] == "CONFIGURATION_ERROR"
+
+        st_missing, _, pay_missing = _http_json(
+            f"{server_url}/session/status?zid=20261216999888",
+            headers=hdrs,
+        )
+        assert st_missing == 404, pay_missing
+        assert pay_missing["error_code"] == "NOT_FOUND"

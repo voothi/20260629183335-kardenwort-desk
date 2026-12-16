@@ -1070,3 +1070,117 @@ def test_digital_twins_wire_fidelity_spacy_translation_and_intellifiller():
             timeout=5.0,
         )
         assert ai_429 is not None and ai_429["code"] == "ERR_LLM_RATE_LIMIT"
+
+
+def test_offline_probe_short_circuit_in_translate_text_and_lemma_fast_path(tmp_path: Path, monkeypatch):
+    """Step 7.7 Task 1.3: Non-offline chains and active Argos skip blocking is_network_online_multi TCP probes."""
+    probe_calls: list[tuple[Any, Any]] = []
+
+    def _spy_probe(*args, **kwargs):
+        probe_calls.append((args, kwargs))
+        return False
+
+    def _fail_dispatch(*args, **kwargs):
+        raise ConnectionError("simulated network outage")
+
+    monkeypatch.setattr(desk, "is_network_online_multi", _spy_probe)
+    monkeypatch.setattr(desk, "dispatch_single_provider", _fail_dispatch)
+
+    # 1. translate_text with chain=['deepl', 'google'] (no offline candidate) skips TCP probe
+    cfg_online_only, paths_online_only = _make_translation_config(
+        tmp_path / "online_only",
+        translation_url="http://127.0.0.1:9",
+        text_chain="deepl, google",
+        lemma_chain="deepl, google",
+        strategy="chain",
+        check_ips="8.8.8.8, 1.1.1.1",
+    )
+    with pytest.raises(ConnectionError):
+        desk.translate_text(
+            "Haus", "de", "ru", cfg_online_only, paths_online_only, provider="deepl", task_type="text"
+        )
+    assert probe_calls == []
+
+    # 2. translate_text with active offline provider 'argos' in chain skips TCP probe
+    cfg_argos_first, paths_argos_first = _make_translation_config(
+        tmp_path / "argos_first",
+        translation_url="http://127.0.0.1:9",
+        text_chain="argos, google",
+        lemma_chain="argos, google",
+        strategy="chain",
+        check_ips="8.8.8.8, 1.1.1.1",
+    )
+    with pytest.raises(ConnectionError):
+        desk.translate_text(
+            "Haus", "de", "ru", cfg_argos_first, paths_argos_first, provider="argos", task_type="text"
+        )
+    assert probe_calls == []
+
+    # 3. translate_lemmas_fast_path with chain=['deepl', 'google'] (no offline candidate) skips TCP probe
+    res = desk.translate_lemmas_fast_path(
+        ["Haus", "Baum"], "de", "ru", cfg_online_only, paths_online_only, "deepl"
+    )
+    assert res == {"Haus": "", "Baum": ""}
+    assert probe_calls == []
+
+
+def test_run_render_flow_refreshes_sqlite_prefs_by_default_and_skips_argos_probe(tmp_path: Path, monkeypatch):
+    """Step 7.7 Task 1.3: run_render_flow refreshes SQLite prefs by default and skips Argos TCP probe."""
+    from kardenwort_sqlite_preferences import PreferencesAdapter
+
+    cfg, paths, adapter = _make_full_pipeline_env(tmp_path, translation_url="http://127.0.0.1:9")
+    cfg.set("ui", "theme", "dark")
+    cfg.set("pipeline", "text_provider_chain", "argos")
+    cfg.set("pipeline", "lemma_provider_chain", "argos")
+    cfg.set("pipeline", "text_base_provider", "argos")
+    cfg.set("pipeline", "lemma_base_provider", "argos")
+    cfg.set("pipeline", "failover_strategy", "offline_fallback")
+    cfg.set("pipeline", "fast_connectivity_check_ips", "8.8.8.8, 1.1.1.1")
+
+    prefs = PreferencesAdapter(adapter.db)
+    prefs.initialize(cfg)
+    prefs.set("theme", "light", expected_revision=0)
+
+    zid = "20261216210301"
+    adapter.save_session(
+        session_zid=zid,
+        slug="pref-refresh",
+        source_language="en",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Hello world.",
+        sentences=[{"sentence_index": 1, "sentence_source": "Hello world.", "sentence_destination": "Privet mir."}],
+        words=[
+            {
+                "sentence_index": 1,
+                "token_order": 0,
+                "quotation": "Hello",
+                "lemma": "hello",
+                "word_destination": "privet",
+                "selected": 0,
+            }
+        ],
+    )
+
+    probe_calls: list[tuple[Any, Any]] = []
+    monkeypatch.setattr(
+        desk,
+        "is_network_online_multi",
+        lambda *args, **kwargs: probe_calls.append((args, kwargs)) or False,
+    )
+
+    # Omit 'storage_backend' from resolved_paths: run_render_flow must still default to SQLite refresh
+    paths_without_backend = {k: v for k, v in paths.items() if k != "storage_backend"}
+    html_out = desk.run_render_flow(
+        text="Hello world.",
+        language="en",
+        zid=zid,
+        text_mode="single",
+        config=cfg,
+        resolved_paths=paths_without_backend,
+        spawn_children=False,
+        read_only=True,
+        wordfill_cfg={"enabled": False},
+    )
+    assert probe_calls == []
+    assert 'data-theme="light"' in html_out or '"theme": "light"' in html_out or "theme-light" in html_out

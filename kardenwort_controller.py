@@ -108,6 +108,7 @@ from kardenwort_desk import (
     unregister_failover_callback,
     record_session_active_provider,
     record_provider_failover,
+    OFFLINE_TRANSLATION_PROVIDERS,
     is_network_online_multi,
     is_provider_cooled_down,
     format_translated_html,
@@ -130,6 +131,7 @@ from kardenwort_desk import (
     spawn_ahk,
 )
 
+import kardenwort_lemma_routing as lemma_routing
 import kardenwort_provider_diagnostics as provider_diagnostics
 
 logger = logging.getLogger("kardenwort.desk.controller")
@@ -3740,12 +3742,18 @@ class SessionArbiter:
 
         active_text_p = main_text_provider
         active_lemma_p = main_lemma_provider
-        if (text_strat == 'offline_fallback' or lemma_strat == 'offline_fallback') and check_ips:
+        need_text_offline_probe = lemma_routing.should_probe_offline_fallback(
+            text_strat, active_text_p, OFFLINE_TRANSLATION_PROVIDERS
+        )
+        need_lemma_offline_probe = lemma_routing.should_probe_offline_fallback(
+            lemma_strat, active_lemma_p, OFFLINE_TRANSLATION_PROVIDERS
+        )
+        if check_ips and (need_text_offline_probe or need_lemma_offline_probe):
             if not is_network_online_multi(hosts=check_ips):
-                if text_strat == 'offline_fallback' and active_text_p != 'argos':
+                if need_text_offline_probe:
                     active_text_p = 'argos'
                     record_provider_failover(main_text_provider, config=self.config, resolved_paths=self.resolved_paths, task_type='text')
-                if lemma_strat == 'offline_fallback' and active_lemma_p != 'argos':
+                if need_lemma_offline_probe:
                     active_lemma_p = 'argos'
                     record_provider_failover(main_lemma_provider, config=self.config, resolved_paths=self.resolved_paths, task_type='lemma')
                 record_session_active_provider(session_zid, text=active_text_p, lemma=active_lemma_p, provider=active_lemma_p or active_text_p, config=self.config, resolved_paths=self.resolved_paths)
@@ -6212,6 +6220,62 @@ def _resolve_render_tsv_path(adapter, session_zid, restored, slug, sess_lang, re
     return results_dir / f"{session_zid}{slug_suffix}.{sess_lang}.tsv"
 
 
+def _read_warm_db_sentences_raw(db: Any, zid: str) -> List[Dict[str, Any]]:
+    with db.get_connection(read_only=True) as ro_conn:
+        bundle = db.get_session_bundle(zid, connection=ro_conn)
+        if isinstance(bundle, dict) and isinstance(bundle.get("sentences"), list):
+            return bundle["sentences"]
+        if hasattr(db, "get_sentences_by_session"):
+            sents = db.get_sentences_by_session(zid)
+            return sents if isinstance(sents, list) else []
+        return []
+
+
+def _load_warm_cache_db_sentences(storage_adapter: Any, zid: str) -> List[Dict[str, Any]]:
+    try:
+        return _read_warm_db_sentences_raw(storage_adapter.db, zid)
+    except (sqlite3.Error, QueryExecutionError) as db_err:
+        raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
+    except OSError as io_err:
+        raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"Storage I/O unavailable: {io_err}") from io_err
+    except StructuredError as struct_err:
+        if struct_err.error_code == ErrorCode.NOT_FOUND:
+            return []
+        raise
+
+
+def _load_tsv_fallback_snapshot(
+    storage_adapter: Any, zid: str, tsv_path: Path
+) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    try:
+        _, headers, data_rows = storage_adapter.load_tsv_rows(tsv_path)
+        return True, {
+            "session_zid": zid,
+            "headers": headers,
+            "data_rows": data_rows,
+            "tsv_path": tsv_path,
+        }
+    except FileNotFoundError:
+        return False, None
+    except (OSError, UnicodeDecodeError) as io_err:
+        raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"Storage I/O unavailable: {io_err}") from io_err
+
+
+def _restore_tsv_session_for_status(
+    storage_adapter: Any, zid: str, results_dir: Optional[Path], tsv_path: Path
+) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    try:
+        return True, storage_adapter.restore_session(zid, results_dir=results_dir)
+    except FileNotFoundError:
+        return False, None
+    except (OSError, UnicodeDecodeError) as io_err:
+        raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"Storage I/O unavailable: {io_err}") from io_err
+    except StructuredError as struct_err:
+        if struct_err.error_code != ErrorCode.NOT_FOUND:
+            raise
+        return _load_tsv_fallback_snapshot(storage_adapter, zid, tsv_path)
+
+
 class ControllerRequestHandler(BaseHTTPRequestHandler):
     """
     Central Controller daemon request handler supporting REST API, process supervision,
@@ -7403,18 +7467,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 or ("sentences" not in safe_sess or not safe_sess["sentences"])
             )
             if need_warm_sents and getattr(storage_adapter, 'backend_name', '') == 'sqlite' and hasattr(storage_adapter, 'db'):
-                try:
-                    with storage_adapter.db.get_connection(read_only=True) as ro_conn:
-                        bundle = storage_adapter.db.get_session_bundle(zid, connection=ro_conn)
-                        if isinstance(bundle, dict) and isinstance(bundle.get("sentences"), list):
-                            warm_db_sents = bundle["sentences"]
-                        elif hasattr(storage_adapter.db, "get_sentences_by_session"):
-                            sents = storage_adapter.db.get_sentences_by_session(zid)
-                            warm_db_sents = sents if isinstance(sents, list) else []
-                        else:
-                            warm_db_sents = []
-                except Exception:
-                    warm_db_sents = None
+                warm_db_sents = _load_warm_cache_db_sentences(storage_adapter, zid)
             if not safe_sess.get("text_provenance") and not safe_sess.get("textProvenance") and warm_db_sents:
                 eff_prov = next((s.get("text_provenance") for s in warm_db_sents if s.get("text_provenance")), None)
                 if eff_prov:
@@ -7544,21 +7597,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 else:
                     raise
         elif tsv_path and tsv_path.exists():
-            session_found = True
             is_busy = check_coordination_busy(tsv_path)
-            try:
-                restored = storage_adapter.restore_session(zid, results_dir=results_dir)
-            except Exception:
-                try:
-                    comments, headers, data_rows = storage_adapter.load_tsv_rows(tsv_path)
-                    restored = {
-                        "session_zid": zid,
-                        "headers": headers,
-                        "data_rows": data_rows,
-                        "tsv_path": tsv_path,
-                    }
-                except Exception:
-                    pass
+            session_found, restored = _restore_tsv_session_for_status(
+                storage_adapter, zid, results_dir, tsv_path
+            )
         else:
             try:
                 restored = storage_adapter.restore_session(zid, results_dir=results_dir)
@@ -7572,7 +7614,9 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                                 break
             except (sqlite3.Error, QueryExecutionError) as db_err:
                 raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
-            except OSError as io_err:
+            except FileNotFoundError:
+                session_found = False
+            except (OSError, UnicodeDecodeError) as io_err:
                 raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"Storage I/O unavailable: {io_err}") from io_err
             except StructuredError as struct_err:
                 if struct_err.error_code == ErrorCode.NOT_FOUND:
@@ -7826,9 +7870,19 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 sess_lang = restored.get("source_language") or language or "en"
                 t_mode = restored.get("text_mode") or text_mode or "single"
                 slug = restored.get("slug") or restored.get("session", {}).get("slug", "") or (generate_slug(source_text) if source_text else "")
-                results_dir = resolve_results_dir(self.server.resolved_paths, operation_configuration(self.server.config))
-                slug_suffix = f"-{slug}" if slug else ""
-                resolved_tsv = Path(tsv_path) if tsv_path else (results_dir / f"{session_zid}{slug_suffix}.{sess_lang}.tsv")
+                resolved_tsv = (
+                    Path(tsv_path)
+                    if tsv_path
+                    else _resolve_render_tsv_path(
+                        adapter,
+                        session_zid,
+                        restored,
+                        slug,
+                        sess_lang,
+                        self.server.resolved_paths,
+                        operation_configuration(self.server.config),
+                    )
+                )
 
                 render_out = render_flow_fn(
                     text=source_text,

@@ -56,6 +56,30 @@ def _normalize_sentence_text(text: str) -> str:
     return cleaned
 
 
+def _carry_media_value(
+    incoming_val: Optional[str], existing_val: Optional[str]
+) -> Optional[str]:
+    if incoming_val is None and existing_val:
+        return existing_val
+    return incoming_val
+
+
+def _resolve_preserved_sentence_media(
+    incoming: Dict[str, Any],
+    existing: Optional[Tuple[Optional[str], Optional[str], Optional[str]]],
+) -> Tuple[Optional[str], Optional[str]]:
+    inc_ipa = incoming.get("sentence_source_ipa")
+    inc_audio = incoming.get("sentence_source_audio")
+    if existing is None:
+        return inc_ipa, inc_audio
+    prev_source, prev_ipa, prev_audio = existing
+    if _normalize_sentence_text(prev_source or "") != _normalize_sentence_text(
+        incoming.get("sentence_source") or ""
+    ):
+        return inc_ipa, inc_audio
+    return _carry_media_value(inc_ipa, prev_ipa), _carry_media_value(inc_audio, prev_audio)
+
+
 
 # ---------------------------------------------------------------------------
 # Structured Database Logger (results/db.log)
@@ -3252,6 +3276,22 @@ class KardenwortDB:
                 (session_zid, slug, source_lang, target_lang, text_mode, source_raw_text, synthesized_project_id, created_at, updated_at),
             )
 
+            existing_sent_media: Dict[int, Tuple[Optional[str], Optional[str], Optional[str]]] = {}
+            if sentences:
+                existing_rows = conn.execute(
+                    "SELECT sentence_index, sentence_source, sentence_source_ipa, sentence_source_audio "
+                    "FROM sentences WHERE session_zid = ?;",
+                    (session_zid,),
+                ).fetchall()
+                existing_sent_media = {
+                    row["sentence_index"]: (
+                        row["sentence_source"],
+                        row["sentence_source_ipa"],
+                        row["sentence_source_audio"],
+                    )
+                    for row in existing_rows
+                }
+
             # 2. Clear previous session words and sentences first in correct FK order
             if words or sentences:
                 conn.execute("DELETE FROM words WHERE session_zid = ?;", (session_zid,))
@@ -3274,19 +3314,23 @@ class KardenwortDB:
                         sentence_source_audio = excluded.sentence_source_audio,
                         text_provenance = COALESCE(excluded.text_provenance, sentences.text_provenance);
                 """
-                sent_records = [
-                    (
-                        s.get("session_zid", session_zid),
-                        s["sentence_index"],
-                        s["sentence_source"],
-                        s.get("sentence_destination"),
-                        s.get("sentence_destination2"),
-                        s.get("sentence_source_ipa"),
-                        s.get("sentence_source_audio"),
-                        s.get("text_provenance") or s.get("provenance"),
+                sent_records = []
+                for s in sentences:
+                    eff_ipa, eff_audio = _resolve_preserved_sentence_media(
+                        s, existing_sent_media.get(s["sentence_index"])
                     )
-                    for s in sentences
-                ]
+                    sent_records.append(
+                        (
+                            s.get("session_zid", session_zid),
+                            s["sentence_index"],
+                            s["sentence_source"],
+                            s.get("sentence_destination"),
+                            s.get("sentence_destination2"),
+                            eff_ipa,
+                            eff_audio,
+                            s.get("text_provenance") or s.get("provenance"),
+                        )
+                    )
                 conn.executemany(sent_sql, sent_records)
 
             # 4. Insert words

@@ -1354,3 +1354,154 @@ def test_live_asset_and_port_firewall_blocks_live_mutations_secrets_and_ports(tm
         assert bound_port not in policy.protected_ports
     finally:
         ephemeral.close()
+
+
+def test_blank_line_multi_padding_sqlite_tsv_parity_and_ipa_audio_preservation(tmp_path: Path):
+    """Step 7.7 Task 1.1: Blank lines in multi mode match TSV/SQLite padded sources and retain IPA/audio on re-save."""
+    text = "Alpha beta.\n\nGamma delta."
+    mapping_with_word = (
+        DEFAULT_MAPPING
+        + "\n[fields_mapping.word]\n"
+        + "Quotation=quotation\n"
+        + "WordSource=lemma\n"
+        + "WordSourceInflectedForm=inflected\n"
+        + "SentenceSourceIndex=sentence_index\n"
+        + "SentenceSource=sentence_source\n"
+    )
+    cfg, resolved_paths, adapter = _make_sqlite_env(tmp_path, mapping_text=mapping_with_word)
+    cfg.set("settings", "anki_context_mode", "both")
+    cfg.set("settings", "anki_context_words_before", "1")
+    cfg.set("settings", "anki_context_words_after", "1")
+    cfg.set("settings", "anki_context_max_words", "40")
+    cfg.set("storage", "cache_ttl_seconds", "0")
+    resolved_paths["kardenwort_workspace"] = tmp_path
+    resolved_paths["kardenwort_python"] = tmp_path / "python"
+
+    # 1. TSV backend with blank-line-separated multi-mode input and padding enabled
+    tsv_cfg = configparser.ConfigParser(interpolation=None)
+    tsv_cfg.read_dict({sec: dict(cfg.items(sec)) for sec in cfg.sections()})
+    tsv_cfg.set("storage", "backend", "tsv")
+    tsv_results = tmp_path / "tsv_results"
+    tsv_results.mkdir()
+    tsv_paths = dict(resolved_paths, results_dir=tsv_results, storage_backend="tsv")
+    tsv_zid = "20261216210101"
+    tsv_file = desk.prepare_lookup_tsv(
+        text,
+        "und",
+        "ru",
+        tsv_cfg,
+        tsv_paths,
+        tsv_zid,
+        ttl_seconds=0,
+        cache_key=f"{tsv_zid}-blankpad.und.tsv",
+        text_mode="multi",
+    )
+    _, tsv_headers, tsv_rows = desk.load_tsv_rows(Path(tsv_file))
+    idx_col = tsv_headers.index("SentenceSourceIndex")
+    src_col = tsv_headers.index("SentenceSource")
+    tsv_by_idx = {}
+    for row in tsv_rows:
+        tsv_by_idx.setdefault(int(row[idx_col]), row[src_col])
+    assert sorted(tsv_by_idx.keys()) == [1, 2]
+    assert tsv_by_idx[1] == "Alpha beta. Gamma"
+    assert tsv_by_idx[2] == "beta. Gamma delta."
+
+    # 2. SQLite backend persists exact same non-blank padded sentences
+    sql_zid = "20261216210102"
+    sql_paths = dict(resolved_paths, storage_backend="sqlite")
+    identity = desk.prepare_lookup_tsv(
+        text,
+        "und",
+        "ru",
+        cfg,
+        sql_paths,
+        sql_zid,
+        ttl_seconds=0,
+        cache_key=f"{sql_zid}-blankpad.und.tsv",
+        text_mode="multi",
+    )
+    assert identity == sql_zid
+    sql_sents = adapter.db.get_sentences_by_session(sql_zid)
+    assert [(s["sentence_index"], s["sentence_source"]) for s in sql_sents] == [
+        (1, tsv_by_idx[1]),
+        (2, tsv_by_idx[2]),
+    ]
+
+    # 3. Populate sentence IPA/audio, then run monolithic authoritative re-save omitting IPA/audio
+    with adapter.db.get_connection() as conn:
+        conn.execute(
+            "UPDATE sentences SET sentence_source_ipa = ?, sentence_source_audio = ? "
+            "WHERE session_zid = ? AND sentence_index = 1;",
+            ("/alpha beta/", "[sound:s1.mp3]", sql_zid),
+        )
+        conn.execute(
+            "UPDATE sentences SET sentence_source_ipa = ?, sentence_source_audio = ? "
+            "WHERE session_zid = ? AND sentence_index = 2;",
+            ("/gamma delta/", "[sound:s2.mp3]", sql_zid),
+        )
+
+    comments, headers, data_rows = adapter.load_tsv_rows(sql_zid)
+    mono_sents = desk._monolithic_authoritative_sentences(
+        sql_zid,
+        text,
+        "multi",
+        cfg,
+        {0: "Alfa beta.", 1: "Gamma delta."},
+        provenance="live:google",
+    )
+    assert mono_sents is not None
+    adapter.save_session(
+        session_zid=sql_zid,
+        slug="blankpad",
+        source_language="und",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text=text,
+        sentences=mono_sents,
+        comments=comments,
+        headers=headers,
+        data_rows=data_rows,
+        working_tsv_path=None,
+        text_provenance="live:google",
+        zid=sql_zid,
+    )
+    after_mono = adapter.db.get_sentences_by_session(sql_zid)
+    assert [(s["sentence_index"], s["sentence_source"]) for s in after_mono] == [
+        (1, tsv_by_idx[1]),
+        (2, tsv_by_idx[2]),
+    ]
+    assert [s["sentence_destination"] for s in after_mono] == ["Alfa beta.", "Gamma delta."]
+    assert [s["sentence_source_ipa"] for s in after_mono] == ["/alpha beta/", "/gamma delta/"]
+    assert [s["sentence_source_audio"] for s in after_mono] == ["[sound:s1.mp3]", "[sound:s2.mp3]"]
+
+    # 4. Changing sentence_source on index 1 drops stale IPA/audio for index 1 while keeping unchanged index 2
+    mutated = [
+        {
+            "session_zid": sql_zid,
+            "sentence_index": 1,
+            "sentence_source": "Completely different sentence.",
+            "sentence_destination": "Drugoye.",
+        },
+        {
+            "session_zid": sql_zid,
+            "sentence_index": 2,
+            "sentence_source": tsv_by_idx[2],
+            "sentence_destination": "Gamma delta.",
+        },
+    ]
+    adapter.save_session(
+        session_zid=sql_zid,
+        slug="blankpad",
+        source_language="und",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text=text,
+        sentences=mutated,
+        words=adapter.db.get_words_by_session(sql_zid),
+        zid=sql_zid,
+    )
+    after_mut = adapter.db.get_sentences_by_session(sql_zid)
+    assert after_mut[0]["sentence_source_ipa"] is None
+    assert after_mut[0]["sentence_source_audio"] is None
+    assert after_mut[1]["sentence_source_ipa"] == "/gamma delta/"
+    assert after_mut[1]["sentence_source_audio"] == "[sound:s2.mp3]"

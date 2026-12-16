@@ -45,7 +45,7 @@ import http.client
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from dataclasses import dataclass
-from typing import Callable, Optional, Any, Union, List, FrozenSet, TypedDict, Tuple, Dict, Set, Literal
+from typing import Callable, Optional, Any, Union, List, FrozenSet, Sequence, TypedDict, Tuple, Dict, Set, Literal
 from enum import Enum, auto
 
 from kardenwort_secrets import resolve_secret
@@ -4086,23 +4086,11 @@ class TsvStorageAdapter(StorageAdapter):
 
         source_text = ""
         if txt_path and txt_path.exists():
-            try:
-                source_text = txt_path.read_text(encoding="utf-8")
-            except Exception:
-                pass
+            source_text = txt_path.read_text(encoding="utf-8")
 
-        slug = ""
-        source_language = ""
-        m_slug = re.match(r'^\d{14}-(.*?)(?:\.([a-z]{2}))?\.tsv$', tsv_path.name, re.IGNORECASE)
-        if m_slug:
-            slug = m_slug.group(1)
-            source_language = (m_slug.group(2) or "").lower()
-        else:
-            m_lang = re.match(r'^\d{14}\.([a-z]{2})\.tsv$', tsv_path.name, re.IGNORECASE)
-            if m_lang:
-                source_language = m_lang.group(1).lower()
-            if source_text:
-                slug = generate_slug(source_text)
+        slug, source_language = _parse_tsv_filename_slug_and_language(tsv_path)
+        if not slug and source_text:
+            slug = generate_slug(source_text)
 
         return {
             "session_zid": zid,
@@ -5132,8 +5120,15 @@ class SqliteStorageAdapter(StorageAdapter):
                     else ""
                 )
                 src_val = raw_src_cell if raw_src_cell else existing_sent.get("sentence_source", "")
-                ipa_val = row[col_sent_ipa] if col_sent_ipa is not None and col_sent_ipa < len(row) and str(row[col_sent_ipa]).strip() else existing_sent.get("sentence_source_ipa")
-                aud_val = row[col_sent_aud] if col_sent_aud is not None and col_sent_aud < len(row) and str(row[col_sent_aud]).strip() else existing_sent.get("sentence_source_audio")
+                same_existing_source = (
+                    not raw_src_cell
+                    or not existing_sent.get("sentence_source")
+                    or _normalize_sentence_text(raw_src_cell) == _normalize_sentence_text(existing_sent.get("sentence_source") or "")
+                )
+                row_ipa = row[col_sent_ipa] if col_sent_ipa is not None and col_sent_ipa < len(row) and str(row[col_sent_ipa]).strip() else None
+                row_aud = row[col_sent_aud] if col_sent_aud is not None and col_sent_aud < len(row) and str(row[col_sent_aud]).strip() else None
+                ipa_val = row_ipa if row_ipa is not None else (existing_sent.get("sentence_source_ipa") if same_existing_source else None)
+                aud_val = row_aud if row_aud is not None else (existing_sent.get("sentence_source_audio") if same_existing_source else None)
 
                 if is_multi_sentence_existing:
                     # Reject holistic/non-matching source placeholders from overwriting structured sentence translations.
@@ -5313,7 +5308,7 @@ class SqliteStorageAdapter(StorageAdapter):
                                 sent_map[target_s_idx]["text_provenance"] = text_provenance
 
             if sentences is not None:
-                pass
+                _merge_sentence_media_from_map(norm_sentences, sent_map, _normalize_sentence_text)
             elif not sent_map:
                 existing_sents = self.db.get_sentences_by_session(session_zid, zid=zid)
                 norm_sentences = []
@@ -7851,10 +7846,12 @@ _DEFAULT_TSV_ADAPTER = TsvStorageAdapter()
 
 
 def storage_backend_setting(config, resolved_paths):
-    if resolved_paths and "storage_backend" in resolved_paths:
-        return str(resolved_paths["storage_backend"] or "sqlite").strip().lower()
+    raw_override = resolved_paths.get("storage_backend") if isinstance(resolved_paths, dict) else None
+    path_backend = str(raw_override).strip().lower() if raw_override is not None else ""
+    if path_backend:
+        return path_backend
     if config and hasattr(config, "get"):
-        return config.get(SEC_STORAGE, "backend", fallback="sqlite").strip().lower()
+        return config.get(SEC_STORAGE, "backend", fallback="sqlite").strip().lower() or "sqlite"
     return "sqlite"
 
 
@@ -8931,7 +8928,7 @@ def _translate_text_impl(text, source, target, config, resolved_paths, provider=
     check_ips_str = config.get(SEC_PIPELINE, 'fast_connectivity_check_ips', fallback=config.get(SEC_PIPELINE, 'fast_connectivity_check_ip', fallback='8.8.8.8, 1.1.1.1')) if config and config.has_section(SEC_PIPELINE) else ''
     check_ips = [ip.strip() for ip in check_ips_str.split(',') if ip.strip()]
 
-    if strategy == 'offline_fallback' and check_ips and providers_to_try[0] != 'argos' and 'argos' in providers_to_try:
+    if lemma_routing.should_probe_offline_fallback(strategy, providers_to_try[0], OFFLINE_TRANSLATION_PROVIDERS) and check_ips and 'argos' in providers_to_try:
         if not is_network_online_multi(hosts=check_ips):
             logger.warning(f"Fast connectivity check to {check_ips} failed. Bypassing online providers and going straight to Argos.")
             from_p = providers_to_try[0]
@@ -8995,7 +8992,7 @@ def _translate_text_impl(text, source, target, config, resolved_paths, provider=
                 raise e
 
             if strategy == 'offline_fallback':
-                if current_provider != 'argos' and 'argos' in providers_to_try:
+                if lemma_routing.should_probe_offline_fallback(strategy, current_provider, OFFLINE_TRANSLATION_PROVIDERS) and 'argos' in providers_to_try:
                     if check_ips and not is_network_online_multi(hosts=check_ips):
                         logger.warning(f"Primary provider '{current_provider}' failed and host is confirmed offline: {e}. Falling back to Argos...")
                         notify_provider_failover(eff_task, current_provider, 'argos', zid=zid, config=config, resolved_paths=resolved_paths, on_failover=on_failover)
@@ -9013,18 +9010,19 @@ def _translate_text_impl(text, source, target, config, resolved_paths, provider=
                 continue
 
             # strategy == 'chain'
-            if is_net_fail and check_ips and not is_network_online_multi(hosts=check_ips):
-                offline_target_idx = None
-                for future_idx in range(idx + 1, len(providers_to_try)):
-                    if providers_to_try[future_idx] in OFFLINE_TRANSLATION_PROVIDERS:
-                        offline_target_idx = future_idx
-                        break
-                if offline_target_idx is not None:
-                    next_cand = providers_to_try[offline_target_idx]
-                    logger.warning(f"Confirmed host network failure on provider '{current_provider}' ({e}). Bypassing online providers and short-circuiting to offline provider '{next_cand}'...")
-                    notify_provider_failover(eff_task, current_provider, next_cand, zid=zid, config=config, resolved_paths=resolved_paths, on_failover=on_failover)
-                    idx = offline_target_idx
-                    continue
+            offline_target_idx = (
+                lemma_routing.find_future_offline_candidate(
+                    providers_to_try, idx + 1, OFFLINE_TRANSLATION_PROVIDERS
+                )
+                if is_net_fail and check_ips and current_provider not in OFFLINE_TRANSLATION_PROVIDERS
+                else None
+            )
+            if offline_target_idx is not None and not is_network_online_multi(hosts=check_ips):
+                next_cand = providers_to_try[offline_target_idx]
+                logger.warning(f"Confirmed host network failure on provider '{current_provider}' ({e}). Bypassing online providers and short-circuiting to offline provider '{next_cand}'...")
+                notify_provider_failover(eff_task, current_provider, next_cand, zid=zid, config=config, resolved_paths=resolved_paths, on_failover=on_failover)
+                idx = offline_target_idx
+                continue
 
             if is_last:
                 logger.warning(f"Final provider '{current_provider}' in chain failed: {e}")
@@ -9241,7 +9239,14 @@ def _fast_path_handle_tier_exception(ctx: _LemmaFastPathCtx, lemmas: List[str], 
     _fast_path_record_failure(ctx, ctx.active_provider, exc)
     is_net = is_network_failure_exception(exc)
     next_visited = set(ctx.visited) | {ctx.active_provider}
-    needs_probe = lemma_routing.should_probe_host_offline(ctx.strategy, ctx.active_provider, next_visited, is_net)
+    needs_probe = lemma_routing.should_probe_host_offline(
+        ctx.strategy,
+        ctx.active_provider,
+        next_visited,
+        is_net,
+        candidates=ctx.candidates,
+        offline_providers=OFFLINE_TRANSLATION_PROVIDERS,
+    )
     host_offline = _fast_path_is_host_offline(ctx) if needs_probe else False
     fallback_provider = lemma_routing.select_tier_fallback_provider(
         ctx.strategy,
@@ -9285,7 +9290,10 @@ def _fast_path_advance_single_index(ctx: _LemmaFastPathCtx, candidate: str, p_id
     if ctx.strategy != 'chain':
         return p_idx + 1
     is_net = bool(last_exc and is_network_failure_exception(last_exc))
-    host_offline = _fast_path_is_host_offline(ctx) if (is_net and candidate != 'argos') else False
+    needs_probe = lemma_routing.should_probe_single_failover_offline(
+        ctx.provider_order, p_idx, candidate, ctx.strategy, is_net, OFFLINE_TRANSLATION_PROVIDERS
+    )
+    host_offline = _fast_path_is_host_offline(ctx) if needs_probe else False
     next_idx = lemma_routing.find_next_single_provider_index(
         ctx.provider_order,
         p_idx,
@@ -10463,6 +10471,17 @@ def _language_from_tsv_path(tsv_path: Any) -> Optional[str]:
     return None
 
 
+def _parse_tsv_filename_slug_and_language(tsv_path: Path) -> Tuple[str, str]:
+    raw_lang = _language_from_tsv_path(tsv_path)
+    source_language = raw_lang.lower() if raw_lang else ""
+    stem = tsv_path.stem
+    if raw_lang and stem.endswith(f".{raw_lang}"):
+        stem = stem[: -(len(raw_lang) + 1)]
+    m_slug = re.match(r'^\d{14}-(.*)$', stem)
+    slug = m_slug.group(1) if m_slug else ""
+    return slug, source_language
+
+
 def _language_from_config(config: Any) -> Optional[str]:
     if config and hasattr(config, "get"):
         cfg_lang = config.get(SEC_SETTINGS, "default_language", fallback="en")
@@ -11147,8 +11166,8 @@ def _prepare_lookup_tsv_impl(text, language, target_lang, config, resolved_paths
     else:
         # SQLite caching check
         if ttl_seconds > 0:
-            m = re.match(r'^\d{14}-(.*?)(?:\.[a-z]{2})?\.tsv$', cache_key, re.IGNORECASE)
-            slug_part = m.group(1) if m else generate_slug(text)
+            parsed_slug, _ = _parse_tsv_filename_slug_and_language(Path(cache_key))
+            slug_part = parsed_slug or generate_slug(text)
             cached_bundle = storage_adapter.get_cached_session(
                 slug_part, language, ttl_seconds,
                 source_raw_text=text,
@@ -11357,12 +11376,7 @@ def _prepare_lookup_tsv_impl(text, language, target_lang, config, resolved_paths
                 print_structured_error("KARDENWORT_FAILED", f"kardenwort.py failed with exit code {e.returncode}", {"stderr": e.stderr})
                 sys.exit(1)
 
-        apply_padding = False
-        if sbc.words_before > 0 or sbc.words_after > 0:
-            if sbc.context_mode == 'both':
-                apply_padding = True
-            elif sbc.context_mode == eff_mode:
-                apply_padding = True
+        apply_padding = _should_apply_context_padding(sbc, text, text_mode)
 
         if is_sqlite or out_file_to_pass.exists():
             try:
@@ -11371,25 +11385,32 @@ def _prepare_lookup_tsv_impl(text, language, target_lang, config, resolved_paths
                 role_fields = get_role_fields(mapping, headers)
                 col_src_idx = headers.index(role_fields.get('sentence_index', 'SentenceSourceIndex')) if role_fields.get('sentence_index', 'SentenceSourceIndex') in headers else -1
                 col_src_sent = headers.index(role_fields.get('sentence_source', 'SentenceSource')) if role_fields.get('sentence_source', 'SentenceSource') in headers else -1
-                if apply_padding and col_src_idx != -1 and col_src_sent != -1:
-                    if eff_mode == 'single':
-                        sentences = split_single_mode_text(text, wrap_max_chars, abbrevs=sbc.abbrev_set, terminators=sbc.terminators, punctuation_marks=sbc.punctuation_marks)
-                    else:
-                        sentences = [ln.strip() for ln in text.splitlines()]
+                padded_sentences = None
+                if apply_padding:
+                    sentences = _authoritative_source_sentences(text, text_mode, config)
                     padded_sentences = pad_sentences(sentences, text, sbc.words_before, sbc.words_after, max_words=sbc.max_words)
-                    for row in data_rows:
-                        if len(row) > col_src_idx and len(row) > col_src_sent:
-                            try:
-                                idx = int(row[col_src_idx]) - 1
-                                if 0 <= idx < len(padded_sentences):
-                                    row[col_src_sent] = padded_sentences[idx]
-                            except ValueError:
-                                pass
+                    if col_src_idx != -1 and col_src_sent != -1:
+                        for row in data_rows:
+                            if len(row) > col_src_idx and len(row) > col_src_sent:
+                                try:
+                                    idx = int(row[col_src_idx]) - 1
+                                    if 0 <= idx < len(padded_sentences):
+                                        row[col_src_sent] = padded_sentences[idx]
+                                except ValueError:
+                                    pass
                 if is_sqlite:
-                    slug_match = re.match(r'^\d{14}-(.*?)(?:\.[a-z]{2})?\.tsv$', cache_key, re.IGNORECASE)
-                    slug_val = slug_match.group(1) if slug_match else generate_slug(text)
+                    parsed_slug, _ = _parse_tsv_filename_slug_and_language(Path(cache_key))
+                    slug_val = parsed_slug or generate_slug(text)
                     authoritative_sentences = (
-                        _build_authoritative_sentences(zid, text, text_mode, config) or None
+                        _build_authoritative_sentences(
+                            zid,
+                            text,
+                            text_mode,
+                            config,
+                            apply_padding=apply_padding,
+                            source_sentences=padded_sentences,
+                        )
+                        or None
                     )
                     storage_adapter.save_session(
                         session_zid=zid,
@@ -11426,6 +11447,47 @@ def _prepare_lookup_tsv_impl(text, language, target_lang, config, resolved_paths
 
     return str(zid) if is_sqlite else working_tsv_path
 
+def _copy_missing_sentence_media(target: Dict[str, Any], source: Dict[str, Any]) -> None:
+    for key in ("sentence_source_ipa", "sentence_source_audio"):
+        if target.get(key) is None and source.get(key):
+            target[key] = source[key]
+
+
+def _merge_sentence_media_from_map(
+    norm_sentences: List[Dict[str, Any]],
+    sent_map: Dict[int, Dict[str, Any]],
+    normalize_fn: Callable[[str], str],
+) -> None:
+    for s_rec in norm_sentences:
+        mapped = sent_map.get(s_rec.get("sentence_index"))
+        if mapped and normalize_fn(mapped.get("sentence_source") or "") == normalize_fn(s_rec.get("sentence_source") or ""):
+            _copy_missing_sentence_media(s_rec, mapped)
+
+
+def _should_apply_context_padding(config: Optional[Any], text: str, text_mode: str) -> bool:
+    sbc = SentenceBoundaryConfig.from_config(config)
+    if sbc.words_before <= 0 and sbc.words_after <= 0:
+        return False
+    return sbc.context_mode in ('both', _effective_text_mode(text, text_mode))
+
+
+def _resolve_authoritative_source_sentences(
+    text: str,
+    text_mode: str,
+    config: Optional[Any],
+    *,
+    apply_padding: bool = False,
+    source_sentences: Optional[Sequence[str]] = None,
+) -> List[str]:
+    if source_sentences is not None:
+        return list(source_sentences) or [text.strip()]
+    src_sents = _authoritative_source_sentences(text, text_mode, config) or [text.strip()]
+    if not apply_padding:
+        return src_sents
+    sbc = SentenceBoundaryConfig.from_config(config)
+    return pad_sentences(src_sents, text, sbc.words_before, sbc.words_after, max_words=sbc.max_words)
+
+
 def _authoritative_source_sentences(text, text_mode, config):
     if _effective_text_mode(text, text_mode) != 'single':
         return [line.strip() for line in text.splitlines() if line.strip()]
@@ -11450,11 +11512,19 @@ def _build_authoritative_sentences(
     *,
     translations_raw: Any = None,
     provenance: Optional[str] = None,
+    apply_padding: bool = False,
+    source_sentences: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
     raw_text = (text or "").strip()
     if not raw_text:
         return []
-    src_sents = _authoritative_source_sentences(text, text_mode, config) or [raw_text]
+    src_sents = _resolve_authoritative_source_sentences(
+        text,
+        text_mode,
+        config,
+        apply_padding=apply_padding,
+        source_sentences=source_sentences,
+    )
     main_map = _authoritative_translation_map(text, text_mode, translations_raw)
     raw_padded = translations_raw.get('PADDED') if isinstance(translations_raw, dict) else None
     padded_map = _authoritative_translation_map(text, text_mode, raw_padded)
@@ -11484,9 +11554,13 @@ def _monolithic_authoritative_sentences(
     provenance: Optional[str] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     records = _build_authoritative_sentences(
-        session_zid, text, text_mode, config,
+        session_zid,
+        text,
+        text_mode,
+        config,
         translations_raw=translations_raw,
         provenance=provenance,
+        apply_padding=_should_apply_context_padding(config, text, text_mode),
     )
     if not records:
         return None
@@ -12499,10 +12573,29 @@ def format_provider_skeleton_label(provider_name: str) -> str:
     return f"{provider_name.capitalize()}..."
 
 
+def _has_explicit_storage_config(config: Any, resolved_paths: Any) -> bool:
+    if isinstance(resolved_paths, dict):
+        for key in ("storage_backend", "sqlite_db_path", "db_path"):
+            if resolved_paths.get(key):
+                return True
+    return bool(config is not None and hasattr(config, "has_section") and config.has_section(SEC_STORAGE))
+
+
+def _resolve_render_storage_override(config: Any, resolved_paths: Any, tsv_path: Any) -> Optional[str]:
+    if _has_explicit_storage_config(config, resolved_paths):
+        return None
+    if tsv_path is not None and Path(tsv_path).is_file():
+        return "tsv"
+    return None
+
+
 def run_render_flow(text, language, zid, text_mode, config, resolved_paths, zoom_level=None, theme=None, tsv_path=None, split_gap_limit=None, wordfill_cfg=None, seq_num=None, trace_id=None, spawn_children=True, return_children=False, mismatch_info=None, api_token="", server_enabled=False, read_only=False, preloaded_bundle=None, read_only_preview=False, preview_project_id=None, fingerprint=""):
     from kardenwort_state_runtime import preference_operation
-    with preference_operation(config, resolved_paths,
-                              refresh=resolved_paths.get('storage_backend') == 'sqlite') as config:
+    render_backend = (
+        _resolve_render_storage_override(config, resolved_paths, tsv_path)
+        or storage_backend_setting(config, resolved_paths)
+    )
+    with preference_operation(config, resolved_paths, refresh=render_backend == 'sqlite') as config:
         zoom_level = zoom_level or config.get('rendering', 'default_zoom', fallback='100')
         theme = theme or config.get('ui', 'theme', fallback='dark')
         with _ACTIVE_ZIDS_LOCK:
@@ -12971,15 +13064,7 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
     progressive_timeout_seconds = config.getint(SEC_PIPELINE, 'progressive_timeout_seconds', fallback=15)
     children_tsv_paths = []
     ahk_args = []
-    _has_explicit_storage = bool(
-        (isinstance(resolved_paths, dict) and any(resolved_paths.get(k) for k in ("storage_backend", "sqlite_db_path", "db_path")))
-        or (config is not None and hasattr(config, "has_section") and config.has_section(SEC_STORAGE))
-    )
-    _render_storage_override = (
-        "tsv"
-        if (not _has_explicit_storage and tsv_path is not None and Path(tsv_path).is_file())
-        else None
-    )
+    _render_storage_override = _resolve_render_storage_override(config, resolved_paths, tsv_path)
     storage_adapter = get_storage_adapter(
         config, resolved_paths, storage_override=_render_storage_override, read_only=read_only
     )
@@ -13642,9 +13727,11 @@ html, body {{
         comments, headers, data_rows = storage_adapter.load_tsv_rows(working_tsv_path)
 
     tsv_slug = slug
-    tsv_match = re.match(r'^\d{14}-(.*?)(?:\.[a-z]{2})?\.tsv$', (str(working_tsv_path) if is_sqlite else working_tsv_path.name), re.IGNORECASE)
-    if tsv_match:
-        tsv_slug = tsv_match.group(1)
+    parsed_tsv_slug, _ = _parse_tsv_filename_slug_and_language(
+        Path(str(working_tsv_path) if is_sqlite else working_tsv_path.name)
+    )
+    if parsed_tsv_slug:
+        tsv_slug = parsed_tsv_slug
 
     if is_sqlite and (not text or not text.strip()):
         tsv_zid = extract_zid(working_tsv_path)
@@ -13670,12 +13757,18 @@ html, body {{
     check_ips_str = config.get(SEC_PIPELINE, 'fast_connectivity_check_ips', fallback=config.get(SEC_PIPELINE, 'fast_connectivity_check_ip', fallback='8.8.8.8, 1.1.1.1')) if config and config.has_section(SEC_PIPELINE) else ''
     check_ips = [ip.strip() for ip in check_ips_str.split(',') if ip.strip()]
 
-    if (text_strat == 'offline_fallback' or lemma_strat == 'offline_fallback') and check_ips:
+    need_text_offline_probe = lemma_routing.should_probe_offline_fallback(
+        text_strat, main_text_provider, OFFLINE_TRANSLATION_PROVIDERS
+    )
+    need_lemma_offline_probe = lemma_routing.should_probe_offline_fallback(
+        lemma_strat, lemma_base_provider, OFFLINE_TRANSLATION_PROVIDERS
+    )
+    if check_ips and (need_text_offline_probe or need_lemma_offline_probe):
         if not is_network_online_multi(hosts=check_ips):
-            if text_strat == 'offline_fallback' and main_text_provider != 'argos':
+            if need_text_offline_probe:
                 record_provider_failover(main_text_provider, config=config, resolved_paths=resolved_paths)
                 main_text_provider = 'argos'
-            if lemma_strat == 'offline_fallback' and lemma_base_provider != 'argos':
+            if need_lemma_offline_probe:
                 record_provider_failover(lemma_base_provider, config=config, resolved_paths=resolved_paths)
                 lemma_base_provider = 'argos'
             record_session_active_provider(zid, text=main_text_provider, lemma=lemma_base_provider, provider=lemma_base_provider or main_text_provider, config=config, resolved_paths=resolved_paths)

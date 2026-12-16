@@ -309,7 +309,7 @@ enrichment_provider = combined
 
         assert config.get(SEC_RENDERING, 'display_mode') == 'monolithic'
         assert config.get(SEC_TRIGGERS, 'run_lemma_base_translation') == 'auto'
-        assert config.get(SEC_TRIGGERS, 'run_lemma_enrichment') == 'auto'
+        assert config.get(SEC_TRIGGERS, 'run_lemma_enrichment') == 'manual'
         assert config.get(SEC_PIPELINE, 'lemma_base_provider') == 'google'
         assert config.get(SEC_PIPELINE, 'lemma_reprocess_provider') == 'combined'
 

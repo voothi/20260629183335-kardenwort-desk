@@ -1360,3 +1360,50 @@ def test_resolve_testing_port_validation_and_collision_fail_fast():
         isolation_cfg.resolve_testing_port(collision_cp, "controller_port")
     with pytest.raises(ValueError, match="collides"):
         isolation_cfg.resolve_testing_port(collision_cp, "spacy_twin_port")
+
+
+def test_offline_probe_predicates_and_storage_backend_empty_override():
+    """Step 7.7 Task 1.3: Offline probe short-circuit predicates and storage_backend_setting empty-override parity."""
+    offline_set = {"argos"}
+    assert lemma_routing.should_probe_offline_fallback("offline_fallback", "google", offline_set) is True
+    assert lemma_routing.should_probe_offline_fallback("offline_fallback", "argos", offline_set) is False
+    assert lemma_routing.should_probe_offline_fallback("chain", "google", offline_set) is False
+    assert lemma_routing.should_probe_offline_fallback("offline_fallback", "google", set()) is False
+
+    assert lemma_routing.find_future_offline_candidate(["deepl", "google"], 1, offline_set) is None
+    assert lemma_routing.find_future_offline_candidate(["deepl", "google", "argos"], 1, offline_set) == 2
+    assert lemma_routing.find_future_offline_candidate(["argos", "google"], 1, offline_set) is None
+
+    assert lemma_routing.has_remaining_offline_candidate(["deepl", "google"], set(), offline_set) is False
+    assert lemma_routing.has_remaining_offline_candidate(["deepl", "argos"], {"argos"}, offline_set) is False
+    assert lemma_routing.has_remaining_offline_candidate(["deepl", "argos"], {"deepl"}, offline_set) is True
+
+    assert lemma_routing.should_probe_host_offline(
+        "chain", "google", set(), True, candidates=["google", "deepl"], offline_providers=offline_set
+    ) is False
+    assert lemma_routing.should_probe_host_offline(
+        "chain", "google", {"argos"}, True, candidates=["google", "deepl", "argos"], offline_providers=offline_set
+    ) is False
+    assert lemma_routing.should_probe_host_offline(
+        "chain", "google", set(), True, candidates=["google", "deepl", "argos"], offline_providers=offline_set
+    ) is True
+    assert lemma_routing.should_probe_host_offline(
+        "chain", "argos", set(), True, candidates=["argos", "google"], offline_providers=offline_set
+    ) is False
+
+    assert lemma_routing.should_probe_single_failover_offline(
+        ["deepl", "google"], 0, "deepl", "chain", True, offline_set
+    ) is False
+    assert lemma_routing.should_probe_single_failover_offline(
+        ["argos", "google"], 0, "argos", "chain", True, offline_set
+    ) is False
+    assert lemma_routing.should_probe_single_failover_offline(
+        ["deepl", "google", "argos"], 0, "deepl", "chain", True, offline_set
+    ) is True
+
+    cfg_tsv = configparser.ConfigParser(interpolation=None)
+    cfg_tsv.read_dict({"storage": {"backend": "tsv"}})
+    assert desk.storage_backend_setting(cfg_tsv, {"storage_backend": ""}) == "tsv"
+    assert desk.storage_backend_setting(cfg_tsv, {"storage_backend": "   "}) == "tsv"
+    assert desk.storage_backend_setting(cfg_tsv, {"storage_backend": "sqlite"}) == "sqlite"
+    assert desk.storage_backend_setting(configparser.ConfigParser(interpolation=None), {}) == "sqlite"
