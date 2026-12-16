@@ -1309,3 +1309,55 @@ def test_verify_language_spawn_tabs_and_http_save_leitner_box_persistence(tmp_pa
                 (SESSION_ZID,),
             ).fetchone()
             assert row is not None and row["word_destination"] == "домик" and row["leitner_box"] == 4
+
+
+def test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language(tmp_path: Path):
+    """Non-English TSV passive GET /session/render without &language= must render 200 read-only."""
+    with _controller_world(tmp_path) as (server_url, server, _, _):
+        tsv_zid = "20261216180501"
+        tsv_dir = tmp_path / "tsv_ws" / "results"
+        tsv_dir.mkdir(parents=True, exist_ok=True)
+        tsv_file = tsv_dir / f"{tsv_zid}-tsv-readonly.de.tsv"
+        tsv_headers = [
+            "TokenOrder",
+            "Quotation",
+            "WordSource",
+            "SentenceSourceIndex",
+            "SentenceSource",
+            "SentenceDestination",
+            "WordDestination",
+            "DeskSelected",
+        ]
+        tsv_file.write_text(
+            "\t".join(tsv_headers)
+            + "\n"
+            + "\t".join(["0", "Haus", "Haus", "1", "Das Haus.", "Дом.", "дом", "1"])
+            + "\n",
+            encoding="utf-8",
+        )
+        before_sha = hashlib.sha256(tsv_file.read_bytes()).hexdigest()
+
+        server.config.set("storage", "backend", "tsv")
+        server.config.set("rendering", "display_mode", "monolithic")
+        server.config.set("sentences_mode", "enabled", "false")
+        server.config.set("wordfill", "enabled", "false")
+        server.resolved_paths["storage_backend"] = "tsv"
+        server.resolved_paths["kardenwort_workspace"] = str(tmp_path / "tsv_ws")
+        server.resolved_paths["results_dir"] = str(tsv_dir)
+        server.resolved_paths["generated_results_dir"] = str(tsv_dir)
+
+        restored = desk.TsvStorageAdapter(
+            config=server.config,
+            resolved_paths=server.resolved_paths,
+        ).restore_session(tsv_zid)
+        assert restored["source_language"] == "de"
+        assert Path(restored["tsv_path"]) == tsv_file
+
+        status, _, body = _http_raw(
+            f"{server_url}/session/render?session_zid={tsv_zid}",
+            headers=dict(BROWSER_NAV_HEADERS),
+        )
+        assert status == 200, f"Expected 200 for non-English TSV passive render, got {status}: {body[:200]}"
+        assert "Haus" in body
+        assert hashlib.sha256(tsv_file.read_bytes()).hexdigest() == before_sha
+        assert list(tsv_dir.glob("*.update.js")) == []

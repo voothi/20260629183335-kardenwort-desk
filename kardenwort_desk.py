@@ -4092,15 +4092,22 @@ class TsvStorageAdapter(StorageAdapter):
                 pass
 
         slug = ""
-        m_slug = re.match(r'^\d{14}-(.*?)(?:\.[a-z]{2})?\.tsv$', tsv_path.name, re.IGNORECASE)
+        source_language = ""
+        m_slug = re.match(r'^\d{14}-(.*?)(?:\.([a-z]{2}))?\.tsv$', tsv_path.name, re.IGNORECASE)
         if m_slug:
             slug = m_slug.group(1)
-        elif source_text:
-            slug = generate_slug(source_text)
+            source_language = (m_slug.group(2) or "").lower()
+        else:
+            m_lang = re.match(r'^\d{14}\.([a-z]{2})\.tsv$', tsv_path.name, re.IGNORECASE)
+            if m_lang:
+                source_language = m_lang.group(1).lower()
+            if source_text:
+                slug = generate_slug(source_text)
 
         return {
             "session_zid": zid,
             "slug": slug,
+            "source_language": source_language,
             "source_text": source_text,
             "comments": comments,
             "headers": headers,

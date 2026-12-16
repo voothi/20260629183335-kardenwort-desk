@@ -124,7 +124,10 @@ def _make_isolated_config(work_dir: Path, desk: Any) -> tuple[Any, dict[str, Any
     return config, paths, gd
 
 
-def render_fixture(desk: Any, work_dir: Path, count: int, mode: str) -> str:
+def render_fixture(desk: Any, count: int, mode: str, *, work_dir: Path | None = None) -> str:
+    if work_dir is None:
+        with tempfile.TemporaryDirectory(prefix="desk-bench-fixture-") as tmp_dir:
+            return render_fixture(desk, count, mode, work_dir=Path(tmp_dir))
     lemmas, rows = payload(count)
     config, _, gd = _make_isolated_config(work_dir, desk)
     config.set("server", "enabled", "true")
@@ -216,7 +219,7 @@ def render_fixture(desk: Any, work_dir: Path, count: int, mode: str) -> str:
 
 def browser_case(browser, desk: Any, work_dir: Path, count: int, mode: str, samples: int, profile_path=None):
     start = time.perf_counter()
-    html = render_fixture(desk, work_dir, count, mode)
+    html = render_fixture(desk, count, mode, work_dir=work_dir)
     render_ms = (time.perf_counter() - start) * 1000.0
     page = browser.new_page(viewport=dict(width=1280, height=900))
     errors: list[str] = []

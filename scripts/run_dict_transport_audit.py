@@ -3,6 +3,7 @@ import argparse
 import configparser
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import hashlib
+import importlib.util
 import ipaddress
 import json
 import os
@@ -142,7 +143,25 @@ import pytest
 import kardenwort_desk as desk
 import kardenwort_db
 import kardenwort_controller
-from kardenwort_isolation import derive_protected_ports
+def _load_derive_protected_ports():
+    try:
+        from kardenwort_isolation import derive_protected_ports as fn
+        return fn
+    except ModuleNotFoundError:
+        iso_path = ROOT / "kardenwort_isolation.py"
+        spec = importlib.util.spec_from_file_location("_audit_port_isolation", iso_path)
+        if spec is None or spec.loader is None:
+            raise
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_audit_port_isolation"] = mod
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.modules.pop("_audit_port_isolation", None)
+        return mod.derive_protected_ports
+
+
+derive_protected_ports = _load_derive_protected_ports()
 
 
 def protected_snapshot():

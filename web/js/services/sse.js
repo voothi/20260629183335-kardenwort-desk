@@ -1103,12 +1103,13 @@
             serverUrl = bootstrapRoot.server_url;
         }
 
-        // Guard against file:/// filesystem URI errors
-        if (window.location.protocol === 'file:' && !serverUrl) return null;
-
         persistedResumeState = null;
 
         var normalizedBase = normalizeServerBase(serverUrl, bootstrapSession);
+        // Guard against non-HTTP(S) origins (file:, about:, data:, qrc:, etc.) with no resolved server base
+        var proto = (window.location && window.location.protocol) || '';
+        if (!normalizedBase && proto !== 'http:' && proto !== 'https:') return null;
+
         var effectiveToken = resolveEffectiveToken(token);
 
         // Reuse an existing live subscription only when session, normalized server and credential all match.

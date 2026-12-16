@@ -6160,6 +6160,17 @@ def _sanitize_spawn_tab_url(raw_url: Any, base_url: str, allowed_hosts: set) -> 
     ))
 
 
+def _resolve_render_tsv_path(adapter, session_zid, restored, slug, sess_lang, resolved_paths, config):
+    if getattr(adapter, 'backend_name', '') == 'sqlite':
+        return str(session_zid)
+    restored_tsv = restored.get("tsv_path") if isinstance(restored, dict) else None
+    if restored_tsv:
+        return Path(restored_tsv)
+    results_dir = resolve_results_dir(resolved_paths, config)
+    slug_suffix = f"-{slug}" if slug else ""
+    return results_dir / f"{session_zid}{slug_suffix}.{sess_lang}.tsv"
+
+
 class ControllerRequestHandler(BaseHTTPRequestHandler):
     """
     Central Controller daemon request handler supporting REST API, process supervision,
@@ -8167,12 +8178,15 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     fingerprint=fingerprint,
                 )
             else:
-                if getattr(adapter, 'backend_name', '') == 'sqlite':
-                    tsv_path = str(session_zid)
-                else:
-                    results_dir = resolve_results_dir(self.server.resolved_paths, operation_configuration(self.server.config))
-                    slug_suffix = f"-{slug}" if slug else ""
-                    tsv_path = results_dir / f"{session_zid}{slug_suffix}.{sess_lang}.tsv"
+                tsv_path = _resolve_render_tsv_path(
+                    adapter,
+                    session_zid,
+                    restored,
+                    slug,
+                    sess_lang,
+                    self.server.resolved_paths,
+                    operation_configuration(self.server.config),
+                )
                 seq_num = qs.get('seq_num', [None])[0] or qs.get('seq-num', [None])[0]
 
                 delivery_mode = "container"

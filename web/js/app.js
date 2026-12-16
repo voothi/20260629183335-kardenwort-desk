@@ -9561,7 +9561,7 @@
             try {
                 document.execCommand('copy');
             } catch(e) {
-                // Non-fatal: deprecated clipboard execCommand may be blocked by browser permissions.
+                // Non-fatal: legacy clipboard execCommand may be blocked by browser permissions.
                 console.debug("[Clipboard] execCommand copy unavailable:", e);
             }
         };

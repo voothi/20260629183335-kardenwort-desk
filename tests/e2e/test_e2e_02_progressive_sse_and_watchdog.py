@@ -4,6 +4,7 @@ from __future__ import annotations
 import pytest
 from playwright.sync_api import expect
 
+import kardenwort_desk as desk
 from kardenwort_events import EventDispatcher
 from tests.e2e.conftest import E2EWorld
 
@@ -246,3 +247,63 @@ def test_e2e_02_ssr_div_skeleton_failover_dynamic_sse_aria_and_dead_exports(
         }"""
     )
     assert sse_ind == {"testId": "kw-sse-status", "ariaLive": "polite"}, sse_ind
+
+
+def test_e2e_02_opaque_origin_about_blank_initializes_without_eventsource_crash(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Opaque about:blank origin without explicit serverUrl must initialize cleanly and accept updates."""
+    e2e_world.config.set("rendering", "display_mode", "progressive")
+    e2e_world.config.set("pipeline", "progressive_text_translation", "true")
+    e2e_world.config.set("triggers", "run_text_translation", "auto")
+    e2e_world.config.set("triggers", "run_lemma_base_translation", "auto")
+
+    zid = e2e_world.seed_two_sentence_session("20261216060206", empty_translations=True)
+    html = desk.run_render_flow(
+        text="Das Haus ist gross.\nDer Baum ist alt.",
+        language="de",
+        zid=zid,
+        text_mode="multi",
+        config=e2e_world.config,
+        resolved_paths=e2e_world.paths,
+        tsv_path=str(zid),
+        read_only=True,
+        spawn_children=False,
+    )
+
+    about_page = e2e_page.context.new_page()
+    page_errors: list[str] = []
+    about_page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+    try:
+        about_page.set_content(html, wait_until="domcontentloaded")
+        about_page.wait_for_function("() => window.__stateReady !== undefined")
+        init_state = about_page.evaluate(
+            """() => ({
+                rebind: typeof window.rebindTableRows,
+                makeEditable: typeof window.makeEditable,
+                activeSse: window.SSEBridge ? window.SSEBridge.getActiveSource() : 'missing',
+            })"""
+        )
+        assert page_errors == [], f"Unexpected opaque-origin page errors: {page_errors}"
+        assert init_state == {"rebind": "function", "makeEditable": "function", "activeSse": None}, init_state
+
+        about_page.evaluate(
+            """() => window.receiveUpdate({
+                stage: 'finished',
+                is_finished: true,
+                translatedText: 'Дом большой.\\nДерево старое.',
+                sentences: [
+                    { sentence_index: 1, sentence_destination: 'Дом большой.' },
+                    { sentence_index: 2, sentence_destination: 'Дерево старое.' },
+                ],
+                rows: {
+                    '0': { lemma: 'Haus', trans: 'дом', sentence_idx: 1, token_order: 0 },
+                    '1': { lemma: 'Baum', trans: 'дерево', sentence_idx: 2, token_order: 0 },
+                },
+            })"""
+        )
+        assert page_errors == [], f"Unexpected errors after receiveUpdate: {page_errors}"
+        expect(about_page.get_by_test_id("kw-cell-translation").first).to_have_text("дом")
+    finally:
+        about_page.close()
