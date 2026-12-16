@@ -21,6 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from tests.live_asset_firewall import resolve_live_db_path  # noqa: E402
 from tests.static import CANONICAL_TEST_MANIFEST, FROZEN_LEGACY_TEST_FILES  # noqa: E402
 
 
@@ -33,6 +34,7 @@ TIER_CHOICES = (
     "E5",
     "E6",
     "E7",
+    "clone",
     "holdout",
     "entropy",
     "canonical",
@@ -494,11 +496,33 @@ def _run_entropy(compact: bool) -> int:
     return 0
 
 
+def _run_clone(compact: bool) -> int:
+    t0 = time.perf_counter()
+    live_db_path = resolve_live_db_path(REPO_ROOT)
+    if not live_db_path.is_file():
+        _print_outcome(
+            StepOutcome(
+                "clone",
+                True,
+                time.perf_counter() - t0,
+                f"live SQLite DB not found at {live_db_path}; skipping Track B clone smoke",
+                skipped=True,
+            ),
+            compact,
+        )
+        return 0
+    return _run_pytest_tier(
+        "clone",
+        ["-c", "pytest-canonical.ini", "-m", "clone", "-q", "--tb=short"],
+        compact,
+    )
+
+
 def _dispatch_tier(tier: str, compact: bool) -> int:
     pytest_tiers: dict[str, list[str]] = {
         "E1": ["-c", "pytest-canonical.ini", "-m", "unit", "-q", "--tb=short"],
         "E2": ["-c", "pytest-canonical.ini", "-m", "static or smoke", "-q", "--tb=short"],
-        "E3": ["-c", "pytest-canonical.ini", "-m", "integration", "-q", "--tb=short"],
+        "E3": ["-c", "pytest-canonical.ini", "-m", "integration and not clone", "-q", "--tb=short"],
         "E4": ["-c", "pytest-canonical.ini", "-m", "e2e", "-q", "--tb=short"],
         "E5": ["-c", "pytest-canonical.ini", "-m", "ahk", "-q", "--tb=short"],
         "E6": [
@@ -514,10 +538,11 @@ def _dispatch_tier(tier: str, compact: bool) -> int:
     handlers: dict[str, Callable[[bool], int]] = {
         "E0": _run_e0,
         "E7": _run_e7,
+        "clone": _run_clone,
         "holdout": _run_holdout,
         "entropy": _run_entropy,
         "canonical": lambda c: _run_e0(c) or _run_pytest_tier(
-            "canonical:pytest", ["-c", "pytest-canonical.ini", "-m", "not ahk", "-q", "--tb=short"], c
+            "canonical:pytest", ["-c", "pytest-canonical.ini", "-m", "not ahk and not clone", "-q", "--tb=short"], c
         ),
     }
     return handlers[tier](compact)

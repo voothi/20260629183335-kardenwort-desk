@@ -1,0 +1,225 @@
+"""Pure self-declared port derivation and isolated testing port validation (CC <= 7)."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+from typing import Any, FrozenSet, Iterable, Mapping, Optional, Tuple
+
+
+SEC_SERVER = "server"
+SEC_SERVICES = "services"
+SEC_INTELLIFILLER = "intellifiller"
+SEC_TESTING = "testing"
+
+TESTING_PORT_KEYS: Tuple[str, ...] = (
+    "controller_port",
+    "spacy_twin_port",
+    "translation_twin_port",
+    "intellifiller_twin_port",
+    "anki_connect_twin_port",
+)
+_SERVER_PORT_KEYS: Tuple[str, ...] = ("port", "controller_port")
+_SERVICE_URL_KEYS: Tuple[str, ...] = (
+    "spacy_server_url",
+    "translation_server_url",
+    "intellifiller_server_url",
+    "anki_connect_url",
+)
+_LOOPBACK_HOSTS: FrozenSet[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_URL_HOST_PORT_RE = re.compile(
+    r"^[a-zA-Z][a-zA-Z0-9+.-]*://(\[[^\]]+\]|[^/:?#]+):(\d{1,5})(?:[/?#]|$)"
+)
+
+
+def _clean_text(value: Any) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def _is_config_parser(config: Any) -> bool:
+    return hasattr(config, "has_section") and hasattr(config, "get")
+
+
+def _read_mapping_option(mapping: Mapping[str, Any], section: str, key: str) -> Any:
+    nested = mapping.get(section)
+    if isinstance(nested, Mapping) and key in nested:
+        return nested[key]
+    return mapping.get(f"{section}.{key}")
+
+
+def _read_option(config: Any, section: str, key: str) -> Any:
+    if config is None:
+        return None
+    if _is_config_parser(config):
+        if not config.has_section(section):
+            return None
+        return config.get(section, key, fallback=None)
+    if isinstance(config, Mapping):
+        return _read_mapping_option(config, section, key)
+    return None
+
+
+def _coerce_int_strict(raw: Any, label: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid {label}: {raw!r} (expected integer port)")
+    text = _clean_text(raw)
+    try:
+        return int(text)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid {label}: {raw!r} (expected integer port)") from exc
+
+
+def _parse_port_int(raw: Any, label: str, *, allow_zero: bool, min_nonzero: int = 1) -> int:
+    value = _coerce_int_strict(raw, label)
+    if value == 0 and allow_zero:
+        return 0
+    if value < min_nonzero or value > 65535:
+        bound = f"0 or {min_nonzero}..65535" if allow_zero else f"{min_nonzero}..65535"
+        raise ValueError(f"Invalid {label}: {raw!r} (expected {bound})")
+    return value
+
+
+def _split_extra_port_tokens(raw: Any) -> Tuple[Any, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        return tuple(tok.strip() for tok in raw.split(",") if tok.strip())
+    if isinstance(raw, Iterable):
+        return tuple(raw)
+    raise ValueError(f"Invalid [{SEC_TESTING}].extra_protected_ports: {raw!r}")
+
+
+def _parse_extra_protected_ports(raw: Any) -> Tuple[int, ...]:
+    tokens = _split_extra_port_tokens(raw)
+    parsed = [
+        _parse_port_int(tok, f"[{SEC_TESTING}].extra_protected_ports", allow_zero=False, min_nonzero=1)
+        for tok in tokens
+    ]
+    return tuple(sorted(set(parsed)))
+
+
+def _is_loopback_host(host: str) -> bool:
+    norm = host.strip().lower().strip("[]")
+    return norm in _LOOPBACK_HOSTS or norm.startswith("127.")
+
+
+def _extract_url_port(raw_url: str, label: str, *, loopback_only: bool = False) -> Optional[int]:
+    text = _clean_text(raw_url)
+    if not text:
+        return None
+    match = _URL_HOST_PORT_RE.match(text)
+    if not match:
+        return None
+    if loopback_only and not _is_loopback_host(match.group(1)):
+        return None
+    return _parse_port_int(match.group(2), label, allow_zero=False, min_nonzero=1)
+
+
+def _collect_server_ports(config: Any) -> set[int]:
+    ports: set[int] = set()
+    for key in _SERVER_PORT_KEYS:
+        raw = _read_option(config, SEC_SERVER, key)
+        if _clean_text(raw):
+            port = _parse_port_int(raw, f"[{SEC_SERVER}].{key}", allow_zero=True, min_nonzero=1)
+            if port > 0:
+                ports.add(port)
+    return ports
+
+
+def _collect_service_ports(config: Any) -> set[int]:
+    ports: set[int] = set()
+    for key in _SERVICE_URL_KEYS:
+        raw = _read_option(config, SEC_SERVICES, key)
+        port = _extract_url_port(_clean_text(raw), f"[{SEC_SERVICES}].{key}", loopback_only=False)
+        if port is not None:
+            ports.add(port)
+    return ports
+
+
+def derive_protected_ports(config: Any) -> FrozenSet[int]:
+    """Derive all live loopback ports dynamically from config without hardcoded defaults."""
+    ports = _collect_server_ports(config) | _collect_service_ports(config)
+    llm_port = _extract_url_port(
+        _clean_text(_read_option(config, SEC_INTELLIFILLER, "base_url")),
+        f"[{SEC_INTELLIFILLER}].base_url",
+        loopback_only=True,
+    )
+    if llm_port is not None:
+        ports.add(llm_port)
+    extra = _parse_extra_protected_ports(_read_option(config, SEC_TESTING, "extra_protected_ports"))
+    ports.update(extra)
+    return frozenset(ports)
+
+
+def resolve_testing_port(
+    config: Any,
+    key: str,
+    protected_ports: Optional[Iterable[int]] = None,
+) -> int:
+    """Resolve a [testing] port (0 = ephemeral or 1024..65535), failing fast on live collision."""
+    if key not in TESTING_PORT_KEYS:
+        raise ValueError(f"Unknown [{SEC_TESTING}] port key: {key!r}")
+    raw = _read_option(config, SEC_TESTING, key)
+    if not _clean_text(raw):
+        return 0
+    port = _parse_port_int(raw, f"[{SEC_TESTING}].{key}", allow_zero=True, min_nonzero=1024)
+    protected = derive_protected_ports(config) if protected_ports is None else frozenset(protected_ports)
+    if port != 0 and port in protected:
+        raise ValueError(
+            f"Testing port [{SEC_TESTING}].{key}={port} collides with live protected port {port}"
+        )
+    return port
+
+
+def _is_plain_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_testing_port_attr(name: str, value: Any, protected: FrozenSet[int]) -> None:
+    if not _is_plain_int(value):
+        raise ValueError(f"TestingIsolationConfig.{name} must be an integer, got {value!r}")
+    if value == 0:
+        return
+    if not (1024 <= value <= 65535):
+        raise ValueError(f"TestingIsolationConfig.{name}={value} must be 0 or 1024..65535")
+    if value in protected:
+        raise ValueError(f"TestingIsolationConfig.{name}={value} collides with extra_protected_ports")
+
+
+def _validate_extra_ports_tuple(extra: Any) -> FrozenSet[int]:
+    if not isinstance(extra, tuple):
+        raise ValueError("TestingIsolationConfig.extra_protected_ports must be a tuple of ints")
+    for item in extra:
+        if not _is_plain_int(item) or not (1 <= item <= 65535):
+            raise ValueError(f"Invalid extra_protected_ports entry: {item!r} (expected 1..65535)")
+    return frozenset(extra)
+
+
+@dataclass(frozen=True)
+class TestingIsolationConfig:
+    """Typed configuration for self-declared isolated testing, twin, and clone ports."""
+
+    controller_port: int = 0
+    spacy_twin_port: int = 0
+    translation_twin_port: int = 0
+    intellifiller_twin_port: int = 0
+    anki_connect_twin_port: int = 0
+    extra_protected_ports: Tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        protected = _validate_extra_ports_tuple(self.extra_protected_ports)
+        for key in TESTING_PORT_KEYS:
+            _validate_testing_port_attr(key, getattr(self, key), protected)
+
+    @classmethod
+    def from_config(
+        cls,
+        config: Any,
+        *,
+        protected_ports: Optional[Iterable[int]] = None,
+    ) -> "TestingIsolationConfig":
+        if isinstance(config, cls):
+            return config
+        protected = derive_protected_ports(config) if protected_ports is None else frozenset(protected_ports)
+        extra = _parse_extra_protected_ports(_read_option(config, SEC_TESTING, "extra_protected_ports"))
+        resolved = {key: resolve_testing_port(config, key, protected) for key in TESTING_PORT_KEYS}
+        return cls(extra_protected_ports=extra, **resolved)

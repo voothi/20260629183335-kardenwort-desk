@@ -11,6 +11,7 @@ import pytest
 import kardenwort_configuration as cfg_patch
 import kardenwort_controller_routes as ctrl_routes
 import kardenwort_desk as desk
+import kardenwort_isolation as isolation_cfg
 import kardenwort_lemma_routing as lemma_routing
 import kardenwort_lookup_flow as lookup_flow
 from kardenwort_preference_contract import configured_preferences, parse_preference_command
@@ -1093,3 +1094,123 @@ def test_state_runtime_owner_empty_backend_and_item11a_default_alignment():
     # Owner Decision 4A: no synthetic SQLite cache tooltip attribution
     assert desk.format_provenance_tooltip("cached:sqlite") != "Loaded from session cache (SQLite)"
     assert desk.format_translation_cell_tooltip("дом", None) == "дом"
+
+
+# ---------------------------------------------------------------------------
+# 8. Self-declared port derivation & testing isolation (Step 7.5 Task 4.1)
+# ---------------------------------------------------------------------------
+
+
+def test_testing_isolation_config_schema_parity_and_validation():
+    """Step 7.5 Task 4.1: TestingIsolationConfig matches JSON Schema and validates port invariants."""
+    assert_dataclass_schema_parity(isolation_cfg.TestingIsolationConfig)
+    default_cfg = isolation_cfg.TestingIsolationConfig()
+    validate_dataclass(default_cfg)
+    assert isolation_cfg.TestingIsolationConfig.from_config(default_cfg) is default_cfg
+
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read_dict(
+        {
+            "server": {"port": "18335"},
+            "testing": {
+                "controller_port": "28335",
+                "spacy_twin_port": "28081",
+                "translation_twin_port": "28082",
+                "intellifiller_twin_port": "28083",
+                "anki_connect_twin_port": "28765",
+                "extra_protected_ports": "9100, 9200",
+            },
+        }
+    )
+    parsed = isolation_cfg.TestingIsolationConfig.from_config(cp)
+    assert parsed == isolation_cfg.TestingIsolationConfig(
+        controller_port=28335,
+        spacy_twin_port=28081,
+        translation_twin_port=28082,
+        intellifiller_twin_port=28083,
+        anki_connect_twin_port=28765,
+        extra_protected_ports=(9100, 9200),
+    )
+    validate_dataclass(parsed)
+
+    with pytest.raises(ValueError):
+        isolation_cfg.TestingIsolationConfig(controller_port=80)
+    with pytest.raises(ValueError):
+        isolation_cfg.TestingIsolationConfig(controller_port=70000)
+    with pytest.raises(ValueError):
+        isolation_cfg.TestingIsolationConfig(controller_port=True)
+    with pytest.raises(ValueError, match="collides"):
+        isolation_cfg.TestingIsolationConfig(controller_port=9100, extra_protected_ports=(9100,))
+
+
+def test_derive_protected_ports_dynamic_zero_hardcoded_defaults():
+    """Step 7.5 Task 4.1: Protected ports are derived dynamically from config with zero hardcoded magic ports."""
+    empty_cp = configparser.ConfigParser(interpolation=None)
+    assert isolation_cfg.derive_protected_ports(empty_cp) == frozenset()
+
+    custom_cp = configparser.ConfigParser(interpolation=None)
+    custom_cp.read_dict(
+        {
+            "server": {"port": "19444", "controller_port": "19445"},
+            "services": {
+                "spacy_server_url": "http://127.0.0.1:9081/process",
+                "translation_server_url": "http://localhost:9082/translate",
+                "intellifiller_server_url": "http://127.0.0.1:9083/enrich",
+                "anki_connect_url": "http://127.0.0.1:9765",
+            },
+            "intellifiller": {"base_url": "http://127.0.0.1:11434/v1"},
+            "testing": {"extra_protected_ports": "9100, 9200, 9100"},
+        }
+    )
+    assert isolation_cfg.derive_protected_ports(custom_cp) == frozenset(
+        {19444, 19445, 9081, 9082, 9083, 9765, 11434, 9100, 9200}
+    )
+
+    remote_llm_cp = configparser.ConfigParser(interpolation=None)
+    remote_llm_cp.read_dict(
+        {
+            "server": {"port": "19555"},
+            "intellifiller": {"base_url": "https://api.openai.com:443/v1"},
+        }
+    )
+    assert isolation_cfg.derive_protected_ports(remote_llm_cp) == frozenset({19555})
+
+
+def test_resolve_testing_port_validation_and_collision_fail_fast():
+    """Step 7.5 Task 4.1: resolve_testing_port defaults to 0, validates bounds, and fails fast on live collisions."""
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read_dict(
+        {
+            "server": {"port": "18335"},
+            "services": {"spacy_server_url": "http://127.0.0.1:8081/process"},
+            "testing": {"controller_port": "", "spacy_twin_port": "28081"},
+        }
+    )
+    assert isolation_cfg.resolve_testing_port(cp, "controller_port") == 0
+    assert isolation_cfg.resolve_testing_port(cp, "translation_twin_port") == 0
+    assert isolation_cfg.resolve_testing_port(cp, "spacy_twin_port") == 28081
+
+    with pytest.raises(ValueError, match="Unknown"):
+        isolation_cfg.resolve_testing_port(cp, "not_a_port_key")
+
+    for bad_raw in ("80", "1023", "65536", "-1", "abc"):
+        bad_cp = configparser.ConfigParser(interpolation=None)
+        bad_cp.read_dict({"testing": {"controller_port": bad_raw}})
+        with pytest.raises(ValueError, match="controller_port"):
+            isolation_cfg.resolve_testing_port(bad_cp, "controller_port")
+
+    with pytest.raises(ValueError, match="controller_port"):
+        isolation_cfg.resolve_testing_port({"testing": {"controller_port": True}}, "controller_port")
+
+    collision_cp = configparser.ConfigParser(interpolation=None)
+    collision_cp.read_dict(
+        {
+            "server": {"port": "18335"},
+            "services": {"spacy_server_url": "http://127.0.0.1:8081/process"},
+            "testing": {"controller_port": "18335", "spacy_twin_port": "8081"},
+        }
+    )
+    with pytest.raises(ValueError, match="collides"):
+        isolation_cfg.resolve_testing_port(collision_cp, "controller_port")
+    with pytest.raises(ValueError, match="collides"):
+        isolation_cfg.resolve_testing_port(collision_cp, "spacy_twin_port")

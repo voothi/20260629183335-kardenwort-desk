@@ -29,6 +29,7 @@ _SCHEMA_FILES: dict[str, str] = {
     "SentencesModeConfig": "sentences_mode_config.json",
     "HoverHighlightConfig": "hover_highlight_config.json",
     "SecretsConfig": "secrets_config.json",
+    "TestingIsolationConfig": "testing_isolation_config.json",
 }
 
 # Explicit per-class allowlist of computed/derived runtime fields intentionally
@@ -105,7 +106,11 @@ def dataclass_to_schema_dict(instance: Any) -> dict[str, Any]:
         raise KeyError(schema_name)
     excluded = COMPUTED_FIELD_ALLOWLIST.get(schema_name, frozenset())
     raw = dataclasses.asdict(instance)
-    return {key: value for key, value in raw.items() if key not in excluded}
+    return {
+        key: (list(value) if isinstance(value, tuple) else value)
+        for key, value in raw.items()
+        if key not in excluded
+    }
 
 
 def assert_dataclass_schema_parity(dataclass_cls: type) -> None:

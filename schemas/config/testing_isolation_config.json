@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "schemas/config/testing_isolation_config.json",
+  "title": "TestingIsolationConfig",
+  "description": "Schema contract for the TestingIsolationConfig frozen dataclass governing self-declared isolated test, Digital Twin, and Track B clone TCP ports.",
+  "type": "object",
+  "properties": {
+    "controller_port": {
+      "oneOf": [
+        { "type": "integer", "const": 0 },
+        { "type": "integer", "minimum": 1024, "maximum": 65535 }
+      ],
+      "default": 0,
+      "description": "Loopback port for isolated test/clone controller instances (0 = OS-assigned ephemeral port, or 1024..65535)."
+    },
+    "spacy_twin_port": {
+      "oneOf": [
+        { "type": "integer", "const": 0 },
+        { "type": "integer", "minimum": 1024, "maximum": 65535 }
+      ],
+      "default": 0,
+      "description": "Loopback port for isolated SpaCy Digital Twin instances (0 = OS-assigned ephemeral port, or 1024..65535)."
+    },
+    "translation_twin_port": {
+      "oneOf": [
+        { "type": "integer", "const": 0 },
+        { "type": "integer", "minimum": 1024, "maximum": 65535 }
+      ],
+      "default": 0,
+      "description": "Loopback port for isolated Translation Digital Twin instances (0 = OS-assigned ephemeral port, or 1024..65535)."
+    },
+    "intellifiller_twin_port": {
+      "oneOf": [
+        { "type": "integer", "const": 0 },
+        { "type": "integer", "minimum": 1024, "maximum": 65535 }
+      ],
+      "default": 0,
+      "description": "Loopback port for isolated IntelliFiller Digital Twin instances (0 = OS-assigned ephemeral port, or 1024..65535)."
+    },
+    "anki_connect_twin_port": {
+      "oneOf": [
+        { "type": "integer", "const": 0 },
+        { "type": "integer", "minimum": 1024, "maximum": 65535 }
+      ],
+      "default": 0,
+      "description": "Loopback port for isolated AnkiConnect Digital Twin instances (0 = OS-assigned ephemeral port, or 1024..65535)."
+    },
+    "extra_protected_ports": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 65535
+      },
+      "default": [],
+      "description": "Optional additional live loopback TCP ports protected by the Live-Asset and Port Firewall."
+    }
+  },
+  "required": [
+    "controller_port",
+    "spacy_twin_port",
+    "translation_twin_port",
+    "intellifiller_twin_port",
+    "anki_connect_twin_port",
+    "extra_protected_ports"
+  ],
+  "additionalProperties": false
+}

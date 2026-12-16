@@ -9,9 +9,11 @@ import configparser
 import errno
 import json
 import logging
+import os
 from pathlib import Path
 import random
 import re
+import socket
 import sqlite3
 import time
 from types import SimpleNamespace
@@ -26,6 +28,8 @@ import kardenwort_preferences as legacy_preferences
 from kardenwort_save_receipts import SaveReceipt, SaveReceiptError
 from kardenwort_sqlite_preferences import PreferenceConflict, PreferencesAdapter
 import kardenwort_state_backup as state_backup
+from tests.live_asset_firewall import get_active_firewall_policy, load_live_config
+from kardenwort_isolation import derive_protected_ports
 
 
 DEFAULT_MAPPING = (
@@ -1274,3 +1278,78 @@ def test_run_render_flow_tsv_override_and_bootstrap_bookmarks_int(tmp_path: Path
     assert bootstrap["ui_config"]["client_view_enabled"] is False
     assert type(bootstrap["hover_highlight_bookmarks"]) is int
     assert bootstrap["hover_highlight_bookmarks"] == 3
+
+
+def test_live_asset_and_port_firewall_blocks_live_mutations_secrets_and_ports(tmp_path: Path):
+    """Step 7.5 Task 4.2: Process-wide audit firewall blocks live DB/config/results/secrets/ports while allowing tmp."""
+    policy = get_active_firewall_policy()
+    assert policy is not None
+
+    live_cfg = load_live_config(Path(policy.repo_root))
+    expected_ports = derive_protected_ports(live_cfg)
+    assert expected_ports and policy.protected_ports == expected_ports
+
+    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+        open(policy.live_db_path, "ab").close()
+
+    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+        sqlite3.connect(policy.live_db_path)
+
+    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+        open(policy.live_config_path, "a", encoding="utf-8").close()
+
+    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+        open(Path(policy.live_results_dir) / "firewall_escape_probe.tmp", "w", encoding="utf-8").close()
+
+    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+        open(Path(policy.live_favorites_dir) / "firewall_escape_probe.tmp", "w", encoding="utf-8").close()
+
+    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+        open(policy.live_secrets_path, "r", encoding="utf-8").close()
+
+    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+        open(policy.live_secrets_path, "a", encoding="utf-8").close()
+
+    probe_src = tmp_path / "rename_probe.tmp"
+    probe_src.write_text("probe", encoding="utf-8")
+    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+        os.replace(probe_src, policy.live_config_path)
+
+    for live_port in sorted(policy.protected_ports):
+        sock_conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                sock_conn.connect(("127.0.0.1", live_port))
+        finally:
+            sock_conn.close()
+
+        sock_bind = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                sock_bind.bind(("127.0.0.1", live_port))
+        finally:
+            sock_bind.close()
+
+    # Hermetic tmp_path SQLite read/write, read-only live config, and ephemeral socket bind remain permitted
+    hermetic_db = tmp_path / "hermetic_ok.db"
+    conn = sqlite3.connect(hermetic_db)
+    try:
+        conn.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY, val TEXT)")
+        conn.execute("INSERT INTO probe (val) VALUES ('ok')")
+        conn.commit()
+        assert conn.execute("SELECT val FROM probe").fetchone() == ("ok",)
+    finally:
+        conn.close()
+
+    if Path(policy.live_config_path).is_file():
+        with open(policy.live_config_path, "r", encoding="utf-8-sig") as fh:
+            assert len(fh.read(64)) > 0
+
+    ephemeral = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        ephemeral.bind(("127.0.0.1", 0))
+        _, bound_port = ephemeral.getsockname()
+        assert bound_port > 0
+        assert bound_port not in policy.protected_ports
+    finally:
+        ephemeral.close()

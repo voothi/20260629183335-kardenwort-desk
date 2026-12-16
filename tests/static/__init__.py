@@ -23,6 +23,7 @@ CANONICAL_TEST_MANIFEST: dict[str, frozenset[str]] = {
         "test_controller_auth_security_and_readonly.py",
         "test_controller_reword_retext_and_races.py",
         "test_sse_workers_and_audio_runtime.py",
+        "test_live_db_clone_smoke.py",
     }),
     "e2e": frozenset({
         "__init__.py",

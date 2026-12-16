@@ -80,11 +80,13 @@ def _make_translation_config(
     cooldown_seconds: str = "60.0",
 ) -> tuple[configparser.ConfigParser, dict[str, Any]]:
     deepl_settings = _write_deepl_credentials(tmp_path)
+    db_path = tmp_path / "translation_test.db"
     results_dir = tmp_path / "results"
     results_dir.mkdir(exist_ok=True)
     cfg = configparser.ConfigParser(interpolation=None)
     cfg.read_dict(
         {
+            "storage": {"backend": "sqlite", "sqlite_db_path": str(db_path)},
             "services": {"translation_server_url": translation_url},
             "pipeline": {
                 "text_provider_chain": text_chain,
@@ -101,6 +103,7 @@ def _make_translation_config(
     resolved_paths: dict[str, Any] = {
         "base_dir": tmp_path,
         "results_dir": results_dir,
+        "sqlite_db_path": db_path,
         "deepl_settings_file": deepl_settings,
     }
     return cfg, resolved_paths

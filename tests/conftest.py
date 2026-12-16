@@ -1,28 +1,72 @@
+import os
 from pathlib import Path
-import sys
 import socket
+import sys
+import urllib.error
 import urllib.parse
 import urllib.request
-import urllib.error
+
 import pytest
+
+import kardenwort_controller
+import kardenwort_desk
+from kardenwort_isolation import derive_protected_ports
+from tests.live_asset_firewall import (
+    disable_live_asset_firewall,
+    get_active_firewall_policy,
+    install_live_asset_firewall,
+    load_live_config,
+)
+
+
+TESTS_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = TESTS_ROOT.parent
+CANONICAL_TIER_MARKERS = frozenset({"static", "unit", "integration", "e2e", "ahk"})
+OFFLINE_MOCK_PORT = 59999
+
+
+def _is_explicit_live_e6_run(config) -> bool:
+    if os.environ.get("KARDENWORT_ALLOW_LIVE_E6", "").strip() == "1":
+        return True
+    markexpr = str(getattr(config.option, "markexpr", "") or "").strip()
+    if markexpr == "live":
+        return True
+    raw_args = [str(a).replace("\\", "/").lower() for a in getattr(config, "args", ())]
+    return any(arg.startswith("verification/") or "/verification/" in arg for arg in raw_args)
+
+
+def _active_blocked_sidecar_ports() -> frozenset[int]:
+    policy = get_active_firewall_policy()
+    protected = policy.protected_ports if policy is not None else derive_protected_ports(load_live_config(REPO_ROOT))
+    return protected | frozenset({OFFLINE_MOCK_PORT})
 
 
 def pytest_configure(config):
     import tempfile
-    from pathlib import Path
-    import kardenwort_desk as desk
     from tests.owned_config_support import DefaultConfiguration
-    config._owned_default_directory = tempfile.TemporaryDirectory(prefix='desk-pytest-')
+
+    if not _is_explicit_live_e6_run(config):
+        config._live_firewall_policy = install_live_asset_firewall(REPO_ROOT)
+    else:
+        config._live_firewall_policy = None
+
+    config._owned_default_directory = tempfile.TemporaryDirectory(prefix="desk-pytest-")
     config._owned_default_config = DefaultConfiguration(
-        Path(desk.__file__).resolve().parent,
-        Path(config._owned_default_directory.name), desk.load_config)
+        Path(kardenwort_desk.__file__).resolve().parent,
+        Path(config._owned_default_directory.name),
+        kardenwort_desk.load_config,
+    )
     config._owned_default_patch = pytest.MonkeyPatch()
-    config._owned_default_patch.setattr(desk, 'load_config', config._owned_default_config)
+    config._owned_default_patch.setattr(kardenwort_desk, "load_config", config._owned_default_config)
 
 
 @pytest.fixture(autouse=True)
 def owned_default_configuration(tmp_path, monkeypatch, pytestconfig):
-    monkeypatch.setattr(pytestconfig._owned_default_config, 'owner', tmp_path.with_name(tmp_path.name+'-default-config'))
+    monkeypatch.setattr(
+        pytestconfig._owned_default_config,
+        "owner",
+        tmp_path.with_name(tmp_path.name + "-default-config"),
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -36,12 +80,9 @@ def isolate_external_secrets_home(tmp_path, monkeypatch):
 
 
 def pytest_unconfigure(config):
+    disable_live_asset_firewall()
     config._owned_default_patch.undo()
     config._owned_default_directory.cleanup()
-
-
-CANONICAL_TIER_MARKERS = frozenset({"static", "unit", "integration", "e2e", "ahk"})
-TESTS_ROOT = Path(__file__).resolve().parent
 
 
 def _resolve_tier_marker(item_path: Path, tests_root: Path) -> str | None:
@@ -68,67 +109,52 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(getattr(pytest.mark, marker_name))
 
 
-LIVE_DAEMON_PORTS = {8081, 8082, 8083, 59999}
-
-
 @pytest.fixture
 def owned_browser_lifetime(browser, monkeypatch):
     from tests.browser_test_clients import BrowserClients
+
     clients = BrowserClients(browser, monkeypatch)
     try:
         yield clients
     finally:
         clients.close()
 
+
 @pytest.fixture(autouse=True)
 def capture_raw_stdout_in_tests(monkeypatch):
-    """
-    Redirects sys.__stdout__ to sys.stdout during pytest execution.
-    This allows pytest's standard stream capture to catch emit_payload()
-    calls, keeping the test runner console output clean and concise.
-    """
+    """Redirect sys.__stdout__ to sys.stdout so pytest captures emit_payload() output cleanly."""
     monkeypatch.setattr(sys, "__stdout__", sys.stdout)
 
 
 @pytest.fixture(autouse=True)
 def isolate_microservice_sidecars(monkeypatch):
-    """
-    Hermetically isolates automated test runs from live background developer daemons
-    running on default localhost ports (8081 for SpaCy, 8082 for Translation, 8083 for IntelliFiller).
-    Also simulates immediate connection refusal for the offline test mock port (59999).
-    Integration tests requiring live microservices must spin up dynamic ephemeral servers
-    on dynamic ports (e.g. port 0).
-    """
-    try:
-        import kardenwort_desk
-        orig_check = kardenwort_desk.check_endpoint_reachable
+    """Hermetically isolate automated test runs from live self-declared localhost daemon ports."""
+    blocked_ports = _active_blocked_sidecar_ports()
+    orig_check = kardenwort_desk.check_endpoint_reachable
 
-        def sandboxed_check(server_url: str, connect_timeout: float = kardenwort_desk.MICROSERVICE_CONNECT_TIMEOUT_DEFAULT) -> bool:
-            if not server_url:
-                return False
-            parsed = urllib.parse.urlparse(server_url)
-            port = parsed.port or (443 if parsed.scheme == "https" else 80)
-            if port in LIVE_DAEMON_PORTS:
-                return False
-            return orig_check(server_url, connect_timeout=connect_timeout)
+    def sandboxed_check(
+        server_url: str,
+        connect_timeout: float = kardenwort_desk.MICROSERVICE_CONNECT_TIMEOUT_DEFAULT,
+    ) -> bool:
+        if not server_url:
+            return False
+        parsed = urllib.parse.urlparse(server_url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if port in blocked_ports:
+            return False
+        return orig_check(server_url, connect_timeout=connect_timeout)
 
-        monkeypatch.setattr(kardenwort_desk, "check_endpoint_reachable", sandboxed_check)
-    except ImportError:
-        pass
+    monkeypatch.setattr(kardenwort_desk, "check_endpoint_reachable", sandboxed_check)
 
-    try:
-        import kardenwort_controller
-        orig_probe = kardenwort_controller.ProcessSupervisor.probe_health
+    orig_probe = kardenwort_controller.ProcessSupervisor.probe_health
 
-        def sandboxed_probe(self, service, timeout=1.0):
-            if service.port in LIVE_DAEMON_PORTS:
-                service.is_healthy = False
-                return False
-            return orig_probe(self, service, timeout=timeout)
+    def sandboxed_probe(self, service, timeout=1.0):
+        if service.port in blocked_ports:
+            service.is_healthy = False
+            return False
+        return orig_probe(self, service, timeout=timeout)
 
-        monkeypatch.setattr(kardenwort_controller.ProcessSupervisor, "probe_health", sandboxed_probe)
-    except (ImportError, AttributeError):
-        pass
+    monkeypatch.setattr(kardenwort_controller.ProcessSupervisor, "probe_health", sandboxed_probe)
 
     orig_urlopen = urllib.request.urlopen
 
@@ -137,32 +163,29 @@ def isolate_microservice_sidecars(monkeypatch):
         parsed = urllib.parse.urlparse(req_url)
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         host = parsed.hostname or ""
-        if host in ("127.0.0.1", "localhost") and port in LIVE_DAEMON_PORTS:
-            raise urllib.error.URLError(ConnectionRefusedError(10061, f"Sandboxed port {port} blocked in test harness"))
+        if host in ("127.0.0.1", "localhost") and port in blocked_ports:
+            raise urllib.error.URLError(
+                ConnectionRefusedError(10061, f"Sandboxed port {port} blocked in test harness")
+            )
         return orig_urlopen(url, data, timeout, *args, **kwargs)
 
     monkeypatch.setattr(urllib.request, "urlopen", sandboxed_urlopen)
 
 
+def _clear_in_memory_provider_state() -> None:
+    with kardenwort_desk._cooldown_lock:
+        kardenwort_desk._provider_cooldowns.clear()
+    with kardenwort_desk._session_providers_lock:
+        kardenwort_desk._active_session_providers.clear()
+
+
 @pytest.fixture(autouse=True)
 def reset_provider_cooldowns():
-    """
-    Ensures that provider circuit breaker cooldown states do not leak across tests.
-    """
-    try:
-        import kardenwort_desk
-        kardenwort_desk.clear_provider_cooldowns()
-    except (ImportError, AttributeError):
-        pass
+    """Ensure in-memory provider circuit breaker cooldown states do not leak across tests."""
+    _clear_in_memory_provider_state()
     yield
-    try:
-        import kardenwort_desk
-        kardenwort_desk.clear_provider_cooldowns()
-        for h in list(getattr(kardenwort_desk.logger, "handlers", [])):
-            stream = getattr(h, "stream", None)
-            if stream is not None and getattr(stream, "closed", False):
-                kardenwort_desk.logger.removeHandler(h)
-    except (ImportError, AttributeError):
-        pass
-
-
+    _clear_in_memory_provider_state()
+    for handler in list(getattr(kardenwort_desk.logger, "handlers", [])):
+        stream = getattr(handler, "stream", None)
+        if stream is not None and getattr(stream, "closed", False):
+            kardenwort_desk.logger.removeHandler(handler)

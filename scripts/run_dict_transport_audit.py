@@ -142,6 +142,7 @@ import pytest
 import kardenwort_desk as desk
 import kardenwort_db
 import kardenwort_controller
+from kardenwort_isolation import derive_protected_ports
 
 
 def protected_snapshot():
@@ -171,7 +172,19 @@ def source_snapshot():
 _load_config = desk.load_config
 _persist_config_value = desk.persist_config_value
 _get_connection = kardenwort_db.KardenwortDB.get_connection
-PROTECTED_PORTS = {18335, 8081, 8082, 8083}
+
+
+def _load_live_protected_ports(root: Path) -> set[int]:
+    cfg = configparser.ConfigParser(allow_no_value=True, interpolation=None)
+    cfg_path = root / "config.ini"
+    if not cfg_path.is_file():
+        cfg_path = root / "config.ini.template"
+    if cfg_path.is_file():
+        cfg.read(cfg_path, encoding="utf-8-sig")
+    return set(derive_protected_ports(cfg))
+
+
+PROTECTED_PORTS = _load_live_protected_ports(ROOT)
 
 
 def protected_endpoint(url):
@@ -451,7 +464,7 @@ def main(options, selected_source=None):
         evidence.update(prepare_backup(OUT, before, int(options.reserve_mb * 1024 * 1024),
                                       options.reuse_backup, options.backup_manifest))
         original_cfg, _, _, _ = _load_config(ROOT / 'config.ini')
-        PROTECTED_PORTS.add(original_cfg.getint('server', 'port', fallback=18335))
+        PROTECTED_PORTS.update(derive_protected_ports(original_cfg))
         owner = OUT / 'scratch'
         owner.mkdir()
         isolation = Isolation(before, 'run')
