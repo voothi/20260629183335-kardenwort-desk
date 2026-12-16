@@ -15,7 +15,7 @@ def test_e2e_06_smoke_sentence_retext_with_429_provider_failover(
     """UC-06 golden path: Re-text fails over from HTTP 429 primary to fallback without touching words."""
     e2e_world.config.set("pipeline", "text_provider_chain", "google, deepl, argos")
     e2e_world.config.set("pipeline", "text_reprocess_provider", "google")
-    e2e_world.config.set("pipeline", "failover_strategy", "failover")
+    e2e_world.config.set("pipeline", "failover_strategy", "chain")
     e2e_world.twins.translation.set_provider_mode("google", "429")
 
     zid = e2e_world.seed_two_sentence_session("20261215060601")

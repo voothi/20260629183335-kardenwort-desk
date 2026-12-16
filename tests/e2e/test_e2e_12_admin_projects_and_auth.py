@@ -96,14 +96,14 @@ def test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery(
     # Direct API call with missing or wrong token fails closed (401/403).
     status_missing, _ = e2e_world.api_request("GET", "/api/v1/admin/sessions", token="")
     status_wrong, _ = e2e_world.api_request("GET", "/api/v1/admin/sessions", token="wrong-token")
-    assert status_missing in (401, 403), status_missing
-    assert status_wrong in (401, 403), status_wrong
+    assert status_missing == 403, status_missing
+    assert status_wrong == 403, status_wrong
 
     e2e_unauth_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
     # Set invalid token in Admin UI -> protected sessions fetch fails closed with dismissible error toast.
     e2e_unauth_page.get_by_test_id("admin-token-input").fill("invalid-admin-token")
     with e2e_unauth_page.expect_response(
-        lambda r: "/api/v1/admin/" in r.url and r.status in (401, 403)
+        lambda r: "/api/v1/admin/" in r.url and r.status == 403
     ):
         e2e_unauth_page.get_by_test_id("admin-save-token-btn").click()
 

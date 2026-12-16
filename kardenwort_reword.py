@@ -1,6 +1,8 @@
 """Pure Re-word identity resolution; visual positions never become write keys."""
 from dataclasses import dataclass
 
+from kardenwort_translation_validation import is_unfinished_translation
+
 
 class InvalidRewordTarget(ValueError):
     """Malformed or contradictory request, translated at the application boundary."""
@@ -82,7 +84,9 @@ def _validated_occurrence_pair(occurrence_keys, index):
     if not isinstance(pair, (tuple, list)) or len(pair) not in (2, 3):
         raise InvalidRewordTarget('Malformed SQLite occurrence identity')
     sentence_idx, token_order = index_value(pair[0], 1), index_value(pair[1], 0)
-    return (sentence_idx, token_order, _validated_occurrence_lemma(pair)) if len(pair) == 3 else (sentence_idx, token_order)
+    if len(pair) == 3:
+        return (sentence_idx, token_order, _validated_occurrence_lemma(pair))
+    return (sentence_idx, token_order)
 
 
 def occurrence_target_descriptors(session_zid, occurrence_keys, selected_rows):
@@ -125,8 +129,10 @@ def restored_manifest_rows(restored):
     words = restored['words']
     if len(words) != len(rows):
         raise InvalidRewordTarget('Restored word manifest does not match its rows')
-    return [*headers, 'TokenOrder'], [list(row) + [str(index_value(word['token_order']))]
-                                     for row, word in zip(rows, words)]
+    return (
+        [*headers, 'TokenOrder'],
+        [list(row) + [str(index_value(word['token_order']))] for row, word in zip(rows, words)],
+    )
 
 
 def _lemma_column(headers, lemma_field=None):
@@ -359,7 +365,12 @@ def lookup_occurrences(wanted, keys, row_lemmas=None):
     by_pair = {}
     for index, key in enumerate(keys):
         by_pair.setdefault((key[0], key[1]), []).append(index)
-    return tuple(dict.fromkeys(_resolve_lookup_key(item, exact, by_pair, keys, row_lemmas=row_lemmas) for item in wanted))
+    return tuple(
+        dict.fromkeys(
+            _resolve_lookup_key(item, exact, by_pair, keys, row_lemmas=row_lemmas)
+            for item in wanted
+        )
+    )
 
 
 def agree(first, second):
@@ -678,10 +689,3 @@ def resolve_export_selection(rows, headers, targets=None, selected_rows=None, to
     if token_orders is not None:
         return export_token_indices(keys, token_orders)
     return None
-
-
-from kardenwort_translation_validation import (
-    is_stored_rate_limit_failure,
-    is_stored_translation_failure,
-    is_unfinished_translation,
-)

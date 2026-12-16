@@ -121,10 +121,12 @@ def write_view(connection, zid, client, active_card, tokens, expected=None, now=
     revision = row['revision'] if row else 0
     if expected is not None and expected != revision:
         raise ClientViewConflict(_current_view_snapshot(row))
-    connection.execute('INSERT INTO client_view_state(session_zid,client_id,active_card,active_tokens,revision,touched_at) '
+    connection.execute(
+        'INSERT INTO client_view_state(session_zid,client_id,active_card,active_tokens,revision,touched_at) '
         'VALUES(?,?,?,?,1,?) ON CONFLICT(session_zid,client_id) DO UPDATE SET active_card=excluded.active_card,'
         'active_tokens=excluded.active_tokens,revision=client_view_state.revision+1,touched_at=excluded.touched_at',
-        (zid, client, active_card, serialized, stamp))
+        (zid, client, active_card, serialized, stamp),
+    )
     return revision + 1
 
 

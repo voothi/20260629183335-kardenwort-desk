@@ -484,16 +484,38 @@ def test_sentences_mode_config_delivery_and_tab_bar_invariants():
 
 
 @pytest.mark.parametrize(
-    "combine_sw,filter_win,pref_lc,dedup_lem",
+    "combine_sw,filter_win,pref_lc,dedup_lem,expected",
     [
-        (True, True, True, True),
-        (True, False, False, False),
-        (False, True, False, True),
-        (False, False, True, False),
+        (True, True, True, True, [["run", "verb", "running, runs"], ["House", "noun", "houses, house"]]),
+        (True, False, False, False, [["run", "verb", "running, runs"], ["House", "noun", "houses, house"]]),
+        (
+            False,
+            True,
+            False,
+            True,
+            [
+                ["run", "verb", "runs"],
+                ["run", "verb", "running"],
+                ["House", "noun", "houses"],
+                ["house", "noun", "house"],
+            ],
+        ),
+        (
+            False,
+            False,
+            True,
+            False,
+            [
+                ["run", "verb", "runs"],
+                ["run", "verb", "running"],
+                ["House", "noun", "houses"],
+                ["house", "noun", "house"],
+            ],
+        ),
     ],
 )
-def test_deduplicate_rows_bounded_output_invariant(combine_sw, filter_win, pref_lc, dedup_lem):
-    """UC-09: Deduplication output row count is strictly positive and never exceeds input row count."""
+def test_deduplicate_rows_bounded_output_invariant(combine_sw, filter_win, pref_lc, dedup_lem, expected):
+    """UC-09: Deduplication deterministically merges/preserves rows and honors lowercase preference."""
     cp = configparser.ConfigParser()
     cp.read_dict(
         {
@@ -508,11 +530,11 @@ def test_deduplicate_rows_bounded_output_invariant(combine_sw, filter_win, pref_
     raw = [
         ["run", "verb", "runs"],
         ["run", "verb", "running"],
-        ["house", "noun", "houses"],
-        ["House", "noun", "house"],
+        ["House", "noun", "houses"],
+        ["house", "noun", "house"],
     ]
     out = desk.deduplicate_rows(raw, col_word_source=0, col_pos=1, col_inflected=2, config=cp)
-    assert 0 < len(out) <= len(raw)
+    assert out == expected
 
 
 def test_ui_provider_chain_lookup_helpers_and_restore_projection():
@@ -792,16 +814,25 @@ def test_lemma_routing_pure_core_failover_and_batch_parsing():
 
 def test_controller_routes_declarative_resolution_and_methods():
     """Step 7/7 Task 2.2: Declarative route resolution for exact, root-query, prefix, pattern, and unknown paths."""
-    assert ctrl_routes.resolve_route("/api/v1/health", {}) == ctrl_routes.ResolvedRoute("_route_health", "health")
-    assert ctrl_routes.resolve_route("/", {}) == ctrl_routes.ResolvedRoute("_route_static_web", "static")
+    assert ctrl_routes.resolve_route("/api/v1/health", {}) == ctrl_routes.ResolvedRoute(
+        "_route_health", "health", auth_policy="public"
+    )
+    assert ctrl_routes.resolve_route("/", {}) == ctrl_routes.ResolvedRoute(
+        "_route_static_web", "static", auth_policy="public"
+    )
     for key in ("text", "session_zid", "zid", "project_id", "project"):
         assert ctrl_routes.resolve_route("/", {key: ["val"]}) == ctrl_routes.ResolvedRoute(
-            "_route_lookup_or_session_render", "lookup"
+            "_route_lookup_or_session_render", "lookup", auth_policy="browser_or_token"
         )
-    assert ctrl_routes.resolve_route("/js/app.js", {}) == ctrl_routes.ResolvedRoute("_route_static_web", "static")
-    assert ctrl_routes.resolve_route("/assets/logo.svg", {}) == ctrl_routes.ResolvedRoute(
-        "_route_static_assets", "static"
+    assert ctrl_routes.resolve_route("/js/app.js", {}) == ctrl_routes.ResolvedRoute(
+        "_route_static_web", "static", auth_policy="public"
     )
+    assert ctrl_routes.resolve_route("/assets/logo.svg", {}) == ctrl_routes.ResolvedRoute(
+        "_route_static_assets", "static", auth_policy="public"
+    )
+    assert ctrl_routes.auth_policy_for_path("/api/v1/config") == "get_public_post_token"
+    assert ctrl_routes.auth_policy_for_path("/session/save") == "token_required"
+    assert ctrl_routes.auth_policy_for_path("/", {"zid": ["20260101000001"]}) == "browser_or_token"
 
     ws_hit = ctrl_routes.resolve_route("/api/v1/sessions/20260101000001/worker_status", {})
     assert ws_hit is not None and ws_hit.handler_name == "_route_worker_status" and ws_hit.match is not None

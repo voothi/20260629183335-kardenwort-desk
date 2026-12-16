@@ -136,8 +136,14 @@ def process_owner(python, arguments, directory, job_factory, user_text=''):
     drain = None
     primary_failed = False
     try:
-        process = subprocess.Popen([python, *arguments], stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd=directory, **options)
+        process = subprocess.Popen(
+            [python, *arguments],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            cwd=directory,
+            **options,
+        )
         drain = _BoundedStderrDrain(process.stderr)
         if job is not None and not job.assign_process(process):
             raise AudioError('Cannot own synthesis process tree')
@@ -192,8 +198,13 @@ def drain_windows_job(job):
     from ctypes import wintypes
 
     class Accounting(ctypes.Structure):
-        _fields_ = [('times', ctypes.c_int64 * 4), ('faults', wintypes.DWORD),
-                   ('total', wintypes.DWORD), ('active', wintypes.DWORD), ('terminated', wintypes.DWORD)]
+        _fields_ = [
+            ('times', ctypes.c_int64 * 4),
+            ('faults', wintypes.DWORD),
+            ('total', wintypes.DWORD),
+            ('active', wintypes.DWORD),
+            ('terminated', wintypes.DWORD),
+        ]
 
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     terminate = kernel.TerminateJobObject
@@ -349,7 +360,10 @@ def synthesis_arguments(script, text, language, output, stateless):
 def _resolve_synthesis_mode(config, synthesize):
     engine = configured_playback_engine(config)
     if synthesize and engine == 'browser_tts':
-        raise AudioError('Backend audio synthesis is disabled when playback_engine is browser_tts', 'CONFIGURATION_ERROR')
+        raise AudioError(
+            'Backend audio synthesis is disabled when playback_engine is browser_tts',
+            'CONFIGURATION_ERROR',
+        )
     return engine == 'stateless_gtts' if synthesize else False
 
 
@@ -364,13 +378,17 @@ def execute_audio(body, paths, config, connection, job_factory, synthesize=True)
         raise AudioError('Audio capacity is busy', 'ROW_BUSY')
     try:
         with media_directory() as directory:
-            return execute_owned(python, script, text, language, directory, timeout,
-                connection, job_factory, synthesize, stateless)
+            return execute_owned(
+                python, script, text, language, directory, timeout,
+                connection, job_factory, synthesize, stateless,
+            )
     finally:
         _SLOTS.release()
 
 
-def execute_owned(python, script, text, language, directory, timeout, connection, job_factory, synthesize, stateless=False):
+def execute_owned(
+    python, script, text, language, directory, timeout, connection, job_factory, synthesize, stateless=False
+):
     if disconnected(connection):
         raise AudioError('Audio request cancelled', 'INTERRUPTED')
     output = Path(directory) / 'speech.media' if synthesize else None

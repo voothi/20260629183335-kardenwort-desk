@@ -105,7 +105,8 @@ def transport_failure(error):
 
 
 def expected_peer_disconnect(error):
-    return isinstance(error, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError)) and transport_failure(error)
+    disconnect_types = (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError)
+    return isinstance(error, disconnect_types) and transport_failure(error)
 
 
 def _server_address_family(server_address):

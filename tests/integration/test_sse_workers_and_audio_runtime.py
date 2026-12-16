@@ -115,7 +115,7 @@ def _sse_controller(tmp_path: Path) -> Iterator[tuple[str, Any, Any]]:
     db_path = tmp_path / "sse.db"
     config.read_dict(
         {
-            "storage": {"backend": "sqlite", "sqlite_db_path": str(db_path), "fallback_to_tsv": "false"},
+            "storage": {"backend": "sqlite", "sqlite_db_path": str(db_path)},
             "project_structure": {"generated_results_dir": str(results_dir)},
             "server": {"api_key": TOKEN, "update_delivery": "controller"},
             "wordfill": {"enabled": "false"},
@@ -330,7 +330,7 @@ def _make_worker_runtime(owner: Path, *, backend: str) -> tuple[configparser.Con
     cfg = configparser.ConfigParser(interpolation=None)
     cfg.read_dict(
         {
-            "storage": {"backend": backend, "sqlite_db_path": str(db_path), "fallback_to_tsv": "false"},
+            "storage": {"backend": backend, "sqlite_db_path": str(db_path)},
             "settings": {
                 "default_language": "en",
                 "default_target_language": "ru",

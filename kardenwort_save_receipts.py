@@ -15,6 +15,13 @@ class SaveReceiptError(ValueError):
     pass
 
 
+def _validate_receipt_identity(request_id, session):
+    match = re.fullmatch(r'([0-9]{10})-[0-9a-f]{32}', request_id) if isinstance(request_id, str) else None
+    if not match or not isinstance(session, str) or not re.fullmatch(r'[0-9]{14}', session):
+        raise SaveReceiptError('Invalid Save recovery identity')
+    return int(match[1])
+
+
 @dataclass(frozen=True)
 class SaveReceipt:
     request_id: str
@@ -24,9 +31,7 @@ class SaveReceipt:
 
     @classmethod
     def from_snapshot(cls, request_id, session, deltas, fingerprint, language):
-        match = re.fullmatch(r'([0-9]{10})-[0-9a-f]{32}', request_id) if isinstance(request_id, str) else None
-        if not match or not isinstance(session, str) or not re.fullmatch(r'[0-9]{14}', session):
-            raise SaveReceiptError('Invalid Save recovery identity')
+        issued_at = _validate_receipt_identity(request_id, session)
         if not any(delta.get('column') == '_delete' for delta in deltas):
             raise SaveReceiptError('Save recovery requires a deletion change')
         try:
@@ -34,7 +39,7 @@ class SaveReceipt:
                                    separators=(',', ':'), allow_nan=False)
         except (ValueError, TypeError, RecursionError) as exc:
             raise SaveReceiptError('Invalid Save recovery snapshot') from exc
-        return cls(request_id, session, hashlib.sha256(canonical.encode('ascii')).hexdigest(), int(match[1]))
+        return cls(request_id, session, hashlib.sha256(canonical.encode('ascii')).hexdigest(), issued_at)
 
     @property
     def expires_at(self):

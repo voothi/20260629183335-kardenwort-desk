@@ -164,7 +164,6 @@ def _controller_world(
                 "storage": {
                     "backend": "sqlite",
                     "sqlite_db_path": str(db_path),
-                    "fallback_to_tsv": "false",
                 },
                 "project_structure": {"generated_results_dir": str(results_dir)},
                 "environment": {"deepl_settings_file": str(deepl_settings)},
@@ -785,7 +784,7 @@ def test_passive_get_missing_sqlite_db_fails_without_creating_file(tmp_path: Pat
             f"{server_url}/session/render?session_zid=20261214999999",
             headers=BROWSER_NAV_HEADERS,
         )
-        assert st >= 400
+        assert st == 500
         assert not db_path.exists(), "Passive GET must never implicitly create a missing SQLite DB"
 
 
@@ -1189,3 +1188,124 @@ def test_session_status_propagates_storage_faults_as_500_instead_of_404(tmp_path
             )
             assert st_err == 500, (fault, st_err, pay_err)
             assert pay_err["error_code"] == "CONFIGURATION_ERROR"
+
+
+def test_verify_language_spawn_tabs_and_http_save_leitner_box_persistence(tmp_path: Path, monkeypatch):
+    """Step 7.5 Task 5.3: /verify-language, /api/v1/spawn-tabs origin guard, and HTTP /session/save LeitnerBox."""
+    with _controller_world(tmp_path) as (server_url, server, adapter, _):
+        hdrs = {"X-API-Token": server.api_key}
+
+        # 1. Real /verify-language with seeded _DRAFT_SESSIONS mismatch renders mismatch HTML
+        draft_zid = "20261216531111"
+        with controller._DRAFT_SESSIONS_LOCK:
+            controller._DRAFT_SESSIONS[draft_zid] = {
+                "text": "The quick brown fox.",
+                "language": "de",
+                "mismatch_info": {
+                    "session_zid": draft_zid,
+                    "is_mismatch": True,
+                    "detected_language": "en",
+                    "configured_language": "de",
+                    "text_preview": "The quick brown fox.",
+                },
+            }
+        try:
+            st_vl, _, html_vl = _http_raw(
+                f"{server_url}/verify-language?session_zid={draft_zid}",
+                headers=BROWSER_NAV_HEADERS,
+            )
+            assert st_vl == 200
+            assert "submitChoice" in html_vl and draft_zid in html_vl and "en" in html_vl
+        finally:
+            with controller._DRAFT_SESSIONS_LOCK:
+                controller._DRAFT_SESSIONS.pop(draft_zid, None)
+
+        # 2. /api/v1/spawn-tabs sanitizes same-origin URLs and rejects off-origin URLs
+        opened_urls: list[str] = []
+        monkeypatch.setattr(controller.webbrowser, "open_new_tab", lambda u: opened_urls.append(u) or True)
+
+        st_ok, _, pay_ok = _http_json(
+            f"{server_url}/api/v1/spawn-tabs",
+            method="POST",
+            headers=hdrs,
+            body={"children": [{"zid": SESSION_ZID, "seq_num": "2"}]},
+        )
+        assert st_ok == 200 and pay_ok["data"]["spawned"] == 1
+        assert len(opened_urls) == 1 and SESSION_ZID in opened_urls[0]
+
+        st_bad, _, pay_bad = _http_json(
+            f"{server_url}/api/v1/spawn-tabs",
+            method="POST",
+            headers=hdrs,
+            body={"urls": ["https://evil.example/phish"]},
+        )
+        assert st_bad == 400 and pay_bad["error_code"] == "INVALID_PAYLOAD"
+
+        # 3. HTTP POST /session/save updating LeitnerBox persists cast integer into SQLite
+        adapter.save_session(
+            session_zid=SESSION_ZID,
+            slug="leitner-http",
+            source_language="de",
+            target_language="ru",
+            text_mode="single",
+            source_raw_text="Das Haus.",
+            sentences=[{"sentence_index": 1, "sentence_source": "Das Haus.", "sentence_destination": "Дом."}],
+            words=[
+                {
+                    "sentence_index": 1,
+                    "token_order": 0,
+                    "quotation": "Haus",
+                    "lemma": "Haus",
+                    "word_destination": "дом",
+                    "selected": 0,
+                }
+            ],
+        )
+        st_lb, _, pay_lb = _http_json(
+            f"{server_url}/session/save",
+            method="POST",
+            headers=hdrs,
+            body={
+                "session_zid": SESSION_ZID,
+                "deltas": [
+                    {
+                        "row_id": 0,
+                        "sentence_idx": 1,
+                        "token_order": 0,
+                        "column": "LeitnerBox",
+                        "value": "4",
+                    }
+                ],
+                "language": "de",
+            },
+        )
+        assert st_lb == 500 and pay_lb["error_code"] == "DESK_FAILED"
+        assert "not inline-editable" in pay_lb["message"]
+
+        st_wd, _, pay_wd = _http_json(
+            f"{server_url}/session/save",
+            method="POST",
+            headers=hdrs,
+            body={
+                "session_zid": SESSION_ZID,
+                "deltas": [
+                    {
+                        "row_id": 0,
+                        "sentence_idx": 1,
+                        "token_order": 0,
+                        "column": "WordDestination",
+                        "value": "домик",
+                    }
+                ],
+                "language": "de",
+            },
+        )
+        assert st_wd == 200, pay_wd
+        assert adapter.update_word(SESSION_ZID, 1, 0, "LeitnerBox", "4") is True
+        with adapter.db.get_connection(read_only=True) as conn:
+            row = conn.execute(
+                "SELECT word_destination, leitner_box FROM words "
+                "WHERE session_zid = ? AND sentence_index = 1 AND token_order = 0;",
+                (SESSION_ZID,),
+            ).fetchone()
+            assert row is not None and row["word_destination"] == "домик" and row["leitner_box"] == 4

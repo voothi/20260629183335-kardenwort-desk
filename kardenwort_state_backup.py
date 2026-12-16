@@ -50,7 +50,8 @@ def _table_query(connection, table_name):
         connection.execute(f'SELECT _rowid_ FROM "{escaped}" LIMIT 0')
         return f'SELECT * FROM "{escaped}" ORDER BY _rowid_ ASC'
     except sqlite3.OperationalError:
-        columns = [row[1].replace('"', '""') for row in connection.execute(f'PRAGMA table_info("{escaped}")').fetchall()]
+        col_rows = connection.execute(f'PRAGMA table_info("{escaped}")').fetchall()
+        columns = [row[1].replace('"', '""') for row in col_rows]
         order = ', '.join(f'"{col}" ASC' for col in columns)
         return f'SELECT * FROM "{escaped}"' + (f' ORDER BY {order}' if order else '')
 
@@ -152,7 +153,13 @@ def _remove_staging_artifacts(staging):
 def _hardlink_unsupported(error):
     if getattr(error, 'winerror', None) in (1, 17, 50):
         return True
-    unsupported = {errno.EXDEV, errno.EPERM, errno.EACCES, getattr(errno, 'ENOTSUP', -1), getattr(errno, 'EOPNOTSUPP', -1)}
+    unsupported = {
+        errno.EXDEV,
+        errno.EPERM,
+        errno.EACCES,
+        getattr(errno, 'ENOTSUP', -1),
+        getattr(errno, 'EOPNOTSUPP', -1),
+    }
     return error.errno in unsupported
 
 

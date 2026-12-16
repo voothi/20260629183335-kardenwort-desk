@@ -88,7 +88,6 @@ def _make_sqlite_env(
             "storage": {
                 "backend": "sqlite",
                 "sqlite_db_path": str(db_path),
-                "fallback_to_tsv": "false",
                 "cache_ttl_seconds": "86400",
             },
             "settings": {
@@ -602,7 +601,7 @@ def test_custom_role_columns_canonicalize_in_cross_pollinate_and_batch_update(tm
 # 6. kardenwort_state_backup Atomic Non-Hardlink Fallback & TOCTOU Protection
 # =============================================================================
 
-def test_state_backup_verified_snapshot_corrupt_guard_and_exdev_fallback(tmp_path: Path, monkeypatch):
+def test_state_backup_verified_snapshot_and_corrupt_guard(tmp_path: Path):
     # Case 1: Clean pre-DDL snapshot via normal path
     db_clean = _make_pre_ddl_db(tmp_path, "clean_normal")
     target_clean = state_backup.backup_preference_migration(db_clean, state_backup.MIGRATION)
@@ -619,6 +618,8 @@ def test_state_backup_verified_snapshot_corrupt_guard_and_exdev_fallback(tmp_pat
         state_backup.backup_preference_migration(db_corrupt, state_backup.MIGRATION)
     assert corrupt_target.read_bytes() == b"corrupt-owned-snapshot"
 
+
+def test_state_backup_exdev_fallback_and_corrupt_toctou_race(tmp_path: Path, monkeypatch):
     # Case 3: EXDEV fallback clean promotion with zero temp/lock residue
     def _raise_exdev(src, dst):
         raise OSError(errno.EXDEV, "cross-device link", str(src), None, str(dst))
@@ -636,8 +637,8 @@ def test_state_backup_verified_snapshot_corrupt_guard_and_exdev_fallback(tmp_pat
     lock_bad = target_bad.with_name(target_bad.name + ".lock")
     raced_bytes = b"raced-corrupt-target"
     orig_open = state_backup.os.open
-    orig_rename = state_backup.os.rename
-    orig_replace = state_backup.os.replace
+    rename_attr = "rename" if os.name == "nt" else "replace"
+    orig_promote = getattr(state_backup.os, rename_attr)
     lock_flags: list[int] = []
 
     def _spy_open(path, flags, *args, **kwargs):
@@ -645,19 +646,13 @@ def test_state_backup_verified_snapshot_corrupt_guard_and_exdev_fallback(tmp_pat
             lock_flags.append(flags)
         return orig_open(path, flags, *args, **kwargs)
 
-    def _raced_corrupt_rename(src, dst):
+    def _raced_corrupt_promote(src, dst):
         if str(dst) == str(target_bad) and not target_bad.exists():
             target_bad.write_bytes(raced_bytes)
-        return orig_rename(src, dst)
-
-    def _raced_corrupt_replace(src, dst):
-        if str(dst) == str(target_bad) and not target_bad.exists():
-            target_bad.write_bytes(raced_bytes)
-        return orig_replace(src, dst)
+        return orig_promote(src, dst)
 
     monkeypatch.setattr(state_backup.os, "open", _spy_open)
-    monkeypatch.setattr(state_backup.os, "rename", _raced_corrupt_rename)
-    monkeypatch.setattr(state_backup.os, "replace", _raced_corrupt_replace)
+    monkeypatch.setattr(state_backup.os, rename_attr, _raced_corrupt_promote)
     with pytest.raises(sqlite3.DatabaseError):
         state_backup.backup_preference_migration(db_race_bad, state_backup.MIGRATION)
     assert target_bad.read_bytes() == raced_bytes
@@ -665,19 +660,25 @@ def test_state_backup_verified_snapshot_corrupt_guard_and_exdev_fallback(tmp_pat
     assert not lock_bad.exists()
     assert not list(tmp_path.glob("race_corrupt.db.before-preferences.sqlite.*.tmp"))
 
-    # Case 5: EXDEV TOCTOU race where valid identical snapshot appears before rename
+
+def test_state_backup_exdev_valid_toctou_race_reuses_snapshot(tmp_path: Path, monkeypatch):
+    # Case 5: EXDEV TOCTOU race where valid identical snapshot appears before rename/replace
+    def _raise_exdev(src, dst):
+        raise OSError(errno.EXDEV, "cross-device link", str(src), None, str(dst))
+
     db_race_ok = _make_pre_ddl_db(tmp_path, "race_valid")
     target_ok = db_race_ok.db_path.with_name(db_race_ok.db_path.name + ".before-preferences.sqlite")
+    rename_attr = "rename" if os.name == "nt" else "replace"
+    orig_promote = getattr(state_backup.os, rename_attr)
 
-    def _raced_valid_rename(src, dst):
+    def _raced_valid_promote(src, dst):
         if str(dst) == str(target_ok) and not target_ok.exists():
             with sqlite3.connect(db_race_ok.db_path) as s_conn, sqlite3.connect(target_ok) as d_conn:
                 s_conn.backup(d_conn)
-        return orig_rename(src, dst)
+        return orig_promote(src, dst)
 
-    monkeypatch.setattr(state_backup.os, "open", orig_open)
-    monkeypatch.setattr(state_backup.os, "rename", _raced_valid_rename)
-    monkeypatch.setattr(state_backup.os, "replace", orig_replace)
+    monkeypatch.setattr(state_backup.os, "link", _raise_exdev)
+    monkeypatch.setattr(state_backup.os, rename_attr, _raced_valid_promote)
     out_ok = state_backup.backup_preference_migration(db_race_ok, state_backup.MIGRATION)
     assert out_ok == target_ok and target_ok.is_file()
     assert not target_ok.with_name(target_ok.name + ".lock").exists()

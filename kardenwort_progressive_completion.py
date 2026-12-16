@@ -1,6 +1,11 @@
 """Pure completion projections and wordfill field selection."""
 from dataclasses import dataclass
 
+from kardenwort_translation_validation import (
+    is_stored_translation_failure as _default_failure,
+    is_unfinished_translation as _is_unfinished_cell,
+)
+
 
 WORD_FIELDS = (
     ('word_translation', 'word_destination', ('WordDestination',)),
@@ -52,12 +57,6 @@ def current_value(row, index):
     if index < 0 or index >= len(row):
         return ''
     return row[index].strip()
-
-
-from kardenwort_translation_validation import (
-    is_stored_translation_failure as _default_failure,
-    is_unfinished_translation as _is_unfinished_cell,
-)
 
 
 def incoming_value(match, names, is_failure=_default_failure):
@@ -127,7 +126,9 @@ def _store_wordfill_prov(occurrence_provs, item, shared_pairs):
         occurrence_provs[pair] = wf_prov
 
 
-def _apply_sqlite_wordfill_provenances(updates, existing_provenances, occurrence_keys, sess_row_provs, occurrence_provs):
+def _apply_sqlite_wordfill_provenances(
+    updates, existing_provenances, occurrence_keys, sess_row_provs, occurrence_provs
+):
     for key, value in (existing_provenances or {}).items():
         if value:
             occurrence_provs[key] = value
@@ -341,7 +342,10 @@ def sentence_summary_rows(db_sentences):
 
 def committed_entries_summary(raw, committed_indices, fallback_prov):
     entries = [item for item in sentence_entries(raw) if item[1] in committed_indices]
-    sentences = [{'sentence_index': idx, 'sentence_source': '', 'sentence_destination': val.strip()} for _, idx, val in entries]
+    sentences = [
+        {'sentence_index': idx, 'sentence_source': '', 'sentence_destination': val.strip()}
+        for _, idx, val in entries
+    ]
     committed_map = {idx - 1: val.strip() for _, idx, val in entries}
     return sentences, committed_map, (fallback_prov if committed_map else None)
 
@@ -539,7 +543,9 @@ def build_candidate_rows(data_rows, patches, col_word_dest):
     return candidate
 
 
-def apply_committed_chunk_patches(data_rows, patches, col_word_dest, col_token_order, chunk_prov, sess_row_provs, occurrence_provs=None):
+def apply_committed_chunk_patches(
+    data_rows, patches, col_word_dest, col_token_order, chunk_prov, sess_row_provs, occurrence_provs=None
+):
     allow_alias = _row_token_aliases_safe(data_rows, col_token_order)
     for row_idx, trans_val, key in patches:
         row = data_rows[row_idx]

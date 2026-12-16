@@ -1,9 +1,11 @@
 """Canonical pure unit suite for tokenization, Core parity, compound anchors, and bijectivity (UC-03)."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import random
 import re
+import subprocess
 import sys
 
 import pytest
@@ -498,3 +500,113 @@ def test_seeded_property_tokenizer_and_coordinate_bijectivity():
         passage = "\n".join(sentences)
         _assert_token_bijectivity(passage)
         _assert_coordinate_bijectivity(sentences)
+
+
+# ---------------------------------------------------------------------------
+# 6. Step-7 JS Slice Behavioral Unit Tests via Node (Step 7.5 Task 5.3)
+# ---------------------------------------------------------------------------
+
+
+def test_step7_js_slices_behavioral_unit_contracts_via_node():
+    """Exercise LemmaTable, TranslationView, translation-validation, and audio JS slices directly in Node."""
+    repo_root = Path(__file__).resolve().parents[2]
+    node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const root = process.argv[1];
+
+const sandbox = {
+  console,
+  window: {},
+  addEventListener: () => {},
+  escapeHtml: s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+  AppState: { bootstrap: { ui_config: { audio_rmb_play: true, audio_rmb_source: 'lemma' } } },
+  document: {
+    addEventListener: () => {},
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  },
+  CSS: { escape: s => String(s) },
+};
+sandbox.window = sandbox;
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+
+for (const rel of [
+  'web/js/translation-validation.js',
+  'web/js/components/LemmaTable.js',
+  'web/js/components/TranslationView.js',
+  'web/js/features/audio.js',
+]) {
+  vm.runInContext(fs.readFileSync(root + '/' + rel, 'utf8'), sandbox, { filename: rel });
+}
+
+const tv = sandbox.TranslationValidation;
+const lf = sandbox.LemmaFormatters;
+const tps = sandbox.TranslationProviderSync;
+const ar = sandbox.DeskAudioResolver;
+
+// 1. Ellipsis translations are NOT unfinished; bare legacy Translating... IS unfinished
+const res = {
+  ellipsisWait: tv.isUnfinishedTranslationText({}, 'Wait...'),
+  ellipsisUsw: tv.isUnfinishedTranslationText({}, 'usw...'),
+  legacyTranslating: tv.isUnfinishedTranslationText({}, 'Translating...'),
+  skeletonMarkup: tv.isUnfinishedTranslationText('<span class="skeleton-loader">Loading</span>'),
+  storedErr: tv.isUnfinishedTranslationText('[Translation Error: timeout]'),
+  // 2. Unified RMB audio config resolver + DeskAudioResolver parity
+  rmbCfgTrue: tv.resolveAudioRmbConfig(
+    { AppState: { bootstrap: { ui_config: { audio_rmb_play: true, audio_rmb_source: 'lemma' } } } },
+    false,
+    'inflection'
+  ),
+  rmbCfgDefault: tv.resolveAudioRmbConfig({ AppState: { bootstrap: { ui_config: {} } } }, false, 'inflection'),
+  audioResolverEnabled: ar.isRmbPlayEnabled(false),
+  audioResolverSource: ar.effectiveRmbSource('inflection'),
+  // 3. LemmaFormatters tooltips and Owner Decision 4A (zero cached:sqlite tooltip)
+  provGoogle: lf.formatProvenanceTooltip('live:google'),
+  provCachedSqlite: lf.formatProvenanceTooltip('cached:sqlite'),
+  cellTooltipNone: lf.formatTranslationCellTooltip('дом', null),
+  genderBadgeM: lf.formatGenderBadge('m'),
+  genderBadgeF: lf.formatGenderBadge('f'),
+  lemmaTooltipDe: lf.formatLemmaTooltip('Haus', 'n', 'de', 'n.'),
+  // 4. TranslationView rewriteSkeletonMarkup handles both <span> and SSR <div> loaders
+  rewriteSpan: tps.rewriteSkeletonMarkup(
+    '<span class="skeleton-loader" data-skeleton-placeholder="true">Google translating...</span>',
+    'Argos translating...',
+    'argos'
+  ),
+  rewriteDiv: tps.rewriteSkeletonMarkup(
+    '<div class="skeleton-loader" data-skeleton-placeholder="true">Google translating...</div>',
+    'Argos translating...',
+    'argos'
+  ),
+};
+process.stdout.write(JSON.stringify(res));
+"""
+    proc = subprocess.run(
+        ["node", "-e", node_script, str(repo_root)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["ellipsisWait"] is False
+    assert data["ellipsisUsw"] is False
+    assert data["legacyTranslating"] is True
+    assert data["skeletonMarkup"] is True
+    assert data["storedErr"] is True
+    assert data["rmbCfgTrue"] == {"enabled": True, "source": "lemma"}
+    assert data["rmbCfgDefault"] == {"enabled": False, "source": "inflection"}
+    assert data["audioResolverEnabled"] is True
+    assert data["audioResolverSource"] == "lemma"
+    assert "Google" in data["provGoogle"]
+    assert data["provCachedSqlite"] != "Loaded from session cache (SQLite)"
+    assert data["cellTooltipNone"] == "дом"
+    assert data["genderBadgeM"] == '<span class="kw-gender kw-gender-m">m</span>'
+    assert data["genderBadgeF"] == '<span class="kw-gender kw-gender-f">f</span>'
+    assert "das Haus" in data["lemmaTooltipDe"]
+    assert "Argos translating..." in data["rewriteSpan"] and "<span" in data["rewriteSpan"]
+    assert "Argos translating..." in data["rewriteDiv"] and "<div" in data["rewriteDiv"]

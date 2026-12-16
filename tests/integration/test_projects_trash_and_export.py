@@ -79,7 +79,6 @@ def _make_project_env(
             "storage": {
                 "backend": "sqlite",
                 "sqlite_db_path": str(db_file),
-                "fallback_to_tsv": "false",
                 "cache_ttl_seconds": "86400",
             },
             "settings": {
@@ -809,3 +808,205 @@ def test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity(t
 
     assert sq_genders == ["m", "f", ""]
     assert tsv_genders == ["m", "f", ""]
+
+
+# =============================================================================
+# 5. Merged Overview N-Card Export, AnkiConnectTwin & Admin Maintenance Routes
+# =============================================================================
+
+
+def test_merged_overview_n_card_export_and_ankiconnect_twin_contract(tmp_path: Path):
+    """Step 7.5 Task 5.3: Item 1A Overview exports N distinct sentence cards and AnkiConnectTwin JSON-RPC works."""
+    import urllib.request
+    from tests.fixtures.sidecar_twins import ankiconnect_twin
+
+    env = _make_project_env(tmp_path)
+    adapter: SqliteStorageAdapter = env["adapter"]
+    cfg = env["config"]
+    paths = env["resolved_paths"]
+    fav_dir: Path = env["favorites_dir"]
+
+    zid = "20261216530001"
+    sentences = [
+        {"sentence_index": i, "sentence_source": f"Satz {i} Haus.", "sentence_destination": f"Дом {i}."}
+        for i in (1, 2, 3)
+    ]
+    words = [
+        {
+            "sentence_index": i,
+            "token_order": 0,
+            "quotation": "Haus",
+            "lemma": "Haus",
+            "inflected_form": "Haus",
+            "word_destination": f"дом-{i}",
+            "selected": 0,
+        }
+        for i in (1, 2, 3)
+    ]
+    adapter.save_session(
+        session_zid=zid,
+        slug="overview-n-card",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="\n".join(s["sentence_source"] for s in sentences),
+        sentences=sentences,
+        words=words,
+    )
+    for s_idx in (1, 2, 3):
+        assert adapter.update_word_selection(zid, s_idx, 0, True, overview=True) is True
+
+    res = desk.core_export(zid, None, cfg, paths, language="de", overview=True)
+    assert res["delivery_state"] == "favorites_saved"
+    assert res["exported_count"] == 3
+    exported_files = sorted(fav_dir.glob("*.tsv"))
+    assert len(exported_files) == 1
+    lines = exported_files[0].read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 4  # 1 header + 3 distinct sentence-context occurrence cards
+    hdr = lines[0].split("\t")
+    sent_col = hdr.index("SentenceSource")
+    assert [line.split("\t")[sent_col] for line in lines[1:]] == [
+        "Satz 1 Haus.",
+        "Satz 2 Haus.",
+        "Satz 3 Haus.",
+    ]
+
+    # Exercise AnkiConnectTwin JSON-RPC wire contract over real loopback HTTP
+    def _anki_rpc(url: str, action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"action": action, "version": 6, "params": params or {}}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    with ankiconnect_twin() as anki:
+        assert _anki_rpc(anki.url, "version") == {"result": 6, "error": None}
+        assert _anki_rpc(anki.url, "createDeck", {"deck": "German::Overview"})["error"] is None
+        assert "German::Overview" in _anki_rpc(anki.url, "deckNames")["result"]
+        note_ids = _anki_rpc(
+            anki.url,
+            "addNotes",
+            {
+                "notes": [
+                    {
+                        "deckName": "German::Overview",
+                        "modelName": "Basic 20240218092126",
+                        "fields": {"Front": f"Haus {i}", "Back": f"дом-{i}"},
+                    }
+                    for i in (1, 2, 3)
+                ]
+            },
+        )["result"]
+        assert len(note_ids) == 3
+        found = _anki_rpc(anki.url, "findNotes", {"query": "дом-2"})["result"]
+        assert len(found) == 1
+        anki.fail_action("addNote", "duplicate note")
+        assert _anki_rpc(anki.url, "addNote", {"note": {}})["error"] == "duplicate note"
+
+
+def test_admin_http_import_tsv_backup_snapshot_dump_sql_and_vacuum(tmp_path: Path):
+    """Step 7.5 Task 5.3: Admin HTTP /import-tsv, /backup/snapshot, /backup/dump.sql, and /db/vacuum."""
+    from http.server import ThreadingHTTPServer
+    import threading
+    import time
+    import urllib.request
+    from kardenwort_controller import ControllerRequestHandler, ProcessSupervisor, SessionArbiter
+    from kardenwort_state_runtime import refresh_preferences
+
+    env = _make_project_env(tmp_path)
+    cfg = env["config"]
+    paths = env["resolved_paths"]
+    token = "admin-maint-test-token"
+    cfg.read_dict({"server": {"enabled": "true", "host": "127.0.0.1", "port": "0", "api_key": token}})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ControllerRequestHandler)
+    port = int(server.server_address[1])
+    cfg.set("server", "port", str(port))
+    cfg.set("server", "controller_port", str(port))
+    server.config = cfg
+    server.resolved_paths = paths
+    server.goldendict = {"server_enabled": True, "server_port": port, "server_api_key": token}
+    server.api_key = token
+    server.seq_counter = 0
+    server.seq_lock = threading.Lock()
+    server.start_time = time.time()
+    server.arbiter = SessionArbiter(cfg, paths, wordfill_cfg={"enabled": False})
+    server.arbiter.goldendict = server.goldendict
+    server.supervisor = ProcessSupervisor(cfg, paths, enabled=False)
+    server.wordfill = desk.resolve_wordfill_config(cfg, paths)
+    refresh_preferences(cfg, paths)
+    server.ui_cfg = desk.resolve_ui_config(cfg)
+
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{port}"
+    hdrs = {"X-API-Token": token, "Content-Type": "application/json"}
+    try:
+        # 1. Import TSV into SQLite via Admin HTTP
+        tsv_body = (
+            "TokenOrder\tSentenceSourceIndex\tSentenceSource\tSentenceDestination\t"
+            "Quotation\tWordSource\tWordDestination\tDeskSelected\n"
+            "0\t1\tDie Katze schlaeft.\tКошка спит.\tKatze\tKatze\tкошка\t1\n"
+        )
+        req_imp = urllib.request.Request(
+            f"{base_url}/api/v1/admin/sessions/import-tsv",
+            data=json.dumps(
+                {
+                    "session_zid": "20261216530099",
+                    "language": "de",
+                    "slug": "imported-katze",
+                    "tsv_content": tsv_body,
+                }
+            ).encode("utf-8"),
+            headers=hdrs,
+            method="POST",
+        )
+        with urllib.request.urlopen(req_imp, timeout=10) as resp:
+            assert resp.status == 200
+            imp_payload = json.loads(resp.read().decode("utf-8"))
+            assert imp_payload["status"] == "success"
+        assert env["db"].get_session("20261216530099") is not None
+
+        # 2. Backup snapshot creates a real non-empty snapshot file
+        req_snap = urllib.request.Request(
+            f"{base_url}/api/v1/admin/backup/snapshot",
+            data=b"{}",
+            headers=hdrs,
+            method="POST",
+        )
+        with urllib.request.urlopen(req_snap, timeout=10) as resp:
+            assert resp.status == 200
+            snap_data = json.loads(resp.read().decode("utf-8"))["data"]
+            assert snap_data["ok"] is True and snap_data["bytes"] > 0
+            assert Path(snap_data["path"]).is_file()
+
+        # 3. Backup SQL dump streams valid SQLite schema/data dump
+        req_dump = urllib.request.Request(
+            f"{base_url}/api/v1/admin/backup/dump.sql",
+            headers={"X-API-Token": token},
+            method="GET",
+        )
+        with urllib.request.urlopen(req_dump, timeout=10) as resp:
+            assert resp.status == 200
+            dump_sql = resp.read().decode("utf-8")
+            assert "CREATE TABLE" in dump_sql and "20261216530099" in dump_sql
+
+        # 4. DB VACUUM completes cleanly
+        req_vac = urllib.request.Request(
+            f"{base_url}/api/v1/admin/db/vacuum",
+            data=b"{}",
+            headers=hdrs,
+            method="POST",
+        )
+        with urllib.request.urlopen(req_vac, timeout=10) as resp:
+            assert resp.status == 200
+            vac_data = json.loads(resp.read().decode("utf-8"))["data"]
+            assert vac_data["ok"] is True and vac_data["completed"] is True
+    finally:
+        server.shutdown()
+        thread.join(timeout=5.0)
+        server.supervisor.job.close()
+        server.server_close()

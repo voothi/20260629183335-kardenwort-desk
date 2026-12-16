@@ -1,4 +1,7 @@
 """Pure translation identity validation; metadata never supplies sentence values."""
+from kardenwort_translation_validation import (
+    is_stored_translation_failure as _is_stored_translation_failure,
+)
 
 
 def sentence_index(key):
@@ -39,11 +42,6 @@ def normalize_sentence_result(raw, single_unit=False):
     if not set(padded).issubset(main):
         raise ValueError('Padded sentence identities do not match main entries')
     return main, padded
-
-
-from kardenwort_translation_validation import (
-    is_stored_translation_failure as _is_stored_translation_failure,
-)
 
 
 def failed_sentence_text(value):

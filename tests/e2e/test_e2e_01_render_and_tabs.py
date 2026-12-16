@@ -92,7 +92,7 @@ def test_e2e_01_broken_sqlite_fails_explicitly(e2e_world: E2EWorld) -> None:
     e2e_world.paths["sqlite_db_path"] = missing_db
 
     status, payload = e2e_world.api_request("GET", f"/session/render?zid={zid}")
-    assert status in (500, 503), (status, payload)
+    assert status == 500, (status, payload)
     err_code = payload.get("error_code") or (payload.get("data") or {}).get("error_code")
     assert err_code == "CONFIGURATION_ERROR", payload
 

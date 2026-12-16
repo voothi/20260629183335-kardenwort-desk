@@ -140,8 +140,14 @@ def project_sqlite_work(bundle):
     if not bundle or any(record['sentence_index'] == 0 for record in bundle['sentences']):
         return unavailable_work()
     words = bundle['words']
-    restored = dict(headers=['TokenOrder', 'SentenceSourceIndex', 'WordSource', 'WordDestination'],
-        data_rows=[[word['token_order'], word['sentence_index'], word.get('lemma'), word.get('word_destination')] for word in words],
+    restored = dict(
+        headers=['TokenOrder', 'SentenceSourceIndex', 'WordSource', 'WordDestination'],
+        data_rows=[
+            [word['token_order'], word['sentence_index'], word.get('lemma'), word.get('word_destination')]
+            for word in words
+        ],
         row_provenances={index: word.get('word_provenance', '') for index, word in enumerate(words)},
-        sentences=bundle['sentences'], session=bundle['session'])
+        sentences=bundle['sentences'],
+        session=bundle['session'],
+    )
     return project_work(restored, {})

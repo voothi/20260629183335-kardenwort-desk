@@ -6537,7 +6537,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             allow_opaque_cors=False,
         )
 
-    def _state_request(self, path, method):
+    def _state_request(self, method: str, path: str, qs: Any = None, match: Any = None):
+        _ = qs, match
         body = self._read_json_body() if method == 'POST' else {}
         if method != 'GET':
             self._authenticate_token(body, require_configured=True)
@@ -6953,8 +6954,6 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 f"Method {method} not allowed for {path}",
                 details={"_allow": ", ".join(allowed_methods)},
             )
-        if path in STATE_ROUTES:
-            return self._state_request(path, method)
         resolved = resolve_route(path, qs)
         if resolved is None:
             raise StructuredError(ErrorCode.NOT_FOUND, f"Unknown API endpoint: {path}")

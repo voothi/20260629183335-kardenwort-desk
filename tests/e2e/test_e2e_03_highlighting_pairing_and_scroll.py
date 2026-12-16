@@ -55,11 +55,12 @@ def test_e2e_03_smoke_click_same_lemma_rmb_flip_filter_and_zero_reflow(
         assert abs(after["height"] - before["height"]) < 0.5
     assert e2e_page.evaluate("() => window.scrollY") == scroll_before
 
-    # Same-lemma toggle highlights sibling occurrence of Haus.
+    # Same-lemma toggle highlights sibling occurrence of Haus with muted peer class only.
     e2e_page.get_by_test_id("kw-btn-same-lemma").click()
     haus_tokens.first.hover()
     sibling_cls = haus_tokens.nth(1).get_attribute("class") or ""
-    assert "lemma-peer-highlight" in sibling_cls or "highlight-orange-active" in sibling_cls
+    assert "lemma-peer-highlight" in sibling_cls
+    assert "highlight-orange-active" not in sibling_cls
 
     # RMB flips source word inline to translation and second RMB restores original.
     haus_tokens.first.click(button="right")

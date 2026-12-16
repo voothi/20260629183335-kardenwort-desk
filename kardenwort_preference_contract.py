@@ -81,7 +81,6 @@ def configured_preferences(config, keys=None):
     return result
 
 
-
 def _explicit_key(raw):
     if not isinstance(raw, str):
         raise ValueError('Preference section and key must be strings')

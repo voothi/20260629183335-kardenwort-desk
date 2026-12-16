@@ -1,11 +1,14 @@
 """Canonical pure unit suite for grammar metadata, POS ordering, validation, and b64util (UC-01, UC-04, UC-06)."""
 from __future__ import annotations
 
+import io
 import json
+import wave
 
 import pytest
 
 import b64util
+import kardenwort_audio as audio_contract
 import kardenwort_desk as desk
 import kardenwort_grammar as grammar
 import kardenwort_translation_validation as tv
@@ -329,3 +332,85 @@ def test_b64util_none_handling():
     """UC-01: Base64 IPC helper normalizes None inputs to empty strings."""
     assert b64util.encode(None) == ""
     assert b64util.decode(None) == ""
+
+
+# ---------------------------------------------------------------------------
+# 5. Pure audio request and bounded media contracts (UC-10, Step 7.5 Task 5.3)
+# ---------------------------------------------------------------------------
+
+
+def _make_pcm_wav(frames: int = 80) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as media:
+        media.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        media.writeframes(b"\x00\x00" * frames)
+    return buf.getvalue()
+
+
+def _make_valid_mp3_frame() -> bytes:
+    # MPEG1 Layer III, 128 kbps (bitrate index 9), 44100 Hz (rate index 0), no padding -> 417 bytes
+    header = (0x7FF << 21) | (3 << 19) | (1 << 17) | (1 << 16) | (9 << 12) | (0 << 10)
+    size = audio_contract.mp3_frame_size(header)
+    assert size == 417
+    return header.to_bytes(4, "big") + (b"\x00" * (size - 4))
+
+
+def test_audio_playback_engine_and_request_contracts():
+    """UC-10: playback_engine, audio_request, and checked_text validate inputs fail-fast."""
+    assert audio_contract.playback_engine(None) == "anki_tts_cli"
+    assert audio_contract.playback_engine("   ") == "anki_tts_cli"
+    assert audio_contract.playback_engine("BROWSER_TTS") == "browser_tts"
+    assert audio_contract.playback_engine("stateless_gtts") == "stateless_gtts"
+    with pytest.raises(audio_contract.AudioError) as bad_eng:
+        audio_contract.playback_engine("invalid_engine")
+    assert bad_eng.value.code == "CONFIGURATION_ERROR"
+
+    assert audio_contract.audio_request({"text": "  Haus  ", "language": "de-DE"}) == ("Haus", "de-DE")
+    assert audio_contract.audio_request({"text": "Tree", "lang": "en"}) == ("Tree", "en")
+    with pytest.raises(audio_contract.AudioError) as non_dict:
+        audio_contract.audio_request(["not-a-dict"])
+    assert non_dict.value.code == "INVALID_PAYLOAD"
+    with pytest.raises(audio_contract.AudioError) as empty_txt:
+        audio_contract.audio_request({"text": "   ", "language": "de"})
+    assert empty_txt.value.code == "MISSING_FIELD"
+    with pytest.raises(audio_contract.AudioError) as nul_txt:
+        audio_contract.audio_request({"text": "Ha\x00us", "language": "de"})
+    assert nul_txt.value.code == "INVALID_PAYLOAD"
+    with pytest.raises(audio_contract.AudioError) as long_txt:
+        audio_contract.checked_text("a" * (audio_contract.MAX_TEXT + 1))
+    assert long_txt.value.code == "INVALID_PAYLOAD"
+    with pytest.raises(audio_contract.AudioError) as bad_lang:
+        audio_contract.audio_request({"text": "Haus", "language": "bad lang!"})
+    assert bad_lang.value.code == "INVALID_PAYLOAD"
+
+
+def test_audio_wav_mp3_and_bounded_media_type_contracts():
+    """UC-10: wav_type, mp3_type (with ID3v2/ID3v1 TAG), and media_type reject corrupt/oversize payloads."""
+    wav_bytes = _make_pcm_wav()
+    assert audio_contract.wav_type(wav_bytes) == "audio/wav"
+    assert audio_contract.media_type(wav_bytes) == "audio/wav"
+    with pytest.raises(audio_contract.AudioError):
+        audio_contract.wav_type(b"RIFFtruncated")
+    with pytest.raises(audio_contract.AudioError):
+        audio_contract.wav_type(_make_pcm_wav(frames=0))
+
+    frame = _make_valid_mp3_frame()
+    assert audio_contract.mp3_type(frame) == "audio/mpeg"
+    assert audio_contract.media_type(frame) == "audio/mpeg"
+
+    # ID3v2 header (size = 4 synchsafe bytes -> 12 bytes payload) + frame + 128-byte ID3v1 TAG
+    id3_header = b"ID3\x03\x00\x00\x00\x00\x00\x0c" + (b"\x00" * 12)
+    id3v1_tag = b"TAG" + (b"\x00" * 125)
+    assert audio_contract.id3_offset(id3_header + frame) == 22
+    assert audio_contract.media_type(id3_header + frame + id3v1_tag) == "audio/mpeg"
+
+    with pytest.raises(audio_contract.AudioError):
+        audio_contract.id3_offset(b"ID3\x03\x00\x00\x80\x00\x00\x00")
+    with pytest.raises(audio_contract.AudioError):
+        audio_contract.mp3_header(0x00000000)
+    with pytest.raises(audio_contract.AudioError):
+        audio_contract.mp3_type(frame[:-2])
+    with pytest.raises(audio_contract.AudioError):
+        audio_contract.media_type(b"")
+    with pytest.raises(audio_contract.AudioError):
+        audio_contract.media_type(b"\x00" * (audio_contract.MAX_BYTES + 1))

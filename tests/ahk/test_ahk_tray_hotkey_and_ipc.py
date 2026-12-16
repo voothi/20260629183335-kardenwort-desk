@@ -458,7 +458,7 @@ def ahk_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ahk_env: AhkEnv) 
     config.set("environment", "kardenwort_workspace", str(tmp_path))
     config.read_dict(
         {
-            "storage": {"backend": "sqlite", "sqlite_db_path": str(db_path), "fallback_to_tsv": "false"},
+            "storage": {"backend": "sqlite", "sqlite_db_path": str(db_path)},
             "project_structure": {"generated_results_dir": str(results_dir)},
             "rendering": {"highlight_same_lemma": "false", "filter_selected_only": "false"},
             "server": {"enabled": "true", "host": "127.0.0.1", "api_key": AHK_TOKEN, "update_delivery": "controller"},
@@ -862,3 +862,77 @@ ExitApp(0)
     proof_path2 = ahk_world.tmp_path / "ahk-secrets-proof2.txt"
     _run_ahk(ahk_world.env.exe, script2, args=(str(proof_path2),))
     assert proof_path2.read_text(encoding="utf-8") == "cfg-ok"
+
+
+def test_ahk_launch_in_browser_false_and_hotkey_routing_against_live_controller(
+    ahk_world: AhkWorld,
+) -> None:
+    """Step 7.5 Task 5.3: launch_in_browser=false routes natively and hotkey triggers hit live controller."""
+    store = preference_store(ahk_world.server.config, ahk_world.server.resolved_paths)
+    store.set("default_language", "fr")
+    proof_path = ahk_world.tmp_path / "ahk-hotkey-proof.txt"
+
+    script, _ = _build_native_harness(
+        ahk_world.env,
+        ahk_world.tmp_path / "hotkey_routing",
+        ahk_world.port,
+        """
+G_CurrentLang := "fr"
+G_DefaultLanguage := "fr"
+G_ServerStatus := "Running"
+G_LaunchInBrowser := 0
+G_TapSingleMode := "single"
+G_TapDoubleMode := "multi"
+G_MultiTapTimeout := 50
+G_PressCount := 0
+G_CapturedText := ""
+G_NativeLog := []
+G_BrowserLog := []
+
+if !TriggerLanguageCapture("de")
+    Fail("TriggerLanguageCapture(de) failed against live controller")
+if G_CurrentLang != "de"
+    Fail("TriggerLanguageCapture(de) did not commit G_CurrentLang=de")
+
+; Double-tap smart action with launch_in_browser=false MUST route to LaunchKardenwortWindow (never LaunchBrowserTab)
+G_PressCount := 2
+G_CapturedText := "Das Haus ist alt."
+if !HandleSmartAction()
+    Fail("HandleSmartAction() returned false with G_LaunchInBrowser=0")
+if G_BrowserLog.Length != 0
+    Fail("launch_in_browser=false unexpectedly invoked LaunchBrowserTab")
+if G_NativeLog.Length != 1 || G_NativeLog[1] != "Das Haus ist alt.|multi"
+    Fail("Unexpected native launch record: " (G_NativeLog.Length ? G_NativeLog[1] : "<empty>"))
+
+; With launch_in_browser=1, single-tap routes to LaunchBrowserTab
+G_LaunchInBrowser := 1
+G_PressCount := 1
+G_CapturedText := "Der Baum."
+if !HandleSmartAction()
+    Fail("HandleSmartAction() returned false with G_LaunchInBrowser=1")
+if G_BrowserLog.Length != 1 || G_BrowserLog[1] != "Der Baum.|single"
+    Fail("Unexpected browser launch record: " (G_BrowserLog.Length ? G_BrowserLog[1] : "<empty>"))
+
+FileAppend("hotkey-ok", A_Args[1], "UTF-8-RAW")
+ExitApp(0)
+""",
+        extra_functions=("HandleSmartAction", "TriggerLanguageCapture"),
+        extra_code="""
+TriggerSmartAction() {
+    return true
+}
+LaunchKardenwortWindow(text, textMode) {
+    global G_NativeLog
+    G_NativeLog.Push(text "|" textMode)
+    return true
+}
+LaunchBrowserTab(text, textMode, zid := "") {
+    global G_BrowserLog
+    G_BrowserLog.Push(text "|" textMode)
+    return true
+}
+""",
+    )
+    _run_ahk(ahk_world.env.exe, script, args=(str(proof_path),))
+    assert proof_path.read_text(encoding="utf-8") == "hotkey-ok"
+    assert store.get("default_language") == "de"

@@ -305,7 +305,6 @@ def _reword_world(
                 "storage": {
                     "backend": backend,
                     "sqlite_db_path": str(db_path),
-                    "fallback_to_tsv": "false",
                 },
                 "settings": {
                     "default_language": "de",
@@ -516,7 +515,7 @@ def test_http_reword_invalid_targets_reject_before_provider_or_storage(
             "/session/reword",
             env.target_payload(target_coordinates=targets, sentence_idx=1),
         )
-        assert st >= 400, payload
+        assert st == 400, payload
         assert env.trans_twin.requests == []
         assert env.ai_twin.requests == []
         assert env.snapshot() == before
@@ -538,7 +537,7 @@ def test_http_reword_invalid_provider_batch_rolls_back_zero_effect(tmp_path: Pat
     with _reword_world(tmp_path / "ai_bad", backend=backend, provider="intellifiller", ai_enrich_fn=_broken_ai) as env:
         ch = env.subscribe(ZID)
         before = env.snapshot()
-        st, _ = _post_json(
+        st, err_ai = _post_json(
             env.port,
             "/session/reword",
             env.target_payload(
@@ -550,7 +549,7 @@ def test_http_reword_invalid_provider_batch_rolls_back_zero_effect(tmp_path: Pat
                 ],
             ),
         )
-        assert st >= 400
+        assert st == 500 and err_ai["error_code"] == "DESK_FAILED", err_ai
         assert env.snapshot() == before
         assert _drain(ch) == []
 
@@ -559,12 +558,12 @@ def test_http_reword_invalid_provider_batch_rolls_back_zero_effect(tmp_path: Pat
         env.trans_twin.set_provider_mode("google", "503")
         ch = env.subscribe(ZID)
         before = env.snapshot()
-        st, _ = _post_json(
+        st, err_fast = _post_json(
             env.port,
             "/session/reword",
             env.target_payload(row_ids=[0], sentence_idx=1),
         )
-        assert st >= 400
+        assert st == 500 and err_fast["error_code"] == "DESK_FAILED", err_fast
         assert env.snapshot() == before
         assert _drain(ch) == []
 
@@ -1124,3 +1123,107 @@ def test_property_session_arbiter_races_and_save_receipts_seeded(tmp_path: Path)
                     assert restored_map[coord] == (model[coord]["word_destination"], model[coord]["selected"])
 
             _assert_arbiter_matches_model(env, prop_zid, model)
+
+
+def test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b(tmp_path: Path):
+    """Step 7.5 Task 5.3: Property #3 same-cell races (coord_a == coord_b) keep DB/cache parity and never resurrect."""
+    zid = "20261216149988"
+    init_rows = [
+        ["0", "Haus", "Haus", "init_haus", "1", "Das Haus.", "Дом.", "", "", "0"],
+        ["1", "Baum", "Baum", "init_baum", "1", "Das Haus.", "Дом.", "", "", "0"],
+    ]
+
+    # Case 1: Gated AI reword on (1, 0) racing against user save_session edit on the SAME (1, 0)
+    with _reword_world(tmp_path / "same_edit", backend="sqlite", provider="intellifiller", ai_gated=True) as env:
+        env.seed(zid, init_rows, text="Das Haus.", text_mode="single")
+        env.ai_twin.gate_event.clear()
+        env.ai_twin.on_request_event.clear()
+        race_errors: list[BaseException] = []
+
+        def _reword_same_cell() -> None:
+            try:
+                env.arbiter.reword_session(
+                    zid,
+                    language="de",
+                    sentence_idx=1,
+                    target_coordinates=[{"sentence_idx": 1, "token_order": 0}],
+                )
+            except BaseException as exc:  # noqa: BLE001
+                race_errors.append(exc)
+
+        worker = threading.Thread(target=_reword_same_cell)
+        worker.start()
+        try:
+            assert env.ai_twin.on_request_event.wait(timeout=5.0)
+            env.arbiter.save_session(
+                zid,
+                [
+                    {
+                        "row_id": 0,
+                        "sentence_idx": 1,
+                        "token_order": 0,
+                        "column": "WordDestination",
+                        "value": "user_same_cell_edit",
+                    }
+                ],
+                language="de",
+            )
+        finally:
+            env.ai_twin.gate_event.set()
+            worker.join(timeout=5.0)
+
+        assert not race_errors, race_errors
+        db_words = {(w["sentence_index"], w["token_order"]): w for w in env.adapter.db.get_words_by_session(zid)}
+        assert set(db_words.keys()) == {(1, 0), (1, 1)}
+        assert db_words[(1, 0)]["word_destination"] in {"user_same_cell_edit", "trans_Haus"}
+        assert db_words[(1, 1)]["word_destination"] == "init_baum"
+        # Arbiter memory cache and SQLite DB MUST match identically after the same-cell race
+        sess = env.arbiter.sessions[zid]
+        hdrs = sess["headers"]
+        d_col = hdrs.index("WordDestination")
+        t_col = hdrs.index("TokenOrder")
+        cached = {int(r[t_col]): r[d_col] for r in sess["data_rows"]}
+        assert cached[0] == db_words[(1, 0)]["word_destination"]
+        assert cached[1] == "init_baum"
+
+    # Case 2: Gated AI reword on (1, 0) racing against user _delete on the SAME (1, 0) -> never resurrected
+    with _reword_world(tmp_path / "same_del", backend="sqlite", provider="intellifiller", ai_gated=True) as env:
+        env.seed(zid, init_rows, text="Das Haus.", text_mode="single")
+        env.ai_twin.gate_event.clear()
+        env.ai_twin.on_request_event.clear()
+        del_errors: list[BaseException] = []
+
+        def _reword_deleted_cell() -> None:
+            try:
+                env.arbiter.reword_session(
+                    zid,
+                    language="de",
+                    sentence_idx=1,
+                    target_coordinates=[{"sentence_idx": 1, "token_order": 0}],
+                )
+            except BaseException as exc:  # noqa: BLE001
+                del_errors.append(exc)
+
+        worker = threading.Thread(target=_reword_deleted_cell)
+        worker.start()
+        try:
+            assert env.ai_twin.on_request_event.wait(timeout=5.0)
+            del_delta = {
+                "row_id": 0,
+                "sentence_idx": 1,
+                "token_order": 0,
+                "column": "_delete",
+                "value": True,
+            }
+            req_id = f"{int(time.time()):010d}-{'b' * 32}"
+            rcpt = SaveReceipt.from_snapshot(req_id, zid, [del_delta], None, "de")
+            env.arbiter.save_session(zid, [del_delta], language="de", receipt=rcpt)
+        finally:
+            env.ai_twin.gate_event.set()
+            worker.join(timeout=5.0)
+
+        db_words = {(w["sentence_index"], w["token_order"]): w for w in env.adapter.db.get_words_by_session(zid)}
+        assert (1, 0) not in db_words, "In-flight reword must NEVER resurrect a deleted occurrence"
+        assert set(db_words.keys()) == {(1, 1)}
+        restored = env.adapter.restore_session(zid)
+        assert len(restored["data_rows"]) == 1

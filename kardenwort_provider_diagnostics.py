@@ -33,7 +33,11 @@ def safe_message(value, fallback, secrets=(), sources=()):
     text = re.split(r'(?i)\b(?:prompt|source_text|request_body|payload|SentenceSource)\s*[:=]', text, maxsplit=1)[0]
     text = re.sub(r'https?://[^\s]+', '[endpoint]', text, flags=re.IGNORECASE)
     text = re.sub(r'(?i)\bauthorization\s*[:=]\s*(?:bearer\s+|basic\s+)?\S+', 'authorization=[redacted]', text)
-    text = re.sub(r'''(?ix)\b(api[-_\s]?key|api[-_]?token|password|token|secret)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)''', r'\1=[redacted]', text)
+    secret_pattern = (
+        r'''(?ix)\b(api[-_\s]?key|api[-_]?token|password|token|secret)["']?\s*[:=]\s*'''
+        r'''(?:"[^"]*"|'[^']*'|[^\s,;]+)'''
+    )
+    text = re.sub(secret_pattern, r'\1=[redacted]', text)
     text = redact_sources(redact_values(text, secrets), sources)
     text = re.sub(r'[\x00-\x1f\x7f]', ' ', text)
     return (' '.join(text.split())[:400] or fallback)

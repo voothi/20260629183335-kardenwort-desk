@@ -154,11 +154,11 @@ def _assert_stationary(page: Any, before: dict[str, Any]) -> dict[str, Any]:
     assert after["scrollX"] == pytest.approx(before["scrollX"], abs=0.1)
     assert after["scrollY"] == pytest.approx(before["scrollY"], abs=0.1)
     assert after["source"] == pytest.approx(before["source"], abs=0.1)
-    assert after["toolbar"][1] == pytest.approx(before["toolbar"][1], abs=0.5)
-    assert after["toolbar"][3] == pytest.approx(before["toolbar"][3], abs=0.5)
+    assert after["toolbar"][1] == pytest.approx(before["toolbar"][1], abs=0.1)
+    assert after["toolbar"][3] == pytest.approx(before["toolbar"][3], abs=0.1)
     assert len(after["tokens"]) == len(before["tokens"])
     for tok_before, tok_after in zip(before["tokens"], after["tokens"]):
-        assert tok_after == pytest.approx(tok_before, abs=0.5)
+        assert tok_after == pytest.approx(tok_before, abs=0.1)
     return after
 
 
@@ -264,3 +264,57 @@ def test_ui_pairwise_geometry_and_stationary_scroll(
     ).evaluate_all("rows => rows.map(r => Number(r.getAttribute('data-row-id'))).sort((a, b) => a - b)")
     assert selected_ids == expected_ids
     e2e_world.flush_state(e2e_page)
+
+
+def test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow(
+    e2e_world: E2EWorld,
+    e2e_page: Any,
+) -> None:
+    """Step 7.5 Task 5.3: Hover highlight, hover pin/bookmark, RMB flip, and Alt pointer toggle stay <= 0.1px."""
+    zid = "20261216070099"
+    _seed_scrollable_container_session(e2e_world, zid)
+    e2e_page.set_viewport_size({"width": 800, "height": 600})
+    e2e_world.open_desk(e2e_page, zid, theme="dark")
+    e2e_page.wait_for_function(
+        f"() => Array.from(document.querySelectorAll('[data-testid=\"kw-source-token\"]'))"
+        f".filter(el => el.offsetParent !== null).length === {WORD_COUNT}"
+    )
+    e2e_page.evaluate(
+        """() => {
+            const r = document.querySelector('[data-testid="kw-source-container"]').getBoundingClientRect();
+            window.scrollTo(0, Math.max(0, r.bottom + window.scrollY - 150));
+        }"""
+    )
+    _settle_frames(e2e_page)
+    before = _geometry_snapshot(e2e_page)
+
+    target_xy = _token_center(e2e_page, 115)
+    assert 0 < target_xy[1] < 540
+
+    # 1. Hover highlight preserves stationary geometry <= 0.1px
+    e2e_page.mouse.move(*target_xy)
+    _settle_frames(e2e_page)
+    _assert_stationary(e2e_page, before)
+
+    # 2. Middle-click hover bookmark/pin preserves stationary geometry <= 0.1px
+    e2e_page.mouse.click(*target_xy, button="middle")
+    _settle_frames(e2e_page)
+    _assert_stationary(e2e_page, before)
+
+    # 3. Alt pointer toggle preserves stationary geometry <= 0.1px
+    e2e_page.keyboard.down("Alt")
+    _settle_frames(e2e_page)
+    _assert_stationary(e2e_page, before)
+    e2e_page.keyboard.up("Alt")
+    _settle_frames(e2e_page)
+    _assert_stationary(e2e_page, before)
+
+    # 4. RMB word flip & restore preserves stationary scroll and container bounds
+    e2e_page.mouse.click(*target_xy, button="right")
+    _settle_frames(e2e_page)
+    after_flip = _geometry_snapshot(e2e_page)
+    assert after_flip["scrollX"] == pytest.approx(before["scrollX"], abs=0.1)
+    assert after_flip["scrollY"] == pytest.approx(before["scrollY"], abs=0.1)
+    e2e_page.mouse.click(*target_xy, button="right")
+    _settle_frames(e2e_page)
+    _assert_stationary(e2e_page, before)

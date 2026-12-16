@@ -399,7 +399,6 @@ def _build_e2e_config(
             "storage": {
                 "backend": "sqlite",
                 "sqlite_db_path": str(db_path),
-                "fallback_to_tsv": "false",
                 "cache_ttl_seconds": "0",
             },
             "project_structure": {
@@ -440,7 +439,7 @@ def _build_e2e_config(
                 "lemma_base_provider": "google",
                 "text_reprocess_provider": "google",
                 "lemma_reprocess_provider": "google",
-                "failover_strategy": "failover",
+                "failover_strategy": "chain",
                 "fast_connectivity_check_ips": "",
                 "provider_call_timeout": "5.0",
             },

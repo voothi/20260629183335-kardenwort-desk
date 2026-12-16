@@ -46,7 +46,11 @@ THEME_COLOR_PROPERTIES = {
 
 _HEX_COLOR = re.compile(r'#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})', re.I)
 _FUNCTION_COLOR = re.compile(r'(?:rgb|hsl)a?\(\s*[+-]?[\d.]+%?(?:\s*,\s*[+-]?[\d.]+%?){2,3}\s*\)', re.I)
-_NAMED_COLORS = frozenset('transparent currentcolor black white red green blue gray grey yellow orange purple pink brown cyan magenta navy teal lime olive maroon silver aqua fuchsia rebeccapurple'.split())
+_NAMED_COLORS = frozenset((
+    'transparent currentcolor black white red green blue gray grey yellow orange '
+    'purple pink brown cyan magenta navy teal lime olive maroon silver aqua fuchsia '
+    'rebeccapurple'
+).split())
 
 
 def validate_color(value):

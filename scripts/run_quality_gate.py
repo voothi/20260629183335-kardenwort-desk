@@ -46,8 +46,16 @@ CANONICAL_TARGETS = (
     "tests/integration",
     "tests/e2e",
     "tests/ahk",
+    "tests/fixtures",
+    "tests/live_asset_firewall.py",
+    "tests/conftest.py",
+    "tests/owned_config_support.py",
+    "tests/schema_validator.py",
     "scripts/run_quality_gate.py",
+    "scripts/benchmark_release_interactions.py",
+    "profiling/run_goldens.py",
 )
+_LEGACY_MONOLITHS = frozenset({"kardenwort_desk.py", "kardenwort_controller.py", "kardenwort_db.py"})
 EXTRA_TOPLEVEL_MODULES = ("text_tokenizer.py", "b64util.py", "http_server.py")
 HOLDOUT_ENV_VAR = "KARDENWORT_HOLDOUT_ROOT"
 COMPACT_FAIL_MARKERS = (
@@ -64,7 +72,7 @@ COMPACT_FAIL_MARKERS = (
 )
 
 _JS_FUNC_RE = re.compile(r"^\s*(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(", re.M)
-_JS_WIN_EXPORT_RE = re.compile(r"\bwindow\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=")
+_JS_WIN_EXPORT_RE = re.compile(r"\bwindow\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?!=)")
 _JS_CATCH_DEBUG_RE = re.compile(r"catch\s*(?:\([^)]*\))?\s*\{[^{}]{0,260}console\.debug\s*\(", re.S)
 _JS_IDENT_RE = re.compile(r"\b[A-Za-z_$][A-Za-z0-9_$]*\b")
 
@@ -141,8 +149,25 @@ def _desk_python_files() -> list[Path]:
     return top + extras
 
 
+def _extracted_kardenwort_modules() -> list[Path]:
+    return [p for p in sorted(REPO_ROOT.glob("kardenwort_*.py")) if p.name not in _LEGACY_MONOLITHS]
+
+
+def _flake8_canonical_targets() -> list[str]:
+    extracted = [p.relative_to(REPO_ROOT).as_posix() for p in _extracted_kardenwort_modules()]
+    return [*CANONICAL_TARGETS, *extracted]
+
+
 def _canonical_python_files() -> list[Path]:
-    found = [REPO_ROOT / "scripts" / "run_quality_gate.py"]
+    found = [
+        REPO_ROOT / "scripts" / "run_quality_gate.py",
+        REPO_ROOT / "scripts" / "benchmark_release_interactions.py",
+        REPO_ROOT / "profiling" / "run_goldens.py",
+        REPO_ROOT / "tests" / "live_asset_firewall.py",
+    ]
+    fixtures_dir = REPO_ROOT / "tests" / "fixtures"
+    if fixtures_dir.is_dir():
+        found.extend(sorted(fixtures_dir.glob("*.py")))
     for tier in CANONICAL_TEST_MANIFEST:
         tier_dir = REPO_ROOT / "tests" / tier
         if tier_dir.is_dir():
@@ -188,9 +213,11 @@ def _step_flake8_canonical() -> StepOutcome:
     cmd = _resolve_flake8_cmd()
     if cmd is None:
         return StepOutcome("flake8:canonical", False, time.perf_counter() - t0, "flake8 not found on PATH")
-    outcome = _run_subprocess("flake8:canonical", [*cmd, "--jobs=1", *CANONICAL_TARGETS], timeout=120)
+    targets = _flake8_canonical_targets()
+    outcome = _run_subprocess("flake8:canonical", [*cmd, "--jobs=1", *targets], timeout=120)
     if outcome.ok:
-        return StepOutcome(outcome.name, True, outcome.elapsed, "0 lint issues across canonical suites")
+        msg = f"0 lint issues across {len(targets)} canonical targets"
+        return StepOutcome(outcome.name, True, outcome.elapsed, msg)
     return outcome
 
 
@@ -484,16 +511,19 @@ def _run_entropy(compact: bool) -> int:
     dead_wins = _dead_window_exports(win_exports, chunks)
     elapsed = time.perf_counter() - t0
     report = (
-        ("entropy:clutter", f"{clutter_n} untracked scratch/tmp/debug.log entries", clutter),
-        ("entropy:test_manifest", f"{unlisted_n} unlisted test files outside manifests", unlisted),
-        ("entropy:js_duplicates", f"{len(dup_helpers)} duplicate JS helper names across files", dup_helpers),
-        ("entropy:dead_window", f"{len(dead_wins)} potentially unreferenced window.* exports", dead_wins),
-        ("entropy:console_debug", f"{len(debug_catches)} catch blocks logging console.debug", debug_catches),
+        ("entropy:clutter", clutter_n == 0, f"{clutter_n} untracked scratch/tmp/debug.log entries", clutter),
+        ("entropy:test_manifest", unlisted_n == 0, f"{unlisted_n} unlisted test files outside manifests", unlisted),
+        ("entropy:js_duplicates", True, f"{len(dup_helpers)} duplicate JS helper names across files", dup_helpers),
+        ("entropy:dead_window", True, f"{len(dead_wins)} potentially unreferenced window.* exports", dead_wins),
+        ("entropy:console_debug", True, f"{len(debug_catches)} catch blocks logging console.debug", debug_catches),
     )
-    for name, summary, items in report:
+    all_ok = True
+    for name, ok, summary, items in report:
         details = "\n".join(f"  - {item}" for item in items[:50])
-        _print_outcome(StepOutcome(name, True, elapsed, summary, details=details), compact)
-    return 0
+        _print_outcome(StepOutcome(name, ok, elapsed, summary, details=details), compact)
+        if not ok:
+            all_ok = False
+    return 0 if all_ok else 1
 
 
 def _run_clone(compact: bool) -> int:
@@ -542,7 +572,9 @@ def _dispatch_tier(tier: str, compact: bool) -> int:
         "holdout": _run_holdout,
         "entropy": _run_entropy,
         "canonical": lambda c: _run_e0(c) or _run_pytest_tier(
-            "canonical:pytest", ["-c", "pytest-canonical.ini", "-m", "not ahk and not clone", "-q", "--tb=short"], c
+            "canonical:pytest",
+            ["-c", "pytest-canonical.ini", "-m", "not static and not ahk and not clone", "-q", "--tb=short"],
+            c,
         ),
     }
     return handlers[tier](compact)

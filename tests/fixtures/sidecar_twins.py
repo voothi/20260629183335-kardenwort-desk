@@ -140,12 +140,29 @@ class _LoopbackTwinBase:
         raise NotImplementedError
 
 
-def _default_spacy_tokens(text: str, language: str) -> list[dict[str, str]]:
+def _default_spacy_tokens(text: str, language: str) -> list[dict[str, Any]]:
     _ = language
-    return [
-        {"word": word, "lemma": tok.utf8_to_lower(word), "pos": "NOUN", "morph": ""}
-        for word in tok.build_word_list(text)
-    ]
+    words = tok.build_word_list(text)
+    tokens: list[dict[str, Any]] = []
+    cursor = 0
+    for word in words:
+        found = text.find(word, cursor)
+        idx = found if found >= 0 else cursor
+        cursor = idx + len(word)
+        tokens.append(
+            {
+                "word": word,
+                "lemma": tok.utf8_to_lower(word),
+                "pos": "NOUN",
+                "gender": "",
+                "tag": "NN",
+                "morphology": "",
+                "sentence_index": 1,
+                "idx": idx,
+                "whitespace": " ",
+            }
+        )
+    return tokens
 
 
 class SpacyTwin(_LoopbackTwinBase):
@@ -177,9 +194,29 @@ class SpacyTwin(_LoopbackTwinBase):
         mode, delay, message = self._current_mode()
         if mode == "timeout":
             self.release_event.wait(delay)
-            return TwinResponse(504, {"status": "error", "code": "ERR_TIMEOUT", "message": message})
+            return TwinResponse(
+                504,
+                {
+                    "status": "error",
+                    "error_code": "TOKENIZE_TIMEOUT",
+                    "code": "ERR_TIMEOUT",
+                    "message": message,
+                    "zid": body.get("zid"),
+                    "trace_id": body.get("trace_id"),
+                },
+            )
         if mode == "error":
-            return TwinResponse(503, {"status": "error", "code": "ERR_SPACY_FAILED", "message": message})
+            return TwinResponse(
+                503,
+                {
+                    "status": "error",
+                    "error_code": "TOKENIZE_FAILED",
+                    "code": "ERR_SPACY_FAILED",
+                    "message": message,
+                    "zid": body.get("zid"),
+                    "trace_id": body.get("trace_id"),
+                },
+            )
         text = str(body.get("text") or "")
         language = str(body.get("language") or "de")
         tokens = self._tokenize_fn(text, language)
@@ -190,15 +227,29 @@ class SpacyTwin(_LoopbackTwinBase):
                 "zid": body.get("zid"),
                 "trace_id": body.get("trace_id"),
                 "tokens": tokens,
+                "duration_ms": 0.5,
             },
         )
 
     def _dispatch(self, method: str, path: str, body: dict[str, Any] | None) -> TwinResponse:
-        if method == "GET" and path == "/health":
-            return TwinResponse(200, {"status": "ok", "models": {"de": True, "en": True}})
-        if method == "POST" and path == "/tokenize":
+        if method == "GET" and path in ("/health", "/api/v1/health", "/"):
+            return TwinResponse(
+                200,
+                {
+                    "status": "success",
+                    "service": "kardenwort-spacy-server",
+                    "loaded_models": ["de", "en"],
+                    "models": {
+                        "de": {"model_name": "de_core_news_sm", "idle_seconds": 0.0, "simplemma_warmed": True},
+                        "en": {"model_name": "en_core_web_sm", "idle_seconds": 0.0, "simplemma_warmed": True},
+                    },
+                    "model_idle_ttl_seconds": 0,
+                    "uptime_seconds": 1.0,
+                },
+            )
+        if method == "POST" and path in ("/tokenize", "/api/v1/tokenize"):
             return self._handle_tokenize(body or {})
-        return TwinResponse(404, {"status": "error", "message": "Not found"})
+        return TwinResponse(404, {"status": "error", "error_code": "NOT_FOUND", "message": "Not found"})
 
 
 def _default_translate_line(provider: str, line: str, semicolon_split: bool) -> str:
@@ -242,10 +293,37 @@ def _translation_error_response(
             "message": message,
             "provider": provider,
             "retryable": retryable,
+            "details": {"http_code": status},
             "zid": body.get("zid"),
             "trace_id": body.get("trace_id"),
         },
     )
+
+
+_VALID_TRANSLATION_PROVIDERS = frozenset({"google", "deepl", "argos", "mock"})
+
+
+def _resolve_twin_provider_chain(body: dict[str, Any]) -> list[str]:
+    raw_chain = body.get("chain")
+    if isinstance(raw_chain, list):
+        items = [str(p).strip().lower() for p in raw_chain if str(p).strip()]
+    elif isinstance(raw_chain, str) and raw_chain.strip():
+        items = [p.strip().lower() for p in raw_chain.split(",") if p.strip()]
+    else:
+        raw_prov = str(body.get("provider") or "google").strip().lower()
+        items = [p.strip().lower() for p in raw_prov.split(",") if p.strip()]
+    providers = items or ["google"]
+    strategy = str(body.get("strategy") or body.get("failover_strategy") or "").strip().lower()
+    auto_failover = bool(body.get("auto_failover"))
+    if strategy == "strict" and not auto_failover:
+        return [providers[0]]
+    if len(providers) == 1 and auto_failover:
+        if providers[0] == "google":
+            extra = ["deepl", "argos"] if body.get("deepl_api_key") else ["argos"]
+            return [providers[0], *extra]
+        if providers[0] == "deepl":
+            return ["deepl", "google", "argos"]
+    return providers
 
 
 class TranslationTwin(_LoopbackTwinBase):
@@ -256,10 +334,12 @@ class TranslationTwin(_LoopbackTwinBase):
         *,
         translate_fn: Callable[[str, str, str, str], str] | None = None,
         semicolon_split: bool = False,
+        require_deepl_key: bool = False,
     ) -> None:
         super().__init__()
         self._translate_fn = translate_fn
         self._semicolon_split = semicolon_split
+        self._require_deepl_key = require_deepl_key
         self.provider_calls: list[tuple[str, str, str, str]] = []
         self._provider_faults: dict[str, ProviderFault] = {}
         self._queued_faults: dict[str, deque[ProviderFault]] = {}
@@ -343,31 +423,63 @@ class TranslationTwin(_LoopbackTwinBase):
         return _default_translate(provider, text, self._semicolon_split)
 
     def _handle_translate(self, body: dict[str, Any]) -> TwinResponse:
-        provider = str(body.get("provider") or "google").strip().lower()
+        providers = _resolve_twin_provider_chain(body)
+        requested = providers[0]
         text = str(body.get("text") or "")
         source = str(body.get("source") or "de")
         target = str(body.get("target") or "ru")
+        deepl_key = str(body.get("deepl_api_key") or "").strip()
         with self.lock:
             self.requests.append(dict(body))
-            self.provider_calls.append((provider, text, source, target))
-        fault = self._next_fault(provider)
-        fault_response = self._build_fault_response(fault, provider, body)
-        if fault_response is not None:
-            return fault_response
-        translated = self._translate_text(provider, text, source, target)
-        return TwinResponse(
-            200,
-            {
+        for p in providers:
+            if p not in _VALID_TRANSLATION_PROVIDERS:
+                return _translation_error_response(
+                    400,
+                    "ERR_UNSUPPORTED_PROVIDER",
+                    f"Unsupported translation provider: '{p}'",
+                    p,
+                    body,
+                    retryable=False,
+                )
+        last_fault: TwinResponse | None = None
+        for current in providers:
+            with self.lock:
+                self.provider_calls.append((current, text, source, target))
+            if current == "deepl" and self._require_deepl_key and not deepl_key:
+                return _translation_error_response(
+                    401,
+                    "ERR_DEEPL_AUTH",
+                    "Missing DeepL API key",
+                    current,
+                    body,
+                    retryable=False,
+                )
+            fault = self._next_fault(current)
+            fault_response = self._build_fault_response(fault, current, body)
+            if fault_response is not None:
+                last_fault = fault_response
+                continue
+            translated = self._translate_text(current, text, source, target)
+            is_fallback = current != requested
+            payload: dict[str, Any] = {
                 "status": "success",
                 "translated_text": translated,
-                "provider": provider,
-                "provider_resolved": provider,
-                "resolved_provider": provider,
+                "provider": current,
+                "provider_requested": requested,
+                "provider_resolved": current,
+                "resolved_provider": current,
+                "is_fallback": is_fallback,
+                "cached": False,
                 "zid": body.get("zid"),
                 "trace_id": body.get("trace_id"),
                 "duration_ms": 0.5,
-            },
-        )
+            }
+            if is_fallback:
+                payload["failover_from"] = requested
+                payload["failed_over"] = True
+            return TwinResponse(200, payload)
+        assert last_fault is not None
+        return last_fault
 
     def _dispatch(self, method: str, path: str, body: dict[str, Any] | None) -> TwinResponse:
         if method == "GET" and path == "/health":
@@ -432,16 +544,26 @@ class IntelliFillerTwin(_LoopbackTwinBase):
         with self.lock:
             return self._mode, self._delay_seconds, self._error_message
 
-    def _build_fault_response(self, mode: str, delay: float, message: str, trace_id: str) -> TwinResponse | None:
+    def _build_fault_response(
+        self,
+        mode: str,
+        delay: float,
+        message: str,
+        trace_id: str,
+        zid: str = "",
+    ) -> TwinResponse | None:
         if mode in ("429", "rate_limit"):
             return TwinResponse(
                 429,
                 {
                     "status": "error",
+                    "zid": zid,
+                    "trace_id": trace_id,
                     "code": "ERR_LLM_RATE_LIMIT",
                     "message": "Rate limit exceeded (429)",
+                    "row_id": 0,
                     "retryable": True,
-                    "trace_id": trace_id,
+                    "details": {"http_code": 429},
                 },
             )
         if mode == "timeout":
@@ -450,10 +572,55 @@ class IntelliFillerTwin(_LoopbackTwinBase):
                 504,
                 {
                     "status": "error",
-                    "code": "ERR_TIMEOUT",
-                    "message": "IntelliFiller request timed out",
-                    "retryable": True,
+                    "zid": zid,
                     "trace_id": trace_id,
+                    "code": "ERR_LLM_TIMEOUT",
+                    "message": "IntelliFiller request timed out",
+                    "row_id": 0,
+                    "retryable": True,
+                    "details": {"http_code": 504},
+                },
+            )
+        if mode == "auth":
+            return TwinResponse(
+                401,
+                {
+                    "status": "error",
+                    "zid": zid,
+                    "trace_id": trace_id,
+                    "code": "ERR_LLM_AUTH",
+                    "message": message,
+                    "row_id": 0,
+                    "retryable": False,
+                    "details": {"http_code": 401},
+                },
+            )
+        if mode == "network":
+            return TwinResponse(
+                503,
+                {
+                    "status": "error",
+                    "zid": zid,
+                    "trace_id": trace_id,
+                    "code": "ERR_LLM_NETWORK",
+                    "message": message,
+                    "row_id": 0,
+                    "retryable": True,
+                    "details": {"http_code": 503},
+                },
+            )
+        if mode == "parse":
+            return TwinResponse(
+                422,
+                {
+                    "status": "error",
+                    "zid": zid,
+                    "trace_id": trace_id,
+                    "code": "ERR_LLM_PARSE",
+                    "message": message,
+                    "row_id": 0,
+                    "retryable": False,
+                    "details": {"http_code": 422},
                 },
             )
         if mode == "malformed":
@@ -463,10 +630,13 @@ class IntelliFillerTwin(_LoopbackTwinBase):
                 502,
                 {
                     "status": "error",
-                    "code": "ERR_INTELLIFILLER_FAILED",
-                    "message": message,
-                    "retryable": False,
+                    "zid": zid,
                     "trace_id": trace_id,
+                    "code": "ERR_LLM_FAILED",
+                    "message": message,
+                    "row_id": 0,
+                    "retryable": False,
+                    "details": {"http_code": 502},
                 },
             )
         return None
@@ -477,7 +647,8 @@ class IntelliFillerTwin(_LoopbackTwinBase):
         self.gate_event.wait(5.0)
         mode, delay, message = self._current_mode()
         trace_id = str(body.get("trace_id") or "")
-        fault = self._build_fault_response(mode, delay, message, trace_id)
+        zid = str(body.get("zid") or "")
+        fault = self._build_fault_response(mode, delay, message, trace_id, zid=zid)
         if fault is not None:
             return fault
         rows = list(body.get("rows") or [])
@@ -488,7 +659,7 @@ class IntelliFillerTwin(_LoopbackTwinBase):
             200,
             {
                 "status": "success",
-                "zid": body.get("zid") or "",
+                "zid": zid,
                 "trace_id": trace_id,
                 "enriched_rows": enriched,
                 "duration_ms": 0.5,
@@ -505,6 +676,8 @@ class IntelliFillerTwin(_LoopbackTwinBase):
                     "model": "twin-model",
                     "prompts": ["morphology_and_ipa", "de_default", "en_default"],
                     "uptime_seconds": 1.0,
+                    "server_time": "2026-12-16T00:00:00",
+                    "zid": "20261216000000",
                 },
             )
         if method == "POST" and path in ("/enrich", "/api/v1/enrich"):

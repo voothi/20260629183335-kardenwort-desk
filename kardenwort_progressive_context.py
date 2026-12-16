@@ -25,8 +25,10 @@ def encode_runtime(config, paths):
 
 def decode_runtime(raw):
     payload = json.loads(raw)
-    config = configparser.ConfigParser(allow_no_value=True,
-        interpolation=INTERPOLATIONS[payload['interpolation']]())
+    config = configparser.ConfigParser(
+        allow_no_value=True,
+        interpolation=INTERPOLATIONS[payload['interpolation']](),
+    )
     if payload['case_sensitive']:
         config.optionxform = str
     config.read_dict({'DEFAULT': payload['defaults'], **payload['sections']})

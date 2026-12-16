@@ -110,6 +110,8 @@ BOUNDED_EXTRACTED_MODULES = (
     "kardenwort_render_preparation",
     "kardenwort_restore_projection",
     "kardenwort_reword",
+    "kardenwort_save_receipts",
+    "kardenwort_secrets",
     "kardenwort_sqlite_preferences",
     "kardenwort_state_backup",
     "kardenwort_state_contract",
@@ -229,11 +231,67 @@ GOVERNED_SHELL_SLICES: dict[str, frozenset[str]] = {
 }
 
 SQL_TABLE_AUDIT_MODULES = (
-    "kardenwort_db.py",
-    "kardenwort_sqlite_preferences.py",
     "kardenwort_client_views.py",
+    "kardenwort_controller.py",
+    "kardenwort_db.py",
+    "kardenwort_desk.py",
+    "kardenwort_provider_state.py",
     "kardenwort_save_receipts.py",
+    "kardenwort_sqlite_preferences.py",
+    "kardenwort_state_backup.py",
+    "kardenwort_state_runtime.py",
 )
+_CONTROLLER_ROUTE_CC_RATCHET: dict[str, int] = {
+    "_route_health": 13,
+    "_route_events": 14,
+    "_route_events_subscriptions": 5,
+    "_route_session_create": 4,
+    "_route_internal_selection": 13,
+    "_route_internal_stage": 5,
+    "_route_session_save": 10,
+    "_route_session_retext": 4,
+    "_route_session_reword": 8,
+    "_route_session_retry": 4,
+    "_route_session_export": 1,
+    "_route_progressive_enqueue": 8,
+    "_route_queue_status": 9,
+    "_route_worker_status": 2,
+    "_route_session_status": 229,
+    "_route_api_render": 65,
+    "_route_verify_language": 6,
+    "_route_lookup_or_session_render": 105,
+    "_route_api_lookup": 49,
+    "_route_api_tag": 17,
+    "_route_api_export": 1,
+    "_route_confirm_language": 58,
+    "_route_spawn_tabs": 20,
+    "_route_audio": 2,
+    "_route_admin_page": 4,
+    "_route_static_assets": 5,
+    "_route_static_web": 13,
+    "_route_admin_projects": 5,
+    "_route_admin_projects_update": 7,
+    "_route_admin_projects_delete": 3,
+    "_route_admin_projects_link": 5,
+    "_route_admin_projects_batch_link": 13,
+    "_route_admin_projects_unlink": 4,
+    "_route_admin_projects_reorder": 4,
+    "_route_admin_projects_export_deck": 3,
+    "_route_admin_projects_synthesize": 28,
+    "_route_admin_sessions": 8,
+    "_route_admin_sessions_delete": 7,
+    "_route_admin_sessions_batch_delete": 14,
+    "_route_session_tsv": 18,
+    "_route_import_tsv": 13,
+    "_route_admin_trash": 2,
+    "_route_admin_trash_restore": 9,
+    "_route_admin_trash_purge": 6,
+    "_route_backup_snapshot": 3,
+    "_route_backup_dump_sql": 2,
+    "_route_db_vacuum": 2,
+    "_route_admin_telemetry": 3,
+    "_route_shutdown": 2,
+}
 CORE_REQUIRED_SQLITE_TABLES = frozenset({
     "sessions",
     "sentences",
@@ -291,15 +349,38 @@ _FSM_SCHEMA_URI = "https://kardenwort.dev/schemas/fsm/v1"
 _ERR_LITERAL_RE = re.compile(r"\bERR_[A-Z0-9_]+\b")
 _MIGRATION_PREFIX_RE = re.compile(r"^(\d+)")
 _SQL_STATEMENT_RE = re.compile(
-    r"\b(?:SELECT|INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE)\b",
-    re.I,
+    r"\b(?:SELECT\b.+\bFROM\b|INSERT\s+(?:OR\s+\w+\s+)?INTO\b|"
+    r'UPDATE\s+["`]?[a-z_][a-z0-9_]*["`]?\s+SET\b|DELETE\s+FROM\b|CREATE\s+TABLE\b)',
+    re.I | re.S,
 )
 _SQL_CTE_RE = re.compile(
     r"\b(?:WITH(?:\s+RECURSIVE)?|,)\s+([a-z_][a-z0-9_]*)\s*(?:\([^)]*\))?\s*AS\s*\(",
     re.I,
 )
-_SQL_TABLE_RE = re.compile(r'\b(?:FROM|INTO|UPDATE|JOIN)\s+["`]?([a-z_][a-z0-9_]*)["`]?', re.I)
-_SQL_IGNORED_TOKENS = frozenset({"select", "values", "set", "where", "overview_selections_new"})
+_SQL_TABLE_RE = re.compile(
+    r'\b(?:FROM|INTO|JOIN)\s+["`]?([a-z_][a-z0-9_]*)["`]?|\bUPDATE\s+["`]?([a-z_][a-z0-9_]*)["`]?\s+SET\b',
+    re.I,
+)
+_SQL_INSERT_COLS_RE = re.compile(
+    r'\bINSERT\s+(?:OR\s+\w+\s+)?INTO\s+["`]?([a-z_][a-z0-9_]*)["`]?\s*\(([^()]+)\)',
+    re.I,
+)
+_SQL_UPDATE_SET_RE = re.compile(
+    r'\bUPDATE\s+["`]?([a-z_][a-z0-9_]*)["`]?\s+SET\s+(.*?)(?:\bWHERE\b|\bRETURNING\b|;|$)',
+    re.I | re.S,
+)
+_SQL_QUALIFIED_COL_RE = re.compile(r'\b([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\b', re.I)
+_SQL_IGNORED_TOKENS = frozenset({
+    "select",
+    "values",
+    "set",
+    "where",
+    "overview_selections_new",
+    "session_provider_state_new",
+    "words_new",
+    "sessions_new",
+})
+_SQL_PSEUDO_TABLES = frozenset({"excluded", "old", "new", "sqlite_master", "sqlite_temp_master"})
 
 
 def _extract_node_imports(node: ast.AST) -> set[str]:
@@ -416,9 +497,9 @@ def _tables_in_sql_text(text: str) -> set[str]:
     excluded = ctes | _SQL_IGNORED_TOKENS
     return {
         low
-        for table in _SQL_TABLE_RE.findall(text)
-        for low in (table.lower(),)
-        if low not in excluded and not low.startswith("sqlite_")
+        for g1, g2 in _SQL_TABLE_RE.findall(text)
+        for low in ((g1 or g2).lower(),)
+        if low and low not in excluded and not low.startswith("sqlite_")
     }
 
 
@@ -428,6 +509,56 @@ def _extract_sql_tables(tree: ast.AST) -> set[str]:
         if _SQL_STATEMENT_RE.search(text):
             tables.update(_tables_in_sql_text(text))
     return tables
+
+
+def _extract_update_set_columns(set_clause: str) -> set[str]:
+    cols: set[str] = set()
+    depth = 0
+    buf: list[str] = []
+    parts: list[str] = []
+    for ch in set_clause:
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    for part in parts:
+        match = re.match(r'\s*["`]?([a-z_][a-z0-9_]*)["`]?\s*=', part, re.I)
+        if match:
+            cols.add(match.group(1).lower())
+    return cols
+
+
+def _extract_sql_column_refs(tree: ast.AST, known_tables: set[str]) -> set[tuple[str, str]]:
+    refs: set[tuple[str, str]] = set()
+    for text in _iter_non_doc_strings(tree):
+        if not _SQL_STATEMENT_RE.search(text):
+            continue
+        ctes = {match.lower() for match in _SQL_CTE_RE.findall(text)}
+        for tbl, cols_raw in _SQL_INSERT_COLS_RE.findall(text):
+            low_tbl = tbl.lower()
+            if low_tbl in known_tables and low_tbl not in ctes:
+                for col in cols_raw.split(","):
+                    cleaned = col.strip().strip('"`').lower()
+                    if re.fullmatch(r"[a-z_][a-z0-9_]*", cleaned):
+                        refs.add((low_tbl, cleaned))
+        for tbl, set_clause in _SQL_UPDATE_SET_RE.findall(text):
+            low_tbl = tbl.lower()
+            if low_tbl in known_tables and low_tbl not in ctes:
+                for col in _extract_update_set_columns(set_clause):
+                    refs.add((low_tbl, col))
+        for tbl, col in _SQL_QUALIFIED_COL_RE.findall(text):
+            low_tbl = tbl.lower()
+            low_col = col.lower()
+            if low_tbl in known_tables and low_tbl not in ctes and low_tbl not in _SQL_PSEUDO_TABLES:
+                refs.add((low_tbl, low_col))
+    return refs
 
 
 def _migration_sort_key(path: Path) -> tuple[int, int, str]:
@@ -486,18 +617,44 @@ def _call_target_label(node: ast.Call) -> str | None:
     return None
 
 
+def _expr_text(node: ast.AST) -> str:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        prefix = _expr_text(node.value)
+        return f"{prefix}.{node.attr}" if prefix else node.attr
+    return ""
+
+
 def _call_arg_text(node: ast.Call) -> str:
-    parts: list[str] = []
-    for arg in node.args:
-        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-            parts.append(arg.value)
-        elif isinstance(arg, ast.Name):
-            parts.append(arg.id)
-    return " ".join(parts)
+    parts = [_expr_text(arg) for arg in node.args]
+    parts.extend(_expr_text(kw.value) for kw in node.keywords)
+    return " ".join(part for part in parts if part)
+
+
+def _is_patch_object_call(node: ast.Call) -> bool:
+    if not isinstance(node.func, ast.Attribute) or node.func.attr != "object":
+        return False
+    base = _expr_text(node.func.value)
+    return base == "patch" or base.endswith(".patch")
+
+
+def _is_monkeypatch_setattr_call(node: ast.Call) -> bool:
+    if not isinstance(node.func, ast.Attribute) or node.func.attr != "setattr":
+        return False
+    return _expr_text(node.func.value) == "monkeypatch"
+
+
+def _is_mock_call(node: ast.Call) -> bool:
+    label = _call_target_label(node)
+    return label in MOCK_CALL_NAMES or _is_patch_object_call(node) or _is_monkeypatch_setattr_call(node)
 
 
 def _call_mocks_internal_db(node: ast.Call) -> str | None:
-    if _call_target_label(node) not in {"patch", "object", "setattr"}:
+    label = _call_target_label(node)
+    if label not in {"patch", "setattr"} and not _is_patch_object_call(node):
         return None
     combined = _call_arg_text(node)
     for forbidden in INTERNAL_DB_MOCK_TARGETS:
@@ -509,7 +666,7 @@ def _call_mocks_internal_db(node: ast.Call) -> str | None:
 def _count_function_mocks(func: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
     total = 0
     for node in ast.walk(func):
-        if isinstance(node, ast.Call) and _call_target_label(node) in MOCK_CALL_NAMES:
+        if isinstance(node, ast.Call) and _is_mock_call(node):
             total += 1
     return total
 
@@ -601,6 +758,10 @@ def test_pure_domain_and_core_modules_have_no_io_or_shell_imports(ast_cache: Ast
         violations.extend(_check_pure_module(ast_cache, repo_root / f"{name}.py", BANNED_PURE_IO_IMPORTS))
     for name in EXTRACTED_PURE_BOUNDARY_MODULES:
         violations.extend(_check_pure_module(ast_cache, repo_root / f"{name}.py", BANNED_CORE_IMPORTS))
+    secrets_imports = _collect_imports(ast_cache.parse(repo_root / "kardenwort_secrets.py"))
+    bad_secrets = sorted(secrets_imports & (BANNED_SHELL_MODULES | BANNED_CORE_IMPORTS))
+    if bad_secrets:
+        violations.append(f"kardenwort_secrets.py: forbidden shell/DB/network imports {bad_secrets}")
     assert not violations, format_violation(
         rule="Pure functional core and contract modules MUST NOT import I/O, UI, DB, network, or shell modules.",
         because="; ".join(violations),
@@ -704,7 +865,33 @@ def test_governed_shell_slices_meet_cyclomatic_complexity_ceiling(ast_cache: Ast
     )
 
 
-def test_sqlite_migrations_integrity_and_table_parity(ast_cache: AstParseCache, repo_root: Path) -> None:
+def test_controller_route_handlers_meet_cc_ratchet(ast_cache: AstParseCache, repo_root: Path) -> None:
+    tree = ast_cache.parse(repo_root / "kardenwort_controller.py")
+    measured: dict[str, int] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "ControllerRequestHandler":
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("_route_"):
+                    measured[item.name] = _cyclomatic_complexity(item)
+    over_ceiling = [
+        f"{name}={score} (ceiling={_CONTROLLER_ROUTE_CC_RATCHET.get(name, 7)})"
+        for name, score in sorted(measured.items())
+        if score > _CONTROLLER_ROUTE_CC_RATCHET.get(name, 7)
+    ]
+    assert measured and not over_ceiling, format_violation(
+        rule="Controller _route_* handlers MUST NOT exceed their CC ratchet ceiling (new routes MUST stay CC <= 7).",
+        because=f"Route CC ratchet violations: {over_ceiling}.",
+        fix="Extract pure helpers or decompose branches so route handler complexity never increases.",
+    )
+
+
+def test_sqlite_migrations_integrity_and_table_parity(
+    ast_cache: AstParseCache,
+    repo_root: Path,
+    tmp_path: Path,
+) -> None:
+    from kardenwort_db import KardenwortDB
+
     migration_files = sorted((repo_root / "schemas" / "migrations").glob("*.sql"), key=_migration_sort_key)
     assert len(migration_files) >= 17, format_violation(
         rule="SQLite migration directory MUST contain all canonical forward-only SQL migrations.",
@@ -733,6 +920,10 @@ def test_sqlite_migrations_integrity_and_table_parity(ast_cache: AstParseCache, 
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
             ).fetchall()
         }
+        schema_columns: dict[str, set[str]] = {}
+        for tbl in migrated_tables:
+            col_rows = conn.execute(f'PRAGMA table_info("{tbl}");').fetchall()
+            schema_columns[tbl.lower()] = {str(r[1]).lower() for r in col_rows} | {"rowid", "_rowid_", "oid"}
     finally:
         conn.close()
 
@@ -741,15 +932,68 @@ def test_sqlite_migrations_integrity_and_table_parity(ast_cache: AstParseCache, 
         because=f"integrity_check={integrity}, foreign_key_check={fk_errors}.",
         fix="Inspect foreign-key constraints and table definitions in schemas/migrations/*.sql.",
     )
-    referenced_tables: set[str] = set()
-    for mod_name in SQL_TABLE_AUDIT_MODULES:
-        referenced_tables.update(_extract_sql_tables(ast_cache.parse(repo_root / mod_name)))
-    missing_tables = sorted((referenced_tables | CORE_REQUIRED_SQLITE_TABLES) - migrated_tables)
-    assert not missing_tables, format_violation(
-        rule="Every SQLite table referenced by DB/state modules MUST exist after applying schemas/migrations/*.sql.",
-        because=f"Tables referenced in Python but absent from migrated schema: {missing_tables}.",
-        fix="Add a forward-only SQL migration creating the missing table(s) or fix the table name typo.",
+
+    # Real KardenwortDB._apply_migration idempotency contract check
+    db_file = tmp_path / "migration_contract.db"
+    db = KardenwortDB(db_path=db_file, migrations_dir=repo_root / "schemas" / "migrations")
+    db.run_migrations()
+    db.run_migrations()
+    with db.get_connection(read_only=True) as real_conn:
+        real_integrity = [tuple(r) for r in real_conn.execute("PRAGMA integrity_check;").fetchall()]
+        real_fk = real_conn.execute("PRAGMA foreign_key_check;").fetchall()
+        applied_count = real_conn.execute("SELECT COUNT(*) FROM _migrations;").fetchone()[0]
+    assert real_integrity == [("ok",)] and not real_fk and applied_count == len(migration_files), format_violation(
+        rule="KardenwortDB._apply_migration MUST apply all migrations cleanly and remain idempotent.",
+        because=f"integrity={real_integrity}, fk={real_fk}, applied={applied_count}/{len(migration_files)}.",
+        fix="Inspect KardenwortDB._apply_migration and schemas/migrations/*.sql.",
     )
+
+    referenced_tables: set[str] = set()
+    column_violations: list[str] = []
+    known_lower = {t.lower() for t in migrated_tables}
+    for mod_name in SQL_TABLE_AUDIT_MODULES:
+        tree = ast_cache.parse(repo_root / mod_name)
+        referenced_tables.update(_extract_sql_tables(tree))
+        for tbl, col in sorted(_extract_sql_column_refs(tree, known_lower)):
+            if col not in schema_columns.get(tbl, set()):
+                column_violations.append(f"{mod_name}:{tbl}.{col}")
+    missing_tables = sorted((referenced_tables | CORE_REQUIRED_SQLITE_TABLES) - migrated_tables)
+    assert not missing_tables and not column_violations, format_violation(
+        rule="Every SQLite table and column referenced across all 9 SQL modules MUST exist in the migrated schema.",
+        because=f"missing_tables={missing_tables}, unknown_columns={column_violations}.",
+        fix="Add a forward-only SQL migration or fix the SQL table/column name typo.",
+    )
+
+
+def test_all_eight_config_dataclasses_match_json_schemas(repo_root: Path) -> None:
+    import kardenwort_isolation as isolation_mod
+    import kardenwort_secrets as secrets_mod
+    from tests.schema_validator import (
+        _SCHEMA_FILES,
+        assert_dataclass_schema_parity,
+        validate_dataclass,
+    )
+
+    disk_schemas = sorted(p.name for p in (repo_root / "schemas" / "config").glob("*.json"))
+    registered_schemas = sorted(_SCHEMA_FILES.values())
+    assert len(disk_schemas) == 8 and disk_schemas == registered_schemas, format_violation(
+        rule="All 8 schemas/config/*.json files MUST be registered 1:1 in tests/schema_validator._SCHEMA_FILES.",
+        because=f"disk={disk_schemas}, registered={registered_schemas}.",
+        fix="Register every config JSON Schema in tests/schema_validator.py.",
+    )
+    config_classes = (
+        desk.RuntimeTokenConfig,
+        desk.BatchMergeConfig,
+        desk.DeGCSConfig,
+        desk.SentenceBoundaryConfig,
+        desk.SentencesModeConfig,
+        desk.HoverHighlightConfig,
+        secrets_mod.SecretsConfig,
+        isolation_mod.TestingIsolationConfig,
+    )
+    for cls in config_classes:
+        assert_dataclass_schema_parity(cls)
+        validate_dataclass(cls())
 
 
 def test_all_json_schemas_are_valid(repo_root: Path) -> None:
@@ -849,6 +1093,22 @@ def test_config_template_and_runtime_default_parity(repo_root: Path, tmp_path: P
         rule="config.ini.template MUST uphold Owner Item 11A, Item 3A, and scrubbed secret defaults.",
         because=f"Template mismatches (actual, expected): {mismatches}.",
         fix="Restore canonical defaults in config.ini.template.",
+    )
+    secret_keys = (("server", "api_key"), ("intellifiller", "api_key"), ("deepl", "api_key"))
+    leaked_secrets: list[str] = []
+    for cfg_name in ("config.ini.template", "config.ini"):
+        cfg_path = repo_root / cfg_name
+        if not cfg_path.is_file():
+            continue
+        parsed_cfg = configparser.ConfigParser(allow_no_value=True, interpolation=None)
+        parsed_cfg.read(cfg_path, encoding="utf-8-sig")
+        for section, key in secret_keys:
+            if parsed_cfg.get(section, key, fallback="").strip():
+                leaked_secrets.append(f"{cfg_name}:[{section}] {key}")
+    assert not leaked_secrets, format_violation(
+        rule="Tracked config.ini and config.ini.template MUST NOT contain plaintext API keys.",
+        because=f"Non-empty secret key(s) detected in tracked config: {leaked_secrets}.",
+        fix="Move credentials into ~/.kardenwort/secrets.ini and leave tracked config key(s) empty.",
     )
     _assert_loaded_template_owner_defaults(repo_root, tmp_path)
     # Owner Item 11A strict runtime fallback parity (empty config matches config.ini.template defaults).
@@ -951,8 +1211,17 @@ def test_canonical_suites_enforce_no_sleep_no_db_mocks_and_three_mock_limit(
         for test_file in sorted((repo_root / "tests" / tier).glob("test_*.py")):
             rel = test_file.relative_to(repo_root).as_posix()
             violations.extend(_audit_canonical_test_tree(ast_cache.parse(test_file), rel))
+    harness_files = (
+        repo_root / "tests" / "conftest.py",
+        repo_root / "tests" / "e2e" / "conftest.py",
+        repo_root / "tests" / "fixtures" / "sidecar_twins.py",
+    )
+    for harness_file in harness_files:
+        if harness_file.is_file():
+            rel = harness_file.relative_to(repo_root).as_posix()
+            violations.extend(_audit_call_issues(ast_cache.parse(harness_file), rel))
     assert not violations, format_violation(
-        rule="Canonical suites MUST contain zero time.sleep/wait_for_timeout, zero DB mocks, and <= 3 mocks/test.",
+        rule="Canonical suites and test harnesses MUST contain zero sleep, zero DB mocks, and <= 3 mocks/test.",
         because="; ".join(violations),
         fix="Replace sleeps with condition polling, use real isolated SQLite, and extract pure helpers if > 3 mocks.",
     )
@@ -962,11 +1231,19 @@ def test_canonical_hygiene_scanner_catches_forbidden_patterns() -> None:
     sample = (
         "import time\n"
         "from unittest.mock import MagicMock, patch\n"
-        "def test_bad(page):\n"
+        "def test_bad(page, monkeypatch):\n"
         "    time.sleep(0.1)\n"
         "    page.wait_for_timeout(500)\n"
         "    with patch('kardenwort_db.KardenwortDB'):\n"
         "        a, b, c, d = MagicMock(), MagicMock(), MagicMock(), MagicMock()\n"
+        "def test_bad_monkeypatch_and_patch_object(monkeypatch, desk):\n"
+        "    monkeypatch.setattr(kardenwort_db, 'KardenwortDB', object)\n"
+        "    patch.object(desk.SqliteStorageAdapter, 'save_session')\n"
+        "    patch(target='sqlite3.connect')\n"
+        "    monkeypatch.setattr(desk, 'a', 1)\n"
+        "    monkeypatch.setattr(desk, 'b', 2)\n"
+        "    monkeypatch.setattr(desk, 'c', 3)\n"
+        "    monkeypatch.setattr(desk, 'd', 4)\n"
     )
     findings = _audit_canonical_test_tree(ast.parse(sample, filename="probe.py"), "probe.py")
     joined = "\n".join(findings)
@@ -974,11 +1251,18 @@ def test_canonical_hygiene_scanner_catches_forbidden_patterns() -> None:
         "time.sleep" in joined
         and "wait_for_timeout" in joined
         and "KardenwortDB" in joined
+        and "SqliteStorageAdapter" in joined
+        and "sqlite3" in joined
+        and "test_bad uses" in joined
+        and "test_bad_monkeypatch_and_patch_object uses" in joined
         and "> 3 limit" in joined
     ), format_violation(
-        rule="Canonical test-hygiene AST scanner MUST detect sleep, wait_for_timeout, DB mocks, and > 3 mocks.",
+        rule=(
+            "Canonical test-hygiene AST scanner MUST detect sleep, wait_for_timeout, DB mocks "
+            "(including monkeypatch.setattr, patch.object, attributes, kwargs), and > 3 mocks."
+        ),
         because=f"Scanner missed one or more synthetic violations: {findings}.",
-        fix="Verify _audit_canonical_test_tree checks all four prohibited test patterns.",
+        fix="Verify _audit_canonical_test_tree checks all prohibited patterns across positional and keyword args.",
     )
 
 
@@ -1077,14 +1361,23 @@ def test_frontend_skeleton_and_workspace_tabs_hashimoto_guards(repo_root: Path) 
         because="Found `/\\.\\.\\.$/` heuristic in web/js/app.js, risking deletion of real ellipsis translations.",
         fix="Use explicit `data-skeleton-placeholder=\"true\"` markers and bounded legacy label allowlist.",
     )
-    tabs_js = (repo_root / "web" / "js" / "components" / "WorkspaceTabs.js").read_text(encoding="utf-8")
-    match = re.search(r"function\s+formatProviderSkeletonLabel\s*\([^)]*\)\s*\{[^}]*\}", tabs_js, re.S)
-    assert match is not None, format_violation(
+    tabs_rel = "web/js/components/WorkspaceTabs.js"
+    tabs_js = (repo_root / tabs_rel).read_text(encoding="utf-8")
+    extracted_tabs = _run_node_js_analyzer(
+        [{
+            "path": str(repo_root / tabs_rel),
+            "rel": tabs_rel,
+            "names": ["formatProviderSkeletonLabel", "getTextBaseProvider"],
+        }],
+        include_source=True,
+    )
+    fpsl_info = extracted_tabs[tabs_rel]["functions"].get("formatProviderSkeletonLabel")
+    assert fpsl_info is not None, format_violation(
         rule="WorkspaceTabs.js MUST define formatProviderSkeletonLabel delegating fail-fast to window.",
         because="Could not locate function formatProviderSkeletonLabel in web/js/components/WorkspaceTabs.js.",
         fix="Restore canonical fail-fast formatProviderSkeletonLabel delegator in WorkspaceTabs.js.",
     )
-    body = match.group(0)
+    body = fpsl_info["source"]
     forbidden_keys = [k for k in ("'argos':", "'google':", "'deepl':", "'intellifiller':") if k in body]
     has_throw = "throw new Error('Required canonical formatProviderSkeletonLabel helper is unavailable')" in body
     assert has_throw and not forbidden_keys, format_violation(
@@ -1127,8 +1420,8 @@ def test_frontend_skeleton_and_workspace_tabs_hashimoto_guards(repo_root: Path) 
         because="Found local `function syncSelectionsToCardsAndState(` in web/js/components/WorkspaceTabs.js.",
         fix="Delegate fail-fast to canonical window.syncSelectionsToCardsAndState.",
     )
-    gtbp_match = re.search(r"function\s+getTextBaseProvider\s*\([^)]*\)\s*\{[^}]*\}", tabs_js, re.S)
-    gtbp_body = gtbp_match.group(0) if gtbp_match else ""
+    gtbp_info = extracted_tabs[tabs_rel]["functions"].get("getTextBaseProvider")
+    gtbp_body = gtbp_info["source"] if gtbp_info else ""
     assert "throw new Error('Required canonical getTextBaseProvider helper is unavailable')" in gtbp_body, (
         format_violation(
             rule="WorkspaceTabs.getTextBaseProvider MUST delegate fail-fast to window.getTextBaseProvider.",
@@ -1172,18 +1465,6 @@ _CORE_DOCUMENTED_API_ROUTES: tuple[str, ...] = (
 _CONTRACT_ROUTE_TOKEN_RE = re.compile(r"`(/[a-zA-Z0-9_/*.\-]+)`")
 
 
-def _controller_handler_methods(ast_cache: AstParseCache, repo_root: Path) -> set[str]:
-    tree = ast_cache.parse(repo_root / "kardenwort_controller.py")
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == "ControllerRequestHandler":
-            return {
-                item.name
-                for item in node.body
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
-            }
-    return set()
-
-
 def _route_covered_by_exact_paths(endpoint: str, exact_paths: frozenset[str]) -> bool:
     if endpoint.endswith("*"):
         prefix = endpoint[:-1]
@@ -1205,6 +1486,18 @@ def _wiki_documented_api_routes() -> list[str]:
     return _CONTRACT_ROUTE_TOKEN_RE.findall(section_match.group(1))
 
 
+def _controller_handler_signatures(ast_cache: AstParseCache, repo_root: Path) -> dict[str, list[str]]:
+    tree = ast_cache.parse(repo_root / "kardenwort_controller.py")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "ControllerRequestHandler":
+            return {
+                item.name: [arg.arg for arg in item.args.args]
+                for item in node.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+    return {}
+
+
 def test_controller_declarative_route_table_parity(ast_cache: AstParseCache, repo_root: Path) -> None:
     import kardenwort_controller_routes as routes
     from kardenwort_state_http import STATE_ROUTES
@@ -1215,12 +1508,35 @@ def test_controller_declarative_route_table_parity(ast_cache: AstParseCache, rep
         because=f"table_len={len(routes.EXACT_ROUTE_TABLE)}, unique_len={len(routes.EXACT_ROUTES_BY_PATH)}.",
         fix="Deduplicate path entries in kardenwort_controller_routes.EXACT_ROUTE_TABLE.",
     )
-    handler_methods = _controller_handler_methods(ast_cache, repo_root)
+    handler_sigs = _controller_handler_signatures(ast_cache, repo_root)
+    handler_methods = set(handler_sigs)
     missing_handlers = sorted(routes.all_declared_handler_names() - handler_methods)
     assert not missing_handlers, format_violation(
         rule="Every handler referenced by kardenwort_controller_routes MUST exist on ControllerRequestHandler.",
         because=f"Missing ControllerRequestHandler methods: {missing_handlers}.",
         fix="Implement or align each missing handler method on ControllerRequestHandler.",
+    )
+    bad_sigs = [
+        f"{name}({', '.join(handler_sigs[name])})"
+        for name in sorted(routes.all_declared_handler_names())
+        if handler_sigs[name][:3] != ["self", "method", "path"]
+    ]
+    assert not bad_sigs, format_violation(
+        rule="Every declared route handler (including _state_request) MUST accept (self, method, path, ...).",
+        because=f"Misaligned handler signatures: {bad_sigs}.",
+        fix="Align handler signature to (self, method, path, qs=None, match=None).",
+    )
+    all_specs = (*routes.EXACT_ROUTE_TABLE, *routes.PREFIX_ROUTE_TABLE, *routes.PATTERN_ROUTE_TABLE)
+    bad_auth = [
+        getattr(spec, "path", getattr(spec, "prefix", getattr(spec, "name", "?")))
+        for spec in all_specs
+        if spec.auth_policy not in routes.VALID_AUTH_POLICIES
+        or ("POST" in spec.methods and spec.auth_policy == "public")
+    ]
+    assert not bad_auth, format_violation(
+        rule="Every route MUST declare a valid auth_policy and mutating POST routes MUST NEVER be public.",
+        because=f"Invalid or unsafe auth_policy on route(s): {bad_auth}.",
+        fix="Assign a valid non-public auth_policy in kardenwort_controller_routes.py.",
     )
     missing_state_routes = sorted(set(STATE_ROUTES) - exact_paths)
     assert not missing_state_routes, format_violation(
@@ -1231,12 +1547,24 @@ def test_controller_declarative_route_table_parity(ast_cache: AstParseCache, rep
     unresolved = [
         path
         for path in sorted(exact_paths)
-        if routes.allowed_methods_for_path(path) is None or routes.resolve_route(path, {}) is None
+        if routes.allowed_methods_for_path(path) is None
+        or routes.resolve_route(path, {}) is None
+        or routes.auth_policy_for_path(path) not in routes.VALID_AUTH_POLICIES
     ]
+    for prefix_spec in routes.PREFIX_ROUTE_TABLE:
+        probe = f"{prefix_spec.prefix}sample.js"
+        if routes.allowed_methods_for_path(probe) is None or routes.resolve_route(probe, {}) is None:
+            unresolved.append(probe)
+    for pattern_probe in (
+        "/api/v1/sessions/20260101000001/worker_status",
+        "/api/v1/sessions/20260101000001/tsv",
+    ):
+        if routes.allowed_methods_for_path(pattern_probe) is None or routes.resolve_route(pattern_probe, {}) is None:
+            unresolved.append(pattern_probe)
     assert not unresolved, format_violation(
-        rule="Every declared exact route MUST resolve allowed methods and a target handler cleanly.",
-        because=f"Unresolved exact routes: {unresolved}.",
-        fix="Ensure EXACT_ROUTE_TABLE, ROUTE_ALLOWED_METHODS, and resolve_route remain consistent.",
+        rule="Every exact, prefix, and pattern route MUST resolve methods, auth_policy, and handler cleanly.",
+        because=f"Unresolved routes: {unresolved}.",
+        fix="Ensure EXACT_ROUTE_TABLE, PREFIX_ROUTE_TABLE, PATTERN_ROUTE_TABLE, and resolve_route remain consistent.",
     )
     expected_contract_routes = sorted(set(_CORE_DOCUMENTED_API_ROUTES) | set(_wiki_documented_api_routes()))
     missing_contract_routes = [
@@ -1249,8 +1577,6 @@ def test_controller_declarative_route_table_parity(ast_cache: AstParseCache, rep
     )
 
 
-_JS_NOISE_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/')
-_JS_DECISION_RE = re.compile(r"\b(?:if|for|while|case|catch)\b|&&|\|\||\?")
 _APP_JS_STRANGLED_LINE_CEILING = 12500
 _REQUIRED_APP_JS_DELEGATIONS: tuple[str, ...] = (
     "window.LemmaFormatters",
@@ -1535,43 +1861,222 @@ _GOVERNED_JS_SLICES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _extract_js_function_body(source: str, name: str) -> str | None:
-    match = re.search(r"\bfunction\s+" + re.escape(name) + r"\s*\([^)]*\)\s*\{", source)
-    if match is None:
-        return None
-    rest = _JS_NOISE_RE.sub('""', source[match.end():])
-    depth = 1
-    for idx, ch in enumerate(rest):
-        depth += (ch == "{") - (ch == "}")
-        if depth == 0:
-            return rest[:idx]
-    return None
+_NODE_JS_CC_SCRIPT = r"""
+const fs = require('fs');
+const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
+const REGEX_PREV = new Set([
+  '(', '[', '{', ',', ';', ':', '=', '!', '?', '&', '|', '^', '~',
+  '+', '-', '*', '%', '<', '>', '=>', '&&', '||', '??',
+  'return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete',
+  'new', 'else', 'do', 'yield', 'await'
+]);
+const DECISION_WORDS = new Set(['if', 'for', 'while', 'case', 'catch']);
+const DECISION_OPS = new Set(['&&', '||', '??', '?']);
+
+function tokenize(src) {
+  const tokens = [];
+  const n = src.length;
+  let i = 0;
+  let prevSig = null;
+  const tplStack = [];
+
+  function pushTok(type, value, start, end) {
+    tokens.push({ type, value, start, end });
+    prevSig = value;
+  }
+
+  function scanTemplate(startIdx) {
+    let j = startIdx;
+    while (j < n) {
+      const c = src[j];
+      if (c === '\\') { j += 2; continue; }
+      if (c === '`') { return j + 1; }
+      if (c === '$' && src[j + 1] === '{') {
+        tplStack.push(0);
+        return j + 2;
+      }
+      j += 1;
+    }
+    return j;
+  }
+
+  while (i < n) {
+    const ch = src[i];
+    const next = src[i + 1] || '';
+    if (/\s/.test(ch)) { i += 1; continue; }
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < n && src[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+    if (ch === '\'' || ch === '"') {
+      const start = i;
+      const q = ch;
+      i += 1;
+      while (i < n) {
+        if (src[i] === '\\') { i += 2; continue; }
+        if (src[i] === q) { i += 1; break; }
+        i += 1;
+      }
+      pushTok('str', '""', start, i);
+      continue;
+    }
+    if (ch === '`') {
+      const start = i;
+      i = scanTemplate(i + 1);
+      pushTok('tpl', '``', start, i);
+      continue;
+    }
+    if (ch === '/' && (prevSig === null || REGEX_PREV.has(prevSig))) {
+      const start = i;
+      i += 1;
+      let inClass = false;
+      while (i < n) {
+        if (src[i] === '\\') { i += 2; continue; }
+        if (src[i] === '[') inClass = true;
+        else if (src[i] === ']') inClass = false;
+        else if (src[i] === '/' && !inClass) { i += 1; break; }
+        else if (src[i] === '\n') break;
+        i += 1;
+      }
+      while (i < n && /[a-z]/i.test(src[i])) i += 1;
+      pushTok('regex', '//', start, i);
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < n && /[A-Za-z0-9_$]/.test(src[i])) i += 1;
+      pushTok('id', src.slice(start, i), start, i);
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < n && /[0-9a-fA-FxXoObBn._]/.test(src[i])) i += 1;
+      pushTok('num', '0', start, i);
+      continue;
+    }
+    const two = ch + next;
+    if (two === '&&' || two === '||' || two === '??' || two === '?.' || two === '=>') {
+      pushTok('op', two, i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch === '{' && tplStack.length > 0) {
+      tplStack[tplStack.length - 1] += 1;
+      pushTok('punc', '{', i, i + 1);
+      i += 1;
+      continue;
+    }
+    if (ch === '}' && tplStack.length > 0) {
+      if (tplStack[tplStack.length - 1] === 0) {
+        tplStack.pop();
+        i = scanTemplate(i + 1);
+        continue;
+      }
+      tplStack[tplStack.length - 1] -= 1;
+      pushTok('punc', '}', i, i + 1);
+      i += 1;
+      continue;
+    }
+    pushTok('punc', ch, i, i + 1);
+    i += 1;
+  }
+  return tokens;
+}
+
+function analyzeSource(src, wantedNames, includeSource) {
+  const wanted = new Set(wantedNames);
+  const tokens = tokenize(src);
+  const found = {};
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.type !== 'id' || t.value !== 'function') continue;
+    const nameTok = tokens[i + 1];
+    if (!nameTok || nameTok.type !== 'id' || !wanted.has(nameTok.value)) continue;
+    if (found[nameTok.value]) continue;
+    let j = i + 2;
+    if (!tokens[j] || tokens[j].value !== '(') continue;
+    let pDepth = 0;
+    while (j < tokens.length) {
+      if (tokens[j].value === '(') pDepth += 1;
+      else if (tokens[j].value === ')') { pDepth -= 1; if (pDepth === 0) { j += 1; break; } }
+      j += 1;
+    }
+    if (!tokens[j] || tokens[j].value !== '{') continue;
+    const bodyStart = tokens[j].start;
+    let bDepth = 0;
+    let cc = 1;
+    let bodyEnd = src.length;
+    while (j < tokens.length) {
+      const cur = tokens[j];
+      if (cur.value === '{') bDepth += 1;
+      else if (cur.value === '}') {
+        bDepth -= 1;
+        if (bDepth === 0) { bodyEnd = cur.end; break; }
+      } else if (cur.type === 'id' && DECISION_WORDS.has(cur.value)) {
+        cc += 1;
+      } else if (DECISION_OPS.has(cur.value)) {
+        cc += 1;
+      }
+      j += 1;
+    }
+    const entry = { cc };
+    if (includeSource) entry.source = src.slice(t.start, bodyEnd);
+    found[nameTok.value] = entry;
+  }
+  return found;
+}
+
+const out = {};
+for (const item of payload.files) {
+  const src = item.source !== undefined ? item.source : fs.readFileSync(item.path, 'utf8');
+  out[item.rel] = { functions: analyzeSource(src, item.names, !!payload.include_source) };
+}
+process.stdout.write(JSON.stringify(out));
+"""
 
 
-def _measure_js_slice_file(repo_root: Path, rel_path: str, names: tuple[str, ...]) -> tuple[list[str], list[str]]:
-    source = (repo_root / rel_path).read_text(encoding="utf-8")
-    missing: list[str] = []
-    over_ceiling: list[str] = []
-    for name in names:
-        body = _extract_js_function_body(source, name)
-        if body is None:
-            missing.append(f"{rel_path}:{name}")
-            continue
-        complexity = 1 + len(_JS_DECISION_RE.findall(body))
-        if complexity > 7:
-            over_ceiling.append(f"{rel_path}:{name}(CC={complexity})")
-    return missing, over_ceiling
+def _run_node_js_analyzer(files: list[dict[str, object]], *, include_source: bool = False) -> dict[str, dict]:
+    proc = subprocess.run(
+        ["node", "-e", _NODE_JS_CC_SCRIPT],
+        input=json.dumps({"files": files, "include_source": include_source}),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=True,
+    )
+    return json.loads(proc.stdout)
 
 
 def test_extracted_frontend_slices_enforce_cc_ceiling_and_exports(repo_root: Path) -> None:
+    specs = [
+        {"path": str(repo_root / rel_path), "rel": rel_path, "names": list(names)}
+        for rel_path, names in _GOVERNED_JS_SLICES.items()
+    ]
+    analyzed = _run_node_js_analyzer(specs)
     missing: list[str] = []
     over_ceiling: list[str] = []
     for rel_path, names in _GOVERNED_JS_SLICES.items():
-        file_missing, file_over = _measure_js_slice_file(repo_root, rel_path, names)
-        missing.extend(file_missing)
-        over_ceiling.extend(file_over)
+        funcs = analyzed.get(rel_path, {}).get("functions", {})
+        for name in names:
+            info = funcs.get(name)
+            if info is None:
+                missing.append(f"{rel_path}:{name}")
+                continue
+            complexity = int(info["cc"])
+            if complexity > 7:
+                over_ceiling.append(f"{rel_path}:{name}(CC={complexity})")
     assert not missing and not over_ceiling, format_violation(
-        rule="All Step 7/7 extracted frontend JS slices and app.js delegators MUST stay at CC <= 7.",
+        rule="All Step 7/7 extracted frontend JS slices and app.js delegators MUST stay at CC <= 7 (Node lexer).",
         because=f"missing={missing}, over_ceiling={over_ceiling}.",
         fix="Decompose any extracted JS helper exceeding CC=7 into cohesive pure sub-functions.",
     )
@@ -1588,9 +2093,40 @@ def test_extracted_frontend_slices_enforce_cc_ceiling_and_exports(repo_root: Pat
     )
 
 
+def test_node_js_lexer_ignores_literals_and_catches_real_cc_exceedance() -> None:
+    sample_js = (
+        "function cleanFn(x) {\n"
+        "  const s = 'if (a && b || c ? d : e) { }';\n"
+        "  const t = `if (x && y) { ${x?.prop ?? 1} }`;\n"
+        "  const r = /if|for|&&|\\?/g;\n"
+        "  // if (a) { while (b) {} }\n"
+        "  /* case 1: catch (e) {} */\n"
+        "  if (x) { return s + t + r; }\n"
+        "  return '';\n"
+        "}\n"
+        "function overLimit(a, b, c, d, e, f, g) {\n"
+        "  if (a && b || c) { if (d) { while (e) { for (let i = 0; i < 1; i++) { return f ? g : 0; } } } }\n"
+        "  return 1;\n"
+        "}\n"
+    )
+    analyzed = _run_node_js_analyzer(
+        [{"rel": "probe.js", "source": sample_js, "names": ["cleanFn", "overLimit"]}],
+        include_source=True,
+    )
+    funcs = analyzed["probe.js"]["functions"]
+    assert funcs["cleanFn"]["cc"] == 3 and "return ''" in funcs["cleanFn"]["source"]
+    assert funcs["overLimit"]["cc"] == 8
+
+
 def test_monolith_asts_are_parsed_at_most_once_per_session(ast_cache: AstParseCache, repo_root: Path) -> None:
-    desk_parses = ast_cache.parse_count(repo_root / "kardenwort_desk.py")
-    ctrl_parses = ast_cache.parse_count(repo_root / "kardenwort_controller.py")
+    desk_path = repo_root / "kardenwort_desk.py"
+    ctrl_path = repo_root / "kardenwort_controller.py"
+    desk_tree = ast_cache.parse(desk_path)
+    ctrl_tree = ast_cache.parse(ctrl_path)
+    assert ast_cache.parse(desk_path) is desk_tree
+    assert ast_cache.parse(ctrl_path) is ctrl_tree
+    desk_parses = ast_cache.parse_count(desk_path)
+    ctrl_parses = ast_cache.parse_count(ctrl_path)
     assert desk_parses == 1 and ctrl_parses == 1, format_violation(
         rule="Large monolith files MUST be parsed into AST at most once per static pytest session.",
         because=f"kardenwort_desk.py parses={desk_parses}, kardenwort_controller.py parses={ctrl_parses}.",

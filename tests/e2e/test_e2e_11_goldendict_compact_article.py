@@ -51,7 +51,7 @@ def test_e2e_11_api_lookup_auth_and_xss_escaping_boundaries(
         "/api/v1/lookup?text=Das+Haus.&language=de",
         token="",
     )
-    assert status in (401, 403), status
+    assert status == 403, status
 
     xss_text = "<img src=x onerror=window.__xss=1> Haus."
     rows = [

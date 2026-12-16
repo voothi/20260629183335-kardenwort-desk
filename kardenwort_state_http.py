@@ -6,7 +6,12 @@ from kardenwort_sqlite_preferences import PreferenceConflict
 from kardenwort_state_runtime import STATE_LOCK, preference_store, project_preferences
 
 
-STATE_ROUTES = frozenset({'/api/v1/config', '/api/v1/client-view', '/api/v1/browser-state/import', '/api/v1/set-language'})
+STATE_ROUTES = frozenset({
+    '/api/v1/config',
+    '/api/v1/client-view',
+    '/api/v1/browser-state/import',
+    '/api/v1/set-language',
+})
 
 
 def store_for(server):
@@ -67,8 +72,16 @@ def _import_view_callback(zid, client, view):
         return None
     if not isinstance(view, dict) or not {'active_card', 'active_tokens'} <= view.keys():
         raise ValueError('Invalid browser view')
+
     def _apply(connection):
-        return write_view(connection, zid, client, view['active_card'], view['active_tokens'], view.get('expected_revision'))
+        return write_view(
+            connection,
+            zid,
+            client,
+            view['active_card'],
+            view['active_tokens'],
+            view.get('expected_revision'),
+        )
     return _apply
 
 
@@ -89,9 +102,13 @@ def import_browser(server, body):
 
 
 def dispatch_state(server, path, method, body):
-    handlers = {('/api/v1/config', 'GET'): config_snapshot, ('/api/v1/config', 'POST'): update_config,
-        ('/api/v1/client-view', 'POST'): client_view, ('/api/v1/browser-state/import', 'POST'): import_browser,
-        ('/api/v1/set-language', 'POST'): language_command}
+    handlers = {
+        ('/api/v1/config', 'GET'): config_snapshot,
+        ('/api/v1/config', 'POST'): update_config,
+        ('/api/v1/client-view', 'POST'): client_view,
+        ('/api/v1/browser-state/import', 'POST'): import_browser,
+        ('/api/v1/set-language', 'POST'): language_command,
+    }
     handler = handlers.get((path, method))
     if handler is None:
         raise ValueError('Unsupported state request method')

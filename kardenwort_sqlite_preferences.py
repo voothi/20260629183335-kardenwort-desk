@@ -44,9 +44,11 @@ def require_revision(connection, key, expected):
 
 def write_preference(connection, key, value, expected=None):
     require_revision(connection, key, expected)
-    connection.execute('INSERT INTO preferences(key,value,revision) VALUES(?,?,1) '
+    connection.execute(
+        'INSERT INTO preferences(key,value,revision) VALUES(?,?,1) '
         'ON CONFLICT(key) DO UPDATE SET value=excluded.value,revision=preferences.revision+1',
-        (key, json.dumps(value)))
+        (key, json.dumps(value)),
+    )
     row = connection.execute('SELECT revision FROM preferences WHERE key=?', (key,)).fetchone()
     return dict(key=key, value=value, revision=row['revision'])
 
@@ -63,8 +65,10 @@ class PreferencesAdapter:
                 return
             existing = {row[0] for row in connection.execute('SELECT key FROM preferences')}
             values = configured_preferences(config, PREFERENCES.keys()-existing)
-            connection.executemany('INSERT OR IGNORE INTO preferences(key,value,revision) VALUES(?,?,0)',
-                [(key, json.dumps(value)) for key, value in values.items()])
+            connection.executemany(
+                'INSERT OR IGNORE INTO preferences(key,value,revision) VALUES(?,?,0)',
+                [(key, json.dumps(value)) for key, value in values.items()],
+            )
             connection.execute("INSERT INTO preference_metadata(name,value) VALUES('static_import_v1','complete')")
 
     def snapshot(self):

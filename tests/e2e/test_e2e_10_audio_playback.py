@@ -67,7 +67,7 @@ def test_e2e_10_rmb_inflected_payload_and_503_surfaces_error_without_fallback(
     row1 = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="1"]')
     with e2e_page.expect_response(lambda r: "/api/v1/audio/synthesize" in r.url) as err_resp:
         row1.click(button="left")
-    assert err_resp.value.status in (500, 503)
+    assert err_resp.value.status == 500
 
     err_toast = e2e_page.locator('[data-testid="kw-toast"][data-toast-type="error"]').first
     expect(err_toast).to_be_visible()
