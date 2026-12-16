@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import configparser
 import itertools
-from pathlib import Path
+import logging
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
@@ -14,6 +15,7 @@ import kardenwort_lemma_routing as lemma_routing
 import kardenwort_lookup_flow as lookup_flow
 from kardenwort_preference_contract import configured_preferences, parse_preference_command
 import kardenwort_restore_projection as restore_proj
+import kardenwort_secrets as secrets_store
 import kardenwort_state_contract as state_contract
 import kardenwort_theme as theme_contract
 from tests.schema_validator import assert_dataclass_schema_parity, validate_dataclass
@@ -804,3 +806,210 @@ def test_controller_routes_declarative_resolution_and_methods():
     assert ctrl_routes.allowed_methods_for_path("/api/v1/config") == ("GET", "POST", "OPTIONS")
     assert ctrl_routes.allowed_methods_for_path("/api/v1/sessions/abc/worker_status") == ("GET", "OPTIONS")
     assert "/api/v1/admin/projects/synthesize" in ctrl_routes.all_declared_exact_paths()
+
+
+# ---------------------------------------------------------------------------
+# 7. Cross-platform external secrets store (Step 7.5 Task 1.1)
+# ---------------------------------------------------------------------------
+
+
+def test_secrets_config_schema_parity_and_validation():
+    """Step 7.5 Task 1.1: SecretsConfig matches schemas/config/secrets_config.json and rejects invalid paths."""
+    assert_dataclass_schema_parity(secrets_store.SecretsConfig)
+    default_cfg = secrets_store.SecretsConfig()
+    assert default_cfg.secrets_file == "~/.kardenwort/secrets.ini"
+    validate_dataclass(default_cfg)
+
+    cp = configparser.ConfigParser(interpolation=None)
+    assert secrets_store.SecretsConfig.from_config(cp) == default_cfg
+    cp.read_dict({"secrets": {"secrets_file": "~/custom/keys.ini"}})
+    custom = secrets_store.SecretsConfig.from_config(cp)
+    assert custom.secrets_file == "~/custom/keys.ini"
+    assert secrets_store.SecretsConfig.from_config(custom) is custom
+    validate_dataclass(custom)
+
+    for bad in ("", "   ", "a\nb", "a\rb"):
+        with pytest.raises(ValueError):
+            secrets_store.SecretsConfig(secrets_file=bad)
+
+
+def test_secrets_path_resolution_cross_platform_and_precedence():
+    """Step 7.5 Task 1.1: Windows/macOS/Linux default paths and strict override precedence."""
+    win_home = PureWindowsPath(r"C:\Users\alice")
+    mac_home = PurePosixPath("/Users/alice")
+    lin_home = PurePosixPath("/home/alice")
+
+    assert secrets_store.resolve_secrets_path(env={}, home_dir=win_home) == PureWindowsPath(
+        r"C:\Users\alice\.kardenwort\secrets.ini"
+    )
+    assert secrets_store.resolve_secrets_path(env={}, home_dir=mac_home) == PurePosixPath(
+        "/Users/alice/.kardenwort/secrets.ini"
+    )
+    assert secrets_store.resolve_secrets_path(env={}, home_dir=lin_home) == PurePosixPath(
+        "/home/alice/.kardenwort/secrets.ini"
+    )
+
+    # Default spec in [secrets] is non-explicit
+    cp_def = configparser.ConfigParser(interpolation=None)
+    cp_def.read_dict({"secrets": {"secrets_file": "~/.kardenwort/secrets.ini"}})
+    loc_def, explicit_def = secrets_store.resolve_secrets_location(cp_def, env={}, home_dir=lin_home)
+    assert loc_def == PurePosixPath("/home/alice/.kardenwort/secrets.ini")
+    assert explicit_def is False
+
+    # Precedence: KARDENWORT_SECRETS_FILE > KARDENWORT_HOME > [secrets] secrets_file > default
+    cp_rel = configparser.ConfigParser(interpolation=None)
+    cp_rel.read_dict({"secrets": {"secrets_file": "./local-secrets.ini"}})
+    base_posix = PurePosixPath("/srv/kardenwort-desk")
+
+    loc_cfg, exp_cfg = secrets_store.resolve_secrets_location(
+        cp_rel, base_dir=base_posix, env={}, home_dir=lin_home
+    )
+    assert loc_cfg == PurePosixPath("/srv/kardenwort-desk/local-secrets.ini") and exp_cfg is True
+
+    loc_home, exp_home = secrets_store.resolve_secrets_location(
+        cp_rel,
+        base_dir=base_posix,
+        env={"KARDENWORT_HOME": "~/kw-alt"},
+        home_dir=mac_home,
+    )
+    assert loc_home == PurePosixPath("/Users/alice/kw-alt/secrets.ini") and exp_home is True
+
+    loc_file, exp_file = secrets_store.resolve_secrets_location(
+        cp_rel,
+        base_dir=base_posix,
+        env={
+            "KARDENWORT_SECRETS_FILE": "~/override/exact.ini",
+            "KARDENWORT_HOME": "~/kw-alt",
+        },
+        home_dir=win_home,
+    )
+    assert loc_file == PureWindowsPath(r"C:\Users\alice\override\exact.ini") and exp_file is True
+
+
+def test_secrets_lookup_inline_precedence_fail_fast_and_redaction(tmp_path: Path):
+    """Step 7.5 Task 1.1: Inline fixtures win, missing default is empty, explicit missing/malformed fail fast."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    # Missing default store returns empty cleanly
+    empty_cp = configparser.ConfigParser(interpolation=None)
+    assert secrets_store.resolve_secret(empty_cp, "server", "api_key", env={}, home_dir=fake_home) == ""
+
+    # Inline ConfigParser value takes precedence over external secrets.ini
+    store_path = secrets_store.ensure_secrets_store(fake_home / ".kardenwort" / "secrets.ini")
+    store_path.write_text(
+        "[server]\napi_key = ext-server-secret\n[intellifiller]\napi_key = ext-llm-secret\n",
+        encoding="utf-8",
+    )
+    inline_cp = configparser.ConfigParser(interpolation=None)
+    inline_cp.read_dict({"server": {"api_key": "inline-fixture-token"}})
+    assert (
+        secrets_store.resolve_secret(inline_cp, "server", "api_key", env={}, home_dir=fake_home)
+        == "inline-fixture-token"
+    )
+    assert (
+        secrets_store.resolve_secret(empty_cp, "server", "api_key", env={}, home_dir=fake_home)
+        == "ext-server-secret"
+    )
+
+    # Redaction collects inline + external + extra without duplicates
+    redacted = secrets_store.collect_redaction_secrets(
+        inline_cp,
+        extra=("ext-server-secret", "extra-token"),
+        env={},
+        home_dir=fake_home,
+    )
+    assert redacted == ("ext-server-secret", "extra-token", "inline-fixture-token", "ext-llm-secret")
+
+    # Missing explicit overrides fail fast
+    missing_file = tmp_path / "does-not-exist.ini"
+    with pytest.raises(ValueError, match="not found"):
+        secrets_store.resolve_secret(
+            empty_cp,
+            "server",
+            "api_key",
+            env={"KARDENWORT_SECRETS_FILE": str(missing_file)},
+            home_dir=fake_home,
+        )
+    with pytest.raises(ValueError, match="not found"):
+        secrets_store.resolve_secret(
+            empty_cp,
+            "server",
+            "api_key",
+            env={"KARDENWORT_HOME": str(tmp_path / "missing-home")},
+            home_dir=fake_home,
+        )
+    bad_cfg_cp = configparser.ConfigParser(interpolation=None)
+    bad_cfg_cp.read_dict({"secrets": {"secrets_file": str(missing_file)}})
+    with pytest.raises(ValueError, match="not found"):
+        secrets_store.resolve_secret(bad_cfg_cp, "server", "api_key", env={}, home_dir=fake_home)
+
+    # Malformed secrets.ini fails fast without leaking secret text in the error message
+    raw_secret_marker = "SUPER_SECRET_RAW_TOKEN_9988"
+    malformed_path = tmp_path / "malformed.ini"
+    malformed_path.write_text(f"not_a_section = {raw_secret_marker}\n", encoding="utf-8")
+    with pytest.raises(ValueError) as exc_info:
+        secrets_store.load_secrets_config(
+            empty_cp,
+            env={"KARDENWORT_SECRETS_FILE": str(malformed_path)},
+            home_dir=fake_home,
+        )
+    assert raw_secret_marker not in str(exc_info.value)
+
+
+def test_secrets_posix_mode_bitmask_audit(tmp_path: Path, caplog):
+    """Step 7.5 Task 1.1: POSIX mode checks flag group/world bits (mode & 0o077) and allow 0o600."""
+    target = tmp_path / "secrets.ini"
+    target.write_text("[server]\napi_key =\n", encoding="utf-8")
+
+    assert secrets_store.is_unsafe_posix_mode(0o100600) is False
+    assert secrets_store.is_unsafe_posix_mode(0o600) is False
+    for unsafe_mode in (0o100644, 0o100660, 0o100604, 0o100640, 0o100777):
+        assert secrets_store.is_unsafe_posix_mode(unsafe_mode) is True
+
+    assert secrets_store.check_posix_permissions(target, os_name="nt", st_mode=0o100644) is None
+    assert secrets_store.check_posix_permissions(target, os_name="posix", st_mode=0o100600) is None
+
+    with caplog.at_level(logging.WARNING, logger=secrets_store.logger.name):
+        warn_msg = secrets_store.check_posix_permissions(target, os_name="posix", st_mode=0o100644)
+    assert warn_msg is not None and "0o644" in warn_msg
+    assert any("0o644" in rec.getMessage() for rec in caplog.records)
+
+
+def test_split_gap_limit_fail_fast_owner_decision_1a(tmp_path: Path):
+    """Step 7.5 Task 1.4 (Decision 1A): Invalid split_gap_limit fails fast; absent/empty defaults to 60."""
+    assert desk._coerce_split_gap_limit(None) == 60
+    assert desk._coerce_split_gap_limit("") == 60
+    assert desk._coerce_split_gap_limit("   ") == 60
+    assert desk._coerce_split_gap_limit("0") == 0
+    assert desk._coerce_split_gap_limit("15") == 15
+    assert desk._coerce_split_gap_limit(42) == 42
+
+    for bad_val in ("abc", "-1", "1.5", -5, True, False, 3.14):
+        with pytest.raises(ValueError, match="split_gap_limit"):
+            desk._coerce_split_gap_limit(bad_val)
+
+    cp_absent = configparser.ConfigParser(interpolation=None)
+    desk._migrate_config(cp_absent)
+    assert cp_absent.getint(desk.SEC_SETTINGS, "split_gap_limit") == 60
+
+    cp_empty = configparser.ConfigParser(interpolation=None)
+    cp_empty.read_dict({desk.SEC_SETTINGS: {"split_gap_limit": ""}})
+    desk._migrate_config(cp_empty)
+    assert cp_empty.getint(desk.SEC_SETTINGS, "split_gap_limit") == 60
+
+    for bad_ini in ("abc", "-2", "1.5"):
+        cp_bad = configparser.ConfigParser(interpolation=None)
+        cp_bad.read_dict({desk.SEC_SETTINGS: {"split_gap_limit": bad_ini}})
+        with pytest.raises(ValueError, match="split_gap_limit"):
+            desk._migrate_config(cp_bad)
+
+    mapping = tmp_path / "anki-mapping.ini"
+    mapping.write_text("", encoding="utf-8")
+    ini_file = tmp_path / "bad_gap.ini"
+    ini_file.write_text(
+        "[settings]\nanki_mapping_file = ./anki-mapping.ini\nsplit_gap_limit = abc\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="split_gap_limit"):
+        desk.load_config(ini_file)

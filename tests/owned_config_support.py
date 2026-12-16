@@ -29,7 +29,10 @@ def write_default_configuration(root, owner):
     settings = owner/'provider-settings.ini'
     settings.write_text('[Security]\n', encoding='utf-8')
     config.set('environment', 'deepl_settings_file', str(settings))
+    secrets_file = owner/'secrets.ini'
+    secrets_file.write_text('', encoding='utf-8')
     config.read_dict({
+        'secrets': {'secrets_file': str(secrets_file)},
         'storage': {'sqlite_db_path': str(owner/'fixture.db')},
         'project_structure': {'generated_results_dir': str(owner/'results')},
         'settings': {'anki_mapping_file': str(root/'anki-mapping.ini'),

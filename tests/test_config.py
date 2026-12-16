@@ -339,14 +339,14 @@ split_gap_limit = 15
         config, resolved_paths, gd, _wf = kardenwort_desk.load_config(config_file)
         assert config.getint(SEC_SETTINGS, 'split_gap_limit') == 15
 
-        # Scenario 3: split_gap_limit is non-integer, should fall back to 60 without raising error
+        # Scenario 3: split_gap_limit is non-integer, fail fast with ValueError (Owner Decision 1A / Item 16A)
         config_content = """[settings]
 anki_mapping_file = ./anki-mapping.ini
 split_gap_limit = abc
 """
         config_file.write_text(config_content)
-        config, resolved_paths, gd, _wf = kardenwort_desk.load_config(config_file)
-        assert config.getint(SEC_SETTINGS, 'split_gap_limit') == 60
+        with pytest.raises(ValueError, match="split_gap_limit"):
+            kardenwort_desk.load_config(config_file)
 
 
 def test_audio_config():

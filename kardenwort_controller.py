@@ -11,6 +11,7 @@ from enum import Enum
 import sqlite3
 import kardenwort_desk as _desk_module
 import kardenwort_enrichment as _enrichment_core
+import kardenwort_secrets as _secrets_store
 from kardenwort_db import QueryExecutionError, QuerySecurityError
 import kardenwort_reword as reword
 from kardenwort_client_views import ClientViewConflict
@@ -450,9 +451,8 @@ def validated_retext_request_id(value):
     return value
 
 
-def _reword_secrets(config):
-    return tuple(value for section in config.sections() for key, value in config[section].items()
-                 if key.lower() in ('api_key', 'api_token', 'token', 'password', 'secret', 'prompt_template') and value)
+def _reword_secrets(config, base_dir=None):
+    return _secrets_store.collect_redaction_secrets(config, base_dir=base_dir)
 
 
 def _reword_sources(rows, source):
@@ -2063,9 +2063,10 @@ class EnrichmentQueue:
         if self.config and self.config.has_section("intellifiller"):
             model = self.config.get("intellifiller", "model", fallback=None)
             base_url = self.config.get("intellifiller", "base_url", fallback=None)
-            api_key = self.config.get("intellifiller", "api_key", fallback=None)
             temperature = self.config.get("intellifiller", "temperature", fallback=None)
             prompt_template = self.config.get("intellifiller", "prompt_template", fallback=None)
+        base_dir = self.resolved_paths.get('base_dir') if isinstance(self.resolved_paths, dict) else None
+        api_key = _secrets_store.resolve_secret(self.config, "intellifiller", "api_key", base_dir=base_dir) or None
         if self.config and hasattr(self.config, 'getint'):
             timeout = self.config.getint(SEC_TIMEOUTS, 'intellifiller_timeout', fallback=120)
 
@@ -6058,14 +6059,10 @@ def _redact_url_tokens(text: str) -> str:
 def _controller_error_secrets(server: Any) -> Tuple[str, ...]:
     if server is None:
         return ()
-    secrets: List[str] = []
-    api_key = str(getattr(server, 'api_key', '') or '').strip()
-    if api_key:
-        secrets.append(api_key)
-    cfg = getattr(server, 'config', None)
-    if cfg is not None and hasattr(cfg, 'sections'):
-        secrets.extend(_reword_secrets(cfg))
-    return tuple(secrets)
+    extra = (getattr(server, 'api_key', ''), *getattr(server, 'external_secrets', ()))
+    resolved = getattr(server, 'resolved_paths', None)
+    base_dir = resolved.get('base_dir') if isinstance(resolved, dict) else None
+    return _secrets_store.collect_redaction_secrets(getattr(server, 'config', None), base_dir=base_dir, extra=extra)
 
 
 def _redact_unhandled_error(text: str, secrets: Tuple[str, ...] = ()) -> str:
@@ -6601,7 +6598,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, "JSON payload must be an object")
         return parsed
 
-    def _extract_provided_token(self, body_data=None, query_params=None):
+    def _extract_provided_token(self, body_data=None):
         provided_token = self.headers.get('X-API-Token') or self.headers.get('X-API-Key')
         if not provided_token:
             auth_header = self.headers.get('Authorization', '')
@@ -6609,10 +6606,6 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 provided_token = auth_header[7:].strip()
         if not provided_token and body_data and isinstance(body_data, dict):
             provided_token = body_data.get('token')
-        if not provided_token and query_params and isinstance(query_params, dict):
-            token_list = query_params.get('token', []) or query_params.get('api_token', [])
-            if token_list:
-                provided_token = token_list[0]
         return provided_token
 
     def _single_header(self, name: str):
@@ -6663,7 +6656,6 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         self,
         method: str,
         body_data=None,
-        query_params=None,
         *,
         allow_browser_nav: bool,
         allow_goldendict_iframe: bool = False,
@@ -6682,7 +6674,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 raise StructuredError(ErrorCode.TOKEN_NOT_CONFIGURED, "Controller authentication token is not configured")
             raise StructuredError(ErrorCode.UNAUTHORIZED, "Document request requires own-origin browser navigation")
 
-        provided_token = self._extract_provided_token(body_data=body_data, query_params=query_params)
+        provided_token = self._extract_provided_token(body_data=body_data)
         if provided_token:
             import hmac
             if not hmac.compare_digest(str(provided_token).strip(), api_key):
@@ -6700,7 +6692,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
         raise StructuredError(ErrorCode.UNAUTHORIZED, "Invalid or missing API authentication token")
 
-    def _authenticate_token(self, body_data=None, query_params=None, *, require_configured: bool = False, capture_preferences: bool = True):
+    def _authenticate_token(self, body_data=None, *, require_configured: bool = False, capture_preferences: bool = True):
         api_key = str(getattr(self.server, 'api_key', '') or '').strip()
         if not api_key:
             if require_configured:
@@ -6709,7 +6701,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 self._enter_admitted_preferences()
             return
 
-        provided_token = self._extract_provided_token(body_data=body_data, query_params=query_params)
+        provided_token = self._extract_provided_token(body_data=body_data)
 
         import hmac
         if not provided_token or not hmac.compare_digest(str(provided_token).strip(), api_key):
@@ -7201,7 +7193,9 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 sentence_idx=body.get('sentence_idx'),
             )
         except StructuredError as error:
-            secrets = _reword_secrets(self.server.config)
+            resolved = getattr(self.server, 'resolved_paths', None)
+            base_dir = resolved.get('base_dir') if isinstance(resolved, dict) else None
+            secrets = _reword_secrets(self.server.config, base_dir=base_dir)
             message = provider_diagnostics.safe_message(error.message, 'Re-word request failed', secrets)
             details = dict(error.details)
             details['trace_id'] = provider_diagnostics.safe_trace(details.get('trace_id'), request_zid + ':reword', secrets)
@@ -7271,9 +7265,11 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
     def _route_queue_status(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         if method != 'GET':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+        if qs.get('token') or qs.get('api_token'):
+            raise StructuredError(ErrorCode.UNAUTHORIZED, "Query-parameter authentication tokens are not accepted")
         is_authed = True
         try:
-            self._authenticate_token(query_params=qs, require_configured=True)
+            self._authenticate_token(require_configured=True)
         except StructuredError:
             is_authed = False
         res = self.server.arbiter.get_queue_status()
@@ -7286,7 +7282,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         worker_status_match = match
         if method != 'GET':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-        self._authenticate_token(query_params=qs, require_configured=True)
+        self._authenticate_token(require_configured=True)
         target_zid = worker_status_match.group(1)
         from kardenwort_db import KardenwortDB
         db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
@@ -7707,7 +7703,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
         body = self._read_json_body() if method == 'POST' else {}
         server_api_key = self._require_credential_admission(
-            method, body_data=body, query_params=qs, allow_browser_nav=False
+            method, body_data=body, allow_browser_nav=False
         )
         response_mode = _parse_render_response_mode(body, qs)
 
@@ -7935,7 +7931,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if method != 'GET':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
         admitted_token = self._require_credential_admission(
-            method, query_params=qs, allow_browser_nav=True
+            method, allow_browser_nav=True
         )
         session_zid = qs.get('session_zid', [None])[0] or qs.get('zid', [None])[0]
         req_theme = qs.get('theme', [None])[0] or 'dark'
@@ -7970,7 +7966,6 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         is_gd_website_frame = self._is_goldendict_website_lookup(path, method, qs)
         admitted_token = self._require_credential_admission(
             method,
-            query_params=qs,
             allow_browser_nav=not is_effectful_text_get,
             allow_goldendict_iframe=is_gd_website_frame,
         )
@@ -8252,7 +8247,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if method != 'GET':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
         admitted_token = self._require_credential_admission(
-            method, query_params=qs, allow_browser_nav=False
+            method, allow_browser_nav=False
         )
         session_zid = qs.get('session_zid', [None])[0] or qs.get('zid', [None])[0]
         project_id = qs.get('project_id', [None])[0] or qs.get('project', [None])[0]
@@ -8713,7 +8708,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if method != 'GET':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
         admitted_token = self._require_credential_admission(
-            method, query_params=qs, allow_browser_nav=True
+            method, allow_browser_nav=True
         )
         desk_dir = Path(__file__).resolve().parent
         admin_html_path = desk_dir / "assets" / "admin.html"
@@ -8804,7 +8799,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
     def _route_admin_projects(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         from kardenwort_db import KardenwortDB
         if method == 'GET':
-            self._authenticate_token(query_params=qs, require_configured=True)
+            self._authenticate_token(require_configured=True)
             db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
             tree = db.get_project_tree()
             self._send_json(200, {"ok": True, "projects": tree})
@@ -8999,7 +8994,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             enrich_headings = bool(body.get('enrich_headings', False))
             requested_session_zid = body.get('session_zid') or body.get('zid')
         else:
-            self._authenticate_token(query_params=qs, require_configured=True)
+            self._authenticate_token(require_configured=True)
             project_id = qs.get('project_id', [None])[0] or qs.get('project', [None])[0]
             lang = qs.get('language', [None])[0]
 
@@ -9099,7 +9094,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
     def _route_admin_sessions(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         if method != 'GET':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-        self._authenticate_token(query_params=qs, require_configured=True)
+        self._authenticate_token(require_configured=True)
 
         query = qs.get('query', [None])[0] or qs.get('q', [None])[0]
         language = qs.get('language', [None])[0] or qs.get('lang', [None])[0]
@@ -9185,7 +9180,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         session_tsv_match = match
         if method != 'GET':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-        self._authenticate_token(query_params=qs, require_configured=True)
+        self._authenticate_token(require_configured=True)
         target_zid = session_tsv_match.group(1)
         adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
         try:
@@ -9247,7 +9242,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             lang = body.get('language') or lang
             slug = body.get('slug') or slug
         else:
-            self._authenticate_token(query_params=qs, require_configured=True)
+            self._authenticate_token(require_configured=True)
             tsv_bytes = self._read_bounded_body(MAX_IMPORT_TSV_BYTES)
             tsv_content = tsv_bytes.decode('utf-8', errors='replace')
 
@@ -9293,7 +9288,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
     def _route_admin_trash(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         if method != 'GET':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-        self._authenticate_token(query_params=qs, require_configured=True)
+        self._authenticate_token(require_configured=True)
         from kardenwort_db import KardenwortDB
         db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
         del_sessions = db.get_deleted_sessions()
@@ -9372,7 +9367,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
     def _route_backup_dump_sql(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         if method != 'GET':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-        self._authenticate_token(query_params=qs, require_configured=True)
+        self._authenticate_token(require_configured=True)
         req_zid = generate_server_zid(self.server)
         from kardenwort_db import KardenwortDB
         db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
@@ -9410,7 +9405,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
     def _route_admin_telemetry(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         if method != 'GET':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-        self._authenticate_token(query_params=qs, require_configured=True)
+        self._authenticate_token(require_configured=True)
         req_zid = generate_server_zid(self.server)
         from kardenwort_db import KardenwortDB
         db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
@@ -9487,7 +9482,9 @@ def _initialize_controller(server, config, resolved_paths, goldendict, wordfill,
     server.wordfill_cfg = wordfill
     refresh_preferences(config, resolved_paths)
     server.ui_cfg = resolve_ui_config(config)
-    server.api_key = goldendict.get('server_api_key', '')
+    server.api_key, server.external_secrets = _secrets_store.resolve_controller_secrets(
+        config, goldendict, resolved_paths
+    )
     server.seq_counter = 0
     server.seq_lock = threading.Lock()
     server.start_time = time.time()

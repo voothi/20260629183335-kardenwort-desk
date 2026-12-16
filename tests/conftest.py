@@ -25,6 +25,16 @@ def owned_default_configuration(tmp_path, monkeypatch, pytestconfig):
     monkeypatch.setattr(pytestconfig._owned_default_config, 'owner', tmp_path.with_name(tmp_path.name+'-default-config'))
 
 
+@pytest.fixture(autouse=True)
+def isolate_external_secrets_home(tmp_path, monkeypatch):
+    """Redirect external secrets lookup per test so tests never read ~/.kardenwort/secrets.ini."""
+    secrets_home = tmp_path / ".kardenwort-test"
+    secrets_home.mkdir(parents=True, exist_ok=True)
+    (secrets_home / "secrets.ini").write_text("", encoding="utf-8")
+    monkeypatch.delenv("KARDENWORT_SECRETS_FILE", raising=False)
+    monkeypatch.setenv("KARDENWORT_HOME", str(secrets_home))
+
+
 def pytest_unconfigure(config):
     config._owned_default_patch.undo()
     config._owned_default_directory.cleanup()

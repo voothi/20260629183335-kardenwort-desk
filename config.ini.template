@@ -318,7 +318,7 @@ combine_source_words_order = contractions_first
 combine_source_words_prefer_lowercase = true
 
 ; List of characters considered as apostrophes for sorting complex inflected forms
-apostrophe_chars = "', ’, ‘, ´, ʼ"
+apostrophe_chars = "', ’, ‘, `, ´, ʼ"
 
 ; Set to true to perform spaCy lemmatization on mapped tokens before dictionary matching
 lemmatize_mapped_tokens = true
@@ -714,9 +714,16 @@ controller_port = 18335
 enabled = true
 
 ; API Security Token (X-API-Token header or 'token' JSON body field).
+; Store live secrets outside git-tracked config.ini in ~/.kardenwort/secrets.ini (see [secrets]).
 ; Generate a key via: python -c "import secrets; print(secrets.token_urlsafe(32))"
 ; Note: Binding to 127.0.0.1 + token authentication acts as a strong local deterrent, but is not a hardened network secret.
 api_key =
+
+[secrets]
+; Path to external secrets INI file storing sensitive API keys outside git-tracked config.ini.
+; Supports leading '~' (OS user home) and paths relative to config.ini directory.
+; Precedence: KARDENWORT_SECRETS_FILE -> KARDENWORT_HOME/secrets.ini -> [secrets] secrets_file -> ~/.kardenwort/secrets.ini
+secrets_file = ~/.kardenwort/secrets.ini
 
 [services]
 ; Persistent microservices for zero-cold-start acceleration
@@ -728,6 +735,19 @@ spacy_model_idle_ttl = 0
 translation_server_url = http://127.0.0.1:8082
 ; IntelliFiller enrichment server (headless_entrypoint.py --serve --port 8083)
 intellifiller_server_url = http://127.0.0.1:8083
+; AnkiConnect local HTTP endpoint (default port 8765)
+anki_connect_url = http://127.0.0.1:8765
+
+[testing]
+; Self-declared isolated test/twin/clone TCP ports (0 = OS-assigned ephemeral loopback port; 1024..65535 = explicit port).
+; Any non-zero port here MUST NOT collide with live ports declared under [server], [services], or [intellifiller].
+controller_port = 0
+spacy_twin_port = 0
+translation_twin_port = 0
+intellifiller_twin_port = 0
+anki_connect_twin_port = 0
+; Optional comma-separated list of additional live loopback ports protected by the test firewall
+extra_protected_ports =
 
 [storage]
 ; [CANONICAL] backend = sqlite is the canonical storage backend.

@@ -792,3 +792,73 @@ ExitApp(0)
     assert (ahk_world.config_file.read_bytes(), ahk_world.config_file.stat().st_mtime_ns) == before_ini
     assert "IniRead" not in _extract_ahk_function(ahk_world.env.source, "LoadCommittedPreferences")
     assert "PersistIniLanguage" not in _extract_ahk_function(ahk_world.env.source, "SetLanguage")
+
+
+def test_ahk_load_server_config_resolves_external_secrets_store(
+    ahk_world: AhkWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Step 7.5 Task 1.2: AHK LoadServerConfig resolves [server] api_key from external secrets.ini."""
+    ext_secrets = ahk_world.tmp_path / "ahk-external-secrets.ini"
+    ext_secrets.write_text(
+        "; external secrets store for AHK test\n"
+        "[server]\n"
+        f"api_key = {ahk_world.token}\n",
+        encoding="utf-8",
+    )
+    proof_path = ahk_world.tmp_path / "ahk-secrets-proof.txt"
+
+    # Case 1: Empty [server] api_key in config.ini resolved via KARDENWORT_SECRETS_FILE
+    monkeypatch.setenv("KARDENWORT_SECRETS_FILE", str(ext_secrets))
+    script, _ = _build_native_harness(
+        ahk_world.env,
+        ahk_world.tmp_path / "case_env",
+        ahk_world.port,
+        """
+G_ServerApiKey := ""
+LoadServerConfig()
+if (G_ServerApiKey == "")
+    Fail("LoadServerConfig failed to resolve external api_key via KARDENWORT_SECRETS_FILE")
+if !SetLanguage("fr")
+    Fail("AHK controller auth failed using external secrets store token")
+FileAppend("env-ok", A_Args[1], "UTF-8-RAW")
+ExitApp(0)
+""",
+        token="",
+    )
+    _run_ahk(ahk_world.env.exe, script, args=(str(proof_path),))
+    assert proof_path.read_text(encoding="utf-8") == "env-ok"
+
+    # Case 2: Empty [server] api_key resolved via relative [secrets] secrets_file when env overrides absent
+    monkeypatch.delenv("KARDENWORT_SECRETS_FILE", raising=False)
+    monkeypatch.delenv("KARDENWORT_HOME", raising=False)
+    case_cfg_dir = ahk_world.tmp_path / "case_cfg"
+    script2, _ = _build_native_harness(
+        ahk_world.env,
+        case_cfg_dir,
+        ahk_world.port,
+        """
+G_ServerApiKey := ""
+LoadServerConfig()
+if (G_ServerApiKey == "")
+    Fail("LoadServerConfig failed to resolve relative [secrets] secrets_file")
+if !SetLanguage("de")
+    Fail("AHK controller auth failed using relative [secrets] secrets_file token")
+FileAppend("cfg-ok", A_Args[1], "UTF-8-RAW")
+ExitApp(0)
+""",
+        token="",
+    )
+    native_dir = script2.parent
+    (native_dir / "rel-secrets.ini").write_text(
+        f"; relative secrets\n[server]\napi_key = {ahk_world.token}\n",
+        encoding="utf-8",
+    )
+    cfg_ini = native_dir / "config.ini"
+    cfg_ini.write_text(
+        cfg_ini.read_text(encoding="utf-8") + "\n[secrets]\nsecrets_file = ./rel-secrets.ini\n",
+        encoding="utf-8",
+    )
+    proof_path2 = ahk_world.tmp_path / "ahk-secrets-proof2.txt"
+    _run_ahk(ahk_world.env.exe, script2, args=(str(proof_path2),))
+    assert proof_path2.read_text(encoding="utf-8") == "cfg-ok"

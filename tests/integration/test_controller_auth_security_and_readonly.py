@@ -24,8 +24,11 @@ import pytest
 
 import kardenwort_controller as controller
 from kardenwort_controller import ControllerRequestHandler, ProcessSupervisor, SessionArbiter, _controller_runtime
+import kardenwort_delivery as delivery
 import kardenwort_desk as desk
+import kardenwort_enrichment as enrichment
 from kardenwort_events import EventDispatcher
+import kardenwort_secrets as secrets_store
 from kardenwort_state_runtime import refresh_preferences
 from tests.browser_test_server import create_browser_test_server
 from tests.fixtures.sidecar_twins import DigitalTwinSuite, digital_twin_suite
@@ -982,3 +985,143 @@ def test_session_provenance_sqlite_errors_log_warnings_instead_of_silent_pass(
             "text" in msg.lower() and target_zid in msg and "no such table: sentences" in msg
             for msg in warnings
         ), warnings
+
+
+# =============================================================================
+# 8. External Secrets Store Integration & Redaction (Step 7.5 Task 1.2)
+# =============================================================================
+
+def test_external_secrets_store_resolution_and_controller_redaction(
+    tmp_path: Path, monkeypatch, caplog
+):
+    """Step 7.5 Task 1.2: Python consumers and controller auth/redaction resolve keys from secrets.ini."""
+    ext_server_key = "ext-srv-secret-847291"
+    ext_llm_key = "ext-llm-secret-559102"
+    ext_deepl_key = "ext-deepl-secret-331904"
+
+    secrets_file = tmp_path / "external-secrets.ini"
+    secrets_file.write_text(
+        "[server]\n"
+        f"api_key = {ext_server_key}\n"
+        "[intellifiller]\n"
+        f"api_key = {ext_llm_key}\n"
+        "[deepl]\n"
+        f"api_key = {ext_deepl_key}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("KARDENWORT_SECRETS_FILE", str(secrets_file))
+
+    cfg_dir = tmp_path / "desk-cfg"
+    cfg_dir.mkdir()
+    mapping_path = cfg_dir / "anki-mapping.ini"
+    mapping_path.write_text("", encoding="utf-8")
+    empty_key_ini = cfg_dir / "config.ini"
+    empty_key_ini.write_text(
+        "[settings]\n"
+        "anki_mapping_file = ./anki-mapping.ini\n"
+        "[server]\n"
+        "enabled = true\n"
+        "host = 127.0.0.1\n"
+        "port = 18335\n"
+        "api_key =\n"
+        "[storage]\n"
+        "backend = sqlite\n"
+        f"sqlite_db_path = {tmp_path / 'ext_sec.db'}\n",
+        encoding="utf-8",
+    )
+
+    loaded_cfg, loaded_paths, loaded_gd, _ = desk.load_config(empty_key_ini)
+    assert loaded_gd["server_api_key"] == ext_server_key
+    assert desk.get_deepl_key(loaded_cfg, loaded_paths["base_dir"]) == ext_deepl_key
+    assert enrichment.provider_options(loaded_cfg, base_dir=loaded_paths["base_dir"])["api_key"] == ext_llm_key
+    stage_req = delivery._build_stage_request(loaded_cfg, SESSION_ZID, {"stage": "done"})
+    assert stage_req.get_header("X-api-token") == ext_server_key
+
+    # Legacy deepl_settings_file fallback still works when [deepl] api_key is absent
+    no_deepl_secrets = tmp_path / "no-deepl-secrets.ini"
+    no_deepl_secrets.write_text(f"[server]\napi_key = {ext_server_key}\n", encoding="utf-8")
+    monkeypatch.setenv("KARDENWORT_SECRETS_FILE", str(no_deepl_secrets))
+    legacy_dir = tmp_path / "legacy-deepl"
+    legacy_dir.mkdir()
+    (legacy_dir / "deepl_sec.ini").write_text("[DeepL]\nKey = bGVnYWN5LWRlZXBs\n", encoding="utf-8")
+    (legacy_dir / "settings.ini").write_text(
+        "[Security]\nSalt =\nSecretsPath = deepl_sec.ini\n", encoding="utf-8"
+    )
+    legacy_cfg = configparser.ConfigParser(interpolation=None)
+    legacy_cfg.read_dict({"environment": {"deepl_settings_file": "settings.ini"}})
+    assert desk.get_deepl_key(legacy_cfg, legacy_dir) == "bGVnYWN5LWRlZXBs"
+
+    # Switch back to full secrets.ini and verify controller auth + redaction of ALL external secrets
+    monkeypatch.setenv("KARDENWORT_SECRETS_FILE", str(secrets_file))
+    with _controller_world(tmp_path / "ctrl-ext") as (server_url, server, _, _):
+        server.config.set("server", "api_key", "")
+        server.api_key, server.external_secrets = secrets_store.resolve_controller_secrets(
+            server.config, {}, server.resolved_paths
+        )
+        assert server.api_key == ext_server_key
+        assert ext_llm_key in server.external_secrets
+        assert ext_deepl_key in server.external_secrets
+        assert ext_llm_key in controller._reword_secrets(server.config)
+
+        st_ok, _, pay_ok = _http_json(
+            f"{server_url}/api/v1/queue/status",
+            headers={"X-API-Token": ext_server_key},
+        )
+        assert st_ok == 200 and "active_progressive_sessions" in pay_ok["data"]
+
+        def _boom_ext():
+            raise RuntimeError(f"leaked {ext_server_key} {ext_llm_key} {ext_deepl_key}")
+
+        monkeypatch.setattr(server.arbiter, "get_queue_status", _boom_ext)
+        with caplog.at_level(logging.ERROR, logger="kardenwort.desk.controller"):
+            st_err, _, pay_err = _http_json(
+                f"{server_url}/api/v1/queue/status",
+                headers={"X-API-Token": ext_server_key},
+            )
+        assert st_err == 500
+        combined = json.dumps(pay_err) + "\n" + "\n".join(r.getMessage() for r in caplog.records)
+        for secret_val in (ext_server_key, ext_llm_key, ext_deepl_key):
+            assert secret_val not in combined
+
+
+# =============================================================================
+# 9. Query-Parameter Token Rejection (Step 7.5 Task 1.4 / Owner Decision 3A)
+# =============================================================================
+
+def test_query_parameter_token_admission_rejected_across_controller_routes(tmp_path: Path):
+    """Step 7.5 Task 1.4 (Decision 3A): ?token= and ?api_token= are rejected (403 UNAUTHORIZED); header auth works."""
+    with _controller_world(tmp_path) as (server_url, server, adapter, _):
+        _seed_session(adapter, SESSION_ZID)
+        secret = server.api_key
+        query_token_routes = (
+            f"/api/v1/queue/status?token={secret}",
+            f"/api/v1/queue/status?api_token={secret}",
+            f"/api/v1/sessions/{SESSION_ZID}/worker_status?token={secret}",
+            f"/api/v1/sessions/{SESSION_ZID}/worker_status?api_token={secret}",
+            f"/api/v1/admin/projects?token={secret}",
+            f"/api/v1/admin/projects?api_token={secret}",
+            f"/api/v1/admin/sessions?token={secret}",
+            f"/api/v1/sessions/{SESSION_ZID}/tsv?token={secret}",
+        )
+        for route in query_token_routes:
+            st, _, raw = _http_raw(f"{server_url}{route}")
+            assert st == 403, (route, st, raw[:200])
+            payload = json.loads(raw)
+            assert payload.get("error_code") == "UNAUTHORIZED"
+            assert secret not in raw
+            assert "active_progressive_sessions" not in raw
+
+        # Bare /api/v1/queue/status remains public with active_progressive_sessions redacted
+        st_bare, _, pay_bare = _http_json(f"{server_url}/api/v1/queue/status")
+        assert st_bare == 200 and "active_progressive_sessions" not in pay_bare["data"]
+
+        # Header authentication succeeds on all status and admin routes
+        hdrs = {"X-API-Token": secret}
+        st_q, _, pay_q = _http_json(f"{server_url}/api/v1/queue/status", headers=hdrs)
+        assert st_q == 200 and "active_progressive_sessions" in pay_q["data"]
+
+        st_w, _, pay_w = _http_json(f"{server_url}/api/v1/sessions/{SESSION_ZID}/worker_status", headers=hdrs)
+        assert st_w == 200 and pay_w["status"] == "success"
+
+        st_p, _, pay_p = _http_json(f"{server_url}/api/v1/admin/projects", headers=hdrs)
+        assert st_p == 200 and pay_p["data"]["ok"] is True

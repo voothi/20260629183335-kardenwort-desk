@@ -28,6 +28,7 @@ _SCHEMA_FILES: dict[str, str] = {
     "SentenceBoundaryConfig": "sentence_boundary_config.json",
     "SentencesModeConfig": "sentences_mode_config.json",
     "HoverHighlightConfig": "hover_highlight_config.json",
+    "SecretsConfig": "secrets_config.json",
 }
 
 # Explicit per-class allowlist of computed/derived runtime fields intentionally

@@ -48,6 +48,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional, Any, Union, List, FrozenSet, TypedDict, Tuple, Dict, Set, Literal
 from enum import Enum, auto
 
+from kardenwort_secrets import resolve_secret
 from kardenwort_grammar import (
     POS_FULL_NAME_MAP,
     GENDER_FULL_NAME_MAP,
@@ -600,6 +601,8 @@ SEC_LANGUAGE_CHECK = "language_check"
 SEC_STORAGE = "storage"
 SEC_LOOKUP = "lookup"
 SEC_PROGRESSIVE = "progressive"
+SEC_SECRETS = "secrets"
+SEC_TESTING = "testing"
 SINGLE_WORD_DELIMITERS = ('-', '.', '_')
 
 _LAST_WORKER_HEARTBEATS: Dict[str, float] = {}
@@ -2224,12 +2227,7 @@ def _migrate_config(config):
     if raw_default_lang is None or not str(raw_default_lang).strip():
         config.set(SEC_SETTINGS, 'default_language', 'en')
     raw_gap = config.get(SEC_SETTINGS, 'split_gap_limit', fallback=None)
-    val_gap = 60
-    if raw_gap is not None:
-        try:
-            val_gap = int(raw_gap)
-        except ValueError:
-            val_gap = 60
+    val_gap = _coerce_split_gap_limit(raw_gap)
     config.set(SEC_SETTINGS, 'split_gap_limit', str(val_gap))
 
     if not config.has_section(SEC_PIPELINE):
@@ -2465,12 +2463,12 @@ def load_config(config_path=None):
         goldendict['server_enabled'] = srv.getboolean('enabled', fallback=True)
         goldendict['server_host'] = srv.get('host', '127.0.0.1').strip()
         goldendict['server_port'] = srv.getint('port', fallback=18335)
-        goldendict['server_api_key'] = srv.get('api_key', '').strip()
+        goldendict['server_api_key'] = resolve_secret(config, SEC_SERVER, 'api_key', base_dir=base_dir)
     else:
         goldendict['server_enabled'] = True
         goldendict['server_host'] = '127.0.0.1'
         goldendict['server_port'] = 18335
-        goldendict['server_api_key'] = ''
+        goldendict['server_api_key'] = resolve_secret(config, SEC_SERVER, 'api_key', base_dir=base_dir)
 
     if SEC_LOOKUP in config:
         lk = config[SEC_LOOKUP]
@@ -2512,13 +2510,27 @@ SPLIT_GAP_LIMIT = 60
 
 
 def _coerce_split_gap_limit(value: Any, default: int = SPLIT_GAP_LIMIT) -> int:
-    if value is None or isinstance(value, bool):
+    if value is None:
         return default
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return default
-    return parsed if parsed >= 0 else default
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid [settings] split_gap_limit: expected non-negative integer, got {value!r}")
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return default
+        try:
+            parsed = int(cleaned)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid [settings] split_gap_limit: expected non-negative integer, got {value!r}"
+            ) from exc
+    elif isinstance(value, int):
+        parsed = value
+    else:
+        raise ValueError(f"Invalid [settings] split_gap_limit: expected non-negative integer, got {value!r}")
+    if parsed < 0:
+        raise ValueError(f"Invalid [settings] split_gap_limit: must be >= 0, got {parsed}")
+    return parsed
 
 
 def _resolve_split_gap_limit(
@@ -3557,6 +3569,10 @@ def setup_logging(verbose=False, debug=False):
         logger.setLevel(logging.WARNING)
 
 def get_deepl_key(config, base_dir):
+    direct_key = resolve_secret(config, 'deepl', 'api_key', base_dir=base_dir)
+    if direct_key:
+        return direct_key
+
     deepl_settings_file_val = config.get(SEC_ENVIRONMENT, 'deepl_settings_file', fallback=None)
     if not deepl_settings_file_val:
         return None
@@ -10517,9 +10533,10 @@ def _run_headless_intellifiller_impl(tsv_path, prompt_name, config, resolved_pat
         if config and config.has_section("intellifiller"):
             model = config.get("intellifiller", "model", fallback=None)
             base_url = config.get("intellifiller", "base_url", fallback=None)
-            api_key = config.get("intellifiller", "api_key", fallback=None)
             temperature = config.get("intellifiller", "temperature", fallback=None)
             prompt_template = config.get("intellifiller", "prompt_template", fallback=None)
+        base_dir = resolved_paths.get('base_dir') if isinstance(resolved_paths, dict) else None
+        api_key = resolve_secret(config, "intellifiller", "api_key", base_dir=base_dir) or None
 
         # 2. Try HTTP microservice if configured
         intellifiller_url = None
@@ -10880,10 +10897,13 @@ def run_progressive_worker_async(tsv_path, language, target_lang, prompt_name, l
             elif isinstance(cfg, dict):
                 port = int(cfg.get('server.controller_port', cfg.get('server.port', cfg.get('controller_port', cfg.get('port', 18335)))))
 
-            if hasattr(cfg, 'get'):
-                api_key = cfg.get('server', 'api_key', fallback=cfg.get('server', 'token', fallback=''))
-            elif isinstance(cfg, dict):
-                api_key = cfg.get('server.api_key', cfg.get('server.token', cfg.get('api_key', cfg.get('token', ''))))
+            base_dir = resolved_paths.get('base_dir') if isinstance(resolved_paths, dict) else None
+            api_key = resolve_secret(cfg, 'server', 'api_key', base_dir=base_dir)
+            if not api_key:
+                if hasattr(cfg, 'has_section') and hasattr(cfg, 'get'):
+                    api_key = cfg.get('server', 'token', fallback='')
+                elif isinstance(cfg, dict):
+                    api_key = cfg.get('server.token', cfg.get('api_key', cfg.get('token', '')))
 
         require_progressive_endpoint(cfg, resolved_paths)
         import json

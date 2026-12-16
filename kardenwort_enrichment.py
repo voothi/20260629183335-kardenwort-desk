@@ -2,6 +2,7 @@
 import logging
 import kardenwort_reword as reword
 from kardenwort_grammar import normalize_gender_code
+from kardenwort_secrets import resolve_secret
 
 
 logger = logging.getLogger(__name__)
@@ -14,9 +15,10 @@ class EnrichmentFailure(reword.InvalidRewordTarget):
         self.envelope = envelope if isinstance(envelope, dict) else {}
 
 
-def provider_options(config):
+def provider_options(config, base_dir=None):
     options = {key: config.get('intellifiller', key, fallback=None)
-               for key in ('model', 'base_url', 'api_key', 'prompt_template')}
+               for key in ('model', 'base_url', 'prompt_template')}
+    options['api_key'] = resolve_secret(config, 'intellifiller', 'api_key', base_dir=base_dir) or None
     temperature = config.get('intellifiller', 'temperature', fallback=None)
     options['temperature'] = float(temperature) if temperature else None
     options['timeout'] = config.getfloat('timeouts', 'intellifiller_timeout', fallback=120)

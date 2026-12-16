@@ -5,6 +5,8 @@ from contextvars import ContextVar
 from contextlib import contextmanager
 import urllib.request
 
+from kardenwort_secrets import resolve_secret
+
 _PRODUCER_INGRESS = ContextVar("producer_ingress", default=False)
 
 
@@ -60,7 +62,7 @@ def _build_stage_request(config, session_zid, payload):
     raw_host = config.get('server', 'host', fallback='127.0.0.1')
     formatted_host = format_http_host(normalize_loopback_connect_host(raw_host))
     port = config.getint('server', 'controller_port', fallback=config.getint('server', 'port', fallback=18335))
-    token = config.get('server', 'api_key', fallback='')
+    token = resolve_secret(config, 'server', 'api_key')
     return urllib.request.Request(
         f'http://{formatted_host}:{port}/internal/stage',
         method='POST',
