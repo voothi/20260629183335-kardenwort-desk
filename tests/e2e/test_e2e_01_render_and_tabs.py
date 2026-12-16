@@ -1,6 +1,8 @@
 """E2E-01 (UC-01): Cold SSR render, JS hydration, workspace tabs, and reload restoration."""
 from __future__ import annotations
 
+import re
+
 import pytest
 from playwright.sync_api import expect
 
@@ -93,3 +95,77 @@ def test_e2e_01_broken_sqlite_fails_explicitly(e2e_world: E2EWorld) -> None:
     assert status in (500, 503), (status, payload)
     err_code = payload.get("error_code") or (payload.get("data") or {}).get("error_code")
     assert err_code == "CONFIGURATION_ERROR", payload
+
+
+def test_e2e_01_workspace_tabs_canonical_delegation_and_malformed_json_fail_fast(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.5 Phase 3: WorkspaceTabs delegates fail-fast to window.* and malformed JSON islands fail fast."""
+    zid = e2e_world.seed_two_sentence_session("20261216060104")
+    e2e_world.open_desk(e2e_page, zid)
+
+    # 1. WorkspaceTabs.switchToTab invokes canonical window.syncSelectionsToCardsAndState (zero shadow stub)
+    spy_res = e2e_page.evaluate(
+        """() => {
+            const orig = window.syncSelectionsToCardsAndState;
+            let calls = 0;
+            window.syncSelectionsToCardsAndState = function() {
+                calls += 1;
+                return orig.apply(this, arguments);
+            };
+            try {
+                window.WorkspaceTabs.switchToTab(1);
+                window.WorkspaceTabs.switchToTab(3);
+                return { calls };
+            } finally {
+                window.syncSelectionsToCardsAndState = orig;
+            }
+        }"""
+    )
+    assert spy_res["calls"] >= 2, spy_res
+
+    # 2. Removing window.getTextBaseProvider fails fast inside WorkspaceTabs
+    gtbp_probe = e2e_page.evaluate(
+        """() => {
+            const orig = window.getTextBaseProvider;
+            const prevFinished = window.AppState && window.AppState.isFinished;
+            const prevResolved = window._kwWatchdogResolved;
+            window.getTextBaseProvider = undefined;
+            if (window.AppState) window.AppState.isFinished = false;
+            window._kwWatchdogResolved = false;
+            try {
+                try {
+                    window.WorkspaceTabs.getTranslationHtml({ sentence_idx: 1, translated_text: '' });
+                    return { threw: false, message: '' };
+                } catch (err) {
+                    return { threw: true, message: String((err && err.message) || err) };
+                }
+            } finally {
+                window.getTextBaseProvider = orig;
+                if (window.AppState) window.AppState.isFinished = prevFinished;
+                window._kwWatchdogResolved = prevResolved;
+            }
+        }"""
+    )
+    assert gtbp_probe["threw"] is True, gtbp_probe
+    assert "Required canonical getTextBaseProvider helper is unavailable" in gtbp_probe["message"]
+
+    # 3. Malformed #mismatch-info JSON fails fast on startup (using disposable page for expected pageerror)
+    raw_html = e2e_page.content()
+    bad_html = re.sub(
+        r'<script id="mismatch-info" type="application/json">.*?</script>',
+        '<script id="mismatch-info" type="application/json">{broken json</script>',
+        raw_html,
+        count=1,
+        flags=re.DOTALL,
+    )
+    assert bad_html != raw_html
+    tmp_page = e2e_page.context.new_page()
+    try:
+        errors: list[str] = []
+        tmp_page.on("pageerror", lambda err: errors.append(str(err)))
+        tmp_page.set_content(bad_html, wait_until="load")
+        assert any("Malformed #mismatch-info JSON" in msg for msg in errors), errors
+    finally:
+        tmp_page.close()

@@ -24,11 +24,11 @@
     </header>
 
     <nav class="admin-nav" role="tablist" aria-label="Admin sections" data-testid="admin-nav">
-        <button class="nav-tab active" role="tab" data-tab="tab-tree" data-testid="admin-tab-tree">Project Tree</button>
-        <button class="nav-tab" role="tab" data-tab="tab-sessions" data-testid="admin-tab-sessions">Sessions Library</button>
-        <button class="nav-tab" role="tab" data-tab="tab-trash" data-testid="admin-tab-trash">Recycle Bin</button>
-        <button class="nav-tab" role="tab" data-tab="tab-maintenance" data-testid="admin-tab-maintenance">Database Maintenance</button>
-        <button class="nav-tab" role="tab" data-tab="tab-telemetry" data-testid="admin-tab-telemetry">Telemetry and Stats</button>
+        <button class="nav-tab active" role="tab" aria-selected="true" data-tab="tab-tree" data-testid="admin-tab-tree">Project Tree</button>
+        <button class="nav-tab" role="tab" aria-selected="false" data-tab="tab-sessions" data-testid="admin-tab-sessions">Sessions Library</button>
+        <button class="nav-tab" role="tab" aria-selected="false" data-tab="tab-trash" data-testid="admin-tab-trash">Recycle Bin</button>
+        <button class="nav-tab" role="tab" aria-selected="false" data-tab="tab-maintenance" data-testid="admin-tab-maintenance">Database Maintenance</button>
+        <button class="nav-tab" role="tab" aria-selected="false" data-tab="tab-telemetry" data-testid="admin-tab-telemetry">Telemetry and Stats</button>
     </nav>
 
     <main class="admin-content">
@@ -289,10 +289,10 @@
     </div>
 
     <!-- Modal for Linking Session -->
-    <div id="link-session-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" data-testid="admin-link-modal">
+    <div id="link-session-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="link-modal-title" data-testid="admin-link-modal">
         <div class="modal-card">
             <div class="modal-header">
-                <h3>Link Session</h3>
+                <h3 id="link-modal-title">Link Session</h3>
                 <button class="modal-close" id="btn-link-modal-close">[x]</button>
             </div>
             <div class="modal-body">

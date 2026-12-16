@@ -1605,6 +1605,18 @@
             }
         }
 
+        var mismEl = document.getElementById('mismatch-info');
+        var rawMismatch = mismEl ? (mismEl.textContent || '').trim() : '';
+        var mismatchPayload = null;
+        if (rawMismatch && rawMismatch !== '{}') {
+            try {
+                mismatchPayload = JSON.parse(rawMismatch);
+            } catch (e) {
+                console.error("[Bootstrap] Malformed #mismatch-info JSON:", e);
+                throw new Error('Malformed #mismatch-info JSON: ' + (e && e.message ? e.message : String(e)));
+            }
+        }
+
         if (!bootstrapPayload && !sessionPayload) {
             return false;
         }
@@ -1691,14 +1703,7 @@
             }
 
             // Check mismatch
-            var mismEl = document.getElementById('mismatch-info');
-            var isMismatch = false;
-            if (mismEl && (mismEl.textContent || '').trim() && (mismEl.textContent || '').trim() !== '{}') {
-                try {
-                    var mParsed = JSON.parse(mismEl.textContent || '{}');
-                    if (mParsed && mParsed.is_mismatch) isMismatch = true;
-                } catch(e) { console.error("[Bootstrap] Malformed #mismatch-info JSON:", e); }
-            }
+            var isMismatch = Boolean(mismatchPayload && mismatchPayload.is_mismatch);
             if (!isMismatch && bootstrapPayload && bootstrapPayload.mismatch_info && bootstrapPayload.mismatch_info.is_mismatch) isMismatch = true;
             if (!isMismatch && session && session.mismatch_info && session.mismatch_info.is_mismatch) isMismatch = true;
 
@@ -2968,11 +2973,7 @@
 
                 var incomingTextProv = data.textProvenance !== undefined ? data.textProvenance : (data.text_provenance !== undefined ? data.text_provenance : (data.provenance !== undefined ? data.provenance : undefined));
                 if (incomingTextProv !== undefined && incomingTextProv !== null) {
-                    var currentTextProv = window.AppState.textProvenance;
-                    var isCurrentLive = currentTextProv && typeof currentTextProv === 'string' && currentTextProv.indexOf('live:') === 0;
-                    if (!(isCurrentLive && incomingTextProv === 'cached:sqlite')) {
-                        window.AppState.textProvenance = incomingTextProv;
-                    }
+                    window.AppState.textProvenance = incomingTextProv;
                 }
 
                 var updated = false;
@@ -3967,10 +3968,6 @@
             return requireSkeletonLifecycle().findRowProvenanceFallback(rowData, appRowsIndex);
         }
 
-        function resolveCardAppRow(word, rIdStr, tOrdStr, appRowsIndex) {
-            return requireSkeletonLifecycle().resolveCardAppRow(word, rIdStr, tOrdStr, appRowsIndex);
-        }
-
         var initRows = (document.querySelectorAll('tr[data-row-id]'));
         for (var ir = 0; ir < initRows.length; ir++) {
             var rEl = initRows[ir];
@@ -4013,14 +4010,6 @@
             return requireSkeletonLifecycle().countPendingSkeletons(getCardModels);
         }
         window.countPendingSkeletons = countPendingSkeletons;
-
-        function hasSkeletonMarkup(val) {
-            return requireSkeletonLifecycle().hasSkeletonMarkup(val);
-        }
-
-        function normalizeCardWordSkeleton(word, appRowsIndex) {
-            return requireSkeletonLifecycle().normalizeCardWordSkeleton(word, appRowsIndex);
-        }
 
         function normalizeCardSkeletons(mode) {
             return requireSkeletonLifecycle().normalizeCardSkeletons(mode, getCardModels);
@@ -4151,10 +4140,6 @@
             return requireSkeletonLifecycle().readBootstrapTimeoutMs();
         }
 
-        function clearEmptyCellSkeletonMeta(cellTarget, scrollTarget) {
-            return requireSkeletonLifecycle().clearEmptyCellSkeletonMeta(cellTarget, scrollTarget);
-        }
-
         function stripSkeletonPlaceholderNode(el) {
             return requireSkeletonLifecycle().stripSkeletonPlaceholderNode(el);
         }
@@ -4182,9 +4167,7 @@
             });
         }
         window.initWatchdog = initWatchdog;
-        try {
-            initWatchdog();
-        } catch(e) { console.error("[Watchdog] initWatchdog failed:", e); }
+        initWatchdog();
 
         var workerLaunched = false;
         var wlEl = document.getElementById('worker-launched');
@@ -5671,12 +5654,8 @@
                     var tds = tr.getElementsByTagName('td');
                     for (var m = 0; m < tds.length; m++) {
                         if (isTranslationColumnCell(tds[m])) {
-                            if ( (tds[m].querySelector('.skeleton-loader')) ||  (tds[m].querySelector('[data-pending="true"]')) || tds[m].classList.contains('skeleton-loader')) {
-                                continue;
-                            }
-                            var trans = tds[m].textContent || tds[m].innerText || "";
-                            trans = trans.trim();
-                            if (trans.endsWith('...') && !tds[m].hasAttribute('data-provenance')) {
+                            var trans = (tds[m].textContent || tds[m].innerText || "").trim();
+                            if (window.isUnfinishedTranslationText(tds[m], trans)) {
                                 continue;
                             }
                             if (trans && translations.indexOf(trans) === -1) {
@@ -5746,16 +5725,8 @@
                     if (col === getConfiguredLemmaColName() || col === 'WordSource') {
                         lemma = (tds[m].textContent || tds[m].innerText || "").trim();
                     } else if (col === getConfiguredTransColName() || col === 'WordDestination') {
-                        if ( (tds[m].querySelector('.skeleton-loader')) ||  (tds[m].querySelector('[data-pending="true"]')) || tds[m].classList.contains('skeleton-loader')) {
-                            trans = "";
-                        } else {
-                            var tStr = (tds[m].textContent || tds[m].innerText || "").trim();
-                            if (tStr.endsWith('...') && !tds[m].hasAttribute('data-provenance')) {
-                                trans = "";
-                            } else {
-                                trans = tStr;
-                            }
-                        }
+                        var tStr = (tds[m].textContent || tds[m].innerText || "").trim();
+                        trans = window.isUnfinishedTranslationText(tds[m], tStr) ? "" : tStr;
                     }
                 }
 
@@ -5887,7 +5858,7 @@
                 if (toTranslation) {
                     if (!isFlipped) {
                         var trans = getSpanSpecificTranslation(s, group);
-                        if (trans !== undefined && trans !== null && trans.trim().length > 0 && !trans.trim().endsWith('...')) {
+                        if (trans !== undefined && trans !== null && !window.isUnfinishedTranslationValue(trans)) {
                             s.classList.add('flipped');
                             s.textContent = trans;
                         } else {
@@ -6030,16 +6001,8 @@
             return requireAudioResolver().readBootUiConfig();
         }
 
-        function effectiveAudioRmbSource() {
-            return requireAudioResolver().effectiveRmbSource(audioRmbSource);
-        }
-
         function isAudioRmbEnabled() {
             return requireAudioResolver().isRmbPlayEnabled(audioRmbPlay);
-        }
-
-        function getTableRowTranslationToPlay(tr) {
-            return requireAudioResolver().getRowTranslationToPlay(tr, audioResolverDeps);
         }
 
         function resolveTableRowRmbAudio(row) {
@@ -6050,16 +6013,8 @@
             return requireAudioResolver().getRowWordsToPlay(tr, sourceMode, audioResolverDeps);
         }
 
-        function getSpanSpecificSpokenWord(span, sourceMode, group) {
-            return requireAudioResolver().getSpanSpecificSpokenWord(span, sourceMode, group, audioResolverDeps);
-        }
-
         function getSingleTokenWordsToPlay(s, sourceMode, chainMode) {
             return requireAudioResolver().getSingleTokenWordsToPlay(s, sourceMode, chainMode, audioResolverDeps);
-        }
-
-        function getCompoundWordsToPlay(targetSpan, sourceMode) {
-            return requireAudioResolver().getCompoundWordsToPlay(targetSpan, sourceMode, audioResolverDeps);
         }
 
         /** @param {HTMLElement} span */
@@ -6596,7 +6551,10 @@
                         if (hk === 'deskselected' || hk === 'selected' || hk === 'highlight') return true;
                     }
                 }
-            } catch(e) { console.error("[Init] Malformed #kardenwort-bootstrap JSON:", e); }
+            } catch(e) {
+                console.error("[Init] Malformed #kardenwort-bootstrap JSON:", e);
+                throw new Error('Malformed #kardenwort-bootstrap JSON: ' + (e && e.message ? e.message : String(e)));
+            }
         }
         var sessEl = document.getElementById('session-data');
         var rawSess = sessEl ? String(sessEl.textContent || '').trim() : '';
@@ -6609,7 +6567,10 @@
                         if (hj === 'deskselected' || hj === 'selected' || hj === 'highlight') return true;
                     }
                 }
-            } catch(e) { console.error("[Init] Malformed #session-data JSON:", e); }
+            } catch(e) {
+                console.error("[Init] Malformed #session-data JSON:", e);
+                throw new Error('Malformed #session-data JSON: ' + (e && e.message ? e.message : String(e)));
+            }
         }
         return false;
     }

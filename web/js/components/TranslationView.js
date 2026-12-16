@@ -126,13 +126,10 @@
                     if (w.__selectableTextMode || w.__deskJustFinishedDrag) {
                         return;
                     }
-                    var bootCfg = (w.AppState && w.AppState.bootstrap && w.AppState.bootstrap.ui_config) || {};
-                    var winCfg = w.__CONFIG__ || {};
-                    var rawEnabled = (winCfg.audio_rmb_play !== undefined) ? winCfg.audio_rmb_play : bootCfg.audio_rmb_play;
-                    var isRmbEnabled = typeof rawEnabled === 'string'
-                        ? (function(s) { var n = s.trim().toLowerCase(); return n !== '' && n !== 'false' && n !== '0'; })(rawEnabled)
-                        : Boolean(rawEnabled);
-                    if (isRmbEnabled) {
+                    if (typeof w.resolveAudioRmbConfig !== 'function') {
+                        throw new Error('TranslationView requires canonical resolveAudioRmbConfig from web/js/translation-validation.js');
+                    }
+                    if (w.resolveAudioRmbConfig(w).enabled) {
                         e.preventDefault();
                         var text = span.getAttribute('data-word') || span.textContent || '';
                         var lang = (typeof w.getSessionTargetLang === 'function') ? w.getSessionTargetLang() : (w.AppState && (w.AppState.target_lang || w.AppState.target_language || (w.AppState.bootstrap && (w.AppState.bootstrap.target_language || w.AppState.bootstrap.target_lang)))) || '';
@@ -214,7 +211,7 @@
     function rewriteSkeletonSpanTag(openTag, safeLabel, safeCapProv) {
         var nextTag = openTag.indexOf('title=') !== -1
             ? openTag.replace(/title="[^"]*"/i, 'title="' + safeLabel + '"')
-            : openTag.replace(/<span/i, '<span title="' + safeLabel + '"');
+            : openTag.replace(/^<(span|div)\b/i, '<$1 title="' + safeLabel + '"');
         if (nextTag.indexOf('data-tooltip=') !== -1) {
             nextTag = nextTag.replace(/data-tooltip="[^"]*"/i, 'data-tooltip="' + safeCapProv + '"');
         }
@@ -229,8 +226,8 @@
         var safeLabel = window.escapeHtml(label);
         var safeCapProv = window.escapeHtml(capProv);
         return html.replace(
-            /(<span[^>]*class="[^"]*skeleton-loader[^"]*"[^>]*>)([^]*?)(<[/]span>)/gi,
-            function (match, openTag, innerText, closeTag) {
+            /(<(span|div)\b[^>]*class="[^"]*skeleton-loader[^"]*"[^>]*>)([^]*?)(<[/]\2>)/gi,
+            function (match, openTag, tagName, innerText, closeTag) {
                 return rewriteSkeletonSpanTag(openTag, safeLabel, safeCapProv) + safeLabel + closeTag;
             }
         );
@@ -329,6 +326,7 @@
     var TranslationProviderSync = {
         getTextBaseProvider: getTextBaseProvider,
         getLemmaBaseProvider: getLemmaBaseProvider,
+        rewriteSkeletonMarkup: rewriteSkeletonMarkup,
         updateActiveProvider: updateActiveProvider
     };
 

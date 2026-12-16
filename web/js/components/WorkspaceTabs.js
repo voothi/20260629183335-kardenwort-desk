@@ -131,31 +131,10 @@
          */
         function getTextBaseProvider() {
             var w = (window);
-            if (typeof w.getTextBaseProvider === 'function') return w.getTextBaseProvider();
-            var el = document.getElementById('text-base-provider');
-            if (el) return (el.textContent || el.innerText || '').trim();
-            if (w.AppState && w.AppState.bootstrap) {
-                if (w.AppState.bootstrap.text_base_provider || w.AppState.bootstrap.provider) {
-                    return w.AppState.bootstrap.text_base_provider || w.AppState.bootstrap.provider;
-                }
-                if (w.AppState.bootstrap.ui_config && w.AppState.bootstrap.ui_config.text_base_provider) {
-                    return w.AppState.bootstrap.ui_config.text_base_provider;
-                }
+            if (typeof w.getTextBaseProvider !== 'function') {
+                throw new Error('Required canonical getTextBaseProvider helper is unavailable');
             }
-            if (w.__CONFIG__ && (w.__CONFIG__.text_base_provider || w.__CONFIG__.provider)) {
-                return w.__CONFIG__.text_base_provider || w.__CONFIG__.provider;
-            }
-            var bootEl = document.getElementById('kardenwort-bootstrap');
-            if (bootEl) {
-                try {
-                    var parsed = JSON.parse(bootEl.textContent || '');
-                    if (parsed.text_base_provider || parsed.provider) return parsed.text_base_provider || parsed.provider;
-                    if (parsed.ui_config && parsed.ui_config.text_base_provider) return parsed.ui_config.text_base_provider;
-                } catch(e) {
-                    console.error('[Kardenwort] getTextBaseProvider: error parsing kardenwort-bootstrap JSON:', e);
-                }
-            }
-            return '';
+            return w.getTextBaseProvider();
         }
 
         /**
@@ -266,12 +245,12 @@
             }
         }
 
-        function syncSelectionsToCardsAndState() {
+        function requireCanonicalSyncSelections() {
             var w = (window);
-            var active = cards.find(function(card) { return card.seq_num === activeTabSeq; });
-            if (active && typeof w.getSelectedRowsArray === 'function') {
-                active.selected_ids = w.getSelectedRowsArray().map(String);
+            if (typeof w.syncSelectionsToCardsAndState !== 'function') {
+                throw new Error('Required canonical syncSelectionsToCardsAndState helper is unavailable');
             }
+            return w.syncSelectionsToCardsAndState();
         }
 
         /**
@@ -1284,7 +1263,7 @@
             }
 
             // 1. Ensure selection state is synchronized across all cards and AppState
-            if (!isImmediate) syncSelectionsToCardsAndState();
+            if (!isImmediate) requireCanonicalSyncSelections();
 
             activeTabSeq = targetCard.seq_num;
             activeSentenceIdx = targetCard.sentence_idx;
@@ -1695,7 +1674,7 @@
             rebindActiveTab: rebindActiveTab,
             bindCardWordsToTbody: bindCardWordsToTbody,
             resolveMergedOverviewFieldValues: resolveMergedOverviewFieldValues,
-            syncSelectionsToCardsAndState: syncSelectionsToCardsAndState
+            syncSelectionsToCardsAndState: requireCanonicalSyncSelections
         };
     })();
 

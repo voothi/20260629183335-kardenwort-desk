@@ -8,6 +8,19 @@
 
     var EXACT_HTTP_429_RE = /^HTTP\s+429\s+Too\s+Many\s+Requests$/i;
     var PROVIDER_HTTP_429_RE = /^Error\s+calling\s+[^\r\n]*\bHTTP\s+429\b[^\r\n]*$/i;
+    var LEGACY_SKELETON_LABELS = {
+        '...': true,
+        'loading...': true,
+        'translating...': true,
+        'loading translation...': true,
+        'retrying...': true,
+        'google...': true,
+        'deepl...': true,
+        'argos...': true,
+        'intellifiller...': true
+    };
+    var _FALSE_BOOL_STRINGS = { '': true, 'false': true, '0': true, 'no': true, 'off': true };
+    var _TRUE_BOOL_STRINGS = { 'true': true, '1': true, 'yes': true, 'on': true };
 
     /** @param {unknown} value @returns {boolean} */
     function isStoredRateLimitFailure(value) {
@@ -42,21 +55,85 @@
         return isStoredTranslationFailure(text);
     }
 
+    function cellHasProvenance(cell) {
+        return Boolean(
+            cell &&
+            ((cell.hasAttribute && cell.hasAttribute('data-provenance')) ||
+                (cell.querySelector && cell.querySelector('[data-provenance]')))
+        );
+    }
+
+    function hasPendingAttr(el) {
+        return Boolean(
+            el.getAttribute &&
+            (el.getAttribute('data-pending') === 'true' ||
+                el.getAttribute('data-skeleton-placeholder') === 'true')
+        );
+    }
+
+    function cellHasPendingSkeleton(cell) {
+        if (!cell) return false;
+        if (hasPendingAttr(cell) || hasSkeletonClass(cell)) return true;
+        return Boolean(
+            cell.querySelector &&
+            cell.querySelector('.skeleton-loader, .kw-skeleton-cell, [data-pending="true"], [data-skeleton-placeholder="true"]')
+        );
+    }
+
     /** @param {Element|string|null|undefined} cell @param {string=} raw @returns {boolean} */
     function isUnfinishedTranslationText(cell, raw) {
         if (arguments.length === 1) {
             return isUnfinishedTranslationValue(cell);
         }
-        var text = typeof raw === 'string' ? raw.trim() : '';
-        if (!text || text.indexOf('skeleton-loader') !== -1 || isStoredTranslationFailure(text)) {
-            return true;
+        if (cellHasPendingSkeleton(cell)) return true;
+        if (typeof raw !== 'string' || isUnfinishedTranslationValue(raw)) return true;
+        var norm = raw.trim().toLowerCase();
+        if (!hasOwn(LEGACY_SKELETON_LABELS, norm)) return false;
+        return !cellHasProvenance(cell);
+    }
+
+    function parseAudioBoolFlag(val) {
+        if (typeof val === 'boolean') return val;
+        if (typeof val === 'number') return val !== 0;
+        if (typeof val !== 'string') return false;
+        var norm = val.trim().toLowerCase();
+        if (hasOwn(_FALSE_BOOL_STRINGS, norm)) return false;
+        return hasOwn(_TRUE_BOOL_STRINGS, norm);
+    }
+
+    function readBootUiScope(w) {
+        var boot = w && w.AppState ? w.AppState.bootstrap : null;
+        return boot ? boot.ui_config : null;
+    }
+
+    function readAudioRmbScopes(w) {
+        var cfg = w ? w.__CONFIG__ : null;
+        return [cfg, cfg ? cfg.ui_config : null, readBootUiScope(w)];
+    }
+
+    function readRawAudioRmbPlay(w) {
+        var scopes = readAudioRmbScopes(w);
+        for (var i = 0; i < scopes.length; i++) {
+            if (scopes[i] && scopes[i].audio_rmb_play !== undefined) return scopes[i].audio_rmb_play;
         }
-        if (text.slice(-3) !== '...') return false;
-        return !(
-            cell &&
-            ((cell.hasAttribute && cell.hasAttribute('data-provenance')) ||
-                (cell.querySelector && cell.querySelector('[data-provenance]')))
-        );
+        return undefined;
+    }
+
+    function readRawAudioRmbSource(w) {
+        var scopes = readAudioRmbScopes(w);
+        for (var i = 0; i < scopes.length; i++) {
+            if (scopes[i] && scopes[i].audio_rmb_source) return scopes[i].audio_rmb_source;
+        }
+        return undefined;
+    }
+
+    function resolveAudioRmbConfig(w, defaultPlay, defaultSource) {
+        var target = w || (typeof window !== 'undefined' ? window : null);
+        var rawPlay = readRawAudioRmbPlay(target);
+        var rawSource = readRawAudioRmbSource(target);
+        var enabled = rawPlay !== undefined ? parseAudioBoolFlag(rawPlay) : Boolean(defaultPlay);
+        var source = String(rawSource || defaultSource || 'word_translation').trim().toLowerCase();
+        return { enabled: enabled, source: source };
     }
 
     function hasOwn(obj, key) {
@@ -527,18 +604,6 @@
         }
     }
 
-    var LEGACY_SKELETON_LABELS = {
-        '...': true,
-        'loading...': true,
-        'translating...': true,
-        'loading translation...': true,
-        'retrying...': true,
-        'google...': true,
-        'deepl...': true,
-        'argos...': true,
-        'intellifiller...': true
-    };
-
     function isSkeletonPlaceholderNode(el, hadSkeletonClass) {
         if (!el) return false;
         if (el.getAttribute && el.getAttribute('data-skeleton-placeholder') === 'true') return true;
@@ -649,6 +714,8 @@
         isStoredTranslationFailure: isStoredTranslationFailure,
         isUnfinishedTranslationValue: isUnfinishedTranslationValue,
         isUnfinishedTranslationText: isUnfinishedTranslationText,
+        parseAudioBoolFlag: parseAudioBoolFlag,
+        resolveAudioRmbConfig: resolveAudioRmbConfig,
         SkeletonLifecycle: SkeletonLifecycle
     };
 
@@ -660,6 +727,8 @@
         w.isStoredTranslationFailure = isStoredTranslationFailure;
         w.isUnfinishedTranslationValue = isUnfinishedTranslationValue;
         w.isUnfinishedTranslationText = isUnfinishedTranslationText;
+        w.parseAudioBoolFlag = parseAudioBoolFlag;
+        w.resolveAudioRmbConfig = resolveAudioRmbConfig;
         w.stripSkeletonPlaceholderNode = stripSkeletonPlaceholderNode;
     }
 

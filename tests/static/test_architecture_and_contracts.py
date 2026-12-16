@@ -1091,6 +1091,50 @@ def test_frontend_skeleton_and_workspace_tabs_hashimoto_guards(repo_root: Path) 
         fix="Delete inline provider label map and throw Error when window.formatProviderSkeletonLabel is absent.",
     )
 
+    # Owner Decision 4A: zero "cached:sqlite" / 'cached:sqlite' literals in production Python or JS
+    prod_sources: list[Path] = sorted(repo_root.glob("kardenwort_*.py"))
+    prod_sources.extend(sorted((repo_root / "web" / "js").rglob("*.js")))
+    prod_sources.extend(sorted((repo_root / "assets").glob("*.js")))
+    cached_hits = [
+        str(p.relative_to(repo_root))
+        for p in prod_sources
+        if ("'cached:sqlite'" in p.read_text(encoding="utf-8") or '"cached:sqlite"' in p.read_text(encoding="utf-8"))
+    ]
+    assert not cached_hits, format_violation(
+        rule="Production Python and JS files MUST contain zero 'cached:sqlite' literals (Owner Decision 4A).",
+        because=f"Found 'cached:sqlite' literal(s) in: {cached_hits}.",
+        fix="Remove synthetic cached:sqlite tooltip/guard literals; omit synthetic cache attribution.",
+    )
+
+    # Trailing-ellipsis blocker guard in app.js and translation-validation.js
+    tv_js = (repo_root / "web" / "js" / "translation-validation.js").read_text(encoding="utf-8")
+    ellipsis_hits = [
+        label
+        for label, src in (("web/js/app.js", app_js), ("web/js/translation-validation.js", tv_js))
+        if (".endsWith('...')" in src or '.endsWith("...")' in src or ".slice(-3)" in src)
+    ]
+    assert not ellipsis_hits, format_violation(
+        rule="app.js and translation-validation.js MUST NOT use trailing-ellipsis text heuristics.",
+        because=f"Found trailing-ellipsis heuristic in: {ellipsis_hits}.",
+        fix="Determine unfinished state from skeleton DOM markers, stored failures, or bounded legacy labels.",
+    )
+
+    # WorkspaceTabs shadow / drifted fallback guard
+    assert "function syncSelectionsToCardsAndState(" not in tabs_js, format_violation(
+        rule="WorkspaceTabs.js MUST NOT define a local shadow syncSelectionsToCardsAndState stub.",
+        because="Found local `function syncSelectionsToCardsAndState(` in web/js/components/WorkspaceTabs.js.",
+        fix="Delegate fail-fast to canonical window.syncSelectionsToCardsAndState.",
+    )
+    gtbp_match = re.search(r"function\s+getTextBaseProvider\s*\([^)]*\)\s*\{[^}]*\}", tabs_js, re.S)
+    gtbp_body = gtbp_match.group(0) if gtbp_match else ""
+    assert "throw new Error('Required canonical getTextBaseProvider helper is unavailable')" in gtbp_body, (
+        format_violation(
+            rule="WorkspaceTabs.getTextBaseProvider MUST delegate fail-fast to window.getTextBaseProvider.",
+            because="Missing fail-fast throw in WorkspaceTabs.js getTextBaseProvider.",
+            fix="Delete inline bootstrap/DOM fallback and throw when window.getTextBaseProvider is unavailable.",
+        )
+    )
+
 
 _CORE_DOCUMENTED_API_ROUTES: tuple[str, ...] = (
     "/api/v1/health",
@@ -1286,6 +1330,16 @@ _GOVERNED_JS_SLICES: dict[str, tuple[str, ...]] = {
         "updateActiveProvider",
     ),
     "web/js/translation-validation.js": (
+        "cellHasProvenance",
+        "hasPendingAttr",
+        "cellHasPendingSkeleton",
+        "isUnfinishedTranslationText",
+        "parseAudioBoolFlag",
+        "readBootUiScope",
+        "readAudioRmbScopes",
+        "readRawAudioRmbPlay",
+        "readRawAudioRmbSource",
+        "resolveAudioRmbConfig",
         "hasOwn",
         "hasNonEmptyId",
         "positiveSentenceKey",
@@ -1463,26 +1517,18 @@ _GOVERNED_JS_SLICES: dict[str, tuple[str, ...]] = {
         "requireSkeletonLifecycle",
         "buildAppRowsCoordIndex",
         "findRowProvenanceFallback",
-        "resolveCardAppRow",
         "countPendingSkeletons",
-        "hasSkeletonMarkup",
-        "normalizeCardWordSkeleton",
         "normalizeCardSkeletons",
         "readBootstrapTimeoutMs",
-        "clearEmptyCellSkeletonMeta",
         "stripSkeletonPlaceholderNode",
         "initWatchdog",
         "requireAudioResolver",
         "isTranslationColumnCell",
         "bootstrapUiConfig",
-        "effectiveAudioRmbSource",
         "isAudioRmbEnabled",
-        "getTableRowTranslationToPlay",
         "resolveTableRowRmbAudio",
         "getTableRowWordsToPlay",
-        "getSpanSpecificSpokenWord",
         "getSingleTokenWordsToPlay",
-        "getCompoundWordsToPlay",
     ),
 }
 

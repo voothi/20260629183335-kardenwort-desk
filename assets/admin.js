@@ -4,18 +4,21 @@
  */
 
 let initialToken = '';
-try {
-    if (typeof document !== 'undefined') {
-        const bootEl = document.getElementById('kardenwort-admin-bootstrap');
-        if (bootEl && bootEl.textContent) {
-            const parsedBoot = JSON.parse(bootEl.textContent);
-            if (parsedBoot && typeof parsedBoot.api_token === 'string' && parsedBoot.api_token) {
-                initialToken = parsedBoot.api_token;
-            }
+if (typeof document !== 'undefined') {
+    const bootEl = document.getElementById('kardenwort-admin-bootstrap');
+    const rawBoot = bootEl ? String(bootEl.textContent || '').trim() : '';
+    if (rawBoot) {
+        let parsedBoot;
+        try {
+            parsedBoot = JSON.parse(rawBoot);
+        } catch (e) {
+            console.error('[Admin] Malformed #kardenwort-admin-bootstrap JSON:', e);
+            throw new Error('Malformed #kardenwort-admin-bootstrap JSON: ' + (e && e.message ? e.message : String(e)));
+        }
+        if (parsedBoot && typeof parsedBoot.api_token === 'string' && parsedBoot.api_token) {
+            initialToken = parsedBoot.api_token;
         }
     }
-} catch (e) {
-    console.debug('[Admin] Bootstrap token parse skipped:', e);
 }
 try {
     if (!initialToken && typeof localStorage !== 'undefined') {
@@ -336,10 +339,14 @@ async function checkServerHealth() {
 function initTabs() {
     document.querySelectorAll('.nav-tab').forEach(tabBtn => {
         tabBtn.addEventListener('click', () => {
-            document.querySelectorAll('.nav-tab').forEach(b => b.classList.remove('active'));
+            document.querySelectorAll('.nav-tab').forEach(b => {
+                b.classList.remove('active');
+                b.setAttribute('aria-selected', 'false');
+            });
             document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
 
             tabBtn.classList.add('active');
+            tabBtn.setAttribute('aria-selected', 'true');
             const targetId = tabBtn.getAttribute('data-tab');
             const targetPane = document.getElementById(targetId);
             if (targetPane) {

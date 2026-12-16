@@ -281,24 +281,24 @@
     }
 
     function toAudioFlagBool(val) {
-        if (typeof val !== 'string') return Boolean(val);
-        var norm = val.trim().toLowerCase();
-        return norm !== '' && norm !== 'false' && norm !== '0';
+        if (typeof global.parseAudioBoolFlag !== 'function') {
+            throw new Error('Required canonical parseAudioBoolFlag helper is unavailable');
+        }
+        return global.parseAudioBoolFlag(val);
     }
 
     function effectiveRmbSource(defaultRmbSource) {
-        var cfg = global.__CONFIG__ || {};
-        var raw = cfg.audio_rmb_source || readBootUiConfig().audio_rmb_source || defaultRmbSource;
-        return String(raw || 'word_translation').trim().toLowerCase();
+        if (typeof global.resolveAudioRmbConfig !== 'function') {
+            throw new Error('Required canonical resolveAudioRmbConfig helper is unavailable');
+        }
+        return global.resolveAudioRmbConfig(global, false, defaultRmbSource).source;
     }
 
     function isRmbPlayEnabled(defaultRmbPlay) {
-        if (global.__CONFIG__ && global.__CONFIG__.audio_rmb_play !== undefined) {
-            return toAudioFlagBool(global.__CONFIG__.audio_rmb_play);
+        if (typeof global.resolveAudioRmbConfig !== 'function') {
+            throw new Error('Required canonical resolveAudioRmbConfig helper is unavailable');
         }
-        var uiCfg = readBootUiConfig();
-        if (uiCfg.audio_rmb_play !== undefined) return toAudioFlagBool(uiCfg.audio_rmb_play);
-        return defaultRmbPlay;
+        return global.resolveAudioRmbConfig(global, defaultRmbPlay).enabled;
     }
 
     function cellTrimmedText(td) {

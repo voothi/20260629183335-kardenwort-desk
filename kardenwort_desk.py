@@ -9111,8 +9111,6 @@ def format_provenance_tooltip(prov, zid=None):
     if prov_str.startswith("corpus:wordfill:"):
         z = prov_str[len("corpus:wordfill:"):].strip()
         return f"Pre-filled from Corpus (ZID: {z})"
-    if prov_str == "cached:sqlite":
-        return "Loaded from session cache (SQLite)"
     if prov_str == "cached:file":
         return "Loaded from translation file cache"
     if prov_str.startswith("fallback:"):

@@ -1,6 +1,8 @@
 """E2E-10 (UC-10): Audio synthesis payloads (LMB lemma, RMB inflected) and visible 503 error surface."""
 from __future__ import annotations
 
+import re
+
 import pytest
 from playwright.sync_api import expect
 
@@ -88,3 +90,77 @@ def test_e2e_10_rmb_inflected_payload_and_503_surfaces_error_without_fallback(
         ).to_contain_text("Audio engine unavailable (503)")
     finally:
         e2e_page.unroute("**/api/v1/audio/synthesize", fail_503)
+
+
+def test_e2e_10_ellipsis_translations_flip_and_speak_and_unified_rmb_config_parity(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.5 Phase 3: Legitimate Wait.../usw... flip & speak without provenance; unified RMB config parity."""
+    e2e_world.config.set("audio", "rmb_play", "true")
+    e2e_world.config.set("audio", "rmb_source", "word_translation")
+
+    text = "Warte usw."
+    rows = [
+        ["0", "Warte", "Warte", "warten", "Wait...", "", "", "v.", "", "1", text, "Wait etc.", "0"],
+        ["1", "usw", "usw", "usw", "usw...", "", "", "adv.", "", "1", text, "Wait etc.", "0"],
+    ]
+    zid = e2e_world.seed_session("20261216061003", text, rows, text_mode="single")
+    e2e_world.open_desk(e2e_page, zid)
+
+    # Strip data-provenance to prove legitimate ellipsis translations work without provenance
+    e2e_page.evaluate(
+        """() => {
+            const sel = '#lemma-table td.col-translation, #lemma-table td.col-translation .scrollable-cell';
+            document.querySelectorAll(sel).forEach(el => el.removeAttribute('data-provenance'));
+        }"""
+    )
+
+    # 1. RMB click on source token 'Warte' flips to 'Wait...' and speaks 'Wait...'
+    tok_warte = e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="warte"]').first
+    tok_warte.click(button="right")
+    expect(tok_warte).to_have_class(re.compile(r"\bflipped\b"))
+    expect(tok_warte).to_have_text("Wait...")
+
+    # 2. RMB click on table row for 'usw' synthesizes 'usw...'
+    row1 = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="1"]')
+    with e2e_page.expect_response(lambda r: "/api/v1/audio/synthesize" in r.url) as rmb_resp:
+        row1.click(button="right")
+    assert rmb_resp.value.status == 200
+    assert rmb_resp.value.request.post_data_json["text"] == "usw..."
+
+    # 3. Skeleton loader and un-provenanced legacy 'Translating...' remain unfinished; unified RMB config parser
+    checks = e2e_page.evaluate(
+        """() => {
+            const plainWait = document.createElement('td');
+            plainWait.textContent = 'Wait...';
+            const legacyTranslating = document.createElement('td');
+            legacyTranslating.textContent = 'Translating...';
+            const skelTd = document.createElement('td');
+            skelTd.innerHTML = '<span class="skeleton-loader">Argos...</span>';
+
+            const disabledStates = ['false', '0', 'no', 'off', false, 0].map(val => {
+                const fakeWin = {
+                    __CONFIG__: { audio_rmb_play: val },
+                    AppState: { bootstrap: { ui_config: { audio_rmb_play: true } } },
+                };
+                return window.resolveAudioRmbConfig(fakeWin).enabled;
+            });
+            const enabledStates = ['true', '1', 'yes', 'on', true, 1].map(val => {
+                const fakeWin = { __CONFIG__: { audio_rmb_play: val } };
+                return window.resolveAudioRmbConfig(fakeWin).enabled;
+            });
+            return {
+                waitUnfinished: window.isUnfinishedTranslationText(plainWait, 'Wait...'),
+                translatingUnfinished: window.isUnfinishedTranslationText(legacyTranslating, 'Translating...'),
+                skelUnfinished: window.isUnfinishedTranslationText(skelTd, 'Argos...'),
+                disabledStates,
+                enabledStates,
+            };
+        }"""
+    )
+    assert checks["waitUnfinished"] is False, checks
+    assert checks["translatingUnfinished"] is True, checks
+    assert checks["skelUnfinished"] is True, checks
+    assert checks["disabledStates"] == [False, False, False, False, False, False], checks
+    assert checks["enabledStates"] == [True, True, True, True, True, True], checks

@@ -70,18 +70,8 @@
         return -1;
     }
 
-    function toBoolFlag(val) {
-        if (typeof val !== 'string') return Boolean(val);
-        var norm = val.trim().toLowerCase();
-        return norm !== '' && norm !== 'false' && norm !== '0';
-    }
-
     function resolveRmbConfig(w) {
-        var bootCfg = bootUiConfig(w);
-        var winCfg = w.__CONFIG__ || {};
-        var enabled = (winCfg.audio_rmb_play !== undefined) ? winCfg.audio_rmb_play : bootCfg.audio_rmb_play;
-        var rawSource = winCfg.audio_rmb_source || bootCfg.audio_rmb_source || 'word_translation';
-        return { enabled: toBoolFlag(enabled), source: String(rawSource).trim().toLowerCase() };
+        return requireTranslationValidator('resolveAudioRmbConfig')(w);
     }
 
     function isPendingCell(cell) {
@@ -366,7 +356,6 @@
         ai: 'Translated via IntelliFiller (AI)',
         'corpus:wordfill': 'Pre-filled from Corpus (WordFill)',
         'wordfill:corpus': 'Pre-filled from Corpus (WordFill)',
-        'cached:sqlite': 'Loaded from session cache (SQLite)',
         'cached:file': 'Loaded from translation file cache'
     };
 

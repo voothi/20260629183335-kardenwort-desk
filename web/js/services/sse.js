@@ -1024,6 +1024,8 @@
             indicator = document.createElement('span');
             indicator.id = 'sse-status-indicator';
             indicator.className = 'kw-sse-status';
+            indicator.setAttribute('data-testid', 'kw-sse-status');
+            indicator.setAttribute('aria-live', 'polite');
             var tabs = document.querySelector('.kw-workspace-tab-bar .kw-tab-track');
             (header || (tabs && tabs.parentNode) || document.body).appendChild(indicator);
         }
@@ -1863,14 +1865,10 @@
 
         function connectSse(forceReconnect) {
             if (resolved || !window.SSEBridge) return;
-            try {
-                if (forceReconnect && window.SSEBridge.getActiveZid() === curZid && typeof window.SSEBridge.reconnect === 'function') {
-                    window.SSEBridge.reconnect(true);
-                } else {
-                    window.SSEBridge.connect(curZid, deps.serverUrl, deps.getApiToken());
-                }
-            } catch (sseErr) {
-                console.debug('[SSE] Watchdog stream attach failed:', sseErr);
+            if (forceReconnect && window.SSEBridge.getActiveZid() === curZid && typeof window.SSEBridge.reconnect === 'function') {
+                window.SSEBridge.reconnect(true);
+            } else {
+                window.SSEBridge.connect(curZid, deps.serverUrl, deps.getApiToken());
             }
         }
 
@@ -1890,13 +1888,11 @@
             window._kwWatchdogMaxBudgetMs = maxBudgetMs;
             window._kwGetActiveElapsedMs = getActiveElapsedMs;
             window._kwAdvanceActiveElapsedMs = function (ms) { totalActiveElapsedMs += ms; };
-            window._kwEnterHeartbeatFallback = enterHeartbeatFallback;
             window.cleanupOrphanSkeletons = cleanupOrphanSkeletons;
             window._kwWatchdogOnVisibility = onVisibilityChange;
             window.startPolling = startWatchdogPolling;
             window._kwStartWatchdogPolling = startWatchdogPolling;
             window._kwPollSessionStatus = pollSessionStatus;
-            window._kwConnectSse = connectSse;
         }
 
         bindWatchdogGlobals();

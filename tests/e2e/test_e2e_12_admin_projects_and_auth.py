@@ -1,6 +1,8 @@
 """E2E-12 (UC-12): Admin sessions library, project linking/reordering, Trash restore/purge, and fail-closed auth."""
 from __future__ import annotations
 
+import re
+
 import pytest
 from playwright.sync_api import expect
 
@@ -123,3 +125,56 @@ def test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery(
         e2e_unauth_page.locator(f'[data-testid="admin-session-row"][data-zid="{zid}"]')
     ).to_be_visible()
     assert e2e_world.token not in e2e_unauth_page.url
+
+
+def test_e2e_12_admin_aria_attributes_and_malformed_bootstrap_fail_fast(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.5 Phase 3: Admin nav tabs track aria-selected, link modal has aria-labelledby, bad bootstrap throws."""
+    e2e_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+    expect(e2e_page.get_by_test_id("admin-nav")).to_be_visible()
+
+    # Initial aria-selected state across all 5 nav tabs
+    expect(e2e_page.get_by_test_id("admin-tab-tree")).to_have_attribute("aria-selected", "true")
+    for inactive_id in (
+        "admin-tab-sessions",
+        "admin-tab-trash",
+        "admin-tab-maintenance",
+        "admin-tab-telemetry",
+    ):
+        expect(e2e_page.get_by_test_id(inactive_id)).to_have_attribute("aria-selected", "false")
+
+    # Switching tab updates aria-selected dynamically
+    e2e_page.get_by_test_id("admin-tab-sessions").click()
+    expect(e2e_page.get_by_test_id("admin-tab-sessions")).to_have_attribute("aria-selected", "true")
+    expect(e2e_page.get_by_test_id("admin-tab-tree")).to_have_attribute("aria-selected", "false")
+
+    # Link session modal links aria-labelledby to #link-modal-title
+    expect(e2e_page.get_by_test_id("admin-link-modal")).to_have_attribute(
+        "aria-labelledby", "link-modal-title"
+    )
+    expect(e2e_page.locator("#link-modal-title")).to_have_text("Link Session")
+
+    # Malformed #kardenwort-admin-bootstrap fails fast instead of swallowing at console.debug
+    raw_admin = e2e_page.content()
+    bad_admin = re.sub(
+        r'<script id="kardenwort-admin-bootstrap" type="application/json">.*?</script>',
+        '<script id="kardenwort-admin-bootstrap" type="application/json">{bad json</script>',
+        raw_admin,
+        count=1,
+        flags=re.DOTALL,
+    )
+    assert bad_admin != raw_admin
+    tmp_page = e2e_page.context.new_page()
+    try:
+        errors: list[str] = []
+        tmp_page.on("pageerror", lambda err: errors.append(str(err)))
+        tmp_page.route(
+            lambda url: url.split("?", 1)[0].rstrip("/").endswith("/admin"),
+            lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=bad_admin),
+        )
+        tmp_page.goto(e2e_world.admin_url(), wait_until="load")
+        assert any("Malformed #kardenwort-admin-bootstrap JSON" in msg for msg in errors), errors
+    finally:
+        tmp_page.close()

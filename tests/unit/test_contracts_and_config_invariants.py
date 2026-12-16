@@ -1089,3 +1089,7 @@ def test_state_runtime_owner_empty_backend_and_item11a_default_alignment():
 
     srv_defaults = desk._resolve_lookup_server_settings({}, None, "", "20261216000001", "20261216000001")
     assert srv_defaults["is_interactive"] is True
+
+    # Owner Decision 4A: no synthetic SQLite cache tooltip attribution
+    assert desk.format_provenance_tooltip("cached:sqlite") != "Loaded from session cache (SQLite)"
+    assert desk.format_translation_cell_tooltip("дом", None) == "дом"

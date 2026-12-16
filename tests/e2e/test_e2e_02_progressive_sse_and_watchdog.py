@@ -149,8 +149,14 @@ def test_e2e_02_ellipsis_translations_survive_orphan_cleanup_and_workspace_tabs_
         assert probe["threw"] is True, probe
         assert "Required canonical formatProviderSkeletonLabel helper is unavailable" in probe["message"]
 
+        with eq._lock:
+            eq._active_progressive_sessions.pop(zid, None)
         e2e_page.evaluate(
             """() => {
+                if (window._kwSkeletonPollTimer) {
+                    clearInterval(window._kwSkeletonPollTimer);
+                    window._kwSkeletonPollTimer = null;
+                }
                 const tc = document.getElementById('translation-container');
                 tc.textContent = 'Wait...';
                 tc.classList.add('skeleton-loader');
@@ -163,8 +169,6 @@ def test_e2e_02_ellipsis_translations_survive_orphan_cleanup_and_workspace_tabs_
             }"""
         )
 
-        with eq._lock:
-            eq._active_progressive_sessions.pop(zid, None)
         e2e_page.evaluate("() => window.cleanupOrphanSkeletons()")
 
         expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("Wait...")
@@ -174,3 +178,71 @@ def test_e2e_02_ellipsis_translations_survive_orphan_cleanup_and_workspace_tabs_
     finally:
         with eq._lock:
             eq._active_progressive_sessions.pop(zid, None)
+
+
+def test_e2e_02_ssr_div_skeleton_failover_dynamic_sse_aria_and_dead_exports(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.5 Phase 3: SSR div skeleton failover zero-reflow, dynamic SSE status ARIA, zero dead exports."""
+    zid = e2e_world.seed_two_sentence_session("20261216060205")
+    e2e_world.open_desk(e2e_page, zid)
+
+    # 1. rewriteSkeletonMarkup supports SSR <div class="skeleton-loader"> and preserves zero reflow
+    res = e2e_page.evaluate(
+        """() => {
+            const rewrittenDiv = window.TranslationProviderSync.rewriteSkeletonMarkup(
+                '<div class="skeleton-loader" data-pending="true" title="Google...">Google...</div>',
+                'Argos...',
+                'Argos'
+            );
+            const rewrittenNoTitle = window.TranslationProviderSync.rewriteSkeletonMarkup(
+                '<div class="skeleton-loader" data-pending="true">Google...</div>',
+                'Argos...',
+                'Argos'
+            );
+            const tc = document.getElementById('translation-container');
+            const ssrDiv = '<div class="skeleton-loader" data-pending="true" title="Google...">Google...</div>';
+            tc.innerHTML = ssrDiv;
+            const cards = window.WorkspaceTabs.getCards();
+            if (cards && cards.length > 0) {
+                cards[0].translated_text = ssrDiv;
+            }
+            const before = tc.getBoundingClientRect();
+            window.updateActiveProvider('text', 'argos');
+            const after = tc.getBoundingClientRect();
+            const divEl = tc.querySelector('div.skeleton-loader');
+            return {
+                rewrittenDiv,
+                rewrittenNoTitle,
+                cardTrans: (cards && cards.length > 0) ? cards[0].translated_text : '',
+                divText: divEl ? divEl.textContent : '',
+                divTitle: divEl ? divEl.getAttribute('title') : '',
+                heightDelta: Math.abs(after.height - before.height),
+                deadConnectSse: typeof window._kwConnectSse,
+                deadHeartbeat: typeof window._kwEnterHeartbeatFallback,
+            };
+        }"""
+    )
+    assert 'title="Argos..."' in res["rewrittenDiv"] and ">Argos...</div>" in res["rewrittenDiv"], res
+    assert 'title="Argos..."' in res["rewrittenNoTitle"] and ">Argos...</div>" in res["rewrittenNoTitle"], res
+    assert 'title="Argos..."' in res["cardTrans"] and ">Argos...</div>" in res["cardTrans"], res
+    assert res["divText"] == "Argos..." and res["divTitle"] == "Argos...", res
+    assert res["heightDelta"] < 0.01, res
+    assert res["deadConnectSse"] == "undefined", res
+    assert res["deadHeartbeat"] == "undefined", res
+
+    # 2. Dynamically created #sse-status-indicator carries data-testid="kw-sse-status" and aria-live="polite"
+    sse_ind = e2e_page.evaluate(
+        """() => {
+            const existing = document.getElementById('sse-status-indicator');
+            if (existing) existing.remove();
+            window.SSEBridge.disconnect();
+            const created = document.getElementById('sse-status-indicator');
+            return created ? {
+                testId: created.getAttribute('data-testid'),
+                ariaLive: created.getAttribute('aria-live'),
+            } : null;
+        }"""
+    )
+    assert sse_ind == {"testId": "kw-sse-status", "ariaLive": "polite"}, sse_ind
