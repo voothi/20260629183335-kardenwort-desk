@@ -106,11 +106,11 @@ def execute_chunked_batch(rows, batch_size, send_chunk, roles=None):
     return patches
 
 
-def request_batch(rows, prompt, language, config, query, zid=None, trace_id=None, roles=None):
+def request_batch(rows, prompt, language, config, query, zid=None, trace_id=None, roles=None, base_dir=None):
     url = config.get('services', 'intellifiller_server_url', fallback='').strip()
     if not url:
         raise EnrichmentFailure({'diagnostic_kind': 'configuration'})
-    options = provider_options(config)
+    options = provider_options(config, base_dir=base_dir)
 
     def _send_chunk(chunk_rows):
         response = query(rows=chunk_rows, prompt=prompt, language=language, server_url=url,
@@ -264,9 +264,11 @@ def eligible_selection(rows, headers, selection, roles, prompt='', reprocess=Fal
     return reword.RewordSelection(keys, indices, visuals, visual_keys)
 
 
-def enrich_rows(rows, headers, selection, language, prompt, config, query, zid=None, trace_id=None, roles=None):
+def enrich_rows(
+    rows, headers, selection, language, prompt, config, query, zid=None, trace_id=None, roles=None, base_dir=None,
+):
     batch = [dict(zip(headers, rows[index]), row_id=index) for index in selection.rows]
-    patches = request_batch(batch, prompt, language, config, query, zid, trace_id, roles=roles)
+    patches = request_batch(batch, prompt, language, config, query, zid, trace_id, roles=roles, base_dir=base_dir)
     changes = {key: patches[index] for index, key in zip(selection.rows, selection.keys)}
     sentence_field = (roles or {}).get('sentence_index', 'SentenceSourceIndex')
     lemma_field = (roles or {}).get('lemma')
@@ -311,10 +313,10 @@ def _semantic_role_key(roles):
     return tuple(sorted((str(k), str(v)) for k, v in (roles or {}).items() if str(k) != 'selected'))
 
 
-def progressive_request_key(batch, prompt, source_language, target_language, config, roles=None):
+def progressive_request_key(batch, prompt, source_language, target_language, config, roles=None, base_dir=None):
     """Build an immutable equivalence key covering all meaning-affecting request inputs."""
     url = config.get('services', 'intellifiller_server_url', fallback='').strip()
-    opts = provider_options(config)
+    opts = provider_options(config, base_dir=base_dir)
     provider_key = (
         url,
         opts['model'],

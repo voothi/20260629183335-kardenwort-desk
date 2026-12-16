@@ -10,12 +10,15 @@ import pytest
 
 import kardenwort_configuration as cfg_patch
 import kardenwort_controller_routes as ctrl_routes
+import kardenwort_delivery as delivery
 import kardenwort_desk as desk
+import kardenwort_enrichment as enrichment
 import kardenwort_isolation as isolation_cfg
 import kardenwort_lemma_routing as lemma_routing
 import kardenwort_lookup_flow as lookup_flow
 from kardenwort_preference_contract import configured_preferences, parse_preference_command
 import kardenwort_restore_projection as restore_proj
+import kardenwort_reword as reword
 import kardenwort_secrets as secrets_store
 import kardenwort_state_contract as state_contract
 import kardenwort_state_runtime as state_runtime
@@ -1015,6 +1018,114 @@ def test_secrets_posix_mode_bitmask_audit(tmp_path: Path, caplog):
         warn_msg = secrets_store.check_posix_permissions(target, os_name="posix", st_mode=0o100644)
     assert warn_msg is not None and "0o644" in warn_msg
     assert any("0o644" in rec.getMessage() for rec in caplog.records)
+
+
+def test_secrets_tilde_escape_guard_and_delivery_enrichment_base_dir_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Step 7.6 Task 1.4: Repeated separators after ~ cannot escape home_dir; delivery/enrichment honor base_dir."""
+    posix_home = PurePosixPath("/home/alice")
+    win_home = PureWindowsPath(r"C:\Users\alice")
+
+    assert secrets_store.resolve_secrets_path(
+        env={"KARDENWORT_SECRETS_FILE": "~//etc/secrets.ini"}, home_dir=posix_home
+    ) == PurePosixPath("/home/alice/etc/secrets.ini")
+    assert secrets_store.resolve_secrets_path(
+        env={"KARDENWORT_SECRETS_FILE": "~///etc/secrets.ini"}, home_dir=posix_home
+    ) == PurePosixPath("/home/alice/etc/secrets.ini")
+    assert secrets_store.resolve_secrets_path(
+        env={"KARDENWORT_SECRETS_FILE": r"~\\Windows\secrets.ini"}, home_dir=win_home
+    ) == PureWindowsPath(r"C:\Users\alice\Windows\secrets.ini")
+    assert secrets_store.resolve_secrets_path(
+        env={"KARDENWORT_SECRETS_FILE": "~/\\nested/secrets.ini"}, home_dir=posix_home
+    ) == PurePosixPath("/home/alice/nested/secrets.ini")
+    assert secrets_store.resolve_secrets_path(
+        env={"KARDENWORT_SECRETS_FILE": "~/"}, home_dir=posix_home
+    ) == posix_home
+    assert secrets_store.resolve_secrets_path(
+        env={"KARDENWORT_SECRETS_FILE": "~//"}, home_dir=win_home
+    ) == win_home
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    empty_cp = configparser.ConfigParser(interpolation=None)
+    for bare_tilde in ("~", "~/", "~//"):
+        with pytest.raises(ValueError, match="not a regular file"):
+            secrets_store.load_secrets_config(
+                empty_cp,
+                env={"KARDENWORT_SECRETS_FILE": bare_tilde},
+                home_dir=fake_home,
+            )
+
+    cfg_dir = tmp_path / "cfg_root"
+    cfg_dir.mkdir()
+    (cfg_dir / "rel-secrets.ini").write_text(
+        "[server]\n"
+        "api_key = rel-srv-token\n"
+        "[intellifiller]\n"
+        "api_key = rel-llm-token\n",
+        encoding="utf-8",
+    )
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+    monkeypatch.delenv("KARDENWORT_SECRETS_FILE", raising=False)
+    monkeypatch.delenv("KARDENWORT_HOME", raising=False)
+    monkeypatch.chdir(other_cwd)
+
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict(
+        {
+            "secrets": {"secrets_file": "./rel-secrets.ini"},
+            "server": {"host": "127.0.0.1", "port": "18335", "api_key": ""},
+            "services": {"intellifiller_server_url": "http://127.0.0.1:8083"},
+            "intellifiller": {"model": "demo-model", "api_key": ""},
+        }
+    )
+
+    stage_req = delivery._build_stage_request(cfg, "20261216204612", {"stage": "done"}, base_dir=cfg_dir)
+    assert stage_req.get_header("X-api-token") == "rel-srv-token"
+    assert enrichment.provider_options(cfg, base_dir=cfg_dir)["api_key"] == "rel-llm-token"
+
+    seen_api_keys: list[str | None] = []
+
+    def _stub_query(*, rows, api_key=None, **_kwargs):
+        seen_api_keys.append(api_key)
+        return {
+            "status": "success",
+            "enriched_rows": [
+                {"row_id": row["row_id"], "WordDestination": "дом"} for row in rows
+            ],
+        }
+
+    batch_patches = enrichment.request_batch(
+        [{"row_id": 0, "WordSource": "Haus"}],
+        "de_default",
+        "de",
+        cfg,
+        _stub_query,
+        base_dir=cfg_dir,
+    )
+    assert batch_patches == {0: {"WordDestination": "дом"}}
+
+    headers = ["WordSource", "WordDestination", "SentenceSourceIndex", "TokenOrder"]
+    rows = [["Haus", "", "1", "0"]]
+    selection = reword.RewordSelection(keys=((1, 0),), rows=(0,), visuals=(0,), visual_keys=(((1, 0), 0),))
+    _, enriched_rows, _ = enrichment.enrich_rows(
+        rows, headers, selection, "de", "de_default", cfg, _stub_query, base_dir=cfg_dir,
+    )
+    assert enriched_rows[0][1] == "дом"
+    assert seen_api_keys == ["rel-llm-token", "rel-llm-token"]
+
+    req_key = enrichment.progressive_request_key(
+        [{"row_id": 0, "WordSource": "Haus"}],
+        "de_default",
+        "de",
+        "ru",
+        cfg,
+        base_dir=cfg_dir,
+    )
+    assert req_key[0][3] == "rel-llm-token"
 
 
 def test_split_gap_limit_fail_fast_owner_decision_1a(tmp_path: Path):

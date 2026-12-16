@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 
 import jsonschema
@@ -1071,6 +1072,56 @@ def _assert_loaded_template_owner_defaults(repo_root: Path, tmp_path: Path) -> N
     )
 
 
+_TRACKED_INI_SECRET_KEY_NAMES = frozenset({
+    "api_key",
+    "api_token",
+    "token",
+    "password",
+    "secret",
+})
+_TRACKED_INI_SECRET_KEY_SUFFIXES = ("_api_key", "_token", "_secret", "_password")
+
+
+def _is_tracked_ini_secret_key(key: str) -> bool:
+    low = key.strip().lower()
+    if low in _TRACKED_INI_SECRET_KEY_NAMES:
+        return True
+    return low.endswith(_TRACKED_INI_SECRET_KEY_SUFFIXES)
+
+
+def _list_tracked_ini_files(repo_root: Path) -> list[str]:
+    proc = subprocess.run(
+        ["git", "ls-files", "*.ini", "*.ini.template"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def _scan_ini_files_for_secrets(base_root: Path, rel_paths: Sequence[str]) -> list[str]:
+    leaked: list[str] = []
+    for rel_path in rel_paths:
+        cfg_path = base_root / rel_path
+        if not cfg_path.is_file():
+            continue
+        parsed_cfg = configparser.ConfigParser(allow_no_value=True, interpolation=None)
+        try:
+            parsed_cfg.read(cfg_path, encoding="utf-8-sig")
+        except configparser.Error as exc:
+            leaked.append(f"{rel_path}:<PARSE_ERROR:{type(exc).__name__}>")
+            continue
+        for key, raw_val in parsed_cfg.defaults().items():
+            if _is_tracked_ini_secret_key(key) and (raw_val or "").strip():
+                leaked.append(f"{rel_path}:[DEFAULT] {key}")
+        for section in parsed_cfg.sections():
+            for key, raw_val in parsed_cfg.items(section):
+                if _is_tracked_ini_secret_key(key) and (raw_val or "").strip():
+                    leaked.append(f"{rel_path}:[{section}] {key}")
+    return leaked
+
+
 def test_config_template_and_runtime_default_parity(repo_root: Path, tmp_path: Path) -> None:
     tpl = configparser.ConfigParser(allow_no_value=True, interpolation=None)
     tpl.read(repo_root / "config.ini.template", encoding="utf-8-sig")
@@ -1094,22 +1145,42 @@ def test_config_template_and_runtime_default_parity(repo_root: Path, tmp_path: P
         because=f"Template mismatches (actual, expected): {mismatches}.",
         fix="Restore canonical defaults in config.ini.template.",
     )
-    secret_keys = (("server", "api_key"), ("intellifiller", "api_key"), ("deepl", "api_key"))
-    leaked_secrets: list[str] = []
-    for cfg_name in ("config.ini.template", "config.ini"):
-        cfg_path = repo_root / cfg_name
-        if not cfg_path.is_file():
-            continue
-        parsed_cfg = configparser.ConfigParser(allow_no_value=True, interpolation=None)
-        parsed_cfg.read(cfg_path, encoding="utf-8-sig")
-        for section, key in secret_keys:
-            if parsed_cfg.get(section, key, fallback="").strip():
-                leaked_secrets.append(f"{cfg_name}:[{section}] {key}")
-    assert not leaked_secrets, format_violation(
-        rule="Tracked config.ini and config.ini.template MUST NOT contain plaintext API keys.",
-        because=f"Non-empty secret key(s) detected in tracked config: {leaked_secrets}.",
-        fix="Move credentials into ~/.kardenwort/secrets.ini and leave tracked config key(s) empty.",
+    tracked_ini_files = _list_tracked_ini_files(repo_root)
+    assert "config.ini.template" in tracked_ini_files and len(tracked_ini_files) >= 2, format_violation(
+        rule="Static E0 secret scanner MUST enumerate tracked *.ini and *.ini.template files via git ls-files.",
+        because=f"Unexpected tracked INI list: {tracked_ini_files}.",
+        fix="Run tests inside the git repository with tracked INI files intact.",
     )
+    leaked_secrets = _scan_ini_files_for_secrets(repo_root, tracked_ini_files)
+    assert not leaked_secrets, format_violation(
+        rule="ALL git-tracked *.ini and *.ini.template files MUST NOT contain plaintext credentials.",
+        because=f"Non-empty secret key(s) detected in tracked INI file(s): {leaked_secrets}.",
+        fix="Move credentials into ~/.kardenwort/secrets.ini and leave tracked INI secret key(s) empty.",
+    )
+    probe_dir = tmp_path / "ini_secret_scanner_probe"
+    probe_dir.mkdir()
+    (probe_dir / "probe.ini").write_text(
+        "[probe]\n"
+        "api_key = leaked-1\n"
+        "api_token = leaked-2\n"
+        "custom_api_key = leaked-3\n"
+        "auth_token = leaked-4\n"
+        "client_secret = leaked-5\n"
+        "db_password = leaked-6\n"
+        "prompt_template = non-secret-prompt\n"
+        "empty_api_key =\n"
+        "; commented_token = ignored\n",
+        encoding="utf-8",
+    )
+    probe_hits = _scan_ini_files_for_secrets(probe_dir, ["probe.ini"])
+    assert probe_hits == [
+        "probe.ini:[probe] api_key",
+        "probe.ini:[probe] api_token",
+        "probe.ini:[probe] custom_api_key",
+        "probe.ini:[probe] auth_token",
+        "probe.ini:[probe] client_secret",
+        "probe.ini:[probe] db_password",
+    ], f"Secret-leak scanner self-check mismatch: {probe_hits}"
     _assert_loaded_template_owner_defaults(repo_root, tmp_path)
     # Owner Item 11A strict runtime fallback parity (empty config matches config.ini.template defaults).
     min_cfg, min_paths, min_gd, _ = desk.load_config(_write_minimal_empty_defaults_config(tmp_path))
@@ -1181,6 +1252,74 @@ def test_all_javascript_files_pass_node_syntax_check(repo_root: Path) -> None:
         because="; ".join(failures),
         fix="Fix the reported JavaScript syntax error(s) and re-run E0.",
     )
+
+
+_JS_COMMENT_OR_STRING_RE = re.compile(
+    r"""(?P<string>'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)|(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)""",
+)
+_JS_LOCALSTORAGE_TOKEN_PATTERNS = (
+    ("kardenwort_api_token", re.compile(r"\bkardenwort_api_token\b", re.IGNORECASE)),
+    (
+        "localStorage_token_access",
+        re.compile(
+            r"\blocalStorage\b[^\n;]*\b(?:kardenwort_api_token|api_token|api_key|auth_token|access_token|token)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "storage_helper_localStorage_token",
+        re.compile(
+            r"(?:get|set|read|write|remove)StorageItem\s*\(\s*['\"]localStorage['\"][^\n;]*"
+            r"(?:kardenwort_api_token|api_token|api_key|auth_token|access_token|token)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def _strip_js_comments(source: str) -> str:
+    return _JS_COMMENT_OR_STRING_RE.sub(lambda m: m.group("string") or "", source)
+
+
+def _scan_js_for_localstorage_token_persistence(source: str, rel_path: str) -> list[str]:
+    stripped = _strip_js_comments(source)
+    hits: list[str] = []
+    for line_no, line in enumerate(stripped.splitlines(), start=1):
+        for label, pattern in _JS_LOCALSTORAGE_TOKEN_PATTERNS:
+            if pattern.search(line):
+                hits.append(f"{rel_path}:{line_no} ({label})")
+                break
+    return hits
+
+
+def test_frontend_javascript_forbids_localstorage_token_persistence(repo_root: Path) -> None:
+    js_files = sorted(list((repo_root / "web").rglob("*.js")) + list((repo_root / "assets").rglob("*.js")))
+    assert len(js_files) >= 21, format_violation(
+        rule="Static E0 token-storage guard MUST scan all bundled web/ and assets/ JavaScript files.",
+        because=f"Expected at least 21 JS files, found {len(js_files)}.",
+        fix="Verify web/ and assets/ JS sources are present.",
+    )
+    violations: list[str] = []
+    for js_path in js_files:
+        rel = js_path.relative_to(repo_root).as_posix()
+        violations.extend(_scan_js_for_localstorage_token_persistence(js_path.read_text(encoding="utf-8"), rel))
+    assert not violations, format_violation(
+        rule="Frontend JavaScript in web/ and assets/ MUST NOT persist or read auth tokens via localStorage.",
+        because=f"Forbidden localStorage token access detected: {violations}.",
+        fix="Keep auth tokens strictly in memory / #kardenwort-admin-bootstrap; never touch localStorage for tokens.",
+    )
+    probe_bad = (
+        "localStorage.setItem('kardenwort_api_token', t);\n"
+        "const tok = localStorage.getItem('api_token');\n"
+        "localStorage['api_key'] = x;\n"
+        "writeStorageItem('localStorage', 'token', x);\n"
+    )
+    probe_good = (
+        "// Never store api_token in localStorage\n"
+        "removeStorageItem('localStorage', 'kw_highlight_same_lemma');\n"
+    )
+    assert len(_scan_js_for_localstorage_token_persistence(probe_bad, "probe_bad.js")) == 4
+    assert _scan_js_for_localstorage_token_persistence(probe_good, "probe_good.js") == []
 
 
 def test_bundled_javascript_has_no_compiler_coupling(repo_root: Path) -> None:

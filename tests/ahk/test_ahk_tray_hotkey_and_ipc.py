@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
 import json
@@ -936,3 +937,196 @@ LaunchBrowserTab(text, textMode, zid := "") {
     _run_ahk(ahk_world.env.exe, script, args=(str(proof_path),))
     assert proof_path.read_text(encoding="utf-8") == "hotkey-ok"
     assert store.get("default_language") == "de"
+
+
+@contextmanager
+def _exclusive_windows_file_lock(path: Path) -> Iterator[None]:
+    """Open path exclusively on Windows (dwShareMode=0) so another process cannot read it."""
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    handle = kernel32.CreateFileW(
+        str(path),
+        0x80000000,  # GENERIC_READ
+        0,           # dwShareMode = 0 (exclusive)
+        None,
+        3,           # OPEN_EXISTING
+        0x80,        # FILE_ATTRIBUTE_NORMAL
+        None,
+    )
+    invalid_handle = ctypes.c_void_p(-1).value
+    assert handle not in (None, invalid_handle), f"Failed to acquire exclusive lock on {path}"
+    try:
+        yield
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+def test_ahk_load_server_config_secrets_parity_semicolon_directory_fail_fast_and_enabled_default(
+    ahk_world: AhkWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Step 7.6 Task 1.5: AHK LoadServerConfig preserves ';', rejects dirs/bad files, defaults enabled=true."""
+    semicolon_secret = "sec;part1;part2=xyz"
+
+    def _run_load_probe(
+        case_name: str,
+        *,
+        cfg_text: str,
+        env_updates: dict[str, str | None],
+    ) -> dict[str, str]:
+        for key in ("KARDENWORT_SECRETS_FILE", "KARDENWORT_HOME", "USERPROFILE"):
+            if key in env_updates:
+                val = env_updates[key]
+                if val is None:
+                    monkeypatch.delenv(key, raising=False)
+                else:
+                    monkeypatch.setenv(key, val)
+        case_dir = ahk_world.tmp_path / case_name
+        out_path = case_dir / "probe-out.json"
+        script, _ = _build_native_harness(
+            ahk_world.env,
+            case_dir,
+            ahk_world.port,
+            """
+G_ServerEnabled := false
+G_ServerApiKey := "stale"
+G_LastControllerError := "stale"
+G_ServerStatus := "stale"
+LoadServerConfig()
+payload := '{"enabled":' JSON_Stringify(G_ServerEnabled ? "1" : "0")
+    . ',"api_key":' JSON_Stringify(G_ServerApiKey)
+    . ',"error":' JSON_Stringify(G_LastControllerError)
+    . ',"status":' JSON_Stringify(G_ServerStatus) '}'
+FileAppend(payload, A_Args[1], "UTF-8-RAW")
+ExitApp(0)
+""",
+            token="",
+        )
+        (script.parent / "config.ini").write_text(cfg_text, encoding="utf-8")
+        _run_ahk(ahk_world.env.exe, script, args=(str(out_path),))
+        return json.loads(out_path.read_text(encoding="utf-8"))
+
+    # 1a. Semicolon secret preserved verbatim from UTF-8-with-BOM external secrets.ini
+    bom_secrets = ahk_world.tmp_path / "bom-semicolon-secrets.ini"
+    bom_secrets.write_text(f"[server]\napi_key = {semicolon_secret}\n", encoding="utf-8-sig")
+    res_ext = _run_load_probe(
+        "case_semicolon_ext",
+        cfg_text="[server]\nhost=127.0.0.1\nport=18335\napi_key =\n",
+        env_updates={"KARDENWORT_SECRETS_FILE": str(bom_secrets), "KARDENWORT_HOME": None},
+    )
+    assert res_ext["api_key"] == semicolon_secret
+    assert res_ext["error"] == ""
+    assert res_ext["enabled"] == "1"
+    assert res_ext["status"] == "Offline"
+
+    # 1b. Semicolon secret preserved verbatim from inline config.ini (no StripIniComment)
+    res_inline = _run_load_probe(
+        "case_semicolon_inline",
+        cfg_text=f"[server]\nenabled=true\nhost=127.0.0.1\nport=18335\napi_key = {semicolon_secret}\n",
+        env_updates={"KARDENWORT_SECRETS_FILE": None, "KARDENWORT_HOME": None},
+    )
+    assert res_inline["api_key"] == semicolon_secret
+    assert res_inline["error"] == ""
+
+    # 2. Directory targets (bare "~" and explicit directory) rejected via FileExist("D") without IniRead
+    fake_home = ahk_world.tmp_path / "fake_home"
+    fake_home.mkdir()
+    for case_name, target_spec in (
+        ("case_tilde_dir", "~"),
+        ("case_explicit_dir", str(fake_home)),
+    ):
+        res_dir = _run_load_probe(
+            case_name,
+            cfg_text="[server]\nenabled=true\napi_key =\n",
+            env_updates={
+                "USERPROFILE": str(fake_home),
+                "KARDENWORT_SECRETS_FILE": target_spec,
+                "KARDENWORT_HOME": None,
+            },
+        )
+        assert res_dir["api_key"] == ""
+        assert "directory" in res_dir["error"].lower(), res_dir
+        assert res_dir["status"] == "Config error"
+
+    # 3. Missing explicit overrides fail fast with explicit diagnostic
+    missing_file = ahk_world.tmp_path / "does-not-exist.ini"
+    res_missing_env = _run_load_probe(
+        "case_missing_env_file",
+        cfg_text="[server]\nenabled=true\napi_key =\n",
+        env_updates={"KARDENWORT_SECRETS_FILE": str(missing_file), "KARDENWORT_HOME": None},
+    )
+    assert res_missing_env["api_key"] == ""
+    assert "not found" in res_missing_env["error"].lower(), res_missing_env
+    assert res_missing_env["status"] == "Config error"
+
+    res_missing_home = _run_load_probe(
+        "case_missing_env_home",
+        cfg_text="[server]\nenabled=true\napi_key =\n",
+        env_updates={"KARDENWORT_SECRETS_FILE": None, "KARDENWORT_HOME": str(ahk_world.tmp_path / "no-such-home")},
+    )
+    assert res_missing_home["api_key"] == ""
+    assert "not found" in res_missing_home["error"].lower(), res_missing_home
+    assert res_missing_home["status"] == "Config error"
+
+    res_missing_cfg = _run_load_probe(
+        "case_missing_cfg_override",
+        cfg_text="[server]\nenabled=true\napi_key =\n[secrets]\nsecrets_file = ./missing-secrets.ini\n",
+        env_updates={"KARDENWORT_SECRETS_FILE": None, "KARDENWORT_HOME": None},
+    )
+    assert res_missing_cfg["api_key"] == ""
+    assert "not found" in res_missing_cfg["error"].lower(), res_missing_cfg
+    assert res_missing_cfg["status"] == "Config error"
+
+    # 4. Malformed secrets.ini fails fast without leaking raw secret line
+    malformed_path = ahk_world.tmp_path / "malformed-ahk.ini"
+    leak_marker = "AHK_RAW_SECRET_LEAK_GUARD_9988"
+    malformed_path.write_text(f"not_a_section = {leak_marker}\n", encoding="utf-8")
+    res_malformed = _run_load_probe(
+        "case_malformed_ini",
+        cfg_text="[server]\nenabled=true\napi_key =\n",
+        env_updates={"KARDENWORT_SECRETS_FILE": str(malformed_path), "KARDENWORT_HOME": None},
+    )
+    assert res_malformed["api_key"] == ""
+    assert "malformed" in res_malformed["error"].lower(), res_malformed
+    assert leak_marker not in res_malformed["error"]
+    assert res_malformed["status"] == "Config error"
+
+    # 5. Unreadable/locked secrets.ini fails fast with explicit diagnostic
+    locked_path = ahk_world.tmp_path / "locked-secrets.ini"
+    locked_path.write_text("[server]\napi_key = locked-secret\n", encoding="utf-8")
+    with _exclusive_windows_file_lock(locked_path):
+        res_locked = _run_load_probe(
+            "case_locked_ini",
+            cfg_text="[server]\nenabled=true\napi_key =\n",
+            env_updates={"KARDENWORT_SECRETS_FILE": str(locked_path), "KARDENWORT_HOME": None},
+        )
+    assert res_locked["api_key"] == ""
+    assert "failed to read" in res_locked["error"].lower(), res_locked
+    assert res_locked["status"] == "Config error"
+
+    # 6. Missing [server] enabled defaults to true (Owner Item 11A); explicit false disables
+    res_default_enabled = _run_load_probe(
+        "case_default_enabled_true",
+        cfg_text="[server]\nhost=127.0.0.1\nport=18335\napi_key =\n",
+        env_updates={
+            "USERPROFILE": str(fake_home),
+            "KARDENWORT_SECRETS_FILE": None,
+            "KARDENWORT_HOME": None,
+        },
+    )
+    assert res_default_enabled["enabled"] == "1"
+    assert res_default_enabled["api_key"] == ""
+    assert res_default_enabled["error"] == ""
+    assert res_default_enabled["status"] == "Offline"
+
+    res_explicit_disabled = _run_load_probe(
+        "case_explicit_disabled",
+        cfg_text="[server]\nenabled=false\nhost=127.0.0.1\nport=18335\napi_key =\n",
+        env_updates={
+            "USERPROFILE": str(fake_home),
+            "KARDENWORT_SECRETS_FILE": None,
+            "KARDENWORT_HOME": None,
+        },
+    )
+    assert res_explicit_disabled["enabled"] == "0"
+    assert res_explicit_disabled["status"] == "Disabled"

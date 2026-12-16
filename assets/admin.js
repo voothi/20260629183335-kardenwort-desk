@@ -20,13 +20,6 @@ if (typeof document !== 'undefined') {
         }
     }
 }
-try {
-    if (!initialToken && typeof localStorage !== 'undefined') {
-        initialToken = localStorage.getItem('kardenwort_api_token') || '';
-    }
-} catch (e) {
-    console.debug('[Admin] localStorage token read skipped:', e);
-}
 
 // State Management
 const state = {
@@ -304,13 +297,6 @@ function initAuthToken() {
         saveTokenBtn.addEventListener('click', () => {
             state.token = tokenInput ? tokenInput.value.trim() : '';
             clearAuthErrorToastState();
-            try {
-                if (typeof localStorage !== 'undefined') {
-                    localStorage.setItem('kardenwort_api_token', state.token);
-                }
-            } catch (e) {
-                console.debug('[Admin] localStorage token save skipped:', e);
-            }
             showToast('Token saved', 'success');
             checkServerHealth();
             refreshCurrentTab();

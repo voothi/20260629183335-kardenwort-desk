@@ -6545,7 +6545,8 @@ class SqliteStorageAdapter(StorageAdapter):
         scratch = reword_scratch_rows(rows, headers, roles, selection, source)
         updated_headers, updated_rows, fields = enrich_rows(
             scratch, headers, selection, restored.get('source_language'), prompt_name,
-            self.config, query_intellifiller_server, zid or session_zid, trace_id, roles=roles)
+            self.config, query_intellifiller_server, zid or session_zid, trace_id,
+            roles=roles, base_dir=self.resolved_paths.get('base_dir'))
         output = checked_provider_rows(rows, headers, updated_rows, updated_headers, roles)
         changes = reword.provider_changes(rows, headers, output, updated_headers, selection, roles, fields)
         commit_reword_sqlite(self, session_zid, changes, selection, roles, rows, headers,
@@ -19705,7 +19706,9 @@ def write_update_js(tsv_path, data_rows, headers, role_fields, stage=None, statu
     if 'controller' in sinks:
         from kardenwort_events import EventDispatcher
         from kardenwort_delivery import deliver_stage
-        deliver_stage(config, zid, update_data, EventDispatcher.get_instance())
+        rp = resolved_paths if isinstance(resolved_paths, dict) else getattr(storage_adapter, 'resolved_paths', None)
+        base_dir = rp.get('base_dir') if isinstance(rp, dict) else None
+        deliver_stage(config, zid, update_data, EventDispatcher.get_instance(), base_dir=base_dir)
     if 'desktop_file' not in sinks:
         return None
     _update_seq_counter += 1

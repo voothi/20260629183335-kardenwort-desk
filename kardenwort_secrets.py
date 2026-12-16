@@ -80,7 +80,8 @@ def _expand_tilde(raw: str, home_dir: PurePath) -> Optional[PurePath]:
     if raw == "~":
         return home_dir
     if raw.startswith("~/") or raw.startswith("~\\"):
-        return home_dir / raw[2:]
+        rel = raw[2:].lstrip("/\\")
+        return home_dir if not rel else home_dir / rel
     return None
 
 

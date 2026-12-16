@@ -125,6 +125,39 @@ def test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery(
         e2e_unauth_page.locator(f'[data-testid="admin-session-row"][data-zid="{zid}"]')
     ).to_be_visible()
     assert e2e_world.token not in e2e_unauth_page.url
+    assert e2e_unauth_page.evaluate("() => localStorage.getItem('kardenwort_api_token')") is None
+    assert e2e_unauth_page.evaluate(
+        "() => Object.keys(localStorage).filter((k) => /token|api_key/i.test(k))"
+    ) == []
+
+    # Pre-seeding localStorage must NOT hydrate window.state.token when bootstrap token is empty.
+    raw_admin_html = e2e_unauth_page.content()
+    empty_boot_html = re.sub(
+        r'<script id="kardenwort-admin-bootstrap" type="application/json">.*?</script>',
+        '<script id="kardenwort-admin-bootstrap" type="application/json">{"api_token": ""}</script>',
+        raw_admin_html,
+        count=1,
+        flags=re.DOTALL,
+    )
+    assert empty_boot_html != raw_admin_html
+    e2e_unauth_page.evaluate(
+        "(tok) => localStorage.setItem('kardenwort_api_token', tok)",
+        e2e_world.token,
+    )
+
+    def _is_admin_url(url: str) -> bool:
+        return url.split("?", 1)[0].rstrip("/").endswith("/admin")
+
+    e2e_unauth_page.route(
+        _is_admin_url,
+        lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=empty_boot_html),
+    )
+    try:
+        e2e_unauth_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+        assert e2e_unauth_page.evaluate("() => window.state.token") == ""
+    finally:
+        e2e_unauth_page.unroute(_is_admin_url)
+        e2e_unauth_page.evaluate("() => localStorage.removeItem('kardenwort_api_token')")
 
 
 def test_e2e_12_admin_aria_attributes_and_malformed_bootstrap_fail_fast(

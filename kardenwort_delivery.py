@@ -58,11 +58,11 @@ def normalize_loopback_connect_host(raw_host: str) -> str:
     return "::1" if host == "::" else host
 
 
-def _build_stage_request(config, session_zid, payload):
+def _build_stage_request(config, session_zid, payload, base_dir=None):
     raw_host = config.get('server', 'host', fallback='127.0.0.1')
     formatted_host = format_http_host(normalize_loopback_connect_host(raw_host))
     port = config.getint('server', 'controller_port', fallback=config.getint('server', 'port', fallback=18335))
-    token = resolve_secret(config, 'server', 'api_key')
+    token = resolve_secret(config, 'server', 'api_key', base_dir=base_dir)
     return urllib.request.Request(
         f'http://{formatted_host}:{port}/internal/stage',
         method='POST',
@@ -71,11 +71,11 @@ def _build_stage_request(config, session_zid, payload):
     )
 
 
-def deliver_stage(config, session_zid, payload, dispatcher):
+def deliver_stage(config, session_zid, payload, dispatcher, base_dir=None):
     if dispatcher.controller_owned or not _PRODUCER_INGRESS.get():
         dispatcher.publish(session_zid, payload)
         return
-    request = _build_stage_request(config, session_zid, payload)
+    request = _build_stage_request(config, session_zid, payload, base_dir=base_dir)
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
             if response.status != 200:

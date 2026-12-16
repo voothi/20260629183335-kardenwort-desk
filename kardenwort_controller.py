@@ -2016,9 +2016,12 @@ class EnrichmentQueue:
         prompt = prompt_name or self.config.get(SEC_LANGUAGES, f'{language}_prompt', fallback='')
         cols = self._enrichment_role_columns()
         batch = [{'row_id': 0, cols['lemma']: lemma.strip()}]
+        base_dir = self.resolved_paths.get('base_dir') if isinstance(self.resolved_paths, dict) else None
         try:
-            result = request_batch(batch, prompt, language, self.config,
-                                   query_intellifiller_server, zid, trace_id, roles=cols)[0]
+            result = request_batch(
+                batch, prompt, language, self.config,
+                query_intellifiller_server, zid, trace_id, roles=cols, base_dir=base_dir,
+            )[0]
         except ValueError as exc:
             raise StructuredError(ErrorCode.DESK_FAILED, str(exc)) from exc
         with self._lock:
@@ -2181,7 +2184,8 @@ class EnrichmentQueue:
             return False
 
     def _acquire_progressive_batch_future(
-        self, request_key, batch, prompt, language, config, session_zid, generation, zid, trace_id, roles=None,
+        self, request_key, batch, prompt, language, config, session_zid, generation, zid, trace_id,
+        roles=None, base_dir=None,
     ) -> concurrent.futures.Future:
         subscriber = (session_zid, generation)
         with self._lock:
@@ -2195,7 +2199,7 @@ class EnrichmentQueue:
             holder: List[Optional[concurrent.futures.Future]] = [None]
             fut = self._executor.submit(
                 self._execute_progressive_batch,
-                request_key, holder, subscribers, batch, prompt, language, config, zid, trace_id, roles,
+                request_key, holder, subscribers, batch, prompt, language, config, zid, trace_id, roles, base_dir,
             )
             holder[0] = fut
             self._inflight_progressive_batches[request_key] = _InFlightProgressiveBatch(fut, subscribers)
@@ -2203,13 +2207,19 @@ class EnrichmentQueue:
         return fut
 
     def _execute_progressive_batch(
-        self, request_key, holder, subscribers, batch, prompt, language, config, zid, trace_id, roles=None,
+        self, request_key, holder, subscribers, batch, prompt, language, config, zid, trace_id,
+        roles=None, base_dir=None,
     ) -> Dict[int, Dict[str, str]]:
         try:
             if not self._claim_batch_execution_or_retire(request_key, holder, subscribers):
                 raise concurrent.futures.CancelledError("All progressive enrichment subscribers were superseded")
+            effective_base_dir = (
+                base_dir if base_dir is not None
+                else (self.resolved_paths.get('base_dir') if isinstance(self.resolved_paths, dict) else None)
+            )
             return _enrichment_core.request_batch(
-                batch, prompt, language, config, _desk_module.query_intellifiller_server, zid, trace_id, roles=roles,
+                batch, prompt, language, config, _desk_module.query_intellifiller_server, zid, trace_id,
+                roles=roles, base_dir=effective_base_dir,
             )
         finally:
             self._retire_progressive_batch(request_key, holder[0])
@@ -2226,9 +2236,11 @@ class EnrichmentQueue:
         zid: Optional[str] = None,
         trace_id: Optional[str] = None,
         roles: Optional[Dict[str, str]] = None,
+        base_dir: Any = None,
     ) -> Dict[int, Dict[str, str]]:
         future = self._acquire_progressive_batch_future(
-            request_key, batch, prompt, language, config, session_zid, generation, zid, trace_id, roles=roles,
+            request_key, batch, prompt, language, config, session_zid, generation, zid, trace_id,
+            roles=roles, base_dir=base_dir,
         )
         return future.result()
 
@@ -4692,8 +4704,9 @@ class SessionArbiter:
         )
         scratch = reword_scratch_rows(sql_rows, sql_headers, sql_roles, sql_selection, sql_source)
         batch = _enrichment_core.canonical_batch(scratch, sql_headers, sql_selection)
+        base_dir = self.resolved_paths.get('base_dir') if isinstance(self.resolved_paths, dict) else None
         request_key = _enrichment_core.progressive_request_key(
-            batch, prompt_name, sql_lang, sql_target, self.config, roles=sql_roles,
+            batch, prompt_name, sql_lang, sql_target, self.config, roles=sql_roles, base_dir=base_dir,
         )
         return sql_headers, sql_rows, sql_roles, sql_lang, sql_source, sql_selection, batch, request_key
 
@@ -4709,11 +4722,12 @@ class SessionArbiter:
         ) = self._prepare_progressive_sqlite_batch(
             storage_adapter, session_zid, mapping, selection, prompt_name, lang, target_lang,
         )
+        base_dir = self.resolved_paths.get('base_dir') if isinstance(self.resolved_paths, dict) else None
         try:
             patches_by_pos = queue.enrich_progressive_batch(
                 request_key=request_key, batch=batch, prompt=prompt_name, language=sql_lang,
                 config=self.config, session_zid=session_zid, generation=progressive_generation,
-                zid=req_zid, trace_id=f"{req_zid}:progressive:enrichment", roles=sql_roles,
+                zid=req_zid, trace_id=f"{req_zid}:progressive:enrichment", roles=sql_roles, base_dir=base_dir,
             )
         except concurrent.futures.CancelledError:
             if queue._is_progressive_superseded(session_zid, progressive_generation):
