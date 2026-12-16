@@ -140,6 +140,20 @@ def should_preempt_to_offline_argos(
     )
 
 
+def should_probe_host_offline(
+    strategy: str,
+    active_provider: str,
+    next_visited: Set[str],
+    is_net_failure: bool,
+) -> bool:
+    """Return True iff a tier exception warrants a blocking TCP host-offline probe."""
+    if active_provider == "argos":
+        return False
+    if strategy == "offline_fallback":
+        return "argos" not in next_visited
+    return strategy == "chain" and is_net_failure
+
+
 def _select_offline_fallback(active_provider: str, next_visited: Set[str], host_offline: bool) -> Optional[str]:
     if active_provider != "argos" and "argos" not in next_visited and host_offline:
         return "argos"
@@ -195,7 +209,7 @@ def _find_future_offline_index(
     return None
 
 
-def _find_future_uncooked_index(
+def _find_future_uncompleted_index(
     provider_order: Sequence[str],
     start_idx: int,
     is_cooled_down_fn: Callable[[str], bool],
@@ -222,7 +236,7 @@ def find_next_single_provider_index(
         off_idx = _find_future_offline_index(provider_order, p_idx + 1, set(offline_providers))
         if off_idx is not None:
             return off_idx
-    return _find_future_uncooked_index(provider_order, p_idx + 1, is_cooled_down_fn)
+    return _find_future_uncompleted_index(provider_order, p_idx + 1, is_cooled_down_fn)
 
 
 def should_try_terminal_argos(

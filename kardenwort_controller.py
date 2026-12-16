@@ -1070,9 +1070,32 @@ def _parse_non_negative_float_option(config: Any, section: str, option: str) -> 
         value = float(text)
     except (ValueError, TypeError) as exc:
         raise ValueError(f"Invalid [{section}].{option}: {raw!r} (expected non-negative float)") from exc
-    if not math.isfinite(value) or value < 0.0:
+    if not math.isfinite(value) or math.copysign(1.0, value) < 0:
         raise ValueError(f"Invalid [{section}].{option}: {raw!r} (expected non-negative float)")
     return text
+
+
+def _read_service_option(config: Any, option: str) -> str:
+    if not config:
+        return ""
+    value = config.get(SEC_SERVICES, option, fallback="")
+    return str(value).strip() if value is not None else ""
+
+
+def _parse_non_negative_int_option(config: Any, section: str, option: str) -> Optional[str]:
+    if not config:
+        return None
+    raw = config.get(section, option, fallback=None)
+    if raw is None or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    try:
+        value = int(text)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid [{section}].{option}: {raw!r} (expected non-negative integer)") from exc
+    if value < 0 or text.startswith("-"):
+        raise ValueError(f"Invalid [{section}].{option}: {raw!r} (expected non-negative integer)")
+    return str(value)
 
 
 def _parse_bool_option(config: Any, section: str, option: str, default: bool) -> bool:
@@ -1157,12 +1180,7 @@ class ProcessSupervisor:
         workspace_parent = desk_dir.parent
 
         # 1. SpaCy Linguistic Server (Port 8081)
-        spacy_url_str = ""
-        if self.config:
-            try:
-                spacy_url_str = self.config.get(SEC_SERVICES, 'spacy_server_url', fallback='') or ''
-            except Exception:
-                spacy_url_str = ''
+        spacy_url_str = _read_service_option(self.config, 'spacy_server_url')
         parsed_spacy = urllib.parse.urlparse(spacy_url_str) if spacy_url_str else None
         spacy_host = (parsed_spacy.hostname if parsed_spacy and parsed_spacy.hostname else "127.0.0.1")
         spacy_port = (parsed_spacy.port if parsed_spacy and parsed_spacy.port else 8081)
@@ -1175,14 +1193,9 @@ class ProcessSupervisor:
         else:
             spacy_cmd = [str(spacy_python), str(spacy_script), "--port", str(spacy_port)]
 
-        spacy_ttl = ""
-        if self.config:
-            try:
-                spacy_ttl = self.config.get(SEC_SERVICES, 'spacy_model_idle_ttl', fallback='') or ''
-            except Exception:
-                spacy_ttl = ''
-        if spacy_ttl and str(spacy_ttl).strip() and str(spacy_ttl).strip() != '0':
-            spacy_cmd.extend(["--model-ttl", str(spacy_ttl).strip()])
+        spacy_ttl = _parse_non_negative_int_option(self.config, SEC_SERVICES, 'spacy_model_idle_ttl')
+        if spacy_ttl is not None and spacy_ttl != '0':
+            spacy_cmd.extend(["--model-ttl", spacy_ttl])
 
         self.services["spacy"] = SidecarService(
             name="spacy",
@@ -1194,12 +1207,7 @@ class ProcessSupervisor:
         )
 
         # 2. Translation Server (Port 8082)
-        trans_url_str = ""
-        if self.config:
-            try:
-                trans_url_str = self.config.get(SEC_SERVICES, 'translation_server_url', fallback='') or ''
-            except Exception:
-                trans_url_str = ''
+        trans_url_str = _read_service_option(self.config, 'translation_server_url')
         parsed_trans = urllib.parse.urlparse(trans_url_str) if trans_url_str else None
         trans_host = (parsed_trans.hostname if parsed_trans and parsed_trans.hostname else "127.0.0.1")
         trans_port = (parsed_trans.port if parsed_trans and parsed_trans.port else 8082)
@@ -1225,12 +1233,7 @@ class ProcessSupervisor:
         )
 
         # 3. IntelliFiller Server (Port 8083)
-        intelli_url_str = ""
-        if self.config:
-            try:
-                intelli_url_str = self.config.get(SEC_SERVICES, 'intellifiller_server_url', fallback='') or ''
-            except Exception:
-                intelli_url_str = ''
+        intelli_url_str = _read_service_option(self.config, 'intellifiller_server_url')
         parsed_intelli = urllib.parse.urlparse(intelli_url_str) if intelli_url_str else None
         intelli_host = (parsed_intelli.hostname if parsed_intelli and parsed_intelli.hostname else "127.0.0.1")
         intelli_port = (parsed_intelli.port if parsed_intelli and parsed_intelli.port else 8083)
@@ -1726,16 +1729,16 @@ class EnrichmentQueue:
         for z in candidates[:max(0, excess)]:
             self._progressive_generations.pop(z, None)
 
-    def get_cached(self, lemma: str, language: str = "de") -> Optional[Dict[str, Any]]:
+    def get_cached(self, lemma: str, language: str = "en") -> Optional[Dict[str, Any]]:
         norm_lemma = lemma.strip()
-        norm_lang = (language or "de").strip()
+        norm_lang = (language or "en").strip()
         with self._lock:
             cached = self._get_memo_locked(self._cache, self._cache_times, (norm_lemma, norm_lang), self._enrichment_cache_ttl)
             return dict(cached) if cached is not None else None
 
     def set_cached(self, lemma: str, language: str, result: Dict[str, Any]):
         norm_lemma = lemma.strip()
-        norm_lang = (language or "de").strip()
+        norm_lang = (language or "en").strip()
         with self._lock:
             self._put_memo_locked(
                 self._cache, self._cache_times, (norm_lemma, norm_lang), dict(result),
@@ -1749,9 +1752,9 @@ class EnrichmentQueue:
             self._lemma_trans_cache.clear()
             self._lemma_trans_times.clear()
 
-    def get_cached_translation(self, lemma: str, source_lang: str = "de", target_lang: str = "ru") -> Optional[str]:
+    def get_cached_translation(self, lemma: str, source_lang: str = "en", target_lang: str = "ru") -> Optional[str]:
         norm_lemma = (lemma or "").strip()
-        norm_src = (source_lang or "de").strip()
+        norm_src = (source_lang or "en").strip()
         norm_tgt = (target_lang or "ru").strip()
         with self._lock:
             return self._get_memo_locked(
@@ -1761,7 +1764,7 @@ class EnrichmentQueue:
 
     def set_cached_translation(self, lemma: str, source_lang: str, target_lang: str, translation: str):
         norm_lemma = (lemma or "").strip()
-        norm_src = (source_lang or "de").strip()
+        norm_src = (source_lang or "en").strip()
         norm_tgt = (target_lang or "ru").strip()
         with self._lock:
             self._put_memo_locked(
@@ -1780,14 +1783,14 @@ class EnrichmentQueue:
     def translate_lemma(
         self,
         lemma: str,
-        source_lang: str = "de",
+        source_lang: str = "en",
         target_lang: str = "ru",
         provider: Optional[str] = None,
         zid: Optional[str] = None,
         trace_id: Optional[str] = None,
     ) -> str:
         norm_lemma = (lemma or "").strip()
-        norm_src = (source_lang or "de").strip()
+        norm_src = (source_lang or "en").strip()
         norm_tgt = (target_lang or "ru").strip()
         if not norm_lemma:
             return ""
@@ -1832,14 +1835,14 @@ class EnrichmentQueue:
     def _execute_translate_lemma(
         self,
         lemma: str,
-        source_lang: str = "de",
+        source_lang: str = "en",
         target_lang: str = "ru",
         provider: Optional[str] = None,
         zid: Optional[str] = None,
         trace_id: Optional[str] = None,
     ) -> str:
         norm_lemma = (lemma or "").strip()
-        norm_src = (source_lang or "de").strip()
+        norm_src = (source_lang or "en").strip()
         norm_tgt = (target_lang or "ru").strip()
         if self.translation_delay > 0:
             with self._pacing_lock:
@@ -1864,7 +1867,7 @@ class EnrichmentQueue:
     def translate_lemmas_coalesced(
         self,
         lemmas: List[str],
-        source_lang: str = "de",
+        source_lang: str = "en",
         target_lang: str = "ru",
         provider: Optional[str] = None,
         zid: Optional[str] = None,
@@ -1929,13 +1932,13 @@ class EnrichmentQueue:
     def enrich_lemma(
         self,
         lemma: str,
-        language: str = "de",
+        language: str = "en",
         prompt_name: str = "",
         zid: Optional[str] = None,
         trace_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         norm_lemma = lemma.strip()
-        norm_lang = (language or "de").strip()
+        norm_lang = (language or "en").strip()
         if not norm_lemma:
             return {}
 
@@ -2006,7 +2009,7 @@ class EnrichmentQueue:
         return defaults
 
     @operation_preferences
-    def _execute_enrich_lemma(self, lemma, language='de', prompt_name='', zid=None, trace_id=None):
+    def _execute_enrich_lemma(self, lemma, language='en', prompt_name='', zid=None, trace_id=None):
         if storage_backend_setting(self.config, self.resolved_paths) != 'sqlite':
             return self._execute_legacy_enrich_lemma(lemma, language, prompt_name, zid, trace_id)
         from kardenwort_enrichment import request_batch
@@ -2028,13 +2031,13 @@ class EnrichmentQueue:
     def _execute_legacy_enrich_lemma(
         self,
         lemma: str,
-        language: str = "de",
+        language: str = "en",
         prompt_name: str = "",
         zid: Optional[str] = None,
         trace_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         norm_lemma = lemma.strip()
-        lang = language or "de"
+        lang = language or "en"
         prompt = prompt_name or (self.config.get(SEC_LANGUAGES, f"{lang}_prompt", fallback="") if self.config else "")
         cols = self._enrichment_role_columns()
         lemma_col = cols["lemma"]
@@ -2233,7 +2236,7 @@ class EnrichmentQueue:
         self,
         session_zid: str,
         arbiter: Any,
-        language: str = "de",
+        language: str = "en",
         target_lang: str = "ru",
         text_mode: str = "single",
         prompt_name: str = "",
@@ -3134,7 +3137,7 @@ class EnrichmentQueue:
         self,
         session_zid: str,
         arbiter: Any,
-        language: str = "de",
+        language: str = "en",
         target_lang: str = "ru",
         text_mode: str = "single",
         prompt_name: str = "",
@@ -4522,7 +4525,7 @@ class SessionArbiter:
         self,
         enriched_lemmas: Dict[str, Dict[str, str]],
         exclude_session_zid: Optional[str] = None,
-        language: str = "de",
+        language: str = "en",
     ):
         """
         Propagates newly enriched lemma fields (WordDestination, WordSourceIPA, WordSourceMorphologyAI)
@@ -5210,7 +5213,7 @@ class SessionArbiter:
     def enqueue_progressive_translation(
         self,
         session_zid: str,
-        language: str = "de",
+        language: str = "en",
         target_lang: str = "ru",
         text_mode: str = "single",
         prompt_name: str = "",
@@ -5234,7 +5237,7 @@ class SessionArbiter:
         self,
         lemma_translations: Dict[str, str],
         exclude_session_zid: Optional[str] = None,
-        language: str = "de",
+        language: str = "en",
         lemma_provenances: Optional[Dict[str, str]] = None,
     ):
         """
@@ -7251,7 +7254,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
         res = self.server.arbiter.enqueue_progressive_translation(
             session_zid=session_zid,
-            language=body.get('language') or 'de',
+            language=body.get('language') or 'en',
             target_lang=body.get('target_lang') or 'ru',
             text_mode=body.get('text_mode', 'single'),
             prompt_name=body.get('prompt', ''),
@@ -7326,7 +7329,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if safe_sess is not None:
             headers = safe_sess.get("headers", [])
             data_rows = safe_sess.get("data_rows", [])
-            sess_lang = safe_sess.get("language") or safe_sess.get("lang") or "de"
+            sess_lang = safe_sess.get("language") or safe_sess.get("lang") or "en"
             role_fields = get_role_fields(mapping, headers) if mapping else {}
             sess_row_provs = safe_sess.get("row_provenances")
             if sess_row_provs is None:
@@ -7478,8 +7481,13 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     session_found = True
             except (sqlite3.Error, QueryExecutionError) as db_err:
                 raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
-            except Exception:
-                session_found = False
+            except OSError as io_err:
+                raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"Storage I/O unavailable: {io_err}") from io_err
+            except StructuredError as struct_err:
+                if struct_err.error_code == ErrorCode.NOT_FOUND:
+                    session_found = False
+                else:
+                    raise
         elif tsv_path and tsv_path.exists():
             session_found = True
             is_busy = check_coordination_busy(tsv_path)
@@ -7509,8 +7517,13 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                                 break
             except (sqlite3.Error, QueryExecutionError) as db_err:
                 raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
-            except Exception:
-                session_found = False
+            except OSError as io_err:
+                raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"Storage I/O unavailable: {io_err}") from io_err
+            except StructuredError as struct_err:
+                if struct_err.error_code == ErrorCode.NOT_FOUND:
+                    session_found = False
+                else:
+                    raise
 
         if not session_found:
             raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{zid}' not active in arbiter memory or persistent storage")
@@ -7521,17 +7534,17 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         sentence_translation = ""
         source_text = ""
         text_mode = "single"
-        sess_lang = "de"
+        sess_lang = "en"
 
         if restored:
             headers, data_rows = reword.restored_manifest_rows(restored)
             source_text = restored.get("source_text", "")
             sentence_translation = restored.get("sentence_translation", "")
-            sess_lang = restored.get("source_language") or restored.get("language") or restored.get("lang") or "de"
+            sess_lang = restored.get("source_language") or restored.get("language") or restored.get("lang") or "en"
             if restored.get("session") and isinstance(restored["session"], dict):
                 text_mode = restored["session"].get("text_mode", "single")
                 if not sess_lang:
-                    sess_lang = restored["session"].get("source_language") or restored["session"].get("language") or "de"
+                    sess_lang = restored["session"].get("source_language") or restored["session"].get("language") or "en"
 
         # If sentence_translation not found directly, try extracting from TSV columns or snapshot sentences
         role_fields = get_role_fields(mapping, headers) if mapping else {}
@@ -7755,7 +7768,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             try:
                 restored = adapter.restore_session(session_zid)
                 source_text = restored.get("source_text", "")
-                sess_lang = restored.get("source_language") or language or "de"
+                sess_lang = restored.get("source_language") or language or "en"
                 t_mode = restored.get("text_mode") or text_mode or "single"
                 slug = restored.get("slug") or restored.get("session", {}).get("slug", "") or (generate_slug(source_text) if source_text else "")
                 results_dir = resolve_results_dir(self.server.resolved_paths, operation_configuration(self.server.config))
@@ -7994,7 +8007,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials preview failed: {e}")
 
             source_text = synthesized.get("source_text", "")
-            sess_lang = synthesized.get("source_language") or language or "de"
+            sess_lang = synthesized.get("source_language") or language or "en"
             target_lang = synthesized.get("target_language") or qs.get('target-lang', ['ru'])[0]
             data_rows = synthesized.get("data_rows", [])
             headers = synthesized.get("headers", [])
@@ -8109,7 +8122,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{session_zid}' not found: {e}")
 
             source_text = restored.get("source_text", "")
-            sess_lang = restored.get("source_language") or language or "de"
+            sess_lang = restored.get("source_language") or language or "en"
             target_lang = restored.get("target_language") or qs.get('target-lang', ['ru'])[0]
             headers, data_rows = reword.restored_manifest_rows(restored)
             comments = restored.get("comments", [])
@@ -8277,7 +8290,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials synthesis failed: {e}")
 
             source_text = synthesized.get("source_text", "")
-            sess_lang = synthesized.get("source_language") or language or "de"
+            sess_lang = synthesized.get("source_language") or language or "en"
             target_lang = synthesized.get("target_language") or qs.get('target-lang', ['ru'])[0]
             data_rows = synthesized.get("data_rows", [])
             headers = synthesized.get("headers", [])
@@ -8337,7 +8350,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{session_zid}' not found: {e}")
 
             source_text = restored.get("source_text", "")
-            sess_lang = restored.get("source_language") or language or "de"
+            sess_lang = restored.get("source_language") or language or "en"
             target_lang = restored.get("target_language") or qs.get('target-lang', ['ru'])[0]
             headers, data_rows = reword.restored_manifest_rows(restored)
             comments = restored.get("comments", [])
@@ -9042,7 +9055,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     "session_zid": target_zid,
                     "project_id": pid_int,
                     "slug": restored_existing.get("slug") or expected_slug,
-                    "source_language": restored_existing.get("source_language") or lang or "de",
+                    "source_language": restored_existing.get("source_language") or lang or "en",
                     "target_language": restored_existing.get("target_language") or "ru",
                     "fingerprint": canonical_sqlite_fingerprint(restored_existing),
                 })
@@ -9061,7 +9074,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             read_only=False,
             enrich_headings=enrich_headings,
         )
-        sess_lang = res.get("source_language") or lang or "de"
+        sess_lang = res.get("source_language") or lang or "en"
         target_lang = res.get("target_language") or cfg.get(SEC_SETTINGS, "default_target_language", fallback="ru")
         slug = res.get("slug") or f"project_{pid_int}"
         source_text = res.get("source_text", "")

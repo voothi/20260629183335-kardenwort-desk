@@ -47,7 +47,6 @@ CANONICAL_TARGETS = (
     "scripts/run_quality_gate.py",
 )
 EXTRA_TOPLEVEL_MODULES = ("text_tokenizer.py", "b64util.py", "http_server.py")
-KNOWN_PRE_STEP6_FATAL = (("kardenwort_desk.py", "F821", "undefined name 'KardenwortDB'"),)
 HOLDOUT_ENV_VAR = "KARDENWORT_HOLDOUT_ROOT"
 COMPACT_FAIL_MARKERS = (
     "FAILED ",
@@ -193,20 +192,9 @@ def _step_flake8_canonical() -> StepOutcome:
     return outcome
 
 
-def _is_known_pre_step6_fatal(line: str) -> bool:
-    return any(fname in line and code in line and msg in line for fname, code, msg in KNOWN_PRE_STEP6_FATAL)
-
-
 def _fatal_lint_targets() -> list[str]:
     script_files = sorted((REPO_ROOT / "scripts").glob("*.py"))
     return [str(p.relative_to(REPO_ROOT)) for p in _desk_python_files() + script_files]
-
-
-def _partition_fatal_lines(raw_output: str) -> tuple[list[str], list[str]]:
-    lines = [line.strip() for line in raw_output.splitlines() if line.strip()]
-    unexpected = [line for line in lines if not _is_known_pre_step6_fatal(line)]
-    known = [line for line in lines if _is_known_pre_step6_fatal(line)]
-    return unexpected, known
 
 
 def _step_flake8_fatal() -> StepOutcome:
@@ -223,18 +211,17 @@ def _step_flake8_fatal() -> StepOutcome:
         text=True,
     )
     elapsed = time.perf_counter() - t0
-    unexpected, known = _partition_fatal_lines(proc.stdout + "\n" + proc.stderr)
-    if unexpected:
+    errors = [line.strip() for line in (proc.stdout + "\n" + proc.stderr).splitlines() if line.strip()]
+    if errors or proc.returncode != 0:
         return StepOutcome(
             "flake8:fatal",
             False,
             elapsed,
-            f"{len(unexpected)} fatal lint error(s)",
-            "\n".join(unexpected),
+            f"{len(errors)} fatal lint error(s)",
+            "\n".join(errors) or f"exit {proc.returncode}",
         )
-    note = f"[INFO] {len(known)} known pre-Step-6 F821 baseline ({known[0]})" if known else ""
-    summary = f"0 unexpected fatal errors across {len(targets)} files"
-    return StepOutcome("flake8:fatal", True, elapsed, summary, details=note)
+    summary = f"0 fatal errors across {len(targets)} files"
+    return StepOutcome("flake8:fatal", True, elapsed, summary)
 
 
 def _check_single_js(path: Path) -> tuple[Path, int, str]:

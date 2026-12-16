@@ -777,17 +777,42 @@ def test_translate_lemmas_fast_path_fails_fast_on_invalid_lemma_batch_size(tmp_p
         if not cfg.has_section("translation"):
             cfg.add_section("translation")
 
-        for bad_val in ("not-an-int", "3.5", ""):
+        for bad_val in ("not-an-int", "3.5", "", "-1", "-3", "-0"):
             cfg.set("translation", "lemma_batch_size", bad_val)
             with pytest.raises(ValueError, match=r"lemma_batch_size"):
                 desk.translate_lemmas_fast_path(["Haus"], "de", "ru", cfg, resolved_paths, "google")
 
-        for non_pos in ("0", "-3"):
-            cfg.set("translation", "lemma_batch_size", non_pos)
-            res = desk.translate_lemmas_fast_path(["Haus"], "de", "ru", cfg, resolved_paths, "google")
-            assert "Haus" in res and res["Haus"]
+        cfg.set("translation", "lemma_batch_size", "0")
+        res = desk.translate_lemmas_fast_path(["Haus"], "de", "ru", cfg, resolved_paths, "google")
+        assert "Haus" in res and res["Haus"]
 
         assert desk._parse_lemma_batch_size(configparser.ConfigParser(interpolation=None)) == 15
+
+
+def test_translate_lemmas_fast_path_skips_network_probe_when_argos_is_active(tmp_path: Path, monkeypatch):
+    """Step 7.5 Task 2.3: Active argos under offline_fallback never calls is_network_online_multi on failure."""
+    cfg, resolved_paths = _make_translation_config(
+        tmp_path,
+        translation_url="http://127.0.0.1:9",
+        lemma_chain="argos",
+        strategy="offline_fallback",
+        check_ips="8.8.8.8, 1.1.1.1",
+    )
+    probe_calls = []
+
+    def _spy_probe(*args, **kwargs):
+        probe_calls.append((args, kwargs))
+        return False
+
+    def _fail_translate(*args, **kwargs):
+        raise ConnectionError("simulated argos failure")
+
+    monkeypatch.setattr(desk, "is_network_online_multi", _spy_probe)
+    monkeypatch.setattr(desk, "translate_text", _fail_translate)
+
+    res = desk.translate_lemmas_fast_path(["Haus", "Baum"], "de", "ru", cfg, resolved_paths, "argos")
+    assert res == {"Haus": "", "Baum": ""}
+    assert probe_calls == []
 
 
 def test_active_provider_json_io_and_corruption_log_warnings(tmp_path: Path, caplog):

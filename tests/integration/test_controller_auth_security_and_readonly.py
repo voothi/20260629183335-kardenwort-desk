@@ -915,6 +915,7 @@ def test_translation_sidecar_config_fails_fast_and_preserves_valid_flags():
         ("google_max_concurrency", "0"),
         ("google_request_delay", "fast"),
         ("google_request_delay", "-0.5"),
+        ("google_request_delay", "-0.0"),
         ("google_request_delay", "nan"),
         ("enable_translation_cache", "maybe"),
         ("cache_size", "huge"),
@@ -930,6 +931,30 @@ def test_translation_sidecar_config_fails_fast_and_preserves_valid_flags():
         bad_cfg.set("translation", key, bad_val)
         with pytest.raises(ValueError, match=re.escape(key)):
             ProcessSupervisor(bad_cfg, {}, enabled=False)
+
+    # spacy_model_idle_ttl: valid values preserve/omit --model-ttl; malformed values fail fast
+    ttl_zero_cfg = configparser.ConfigParser(interpolation=None)
+    ttl_zero_cfg.read_dict({"services": {"spacy_model_idle_ttl": "0"}})
+    sup_ttl_zero = ProcessSupervisor(ttl_zero_cfg, {}, enabled=False)
+    try:
+        assert "--model-ttl" not in sup_ttl_zero.services["spacy"].launch_cmd
+    finally:
+        sup_ttl_zero.job.close()
+
+    ttl_pos_cfg = configparser.ConfigParser(interpolation=None)
+    ttl_pos_cfg.read_dict({"services": {"spacy_model_idle_ttl": "300"}})
+    sup_ttl_pos = ProcessSupervisor(ttl_pos_cfg, {}, enabled=False)
+    try:
+        spacy_cmd = sup_ttl_pos.services["spacy"].launch_cmd
+        assert spacy_cmd[spacy_cmd.index("--model-ttl") + 1] == "300"
+    finally:
+        sup_ttl_pos.job.close()
+
+    for bad_ttl in ("abc", "-1", "-0", "1.5"):
+        bad_ttl_cfg = configparser.ConfigParser(interpolation=None)
+        bad_ttl_cfg.read_dict({"services": {"spacy_model_idle_ttl": bad_ttl}})
+        with pytest.raises(ValueError, match="spacy_model_idle_ttl"):
+            ProcessSupervisor(bad_ttl_cfg, {}, enabled=False)
 
     assert controller._build_translation_sidecar_args(None) == []
 
@@ -1125,3 +1150,42 @@ def test_query_parameter_token_admission_rejected_across_controller_routes(tmp_p
 
         st_p, _, pay_p = _http_json(f"{server_url}/api/v1/admin/projects", headers=hdrs)
         assert st_p == 200 and pay_p["data"]["ok"] is True
+
+
+def test_session_status_propagates_storage_faults_as_500_instead_of_404(tmp_path: Path, monkeypatch):
+    """Step 7.5 Task 2.3: /session/status returns 500 CONFIGURATION_ERROR on storage faults, 404 only on NOT_FOUND."""
+    with _controller_world(tmp_path) as (server_url, server, _, _):
+        hdrs = {"X-API-Token": server.api_key}
+        missing_zid = "20261216999999"
+
+        # Genuinely absent session remains 404 NOT_FOUND
+        st_missing, _, pay_missing = _http_json(
+            f"{server_url}/session/status?zid={missing_zid}",
+            headers=hdrs,
+        )
+        assert st_missing == 404 and pay_missing["error_code"] == "NOT_FOUND"
+
+        class _BrokenAdapter:
+            backend_name = "tsv"
+
+            def __init__(self, err: Exception):
+                self._err = err
+
+            def restore_session(self, zid, results_dir=None, **kwargs):
+                raise self._err
+
+        for fault in (
+            desk.StructuredError(desk.ErrorCode.CONFIGURATION_ERROR, "broken storage config"),
+            OSError("disk I/O unavailable"),
+        ):
+            monkeypatch.setattr(
+                controller,
+                "get_storage_adapter",
+                lambda *args, _fault=fault, **kwargs: _BrokenAdapter(_fault),
+            )
+            st_err, _, pay_err = _http_json(
+                f"{server_url}/session/status?zid={missing_zid}",
+                headers=hdrs,
+            )
+            assert st_err == 500, (fault, st_err, pay_err)
+            assert pay_err["error_code"] == "CONFIGURATION_ERROR"

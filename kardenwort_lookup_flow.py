@@ -30,6 +30,15 @@ class LookupPersistPlan:
     save_at_end: bool
 
 
+@dataclass(frozen=True)
+class FastTranslationProjection:
+    """Pure non-mutating result separating coordinate-keyed and row-index provenances."""
+
+    rows: List[List[Any]]
+    coord_provenances: Dict[Tuple[int, int, str], str]
+    row_provenances: Dict[int, str]
+
+
 def strip_invisible_lookup_chars(text: Any) -> Any:
     """Remove zero-width and BOM characters from a non-empty lookup string."""
     if not text:
@@ -115,11 +124,11 @@ def resolve_wordfill_lemma_col(headers: Sequence[str], col_lemma: int) -> int:
 
 
 def parse_row_nonneg_int(row: Sequence[Any], col_idx: int, default: int) -> int:
-    """Parse a non-negative integer coordinate from a TSV row cell."""
-    if col_idx == -1 or len(row) <= col_idx:
+    """Parse a non-negative ASCII integer coordinate from a TSV row cell."""
+    if col_idx < 0 or len(row) <= col_idx:
         return default
     raw = str(row[col_idx]).strip()
-    if raw.isdigit():
+    if raw.isascii() and raw.isdigit():
         return int(raw)
     return default
 
@@ -143,6 +152,8 @@ def collect_unique_wordfill_lemmas(
     col_lemma_wf: int,
 ) -> Dict[str, List[int]]:
     """Map each non-empty lemma to its ordered row indices for wordfill."""
+    if col_lemma_wf < 0:
+        return {}
     seen_lemmas: Dict[str, List[int]] = {}
     for idx, row in enumerate(data_rows):
         if len(row) <= col_lemma_wf:
@@ -160,6 +171,8 @@ def collect_untranslated_lemmas(
     is_empty_fn: Callable[[Sequence[Any], int], bool],
 ) -> List[str]:
     """Collect deduplicated lemmas whose destination cells are currently empty."""
+    if col_lemma < 0 or col_word_dest < 0:
+        return []
     pending: List[str] = []
     for row in data_rows:
         if len(row) <= col_lemma:
@@ -171,13 +184,29 @@ def collect_untranslated_lemmas(
 
 
 def _pad_and_write_cell(row: List[Any], col_idx: int, value: str) -> None:
+    if col_idx < 0:
+        raise ValueError(f"Column index must be non-negative, got {col_idx}")
     if len(row) <= col_idx:
         row.extend([""] * (col_idx - len(row) + 1))
     row[col_idx] = value
 
 
+def _has_valid_fast_cols(cols: LookupColumns) -> bool:
+    return cols.col_lemma >= 0 and cols.col_word_dest >= 0
+
+
+def _extract_fast_target_lemma(
+    row: Sequence[Any],
+    cols: LookupColumns,
+    is_empty_fn: Callable[[Sequence[Any], int], bool],
+) -> str:
+    if not _has_valid_fast_cols(cols) or len(row) <= cols.col_lemma or not is_empty_fn(row, cols.col_word_dest):
+        return ""
+    return row[cols.col_lemma].strip()
+
+
 def _apply_single_fast_translation_row(
-    row: List[Any],
+    row: Sequence[Any],
     r_idx: int,
     cols: LookupColumns,
     translations: Mapping[str, Any],
@@ -185,41 +214,47 @@ def _apply_single_fast_translation_row(
     is_empty_fn: Callable[[Sequence[Any], int], bool],
     is_unfinished_fn: Callable[[str], bool],
     coord_fn: Callable[[int, str], Tuple[int, int, str]],
-) -> Optional[Tuple[Tuple[int, int, str], int, str]]:
-    if len(row) <= cols.col_lemma or not is_empty_fn(row, cols.col_word_dest):
-        return None
-    lemma = row[cols.col_lemma].strip()
+) -> Tuple[List[Any], Optional[Tuple[Tuple[int, int, str], int, str]]]:
+    copied = list(row)
+    lemma = _extract_fast_target_lemma(copied, cols, is_empty_fn)
     if not lemma:
-        return None
+        return copied, None
     raw_trans = translations.get(lemma, "")
     trans_str = "" if raw_trans is None else str(raw_trans)
     if is_unfinished_fn(trans_str):
-        return None
-    _pad_and_write_cell(row, cols.col_word_dest, trans_str)
+        return copied, None
+    _pad_and_write_cell(copied, cols.col_word_dest, trans_str)
     eff_row_prov = getattr(raw_trans, "provenance", None) or fast_prov
-    return (coord_fn(r_idx, lemma), r_idx, eff_row_prov)
+    return copied, (coord_fn(r_idx, lemma), r_idx, eff_row_prov)
 
 
 def apply_fast_translations_to_rows(
-    data_rows: List[List[Any]],
+    data_rows: Sequence[Sequence[Any]],
     cols: LookupColumns,
     translations: Mapping[str, Any],
     fast_prov: str,
     is_empty_fn: Callable[[Sequence[Any], int], bool],
     is_unfinished_fn: Callable[[str], bool],
     coord_fn: Callable[[int, str], Tuple[int, int, str]],
-) -> Dict[Any, str]:
-    """Populate empty destination cells from fast-path translations and return provenances."""
-    provenances: Dict[Any, str] = {}
+) -> FastTranslationProjection:
+    """Return copied rows with populated destination cells and separated provenance maps."""
+    out_rows: List[List[Any]] = []
+    coord_provs: Dict[Tuple[int, int, str], str] = {}
+    row_provs: Dict[int, str] = {}
     for r_idx, row in enumerate(data_rows):
-        applied = _apply_single_fast_translation_row(
+        copied, applied = _apply_single_fast_translation_row(
             row, r_idx, cols, translations, fast_prov, is_empty_fn, is_unfinished_fn, coord_fn
         )
+        out_rows.append(copied)
         if applied is not None:
             coord_key, row_index, eff_prov = applied
-            provenances[coord_key] = eff_prov
-            provenances[row_index] = eff_prov
-    return provenances
+            coord_provs[coord_key] = eff_prov
+            row_provs[row_index] = eff_prov
+    return FastTranslationProjection(
+        rows=out_rows,
+        coord_provenances=coord_provs,
+        row_provenances=row_provs,
+    )
 
 
 def _resolve_role_or_default_col(
@@ -245,16 +280,25 @@ def resolve_enrichment_clear_columns(
     return [idx for idx in candidates if idx != -1]
 
 
+def _clear_row_cols(row: Sequence[Any], valid_cols: Sequence[int]) -> List[Any]:
+    copied = list(row)
+    for col_idx in valid_cols:
+        if len(copied) > col_idx:
+            copied[col_idx] = ""
+    return copied
+
+
 def clear_unfilled_enrichment_columns(
-    data_rows: List[List[Any]],
+    data_rows: Sequence[Sequence[Any]],
     col_indices: Sequence[int],
     filled_row_indices: Set[int],
-) -> None:
-    """Clear enrichment cells for rows that were not pre-filled by WordFill."""
-    for col_idx in col_indices:
-        for r_idx, row in enumerate(data_rows):
-            if len(row) > col_idx and r_idx not in filled_row_indices:
-                row[col_idx] = ""
+) -> List[List[Any]]:
+    """Return copied rows with enrichment cells cleared for rows not pre-filled by WordFill."""
+    valid_cols = [idx for idx in col_indices if idx >= 0]
+    return [
+        list(row) if r_idx in filled_row_indices else _clear_row_cols(row, valid_cols)
+        for r_idx, row in enumerate(data_rows)
+    ]
 
 
 def plan_lookup_enrichment_and_persistence(

@@ -2833,6 +2833,10 @@ class KardenwortDB:
                     valid_updates[k] = self._serialize_extra_fields(v)
                 elif k == "gender":
                     valid_updates[k] = self._cast_gender(v)
+                elif k == "leitner_box":
+                    valid_updates[k] = self._cast_leitner_box(v)
+                elif k == "selected":
+                    valid_updates[k] = self._cast_selected(v)
                 else:
                     valid_updates[k] = v
 
@@ -3000,6 +3004,10 @@ class KardenwortDB:
         )
 
     @staticmethod
+    def _cast_selected(f_v: Any) -> int:
+        return 1 if str(f_v).strip().lower() in ("1", "true") else 0
+
+    @staticmethod
     def _cast_leitner_box(f_v: Any) -> int:
         try:
             return int(f_v)
@@ -3013,7 +3021,7 @@ class KardenwortDB:
     @classmethod
     def _cast_direct_batch_field(cls, col_name: str, f_v: Any, serialize_fn) -> Any:
         if col_name == "selected":
-            return 1 if str(f_v).strip() in ("1", "true", "True") else 0
+            return cls._cast_selected(f_v)
         if col_name == "leitner_box":
             return cls._cast_leitner_box(f_v)
         if col_name == "gender":

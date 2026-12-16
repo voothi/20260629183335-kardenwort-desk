@@ -166,10 +166,12 @@ def _copy_operation_converters(source, target):
 def _has_preference_owner(config, paths):
     if getattr(config, '_preference_store', None) is not None:
         return True
-    path_backend = paths.get('storage_backend') if isinstance(paths, dict) else None
-    if path_backend is not None:
-        return str(path_backend).strip().lower() == 'sqlite'
-    return config.get('storage', 'backend', fallback='sqlite').strip().lower() == 'sqlite'
+    raw_backend = paths.get('storage_backend') if isinstance(paths, dict) else None
+    path_backend = str(raw_backend).strip().lower() if raw_backend is not None else ''
+    if path_backend:
+        return path_backend == 'sqlite'
+    cfg_backend = (config.get('storage', 'backend', fallback='sqlite') or 'sqlite').strip().lower()
+    return cfg_backend == 'sqlite'
 
 
 def capture_operation_configuration(config, paths, refresh=True):

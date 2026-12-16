@@ -17,6 +17,7 @@ from kardenwort_preference_contract import configured_preferences, parse_prefere
 import kardenwort_restore_projection as restore_proj
 import kardenwort_secrets as secrets_store
 import kardenwort_state_contract as state_contract
+import kardenwort_state_runtime as state_runtime
 import kardenwort_theme as theme_contract
 from tests.schema_validator import assert_dataclass_schema_parity, validate_dataclass
 
@@ -668,7 +669,8 @@ def test_lookup_flow_pure_core_planning_and_row_helpers():
             obj.provenance = provenance
             return obj
 
-    provs = lookup_flow.apply_fast_translations_to_rows(
+    rows_snapshot = [list(r) for r in rows]
+    projection = lookup_flow.apply_fast_translations_to_rows(
         rows,
         cols,
         {"Haus": _TaggedStr("house", "live:google")},
@@ -677,17 +679,24 @@ def test_lookup_flow_pure_core_planning_and_row_helpers():
         lambda val: not val.strip(),
         lambda r_i, lem: lookup_flow.build_lookup_row_coord(rows, r_i, lem, cols.col_index, cols.col_token_order),
     )
-    assert rows[0][1] == "house" and rows[2][1] == "house" and rows[1][1] == "tree"
-    assert provs[(2, 5, "haus")] == "live:google" and provs[0] == "live:google"
+    assert rows == rows_snapshot
+    assert projection.rows[0][1] == "house" and projection.rows[2][1] == "house" and projection.rows[1][1] == "tree"
+    assert projection.coord_provenances == {
+        (2, 5, "haus"): "live:google",
+        (2, 9, "haus"): "live:google",
+    }
+    assert projection.row_provenances == {0: "live:google", 2: "live:google"}
 
     clear_cols = lookup_flow.resolve_enrichment_clear_columns(
         headers,
         {"WordSourceMorphologyAI": "morphology", "WordSourceIPA": "ipa"},
     )
     assert clear_cols == [5, 6]
-    lookup_flow.clear_unfilled_enrichment_columns(rows, clear_cols, {1})
-    assert rows[0][5] == "" and rows[0][6] == ""
-    assert rows[1][5] == "noun" and rows[1][6] == "/baʊm/"
+    proj_before_clear = [list(r) for r in projection.rows]
+    cleared = lookup_flow.clear_unfilled_enrichment_columns(projection.rows, clear_cols, {1})
+    assert projection.rows == proj_before_clear
+    assert cleared[0][5] == "" and cleared[0][6] == ""
+    assert cleared[1][5] == "noun" and cleared[1][6] == "/baʊm/"
 
     plan_sql = lookup_flow.plan_lookup_enrichment_and_persistence(run_intellifiller=True, is_sqlite=True)
     assert plan_sql == lookup_flow.LookupPersistPlan(True, True, False, False, False)
@@ -1013,3 +1022,70 @@ def test_split_gap_limit_fail_fast_owner_decision_1a(tmp_path: Path):
     )
     with pytest.raises(ValueError, match="split_gap_limit"):
         desk.load_config(ini_file)
+
+
+def test_lookup_flow_nonascii_digits_negative_col_guards_and_lemma_routing_hygiene():
+    """Step 7.5 Task 2.2: Non-ASCII digits, negative column sentinels, non-mutation, and rename hygiene."""
+    assert lookup_flow.parse_row_nonneg_int(["\u00b2"], 0, 9) == 9
+    assert lookup_flow.parse_row_nonneg_int(["\u0661"], 0, 9) == 9
+    assert lookup_flow.parse_row_nonneg_int(["42"], -1, 9) == 9
+    assert lookup_flow.parse_row_nonneg_int(["42"], -2, 9) == 9
+    assert lookup_flow.parse_row_nonneg_int(["42"], 0, 9) == 42
+
+    sentinel_rows = [["Haus", "keep-tail"]]
+    assert lookup_flow.collect_unique_wordfill_lemmas(sentinel_rows, -1) == {}
+    assert lookup_flow.collect_untranslated_lemmas(sentinel_rows, -1, 1, lambda r, i: True) == []
+    assert lookup_flow.collect_untranslated_lemmas(sentinel_rows, 0, -1, lambda r, i: True) == []
+
+    bad_cols = lookup_flow.LookupColumns(-1, -1, -1, -1, -1)
+    proj = lookup_flow.apply_fast_translations_to_rows(
+        sentinel_rows,
+        bad_cols,
+        {"keep-tail": "CORRUPTED"},
+        "live:google",
+        lambda r, i: True,
+        lambda v: not v.strip(),
+        lambda r_i, lem: (1, r_i, lem),
+    )
+    assert proj.rows == [["Haus", "keep-tail"]]
+    assert proj.coord_provenances == {} and proj.row_provenances == {}
+    assert sentinel_rows == [["Haus", "keep-tail"]]
+
+    cleared = lookup_flow.clear_unfilled_enrichment_columns(sentinel_rows, [-1, -2], set())
+    assert cleared == [["Haus", "keep-tail"]]
+    assert sentinel_rows == [["Haus", "keep-tail"]]
+
+    assert hasattr(lemma_routing, "_find_future_uncompleted_index")
+    assert not hasattr(lemma_routing, "_find_future_uncooked_index")
+    assert lemma_routing.should_probe_host_offline("offline_fallback", "argos", set(), True) is False
+    assert lemma_routing.should_probe_host_offline("chain", "argos", set(), True) is False
+    assert lemma_routing.should_probe_host_offline("offline_fallback", "google", {"argos"}, True) is False
+    assert lemma_routing.should_probe_host_offline("offline_fallback", "google", set(), False) is True
+    assert lemma_routing.should_probe_host_offline("chain", "google", set(), True) is True
+    assert lemma_routing.should_probe_host_offline("chain", "google", set(), False) is False
+
+
+def test_state_runtime_owner_empty_backend_and_item11a_default_alignment():
+    """Step 7.5 Task 2.3: Empty paths['storage_backend'] falls back to config; Item 11A defaults align."""
+    cfg_default = configparser.ConfigParser(interpolation=None)
+    assert state_runtime._has_preference_owner(cfg_default, {"storage_backend": ""}) is True
+    assert state_runtime._has_preference_owner(cfg_default, {"storage_backend": "   "}) is True
+    assert state_runtime._has_preference_owner(cfg_default, {"storage_backend": "tsv"}) is False
+
+    cfg_tsv = configparser.ConfigParser(interpolation=None)
+    cfg_tsv.read_dict({"storage": {"backend": "tsv"}})
+    assert state_runtime._has_preference_owner(cfg_tsv, {"storage_backend": ""}) is False
+    assert state_runtime._has_preference_owner(cfg_tsv, {"storage_backend": "sqlite"}) is True
+
+    cfg_batch = configparser.ConfigParser(interpolation=None)
+    cfg_batch.read_dict({"translation": {"lemma_batch_size": "0"}})
+    assert desk._parse_lemma_batch_size(cfg_batch) == 0
+    cfg_batch.set("translation", "lemma_batch_size", "15")
+    assert desk._parse_lemma_batch_size(cfg_batch) == 15
+    for neg in ("-1", "-5", "-0"):
+        cfg_batch.set("translation", "lemma_batch_size", neg)
+        with pytest.raises(ValueError, match="lemma_batch_size"):
+            desk._parse_lemma_batch_size(cfg_batch)
+
+    srv_defaults = desk._resolve_lookup_server_settings({}, None, "", "20261216000001", "20261216000001")
+    assert srv_defaults["is_interactive"] is True

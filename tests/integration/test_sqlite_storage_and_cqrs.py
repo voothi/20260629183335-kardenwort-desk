@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import configparser
 import errno
+import json
 import logging
 from pathlib import Path
 import random
+import re
 import sqlite3
 import time
 from types import SimpleNamespace
@@ -1148,3 +1150,127 @@ def test_owner_checklist_runtime_defaults_provenance_and_tsv_deskselected_serial
     )
     _, loaded_headers, loaded_rows = desk.load_tsv_rows(tsv_file)
     assert loaded_rows[0][loaded_headers.index("DeskSelected")] == ""
+
+
+def test_update_word_leitner_box_and_selected_casting_parity(tmp_path: Path):
+    """Step 7.5 Task 2.1: SqliteStorageAdapter.update_word and KardenwortDB.update_word cast identically."""
+    _, _, adapter = _make_sqlite_env(tmp_path)
+    db = adapter.db
+    zid = "20261216120101"
+    headers = [
+        "TokenOrder",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "SentenceDestination",
+        "Quotation",
+        "WordSource",
+        "WordDestination",
+        "DeskSelected",
+    ]
+    adapter.save_session(
+        session_zid=zid,
+        slug="leitner-cast",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Das Haus.",
+        comments=[],
+        headers=headers,
+        data_rows=[["0", "1", "Das Haus.", "Dom.", "Haus", "Haus", "dom", "0"]],
+    )
+
+    def _read_word_row() -> dict:
+        with db.get_connection(read_only=True) as conn:
+            row = conn.execute(
+                "SELECT id, leitner_box, selected FROM words WHERE session_zid = ? AND token_order = 0;",
+                (zid,),
+            ).fetchone()
+            return dict(row)
+
+    # 1. Adapter update_word casts leitner_box without NameError and routes selected via selection_is_selected
+    assert adapter.update_word(zid, 1, 0, "leitner_box", "3") is True
+    assert adapter.update_word(zid, 1, 0, "selected", "TRUE") is True
+    row = _read_word_row()
+    assert row["leitner_box"] == 3 and row["selected"] == 1
+
+    assert adapter.update_word(zid, 1, 0, "LeitnerBox", "not-an-int") is True
+    assert adapter.update_word(zid, 1, 0, "DeskSelected", "false") is True
+    row = _read_word_row()
+    assert row["leitner_box"] == 1 and row["selected"] == 0
+
+    # 2. Direct KardenwortDB.update_word casts leitner_box and selected identically
+    word_id = row["id"]
+    assert db.update_word(word_id, {"leitner_box": "4", "selected": "TRUE"}) is True
+    row = _read_word_row()
+    assert row["leitner_box"] == 4 and row["selected"] == 1
+
+    assert db.update_word(word_id, {"leitner_box": "bad", "selected": "0"}) is True
+    row = _read_word_row()
+    assert row["leitner_box"] == 1 and row["selected"] == 0
+
+
+def test_run_render_flow_tsv_override_and_bootstrap_bookmarks_int(tmp_path: Path):
+    """Step 7.5 Task 2.3: _render_storage_override='tsv' reaches ui_config and hover_highlight_bookmarks is int."""
+    cfg_root = tmp_path / "tsv_render"
+    cfg_root.mkdir()
+    mapping_path = cfg_root / "anki-mapping.ini"
+    mapping_path.write_text(DEFAULT_MAPPING, encoding="utf-8")
+    results_dir = cfg_root / "results"
+    results_dir.mkdir()
+
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict(
+        {
+            "settings": {"anki_mapping_file": str(mapping_path)},
+            "ui": {"hover_highlight_bookmarks": "3"},
+            "project_structure": {"generated_results_dir": str(results_dir)},
+        }
+    )
+    resolved_paths = {
+        "base_dir": cfg_root,
+        "kardenwort_workspace": cfg_root,
+        "anki_mapping_file": mapping_path,
+        "results_dir": results_dir,
+    }
+    zid = "20261216120202"
+    headers = [
+        "TokenOrder",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "SentenceDestination",
+        "Quotation",
+        "WordSource",
+        "WordDestination",
+        "DeskSelected",
+    ]
+    tsv_path = results_dir / f"{zid}-override.de.tsv"
+    desk.save_tsv_rows_safely(
+        tsv_path,
+        [],
+        headers,
+        [["0", "1", "Das Haus.", "Dom.", "Haus", "Haus", "dom", "0"]],
+    )
+
+    html_page = desk.run_render_flow(
+        text="Das Haus.",
+        language="de",
+        zid=zid,
+        text_mode="single",
+        config=cfg,
+        resolved_paths=resolved_paths,
+        tsv_path=tsv_path,
+        spawn_children=False,
+        api_token="",
+        server_enabled=False,
+    )
+    match = re.search(
+        r'<script id="kardenwort-bootstrap" type="application/json">\s*(.*?)\s*</script>',
+        html_page,
+        re.DOTALL,
+    )
+    assert match is not None
+    bootstrap = json.loads(match.group(1))
+    assert bootstrap["ui_config"]["storage_backend"] == "tsv"
+    assert bootstrap["ui_config"]["client_view_enabled"] is False
+    assert type(bootstrap["hover_highlight_bookmarks"]) is int
+    assert bootstrap["hover_highlight_bookmarks"] == 3

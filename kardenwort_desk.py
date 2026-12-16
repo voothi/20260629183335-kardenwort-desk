@@ -749,7 +749,7 @@ def _get_microservice_http_session():
 
 def query_spacy_server(
     text: str,
-    language: str = "de",
+    language: str = "en",
     server_url: str = "http://127.0.0.1:8081",
     zid: Optional[str] = None,
     trace_id: Optional[str] = None,
@@ -1028,7 +1028,7 @@ def _intellifiller_request(url, payload, zid, trace_id):
 def query_intellifiller_server(
     rows: List[Dict[str, Any]],
     prompt: str,
-    language: str = "de",
+    language: str = "en",
     server_url: str = "http://127.0.0.1:8083",
     zid: Optional[str] = None,
     trace_id: Optional[str] = None,
@@ -6057,8 +6057,9 @@ class SqliteStorageAdapter(StorageAdapter):
     @classmethod
     def _cast_update_word_value(cls, db_col: str, value: Any) -> Any:
         if db_col == "selected":
-            return 1 if str(value).strip() in ("1", "true", "True") else 0
+            return 1 if selection_is_selected(value) else 0
         if db_col == "leitner_box":
+            from kardenwort_db import KardenwortDB
             return KardenwortDB._cast_leitner_box(value)
         if db_col == "gender":
             return cls._cast_gender_value(value)
@@ -9154,11 +9155,14 @@ def _parse_lemma_batch_size(config: Any, default: int = 15) -> int:
         return default
     text = str(raw).strip()
     if not text:
-        raise ValueError(f"Invalid [{SEC_TRANSLATION}].lemma_batch_size: {raw!r} (expected integer)")
+        raise ValueError(f"Invalid [{SEC_TRANSLATION}].lemma_batch_size: {raw!r} (expected non-negative integer)")
     try:
-        return int(text)
+        value = int(text)
     except (ValueError, TypeError) as exc:
-        raise ValueError(f"Invalid [{SEC_TRANSLATION}].lemma_batch_size: {raw!r} (expected integer)") from exc
+        raise ValueError(f"Invalid [{SEC_TRANSLATION}].lemma_batch_size: {raw!r} (expected non-negative integer)") from exc
+    if value < 0 or text.startswith("-"):
+        raise ValueError(f"Invalid [{SEC_TRANSLATION}].lemma_batch_size: {raw!r} (expected non-negative integer)")
+    return value
 
 
 @dataclass
@@ -9231,7 +9235,7 @@ def _fast_path_handle_tier_exception(ctx: _LemmaFastPathCtx, lemmas: List[str], 
     _fast_path_record_failure(ctx, ctx.active_provider, exc)
     is_net = is_network_failure_exception(exc)
     next_visited = set(ctx.visited) | {ctx.active_provider}
-    needs_probe = (ctx.strategy == 'offline_fallback') or (ctx.strategy == 'chain' and is_net)
+    needs_probe = lemma_routing.should_probe_host_offline(ctx.strategy, ctx.active_provider, next_visited, is_net)
     host_offline = _fast_path_is_host_offline(ctx) if needs_probe else False
     fallback_provider = lemma_routing.select_tier_fallback_provider(
         ctx.strategy,
@@ -9275,7 +9279,7 @@ def _fast_path_advance_single_index(ctx: _LemmaFastPathCtx, candidate: str, p_id
     if ctx.strategy != 'chain':
         return p_idx + 1
     is_net = bool(last_exc and is_network_failure_exception(last_exc))
-    host_offline = _fast_path_is_host_offline(ctx) if is_net else False
+    host_offline = _fast_path_is_host_offline(ctx) if (is_net and candidate != 'argos') else False
     next_idx = lemma_routing.find_next_single_provider_index(
         ctx.provider_order,
         p_idx,
@@ -9292,8 +9296,9 @@ def _fast_path_advance_single_index(ctx: _LemmaFastPathCtx, candidate: str, p_id
 
 
 def _fast_path_try_terminal_argos(ctx: _LemmaFastPathCtx, lemma: str) -> Tuple[bool, str, str, Optional[Exception]]:
-    host_offline = _fast_path_is_host_offline(ctx) if (ctx.strategy == 'offline_fallback' and ctx.check_ips) else False
-    if not lemma_routing.should_try_terminal_argos(ctx.strategy, ctx.active_provider, ctx.provider_order, OFFLINE_TRANSLATION_PROVIDERS, ctx.check_ips, host_offline):
+    if not lemma_routing.should_try_terminal_argos(ctx.strategy, ctx.active_provider, ctx.provider_order, OFFLINE_TRANSLATION_PROVIDERS, ctx.check_ips, True):
+        return False, "", ctx.prov_tag, None
+    if not _fast_path_is_host_offline(ctx):
         return False, "", ctx.prov_tag, None
     try:
         last_prov = ctx.provider_order[-1] if ctx.provider_order else ctx.active_provider
@@ -15731,7 +15736,7 @@ html, body {{
     # Stage 1: UI configuration and TTS settings
     ui_cfg = resolve_ui_config(config)
     ui_cfg["split_gap_limit"] = split_gap_limit
-    ui_cfg['storage_backend'] = storage_backend_setting(config, resolved_paths)
+    ui_cfg['storage_backend'] = _render_storage_override or storage_backend_setting(config, resolved_paths)
     ui_cfg['client_view_enabled'] = (ui_cfg['storage_backend'] == 'sqlite') and not bool(read_only_preview)
     ui_cfg['read_only_preview'] = bool(read_only_preview)
     if preview_project_id is not None:
@@ -15887,7 +15892,7 @@ html, body {{
         "theme": theme,
         "source_text": str(text),
         "sentence_translation": clean_sentence_trans,
-        "hover_highlight_bookmarks": str(hover_highlight_bookmarks),
+        "hover_highlight_bookmarks": int(hover_highlight_bookmarks),
         "hover_highlight_rainbow": bool(hover_highlight_rainbow),
         "hover_highlight_enabled": bool(hover_highlight_enabled),
     }
@@ -16292,7 +16297,7 @@ def _lookup_translate_missing_lemmas(data_rows, cols, language, target_lang, con
     lemmas_provider = config.get(SEC_PIPELINE, 'lemma_base_provider', fallback='google')
     translations = translate_lemmas_fast_path(unique_lemmas, language, target_lang, config, resolved_paths, lemmas_provider)
     fast_prov = getattr(translations, 'provenance', f"live:{lemmas_provider}")
-    new_provs = lookup_flow.apply_fast_translations_to_rows(
+    projection = lookup_flow.apply_fast_translations_to_rows(
         data_rows,
         cols,
         translations,
@@ -16301,7 +16306,9 @@ def _lookup_translate_missing_lemmas(data_rows, cols, language, target_lang, con
         is_unfinished_translation,
         lambda r_idx, lem: _lookup_row_coord(data_rows, r_idx, lem, cols.col_index, cols.col_token_order),
     )
-    row_provenances.update(new_provs)
+    data_rows[:] = projection.rows
+    row_provenances.update(projection.coord_provenances)
+    row_provenances.update(projection.row_provenances)
 
 
 def _lookup_save_session_checked(
@@ -16343,7 +16350,7 @@ def _lookup_run_enrichment_and_save(
     elif plan.clear_enrichment_cols:
         mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
         col_indices = lookup_flow.resolve_enrichment_clear_columns(headers, mapping['desk_columns'])
-        lookup_flow.clear_unfilled_enrichment_columns(data_rows, col_indices, filled_row_indices)
+        data_rows = lookup_flow.clear_unfilled_enrichment_columns(data_rows, col_indices, filled_row_indices)
     if plan.save_at_end:
         _lookup_save_session_checked(
             storage_adapter, zid, slug, language, target_lang, text_mode, text,
@@ -16602,7 +16609,7 @@ def render_section(token, ctx):
         html_output += '<div class="kw-table-container"><table class="kw-lemmas-table lemma-table" id="lemma-table" data-testid="kw-dict-lemma-table" aria-label="Lookup vocabulary">\n'
 
         role_fields = ctx.get('role_fields', {})
-        server_enabled = ctx.get('server_enabled', False)
+        server_enabled = ctx.get('server_enabled', True)
         headers = ctx['headers']
         data_rows = ctx['data_rows']
         COLUMN_TOKEN_MAP = _lookup_column_token_map(
@@ -16738,7 +16745,7 @@ def render_section(token, ctx):
                     g_val = row[gender_idx] if gender_idx != -1 and len(row) > gender_idx else ""
                     pos_idx = col_indices.get('pos', -1)
                     pos_val_for_lem = row[pos_idx] if pos_idx != -1 and len(row) > pos_idx else ""
-                    lem_tooltip = format_lemma_article_tooltip(val, g_val, lang=ctx.get('language', 'de'), pos=pos_val_for_lem)
+                    lem_tooltip = format_lemma_article_tooltip(val, g_val, lang=ctx.get('language', 'en'), pos=pos_val_for_lem)
                     lem_title_attr = f' title="{html.escape(lem_tooltip, quote=True)}"' if lem_tooltip else ''
                     if use_scroll:
                         html_output += f'<td class="editable col-lemma" data-col="{field_attr}"{lem_title_attr}><div class="scrollable-cell">{safe_val}</div></td>'
@@ -17467,7 +17474,7 @@ def _resolve_lookup_server_settings(
 ) -> dict:
     gd = goldendict if isinstance(goldendict, dict) else {}
     is_preview = bool(read_only_preview)
-    raw_enabled = gd.get('server_enabled', False) if server_enabled is None else server_enabled
+    raw_enabled = gd.get('server_enabled', True) if server_enabled is None else server_enabled
     resolved_session_zid = _coalesce_lookup_text(session_zid, zid)
     is_interactive = bool(raw_enabled) and bool(resolved_session_zid) and not is_preview
     effective_api_token = _str_or_empty(api_token) if is_interactive else ""
@@ -18170,7 +18177,7 @@ def core_lookup(
         if storage_adapter.backend_name == 'sqlite' and isinstance(restored, dict) and isinstance(restored.get("data_rows"), list)
         else compute_content_fingerprint(data_rows)
     )
-    server_enabled = goldendict.get('server_enabled', False)
+    server_enabled = goldendict.get('server_enabled', True)
     api_token = goldendict.get('server_api_key', '')
 
     current_fmt = goldendict['format']
