@@ -161,8 +161,13 @@ def test_e2e_02_ellipsis_translations_survive_orphan_cleanup_and_workspace_tabs_
 
         stop_probe = e2e_page.evaluate(
             """async () => {
-                // Capture an in-flight status poll, stop polling before it resolves,
-                // and verify both timer handles clear and the late response is ignored.
+                // Reset any active timers, re-arm both handles, deterministically capture an
+                // in-flight status poll, stop polling before it resolves, and verify the late response is ignored.
+                window.DeskWatchdog.stopPolling();
+                window.startPolling(false);
+                const pollTimerBeforeStop = Boolean(window._kwSkeletonPollTimer);
+                const initTimerBeforeStop = Boolean(window._kwSkeletonInitialPollTimer);
+
                 const origFetch = window.fetch;
                 let releaseHeldPoll = null;
                 let heldPollCount = 0;
@@ -197,6 +202,10 @@ def test_e2e_02_ellipsis_translations_survive_orphan_cleanup_and_workspace_tabs_
                 };
                 try {
                     window._kwPollSessionStatus();
+                    for (let attempt = 0; attempt < 60 && heldPollCount === 0; attempt += 1) {
+                        await new Promise((r) => requestAnimationFrame(r));
+                        window._kwPollSessionStatus();
+                    }
                     window.DeskWatchdog.stopPolling();
                     const pollTimerAfterStop = window._kwSkeletonPollTimer;
                     const initTimerAfterStop = window._kwSkeletonInitialPollTimer;
@@ -216,6 +225,8 @@ def test_e2e_02_ellipsis_translations_survive_orphan_cleanup_and_workspace_tabs_
                     await Promise.resolve();
                     return {
                         heldPollCount,
+                        pollTimerBeforeStop,
+                        initTimerBeforeStop,
                         pollTimerAfterStop,
                         initTimerAfterStop,
                         tcTextAfterStalePoll: tc.textContent,
@@ -226,6 +237,9 @@ def test_e2e_02_ellipsis_translations_survive_orphan_cleanup_and_workspace_tabs_
                 }
             }"""
         )
+        assert stop_probe["heldPollCount"] == 1, stop_probe
+        assert stop_probe["pollTimerBeforeStop"] is True, stop_probe
+        assert stop_probe["initTimerBeforeStop"] is True, stop_probe
         assert stop_probe["pollTimerAfterStop"] is None, stop_probe
         assert stop_probe["initTimerAfterStop"] is None, stop_probe
         assert stop_probe["tcTextAfterStalePoll"] == "Wait...", stop_probe
@@ -476,3 +490,127 @@ def test_e2e_02_opaque_origin_about_blank_suppresses_watchdog_polling_and_sync_f
         "() => window.SSEBridge.isHttpOriginOrConfiguredBase(window.location.origin)"
     )
     assert http_guard is True
+
+
+def test_e2e_02_stop_polling_unblocks_restarted_poll_and_stop_clears_state(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """stopPolling() unblocks restarted polls; DeskWatchdog.stop() resets state without cross-run timer clobbering."""
+    e2e_world.config.set("rendering", "display_mode", "progressive")
+    e2e_world.config.set("pipeline", "progressive_text_translation", "true")
+    e2e_world.config.set("triggers", "run_text_translation", "auto")
+    e2e_world.config.set("triggers", "run_lemma_base_translation", "auto")
+
+    zid = e2e_world.seed_two_sentence_session("20261217060208", empty_translations=True)
+    eq = e2e_world.server.arbiter.enrichment_queue
+    with eq._lock:
+        eq._active_progressive_sessions[zid] = True
+    try:
+        e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+
+        restart_probe = e2e_page.evaluate(
+            """async () => {
+                window.DeskWatchdog.stopPolling();
+                const origFetch = window.fetch;
+                let releaseHeldPoll = null;
+                let heldPollCount = 0;
+                const payload = {
+                    status: 'success',
+                    data: {
+                        is_finished: true,
+                        stage: 'finished',
+                        translatedText: 'RESTARTED_POLL_APPLIED',
+                        sentences: [
+                            { sentence_index: 1, sentence_destination: 'RESTARTED_POLL_APPLIED' },
+                        ],
+                    },
+                };
+                window.fetch = function (url, opts) {
+                    if (String(url || '').includes('/session/status')) {
+                        heldPollCount += 1;
+                        return new Promise((resolve) => {
+                            releaseHeldPoll = () => resolve({
+                                ok: true,
+                                status: 200,
+                                headers: { get: () => 'application/json' },
+                                json: async () => payload,
+                                text: async () => JSON.stringify(payload),
+                            });
+                        });
+                    }
+                    return origFetch.apply(this, arguments);
+                };
+                try {
+                    window._kwPollSessionStatus();
+                    for (let attempt = 0; attempt < 60 && heldPollCount === 0; attempt += 1) {
+                        await new Promise((r) => requestAnimationFrame(r));
+                        window._kwPollSessionStatus();
+                    }
+                    // Simulate tab hide/online restart while poll #1 is still in flight.
+                    window.DeskWatchdog.stopPolling();
+                    window._kwPollSessionStatus();
+                    if (releaseHeldPoll) releaseHeldPoll();
+                    await new Promise((r) => setTimeout(r, 0));
+                    await Promise.resolve();
+                    const tc = document.getElementById('translation-container');
+                    return {
+                        heldPollCount,
+                        tcText: tc ? (tc.textContent || '') : '',
+                        resolved: Boolean(window._kwWatchdogResolved),
+                    };
+                } finally {
+                    window.fetch = origFetch;
+                }
+            }"""
+        )
+        assert restart_probe["heldPollCount"] == 1, restart_probe
+        assert "RESTARTED_POLL_APPLIED" in restart_probe["tcText"], restart_probe
+        assert restart_probe["resolved"] is True, restart_probe
+
+        # Re-open the session to verify DeskWatchdog.stop() full reset and cross-generation timer isolation.
+        e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+        stop_reset_probe = e2e_page.evaluate(
+            """() => {
+                const hadWatchdogBefore = window._kwWatchdog !== undefined;
+                window._kwIsHeartbeat = true;
+                const oldPollFn = window._kwPollSessionStatus;
+                window.DeskWatchdog.stop();
+                const afterStop = {
+                    watchdogUndefined: window._kwWatchdog === undefined,
+                    isHeartbeat: window._kwIsHeartbeat,
+                    resolved: window._kwWatchdogResolved,
+                    pollTimer: window._kwSkeletonPollTimer,
+                    initTimer: window._kwSkeletonInitialPollTimer,
+                    maxTimer: window._kwWatchdogMaxTimer,
+                    unsub: window._kwWatchdogUnsubscribe,
+                };
+                window.initWatchdog();
+                const newPollBeforeStale = window._kwSkeletonPollTimer;
+                const newInitBeforeStale = window._kwSkeletonInitialPollTimer;
+                oldPollFn();
+                return {
+                    hadWatchdogBefore,
+                    afterStop,
+                    newTimersActive: Boolean(newPollBeforeStale) && Boolean(newInitBeforeStale),
+                    pollPreserved: window._kwSkeletonPollTimer === newPollBeforeStale,
+                    initPreserved: window._kwSkeletonInitialPollTimer === newInitBeforeStale,
+                };
+            }"""
+        )
+        assert stop_reset_probe["hadWatchdogBefore"] is True, stop_reset_probe
+        assert stop_reset_probe["afterStop"] == {
+            "watchdogUndefined": True,
+            "isHeartbeat": False,
+            "resolved": False,
+            "pollTimer": None,
+            "initTimer": None,
+            "maxTimer": None,
+            "unsub": None,
+        }, stop_reset_probe
+        assert stop_reset_probe["newTimersActive"] is True, stop_reset_probe
+        assert stop_reset_probe["pollPreserved"] is True, stop_reset_probe
+        assert stop_reset_probe["initPreserved"] is True, stop_reset_probe
+    finally:
+        with eq._lock:
+            eq._active_progressive_sessions.pop(zid, None)

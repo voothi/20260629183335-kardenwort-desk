@@ -21,7 +21,7 @@ import json
 from pathlib import Path
 import socket
 import threading
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 import wave
 
 from tests.browser_test_server import create_browser_test_server
@@ -106,11 +106,15 @@ class _TwinRequestHandler(BaseHTTPRequestHandler):
 class _LoopbackTwinBase:
     """Shared lifecycle owner for one isolated ephemeral loopback HTTP twin."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, port: int = 0, excluded_ports: Iterable[int] = ()) -> None:
         self.lock = threading.Lock()
         self.requests: list[dict[str, Any]] = []
         self.release_event = threading.Event()
-        self._server = create_browser_test_server(_TwinRequestHandler)
+        self._server = create_browser_test_server(
+            _TwinRequestHandler,
+            port=port,
+            excluded_ports=excluded_ports,
+        )
         self._server.twin_dispatch = self._dispatch
         self._started = False
 
@@ -172,8 +176,10 @@ class SpacyTwin(_LoopbackTwinBase):
         self,
         *,
         tokenize_fn: Callable[[str, str], list[dict[str, Any]]] | None = None,
+        port: int = 0,
+        excluded_ports: Iterable[int] = (),
     ) -> None:
-        super().__init__()
+        super().__init__(port=port, excluded_ports=excluded_ports)
         self._tokenize_fn = tokenize_fn or _default_spacy_tokens
         self._mode = "ok"
         self._delay_seconds = 0.5
@@ -335,8 +341,10 @@ class TranslationTwin(_LoopbackTwinBase):
         translate_fn: Callable[[str, str, str, str], str] | None = None,
         semicolon_split: bool = False,
         require_deepl_key: bool = False,
+        port: int = 0,
+        excluded_ports: Iterable[int] = (),
     ) -> None:
-        super().__init__()
+        super().__init__(port=port, excluded_ports=excluded_ports)
         self._translate_fn = translate_fn
         self._semicolon_split = semicolon_split
         self._require_deepl_key = require_deepl_key
@@ -513,8 +521,10 @@ class IntelliFillerTwin(_LoopbackTwinBase):
         *,
         enrich_fn: Callable[[list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
         gated: bool = False,
+        port: int = 0,
+        excluded_ports: Iterable[int] = (),
     ) -> None:
-        super().__init__()
+        super().__init__(port=port, excluded_ports=excluded_ports)
         self._enrich_fn = enrich_fn or _default_enrich_rows
         self._mode = "ok"
         self._delay_seconds = 0.5
@@ -693,8 +703,10 @@ class AnkiConnectTwin(_LoopbackTwinBase):
         *,
         decks: list[str] | None = None,
         models: list[str] | None = None,
+        port: int = 0,
+        excluded_ports: Iterable[int] = (),
     ) -> None:
-        super().__init__()
+        super().__init__(port=port, excluded_ports=excluded_ports)
         self.decks: set[str] = set(decks or ["Default"])
         self.models: set[str] = set(models or ["Basic 20240218092126"])
         self.notes: dict[int, dict[str, Any]] = {}
@@ -1019,6 +1031,20 @@ def ankiconnect_twin(**kwargs: Any) -> Iterator[AnkiConnectTwin]:
         twin.close()
 
 
+def _merge_twin_port_kwargs(
+    base: dict[str, Any] | None,
+    port: int,
+    excluded_ports: tuple[int, ...],
+) -> dict[str, Any]:
+    merged = dict(base or {})
+    if port:
+        merged.setdefault("port", port)
+    if excluded_ports:
+        existing = tuple(merged.get("excluded_ports") or ())
+        merged["excluded_ports"] = existing + excluded_ports
+    return merged
+
+
 @contextmanager
 def digital_twin_suite(
     *,
@@ -1026,12 +1052,25 @@ def digital_twin_suite(
     translation_kwargs: dict[str, Any] | None = None,
     intellifiller_kwargs: dict[str, Any] | None = None,
     ankiconnect_kwargs: dict[str, Any] | None = None,
+    testing_cfg: Any = None,
+    protected_ports: Iterable[int] = (),
 ) -> Iterator[DigitalTwinSuite]:
+    excluded = tuple(protected_ports)
+    spacy_port = int(getattr(testing_cfg, "spacy_twin_port", 0) or 0) if testing_cfg is not None else 0
+    trans_port = int(getattr(testing_cfg, "translation_twin_port", 0) or 0) if testing_cfg is not None else 0
+    if_port = int(getattr(testing_cfg, "intellifiller_twin_port", 0) or 0) if testing_cfg is not None else 0
+    anki_port = int(getattr(testing_cfg, "anki_connect_twin_port", 0) or 0) if testing_cfg is not None else 0
     with ExitStack() as stack:
-        spacy = stack.enter_context(spacy_twin(**(spacy_kwargs or {})))
-        translation = stack.enter_context(translation_twin(**(translation_kwargs or {})))
-        intellifiller = stack.enter_context(intellifiller_twin(**(intellifiller_kwargs or {})))
-        ankiconnect = stack.enter_context(ankiconnect_twin(**(ankiconnect_kwargs or {})))
+        spacy = stack.enter_context(spacy_twin(**_merge_twin_port_kwargs(spacy_kwargs, spacy_port, excluded)))
+        translation = stack.enter_context(
+            translation_twin(**_merge_twin_port_kwargs(translation_kwargs, trans_port, excluded))
+        )
+        intellifiller = stack.enter_context(
+            intellifiller_twin(**_merge_twin_port_kwargs(intellifiller_kwargs, if_port, excluded))
+        )
+        ankiconnect = stack.enter_context(
+            ankiconnect_twin(**_merge_twin_port_kwargs(ankiconnect_kwargs, anki_port, excluded))
+        )
         yield DigitalTwinSuite(
             spacy=spacy,
             translation=translation,

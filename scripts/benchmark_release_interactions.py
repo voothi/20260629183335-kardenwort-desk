@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from kardenwort_isolation import derive_protected_ports, resolve_testing_port  # noqa: E402
+from kardenwort_isolation import OFFLINE_MOCK_PORT, derive_protected_ports, resolve_testing_port  # noqa: E402
 from tests.live_asset_firewall import (  # noqa: E402
     disable_live_asset_firewall,
     install_live_asset_firewall,
@@ -339,10 +339,24 @@ def _isolated_bench_controller(work_dir: Path, desk: Any) -> Iterator[tuple[str,
     live_cfg = load_live_config(ROOT)
     protected = derive_protected_ports(live_cfg)
     testing_port = resolve_testing_port(live_cfg, "controller_port", protected)
+    if testing_port == OFFLINE_MOCK_PORT:
+        raise ValueError(f"Benchmark controller port {testing_port} collides with OFFLINE_MOCK_PORT")
     config, paths, gd = _make_isolated_config(work_dir, desk)
 
     ThreadingHTTPServer.request_queue_size = 64
-    server = ThreadingHTTPServer(("127.0.0.1", testing_port), _BenchHandler)
+    server = None
+    if testing_port != 0:
+        server = ThreadingHTTPServer(("127.0.0.1", testing_port), _BenchHandler)
+    else:
+        for _ in range(32):
+            candidate = ThreadingHTTPServer(("127.0.0.1", 0), _BenchHandler)
+            bound = int(candidate.server_address[1])
+            if bound not in protected and bound != OFFLINE_MOCK_PORT:
+                server = candidate
+                break
+            candidate.server_close()
+    if server is None:
+        raise RuntimeError("Failed to bind isolated benchmark controller outside protected ports")
     server.daemon_threads = True
     bound_port = int(server.server_address[1])
     config.set("server", "port", str(bound_port))
@@ -382,19 +396,24 @@ def _isolated_bench_controller(work_dir: Path, desk: Any) -> Iterator[tuple[str,
         server.server_close()
 
 
+def _storage_case_zid(backend_idx: int, size_idx: int) -> str:
+    return f"{int(ZID) + (backend_idx * 100) + size_idx:014d}"
+
+
 def storage_cases(desk: Any, directory: Path, sizes: list[int], samples: int) -> list[dict[str, Any]]:
     directory.mkdir(parents=True, exist_ok=True)
     cases: list[dict[str, Any]] = []
     with _isolated_bench_controller(directory, desk) as (url, server):
-        for backend in ("sqlite", "tsv"):
+        for backend_idx, backend in enumerate(("sqlite", "tsv")):
             server.config.set("storage", "backend", backend)
             server.resolved_paths["storage_backend"] = backend
             adapter = desk.get_storage_adapter(server.config, server.resolved_paths)
             server.arbiter.storage_adapter = adapter
-            for count in sizes:
+            for size_idx, count in enumerate(sizes):
+                case_zid = _storage_case_zid(backend_idx, size_idx)
                 _, rows = payload(count)
                 adapter.save_session(
-                    session_zid=ZID,
+                    session_zid=case_zid,
                     slug="performance",
                     source_language="de",
                     target_language="en",
@@ -402,12 +421,12 @@ def storage_cases(desk: Any, directory: Path, sizes: list[int], samples: int) ->
                     text_mode="single",
                     headers=HEADERS,
                     data_rows=rows,
-                    working_tsv_path=Path(server.resolved_paths["results_dir"]) / (ZID + "-performance.de.tsv"),
+                    working_tsv_path=Path(server.resolved_paths["results_dir"]) / (case_zid + "-performance.de.tsv"),
                 )
 
-                def read(client=None):
+                def read(client=None, *, zid=case_zid):
                     start = time.perf_counter()
-                    body: dict[str, Any] = dict(session_zid=ZID, accept_updates=False)
+                    body: dict[str, Any] = dict(session_zid=zid, accept_updates=False)
                     if client:
                         body["client_id"] = client
                     status, response = _post_json(url, "/internal/selection", body)

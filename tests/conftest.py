@@ -10,7 +10,7 @@ import pytest
 
 import kardenwort_controller
 import kardenwort_desk
-from kardenwort_isolation import derive_protected_ports
+from kardenwort_isolation import OFFLINE_MOCK_PORT, derive_protected_ports
 from tests.live_asset_firewall import (
     disable_live_asset_firewall,
     get_active_firewall_policy,
@@ -22,7 +22,6 @@ from tests.live_asset_firewall import (
 TESTS_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_ROOT.parent
 CANONICAL_TIER_MARKERS = frozenset({"static", "unit", "integration", "e2e", "ahk"})
-OFFLINE_MOCK_PORT = 59999
 
 
 def _is_explicit_live_e6_run(config) -> bool:

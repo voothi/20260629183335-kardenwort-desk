@@ -25,7 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from kardenwort_isolation import TestingIsolationConfig, derive_protected_ports  # noqa: E402
+from kardenwort_isolation import OFFLINE_MOCK_PORT, TestingIsolationConfig, derive_protected_ports  # noqa: E402
 from tests.fixtures.sidecar_twins import digital_twin_suite  # noqa: E402
 from tests.live_asset_firewall import (  # noqa: E402
     disable_live_asset_firewall,
@@ -87,13 +87,15 @@ def _bind_isolated_enqueue_server(
     if configured_port != 0:
         if configured_port in protected_ports:
             raise ValueError(f"Isolated controller port {configured_port} collides with live protected port")
+        if configured_port == OFFLINE_MOCK_PORT:
+            raise ValueError(f"Isolated controller port {configured_port} collides with OFFLINE_MOCK_PORT")
         server = _IsolatedEnqueueServer(("127.0.0.1", configured_port), _IsolatedEnqueueHandler)
         server.api_token = api_token
         return server
     for _ in range(32):
         server = _IsolatedEnqueueServer(("127.0.0.1", 0), _IsolatedEnqueueHandler)
         bound = int(server.server_address[1])
-        if bound not in protected_ports and bound != 59999:
+        if bound not in protected_ports and bound != OFFLINE_MOCK_PORT:
             server.api_token = api_token
             return server
         server.server_close()
@@ -325,7 +327,11 @@ def _run_isolated_goldens(
             _isolated_controller_enqueue_server(
                 testing_cfg.controller_port, protected_ports, ISOLATED_GOLDEN_TOKEN
             ) as ctrl_port,
-            digital_twin_suite(translation_kwargs={"semicolon_split": True}) as twins,
+            digital_twin_suite(
+                translation_kwargs={"semicolon_split": True},
+                testing_cfg=testing_cfg,
+                protected_ports=protected_ports,
+            ) as twins,
         ):
             twin_ports = {
                 "controller": ctrl_port,

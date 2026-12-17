@@ -12,6 +12,7 @@ from time import monotonic
 import traceback
 
 from kardenwort_events import EventDispatcher
+from kardenwort_isolation import OFFLINE_MOCK_PORT
 
 CLEANUP_SECONDS = 3.0
 
@@ -269,14 +270,26 @@ def allocation_collision(error, port):
     return error.errno == errno.EADDRINUSE or occupied_windows_port(error, port)
 
 
-def create_browser_test_server(handler, server_class=_BrowserTestHTTPServer, **server_options):
+def create_browser_test_server(
+    handler,
+    server_class=_BrowserTestHTTPServer,
+    *,
+    port=0,
+    excluded_ports=(),
+    **server_options,
+):
+    blocked = frozenset(excluded_ports) | frozenset({OFFLINE_MOCK_PORT})
+    if port != 0:
+        if port in blocked:
+            raise ValueError(f'Requested test listener port {port} is reserved or protected')
+        return server_class(('127.0.0.1', port), handler, **server_options)
     for attempt in range(128):
-        port = random.randrange(49152, 65536)
-        if port == 59999:  # Reserved for the harness's intentionally offline service.
+        candidate = random.randrange(49152, 65536)
+        if candidate in blocked:
             continue
         try:
-            return server_class(('127.0.0.1', port), handler, **server_options)
+            return server_class(('127.0.0.1', candidate), handler, **server_options)
         except OSError as error:
-            if attempt == 127 or not allocation_collision(error, port):
-                error.add_note(f'Owned test listener bind: 127.0.0.1:{port}; attempt {attempt + 1}')
+            if attempt == 127 or not allocation_collision(error, candidate):
+                error.add_note(f'Owned test listener bind: 127.0.0.1:{candidate}; attempt {attempt + 1}')
                 raise

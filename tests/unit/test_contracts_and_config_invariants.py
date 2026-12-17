@@ -1547,8 +1547,8 @@ def test_run_goldens_cli_mutual_exclusion_and_output_verification(tmp_path: Path
         )
 
 
-def test_quality_gate_non_silent_skip_failures_and_allow_skip_opt_in():
-    """Step 7.8 Task 1.5: Unconfigured holdout, all-skipped E5, and missing openspec fail unless --allow-skip."""
+def test_quality_gate_non_silent_skip_failures_and_allow_skip_opt_in(tmp_path: Path):
+    """Step 7.8 Task 1.5: Unconfigured holdout, all-skipped E5, missing openspec, and missing clone DB fail."""
     from scripts import run_quality_gate as rqg
 
     assert rqg.parse_args(["--tier", "holdout"]).allow_skip is False
@@ -1556,6 +1556,10 @@ def test_quality_gate_non_silent_skip_failures_and_allow_skip_opt_in():
 
     assert rqg._run_holdout(compact=True, allow_skip=False, env={}) == 1
     assert rqg._run_holdout(compact=True, allow_skip=True, env={}) == 0
+
+    missing_db = tmp_path / "missing_live.db"
+    assert rqg._run_clone(compact=True, allow_skip=False, live_db_path=missing_db) == 1
+    assert rqg._run_clone(compact=True, allow_skip=True, live_db_path=missing_db) == 0
 
     all_skipped = rqg.StepOutcome("E5", True, 0.5, "10 skipped in 0.50s", details="10 skipped in 0.50s")
     e5_fail = rqg._evaluate_e5_outcome(all_skipped, allow_skip=False)
@@ -1570,3 +1574,65 @@ def test_quality_gate_non_silent_skip_failures_and_allow_skip_opt_in():
     assert os_fail.ok is False and os_fail.skipped is False
     os_opt = rqg._step_openspec_validate(allow_skip=True, openspec_dir_exists=True, openspec_cmd=None)
     assert os_opt.ok is True and os_opt.skipped is True
+
+
+def test_digital_twin_suite_honors_explicit_testing_ports_and_excludes_protected():
+    """Explicit [testing] twin ports bind deterministically and reject protected or OFFLINE_MOCK_PORT collisions."""
+    import socket
+    from http.server import BaseHTTPRequestHandler
+    from kardenwort_isolation import OFFLINE_MOCK_PORT, TestingIsolationConfig
+    from profiling import run_goldens
+    from tests.browser_test_server import create_browser_test_server
+    from tests.fixtures.sidecar_twins import digital_twin_suite
+    from tests.live_asset_firewall import get_active_firewall_policy
+
+    policy = get_active_firewall_policy()
+    blocked = (policy.protected_ports if policy is not None else frozenset()) | frozenset({OFFLINE_MOCK_PORT})
+
+    picked: list[int] = []
+    sockets: list[socket.socket] = []
+    try:
+        while len(picked) < 4:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+            if port in blocked or port in picked or port < 1024:
+                sock.close()
+                continue
+            picked.append(port)
+            sockets.append(sock)
+    finally:
+        for sock in sockets:
+            sock.close()
+
+    testing_cfg = TestingIsolationConfig(
+        spacy_twin_port=picked[0],
+        translation_twin_port=picked[1],
+        intellifiller_twin_port=picked[2],
+        anki_connect_twin_port=picked[3],
+    )
+    with digital_twin_suite(testing_cfg=testing_cfg, protected_ports=blocked - {OFFLINE_MOCK_PORT}) as twins:
+        assert twins.spacy.port == picked[0]
+        assert twins.translation.port == picked[1]
+        assert twins.intellifiller.port == picked[2]
+        assert twins.ankiconnect.port == picked[3]
+
+    with pytest.raises(ValueError, match="reserved or protected"):
+        create_browser_test_server(BaseHTTPRequestHandler, port=OFFLINE_MOCK_PORT)
+    with pytest.raises(ValueError, match="reserved or protected"):
+        create_browser_test_server(BaseHTTPRequestHandler, port=picked[0], excluded_ports={picked[0]})
+    with pytest.raises(ValueError, match="OFFLINE_MOCK_PORT"):
+        run_goldens._bind_isolated_enqueue_server(OFFLINE_MOCK_PORT, frozenset(), "tok")
+
+
+def test_benchmark_storage_case_zids_are_distinct_and_valid():
+    """E7 benchmark storage cases derive distinct 14-digit ZIDs per backend and size."""
+    from scripts import benchmark_release_interactions as bench
+
+    zids = [
+        bench._storage_case_zid(backend_idx, size_idx)
+        for backend_idx in (0, 1)
+        for size_idx in (0, 1, 2)
+    ]
+    assert len(set(zids)) == 6
+    assert all(len(z) == 14 and z.isascii() and z.isdigit() for z in zids)

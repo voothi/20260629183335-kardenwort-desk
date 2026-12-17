@@ -620,21 +620,37 @@ def _run_entropy(compact: bool) -> int:
     return 0 if all_ok else 1
 
 
-def _run_clone(compact: bool) -> int:
+def _run_clone(
+    compact: bool,
+    allow_skip: bool = False,
+    *,
+    live_db_path: Path | None = None,
+) -> int:
     t0 = time.perf_counter()
-    live_db_path = resolve_live_db_path(REPO_ROOT)
-    if not live_db_path.is_file():
+    db_path = resolve_live_db_path(REPO_ROOT) if live_db_path is None else live_db_path
+    if not db_path.is_file():
+        if allow_skip:
+            _print_outcome(
+                StepOutcome(
+                    "clone",
+                    True,
+                    time.perf_counter() - t0,
+                    f"live SQLite DB not found at {db_path}; skipping Track B clone smoke (--allow-skip)",
+                    skipped=True,
+                ),
+                compact,
+            )
+            return 0
         _print_outcome(
             StepOutcome(
                 "clone",
-                True,
+                False,
                 time.perf_counter() - t0,
-                f"live SQLite DB not found at {live_db_path}; skipping Track B clone smoke",
-                skipped=True,
+                f"live SQLite DB not found at {db_path} (initialize live DB or pass --allow-skip)",
             ),
             compact,
         )
-        return 0
+        return 1
     return _run_pytest_tier(
         "clone",
         ["-c", "pytest-canonical.ini", "-m", "clone", "-q", "--tb=short"],
@@ -662,7 +678,7 @@ def _dispatch_tier(tier: str, compact: bool, allow_skip: bool = False) -> int:
         "E0": lambda c: _run_e0(c, allow_skip=allow_skip),
         "E5": lambda c: _run_e5(c, allow_skip=allow_skip),
         "E7": _run_e7,
-        "clone": _run_clone,
+        "clone": lambda c: _run_clone(c, allow_skip=allow_skip),
         "holdout": lambda c: _run_holdout(c, allow_skip=allow_skip),
         "entropy": _run_entropy,
         "canonical": lambda c: _run_e0(c, allow_skip=allow_skip) or _run_pytest_tier(
@@ -688,7 +704,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help=(
             "Allow skipped mandatory prerequisites "
-            "(missing KARDENWORT_HOLDOUT_ROOT, all-skipped E5, missing openspec)."
+            "(missing KARDENWORT_HOLDOUT_ROOT, all-skipped E5, missing openspec, missing live DB for clone)."
         ),
     )
     return parser.parse_args(argv)

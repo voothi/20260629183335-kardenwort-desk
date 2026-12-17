@@ -10,6 +10,7 @@ SEC_SERVER = "server"
 SEC_SERVICES = "services"
 SEC_INTELLIFILLER = "intellifiller"
 SEC_TESTING = "testing"
+OFFLINE_MOCK_PORT: int = 59999
 
 TESTING_PORT_KEYS: Tuple[str, ...] = (
     "controller_port",

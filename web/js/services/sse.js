@@ -1495,6 +1495,9 @@
         return readDomZid() || readQueryZid() || readBodyZid() || fallbackZid || '';
     }
 
+    var WATCHDOG_INITIAL_POLL_DELAY_MS = 300;
+    var WATCHDOG_ACTIVE_POLL_INTERVAL_MS = 1000;
+    var WATCHDOG_HEARTBEAT_POLL_INTERVAL_MS = 3000;
     var watchdogRunGeneration = 0;
     var activeStopPolling = null;
 
@@ -1502,6 +1505,8 @@
         watchdogRunGeneration += 1;
         activeStopPolling = null;
         window._kwWatchdogResolved = false;
+        window._kwIsHeartbeat = false;
+        window._kwWatchdog = undefined;
         if (window._kwSkeletonInitialPollTimer) {
             clearTimeout(window._kwSkeletonInitialPollTimer);
             window._kwSkeletonInitialPollTimer = null;
@@ -1617,16 +1622,20 @@
         var maxBudgetMs = baseBudgetMs;
         var totalActiveElapsedMs = 0;
         var lastVisibleTime = (!document.hidden) ? Date.now() : null;
-        var pollIntervalMs = 1000;
-        var isPolling = false;
+        var pollIntervalMs = WATCHDOG_ACTIVE_POLL_INTERVAL_MS;
+        var activePollGen = null;
         var isCleanupInFlight = false;
         var resolved = false;
         var runGeneration = watchdogRunGeneration;
         var pollGeneration = 0;
         var watchdogState = createWatchdogState(baseBudgetMs);
 
+        function isCurrentRun() {
+            return runGeneration === watchdogRunGeneration;
+        }
+
         function isRunInactive() {
-            return resolved || runGeneration !== watchdogRunGeneration;
+            return resolved || !isCurrentRun();
         }
 
         function isPollStale(reqPollGen) {
@@ -1649,6 +1658,8 @@
 
         function stopPolling() {
             pollGeneration += 1;
+            activePollGen = null;
+            if (!isCurrentRun()) return;
             if (window._kwSkeletonInitialPollTimer) {
                 clearTimeout(window._kwSkeletonInitialPollTimer);
                 window._kwSkeletonInitialPollTimer = null;
@@ -1661,6 +1672,7 @@
 
         function stopWatchdogTimers() {
             stopPolling();
+            if (!isCurrentRun()) return;
             if (window._kwWatchdogMaxTimer) {
                 clearTimeout(window._kwWatchdogMaxTimer);
                 window._kwWatchdogMaxTimer = null;
@@ -1672,6 +1684,7 @@
         }
 
         function completeWatchdog(isDone) {
+            if (isRunInactive()) return;
             resolved = true;
             window._kwWatchdogResolved = true;
             watchdogState.resolved = true;
@@ -1685,9 +1698,9 @@
         function enterHeartbeatFallback() {
             if (isRunInactive() || deps.countPendingSkeletons() === 0) return;
             window._kwIsHeartbeat = true;
-            pollIntervalMs = 3000;
+            pollIntervalMs = WATCHDOG_HEARTBEAT_POLL_INTERVAL_MS;
             stopPolling();
-            window._kwSkeletonPollTimer = setInterval(pollSessionStatus, 3000);
+            window._kwSkeletonPollTimer = setInterval(pollSessionStatus, WATCHDOG_HEARTBEAT_POLL_INTERVAL_MS);
         }
 
         function onBudgetExpired() {
@@ -1706,6 +1719,7 @@
                 totalActiveElapsedMs += (Date.now() - lastVisibleTime);
                 lastVisibleTime = null;
             }
+            if (!isCurrentRun()) return;
             if (window._kwWatchdogMaxTimer) {
                 clearTimeout(window._kwWatchdogMaxTimer);
                 window._kwWatchdogMaxTimer = null;
@@ -1739,6 +1753,7 @@
         }
 
         function applyProbePayload(resObj) {
+            if (!isCurrentRun()) return;
             var data = (resObj && resObj.data) ? resObj.data : resObj;
             if (hasWatchdogUpdatePayload(data) && window.receiveUpdate) window.receiveUpdate(data);
         }
@@ -1767,7 +1782,7 @@
             watchdogState.extensionsUsed += 1;
             window._kwWatchdogMaxBudgetMs = maxBudgetMs;
             window._kwIsHeartbeat = false;
-            pollIntervalMs = 1000;
+            pollIntervalMs = WATCHDOG_ACTIVE_POLL_INTERVAL_MS;
             resumeWatchdogTimer();
             startWatchdogPolling(true);
         }
@@ -1868,7 +1883,7 @@
             if (!isWatchdogDataBusy(data) || !window._kwIsHeartbeat) return;
             if (getActiveElapsedMs() >= hardCeilingMs || maxBudgetMs >= hardCeilingMs) return;
             window._kwIsHeartbeat = false;
-            pollIntervalMs = 1000;
+            pollIntervalMs = WATCHDOG_ACTIVE_POLL_INTERVAL_MS;
             startWatchdogPolling(true);
         }
 
@@ -1894,15 +1909,17 @@
         }
 
         function pollSessionStatus() {
-            if (shouldSkipPoll() || handlePollBudgetChecks() || isPolling) return;
-            isPolling = true;
+            if (shouldSkipPoll() || handlePollBudgetChecks() || activePollGen === pollGeneration) return;
             var reqPollGen = pollGeneration;
+            activePollGen = reqPollGen;
             var fetchOpts = { method: 'GET', headers: deps.backendHeaders({ Accept: 'application/json' }) };
             deps.readSessionStatus(curZid, fetchOpts)
                 .then(parseStatusPollResponse)
                 .then(function (data) { handlePollStatusData(data, reqPollGen); })
                 .catch(function (err) { handlePollError(err, reqPollGen); })
-                .finally(function () { isPolling = false; });
+                .finally(function () {
+                    if (activePollGen === reqPollGen) activePollGen = null;
+                });
         }
 
         function startWatchdogPolling(restart) {
@@ -1913,11 +1930,12 @@
                 window._kwSkeletonInitialPollTimer = setTimeout(function () {
                     window._kwSkeletonInitialPollTimer = null;
                     pollSessionStatus();
-                }, 300);
+                }, WATCHDOG_INITIAL_POLL_DELAY_MS);
             }
         }
 
         function onVisibilityChange() {
+            if (isRunInactive()) return;
             if (document.hidden) {
                 pauseWatchdogTimer();
                 stopPolling();
@@ -1999,6 +2017,7 @@
         if (w.addEventListener && !w.__sseLifecycleAttached) {
             w.__sseLifecycleAttached = true;
             w.addEventListener('pagehide', function (event) {
+                if (w.DeskWatchdog && w.DeskWatchdog.stop) w.DeskWatchdog.stop();
                 if (w.SSEBridge && w.SSEBridge._onPageHide) w.SSEBridge._onPageHide(event);
             });
             w.addEventListener('pageshow', function (event) {
