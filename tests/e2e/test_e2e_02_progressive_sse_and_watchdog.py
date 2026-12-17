@@ -21,43 +21,52 @@ def test_e2e_02_smoke_progressive_skeletons_stream_to_live_and_settle(
     e2e_world.config.set("triggers", "run_lemma_base_translation", "auto")
 
     zid = e2e_world.seed_two_sentence_session("20261215060201", empty_translations=True)
-    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    eq = e2e_world.server.arbiter.enrichment_queue
+    with eq._lock:
+        eq._active_progressive_sessions[zid] = True
+    try:
+        e2e_world.open_desk(e2e_page, zid, wait_sse=True)
 
-    skeletons = e2e_page.get_by_test_id("kw-skeleton-cell")
-    assert skeletons.count() >= 1
+        skeletons = e2e_page.get_by_test_id("kw-skeleton-cell")
+        assert skeletons.count() >= 1
 
-    # Persist real translations to SQLite first, then stream live SSE delta + terminal stage.
-    e2e_world.adapter.update_sentence_translation(zid, 1, "Дом большой.")
-    e2e_world.adapter.update_sentence_translation(zid, 2, "Дерево старое.")
-    e2e_world.adapter.update_word(zid, 1, 0, "word_destination", "дом")
-    e2e_world.adapter.update_word(zid, 2, 0, "word_destination", "дерево")
+        # Persist real translations to SQLite first, then stream live SSE delta + terminal stage.
+        e2e_world.adapter.update_sentence_translation(zid, 1, "Дом большой.")
+        e2e_world.adapter.update_sentence_translation(zid, 2, "Дерево старое.")
+        e2e_world.adapter.update_word(zid, 1, 0, "word_destination", "дом")
+        e2e_world.adapter.update_word(zid, 2, 0, "word_destination", "дерево")
+        with eq._lock:
+            eq._active_progressive_sessions.pop(zid, None)
 
-    EventDispatcher.get_instance().publish(
-        zid,
-        {
-            "stage": "finished",
-            "status": "success",
-            "translatedText": "Дом большой.\nДерево старое.",
-            "sentences": [
-                {"sentence_index": 1, "sentence_destination": "Дом большой."},
-                {"sentence_index": 2, "sentence_destination": "Дерево старое."},
-            ],
-            "rows": {
-                "0": {"lemma": "Haus", "trans": "дом", "sentence_idx": 1, "token_order": 0},
-                "1": {"lemma": "Baum", "trans": "дерево", "sentence_idx": 2, "token_order": 0},
+        EventDispatcher.get_instance().publish(
+            zid,
+            {
+                "stage": "finished",
+                "status": "success",
+                "translatedText": "Дом большой.\nДерево старое.",
+                "sentences": [
+                    {"sentence_index": 1, "sentence_destination": "Дом большой."},
+                    {"sentence_index": 2, "sentence_destination": "Дерево старое."},
+                ],
+                "rows": {
+                    "0": {"lemma": "Haus", "trans": "дом", "sentence_idx": 1, "token_order": 0},
+                    "1": {"lemma": "Baum", "trans": "дерево", "sentence_idx": 2, "token_order": 0},
+                },
             },
-        },
-    )
+        )
 
-    expect(e2e_page.get_by_test_id("kw-skeleton-cell")).to_have_count(0)
-    expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("Дом большой.")
-    expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("дом")
+        expect(e2e_page.get_by_test_id("kw-skeleton-cell")).to_have_count(0)
+        expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("Дом большой.")
+        expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("дом")
 
-    # Cold reload preserves settled live state with zero lingering skeletons.
-    e2e_world.reload_desk(e2e_page)
-    expect(e2e_page.get_by_test_id("kw-skeleton-cell")).to_have_count(0)
-    expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("Дом большой.")
-    expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("дом")
+        # Cold reload preserves settled live state with zero lingering skeletons.
+        e2e_world.reload_desk(e2e_page)
+        expect(e2e_page.get_by_test_id("kw-skeleton-cell")).to_have_count(0)
+        expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("Дом большой.")
+        expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("дом")
+    finally:
+        with eq._lock:
+            eq._active_progressive_sessions.pop(zid, None)
 
 
 def test_e2e_02_multitab_sse_sync_and_non_destructive_orphan_cleanup(
@@ -150,25 +159,80 @@ def test_e2e_02_ellipsis_translations_survive_orphan_cleanup_and_workspace_tabs_
         assert probe["threw"] is True, probe
         assert "Required canonical formatProviderSkeletonLabel helper is unavailable" in probe["message"]
 
-        with eq._lock:
-            eq._active_progressive_sessions.pop(zid, None)
-        e2e_page.evaluate(
-            """() => {
-                if (window._kwSkeletonPollTimer) {
-                    clearInterval(window._kwSkeletonPollTimer);
-                    window._kwSkeletonPollTimer = null;
-                }
-                const tc = document.getElementById('translation-container');
-                tc.textContent = 'Wait...';
-                tc.classList.add('skeleton-loader');
-                tc.setAttribute('data-pending', 'true');
-                tc.removeAttribute('data-skeleton-placeholder');
+        stop_probe = e2e_page.evaluate(
+            """async () => {
+                // Capture an in-flight status poll, stop polling before it resolves,
+                // and verify both timer handles clear and the late response is ignored.
+                const origFetch = window.fetch;
+                let releaseHeldPoll = null;
+                let heldPollCount = 0;
+                window.fetch = function (url, opts) {
+                    if (String(url || '').includes('/session/status')) {
+                        heldPollCount += 1;
+                        return new Promise((resolve) => {
+                            releaseHeldPoll = () => resolve({
+                                ok: true,
+                                status: 200,
+                                headers: { get: () => 'application/json' },
+                                json: async () => ({
+                                    status: 'success',
+                                    data: {
+                                        is_finished: true,
+                                        stage: 'finished',
+                                        translatedText: 'STALE_POLL_OVERWRITE',
+                                    },
+                                }),
+                                text: async () => JSON.stringify({
+                                    status: 'success',
+                                    data: {
+                                        is_finished: true,
+                                        stage: 'finished',
+                                        translatedText: 'STALE_POLL_OVERWRITE',
+                                    },
+                                }),
+                            });
+                        });
+                    }
+                    return origFetch.apply(this, arguments);
+                };
+                try {
+                    window._kwPollSessionStatus();
+                    window.DeskWatchdog.stopPolling();
+                    const pollTimerAfterStop = window._kwSkeletonPollTimer;
+                    const initTimerAfterStop = window._kwSkeletonInitialPollTimer;
 
-                const firstCell = document.querySelector('[data-testid="kw-cell-translation"]');
-                const holder = firstCell.querySelector('.scrollable-cell') || firstCell;
-                holder.innerHTML = '<span class="skeleton-loader" data-pending="true">usw...</span>';
+                    const tc = document.getElementById('translation-container');
+                    tc.textContent = 'Wait...';
+                    tc.classList.add('skeleton-loader');
+                    tc.setAttribute('data-pending', 'true');
+                    tc.removeAttribute('data-skeleton-placeholder');
+
+                    const firstCell = document.querySelector('[data-testid="kw-cell-translation"]');
+                    const holder = firstCell.querySelector('.scrollable-cell') || firstCell;
+                    holder.innerHTML = '<span class="skeleton-loader" data-pending="true">usw...</span>';
+
+                    if (releaseHeldPoll) releaseHeldPoll();
+                    await new Promise((r) => setTimeout(r, 0));
+                    await Promise.resolve();
+                    return {
+                        heldPollCount,
+                        pollTimerAfterStop,
+                        initTimerAfterStop,
+                        tcTextAfterStalePoll: tc.textContent,
+                        resolvedAfterStalePoll: Boolean(window._kwWatchdogResolved),
+                    };
+                } finally {
+                    window.fetch = origFetch;
+                }
             }"""
         )
+        assert stop_probe["pollTimerAfterStop"] is None, stop_probe
+        assert stop_probe["initTimerAfterStop"] is None, stop_probe
+        assert stop_probe["tcTextAfterStalePoll"] == "Wait...", stop_probe
+        assert stop_probe["resolvedAfterStalePoll"] is False, stop_probe
+
+        with eq._lock:
+            eq._active_progressive_sessions.pop(zid, None)
 
         e2e_page.evaluate("() => window.cleanupOrphanSkeletons()")
 

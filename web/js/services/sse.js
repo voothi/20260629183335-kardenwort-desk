@@ -1495,8 +1495,17 @@
         return readDomZid() || readQueryZid() || readBodyZid() || fallbackZid || '';
     }
 
+    var watchdogRunGeneration = 0;
+    var activeStopPolling = null;
+
     function clearWatchdogHandles() {
+        watchdogRunGeneration += 1;
+        activeStopPolling = null;
         window._kwWatchdogResolved = false;
+        if (window._kwSkeletonInitialPollTimer) {
+            clearTimeout(window._kwSkeletonInitialPollTimer);
+            window._kwSkeletonInitialPollTimer = null;
+        }
         if (window._kwSkeletonPollTimer) {
             clearInterval(window._kwSkeletonPollTimer);
             window._kwSkeletonPollTimer = null;
@@ -1612,7 +1621,22 @@
         var isPolling = false;
         var isCleanupInFlight = false;
         var resolved = false;
+        var runGeneration = watchdogRunGeneration;
+        var pollGeneration = 0;
         var watchdogState = createWatchdogState(baseBudgetMs);
+
+        function isRunInactive() {
+            return resolved || runGeneration !== watchdogRunGeneration;
+        }
+
+        function isPollStale(reqPollGen) {
+            return isRunInactive() || (reqPollGen !== undefined && reqPollGen !== pollGeneration);
+        }
+
+        function parseStatusPollResponse(res) {
+            if (res.ok) return res.data;
+            throw new Error('status endpoint error');
+        }
 
         function getActiveElapsedMs() {
             if (typeof window._kwGetActiveElapsedMs === 'function' && window._kwGetActiveElapsedMs !== getActiveElapsedMs) {
@@ -1624,9 +1648,15 @@
         }
 
         function stopPolling() {
-            if (!window._kwSkeletonPollTimer) return;
-            clearInterval(window._kwSkeletonPollTimer);
-            window._kwSkeletonPollTimer = null;
+            pollGeneration += 1;
+            if (window._kwSkeletonInitialPollTimer) {
+                clearTimeout(window._kwSkeletonInitialPollTimer);
+                window._kwSkeletonInitialPollTimer = null;
+            }
+            if (window._kwSkeletonPollTimer) {
+                clearInterval(window._kwSkeletonPollTimer);
+                window._kwSkeletonPollTimer = null;
+            }
         }
 
         function stopWatchdogTimers() {
@@ -1653,7 +1683,7 @@
         }
 
         function enterHeartbeatFallback() {
-            if (resolved || deps.countPendingSkeletons() === 0) return;
+            if (isRunInactive() || deps.countPendingSkeletons() === 0) return;
             window._kwIsHeartbeat = true;
             pollIntervalMs = 3000;
             stopPolling();
@@ -1661,7 +1691,7 @@
         }
 
         function onBudgetExpired() {
-            if (resolved) return;
+            if (isRunInactive()) return;
             if (deps.countPendingSkeletons() > 0) {
                 enterHeartbeatFallback();
                 cleanupOrphanSkeletons();
@@ -1683,7 +1713,7 @@
         }
 
         function resumeWatchdogTimer() {
-            if (resolved || document.hidden) return;
+            if (isRunInactive() || document.hidden) return;
             if (!lastVisibleTime) lastVisibleTime = Date.now();
             if (window._kwWatchdogMaxTimer) {
                 clearTimeout(window._kwWatchdogMaxTimer);
@@ -1722,7 +1752,7 @@
         }
 
         function executeCleanSkeletonStrip() {
-            if (resolved || isOfflineNavigator()) return;
+            if (isRunInactive() || isOfflineNavigator()) return;
             resolved = true;
             window._kwWatchdogResolved = true;
             watchdogState.resolved = true;
@@ -1755,7 +1785,7 @@
         }
 
         function handleCleanupStatusData(resObj) {
-            if (resolved) return;
+            if (isRunInactive()) return;
             var sData = unwrapStatusData(resObj);
             if (canExtendBusyBudget(sData)) {
                 extendBusyBudget();
@@ -1786,7 +1816,7 @@
         }
 
         function cleanupOrphanSkeletons() {
-            if (resolved || isCleanupInFlight) return;
+            if (isRunInactive() || isCleanupInFlight) return;
             if (isOfflineNavigator()) {
                 enterHeartbeatFallback();
                 return;
@@ -1804,7 +1834,7 @@
 
         function shouldSkipPoll() {
             if (document.hidden || deps.isSavePending() || deps.isStreamRecoverySyncing()) return true;
-            if (resolved) {
+            if (isRunInactive()) {
                 stopPolling();
                 return true;
             }
@@ -1842,7 +1872,8 @@
             startWatchdogPolling(true);
         }
 
-        function handlePollStatusData(resObj) {
+        function handlePollStatusData(resObj, reqPollGen) {
+            if (isPollStale(reqPollGen)) return;
             var data = unwrapStatusData(resObj);
             applyWatchdogStatusProviders(data);
             restoreActivePollingIfBusy(data);
@@ -1852,7 +1883,8 @@
             if (isDone || deps.countPendingSkeletons() === 0) completeWatchdog(isDone);
         }
 
-        function handlePollError(err) {
+        function handlePollError(err, reqPollGen) {
+            if (isPollStale(reqPollGen)) return;
             if (err && err.name === 'StaleStatusRead') return;
             if (isOfflineNavigator()) {
                 enterHeartbeatFallback();
@@ -1864,23 +1896,24 @@
         function pollSessionStatus() {
             if (shouldSkipPoll() || handlePollBudgetChecks() || isPolling) return;
             isPolling = true;
+            var reqPollGen = pollGeneration;
             var fetchOpts = { method: 'GET', headers: deps.backendHeaders({ Accept: 'application/json' }) };
             deps.readSessionStatus(curZid, fetchOpts)
-                .then(function (res) {
-                    if (res.ok) return res.data;
-                    throw new Error('status endpoint error');
-                })
-                .then(handlePollStatusData)
-                .catch(handlePollError)
+                .then(parseStatusPollResponse)
+                .then(function (data) { handlePollStatusData(data, reqPollGen); })
+                .catch(function (err) { handlePollError(err, reqPollGen); })
                 .finally(function () { isPolling = false; });
         }
 
         function startWatchdogPolling(restart) {
-            if (resolved || typeof fetch === 'undefined' || deps.countPendingSkeletons() === 0) return;
+            if (isRunInactive() || typeof fetch === 'undefined' || deps.countPendingSkeletons() === 0) return;
             if (restart) stopPolling();
             if (!window._kwSkeletonPollTimer) {
                 window._kwSkeletonPollTimer = setInterval(pollSessionStatus, pollIntervalMs);
-                setTimeout(pollSessionStatus, 300);
+                window._kwSkeletonInitialPollTimer = setTimeout(function () {
+                    window._kwSkeletonInitialPollTimer = null;
+                    pollSessionStatus();
+                }, 300);
             }
         }
 
@@ -1891,14 +1924,14 @@
                 return;
             }
             resumeWatchdogTimer();
-            if (deps.countPendingSkeletons() <= 0 || resolved) return;
+            if (deps.countPendingSkeletons() <= 0 || isRunInactive()) return;
             startWatchdogPolling();
             if (typeof window._kwPollSessionStatus === 'function') window._kwPollSessionStatus();
             else pollSessionStatus();
         }
 
         function connectSse(forceReconnect) {
-            if (resolved || !window.SSEBridge) return;
+            if (isRunInactive() || !window.SSEBridge) return;
             if (forceReconnect && window.SSEBridge.getActiveZid() === curZid && typeof window.SSEBridge.reconnect === 'function') {
                 window.SSEBridge.reconnect(true);
             } else {
@@ -1912,12 +1945,13 @@
         }
 
         function onWatchdogStreamEvent(parsed) {
-            if (resolved || !parsed || !isRelevantWatchdogEvent(parsed)) return;
+            if (isRunInactive() || !parsed || !isRelevantWatchdogEvent(parsed)) return;
             var isDone = isWatchdogDataFinished(parsed);
             if (isDone || deps.countPendingSkeletons() === 0) completeWatchdog(isDone);
         }
 
         function bindWatchdogGlobals() {
+            activeStopPolling = stopPolling;
             window._kwWatchdog = watchdogState;
             window._kwWatchdogMaxBudgetMs = maxBudgetMs;
             window._kwGetActiveElapsedMs = getActiveElapsedMs;
@@ -1950,7 +1984,11 @@
     }
 
     var DeskWatchdog = {
-        init: initWatchdog
+        init: initWatchdog,
+        stop: clearWatchdogHandles,
+        stopPolling: function () {
+            if (activeStopPolling) activeStopPolling();
+        }
     };
 
     var w = (typeof window !== 'undefined' ? window : null);
