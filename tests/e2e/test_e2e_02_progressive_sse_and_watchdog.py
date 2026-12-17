@@ -307,3 +307,108 @@ def test_e2e_02_opaque_origin_about_blank_initializes_without_eventsource_crash(
         expect(about_page.get_by_test_id("kw-cell-translation").first).to_have_text("дом")
     finally:
         about_page.close()
+
+
+def test_e2e_02_opaque_origin_about_blank_suppresses_watchdog_polling_and_sync_failed_banner(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.7 Task 2.1: about:blank with pending skeletons skips /session/status polling and Sync failed banner."""
+    e2e_world.config.set("rendering", "display_mode", "progressive")
+    e2e_world.config.set("pipeline", "progressive_text_translation", "true")
+    e2e_world.config.set("triggers", "run_text_translation", "auto")
+    e2e_world.config.set("triggers", "run_lemma_base_translation", "auto")
+
+    zid = e2e_world.seed_two_sentence_session("20261216060207", empty_translations=True)
+    html = desk.run_render_flow(
+        text="Das Haus ist gross.\nDer Baum ist alt.",
+        language="de",
+        zid=zid,
+        text_mode="multi",
+        config=e2e_world.config,
+        resolved_paths=e2e_world.paths,
+        tsv_path=str(zid),
+        read_only=True,
+        spawn_children=False,
+    )
+
+    about_page = e2e_page.context.new_page()
+    page_errors: list[str] = []
+    about_page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+    about_page.add_init_script(
+        """() => {
+            window.__kwRecordedFetches = [];
+            const origFetch = window.fetch;
+            if (typeof origFetch === 'function') {
+                window.fetch = function(resource, init) {
+                    const url = typeof resource === 'string'
+                        ? resource
+                        : (resource && resource.url) ? String(resource.url) : String(resource);
+                    window.__kwRecordedFetches.push(url);
+                    return origFetch.apply(this, arguments);
+                };
+            }
+        }"""
+    )
+    try:
+        about_page.set_content(html, wait_until="domcontentloaded")
+        about_page.wait_for_function("() => window.__stateReady !== undefined")
+
+        probe = about_page.evaluate(
+            """async (sessionZid) => {
+                const pendingBefore = window.countPendingSkeletons();
+                document.body.setAttribute('data-web-mode', 'true');
+                const guardChecks = {
+                    empty: window.SSEBridge.isHttpOriginOrConfiguredBase(''),
+                    nullOrigin: window.SSEBridge.isHttpOriginOrConfiguredBase('null'),
+                    fileScheme: window.SSEBridge.isHttpOriginOrConfiguredBase('file://'),
+                    qrcScheme: window.SSEBridge.isHttpOriginOrConfiguredBase('qrc://app'),
+                    httpBase: window.SSEBridge.isHttpOriginOrConfiguredBase('http://127.0.0.1:18335'),
+                };
+                window.initWatchdog();
+                window.ensureWatchdogActive('opaque-test');
+                const sseResult = window.SSEBridge.connect(sessionZid, 'null', '');
+                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                const indicator = document.querySelector('[data-testid="kw-sse-status"]');
+                return {
+                    pendingBefore,
+                    guardChecks,
+                    sseResult,
+                    activeSse: window.SSEBridge.getActiveSource(),
+                    pollTimer: Boolean(window._kwSkeletonPollTimer),
+                    watchdogActive: window._kwWatchdog !== undefined,
+                    fetches: window.__kwRecordedFetches || [],
+                    indicatorSync: indicator ? indicator.getAttribute('data-sync') : null,
+                    indicatorText: indicator ? (indicator.textContent || '') : '',
+                    bodyHasSyncFailed: (document.body.innerText || '').includes('Sync failed - retry'),
+                };
+            }""",
+            zid,
+        )
+        assert page_errors == [], f"Unexpected opaque-origin page errors: {page_errors}"
+        assert probe["pendingBefore"] >= 1, probe
+        assert probe["guardChecks"] == {
+            "empty": False,
+            "nullOrigin": False,
+            "fileScheme": False,
+            "qrcScheme": False,
+            "httpBase": True,
+        }, probe
+        assert probe["sseResult"] is None, probe
+        assert probe["activeSse"] is None, probe
+        assert probe["pollTimer"] is False, probe
+        assert probe["watchdogActive"] is False, probe
+        status_polls = [u for u in probe["fetches"] if "/session/status" in u]
+        assert status_polls == [], f"Unexpected /session/status polls on about:blank: {status_polls}"
+        assert probe["indicatorSync"] != "failed", probe
+        assert "Sync failed - retry" not in probe["indicatorText"], probe
+        assert probe["bodyHasSyncFailed"] is False, probe
+    finally:
+        about_page.close()
+
+    # Live HTTP origin continues to allow watchdog/SSE activation
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    http_guard = e2e_page.evaluate(
+        "() => window.SSEBridge.isHttpOriginOrConfiguredBase(window.location.origin)"
+    )
+    assert http_guard is True

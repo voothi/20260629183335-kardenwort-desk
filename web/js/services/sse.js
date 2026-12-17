@@ -970,15 +970,49 @@
         try { es.close(); } catch (e) { console.warn('[SSE] Error closing active EventSource:', e); }
     }
 
+    function isHttpLocation() {
+        var proto = (typeof window !== 'undefined' && window.location && window.location.protocol) || '';
+        return proto === 'http:' || proto === 'https:';
+    }
+
+    function readBootstrapRoot() {
+        if (typeof window === 'undefined') return null;
+        if (window.__BOOTSTRAP__) return window.__BOOTSTRAP__;
+        return window.AppState ? window.AppState.bootstrap || null : null;
+    }
+
+    function readBootstrapSession() {
+        var root = readBootstrapRoot();
+        if (!root) return null;
+        return root.session_data || root;
+    }
+
+    function normalizeExplicitHttpBase(url) {
+        var base = String(url || '').trim().replace(/\/+$/, '');
+        return /^https?:\/\//i.test(base) ? base : '';
+    }
+
+    function resolveConfiguredServerUrl(serverUrl, bootstrapSession) {
+        var explicit = normalizeExplicitHttpBase(serverUrl);
+        if (explicit) return explicit;
+        var sessionBase = normalizeExplicitHttpBase(bootstrapSession && bootstrapSession.server_url);
+        if (sessionBase) return sessionBase;
+        var root = readBootstrapRoot();
+        return normalizeExplicitHttpBase(root && root.server_url);
+    }
+
     function normalizeServerBase(serverUrl, bootstrapSession) {
-        var base = (serverUrl || '').replace(/\/+$/, '');
-        if (base === 'null' || base.indexOf('about:') === 0) base = '';
-        if (!base && (!bootstrapSession || bootstrapSession.server_enabled !== false)) {
-            if (window.location && (window.location.protocol === 'http:' || window.location.protocol === 'https:')) {
-                base = (window.location.origin || '').replace(/\/+$/, '');
-            }
+        var base = resolveConfiguredServerUrl(serverUrl, bootstrapSession);
+        if (!base && (!bootstrapSession || bootstrapSession.server_enabled !== false) && isHttpLocation()) {
+            base = (window.location.origin || '').replace(/\/+$/, '');
         }
         return base;
+    }
+
+    function isHttpOriginOrConfiguredBase(serverUrl, bootstrapSession) {
+        var session = bootstrapSession !== undefined ? bootstrapSession : readBootstrapSession();
+        if (normalizeServerBase(serverUrl, session)) return true;
+        return isHttpLocation();
     }
 
     function currentDocumentZid(fallback) {
@@ -1107,8 +1141,7 @@
 
         var normalizedBase = normalizeServerBase(serverUrl, bootstrapSession);
         // Guard against non-HTTP(S) origins (file:, about:, data:, qrc:, etc.) with no resolved server base
-        var proto = (window.location && window.location.protocol) || '';
-        if (!normalizedBase && proto !== 'http:' && proto !== 'https:') return null;
+        if (!isHttpOriginOrConfiguredBase(serverUrl, bootstrapSession)) return null;
 
         var effectiveToken = resolveEffectiveToken(token);
 
@@ -1434,13 +1467,13 @@
                 ? activeEventSource.getStreamId()
                 : null;
         },
+        isHttpOriginOrConfiguredBase: isHttpOriginOrConfiguredBase,
         _onPageHide: handlePageHide,
         _onPageShow: handlePageShow
     };
 
-    function isWatchdogWebMode() {
-        if (window.location.protocol !== 'file:') return true;
-        return Boolean(document.body && document.body.getAttribute('data-web-mode') === 'true');
+    function isWatchdogWebMode(serverUrl) {
+        return isHttpOriginOrConfiguredBase(serverUrl);
     }
 
     function readDomZid() {
@@ -1911,7 +1944,7 @@
         if (!deps || deps.isServerDisabled()) return;
         clearWatchdogHandles();
         var curZid = resolveWatchdogZid(deps.fallbackZid);
-        if (isWatchdogWebMode() && curZid && deps.countPendingSkeletons() > 0) {
+        if (isWatchdogWebMode(deps.serverUrl) && curZid && deps.countPendingSkeletons() > 0) {
             startWatchdogRuntime(curZid, deps);
         }
     }

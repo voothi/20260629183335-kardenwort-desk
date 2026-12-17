@@ -4087,7 +4087,11 @@
         }
         /** @param {string} reason */
         function ensureWatchdogActive(reason) {
-            var isWebMode = (window.location.protocol !== 'file:') || (document.body && document.body.getAttribute('data-web-mode') === 'true');
+            var isWebMode = Boolean(
+                window.SSEBridge &&
+                typeof window.SSEBridge.isHttpOriginOrConfiguredBase === 'function' &&
+                window.SSEBridge.isHttpOriginOrConfiguredBase(SERVER_URL)
+            );
             var sessZidEl = document.getElementById('session-zid');
             var curZid = sessZidEl ? (sessZidEl.textContent || sessZidEl.innerText || "").trim() : "";
             if (!curZid && typeof URLSearchParams === 'function') {
