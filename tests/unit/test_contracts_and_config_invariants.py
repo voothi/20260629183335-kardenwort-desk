@@ -1362,6 +1362,72 @@ def test_resolve_testing_port_validation_and_collision_fail_fast():
         isolation_cfg.resolve_testing_port(collision_cp, "spacy_twin_port")
 
 
+def test_isolation_urlsplit_fail_fast_and_pairwise_collisions():
+    """Step 7.8 Task 1.1: urlsplit userinfo/IPv6 parsing, :100000/:abc/-0 fail-fast, pairwise [testing] collisions."""
+    userinfo_cp = configparser.ConfigParser(interpolation=None)
+    userinfo_cp.read_dict(
+        {
+            "services": {
+                "spacy_server_url": "http://[::1]:8081/process",
+                "translation_server_url": "http://user:pass@127.0.0.1:8083/enrich",
+                "intellifiller_server_url": "http://user:pass@127.0.0.1/no-port",
+                "anki_connect_url": "http://[::1]/no-port",
+            },
+            "intellifiller": {"base_url": "http://user:pass@[::1]:8084/v1"},
+        }
+    )
+    assert isolation_cfg.derive_protected_ports(userinfo_cp) == frozenset({8081, 8083, 8084})
+
+    for bad_url in (
+        "http://127.0.0.1:100000/process",
+        "http://127.0.0.1:abc/process",
+        "http://127.0.0.1:0/process",
+        "http://127.0.0.1:-0/process",
+        "http://127.0.0.1:/process",
+        "http://127.0.0.1:80:90/process",
+        "http://[::1/process",
+        "http://[::1]extra/process",
+    ):
+        bad_url_cp = configparser.ConfigParser(interpolation=None)
+        bad_url_cp.read_dict({"services": {"spacy_server_url": bad_url}})
+        with pytest.raises(ValueError):
+            isolation_cfg.derive_protected_ports(bad_url_cp)
+
+    neg_zero_server = configparser.ConfigParser(interpolation=None)
+    neg_zero_server.read_dict({"server": {"port": "-0"}})
+    with pytest.raises(ValueError, match="port"):
+        isolation_cfg.derive_protected_ports(neg_zero_server)
+
+    neg_zero_extra = configparser.ConfigParser(interpolation=None)
+    neg_zero_extra.read_dict({"testing": {"extra_protected_ports": "-0"}})
+    with pytest.raises(ValueError, match="extra_protected_ports"):
+        isolation_cfg.derive_protected_ports(neg_zero_extra)
+
+    neg_zero_testing = configparser.ConfigParser(interpolation=None)
+    neg_zero_testing.read_dict({"testing": {"controller_port": "-0"}})
+    with pytest.raises(ValueError, match="controller_port"):
+        isolation_cfg.resolve_testing_port(neg_zero_testing, "controller_port")
+
+    # Multiple zero (ephemeral) ports remain valid; pairwise non-zero collisions raise ValueError
+    assert isolation_cfg.TestingIsolationConfig(controller_port=0, spacy_twin_port=0).controller_port == 0
+    with pytest.raises(ValueError, match="collides"):
+        isolation_cfg.TestingIsolationConfig(controller_port=28081, spacy_twin_port=28081)
+    with pytest.raises(ValueError, match="collides"):
+        isolation_cfg.TestingIsolationConfig(spacy_twin_port=28082, translation_twin_port=28082)
+
+    dup_cp = configparser.ConfigParser(interpolation=None)
+    dup_cp.read_dict(
+        {
+            "testing": {
+                "controller_port": "28335",
+                "spacy_twin_port": "28335",
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="collides"):
+        isolation_cfg.TestingIsolationConfig.from_config(dup_cp)
+
+
 def test_offline_probe_predicates_and_storage_backend_empty_override():
     """Step 7.7 Task 1.3: Offline probe short-circuit predicates and storage_backend_setting empty-override parity."""
     offline_set = {"argos"}
@@ -1407,3 +1473,100 @@ def test_offline_probe_predicates_and_storage_backend_empty_override():
     assert desk.storage_backend_setting(cfg_tsv, {"storage_backend": "   "}) == "tsv"
     assert desk.storage_backend_setting(cfg_tsv, {"storage_backend": "sqlite"}) == "sqlite"
     assert desk.storage_backend_setting(configparser.ConfigParser(interpolation=None), {}) == "sqlite"
+
+
+def test_run_goldens_cli_mutual_exclusion_and_output_verification(tmp_path: Path):
+    """Step 7.8 Task 1.4: Mutually exclusive --isolated/--live-unsafe flags and strict HTML/SQLite golden verifier."""
+    import sqlite3
+    from profiling import run_goldens
+
+    parser = run_goldens.build_arg_parser()
+    assert parser.parse_args([]).live_unsafe is False
+    iso_args = parser.parse_args(["--isolated"])
+    assert iso_args.isolated is True and iso_args.live_unsafe is False
+    live_args = parser.parse_args(["--live-unsafe"])
+    assert live_args.live_unsafe is True and live_args.isolated is False
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["--isolated", "--live-unsafe"])
+    assert exc_info.value.code == 2
+
+    class _SmcStub:
+        def get_expected_window_count(self, n: int) -> int:
+            return n + 1
+
+    zid = "20261217120001"
+    db_path = tmp_path / "golden_check.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("CREATE TABLE sessions (zid TEXT PRIMARY KEY)")
+        conn.execute("CREATE TABLE sentences (session_zid TEXT, sentence_index INTEGER)")
+        conn.execute("CREATE TABLE words (session_zid TEXT, lemma TEXT)")
+        conn.execute("INSERT INTO sessions (zid) VALUES (?)", (zid,))
+        conn.execute("INSERT INTO sentences (session_zid, sentence_index) VALUES (?, 1)", (zid,))
+        conn.execute("INSERT INTO sentences (session_zid, sentence_index) VALUES (?, 2)", (zid,))
+        conn.execute("INSERT INTO words (session_zid, lemma) VALUES (?, 'house')", (zid,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    valid_html = f"<!DOCTYPE html><html><body><div>{zid}</div></body></html>"
+    html_bytes, db_sents, db_words, passed = run_goldens._verify_isolated_golden_output(
+        valid_html, db_path, zid, "First sentence.\nSecond sentence.", ["s1", "s2"], 3, _SmcStub()
+    )
+    assert html_bytes == len(valid_html.encode("utf-8"))
+    assert db_sents == 2 and db_words == 1 and passed is True
+
+    # Rejects empty HTML, missing <html>, missing ZID, window mismatch, missing DB, sentence mismatch, and zero words
+    for bad_html in ("", "   ", f"<div>{zid}</div>", "<html><body>no-id</body></html>"):
+        with pytest.raises(AssertionError):
+            run_goldens._verify_isolated_golden_output(
+                bad_html, db_path, zid, "Hello world.", ["s1", "s2"], 3, _SmcStub()
+            )
+    with pytest.raises(AssertionError):
+        run_goldens._verify_isolated_golden_output(
+            valid_html, db_path, zid, "Hello world.", ["s1", "s2"], 2, _SmcStub()
+        )
+    with pytest.raises(AssertionError):
+        run_goldens._verify_isolated_golden_output(
+            valid_html, tmp_path / "missing.db", zid, "Hello world.", ["s1", "s2"], 3, _SmcStub()
+        )
+    with pytest.raises(AssertionError):
+        run_goldens._verify_isolated_golden_output(
+            valid_html, db_path, zid, "Hello world.", ["s1"], 2, _SmcStub()
+        )
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DELETE FROM words")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(AssertionError):
+        run_goldens._verify_isolated_golden_output(
+            valid_html, db_path, zid, "Hello world.", ["s1", "s2"], 3, _SmcStub()
+        )
+
+
+def test_quality_gate_non_silent_skip_failures_and_allow_skip_opt_in():
+    """Step 7.8 Task 1.5: Unconfigured holdout, all-skipped E5, and missing openspec fail unless --allow-skip."""
+    from scripts import run_quality_gate as rqg
+
+    assert rqg.parse_args(["--tier", "holdout"]).allow_skip is False
+    assert rqg.parse_args(["--tier", "holdout", "--allow-skip"]).allow_skip is True
+
+    assert rqg._run_holdout(compact=True, allow_skip=False, env={}) == 1
+    assert rqg._run_holdout(compact=True, allow_skip=True, env={}) == 0
+
+    all_skipped = rqg.StepOutcome("E5", True, 0.5, "10 skipped in 0.50s", details="10 skipped in 0.50s")
+    e5_fail = rqg._evaluate_e5_outcome(all_skipped, allow_skip=False)
+    assert e5_fail.ok is False and e5_fail.skipped is False
+    e5_opt = rqg._evaluate_e5_outcome(all_skipped, allow_skip=True)
+    assert e5_opt.ok is True and e5_opt.skipped is True
+
+    e5_passed = rqg.StepOutcome("E5", True, 1.0, "11 passed in 1.00s", details="11 passed in 1.00s")
+    assert rqg._evaluate_e5_outcome(e5_passed, allow_skip=False) == e5_passed
+
+    os_fail = rqg._step_openspec_validate(allow_skip=False, openspec_dir_exists=True, openspec_cmd=None)
+    assert os_fail.ok is False and os_fail.skipped is False
+    os_opt = rqg._step_openspec_validate(allow_skip=True, openspec_dir_exists=True, openspec_cmd=None)
+    assert os_opt.ok is True and os_opt.skipped is True

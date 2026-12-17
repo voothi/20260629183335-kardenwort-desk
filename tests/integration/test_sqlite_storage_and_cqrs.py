@@ -18,18 +18,27 @@ import sqlite3
 import time
 from types import SimpleNamespace
 from typing import Any
+import urllib.error
+import urllib.request
 
 import pytest
 
 from kardenwort_db import KardenwortDB
 import kardenwort_desk as desk
 from kardenwort_desk import ErrorCode, SqliteStorageAdapter, StructuredError
+from kardenwort_isolation import derive_protected_ports
 import kardenwort_preferences as legacy_preferences
 from kardenwort_save_receipts import SaveReceipt, SaveReceiptError
 from kardenwort_sqlite_preferences import PreferenceConflict, PreferencesAdapter
 import kardenwort_state_backup as state_backup
-from tests.live_asset_firewall import get_active_firewall_policy, load_live_config
-from kardenwort_isolation import derive_protected_ports
+from tests.conftest import OFFLINE_MOCK_PORT
+from tests.live_asset_firewall import (
+    LiveAssetPolicy,
+    get_active_firewall_policy,
+    load_live_config,
+    resolve_live_db_path,
+    temporary_firewall_policy,
+)
 
 
 DEFAULT_MAPPING = (
@@ -1282,78 +1291,189 @@ def test_run_render_flow_tsv_override_and_bootstrap_bookmarks_int(tmp_path: Path
 
 
 def test_live_asset_and_port_firewall_blocks_live_mutations_secrets_and_ports(tmp_path: Path):
-    """Step 7.5 Task 4.2: Process-wide audit firewall blocks live DB/config/results/secrets/ports while allowing tmp."""
-    policy = get_active_firewall_policy()
-    assert policy is not None
+    """Step 7.8 Tasks 1.2/1.3: Verify active live policy read-only; run all destructive probes against tmp_path."""
+    live_policy = get_active_firewall_policy()
+    assert live_policy is not None
 
-    live_cfg = load_live_config(Path(policy.repo_root))
+    # 1. Read-only verification of active live workspace policy (zero destructive probes on real live files)
+    live_root = Path(live_policy.repo_root)
+    live_cfg = load_live_config(live_root)
     expected_ports = derive_protected_ports(live_cfg)
-    assert expected_ports and policy.protected_ports == expected_ports
+    assert expected_ports and live_policy.protected_ports == expected_ports
+    assert os.path.normcase(os.path.abspath(str(resolve_live_db_path(live_root, live_cfg)))) == (
+        live_policy.live_db_path
+    )
+    assert os.path.normcase(os.path.abspath(str(live_root / "config.ini"))) == live_policy.live_config_path
+    assert any(
+        live_policy.live_results_dir.startswith(prefix) or live_policy.live_results_dir + os.sep == prefix
+        for prefix in live_policy.live_dir_prefixes
+    )
+    assert any(
+        live_policy.live_favorites_dir.startswith(prefix) or live_policy.live_favorites_dir + os.sep == prefix
+        for prefix in live_policy.live_dir_prefixes
+    )
+    if Path(live_policy.live_config_path).is_file():
+        with open(live_policy.live_config_path, "r", encoding="utf-8-sig") as fh:
+            assert len(fh.read(64)) > 0
 
-    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-        open(policy.live_db_path, "ab").close()
+    # 2. Construct isolated fake repo strictly inside tmp_path for all destructive negative probes
+    fake_root = tmp_path / "fake_live_repo"
+    fake_data = fake_root / "data"
+    fake_results = fake_root / "results"
+    fake_existing_sub = fake_results / "existing_sub"
+    fake_favorites = fake_root / "favorites"
+    fake_data.mkdir(parents=True)
+    fake_existing_sub.mkdir(parents=True)
+    fake_favorites.mkdir(parents=True)
 
-    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-        sqlite3.connect(policy.live_db_path)
+    fake_cfg_text = (
+        "[server]\n"
+        "port = 49101\n"
+        "[services]\n"
+        "spacy_server_url = http://127.0.0.1:49102\n"
+        "translation_server_url = http://127.0.0.1:49103\n"
+        "[storage]\n"
+        "sqlite_db_path = data/kardenwort.db\n"
+        "[project_structure]\n"
+        "generated_results_dir = ./results\n"
+        "[settings]\n"
+        "favorites_output_dir = ./favorites\n"
+    )
+    fake_config_path = fake_root / "config.ini"
+    fake_config_path.write_text(fake_cfg_text, encoding="utf-8")
 
-    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-        open(policy.live_config_path, "a", encoding="utf-8").close()
-
-    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-        open(Path(policy.live_results_dir) / "firewall_escape_probe.tmp", "w", encoding="utf-8").close()
-
-    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-        open(Path(policy.live_favorites_dir) / "firewall_escape_probe.tmp", "w", encoding="utf-8").close()
-
-    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-        open(policy.live_secrets_path, "r", encoding="utf-8").close()
-
-    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-        open(policy.live_secrets_path, "a", encoding="utf-8").close()
+    fake_db_path = fake_data / "kardenwort.db"
+    seed_conn = sqlite3.connect(fake_db_path)
+    try:
+        seed_conn.execute("CREATE TABLE sentinel (id INTEGER PRIMARY KEY)")
+        seed_conn.commit()
+    finally:
+        seed_conn.close()
 
     probe_src = tmp_path / "rename_probe.tmp"
     probe_src.write_text("probe", encoding="utf-8")
-    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-        os.replace(probe_src, policy.live_config_path)
 
-    for live_port in sorted(policy.protected_ports):
-        sock_conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    fake_policy = LiveAssetPolicy.from_repo(fake_root)
+    assert fake_policy.protected_ports == frozenset({49101, 49102, 49103})
+    tmp_guard_root = tmp_path.parent.resolve()
+    for protected_file in (
+        fake_policy.live_config_path,
+        fake_policy.live_db_path,
+        fake_policy.live_secrets_path,
+        fake_policy.live_results_dir,
+        fake_policy.live_favorites_dir,
+    ):
+        assert Path(protected_file).resolve().is_relative_to(tmp_guard_root)
+
+    with temporary_firewall_policy(fake_policy):
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            open(fake_policy.live_db_path, "ab").close()
+
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            sqlite3.connect(fake_policy.live_db_path)
+
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            sqlite3.connect(f"file:{fake_policy.live_db_path}?x=mode=memory", uri=True)
+
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            sqlite3.connect(f"file:{fake_policy.live_db_path}?mode=rw&mode=memory", uri=True)
+
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            sqlite3.connect(Path(fake_policy.live_results_dir) / "evil.db")
+
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            sqlite3.connect(Path(fake_policy.live_favorites_dir) / "evil.db")
+
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            open(fake_policy.live_config_path, "a", encoding="utf-8").close()
+
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            open(Path(fake_policy.live_results_dir) / "firewall_escape_probe.tmp", "w", encoding="utf-8").close()
+
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            open(Path(fake_policy.live_favorites_dir) / "firewall_escape_probe.tmp", "w", encoding="utf-8").close()
+
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            open(fake_policy.live_secrets_path, "r", encoding="utf-8").close()
+
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            open(fake_policy.live_secrets_path, "a", encoding="utf-8").close()
+
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            os.replace(probe_src, fake_policy.live_config_path)
+
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            os.mkdir(Path(fake_policy.live_results_dir) / "blocked_sub")
+
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            os.rmdir(fake_existing_sub)
+        assert fake_existing_sub.is_dir()
+
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            os.truncate(fake_policy.live_config_path, 0)
+        assert fake_config_path.read_text(encoding="utf-8") == fake_cfg_text
+
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            os.chmod(fake_policy.live_config_path, 0o600)
+
+        for fake_port in sorted(fake_policy.protected_ports):
+            sock_conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                    sock_conn.connect(("127.0.0.1", fake_port))
+            finally:
+                sock_conn.close()
+
+            sock_bind = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                    sock_bind.bind(("127.0.0.1", fake_port))
+            finally:
+                sock_bind.close()
+
+        # Task 1.3: Canonical sidecar helpers fail fast with PermissionError on protected ports,
+        # while OFFLINE_MOCK_PORT (59999) remains cleanly simulated as offline.
+        sample_fake_port = min(fake_policy.protected_ports)
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            desk.check_endpoint_reachable(f"http://127.0.0.1:{sample_fake_port}")
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            desk.query_spacy_server("Haus", server_url=f"http://127.0.0.1:{sample_fake_port}")
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            urllib.request.urlopen(f"http://127.0.0.1:{sample_fake_port}/health", timeout=0.5)
+
+        assert desk.check_endpoint_reachable(f"http://127.0.0.1:{OFFLINE_MOCK_PORT}") is False
+        with pytest.raises(urllib.error.URLError):
+            urllib.request.urlopen(f"http://127.0.0.1:{OFFLINE_MOCK_PORT}/health", timeout=0.5)
+
+        # Pure in-memory SQLite URIs, hermetic tmp_path DB, read-only config, and ephemeral sockets remain permitted
+        mem_conn = sqlite3.connect(":memory:")
+        mem_conn.close()
+        uri_mem_conn = sqlite3.connect("file:fw_mem_ok?mode=memory&cache=shared", uri=True)
+        uri_mem_conn.close()
+
+        hermetic_db = tmp_path / "hermetic_ok.db"
+        conn = sqlite3.connect(hermetic_db)
         try:
-            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-                sock_conn.connect(("127.0.0.1", live_port))
+            conn.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY, val TEXT)")
+            conn.execute("INSERT INTO probe (val) VALUES ('ok')")
+            conn.commit()
+            assert conn.execute("SELECT val FROM probe").fetchone() == ("ok",)
         finally:
-            sock_conn.close()
+            conn.close()
 
-        sock_bind = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-                sock_bind.bind(("127.0.0.1", live_port))
-        finally:
-            sock_bind.close()
-
-    # Hermetic tmp_path SQLite read/write, read-only live config, and ephemeral socket bind remain permitted
-    hermetic_db = tmp_path / "hermetic_ok.db"
-    conn = sqlite3.connect(hermetic_db)
-    try:
-        conn.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY, val TEXT)")
-        conn.execute("INSERT INTO probe (val) VALUES ('ok')")
-        conn.commit()
-        assert conn.execute("SELECT val FROM probe").fetchone() == ("ok",)
-    finally:
-        conn.close()
-
-    if Path(policy.live_config_path).is_file():
-        with open(policy.live_config_path, "r", encoding="utf-8-sig") as fh:
+        with open(fake_policy.live_config_path, "r", encoding="utf-8-sig") as fh:
             assert len(fh.read(64)) > 0
 
-    ephemeral = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        ephemeral.bind(("127.0.0.1", 0))
-        _, bound_port = ephemeral.getsockname()
-        assert bound_port > 0
-        assert bound_port not in policy.protected_ports
-    finally:
-        ephemeral.close()
+        ephemeral = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            ephemeral.bind(("127.0.0.1", 0))
+            _, bound_port = ephemeral.getsockname()
+            assert bound_port > 0
+            assert bound_port not in fake_policy.protected_ports
+        finally:
+            ephemeral.close()
+
+    assert get_active_firewall_policy() == live_policy
 
 
 def test_blank_line_multi_padding_sqlite_tsv_parity_and_ipa_audio_preservation(tmp_path: Path):

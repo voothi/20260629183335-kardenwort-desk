@@ -154,17 +154,18 @@ def _check_mutation_target(raw_path: Any, policy: LiveAssetPolicy, event: str) -
         raise PermissionError(f"Live-Asset Firewall blocked {event} inside live directory: {raw_path}")
 
 
-def _parse_sqlite_target(raw: str) -> tuple[str, bool]:
+def _parse_sqlite_target(raw: str) -> tuple[str, bool, bool]:
     if not raw.startswith("file:"):
-        return raw, False
+        return raw, False, False
     parts = urllib.parse.urlsplit(raw)
     qs = urllib.parse.parse_qs(parts.query)
     modes = qs.get("mode", [])
     is_ro = bool(modes) and all(m == "ro" for m in modes)
     path_text = urllib.parse.unquote(parts.path)
+    is_memory = path_text == ":memory:" or (bool(modes) and all(m == "memory" for m in modes))
     if len(path_text) >= 3 and path_text[0] == "/" and path_text[2] == ":":
         path_text = path_text[1:]
-    return path_text, is_ro
+    return path_text, is_ro, is_memory
 
 
 def _is_loopback_or_wildcard(host: Any) -> bool:
@@ -192,17 +193,20 @@ def _handle_sqlite_event(args: tuple[Any, ...], policy: LiveAssetPolicy) -> None
     if not args:
         return
     raw = str(args[0])
-    if raw == ":memory:" or "mode=memory" in raw:
+    if raw == ":memory:":
         return
-    fs_path, is_ro_uri = _parse_sqlite_target(raw)
-    if not fs_path:
+    fs_path, is_ro_uri, is_memory = _parse_sqlite_target(raw)
+    if is_memory or not fs_path:
         return
     norm = _norm_path(fs_path)
-    if norm not in policy.live_db_paths:
-        return
-    if _STATE.ro_backup_depth > 0 and is_ro_uri:
-        return
-    raise PermissionError(f"Live-Asset Firewall blocked sqlite3.connect to live database: {raw}")
+    if norm in policy.live_db_paths:
+        if _STATE.ro_backup_depth > 0 and is_ro_uri:
+            return
+        raise PermissionError(f"Live-Asset Firewall blocked sqlite3.connect to live database: {raw}")
+    if _is_under_protected_dir(norm, policy.live_dir_prefixes):
+        raise PermissionError(f"Live-Asset Firewall blocked sqlite3.connect inside live directory: {raw}")
+    if norm in (policy.live_config_path, policy.live_secrets_path):
+        raise PermissionError(f"Live-Asset Firewall blocked sqlite3.connect on live config/secrets: {raw}")
 
 
 def _handle_socket_event(event: str, args: tuple[Any, ...], policy: LiveAssetPolicy) -> None:
@@ -223,7 +227,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         return
     if event == "open":
         _handle_open_event(args, policy)
-    elif event in ("os.remove", "os.unlink"):
+    elif event in ("os.remove", "os.unlink", "os.mkdir", "os.rmdir", "os.truncate", "os.chmod"):
         if args:
             _check_mutation_target(args[0], policy, event)
     elif event in ("os.rename", "os.replace"):
@@ -266,6 +270,28 @@ def get_active_firewall_policy() -> Optional[LiveAssetPolicy]:
     if not _STATE.enabled:
         return None
     return _STATE.policy
+
+
+@contextmanager
+def temporary_firewall_policy(policy: LiveAssetPolicy) -> Iterator[LiveAssetPolicy]:
+    """Temporarily activate an isolated LiveAssetPolicy (e.g. tmp_path fake repo) and restore prior state."""
+    with _STATE.lock:
+        prev_policy = _STATE.policy
+        prev_enabled = _STATE.enabled
+        prev_depth = _STATE.ro_backup_depth
+        if not _STATE.hook_installed:
+            sys.addaudithook(_audit_hook)
+            _STATE.hook_installed = True
+        _STATE.policy = policy
+        _STATE.enabled = True
+        _STATE.ro_backup_depth = 0
+    try:
+        yield policy
+    finally:
+        with _STATE.lock:
+            _STATE.policy = prev_policy
+            _STATE.enabled = prev_enabled
+            _STATE.ro_backup_depth = prev_depth
 
 
 @contextmanager

@@ -41,6 +41,16 @@ def _active_blocked_sidecar_ports() -> frozenset[int]:
     return protected | frozenset({OFFLINE_MOCK_PORT})
 
 
+def _active_protected_ports() -> frozenset[int]:
+    policy = get_active_firewall_policy()
+    return policy.protected_ports if policy is not None else frozenset()
+
+
+def _is_loopback_host(host: str) -> bool:
+    norm = (host or "").strip().lower().strip("[]")
+    return norm in ("127.0.0.1", "localhost", "::1") or norm.startswith("127.")
+
+
 def pytest_configure(config):
     import tempfile
     from tests.owned_config_support import DefaultConfiguration
@@ -127,9 +137,10 @@ def capture_raw_stdout_in_tests(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def isolate_microservice_sidecars(monkeypatch):
+def isolate_microservice_sidecars(request, monkeypatch):
     """Hermetically isolate automated test runs from live self-declared localhost daemon ports."""
-    blocked_ports = _active_blocked_sidecar_ports()
+    is_legacy = request.node.get_closest_marker("legacy") is not None
+    legacy_blocked_ports = _active_blocked_sidecar_ports() if is_legacy else frozenset()
     orig_check = kardenwort_desk.check_endpoint_reachable
 
     def sandboxed_check(
@@ -139,9 +150,19 @@ def isolate_microservice_sidecars(monkeypatch):
         if not server_url:
             return False
         parsed = urllib.parse.urlparse(server_url)
+        host = parsed.hostname or "127.0.0.1"
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        if port in blocked_ports:
+        if is_legacy:
+            if port in legacy_blocked_ports:
+                return False
+            return orig_check(server_url, connect_timeout=connect_timeout)
+        if _is_loopback_host(host) and port == OFFLINE_MOCK_PORT:
             return False
+        if _is_loopback_host(host) and port in _active_protected_ports():
+            raise PermissionError(
+                f"Live-Asset Firewall blocked canonical check_endpoint_reachable "
+                f"targeting live protected port {port} ({server_url!r})"
+            )
         return orig_check(server_url, connect_timeout=connect_timeout)
 
     monkeypatch.setattr(kardenwort_desk, "check_endpoint_reachable", sandboxed_check)
@@ -149,9 +170,20 @@ def isolate_microservice_sidecars(monkeypatch):
     orig_probe = kardenwort_controller.ProcessSupervisor.probe_health
 
     def sandboxed_probe(self, service, timeout=1.0):
-        if service.port in blocked_ports:
+        if is_legacy:
+            if service.port in legacy_blocked_ports:
+                service.is_healthy = False
+                return False
+            return orig_probe(self, service, timeout=timeout)
+        host = getattr(service, "host", "127.0.0.1") or "127.0.0.1"
+        if _is_loopback_host(host) and service.port == OFFLINE_MOCK_PORT:
             service.is_healthy = False
             return False
+        if _is_loopback_host(host) and service.port in _active_protected_ports():
+            raise PermissionError(
+                f"Live-Asset Firewall blocked canonical probe_health "
+                f"targeting live protected port {service.port} ({host!r})"
+            )
         return orig_probe(self, service, timeout=timeout)
 
     monkeypatch.setattr(kardenwort_controller.ProcessSupervisor, "probe_health", sandboxed_probe)
@@ -163,9 +195,20 @@ def isolate_microservice_sidecars(monkeypatch):
         parsed = urllib.parse.urlparse(req_url)
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         host = parsed.hostname or ""
-        if host in ("127.0.0.1", "localhost") and port in blocked_ports:
+        if is_legacy:
+            if _is_loopback_host(host) and port in legacy_blocked_ports:
+                raise urllib.error.URLError(
+                    ConnectionRefusedError(10061, f"Sandboxed port {port} blocked in test harness")
+                )
+            return orig_urlopen(url, data, timeout, *args, **kwargs)
+        if _is_loopback_host(host) and port == OFFLINE_MOCK_PORT:
             raise urllib.error.URLError(
                 ConnectionRefusedError(10061, f"Sandboxed port {port} blocked in test harness")
+            )
+        if _is_loopback_host(host) and port in _active_protected_ports():
+            raise PermissionError(
+                f"Live-Asset Firewall blocked canonical urlopen "
+                f"targeting live protected port {port} ({req_url!r})"
             )
         return orig_urlopen(url, data, timeout, *args, **kwargs)
 

@@ -3,26 +3,30 @@ from __future__ import annotations
 
 import argparse
 import configparser
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import re
 import shutil
-import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
-from typing import Any
+from typing import Any, Iterator
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from kardenwort_isolation import derive_protected_ports, resolve_testing_port  # noqa: E402
+from kardenwort_isolation import TestingIsolationConfig, derive_protected_ports  # noqa: E402
+from tests.fixtures.sidecar_twins import digital_twin_suite  # noqa: E402
 from tests.live_asset_firewall import (  # noqa: E402
     disable_live_asset_firewall,
     install_live_asset_firewall,
@@ -30,18 +34,87 @@ from tests.live_asset_firewall import (  # noqa: E402
 )
 
 
-def _allocate_isolated_port(configured: int, protected_ports: frozenset[int]) -> int:
-    if configured != 0:
-        if configured in protected_ports:
-            raise ValueError(f"Isolated port {configured} collides with live protected port")
-        return configured
+ISOLATED_GOLDEN_TOKEN = "isolated-e7-golden-token"
+
+
+class _IsolatedEnqueueHandler(BaseHTTPRequestHandler):
+    """Minimal loopback receiver for /session/progressive/enqueue in isolated golden runs."""
+
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        if self.path.split("?", 1)[0] == "/api/v1/health":
+            self._send_json(200, {"status": "success"})
+            return
+        self._send_json(404, {"status": "error", "message": "Not found"})
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > 0:
+            self.rfile.read(length)
+        expected_token = getattr(self.server, "api_token", "")
+        provided_token = (self.headers.get("X-API-Token") or "").strip()
+        if expected_token and provided_token != expected_token:
+            self._send_json(401, {"status": "error", "message": "Unauthorized"})
+            return
+        if self.path.split("?", 1)[0] == "/session/progressive/enqueue":
+            self._send_json(200, {"status": "success"})
+            return
+        self._send_json(404, {"status": "error", "message": "Not found"})
+
+
+class _IsolatedEnqueueServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+    daemon_threads = True
+
+
+def _bind_isolated_enqueue_server(
+    configured_port: int,
+    protected_ports: frozenset[int],
+    api_token: str,
+) -> _IsolatedEnqueueServer:
+    if configured_port != 0:
+        if configured_port in protected_ports:
+            raise ValueError(f"Isolated controller port {configured_port} collides with live protected port")
+        server = _IsolatedEnqueueServer(("127.0.0.1", configured_port), _IsolatedEnqueueHandler)
+        server.api_token = api_token
+        return server
     for _ in range(32):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            candidate = int(sock.getsockname()[1])
-        if candidate not in protected_ports:
-            return candidate
-    raise RuntimeError("Failed to allocate an ephemeral loopback port outside live protected ports")
+        server = _IsolatedEnqueueServer(("127.0.0.1", 0), _IsolatedEnqueueHandler)
+        bound = int(server.server_address[1])
+        if bound not in protected_ports and bound != 59999:
+            server.api_token = api_token
+            return server
+        server.server_close()
+    raise RuntimeError("Failed to bind isolated controller enqueue port outside live protected ports")
+
+
+@contextmanager
+def _isolated_controller_enqueue_server(
+    configured_port: int,
+    protected_ports: frozenset[int],
+    api_token: str,
+) -> Iterator[int]:
+    server = _bind_isolated_enqueue_server(configured_port, protected_ports, api_token)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        yield int(server.server_address[1])
+    finally:
+        server.shutdown()
+        thread.join(timeout=5.0)
+        server.server_close()
 
 
 def _resolve_relative_entries(cfg: configparser.ConfigParser, repo_root: Path) -> None:
@@ -89,9 +162,9 @@ def _build_isolated_config(
     repo_root: Path,
     base_config_path: Path,
     iso_dir: Path,
-    live_cfg: configparser.ConfigParser,
-    protected_ports: frozenset[int],
-) -> tuple[Path, Path, Path, Path, dict[str, int]]:
+    ports: dict[str, int],
+    api_token: str,
+) -> tuple[Path, Path, Path, Path]:
     iso_dir.mkdir(parents=True, exist_ok=True)
     results_dir = iso_dir / "results"
     favorites_dir = iso_dir / "favorites"
@@ -100,53 +173,108 @@ def _build_isolated_config(
     db_path = iso_dir / "isolated.db"
     secrets_path = iso_dir / "secrets.ini"
     secrets_path.write_text("", encoding="utf-8")
-
-    ports = {
-        "controller": _allocate_isolated_port(
-            resolve_testing_port(live_cfg, "controller_port", protected_ports), protected_ports
-        ),
-        "spacy": _allocate_isolated_port(
-            resolve_testing_port(live_cfg, "spacy_twin_port", protected_ports), protected_ports
-        ),
-        "translation": _allocate_isolated_port(
-            resolve_testing_port(live_cfg, "translation_twin_port", protected_ports), protected_ports
-        ),
-        "intellifiller": _allocate_isolated_port(
-            resolve_testing_port(live_cfg, "intellifiller_twin_port", protected_ports), protected_ports
-        ),
-        "anki_connect": _allocate_isolated_port(
-            resolve_testing_port(live_cfg, "anki_connect_twin_port", protected_ports), protected_ports
-        ),
-    }
+    deepl_settings = iso_dir / "deepl-settings.ini"
+    deepl_settings.write_text("[Security]\n", encoding="utf-8")
 
     cfg = configparser.ConfigParser(allow_no_value=True, interpolation=None)
     cfg.read(base_config_path, encoding="utf-8-sig")
     _resolve_relative_entries(cfg, repo_root)
     _resolve_isolated_scan_roots(cfg, repo_root, results_dir)
 
-    for sec in ("storage", "project_structure", "settings", "server", "services", "secrets", "pipeline", "triggers"):
+    for sec in (
+        "environment",
+        "storage",
+        "project_structure",
+        "settings",
+        "server",
+        "services",
+        "secrets",
+        "pipeline",
+        "triggers",
+    ):
         if not cfg.has_section(sec):
             cfg.add_section(sec)
 
     if cfg.has_option("storage", "fallback_to_tsv"):
         cfg.remove_option("storage", "fallback_to_tsv")
 
+    cfg.set("environment", "deepl_settings_file", str(deepl_settings))
     cfg.set("storage", "backend", "sqlite")
     cfg.set("storage", "sqlite_db_path", str(db_path))
     cfg.set("project_structure", "generated_results_dir", str(results_dir))
     cfg.set("settings", "favorites_output_dir", str(favorites_dir))
+    cfg.set("settings", "send_to_anki_after_export", "false")
     cfg.set("secrets", "secrets_file", str(secrets_path))
+    cfg.set("server", "enabled", "true")
+    cfg.set("server", "host", "127.0.0.1")
     cfg.set("server", "port", str(ports["controller"]))
     cfg.set("server", "controller_port", str(ports["controller"]))
+    cfg.set("server", "api_key", api_token)
     cfg.set("services", "spacy_server_url", f"http://127.0.0.1:{ports['spacy']}")
     cfg.set("services", "translation_server_url", f"http://127.0.0.1:{ports['translation']}")
     cfg.set("services", "intellifiller_server_url", f"http://127.0.0.1:{ports['intellifiller']}")
     cfg.set("services", "anki_connect_url", f"http://127.0.0.1:{ports['anki_connect']}")
+    cfg.set("pipeline", "fast_connectivity_check_ips", "")
+    cfg.set("pipeline", "failover_strategy", "chain")
+    cfg.set("pipeline", "text_provider_chain", "google, deepl, argos")
+    cfg.set("pipeline", "lemma_provider_chain", "google, deepl, argos")
 
     iso_cfg_path = iso_dir / "config.ini"
     with iso_cfg_path.open("w", encoding="utf-8") as handle:
         cfg.write(handle)
-    return iso_cfg_path, db_path, results_dir, favorites_dir, ports
+    return iso_cfg_path, db_path, results_dir, favorites_dir
+
+
+def _verify_isolated_golden_output(
+    html: Any,
+    iso_db: Path,
+    zid: str,
+    source_text: str,
+    sentences: list[Any],
+    expected_windows: int,
+    smc: Any,
+) -> tuple[int, int, int, bool]:
+    """Assert concrete HTML, window/sentence count, and isolated SQLite persistence invariants."""
+    if len(sentences) < 1:
+        raise AssertionError(f"[{zid}] Expected >= 1 parsed sentence, got {len(sentences)}")
+    recomputed_windows = smc.get_expected_window_count(len(sentences))
+    if expected_windows < 1 or expected_windows != recomputed_windows:
+        raise AssertionError(
+            f"[{zid}] Invalid expected_windows={expected_windows} (recomputed={recomputed_windows})"
+        )
+    if not isinstance(html, str) or not html.strip():
+        raise AssertionError(f"[{zid}] run_render_flow returned empty or non-string HTML")
+    lower_html = html.lower()
+    if "<html" not in lower_html or "</html>" not in lower_html:
+        raise AssertionError(f"[{zid}] Rendered HTML missing <html>...</html> structure")
+    if zid not in html:
+        raise AssertionError(f"[{zid}] Rendered HTML does not contain session ZID {zid!r}")
+    if not iso_db.is_file() or iso_db.stat().st_size == 0:
+        raise AssertionError(f"[{zid}] Isolated SQLite database missing or empty at {iso_db}")
+
+    conn = sqlite3.connect(f"{iso_db.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        session_rows = conn.execute("SELECT COUNT(*) FROM sessions WHERE zid = ?", (zid,)).fetchone()[0]
+        if session_rows != 1:
+            raise AssertionError(f"[{zid}] Expected 1 sessions row for {zid}, found {session_rows}")
+        db_sentence_count = conn.execute(
+            "SELECT COUNT(*) FROM sentences WHERE session_zid = ?", (zid,)
+        ).fetchone()[0]
+        if db_sentence_count != len(sentences):
+            raise AssertionError(
+                f"[{zid}] SQLite sentences count mismatch: db={db_sentence_count}, parsed={len(sentences)}"
+            )
+        db_word_count = conn.execute(
+            "SELECT COUNT(*) FROM words WHERE session_zid = ?", (zid,)
+        ).fetchone()[0]
+        if any(ch.isalpha() for ch in source_text) and db_word_count <= 0:
+            raise AssertionError(
+                f"[{zid}] Expected > 0 SQLite words rows for alphabetic source text, found {db_word_count}"
+            )
+    finally:
+        conn.close()
+
+    return len(html.encode("utf-8")), int(db_sentence_count), int(db_word_count), True
 
 
 def _resolve_isolated_output_root(isolated_dir: str | None) -> Path:
@@ -174,6 +302,7 @@ def _run_isolated_goldens(
 
     live_cfg = load_live_config(repo_root)
     protected_ports = derive_protected_ports(live_cfg)
+    testing_cfg = TestingIsolationConfig.from_config(live_cfg, protected_ports=protected_ports)
     live_cfg_path = repo_root / "config.ini"
     template_cfg = repo_root / "config.ini.template"
     iso_root = _resolve_isolated_output_root(isolated_dir)
@@ -192,49 +321,86 @@ def _run_isolated_goldens(
     os.environ.pop("KARDENWORT_SECRETS_FILE", None)
 
     try:
-        for idx, run in enumerate(runs, start=1):
-            run_dir = iso_root / f"{idx:02d}-{run['dir'].name}"
-            if run["config"].exists():
-                source_cfg = run["config"]
-            elif live_cfg_path.exists():
-                source_cfg = live_cfg_path
-            else:
-                source_cfg = template_cfg
+        with (
+            _isolated_controller_enqueue_server(
+                testing_cfg.controller_port, protected_ports, ISOLATED_GOLDEN_TOKEN
+            ) as ctrl_port,
+            digital_twin_suite(translation_kwargs={"semicolon_split": True}) as twins,
+        ):
+            twin_ports = {
+                "controller": ctrl_port,
+                "spacy": twins.spacy.port,
+                "translation": twins.translation.port,
+                "intellifiller": twins.intellifiller.port,
+                "anki_connect": twins.ankiconnect.port,
+            }
+            if set(twin_ports.values()) & protected_ports:
+                raise RuntimeError(f"Isolated twin port collided with live protected ports: {twin_ports}")
 
-            iso_cfg, iso_db, iso_results, _, twin_ports = _build_isolated_config(
-                repo_root, source_cfg, run_dir, live_cfg, protected_ports
-            )
-            cfg, resolved_paths, _, _ = kardenwort_desk.load_config(iso_cfg)
-            source_text = run["file"].read_text(encoding="utf-8")
-            sentences, _, smc = kardenwort_desk.parse_source_sentences(source_text, "multi", cfg)
-            expected_windows = smc.get_expected_window_count(len(sentences))
+            for idx, run in enumerate(runs, start=1):
+                run_dir = iso_root / f"{idx:02d}-{run['dir'].name}"
+                if run["config"].exists():
+                    source_cfg = run["config"]
+                elif live_cfg_path.exists():
+                    source_cfg = live_cfg_path
+                else:
+                    source_cfg = template_cfg
 
-            t0 = time.perf_counter()
-            if not dry_run:
-                kardenwort_desk.run_render_flow(
-                    text=source_text,
-                    language=run["lang"],
-                    zid=run["zid"],
-                    text_mode="multi",
-                    config=cfg,
-                    resolved_paths=resolved_paths,
-                    spawn_children=False,
+                iso_cfg, iso_db, iso_results, _ = _build_isolated_config(
+                    repo_root, source_cfg, run_dir, twin_ports, ISOLATED_GOLDEN_TOKEN
                 )
-            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            summary_entries.append(
-                {
-                    "fixture": run["dir"].name,
-                    "zid": run["zid"],
-                    "language": run["lang"],
-                    "sentence_count": len(sentences),
-                    "expected_windows": expected_windows,
-                    "isolated_db": str(iso_db),
-                    "isolated_results": str(iso_results),
-                    "twin_ports": twin_ports,
-                    "dry_run": dry_run,
-                    "elapsed_ms": elapsed_ms,
-                }
-            )
+                cfg, resolved_paths, _, _ = kardenwort_desk.load_config(iso_cfg)
+                source_text = run["file"].read_text(encoding="utf-8")
+                sentences, _, smc = kardenwort_desk.parse_source_sentences(source_text, "multi", cfg)
+                expected_windows = smc.get_expected_window_count(len(sentences))
+
+                t0 = time.perf_counter()
+                if not dry_run:
+                    html = kardenwort_desk.run_render_flow(
+                        text=source_text,
+                        language=run["lang"],
+                        zid=run["zid"],
+                        text_mode="multi",
+                        config=cfg,
+                        resolved_paths=resolved_paths,
+                        spawn_children=False,
+                    )
+                    html_bytes, db_sentence_count, db_word_count, checks_passed = _verify_isolated_golden_output(
+                        html,
+                        iso_db,
+                        run["zid"],
+                        source_text,
+                        sentences,
+                        expected_windows,
+                        smc,
+                    )
+                    (run_dir / f"{run['zid']}.html").write_text(html, encoding="utf-8")
+                else:
+                    if len(sentences) < 1 or expected_windows < 1:
+                        raise AssertionError(
+                            f"[{run['zid']}] Dry-run sentence/window check failed: "
+                            f"sentences={len(sentences)}, expected_windows={expected_windows}"
+                        )
+                    html_bytes, db_sentence_count, db_word_count, checks_passed = 0, 0, 0, True
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                summary_entries.append(
+                    {
+                        "fixture": run["dir"].name,
+                        "zid": run["zid"],
+                        "language": run["lang"],
+                        "sentence_count": len(sentences),
+                        "expected_windows": expected_windows,
+                        "html_bytes": html_bytes,
+                        "db_sentence_count": db_sentence_count,
+                        "db_word_count": db_word_count,
+                        "checks_passed": checks_passed,
+                        "isolated_db": str(iso_db),
+                        "isolated_results": str(iso_results),
+                        "twin_ports": dict(twin_ports),
+                        "dry_run": dry_run,
+                        "elapsed_ms": elapsed_ms,
+                    }
+                )
     except Exception as exc:
         failed = True
         error_message = f"{type(exc).__name__}: {exc}"
@@ -249,11 +415,15 @@ def _run_isolated_goldens(
         if prev_sec_file is not None:
             os.environ["KARDENWORT_SECRETS_FILE"] = prev_sec_file
 
+        all_checks_passed = bool(
+            not failed and summary_entries and all(entry.get("checks_passed") for entry in summary_entries)
+        )
         summary_path = iso_root / "isolated_golden_summary.json"
         summary_path.write_text(
             json.dumps(
                 {
                     "status": "fail" if failed else "pass",
+                    "checks_passed": all_checks_passed,
                     "dry_run": dry_run,
                     "isolated_dir": str(iso_root),
                     "protected_ports": sorted(protected_ports),
@@ -525,21 +695,20 @@ def _run_live_unsafe_goldens(
     return 1 if suite_failed else 0
 
 
-def main() -> None:
-    import kardenwort_desk
-
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run Kardenwort Golden Fixtures (isolated by default)")
     parser.add_argument("--include", nargs="+", help="Only run fixtures matching these ZIDs or names")
     parser.add_argument("--exclude", nargs="+", help="Skip fixtures matching these ZIDs or names")
     parser.add_argument("--count", type=int, default=1, help="Number of times to repeat the suite")
     parser.add_argument("--no-sidecars", action="store_true", help="Disable sidecar supervision in --live-unsafe mode")
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
         "--isolated",
         action="store_true",
-        default=True,
+        default=False,
         help="Default safe mode: run strictly against isolated config, SQLite DB, twin ports, and firewall.",
     )
-    parser.add_argument(
+    mode_group.add_argument(
         "--live-unsafe",
         action="store_true",
         default=False,
@@ -551,6 +720,13 @@ def main() -> None:
         action="store_true",
         help="In isolated mode, validate isolated config/DB/twin-port/sentence setup without full render.",
     )
+    return parser
+
+
+def main() -> None:
+    import kardenwort_desk
+
+    parser = build_arg_parser()
     args = parser.parse_args()
 
     fixtures_dir = REPO_ROOT / "tests" / "fixtures"

@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import re
 from typing import Any, FrozenSet, Iterable, Mapping, Optional, Tuple
+import urllib.parse
 
 
 SEC_SERVER = "server"
@@ -26,9 +26,6 @@ _SERVICE_URL_KEYS: Tuple[str, ...] = (
     "anki_connect_url",
 )
 _LOOPBACK_HOSTS: FrozenSet[str] = frozenset({"127.0.0.1", "localhost", "::1"})
-_URL_HOST_PORT_RE = re.compile(
-    r"^[a-zA-Z][a-zA-Z0-9+.-]*://(\[[^\]]+\]|[^/:?#]+):(\d{1,5})(?:[/?#]|$)"
-)
 
 
 def _clean_text(value: Any) -> str:
@@ -62,10 +59,9 @@ def _coerce_int_strict(raw: Any, label: str) -> int:
     if isinstance(raw, bool):
         raise ValueError(f"Invalid {label}: {raw!r} (expected integer port)")
     text = _clean_text(raw)
-    try:
-        return int(text)
-    except (ValueError, TypeError) as exc:
-        raise ValueError(f"Invalid {label}: {raw!r} (expected integer port)") from exc
+    if not text or not text.isascii() or not text.isdigit():
+        raise ValueError(f"Invalid {label}: {raw!r} (expected integer port)")
+    return int(text)
 
 
 def _parse_port_int(raw: Any, label: str, *, allow_zero: bool, min_nonzero: int = 1) -> int:
@@ -102,16 +98,48 @@ def _is_loopback_host(host: str) -> bool:
     return norm in _LOOPBACK_HOSTS or norm.startswith("127.")
 
 
-def _extract_url_port(raw_url: str, label: str, *, loopback_only: bool = False) -> Optional[int]:
+def _extract_url_netloc(raw_url: str) -> str:
     text = _clean_text(raw_url)
     if not text:
+        return ""
+    parts = urllib.parse.urlsplit(text)
+    return parts.netloc if parts.scheme else ""
+
+
+def _split_ipv6_hostport(hostport: str, label: str) -> Tuple[str, Optional[str]]:
+    end = hostport.find("]")
+    if end < 0:
+        raise ValueError(f"Invalid {label}: malformed IPv6 host in {hostport!r}")
+    host = hostport[: end + 1]
+    rest = hostport[end + 1 :]
+    if not rest:
+        return host, None
+    if not rest.startswith(":"):
+        raise ValueError(f"Invalid {label}: unexpected suffix after IPv6 host in {hostport!r}")
+    return host, rest[1:]
+
+
+def _split_hostport(netloc: str, label: str) -> Tuple[str, Optional[str]]:
+    hostport = netloc.rsplit("@", 1)[-1]
+    if hostport.startswith("["):
+        return _split_ipv6_hostport(hostport, label)
+    if ":" not in hostport:
+        return hostport, None
+    host, _, port_token = hostport.partition(":")
+    return host, port_token
+
+
+def _extract_url_port(raw_url: str, label: str, *, loopback_only: bool = False) -> Optional[int]:
+    netloc = _extract_url_netloc(raw_url)
+    if not netloc:
         return None
-    match = _URL_HOST_PORT_RE.match(text)
-    if not match:
+    host, port_token = _split_hostport(netloc, label)
+    if port_token is None:
         return None
-    if loopback_only and not _is_loopback_host(match.group(1)):
+    port = _parse_port_int(port_token, label, allow_zero=False, min_nonzero=1)
+    if loopback_only and not _is_loopback_host(host):
         return None
-    return _parse_port_int(match.group(2), label, allow_zero=False, min_nonzero=1)
+    return port
 
 
 def _collect_server_ports(config: Any) -> set[int]:
@@ -194,6 +222,20 @@ def _validate_extra_ports_tuple(extra: Any) -> FrozenSet[int]:
     return frozenset(extra)
 
 
+def _validate_distinct_testing_ports(config: "TestingIsolationConfig") -> None:
+    seen: dict[int, str] = {}
+    for key in TESTING_PORT_KEYS:
+        port = getattr(config, key)
+        if port == 0:
+            continue
+        if port in seen:
+            raise ValueError(
+                f"TestingIsolationConfig.{key}={port} collides with "
+                f"TestingIsolationConfig.{seen[port]}={port}"
+            )
+        seen[port] = key
+
+
 @dataclass(frozen=True)
 class TestingIsolationConfig:
     """Typed configuration for self-declared isolated testing, twin, and clone ports."""
@@ -209,6 +251,7 @@ class TestingIsolationConfig:
         protected = _validate_extra_ports_tuple(self.extra_protected_ports)
         for key in TESTING_PORT_KEYS:
             _validate_testing_port_attr(key, getattr(self, key), protected)
+        _validate_distinct_testing_ports(self)
 
     @classmethod
     def from_config(

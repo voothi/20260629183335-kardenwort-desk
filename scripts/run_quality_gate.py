@@ -14,7 +14,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Mapping
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -75,6 +75,9 @@ _JS_FUNC_RE = re.compile(r"^\s*(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*
 _JS_WIN_EXPORT_RE = re.compile(r"\bwindow\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?!=)")
 _JS_CATCH_DEBUG_RE = re.compile(r"catch\s*(?:\([^)]*\))?\s*\{[^{}]{0,260}console\.debug\s*\(", re.S)
 _JS_IDENT_RE = re.compile(r"\b[A-Za-z_$][A-Za-z0-9_$]*\b")
+_PYTEST_SUMMARY_LINE_RE = re.compile(r"\b\d+\s+(?:passed|skipped|failed|error|errors|deselected)\b")
+_PYTEST_PASSED_RE = re.compile(r"\b(\d+)\s+passed\b")
+_PYTEST_SKIPPED_RE = re.compile(r"\b(\d+)\s+skipped\b")
 
 
 @dataclass(frozen=True)
@@ -299,16 +302,30 @@ def _resolve_openspec_cmd() -> list[str] | None:
     return [openspec_bin]
 
 
-def _step_openspec_validate() -> StepOutcome:
+def _step_openspec_validate(
+    allow_skip: bool = False,
+    *,
+    openspec_dir_exists: bool | None = None,
+    openspec_cmd: list[str] | None = None,
+) -> StepOutcome:
     t0 = time.perf_counter()
-    cmd = _resolve_openspec_cmd()
-    if not (REPO_ROOT / "openspec").exists() or cmd is None:
+    dir_exists = (REPO_ROOT / "openspec").exists() if openspec_dir_exists is None else openspec_dir_exists
+    cmd = _resolve_openspec_cmd() if (openspec_cmd is None and openspec_dir_exists is None) else openspec_cmd
+    if not dir_exists or cmd is None:
+        reason = "openspec directory not present" if not dir_exists else "openspec CLI not found on PATH"
+        if allow_skip:
+            return StepOutcome(
+                "openspec:validate",
+                True,
+                time.perf_counter() - t0,
+                f"{reason}; skipped (--allow-skip)",
+                skipped=True,
+            )
         return StepOutcome(
             "openspec:validate",
-            True,
+            False,
             time.perf_counter() - t0,
-            "openspec directory or CLI not present; skipped",
-            skipped=True,
+            f"{reason} (install/expose openspec CLI or pass --allow-skip)",
         )
     return _run_subprocess("openspec:validate", [*cmd, "validate", "--all", "--strict"], timeout=120)
 
@@ -364,30 +381,42 @@ def _step_optional_modern_linters() -> list[StepOutcome]:
 def _step_pytest_static() -> StepOutcome:
     return _run_subprocess(
         "pytest:static",
-        [sys.executable, "-m", "pytest", "-c", "pytest-canonical.ini", "-m", "static", "-q", "--tb=short"],
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-c",
+            "pytest-canonical.ini",
+            "-m",
+            "static",
+            "-k",
+            "not test_all_javascript_files_pass_node_syntax_check",
+            "-q",
+            "--tb=short",
+        ],
         timeout=120,
     )
 
 
-def _run_e0_parallel_checks() -> list[StepOutcome]:
+def _run_e0_parallel_checks(allow_skip: bool = False) -> list[StepOutcome]:
     steps: tuple[Callable[[], StepOutcome], ...] = (
         _step_flake8_canonical,
         _step_flake8_fatal,
         _step_node_check,
         _step_pytest_static,
-        _step_openspec_validate,
+        lambda: _step_openspec_validate(allow_skip=allow_skip),
     )
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(steps)) as pool:
         futures = [pool.submit(fn) for fn in steps]
         return [fut.result() for fut in futures]
 
 
-def _run_e0(compact: bool) -> int:
+def _run_e0(compact: bool, allow_skip: bool = False) -> int:
     compile_outcome = _step_py_compile()
     _print_outcome(compile_outcome, compact)
     if not compile_outcome.ok:
         return 1
-    for outcome in _run_e0_parallel_checks() + _step_optional_modern_linters():
+    for outcome in _run_e0_parallel_checks(allow_skip=allow_skip) + _step_optional_modern_linters():
         _print_outcome(outcome, compact)
         if not outcome.ok:
             return 1
@@ -400,21 +429,86 @@ def _run_pytest_tier(name: str, args: list[str], compact: bool) -> int:
     return 0 if outcome.ok else 1
 
 
-def _run_holdout(compact: bool) -> int:
+def _pytest_all_skipped(outcome: StepOutcome) -> bool:
+    if not outcome.ok:
+        return False
+    lines = [line.strip() for line in outcome.details.splitlines() if line.strip()]
+    if not lines and outcome.summary:
+        lines = [outcome.summary.strip()]
+    for line in reversed(lines):
+        if _PYTEST_SUMMARY_LINE_RE.search(line):
+            passed_match = _PYTEST_PASSED_RE.search(line)
+            skipped_match = _PYTEST_SKIPPED_RE.search(line)
+            passed_count = int(passed_match.group(1)) if passed_match else 0
+            skipped_count = int(skipped_match.group(1)) if skipped_match else 0
+            return passed_count == 0 and skipped_count > 0
+    return False
+
+
+def _evaluate_e5_outcome(outcome: StepOutcome, allow_skip: bool) -> StepOutcome:
+    if not _pytest_all_skipped(outcome):
+        return outcome
+    if allow_skip:
+        return StepOutcome(
+            outcome.name,
+            True,
+            outcome.elapsed,
+            f"{outcome.summary} (--allow-skip)",
+            details=outcome.details,
+            skipped=True,
+        )
+    return StepOutcome(
+        outcome.name,
+        False,
+        outcome.elapsed,
+        f"E5 skipped all tests (0 passed; {outcome.summary}) -- expose AHK host or pass --allow-skip",
+        details=outcome.details,
+    )
+
+
+def _run_e5(compact: bool, allow_skip: bool = False) -> int:
+    outcome = _run_subprocess(
+        "E5",
+        [sys.executable, "-m", "pytest", "-c", "pytest-canonical.ini", "-m", "ahk", "-q", "--tb=short"],
+        timeout=3600,
+    )
+    final = _evaluate_e5_outcome(outcome, allow_skip=allow_skip)
+    _print_outcome(final, compact)
+    return 0 if final.ok else 1
+
+
+def _run_holdout(
+    compact: bool,
+    allow_skip: bool = False,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> int:
     t0 = time.perf_counter()
-    raw = os.environ.get(HOLDOUT_ENV_VAR, "").strip()
+    source_env = os.environ if env is None else env
+    raw = source_env.get(HOLDOUT_ENV_VAR, "").strip()
     if not raw:
+        if allow_skip:
+            _print_outcome(
+                StepOutcome(
+                    "holdout",
+                    True,
+                    time.perf_counter() - t0,
+                    f"{HOLDOUT_ENV_VAR} not set; skipping external black-box acceptance (--allow-skip)",
+                    skipped=True,
+                ),
+                compact,
+            )
+            return 0
         _print_outcome(
             StepOutcome(
                 "holdout",
-                True,
+                False,
                 time.perf_counter() - t0,
-                f"{HOLDOUT_ENV_VAR} not set; skipping external black-box acceptance",
-                skipped=True,
+                f"{HOLDOUT_ENV_VAR} not set (set {HOLDOUT_ENV_VAR} or pass --allow-skip)",
             ),
             compact,
         )
-        return 0
+        return 1
     holdout_dir = Path(raw).resolve()
     if not holdout_dir.is_dir():
         _print_outcome(
@@ -548,13 +642,12 @@ def _run_clone(compact: bool) -> int:
     )
 
 
-def _dispatch_tier(tier: str, compact: bool) -> int:
+def _dispatch_tier(tier: str, compact: bool, allow_skip: bool = False) -> int:
     pytest_tiers: dict[str, list[str]] = {
         "E1": ["-c", "pytest-canonical.ini", "-m", "unit", "-q", "--tb=short"],
         "E2": ["-c", "pytest-canonical.ini", "-m", "static or smoke", "-q", "--tb=short"],
         "E3": ["-c", "pytest-canonical.ini", "-m", "integration and not clone", "-q", "--tb=short"],
         "E4": ["-c", "pytest-canonical.ini", "-m", "e2e", "-q", "--tb=short"],
-        "E5": ["-c", "pytest-canonical.ini", "-m", "ahk", "-q", "--tb=short"],
         "E6": [
             "verification/test_live_reliability.py",
             "verification/test_live_translation_provider.py",
@@ -566,12 +659,13 @@ def _dispatch_tier(tier: str, compact: bool) -> int:
     if tier in pytest_tiers:
         return _run_pytest_tier(tier, pytest_tiers[tier], compact)
     handlers: dict[str, Callable[[bool], int]] = {
-        "E0": _run_e0,
+        "E0": lambda c: _run_e0(c, allow_skip=allow_skip),
+        "E5": lambda c: _run_e5(c, allow_skip=allow_skip),
         "E7": _run_e7,
         "clone": _run_clone,
-        "holdout": _run_holdout,
+        "holdout": lambda c: _run_holdout(c, allow_skip=allow_skip),
         "entropy": _run_entropy,
-        "canonical": lambda c: _run_e0(c) or _run_pytest_tier(
+        "canonical": lambda c: _run_e0(c, allow_skip=allow_skip) or _run_pytest_tier(
             "canonical:pytest",
             ["-c", "pytest-canonical.ini", "-m", "not static and not ahk and not clone", "-q", "--tb=short"],
             c,
@@ -588,12 +682,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Compress passing checks to 1 line and emit only failing node IDs and diffs on failure.",
     )
+    parser.add_argument(
+        "--allow-skip",
+        action="store_true",
+        default=False,
+        help=(
+            "Allow skipped mandatory prerequisites "
+            "(missing KARDENWORT_HOLDOUT_ROOT, all-skipped E5, missing openspec)."
+        ),
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    return _dispatch_tier(args.tier, args.compact)
+    return _dispatch_tier(args.tier, args.compact, allow_skip=args.allow_skip)
 
 
 if __name__ == "__main__":

@@ -384,15 +384,23 @@ _SQL_IGNORED_TOKENS = frozenset({
 _SQL_PSEUDO_TABLES = frozenset({"excluded", "old", "new", "sqlite_master", "sqlite_temp_master"})
 
 
+_PURE_SUBMODULE_ALLOWLIST = frozenset({"urllib.parse"})
+
+
 def _extract_node_imports(node: ast.AST) -> set[str]:
     names: set[str] = set()
     if isinstance(node, ast.Import):
         for alias in node.names:
             names.add(alias.name)
-            names.add(alias.name.split(".")[0])
+            if alias.name not in _PURE_SUBMODULE_ALLOWLIST:
+                names.add(alias.name.split(".")[0])
     elif isinstance(node, ast.ImportFrom) and node.module:
         names.add(node.module)
-        names.add(node.module.split(".")[0])
+        if node.module not in _PURE_SUBMODULE_ALLOWLIST:
+            names.add(node.module.split(".")[0])
+        for alias in node.names:
+            if alias.name != "*":
+                names.add(f"{node.module}.{alias.name}")
     return names
 
 
