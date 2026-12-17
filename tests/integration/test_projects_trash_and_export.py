@@ -909,12 +909,12 @@ def test_merged_overview_n_card_export_and_ankiconnect_twin_contract(tmp_path: P
 
 def test_admin_http_import_tsv_backup_snapshot_dump_sql_and_vacuum(tmp_path: Path):
     """Step 7.5 Task 5.3: Admin HTTP /import-tsv, /backup/snapshot, /backup/dump.sql, and /db/vacuum."""
-    from http.server import ThreadingHTTPServer
     import threading
     import time
     import urllib.request
-    from kardenwort_controller import ControllerRequestHandler, ProcessSupervisor, SessionArbiter
+    from kardenwort_controller import ControllerRequestHandler, ProcessSupervisor, SessionArbiter, _controller_runtime
     from kardenwort_state_runtime import refresh_preferences
+    from tests.browser_test_server import create_browser_test_server
 
     env = _make_project_env(tmp_path)
     cfg = env["config"]
@@ -922,29 +922,27 @@ def test_admin_http_import_tsv_backup_snapshot_dump_sql_and_vacuum(tmp_path: Pat
     token = "admin-maint-test-token"
     cfg.read_dict({"server": {"enabled": "true", "host": "127.0.0.1", "port": "0", "api_key": token}})
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), ControllerRequestHandler)
-    port = int(server.server_address[1])
-    cfg.set("server", "port", str(port))
-    cfg.set("server", "controller_port", str(port))
-    server.config = cfg
-    server.resolved_paths = paths
-    server.goldendict = {"server_enabled": True, "server_port": port, "server_api_key": token}
-    server.api_key = token
-    server.seq_counter = 0
-    server.seq_lock = threading.Lock()
-    server.start_time = time.time()
-    server.arbiter = SessionArbiter(cfg, paths, wordfill_cfg={"enabled": False})
-    server.arbiter.goldendict = server.goldendict
-    server.supervisor = ProcessSupervisor(cfg, paths, enabled=False)
-    server.wordfill = desk.resolve_wordfill_config(cfg, paths)
-    refresh_preferences(cfg, paths)
-    server.ui_cfg = desk.resolve_ui_config(cfg)
+    with _controller_runtime(create_browser_test_server(ControllerRequestHandler)) as server:
+        port = int(server.server_port)
+        cfg.set("server", "port", str(port))
+        cfg.set("server", "controller_port", str(port))
+        server.config = cfg
+        server.resolved_paths = paths
+        server.goldendict = {"server_enabled": True, "server_port": port, "server_api_key": token}
+        server.api_key = token
+        server.seq_counter = 0
+        server.seq_lock = threading.Lock()
+        server.start_time = time.time()
+        server.arbiter = SessionArbiter(cfg, paths, wordfill_cfg={"enabled": False})
+        server.arbiter.goldendict = server.goldendict
+        server.supervisor = ProcessSupervisor(cfg, paths, enabled=False)
+        server.wordfill = desk.resolve_wordfill_config(cfg, paths)
+        refresh_preferences(cfg, paths)
+        server.ui_cfg = desk.resolve_ui_config(cfg)
 
-    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-    thread.start()
-    base_url = f"http://127.0.0.1:{port}"
-    hdrs = {"X-API-Token": token, "Content-Type": "application/json"}
-    try:
+        server.start()
+        base_url = f"http://127.0.0.1:{port}"
+        hdrs = {"X-API-Token": token, "Content-Type": "application/json"}
         # 1. Import TSV into SQLite via Admin HTTP
         tsv_body = (
             "TokenOrder\tSentenceSourceIndex\tSentenceSource\tSentenceDestination\t"
@@ -1005,8 +1003,3 @@ def test_admin_http_import_tsv_backup_snapshot_dump_sql_and_vacuum(tmp_path: Pat
             assert resp.status == 200
             vac_data = json.loads(resp.read().decode("utf-8"))["data"]
             assert vac_data["ok"] is True and vac_data["completed"] is True
-    finally:
-        server.shutdown()
-        thread.join(timeout=5.0)
-        server.supervisor.job.close()
-        server.server_close()

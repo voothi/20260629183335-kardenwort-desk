@@ -1596,12 +1596,13 @@ def test_quality_gate_non_silent_skip_failures_and_allow_skip_opt_in(tmp_path: P
     ) == (True, None)
 
 
-def test_port_allocators_reject_reserved_and_exhausted_ranges():
-    """Step 7.9 Tasks 1.3/1.4/1.5: Zero-socket unit checks for reserved, protected, and exhausted port pools."""
+def test_port_allocators_reject_reserved_and_exhausted_ranges(tmp_path: Path):
+    """Step 7.9/7.10 Tasks 1.2-1.5: Zero-socket unit checks for reserved, firewall-protected, and exhausted ports."""
     from http.server import BaseHTTPRequestHandler
     from kardenwort_isolation import OFFLINE_MOCK_PORT
     from profiling import run_goldens
     from tests.browser_test_server import create_browser_test_server
+    from tests.live_asset_firewall import LiveAssetPolicy, temporary_firewall_policy
 
     with pytest.raises(ValueError, match="reserved or protected"):
         create_browser_test_server(BaseHTTPRequestHandler, port=OFFLINE_MOCK_PORT)
@@ -1613,6 +1614,18 @@ def test_port_allocators_reject_reserved_and_exhausted_ranges():
         run_goldens._bind_isolated_enqueue_server(OFFLINE_MOCK_PORT, frozenset(), "tok")
     with pytest.raises(ValueError, match="live protected port"):
         run_goldens._bind_isolated_enqueue_server(28081, frozenset({28081}), "tok")
+
+    # Step 7.10: create_browser_test_server enforces active firewall protected_ports automatically
+    fake_root = tmp_path / "fake-fw-repo"
+    fake_root.mkdir()
+    (fake_root / "config.ini").write_text(
+        "[server]\nport = 18335\n[testing]\nextra_protected_ports = 54321\n",
+        encoding="utf-8",
+    )
+    fake_policy = LiveAssetPolicy.from_repo(fake_root)
+    with temporary_firewall_policy(fake_policy):
+        with pytest.raises(ValueError, match="reserved or protected"):
+            create_browser_test_server(BaseHTTPRequestHandler, port=54321)
 
 
 def test_benchmark_storage_case_zids_are_distinct_and_valid():

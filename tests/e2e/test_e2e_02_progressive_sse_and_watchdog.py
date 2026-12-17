@@ -728,3 +728,77 @@ def test_e2e_02_bfcache_pagehide_and_pageshow_restores_watchdog_symmetrically(
     finally:
         with eq._lock:
             eq._active_progressive_sessions.pop(zid, None)
+
+
+def test_e2e_02_timed_out_watchdog_preserves_resolved_state_across_bfcache(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.10 Task 1.1: timed-out progressive session preserves _kwWatchdogResolved across bfcache."""
+    e2e_world.config.set("rendering", "display_mode", "progressive")
+    e2e_world.config.set("pipeline", "progressive_text_translation", "true")
+    e2e_world.config.set("triggers", "run_text_translation", "auto")
+    e2e_world.config.set("triggers", "run_lemma_base_translation", "auto")
+
+    zid = e2e_world.seed_two_sentence_session("20261217060210", empty_translations=True)
+    eq = e2e_world.server.arbiter.enrichment_queue
+    with eq._lock:
+        eq._active_progressive_sessions[zid] = True
+    try:
+        e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+        expect(e2e_page.get_by_test_id("kw-skeleton-cell").first).to_be_visible()
+
+        # Expire watchdog hard ceiling while session remains unfinished so executeCleanSkeletonStrip() resolves it.
+        with eq._lock:
+            eq._active_progressive_sessions.pop(zid, None)
+        e2e_page.evaluate(
+            """() => {
+                window._kwAdvanceActiveElapsedMs(120000);
+                window._kwPollSessionStatus();
+            }"""
+        )
+        e2e_page.wait_for_function("() => Boolean(window._kwWatchdogResolved)")
+        expect(e2e_page.get_by_test_id("kw-skeleton-cell")).to_have_count(0)
+
+        bfcache_state = e2e_page.evaluate(
+            """() => {
+                const finishedBefore = Boolean(window.AppState && window.AppState.isFinished);
+                window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+                const resolvedAfterHide = Boolean(window._kwWatchdogResolved);
+                window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+                return {
+                    finishedBefore,
+                    resolvedAfterHide,
+                    resolvedAfterShow: Boolean(window._kwWatchdogResolved),
+                    watchdogInactive: window._kwWatchdog === undefined && window._kwSkeletonPollTimer === null,
+                    pendingAfterShow: window.countPendingSkeletons(),
+                };
+            }"""
+        )
+        assert bfcache_state == {
+            "finishedBefore": False,
+            "resolvedAfterHide": True,
+            "resolvedAfterShow": True,
+            "watchdogInactive": True,
+            "pendingAfterShow": 0,
+        }, bfcache_state
+
+        # Switching to untranslated sentence tabs must not resurrect skeleton loaders.
+        e2e_page.get_by_test_id("kw-tab-chip-3").click()
+        expect(e2e_page.get_by_test_id("kw-tab-chip-3")).to_have_attribute("aria-selected", "true")
+        expect(e2e_page.get_by_test_id("kw-skeleton-cell")).to_have_count(0)
+        e2e_page.get_by_test_id("kw-tab-chip-2").click()
+        expect(e2e_page.get_by_test_id("kw-tab-chip-2")).to_have_attribute("aria-selected", "true")
+        expect(e2e_page.get_by_test_id("kw-skeleton-cell")).to_have_count(0)
+        assert e2e_page.evaluate("() => Boolean(window._kwWatchdogResolved) && window.countPendingSkeletons() === 0")
+
+        # Non-persisted unload still clears _kwWatchdogResolved cleanly.
+        assert e2e_page.evaluate(
+            """() => {
+                window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false }));
+                return window._kwWatchdogResolved;
+            }"""
+        ) is False
+    finally:
+        with eq._lock:
+            eq._active_progressive_sessions.pop(zid, None)

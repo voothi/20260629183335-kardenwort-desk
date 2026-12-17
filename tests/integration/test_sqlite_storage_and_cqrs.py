@@ -1633,7 +1633,7 @@ def test_blank_line_multi_padding_sqlite_tsv_parity_and_ipa_audio_preservation(t
 
 
 def test_digital_twin_suite_honors_explicit_testing_ports_and_golden_enqueue_auth():
-    """Step 7.9 Tasks 1.4/1.5: Live explicit [testing] twin binding, clone port guard, and 403 golden enqueue auth."""
+    """Step 7.9/7.10: Bounded collision-retry explicit [testing] twin binding, clone guard, and 403 golden auth."""
     from kardenwort_isolation import TestingIsolationConfig
     from profiling import run_goldens
     from tests.fixtures.sidecar_twins import digital_twin_suite
@@ -1643,33 +1643,29 @@ def test_digital_twin_suite_honors_explicit_testing_ports_and_golden_enqueue_aut
     protected = policy.protected_ports if policy is not None else frozenset()
     blocked = protected | frozenset({OFFLINE_MOCK_PORT})
 
-    picked: list[int] = []
-    sockets: list[socket.socket] = []
-    try:
-        while len(picked) < 4:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.bind(("127.0.0.1", 0))
-            port = int(sock.getsockname()[1])
-            if port in blocked or port in picked or port < 1024:
-                sock.close()
-                continue
-            picked.append(port)
-            sockets.append(sock)
-    finally:
-        for sock in sockets:
-            sock.close()
-
-    testing_cfg = TestingIsolationConfig(
-        spacy_twin_port=picked[0],
-        translation_twin_port=picked[1],
-        intellifiller_twin_port=picked[2],
-        anki_connect_twin_port=picked[3],
-    )
-    with digital_twin_suite(testing_cfg=testing_cfg, protected_ports=protected) as twins:
-        assert twins.spacy.port == picked[0]
-        assert twins.translation.port == picked[1]
-        assert twins.intellifiller.port == picked[2]
-        assert twins.ankiconnect.port == picked[3]
+    candidate_pool = [port for port in range(49152, 65536) if port not in blocked]
+    collision_errnos = {errno.EADDRINUSE, errno.EACCES, 10013}
+    bound_verified = False
+    for attempt in range(8):
+        picked = random.sample(candidate_pool, 4)
+        testing_cfg = TestingIsolationConfig(
+            spacy_twin_port=picked[0],
+            translation_twin_port=picked[1],
+            intellifiller_twin_port=picked[2],
+            anki_connect_twin_port=picked[3],
+        )
+        try:
+            with digital_twin_suite(testing_cfg=testing_cfg, protected_ports=protected) as twins:
+                assert twins.spacy.port == picked[0]
+                assert twins.translation.port == picked[1]
+                assert twins.intellifiller.port == picked[2]
+                assert twins.ankiconnect.port == picked[3]
+                bound_verified = True
+                break
+        except OSError as exc:
+            if exc.errno not in collision_errnos or attempt == 7:
+                raise
+    assert bound_verified is True
 
     with pytest.raises(ValueError, match="protected or reserved"):
         clone_smoke._bind_clone_http_server(OFFLINE_MOCK_PORT, protected)

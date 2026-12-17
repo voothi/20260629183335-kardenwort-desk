@@ -1504,7 +1504,7 @@
     var persistedWatchdogResume = false;
 
     function isWatchdogCurrentlyActive() {
-        return Boolean(activeStopPolling) && !window._kwWatchdogResolved;
+        return Boolean(activeStopPolling && lastWatchdogDeps) && !window._kwWatchdogResolved;
     }
 
     function clearWatchdogHandles() {
@@ -2015,14 +2015,15 @@
     }
 
     function handleWatchdogPageHide(event) {
-        if (event && event.persisted) {
-            if (isWatchdogCurrentlyActive() && lastWatchdogDeps) {
-                persistedWatchdogResume = true;
-            }
-        } else {
+        var isPersisted = Boolean(event && event.persisted);
+        var preserveResolved = isPersisted && Boolean(window._kwWatchdogResolved);
+        if (!isPersisted) {
             persistedWatchdogResume = false;
+        } else if (isWatchdogCurrentlyActive()) {
+            persistedWatchdogResume = true;
         }
         clearWatchdogHandles();
+        if (preserveResolved) window._kwWatchdogResolved = true;
     }
 
     function handleWatchdogPageShow(event) {

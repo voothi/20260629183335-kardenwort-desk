@@ -13,6 +13,7 @@ import traceback
 
 from kardenwort_events import EventDispatcher
 from kardenwort_isolation import OFFLINE_MOCK_PORT
+from tests.live_asset_firewall import get_active_firewall_policy
 
 CLEANUP_SECONDS = 3.0
 
@@ -278,7 +279,9 @@ def create_browser_test_server(
     excluded_ports=(),
     **server_options,
 ):
-    blocked = frozenset(excluded_ports) | frozenset({OFFLINE_MOCK_PORT})
+    policy = get_active_firewall_policy()
+    active_protected = policy.protected_ports if policy is not None else frozenset()
+    blocked = frozenset(excluded_ports) | active_protected | frozenset({OFFLINE_MOCK_PORT})
     if port != 0:
         if port in blocked:
             raise ValueError(f'Requested test listener port {port} is reserved or protected')
