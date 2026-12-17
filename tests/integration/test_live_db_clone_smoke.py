@@ -17,7 +17,7 @@ import pytest
 from kardenwort_controller import ControllerRequestHandler, ProcessSupervisor, SessionArbiter
 from kardenwort_db import KardenwortDB
 import kardenwort_desk as desk
-from kardenwort_isolation import derive_protected_ports, resolve_testing_port
+from kardenwort_isolation import OFFLINE_MOCK_PORT, derive_protected_ports, resolve_testing_port
 from kardenwort_state_runtime import refresh_preferences
 from tests.live_asset_firewall import (
     allow_live_db_ro_backup,
@@ -100,11 +100,30 @@ def _http_text(url: str, *, headers: dict[str, str] | None = None) -> tuple[int,
         return resp.status, resp.read().decode("utf-8", errors="replace")
 
 
+def _bind_clone_http_server(
+    testing_port: int,
+    protected_ports: frozenset[int],
+) -> ThreadingHTTPServer:
+    blocked = frozenset(protected_ports) | frozenset({OFFLINE_MOCK_PORT})
+    if testing_port != 0:
+        if testing_port in blocked:
+            raise ValueError(f"Clone controller port {testing_port} collides with protected or reserved port")
+        return ThreadingHTTPServer(("127.0.0.1", testing_port), _CloneHttpHandler)
+    for _ in range(32):
+        candidate = ThreadingHTTPServer(("127.0.0.1", 0), _CloneHttpHandler)
+        bound = int(candidate.server_address[1])
+        if bound not in blocked:
+            return candidate
+        candidate.server_close()
+    raise RuntimeError("Failed to bind isolated clone controller outside protected ports")
+
+
 @contextmanager
 def _clone_controller_server(
     tmp_path: Path,
     clone_db: Path,
     testing_port: int,
+    protected_ports: frozenset[int],
 ) -> Iterator[tuple[str, Any, desk.SqliteStorageAdapter]]:
     config, paths, gd, _ = desk.load_config(REPO_ROOT / "config.ini")
     results_dir = tmp_path / "results"
@@ -135,7 +154,7 @@ def _clone_controller_server(
         storage_backend="sqlite",
     )
 
-    server = ThreadingHTTPServer(("127.0.0.1", testing_port), _CloneHttpHandler)
+    server = _bind_clone_http_server(testing_port, protected_ports)
     server.daemon_threads = True
     bound_port = int(server.server_address[1])
     config.set("server", "port", str(bound_port))
@@ -205,9 +224,9 @@ def test_track_b_wal_safe_online_clone_schema_restore_lookup_export_and_receipts
         ).fetchone()
 
     # 2. Spin up isolated controller against clone DB on a non-colliding [testing] port
-    with _clone_controller_server(tmp_path, clone_db, testing_port) as (base_url, server, adapter):
+    with _clone_controller_server(tmp_path, clone_db, testing_port, protected_ports) as (base_url, server, adapter):
         bound_port = int(server.server_address[1])
-        assert bound_port not in protected_ports
+        assert bound_port not in protected_ports and bound_port != OFFLINE_MOCK_PORT
 
         hdrs = {"X-API-Token": CLONE_TOKEN}
         st_health, pay_health = _http_json(f"{base_url}/api/v1/health")

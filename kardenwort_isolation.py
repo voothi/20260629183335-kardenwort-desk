@@ -179,6 +179,19 @@ def derive_protected_ports(config: Any) -> FrozenSet[int]:
     return frozenset(ports)
 
 
+def _check_testing_port_collisions(key: str, port: int, protected: FrozenSet[int]) -> None:
+    if port == 0:
+        return
+    if port == OFFLINE_MOCK_PORT:
+        raise ValueError(
+            f"Testing port [{SEC_TESTING}].{key}={port} collides with reserved OFFLINE_MOCK_PORT"
+        )
+    if port in protected:
+        raise ValueError(
+            f"Testing port [{SEC_TESTING}].{key}={port} collides with live protected port {port}"
+        )
+
+
 def resolve_testing_port(
     config: Any,
     key: str,
@@ -192,10 +205,7 @@ def resolve_testing_port(
         return 0
     port = _parse_port_int(raw, f"[{SEC_TESTING}].{key}", allow_zero=True, min_nonzero=1024)
     protected = derive_protected_ports(config) if protected_ports is None else frozenset(protected_ports)
-    if port != 0 and port in protected:
-        raise ValueError(
-            f"Testing port [{SEC_TESTING}].{key}={port} collides with live protected port {port}"
-        )
+    _check_testing_port_collisions(key, port, protected)
     return port
 
 
@@ -210,6 +220,8 @@ def _validate_testing_port_attr(name: str, value: Any, protected: FrozenSet[int]
         return
     if not (1024 <= value <= 65535):
         raise ValueError(f"TestingIsolationConfig.{name}={value} must be 0 or 1024..65535")
+    if value == OFFLINE_MOCK_PORT:
+        raise ValueError(f"TestingIsolationConfig.{name}={value} collides with OFFLINE_MOCK_PORT")
     if value in protected:
         raise ValueError(f"TestingIsolationConfig.{name}={value} collides with extra_protected_ports")
 
@@ -237,6 +249,11 @@ def _validate_distinct_testing_ports(config: "TestingIsolationConfig") -> None:
         seen[port] = key
 
 
+def _validate_config_against_protected(config: "TestingIsolationConfig", protected: FrozenSet[int]) -> None:
+    for key in TESTING_PORT_KEYS:
+        _check_testing_port_collisions(key, getattr(config, key), protected)
+
+
 @dataclass(frozen=True)
 class TestingIsolationConfig:
     """Typed configuration for self-declared isolated testing, twin, and clone ports."""
@@ -262,6 +279,8 @@ class TestingIsolationConfig:
         protected_ports: Optional[Iterable[int]] = None,
     ) -> "TestingIsolationConfig":
         if isinstance(config, cls):
+            if protected_ports is not None:
+                _validate_config_against_protected(config, frozenset(protected_ports))
             return config
         protected = derive_protected_ports(config) if protected_ports is None else frozenset(protected_ports)
         extra = _parse_extra_protected_ports(_read_option(config, SEC_TESTING, "extra_protected_ports"))

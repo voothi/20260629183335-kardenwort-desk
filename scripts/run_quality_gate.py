@@ -14,7 +14,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Any, Callable, Mapping
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -302,15 +302,27 @@ def _resolve_openspec_cmd() -> list[str] | None:
     return [openspec_bin]
 
 
+_UNSET: Any = object()
+
+
+def _resolve_openspec_validate_inputs(
+    openspec_dir_exists: Any,
+    openspec_cmd: Any,
+    resolve_cmd: Callable[[], list[str] | None] = _resolve_openspec_cmd,
+) -> tuple[bool, list[str] | None]:
+    dir_exists = (REPO_ROOT / "openspec").exists() if openspec_dir_exists is _UNSET else bool(openspec_dir_exists)
+    cmd = resolve_cmd() if openspec_cmd is _UNSET else openspec_cmd
+    return dir_exists, cmd
+
+
 def _step_openspec_validate(
     allow_skip: bool = False,
     *,
-    openspec_dir_exists: bool | None = None,
-    openspec_cmd: list[str] | None = None,
+    openspec_dir_exists: Any = _UNSET,
+    openspec_cmd: Any = _UNSET,
 ) -> StepOutcome:
     t0 = time.perf_counter()
-    dir_exists = (REPO_ROOT / "openspec").exists() if openspec_dir_exists is None else openspec_dir_exists
-    cmd = _resolve_openspec_cmd() if (openspec_cmd is None and openspec_dir_exists is None) else openspec_cmd
+    dir_exists, cmd = _resolve_openspec_validate_inputs(openspec_dir_exists, openspec_cmd)
     if not dir_exists or cmd is None:
         reason = "openspec directory not present" if not dir_exists else "openspec CLI not found on PATH"
         if allow_skip:

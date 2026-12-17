@@ -293,3 +293,4 @@ def create_browser_test_server(
             if attempt == 127 or not allocation_collision(error, candidate):
                 error.add_note(f'Owned test listener bind: 127.0.0.1:{candidate}; attempt {attempt + 1}')
                 raise
+    raise RuntimeError('Failed to allocate an unblocked ephemeral test listener port after 128 attempts')

@@ -1427,6 +1427,19 @@ def test_isolation_urlsplit_fail_fast_and_pairwise_collisions():
     with pytest.raises(ValueError, match="collides"):
         isolation_cfg.TestingIsolationConfig.from_config(dup_cp)
 
+    # Centralized OFFLINE_MOCK_PORT (59999) rejection and existing-instance protected_ports re-validation
+    mock_cp = configparser.ConfigParser(interpolation=None)
+    mock_cp.read_dict({"testing": {"controller_port": str(isolation_cfg.OFFLINE_MOCK_PORT)}})
+    with pytest.raises(ValueError, match="OFFLINE_MOCK_PORT"):
+        isolation_cfg.resolve_testing_port(mock_cp, "controller_port")
+    with pytest.raises(ValueError, match="OFFLINE_MOCK_PORT"):
+        isolation_cfg.TestingIsolationConfig(spacy_twin_port=isolation_cfg.OFFLINE_MOCK_PORT)
+
+    existing_cfg = isolation_cfg.TestingIsolationConfig(controller_port=28081)
+    assert isolation_cfg.TestingIsolationConfig.from_config(existing_cfg, protected_ports={29999}) is existing_cfg
+    with pytest.raises(ValueError, match="collides"):
+        isolation_cfg.TestingIsolationConfig.from_config(existing_cfg, protected_ports={28081})
+
 
 def test_offline_probe_predicates_and_storage_backend_empty_override():
     """Step 7.7 Task 1.3: Offline probe short-circuit predicates and storage_backend_setting empty-override parity."""
@@ -1575,54 +1588,31 @@ def test_quality_gate_non_silent_skip_failures_and_allow_skip_opt_in(tmp_path: P
     os_opt = rqg._step_openspec_validate(allow_skip=True, openspec_dir_exists=True, openspec_cmd=None)
     assert os_opt.ok is True and os_opt.skipped is True
 
+    assert rqg._resolve_openspec_validate_inputs(
+        True, rqg._UNSET, resolve_cmd=lambda: ["openspec"]
+    ) == (True, ["openspec"])
+    assert rqg._resolve_openspec_validate_inputs(
+        True, None, resolve_cmd=lambda: ["openspec"]
+    ) == (True, None)
 
-def test_digital_twin_suite_honors_explicit_testing_ports_and_excludes_protected():
-    """Explicit [testing] twin ports bind deterministically and reject protected or OFFLINE_MOCK_PORT collisions."""
-    import socket
+
+def test_port_allocators_reject_reserved_and_exhausted_ranges():
+    """Step 7.9 Tasks 1.3/1.4/1.5: Zero-socket unit checks for reserved, protected, and exhausted port pools."""
     from http.server import BaseHTTPRequestHandler
-    from kardenwort_isolation import OFFLINE_MOCK_PORT, TestingIsolationConfig
+    from kardenwort_isolation import OFFLINE_MOCK_PORT
     from profiling import run_goldens
     from tests.browser_test_server import create_browser_test_server
-    from tests.fixtures.sidecar_twins import digital_twin_suite
-    from tests.live_asset_firewall import get_active_firewall_policy
-
-    policy = get_active_firewall_policy()
-    blocked = (policy.protected_ports if policy is not None else frozenset()) | frozenset({OFFLINE_MOCK_PORT})
-
-    picked: list[int] = []
-    sockets: list[socket.socket] = []
-    try:
-        while len(picked) < 4:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.bind(("127.0.0.1", 0))
-            port = int(sock.getsockname()[1])
-            if port in blocked or port in picked or port < 1024:
-                sock.close()
-                continue
-            picked.append(port)
-            sockets.append(sock)
-    finally:
-        for sock in sockets:
-            sock.close()
-
-    testing_cfg = TestingIsolationConfig(
-        spacy_twin_port=picked[0],
-        translation_twin_port=picked[1],
-        intellifiller_twin_port=picked[2],
-        anki_connect_twin_port=picked[3],
-    )
-    with digital_twin_suite(testing_cfg=testing_cfg, protected_ports=blocked - {OFFLINE_MOCK_PORT}) as twins:
-        assert twins.spacy.port == picked[0]
-        assert twins.translation.port == picked[1]
-        assert twins.intellifiller.port == picked[2]
-        assert twins.ankiconnect.port == picked[3]
 
     with pytest.raises(ValueError, match="reserved or protected"):
         create_browser_test_server(BaseHTTPRequestHandler, port=OFFLINE_MOCK_PORT)
     with pytest.raises(ValueError, match="reserved or protected"):
-        create_browser_test_server(BaseHTTPRequestHandler, port=picked[0], excluded_ports={picked[0]})
+        create_browser_test_server(BaseHTTPRequestHandler, port=28081, excluded_ports={28081})
+    with pytest.raises(RuntimeError, match="unblocked ephemeral"):
+        create_browser_test_server(BaseHTTPRequestHandler, excluded_ports=range(49152, 65536))
     with pytest.raises(ValueError, match="OFFLINE_MOCK_PORT"):
         run_goldens._bind_isolated_enqueue_server(OFFLINE_MOCK_PORT, frozenset(), "tok")
+    with pytest.raises(ValueError, match="live protected port"):
+        run_goldens._bind_isolated_enqueue_server(28081, frozenset({28081}), "tok")
 
 
 def test_benchmark_storage_case_zids_are_distinct_and_valid():

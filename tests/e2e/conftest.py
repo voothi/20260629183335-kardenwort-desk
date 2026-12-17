@@ -16,8 +16,10 @@ import pytest
 
 from kardenwort_controller import ControllerRequestHandler, ProcessSupervisor, SessionArbiter, _controller_runtime
 import kardenwort_desk as desk
+from kardenwort_isolation import derive_protected_ports
 from tests.browser_test_server import create_browser_test_server
 from tests.fixtures.sidecar_twins import DigitalTwinSuite, FakeTtsCliAdapter, digital_twin_suite
+from tests.live_asset_firewall import get_active_firewall_policy, load_live_config
 
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -522,7 +524,17 @@ def e2e_world(
     deepl_secrets.write_text("[DeepL]\nKey=e2e-fixture-deepl-key\n", encoding="utf-8")
     tts = FakeTtsCliAdapter.create(tmp_path)
 
-    with digital_twin_suite(translation_kwargs={"semicolon_split": True}) as twins:
+    active_policy = get_active_firewall_policy()
+    protected_ports = (
+        active_policy.protected_ports
+        if active_policy is not None
+        else derive_protected_ports(load_live_config(ROOT_DIR))
+    )
+
+    with digital_twin_suite(
+        translation_kwargs={"semicolon_split": True},
+        protected_ports=protected_ports,
+    ) as twins:
         config, paths, goldendict, config_path = _build_e2e_config(
             tmp_path,
             results_dir,
@@ -533,7 +545,9 @@ def e2e_world(
             twins,
             tts,
         )
-        with _controller_runtime(create_browser_test_server(ControllerRequestHandler)) as server:
+        with _controller_runtime(
+            create_browser_test_server(ControllerRequestHandler, excluded_ports=protected_ports)
+        ) as server:
             port = server.server_port
             config.set("server", "port", str(port))
             config.set("server", "controller_port", str(port))

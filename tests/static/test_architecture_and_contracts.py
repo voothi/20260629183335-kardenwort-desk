@@ -2112,6 +2112,7 @@ _GOVERNED_JS_SLICES: dict[str, tuple[str, ...]] = {
         "readQueryZid",
         "readBodyZid",
         "resolveWatchdogZid",
+        "isWatchdogCurrentlyActive",
         "clearWatchdogHandles",
         "isOfflineNavigator",
         "isWatchdogTranslatingStage",
@@ -2163,6 +2164,9 @@ _GOVERNED_JS_SLICES: dict[str, tuple[str, ...]] = {
         "onWatchdogStreamEvent",
         "bindWatchdogGlobals",
         "initWatchdog",
+        "stopWatchdog",
+        "handleWatchdogPageHide",
+        "handleWatchdogPageShow",
     ),
     "web/js/features/audio.js": (
         "isPendingTransCell",

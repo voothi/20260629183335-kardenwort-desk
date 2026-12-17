@@ -26,12 +26,11 @@ import pytest
 from kardenwort_db import KardenwortDB
 import kardenwort_desk as desk
 from kardenwort_desk import ErrorCode, SqliteStorageAdapter, StructuredError
-from kardenwort_isolation import derive_protected_ports
+from kardenwort_isolation import OFFLINE_MOCK_PORT, derive_protected_ports
 import kardenwort_preferences as legacy_preferences
 from kardenwort_save_receipts import SaveReceipt, SaveReceiptError
 from kardenwort_sqlite_preferences import PreferenceConflict, PreferencesAdapter
 import kardenwort_state_backup as state_backup
-from tests.conftest import OFFLINE_MOCK_PORT
 from tests.live_asset_firewall import (
     LiveAssetPolicy,
     get_active_firewall_policy,
@@ -1373,6 +1372,9 @@ def test_live_asset_and_port_firewall_blocks_live_mutations_secrets_and_ports(tm
             sqlite3.connect(fake_policy.live_db_path)
 
         with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            sqlite3.connect(str(fake_policy.live_db_path).encode("utf-8"))
+
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
             sqlite3.connect(f"file:{fake_policy.live_db_path}?x=mode=memory", uri=True)
 
         with pytest.raises(PermissionError, match="Live-Asset Firewall"):
@@ -1380,6 +1382,9 @@ def test_live_asset_and_port_firewall_blocks_live_mutations_secrets_and_ports(tm
 
         with pytest.raises(PermissionError, match="Live-Asset Firewall"):
             sqlite3.connect(Path(fake_policy.live_results_dir) / "evil.db")
+
+        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            sqlite3.connect(str(Path(fake_policy.live_results_dir) / "evil_bytes.db").encode("utf-8"))
 
         with pytest.raises(PermissionError, match="Live-Asset Firewall"):
             sqlite3.connect(Path(fake_policy.live_favorites_dir) / "evil.db")
@@ -1625,3 +1630,60 @@ def test_blank_line_multi_padding_sqlite_tsv_parity_and_ipa_audio_preservation(t
     assert after_mut[0]["sentence_source_audio"] is None
     assert after_mut[1]["sentence_source_ipa"] == "/gamma delta/"
     assert after_mut[1]["sentence_source_audio"] == "[sound:s2.mp3]"
+
+
+def test_digital_twin_suite_honors_explicit_testing_ports_and_golden_enqueue_auth():
+    """Step 7.9 Tasks 1.4/1.5: Live explicit [testing] twin binding, clone port guard, and 403 golden enqueue auth."""
+    from kardenwort_isolation import TestingIsolationConfig
+    from profiling import run_goldens
+    from tests.fixtures.sidecar_twins import digital_twin_suite
+    from tests.integration import test_live_db_clone_smoke as clone_smoke
+
+    policy = get_active_firewall_policy()
+    protected = policy.protected_ports if policy is not None else frozenset()
+    blocked = protected | frozenset({OFFLINE_MOCK_PORT})
+
+    picked: list[int] = []
+    sockets: list[socket.socket] = []
+    try:
+        while len(picked) < 4:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+            if port in blocked or port in picked or port < 1024:
+                sock.close()
+                continue
+            picked.append(port)
+            sockets.append(sock)
+    finally:
+        for sock in sockets:
+            sock.close()
+
+    testing_cfg = TestingIsolationConfig(
+        spacy_twin_port=picked[0],
+        translation_twin_port=picked[1],
+        intellifiller_twin_port=picked[2],
+        anki_connect_twin_port=picked[3],
+    )
+    with digital_twin_suite(testing_cfg=testing_cfg, protected_ports=protected) as twins:
+        assert twins.spacy.port == picked[0]
+        assert twins.translation.port == picked[1]
+        assert twins.intellifiller.port == picked[2]
+        assert twins.ankiconnect.port == picked[3]
+
+    with pytest.raises(ValueError, match="protected or reserved"):
+        clone_smoke._bind_clone_http_server(OFFLINE_MOCK_PORT, protected)
+
+    with run_goldens._isolated_controller_enqueue_server(0, protected, "expected-tok") as ctrl_port:
+        assert ctrl_port not in blocked
+        bad_req = urllib.request.Request(
+            f"http://127.0.0.1:{ctrl_port}/session/progressive/enqueue",
+            data=b"{}",
+            headers={"Content-Type": "application/json", "X-API-Token": "wrong-tok"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as err_info:
+            urllib.request.urlopen(bad_req, timeout=5.0)
+        assert err_info.value.code == 403
+        err_payload = json.loads(err_info.value.read().decode("utf-8"))
+        assert err_payload.get("error_code") == "UNAUTHORIZED"

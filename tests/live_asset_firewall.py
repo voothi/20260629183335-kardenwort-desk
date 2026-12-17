@@ -189,10 +189,16 @@ def _handle_open_event(args: tuple[Any, ...], policy: LiveAssetPolicy) -> None:
     _check_mutation_target(raw_path, policy, "open(write)")
 
 
+def _decode_sqlite_target(raw_arg: Any) -> str:
+    if isinstance(raw_arg, (str, bytes, os.PathLike)):
+        return os.fsdecode(os.fspath(raw_arg))
+    return str(raw_arg)
+
+
 def _handle_sqlite_event(args: tuple[Any, ...], policy: LiveAssetPolicy) -> None:
     if not args:
         return
-    raw = str(args[0])
+    raw = _decode_sqlite_target(args[0])
     if raw == ":memory:":
         return
     fs_path, is_ro_uri, is_memory = _parse_sqlite_target(raw)

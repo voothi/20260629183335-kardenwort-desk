@@ -66,7 +66,7 @@ class _IsolatedEnqueueHandler(BaseHTTPRequestHandler):
         expected_token = getattr(self.server, "api_token", "")
         provided_token = (self.headers.get("X-API-Token") or "").strip()
         if expected_token and provided_token != expected_token:
-            self._send_json(401, {"status": "error", "message": "Unauthorized"})
+            self._send_json(403, {"status": "error", "error_code": "UNAUTHORIZED", "message": "Unauthorized"})
             return
         if self.path.split("?", 1)[0] == "/session/progressive/enqueue":
             self._send_json(200, {"status": "success"})
@@ -322,10 +322,22 @@ def _run_isolated_goldens(
     os.environ["KARDENWORT_HOME"] = str(secrets_home)
     os.environ.pop("KARDENWORT_SECRETS_FILE", None)
 
+    explicit_twin_ports = frozenset(
+        port
+        for port in (
+            testing_cfg.spacy_twin_port,
+            testing_cfg.translation_twin_port,
+            testing_cfg.intellifiller_twin_port,
+            testing_cfg.anki_connect_twin_port,
+        )
+        if port != 0
+    )
+    controller_excluded_ports = protected_ports | explicit_twin_ports
+
     try:
         with (
             _isolated_controller_enqueue_server(
-                testing_cfg.controller_port, protected_ports, ISOLATED_GOLDEN_TOKEN
+                testing_cfg.controller_port, controller_excluded_ports, ISOLATED_GOLDEN_TOKEN
             ) as ctrl_port,
             digital_twin_suite(
                 translation_kwargs={"semicolon_split": True},

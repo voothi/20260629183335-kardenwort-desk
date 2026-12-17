@@ -614,3 +614,117 @@ def test_e2e_02_stop_polling_unblocks_restarted_poll_and_stop_clears_state(
     finally:
         with eq._lock:
             eq._active_progressive_sessions.pop(zid, None)
+
+
+def test_e2e_02_bfcache_pagehide_and_pageshow_restores_watchdog_symmetrically(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.9 Task 1.1: persisted pagehide/pageshow restores DeskWatchdog; non-persisted stays stopped."""
+    e2e_world.config.set("rendering", "display_mode", "progressive")
+    e2e_world.config.set("pipeline", "progressive_text_translation", "true")
+    e2e_world.config.set("triggers", "run_text_translation", "auto")
+    e2e_world.config.set("triggers", "run_lemma_base_translation", "auto")
+
+    zid = e2e_world.seed_two_sentence_session("20261217060209", empty_translations=True)
+    eq = e2e_world.server.arbiter.enrichment_queue
+    with eq._lock:
+        eq._active_progressive_sessions[zid] = True
+    try:
+        e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+
+        bfcache_probe = e2e_page.evaluate(
+            """() => {
+                const activeBefore = window._kwWatchdog !== undefined && Boolean(window._kwSkeletonPollTimer);
+                const oldPollFn = window._kwPollSessionStatus;
+                window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+                const afterPersistedHide = {
+                    watchdogUndefined: window._kwWatchdog === undefined,
+                    pollTimer: window._kwSkeletonPollTimer,
+                    initTimer: window._kwSkeletonInitialPollTimer,
+                    maxTimer: window._kwWatchdogMaxTimer,
+                    unsub: window._kwWatchdogUnsubscribe,
+                };
+                window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+                const afterPersistedShow = {
+                    watchdogActive: window._kwWatchdog !== undefined,
+                    pollTimerActive: Boolean(window._kwSkeletonPollTimer),
+                    unsubActive: typeof window._kwWatchdogUnsubscribe === 'function',
+                    freshPollFn: window._kwPollSessionStatus !== oldPollFn,
+                };
+                // Non-persisted pagehide clears resume intent so a later pageshow stays stopped.
+                window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false }));
+                window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+                const afterNonPersistedCycle = {
+                    watchdogUndefined: window._kwWatchdog === undefined,
+                    pollTimer: window._kwSkeletonPollTimer,
+                    unsub: window._kwWatchdogUnsubscribe,
+                };
+                // Re-arm once via persisted bfcache cycle and verify live SSE settlement works after restore.
+                window.initWatchdog();
+                window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+                window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+                return {
+                    activeBefore,
+                    afterPersistedHide,
+                    afterPersistedShow,
+                    afterNonPersistedCycle,
+                    restoredActive: window._kwWatchdog !== undefined && Boolean(window._kwSkeletonPollTimer),
+                };
+            }"""
+        )
+        assert bfcache_probe["activeBefore"] is True, bfcache_probe
+        assert bfcache_probe["afterPersistedHide"] == {
+            "watchdogUndefined": True,
+            "pollTimer": None,
+            "initTimer": None,
+            "maxTimer": None,
+            "unsub": None,
+        }, bfcache_probe
+        assert bfcache_probe["afterPersistedShow"] == {
+            "watchdogActive": True,
+            "pollTimerActive": True,
+            "unsubActive": True,
+            "freshPollFn": True,
+        }, bfcache_probe
+        assert bfcache_probe["afterNonPersistedCycle"] == {
+            "watchdogUndefined": True,
+            "pollTimer": None,
+            "unsub": None,
+        }, bfcache_probe
+        assert bfcache_probe["restoredActive"] is True, bfcache_probe
+
+        # Verify restored SSE + watchdog settle pending skeletons cleanly after bfcache pageshow.
+        e2e_page.wait_for_function(
+            "() => Boolean(window.SSEBridge && window.SSEBridge.getActiveSource() "
+            "&& window.SSEBridge.getActiveSource().readyState === 1)"
+        )
+        e2e_world.adapter.update_sentence_translation(zid, 1, "Дом большой.")
+        e2e_world.adapter.update_sentence_translation(zid, 2, "Дерево старое.")
+        e2e_world.adapter.update_word(zid, 1, 0, "word_destination", "дом")
+        e2e_world.adapter.update_word(zid, 2, 0, "word_destination", "дерево")
+        with eq._lock:
+            eq._active_progressive_sessions.pop(zid, None)
+
+        EventDispatcher.get_instance().publish(
+            zid,
+            {
+                "stage": "finished",
+                "status": "success",
+                "translatedText": "Дом большой.\nДерево старое.",
+                "sentences": [
+                    {"sentence_index": 1, "sentence_destination": "Дом большой."},
+                    {"sentence_index": 2, "sentence_destination": "Дерево старое."},
+                ],
+                "rows": {
+                    "0": {"lemma": "Haus", "trans": "дом", "sentence_idx": 1, "token_order": 0},
+                    "1": {"lemma": "Baum", "trans": "дерево", "sentence_idx": 2, "token_order": 0},
+                },
+            },
+        )
+        expect(e2e_page.get_by_test_id("kw-skeleton-cell")).to_have_count(0)
+        expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("дом")
+        assert e2e_page.evaluate("() => Boolean(window._kwWatchdogResolved)") is True
+    finally:
+        with eq._lock:
+            eq._active_progressive_sessions.pop(zid, None)
