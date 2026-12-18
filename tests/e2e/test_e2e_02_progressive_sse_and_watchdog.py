@@ -245,11 +245,110 @@ def test_e2e_02_ellipsis_translations_survive_orphan_cleanup_and_workspace_tabs_
         assert stop_probe["tcTextAfterStalePoll"] == "Wait...", stop_probe
         assert stop_probe["resolvedAfterStalePoll"] is False, stop_probe
 
-        with eq._lock:
-            eq._active_progressive_sessions.pop(zid, None)
+        # Persist partial ellipsis-terminated translations for sentence 1 / row 0 (leaving sentence 2 / row 1
+        # pending) and mirror them onto WorkspaceTabs cards so executeCleanSkeletonStrip() ->
+        # stripSkeletonPlaceholderNode() + normalizeCardSkeletons('timeout') + probePostTimeoutStatus()
+        # all see truthful completed ellipsis values alongside unresolved row 1 skeletons.
+        e2e_world.adapter.update_sentence_translation(zid, 1, "Wait...")
+        e2e_world.adapter.update_word(zid, 1, 0, "word_destination", "usw...")
+        strip_probe = e2e_page.evaluate(
+            """() => {
+                const cards = window.WorkspaceTabs ? window.WorkspaceTabs.getCards() : [];
+                for (let i = 0; i < cards.length; i += 1) {
+                    if (cards[i].seq_num === 1 || cards[i].sentence_idx === 1) {
+                        cards[i].translated_text = 'Wait...';
+                    }
+                    const words = cards[i].words || [];
+                    for (let j = 0; j < words.length; j += 1) {
+                        if (String(words[j].row_id) === '0') {
+                            words[j].translation = 'usw...';
+                            words[j].is_pending = false;
+                            words[j].row_html = null;
+                        }
+                    }
+                }
 
-        e2e_page.evaluate("() => window.cleanupOrphanSkeletons()")
+                const ellipsisLeaf = document.createElement('span');
+                ellipsisLeaf.className = 'skeleton-loader';
+                ellipsisLeaf.setAttribute('data-pending', 'true');
+                ellipsisLeaf.textContent = 'usw...';
+                window.stripSkeletonPlaceholderNode(ellipsisLeaf);
 
+                const placeholderLeaf = document.createElement('span');
+                placeholderLeaf.className = 'skeleton-loader kw-skeleton-cell';
+                placeholderLeaf.setAttribute('data-pending', 'true');
+                placeholderLeaf.setAttribute('data-skeleton-placeholder', 'true');
+                placeholderLeaf.textContent = 'Google...';
+                window.stripSkeletonPlaceholderNode(placeholderLeaf);
+
+                return {
+                    ellipsisText: ellipsisLeaf.textContent,
+                    ellipsisPending: (
+                        ellipsisLeaf.classList.contains('skeleton-loader')
+                        || ellipsisLeaf.hasAttribute('data-pending')
+                    ),
+                    placeholderText: placeholderLeaf.textContent,
+                    placeholderPending: (
+                        placeholderLeaf.classList.contains('skeleton-loader')
+                        || placeholderLeaf.hasAttribute('data-pending')
+                        || placeholderLeaf.hasAttribute('data-skeleton-placeholder')
+                    ),
+                };
+            }"""
+        )
+        assert strip_probe == {
+            "ellipsisText": "usw...",
+            "ellipsisPending": False,
+            "placeholderText": "",
+            "placeholderPending": False,
+        }, strip_probe
+
+        inflight_status: set[object] = set()
+        settled_status_codes: list[int] = []
+
+        def _on_status_request(req) -> None:
+            if "/session/status" in req.url:
+                inflight_status.add(req)
+
+        def _on_status_response(resp) -> None:
+            if "/session/status" in resp.url:
+                settled_status_codes.append(resp.status)
+
+        def _on_status_done(req) -> None:
+            inflight_status.discard(req)
+
+        e2e_page.on("request", _on_status_request)
+        e2e_page.on("response", _on_status_response)
+        e2e_page.on("requestfinished", _on_status_done)
+        e2e_page.on("requestfailed", _on_status_done)
+        try:
+            with e2e_page.expect_response(lambda r: "/session/status" in r.url and r.status == 200):
+                e2e_page.evaluate(
+                    """() => {
+                        window._kwAdvanceActiveElapsedMs(120000);
+                        window.cleanupOrphanSkeletons();
+                    }"""
+                )
+            e2e_page.wait_for_function("() => Boolean(window._kwWatchdogResolved)")
+            e2e_page.evaluate("() => new Promise(resolve => requestAnimationFrame(resolve))")
+            while inflight_status:
+                with e2e_page.expect_event(
+                    "requestfinished",
+                    predicate=lambda req: "/session/status" in req.url,
+                ):
+                    pass
+            e2e_page.evaluate(
+                "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+            )
+        finally:
+            e2e_page.remove_listener("request", _on_status_request)
+            e2e_page.remove_listener("response", _on_status_response)
+            e2e_page.remove_listener("requestfinished", _on_status_done)
+            e2e_page.remove_listener("requestfailed", _on_status_done)
+
+        assert settled_status_codes and all(code == 200 for code in settled_status_codes), settled_status_codes
+        assert e2e_page.evaluate("() => Boolean(window._kwWatchdogResolved)") is True
+        assert e2e_page.evaluate("() => Boolean(window.AppState && window.AppState.isFinished)") is False
         expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("Wait...")
         expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("usw...")
         expect(e2e_page.locator('[data-skeleton-placeholder="true"]')).to_have_count(0)
@@ -749,15 +848,17 @@ def test_e2e_02_timed_out_watchdog_preserves_resolved_state_across_bfcache(
         expect(e2e_page.get_by_test_id("kw-skeleton-cell").first).to_be_visible()
 
         # Expire watchdog hard ceiling while session remains unfinished so executeCleanSkeletonStrip() resolves it.
-        with eq._lock:
-            eq._active_progressive_sessions.pop(zid, None)
-        e2e_page.evaluate(
-            """() => {
-                window._kwAdvanceActiveElapsedMs(120000);
-                window._kwPollSessionStatus();
-            }"""
-        )
+        with e2e_page.expect_response(lambda r: "/session/status" in r.url and r.status == 200):
+            e2e_page.evaluate(
+                """() => {
+                    window._kwAdvanceActiveElapsedMs(120000);
+                    window._kwPollSessionStatus();
+                }"""
+            )
         e2e_page.wait_for_function("() => Boolean(window._kwWatchdogResolved)")
+        e2e_page.evaluate(
+            "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+        )
         expect(e2e_page.get_by_test_id("kw-skeleton-cell")).to_have_count(0)
 
         bfcache_state = e2e_page.evaluate(
@@ -783,6 +884,22 @@ def test_e2e_02_timed_out_watchdog_preserves_resolved_state_across_bfcache(
             "pendingAfterShow": 0,
         }, bfcache_state
 
+        # Wait for post-pageshow SSE committed recovery to settle and confirm AppState.isFinished stays False.
+        expect(e2e_page.locator('[data-testid="kw-sse-status"][data-sync="synced"]')).to_have_count(1)
+        assert e2e_page.evaluate(
+            """() => ({
+                isFinished: Boolean(window.AppState && window.AppState.isFinished),
+                resolved: Boolean(window._kwWatchdogResolved),
+                watchdogInactive: window._kwWatchdog === undefined && window._kwSkeletonPollTimer === null,
+                pending: window.countPendingSkeletons(),
+            })"""
+        ) == {
+            "isFinished": False,
+            "resolved": True,
+            "watchdogInactive": True,
+            "pending": 0,
+        }
+
         # Switching to untranslated sentence tabs must not resurrect skeleton loaders.
         e2e_page.get_by_test_id("kw-tab-chip-3").click()
         expect(e2e_page.get_by_test_id("kw-tab-chip-3")).to_have_attribute("aria-selected", "true")
@@ -790,7 +907,10 @@ def test_e2e_02_timed_out_watchdog_preserves_resolved_state_across_bfcache(
         e2e_page.get_by_test_id("kw-tab-chip-2").click()
         expect(e2e_page.get_by_test_id("kw-tab-chip-2")).to_have_attribute("aria-selected", "true")
         expect(e2e_page.get_by_test_id("kw-skeleton-cell")).to_have_count(0)
-        assert e2e_page.evaluate("() => Boolean(window._kwWatchdogResolved) && window.countPendingSkeletons() === 0")
+        assert e2e_page.evaluate(
+            "() => Boolean(window._kwWatchdogResolved) && !Boolean(window.AppState && window.AppState.isFinished) "
+            "&& window.countPendingSkeletons() === 0"
+        )
 
         # Non-persisted unload still clears _kwWatchdogResolved cleanly.
         assert e2e_page.evaluate(

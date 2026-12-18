@@ -35,6 +35,7 @@ def test_e2e_07_smoke_delete_save_undo_restores_row_and_selection(
     # Ctrl+Z restores deleted row cleanly; saving persists restoration to SQLite.
     e2e_page.keyboard.press("Control+z")
     expect(row0).to_be_visible()
+    expect(save_btn).to_be_enabled()
     with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
         save_btn.click()
     e2e_world.flush_state(e2e_page)
