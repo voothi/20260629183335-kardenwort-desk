@@ -1003,3 +1003,67 @@ def test_admin_http_import_tsv_backup_snapshot_dump_sql_and_vacuum(tmp_path: Pat
             assert resp.status == 200
             vac_data = json.loads(resp.read().decode("utf-8"))["data"]
             assert vac_data["ok"] is True and vac_data["completed"] is True
+
+
+def test_export_favorites_flow_preserves_sqlite_row_stale_for_und_and_bcp47_tsv_paths(tmp_path: Path):
+    """Step 7.13 Task 1.2: core_export parses .und/.pt_br/.zh-Hans TSV paths without bypassing ROW_STALE."""
+    env = _make_project_env(tmp_path)
+    adapter: SqliteStorageAdapter = env["adapter"]
+    cfg = env["config"]
+    paths = env["resolved_paths"]
+    results_dir: Path = paths["results_dir"]
+
+    headers = [
+        "TokenOrder",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "SentenceDestination",
+        "Quotation",
+        "WordSource",
+        "WordSourceInflectedForm",
+        "WordDestination",
+        "DeskSelected",
+    ]
+    for zid, fname, slug, lang in (
+        ("20261218201201", "20261218201201-hello.und.tsv", "hello", "und"),
+        ("20261218201202", "20261218201202-ola.pt_br.tsv", "ola", "pt_br"),
+        ("20261218201203", "20261218201203-dr.smith.tsv", "dr.smith", "de"),
+    ):
+        rows = [["0", "1", "Alpha.", "Beta.", "Alpha", "Alpha", "Alpha", "Beta", "1"]]
+        adapter.save_session(
+            session_zid=zid,
+            slug=slug,
+            source_language=lang,
+            target_language="ru",
+            text_mode="single",
+            source_raw_text="Alpha.",
+            headers=headers,
+            data_rows=rows,
+        )
+        tsv_path = results_dir / fname
+        desk.save_tsv_rows_safely(tsv_path, [], headers, rows)
+
+        with pytest.raises(StructuredError) as stale_exc:
+            desk.core_export(
+                tsv_path,
+                [0],
+                cfg,
+                paths,
+                fingerprint="intentionally-stale-fp",
+                language=lang,
+                zid=zid,
+            )
+        assert stale_exc.value.error_code == ErrorCode.ROW_STALE
+
+        current_fp = desk.canonical_sqlite_fingerprint(adapter.restore_session(zid))
+        res = desk.core_export(
+            tsv_path,
+            [0],
+            cfg,
+            paths,
+            fingerprint=current_fp,
+            language=lang,
+            zid=zid,
+        )
+        assert res["delivery_state"] == "favorites_saved"
+        assert res["exported_count"] == 1

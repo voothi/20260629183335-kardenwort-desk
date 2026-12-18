@@ -1632,6 +1632,244 @@ def test_blank_line_multi_padding_sqlite_tsv_parity_and_ipa_audio_preservation(t
     assert after_mut[1]["sentence_source_audio"] == "[sound:s2.mp3]"
 
 
+def test_will_split_sqlite_padding_parity_tabular_media_update_and_insert_sentences(tmp_path: Path):
+    """Step 7.13 Task 1.1: will_split SQLite padding matches TSV, tabular IPA/audio updates, insert keeps media."""
+    from profiling import run_goldens
+
+    text = "Alpha beta. Gamma delta."
+    mapping_with_media = (
+        DEFAULT_MAPPING.replace(
+            "SentenceSource\n",
+            "SentenceSource\nSentenceSourceIPA\nSentenceSourceAudio\n",
+            1,
+        )
+        + "\n[fields_mapping.word]\n"
+        + "Quotation=quotation\n"
+        + "WordSource=lemma\n"
+        + "WordSourceInflectedForm=inflected\n"
+        + "SentenceSourceIndex=sentence_index\n"
+        + "SentenceSource=sentence_source\n"
+    )
+    cfg, resolved_paths, adapter = _make_sqlite_env(tmp_path, mapping_text=mapping_with_media)
+    cfg.set("settings", "anki_context_mode", "single")
+    cfg.set("settings", "anki_context_words_before", "1")
+    cfg.set("settings", "anki_context_words_after", "1")
+    cfg.set("settings", "anki_context_max_words", "40")
+    cfg.set("storage", "cache_ttl_seconds", "0")
+    cfg.read_dict(
+        {
+            "sentences_mode": {"enabled": "true", "delivery_mode": "window", "max_chars": "5"},
+            "triggers": {
+                "run_text_translation": "manual",
+                "run_lemma_base_translation": "manual",
+            },
+            "progressive_translation": {"enabled": "false"},
+            "server": {"enabled": "true", "port": str(OFFLINE_MOCK_PORT), "api_key": "split-tok"},
+            "wordfill": {"enabled": "false"},
+            "rendering": {"display_mode": "monolithic"},
+        }
+    )
+    resolved_paths["kardenwort_workspace"] = tmp_path
+    resolved_paths["kardenwort_python"] = tmp_path / "python"
+
+    policy = get_active_firewall_policy()
+    protected = policy.protected_ports if policy is not None else frozenset()
+
+    # 1. TSV backend baseline for will_split master + child padded SentenceSource
+    tsv_cfg = configparser.ConfigParser(interpolation=None)
+    tsv_cfg.read_dict({sec: dict(cfg.items(sec)) for sec in cfg.sections()})
+    tsv_cfg.set("storage", "backend", "tsv")
+    tsv_results = tmp_path / "tsv_split_results"
+    tsv_results.mkdir()
+    tsv_paths = dict(resolved_paths, results_dir=tsv_results, storage_backend="tsv")
+    tsv_master_zid = "20261218200100"
+    with run_goldens._isolated_controller_enqueue_server(0, protected, "split-tok") as ctrl_port:
+        cfg.set("server", "port", str(ctrl_port))
+        tsv_cfg.set("server", "port", str(ctrl_port))
+        desk.run_render_flow(
+            text=text,
+            language="und",
+            zid=tsv_master_zid,
+            text_mode="single",
+            config=tsv_cfg,
+            resolved_paths=tsv_paths,
+            spawn_children=False,
+            wordfill_cfg={"enabled": False},
+            api_token="split-tok",
+            server_enabled=True,
+        )
+        tsv_master_files = list(tsv_results.glob(f"{tsv_master_zid}-*.tsv"))
+        assert len(tsv_master_files) == 1
+        _, m_headers, m_rows = desk.load_tsv_rows(tsv_master_files[0])
+        m_idx_col = m_headers.index("SentenceSourceIndex")
+        m_src_col = m_headers.index("SentenceSource")
+        tsv_master_by_idx: dict[int, str] = {}
+        for row in m_rows:
+            tsv_master_by_idx.setdefault(int(row[m_idx_col]), row[m_src_col])
+        assert tsv_master_by_idx == {1: "Alpha beta. Gamma", 2: "beta. Gamma delta."}
+
+        tsv_child1_files = list(tsv_results.glob("20261218200101-*.tsv"))
+        tsv_child2_files = list(tsv_results.glob("20261218200102-*.tsv"))
+        assert len(tsv_child1_files) == 1 and len(tsv_child2_files) == 1
+        _, c1_headers, c1_rows = desk.load_tsv_rows(tsv_child1_files[0])
+        _, c2_headers, c2_rows = desk.load_tsv_rows(tsv_child2_files[0])
+        assert c1_rows[0][c1_headers.index("SentenceSource")] == tsv_master_by_idx[1]
+        assert c2_rows[0][c2_headers.index("SentenceSource")] == tsv_master_by_idx[2]
+
+        # 2. Pre-seed child 1 with padded sentence_source + IPA/audio, then run SQLite will_split
+        #    so both master & child padding parity AND child media preservation under will_split are proven.
+        sql_master_zid = "20261218200200"
+        sql_paths = dict(resolved_paths, storage_backend="sqlite")
+        adapter.save_session(
+            session_zid="20261218200201",
+            slug="alpha-beta",
+            source_language="und",
+            target_language="ru",
+            text_mode="single",
+            source_raw_text="Alpha beta.",
+            sentences=[
+                {
+                    "session_zid": "20261218200201",
+                    "sentence_index": 1,
+                    "sentence_source": tsv_master_by_idx[1],
+                    "sentence_source_ipa": "/c1-pre/",
+                    "sentence_source_audio": "[sound:c1-pre.mp3]",
+                }
+            ],
+            words=[],
+            zid="20261218200201",
+        )
+        desk.run_render_flow(
+            text=text,
+            language="und",
+            zid=sql_master_zid,
+            text_mode="single",
+            config=cfg,
+            resolved_paths=sql_paths,
+            spawn_children=False,
+            wordfill_cfg={"enabled": False},
+            api_token="split-tok",
+            server_enabled=True,
+        )
+        sql_master_sents = adapter.db.get_sentences_by_session(sql_master_zid)
+        assert [(s["sentence_index"], s["sentence_source"]) for s in sql_master_sents] == [
+            (1, tsv_master_by_idx[1]),
+            (2, tsv_master_by_idx[2]),
+        ]
+        sql_child1_sents = adapter.db.get_sentences_by_session("20261218200201")
+        sql_child2_sents = adapter.db.get_sentences_by_session("20261218200202")
+        assert [(s["sentence_index"], s["sentence_source"]) for s in sql_child1_sents] == [
+            (1, tsv_master_by_idx[1]),
+        ]
+        assert sql_child1_sents[0]["sentence_source_ipa"] == "/c1-pre/"
+        assert sql_child1_sents[0]["sentence_source_audio"] == "[sound:c1-pre.mp3]"
+        assert [(s["sentence_index"], s["sentence_source"]) for s in sql_child2_sents] == [
+            (1, tsv_master_by_idx[2]),
+        ]
+
+        # 3. Seed IPA/audio on master, then re-render master -> media stays preserved
+        with adapter.db.get_connection() as conn:
+            conn.execute(
+                "UPDATE sentences SET sentence_source_ipa = ?, sentence_source_audio = ? "
+                "WHERE session_zid = ? AND sentence_index = 1;",
+                ("/m1/", "[sound:m1.mp3]", sql_master_zid),
+            )
+            conn.execute(
+                "UPDATE sentences SET sentence_source_ipa = ?, sentence_source_audio = ? "
+                "WHERE session_zid = ? AND sentence_index = 2;",
+                ("/m2/", "[sound:m2.mp3]", sql_master_zid),
+            )
+        desk.run_render_flow(
+            text=text,
+            language="und",
+            zid=sql_master_zid,
+            text_mode="single",
+            config=cfg,
+            resolved_paths=sql_paths,
+            spawn_children=False,
+            wordfill_cfg={"enabled": False},
+            api_token="split-tok",
+            server_enabled=True,
+        )
+        resaved_master = adapter.db.get_sentences_by_session(sql_master_zid)
+        assert [s["sentence_source_ipa"] for s in resaved_master] == ["/m1/", "/m2/"]
+        assert [s["sentence_source_audio"] for s in resaved_master] == ["[sound:m1.mp3]", "[sound:m2.mp3]"]
+
+    # 4. Explicit non-empty tabular SentenceSourceIPA / SentenceSourceAudio updates existing multi-sentence session
+    comments, headers, data_rows = adapter.load_tsv_rows(sql_master_zid)
+    col_sidx = headers.index("SentenceSourceIndex")
+    col_ipa = headers.index("SentenceSourceIPA")
+    col_aud = headers.index("SentenceSourceAudio")
+    updated_s1 = False
+    for row in data_rows:
+        if row[col_sidx] == "1" and not updated_s1:
+            row[col_ipa] = "/m1-updated/"
+            row[col_aud] = "[sound:m1-updated.mp3]"
+            updated_s1 = True
+        else:
+            row[col_ipa] = ""
+            row[col_aud] = ""
+    assert updated_s1 is True
+    adapter.save_session(
+        session_zid=sql_master_zid,
+        slug="alpha-beta",
+        source_language="und",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text=text,
+        comments=comments,
+        headers=headers,
+        data_rows=data_rows,
+        working_tsv_path=None,
+        zid=sql_master_zid,
+    )
+    after_tab = adapter.db.get_sentences_by_session(sql_master_zid)
+    assert after_tab[0]["sentence_source_ipa"] == "/m1-updated/"
+    assert after_tab[0]["sentence_source_audio"] == "[sound:m1-updated.mp3]"
+    assert after_tab[1]["sentence_source_ipa"] == "/m2/"
+    assert after_tab[1]["sentence_source_audio"] == "[sound:m2.mp3]"
+
+    # 5. KardenwortDB.insert_sentences preserves media on unchanged source, updates explicit, drops on source change
+    adapter.db.insert_sentences(
+        [
+            {
+                "session_zid": sql_master_zid,
+                "sentence_index": 1,
+                "sentence_source": tsv_master_by_idx[1],
+                "sentence_destination": "Dest 1",
+            },
+            {
+                "session_zid": sql_master_zid,
+                "sentence_index": 2,
+                "sentence_source": tsv_master_by_idx[2],
+                "sentence_destination": "Dest 2",
+                "sentence_source_ipa": "/m2-explicit/",
+                "sentence_source_audio": "[sound:m2-explicit.mp3]",
+            },
+        ],
+        zid=sql_master_zid,
+    )
+    after_insert = adapter.db.get_sentences_by_session(sql_master_zid)
+    assert after_insert[0]["sentence_source_ipa"] == "/m1-updated/"
+    assert after_insert[0]["sentence_source_audio"] == "[sound:m1-updated.mp3]"
+    assert after_insert[1]["sentence_source_ipa"] == "/m2-explicit/"
+    assert after_insert[1]["sentence_source_audio"] == "[sound:m2-explicit.mp3]"
+
+    adapter.db.insert_sentence(
+        {
+            "session_zid": sql_master_zid,
+            "sentence_index": 1,
+            "sentence_source": "Changed sentence text.",
+            "sentence_destination": "Dest 1 changed",
+        },
+        zid=sql_master_zid,
+    )
+    after_change = adapter.db.get_sentences_by_session(sql_master_zid)
+    assert after_change[0]["sentence_source_ipa"] is None
+    assert after_change[0]["sentence_source_audio"] is None
+    assert after_change[1]["sentence_source_ipa"] == "/m2-explicit/"
+
+
 def test_digital_twin_suite_honors_explicit_testing_ports_and_golden_enqueue_auth():
     """Step 7.9/7.10/7.12: Bounded collision-retry explicit & mixed [testing] twin binding, clone guard, 403 auth."""
     from kardenwort_isolation import TestingIsolationConfig
@@ -1711,3 +1949,51 @@ def test_digital_twin_suite_honors_explicit_testing_ports_and_golden_enqueue_aut
         assert err_info.value.code == 403
         err_payload = json.loads(err_info.value.read().decode("utf-8"))
         assert err_payload.get("error_code") == "UNAUTHORIZED"
+
+
+def test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration(tmp_path: Path):
+    """Step 7.13 Task 1.2: SQLite save/load and migrate_tsvs_to_db honor BCP-47 and dotted slugs."""
+    cfg, resolved_paths, adapter = _make_sqlite_env(tmp_path)
+    results_dir = resolved_paths["results_dir"]
+    headers = ["TokenOrder", "SentenceSourceIndex", "SentenceSource", "Quotation", "WordSource", "DeskSelected"]
+
+    cases = [
+        ("20261218201101", "20261218201101-hello.und.tsv", "hello", "und"),
+        ("20261218201102", "20261218201102-ola.pt_br.tsv", "ola", "pt_br"),
+        ("20261218201103", "20261218201103-text.zh-Hans.tsv", "text", "zh-hans"),
+        ("20261218201104", "20261218201104-text.es-419.tsv", "text", "es-419"),
+        ("20261218201105", "20261218201105-dr.smith.tsv", "dr.smith", "en"),
+    ]
+    for zid, fname, exp_slug, exp_lang in cases:
+        tsv_path = results_dir / fname
+        rows = [["0", "1", f"Sentence for {exp_slug}.", "Word", "Word", "0"]]
+        adapter.save_tsv_rows_safely(tsv_path, [], headers, rows)
+        sess = adapter.db.get_session(zid)
+        assert sess is not None
+        assert sess["slug"] == exp_slug
+        assert sess["source_language"] == exp_lang
+
+        # Create on-disk TSV matching the same filename; load_tsv_rows MUST NOT raise false INVALID_STATE
+        desk.save_tsv_rows_safely(tsv_path, [], headers, rows)
+        _, loaded_headers, loaded_rows = adapter.load_tsv_rows(tsv_path)
+        assert loaded_headers and len(loaded_rows) == 1
+
+    # Genuine slug mismatch on an existing .und.tsv MUST still fail fast with INVALID_STATE
+    bad_path = results_dir / "20261218201101-wrongslug.und.tsv"
+    desk.save_tsv_rows_safely(bad_path, [], headers, [["0", "1", "Mismatch.", "Word", "Word", "0"]])
+    with pytest.raises(StructuredError) as mismatch_exc:
+        adapter.load_tsv_rows(bad_path)
+    assert mismatch_exc.value.error_code == ErrorCode.INVALID_STATE
+    bad_path.unlink()
+
+    # migrate_tsvs_to_db parses BCP-47 & dotted-slug filenames into a fresh SQLite DB consistently
+    mig_root = tmp_path / "mig_db"
+    mig_root.mkdir()
+    mig_cfg, mig_paths, mig_adapter = _make_sqlite_env(mig_root)
+    mig_res = desk.migrate_tsvs_to_db(results_dir, config=mig_cfg, resolved_paths=mig_paths)
+    assert mig_res["ok"] is True
+    for zid, _fname, exp_slug, exp_lang in cases:
+        sess = mig_adapter.db.get_session(zid)
+        assert sess is not None
+        assert sess["slug"] == exp_slug
+        assert sess["source_language"] == (exp_lang if exp_lang != "en" else "de")

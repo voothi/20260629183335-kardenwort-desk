@@ -1667,3 +1667,202 @@ def test_benchmark_storage_case_zids_are_distinct_and_valid():
     ]
     assert len(set(zids)) == 6
     assert all(len(z) == 14 and z.isascii() and z.isdigit() for z in zids)
+
+
+def test_bcp47_tsv_filename_parser_and_companion_txt_precedence(tmp_path: Path):
+    """Step 7.13 Task 1.2: Strict BCP-47 tag validation, bundle filename parsing, and companion .txt precedence."""
+    cases = [
+        ("20261216120000-hello.en.tsv", "hello", "en"),
+        ("20261216120000-hello.de.tsv", "hello", "de"),
+        ("20261216120000-hello.und.tsv", "hello", "und"),
+        ("20261216120000-text.zh-cn.tsv", "text", "zh-cn"),
+        ("20261216120000-ola.pt_br.tsv", "ola", "pt_br"),
+        ("20261216120000-text.zh-Hans.tsv", "text", "zh-hans"),
+        ("20261216120000-text.sr-Latn.tsv", "text", "sr-latn"),
+        ("20261216120000-text.es-419.tsv", "text", "es-419"),
+        ("20261216120000-dr.smith.tsv", "dr.smith", ""),
+        ("20261216120000-bad.a-.tsv", "bad.a-", ""),
+        ("20261216120000-bad.-a.tsv", "bad.-a", ""),
+    ]
+    for fname, exp_slug, exp_lang in cases:
+        slug, lang = desk._parse_tsv_filename_slug_and_language(Path(fname))
+        assert (slug, lang) == (exp_slug, exp_lang), f"failed on {fname}"
+
+    assert desk._language_from_tsv_path(Path("20261216120000-dr.smith.tsv")) is None
+    assert desk._language_from_tsv_path(Path("20261216120000-text.zh-Hans.tsv")) == "zh-Hans"
+
+    # parse_tsv_to_bundle delegates to unified BCP-47 parser for dotted and regional filenames
+    tsv_text = "SentenceSourceIndex\tSentenceSource\tWordSource\n1\tHello.\tHello\n"
+    bundle_und = desk.parse_tsv_to_bundle(tsv_text, filename="20261216120000-hello.und.tsv")
+    assert bundle_und["session"]["slug"] == "hello"
+    assert bundle_und["session"]["source_language"] == "und"
+
+    bundle_pt = desk.parse_tsv_to_bundle(tsv_text, filename="20261216120000-ola.pt_br.tsv")
+    assert bundle_pt["session"]["slug"] == "ola"
+    assert bundle_pt["session"]["source_language"] == "pt_br"
+
+    bundle_zh = desk.parse_tsv_to_bundle(tsv_text, filename="20261216120000-text.zh-Hans.tsv")
+    assert bundle_zh["session"]["slug"] == "text"
+    assert bundle_zh["session"]["source_language"] == "zh-hans"
+
+    bundle_dotted = desk.parse_tsv_to_bundle(tsv_text, filename="20261216120000-dr.smith.tsv")
+    assert bundle_dotted["session"]["slug"] == "dr.smith"
+    assert bundle_dotted["session"]["source_language"] == "en"
+
+    # TsvStorageAdapter.restore_session prefers exact tsv_path.with_suffix(".txt") over earlier sidecars
+    res_dir = tmp_path / "results"
+    res_dir.mkdir()
+    zid = "20261218201000"
+    tsv_file = res_dir / f"{zid}-hello.und.tsv"
+    tsv_file.write_text(tsv_text, encoding="utf-8")
+    (res_dir / f"{zid}-hello.en.txt").write_text("ENGLISH SIDECAR", encoding="utf-8")
+    (res_dir / f"{zid}-hello.und.txt").write_text("EXACT SOURCE TEXT", encoding="utf-8")
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict({"settings": {"default_target_language": "en"}})
+    tsv_adapter = desk.TsvStorageAdapter(config=cfg, resolved_paths={"results_dir": res_dir})
+    restored = tsv_adapter.restore_session(zid, results_dir=res_dir)
+    assert restored["slug"] == "hello"
+    assert restored["source_language"] == "und"
+    assert restored["txt_path"] == res_dir / f"{zid}-hello.und.txt"
+    assert restored["source_text"] == "EXACT SOURCE TEXT"
+
+    # When exact .und.txt is absent, prefers <zid>-<slug>.txt over <target_lang>.txt sidecar
+    (res_dir / f"{zid}-hello.und.txt").unlink()
+    (res_dir / f"{zid}-hello.txt").write_text("SLUG SOURCE TEXT", encoding="utf-8")
+    restored_slug_txt = tsv_adapter.restore_session(zid, results_dir=res_dir)
+    assert restored_slug_txt["txt_path"] == res_dir / f"{zid}-hello.txt"
+    assert restored_slug_txt["source_text"] == "SLUG SOURCE TEXT"
+
+
+def test_task_1_4_backend_secrets_isolation_and_config_hygiene(tmp_path: Path, monkeypatch):
+    """Step 7.13 Task 1.4: blank-line alignment, secrets ~user/explicit, isolation ipaddress/union, backend hygiene."""
+    import ast
+    import kardenwort_db
+
+    # 1. parse_source_sentences drops blank lines in multi mode even with multi_mode_remove_empty_lines = false
+    for decompose in ("false", "true"):
+        cp_multi = configparser.ConfigParser(interpolation=None)
+        cp_multi.read_dict(
+            {
+                "settings": {"multi_mode_remove_empty_lines": "false"},
+                "sentences_mode": {"multi_mode_decompose": decompose},
+            }
+        )
+        sents, synced_text, _ = desk.parse_source_sentences("A.\n\nB.", "multi", cp_multi)
+        assert sents == ["A.", "B."]
+        assert synced_text == "A.\nB."
+
+    # 2. kardenwort_secrets rejects ~user/... and marks explicit non-default syntax matching default_path as explicit
+    lin_home = PurePosixPath("/home/alice")
+    for bad_tilde in ("~bob/secrets.ini", "~alice"):
+        cp_tilde = configparser.ConfigParser(interpolation=None)
+        cp_tilde.read_dict({"secrets": {"secrets_file": bad_tilde}})
+        with pytest.raises(ValueError, match="named-user tilde"):
+            secrets_store.resolve_secrets_location(cp_tilde, env={}, home_dir=lin_home)
+
+    cp_abs_default = configparser.ConfigParser(interpolation=None)
+    cp_abs_default.read_dict({"secrets": {"secrets_file": "/home/alice/.kardenwort/secrets.ini"}})
+    abs_path, abs_explicit = secrets_store.resolve_secrets_location(cp_abs_default, env={}, home_dir=lin_home)
+    assert abs_path == PurePosixPath("/home/alice/.kardenwort/secrets.ini")
+    assert abs_explicit is True
+
+    missing_explicit_cfg = configparser.ConfigParser(interpolation=None)
+    missing_explicit_cfg.read_dict(
+        {"secrets": {"secrets_file": str(tmp_path / ".kardenwort" / "secrets.ini")}}
+    )
+    with pytest.raises(ValueError, match="not found"):
+        secrets_store.load_secrets_config(missing_explicit_cfg, env={}, home_dir=tmp_path)
+
+    # 3. kardenwort_isolation ipaddress loopback, schemeless/empty-host rejection, and protected port union
+    valid_loopbacks = (
+        "localhost",
+        "localhost.",
+        "127.0.0.1",
+        "127.4.5.6",
+        "::1",
+        "[0:0:0:0:0:0:0:1]",
+        "[::ffff:127.0.0.1]",
+    )
+    for valid_lb in valid_loopbacks:
+        assert isolation_cfg._is_loopback_host(valid_lb) is True, valid_lb
+    for invalid_lb in ("127.example.com", "[::ffff:192.168.1.1]", "example.com", ""):
+        assert isolation_cfg._is_loopback_host(invalid_lb) is False, invalid_lb
+
+    for bad_url in ("127.0.0.1:8081", "localhost:8081", "http://:8081", "http://[]:8081"):
+        bad_url_cp = configparser.ConfigParser(interpolation=None)
+        bad_url_cp.read_dict({"services": {"spacy_server_url": bad_url}})
+        with pytest.raises(ValueError):
+            isolation_cfg.derive_protected_ports(bad_url_cp)
+
+    union_cp = configparser.ConfigParser(interpolation=None)
+    union_cp.read_dict(
+        {
+            "server": {"port": "18335"},
+            "testing": {"controller_port": "18335"},
+        }
+    )
+    with pytest.raises(ValueError, match="collides"):
+        isolation_cfg.TestingIsolationConfig.from_config(union_cp, protected_ports={29999})
+
+    # 4. get_deepl_key normalizes str base_dir; run_google_translation does not resolve deepl_key
+    dl_cfg = configparser.ConfigParser(interpolation=None)
+    dl_cfg.read_dict({"environment": {"deepl_settings_file": "missing-deepl.ini"}})
+    assert desk.get_deepl_key(dl_cfg, str(tmp_path)) is None
+
+    deepl_lookups: list[object] = []
+    seen_google_kwargs: list[dict[str, object]] = []
+    monkeypatch.setattr(desk, "get_deepl_key", lambda *a, **kw: deepl_lookups.append(a) or "SHOULD_NOT_BE_READ")
+    ok_google = {"status": "success", "translated_text": "ok", "provider": "google"}
+    monkeypatch.setattr(
+        desk,
+        "query_translation_server",
+        lambda *a, **kw: seen_google_kwargs.append(kw) or ok_google,
+    )
+    g_cfg = configparser.ConfigParser(interpolation=None)
+    g_cfg.read_dict({"services": {"translation_server_url": "http://127.0.0.1:18082"}})
+    assert str(desk.run_google_translation("Hi", "en", "ru", g_cfg, {"base_dir": str(tmp_path)})) == "ok"
+    assert deepl_lookups == []
+    assert seen_google_kwargs[0]["deepl_api_key"] is None
+
+    # 5. _fast_path_run_tier3_concurrent collects thread errors via future.result()
+    err_exc = desk.TranslationException("rate limited", envelope={"code": "ERR_GOOGLE_RATE_LIMIT"})
+    t3_cfg = configparser.ConfigParser(interpolation=None)
+    t3_cfg.read_dict({"pipeline": {"failover_strategy": "strict", "lemma_provider_chain": "google"}})
+    ctx = desk._LemmaFastPathCtx(
+        source="de",
+        target="ru",
+        config=t3_cfg,
+        resolved_paths={},
+        zid="20261218201401",
+        on_failover=None,
+        strategy="strict",
+        candidates=["google"],
+        active_provider="google",
+        prov_tag="live:google",
+        visited=set(),
+        check_ips=[],
+        provider_order=["google"],
+        extra_kwargs={},
+    )
+    monkeypatch.setattr(desk, "_fast_path_try_single_candidate", lambda _c, _l, _p: (False, "", "live:google", err_exc))
+    t3_res = desk._fast_path_run_tier3_concurrent(ctx, ["Haus", "Baum"], [])
+    assert t3_res.error is err_exc
+
+    # 6. _parse_row_nonneg_int delegates (CC == 1), get_db_logger removed, [secrets] comments cover all 3 sections
+    assert desk._parse_row_nonneg_int(["\u00b2"], 0, 7) == 7
+    assert desk._parse_row_nonneg_int(["42"], -1, 7) == 7
+    assert desk._parse_row_nonneg_int(["42"], 0, 7) == 42
+    assert not hasattr(kardenwort_db, "get_db_logger")
+
+    desk_src = Path(desk.__file__).read_text(encoding="utf-8-sig")
+    tree = ast.parse(desk_src)
+    fn_node = next(
+        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_parse_row_nonneg_int"
+    )
+    assert len(fn_node.body) == 1 and isinstance(fn_node.body[0], ast.Return)
+
+    repo_root = Path(desk.__file__).resolve().parent
+    for cfg_name in ("config.ini", "config.ini.template"):
+        cfg_text = (repo_root / cfg_name).read_text(encoding="utf-8-sig")
+        secrets_block = cfg_text.split("[secrets]", 1)[1].split("[services]", 1)[0]
+        assert "[server]" in secrets_block and "[deepl]" in secrets_block and "[intellifiller]" in secrets_block

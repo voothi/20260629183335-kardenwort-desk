@@ -1184,3 +1184,167 @@ def test_run_render_flow_refreshes_sqlite_prefs_by_default_and_skips_argos_probe
     )
     assert probe_calls == []
     assert 'data-theme="light"' in html_out or '"theme": "light"' in html_out or "theme-light" in html_out
+
+
+def test_run_render_flow_readonly_and_tsv_override_offline_probe_and_sqlite_purity(tmp_path: Path, monkeypatch):
+    """Step 7.13 Task 1.3: read_only skips offline probes & writes; TSV override switches to argos without SQLite."""
+    cfg, paths, adapter = _make_full_pipeline_env(tmp_path, translation_url="http://127.0.0.1:9")
+    cfg.set("pipeline", "text_provider_chain", "google")
+    cfg.set("pipeline", "lemma_provider_chain", "google")
+    cfg.set("pipeline", "text_base_provider", "google")
+    cfg.set("pipeline", "lemma_base_provider", "google")
+    cfg.set("pipeline", "failover_strategy", "offline_fallback")
+    cfg.set("pipeline", "fast_connectivity_check_ips", "8.8.8.8, 1.1.1.1")
+    cfg.set("triggers", "run_text_translation", "manual")
+    cfg.set("triggers", "run_lemma_base_translation", "manual")
+    cfg.set("rendering", "display_mode", "monolithic")
+    cfg.set("sentences_mode", "enabled", "false")
+    cfg.set("wordfill", "enabled", "false")
+
+    zid = "20261218201301"
+    adapter.save_session(
+        session_zid=zid,
+        slug="ro-offline",
+        source_language="en",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Hello world.",
+        sentences=[{"sentence_index": 1, "sentence_source": "Hello world.", "sentence_destination": "Privet mir."}],
+        words=[
+            {
+                "sentence_index": 1,
+                "token_order": 0,
+                "quotation": "Hello",
+                "lemma": "hello",
+                "word_destination": "privet",
+                "selected": 0,
+            }
+        ],
+    )
+
+    probe_calls: list[Any] = []
+    sqlite_provider_calls: list[Any] = []
+    orig_sqlite_provider_db = desk.sqlite_provider_database
+
+    def _spy_probe(*args, **kwargs):
+        probe_calls.append((args, kwargs))
+        return False
+
+    def _spy_sqlite_provider_db(*args, **kwargs):
+        sqlite_provider_calls.append((args, kwargs))
+        return orig_sqlite_provider_db(*args, **kwargs)
+
+    monkeypatch.setattr(desk, "is_network_online_multi", _spy_probe)
+    monkeypatch.setattr(desk, "sqlite_provider_database", _spy_sqlite_provider_db)
+
+    # 1. Passive read_only=True render under offline_fallback MUST NOT probe network or write provider state
+    desk.run_render_flow(
+        text="Hello world.",
+        language="en",
+        zid=zid,
+        text_mode="single",
+        config=cfg,
+        resolved_paths=paths,
+        spawn_children=False,
+        read_only=True,
+        wordfill_cfg={"enabled": False},
+    )
+    assert probe_calls == []
+    assert sqlite_provider_calls == []
+
+    # 2. Writable render with _render_storage_override == 'tsv' (tsv_path supplied without explicit [storage],
+    #    where storage_backend_setting defaults to 'sqlite') switches to 'argos' without touching SQLite
+    tsv_override_root = tmp_path / "override_tsv"
+    tsv_override_root.mkdir()
+    tsv_dir = tsv_override_root / "results"
+    tsv_dir.mkdir()
+    tsv_override_cfg = configparser.ConfigParser(interpolation=None)
+    tsv_override_cfg.read_dict(
+        {sec: dict(cfg.items(sec)) for sec in cfg.sections() if sec != "storage"}
+    )
+    tsv_zid = "20261218201302"
+    tsv_path = tsv_dir / f"{tsv_zid}-override.en.tsv"
+    tsv_headers = [
+        "TokenOrder",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "SentenceDestination",
+        "Quotation",
+        "WordSource",
+        "WordDestination",
+        "DeskSelected",
+    ]
+    desk.save_tsv_rows_safely(
+        tsv_path,
+        [],
+        tsv_headers,
+        [["0", "1", "Hello world.", "Privet mir.", "Hello", "hello", "privet", "0"]],
+    )
+    tsv_override_paths = {
+        k: v
+        for k, v in paths.items()
+        if k not in ("storage_backend", "sqlite_db_path")
+    }
+    tsv_override_paths["base_dir"] = tsv_override_root
+    tsv_override_paths["results_dir"] = tsv_dir
+    untouched_db = tsv_override_root / "data" / "kardenwort.db"
+
+    assert desk.storage_backend_setting(tsv_override_cfg, tsv_override_paths) == "sqlite"
+    assert desk._resolve_render_storage_override(tsv_override_cfg, tsv_override_paths, tsv_path) == "tsv"
+
+    next_text, next_lemma = desk._apply_render_offline_fallback(
+        read_only=False,
+        check_ips=["8.8.8.8"],
+        need_text_probe=True,
+        need_lemma_probe=True,
+        main_text_provider="google",
+        lemma_base_provider="google",
+        zid=tsv_zid,
+        config=tsv_override_cfg,
+        resolved_paths=tsv_override_paths,
+        storage_override="tsv",
+    )
+    assert (next_text, next_lemma) == ("argos", "argos")
+    assert len(probe_calls) == 1
+    assert sqlite_provider_calls == []
+    assert not untouched_db.exists()
+
+    # Full run_render_flow with tsv_path override also never calls sqlite_provider_database or creates SQLite DB
+    probe_calls.clear()
+    desk.run_render_flow(
+        text="Hello world.",
+        language="en",
+        zid=tsv_zid,
+        text_mode="single",
+        config=tsv_override_cfg,
+        resolved_paths=tsv_override_paths,
+        tsv_path=tsv_path,
+        spawn_children=False,
+        read_only=False,
+        wordfill_cfg={"enabled": False},
+        api_token="",
+        server_enabled=False,
+    )
+    assert len(probe_calls) == 1
+    assert sqlite_provider_calls == []
+    assert not untouched_db.exists()
+
+    # 3. Writable SQLite render still persists failover cooldown and active provider to SQLite
+    probe_calls.clear()
+    sqlite_provider_calls.clear()
+    sql_next_text, sql_next_lemma = desk._apply_render_offline_fallback(
+        read_only=False,
+        check_ips=["8.8.8.8"],
+        need_text_probe=True,
+        need_lemma_probe=True,
+        main_text_provider="google",
+        lemma_base_provider="google",
+        zid=zid,
+        config=cfg,
+        resolved_paths=paths,
+        storage_override=None,
+    )
+    assert (sql_next_text, sql_next_lemma) == ("argos", "argos")
+    assert len(probe_calls) == 1
+    assert len(sqlite_provider_calls) >= 1
+    assert desk.is_provider_cooled_down("google", config=cfg, resolved_paths=paths) is True

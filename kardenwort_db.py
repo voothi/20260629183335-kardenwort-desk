@@ -145,10 +145,6 @@ _GLOBAL_DB_LOGGER = DBLogger()
 _WAL_INITIALIZATION_LOCK = threading.Lock()
 
 
-def get_db_logger() -> DBLogger:
-    return _GLOBAL_DB_LOGGER
-
-
 # ---------------------------------------------------------------------------
 # Kardenwort SQLite Connection
 # ---------------------------------------------------------------------------
@@ -2319,22 +2315,43 @@ class KardenwortDB:
                 sentence_source_audio = excluded.sentence_source_audio,
                 text_provenance = COALESCE(excluded.text_provenance, sentences.text_provenance);
         """
-        records = [
-            (
-                s["session_zid"],
-                s["sentence_index"],
-                s["sentence_source"],
-                s.get("sentence_destination"),
-                s.get("sentence_destination2"),
-                s.get("sentence_source_ipa"),
-                s.get("sentence_source_audio"),
-                s.get("text_provenance") or s.get("provenance"),
-            )
-            for s in sentences
-        ]
-
+        session_zids = list(dict.fromkeys(s["session_zid"] for s in sentences))
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
+            existing_sent_media: Dict[
+                Tuple[str, int], Tuple[Optional[str], Optional[str], Optional[str]]
+            ] = {}
+            for s_zid in session_zids:
+                existing_rows = cursor.execute(
+                    "SELECT sentence_index, sentence_source, sentence_source_ipa, sentence_source_audio "
+                    "FROM sentences WHERE session_zid = ?;",
+                    (s_zid,),
+                ).fetchall()
+                for row in existing_rows:
+                    existing_sent_media[(s_zid, row["sentence_index"])] = (
+                        row["sentence_source"],
+                        row["sentence_source_ipa"],
+                        row["sentence_source_audio"],
+                    )
+            records = []
+            for s in sentences:
+                key = (s["session_zid"], s["sentence_index"])
+                eff_ipa, eff_audio = _resolve_preserved_sentence_media(
+                    s, existing_sent_media.get(key)
+                )
+                existing_sent_media[key] = (s["sentence_source"], eff_ipa, eff_audio)
+                records.append(
+                    (
+                        s["session_zid"],
+                        s["sentence_index"],
+                        s["sentence_source"],
+                        s.get("sentence_destination"),
+                        s.get("sentence_destination2"),
+                        eff_ipa,
+                        eff_audio,
+                        s.get("text_provenance") or s.get("provenance"),
+                    )
+                )
             cursor.executemany(sql, records)
 
     def get_sentences_by_session(self, session_zid: str, zid: Optional[str] = None) -> List[Dict[str, Any]]:

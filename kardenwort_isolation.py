@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import ipaddress
 from typing import Any, FrozenSet, Iterable, Mapping, Optional, Tuple
 import urllib.parse
 
@@ -26,7 +27,7 @@ _SERVICE_URL_KEYS: Tuple[str, ...] = (
     "intellifiller_server_url",
     "anki_connect_url",
 )
-_LOOPBACK_HOSTS: FrozenSet[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_LOOPBACK_HOSTS: FrozenSet[str] = frozenset({"127.0.0.1", "localhost", "localhost.", "::1"})
 
 
 def _clean_text(value: Any) -> str:
@@ -96,15 +97,26 @@ def _parse_extra_protected_ports(raw: Any) -> Tuple[int, ...]:
 
 def _is_loopback_host(host: str) -> bool:
     norm = host.strip().lower().strip("[]")
-    return norm in _LOOPBACK_HOSTS or norm.startswith("127.")
+    if norm in _LOOPBACK_HOSTS:
+        return True
+    try:
+        addr = ipaddress.ip_address(norm)
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    return bool(addr.is_loopback or (mapped is not None and mapped.is_loopback))
 
 
-def _extract_url_netloc(raw_url: str) -> str:
+def _extract_url_netloc(raw_url: str, label: str) -> str:
     text = _clean_text(raw_url)
     if not text:
         return ""
     parts = urllib.parse.urlsplit(text)
-    return parts.netloc if parts.scheme else ""
+    if not parts.scheme or not parts.netloc:
+        raise ValueError(
+            f"Invalid {label}: {raw_url!r} (expected full URL with scheme and host)"
+        )
+    return parts.netloc
 
 
 def _split_ipv6_hostport(hostport: str, label: str) -> Tuple[str, Optional[str]]:
@@ -131,10 +143,12 @@ def _split_hostport(netloc: str, label: str) -> Tuple[str, Optional[str]]:
 
 
 def _extract_url_port(raw_url: str, label: str, *, loopback_only: bool = False) -> Optional[int]:
-    netloc = _extract_url_netloc(raw_url)
+    netloc = _extract_url_netloc(raw_url, label)
     if not netloc:
         return None
     host, port_token = _split_hostport(netloc, label)
+    if not host.strip().strip("[]"):
+        raise ValueError(f"Invalid {label}: empty host in {raw_url!r}")
     if port_token is None:
         return None
     port = _parse_port_int(port_token, label, allow_zero=False, min_nonzero=1)
@@ -282,7 +296,8 @@ class TestingIsolationConfig:
             if protected_ports is not None:
                 _validate_config_against_protected(config, frozenset(protected_ports))
             return config
-        protected = derive_protected_ports(config) if protected_ports is None else frozenset(protected_ports)
+        derived = derive_protected_ports(config)
+        protected = derived if protected_ports is None else (derived | frozenset(protected_ports))
         extra = _parse_extra_protected_ports(_read_option(config, SEC_TESTING, "extra_protected_ports"))
         resolved = {key: resolve_testing_port(config, key, protected) for key in TESTING_PORT_KEYS}
         return cls(extra_protected_ports=extra, **resolved)

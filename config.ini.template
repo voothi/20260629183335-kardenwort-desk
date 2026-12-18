@@ -723,6 +723,7 @@ api_key =
 ; Path to external secrets INI file storing sensitive API keys outside git-tracked config.ini.
 ; Supports leading '~' (OS user home) and paths relative to config.ini directory.
 ; Precedence: KARDENWORT_SECRETS_FILE -> KARDENWORT_HOME/secrets.ini -> [secrets] secrets_file -> ~/.kardenwort/secrets.ini
+; Supported secret sections inside secrets.ini: [server] api_key, [deepl] api_key, [intellifiller] api_key
 secrets_file = ~/.kardenwort/secrets.ini
 
 [services]

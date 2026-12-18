@@ -3569,7 +3569,8 @@ def setup_logging(verbose=False, debug=False):
         logger.setLevel(logging.WARNING)
 
 def get_deepl_key(config, base_dir):
-    direct_key = resolve_secret(config, 'deepl', 'api_key', base_dir=base_dir)
+    base_path = Path(base_dir) if base_dir is not None else Path(".")
+    direct_key = resolve_secret(config, 'deepl', 'api_key', base_dir=base_path)
     if direct_key:
         return direct_key
 
@@ -3577,7 +3578,7 @@ def get_deepl_key(config, base_dir):
     if not deepl_settings_file_val:
         return None
 
-    settings_path = (base_dir / deepl_settings_file_val).resolve()
+    settings_path = (base_path / deepl_settings_file_val).resolve()
     if not settings_path.exists():
         logger.warning(f"DeepL settings file not found: {settings_path}")
         return None
@@ -4066,9 +4067,9 @@ class TsvStorageAdapter(StorageAdapter):
             else:
                 target_dir = Path("results")
 
-        tsv_files = list(target_dir.glob(f"{zid}-*.tsv")) if target_dir.exists() else []
+        tsv_files = sorted(target_dir.glob(f"{zid}-*.tsv")) if target_dir.exists() else []
         if not tsv_files and target_dir.exists():
-            tsv_files = list(target_dir.glob(f"{zid}*.tsv"))
+            tsv_files = sorted(target_dir.glob(f"{zid}*.tsv"))
 
         if not tsv_files:
             raise StructuredError(
@@ -4079,16 +4080,20 @@ class TsvStorageAdapter(StorageAdapter):
         tsv_path = tsv_files[0]
         comments, headers, data_rows = self.load_tsv_rows(tsv_path)
 
-        txt_files = list(target_dir.glob(f"{zid}-*.txt")) if target_dir.exists() else []
-        if not txt_files and target_dir.exists():
-            txt_files = list(target_dir.glob(f"{zid}*.txt"))
-        txt_path = txt_files[0] if txt_files else None
+        slug, source_language = _parse_tsv_filename_slug_and_language(tsv_path)
+        target_lang = (
+            self.config.get(SEC_SETTINGS, "default_target_language", fallback="")
+            if self.config and hasattr(self.config, "get")
+            else ""
+        )
+        txt_path = _resolve_companion_source_txt_path(
+            tsv_path, zid, slug, target_dir, target_lang=target_lang
+        )
 
         source_text = ""
         if txt_path and txt_path.exists():
             source_text = txt_path.read_text(encoding="utf-8")
 
-        slug, source_language = _parse_tsv_filename_slug_and_language(tsv_path)
         if not slug and source_text:
             slug = generate_slug(source_text)
 
@@ -5155,10 +5160,7 @@ class SqliteStorageAdapter(StorageAdapter):
                                 )
                             observed_dst2[s_idx] = new_dst2
                             updated_sent_indices.add(s_idx)
-                        if ipa_val and not sent_map[s_idx].get("sentence_source_ipa"):
-                            sent_map[s_idx]["sentence_source_ipa"] = ipa_val
-                        if aud_val and not sent_map[s_idx].get("sentence_source_audio"):
-                            sent_map[s_idx]["sentence_source_audio"] = aud_val
+                        _apply_tabular_sentence_media(sent_map[s_idx], row_ipa, ipa_val, row_aud, aud_val)
                 else:
                     dst_val = row[col_sent_dst] if col_sent_dst is not None and col_sent_dst < len(row) and str(row[col_sent_dst]).strip() else ("" if (clear_sentence_destinations and col_sent_dst is not None) else existing_sent.get("sentence_destination"))
                     if dst_val and is_stored_translation_failure(str(dst_val)):
@@ -5189,10 +5191,7 @@ class SqliteStorageAdapter(StorageAdapter):
                                 sent_map[s_idx]["sentence_destination2"] = dst2_val
                             if src_val and not sent_map[s_idx].get("sentence_source"):
                                 sent_map[s_idx]["sentence_source"] = src_val
-                            if ipa_val and not sent_map[s_idx].get("sentence_source_ipa"):
-                                sent_map[s_idx]["sentence_source_ipa"] = ipa_val
-                            if aud_val and not sent_map[s_idx].get("sentence_source_audio"):
-                                sent_map[s_idx]["sentence_source_audio"] = aud_val
+                            _apply_tabular_sentence_media(sent_map[s_idx], row_ipa, ipa_val, row_aud, aud_val)
                             if text_provenance:
                                 sent_map[s_idx]["text_provenance"] = text_provenance
 
@@ -5805,9 +5804,8 @@ class SqliteStorageAdapter(StorageAdapter):
         **kwargs,
     ) -> None:
         zid = extract_zid(tsv_path) or generate_unique_zid()
-        slug_match = re.match(r'^\d{14}-(.*?)(?:\.[a-z]{2})?\.tsv$', tsv_path.name, re.IGNORECASE)
-        slug_val = slug_match.group(1) if slug_match else ""
-        lang_val = kwargs.get("language") or (tsv_path.suffixes[-2][1:] if len(tsv_path.suffixes) >= 2 else "en")
+        slug_val, parsed_lang = _parse_tsv_filename_slug_and_language(tsv_path)
+        lang_val = kwargs.get("language") or parsed_lang or "en"
         self.save_session(
             session_zid=zid,
             slug=slug_val,
@@ -5849,7 +5847,7 @@ class SqliteStorageAdapter(StorageAdapter):
                 ErrorCode.NOT_FOUND,
                 f"Session not found in SQLite storage: '{p}'",
             )
-        tsv_match = re.match(r'^\d{14}-(.*?)(?:\.[a-z]{2})?\.tsv$', p.name, re.IGNORECASE)
+        parsed_file_slug, _ = _parse_tsv_filename_slug_and_language(p)
         for candidate_zid in candidates:
             try:
                 restored = self.restore_session(candidate_zid)
@@ -5858,8 +5856,8 @@ class SqliteStorageAdapter(StorageAdapter):
                     continue
                 raise
             if restored is not None and "data_rows" in restored:
-                if p.exists() and tsv_match:
-                    file_slug = tsv_match.group(1).strip().lower()
+                if p.exists() and p.suffix.lower() == ".tsv" and parsed_file_slug:
+                    file_slug = parsed_file_slug.strip().lower()
                     db_slug = str(restored.get("slug") or "").strip().lower()
                     if db_slug and file_slug and db_slug != file_slug:
                         raise StructuredError(
@@ -8077,11 +8075,10 @@ def run_google_translation(text, source, target, config, resolved_paths, zid=Non
     call_timeout = config.getfloat(SEC_PIPELINE, 'provider_call_timeout', fallback=default_call_timeout) if config else default_call_timeout
 
     if server_url:
-        deepl_key = get_deepl_key(config, resolved_paths['base_dir']) if (resolved_paths and 'base_dir' in resolved_paths and 'get_deepl_key' in globals()) else None
         server_timeout = (call_timeout + 2.0) if is_chained else (config.getint(SEC_TIMEOUTS, 'translation_timeout', fallback=60) if config else 60)
         resp = query_translation_server(
             text, source, target, provider="google", server_url=server_url, zid=zid, trace_id=trace_id,
-            deepl_api_key=deepl_key, timeout=server_timeout,
+            deepl_api_key=None, timeout=server_timeout,
             chain=["google"], strategy="strict", auto_failover=False
         )
         if resp:
@@ -8174,7 +8171,8 @@ def run_google_translation(text, source, target, config, resolved_paths, zid=Non
         raise TranslationException(err_envelope.get("message"), envelope=err_envelope)
 
 def run_deepl_translation(text, source, target, config, resolved_paths, zid=None, trace_id=None):
-    deepl_key = get_deepl_key(config, resolved_paths['base_dir'])
+    raw_base_dir = resolved_paths.get('base_dir') if resolved_paths else None
+    deepl_key = get_deepl_key(config, Path(raw_base_dir) if raw_base_dir is not None else Path('.'))
     if not deepl_key:
         err_envelope = {
             "status": "error",
@@ -8469,6 +8467,88 @@ DEFAULT_PROVIDER_COOLDOWN_SECONDS = 300.0
 _provider_cooldowns: Dict[str, float] = {}
 _cooldown_lock = threading.Lock()
 _COOLDOWN_FILE_NAME = "provider_cooldowns.json"
+
+def _resolve_offline_switch(provider: str, should_switch: bool) -> str:
+    return "argos" if should_switch else provider
+
+
+def _should_probe_render_offline(
+    read_only: bool,
+    check_ips: List[str],
+    need_text_probe: bool,
+    need_lemma_probe: bool,
+) -> bool:
+    if read_only or not check_ips:
+        return False
+    return need_text_probe or need_lemma_probe
+
+
+def _should_persist_sqlite_provider_state(
+    config: Any, resolved_paths: Any, storage_override: Optional[str]
+) -> bool:
+    if storage_override == "tsv":
+        return False
+    return storage_backend_setting(config, resolved_paths) == "sqlite"
+
+
+def _persist_sqlite_offline_failover(
+    zid: str,
+    need_text_probe: bool,
+    need_lemma_probe: bool,
+    old_text: str,
+    old_lemma: str,
+    active_text: str,
+    active_lemma: str,
+    config: Any,
+    resolved_paths: Any,
+) -> None:
+    if need_text_probe:
+        record_provider_failover(old_text, config=config, resolved_paths=resolved_paths)
+    if need_lemma_probe:
+        record_provider_failover(old_lemma, config=config, resolved_paths=resolved_paths)
+    record_session_active_provider(
+        zid,
+        text=active_text,
+        lemma=active_lemma,
+        provider=active_lemma or active_text,
+        config=config,
+        resolved_paths=resolved_paths,
+    )
+
+
+def _apply_render_offline_fallback(
+    *,
+    read_only: bool,
+    check_ips: List[str],
+    need_text_probe: bool,
+    need_lemma_probe: bool,
+    main_text_provider: str,
+    lemma_base_provider: str,
+    zid: str,
+    config: Any,
+    resolved_paths: Any,
+    storage_override: Optional[str],
+) -> Tuple[str, str]:
+    if not _should_probe_render_offline(read_only, check_ips, need_text_probe, need_lemma_probe):
+        return main_text_provider, lemma_base_provider
+    if is_network_online_multi(hosts=check_ips):
+        return main_text_provider, lemma_base_provider
+    next_text = _resolve_offline_switch(main_text_provider, need_text_probe)
+    next_lemma = _resolve_offline_switch(lemma_base_provider, need_lemma_probe)
+    if _should_persist_sqlite_provider_state(config, resolved_paths, storage_override):
+        _persist_sqlite_offline_failover(
+            zid,
+            need_text_probe,
+            need_lemma_probe,
+            main_text_provider,
+            lemma_base_provider,
+            next_text,
+            next_lemma,
+            config,
+            resolved_paths,
+        )
+    return next_text, next_lemma
+
 
 def sqlite_provider_database(config=None, resolved_paths=None):
     if storage_backend_setting(config, resolved_paths) == 'sqlite':
@@ -9326,19 +9406,17 @@ def _fast_path_try_terminal_argos(ctx: _LemmaFastPathCtx, lemma: str) -> Tuple[b
         return False, "", ctx.prov_tag, ex_argos
 
 
-def _fast_path_finalize_single_failure(ctx: _LemmaFastPathCtx, lemma: str, last_structured_exc: Optional[Exception], tier3_errors: List[Exception]) -> Tuple[str, str, str]:
+def _fast_path_finalize_single_failure(ctx: _LemmaFastPathCtx, lemma: str, last_structured_exc: Optional[Exception]) -> Tuple[str, str, str, Optional[Exception]]:
     ok_argos, val_argos, prov_argos, exc_argos = _fast_path_try_terminal_argos(ctx, lemma)
     if ok_argos:
-        return lemma, val_argos, prov_argos
+        return lemma, val_argos, prov_argos, None
     if exc_argos is not None and lemma_routing.has_structured_error_payload(exc_argos, TranslationException):
         last_structured_exc = exc_argos
-    if last_structured_exc is not None:
-        tier3_errors.append(last_structured_exc)
     logger.warning(f"All candidate providers failed for lemma '{lemma}'")
-    return lemma, "", ctx.prov_tag
+    return lemma, "", ctx.prov_tag, last_structured_exc
 
 
-def _fast_path_translate_single(ctx: _LemmaFastPathCtx, lemma: str, tier3_errors: List[Exception]) -> Tuple[str, str, str]:
+def _fast_path_translate_single(ctx: _LemmaFastPathCtx, lemma: str) -> Tuple[str, str, str, Optional[Exception]]:
     p_idx = 0
     last_structured_exc: Optional[Exception] = None
     while p_idx < len(ctx.provider_order):
@@ -9348,11 +9426,11 @@ def _fast_path_translate_single(ctx: _LemmaFastPathCtx, lemma: str, tier3_errors
             continue
         ok, val_str, prov, exc = _fast_path_try_single_candidate(ctx, lemma, candidate)
         if ok:
-            return lemma, val_str, prov
+            return lemma, val_str, prov, None
         if exc is not None and lemma_routing.has_structured_error_payload(exc, TranslationException):
             last_structured_exc = exc
         p_idx = _fast_path_advance_single_index(ctx, candidate, p_idx, exc)
-    return _fast_path_finalize_single_failure(ctx, lemma, last_structured_exc, tier3_errors)
+    return _fast_path_finalize_single_failure(ctx, lemma, last_structured_exc)
 
 
 def _fast_path_fill_aligned_parts(ctx: _LemmaFastPathCtx, lemmas: List[str], parts: List[str], eff_prov: str, tier3_errors: List[Exception]) -> ProvenanceDict:
@@ -9360,7 +9438,9 @@ def _fast_path_fill_aligned_parts(ctx: _LemmaFastPathCtx, lemmas: List[str], par
     for idx, lemma in enumerate(lemmas):
         val = parts[idx]
         if not val:
-            _, val, single_p = _fast_path_translate_single(ctx, lemma, tier3_errors)
+            _, val, single_p, single_err = _fast_path_translate_single(ctx, lemma)
+            if single_err is not None:
+                tier3_errors.append(single_err)
             translations[lemma] = ProvenanceString(val, provenance=single_p or eff_prov)
         else:
             translations[lemma] = val
@@ -9416,18 +9496,29 @@ def _fast_path_try_tier2_newline(ctx: _LemmaFastPathCtx, lemmas: List[str], tier
         return _fast_path_handle_tier_exception(ctx, lemmas, "newline batch", exc)
 
 
+def _collect_tier3_future_results(
+    futures: Dict[Any, str],
+    default_prov: str,
+    tier3_errors: List[Exception],
+) -> Tuple[Dict[str, Any], str]:
+    translations: Dict[str, Any] = {}
+    tier3_prov = default_prov
+    for future in concurrent.futures.as_completed(futures):
+        lemma, val, prov, err = future.result()
+        if err is not None:
+            tier3_errors.append(err)
+        translations[lemma] = ProvenanceString(val, provenance=prov or default_prov)
+        if prov:
+            tier3_prov = prov
+    return translations, tier3_prov
+
+
 def _fast_path_run_tier3_concurrent(ctx: _LemmaFastPathCtx, lemmas: List[str], tier3_errors: List[Exception]) -> ProvenanceDict:
     n = len(lemmas)
     logger.warning(f"Fast-path alignment failed for all batch strategies ({n} lemmas). Using concurrent individual calls.")
-    translations: Dict[str, Any] = {}
-    tier3_prov = ctx.prov_tag
     with ThreadPoolExecutor(max_workers=min(4, n)) as pool:
-        futures = {pool.submit(_fast_path_translate_single, ctx, lemma, tier3_errors): lemma for lemma in lemmas}
-        for future in concurrent.futures.as_completed(futures):
-            lemma, val, prov = future.result()
-            translations[lemma] = ProvenanceString(val, provenance=prov or ctx.prov_tag)
-            if prov:
-                tier3_prov = prov
+        futures = {pool.submit(_fast_path_translate_single, ctx, lemma): lemma for lemma in lemmas}
+        translations, tier3_prov = _collect_tier3_future_results(futures, ctx.prov_tag, tier3_errors)
     cand_p = lemma_routing.extract_live_provider_name(tier3_prov)
     if cand_p and cand_p != ctx.active_provider:
         notify_provider_failover('lemma', ctx.active_provider, cand_p, zid=ctx.zid, config=ctx.config, resolved_paths=ctx.resolved_paths, on_failover=ctx.on_failover)
@@ -10462,24 +10553,82 @@ def _language_from_comments(comments: Optional[List[str]]) -> Optional[str]:
     return None
 
 
+_BCP47_TSV_LANG_RE = re.compile(r"^[A-Za-z]{2,3}(?:[-_](?:[A-Za-z]{2,4}|\d{3}))*$")
+
+
 def _language_from_tsv_path(tsv_path: Any) -> Optional[str]:
     if tsv_path is None:
         return None
     parts = Path(tsv_path).stem.split(".")
-    if len(parts) > 1 and len(parts[-1]) in (2, 3, 5) and parts[-1].replace("-", "").isalpha():
+    if len(parts) > 1 and _BCP47_TSV_LANG_RE.fullmatch(parts[-1]):
         return parts[-1]
     return None
 
 
-def _parse_tsv_filename_slug_and_language(tsv_path: Path) -> Tuple[str, str]:
-    raw_lang = _language_from_tsv_path(tsv_path)
+def _parse_tsv_filename_slug_and_language(tsv_path: Any) -> Tuple[str, str]:
+    path_obj = Path(tsv_path)
+    raw_lang = _language_from_tsv_path(path_obj)
     source_language = raw_lang.lower() if raw_lang else ""
-    stem = tsv_path.stem
+    stem = path_obj.stem
     if raw_lang and stem.endswith(f".{raw_lang}"):
         stem = stem[: -(len(raw_lang) + 1)]
     m_slug = re.match(r'^\d{14}-(.*)$', stem)
     slug = m_slug.group(1) if m_slug else ""
     return slug, source_language
+
+
+def _parse_bundle_filename_slug_and_language(filename: str) -> Tuple[str, str]:
+    fn_path = Path(filename)
+    parsed_slug, parsed_lang = _parse_tsv_filename_slug_and_language(fn_path)
+    if parsed_slug:
+        return parsed_slug, parsed_lang
+    stem = fn_path.stem
+    raw_lang = _language_from_tsv_path(fn_path)
+    if raw_lang and stem.endswith(f".{raw_lang}"):
+        stem = stem[: -(len(raw_lang) + 1)]
+    return ("" if extract_zid(stem) else stem), parsed_lang
+
+
+def _is_translation_sidecar_txt(txt_path: Path, source_lang: str, target_lang: str) -> bool:
+    if not target_lang or target_lang == source_lang:
+        return False
+    txt_lang = _language_from_tsv_path(txt_path)
+    return bool(txt_lang and txt_lang.lower() == target_lang)
+
+
+def _select_fallback_companion_txt(
+    target_dir: Path,
+    zid: str,
+    source_lang: str,
+    target_lang: str,
+) -> Optional[Path]:
+    if not target_dir.exists():
+        return None
+    candidates = sorted(target_dir.glob(f"{zid}-*.txt"))
+    if not candidates:
+        candidates = sorted(target_dir.glob(f"{zid}*.txt"))
+    for cand in candidates:
+        if not _is_translation_sidecar_txt(cand, source_lang, target_lang):
+            return cand
+    return None
+
+
+def _resolve_companion_source_txt_path(
+    tsv_path: Path,
+    zid: str,
+    slug: str,
+    target_dir: Path,
+    target_lang: Optional[str] = None,
+) -> Optional[Path]:
+    exact_txt = tsv_path.with_suffix(".txt")
+    if exact_txt.exists():
+        return exact_txt
+    if slug and (target_dir / f"{zid}-{slug}.txt").exists():
+        return target_dir / f"{zid}-{slug}.txt"
+    _, src_lang = _parse_tsv_filename_slug_and_language(tsv_path)
+    return _select_fallback_companion_txt(
+        target_dir, zid, src_lang, str(target_lang or "").strip().lower()
+    )
 
 
 def _language_from_config(config: Any) -> Optional[str]:
@@ -11447,6 +11596,23 @@ def _prepare_lookup_tsv_impl(text, language, target_lang, config, resolved_paths
 
     return str(zid) if is_sqlite else working_tsv_path
 
+def _apply_tabular_sentence_media(
+    target: Dict[str, Any],
+    row_ipa: Optional[str],
+    ipa_val: Optional[str],
+    row_aud: Optional[str],
+    aud_val: Optional[str],
+) -> None:
+    for field, explicit_val, fallback_val in (
+        ("sentence_source_ipa", row_ipa, ipa_val),
+        ("sentence_source_audio", row_aud, aud_val),
+    ):
+        if explicit_val is not None:
+            target[field] = explicit_val
+        elif fallback_val and not target.get(field):
+            target[field] = fallback_val
+
+
 def _copy_missing_sentence_media(target: Dict[str, Any], source: Dict[str, Any]) -> None:
     for key in ("sentence_source_ipa", "sentence_source_audio"):
         if target.get(key) is None and source.get(key):
@@ -12196,28 +12362,18 @@ def parse_source_sentences(text, text_mode, config):
     if eff_mode == 'single':
         source_sentences = split_single_mode_text(text, 0, abbrevs=sbc.abbrev_set, terminators=sbc.terminators, punctuation_marks=sbc.punctuation_marks)
     else:
-        # Match kardenwort.py core behavior: if multi_mode_remove_empty_lines is true, drop empty lines.
-        remove_empty = config.getboolean(SEC_SETTINGS, 'multi_mode_remove_empty_lines', fallback=True)
+        # Match kardenwort.py --preserve-line-units and generate_und_tsv:
+        # blank lines are always stripped so SentenceSourceIndex stays aligned even when
+        # multi_mode_remove_empty_lines = false.
         if smc.multi_mode_decompose:
             source_sentences = []
             for line in text.splitlines():
                 if line.strip():
                     # Pass max_chars=0 to disable arbitrary length wrapping for multi mode paragraphs
                     source_sentences.extend(split_single_mode_text(line, 0, abbrevs=sbc.abbrev_set, terminators=sbc.terminators, punctuation_marks=sbc.punctuation_marks))
-                elif not remove_empty:
-                    source_sentences.append(line)
-            # CRITICAL: Overwrite the original text with joined flattened sentences.
-            # In multi mode, kardenwort.py core determines data array length strictly by newlines via splitlines().
-            # If we don't sync this string, the core will generate fewer items than the frontend expects,
-            # causing fatal misalignments between generated sentence windows and TSV lemma mappings.
-            text = "\n".join(source_sentences)
         else:
-            # In multi mode, preserve the exact line structure to match kardenwort.py's indexing
-            if remove_empty:
-                source_sentences = [line for line in text.splitlines() if line.strip()]
-                text = "\n".join(source_sentences)
-            else:
-                source_sentences = text.splitlines()
+            source_sentences = [line for line in text.splitlines() if line.strip()]
+        text = "\n".join(source_sentences)
     return source_sentences, text, smc
 
 
@@ -13386,7 +13542,7 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
                 master_sentences.append({
                     "session_zid": zid,
                     "sentence_index": idx_s + 1,
-                    "sentence_source": s_src,
+                    "sentence_source": padded_source_sentences[idx_s],
                     "sentence_destination": s_dst,
                     "sentence_destination2": s_dst2,
                     "text_provenance": split_text_provenance if s_dst else None,
@@ -13531,7 +13687,7 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
                     child_sentences = [{
                         "session_zid": sub_zid,
                         "sentence_index": 1,
-                        "sentence_source": sub_text,
+                        "sentence_source": padded_source_sentences[i],
                         "sentence_destination": sub_trans,
                         "sentence_destination2": sub_trans_padded,
                         "text_provenance": split_text_provenance if sub_trans else None,
@@ -13763,15 +13919,18 @@ html, body {{
     need_lemma_offline_probe = lemma_routing.should_probe_offline_fallback(
         lemma_strat, lemma_base_provider, OFFLINE_TRANSLATION_PROVIDERS
     )
-    if check_ips and (need_text_offline_probe or need_lemma_offline_probe):
-        if not is_network_online_multi(hosts=check_ips):
-            if need_text_offline_probe:
-                record_provider_failover(main_text_provider, config=config, resolved_paths=resolved_paths)
-                main_text_provider = 'argos'
-            if need_lemma_offline_probe:
-                record_provider_failover(lemma_base_provider, config=config, resolved_paths=resolved_paths)
-                lemma_base_provider = 'argos'
-            record_session_active_provider(zid, text=main_text_provider, lemma=lemma_base_provider, provider=lemma_base_provider or main_text_provider, config=config, resolved_paths=resolved_paths)
+    main_text_provider, lemma_base_provider = _apply_render_offline_fallback(
+        read_only=read_only,
+        check_ips=check_ips,
+        need_text_probe=need_text_offline_probe,
+        need_lemma_probe=need_lemma_offline_probe,
+        main_text_provider=main_text_provider,
+        lemma_base_provider=lemma_base_provider,
+        zid=zid,
+        config=config,
+        resolved_paths=resolved_paths,
+        storage_override=_render_storage_override,
+    )
 
     text_base_provider = main_text_provider
     role_fields = get_role_fields(mapping, headers)
@@ -16215,10 +16374,7 @@ def _validated_lookup_sentence_match(
 
 
 def _parse_row_nonneg_int(row_obj: List[Any], col_idx: int, default: int) -> int:
-    if col_idx < 0 or len(row_obj) <= col_idx:
-        return default
-    raw = str(row_obj[col_idx]).strip()
-    return int(raw) if raw.isascii() and raw.isdigit() else default
+    return lookup_flow.parse_row_nonneg_int(row_obj, col_idx, default)
 
 
 def _lookup_row_coord(
@@ -18513,8 +18669,10 @@ def core_export(
                 except Exception:
                     restored = None
 
-                tsv_match = re.match(r'^\d{14}-(.*?)(?:\.[a-z]{2})?\.tsv$', p.name, re.IGNORECASE)
-                file_slug = tsv_match.group(1).strip().lower() if tsv_match else ""
+                parsed_file_slug, _ = (
+                    _parse_tsv_filename_slug_and_language(p) if p.suffix.lower() == ".tsv" else ("", "")
+                )
+                file_slug = parsed_file_slug.strip().lower()
                 db_slug = str(restored.get("slug") or "").strip().lower() if restored else ""
 
                 if not is_in_results or (db_slug and file_slug and db_slug != file_slug) or (restored is None or "data_rows" not in restored):
@@ -23708,17 +23866,11 @@ def parse_tsv_to_bundle(
     detected_lang = language
     detected_slug = slug or ""
     if filename:
-        name_no_ext = Path(filename).stem
-        parts = name_no_ext.split(".")
-        if not detected_lang and len(parts) > 1 and len(parts[-1]) in (2, 3, 5):
-            detected_lang = parts[-1]
-        slug_part = parts[0]
-        if not detected_slug:
-            extracted_zid_in_fn = extract_zid(slug_part)
-            if extracted_zid_in_fn and slug_part.startswith(f"{extracted_zid_in_fn}-"):
-                detected_slug = slug_part[len(extracted_zid_in_fn) + 1:]
-            elif not extracted_zid_in_fn:
-                detected_slug = slug_part
+        parsed_slug, parsed_lang = _parse_bundle_filename_slug_and_language(filename)
+        if not detected_lang and parsed_lang:
+            detected_lang = parsed_lang
+        if not detected_slug and parsed_slug:
+            detected_slug = parsed_slug
 
     if not detected_lang:
         detected_lang = (
@@ -23818,26 +23970,24 @@ def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid:
                 skipped_sessions += 1
                 continue
 
-            name_no_ext = tsv_path.stem
-            parts = name_no_ext.split('.')
-            lang = parts[-1] if len(parts) > 1 and len(parts[-1]) in (2, 3, 5) else (
+            slug, parsed_lang = _parse_tsv_filename_slug_and_language(tsv_path)
+            lang = parsed_lang or (
                 config.get(SEC_SETTINGS, 'default_language', fallback='en') if config and hasattr(config, 'get') else 'en'
             )
 
-            slug_part = parts[0]
-            if slug_part.startswith(f"{file_zid}-"):
-                slug = slug_part[len(file_zid) + 1:]
-            else:
-                slug = ""
-
+            target_lang = (
+                config.get(SEC_SETTINGS, 'default_target_language', fallback='ru') if config and hasattr(config, 'get') else 'ru'
+            )
             source_raw_text = ""
-            txt_candidates = list(tsv_path.parent.glob(f"{file_zid}*.txt"))
-            if txt_candidates:
+            txt_path = _resolve_companion_source_txt_path(
+                tsv_path, file_zid, slug, tsv_path.parent, target_lang=target_lang
+            )
+            if txt_path is not None:
                 try:
-                    source_raw_text = txt_candidates[0].read_text(encoding="utf-8", errors="replace")
+                    source_raw_text = txt_path.read_text(encoding="utf-8", errors="replace")
                 except Exception as exc:
                     logger.warning(
-                        f"Failed reading companion source text '{txt_candidates[0]}' during TSV migration: {exc}"
+                        f"Failed reading companion source text '{txt_path}' during TSV migration: {exc}"
                     )
 
             sent_map, word_list = _extract_tsv_rows_bundle_parts(

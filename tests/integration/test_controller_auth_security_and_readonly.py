@@ -1594,3 +1594,34 @@ def test_session_status_warm_cache_and_tsv_io_faults_return_500(tmp_path: Path):
         )
         assert st_missing == 404, pay_missing
         assert pay_missing["error_code"] == "NOT_FOUND"
+
+
+def test_readonly_session_render_offline_fallback_skips_network_probe_and_sqlite_writes(
+    tmp_path: Path, monkeypatch
+):
+    """Step 7.13 Task 1.3: GET /session/render (read_only=True) skips offline probes and SQLite writes."""
+    with _controller_world(tmp_path) as (server_url, server, adapter, _):
+        _seed_session(adapter, SESSION_ZID)
+        server.config.set("pipeline", "failover_strategy", "offline_fallback")
+        server.config.set("pipeline", "text_provider_chain", "google")
+        server.config.set("pipeline", "lemma_provider_chain", "google")
+        server.config.set("pipeline", "fast_connectivity_check_ips", "8.8.8.8")
+        server.config.set("triggers", "run_text_translation", "manual")
+        server.config.set("triggers", "run_lemma_base_translation", "manual")
+
+        probe_calls: list[Any] = []
+        monkeypatch.setattr(
+            desk,
+            "is_network_online_multi",
+            lambda *args, **kwargs: probe_calls.append((args, kwargs)) or False,
+        )
+
+        st, _, raw = _http_raw(
+            f"{server_url}/session/render?zid={SESSION_ZID}",
+            headers={"X-API-Token": server.api_key},
+        )
+        assert st == 200, raw[:300]
+        assert probe_calls == []
+        assert desk.is_provider_cooled_down(
+            "google", config=server.config, resolved_paths=server.resolved_paths
+        ) is False

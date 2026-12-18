@@ -82,6 +82,11 @@ def _expand_tilde(raw: str, home_dir: PurePath) -> Optional[PurePath]:
     if raw.startswith("~/") or raw.startswith("~\\"):
         rel = raw[2:].lstrip("/\\")
         return home_dir if not rel else home_dir / rel
+    if raw.startswith("~"):
+        raise ValueError(
+            f"Unsupported named-user tilde path in secrets configuration: {raw!r}. "
+            "Use '~/' for the current user's home directory or an explicit path."
+        )
     return None
 
 
@@ -104,7 +109,7 @@ def _resolve_config_secrets_path(
     if _is_default_secrets_spec(raw_cfg):
         return default_path, False
     candidate = _expand_path(raw_cfg, resolved_home, base_path)
-    return candidate, candidate != default_path
+    return candidate, True
 
 
 @dataclass(frozen=True)
