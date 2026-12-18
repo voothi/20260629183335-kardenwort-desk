@@ -4111,7 +4111,7 @@
                 if (_ensureDebounceTimer) clearTimeout(_ensureDebounceTimer);
                 _ensureDebounceTimer = setTimeout(function() {
                     _ensureDebounceTimer = null;
-                    if (typeof window._kwPollSessionStatus === 'function') {
+                    if (window._kwSkeletonPollTimer && !window._kwWatchdogResolved && typeof window._kwPollSessionStatus === 'function') {
                         window._kwPollSessionStatus();
                     }
                 }, 150);

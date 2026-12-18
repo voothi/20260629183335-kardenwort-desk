@@ -1597,11 +1597,12 @@ def test_quality_gate_non_silent_skip_failures_and_allow_skip_opt_in(tmp_path: P
 
 
 def test_port_allocators_reject_reserved_and_exhausted_ranges(tmp_path: Path):
-    """Step 7.9/7.10 Tasks 1.2-1.5: Zero-socket unit checks for reserved, firewall-protected, and exhausted ports."""
+    """Step 7.9/7.10/7.12: Zero-socket checks for reserved, firewall-protected, exhausted, and mixed twin ports."""
     from http.server import BaseHTTPRequestHandler
     from kardenwort_isolation import OFFLINE_MOCK_PORT
     from profiling import run_goldens
     from tests.browser_test_server import create_browser_test_server
+    from tests.fixtures.sidecar_twins import _plan_suite_twin_kwargs
     from tests.live_asset_firewall import LiveAssetPolicy, temporary_firewall_policy
 
     with pytest.raises(ValueError, match="reserved or protected"):
@@ -1626,6 +1627,33 @@ def test_port_allocators_reject_reserved_and_exhausted_ranges(tmp_path: Path):
     with temporary_firewall_policy(fake_policy):
         with pytest.raises(ValueError, match="reserved or protected"):
             create_browser_test_server(BaseHTTPRequestHandler, port=54321)
+
+    # Step 7.12: mixed ephemeral + explicit twin port planning excludes sibling explicit ports & rejects duplicates
+    mixed_plan = _plan_suite_twin_kwargs(
+        (
+            ("spacy", None, 0),
+            ("translation", None, 52101),
+            ("intellifiller", None, 0),
+            ("ankiconnect", {"port": 52102}, 0),
+        ),
+        protected_ports=(18335, 8081),
+    )
+    assert set(mixed_plan["spacy"]["excluded_ports"]) == {18335, 8081, 52101, 52102}
+    assert set(mixed_plan["intellifiller"]["excluded_ports"]) == {18335, 8081, 52101, 52102}
+    assert mixed_plan["translation"]["port"] == 52101
+    assert set(mixed_plan["translation"]["excluded_ports"]) == {18335, 8081, 52102}
+    assert mixed_plan["ankiconnect"]["port"] == 52102
+    assert set(mixed_plan["ankiconnect"]["excluded_ports"]) == {18335, 8081, 52101}
+    with pytest.raises(ValueError, match="collides with twin spacy"):
+        _plan_suite_twin_kwargs(
+            (
+                ("spacy", {"port": 52101}, 0),
+                ("translation", None, 52101),
+                ("intellifiller", None, 0),
+                ("ankiconnect", None, 0),
+            ),
+            protected_ports=(18335,),
+        )
 
 
 def test_benchmark_storage_case_zids_are_distinct_and_valid():

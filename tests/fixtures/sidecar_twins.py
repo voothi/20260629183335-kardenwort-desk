@@ -1031,6 +1031,22 @@ def ankiconnect_twin(**kwargs: Any) -> Iterator[AnkiConnectTwin]:
         twin.close()
 
 
+def _resolve_twin_port(base: dict[str, Any] | None, cfg_port: int) -> int:
+    if base is not None and "port" in base and base["port"] is not None:
+        return int(base["port"])
+    return int(cfg_port or 0)
+
+
+def _validate_distinct_twin_ports(ports: dict[str, int]) -> None:
+    seen: dict[int, str] = {}
+    for name, port in ports.items():
+        if port == 0:
+            continue
+        if port in seen:
+            raise ValueError(f"Twin {name} port {port} collides with twin {seen[port]} port {port}")
+        seen[port] = name
+
+
 def _merge_twin_port_kwargs(
     base: dict[str, Any] | None,
     port: int,
@@ -1045,6 +1061,29 @@ def _merge_twin_port_kwargs(
     return merged
 
 
+def _plan_suite_twin_kwargs(
+    specs: tuple[tuple[str, dict[str, Any] | None, int], ...],
+    protected_ports: Iterable[int],
+) -> dict[str, dict[str, Any]]:
+    base_excluded = tuple(protected_ports)
+    ports = {name: _resolve_twin_port(base, cfg_port) for name, base, cfg_port in specs}
+    _validate_distinct_twin_ports(ports)
+    planned: dict[str, dict[str, Any]] = {}
+    for name, base, cfg_port in specs:
+        sibling_explicit = tuple(p for other, p in ports.items() if other != name and p != 0)
+        planned[name] = _merge_twin_port_kwargs(base, cfg_port, base_excluded + sibling_explicit)
+    return planned
+
+
+def _with_bound_exclusions(kwargs: dict[str, Any], bound_ports: list[int]) -> dict[str, Any]:
+    if not bound_ports:
+        return kwargs
+    merged = dict(kwargs)
+    existing = tuple(merged.get("excluded_ports") or ())
+    merged["excluded_ports"] = existing + tuple(bound_ports)
+    return merged
+
+
 @contextmanager
 def digital_twin_suite(
     *,
@@ -1055,21 +1094,27 @@ def digital_twin_suite(
     testing_cfg: Any = None,
     protected_ports: Iterable[int] = (),
 ) -> Iterator[DigitalTwinSuite]:
-    excluded = tuple(protected_ports)
-    spacy_port = int(getattr(testing_cfg, "spacy_twin_port", 0) or 0) if testing_cfg is not None else 0
-    trans_port = int(getattr(testing_cfg, "translation_twin_port", 0) or 0) if testing_cfg is not None else 0
-    if_port = int(getattr(testing_cfg, "intellifiller_twin_port", 0) or 0) if testing_cfg is not None else 0
-    anki_port = int(getattr(testing_cfg, "anki_connect_twin_port", 0) or 0) if testing_cfg is not None else 0
+    specs = (
+        ("spacy", spacy_kwargs, int(getattr(testing_cfg, "spacy_twin_port", 0) or 0)),
+        ("translation", translation_kwargs, int(getattr(testing_cfg, "translation_twin_port", 0) or 0)),
+        ("intellifiller", intellifiller_kwargs, int(getattr(testing_cfg, "intellifiller_twin_port", 0) or 0)),
+        ("ankiconnect", ankiconnect_kwargs, int(getattr(testing_cfg, "anki_connect_twin_port", 0) or 0)),
+    )
+    planned = _plan_suite_twin_kwargs(specs, protected_ports)
+    bound_ports: list[int] = []
     with ExitStack() as stack:
-        spacy = stack.enter_context(spacy_twin(**_merge_twin_port_kwargs(spacy_kwargs, spacy_port, excluded)))
+        spacy = stack.enter_context(spacy_twin(**_with_bound_exclusions(planned["spacy"], bound_ports)))
+        bound_ports.append(spacy.port)
         translation = stack.enter_context(
-            translation_twin(**_merge_twin_port_kwargs(translation_kwargs, trans_port, excluded))
+            translation_twin(**_with_bound_exclusions(planned["translation"], bound_ports))
         )
+        bound_ports.append(translation.port)
         intellifiller = stack.enter_context(
-            intellifiller_twin(**_merge_twin_port_kwargs(intellifiller_kwargs, if_port, excluded))
+            intellifiller_twin(**_with_bound_exclusions(planned["intellifiller"], bound_ports))
         )
+        bound_ports.append(intellifiller.port)
         ankiconnect = stack.enter_context(
-            ankiconnect_twin(**_merge_twin_port_kwargs(ankiconnect_kwargs, anki_port, excluded))
+            ankiconnect_twin(**_with_bound_exclusions(planned["ankiconnect"], bound_ports))
         )
         yield DigitalTwinSuite(
             spacy=spacy,

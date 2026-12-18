@@ -305,6 +305,7 @@ def test_e2e_02_ellipsis_translations_survive_orphan_cleanup_and_workspace_tabs_
 
         inflight_status: set[object] = set()
         settled_status_codes: list[int] = []
+        failed_status_requests: list[str] = []
 
         def _on_status_request(req) -> None:
             if "/session/status" in req.url:
@@ -314,13 +315,18 @@ def test_e2e_02_ellipsis_translations_survive_orphan_cleanup_and_workspace_tabs_
             if "/session/status" in resp.url:
                 settled_status_codes.append(resp.status)
 
-        def _on_status_done(req) -> None:
+        def _on_status_finished(req) -> None:
             inflight_status.discard(req)
+
+        def _on_status_failed(req) -> None:
+            inflight_status.discard(req)
+            if "/session/status" in req.url:
+                failed_status_requests.append(f"{req.url}: {req.failure}")
 
         e2e_page.on("request", _on_status_request)
         e2e_page.on("response", _on_status_response)
-        e2e_page.on("requestfinished", _on_status_done)
-        e2e_page.on("requestfailed", _on_status_done)
+        e2e_page.on("requestfinished", _on_status_finished)
+        e2e_page.on("requestfailed", _on_status_failed)
         try:
             with e2e_page.expect_response(lambda r: "/session/status" in r.url and r.status == 200):
                 e2e_page.evaluate(
@@ -330,23 +336,26 @@ def test_e2e_02_ellipsis_translations_survive_orphan_cleanup_and_workspace_tabs_
                     }"""
                 )
             e2e_page.wait_for_function("() => Boolean(window._kwWatchdogResolved)")
-            e2e_page.evaluate("() => new Promise(resolve => requestAnimationFrame(resolve))")
-            while inflight_status:
-                with e2e_page.expect_event(
-                    "requestfinished",
-                    predicate=lambda req: "/session/status" in req.url,
-                ):
-                    pass
+            for _ in range(300):
+                if failed_status_requests:
+                    break
+                if len(settled_status_codes) >= 2 and not inflight_status:
+                    break
+                e2e_page.evaluate("() => new Promise(resolve => requestAnimationFrame(resolve))")
             e2e_page.evaluate(
                 "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
             )
         finally:
             e2e_page.remove_listener("request", _on_status_request)
             e2e_page.remove_listener("response", _on_status_response)
-            e2e_page.remove_listener("requestfinished", _on_status_done)
-            e2e_page.remove_listener("requestfailed", _on_status_done)
+            e2e_page.remove_listener("requestfinished", _on_status_finished)
+            e2e_page.remove_listener("requestfailed", _on_status_failed)
 
-        assert settled_status_codes and all(code == 200 for code in settled_status_codes), settled_status_codes
+        assert failed_status_requests == [], failed_status_requests
+        assert not inflight_status, inflight_status
+        assert len(settled_status_codes) >= 2 and all(code == 200 for code in settled_status_codes), (
+            settled_status_codes
+        )
         assert e2e_page.evaluate("() => Boolean(window._kwWatchdogResolved)") is True
         assert e2e_page.evaluate("() => Boolean(window.AppState && window.AppState.isFinished)") is False
         expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("Wait...")

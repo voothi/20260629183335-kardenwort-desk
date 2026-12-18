@@ -1633,7 +1633,7 @@ def test_blank_line_multi_padding_sqlite_tsv_parity_and_ipa_audio_preservation(t
 
 
 def test_digital_twin_suite_honors_explicit_testing_ports_and_golden_enqueue_auth():
-    """Step 7.9/7.10: Bounded collision-retry explicit [testing] twin binding, clone guard, and 403 golden auth."""
+    """Step 7.9/7.10/7.12: Bounded collision-retry explicit & mixed [testing] twin binding, clone guard, 403 auth."""
     from kardenwort_isolation import TestingIsolationConfig
     from profiling import run_goldens
     from tests.fixtures.sidecar_twins import digital_twin_suite
@@ -1666,6 +1666,34 @@ def test_digital_twin_suite_honors_explicit_testing_ports_and_golden_enqueue_aut
             if exc.errno not in collision_errnos or attempt == 7:
                 raise
     assert bound_verified is True
+
+    mixed_verified = False
+    for attempt in range(8):
+        mixed_picked = random.sample(candidate_pool, 2)
+        mixed_cfg = TestingIsolationConfig(
+            spacy_twin_port=0,
+            translation_twin_port=mixed_picked[0],
+            intellifiller_twin_port=0,
+            anki_connect_twin_port=mixed_picked[1],
+        )
+        try:
+            with digital_twin_suite(testing_cfg=mixed_cfg, protected_ports=protected) as mixed_twins:
+                bound_ports = {
+                    mixed_twins.spacy.port,
+                    mixed_twins.translation.port,
+                    mixed_twins.intellifiller.port,
+                    mixed_twins.ankiconnect.port,
+                }
+                assert mixed_twins.translation.port == mixed_picked[0]
+                assert mixed_twins.ankiconnect.port == mixed_picked[1]
+                assert len(bound_ports) == 4
+                assert bound_ports.isdisjoint(blocked)
+                mixed_verified = True
+                break
+        except OSError as exc:
+            if exc.errno not in collision_errnos or attempt == 7:
+                raise
+    assert mixed_verified is True
 
     with pytest.raises(ValueError, match="protected or reserved"):
         clone_smoke._bind_clone_http_server(OFFLINE_MOCK_PORT, protected)

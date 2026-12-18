@@ -1854,7 +1854,7 @@
         }
 
         function shouldSkipPoll() {
-            if (document.hidden || deps.isSavePending() || deps.isStreamRecoverySyncing()) return true;
+            if (document.hidden || isCleanupInFlight || deps.isSavePending() || deps.isStreamRecoverySyncing()) return true;
             if (isRunInactive()) {
                 stopPolling();
                 return true;
