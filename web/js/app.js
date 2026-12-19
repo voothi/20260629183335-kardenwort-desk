@@ -3332,6 +3332,21 @@
                         clearSettledCellMetadata(td, cellDiv);
                     }
                 }
+                function lookupTerminalRowState(rId, tOrd, rowSentIdx) {
+                    var rowsMap = window.AppState && window.AppState.rows;
+                    if (!rowsMap) return null;
+                    var hasSent = Number(rowSentIdx) > 0;
+                    var compositeKey = (hasSent && tOrd !== null && tOrd !== undefined && tOrd !== '')
+                        ? (String(rowSentIdx) + ':' + String(tOrd))
+                        : null;
+                    var rState = (compositeKey && rowsMap[compositeKey])
+                        || (rId !== null && rId !== undefined ? rowsMap[rId] : null)
+                        || (!hasSent && tOrd ? rowsMap[tOrd] : null);
+                    if (rState && hasSent && Number(rState.sentence_idx) > 0 && String(rState.sentence_idx) !== String(rowSentIdx)) {
+                        return null;
+                    }
+                    return rState || null;
+                }
                 function settleTerminalCellSkeleton(skel) {
                     var td = skel.closest ? skel.closest('td') : (function(node) {
                         while (node && node.nodeName !== 'TD') { node = node.parentElement; }
@@ -3344,12 +3359,10 @@
                     var tr = td ? td.parentElement : (skel.closest ? skel.closest('tr') : null);
                     var trSentIdx = tr ? tr.getAttribute('data-sentence-idx') : null;
                     var cleanupRowId = tr ? (tr.getAttribute('data-row-id') || tr.getAttribute('data-token-order')) : null;
+                    var cleanupTOrd = tr ? tr.getAttribute('data-token-order') : null;
                     if (cleanupRowId !== null && cleanupRowId !== undefined && td) {
                         var skelTarget = (p && p.classList && p.classList.contains('scrollable-cell')) ? p : (td.querySelector('.scrollable-cell') || td);
-                        var rStateS = window.AppState.rows[cleanupRowId];
-                        if (rStateS && Number(trSentIdx) > 0 && Number(rStateS.sentence_idx) > 0 && String(rStateS.sentence_idx) !== String(trSentIdx)) {
-                            rStateS = null;
-                        }
+                        var rStateS = lookupTerminalRowState(cleanupRowId, cleanupTOrd, trSentIdx);
                         var colKind = resolveSkeletonCellColumn(td);
                         var fieldVal = extractRowFieldForColumn(rStateS, colKind);
                         var fieldProv = (colKind === 'translation' && rStateS) ? (rStateS.provenance || rStateS._provenance || rStateS.transProvenance || '') : '';
@@ -3381,11 +3394,11 @@
                         if (transTd && rId !== null && rId !== undefined) {
                             var transDiv = (transTd.querySelector('.scrollable-cell')) || transTd;
                             var transContent = (transDiv.textContent || transDiv.innerText || "").trim();
-                            var rState = window.AppState.rows[rId] || (!(Number(rowSentIdx) > 0) && tOrd ? window.AppState.rows[tOrd] : null);
-                            if (rState && Number(rowSentIdx) > 0 && Number(rState.sentence_idx) > 0 && String(rState.sentence_idx) !== String(rowSentIdx)) {
-                                rState = null;
-                            }
-                            if (!transContent || transContent === '...' || transContent === 'Loading...' ||  (transDiv.querySelector('.skeleton-loader'))) {
+                            var rState = lookupTerminalRowState(rId, tOrd, rowSentIdx);
+                            var isUnfinishedCell = !transContent
+                                || Boolean(transDiv.querySelector('.skeleton-loader'))
+                                || window.isUnfinishedTranslationText(transTd, transContent);
+                            if (isUnfinishedCell) {
                                 if (!transTd.classList.contains('editing') && !transTd.classList.contains('dirty')) {
                                     var rTrans = extractRowFieldForColumn(rState, 'translation');
                                     var rProv = rState ? (rState.provenance || rState._provenance || rState.transProvenance) : null;
@@ -4061,7 +4074,12 @@
         }
 
         function probeInitialWorkspace() {
-            if (isServerDisabled() || window.WorkspaceTabs.getCards().length < 2 || window.countPendingSkeletons() !== 0) return;
+            var isWebMode = Boolean(
+                window.SSEBridge &&
+                typeof window.SSEBridge.isHttpOriginOrConfiguredBase === 'function' &&
+                window.SSEBridge.isHttpOriginOrConfiguredBase(SERVER_URL)
+            );
+            if (!isWebMode || isServerDisabled() || window.WorkspaceTabs.getCards().length < 2 || window.countPendingSkeletons() !== 0) return;
             readSessionStatus(getSessionZid(), {method: 'GET'}).then(applyInitialWorkspaceStatus).catch(function(error) {
                 if (error.name !== 'StaleStatusRead') console.warn('[Workspace] Initial status read failed:', error);
             });
@@ -4087,6 +4105,7 @@
         }
         /** @param {string} reason */
         function ensureWatchdogActive(reason) {
+            if (window._kwWatchdogResolved === true) return;
             var isWebMode = Boolean(
                 window.SSEBridge &&
                 typeof window.SSEBridge.isHttpOriginOrConfiguredBase === 'function' &&
@@ -4105,6 +4124,13 @@
                 curZid = SESSION_ZID;
             }
             if (!isWebMode || !curZid) return;
+
+            var isWatchdogActive = Boolean(
+                window.DeskWatchdog &&
+                typeof window.DeskWatchdog.isActive === 'function' &&
+                window.DeskWatchdog.isActive()
+            );
+            if (isWatchdogActive && document.hidden) return;
 
             var isRunning = Boolean(window._kwSkeletonPollTimer);
             if (isRunning && !window._kwWatchdogResolved) {
@@ -10255,10 +10281,16 @@
                 indicator.id = 'sse-status-indicator';
                 indicator.className = 'kw-sse-status';
                 indicator.setAttribute('data-testid', 'kw-sse-status');
+                indicator.setAttribute('aria-live', 'polite');
                 var tabs = document.querySelector('.kw-workspace-tab-bar .kw-tab-track');
                 (header || (tabs && tabs.parentNode) || document.body).appendChild(indicator);
-            } else if (!indicator.getAttribute('data-testid')) {
-                indicator.setAttribute('data-testid', 'kw-sse-status');
+            } else {
+                if (!indicator.getAttribute('data-testid')) {
+                    indicator.setAttribute('data-testid', 'kw-sse-status');
+                }
+                if (!indicator.getAttribute('aria-live')) {
+                    indicator.setAttribute('aria-live', 'polite');
+                }
             }
             if (status) {
                 indicator.setAttribute('data-sync', status);

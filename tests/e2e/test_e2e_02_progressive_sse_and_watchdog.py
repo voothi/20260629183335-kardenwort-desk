@@ -931,3 +931,378 @@ def test_e2e_02_timed_out_watchdog_preserves_resolved_state_across_bfcache(
     finally:
         with eq._lock:
             eq._active_progressive_sessions.pop(zid, None)
+
+
+def test_e2e_02_terminal_finished_preserves_ellipsis_and_composite_coordinates(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.13 Task 3.1: receiveUpdate(finished) preserves resolved ellipsis with provenance & composite coords."""
+    zid = e2e_world.seed_two_sentence_session("20261218060301")
+    e2e_world.open_desk(e2e_page, zid)
+    e2e_page.get_by_test_id("kw-tab-chip-1").click()
+    expect(e2e_page.get_by_test_id("kw-tab-chip-1")).to_have_attribute("aria-selected", "true")
+    expect(e2e_page.locator("#lemma-table tbody tr[data-row-id]")).to_have_count(2)
+
+    result = e2e_page.evaluate(
+        """() => {
+            const rows = Array.from(document.querySelectorAll('#lemma-table tbody tr[data-row-id]'));
+            if (rows.length < 2) throw new Error('Expected at least 2 lemma rows');
+            const td0 = rows[0].querySelector('td.col-translation');
+            const div0 = td0.querySelector('.scrollable-cell') || td0;
+            div0.textContent = '...';
+            td0.setAttribute('data-provenance', 'live:google');
+            div0.setAttribute('data-provenance', 'live:google');
+
+            const td1 = rows[1].querySelector('td.col-translation');
+            const div1 = td1.querySelector('.scrollable-cell') || td1;
+            div1.textContent = 'Wait...';
+            td1.removeAttribute('data-provenance');
+            div1.removeAttribute('data-provenance');
+
+            // Clone row 0 for usw... (unpopulated AppState.rows) and row 1 for composite '2:0' settlement.
+            const uswTr = rows[0].cloneNode(true);
+            uswTr.setAttribute('data-row-id', 'usw-row-id');
+            uswTr.setAttribute('data-token-order', '99');
+            const uswTd = uswTr.querySelector('td.col-translation');
+            const uswDiv = uswTd.querySelector('.scrollable-cell') || uswTd;
+            uswDiv.textContent = 'usw...';
+            uswTd.removeAttribute('data-provenance');
+            uswDiv.removeAttribute('data-provenance');
+            rows[0].parentElement.appendChild(uswTr);
+
+            const synthTr = rows[1].cloneNode(true);
+            synthTr.setAttribute('data-row-id', 'unmapped-row-id');
+            synthTr.setAttribute('data-sentence-idx', '2');
+            synthTr.setAttribute('data-token-order', '0');
+            const synthTd = synthTr.querySelector('td.col-translation');
+            const synthDiv = synthTd.querySelector('.scrollable-cell') || synthTd;
+            synthDiv.textContent = '...';
+            synthTd.setAttribute('data-provenance', '');
+            synthDiv.setAttribute('data-provenance', '');
+            rows[0].parentElement.appendChild(synthTr);
+
+            // Leave AppState.rows populated ONLY with composite key '2:0' (no flat key for row 0 or synth row).
+            const row0Id = rows[0].getAttribute('data-row-id');
+            const row1Id = rows[1].getAttribute('data-row-id');
+            window.AppState.rows = {
+                '2:0': {
+                    lemma: 'Baum',
+                    trans: 'дерево',
+                    provenance: 'live:google',
+                    sentence_idx: 2,
+                    token_order: 0,
+                },
+            };
+            window.receiveUpdate({ stage: 'finished', is_finished: true });
+            const readLive = id => {
+                const tr = document.querySelector('#lemma-table tbody tr[data-row-id="' + id + '"]');
+                if (!tr) return null;
+                const td = tr.querySelector('td.col-translation');
+                const div = (td && td.querySelector('.scrollable-cell')) || td;
+                return {
+                    text: div ? (div.textContent || '').trim() : null,
+                    prov: td ? td.getAttribute('data-provenance') : null,
+                };
+            };
+            return {
+                row0: readLive(row0Id),
+                row1: readLive(row1Id),
+                usw: readLive('usw-row-id'),
+                synth: readLive('unmapped-row-id'),
+            };
+        }"""
+    )
+    assert result == {
+        "row0": {"text": "...", "prov": "live:google"},
+        "row1": {"text": "Wait...", "prov": None},
+        "usw": {"text": "usw...", "prov": None},
+        "synth": {"text": "дерево", "prov": "live:google"},
+    }, result
+
+
+def test_e2e_02_post_timeout_stored_failures_and_tab_switch_never_restart_watchdog(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.13 Task 3.2: post-timeout stored failures settle without resetting _kwWatchdogResolved on tab switch."""
+    e2e_world.config.set("rendering", "display_mode", "progressive")
+    e2e_world.config.set("pipeline", "progressive_text_translation", "true")
+    e2e_world.config.set("triggers", "run_text_translation", "auto")
+    e2e_world.config.set("triggers", "run_lemma_base_translation", "auto")
+
+    zid = e2e_world.seed_two_sentence_session("20261218060302", empty_translations=True)
+    eq = e2e_world.server.arbiter.enrichment_queue
+    with eq._lock:
+        eq._active_progressive_sessions[zid] = True
+    try:
+        e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+        expect(e2e_page.get_by_test_id("kw-skeleton-cell").first).to_be_visible()
+
+        # Inject stored failure markers into active DOM and an inactive card word with is_pending=false.
+        e2e_page.evaluate(
+            """() => {
+                const td = document.querySelector('#lemma-table tbody td.col-translation');
+                if (td) {
+                    td.removeAttribute('data-pending');
+                    const div = td.querySelector('.scrollable-cell') || td;
+                    div.textContent = '[FAILED] provider timeout';
+                }
+                const tc = document.getElementById('translation-container');
+                if (tc) {
+                    tc.classList.remove('skeleton-loader');
+                    tc.removeAttribute('data-pending');
+                    tc.textContent = 'HTTP 429 Too Many Requests';
+                }
+                const cards = window.WorkspaceTabs.getCards();
+                for (let i = 1; i < cards.length; i++) {
+                    if (cards[i].words && cards[i].words.length > 0) {
+                        cards[i].words[0].is_pending = false;
+                        cards[i].words[0].translation = 'HTTP 429 Too Many Requests';
+                        cards[i].words[0].row_html = null;
+                    }
+                }
+            }"""
+        )
+
+        # Expire watchdog hard ceiling while session stays unfinished.
+        with e2e_page.expect_response(lambda r: "/session/status" in r.url and r.status == 200):
+            e2e_page.evaluate(
+                """() => {
+                    window._kwAdvanceActiveElapsedMs(120000);
+                    window._kwPollSessionStatus();
+                }"""
+            )
+        e2e_page.wait_for_function("() => window._kwWatchdogResolved === true")
+        e2e_page.evaluate(
+            "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+        )
+
+        # Spy on window.initWatchdog before switching tabs and invoking ensureWatchdogActive('tab-switch').
+        e2e_page.evaluate(
+            """() => {
+                window.__kwInitWatchdogCalls = 0;
+                const origInit = window.initWatchdog;
+                window.initWatchdog = function () {
+                    window.__kwInitWatchdogCalls += 1;
+                    return origInit.apply(this, arguments);
+                };
+            }"""
+        )
+
+        e2e_page.get_by_test_id("kw-tab-chip-3").click()
+        expect(e2e_page.get_by_test_id("kw-tab-chip-3")).to_have_attribute("aria-selected", "true")
+        e2e_page.get_by_test_id("kw-tab-chip-2").click()
+        expect(e2e_page.get_by_test_id("kw-tab-chip-2")).to_have_attribute("aria-selected", "true")
+
+        after_switch = e2e_page.evaluate(
+            """() => {
+                window.ensureWatchdogActive('tab-switch');
+                const cards = window.WorkspaceTabs.getCards();
+                const inactiveTrans = cards.slice(1).map(c => (c.words && c.words[0]) ? c.words[0].translation : null);
+                return {
+                    isFinished: Boolean(window.AppState && window.AppState.isFinished),
+                    resolved: window._kwWatchdogResolved === true,
+                    pendingCount: window.countPendingSkeletons(),
+                    skeletonDomCount: document.querySelectorAll('.skeleton-loader').length,
+                    initWatchdogCalls: window.__kwInitWatchdogCalls,
+                    inactiveTrans,
+                };
+            }"""
+        )
+        assert after_switch["isFinished"] is False, after_switch
+        assert after_switch["resolved"] is True, after_switch
+        assert after_switch["pendingCount"] == 0, after_switch
+        assert after_switch["skeletonDomCount"] == 0, after_switch
+        assert after_switch["initWatchdogCalls"] == 0, after_switch
+        assert all(t == "" for t in after_switch["inactiveTrans"] if t is not None), after_switch
+    finally:
+        with eq._lock:
+            eq._active_progressive_sessions.pop(zid, None)
+
+
+def test_e2e_02_phase3_opaque_probe_aria_cleanup_and_hidden_tab_watchdog_guard(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.13 Task 3.3: multi-card about:blank probe guard, indicator ARIA cleanup, and hidden-tab guard."""
+    # 1. Multi-card completed document on about:blank (0 skeletons) must fire zero /session/status fetches.
+    zid_done = e2e_world.seed_two_sentence_session("20261218060303", empty_translations=False)
+    html_done = desk.run_render_flow(
+        text="Das Haus ist gross.\nDer Baum ist alt.",
+        language="de",
+        zid=zid_done,
+        text_mode="multi",
+        config=e2e_world.config,
+        resolved_paths=e2e_world.paths,
+        tsv_path=str(zid_done),
+        read_only=True,
+        spawn_children=False,
+    )
+    about_page = e2e_page.context.new_page()
+    about_errors: list[str] = []
+    about_page.on("pageerror", lambda exc: about_errors.append(str(exc)))
+    about_page.add_init_script(
+        """() => {
+            window.__kwFetches = [];
+            const origFetch = window.fetch;
+            if (typeof origFetch === 'function') {
+                window.fetch = function(resource, init) {
+                    const url = typeof resource === 'string'
+                        ? resource
+                        : (resource && resource.url) ? String(resource.url) : String(resource);
+                    window.__kwFetches.push(url);
+                    return origFetch.apply(this, arguments);
+                };
+            }
+        }"""
+    )
+    try:
+        about_page.set_content(html_done, wait_until="domcontentloaded")
+        about_page.wait_for_function("() => window.__stateReady !== undefined")
+        opaque_probe = about_page.evaluate(
+            """async () => {
+                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                return {
+                    cardCount: window.WorkspaceTabs ? window.WorkspaceTabs.getCards().length : 0,
+                    pending: window.countPendingSkeletons(),
+                    statusFetches: (window.__kwFetches || []).filter(u => u.indexOf('/session/status') !== -1),
+                };
+            }"""
+        )
+        assert about_errors == [], about_errors
+        assert opaque_probe["cardCount"] >= 2, opaque_probe
+        assert opaque_probe["pending"] == 0, opaque_probe
+        assert opaque_probe["statusFetches"] == [], opaque_probe
+    finally:
+        about_page.close()
+
+    # 2. Dynamic #sse-status-indicator aria-live, !header failure visibility, ARIA cleanup & hidden-tab guard.
+    e2e_world.config.set("rendering", "display_mode", "progressive")
+    e2e_world.config.set("pipeline", "progressive_text_translation", "true")
+    e2e_world.config.set("triggers", "run_text_translation", "auto")
+    e2e_world.config.set("triggers", "run_lemma_base_translation", "auto")
+
+    zid_prog = e2e_world.seed_two_sentence_session("20261218060304", empty_translations=True)
+    eq = e2e_world.server.arbiter.enrichment_queue
+    with eq._lock:
+        eq._active_progressive_sessions[zid_prog] = True
+    try:
+        e2e_world.open_desk(e2e_page, zid_prog, wait_sse=True)
+        expect(e2e_page.get_by_test_id("kw-skeleton-cell").first).to_be_visible()
+
+        # Hidden-tab active watchdog must not restart when ensureWatchdogActive('tab-init') runs.
+        hidden_res = e2e_page.evaluate(
+            """() => {
+                let initCalls = 0;
+                const origInit = window.initWatchdog;
+                window.initWatchdog = function () {
+                    initCalls += 1;
+                    return origInit.apply(this, arguments);
+                };
+                const origDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden')
+                    || Object.getOwnPropertyDescriptor(document, 'hidden');
+                Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+                try {
+                    document.dispatchEvent(new Event('visibilitychange'));
+                    const activeWhileHidden = Boolean(window.DeskWatchdog && window.DeskWatchdog.isActive());
+                    const pollTimerWhileHidden = window._kwSkeletonPollTimer;
+                    window.ensureWatchdogActive('tab-init');
+                    return { activeWhileHidden, pollTimerWhileHidden, initCalls };
+                } finally {
+                    if (origDesc) Object.defineProperty(document, 'hidden', origDesc);
+                    else delete document.hidden;
+                    window.initWatchdog = origInit;
+                    document.dispatchEvent(new Event('visibilitychange'));
+                }
+            }"""
+        )
+        assert hidden_res == {
+            "activeWhileHidden": True,
+            "pollTimerWhileHidden": None,
+            "initCalls": 0,
+        }, hidden_res
+
+        # Force /session/status 500 to trigger updateSyncFeedback('failed', ...) without #session-header.
+        def _fail_status(route):
+            route.fulfill(status=500, content_type="application/json", body='{"error":"probe fail"}')
+
+        e2e_page.route("**/session/status*", _fail_status)
+        try:
+            e2e_page.evaluate(
+                """() => {
+                    const hdr = document.getElementById('session-header');
+                    if (hdr) hdr.remove();
+                    const oldInd = document.getElementById('sse-status-indicator');
+                    if (oldInd) oldInd.remove();
+                    window._kwPollSessionStatus();
+                }"""
+            )
+            e2e_page.wait_for_function(
+                "() => { const el = document.getElementById('sse-status-indicator');"
+                " return Boolean(el && el.getAttribute('data-sync') === 'failed'); }"
+            )
+            ind_states = e2e_page.evaluate(
+                """() => {
+                    const ind = document.getElementById('sse-status-indicator');
+                    const onFailed = {
+                        ariaLive: ind.getAttribute('aria-live'),
+                        dataSync: ind.getAttribute('data-sync'),
+                        role: ind.getAttribute('role'),
+                        tabindex: ind.getAttribute('tabindex'),
+                        ariaLabel: ind.getAttribute('aria-label'),
+                        hasOnclick: typeof ind.onclick === 'function',
+                        hasOnkeydown: typeof ind.onkeydown === 'function',
+                        hidden: ind.hidden,
+                    };
+                    // Connected update while !header and data-sync='failed' must keep failure visible.
+                    const es = window.SSEBridge.getActiveSource();
+                    if (es && typeof es.onopen === 'function') es.onopen();
+                    const afterConnected = {
+                        dataSync: ind.getAttribute('data-sync'),
+                        hidden: ind.hidden,
+                    };
+                    // Disconnect clears data-sync and all interactive ARIA/event attributes.
+                    window.SSEBridge.disconnect();
+                    const afterDisconnect = {
+                        dataSync: ind.getAttribute('data-sync'),
+                        dataSyncMsg: ind.getAttribute('data-sync-message'),
+                        role: ind.getAttribute('role'),
+                        tabindex: ind.getAttribute('tabindex'),
+                        ariaLabel: ind.getAttribute('aria-label'),
+                        onclickIsNull: ind.onclick === null,
+                        onkeydownIsNull: ind.onkeydown === null,
+                        hidden: ind.hidden,
+                    };
+                    return { onFailed, afterConnected, afterDisconnect };
+                }"""
+            )
+            assert ind_states["onFailed"] == {
+                "ariaLive": "polite",
+                "dataSync": "failed",
+                "role": "button",
+                "tabindex": "0",
+                "ariaLabel": "Retry session synchronization",
+                "hasOnclick": True,
+                "hasOnkeydown": True,
+                "hidden": False,
+            }, ind_states
+            assert ind_states["afterConnected"] == {
+                "dataSync": "failed",
+                "hidden": False,
+            }, ind_states
+            assert ind_states["afterDisconnect"] == {
+                "dataSync": None,
+                "dataSyncMsg": None,
+                "role": None,
+                "tabindex": None,
+                "ariaLabel": None,
+                "onclickIsNull": True,
+                "onkeydownIsNull": True,
+                "hidden": True,
+            }, ind_states
+        finally:
+            e2e_page.unroute("**/session/status*", _fail_status)
+    finally:
+        with eq._lock:
+            eq._active_progressive_sessions.pop(zid_prog, None)

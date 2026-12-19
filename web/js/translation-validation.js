@@ -55,12 +55,26 @@
         return isStoredTranslationFailure(text);
     }
 
+    function hasNonEmptyProvenanceAttr(node) {
+        if (!node || typeof node.getAttribute !== 'function') return false;
+        var val = node.getAttribute('data-provenance');
+        return typeof val === 'string' && val.trim().length > 0;
+    }
+
+    function childHasProvenance(cell) {
+        if (typeof cell.querySelectorAll === 'function') {
+            var nodes = cell.querySelectorAll('[data-provenance]');
+            for (var i = 0; i < nodes.length; i++) {
+                if (hasNonEmptyProvenanceAttr(nodes[i])) return true;
+            }
+            return false;
+        }
+        return Boolean(cell.querySelector && hasNonEmptyProvenanceAttr(cell.querySelector('[data-provenance]')));
+    }
+
     function cellHasProvenance(cell) {
-        return Boolean(
-            cell &&
-            ((cell.hasAttribute && cell.hasAttribute('data-provenance')) ||
-                (cell.querySelector && cell.querySelector('[data-provenance]')))
-        );
+        if (!cell) return false;
+        return hasNonEmptyProvenanceAttr(cell) || childHasProvenance(cell);
     }
 
     function hasPendingAttr(el) {
@@ -322,20 +336,28 @@
         return Boolean(st && (st.textTranslationFailed || st.textTranslationStatus === 'failed'));
     }
 
+    function isWatchdogResolved() {
+        return typeof window !== 'undefined' && window._kwWatchdogResolved === true;
+    }
+
+    function isFailureScanSuppressed(isFinished, isFailed) {
+        return Boolean(isFinished || isFailed || isWatchdogResolved());
+    }
+
     function tdHasStoredFailure(td) {
-        if (td.querySelector && td.querySelector('.skeleton-loader, [data-pending="true"]')) return false;
+        if (cellHasPendingSkeleton(td)) return false;
         var raw = (td.textContent || td.innerText || '').trim();
         return Boolean(raw && isStoredTranslationFailure(raw));
     }
 
     function countDomTranslationFailures(isFinished, isFailed) {
-        if (isFinished || isFailed || typeof document === 'undefined') return 0;
+        if (isFailureScanSuppressed(isFinished, isFailed) || typeof document === 'undefined') return 0;
         var failCount = 0;
-        var tds = document.querySelectorAll('#lemma-table tbody td.col-translation, #lemma-table tbody td[data-col="WordDestination"]');
-        var seen = [];
+        var selector = '#lemma-table tbody td.col-translation, ' +
+            '#lemma-table tbody td[data-col="WordDestination"], ' +
+            '#lemma-table tbody td[data-col="word_translation"]';
+        var tds = document.querySelectorAll(selector);
         for (var i = 0; i < tds.length; i++) {
-            if (seen.indexOf(tds[i]) !== -1) continue;
-            seen.push(tds[i]);
             if (tdHasStoredFailure(tds[i])) failCount += 1;
         }
         return failCount;
@@ -377,7 +399,7 @@
     function isCardWordPending(word, isFinished, isFailed) {
         if (hasWordPendingFlag(word)) return true;
         if (hasSkeletonMarkup(word.translation) || hasSkeletonMarkup(word.row_html)) return true;
-        return !isFinished && !isFailed && isStoredTranslationFailure(word.translation);
+        return !isFailureScanSuppressed(isFinished, isFailed) && isStoredTranslationFailure(word.translation);
     }
 
     function isCardTextStillPending(card, isFinished, isFailed) {
@@ -410,7 +432,7 @@
         if (!tc) return { hasSkel: false, hasFailure: false };
         var hasSkel = translationContainerHasSkel(tc);
         var tcText = (tc.textContent || tc.innerText || '').trim();
-        var hasFailure = !hasSkel && !isFinished && !isFailed && isStoredTranslationFailure(tcText);
+        var hasFailure = !hasSkel && !isFailureScanSuppressed(isFinished, isFailed) && isStoredTranslationFailure(tcText);
         return { hasSkel: hasSkel, hasFailure: hasFailure };
     }
 
@@ -497,8 +519,12 @@
         else if (hasMorphSkel) word.morphology = '';
     }
 
+    function wordNeedsSkeletonNormalization(word) {
+        return wordHasAnySkeleton(word) || isStoredTranslationFailure(word.translation);
+    }
+
     function normalizeCardWordSkeleton(word, appRowsIndex) {
-        if (!wordHasAnySkeleton(word)) return;
+        if (!wordNeedsSkeletonNormalization(word)) return;
         var flags = {
             trans: hasSkeletonMarkup(word.translation),
             ipa: hasSkeletonMarkup(word.ipa),

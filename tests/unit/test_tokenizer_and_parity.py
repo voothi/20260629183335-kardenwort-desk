@@ -610,3 +610,366 @@ process.stdout.write(JSON.stringify(res));
     assert "das Haus" in data["lemmaTooltipDe"]
     assert "Argos translating..." in data["rewriteSpan"] and "<span" in data["rewriteSpan"]
     assert "Argos translating..." in data["rewriteDiv"] and "<div" in data["rewriteDiv"]
+
+
+def test_step713_phase3_frontend_validation_watchdog_and_dom_contracts() -> None:
+    """Step 7.13 Phase 3: verify provenance, failure settlement, title boundary, storage origin, and watchdog timers."""
+    repo_root = Path(__file__).resolve().parents[2]
+    node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const root = process.argv[1];
+
+const listeners = {};
+let timerSeq = 1;
+const activeTimers = new Map();
+function fakeSetTimeout(fn, delay) {
+  const id = timerSeq++;
+  activeTimers.set(id, { fn, delay, type: 'timeout' });
+  return id;
+}
+function fakeClearTimeout(id) {
+  activeTimers.delete(id);
+}
+function fakeSetInterval(fn, delay) {
+  const id = timerSeq++;
+  activeTimers.set(id, { fn, delay, type: 'interval' });
+  return id;
+}
+function fakeClearInterval(id) {
+  activeTimers.delete(id);
+}
+
+function makeAttrNode(attrs, text, children) {
+  const map = Object.assign({}, attrs || {});
+  const kids = children || [];
+  const classes = new Set((map.class || '').split(/\s+/).filter(Boolean));
+  return {
+    textContent: text || '',
+    classList: { contains: c => classes.has(c), add: c => classes.add(c), remove: c => classes.delete(c) },
+    hasAttribute: k => Object.prototype.hasOwnProperty.call(map, k),
+    getAttribute: k => (Object.prototype.hasOwnProperty.call(map, k) ? map[k] : null),
+    querySelector: sel => {
+      if (sel === '[data-provenance]') return kids.find(k => k.hasAttribute('data-provenance')) || null;
+      return null;
+    },
+    querySelectorAll: sel => {
+      if (sel === '[data-provenance]') return kids.filter(k => k.hasAttribute('data-provenance'));
+      return [];
+    },
+  };
+}
+
+const tdFailedWordTrans = makeAttrNode({ 'data-col': 'word_translation' }, '[FAILED] timeout');
+const tdPendingSelf = makeAttrNode({ 'data-col': 'word_translation', 'data-pending': 'true' }, '[FAILED] pending');
+const tcNode = makeAttrNode({}, 'HTTP 429 Too Many Requests');
+let queriedSelectors = [];
+
+const sandbox = {
+  console,
+  window: {},
+  navigator: { onLine: true },
+  location: { protocol: 'http:', origin: 'http://127.0.0.1:18335', href: 'http://127.0.0.1:18335/session/20261218' },
+  origin: 'http://127.0.0.1:18335',
+  setTimeout: fakeSetTimeout,
+  clearTimeout: fakeClearTimeout,
+  setInterval: fakeSetInterval,
+  clearInterval: fakeClearInterval,
+  fetch: () => Promise.resolve({ ok: true }),
+  addEventListener: (ev, fn) => {
+    listeners[ev] = listeners[ev] || [];
+    listeners[ev].push(fn);
+  },
+  escapeHtml: s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+  AppState: { isFinished: false, rows: {} },
+  document: {
+    hidden: false,
+    body: makeAttrNode({ 'data-zid': '20261218060300' }, ''),
+    addEventListener: () => {},
+    getElementById: id => (id === 'translation-container' ? tcNode : null),
+    querySelector: () => null,
+    querySelectorAll: sel => {
+      queriedSelectors.push(sel);
+      if (sel.indexOf('word_translation') !== -1) return [tdFailedWordTrans, tdPendingSelf];
+      return [];
+    },
+  },
+};
+sandbox.window = sandbox;
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+
+for (const rel of [
+  'web/js/translation-validation.js',
+  'web/js/components/TranslationView.js',
+  'web/js/services/sse.js',
+]) {
+  vm.runInContext(fs.readFileSync(root + '/' + rel, 'utf8'), sandbox, { filename: rel });
+}
+
+const tv = sandbox.TranslationValidation;
+const sl = tv.SkeletonLifecycle;
+const tps = sandbox.TranslationProviderSync;
+
+// 1. cellHasProvenance rejects empty/whitespace provenance and accepts trimmed non-empty provenance
+const emptyProvCell = makeAttrNode({ 'data-provenance': '' }, '...');
+const wsProvCell = makeAttrNode({ 'data-provenance': '   ' }, '...');
+const liveProvCell = makeAttrNode({ 'data-provenance': 'live:google' }, '...');
+const mixedChildCell = makeAttrNode({}, '...', [
+  makeAttrNode({ 'data-provenance': '' }, ''),
+  makeAttrNode({ 'data-provenance': 'live:deepl' }, '...'),
+]);
+
+const provChecks = {
+  emptyUnfinished: tv.isUnfinishedTranslationText(emptyProvCell, '...'),
+  wsUnfinished: tv.isUnfinishedTranslationText(wsProvCell, '...'),
+  liveUnfinished: tv.isUnfinishedTranslationText(liveProvCell, '...'),
+  mixedChildUnfinished: tv.isUnfinishedTranslationText(mixedChildCell, '...'),
+};
+
+// 2. countDomTranslationFailures, isCardWordPending, inspectTranslationContainerPending & normalizeCardSkeletons
+sandbox._kwWatchdogResolved = false;
+const failedCards = [
+  { seq_num: 1, sentence_idx: 1, translated_text: 'ok', words: [] },
+  {
+    seq_num: 2,
+    sentence_idx: 2,
+    translated_text: '[FAILED] text err',
+    words: [
+      { row_id: '20', token_order: 0, is_pending: false, translation: 'HTTP 429 Too Many Requests', ipa: '/a/' },
+      { row_id: '21', token_order: 1, is_pending: false, translation: '[FAILED] timeout', morphology: 'NOUN' },
+      { row_id: '22', token_order: 2, is_pending: false, translation: 'дом', ipa: '/d/' },
+    ],
+  },
+];
+const pendingBeforeResolve = sl.countPendingSkeletons(() => failedCards);
+const selectorIncludedWordTrans = queriedSelectors.some(s => s.indexOf('td[data-col="word_translation"]') !== -1);
+sandbox._kwWatchdogResolved = true;
+const pendingAfterResolve = sl.countPendingSkeletons(() => failedCards);
+sl.normalizeCardSkeletons('timeout', () => failedCards);
+const normalizedWords = failedCards[1].words.map(w => ({
+  id: w.row_id,
+  trans: w.translation,
+  ipa: w.ipa || '',
+  morph: w.morphology || '',
+}));
+const normalizedCardText = failedCards[1].translated_text;
+
+// 3. rewriteSkeletonMarkup preserves data-orig-title and syncs title + data-tooltip on word boundaries
+const origWithTitle = '<span class="skeleton-loader" data-orig-title="x" title="Google...">Google...</span>';
+const origWithoutTitle = '<span class="skeleton-loader" data-orig-title="x">Google...</span>';
+const rewrittenWithTitle = tps.rewriteSkeletonMarkup(origWithTitle, 'Argos...', 'Argos');
+const rewrittenWithoutTitle = tps.rewriteSkeletonMarkup(origWithoutTitle, 'Argos...', 'Argos');
+
+// 4. sqlite-state.js hasLegacyStorageOrigin() returns false whenever window.origin === 'null' (data:, file:, about:)
+function probeLegacyOrigin(protocol, originVal) {
+  let touchedStorage = false;
+  const stSandbox = {
+    console,
+    AbortController,
+    performance: { getEntriesByType: () => [] },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    location: { protocol, hash: '', href: protocol + '//opaque' },
+    origin: originVal,
+    history: { replaceState: () => {} },
+    crypto: { getRandomValues: arr => { for (let i = 0; i < arr.length; i++) arr[i] = i + 1; return arr; } },
+    localStorage: {
+      getItem: () => { touchedStorage = true; return null; },
+      removeItem: () => { touchedStorage = true; },
+    },
+    sessionStorage: {
+      getItem: () => { touchedStorage = true; return null; },
+      removeItem: () => { touchedStorage = true; },
+    },
+  };
+  stSandbox.window = stSandbox;
+  stSandbox.globalThis = stSandbox;
+  vm.createContext(stSandbox);
+  vm.runInContext(
+    fs.readFileSync(root + '/web/js/features/sqlite-state.js', 'utf8'),
+    stSandbox,
+    { filename: 'web/js/features/sqlite-state.js' }
+  );
+  const client = stSandbox.SqliteState.create({
+    zid: '20261218060300',
+    connected: true,
+    ui: { state_authority: 'sqlite', client_view_enabled: true },
+    send: () => Promise.resolve({ active_card: 1, active_tokens: [], revision: 1, browser_imported: false }),
+    restore: () => false,
+    capture: () => ({ active_card: 1, active_tokens: [] }),
+  });
+  return client.start().then(() => touchedStorage);
+}
+
+// 5. DeskWatchdog: StaleStatusRead retries cleanupOrphanSkeletons on next heartbeat + stopPolling clears focus timer
+let cleanupCalls = 0;
+let stalePhase = true;
+let stripCalls = 0;
+let countCallsRun1 = 0;
+let countCallsRun2 = 0;
+let reconnectCalls = 0;
+sandbox.SSEBridge.connect = () => {};
+sandbox.SSEBridge.reconnect = () => { reconnectCalls += 1; };
+sandbox.SSEBridge.subscribe = () => () => {};
+sandbox.SSEBridge.isHttpOriginOrConfiguredBase = () => true;
+
+function makeWatchdogDeps(countFn) {
+  return {
+    serverUrl: 'http://127.0.0.1:18335',
+    fallbackZid: '20261218060300',
+    isServerDisabled: () => false,
+    readBootstrapTimeoutMs: () => 5000,
+    countPendingSkeletons: countFn,
+    stripSkeletonPlaceholderNode: () => { stripCalls += 1; },
+    readSessionStatus: () => {
+      cleanupCalls += 1;
+      if (stalePhase) {
+        stalePhase = false;
+        const err = new Error('stale');
+        err.name = 'StaleStatusRead';
+        return Promise.reject(err);
+      }
+      return Promise.resolve({ ok: true, data: { stage: 'error', is_finished: false } });
+    },
+    isSavePending: () => false,
+    isStreamRecoverySyncing: () => false,
+    getLastManualStatusAt: () => null,
+    backendHeaders: h => h || {},
+    getApiToken: () => '',
+    updateSyncFeedback: () => {},
+  };
+}
+
+// Run 1 attaches listeners; Run 2 must refresh activeWatchdogCountPending binding
+sandbox.DeskWatchdog.init(makeWatchdogDeps(() => { countCallsRun1 += 1; return 1; }));
+sandbox.DeskWatchdog.init(makeWatchdogDeps(() => { countCallsRun2 += 1; return 1; }));
+const count1BeforeEvents = countCallsRun1;
+const count2BeforeEvents = countCallsRun2;
+
+// Trigger focus -> schedules 150ms focusDebounceTimer -> stopPolling() cancels it before firing
+(listeners.focus || []).forEach(fn => fn());
+const focusTimersBeforeStop = Array.from(activeTimers.values()).filter(t => t.delay === 150).length;
+sandbox.DeskWatchdog.stopPolling();
+const focusTimersAfterStop = Array.from(activeTimers.values()).filter(t => t.delay === 150).length;
+// Flush any remaining 150ms timers (should be none)
+for (const [id, t] of Array.from(activeTimers.entries())) {
+  if (t.delay === 150) { activeTimers.delete(id); t.fn(); }
+}
+const focusBindingUsedRun2 = (countCallsRun2 > count2BeforeEvents) && (countCallsRun1 === count1BeforeEvents);
+const pollTimerAfterFocusStop = sandbox._kwSkeletonPollTimer;
+
+// Trigger budget expiry (elapsed = 5000ms < hardCeiling 65000ms) -> call #1 aborts with StaleStatusRead
+sandbox._kwAdvanceActiveElapsedMs(5000);
+sandbox._kwPollSessionStatus();
+
+Promise.resolve()
+  .then(() => new Promise(r => process.nextTick(r)))
+  .then(() => new Promise(r => process.nextTick(r)))
+  .then(() => {
+    const afterStale = {
+      isHeartbeat: Boolean(sandbox._kwIsHeartbeat),
+      resolved: Boolean(sandbox._kwWatchdogResolved),
+      cleanupCalls,
+    };
+    // Next heartbeat poll at elapsed 8000ms (still < 65000ms) must retry cleanupOrphanSkeletons()
+    sandbox._kwAdvanceActiveElapsedMs(3000);
+    sandbox._kwPollSessionStatus();
+    return new Promise(r => process.nextTick(r))
+      .then(() => new Promise(r => process.nextTick(r)))
+      .then(() => afterStale);
+  })
+  .then(async afterStale => {
+    const dataNullTouched = await probeLegacyOrigin('data:', 'null');
+    const fileNullTouched = await probeLegacyOrigin('file:', 'null');
+    const httpValidTouched = await probeLegacyOrigin('http:', 'http://127.0.0.1:18335');
+    const out = {
+      provChecks,
+      pendingBeforeResolve,
+      pendingAfterResolve,
+      selectorIncludedWordTrans,
+      normalizedWords,
+      normalizedCardText,
+      rewrittenWithTitle,
+      rewrittenWithoutTitle,
+      storageOrigin: { dataNullTouched, fileNullTouched, httpValidTouched },
+      focusDebounce: {
+        focusTimersBeforeStop,
+        focusTimersAfterStop,
+        focusBindingUsedRun2,
+        pollTimerAfterFocusStop,
+        reconnectCalls,
+      },
+      staleCleanup: {
+        afterStale,
+        afterRetryResolved: Boolean(sandbox._kwWatchdogResolved),
+        afterRetryCleanupCalls: cleanupCalls,
+      },
+    };
+    process.stdout.write(JSON.stringify(out));
+  })
+  .catch(err => {
+    process.stderr.write(String(err && err.stack || err));
+    process.exit(1);
+  });
+"""
+    proc = subprocess.run(
+        ["node", "-e", node_script, str(repo_root)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+
+    # 1. cellHasProvenance non-empty trimmed check
+    assert data["provChecks"] == {
+        "emptyUnfinished": True,
+        "wsUnfinished": True,
+        "liveUnfinished": False,
+        "mixedChildUnfinished": False,
+    }, data["provChecks"]
+
+    # 2. Failure count + direct td pending exclusion + _kwWatchdogResolved suppression + normalization
+    # Before resolve: 1 td failure (tdPendingSelf excluded) + 1 tc failure + 2 inactive words + 1 inactive text = 5
+    assert data["selectorIncludedWordTrans"] is True
+    assert data["pendingBeforeResolve"] == 5, data
+    assert data["pendingAfterResolve"] == 0, data
+    assert data["normalizedCardText"] == ""
+    assert data["normalizedWords"] == [
+        {"id": "20", "trans": "", "ipa": "/a/", "morph": ""},
+        {"id": "21", "trans": "", "ipa": "", "morph": "NOUN"},
+        {"id": "22", "trans": "дом", "ipa": "/d/", "morph": ""},
+    ], data["normalizedWords"]
+
+    # 3. Word-boundary title= & data-tooltip sync preserving data-orig-title="x"
+    assert 'data-orig-title="x"' in data["rewrittenWithTitle"], data["rewrittenWithTitle"]
+    assert 'title="Argos..."' in data["rewrittenWithTitle"], data["rewrittenWithTitle"]
+    assert 'data-tooltip="Argos"' in data["rewrittenWithTitle"], data["rewrittenWithTitle"]
+    assert 'data-orig-title="x"' in data["rewrittenWithoutTitle"], data["rewrittenWithoutTitle"]
+    assert 'title="Argos..."' in data["rewrittenWithoutTitle"], data["rewrittenWithoutTitle"]
+    assert 'data-tooltip="Argos"' in data["rewrittenWithoutTitle"], data["rewrittenWithoutTitle"]
+
+    # 4. hasLegacyStorageOrigin() rejects window.origin === 'null' across data: and file:
+    assert data["storageOrigin"] == {
+        "dataNullTouched": False,
+        "fileNullTouched": False,
+        "httpValidTouched": True,
+    }, data["storageOrigin"]
+
+    # 5. focusDebounceTimer cancelled by stopPolling() + refreshed countPending binding
+    assert data["focusDebounce"] == {
+        "focusTimersBeforeStop": 1,
+        "focusTimersAfterStop": 0,
+        "focusBindingUsedRun2": True,
+        "pollTimerAfterFocusStop": None,
+        "reconnectCalls": 0,
+    }, data["focusDebounce"]
+
+    # 6. StaleStatusRead retries cleanupOrphanSkeletons() on next heartbeat poll (#1 stale, #2 retry, #3 post-timeout)
+    assert data["staleCleanup"] == {
+        "afterStale": {"isHeartbeat": True, "resolved": False, "cleanupCalls": 1},
+        "afterRetryResolved": True,
+        "afterRetryCleanupCalls": 3,
+    }, data["staleCleanup"]

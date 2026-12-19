@@ -208,14 +208,23 @@
         window.AppState.active_provider = pLower;
     }
 
-    function rewriteSkeletonSpanTag(openTag, safeLabel, safeCapProv) {
-        var nextTag = openTag.indexOf('title=') !== -1
-            ? openTag.replace(/title="[^"]*"/i, 'title="' + safeLabel + '"')
-            : openTag.replace(/^<(span|div)\b/i, '<$1 title="' + safeLabel + '"');
-        if (nextTag.indexOf('data-tooltip=') !== -1) {
-            nextTag = nextTag.replace(/data-tooltip="[^"]*"/i, 'data-tooltip="' + safeCapProv + '"');
+    var TITLE_ATTR_RE = /(^|\s)title=(?:"[^"]*"|'[^']*')/i;
+    var TOOLTIP_ATTR_RE = /(^|\s)data-tooltip=(?:"[^"]*"|'[^']*')/i;
+
+    function rewriteTagAttr(openTag, attrRe, attrName, safeVal) {
+        if (attrRe.test(openTag)) {
+            return openTag.replace(attrRe, function (_m, ws) {
+                return ws + attrName + '="' + safeVal + '"';
+            });
         }
-        return nextTag;
+        return openTag.replace(/^<(span|div)\b/i, function (m) {
+            return m + ' ' + attrName + '="' + safeVal + '"';
+        });
+    }
+
+    function rewriteSkeletonSpanTag(openTag, safeLabel, safeCapProv) {
+        var nextTag = rewriteTagAttr(openTag, TITLE_ATTR_RE, 'title', safeLabel);
+        return rewriteTagAttr(nextTag, TOOLTIP_ATTR_RE, 'data-tooltip', safeCapProv);
     }
 
     function rewriteSkeletonMarkup(html, label, capProv) {

@@ -1045,6 +1045,17 @@
         if (window.invalidateStreamMembership) window.invalidateStreamMembership();
     }
 
+    function clearIndicatorSyncFailure(indicator) {
+        if (!indicator) return;
+        indicator.removeAttribute('data-sync');
+        indicator.removeAttribute('data-sync-message');
+        indicator.removeAttribute('role');
+        indicator.removeAttribute('tabindex');
+        indicator.removeAttribute('aria-label');
+        indicator.onclick = null;
+        indicator.onkeydown = null;
+    }
+
     /**
      * Updates the SSE connection status badge in #session-header
      * @param {'connected'|'reconnecting'|'disconnected'|'error'} status
@@ -1065,7 +1076,6 @@
         }
 
         if (indicator) {
-            indicator.hidden = !header;
             indicator.className = 'kw-sse-status kw-status-' + status;
             indicator.setAttribute('data-status', status);
             if (status === 'connected') {
@@ -1074,14 +1084,13 @@
             } else if (status === 'reconnecting') {
                 indicator.textContent = 'SSE: Reconnecting...';
                 indicator.title = 'Connection lost, attempting reconnection';
-                indicator.removeAttribute('data-sync');
-                indicator.removeAttribute('data-sync-message');
+                clearIndicatorSyncFailure(indicator);
             } else {
                 indicator.textContent = 'SSE: Offline';
                 indicator.title = 'Disconnected from streaming server';
-                indicator.removeAttribute('data-sync');
-                indicator.removeAttribute('data-sync-message');
+                clearIndicatorSyncFailure(indicator);
             }
+            indicator.hidden = !header && indicator.getAttribute('data-sync') !== 'failed';
         }
 
         // Backward-compatible helper in app.js
@@ -1403,11 +1412,7 @@
             var w = (window);
             w.__sseActiveZid = null;
             updateConnectionIndicator('disconnected');
-            var indicator = document.getElementById('sse-status-indicator');
-            if (indicator) {
-                indicator.removeAttribute('data-sync');
-                indicator.removeAttribute('data-sync-message');
-            }
+            clearIndicatorSyncFailure(document.getElementById('sse-status-indicator'));
         }
     }
 
@@ -1502,6 +1507,25 @@
     var activeStopPolling = null;
     var lastWatchdogDeps = null;
     var persistedWatchdogResume = false;
+    var watchdogFocusDebounceTimer = null;
+    var activeWatchdogCountPending = null;
+
+    function clearWatchdogFocusDebounce() {
+        if (watchdogFocusDebounceTimer) {
+            clearTimeout(watchdogFocusDebounceTimer);
+            watchdogFocusDebounceTimer = null;
+        }
+    }
+
+    function readActiveWatchdogPendingCount() {
+        return typeof activeWatchdogCountPending === 'function' ? activeWatchdogCountPending() : 0;
+    }
+
+    function reconnectWatchdogSse() {
+        if (window.SSEBridge && typeof window.SSEBridge.reconnect === 'function') {
+            window.SSEBridge.reconnect(false);
+        }
+    }
 
     function isWatchdogCurrentlyActive() {
         return Boolean(activeStopPolling && lastWatchdogDeps) && !window._kwWatchdogResolved;
@@ -1510,6 +1534,8 @@
     function clearWatchdogHandles() {
         watchdogRunGeneration += 1;
         activeStopPolling = null;
+        activeWatchdogCountPending = null;
+        clearWatchdogFocusDebounce();
         window._kwWatchdogResolved = false;
         window._kwIsHeartbeat = false;
         window._kwWatchdog = undefined;
@@ -1587,28 +1613,32 @@
         });
     }
 
-    function onWatchdogOnline(countPending) {
-        if (countPending() <= 0) return;
+    function onWatchdogOnline() {
+        if (!isWatchdogCurrentlyActive() || readActiveWatchdogPendingCount() <= 0) return;
         if (typeof window._kwStartWatchdogPolling === 'function') window._kwStartWatchdogPolling(true);
         if (typeof window._kwPollSessionStatus === 'function') window._kwPollSessionStatus();
     }
 
     function onWatchdogFocusTick() {
+        watchdogFocusDebounceTimer = null;
+        if (!isWatchdogCurrentlyActive() || readActiveWatchdogPendingCount() <= 0) return;
         if (typeof window._kwStartWatchdogPolling === 'function') window._kwStartWatchdogPolling(false);
         if (typeof window._kwPollSessionStatus === 'function') window._kwPollSessionStatus();
-        if (window.SSEBridge && typeof window.SSEBridge.reconnect === 'function') window.SSEBridge.reconnect(false);
+        reconnectWatchdogSse();
+    }
+
+    function onWatchdogWindowFocus() {
+        if (!isWatchdogCurrentlyActive() || readActiveWatchdogPendingCount() <= 0) return;
+        clearWatchdogFocusDebounce();
+        watchdogFocusDebounceTimer = setTimeout(onWatchdogFocusTick, 150);
     }
 
     function attachWatchdogNetworkListeners(countPending) {
+        activeWatchdogCountPending = countPending;
         if (window._kwNetworkListenersAttached) return;
         window._kwNetworkListenersAttached = true;
-        window.addEventListener('online', function () { onWatchdogOnline(countPending); });
-        var focusDebounceTimer = null;
-        window.addEventListener('focus', function () {
-            if (countPending() <= 0) return;
-            if (focusDebounceTimer) clearTimeout(focusDebounceTimer);
-            focusDebounceTimer = setTimeout(onWatchdogFocusTick, 150);
-        });
+        window.addEventListener('online', onWatchdogOnline);
+        window.addEventListener('focus', onWatchdogWindowFocus);
     }
 
     function createWatchdogState(baseBudgetMs) {
@@ -1631,6 +1661,7 @@
         var pollIntervalMs = WATCHDOG_ACTIVE_POLL_INTERVAL_MS;
         var activePollGen = null;
         var isCleanupInFlight = false;
+        var orphanCleanupDone = false;
         var resolved = false;
         var runGeneration = watchdogRunGeneration;
         var pollGeneration = 0;
@@ -1666,6 +1697,7 @@
             pollGeneration += 1;
             activePollGen = null;
             if (!isCurrentRun()) return;
+            clearWatchdogFocusDebounce();
             if (window._kwSkeletonInitialPollTimer) {
                 clearTimeout(window._kwSkeletonInitialPollTimer);
                 window._kwSkeletonInitialPollTimer = null;
@@ -1788,6 +1820,7 @@
             watchdogState.extensionsUsed += 1;
             window._kwWatchdogMaxBudgetMs = maxBudgetMs;
             window._kwIsHeartbeat = false;
+            orphanCleanupDone = false;
             pollIntervalMs = WATCHDOG_ACTIVE_POLL_INTERVAL_MS;
             resumeWatchdogTimer();
             startWatchdogPolling(true);
@@ -1813,10 +1846,12 @@
                 return;
             }
             if (isWatchdogDataFinished(sData)) {
+                orphanCleanupDone = true;
                 dispatchWatchdogUpdate(sData);
                 completeWatchdog(true);
                 return;
             }
+            if (!isOfflineNavigator()) orphanCleanupDone = true;
             executeCleanSkeletonStrip();
         }
 
@@ -1827,6 +1862,7 @@
                 enterHeartbeatFallback();
                 return;
             }
+            orphanCleanupDone = true;
             executeCleanSkeletonStrip();
         }
 
@@ -1863,6 +1899,10 @@
             return lastAt !== null && (Date.now() - lastAt) < pollIntervalMs;
         }
 
+        function ensureHeartbeatFallback() {
+            if (!window._kwIsHeartbeat) enterHeartbeatFallback();
+        }
+
         function handlePollBudgetChecks() {
             var currentElapsed = getActiveElapsedMs();
             if (currentElapsed >= hardCeilingMs) {
@@ -1872,8 +1912,8 @@
             }
             if (currentElapsed < maxBudgetMs) return false;
             var remainingPendings = deps.countPendingSkeletons();
-            if (remainingPendings > 0 && !window._kwIsHeartbeat) {
-                enterHeartbeatFallback();
+            if (remainingPendings > 0 && !orphanCleanupDone) {
+                ensureHeartbeatFallback();
                 cleanupOrphanSkeletons();
                 return true;
             }
@@ -2036,6 +2076,7 @@
     var DeskWatchdog = {
         init: initWatchdog,
         stop: stopWatchdog,
+        isActive: isWatchdogCurrentlyActive,
         stopPolling: function () {
             if (activeStopPolling) activeStopPolling();
         },

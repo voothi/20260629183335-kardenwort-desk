@@ -57,7 +57,7 @@
         return ['kw_active_tokens_'+zid, 'kw_active_card_'+zid];
     }
     function hasLegacyStorageOrigin() {
-        return !(location.protocol === 'about:' && window.origin === 'null');
+        return window.origin !== 'null';
     }
     function readStorageItem(name, key) {
         try {
