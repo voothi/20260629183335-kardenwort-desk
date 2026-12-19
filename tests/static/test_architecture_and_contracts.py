@@ -51,6 +51,7 @@ BANNED_IO_ATTR_CALLS = frozenset({"execute", "cursor", "connect", "urlopen", "ge
 
 PURE_DOMAIN_MODULES = (
     "kardenwort_admin_contracts",
+    "kardenwort_bundle_contracts",
     "kardenwort_state_contract",
     "kardenwort_preference_contract",
     "kardenwort_restore_projection",
@@ -94,6 +95,7 @@ BOUNDED_EXTRACTED_MODULES = (
     "kardenwort_audio",
     "kardenwort_audio_runtime",
     "kardenwort_audio_windows",
+    "kardenwort_bundle_contracts",
     "kardenwort_client_views",
     "kardenwort_configuration",
     "kardenwort_controller_lifetime",

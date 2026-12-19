@@ -2046,3 +2046,661 @@ def test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration(t
         assert sess is not None
         assert sess["slug"] == exp_slug
         assert sess["source_language"] == (exp_lang if exp_lang != "en" else "de")
+
+
+# =============================================================================
+# 8. Step 7.14 Phase 2: Bundle Ownership (F2) & Deterministic Sentence Reducer (F5)
+# =============================================================================
+
+
+def _snapshot_full_session_state(db_path: Path, session_zid: str) -> dict[str, Any]:
+    ro = KardenwortDB(db_path=db_path, read_only=True)
+    with ro.get_connection(read_only=True) as conn:
+        sess = conn.execute("SELECT * FROM sessions WHERE zid = ?;", (session_zid,)).fetchone()
+        sents = conn.execute(
+            "SELECT * FROM sentences WHERE session_zid = ? ORDER BY sentence_index ASC;", (session_zid,)
+        ).fetchall()
+        words = conn.execute(
+            "SELECT * FROM words WHERE session_zid = ? ORDER BY id ASC;", (session_zid,)
+        ).fetchall()
+        overview = conn.execute(
+            "SELECT * FROM overview_selections WHERE session_zid = ? ORDER BY sentence_index ASC, token_order ASC;",
+            (session_zid,),
+        ).fetchall()
+        links = conn.execute(
+            "SELECT * FROM project_sessions WHERE session_zid = ? ORDER BY project_id ASC, order_index ASC;",
+            (session_zid,),
+        ).fetchall()
+        receipts = conn.execute(
+            "SELECT * FROM save_receipts WHERE session_zid = ? ORDER BY request_id ASC;", (session_zid,)
+        ).fetchall()
+        views = conn.execute(
+            "SELECT * FROM client_view_state WHERE session_zid = ? ORDER BY client_id ASC;", (session_zid,)
+        ).fetchall()
+        prov = conn.execute(
+            "SELECT * FROM session_provider_state WHERE session_zid = ? ORDER BY field ASC;", (session_zid,)
+        ).fetchall()
+    return {
+        "session": dict(sess) if sess else None,
+        "sentences": [dict(r) for r in sents],
+        "words": [dict(r) for r in words],
+        "overview_selections": [dict(r) for r in overview],
+        "project_sessions": [dict(r) for r in links],
+        "save_receipts": [dict(r) for r in receipts],
+        "client_view_state": [dict(r) for r in views],
+        "session_provider_state": [dict(r) for r in prov],
+    }
+
+
+def _seed_independent_session_with_dependents(
+    adapter: SqliteStorageAdapter,
+    zid: str,
+    project_id: int,
+    *,
+    source: str,
+    dest: str,
+    word_dest: str,
+) -> None:
+    adapter.save_session(
+        session_zid=zid,
+        slug=f"sess-{zid}",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text=source,
+        sentences=[
+            {
+                "session_zid": zid,
+                "sentence_index": 1,
+                "sentence_source": source,
+                "sentence_destination": dest,
+                "sentence_source_ipa": f"/ipa-{zid}/",
+                "sentence_source_audio": f"[sound:{zid}.mp3]",
+                "text_provenance": "live:google",
+            }
+        ],
+        words=[
+            {
+                "session_zid": zid,
+                "sentence_index": 1,
+                "token_order": 0,
+                "quotation": "Haus",
+                "lemma": "Haus",
+                "word_destination": word_dest,
+                "selected": 1,
+            }
+        ],
+    )
+    adapter.update_word_selection(zid, 1, 0, True, overview=True)
+    assert adapter.db.link_session_to_project(project_id, zid) is True
+    with adapter.db.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO save_receipts (request_id, session_zid, digest, expires_at, outcome) "
+            "VALUES (?, ?, 'dg', 9999999999, '{}');",
+            (f"rcpt-{zid}", zid),
+        )
+        conn.execute(
+            "INSERT INTO client_view_state (session_zid, client_id, active_card, active_tokens, revision, touched_at) "
+            "VALUES (?, 'client-1', 1, '[]', 1, 1700000000);",
+            (zid,),
+        )
+        conn.execute(
+            "INSERT INTO session_provider_state (session_zid, field, value) "
+            "VALUES (?, 'active_text_provider', 'google');",
+            (zid,),
+        )
+
+
+def test_f2_bundle_ownership_enforced_at_adapter_and_db_boundaries(tmp_path: Path):
+    """Step 7.14 Task 2.1: Foreign/null/blank/orphaned children fail atomically at both adapter and DB boundaries."""
+    from kardenwort_db import QuerySecurityError
+
+    _, resolved_paths, adapter = _make_sqlite_env(tmp_path)
+    db_path = Path(resolved_paths["sqlite_db_path"])
+    db = adapter.db
+    proj_id = db.create_project(title="Ownership Deck", slug="ownership-deck")
+
+    zid_a = "20261219210001"
+    zid_b = "20261219210002"
+    _seed_independent_session_with_dependents(
+        adapter, zid_a, proj_id, source="Das Haus A.", dest="Dom A.", word_dest="dom-a"
+    )
+    _seed_independent_session_with_dependents(
+        adapter, zid_b, proj_id, source="Das Haus B.", dest="Dom B.", word_dest="dom-b"
+    )
+
+    snap_a = _snapshot_full_session_state(db_path, zid_a)
+    snap_b = _snapshot_full_session_state(db_path, zid_b)
+
+    valid_sent_b = {"sentence_index": 1, "sentence_source": "Das Haus B.", "sentence_destination": "Dom B."}
+    valid_word_b = {
+        "sentence_index": 1, "token_order": 0, "quotation": "Haus", "lemma": "Haus", "word_destination": "x"
+    }
+
+    # 1. SqliteStorageAdapter.save_session rejects foreign/null/blank/malformed/orphaned/duplicate children
+    bad_adapter_cases: list[dict[str, Any]] = [
+        # Foreign word at the end of an otherwise valid bundle (exact audit F2 case)
+        {
+            "sentences": [valid_sent_b],
+            "words": [
+                valid_word_b,
+                {"session_zid": zid_a, "sentence_index": 1, "token_order": 1, "quotation": "Alt", "lemma": "alt"},
+            ],
+        },
+        # Foreign sentence owner
+        {
+            "sentences": [{"session_zid": zid_a, **valid_sent_b}],
+            "words": [valid_word_b],
+        },
+        # Hybrid: foreign sentence owner alongside tabular data_rows
+        {
+            "sentences": [{"session_zid": zid_a, **valid_sent_b}],
+            "headers": ["TokenOrder", "SentenceSourceIndex", "SentenceSource", "Quotation", "WordSource"],
+            "data_rows": [["0", "1", "Das Haus B.", "Haus", "Haus"]],
+        },
+        # Explicitly null / blank / malformed child owner on word and sentence
+        {"sentences": [{"session_zid": None, **valid_sent_b}], "words": [valid_word_b]},
+        {"sentences": [{"session_zid": "", **valid_sent_b}], "words": [valid_word_b]},
+        {"sentences": [{"session_zid": 123, **valid_sent_b}], "words": [valid_word_b]},
+        {"sentences": [valid_sent_b], "words": [{"session_zid": None, **valid_word_b}]},
+        {"sentences": [valid_sent_b], "words": [{"session_zid": "   ", **valid_word_b}]},
+        {"sentences": [valid_sent_b], "words": [{"session_zid": 456, **valid_word_b}]},
+        # Orphaned word referencing unknown sentence_index
+        {"sentences": [valid_sent_b], "words": [{**valid_word_b, "sentence_index": 99}]},
+        # Same-lemma duplicate at shared coordinate
+        {
+            "sentences": [valid_sent_b],
+            "words": [valid_word_b, dict(valid_word_b)],
+        },
+    ]
+    for case in bad_adapter_cases:
+        with pytest.raises(StructuredError):
+            adapter.save_session(session_zid=zid_b, **case)
+        assert _snapshot_full_session_state(db_path, zid_a) == snap_a
+        assert _snapshot_full_session_state(db_path, zid_b) == snap_b
+
+    # 2. KardenwortDB.save_session_bundle independently enforces the same rules
+    session_b_meta = {
+        "zid": zid_b,
+        "slug": "sess-b-updated",
+        "source_language": "de",
+        "target_language": "ru",
+        "text_mode": "single",
+        "source_raw_text": "Das Haus B.",
+    }
+    bad_db_cases: list[tuple[list[dict[str, Any]], list[dict[str, Any]]]] = [
+        (
+            [valid_sent_b],
+            [
+                valid_word_b,
+                {"session_zid": zid_a, "sentence_index": 1, "token_order": 1, "quotation": "Alt", "lemma": "alt"},
+            ],
+        ),
+        ([{"session_zid": zid_a, **valid_sent_b}], [valid_word_b]),
+        ([{"session_zid": None, **valid_sent_b}], [valid_word_b]),
+        ([{"session_zid": "", **valid_sent_b}], [valid_word_b]),
+        ([{"session_zid": 999, **valid_sent_b}], [valid_word_b]),
+        ([valid_sent_b], [{"session_zid": None, **valid_word_b}]),
+        ([valid_sent_b], [{"session_zid": "   ", **valid_word_b}]),
+        ([valid_sent_b], [{"session_zid": 999, **valid_word_b}]),
+        ([valid_sent_b], [{**valid_word_b, "sentence_index": 77}]),
+        ([], [{**valid_word_b, "sentence_index": 77}]),
+        ([valid_sent_b], [valid_word_b, dict(valid_word_b)]),
+    ]
+    for bad_sents, bad_words in bad_db_cases:
+        with pytest.raises(QuerySecurityError):
+            db.save_session_bundle(session=session_b_meta, sentences=bad_sents, words=bad_words)
+        assert _snapshot_full_session_state(db_path, zid_a) == snap_a
+        assert _snapshot_full_session_state(db_path, zid_b) == snap_b
+
+    # 3. Forced mid-transaction failure rolls back completely preserving IDs and timestamps
+    with db.get_connection() as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_sentinel_word BEFORE INSERT ON words "
+            "WHEN NEW.quotation = 'TRIGGER_FAIL' "
+            "BEGIN SELECT RAISE(ABORT, 'forced tx failure'); END;"
+        )
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            db.save_session_bundle(
+                session=session_b_meta,
+                sentences=[valid_sent_b],
+                words=[
+                    valid_word_b,
+                    {"sentence_index": 1, "token_order": 1, "quotation": "TRIGGER_FAIL", "lemma": "fail"},
+                ],
+            )
+    finally:
+        with db.get_connection() as conn:
+            conn.execute("DROP TRIGGER IF EXISTS fail_sentinel_word;")
+    assert _snapshot_full_session_state(db_path, zid_a) == snap_a
+    assert _snapshot_full_session_state(db_path, zid_b) == snap_b
+
+    # 4. Valid local save: absent + matching child owners, distinct contraction lemmas, and words-only update
+    adapter.save_session(
+        session_zid=zid_b,
+        sentences=[{"sentence_index": 1, "sentence_source": "Im Haus B.", "sentence_destination": "V dome B."}],
+        words=[
+            {"sentence_index": 1, "token_order": 0, "quotation": "Im", "lemma": "in", "word_destination": "v"},
+            {
+                "session_zid": zid_b,
+                "sentence_index": 1,
+                "token_order": 0,
+                "quotation": "Im",
+                "lemma": "der",
+                "word_destination": "art",
+            },
+        ],
+    )
+    assert _snapshot_full_session_state(db_path, zid_a) == snap_a
+    b_words = db.get_words_by_session(zid_b)
+    assert [(w["sentence_index"], w["token_order"], w["lemma"]) for w in b_words] == [
+        (1, 0, "in"),
+        (1, 0, "der"),
+    ]
+
+    # Valid words-only update through DB keeps sentence 1 intact and leaves A untouched
+    db.save_session_bundle(
+        session=session_b_meta,
+        sentences=[],
+        words=[
+            {"sentence_index": 1, "token_order": 0, "quotation": "Im", "lemma": "in", "word_destination": "v-only"},
+            {"sentence_index": 1, "token_order": 0, "quotation": "Im", "lemma": "der", "word_destination": "art-only"},
+        ],
+    )
+    assert _snapshot_full_session_state(db_path, zid_a) == snap_a
+    assert len(db.get_sentences_by_session(zid_b)) == 1
+    assert [w["word_destination"] for w in db.get_words_by_session(zid_b)] == ["v-only", "art-only"]
+
+
+def test_f5_order_independent_sentence_reconciliation_first_and_last_row_edits(tmp_path: Path):
+    """Step 7.14 Task 2.2: First-row and last-row edits yield identical results; conflicts reject atomically."""
+    _, resolved_paths, adapter = _make_sqlite_env(tmp_path)
+    db_path = Path(resolved_paths["sqlite_db_path"])
+    db = adapter.db
+
+    headers = [
+        "TokenOrder",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "SentenceDestination",
+        "SentenceDestination2",
+        "SentenceSourceIPA",
+        "SentenceSourceAudio",
+        "Quotation",
+        "WordSource",
+        "WordDestination",
+        "DeskSelected",
+    ]
+
+    def _seed_single(zid: str) -> None:
+        adapter.save_session(
+            session_zid=zid,
+            slug=f"f5-{zid}",
+            source_language="de",
+            target_language="ru",
+            text_mode="single",
+            source_raw_text="Das alte Haus.",
+            sentences=[
+                {
+                    "session_zid": zid,
+                    "sentence_index": 1,
+                    "sentence_source": "Das alte Haus.",
+                    "sentence_destination": "Old dest.",
+                    "sentence_destination2": "Old dest2.",
+                    "sentence_source_ipa": "/old-ipa/",
+                    "sentence_source_audio": "[sound:old.mp3]",
+                    "text_provenance": "live:google",
+                }
+            ],
+            words=[
+                {
+                    "sentence_index": 1, "token_order": 0, "quotation": "Das",
+                    "lemma": "der", "word_destination": "to", "selected": 1,
+                },
+                {
+                    "sentence_index": 1, "token_order": 1, "quotation": "alte",
+                    "lemma": "alt", "word_destination": "staryi", "selected": 0,
+                },
+                {
+                    "sentence_index": 1, "token_order": 2, "quotation": "Haus",
+                    "lemma": "Haus", "word_destination": "dom", "selected": 0,
+                },
+            ],
+        )
+
+    # 1. Existing single-sentence session: first-row edit + omitted siblings vs last-row edit + omitted siblings
+    zid_first = "20261219210201"
+    zid_last = "20261219210202"
+    _seed_single(zid_first)
+    _seed_single(zid_last)
+
+    first_row_edit = [
+        [
+            "0", "1", "Das alte Haus.", "New dest.", "New dest2.",
+            "/new-ipa/", "[sound:new.mp3]", "Das", "der", "to", "1",
+        ],
+        ["1", "1", "Das alte Haus.", "", "", "", "", "alte", "alt", "staryi", "0"],
+        ["2", "1", "Das alte Haus.", "", "", "", "", "Haus", "Haus", "dom", "0"],
+    ]
+    last_row_edit = [
+        ["0", "1", "Das alte Haus.", "", "", "", "", "Das", "der", "to", "1"],
+        ["1", "1", "Das alte Haus.", "", "", "", "", "alte", "alt", "staryi", "0"],
+        [
+            "2", "1", "Das alte Haus.", "New dest.", "New dest2.",
+            "/new-ipa/", "[sound:new.mp3]", "Haus", "Haus", "dom", "0",
+        ],
+    ]
+
+    adapter.save_session(session_zid=zid_first, headers=headers, data_rows=first_row_edit, text_provenance="live:deepl")
+    adapter.save_session(session_zid=zid_last, headers=headers, data_rows=last_row_edit, text_provenance="live:deepl")
+
+    s_first = db.get_sentences_by_session(zid_first)[0]
+    s_last = db.get_sentences_by_session(zid_last)[0]
+    sent_cols = (
+        "sentence_source",
+        "sentence_destination",
+        "sentence_destination2",
+        "sentence_source_ipa",
+        "sentence_source_audio",
+        "text_provenance",
+    )
+    for col in sent_cols:
+        assert s_first[col] == s_last[col], f"Order-dependent mismatch on {col}: {s_first[col]!r} vs {s_last[col]!r}"
+    assert s_first["sentence_destination"] == "New dest."
+    assert s_first["sentence_destination2"] == "New dest2."
+    assert s_first["sentence_source_ipa"] == "/new-ipa/"
+    assert s_first["sentence_source_audio"] == "[sound:new.mp3]"
+    assert s_first["text_provenance"] == "live:deepl"
+
+    # 2. Old baseline copy vs edited copy MUST reject in BOTH row orders, leaving DB untouched
+    snap_before_conflict = _snapshot_full_session_state(db_path, zid_first)
+    conflict_pairs = [
+        (3, "New dest.", "Conflict dest."),
+        (4, "New dest2.", "Conflict dest2."),
+        (2, "Das alte Haus.", "Das neue Haus."),
+        (5, "/new-ipa/", "/other-ipa/"),
+        (6, "[sound:new.mp3]", "[sound:other.mp3]"),
+    ]
+    for col_idx, val_a, val_b in conflict_pairs:
+        row_a = [
+            "0", "1", "Das alte Haus.", "New dest.", "New dest2.",
+            "/new-ipa/", "[sound:new.mp3]", "Das", "der", "to", "1",
+        ]
+        row_b = [
+            "1", "1", "Das alte Haus.", "New dest.", "New dest2.",
+            "/new-ipa/", "[sound:new.mp3]", "alte", "alt", "staryi", "0",
+        ]
+        row_a[col_idx] = val_a
+        row_b[col_idx] = val_b
+        for perm in ([row_a, row_b], [row_b, row_a]):
+            with pytest.raises(StructuredError):
+                adapter.save_session(session_zid=zid_first, headers=headers, data_rows=perm)
+            assert _snapshot_full_session_state(db_path, zid_first) == snap_before_conflict
+
+    # 3. Source change drops omitted old media; same normalized source preserves omitted media
+    adapter.save_session(
+        session_zid=zid_first,
+        headers=headers,
+        data_rows=[
+            ["0", "1", "Geaenderter Satz.", "Changed dest.", "", "", "", "Das", "der", "to", "1"],
+            ["1", "1", "", "", "", "", "", "alte", "alt", "staryi", "0"],
+        ],
+    )
+    after_src_change = db.get_sentences_by_session(zid_first)[0]
+    assert after_src_change["sentence_source"] == "Geaenderter Satz."
+    assert after_src_change["sentence_source_ipa"] is None
+    assert after_src_change["sentence_source_audio"] is None
+
+    # 4. parse_tsv_to_bundle uses the exact same sentence reducer (no first-wins drop, rejects conflicts)
+    tsv_hdr = (
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\t"
+        "SentenceDestination\tSentenceSourceIPA\tQuotation\tWordSource\n"
+    )
+    tsv_first_omitted = (
+        tsv_hdr
+        + "0\t1\tDas Haus.\t\t\tDas\tder\n"
+        + "1\t1\tDas Haus.\tDom.\t/haus/\tHaus\tHaus\n"
+    )
+    tsv_last_omitted = (
+        tsv_hdr
+        + "0\t1\tDas Haus.\tDom.\t/haus/\tDas\tder\n"
+        + "1\t1\tDas Haus.\t\t\tHaus\tHaus\n"
+    )
+    b1 = desk.parse_tsv_to_bundle(tsv_first_omitted, session_zid="20261219210250", language="de")
+    b2 = desk.parse_tsv_to_bundle(tsv_last_omitted, session_zid="20261219210250", language="de")
+    assert b1["sentences"] == b2["sentences"]
+    assert b1["sentences"][0]["sentence_destination"] == "Dom."
+    assert b1["sentences"][0]["sentence_source_ipa"] == "/haus/"
+
+    tsv_conflict = (
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tSentenceDestination\tQuotation\tWordSource\n"
+        "0\t1\tDas Haus.\tDom A.\tDas\tder\n"
+        "1\t1\tDas Haus.\tDom B.\tHaus\tHaus\n"
+    )
+    with pytest.raises(StructuredError):
+        desk.parse_tsv_to_bundle(tsv_conflict, session_zid="20261219210251", language="de")
+
+
+def test_f5_seeded_permutations_contractions_repeated_text_clears_hybrid_and_concurrent_writer(tmp_path: Path):
+    """Step 7.14 Task 2.3: Permutations, repeated text, contractions, clears, hybrid, rollback & concurrent writer."""
+    import threading
+
+    cfg, resolved_paths, adapter = _make_sqlite_env(tmp_path)
+    db_path = Path(resolved_paths["sqlite_db_path"])
+    db = adapter.db
+    rng = random.Random(2026121923)
+
+    headers = [
+        "TokenOrder",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "SentenceDestination",
+        "SentenceDestination2",
+        "SentenceSourceIPA",
+        "SentenceSourceAudio",
+        "text_provenance",
+        "Quotation",
+        "WordSource",
+        "WordDestination",
+        "DeskSelected",
+    ]
+
+    # 1. Seeded permutations on a multi-sentence session with repeated sentence text,
+    #    padded source, distinct contraction lemmas, and independent expected outcomes
+    canonical_rows = [
+        [
+            "0", "1", "  Das Haus im Park.  ", "Dom 1.", "Pad 1.",
+            "/ipa-1/", "[sound:s1.mp3]", "live:deepl", "Im", "in", "v", "1",
+        ],
+        ["0", "1", "", "", "", "", "", "", "Im", "der", "art", "0"],
+        ["1", "1", "  Das Haus im Park.  ", "Dom 1.", "", "", "", "", "Haus", "Haus", "dom-s1", "0"],
+        ["0", "2", "  Das Haus im Park.  ", "", "Pad 2.", "", "[sound:s2.mp3]", "", "Haus", "Haus", "dom-s2", "1"],
+        ["1", "2", "  Das Haus im Park.  ", "Dom 2.", "", "/ipa-2/", "", "live:google", "Park", "Park", "park", "0"],
+    ]
+    expected_sentences = {
+        1: ("  Das Haus im Park.  ", "Dom 1.", "Pad 1.", "/ipa-1/", "[sound:s1.mp3]", "live:deepl"),
+        2: ("  Das Haus im Park.  ", "Dom 2.", "Pad 2.", "/ipa-2/", "[sound:s2.mp3]", "live:google"),
+    }
+    expected_words = {
+        (1, 0, "in"): ("Im", "v", 1),
+        (1, 0, "der"): ("Im", "art", 0),
+        (1, 1, "Haus"): ("Haus", "dom-s1", 0),
+        (2, 0, "Haus"): ("Haus", "dom-s2", 1),
+        (2, 1, "Park"): ("Park", "park", 0),
+    }
+    for perm_idx in range(8):
+        zid = f"202612192103{perm_idx:02d}"
+        shuffled = list(canonical_rows)
+        rng.shuffle(shuffled)
+        adapter.save_session(
+            session_zid=zid,
+            slug=f"perm-{perm_idx}",
+            source_language="de",
+            target_language="ru",
+            text_mode="multi",
+            source_raw_text="Das Haus im Park.\nDas Haus im Park.",
+            headers=headers,
+            data_rows=shuffled,
+        )
+        ro = KardenwortDB(db_path=db_path, read_only=True)
+        got_sents = {
+            s["sentence_index"]: (
+                s["sentence_source"],
+                s["sentence_destination"],
+                s["sentence_destination2"],
+                s["sentence_source_ipa"],
+                s["sentence_source_audio"],
+                s["text_provenance"],
+            )
+            for s in ro.get_sentences_by_session(zid)
+        }
+        assert got_sents == expected_sentences
+        got_words = {
+            (w["sentence_index"], w["token_order"], w["lemma"]): (
+                w["quotation"],
+                w["word_destination"],
+                w["selected"],
+            )
+            for w in ro.get_words_by_session(zid)
+        }
+        assert got_words == expected_words
+        assert all("," not in (w["word_destination"] or "") for w in ro.get_words_by_session(zid))
+
+    # 2. Stored failure marker & intentional clear vs contradictory live value reject atomically
+    target_zid = "20261219210300"
+    adapter.update_word_selection(target_zid, 1, 0, True, overview=True)
+    snap_clean = _snapshot_full_session_state(db_path, target_zid)
+
+    for bad_rows in (
+        [
+            ["0", "1", "  Das Haus im Park.  ", "[Google Failed]", "", "", "", "", "Im", "in", "v", "1"],
+            ["1", "1", "  Das Haus im Park.  ", "Live dest.", "", "", "", "", "Haus", "Haus", "dom-s1", "0"],
+        ],
+        [
+            ["0", "1", "  Das Haus im Park.  ", "Live dest.", "", "", "", "", "Im", "in", "v", "1"],
+            ["1", "1", "  Das Haus im Park.  ", "[Google Failed]", "", "", "", "", "Haus", "Haus", "dom-s1", "0"],
+        ],
+        [
+            ["0", "1", "  Das Haus im Park.  ", "Dom 1.", "", "", "", "live:a", "Im", "in", "v", "1"],
+            ["1", "1", "  Das Haus im Park.  ", "Dom 1.", "", "", "", "live:b", "Haus", "Haus", "dom-s1", "0"],
+        ],
+    ):
+        with pytest.raises(StructuredError):
+            adapter.save_session(session_zid=target_zid, headers=headers, data_rows=bad_rows)
+        assert _snapshot_full_session_state(db_path, target_zid) == snap_clean
+
+    # Intentional clear clears ONLY the empty destination column and rejects conflicting explicit value
+    with pytest.raises(StructuredError):
+        adapter.save_session(
+            session_zid=target_zid,
+            headers=headers,
+            data_rows=[
+                ["0", "1", "  Das Haus im Park.  ", "", "", "", "", "", "Im", "in", "v", "1"],
+                ["1", "1", "  Das Haus im Park.  ", "Still here.", "", "", "", "", "Haus", "Haus", "dom-s1", "0"],
+            ],
+            clear_sentence_destinations=True,
+        )
+    assert _snapshot_full_session_state(db_path, target_zid) == snap_clean
+
+    # Hybrid path: explicit sentences + tabular media (permuted) merges cleanly and rejects conflicts
+    hyb_zid = "20261219210380"
+    auth_sents = [
+        {
+            "sentence_index": 1,
+            "sentence_source": "... pad Satz eins. ...",
+            "sentence_destination": "T1",
+            "sentence_destination2": "T1 pad",
+        },
+    ]
+    hyb_rows = [
+        ["0", "1", "... pad Satz eins. ...", "T1 pad", "", "/hyb-ipa/", "", "", "Satz", "Satz", "fraza", "1"],
+        ["1", "1", "... pad Satz eins. ...", "T1 pad", "", "", "[sound:hyb.mp3]", "", "eins", "eins", "odin", "0"],
+    ]
+    adapter.save_session(
+        session_zid=hyb_zid,
+        slug="hybrid-perm",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Satz eins.",
+        sentences=auth_sents,
+        headers=headers,
+        data_rows=list(reversed(hyb_rows)),
+    )
+    hyb_sent = db.get_sentences_by_session(hyb_zid)[0]
+    assert hyb_sent["sentence_source"] == "... pad Satz eins. ..."
+    assert hyb_sent["sentence_destination"] == "T1"
+    assert hyb_sent["sentence_destination2"] == "T1 pad"
+    assert hyb_sent["sentence_source_ipa"] == "/hyb-ipa/"
+    assert hyb_sent["sentence_source_audio"] == "[sound:hyb.mp3]"
+
+    # 3. Coordinated concurrent writers preserve both committed updates under locked baseline read
+    conc_zid = "20261219210390"
+    adapter.save_session(
+        session_zid=conc_zid,
+        slug="concurrent-f5",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Satz eins. Satz zwei.",
+        sentences=[
+            {"sentence_index": 1, "sentence_source": "Satz eins.", "sentence_destination": "Init 1."},
+            {"sentence_index": 2, "sentence_source": "Satz zwei.", "sentence_destination": "Init 2."},
+        ],
+        words=[
+            {
+                "sentence_index": 1, "token_order": 0, "quotation": "Satz",
+                "lemma": "Satz", "word_destination": "init-w1", "selected": 1,
+            },
+            {
+                "sentence_index": 2, "token_order": 0, "quotation": "zwei",
+                "lemma": "zwei", "word_destination": "init-w2", "selected": 0,
+            },
+        ],
+    )
+    barrier = threading.Barrier(2)
+    errors: list[Exception] = []
+
+    def _writer_one() -> None:
+        a1 = SqliteStorageAdapter(config=cfg, resolved_paths=resolved_paths, db_path=db_path)
+        rows_1 = [
+            ["0", "1", "Satz eins.", "Updated S1.", "", "", "", "", "Satz", "Satz", "w1-updated", "1"],
+            ["0", "2", "Satz zwei.", "", "", "", "", "", "zwei", "zwei", "", "0"],
+        ]
+        barrier.wait(timeout=5.0)
+        try:
+            a1.save_session(session_zid=conc_zid, headers=headers, data_rows=rows_1)
+        except Exception as exc:
+            errors.append(exc)
+
+    def _writer_two() -> None:
+        a2 = SqliteStorageAdapter(config=cfg, resolved_paths=resolved_paths, db_path=db_path)
+        rows_2 = [
+            ["0", "1", "Satz eins.", "", "", "/conc-ipa/", "[sound:conc.mp3]", "", "Satz", "Satz", "", "1"],
+            ["0", "2", "Satz zwei.", "Updated S2.", "", "", "", "", "zwei", "zwei", "w2-updated", "0"],
+        ]
+        barrier.wait(timeout=5.0)
+        try:
+            a2.save_session(session_zid=conc_zid, headers=headers, data_rows=rows_2)
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_writer_one)
+    t2 = threading.Thread(target=_writer_two)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert errors == []
+
+    ro_conc = KardenwortDB(db_path=db_path, read_only=True)
+    conc_sents = {s["sentence_index"]: s for s in ro_conc.get_sentences_by_session(conc_zid)}
+    assert conc_sents[1]["sentence_destination"] == "Updated S1."
+    assert conc_sents[1]["sentence_source_ipa"] == "/conc-ipa/"
+    assert conc_sents[1]["sentence_source_audio"] == "[sound:conc.mp3]"
+    assert conc_sents[2]["sentence_destination"] == "Updated S2."
+    conc_words = {(w["sentence_index"], w["token_order"]): w for w in ro_conc.get_words_by_session(conc_zid)}
+    assert conc_words[(1, 0)]["word_destination"] == "w1-updated"
+    assert conc_words[(2, 0)]["word_destination"] == "w2-updated"

@@ -2105,3 +2105,183 @@ def test_admin_contracts_pure_scope_decoder_and_hierarchy_validators():
     with pytest.raises(ac.AdminContractError):
         ac.build_validated_project_tree(damaged_rows, {})
     assert len(ac.build_validated_project_tree(damaged_rows, {}, project_id=1)) == 1
+
+
+def test_bundle_contracts_pure_ownership_and_seeded_sentence_reducer_permutations():
+    """Step 7.14 Tasks 2.1-2.3: Direct unit & seeded permutation checks for kardenwort_bundle_contracts."""
+    import random
+    import kardenwort_bundle_contracts as bc
+
+    # 1. Parent & child ownership validation
+    assert bc.validate_parent_session_zid("20261219210001") == "20261219210001"
+    for bad_parent in ("", "   ", "00000000000000", " 20261219210001", None, 123):
+        with pytest.raises(bc.BundleContractError):
+            bc.validate_parent_session_zid(bad_parent)
+
+    bc.validate_child_owner({"sentence_index": 1}, "A", kind="sentences", index=0)
+    bc.validate_child_owner({"session_zid": "A"}, "A", kind="sentences", index=0)
+    for bad_owner in (None, "", "   ", "B", 99):
+        with pytest.raises(bc.BundleContractError):
+            bc.validate_child_owner({"session_zid": bad_owner}, "A", kind="words", index=0)
+
+    # 2. Contraction shared coordinates allowed for distinct lemmas; duplicates/mismatched quotations rejected
+    bc.validate_unique_occurrence_coords([(1, 0, "in", "Im"), (1, 0, "der", "Im")], "A")
+    with pytest.raises(bc.BundleContractError):
+        bc.validate_unique_occurrence_coords([(1, 0, "in", "Im"), (1, 0, "in", "Im")], "A")
+    with pytest.raises(bc.BundleContractError):
+        bc.validate_unique_occurrence_coords([(1, 0, "in", "Im"), (1, 0, "der", "Am")], "A")
+    with pytest.raises(bc.BundleContractError):
+        bc.validate_word_sentence_references([1, 2], {1}, "A")
+
+    # 3. Seeded permutations over tabular sentence observations produce identical independent expected output
+    rng = random.Random(2026121922)
+    existing = {
+        "sentence_source": "... prev Das Haus. next ...",
+        "sentence_destination": "Old dest.",
+        "sentence_destination2": "Old dest2.",
+        "sentence_source_ipa": "/old-ipa/",
+        "sentence_source_audio": "[sound:old.mp3]",
+        "text_provenance": "live:google",
+    }
+    base_obs = [
+        bc.SentenceObservation(
+            sentence_source=bc.classify_tabular_source("... prev Das Haus. next ..."),
+            sentence_destination=bc.classify_tabular_dest("Edited dest.", present=True, clear_empty=False),
+            sentence_destination2=bc.OMITTED_FACT,
+            sentence_source_ipa=bc.classify_tabular_optional_text("/edited-ipa/", present=True),
+            sentence_source_audio=bc.OMITTED_FACT,
+            text_provenance=bc.classify_tabular_optional_text("live:deepl", present=True),
+        ),
+        bc.SentenceObservation(
+            sentence_source=bc.OMITTED_FACT,
+            sentence_destination=bc.OMITTED_FACT,
+            sentence_destination2=bc.classify_tabular_dest("Edited dest2.", present=True, clear_empty=False),
+            sentence_source_ipa=bc.OMITTED_FACT,
+            sentence_source_audio=bc.OMITTED_FACT,
+            text_provenance=bc.OMITTED_FACT,
+        ),
+        bc.SentenceObservation(
+            sentence_source=bc.classify_tabular_source("... prev Das Haus. next ..."),
+            sentence_destination=bc.classify_tabular_dest("Edited dest.", present=True, clear_empty=False),
+            sentence_destination2=bc.OMITTED_FACT,
+            sentence_source_ipa=bc.OMITTED_FACT,
+            sentence_source_audio=bc.OMITTED_FACT,
+            text_provenance=bc.OMITTED_FACT,
+        ),
+    ]
+    expected_out = {
+        "session_zid": "A",
+        "sentence_index": 1,
+        "sentence_source": "... prev Das Haus. next ...",
+        "sentence_destination": "Edited dest.",
+        "sentence_destination2": "Edited dest2.",
+        "sentence_source_ipa": "/edited-ipa/",
+        "sentence_source_audio": "[sound:old.mp3]",
+        "text_provenance": "live:deepl",
+    }
+    for _ in range(18):
+        perm = list(base_obs)
+        rng.shuffle(perm)
+        actual = bc.reconcile_sentence_group(
+            perm,
+            session_zid="A",
+            sentence_index=1,
+            existing_sentence=existing,
+        )
+        assert actual == expected_out
+
+    # 4. Contradictory clear vs explicit value and conflicting provenance reject in every order
+    clear_vs_val = [
+        bc.SentenceObservation(
+            bc.OMITTED_FACT,
+            bc.classify_tabular_dest("", present=True, clear_empty=True),
+            bc.OMITTED_FACT,
+            bc.OMITTED_FACT,
+            bc.OMITTED_FACT,
+            bc.OMITTED_FACT,
+        ),
+        bc.SentenceObservation(
+            bc.OMITTED_FACT,
+            bc.classify_tabular_dest("Live dest.", present=True, clear_empty=True),
+            bc.OMITTED_FACT,
+            bc.OMITTED_FACT,
+            bc.OMITTED_FACT,
+            bc.OMITTED_FACT,
+        ),
+    ]
+    for order in (clear_vs_val, list(reversed(clear_vs_val))):
+        with pytest.raises(bc.BundleContractError) as exc:
+            bc.reconcile_sentence_group(order, session_zid="A", sentence_index=1, existing_sentence=existing)
+        assert exc.value.details.get("field") == "sentence_destination"
+
+    # 5. Direct duplicate records coalesce omitted fields and apply explicit empty clear only to its field
+    direct_recs = [
+        {"sentence_index": 1, "sentence_source": "... prev Das Haus. next ...", "sentence_source_ipa": ""},
+        {"sentence_index": 1, "sentence_source": "... prev Das Haus. next ...", "sentence_destination": "D1"},
+    ]
+    res_d1 = bc.reconcile_direct_sentences(direct_recs, session_zid="A", existing_by_idx={1: existing})
+    res_d2 = bc.reconcile_direct_sentences(list(reversed(direct_recs)), session_zid="A", existing_by_idx={1: existing})
+    assert res_d1 == res_d2
+    assert res_d1[0]["sentence_source_ipa"] == ""
+    assert res_d1[0]["sentence_source_audio"] == "[sound:old.mp3]"
+
+    # 6. Hybrid media merge coalesces tabular media and rejects conflicting explicit media
+    auth = [{"sentence_index": 1, "sentence_source": "... prev Das Haus. next ...", "sentence_destination": "D1"}]
+    hyb = bc.reconcile_hybrid_sentences(auth, {1: base_obs}, session_zid="A", existing_by_idx={1: existing})
+    assert hyb[0]["sentence_source_ipa"] == "/edited-ipa/"
+    assert hyb[0]["sentence_source_audio"] == "[sound:old.mp3]"
+
+    conflict_auth = [
+        {
+            "sentence_index": 1,
+            "sentence_source": "... prev Das Haus. next ...",
+            "sentence_destination": "D1",
+            "sentence_source_ipa": "/different-ipa/",
+        }
+    ]
+    with pytest.raises(bc.BundleContractError):
+        bc.reconcile_hybrid_sentences(conflict_auth, {1: base_obs}, session_zid="A", existing_by_idx={1: existing})
+
+    # Non-matching tabular source rows in hybrid mode stay non-authoritative in any order
+    non_matching_obs = bc.SentenceObservation(
+        sentence_source=bc.classify_tabular_source("Unrelated placeholder."),
+        sentence_destination=bc.OMITTED_FACT,
+        sentence_destination2=bc.OMITTED_FACT,
+        sentence_source_ipa=bc.classify_tabular_optional_text("/ignored/", present=True),
+        sentence_source_audio=bc.OMITTED_FACT,
+        text_provenance=bc.OMITTED_FACT,
+    )
+    hyb_with_non_match_a = bc.reconcile_hybrid_sentences(
+        auth, {1: [base_obs[0], non_matching_obs]}, session_zid="A", existing_by_idx={1: existing}
+    )
+    hyb_with_non_match_b = bc.reconcile_hybrid_sentences(
+        auth, {1: [non_matching_obs, base_obs[0]]}, session_zid="A", existing_by_idx={1: existing}
+    )
+    assert hyb_with_non_match_a == hyb_with_non_match_b
+    assert hyb_with_non_match_a[0]["sentence_source_ipa"] == "/edited-ipa/"
+
+    # Direct low-level DB mode preserves stored failure markers while rejecting conflicting records
+    raw_failed = bc.reconcile_direct_sentences(
+        [{"sentence_index": 1, "sentence_source": "S1", "sentence_destination": "[FAILED]"}],
+        session_zid="A",
+        existing_by_idx={},
+        scrub_stored_failures=False,
+    )
+    assert raw_failed[0]["sentence_destination"] == "[FAILED]"
+    scrubbed_failed = bc.reconcile_direct_sentences(
+        [{"sentence_index": 1, "sentence_source": "S1", "sentence_destination": "[FAILED]"}],
+        session_zid="A",
+        existing_by_idx={},
+        scrub_stored_failures=True,
+    )
+    assert scrubbed_failed[0]["sentence_destination"] == ""
+    with pytest.raises(bc.BundleContractError):
+        bc.reconcile_direct_sentences(
+            [
+                {"sentence_index": 1, "sentence_source": "S1", "sentence_destination": "[FAILED]"},
+                {"sentence_index": 1, "sentence_source": "S1", "sentence_destination": "Live."},
+            ],
+            session_zid="A",
+            existing_by_idx={},
+            scrub_stored_failures=False,
+        )
