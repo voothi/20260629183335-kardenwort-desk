@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import configparser
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.client import HTTPConnection
 import json
@@ -9,7 +10,7 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 import urllib.parse
 
 import pytest
@@ -97,6 +98,50 @@ def _derive_sentences_from_rows(
                 "sentence_destination2": dst_val,
             }
     return [by_idx[i] for i in sorted(by_idx)]
+
+
+@dataclass
+class SaveObservation:
+    """Observed explicit POST /session/save request/response summary."""
+
+    session_zid: str
+    delta_label: str
+    status: int | None = None
+    save_request_id: str | None = None
+    deltas: list[dict[str, Any]] = field(default_factory=list)
+    response_data: dict[str, Any] = field(default_factory=dict)
+    matching_count: int = 0
+    total_save_count: int = 0
+
+
+@dataclass
+class ClientViewObservation:
+    """Observed passive POST /api/v1/client-view commit summary."""
+
+    session_zid: str
+    client_id: str | None = None
+    active_card: int | None = None
+    revision: int | None = None
+    status: int | None = None
+    edit_save_count: int = 0
+
+
+def _safe_ui_diagnostic(page: Any) -> dict[str, Any]:
+    try:
+        return page.evaluate(
+            """() => {
+                const saveBtn = document.querySelector('[data-testid="kw-btn-save"]');
+                const toasts = Array.from(document.querySelectorAll('.kw-toast, [data-testid="kw-toast"]'))
+                    .map(el => (el.textContent || '').trim().slice(0, 120));
+                return {
+                    isDirty: typeof window.isDirty === 'function' ? window.isDirty() : null,
+                    saveDisabled: saveBtn ? Boolean(saveBtn.disabled) : null,
+                    toasts: toasts.slice(-3),
+                };
+            }"""
+        )
+    except Exception as exc:
+        return {"diag_error": str(exc)}
 
 
 @dataclass
@@ -347,8 +392,295 @@ class E2EWorld:
             )
         return page
 
-    def flush_state(self, page: Any) -> None:
-        page.evaluate("() => (window.flushPendingSave ? window.flushPendingSave() : Promise.resolve())")
+    def flush_pending_saves(self, page: Any, *, timeout_ms: int = 8000) -> None:
+        """Actively flush pending dirty edits/selections via real window.flushPendingSaves()."""
+        result = page.evaluate(
+            """(timeoutMs) => new Promise((resolve, reject) => {
+                if (typeof window.flushPendingSaves !== 'function') {
+                    reject(new Error('Missing required window.flushPendingSaves API'));
+                    return;
+                }
+                let settled = false;
+                const timer = setTimeout(() => {
+                    if (!settled) {
+                        settled = true;
+                        reject(new Error('flushPendingSaves timed out after ' + timeoutMs + 'ms'));
+                    }
+                }, timeoutMs);
+                Promise.resolve()
+                    .then(() => window.flushPendingSaves())
+                    .then(() => {
+                        if (settled) return;
+                        settled = true;
+                        clearTimeout(timer);
+                        const dirty = typeof window.isDirty === 'function' ? window.isDirty() : null;
+                        if (dirty !== false) {
+                            reject(new Error(
+                                'Pending edits remained dirty after flushPendingSaves (isDirty=' + dirty + ')'
+                            ));
+                            return;
+                        }
+                        resolve({ ok: true, isDirty: dirty });
+                    }, (err) => {
+                        if (settled) return;
+                        settled = true;
+                        clearTimeout(timer);
+                        const detail = err && err.message ? err.message : String(err);
+                        reject(new Error('flushPendingSaves rejected: ' + detail));
+                    });
+            })""",
+            timeout_ms,
+        )
+        assert isinstance(result, dict) and result.get("ok") is True, result
+
+    @contextmanager
+    def expect_client_view_commit(
+        self,
+        page: Any,
+        *,
+        session_zid: str,
+        expected_active_card: int | None = None,
+        forbid_edit_save: bool = True,
+        timeout_ms: int = 8000,
+    ) -> Iterator[ClientViewObservation]:
+        """Passively observe a POST /api/v1/client-view commit without submitting any edit Save."""
+        obs = ClientViewObservation(session_zid=session_zid)
+        failed_views: list[str] = []
+        edit_saves: list[str] = []
+
+        def _is_matching_view_req(req: Any) -> bool:
+            if req.method != "POST" or urllib.parse.urlsplit(req.url).path != "/api/v1/client-view":
+                return False
+            try:
+                body = req.post_data_json or {}
+            except Exception:
+                return False
+            if body.get("session_zid") != session_zid or "active_card" not in body:
+                return False
+            if expected_active_card is not None and int(body["active_card"]) != expected_active_card:
+                return False
+            return True
+
+        def _on_request(req: Any) -> None:
+            if req.method == "POST" and urllib.parse.urlsplit(req.url).path == "/session/save":
+                edit_saves.append(req.url)
+
+        def _on_failed(req: Any) -> None:
+            if _is_matching_view_req(req):
+                failed_views.append(f"{req.method} /api/v1/client-view failed: {req.failure}")
+
+        page.on("request", _on_request)
+        page.on("requestfailed", _on_failed)
+        try:
+            try:
+                with page.expect_response(
+                    lambda resp: _is_matching_view_req(resp.request), timeout=timeout_ms
+                ) as resp_info:
+                    yield obs
+            except Exception as wait_err:
+                ui_diag = _safe_ui_diagnostic(page)
+                raise AssertionError(
+                    f"Client-view commit failed for session '{session_zid}' "
+                    f"(expected_active_card={expected_active_card}): "
+                    f"transport_failures={failed_views}, ui={ui_diag}, err={wait_err}"
+                ) from wait_err
+            resp = resp_info.value
+            req_body = resp.request.post_data_json or {}
+            obs.status = resp.status
+            obs.client_id = str(req_body.get("client_id") or "")
+            obs.edit_save_count = len(edit_saves)
+            if resp.status != 200:
+                raise AssertionError(
+                    f"Client-view commit returned HTTP {resp.status} for session '{session_zid}' "
+                    f"(expected_active_card={expected_active_card}), ui={_safe_ui_diagnostic(page)}"
+                )
+            try:
+                envelope = resp.json()
+            except ValueError as json_err:
+                raise AssertionError(
+                    f"Client-view commit returned non-JSON body for session '{session_zid}', "
+                    f"ui={_safe_ui_diagnostic(page)}"
+                ) from json_err
+            data = envelope.get("data") if isinstance(envelope, dict) and "data" in envelope else envelope
+            if not isinstance(data, dict) or data.get("ok") is not True:
+                keys = sorted(data.keys()) if isinstance(data, dict) else type(data).__name__
+                raise AssertionError(
+                    f"Client-view commit returned malformed envelope for session '{session_zid}': "
+                    f"keys={keys}, ui={_safe_ui_diagnostic(page)}"
+                )
+            rev = data.get("revision")
+            card = data.get("active_card")
+            if not isinstance(rev, int) or isinstance(rev, bool) or rev < 1:
+                raise AssertionError(f"Client-view commit missing valid revision >= 1: {data}")
+            if expected_active_card is not None and card != expected_active_card:
+                raise AssertionError(
+                    f"Client-view commit active_card={card} != expected {expected_active_card}"
+                )
+            obs.revision = rev
+            obs.active_card = card
+            if forbid_edit_save and edit_saves:
+                raise AssertionError(
+                    f"View-only action unexpectedly issued {len(edit_saves)} /session/save request(s)"
+                )
+            if obs.client_id:
+                stored = self.get_client_view(session_zid, obs.client_id)
+                if stored is None or stored["active_card"] != card or stored["revision"] < rev:
+                    raise AssertionError(
+                        f"Independent SQLite client_view_state mismatch for ({session_zid}, {obs.client_id}): "
+                        f"stored={stored}, expected_card={card}, expected_rev>={rev}"
+                    )
+        finally:
+            page.remove_listener("request", _on_request)
+            page.remove_listener("requestfailed", _on_failed)
+
+    @contextmanager
+    def expect_explicit_save(
+        self,
+        page: Any,
+        *,
+        session_zid: str,
+        delta_predicate: Callable[[list[dict[str, Any]]], bool],
+        delta_label: str,
+        timeout_ms: int = 8000,
+    ) -> Iterator[SaveObservation]:
+        """Passively observe an explicit POST /session/save without issuing any extra Save."""
+        obs = SaveObservation(session_zid=session_zid, delta_label=delta_label)
+        failed_saves: list[str] = []
+        observed_saves: list[dict[str, Any]] = []
+
+        def _is_matching_save(req: Any) -> bool:
+            if req.method != "POST" or urllib.parse.urlsplit(req.url).path != "/session/save":
+                return False
+            try:
+                body = req.post_data_json or {}
+            except Exception:
+                return False
+            if body.get("session_zid") != session_zid:
+                return False
+            deltas = body.get("deltas")
+            return isinstance(deltas, list) and bool(delta_predicate(deltas))
+
+        def _on_request(req: Any) -> None:
+            if req.method == "POST" and urllib.parse.urlsplit(req.url).path == "/session/save":
+                obs.total_save_count += 1
+                try:
+                    body = req.post_data_json or {}
+                except Exception:
+                    body = {}
+                deltas = body.get("deltas") if isinstance(body.get("deltas"), list) else []
+                observed_saves.append(
+                    {
+                        "session_zid": body.get("session_zid"),
+                        "has_save_request_id": bool(body.get("save_request_id")),
+                        "delta_cols": [
+                            (
+                                d.get("column"),
+                                d.get("sentence_idx"),
+                                d.get("token_order"),
+                                (
+                                    bool(d.get("value"))
+                                    if d.get("column") in ("_delete", "DeskSelected")
+                                    else "<redacted>"
+                                ),
+                            )
+                            for d in deltas
+                            if isinstance(d, dict)
+                        ],
+                    }
+                )
+                if _is_matching_save(req):
+                    obs.matching_count += 1
+
+        def _on_failed(req: Any) -> None:
+            if req.method == "POST" and urllib.parse.urlsplit(req.url).path == "/session/save":
+                failed_saves.append(f"POST /session/save failed ({delta_label}): {req.failure}")
+
+        page.on("request", _on_request)
+        page.on("requestfailed", _on_failed)
+        try:
+            try:
+                with page.expect_response(
+                    lambda resp: _is_matching_save(resp.request), timeout=timeout_ms
+                ) as resp_info:
+                    yield obs
+            except Exception as wait_err:
+                ui_diag = _safe_ui_diagnostic(page)
+                raise AssertionError(
+                    f"Explicit Save '{delta_label}' for session '{session_zid}' did not settle: "
+                    f"transport_failures={failed_saves}, observed_saves={observed_saves}, "
+                    f"ui={ui_diag}, err={wait_err}"
+                ) from wait_err
+            resp = resp_info.value
+            req_body = resp.request.post_data_json or {}
+            obs.status = resp.status
+            obs.save_request_id = req_body.get("save_request_id")
+            obs.deltas = list(req_body.get("deltas") or [])
+            if resp.status != 200:
+                try:
+                    err_body = resp.json()
+                    err_code = err_body.get("error_code") if isinstance(err_body, dict) else None
+                except Exception:
+                    err_code = None
+                raise AssertionError(
+                    f"Explicit Save '{delta_label}' returned HTTP {resp.status} (error_code={err_code}) "
+                    f"for session '{session_zid}', ui={_safe_ui_diagnostic(page)}"
+                )
+            try:
+                envelope = resp.json()
+            except ValueError as json_err:
+                raise AssertionError(
+                    f"Explicit Save '{delta_label}' returned non-JSON body for session '{session_zid}', "
+                    f"ui={_safe_ui_diagnostic(page)}"
+                ) from json_err
+            if not isinstance(envelope, dict) or envelope.get("status") == "error" or envelope.get("error_code"):
+                raise AssertionError(
+                    f"Explicit Save '{delta_label}' returned error envelope: "
+                    f"error_code={envelope.get('error_code') if isinstance(envelope, dict) else None}, "
+                    f"ui={_safe_ui_diagnostic(page)}"
+                )
+            data = envelope.get("data") if isinstance(envelope.get("data"), dict) else envelope
+            obs.response_data = dict(data)
+            try:
+                page.wait_for_function(
+                    """() => {
+                        const btn = document.querySelector('[data-testid="kw-btn-save"]');
+                        const clean = typeof window.isDirty === 'function' && window.isDirty() === false;
+                        return (!btn || btn.disabled) && clean;
+                    }""",
+                    timeout=timeout_ms,
+                )
+            except Exception as ack_err:
+                raise AssertionError(
+                    f"Explicit Save '{delta_label}' HTTP 200 was not acknowledged in browser UI: "
+                    f"ui={_safe_ui_diagnostic(page)}, err={ack_err}"
+                ) from ack_err
+            if obs.matching_count != 1:
+                raise AssertionError(
+                    f"Explicit Save '{delta_label}' expected 1 matching POST /session/save, saw {obs.matching_count}: "
+                    f"{observed_saves}"
+                )
+        finally:
+            page.remove_listener("request", _on_request)
+            page.remove_listener("requestfailed", _on_failed)
+
+    def get_client_view(self, zid: str, client_id: str) -> dict[str, Any] | None:
+        with self.adapter.db.get_connection(read_only=True) as conn:
+            row = conn.execute(
+                "SELECT session_zid, client_id, active_card, active_tokens, revision "
+                "FROM client_view_state WHERE session_zid = ? AND client_id = ?;",
+                (zid, client_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_overview_selections(self, zid: str) -> list[tuple[int, int]]:
+        with self.adapter.db.get_connection(read_only=True) as conn:
+            rows = conn.execute(
+                "SELECT sentence_index, token_order FROM overview_selections "
+                "WHERE session_zid = ? AND selected = 1 "
+                "ORDER BY sentence_index ASC, token_order ASC;",
+                (zid,),
+            ).fetchall()
+            return [(int(r["sentence_index"]), int(r["token_order"])) for r in rows]
 
     def get_words(self, zid: str) -> list[dict[str, Any]]:
         return self.adapter.db.get_words_by_session(zid)

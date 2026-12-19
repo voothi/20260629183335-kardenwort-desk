@@ -263,7 +263,9 @@ def test_ui_pairwise_geometry_and_stationary_scroll(
         '[data-testid="kw-lemma-table"] tbody tr[data-testid="kw-lemma-row"][data-selected="1"]'
     ).evaluate_all("rows => rows.map(r => Number(r.getAttribute('data-row-id'))).sort((a, b) => a - b)")
     assert selected_ids == expected_ids
-    e2e_world.flush_state(e2e_page)
+    e2e_world.flush_pending_saves(e2e_page)
+    persisted_selected = sorted(w["token_order"] for w in e2e_world.get_words(zid) if int(w.get("selected") or 0) == 1)
+    assert persisted_selected == expected_ids
 
 
 def test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow(

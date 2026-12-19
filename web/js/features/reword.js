@@ -185,8 +185,11 @@
         return {submit: submit, snapshot: snapshot, dismiss: dismiss, observe: observe};
     }
     function targetIdentity(targets) {
-        return targets.map(function(target) {
-            return Number(target.sentence_idx) + ':' + Number(target.token_order);
+        return (targets || []).map(function(target) {
+            var lemma = target && (target.target_lemma || target.lemma)
+                ? String(target.target_lemma || target.lemma).trim().toLowerCase()
+                : '';
+            return Number(target.sentence_idx) + ':' + Number(target.token_order) + ':' + lemma;
         }).sort().join(',');
     }
     window.RewordOperation = {create: create, busy: busy, title: title, error: error, safeText: safeText, response: response};

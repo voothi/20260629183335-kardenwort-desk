@@ -10784,9 +10784,11 @@
             var message = document.getElementById('kw-update-message');
             if (message) message.textContent = state.message;
         }
-        function readUpdate(origin) {
+        function readUpdate(origin, readOpts) {
             lastManualStatusAt = Date.now();
-            return readSessionStatus(origin.session, {method: 'GET'}).finally(function() {
+            if (readOpts && readOpts.fresh) statusRead = null;
+            var opts = {method: 'GET', committed: Boolean(readOpts && readOpts.committed)};
+            return readSessionStatus(origin.session, opts).finally(function() {
                 lastManualStatusAt = Date.now();
             });
         }
@@ -10800,7 +10802,7 @@
                         : ((target && target.lemma !== undefined && target.lemma !== null) ? String(target.lemma).trim() : '');
                     if (targetLemma) coord.target_lemma = targetLemma;
                     return coord;
-                }), row_ids: [], token_orders: []};
+                })};
             var captured = {session: origin.session, scope: 0, count: targets.length,
                 targets: payload, manifest: captureRewordManifest()};
             return rewordOperation.observe(captured, function() {
@@ -10811,18 +10813,37 @@
                 }).then(function(res) { return readJsonResponse(res, 'Re-word recovery failed'); })
                   .then(function(res) { return window.RewordOperation.response(res, origin.session, captured.manifest); });
             }).then(function(state) {
-                if (state.phase === 'succeeded' || state.phase === 'skipped') return;
-                throw {message: state.message, unknown: state.phase === 'uncertain'};
+                if (!state || typeof state !== 'object') {
+                    return {status: 'unknown', message: 'Re-word outcome was not acknowledged.'};
+                }
+                if (state.phase === 'succeeded') return {status: 'succeeded', message: state.message || ''};
+                if (state.phase === 'skipped') return {status: 'skipped', message: state.message || 'Re-word skipped.'};
+                if (state.phase === 'uncertain') return {status: 'unknown', message: state.message || 'Re-word result unknown.'};
+                return {status: 'failed', message: state.message || 'Re-word failed.'};
+            });
+        }
+        function sendRecoveryRetext(origin) {
+            if (!currentOperation(origin)) return Promise.reject(new Error('Inactive recovery origin'));
+            return Promise.resolve().then(function() {
+                return window.onRetextClick();
+            }).then(function(state) {
+                if (!state || typeof state !== 'object') {
+                    return {status: 'unknown', message: 'Re-text outcome was not acknowledged.'};
+                }
+                var phase = state.status || state.phase;
+                if (phase === 'succeeded') return {status: 'succeeded', message: state.message || ''};
+                if (phase === 'skipped') return {status: 'skipped', message: state.message || 'Re-text skipped.'};
+                if (phase === 'refused') return {status: 'refused', message: state.message || 'Re-text refused.'};
+                if (phase === 'unknown') return {status: 'unknown', message: state.message || 'Re-text outcome unknown.'};
+                if (phase === 'saved_view_failed') return {status: 'saved_view_failed', message: state.message || 'Re-text saved; view refresh required.'};
+                return {status: 'failed', message: state.message || 'Re-text failed.'};
             });
         }
         var updateOperation = window.UpdateOperation.create({
             origin: operationOrigin, current: currentOperation,
             save: function() { return window.flushPendingSaves(); },
             read: readUpdate, apply: function(payload) { window.receiveUpdate(payload); },
-            text: function(origin) {
-                if (!currentOperation(origin)) throw new Error('Inactive recovery origin');
-                return window.onRetextClick();
-            },
+            text: sendRecoveryRetext,
             words: sendRecoveryReword, project: projectUpdate, error: safeOperationError,
             notify: function(message, kind) { window.showToast(message, kind); }
         });
@@ -10941,18 +10962,23 @@
         if (retextDismiss) retextDismiss.onclick = retextOperation.dismiss;
         window.onRetextClick = function() {
             if (typeof fetch === 'undefined') {
-                window.showToast('Retext unavailable in this environment.','warning');
-                return Promise.resolve();
+                var envMsg = 'Retext unavailable in this environment.';
+                window.showToast(envMsg,'warning');
+                return Promise.resolve({phase: 'refused', message: envMsg});
             }
             if (isServerDisabled()) {
-                window.showToast('Action unavailable: server interaction is disabled', 'warning');
-                return Promise.resolve();
+                var disabledMsg = 'Action unavailable: server interaction is disabled';
+                window.showToast(disabledMsg, 'warning');
+                return Promise.resolve({phase: 'refused', message: disabledMsg});
             }
-            if (!workspaceCommandsReady()) return Promise.resolve();
+            if (!workspaceCommandsReady()) {
+                return Promise.resolve({phase: 'refused', message: 'Workspace commands are not ready.'});
+            }
             try { return retextOperation.submit(); }
             catch (error) {
-                window.showToast('Re-text stopped: ' + safeOperationError(error),'error');
-                return Promise.resolve();
+                var stopMsg = 'Re-text stopped: ' + safeOperationError(error);
+                window.showToast(stopMsg,'error');
+                return Promise.resolve({phase: 'refused', message: stopMsg});
             }
         };
 

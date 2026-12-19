@@ -34,13 +34,13 @@ def test_e2e_01_smoke_cold_ssr_render_tabs_and_reload(e2e_world: E2EWorld, e2e_p
     expect(tab_overview).to_have_attribute("aria-selected", "true")
     expect(e2e_page.get_by_test_id("kw-lemma-row")).to_have_count(2)
 
-    # Switch to Sentence 2 (seq 3): only Baum appears.
+    # Switch to Sentence 2 (seq 3): only Baum appears; view-only commit persists without edit save.
     tab_s2 = e2e_page.get_by_test_id("kw-tab-chip-3")
-    tab_s2.click()
+    with e2e_world.expect_client_view_commit(e2e_page, session_zid=zid, expected_active_card=3, forbid_edit_save=True):
+        tab_s2.click()
     expect(tab_s2).to_have_attribute("aria-selected", "true")
     expect(e2e_page.get_by_test_id("kw-lemma-row")).to_have_count(1)
     expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Baum")
-    e2e_world.flush_state(e2e_page)
 
     # Cold reload restores Sentence 2 active card cleanly.
     e2e_world.reload_desk(e2e_page)
@@ -62,7 +62,8 @@ def test_e2e_01_keyboard_tab_switch_and_isolated_overview_selection(
     overview_haus = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
     overview_haus.click()
     expect(overview_haus).to_have_attribute("data-selected", "1")
-    e2e_world.flush_state(e2e_page)
+    e2e_world.flush_pending_saves(e2e_page)
+    assert e2e_world.get_overview_selections(zid) == [(1, 0)]
 
     # Switch to Sentence 1 via keyboard ']' (or tab chip) and verify S1 selection stays isolated.
     e2e_page.get_by_test_id("kw-tab-chip-2").click()
@@ -74,9 +75,9 @@ def test_e2e_01_keyboard_tab_switch_and_isolated_overview_selection(
     e2e_page.keyboard.press("[")
     expect(e2e_page.get_by_test_id("kw-tab-chip-3")).to_have_attribute("aria-selected", "true")
 
-    # Return to Overview and reload: Overview selection survives intact.
-    e2e_page.get_by_test_id("kw-tab-chip-1").click()
-    e2e_world.flush_state(e2e_page)
+    # Return to Overview and reload: view-only commit persists without submitting edits.
+    with e2e_world.expect_client_view_commit(e2e_page, session_zid=zid, expected_active_card=1, forbid_edit_save=True):
+        e2e_page.get_by_test_id("kw-tab-chip-1").click()
     e2e_world.reload_desk(e2e_page)
     expect(e2e_page.get_by_test_id("kw-tab-chip-1")).to_have_attribute("aria-selected", "true")
     expect(e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')).to_have_attribute(

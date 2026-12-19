@@ -7382,7 +7382,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         self._authenticate_token(body, require_configured=True)
 
         session_zid = body.get('session_zid')
-        selected_rows = body.get('row_ids') or body.get('selected_rows') or []
+        selected_rows = body.get('row_ids') if 'row_ids' in body else body.get('selected_rows')
         token_orders = body.get('token_orders')
         target_coordinates = body.get('target_coordinates')
         visual_indices = body.get('visual_indices')

@@ -43,9 +43,9 @@ def test_e2e_04_smoke_inline_edit_save_overview_cqrs_and_reload(
     expect(overview_cell).to_contain_text("особняк")
     expect(overview_cell).to_contain_text("здание")
 
-    # Cold reload preserves singular SQLite rows and updated Sentence 1 display.
-    e2e_page.get_by_test_id("kw-tab-chip-2").click()
-    e2e_world.flush_state(e2e_page)
+    # Cold reload preserves singular SQLite rows and updated Sentence 1 display (view-only switch, no extra Save).
+    with e2e_world.expect_client_view_commit(e2e_page, session_zid=zid, expected_active_card=2, forbid_edit_save=True):
+        e2e_page.get_by_test_id("kw-tab-chip-2").click()
     e2e_world.reload_desk(e2e_page)
     expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("особняк")
     words_after = sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])
