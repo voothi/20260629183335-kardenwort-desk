@@ -1625,3 +1625,268 @@ def test_readonly_session_render_offline_fallback_skips_network_probe_and_sqlite
         assert desk.is_provider_cooled_down(
             "google", config=server.config, resolved_paths=server.resolved_paths
         ) is False
+
+
+def test_public_health_strips_database_path_and_flags_corrupt_table_counts(tmp_path: Path):
+    """Step 7.13 Task 2.1: /health strips database_path and flags ok=False on table B-tree corruption."""
+    from kardenwort_db import KardenwortDB
+
+    with _controller_world(tmp_path) as (server_url, server, adapter, _):
+        _seed_session(adapter, SESSION_ZID)
+        live_db_path = Path(server.resolved_paths["sqlite_db_path"])
+
+        # 1. Internal Python KardenwortDB.get_status() preserves database_path for CLI/legacy diagnostics
+        internal_status = adapter.db.get_status()
+        assert internal_status["ok"] is True
+        assert internal_status["database_path"] == str(live_db_path)
+
+        # 2. Public /health and /api/v1/health never expose database_path or raw filesystem paths
+        for endpoint in ("/health", "/api/v1/health"):
+            st, _, payload = _http_json(f"{server_url}{endpoint}")
+            assert st == 200, payload
+            db_obj = payload["data"]["database"]
+            assert db_obj["ok"] is True
+            assert "database_path" not in db_obj
+            raw_json = json.dumps(payload)
+            assert str(live_db_path) not in raw_json
+            assert str(tmp_path) not in raw_json
+
+        # 3. Real SQLite per-table B-tree corruption marks ok=False + error while keeping database_path redacted
+        corrupt_table_db = tmp_path / "corrupt_table_btree.db"
+        cdb = KardenwortDB(db_path=corrupt_table_db)
+        cdb.run_migrations()
+        with cdb.get_connection() as conn:
+            conn.execute("CREATE TABLE corrupt_probe (id INTEGER PRIMARY KEY, body TEXT);")
+            conn.execute("INSERT INTO corrupt_probe(body) VALUES ('payload');")
+            page_size = conn.execute("PRAGMA page_size;").fetchone()[0]
+            rootpage = conn.execute(
+                "SELECT rootpage FROM sqlite_master WHERE type='table' AND name='corrupt_probe';"
+            ).fetchone()[0]
+            conn.execute("PRAGMA journal_mode=DELETE;")
+        assert rootpage >= 2
+        raw_bytes = bytearray(corrupt_table_db.read_bytes())
+        start = (rootpage - 1) * page_size
+        raw_bytes[start : start + page_size] = b"\xff" * page_size
+        corrupt_table_db.write_bytes(bytes(raw_bytes))
+
+        # Direct Python status keeps database_path and reports ok=False + table count -1 + error
+        direct_corrupt = KardenwortDB(db_path=corrupt_table_db, read_only=True).get_status()
+        assert direct_corrupt["database_path"] == str(corrupt_table_db)
+        assert direct_corrupt["ok"] is False
+        assert direct_corrupt["tables"]["corrupt_probe"] == -1
+        assert direct_corrupt.get("error")
+
+        # HTTP /health and /api/v1/health reflect ok=False + redacted error with zero database_path leak
+        server.config.set("storage", "sqlite_db_path", str(corrupt_table_db))
+        server.resolved_paths["sqlite_db_path"] = str(corrupt_table_db)
+        for endpoint in ("/health", "/api/v1/health"):
+            st_c, _, pay_c = _http_json(f"{server_url}{endpoint}")
+            assert st_c == 200, pay_c
+            db_c = pay_c["data"]["database"]
+            assert db_c["ok"] is False
+            assert db_c["tables"]["corrupt_probe"] == -1
+            assert db_c.get("error")
+            assert "database_path" not in db_c
+            assert str(corrupt_table_db) not in json.dumps(pay_c)
+
+
+def test_controller_auth_bytesafe_nonascii_nonstr_tokens_and_universal_query_rejection(tmp_path: Path):
+    """Step 7.13 Task 2.2: Non-ASCII/non-string tokens return 403 UNAUTHORIZED and ?token= fails on all routes."""
+    import inspect
+
+    sig = inspect.signature(ControllerRequestHandler._authenticate_token)
+    assert sig.parameters["require_configured"].default is True
+
+    with _controller_world(tmp_path) as (server_url, server, adapter, _):
+        _seed_session(adapter, SESSION_ZID)
+        port = int(server.server_port)
+
+        # 1. Universal query-parameter token rejection across public & config routes (even with valid header)
+        hdrs = {"X-API-Token": server.api_key}
+        for route in (
+            "/health?token=abc",
+            "/health?api_token=abc",
+            "/health?token=",
+            "/api/v1/health?token=abc",
+            "/api/v1/config?token=",
+            "/api/v1/config?api_token=abc",
+            "/api/v1/config?TOKEN=abc",
+        ):
+            st_q, _, raw_q = _http_raw(f"{server_url}{route}", headers=hdrs)
+            assert st_q == 403, (route, st_q, raw_q[:200])
+            assert json.loads(raw_q).get("error_code") == "UNAUTHORIZED"
+
+        # 2. Non-ASCII token in X-API-Token and Authorization: Bearer headers returns 403 UNAUTHORIZED (never 500)
+        for hdr_line in (
+            b"X-API-Token: \xd1\x82\xd0\xbe\xd0\xba\xd0\xb5\xd0\xbd",
+            b"Authorization: Bearer \xc3\xa9\xc3\xa0\xc3\xbc",
+        ):
+            raw_req = (
+                f"GET /api/v1/admin/projects HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Connection: close\r\n"
+            ).encode("ascii") + hdr_line + b"\r\n\r\n"
+            with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+                sock.sendall(raw_req)
+                chunks: list[bytes] = []
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            resp_text = b"".join(chunks).decode("utf-8", errors="replace")
+            status_line, _, resp_body = resp_text.partition("\r\n\r\n")
+            assert "403" in status_line.splitlines()[0], (hdr_line, status_line, resp_body)
+            assert json.loads(resp_body).get("error_code") == "UNAUTHORIZED"
+
+        # 3. Non-ASCII and non-string JSON body tokens return 403 UNAUTHORIZED on both _authenticate_token & admission
+        orig_key = server.api_key
+        try:
+            # Verify non-string JSON token is NOT coerced via str() even if server.api_key == "12345" or "True"
+            for configured_key, bad_token in (
+                (orig_key, "токен"),
+                ("12345", 12345),
+                ("True", True),
+                (orig_key, False),
+                (orig_key, ["a"]),
+                (orig_key, {"k": "v"}),
+            ):
+                server.api_key = configured_key
+                for ep, body_base in (
+                    ("/session/save", {"session_zid": SESSION_ZID, "changes": []}),
+                    ("/api/v1/render", {"session_zid": SESSION_ZID}),
+                ):
+                    body = dict(body_base, token=bad_token)
+                    st_b, _, pay_b = _http_json(f"{server_url}{ep}", method="POST", body=body)
+                    assert st_b == 403, (ep, bad_token, st_b, pay_b)
+                    assert pay_b.get("error_code") == "UNAUTHORIZED"
+        finally:
+            server.api_key = orig_key
+
+
+def test_sibling_routes_propagate_storage_faults_500_and_warm_tsv_unresolved_work(tmp_path: Path):
+    """Step 7.13 Task 2.3: Render/lookup/tsv return 500 on storage faults and warm-TSV status tolerates NOT_FOUND."""
+    import kardenwort_controller as ctrl
+
+    with _controller_world(tmp_path) as (server_url, server, _, _):
+        hdrs = {"X-API-Token": server.api_key}
+
+        # 1. Corrupt TSV/TXT files return HTTP 500 CONFIGURATION_ERROR across render, lookup, and tsv routes
+        tsv_dir = tmp_path / "sibling_tsv" / "results"
+        tsv_dir.mkdir(parents=True, exist_ok=True)
+        bad_tsv_zid = "20261218202301"
+        (tsv_dir / f"{bad_tsv_zid}-corrupt.de.tsv").write_bytes(b"\xff\xfe\x00\x80")
+        bad_txt_zid = "20261218202302"
+        (tsv_dir / f"{bad_txt_zid}-corrupt.de.tsv").write_text(
+            "TokenOrder\tQuotation\tWordSource\n0\tHaus\tHaus\n", encoding="utf-8"
+        )
+        (tsv_dir / f"{bad_txt_zid}-corrupt.de.txt").write_bytes(b"\xff\xfe\x00\x80")
+
+        server.config.set("storage", "backend", "tsv")
+        server.resolved_paths["storage_backend"] = "tsv"
+        server.resolved_paths["results_dir"] = str(tsv_dir)
+        server.resolved_paths["generated_results_dir"] = str(tsv_dir)
+
+        # Even if a draft session exists for bad_tsv_zid, corrupt storage MUST NOT fall back to draft/404
+        with ctrl._DRAFT_SESSIONS_LOCK:
+            ctrl._DRAFT_SESSIONS[bad_tsv_zid] = {
+                "text": "Draft fallback must not mask corrupt storage.",
+                "language": "de",
+                "text_mode": "single",
+            }
+        try:
+            for zid in (bad_tsv_zid, bad_txt_zid):
+                for route in (
+                    f"/session/render?zid={zid}",
+                    f"/api/v1/lookup?session_zid={zid}",
+                    f"/api/v1/sessions/{zid}/tsv",
+                ):
+                    st, _, pay = _http_json(f"{server_url}{route}", headers=hdrs)
+                    assert st == 500, (route, st, pay)
+                    assert pay.get("error_code") == "CONFIGURATION_ERROR"
+        finally:
+            with ctrl._DRAFT_SESSIONS_LOCK:
+                ctrl._DRAFT_SESSIONS.pop(bad_tsv_zid, None)
+
+        # Genuine missing TSV session still returns 404 NOT_FOUND across all three routes
+        missing_zid = "20261218999999"
+        for route in (
+            f"/session/render?zid={missing_zid}",
+            f"/api/v1/lookup?session_zid={missing_zid}",
+            f"/api/v1/sessions/{missing_zid}/tsv",
+        ):
+            st_m, _, pay_m = _http_json(f"{server_url}{route}", headers=hdrs)
+            assert st_m == 404, (route, st_m, pay_m)
+            assert pay_m.get("error_code") == "NOT_FOUND"
+
+        # Warm memory-only TSV session (no .tsv file on disk yet) returns 200 on /session/status
+        warm_tsv_zid = "20261218202303"
+        server.arbiter.storage_adapter = desk.TsvStorageAdapter(
+            config=server.config, resolved_paths=server.resolved_paths
+        )
+        with server.arbiter._lock:
+            server.arbiter.sessions[warm_tsv_zid] = {
+                "headers": ["TokenOrder", "Quotation", "WordSource"],
+                "data_rows": [["0", "Haus", "Haus"]],
+                "language": "de",
+                "text_mode": "single",
+                "text": "Das Haus.",
+            }
+        try:
+            st_warm, _, pay_warm = _http_json(
+                f"{server_url}/session/status?zid={warm_tsv_zid}", headers=hdrs
+            )
+            assert st_warm == 200, pay_warm
+            assert pay_warm["data"]["unresolved_work"] == {
+                "text": {"state": "unknown", "sentence_indices": []},
+                "lemmas": [],
+            }
+        finally:
+            with server.arbiter._lock:
+                server.arbiter.sessions.pop(warm_tsv_zid, None)
+            server.arbiter.storage_adapter = None
+
+        # 2. Corrupt SQLite table B-trees (keeping preferences intact so routes execute strictly)
+        #    propagate 500 CONFIGURATION_ERROR across project & session routes
+        from kardenwort_db import KardenwortDB
+
+        corrupt_db = tmp_path / "sibling_corrupt.db"
+        cdb = KardenwortDB(db_path=corrupt_db)
+        cdb.run_migrations()
+        pid = cdb.create_project("P1")
+        with cdb.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO sessions(zid, slug, source_language, target_language, text_mode, source_raw_text) "
+                "VALUES (?, 's1', 'de', 'ru', 'single', 'Das Haus.');",
+                (SESSION_ZID,),
+            )
+            page_size = conn.execute("PRAGMA page_size;").fetchone()[0]
+            pages = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT rootpage FROM sqlite_master WHERE type='table' AND name IN ('projects', 'sessions');"
+                ).fetchall()
+            ]
+            conn.execute("PRAGMA journal_mode=DELETE;")
+        raw_db = bytearray(corrupt_db.read_bytes())
+        for rootpage in pages:
+            assert rootpage >= 2
+            start = (rootpage - 1) * page_size
+            raw_db[start : start + page_size] = b"\xff" * page_size
+        corrupt_db.write_bytes(bytes(raw_db))
+
+        server.config.set("storage", "backend", "sqlite")
+        server.config.set("storage", "sqlite_db_path", str(corrupt_db))
+        server.resolved_paths["storage_backend"] = "sqlite"
+        server.resolved_paths["sqlite_db_path"] = str(corrupt_db)
+
+        for route in (
+            f"/session/render?project_id={pid}",
+            f"/api/v1/lookup?project_id={pid}",
+            f"/session/render?zid={SESSION_ZID}",
+            f"/api/v1/lookup?session_zid={SESSION_ZID}",
+            f"/api/v1/sessions/{SESSION_ZID}/tsv",
+        ):
+            st_db, _, pay_db = _http_json(f"{server_url}{route}", headers=hdrs)
+            assert st_db == 500, (route, st_db, pay_db)
+            assert pay_db.get("error_code") == "CONFIGURATION_ERROR"

@@ -1130,3 +1130,102 @@ ExitApp(0)
     )
     assert res_explicit_disabled["enabled"] == "0"
     assert res_explicit_disabled["status"] == "Disabled"
+
+    # 7. Step 7.13 Task 2.4: Reject ~user/... paths, fail fast on explicit default-equivalent path, accept ':' delimiter
+    for tilde_case, bad_tilde in (("case_named_tilde_file", "~alice/secrets.ini"), ("case_named_tilde_bare", "~bob")):
+        res_tilde = _run_load_probe(
+            tilde_case,
+            cfg_text=f"[server]\nenabled=true\napi_key =\n[secrets]\nsecrets_file = {bad_tilde}\n",
+            env_updates={"USERPROFILE": str(fake_home), "KARDENWORT_SECRETS_FILE": None, "KARDENWORT_HOME": None},
+        )
+        assert res_tilde["api_key"] == ""
+        assert "named-user tilde" in res_tilde["error"].lower(), res_tilde
+        assert res_tilde["status"] == "Config error"
+
+    explicit_default_abs = fake_home / ".kardenwort" / "secrets.ini"
+    res_explicit_default = _run_load_probe(
+        "case_explicit_abs_default_missing",
+        cfg_text=f"[server]\nenabled=true\napi_key =\n[secrets]\nsecrets_file = {explicit_default_abs}\n",
+        env_updates={"USERPROFILE": str(fake_home), "KARDENWORT_SECRETS_FILE": None, "KARDENWORT_HOME": None},
+    )
+    assert res_explicit_default["api_key"] == ""
+    assert "not found" in res_explicit_default["error"].lower(), res_explicit_default
+    assert res_explicit_default["status"] == "Config error"
+
+    colon_secrets = ahk_world.tmp_path / "colon-secrets.ini"
+    colon_secret_val = "colon;secret=val:123"
+    colon_secrets.write_text(f"[server]\napi_key: {colon_secret_val}\n", encoding="utf-8")
+    res_colon = _run_load_probe(
+        "case_colon_delimiter",
+        cfg_text="[server]\nenabled=true\napi_key =\n",
+        env_updates={"KARDENWORT_SECRETS_FILE": str(colon_secrets), "KARDENWORT_HOME": None},
+    )
+    assert res_colon["api_key"] == colon_secret_val
+    assert res_colon["error"] == ""
+    assert res_colon["status"] == "Offline"
+
+
+def test_ahk_start_server_process_preserves_config_error_and_recovers_on_retry(
+    ahk_world: AhkWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Step 7.13 Task 2.4: StartServerProcess keeps Config error without spawn/30s wait; Retry reloads secrets."""
+    store = preference_store(ahk_world.server.config, ahk_world.server.resolved_paths)
+    store.set("default_language", "de")
+
+    # Point to an initially missing explicit secrets file; verify StartServerProcess fails fast with zero spawn
+    secrets_target = ahk_world.tmp_path / "recoverable-secrets.ini"
+    monkeypatch.setenv("KARDENWORT_SECRETS_FILE", str(secrets_target))
+    monkeypatch.delenv("KARDENWORT_HOME", raising=False)
+
+    out_path = ahk_world.tmp_path / "start-config-error-proof.json"
+    script, marker = _build_native_harness(
+        ahk_world.env,
+        ahk_world.tmp_path / "config_error_startup",
+        ahk_world.port,
+        f"""
+t0 := DllCall("GetTickCount64", "UInt64")
+InitializeTrayMenu()
+LoadServerConfig()
+if (G_ServerStatus != "Config error" || G_LastControllerError == "")
+    Fail("LoadServerConfig did not enter Config error state: " G_ServerStatus " | " G_LastControllerError)
+initialErr := G_LastControllerError
+StartServerProcess()
+elapsed := DllCall("GetTickCount64", "UInt64") - t0
+if (!IsObject(G_Startup) || G_Startup.phase != "failed")
+    Fail("StartServerProcess did not mark startup failed on Config error")
+if (G_ServerStatus != "Config error")
+    Fail("StartServerProcess clobbered Config error status to: " G_ServerStatus)
+if (G_LastControllerError != initialErr)
+    Fail("StartServerProcess lost G_LastControllerError diagnostic")
+if (G_ServerPID != 0)
+    Fail("StartServerProcess spawned controller PID under Config error: " G_ServerPID)
+if (elapsed >= 5000)
+    Fail("StartServerProcess blocked instead of failing fast: " elapsed "ms")
+
+; Now fix secrets.ini using ':' delimiter and invoke RetryStartupPreferences() to verify live recovery
+FileAppend("[server]`napi_key: {ahk_world.token}`n", "{secrets_target}", "UTF-8-RAW")
+RetryStartupPreferences()
+SetTimer(CheckRecovered, 20)
+CheckRecovered() {{
+    global G_Startup, G_ServerStatus, G_LastControllerError, elapsed, initialErr
+    if (IsObject(G_Startup) && G_Startup.phase == "ready") {{
+        payload := '{{"elapsed_ms":' elapsed
+            . ',"initial_error":' JSON_Stringify(initialErr)
+            . ',"final_status":' JSON_Stringify(G_ServerStatus)
+            . ',"final_error":' JSON_Stringify(G_LastControllerError) '}}'
+        FileAppend(payload, A_Args[1], "UTF-8-RAW")
+        ExitApp(0)
+    }}
+}}
+""",
+        deadline=30000,
+        token="",
+    )
+    _run_ahk(ahk_world.env.exe, script, args=(str(out_path),))
+    result = json.loads(out_path.read_text(encoding="utf-8"))
+    assert result["elapsed_ms"] < 5000
+    assert "not found" in result["initial_error"].lower()
+    assert result["final_status"] == "Running"
+    assert result["final_error"] == ""
+    assert not marker.exists()

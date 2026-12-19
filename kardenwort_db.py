@@ -675,12 +675,17 @@ class KardenwortDB:
                     "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
                 )
                 tables = [r[0] for r in cursor.fetchall()]
+                table_errors: List[str] = []
                 for t in tables:
                     try:
                         cursor.execute(f"SELECT COUNT(*) FROM \"{t}\";")
                         status["tables"][t] = cursor.fetchone()[0]
-                    except Exception:
+                    except sqlite3.Error as table_err:
                         status["tables"][t] = -1
+                        table_errors.append(f"{t}: {table_err}")
+                if table_errors:
+                    status["ok"] = False
+                    status["error"] = "; ".join(table_errors)
 
             self.logger.log("INFO", "Retrieved database status", zid=zid, details=status)
         except Exception as e:

@@ -431,14 +431,78 @@ def committed_recovery_snapshot(arbiter, zid):
     return snapshot
 
 
+def _is_not_found_fault(exc: Exception) -> bool:
+    return isinstance(exc, FileNotFoundError) or (
+        isinstance(exc, StructuredError) and exc.error_code == ErrorCode.NOT_FOUND
+    )
+
+
+def _translate_storage_fault(exc: Exception, label: str) -> StructuredError:
+    if isinstance(exc, (sqlite3.Error, QueryExecutionError)):
+        return StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {exc}")
+    if isinstance(exc, (UnicodeDecodeError, OSError)):
+        return StructuredError(
+            ErrorCode.CONFIGURATION_ERROR, f"Storage I/O unavailable while reading {label}: {exc}"
+        )
+    if isinstance(exc, StructuredError):
+        return exc
+    return StructuredError(ErrorCode.SERVER_ERROR, f"Unexpected storage fault while reading {label}: {exc}")
+
+
+def _restore_session_strict(adapter: Any, session_zid: str) -> Tuple[Optional[Dict[str, Any]], Optional[Exception]]:
+    """Restore session, returning (None, exc) ONLY on genuine NOT_FOUND; propagate all other storage faults."""
+    try:
+        return adapter.restore_session(session_zid), None
+    except Exception as exc:
+        if _is_not_found_fault(exc):
+            return None, exc
+        raise _translate_storage_fault(exc, f"session '{session_zid}'") from exc
+
+
+def _synthesize_project_strict(
+    project_id: int,
+    config: Any,
+    resolved_paths: Any,
+    language: Optional[str],
+    req_zid: str,
+) -> Dict[str, Any]:
+    """Synthesize project materials, raising 404 ONLY on genuine NOT_FOUND while propagating storage faults."""
+    try:
+        return synthesize_project_materials(
+            project_id=project_id,
+            config=config,
+            resolved_paths=resolved_paths,
+            language=language,
+            zid=req_zid,
+            read_only=True,
+            enrich_headings=False,
+        )
+    except Exception as exc:
+        if _is_not_found_fault(exc):
+            raise StructuredError(
+                ErrorCode.NOT_FOUND, f"Project '{project_id}' materials not found: {exc}"
+            ) from exc
+        raise _translate_storage_fault(exc, f"project '{project_id}'") from exc
+
+
+def _read_sqlite_bundle_strict(adapter: Any, zid: str, restored: Any) -> Any:
+    if restored is not None:
+        return restored
+    try:
+        return adapter.db.get_session_bundle(zid)
+    except (sqlite3.Error, QueryExecutionError) as db_err:
+        raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
+
+
 def read_unresolved_work(arbiter, zid, restored=None):
     from kardenwort_unresolved_work import project_work, project_sqlite_work, unavailable_work
-    adapter = get_storage_adapter(arbiter.config, arbiter.resolved_paths, read_only=True)
+    adapter = getattr(arbiter, "storage_adapter", None) or get_storage_adapter(
+        arbiter.config, arbiter.resolved_paths, read_only=True
+    )
     if adapter.backend_name == 'sqlite':
-        bundle = restored if restored is not None else adapter.db.get_session_bundle(zid)
-        return project_sqlite_work(bundle)
+        return project_sqlite_work(_read_sqlite_bundle_strict(adapter, zid, restored))
     if restored is None:
-        restored = adapter.restore_session(zid)
+        restored, _ = _restore_session_strict(adapter, zid)
     if not restored:
         return unavailable_work()
     mapping = load_anki_mapping(arbiter.resolved_paths['anki_mapping_file'])
@@ -6103,6 +6167,16 @@ def _redact_unhandled_error(text: str, secrets: Tuple[str, ...] = ()) -> str:
     return redacted
 
 
+def _tokens_match(provided_token: Any, expected_api_key: str) -> bool:
+    if not isinstance(provided_token, str):
+        return False
+    import hmac
+    return hmac.compare_digest(
+        provided_token.strip().encode('utf-8'),
+        expected_api_key.encode('utf-8'),
+    )
+
+
 def _has_query_token_param(raw_path: str, qs: Optional[Dict[str, Any]] = None) -> bool:
     if qs and any(str(k).lower() in ('token', 'api_token') for k in qs):
         return True
@@ -6122,11 +6196,13 @@ def _redact_structured_details(value: Any, secrets: Tuple[str, ...]) -> Any:
 
 
 def _redact_health_db_status(db_status: Any, server: Any) -> Any:
-    if not isinstance(db_status, dict) or "error" not in db_status:
+    if not isinstance(db_status, dict):
         return db_status
-    secrets = _controller_error_secrets(server)
     cleaned = dict(db_status)
-    cleaned["error"] = _redact_unhandled_error(str(cleaned["error"]), secrets)
+    cleaned.pop("database_path", None)
+    if cleaned.get("error") is not None:
+        secrets = _controller_error_secrets(server)
+        cleaned["error"] = _redact_unhandled_error(str(cleaned["error"]), secrets)
     return cleaned
 
 
@@ -6517,6 +6593,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         try:
             self._validate_request_origin()
+            self._reject_query_token_param()
         except StructuredError as error:
             self._send_error_json(403, error.error_code, error.message)
             return
@@ -6725,7 +6802,11 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             if auth_header.startswith('Bearer '):
                 provided_token = auth_header[7:].strip()
         if not provided_token and body_data and isinstance(body_data, dict):
-            provided_token = body_data.get('token')
+            if 'token' in body_data:
+                raw_body_token = body_data['token']
+                if raw_body_token is not None and not isinstance(raw_body_token, str):
+                    raise StructuredError(ErrorCode.UNAUTHORIZED, "API authentication token must be a string")
+                provided_token = raw_body_token
         return provided_token
 
     def _single_header(self, name: str):
@@ -6796,8 +6877,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
         provided_token = self._extract_provided_token(body_data=body_data)
         if provided_token:
-            import hmac
-            if not hmac.compare_digest(str(provided_token).strip(), api_key):
+            if not _tokens_match(provided_token, api_key):
                 raise StructuredError(ErrorCode.UNAUTHORIZED, "Invalid or missing API authentication token")
             self._enter_admitted_preferences()
             return api_key
@@ -6812,7 +6892,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
         raise StructuredError(ErrorCode.UNAUTHORIZED, "Invalid or missing API authentication token")
 
-    def _authenticate_token(self, body_data=None, *, require_configured: bool = False, capture_preferences: bool = True):
+    def _authenticate_token(self, body_data=None, *, require_configured: bool = True, capture_preferences: bool = True):
         api_key = str(getattr(self.server, 'api_key', '') or '').strip()
         if not api_key:
             if require_configured:
@@ -6823,8 +6903,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
         provided_token = self._extract_provided_token(body_data=body_data)
 
-        import hmac
-        if not provided_token or not hmac.compare_digest(str(provided_token).strip(), api_key):
+        if not provided_token or not _tokens_match(provided_token, api_key):
             raise StructuredError(ErrorCode.UNAUTHORIZED, "Invalid or missing API authentication token")
         if capture_preferences:
             self._enter_admitted_preferences()
@@ -7059,6 +7138,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             return http_mod.run_render_flow
         return render_flow_fn
 
+    def _reject_query_token_param(self, qs: Optional[Dict[str, Any]] = None) -> None:
+        if _has_query_token_param(getattr(self, 'path', ''), qs):
+            raise StructuredError(ErrorCode.UNAUTHORIZED, "Query-parameter authentication tokens are not accepted")
+
     def _dispatch_route(self, method: str):
         self._validate_request_origin()
         EventDispatcher.get_instance().controller_owned = True
@@ -7066,6 +7149,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         path = parsed_url.path
         self._parsed_path = path
         qs = urllib.parse.parse_qs(parsed_url.query)
+        self._reject_query_token_param(qs)
         allowed_methods = _allowed_methods_for_path(path)
         if allowed_methods is not None and method not in allowed_methods:
             raise StructuredError(
@@ -8096,24 +8180,13 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if project_id:
             pid_int = _parse_strict_int(project_id, 'project_id', min_value=1, allow_str=True)
             req_zid = f"project_{pid_int}"
-            try:
-                synthesized = synthesize_project_materials(
-                    project_id=pid_int,
-                    config=operation_configuration(self.server.config),
-                    resolved_paths=self.server.resolved_paths,
-                    language=language,
-                    zid=req_zid,
-                    read_only=True,
-                    enrich_headings=False,
-                )
-            except StructuredError as se:
-                if se.error_code == ErrorCode.CONFIGURATION_ERROR:
-                    raise
-                raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials preview failed: {se}")
-            except (sqlite3.Error, QueryExecutionError) as db_err:
-                raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
-            except Exception as e:
-                raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials preview failed: {e}")
+            synthesized = _synthesize_project_strict(
+                project_id=pid_int,
+                config=operation_configuration(self.server.config),
+                resolved_paths=self.server.resolved_paths,
+                language=language,
+                req_zid=req_zid,
+            )
 
             source_text = synthesized.get("source_text", "")
             sess_lang = synthesized.get("source_language") or language or "en"
@@ -8179,11 +8252,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
             if getattr(adapter, 'backend_name', '') == 'sqlite' and not adapter.db.db_path.exists():
                 raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage database is unavailable: {adapter.db.db_path}")
-            try:
-                restored = adapter.restore_session(session_zid)
-            except (sqlite3.Error, QueryExecutionError) as db_err:
-                raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
-            except Exception as e:
+            restored, not_found_err = _restore_session_strict(adapter, session_zid)
+            if restored is None:
                 aliased_zid = _lookup_session_alias(session_zid)
                 if aliased_zid and aliased_zid != session_zid:
                     split_url = urllib.parse.urlsplit(self.path)
@@ -8228,7 +8298,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     )
                     self._send_credential_html(html, frame_ancestors=frame_ancestors)
                     return
-                raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{session_zid}' not found: {e}")
+                raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{session_zid}' not found: {not_found_err}")
 
             source_text = restored.get("source_text", "")
             sess_lang = restored.get("source_language") or language or "en"
@@ -8382,24 +8452,13 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if project_id:
             pid_int = _parse_strict_int(project_id, 'project_id', min_value=1, allow_str=True)
             req_zid = f"project_{pid_int}"
-            try:
-                synthesized = synthesize_project_materials(
-                    project_id=pid_int,
-                    config=operation_configuration(self.server.config),
-                    resolved_paths=self.server.resolved_paths,
-                    language=language,
-                    zid=req_zid,
-                    read_only=True,
-                    enrich_headings=False,
-                )
-            except StructuredError as se:
-                if se.error_code == ErrorCode.CONFIGURATION_ERROR:
-                    raise
-                raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials synthesis failed: {se}")
-            except (sqlite3.Error, QueryExecutionError) as db_err:
-                raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
-            except Exception as e:
-                raise StructuredError(ErrorCode.NOT_FOUND, f"Project '{project_id}' materials synthesis failed: {e}")
+            synthesized = _synthesize_project_strict(
+                project_id=pid_int,
+                config=operation_configuration(self.server.config),
+                resolved_paths=self.server.resolved_paths,
+                language=language,
+                req_zid=req_zid,
+            )
 
             source_text = synthesized.get("source_text", "")
             sess_lang = synthesized.get("source_language") or language or "en"
@@ -8454,12 +8513,9 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
             if getattr(adapter, 'backend_name', '') == 'sqlite' and not adapter.db.db_path.exists():
                 raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage database is unavailable: {adapter.db.db_path}")
-            try:
-                restored = adapter.restore_session(session_zid)
-            except (sqlite3.Error, QueryExecutionError) as db_err:
-                raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
-            except Exception as e:
-                raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{session_zid}' not found: {e}")
+            restored, not_found_err = _restore_session_strict(adapter, session_zid)
+            if restored is None:
+                raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{session_zid}' not found: {not_found_err}")
 
             source_text = restored.get("source_text", "")
             sess_lang = restored.get("source_language") or language or "en"
@@ -9301,6 +9357,33 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"ok": True, "deleted_count": deleted_count})
         return
 
+    @staticmethod
+    def _first_nonempty_str(*values: Any) -> str:
+        for val in values:
+            if val:
+                return str(val)
+        return ""
+
+    @staticmethod
+    def _lookup_sqlite_session_row(adapter: Any, target_zid: str) -> Dict[str, Any]:
+        if getattr(adapter, 'backend_name', '') != 'sqlite' or not hasattr(adapter, 'db'):
+            return {}
+        return adapter.db.get_session(str(target_zid)) or {}
+
+    def _resolve_session_tsv_filename(self, adapter: Any, target_zid: str, restored: Dict[str, Any]) -> str:
+        sess = self._lookup_sqlite_session_row(adapter, target_zid)
+        nested = restored.get("session") if isinstance(restored.get("session"), dict) else {}
+        slug = self._first_nonempty_str(sess.get("slug"), restored.get("slug"), nested.get("slug"))
+        lang = self._first_nonempty_str(
+            sess.get("source_language"),
+            sess.get("source_lang"),
+            restored.get("source_language"),
+            restored.get("language"),
+        )
+        slug_part = f"-{slug}" if slug else ""
+        lang_part = f".{lang}" if lang else ""
+        return f"{target_zid}{slug_part}{lang_part}.tsv"
+
     def _route_session_tsv(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         session_tsv_match = match
         if method != 'GET':
@@ -9308,14 +9391,9 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         self._authenticate_token(require_configured=True)
         target_zid = session_tsv_match.group(1)
         adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
-        try:
-            restored = adapter.restore_session(target_zid)
-        except (sqlite3.Error, QueryExecutionError) as db_err:
-            raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
-        except StructuredError:
-            raise
-        except Exception as e:
-            raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{target_zid}' not found: {e}")
+        restored, not_found_err = _restore_session_strict(adapter, target_zid)
+        if restored is None:
+            raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{target_zid}' not found: {not_found_err}")
 
         import io
         import csv
@@ -9331,15 +9409,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             writer.writerow(sanitized_row)
 
         tsv_data = output.getvalue().encode('utf-8')
-        from kardenwort_db import KardenwortDB
-        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
-        sess = db.get_session(str(target_zid)) or {}
-        slug = sess.get("slug") or restored.get("slug") or restored.get("session", {}).get("slug", "") or ""
-        lang = sess.get("source_language") or sess.get("source_lang") or restored.get("language") or ""
-
-        slug_part = f"-{slug}" if slug else ""
-        lang_part = f".{lang}" if lang else ""
-        filename = f"{target_zid}{slug_part}{lang_part}.tsv"
+        filename = self._resolve_session_tsv_filename(adapter, target_zid, restored)
         self._send_bytes(
             200,
             tsv_data,
