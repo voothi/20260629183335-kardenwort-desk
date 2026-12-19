@@ -14,6 +14,7 @@ import kardenwort_enrichment as _enrichment_core
 import kardenwort_secrets as _secrets_store
 from kardenwort_db import QueryExecutionError, QuerySecurityError
 from kardenwort_admin_contracts import AdminContractError, BatchScope, decode_batch_scope
+import kardenwort_tsv_contracts as tsv_contracts
 import kardenwort_reword as reword
 from kardenwort_client_views import ClientViewConflict
 from kardenwort_state_http import STATE_ROUTES, dispatch_state, set_language
@@ -9406,20 +9407,12 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if restored is None:
             raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{target_zid}' not found: {not_found_err}")
 
-        import io
-        import csv
-        output = io.StringIO()
-        writer = csv.writer(output, delimiter='\t', lineterminator='\n')
-        for comment in restored.get("comments", []):
-            output.write(f"{comment}\n")
-        headers = restored.get("headers", [])
-        if headers:
-            writer.writerow(headers)
-        for row in restored.get("data_rows", []):
-            sanitized_row = [str(cell).replace('\r\n', ' ').replace('\n', ' ').replace('\r', ' ') for cell in row]
-            writer.writerow(sanitized_row)
-
-        tsv_data = output.getvalue().encode('utf-8')
+        tsv_text = tsv_contracts.serialize_logical_tsv(
+            restored.get("comments", []),
+            restored.get("headers", []),
+            restored.get("data_rows", []),
+        )
+        tsv_data = tsv_text.encode('utf-8')
         filename = self._resolve_session_tsv_filename(adapter, target_zid, restored)
         self._send_bytes(
             200,
@@ -9429,55 +9422,124 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         )
         return
 
-    def _route_import_tsv(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
-        if method != 'POST':
-            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+    @staticmethod
+    def _insert_imported_bundle(
+        db: Any,
+        bundle: Dict[str, Any],
+        *,
+        is_explicit_identity: bool,
+        req_zid: str,
+    ) -> str:
+        """Persist an imported TSV bundle strictly insert-only; retry fresh ID only when unnumbered."""
+        max_attempts = 1 if is_explicit_identity else 8
+        for attempt in range(max_attempts):
+            try:
+                return db.save_session_bundle(
+                    session=bundle["session"],
+                    sentences=bundle["sentences"],
+                    words=bundle["words"],
+                    zid=req_zid,
+                    insert_only=True,
+                )
+            except QuerySecurityError as err:
+                if err.error_code != "ROW_STALE":
+                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+                if is_explicit_identity or attempt + 1 >= max_attempts:
+                    raise StructuredError(ErrorCode.ROW_STALE, err.message) from err
+                fresh_zid = generate_unique_zid()
+                if fresh_zid == bundle["session"]["zid"]:
+                    fresh_zid = f"{fresh_zid}-{attempt + 1}"
+                bundle["session"]["zid"] = fresh_zid
+                for s in bundle["sentences"]:
+                    s["session_zid"] = fresh_zid
+                for w in bundle["words"]:
+                    w["session_zid"] = fresh_zid
+        raise StructuredError(ErrorCode.ROW_STALE, "Import conflict: unable to allocate a fresh session ZID.")
 
+    def _parse_import_tsv_request(
+        self,
+        qs: Dict[str, List[str]],
+    ) -> Tuple[str, Optional[str], Optional[str], bool, Optional[str], Optional[str]]:
         content_type = self.headers.get('Content-Type', '')
-        filename = qs.get('filename', [None])[0]
-        session_zid = qs.get('session_zid', [None])[0] or qs.get('zid', [None])[0]
+        q_filename = qs.get('filename', [None])[0]
+        q_session_zid = qs.get('session_zid', [None])[0]
+        q_zid = qs.get('zid', [None])[0]
         lang = qs.get('language', [None])[0]
         slug = qs.get('slug', [None])[0]
+
+        body_session_zid = None
+        body_zid = None
+        filename = q_filename
 
         if 'application/json' in content_type:
             body = self._read_json_body()
             self._authenticate_token(body, require_configured=True)
-            tsv_content = body.get('tsv_content') or body.get('content') or body.get('tsv')
-            filename = body.get('filename') or filename
-            session_zid = body.get('session_zid') or body.get('zid') or session_zid
+            tsv_content = body.get('tsv_content')
+            if tsv_content is None:
+                tsv_content = body.get('content')
+            if tsv_content is None:
+                tsv_content = body.get('tsv')
+            if 'filename' in body and body.get('filename') is not None:
+                filename = body.get('filename')
+            body_session_zid = body.get('session_zid')
+            body_zid = body.get('zid')
             lang = body.get('language') or lang
             slug = body.get('slug') or slug
         else:
             self._authenticate_token(require_configured=True)
             tsv_bytes = self._read_bounded_body(MAX_IMPORT_TSV_BYTES)
-            tsv_content = tsv_bytes.decode('utf-8', errors='replace')
+            if not tsv_bytes:
+                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'tsv_content' in payload")
+            try:
+                tsv_content = tsv_contracts.decode_strict_utf8(tsv_bytes, label="TSV upload body")
+            except tsv_contracts.TsvContractError as err:
+                raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
 
         if not tsv_content:
             raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'tsv_content' in payload")
         if not isinstance(tsv_content, str):
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, "'tsv_content' must be a string")
 
+        try:
+            resolved_zid, is_explicit_identity = tsv_contracts.resolve_import_identity(
+                query_session_zid=q_session_zid,
+                query_zid=q_zid,
+                body_session_zid=body_session_zid,
+                body_zid=body_zid,
+                filename=filename,
+            )
+        except tsv_contracts.TsvContractError as err:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+        return tsv_content, filename, resolved_zid, is_explicit_identity, lang, slug
+
+    def _route_import_tsv(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
+        if method != 'POST':
+            raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
+
+        tsv_content, filename, resolved_zid, is_explicit_identity, lang, slug = self._parse_import_tsv_request(qs)
+
         from kardenwort_db import KardenwortDB
         req_zid = generate_server_zid(self.server)
+        op_cfg = operation_configuration(self.server.config)
         bundle = parse_tsv_to_bundle(
             tsv_content_or_path=tsv_content,
             filename=filename,
-            session_zid=session_zid,
+            session_zid=resolved_zid,
             language=lang,
             slug=slug,
-            config=operation_configuration(self.server.config),
+            config=op_cfg,
             resolved_paths=self.server.resolved_paths,
             zid=req_zid,
             allow_path=False,
         )
 
-        db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
+        db = KardenwortDB(config=op_cfg, resolved_paths=self.server.resolved_paths)
         db.run_migrations(zid=req_zid)
-        created_zid = db.save_session_bundle(
-            session=bundle["session"],
-            sentences=bundle["sentences"],
-            words=bundle["words"],
-            zid=req_zid,
+        created_zid = self._insert_imported_bundle(
+            db,
+            bundle,
+            is_explicit_identity=is_explicit_identity,
+            req_zid=req_zid,
         )
 
         self._send_json(200, {

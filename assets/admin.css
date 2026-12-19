@@ -888,6 +888,25 @@ body {
     color: #f85149;
 }
 
+.drop-zone-result-list {
+    list-style: none;
+    margin: 6px 0 0;
+    padding: 0;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.drop-zone-result-item.is-imported {
+    color: var(--accent-green);
+}
+
+.drop-zone-result-item.is-conflict,
+.drop-zone-result-item.is-error {
+    color: #f85149;
+}
+
 /* --------------------------------------------------------------------------
    TSV Inspector Modal
    -------------------------------------------------------------------------- */

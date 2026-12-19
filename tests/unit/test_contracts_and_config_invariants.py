@@ -2285,3 +2285,122 @@ def test_bundle_contracts_pure_ownership_and_seeded_sentence_reducer_permutation
             existing_by_idx={},
             scrub_stored_failures=False,
         )
+
+
+def test_tsv_contracts_pure_identity_logical_stream_and_companion_matching():
+    """Step 7.14 Tasks 3.1-3.4: Pure unit invariants for kardenwort_tsv_contracts."""
+    import kardenwort_tsv_contracts as tc
+
+    # 1. Import identity resolution, sentinel rejection, and contradiction detection
+    assert tc.resolve_import_identity(filename="20261219220001-slug.de.tsv") == ("20261219220001", True)
+    assert tc.resolve_import_identity(
+        query_session_zid="20261219220001",
+        body_zid="20261219220001",
+        filename="20261219220001-slug.de.tsv",
+    ) == ("20261219220001", True)
+    assert tc.resolve_import_identity(filename="unnumbered.de.tsv") == (None, False)
+    for bad_kwargs in (
+        {"query_session_zid": "00000000000000"},
+        {"filename": "00000000000000-bad.de.tsv"},
+        {"body_session_zid": "20261219220001", "body_zid": "20261219220002"},
+        {"query_session_zid": "20261219220001", "filename": "20261219220002-x.de.tsv"},
+        {"body_session_zid": 12345},
+    ):
+        with pytest.raises(tc.TsvContractError) as exc:
+            tc.resolve_import_identity(**bad_kwargs)
+        assert exc.value.error_code == "INVALID_PAYLOAD"
+
+    # 2. Strict UTF-8 decode & logical quoted TSV stream round-trip
+    with pytest.raises(tc.TsvContractError):
+        tc.decode_strict_utf8(b"\xff\xfe\x80")
+
+    headers = ["TokenOrder", "SentenceSourceIndex", "SentenceSource", "WordSource"]
+    rows = [
+        ["0", "1", 'Line A\n# hash inside\n\nWith\ttab and "quote"', "Haus"],
+        ["1", "2", 'Line B\r\nSecond', "Baum"],
+    ]
+    serialized = "\ufeff# meta line\n" + tc.serialize_logical_tsv([], headers, rows)
+    comments, parsed_h, parsed_r = tc.parse_logical_tsv_stream(serialized)
+    assert comments == ["# meta line"]
+    assert parsed_h == headers
+    assert parsed_r == rows
+
+    # Malformed quoting, duplicate mapped headers, and bad coordinates fail with INVALID_PAYLOAD
+    for bad_tsv in (
+        'A\tB\n1\t"unterminated',
+        'A\tB\n1\t"closed"garbage\n',
+    ):
+        with pytest.raises(tc.TsvContractError):
+            tc.parse_logical_tsv_stream(bad_tsv)
+
+    with pytest.raises(tc.TsvContractError):
+        tc.validate_tsv_headers_and_rows(["WordSource", "wordsource"], [["a", "b"]], role_fields={})
+    with pytest.raises(tc.TsvContractError):
+        tc.validate_tsv_headers_and_rows(["TokenOrder", "token_order"], [["0", "0"]], role_fields={})
+    with pytest.raises(tc.TsvContractError):
+        tc.validate_tsv_headers_and_rows(["WordSource"], [["a", "extra"]], role_fields={})
+
+    assert tc.resolve_tsv_sentence_indices(
+        ["0", "0", "1"], ["A", "A", "B"], session_zid="X", has_sent_idx_col=True
+    ) == [1, 1, 2]
+    assert tc.resolve_tsv_sentence_indices(
+        ["1", "2"], ["Same", "Same"], session_zid="X", has_sent_idx_col=True
+    ) == [1, 2]
+    with pytest.raises(tc.TsvContractError):
+        tc.resolve_tsv_sentence_indices(["abc"], ["A"], session_zid="X", has_sent_idx_col=True)
+    with pytest.raises(tc.TsvContractError):
+        tc.resolve_tsv_sentence_indices(["1", ""], ["A", "B"], session_zid="X", has_sent_idx_col=True)
+
+    # 3. Companion source ranking, prefix non-fallback, ambiguity, and strict text validation
+    files = [
+        "20261219220001-dr.smith.ru.txt",
+        "20261219220001-other.fr.txt",
+        "20261219220001-dr.smith.txt",
+        "20261219220001-dr.smith.de.txt",
+    ]
+    assert tc.select_companion_source_txt(
+        "20261219220001-dr.smith.de.tsv",
+        zid="20261219220001",
+        slug="dr.smith",
+        source_lang="de",
+        target_lang="ru",
+        dir_txt_names=files,
+    ) == ("20261219220001-dr.smith.de.txt", "companion_exact")
+
+    assert tc.select_companion_source_txt(
+        "20261219220001-dr.smith.de.tsv",
+        zid="20261219220001",
+        slug="dr.smith",
+        source_lang="de",
+        target_lang="ru",
+        dir_txt_names=files[:-1],
+    ) == ("20261219220001-dr.smith.txt", "companion_unsuffixed")
+
+    assert tc.select_companion_source_txt(
+        "20261219220001-dr.smith.de.tsv",
+        zid="20261219220001",
+        slug="dr.smith",
+        source_lang="de",
+        target_lang="ru",
+        dir_txt_names=files[:-2],
+    ) == (None, None)
+
+    with pytest.raises(tc.TsvContractError):
+        tc.select_companion_source_txt(
+            "20261219220001-dr.smith.de.tsv",
+            zid="20261219220001",
+            slug="dr.smith",
+            source_lang="de",
+            target_lang="ru",
+            dir_txt_names=["20261219220001-dr.smith.de.txt", "20261219220001-dr.smith.DE.txt"],
+        )
+
+    assert tc.validate_companion_source_text(
+        "\ufeffGuten Tag.".encode("utf-8"), filename="a.txt", has_nonempty_sentences=True
+    ) == "Guten Tag."
+    with pytest.raises(tc.TsvContractError):
+        tc.validate_companion_source_text(b"   ", filename="a.txt", has_nonempty_sentences=True)
+    with pytest.raises(tc.TsvContractError):
+        tc.reconstruct_migration_source_text(
+            [{"sentence_index": 1, "sentence_source": ""}], filename="a.tsv"
+        )

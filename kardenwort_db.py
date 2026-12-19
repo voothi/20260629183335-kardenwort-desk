@@ -40,6 +40,7 @@ from kardenwort_bundle_contracts import (
     validate_unique_occurrence_coords,
     validate_word_sentence_references,
 )
+from kardenwort_tsv_contracts import format_import_conflict_message
 from kardenwort_translation_validation import is_stored_translation_failure
 from kardenwort_grammar import normalize_gender_code
 
@@ -3356,10 +3357,13 @@ class KardenwortDB:
         words: List[Dict[str, Any]],
         zid: Optional[str] = None,
         connection=None,
+        insert_only: bool = False,
     ) -> str:
         """
         Saves a session, its reconciled sentences, and words inside a single atomic transaction
         with strict parent-ownership and coordinate validation before any write or deletion.
+        When insert_only=True, rejects any existing active, trashed, or synthesized session
+        atomically with QuerySecurityError('ROW_STALE', ...).
         """
         try:
             if not isinstance(session, dict):
@@ -3385,13 +3389,29 @@ class KardenwortDB:
         updated_at = session.get("updated_at") or datetime.now(timezone.utc).isoformat()
 
         with (nullcontext(connection) if connection is not None else self.get_connection(zid=zid)) as conn:
-            existing_rows = conn.execute(
-                "SELECT sentence_index, sentence_source, sentence_destination, sentence_destination2, "
-                "sentence_source_ipa, sentence_source_audio, text_provenance "
-                "FROM sentences WHERE session_zid = ?;",
-                (session_zid,),
-            ).fetchall()
-            existing_by_idx = {int(row["sentence_index"]): dict(row) for row in existing_rows}
+            if insert_only:
+                existing_sess = conn.execute(
+                    "SELECT deleted_at, synthesized_project_id FROM sessions WHERE zid = ?;",
+                    (session_zid,),
+                ).fetchone()
+                if existing_sess is not None:
+                    raise QuerySecurityError(
+                        "ROW_STALE",
+                        format_import_conflict_message(
+                            session_zid,
+                            deleted_at=existing_sess["deleted_at"],
+                            synthesized_project_id=existing_sess["synthesized_project_id"],
+                        ),
+                    )
+                existing_by_idx = {}
+            else:
+                existing_rows = conn.execute(
+                    "SELECT sentence_index, sentence_source, sentence_destination, sentence_destination2, "
+                    "sentence_source_ipa, sentence_source_audio, text_provenance "
+                    "FROM sentences WHERE session_zid = ?;",
+                    (session_zid,),
+                ).fetchall()
+                existing_by_idx = {int(row["sentence_index"]): dict(row) for row in existing_rows}
 
             try:
                 reconciled_sentences = (
@@ -3417,31 +3437,51 @@ class KardenwortDB:
             except BundleContractError as err:
                 raise QuerySecurityError(err.error_code, err.message) from err
 
-            # 1. Insert/update session
-            conn.execute(
-                """
-                INSERT INTO sessions (
-                    zid, slug, source_language, target_language, text_mode,
-                    source_raw_text, synthesized_project_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(zid) DO UPDATE SET
-                    slug = excluded.slug,
-                    source_language = excluded.source_language,
-                    target_language = excluded.target_language,
-                    text_mode = excluded.text_mode,
-                    source_raw_text = excluded.source_raw_text,
-                    synthesized_project_id = COALESCE(excluded.synthesized_project_id, sessions.synthesized_project_id),
-                    updated_at = excluded.updated_at,
-                    deleted_at = NULL;
-                """,
-                (session_zid, slug, source_lang, target_lang, text_mode, source_raw_text, synthesized_project_id, created_at, updated_at),
-            )
+            # 1. Insert (strictly create-only for imports) or upsert session
+            if insert_only:
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO sessions (
+                            zid, slug, source_language, target_language, text_mode,
+                            source_raw_text, synthesized_project_id, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (session_zid, slug, source_lang, target_lang, text_mode, source_raw_text, synthesized_project_id, created_at, updated_at),
+                    )
+                except sqlite3.IntegrityError as err:
+                    if "sessions.zid" in str(err):
+                        raise QuerySecurityError(
+                            "ROW_STALE",
+                            format_import_conflict_message(session_zid),
+                        ) from err
+                    raise
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO sessions (
+                        zid, slug, source_language, target_language, text_mode,
+                        source_raw_text, synthesized_project_id, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(zid) DO UPDATE SET
+                        slug = excluded.slug,
+                        source_language = excluded.source_language,
+                        target_language = excluded.target_language,
+                        text_mode = excluded.text_mode,
+                        source_raw_text = excluded.source_raw_text,
+                        synthesized_project_id = COALESCE(excluded.synthesized_project_id, sessions.synthesized_project_id),
+                        updated_at = excluded.updated_at,
+                        deleted_at = NULL;
+                    """,
+                    (session_zid, slug, source_lang, target_lang, text_mode, source_raw_text, synthesized_project_id, created_at, updated_at),
+                )
 
-            # 2. Clear previous session words and sentences first in correct FK order
-            if validated_words or reconciled_sentences:
-                conn.execute("DELETE FROM words WHERE session_zid = ?;", (session_zid,))
-            if reconciled_sentences:
-                conn.execute("DELETE FROM sentences WHERE session_zid = ?;", (session_zid,))
+            # 2. Clear previous session words and sentences first in correct FK order (update mode only)
+            if not insert_only:
+                if validated_words or reconciled_sentences:
+                    conn.execute("DELETE FROM words WHERE session_zid = ?;", (session_zid,))
+                if reconciled_sentences:
+                    conn.execute("DELETE FROM sentences WHERE session_zid = ?;", (session_zid,))
 
             # 3. Insert validated sentences strictly bound to parent session_zid
             if reconciled_sentences:

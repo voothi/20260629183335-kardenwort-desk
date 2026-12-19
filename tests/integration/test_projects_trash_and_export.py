@@ -1835,3 +1835,356 @@ def test_f1_f6_direct_storage_filter_rejection_atomic_target_validation_and_expo
         project_id=p_valid, config=env["config"], resolved_paths=env["resolved_paths"], language="German"
     )
     assert agg["ok"] is True and agg["total_sessions"] == 1 and agg["total_words"] == 1
+
+
+# =============================================================================
+# 7. Step 7.14 Phase 3: Insert-Only Imports (F3) & Logical TSV Round-Trip (F8)
+# =============================================================================
+
+
+def _admin_raw_request(
+    base_url: str,
+    token: str,
+    method: str,
+    path: str,
+    raw_bytes: bytes | None = None,
+    *,
+    content_type: str = "text/tab-separated-values; charset=utf-8",
+) -> tuple[int, bytes]:
+    import urllib.error
+    import urllib.request
+
+    headers: dict[str, str] = {}
+    if token:
+        headers["X-API-Token"] = token
+    if raw_bytes is not None:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(f"{base_url}{path}", data=raw_bytes, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as err:
+        return err.code, err.read()
+
+
+def _snapshot_session_tables(db_path: Path, session_zid: str) -> dict[str, Any]:
+    ro = KardenwortDB(db_path=db_path, read_only=True)
+    with ro.get_connection(read_only=True) as conn:
+        sess = conn.execute("SELECT * FROM sessions WHERE zid = ?;", (session_zid,)).fetchone()
+        sents = conn.execute(
+            "SELECT * FROM sentences WHERE session_zid = ? ORDER BY sentence_index ASC;", (session_zid,)
+        ).fetchall()
+        words = conn.execute(
+            "SELECT * FROM words WHERE session_zid = ? ORDER BY id ASC;", (session_zid,)
+        ).fetchall()
+        links = conn.execute(
+            "SELECT * FROM project_sessions WHERE session_zid = ? ORDER BY project_id ASC, order_index ASC;",
+            (session_zid,),
+        ).fetchall()
+        receipts = conn.execute(
+            "SELECT * FROM save_receipts WHERE session_zid = ? ORDER BY request_id ASC;", (session_zid,)
+        ).fetchall()
+        views = conn.execute(
+            "SELECT * FROM client_view_state WHERE session_zid = ? ORDER BY client_id ASC;", (session_zid,)
+        ).fetchall()
+        prov = conn.execute(
+            "SELECT * FROM session_provider_state WHERE session_zid = ? ORDER BY field ASC;", (session_zid,)
+        ).fetchall()
+    return {
+        "session": dict(sess) if sess else None,
+        "sentences": [dict(r) for r in sents],
+        "words": [dict(r) for r in words],
+        "project_sessions": [dict(r) for r in links],
+        "save_receipts": [dict(r) for r in receipts],
+        "client_view_state": [dict(r) for r in views],
+        "session_provider_state": [dict(r) for r in prov],
+    }
+
+
+def test_f3_import_tsv_collision_protection_concurrency_aliases_and_fresh_ids(tmp_path: Path):
+    """Step 7.14 Task 3.1: Both import aliases are insert-only (409 ROW_STALE), reject alias conflicts, race-safe."""
+    import threading
+
+    with _AdminControllerFixture(tmp_path, token="phase3-f3-token") as fx:
+        db: KardenwortDB = fx.env["db"]
+        db_file: Path = fx.env["resolved_paths"]["sqlite_db_path"]
+
+        proj_id = db.create_project(title="Protected Project", slug="protected-proj")
+        s_active = "20261219220101"
+        s_trashed = "20261219220102"
+        s_synth = "20261219220103"
+
+        _seed_admin_session(db, s_active, slug="orig-active", language="de", raw_text="Original active.")
+        _seed_admin_session(db, s_trashed, slug="orig-trashed", language="de", raw_text="Original trashed.")
+        _seed_admin_session(
+            db,
+            s_synth,
+            slug="orig-synth",
+            language="de",
+            raw_text="Original synth.",
+            synthesized_project_id=proj_id,
+        )
+        assert db.link_session_to_project(proj_id, s_active) is True
+        assert db.link_session_to_project(proj_id, s_trashed) is True
+        _seed_runtime_state(db, s_active)
+        _seed_runtime_state(db, s_trashed)
+        assert db.soft_delete_session(s_trashed) is True
+
+        # Warm arbiter cache for active session to confirm collision does not evict/mutate cache
+        warm_marker = {"zid": s_active, "sentinel": "keep-warm"}
+        fx.server.arbiter.sessions[s_active] = warm_marker
+
+        snap_active = _snapshot_session_tables(db_file, s_active)
+        snap_trashed = _snapshot_session_tables(db_file, s_trashed)
+        snap_synth = _snapshot_session_tables(db_file, s_synth)
+
+        replacement_tsv = (
+            "TokenOrder\tSentenceSourceIndex\tSentenceSource\tSentenceDestination\t"
+            "Quotation\tWordSource\tWordDestination\tDeskSelected\n"
+            "0\t1\tOverwrite attempt.\tPopytka.\tHaus\tHaus\tdom\t1\n"
+        )
+
+        # 1. Active, trashed, and synthesized IDs collide with HTTP 409 ROW_STALE across BOTH aliases & modes
+        for route in ("/api/v1/sessions/import-tsv", "/api/v1/admin/sessions/import-tsv"):
+            for target_zid in (s_active, s_trashed, s_synth):
+                st_json, pay_json = _admin_json_request(
+                    fx.base_url,
+                    fx.token,
+                    "POST",
+                    route,
+                    {"tsv_content": replacement_tsv, "filename": f"{target_zid}-new.de.tsv"},
+                )
+                assert st_json == 409, (route, target_zid, st_json, pay_json)
+                assert pay_json.get("error_code") == "ROW_STALE"
+
+                st_raw, raw_body = _admin_raw_request(
+                    fx.base_url,
+                    fx.token,
+                    "POST",
+                    f"{route}?session_zid={target_zid}&language=de",
+                    replacement_tsv.encode("utf-8"),
+                )
+                pay_raw = json.loads(raw_body.decode("utf-8"))
+                assert st_raw == 409, (route, target_zid, st_raw, pay_raw)
+                assert pay_raw.get("error_code") == "ROW_STALE"
+
+        assert _snapshot_session_tables(db_file, s_active) == snap_active
+        assert _snapshot_session_tables(db_file, s_trashed) == snap_trashed
+        assert _snapshot_session_tables(db_file, s_synth) == snap_synth
+        assert fx.server.arbiter.sessions[s_active] is warm_marker
+
+        # 2. Contradictory aliases, filename mismatch, and all-zero sentinel reject with 400 INVALID_PAYLOAD
+        bad_alias_cases = [
+            (
+                "/api/v1/sessions/import-tsv",
+                {"tsv_content": replacement_tsv, "session_zid": "20261219220201", "zid": "20261219220202"},
+            ),
+            (
+                "/api/v1/sessions/import-tsv?session_zid=20261219220201",
+                {"tsv_content": replacement_tsv, "session_zid": "20261219220202"},
+            ),
+            (
+                "/api/v1/admin/sessions/import-tsv",
+                {
+                    "tsv_content": replacement_tsv,
+                    "session_zid": "20261219220201",
+                    "filename": "20261219220202-mismatch.de.tsv",
+                },
+            ),
+            (
+                "/api/v1/sessions/import-tsv",
+                {"tsv_content": replacement_tsv, "session_zid": "00000000000000"},
+            ),
+            (
+                "/api/v1/admin/sessions/import-tsv",
+                {"tsv_content": replacement_tsv, "filename": "00000000000000-sentinel.de.tsv"},
+            ),
+        ]
+        for bad_route, bad_body in bad_alias_cases:
+            st_bad, pay_bad = _admin_json_request(fx.base_url, fx.token, "POST", bad_route, bad_body)
+            assert st_bad == 400, (bad_route, bad_body, st_bad, pay_bad)
+            assert pay_bad.get("error_code") == "INVALID_PAYLOAD"
+
+        # 3. Unnumbered uploads allocate distinct fresh non-sentinel IDs
+        fresh_zids: list[str] = []
+        for idx, route in enumerate(("/api/v1/sessions/import-tsv", "/api/v1/admin/sessions/import-tsv")):
+            st_ok, pay_ok = _admin_json_request(
+                fx.base_url,
+                fx.token,
+                "POST",
+                route,
+                {"tsv_content": replacement_tsv, "filename": f"unnumbered-{idx}.de.tsv"},
+            )
+            assert st_ok == 200, (route, st_ok, pay_ok)
+            got_zid = pay_ok["data"]["session_zid"]
+            assert got_zid and got_zid != "00000000000000"
+            fresh_zids.append(got_zid)
+        assert len(set(fresh_zids)) == 2
+
+        # 4. Concurrent race claiming one unused explicit ID: exactly one 200 and one 409 ROW_STALE
+        race_zid = "20261219220300"
+        barrier = threading.Barrier(2)
+        outcomes: list[tuple[int, dict[str, Any], str]] = []
+        lock = threading.Lock()
+
+        def _claim(tag: str, word: str, route: str) -> None:
+            tsv_payload = (
+                "TokenOrder\tSentenceSourceIndex\tSentenceSource\tSentenceDestination\t"
+                "Quotation\tWordSource\tWordDestination\tDeskSelected\n"
+                f"0\t1\tRace {tag}.\tGonka {tag}.\t{word}\t{word}\t{tag}\t1\n"
+            )
+            barrier.wait(timeout=5.0)
+            st, pay = _admin_json_request(
+                fx.base_url,
+                fx.token,
+                "POST",
+                route,
+                {"tsv_content": tsv_payload, "session_zid": race_zid, "language": "de"},
+            )
+            with lock:
+                outcomes.append((st, pay, tag))
+
+        t1 = threading.Thread(target=_claim, args=("alpha", "Alpha", "/api/v1/sessions/import-tsv"))
+        t2 = threading.Thread(target=_claim, args=("beta", "Beta", "/api/v1/admin/sessions/import-tsv"))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        assert sorted(st for st, _, _ in outcomes) == [200, 409], outcomes
+        loser = next(pay for st, pay, _ in outcomes if st == 409)
+        assert loser.get("error_code") == "ROW_STALE"
+        winner_tag = next(tag for st, _, tag in outcomes if st == 200)
+
+        ro = KardenwortDB(db_path=db_file, read_only=True)
+        race_bundle = ro.get_session_bundle(race_zid)
+        assert race_bundle is not None
+        assert race_bundle["sentences"][0]["sentence_source"] == f"Race {winner_tag}."
+        assert len(race_bundle["words"]) == 1
+        assert race_bundle["words"][0]["word_destination"] == winner_tag
+
+
+def test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_rejections(tmp_path: Path):
+    """Step 7.14 Task 3.2: Quoted multiline/BOM/hash/tab/unicode TSV round-trips cleanly; malformed fails 400."""
+    with _AdminControllerFixture(tmp_path, token="phase3-f8-token") as fx:
+        db_file: Path = fx.env["resolved_paths"]["sqlite_db_path"]
+
+        src_1 = 'Line one\n# literal hash line\n\nWith\ttab and "quoted" word — Ümlaut.'
+        dst_1 = 'Строка 1\n# комментарий\n\nС\tтабом и "кавычками".'
+        src_2 = src_1  # Repeated identical sentence text at distinct explicit sentence_index 2
+        dst_2 = "Второе предложение."
+        w_dest_in = 'в\n"внутри"\t[tab]'
+
+        def _csv_q(val: str) -> str:
+            return '"' + val.replace('"', '""') + '"'
+
+        rich_tsv = (
+            "\ufeff"
+            "# metadata: kardenwort-roundtrip\n"
+            "# language=de\n"
+            "TokenOrder\tSentenceSourceIndex\tSentenceSource\tSentenceDestination\t"
+            "Quotation\tWordSource\tWordDestination\tDeskSelected\n"
+            f"0\t1\t{_csv_q(src_1)}\t{_csv_q(dst_1)}\tIm\tin\t{_csv_q(w_dest_in)}\t1\n"
+            f"0\t1\t{_csv_q(src_1)}\t{_csv_q(dst_1)}\tIm\tder\tартикль\t0\n"
+            f"0\t2\t{_csv_q(src_2)}\t{_csv_q(dst_2)}\tHaus\tHaus\tдом\t1\n"
+        )
+
+        orig_zid = "20261219220401"
+        st_imp, pay_imp = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/sessions/import-tsv",
+            {"tsv_content": rich_tsv, "filename": f"{orig_zid}-quoted-test.de.tsv"},
+        )
+        assert st_imp == 200, (st_imp, pay_imp)
+        assert pay_imp["data"]["sentences_count"] == 2
+        assert pay_imp["data"]["words_count"] == 3
+
+        # Download via GET /api/v1/sessions/{zid}/tsv and re-import raw bytes under a fresh ZID
+        st_dl, dl_bytes = _admin_raw_request(
+            fx.base_url, fx.token, "GET", f"/api/v1/sessions/{orig_zid}/tsv"
+        )
+        assert st_dl == 200
+        dl_text = dl_bytes.decode("utf-8")
+        assert "# literal hash line" in dl_text
+
+        reimp_zid = "20261219220402"
+        st_reimp, reimp_raw = _admin_raw_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            f"/api/v1/admin/sessions/import-tsv?session_zid={reimp_zid}&language=de",
+            dl_bytes,
+        )
+        assert st_reimp == 200, (st_reimp, reimp_raw)
+
+        ro = KardenwortDB(db_path=db_file, read_only=True)
+        for check_zid in (orig_zid, reimp_zid):
+            bundle = ro.get_session_bundle(check_zid)
+            assert bundle is not None
+            sents = {s["sentence_index"]: s for s in bundle["sentences"]}
+            assert sents[1]["sentence_source"] == src_1
+            assert sents[1]["sentence_destination"] == dst_1
+            assert sents[2]["sentence_source"] == src_2
+            assert sents[2]["sentence_destination"] == dst_2
+            words = {(w["sentence_index"], w["token_order"], w["lemma"]): w for w in bundle["words"]}
+            assert words[(1, 0, "in")]["word_destination"] == w_dest_in
+            assert words[(1, 0, "in")]["selected"] == 1
+            assert words[(1, 0, "der")]["word_destination"] == "артикль"
+            assert words[(1, 0, "der")]["selected"] == 0
+            assert words[(2, 0, "Haus")]["word_destination"] == "дом"
+
+        # Malformed quoting, duplicate headers, bad coordinates, conflicting sentence source, bad UTF-8 -> 400
+        bad_payloads: list[tuple[str, bytes, str]] = [
+            (
+                "20261219220410",
+                b'TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n0\t1\t"unterminated\tHaus\n',
+                "unterminated quote",
+            ),
+            (
+                "20261219220411",
+                b'TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n0\t1\t"bad"tail\tHaus\n',
+                "trailing after quote",
+            ),
+            (
+                "20261219220412",
+                b"TokenOrder\tWordSource\twordsource\tSentenceSource\n0\tHaus\tBaum\tSatz.\n",
+                "duplicate headers",
+            ),
+            (
+                "20261219220413",
+                b"TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n0\tabc\tSatz.\tHaus\n",
+                "invalid sentence index",
+            ),
+            (
+                "20261219220414",
+                b"TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n-1\t1\tSatz.\tHaus\n",
+                "negative token order",
+            ),
+            (
+                "20261219220415",
+                (
+                    b"TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n"
+                    b"0\t1\tSatz A.\tHaus\n"
+                    b"1\t1\tSatz B.\tBaum\n"
+                ),
+                "conflicting sources at same index",
+            ),
+            (
+                "20261219220416",
+                b"TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n0\t1\t\xff\xfeBad\tHaus\n",
+                "invalid UTF-8 bytes",
+            ),
+        ]
+        for bad_zid, raw_bytes, label in bad_payloads:
+            st_err, err_bytes = _admin_raw_request(
+                fx.base_url,
+                fx.token,
+                "POST",
+                f"/api/v1/sessions/import-tsv?session_zid={bad_zid}&language=de",
+                raw_bytes,
+            )
+            err_json = json.loads(err_bytes.decode("utf-8"))
+            assert st_err == 400, (label, st_err, err_json)
+            assert err_json.get("error_code") == "INVALID_PAYLOAD", (label, err_json)
+            assert ro.get_session_bundle(bad_zid) is None, (label, bad_zid)

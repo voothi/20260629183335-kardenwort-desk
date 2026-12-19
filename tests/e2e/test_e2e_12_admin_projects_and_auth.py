@@ -482,3 +482,117 @@ def test_e2e_12_f7_active_assignment_badges_dropdown_filters_and_trash_restore_p
     ro_db = KardenwortDB(db_path=e2e_world.db_path, read_only=True)
     asgn_rows, asgn_total = ro_db.search_sessions(assigned="assigned")
     assert asgn_total == 3 and {r["zid"] for r in asgn_rows} == {s_trashed_only, s_mixed, s_live_only}
+
+
+def test_e2e_12_f3_f8_mixed_browser_drop_strict_utf8_and_collision_protection(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.14 Task 3.3: Mixed browser drop distinguishes valid, 409 active/trashed collisions, and bad UTF-8."""
+    import json
+    from kardenwort_db import KardenwortDB
+
+    db = e2e_world.adapter.db
+    proj_id = db.create_project(title="Keep Linked", slug="keep-linked")
+    z_active = e2e_world.seed_two_sentence_session("20261219221201", language="de")
+    z_trashed = e2e_world.seed_two_sentence_session("20261219221202", language="de")
+    assert db.link_session_to_project(proj_id, z_active) is True
+    assert db.soft_delete_session(z_trashed) is True
+
+    ro_db = KardenwortDB(db_path=e2e_world.db_path, read_only=True)
+    active_before = ro_db.get_session_bundle(z_active)
+    with ro_db.get_connection(read_only=True) as conn:
+        trashed_before = dict(conn.execute("SELECT * FROM sessions WHERE zid = ?;", (z_trashed,)).fetchone())
+
+    e2e_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+    e2e_page.get_by_test_id("admin-tab-sessions").click()
+    expect(e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{z_active}"]')).to_be_visible()
+
+    z_new = "20261219221203"
+    valid_multiline_tsv = (
+        "\ufeff# drop-metadata\n"
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tSentenceDestination\t"
+        "Quotation\tWordSource\tWordDestination\tDeskSelected\n"
+        '0\t1\t"Zeile 1\n# literal\nZeile 2"\t"Строка 1\nСтрока 2"\tZeile\tZeile\tстрока\t1\n'
+    )
+    collision_tsv = (
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tQuotation\tWordSource\tWordDestination\n"
+        "0\t1\tAttempted overwrite.\tHaus\tHaus\tdom\n"
+    )
+
+    observed_uploads: list[tuple[str, int]] = []
+
+    def _on_response(resp) -> None:
+        if "/api/v1/sessions/import-tsv" in resp.url and resp.request.method == "POST":
+            payload = json.loads(resp.request.post_data or "{}")
+            observed_uploads.append((str(payload.get("filename") or ""), resp.status))
+
+    e2e_page.on("response", _on_response)
+    try:
+        # Dispatch real browser drop event with 4 mixed files:
+        # 1) valid multiline new TSV, 2) active collision, 3) trashed collision, 4) malformed UTF-8 bytes
+        e2e_page.evaluate(
+            """(spec) => {
+                const dt = new DataTransfer();
+                for (const item of spec) {
+                    const bytes = new Uint8Array(item.bytes);
+                    const file = new File([bytes], item.name, { type: 'text/tab-separated-values' });
+                    dt.items.add(file);
+                }
+                const zone = document.getElementById('sessions-drop-zone');
+                const evt = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt });
+                zone.dispatchEvent(evt);
+            }""",
+            [
+                {"name": f"{z_new}-fresh.de.tsv", "bytes": list(valid_multiline_tsv.encode("utf-8"))},
+                {"name": f"{z_active}-active-collision.de.tsv", "bytes": list(collision_tsv.encode("utf-8"))},
+                {"name": f"{z_trashed}-trashed-collision.de.tsv", "bytes": list(collision_tsv.encode("utf-8"))},
+                {"name": "20261219221204-bad-utf8.de.tsv", "bytes": [0x57, 0x6F, 0x72, 0x64, 0xFF, 0xFE, 0x80]},
+            ],
+        )
+
+        # Wait for all 4 per-file results AND the newly imported session row without page reload
+        results_loc = e2e_page.get_by_test_id("admin-import-result")
+        expect(results_loc).to_have_count(4)
+        expect(e2e_page.get_by_test_id("admin-import-summary")).to_contain_text(
+            "1 succeeded, 3 failed (2 conflict(s), 1 error(s))"
+        )
+        expect(
+            e2e_page.locator(f'[data-testid="admin-import-result"][data-filename="{z_new}-fresh.de.tsv"]')
+        ).to_have_attribute("data-outcome", "imported")
+        expect(
+            e2e_page.locator(f'[data-testid="admin-import-result"][data-filename="{z_active}-active-collision.de.tsv"]')
+        ).to_have_attribute("data-outcome", "conflict")
+        expect(
+            e2e_page.locator(
+                f'[data-testid="admin-import-result"][data-filename="{z_trashed}-trashed-collision.de.tsv"]'
+            )
+        ).to_have_attribute("data-outcome", "conflict")
+        expect(
+            e2e_page.locator('[data-testid="admin-import-result"][data-filename="20261219221204-bad-utf8.de.tsv"]')
+        ).to_have_attribute("data-outcome", "error")
+
+        # Newly imported session appears live in Sessions Library without reload
+        expect(e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{z_new}"]')).to_be_visible()
+        expect(e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{z_trashed}"]')).to_have_count(0)
+    finally:
+        e2e_page.remove_listener("response", _on_response)
+
+    # Exactly 3 HTTP POSTs (bad UTF-8 rejected in browser before network; zero implicit retries)
+    assert observed_uploads == [
+        (f"{z_new}-fresh.de.tsv", 200),
+        (f"{z_active}-active-collision.de.tsv", 409),
+        (f"{z_trashed}-trashed-collision.de.tsv", 409),
+    ]
+
+    # Independent SQLite verification: new session preserved multiline text; active & trashed untouched
+    new_bundle = ro_db.get_session_bundle(z_new)
+    assert new_bundle is not None
+    assert new_bundle["sentences"][0]["sentence_source"] == "Zeile 1\n# literal\nZeile 2"
+    assert new_bundle["sentences"][0]["sentence_destination"] == "Строка 1\nСтрока 2"
+    assert ro_db.get_session_bundle(z_active) == active_before
+    assert [r["session_zid"] for r in ro_db.get_project_sessions(proj_id)] == [z_active]
+    with ro_db.get_connection(read_only=True) as conn:
+        trashed_after = dict(conn.execute("SELECT * FROM sessions WHERE zid = ?;", (z_trashed,)).fetchone())
+    assert trashed_after == trashed_before
+    assert ro_db.get_session_bundle("20261219221204") is None

@@ -2704,3 +2704,330 @@ def test_f5_seeded_permutations_contractions_repeated_text_clears_hybrid_and_con
     conc_words = {(w["sentence_index"], w["token_order"]): w for w in ro_conc.get_words_by_session(conc_zid)}
     assert conc_words[(1, 0)]["word_destination"] == "w1-updated"
     assert conc_words[(2, 0)]["word_destination"] == "w2-updated"
+
+
+# =============================================================================
+# 9. Step 7.14 Phase 3: Logical TSV Stream (F8) & Companion Source Matching (F4)
+# =============================================================================
+
+
+def test_f8_logical_tsv_stream_across_parse_restore_and_migration(tmp_path: Path):
+    """Step 7.14 Task 3.2: Logical TSV reader handles multiline/CRLF/BOM/hash/tabs across all input forms."""
+    cfg, resolved_paths, adapter = _make_sqlite_env(tmp_path)
+    results_dir = Path(resolved_paths["results_dir"])
+
+    src_crlf = 'First\r\n# hash inside\r\n\r\nThird\t"quoted"'
+    dst_lf = 'Перевод 1\n# хэш\nСтрока 2'
+
+    def _q(val: str) -> str:
+        return '"' + val.replace('"', '""') + '"'
+
+    tsv_str = (
+        "\ufeff"
+        "# leading metadata comment\n"
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tSentenceDestination\t"
+        "Quotation\tWordSource\tWordDestination\tDeskSelected\n"
+        f"0\t1\t{_q(src_crlf)}\t{_q(dst_lf)}\tIm\tin\tв\t1\n"
+        f"0\t1\t{_q(src_crlf)}\t\tIm\tder\tартикль\t0\n"
+    )
+    tsv_lines = tsv_str.splitlines(keepends=True)
+    tsv_file = results_dir / "20261219220501-logical.de.tsv"
+    tsv_file.write_bytes(tsv_str.encode("utf-8"))
+
+    # 1. parse_tsv_to_bundle across raw string, line-list, and explicit CLI Path
+    b_raw = desk.parse_tsv_to_bundle(tsv_str, session_zid="20261219220501", language="de", allow_path=False)
+    b_lines = desk.parse_tsv_to_bundle(tsv_lines, session_zid="20261219220501", language="de", allow_path=False)
+    b_path = desk.parse_tsv_to_bundle(tsv_file, allow_path=True)
+    for bundle in (b_raw, b_lines, b_path):
+        assert bundle["comments"] == ["# leading metadata comment"]
+        assert len(bundle["sentences"]) == 1
+        assert bundle["sentences"][0]["sentence_source"] == src_crlf
+        assert bundle["sentences"][0]["sentence_destination"] == dst_lf
+        assert [(w["sentence_index"], w["token_order"], w["lemma"]) for w in bundle["words"]] == [
+            (1, 0, "in"),
+            (1, 0, "der"),
+        ]
+
+    # 2. TsvStorageAdapter.restore_session preserves logical fields without fusing lines
+    tsv_adapter = desk.TsvStorageAdapter(config=cfg, resolved_paths=resolved_paths)
+    restored = tsv_adapter.restore_session("20261219220501", results_dir=results_dir)
+    assert restored["comments"] == ["# leading metadata comment"]
+    s_col = restored["headers"].index("SentenceSource")
+    d_col = restored["headers"].index("SentenceDestination")
+    assert restored["data_rows"][0][s_col] == src_crlf
+    assert restored["data_rows"][0][d_col] == dst_lf
+
+    # 3. Historical file without TokenOrder/SentenceSourceIndex still migrates deterministically
+    legacy_tsv = results_dir / "20261219220502-legacy-cols.de.tsv"
+    legacy_tsv.write_text(
+        "Quotation\tWordSource\tWordDestination\tSentenceSource\tSentenceDestination\n"
+        "Haus\tHaus\tдом\tDas Haus.\tДом.\n"
+        "Baum\tBaum\tдерево\tDer Baum.\tДерево.\n",
+        encoding="utf-8",
+    )
+    mig = desk.migrate_tsvs_to_db(results_dir, config=cfg, resolved_paths=resolved_paths)
+    assert mig["ok"] is True and mig["migrated_sessions"] == 2
+    b_mig_1 = adapter.db.get_session_bundle("20261219220501")
+    assert b_mig_1 is not None and b_mig_1["sentences"][0]["sentence_source"] == src_crlf
+    b_mig_2 = adapter.db.get_session_bundle("20261219220502")
+    assert b_mig_2 is not None and [s["sentence_index"] for s in b_mig_2["sentences"]] == [1, 2]
+
+    # 4. Contradictory source facts at one sentence index fail parse_tsv_to_bundle with INVALID_PAYLOAD
+    bad_tsv = (
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n"
+        "0\t1\tSource A.\tHaus\n"
+        "1\t1\tSource B.\tBaum\n"
+    )
+    with pytest.raises(StructuredError) as bad_exc:
+        desk.parse_tsv_to_bundle(bad_tsv, session_zid="20261219220599", language="de", allow_path=False)
+    assert bad_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+
+
+def test_f4_companion_source_matching_restore_migration_cli_and_concurrency(tmp_path: Path):
+    """Step 7.14 Task 3.4: Exact/unsuffixed companions, no prefix guessing, CLI exit codes, retry & race."""
+    import subprocess
+    import sys
+
+    # 1. Exact vs unsuffixed vs competing unrelated files across dotted, regional, and bare ZIDs
+    comp_dir = tmp_path / "companions"
+    comp_dir.mkdir()
+    z_exact = "20261219220601"
+    tsv_exact = comp_dir / f"{z_exact}-dr.smith.de.tsv"
+    tsv_exact.write_text("Quotation\tWordSource\tSentenceSource\nHaus\tHaus\tSatz.\n", encoding="utf-8")
+    (comp_dir / f"{z_exact}-dr.smith.ru.txt").write_text("RU translation", encoding="utf-8")
+    (comp_dir / f"{z_exact}-other.fr.txt").write_text("FR unrelated", encoding="utf-8")
+    (comp_dir / f"{z_exact}-dr.smith.txt").write_text("Unsuffixed text", encoding="utf-8")
+    (comp_dir / f"{z_exact}-dr.smith.de.txt").write_text("Exact DE text", encoding="utf-8")
+
+    picked_exact = desk._resolve_companion_source_txt_path(
+        tsv_exact, z_exact, "dr.smith", comp_dir, target_lang="ru"
+    )
+    assert picked_exact == comp_dir / f"{z_exact}-dr.smith.de.txt"
+
+    # Remove exact -> falls back ONLY to matching unsuffixed slug
+    (comp_dir / f"{z_exact}-dr.smith.de.txt").unlink()
+    picked_unsuf = desk._resolve_companion_source_txt_path(
+        tsv_exact, z_exact, "dr.smith", comp_dir, target_lang="ru"
+    )
+    assert picked_unsuf == comp_dir / f"{z_exact}-dr.smith.txt"
+
+    # Remove unsuffixed -> MUST NOT pick unrelated FR or RU translation sidecar
+    (comp_dir / f"{z_exact}-dr.smith.txt").unlink()
+    picked_none = desk._resolve_companion_source_txt_path(
+        tsv_exact, z_exact, "dr.smith", comp_dir, target_lang="ru"
+    )
+    assert picked_none is None
+
+    # Regional tag and bare ZID preserve exact identities
+    z_reg = "20261219220602"
+    tsv_reg = comp_dir / f"{z_reg}-text.zh-Hans.tsv"
+    tsv_reg.write_text("Quotation\tWordSource\tSentenceSource\n猫\t猫\t猫。\n", encoding="utf-8")
+    (comp_dir / f"{z_reg}-text.zh-Hans.txt").write_text("ZH exact", encoding="utf-8")
+    (comp_dir / f"{z_reg}-other.txt").write_text("Wrong slug", encoding="utf-8")
+    assert desk._resolve_companion_source_txt_path(tsv_reg, z_reg, "text", comp_dir, target_lang="ru") == (
+        comp_dir / f"{z_reg}-text.zh-Hans.txt"
+    )
+
+    z_bare = "20261219220603"
+    tsv_bare = comp_dir / f"{z_bare}.de.tsv"
+    tsv_bare.write_text("Quotation\tWordSource\tSentenceSource\nHaus\tHaus\tHaus.\n", encoding="utf-8")
+    (comp_dir / f"{z_bare}-other.de.txt").write_text("Wrong bare prefix", encoding="utf-8")
+    assert desk._resolve_companion_source_txt_path(tsv_bare, z_bare, "", comp_dir, target_lang="ru") is None
+    (comp_dir / f"{z_bare}.txt").write_text("Bare unsuffixed", encoding="utf-8")
+    assert desk._resolve_companion_source_txt_path(tsv_bare, z_bare, "", comp_dir, target_lang="ru") == (
+        comp_dir / f"{z_bare}.txt"
+    )
+
+    # 2. TsvStorageAdapter.restore_session exposes absence without inventing text & fails on invalid/empty source
+    tsv_cfg = configparser.ConfigParser(interpolation=None)
+    tsv_cfg.read_dict({"settings": {"default_language": "de", "default_target_language": "ru"}})
+    tsv_adapter = desk.TsvStorageAdapter(config=tsv_cfg, resolved_paths={"results_dir": comp_dir})
+    restored_absent = tsv_adapter.restore_session(z_exact, results_dir=comp_dir)
+    assert restored_absent["txt_path"] is None and restored_absent["source_text"] == ""
+
+    # Invalid UTF-8 companion fails explicitly without replacing bytes
+    (comp_dir / f"{z_exact}-dr.smith.de.txt").write_bytes(b"\xff\xfe\x80invalid")
+    with pytest.raises(UnicodeDecodeError):
+        tsv_adapter.restore_session(z_exact, results_dir=comp_dir)
+
+    # Empty companion for non-empty source fails explicitly
+    (comp_dir / f"{z_exact}-dr.smith.de.txt").write_text("   \n", encoding="utf-8")
+    with pytest.raises(StructuredError):
+        tsv_adapter.restore_session(z_exact, results_dir=comp_dir)
+
+    # 3. Mixed migration directory + real CLI (--json and human modes), correction, and idempotent retry
+    mig_root = tmp_path / "mixed_mig"
+    mig_root.mkdir()
+    mig_cfg, mig_paths, mig_adapter = _make_sqlite_env(mig_root)
+    mig_res_dir = Path(mig_paths["results_dir"])
+    mig_db = mig_adapter.db
+    db_path = Path(mig_paths["sqlite_db_path"])
+
+    # Seed pre-existing active & trashed sessions
+    z_active = "20261219220701"
+    z_trashed = "20261219220702"
+    mig_db.save_session_bundle(
+        session={
+            "zid": z_active, "slug": "existing-active", "source_language": "de",
+            "target_language": "ru", "text_mode": "single", "source_raw_text": "Keep active.",
+        },
+        sentences=[{"session_zid": z_active, "sentence_index": 1, "sentence_source": "Keep active."}],
+        words=[{"session_zid": z_active, "sentence_index": 1, "token_order": 0, "quotation": "A", "lemma": "A"}],
+    )
+    mig_db.save_session_bundle(
+        session={
+            "zid": z_trashed, "slug": "existing-trashed", "source_language": "de",
+            "target_language": "ru", "text_mode": "single", "source_raw_text": "Keep trashed.",
+        },
+        sentences=[{"session_zid": z_trashed, "sentence_index": 1, "sentence_source": "Keep trashed."}],
+        words=[{"session_zid": z_trashed, "sentence_index": 1, "token_order": 0, "quotation": "T", "lemma": "T"}],
+    )
+    assert mig_db.soft_delete_session(z_trashed) is True
+    snap_active = _snapshot_full_session_state(db_path, z_active)
+    snap_trashed = _snapshot_full_session_state(db_path, z_trashed)
+
+    # Write mixed directory:
+    # (a) valid new session with no companion -> reconstructs from complete sentence facts
+    z_valid = "20261219220703"
+    (mig_res_dir / f"{z_valid}-valid.de.tsv").write_text(
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tSentenceDestination\tQuotation\tWordSource\n"
+        "0\t1\tGuten Tag.\tDobryi den.\tTag\tTag\n",
+        encoding="utf-8",
+    )
+    (mig_res_dir / f"{z_valid}-unrelated.fr.txt").write_text("NE DOIT PAS ETRE ATTACHE", encoding="utf-8")
+    # (b) files matching pre-existing active & trashed IDs
+    (mig_res_dir / f"{z_active}-overwrite.de.tsv").write_text(
+        "Quotation\tWordSource\tSentenceSource\nX\tX\tOverwrite.\n", encoding="utf-8"
+    )
+    (mig_res_dir / f"{z_trashed}-revive.de.tsv").write_text(
+        "Quotation\tWordSource\tSentenceSource\nY\tY\tRevive.\n", encoding="utf-8"
+    )
+    # (c) two conflicting historical TSVs sharing one new ZID (ambiguous group)
+    z_ambig = "20261219220704"
+    (mig_res_dir / f"{z_ambig}-first.de.tsv").write_text(
+        "Quotation\tWordSource\tSentenceSource\nEins\tEins\tEins.\n", encoding="utf-8"
+    )
+    (mig_res_dir / f"{z_ambig}-second.de.tsv").write_text(
+        "Quotation\tWordSource\tSentenceSource\nZwei\tZwei\tZwei.\n", encoding="utf-8"
+    )
+    # (d) unidentifiable TSV without ZID
+    unid_tsv = mig_res_dir / "no-zid-file.de.tsv"
+    unid_tsv.write_text("Quotation\tWordSource\tSentenceSource\nNo\tNo\tNo.\n", encoding="utf-8")
+    # (e) invalid UTF-8 companion source text
+    z_bad_utf8 = "20261219220705"
+    (mig_res_dir / f"{z_bad_utf8}-broken.de.tsv").write_text(
+        "Quotation\tWordSource\tSentenceSource\nKaputt\tKaputt\tKaputt.\n", encoding="utf-8"
+    )
+    bad_txt = mig_res_dir / f"{z_bad_utf8}-broken.de.txt"
+    bad_txt.write_bytes(b"\xff\xfe\x80broken")
+
+    cfg_ini = mig_root / "config.ini"
+    cfg_ini.write_text(
+        "[storage]\nbackend = sqlite\n"
+        f"sqlite_db_path = {db_path}\n"
+        "[settings]\ndefault_language = de\ndefault_target_language = ru\n"
+        f"anki_mapping_file = {mig_paths['anki_mapping_file']}\n"
+        "[project_structure]\n"
+        f"generated_results_dir = {mig_res_dir}\n"
+        "[environment]\n"
+        f"kardenwort_workspace = {mig_root}\n",
+        encoding="utf-8",
+    )
+    desk_script = str(Path(desk.__file__).resolve())
+
+    # CLI JSON mode exits nonzero, commits ONLY z_valid, preserves active & trashed untouched
+    proc_json = subprocess.run(
+        [sys.executable, "-B", desk_script, "--config", str(cfg_ini), "migrate-tsvs-to-db", "--json"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc_json.returncode == 1, (proc_json.returncode, proc_json.stdout, proc_json.stderr)
+    res_json = json.loads(proc_json.stdout)
+    assert res_json["ok"] is False
+    assert res_json["migrated_sessions"] == 1
+    assert res_json["skipped_sessions"] == 2
+    assert len(res_json["errors"]) >= 3
+    assert _snapshot_full_session_state(db_path, z_active) == snap_active
+    assert _snapshot_full_session_state(db_path, z_trashed) == snap_trashed
+    valid_sess = mig_db.get_session(z_valid)
+    assert valid_sess is not None and valid_sess["source_raw_text"] == "Guten Tag."
+    assert mig_db.get_session(z_ambig) is None
+    assert mig_db.get_session(z_bad_utf8) is None
+    assert mig_db.get_session("00000000000000") is None
+
+    # CLI human mode also exits nonzero with clear error report
+    proc_human = subprocess.run(
+        [sys.executable, "-B", desk_script, "--config", str(cfg_ini), "migrate-tsvs-to-db"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc_human.returncode == 1, (proc_human.returncode, proc_human.stdout, proc_human.stderr)
+    assert "Error" in proc_human.stdout
+
+    # Fix rejected inputs: remove duplicate, remove unidentifiable, fix UTF-8 companion -> retry succeeds (exit 0)
+    (mig_res_dir / f"{z_ambig}-second.de.tsv").unlink()
+    unid_tsv.unlink()
+    bad_txt.write_text("Repaired UTF-8 text.", encoding="utf-8")
+
+    proc_retry = subprocess.run(
+        [sys.executable, "-B", desk_script, "--config", str(cfg_ini), "migrate-tsvs-to-db", "--json"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc_retry.returncode == 0, (proc_retry.returncode, proc_retry.stdout, proc_retry.stderr)
+    res_retry = json.loads(proc_retry.stdout)
+    assert res_retry["ok"] is True
+    assert res_retry["migrated_sessions"] == 2
+    assert res_retry["skipped_sessions"] == 3
+    assert mig_db.get_session(z_bad_utf8)["source_raw_text"] == "Repaired UTF-8 text."
+    assert mig_db.get_session(z_ambig)["source_raw_text"] == "Eins."
+
+    # Second retry is completely idempotent (0 migrated, 5 skipped, exit 0)
+    proc_idem = subprocess.run(
+        [sys.executable, "-B", desk_script, "--config", str(cfg_ini), "migrate-tsvs-to-db", "--json"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc_idem.returncode == 0
+    res_idem = json.loads(proc_idem.stdout)
+    assert res_idem["ok"] is True and res_idem["migrated_sessions"] == 0 and res_idem["skipped_sessions"] == 5
+
+    # 4. Concurrent writer claims historical ID between discovery and insert -> migration skips cleanly
+    z_race = "20261219220709"
+    race_tsv = mig_res_dir / f"{z_race}-race.de.tsv"
+    race_tsv.write_text(
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tQuotation\tWordSource\n"
+        "0\t1\tFrom migration.\tMig\tMig\n",
+        encoding="utf-8",
+    )
+    orig_load = desk.load_tsv_rows
+
+    def _race_inject_load(tsv_p: Path, *a: Any, **kw: Any) -> Any:
+        if Path(tsv_p).name == race_tsv.name and mig_db.get_session(z_race) is None:
+            mig_db.save_session_bundle(
+                session={
+                    "zid": z_race, "slug": "other-writer", "source_language": "de",
+                    "target_language": "ru", "text_mode": "single", "source_raw_text": "Winner writer.",
+                },
+                sentences=[{"session_zid": z_race, "sentence_index": 1, "sentence_source": "Winner writer."}],
+                words=[
+                    {"session_zid": z_race, "sentence_index": 1, "token_order": 0, "quotation": "Win", "lemma": "Win"}
+                ],
+            )
+        return orig_load(tsv_p, *a, **kw)
+
+    orig_fn = desk.load_tsv_rows
+    desk.load_tsv_rows = _race_inject_load
+    try:
+        res_race = desk.migrate_tsvs_to_db(mig_res_dir, config=mig_cfg, resolved_paths=mig_paths)
+    finally:
+        desk.load_tsv_rows = orig_fn
+    assert res_race["ok"] is True
+    assert res_race["migrated_sessions"] == 0
+    winner_bundle = mig_db.get_session_bundle(z_race)
+    assert winner_bundle is not None and winner_bundle["session"]["source_raw_text"] == "Winner writer."
+    assert winner_bundle["words"][0]["lemma"] == "Win"

@@ -1905,3 +1905,94 @@ def test_sibling_routes_propagate_storage_faults_500_and_warm_tsv_unresolved_wor
             st_db, _, pay_db = _http_json(f"{server_url}{route}", headers=hdrs)
             assert st_db == 500, (route, st_db, pay_db)
             assert pay_db.get("error_code") == "CONFIGURATION_ERROR"
+
+
+def test_import_tsv_auth_bounded_content_only_no_path_probe_and_preference_capture(tmp_path: Path):
+    """Step 7.14 Task 3.3: Both import aliases enforce auth, content-only bounds, strict UTF-8, and preferences."""
+    from kardenwort_controller import MAX_IMPORT_TSV_BYTES
+    from kardenwort_db import KardenwortDB
+    from kardenwort_sqlite_preferences import PreferencesAdapter
+
+    with _controller_world(tmp_path, token="import-sec-token") as (server_url, server, adapter, _twins):
+        paths = server.resolved_paths
+        db = KardenwortDB(db_path=paths["sqlite_db_path"])
+        hdrs = {"X-API-Token": "import-sec-token"}
+        sentinel_file = tmp_path / "secret-disk-sentinel.tsv"
+        sentinel_file.write_text(
+            "TokenOrder\tSentenceSourceIndex\tSentenceSource\tQuotation\tWordSource\n"
+            "0\t1\tTop secret text.\tSecret\tSecret\n",
+            encoding="utf-8",
+        )
+        valid_tsv = (
+            "TokenOrder\tSentenceSourceIndex\tSentenceSource\tQuotation\tWordSource\n"
+            "0\t1\tBonjour monde.\tBonjour\tBonjour\n"
+        )
+
+        # Commit default_language='fr' independently so request-owned preference capture is verified
+        independent_prefs = PreferencesAdapter(db)
+        independent_prefs.initialize(server.config)
+        independent_prefs.set("default_language", "fr")
+
+        for idx, route in enumerate(("/api/v1/sessions/import-tsv", "/api/v1/admin/sessions/import-tsv"), start=1):
+            # 1. Unauthenticated request fails closed (403) without touching DB or preferences
+            st_unauth, _, _ = _http_json(
+                f"{server_url}{route}",
+                method="POST",
+                body={"tsv_content": valid_tsv, "session_zid": f"2026121922100{idx}"},
+                headers={"X-API-Token": "wrong-token"},
+            )
+            assert st_unauth == 403
+            assert db.get_session_bundle(f"2026121922100{idx}") is None
+
+            # 2. Local filesystem path passed in JSON or raw body is NEVER probed/imported (400 INVALID_PAYLOAD)
+            st_path_j, _, pay_path_j = _http_json(
+                f"{server_url}{route}",
+                method="POST",
+                body={"tsv_content": str(sentinel_file), "session_zid": f"2026121922101{idx}"},
+                headers=hdrs,
+            )
+            assert st_path_j == 400 and pay_path_j.get("error_code") == "INVALID_PAYLOAD"
+            assert db.get_session_bundle(f"2026121922101{idx}") is None
+
+            # 3. Oversized raw Content-Length rejected before body consumption (400 INVALID_PAYLOAD)
+            oversized_req = urllib.request.Request(
+                f"{server_url}{route}?session_zid=2026121922102{idx}",
+                data=b"x",
+                headers={
+                    "X-API-Token": "import-sec-token",
+                    "Content-Type": "text/tab-separated-values",
+                    "Content-Length": str(MAX_IMPORT_TSV_BYTES + 1),
+                },
+                method="POST",
+            )
+            with pytest.raises(urllib.error.HTTPError) as over_exc:
+                urllib.request.urlopen(oversized_req, timeout=10)
+            assert over_exc.value.code == 400
+
+            # 4. Malformed UTF-8 bytes rejected strictly with 400 INVALID_PAYLOAD
+            bad_utf8_req = urllib.request.Request(
+                f"{server_url}{route}?session_zid=2026121922103{idx}",
+                data=b"WordSource\tSentenceSource\n\xff\xfe\tSatz.\n",
+                headers={
+                    "X-API-Token": "import-sec-token",
+                    "Content-Type": "text/tab-separated-values",
+                },
+                method="POST",
+            )
+            with pytest.raises(urllib.error.HTTPError) as utf_exc:
+                urllib.request.urlopen(bad_utf8_req, timeout=10)
+            assert utf_exc.value.code == 400
+            assert db.get_session_bundle(f"2026121922103{idx}") is None
+
+            # 5. Valid content-only import observes committed SQLite default_language='fr'
+            ok_zid = f"2026121922104{idx}"
+            st_ok, _, pay_ok = _http_json(
+                f"{server_url}{route}",
+                method="POST",
+                body={"tsv_content": valid_tsv, "session_zid": ok_zid},
+                headers=hdrs,
+            )
+            assert st_ok == 200, pay_ok
+            assert pay_ok["data"]["source_language"] == "fr"
+            created = db.get_session_bundle(ok_zid)
+            assert created is not None and created["session"]["source_language"] == "fr"

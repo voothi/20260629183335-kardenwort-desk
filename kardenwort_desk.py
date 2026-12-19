@@ -50,6 +50,7 @@ from enum import Enum, auto
 
 from kardenwort_secrets import resolve_secret
 import kardenwort_bundle_contracts as bundle_contracts
+import kardenwort_tsv_contracts as tsv_contracts
 from kardenwort_grammar import (
     POS_FULL_NAME_MAP,
     GENDER_FULL_NAME_MAP,
@@ -4079,7 +4080,10 @@ class TsvStorageAdapter(StorageAdapter):
             )
 
         tsv_path = tsv_files[0]
-        comments, headers, data_rows = self.load_tsv_rows(tsv_path)
+        try:
+            comments, headers, data_rows = self.load_tsv_rows(tsv_path)
+        except tsv_contracts.TsvContractError as err:
+            raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
 
         slug, source_language = _parse_tsv_filename_slug_and_language(tsv_path)
         target_lang = (
@@ -4092,8 +4096,9 @@ class TsvStorageAdapter(StorageAdapter):
         )
 
         source_text = ""
-        if txt_path and txt_path.exists():
-            source_text = txt_path.read_text(encoding="utf-8")
+        if txt_path is not None:
+            has_nonempty_src = _tsv_rows_have_nonempty_sentence_source(headers, data_rows, self.resolved_paths)
+            source_text = _read_validated_companion_source(txt_path, has_nonempty_sentences=has_nonempty_src)
 
         if not slug and source_text:
             slug = generate_slug(source_text)
@@ -4161,25 +4166,9 @@ class TsvStorageAdapter(StorageAdapter):
         tsv_path: Path,
         **kwargs,
     ) -> Tuple[List[str], List[str], List[List[str]]]:
-        import csv
         set_max_csv_field_size_limit()
-        comments = []
-        headers = []
-        data_rows = []
-        lines_to_parse = []
-        with open(tsv_path, 'r', encoding='utf-8') as f:
-            for line in f:
-                if not headers and not lines_to_parse and line.startswith('#'):
-                    comments.append(line.rstrip('\r\n'))
-                else:
-                    lines_to_parse.append(line)
-        reader = csv.reader(lines_to_parse, delimiter='\t')
-        for i, row in enumerate(reader):
-            if i == 0:
-                headers = row
-            else:
-                data_rows.append(row)
-        return comments, headers, data_rows
+        raw_text = Path(tsv_path).read_bytes().decode("utf-8")
+        return tsv_contracts.parse_logical_tsv_stream(raw_text)
 
     @contextlib.contextmanager
     def file_lock(self, file_path: Path):
@@ -10500,7 +10489,8 @@ def _parse_bundle_filename_slug_and_language(filename: str) -> Tuple[str, str]:
     raw_lang = _language_from_tsv_path(fn_path)
     if raw_lang and stem.endswith(f".{raw_lang}"):
         stem = stem[: -(len(raw_lang) + 1)]
-    return ("" if extract_zid(stem) else stem), parsed_lang
+    has_zid = tsv_contracts.extract_filename_zid(stem, reject_sentinel=False) is not None
+    return ("" if has_zid else stem), parsed_lang
 
 
 def _is_translation_sidecar_txt(txt_path: Path, source_lang: str, target_lang: str) -> bool:
@@ -10510,21 +10500,34 @@ def _is_translation_sidecar_txt(txt_path: Path, source_lang: str, target_lang: s
     return bool(txt_lang and txt_lang.lower() == target_lang)
 
 
-def _select_fallback_companion_txt(
-    target_dir: Path,
+def _resolve_companion_source_txt_with_origin(
+    tsv_path: Path,
     zid: str,
-    source_lang: str,
-    target_lang: str,
-) -> Optional[Path]:
-    if not target_dir.exists():
-        return None
-    candidates = sorted(target_dir.glob(f"{zid}-*.txt"))
-    if not candidates:
-        candidates = sorted(target_dir.glob(f"{zid}*.txt"))
-    for cand in candidates:
-        if not _is_translation_sidecar_txt(cand, source_lang, target_lang):
-            return cand
-    return None
+    slug: str,
+    target_dir: Path,
+    target_lang: Optional[str] = None,
+) -> Tuple[Optional[Path], Optional[str]]:
+    if not target_dir or not Path(target_dir).exists():
+        return None, None
+    dir_path = Path(target_dir)
+    _, src_lang = _parse_tsv_filename_slug_and_language(tsv_path)
+    dir_txt_names = [
+        entry.name
+        for entry in sorted(dir_path.iterdir(), key=lambda p: p.name.lower())
+        if entry.is_file() and entry.suffix.lower() == ".txt"
+    ]
+    try:
+        matched_name, origin = tsv_contracts.select_companion_source_txt(
+            Path(tsv_path).name,
+            zid=zid,
+            slug=slug,
+            source_lang=src_lang,
+            target_lang=str(target_lang or ""),
+            dir_txt_names=dir_txt_names,
+        )
+    except tsv_contracts.TsvContractError as err:
+        raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
+    return (dir_path / matched_name, origin) if matched_name is not None else (None, None)
 
 
 def _resolve_companion_source_txt_path(
@@ -10534,15 +10537,37 @@ def _resolve_companion_source_txt_path(
     target_dir: Path,
     target_lang: Optional[str] = None,
 ) -> Optional[Path]:
-    exact_txt = tsv_path.with_suffix(".txt")
-    if exact_txt.exists():
-        return exact_txt
-    if slug and (target_dir / f"{zid}-{slug}.txt").exists():
-        return target_dir / f"{zid}-{slug}.txt"
-    _, src_lang = _parse_tsv_filename_slug_and_language(tsv_path)
-    return _select_fallback_companion_txt(
-        target_dir, zid, src_lang, str(target_lang or "").strip().lower()
+    matched_path, _ = _resolve_companion_source_txt_with_origin(
+        tsv_path, zid, slug, target_dir, target_lang=target_lang
     )
+    return matched_path
+
+
+def _tsv_rows_have_nonempty_sentence_source(
+    headers: List[str],
+    data_rows: List[List[str]],
+    resolved_paths: Optional[Dict[str, Any]] = None,
+) -> bool:
+    if not headers or not data_rows:
+        return False
+    headers_lower = {h.lower(): idx for idx, h in enumerate(headers)}
+    role_fields = _resolve_tsv_role_fields(headers, resolved_paths)
+    col_spec = _tsv_bundle_column_spec(role_fields)
+    for row in data_rows:
+        if _tsv_row_col_val(row, headers_lower, col_spec["sent_src"], "sentencesource").strip():
+            return True
+    return False
+
+
+def _read_validated_companion_source(txt_path: Path, *, has_nonempty_sentences: bool) -> str:
+    raw_bytes = txt_path.read_bytes()
+    text = tsv_contracts.strip_leading_utf8_bom(raw_bytes.decode("utf-8"))
+    if has_nonempty_sentences and not text.strip():
+        raise StructuredError(
+            ErrorCode.INVALID_STATE,
+            f"Companion source text '{txt_path.name}' is empty for a non-empty session.",
+        )
+    return text
 
 
 def _language_from_config(config: Any) -> Optional[str]:
@@ -23668,17 +23693,75 @@ def _reconcile_tsv_sentence_groups(
     file_zid: str,
 ) -> Dict[int, Dict[str, Any]]:
     try:
-        return {
-            s_idx: bundle_contracts.reconcile_sentence_group(
+        reconciled: Dict[int, Dict[str, Any]] = {}
+        for s_idx in sorted(obs_groups):
+            rec = bundle_contracts.reconcile_sentence_group(
                 obs_groups[s_idx],
                 session_zid=file_zid,
                 sentence_index=s_idx,
                 existing_sentence=None,
             )
-            for s_idx in sorted(obs_groups)
-        }
+            if rec.get("sentence_destination") == "":
+                rec["sentence_destination"] = None
+            if rec.get("sentence_destination2") == "":
+                rec["sentence_destination2"] = None
+            reconciled[s_idx] = rec
+        return reconciled
     except bundle_contracts.BundleContractError as err:
-        raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+
+
+def _prepare_tsv_bundle_extraction(
+    headers: List[str],
+    data_rows: List[List[str]],
+    file_zid: str,
+    role_fields: Dict[str, str],
+) -> Tuple[Dict[str, int], Dict[str, str], FrozenSet[str], List[int]]:
+    try:
+        tsv_contracts.validate_tsv_headers_and_rows(headers, data_rows, role_fields=role_fields)
+        headers_lower = {h.lower(): idx for idx, h in enumerate(headers)}
+        col_spec = _tsv_bundle_column_spec(role_fields)
+        known_cols = _tsv_bundle_known_cols(role_fields)
+        col_tab_zid = headers_lower.get("session_zid")
+        if col_tab_zid is None:
+            col_tab_zid = headers_lower.get("sessionzid")
+        if col_tab_zid is not None:
+            for row_idx, row in enumerate(data_rows):
+                if col_tab_zid < len(row):
+                    bundle_contracts.validate_tabular_session_owner(
+                        row[col_tab_zid], file_zid, row_index=row_idx
+                    )
+        has_sent_idx = (
+            col_spec["sent_idx"].lower() in headers_lower
+            or "sentencesourceindex" in headers_lower
+        )
+        raw_indices = [
+            _tsv_row_col_val(row, headers_lower, col_spec["sent_idx"], "sentencesourceindex")
+            for row in data_rows
+        ]
+        sent_sources = [
+            _tsv_row_col_val(row, headers_lower, col_spec["sent_src"], "sentencesource")
+            for row in data_rows
+        ]
+        sent_indices = tsv_contracts.resolve_tsv_sentence_indices(
+            raw_indices, sent_sources, session_zid=file_zid, has_sent_idx_col=has_sent_idx
+        )
+        return headers_lower, col_spec, known_cols, sent_indices
+    except (tsv_contracts.TsvContractError, bundle_contracts.BundleContractError) as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+
+
+def _validate_tsv_bundle_word_coords(word_list: List[Dict[str, Any]], file_zid: str) -> None:
+    try:
+        bundle_contracts.validate_unique_occurrence_coords(
+            [
+                (w["sentence_index"], w["token_order"], w.get("lemma"), w.get("quotation"))
+                for w in word_list
+            ],
+            file_zid,
+        )
+    except bundle_contracts.BundleContractError as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
 
 
 def _extract_tsv_rows_bundle_parts(
@@ -23689,19 +23772,16 @@ def _extract_tsv_rows_bundle_parts(
     *,
     strict_lemma: bool,
 ) -> Tuple[Dict[int, Dict[str, Any]], List[Dict[str, Any]]]:
-    headers_lower = {h.lower(): idx for idx, h in enumerate(headers)}
     role_fields = _resolve_tsv_role_fields(headers, resolved_paths)
-    col_spec = _tsv_bundle_column_spec(role_fields)
-    known_cols = _tsv_bundle_known_cols(role_fields)
-
-    raw_sentence_index_map: Dict[Any, int] = {}
+    headers_lower, col_spec, known_cols, sent_indices = _prepare_tsv_bundle_extraction(
+        headers, data_rows, file_zid, role_fields
+    )
     obs_groups: Dict[int, List[bundle_contracts.SentenceObservation]] = {}
     word_list: List[Dict[str, Any]] = []
 
     for row_idx, row in enumerate(data_rows):
-        raw_s_val = _tsv_row_col_val(row, headers_lower, col_spec["sent_idx"], "sentencesourceindex")
+        norm_s_idx = sent_indices[row_idx]
         sent_src_text = _tsv_row_col_val(row, headers_lower, col_spec["sent_src"], "sentencesource")
-        norm_s_idx = _resolve_tsv_sentence_index(raw_s_val, sent_src_text, raw_sentence_index_map)
         obs_groups.setdefault(norm_s_idx, []).append(
             _build_tsv_sentence_observation(row, headers_lower, col_spec, sent_src_text)
         )
@@ -23713,6 +23793,7 @@ def _extract_tsv_rows_bundle_parts(
             "extra_fields": _extract_tsv_row_extra_fields(headers, row, known_cols),
         })
 
+    _validate_tsv_bundle_word_coords(word_list, file_zid)
     return _reconcile_tsv_sentence_groups(obs_groups, file_zid), word_list
 
 
@@ -23733,6 +23814,7 @@ def parse_tsv_to_bundle(
     bundle dictionary containing 'session', 'sentences', and 'words' structures suitable for
     SQLite insertion via save_session_bundle.
     """
+    set_max_csv_field_size_limit()
     comments: List[str] = []
     headers: List[str] = []
     data_rows: List[List[str]] = []
@@ -23743,45 +23825,23 @@ def parse_tsv_to_bundle(
             "Filesystem paths are not permitted for inline TSV import.",
         )
 
-    if allow_path and (
-        isinstance(tsv_content_or_path, Path)
-        or (isinstance(tsv_content_or_path, str) and "\n" not in tsv_content_or_path and Path(tsv_content_or_path).is_file())
-    ):
-        p = Path(tsv_content_or_path)
-        if not filename:
-            filename = p.name
-        comments, headers, data_rows = load_tsv_rows(p)
-    elif isinstance(tsv_content_or_path, list):
-        import csv
-        lines_to_parse = []
-        for line in tsv_content_or_path:
-            line_str = line.rstrip("\r\n")
-            if not headers and not lines_to_parse and line_str.startswith("#"):
-                comments.append(line_str)
-            elif line_str:
-                lines_to_parse.append(line_str)
-        reader = csv.reader(lines_to_parse, delimiter="\t")
-        for i, row in enumerate(reader):
-            if i == 0:
-                headers = row
-            else:
-                data_rows.append(row)
-    else:
-        import csv
-        raw_text = str(tsv_content_or_path)
-        lines_to_parse = []
-        for line in raw_text.splitlines():
-            line_str = line.rstrip("\r\n")
-            if not headers and not lines_to_parse and line_str.startswith("#"):
-                comments.append(line_str)
-            elif line_str:
-                lines_to_parse.append(line_str)
-        reader = csv.reader(lines_to_parse, delimiter="\t")
-        for i, row in enumerate(reader):
-            if i == 0:
-                headers = row
-            else:
-                data_rows.append(row)
+    try:
+        if allow_path and (
+            isinstance(tsv_content_or_path, Path)
+            or (isinstance(tsv_content_or_path, str) and "\n" not in tsv_content_or_path and "\r" not in tsv_content_or_path and Path(tsv_content_or_path).is_file())
+        ):
+            p = Path(tsv_content_or_path)
+            if not filename:
+                filename = p.name
+            comments, headers, data_rows = load_tsv_rows(p)
+        elif isinstance(tsv_content_or_path, (list, tuple)):
+            comments, headers, data_rows = tsv_contracts.parse_logical_tsv_stream(tsv_content_or_path)
+        else:
+            comments, headers, data_rows = tsv_contracts.parse_logical_tsv_stream(str(tsv_content_or_path))
+    except (tsv_contracts.TsvContractError, UnicodeDecodeError) as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(err)) from err
+    except OSError as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Failed reading TSV input: {err}") from err
 
     if not headers or not data_rows:
         raise StructuredError(
@@ -23789,12 +23849,15 @@ def parse_tsv_to_bundle(
             "Invalid or empty TSV content provided for ingestion.",
         )
 
-    # Determine session ZID
-    file_zid = session_zid
-    if not file_zid and filename:
-        file_zid = extract_zid(filename)
-    if not file_zid:
-        file_zid = generate_unique_zid()
+    # Determine session ZID strictly without falling back to the all-zero sentinel
+    try:
+        resolved_zid, is_explicit_identity = tsv_contracts.resolve_import_identity(
+            body_session_zid=session_zid,
+            filename=filename,
+        )
+    except tsv_contracts.TsvContractError as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+    file_zid = resolved_zid or generate_unique_zid()
 
     # Determine language and slug
     detected_lang = language
@@ -23845,16 +23908,39 @@ def parse_tsv_to_bundle(
         "comments": comments,
         "headers": headers,
         "data_rows": data_rows,
+        "identity_explicit": is_explicit_identity,
     }
+
+
+def _resolve_migration_source_text(
+    tsv_path: Path,
+    file_zid: str,
+    slug: str,
+    target_lang: str,
+    sent_map: Dict[int, Dict[str, Any]],
+) -> Tuple[str, str]:
+    txt_path, origin = _resolve_companion_source_txt_with_origin(
+        tsv_path, file_zid, slug, tsv_path.parent, target_lang=target_lang
+    )
+    has_nonempty = any(str(s.get("sentence_source") or "").strip() for s in sent_map.values())
+    if txt_path is not None:
+        source_text = _read_validated_companion_source(txt_path, has_nonempty_sentences=has_nonempty)
+        return source_text, origin or "companion_exact"
+    try:
+        reconstructed = tsv_contracts.reconstruct_migration_source_text(
+            list(sent_map.values()), filename=tsv_path.name
+        )
+    except tsv_contracts.TsvContractError as err:
+        raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
+    return reconstructed, "reconstructed_from_sentences"
 
 
 def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid: Optional[str] = None) -> Dict[str, Any]:
     """
-    Parses historical TSV files in results_dir, normalizes sentence indices to 1-based integers,
-    deduplicates single-copy sentences, serializes extra fields to JSON, and executes chunked
-    idempotent batch inserts into kardenwort.db.
+    Parses historical TSV files in results_dir with strict identity grouping, logical quoted TSV
+    streaming, identity-bound companion source matching, and race-safe insert-only persistence.
     """
-    from kardenwort_db import KardenwortDB
+    from kardenwort_db import KardenwortDB, QuerySecurityError
     db = KardenwortDB(config=config, resolved_paths=resolved_paths)
     db.run_migrations(zid=zid)
 
@@ -23865,8 +23951,13 @@ def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid:
             "scanned_files": 0,
             "migrated_sessions": 0,
             "skipped_sessions": 0,
+            "skipped_files": 0,
+            "failed_files": 0,
             "total_sentences": 0,
             "total_words": 0,
+            "ambiguous_groups": [],
+            "unidentifiable_files": [],
+            "migrated_details": [],
             "errors": [],
         }
 
@@ -23881,90 +23972,140 @@ def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid:
         cursor.execute("SELECT zid FROM sessions;")
         existing_zids = set(r[0] for r in cursor.fetchall())
 
-    migrated_sessions = 0
-    skipped_sessions = 0
-    total_sentences = 0
-    total_words = 0
-    errors = []
+    grouped_by_zid: Dict[str, List[Path]] = {}
+    unidentifiable_files: List[str] = []
+    ambiguous_groups: List[Dict[str, Any]] = []
+    migrated_details: List[Dict[str, Any]] = []
+    errors: List[Dict[str, Any]] = []
 
     for tsv_path in session_files:
+        file_zid = tsv_contracts.extract_filename_zid(tsv_path.name, reject_sentinel=False)
+        if not file_zid:
+            unidentifiable_files.append(str(tsv_path))
+            errors.append({
+                "file": str(tsv_path),
+                "reason": "unidentifiable_zid",
+                "error": f"Cannot extract valid 14-digit session ZID from '{tsv_path.name}'.",
+            })
+            continue
+        grouped_by_zid.setdefault(file_zid, []).append(tsv_path)
+
+    migrated_sessions = 0
+    skipped_sessions = 0
+    skipped_files = 0
+    failed_files = len(unidentifiable_files)
+    total_sentences = 0
+    total_words = 0
+
+    default_lang = (
+        config.get(SEC_SETTINGS, 'default_language', fallback='en')
+        if config and hasattr(config, 'get')
+        else 'en'
+    )
+    default_target_lang = (
+        config.get(SEC_SETTINGS, 'default_target_language', fallback='ru')
+        if config and hasattr(config, 'get')
+        else 'ru'
+    )
+
+    for file_zid in sorted(grouped_by_zid):
+        group = grouped_by_zid[file_zid]
+        if file_zid in existing_zids:
+            skipped_sessions += 1
+            skipped_files += len(group)
+            continue
+
+        if len(group) > 1:
+            ambiguous_groups.append({"zid": file_zid, "files": [str(p) for p in group]})
+            failed_files += len(group)
+            for dup_path in group:
+                errors.append({
+                    "file": str(dup_path),
+                    "zid": file_zid,
+                    "reason": "ambiguous_duplicate_zid",
+                    "error": f"Multiple historical TSV files claim session ZID '{file_zid}'.",
+                })
+            continue
+
+        tsv_path = group[0]
         try:
-            file_zid = extract_zid(tsv_path)
-            if not file_zid:
-                continue
-
-            if file_zid in existing_zids:
-                skipped_sessions += 1
-                continue
-
             with file_lock(tsv_path):
-                comments, headers, data_rows = load_tsv_rows(tsv_path)
+                _comments, headers, data_rows = load_tsv_rows(tsv_path)
 
             if not data_rows:
                 skipped_sessions += 1
+                skipped_files += 1
                 continue
 
             slug, parsed_lang = _parse_tsv_filename_slug_and_language(tsv_path)
-            lang = parsed_lang or (
-                config.get(SEC_SETTINGS, 'default_language', fallback='en') if config and hasattr(config, 'get') else 'en'
-            )
-
-            target_lang = (
-                config.get(SEC_SETTINGS, 'default_target_language', fallback='ru') if config and hasattr(config, 'get') else 'ru'
-            )
-            source_raw_text = ""
-            txt_path = _resolve_companion_source_txt_path(
-                tsv_path, file_zid, slug, tsv_path.parent, target_lang=target_lang
-            )
-            if txt_path is not None:
-                try:
-                    source_raw_text = txt_path.read_text(encoding="utf-8", errors="replace")
-                except Exception as exc:
-                    logger.warning(
-                        f"Failed reading companion source text '{txt_path}' during TSV migration: {exc}"
-                    )
+            lang = parsed_lang or default_lang
 
             sent_map, word_list = _extract_tsv_rows_bundle_parts(
                 headers, data_rows, file_zid, resolved_paths, strict_lemma=False
             )
-
+            source_raw_text, source_origin = _resolve_migration_source_text(
+                tsv_path, file_zid, slug, default_target_lang, sent_map
+            )
             text_mode = "multi" if len(sent_map) > 1 else "single"
-            if not source_raw_text:
-                source_raw_text = "\n".join(s["sentence_source"] for s in sent_map.values() if s.get("sentence_source"))
-
             session_record = {
                 "zid": file_zid,
                 "slug": slug,
                 "source_language": lang,
-                "target_language": config.get(SEC_SETTINGS, 'default_target_language', fallback='ru') if config and hasattr(config, 'get') else 'ru',
+                "target_language": default_target_lang,
                 "text_mode": text_mode,
                 "source_raw_text": source_raw_text,
             }
 
-            db.save_session_bundle(
-                session=session_record,
-                sentences=list(sent_map.values()),
-                words=word_list,
-                zid=zid or file_zid,
-            )
+            try:
+                db.save_session_bundle(
+                    session=session_record,
+                    sentences=list(sent_map.values()),
+                    words=word_list,
+                    zid=zid or file_zid,
+                    insert_only=True,
+                )
+            except QuerySecurityError as conflict_err:
+                if conflict_err.error_code == "ROW_STALE":
+                    existing_zids.add(file_zid)
+                    skipped_sessions += 1
+                    skipped_files += 1
+                    logger.info(f"Skipped concurrently created session {file_zid} during TSV migration.")
+                    continue
+                raise
 
             existing_zids.add(file_zid)
             migrated_sessions += 1
             total_sentences += len(sent_map)
             total_words += len(word_list)
-            logger.info(f"Migrated session {file_zid} ({len(sent_map)} sentences, {len(word_list)} words)")
+            migrated_details.append({
+                "file": str(tsv_path),
+                "zid": file_zid,
+                "source_origin": source_origin,
+                "sentences": len(sent_map),
+                "words": len(word_list),
+            })
+            logger.info(
+                f"Migrated session {file_zid} ({len(sent_map)} sentences, {len(word_list)} words, "
+                f"source_origin={source_origin})"
+            )
 
         except Exception as e:
             logger.error(f"Failed to migrate TSV {tsv_path}: {e}")
-            errors.append({"file": str(tsv_path), "error": str(e)})
+            failed_files += 1
+            errors.append({"file": str(tsv_path), "zid": file_zid, "error": str(e)})
 
     return {
         "ok": len(errors) == 0,
         "scanned_files": len(session_files),
         "migrated_sessions": migrated_sessions,
         "skipped_sessions": skipped_sessions,
+        "skipped_files": skipped_files,
+        "failed_files": failed_files,
         "total_sentences": total_sentences,
         "total_words": total_words,
+        "ambiguous_groups": ambiguous_groups,
+        "unidentifiable_files": unidentifiable_files,
+        "migrated_details": migrated_details,
         "errors": errors,
     }
 
@@ -23980,18 +24121,21 @@ def cmd_migrate_tsvs_to_db(args):
     zid = getattr(args, 'zid', None)
     res = migrate_tsvs_to_db(results_dir, config=config, resolved_paths=resolved_paths, zid=zid)
 
+    out_stream = sys.__stdout__ if sys.__stdout__ is not None else sys.stdout
     if getattr(args, 'json_output', False) or getattr(args, 'json', False):
         out_str = json.dumps(res, indent=2)
-        if sys.__stdout__ is not None:
-            sys.__stdout__.write(out_str + "\n")
-            sys.__stdout__.flush()
-        else:
-            print(out_str)
+        out_stream.write(out_str + "\n")
+        out_stream.flush()
     else:
-        print(f"Scanned {res['scanned_files']} files: {res['migrated_sessions']} migrated, {res['skipped_sessions']} skipped, {res['total_sentences']} sentences, {res['total_words']} words.")
-        if res.get('errors'):
-            for err in res['errors']:
-                print(f"Error migrating {err['file']}: {err['error']}")
+        lines = [
+            f"Scanned {res['scanned_files']} files: {res['migrated_sessions']} migrated, "
+            f"{res['skipped_sessions']} skipped ({res['skipped_files']} files), "
+            f"{res['failed_files']} failed, {res['total_sentences']} sentences, {res['total_words']} words."
+        ]
+        for err in res.get('errors') or ():
+            lines.append(f"Error migrating {err['file']}: {err['error']}")
+        out_stream.write("\n".join(lines) + "\n")
+        out_stream.flush()
     sys.exit(0 if res["ok"] else 1)
 
 

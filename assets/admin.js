@@ -1360,6 +1360,51 @@ async function deleteBatchSelectedSessions() {
     }
 }
 
+async function decodeUploadedTsvStrictUtf8(file) {
+    const buffer = await file.arrayBuffer();
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    try {
+        return decoder.decode(buffer);
+    } catch (_decodeErr) {
+        const err = new Error('Invalid UTF-8 byte sequence (rejected before upload)');
+        err.isUtf8Error = true;
+        throw err;
+    }
+}
+
+function renderTsvImportBatchStatus(statusDiv, results, counts) {
+    statusDiv.textContent = '';
+    const { successCount, conflictCount, errorCount } = counts;
+    const failedCount = conflictCount + errorCount;
+
+    const summary = document.createElement('div');
+    summary.className = 'drop-zone-summary';
+    summary.setAttribute('data-testid', 'admin-import-summary');
+    if (failedCount === 0) {
+        summary.textContent = `Successfully imported ${successCount} session(s).`;
+    } else if (conflictCount > 0) {
+        summary.textContent = `Import finished: ${successCount} succeeded, ${failedCount} failed (${conflictCount} conflict(s), ${errorCount} error(s)).`;
+    } else {
+        summary.textContent = `Import finished: ${successCount} succeeded, ${failedCount} failed.`;
+    }
+    statusDiv.appendChild(summary);
+
+    if (results.length > 0) {
+        const list = document.createElement('ul');
+        list.className = 'drop-zone-result-list';
+        for (const item of results) {
+            const li = document.createElement('li');
+            li.className = `drop-zone-result-item is-${item.outcome}`;
+            li.setAttribute('data-testid', 'admin-import-result');
+            li.setAttribute('data-outcome', item.outcome);
+            li.setAttribute('data-filename', item.filename);
+            li.textContent = `${item.filename}: ${item.detail}`;
+            list.appendChild(li);
+        }
+        statusDiv.appendChild(list);
+    }
+}
+
 async function handleTsvFileUpload(files) {
     const statusDiv = document.getElementById('drop-zone-status');
     if (!files || files.length === 0) return;
@@ -1368,38 +1413,52 @@ async function handleTsvFileUpload(files) {
     statusDiv.textContent = `Uploading ${files.length} file(s)...`;
 
     let successCount = 0;
+    let conflictCount = 0;
     let errorCount = 0;
+    const results = [];
 
     for (const file of files) {
+        const fname = file && file.name ? file.name : 'unnamed.tsv';
         try {
-            const text = await file.text();
+            const text = await decodeUploadedTsvStrictUtf8(file);
             const res = await apiFetch('/api/v1/sessions/import-tsv', {
                 method: 'POST',
                 body: JSON.stringify({
                     tsv_content: text,
-                    filename: file.name
+                    filename: fname
                 })
             });
             successCount++;
-            showToast(`Ingested session ${res.session_zid || file.name} (${res.sentences_count} sent, ${res.words_count} words)`, 'success');
+            const createdZid = res.session_zid || fname;
+            const detail = `Imported ${createdZid} (${res.sentences_count} sent, ${res.words_count} words)`;
+            results.push({ filename: fname, outcome: 'imported', detail });
+            showToast(`Ingested session ${createdZid} (${res.sentences_count} sent, ${res.words_count} words)`, 'success');
         } catch (err) {
-            errorCount++;
+            const isConflict = Boolean(err && err.status === 409);
+            const reason = err && err.message ? err.message : 'Unknown error';
+            if (isConflict) {
+                conflictCount++;
+                results.push({ filename: fname, outcome: 'conflict', detail: reason });
+            } else {
+                errorCount++;
+                results.push({ filename: fname, outcome: 'error', detail: reason });
+            }
             if (!err || !err._toastShown) {
-                showToast(`Failed to import ${file.name}: ${err && err.message ? err.message : 'Unknown error'}`, 'error');
+                showToast(`Failed to import ${fname}: ${reason}`, 'error');
             }
         }
     }
 
-    if (errorCount === 0) {
-        statusDiv.textContent = `Successfully imported ${successCount} session(s).`;
-        setTimeout(() => statusDiv.classList.add('hidden'), 5000);
-    } else {
+    const failedCount = conflictCount + errorCount;
+    if (failedCount > 0) {
         statusDiv.classList.add('error');
-        statusDiv.textContent = `Import finished: ${successCount} succeeded, ${errorCount} failed.`;
     }
+    renderTsvImportBatchStatus(statusDiv, results, { successCount, conflictCount, errorCount });
 
-    loadSessionsExplorer(true);
-    loadTelemetry();
+    if (successCount > 0) {
+        loadSessionsExplorer(true);
+        loadTelemetry();
+    }
 }
 
 let tsvInspectorSeq = 0;
