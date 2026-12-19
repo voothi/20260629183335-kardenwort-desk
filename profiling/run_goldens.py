@@ -35,6 +35,23 @@ from tests.live_asset_firewall import (  # noqa: E402
 
 
 ISOLATED_GOLDEN_TOKEN = "isolated-e7-golden-token"
+_BOOTSTRAP_SCRIPT_RE = re.compile(
+    r'<script[^>]*\bid=["\']kardenwort-bootstrap["\'][^>]*>(.*?)</script>',
+    re.I | re.S,
+)
+# Per-fixture expected (min_sentences, max_sentences, min_windows, max_windows) bounds.
+GOLDEN_FIXTURE_BOUNDS: dict[str, tuple[int, int, int, int]] = {
+    "20260807190100-golden.en": (3, 3, 4, 4),
+    "20260807200100-golden.en": (3, 3, 4, 4),
+    "20260807210100-golden.en": (3, 3, 4, 4),
+    "20260807220100-golden.en": (3, 3, 4, 4),
+    "20260807230100-golden.en": (3, 3, 4, 4),
+    "20260807190200-golden.de": (8, 8, 9, 9),
+    "20260807200200-golden.de": (8, 8, 9, 9),
+    "20260807210200-golden.de": (8, 8, 9, 9),
+    "20260807220200-golden.de": (8, 8, 9, 9),
+    "20260807230200-golden.de": (8, 8, 9, 9),
+}
 
 
 class _IsolatedEnqueueHandler(BaseHTTPRequestHandler):
@@ -227,6 +244,97 @@ def _build_isolated_config(
     return iso_cfg_path, db_path, results_dir, favorites_dir
 
 
+def _verify_fixture_bounds(
+    zid: str,
+    sentences: list[Any],
+    expected_windows: int,
+    fixture_name: str | None = None,
+) -> None:
+    if len(sentences) < 1:
+        raise AssertionError(f"[{zid}] Expected >= 1 parsed sentence, got {len(sentences)}")
+    if expected_windows < 1:
+        raise AssertionError(f"[{zid}] Expected >= 1 window, got {expected_windows}")
+    if fixture_name and fixture_name in GOLDEN_FIXTURE_BOUNDS:
+        min_s, max_s, min_w, max_w = GOLDEN_FIXTURE_BOUNDS[fixture_name]
+        if not (min_s <= len(sentences) <= max_s):
+            raise AssertionError(
+                f"[{zid}] Fixture {fixture_name} sentence_count={len(sentences)} outside [{min_s}, {max_s}]"
+            )
+        if not (min_w <= expected_windows <= max_w):
+            raise AssertionError(
+                f"[{zid}] Fixture {fixture_name} expected_windows={expected_windows} outside [{min_w}, {max_w}]"
+            )
+
+
+def _verify_bootstrap_json(html: str, zid: str) -> dict[str, Any]:
+    match = _BOOTSTRAP_SCRIPT_RE.search(html)
+    if match is None:
+        raise AssertionError(f"[{zid}] Rendered HTML missing <script id=\"kardenwort-bootstrap\"> JSON island")
+    raw_json = match.group(1).strip()
+    try:
+        payload = json.loads(raw_json)
+    except ValueError as exc:
+        raise AssertionError(f"[{zid}] Invalid #kardenwort-bootstrap JSON: {exc}") from exc
+    if not isinstance(payload, dict) or not payload:
+        raise AssertionError(f"[{zid}] #kardenwort-bootstrap JSON must be a non-empty object")
+    session_data = payload.get("session_data") if isinstance(payload.get("session_data"), dict) else {}
+    observed_zids = {
+        str(val)
+        for val in (
+            payload.get("zid"),
+            payload.get("session_zid"),
+            session_data.get("zid"),
+            session_data.get("session_zid"),
+        )
+        if val
+    }
+    if zid not in observed_zids:
+        raise AssertionError(f"[{zid}] #kardenwort-bootstrap ZID mismatch: observed={sorted(observed_zids)}")
+    return payload
+
+
+def _verify_twin_traffic(
+    zid: str,
+    source_text: str,
+    *,
+    spacy_requests: int | None = None,
+    translation_requests: int | None = None,
+    expect_translation_traffic: bool = False,
+) -> None:
+    if spacy_requests is not None and any(ch.isalpha() for ch in source_text) and spacy_requests <= 0:
+        raise AssertionError(f"[{zid}] Expected > 0 SpaCy Digital Twin requests, observed {spacy_requests}")
+    if translation_requests is not None and expect_translation_traffic and translation_requests <= 0:
+        raise AssertionError(
+            f"[{zid}] Expected > 0 Translation Digital Twin requests for auto-translation, "
+            f"observed {translation_requests}"
+        )
+
+
+def _verify_sqlite_translations(
+    conn: sqlite3.Connection,
+    zid: str,
+    *,
+    expect_text_translations: bool,
+    expect_word_translations: bool,
+) -> None:
+    if expect_text_translations:
+        sent_trans = conn.execute(
+            "SELECT COUNT(*) FROM sentences WHERE session_zid = ? "
+            "AND TRIM(COALESCE(sentence_destination, '')) != ''",
+            (zid,),
+        ).fetchone()[0]
+        if sent_trans <= 0:
+            raise AssertionError(f"[{zid}] Expected non-empty persisted sentence translations, found {sent_trans}")
+    if expect_word_translations:
+        word_trans = conn.execute(
+            "SELECT COUNT(*) FROM words WHERE session_zid = ? "
+            "AND TRIM(COALESCE(word_destination, '')) != ''",
+            (zid,),
+        ).fetchone()[0]
+        if word_trans <= 0:
+            raise AssertionError(f"[{zid}] Expected non-empty persisted word translations, found {word_trans}")
+
+
 def _verify_isolated_golden_output(
     html: Any,
     iso_db: Path,
@@ -235,14 +343,18 @@ def _verify_isolated_golden_output(
     sentences: list[Any],
     expected_windows: int,
     smc: Any,
+    *,
+    fixture_name: str | None = None,
+    spacy_requests: int | None = None,
+    translation_requests: int | None = None,
+    expect_text_translations: bool = False,
+    expect_word_translations: bool = False,
 ) -> tuple[int, int, int, bool]:
-    """Assert concrete HTML, window/sentence count, and isolated SQLite persistence invariants."""
-    if len(sentences) < 1:
-        raise AssertionError(f"[{zid}] Expected >= 1 parsed sentence, got {len(sentences)}")
-    recomputed_windows = smc.get_expected_window_count(len(sentences))
-    if expected_windows < 1 or expected_windows != recomputed_windows:
+    """Assert concrete HTML bootstrap, fixture bounds, twin traffic, and isolated SQLite invariants."""
+    _verify_fixture_bounds(zid, sentences, expected_windows, fixture_name=fixture_name)
+    if smc is not None and expected_windows != smc.get_expected_window_count(len(sentences)):
         raise AssertionError(
-            f"[{zid}] Invalid expected_windows={expected_windows} (recomputed={recomputed_windows})"
+            f"[{zid}] expected_windows={expected_windows} mismatches SentencesModeConfig"
         )
     if not isinstance(html, str) or not html.strip():
         raise AssertionError(f"[{zid}] run_render_flow returned empty or non-string HTML")
@@ -251,6 +363,14 @@ def _verify_isolated_golden_output(
         raise AssertionError(f"[{zid}] Rendered HTML missing <html>...</html> structure")
     if zid not in html:
         raise AssertionError(f"[{zid}] Rendered HTML does not contain session ZID {zid!r}")
+    _verify_bootstrap_json(html, zid)
+    _verify_twin_traffic(
+        zid,
+        source_text,
+        spacy_requests=spacy_requests,
+        translation_requests=translation_requests,
+        expect_translation_traffic=expect_text_translations or expect_word_translations,
+    )
     if not iso_db.is_file() or iso_db.stat().st_size == 0:
         raise AssertionError(f"[{zid}] Isolated SQLite database missing or empty at {iso_db}")
 
@@ -273,10 +393,24 @@ def _verify_isolated_golden_output(
             raise AssertionError(
                 f"[{zid}] Expected > 0 SQLite words rows for alphabetic source text, found {db_word_count}"
             )
+        _verify_sqlite_translations(
+            conn,
+            zid,
+            expect_text_translations=expect_text_translations,
+            expect_word_translations=expect_word_translations,
+        )
     finally:
         conn.close()
 
     return len(html.encode("utf-8")), int(db_sentence_count), int(db_word_count), True
+
+
+def _cleanup_default_temp_dir(path: Path) -> None:
+    shutil.rmtree(path, ignore_errors=True)
+    try:
+        path.parent.rmdir()
+    except OSError:
+        pass
 
 
 def _resolve_isolated_output_root(isolated_dir: str | None) -> Path:
@@ -307,6 +441,7 @@ def _run_isolated_goldens(
     testing_cfg = TestingIsolationConfig.from_config(live_cfg, protected_ports=protected_ports)
     live_cfg_path = repo_root / "config.ini"
     template_cfg = repo_root / "config.ini.template"
+    explicit_dir = bool(isolated_dir)
     iso_root = _resolve_isolated_output_root(isolated_dir)
     secrets_home = iso_root / ".kardenwort-home"
     secrets_home.mkdir(parents=True, exist_ok=True)
@@ -371,6 +506,21 @@ def _run_isolated_goldens(
                 source_text = run["file"].read_text(encoding="utf-8")
                 sentences, _, smc = kardenwort_desk.parse_source_sentences(source_text, "multi", cfg)
                 expected_windows = smc.get_expected_window_count(len(sentences))
+                is_progressive = (
+                    cfg.get("rendering", "display_mode", fallback="").strip().lower() == "progressive"
+                )
+                prog_text = (
+                    cfg.get("pipeline", "progressive_text_translation", fallback="true").strip().lower() == "true"
+                )
+                prog_lemma = (
+                    cfg.get("pipeline", "progressive_lemma_translation", fallback="true").strip().lower() == "true"
+                )
+                auto_text = cfg.get("triggers", "run_text_translation", fallback="").strip().lower() == "auto"
+                auto_lemma = cfg.get("triggers", "run_lemma_base_translation", fallback="").strip().lower() == "auto"
+                expect_text_trans = auto_text and (not is_progressive or not prog_text)
+                expect_word_trans = auto_lemma and (not is_progressive or not prog_lemma)
+                spacy_before = len(twins.spacy.requests)
+                trans_before = len(twins.translation.requests)
 
                 t0 = time.perf_counter()
                 if not dry_run:
@@ -383,6 +533,8 @@ def _run_isolated_goldens(
                         resolved_paths=resolved_paths,
                         spawn_children=False,
                     )
+                    spacy_delta = len(twins.spacy.requests) - spacy_before
+                    trans_delta = len(twins.translation.requests) - trans_before
                     html_bytes, db_sentence_count, db_word_count, checks_passed = _verify_isolated_golden_output(
                         html,
                         iso_db,
@@ -391,14 +543,16 @@ def _run_isolated_goldens(
                         sentences,
                         expected_windows,
                         smc,
+                        fixture_name=run["dir"].name,
+                        spacy_requests=spacy_delta,
+                        translation_requests=trans_delta,
+                        expect_text_translations=expect_text_trans,
+                        expect_word_translations=expect_word_trans,
                     )
                     (run_dir / f"{run['zid']}.html").write_text(html, encoding="utf-8")
                 else:
-                    if len(sentences) < 1 or expected_windows < 1:
-                        raise AssertionError(
-                            f"[{run['zid']}] Dry-run sentence/window check failed: "
-                            f"sentences={len(sentences)}, expected_windows={expected_windows}"
-                        )
+                    _verify_fixture_bounds(run["zid"], sentences, expected_windows, fixture_name=run["dir"].name)
+                    spacy_delta, trans_delta = 0, 0
                     html_bytes, db_sentence_count, db_word_count, checks_passed = 0, 0, 0, True
                 elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 summary_entries.append(
@@ -411,6 +565,8 @@ def _run_isolated_goldens(
                         "html_bytes": html_bytes,
                         "db_sentence_count": db_sentence_count,
                         "db_word_count": db_word_count,
+                        "spacy_requests": spacy_delta,
+                        "translation_requests": trans_delta,
                         "checks_passed": checks_passed,
                         "isolated_db": str(iso_db),
                         "isolated_results": str(iso_results),
@@ -457,10 +613,17 @@ def _run_isolated_goldens(
     if failed:
         return 1
 
-    print(
-        f"[PASS] isolated goldens ({len(summary_entries)} fixture(s), dry_run={dry_run}, "
-        f"summary={iso_root / 'isolated_golden_summary.json'}): firewall active, zero live mutations."
-    )
+    if not explicit_dir:
+        _cleanup_default_temp_dir(iso_root)
+        print(
+            f"[PASS] isolated goldens ({len(summary_entries)} fixture(s), dry_run={dry_run}, "
+            "cleaned temp output): firewall active, zero live mutations."
+        )
+    else:
+        print(
+            f"[PASS] isolated goldens ({len(summary_entries)} fixture(s), dry_run={dry_run}, "
+            f"summary={iso_root / 'isolated_golden_summary.json'}): firewall active, zero live mutations."
+        )
     return 0
 
 

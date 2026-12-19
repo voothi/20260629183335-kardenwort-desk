@@ -12,10 +12,12 @@ import kardenwort_controller
 import kardenwort_desk
 from kardenwort_isolation import OFFLINE_MOCK_PORT, derive_protected_ports
 from tests.live_asset_firewall import (
+    consume_firewall_violations,
     disable_live_asset_firewall,
     get_active_firewall_policy,
     install_live_asset_firewall,
     load_live_config,
+    record_firewall_violation,
 )
 
 
@@ -45,9 +47,12 @@ def _active_protected_ports() -> frozenset[int]:
     return policy.protected_ports if policy is not None else frozenset()
 
 
+_LOOPBACK_OR_WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::", "127.0.0.1", "localhost", "::1"})
+
+
 def _is_loopback_host(host: str) -> bool:
     norm = (host or "").strip().lower().strip("[]")
-    return norm in ("127.0.0.1", "localhost", "::1") or norm.startswith("127.")
+    return norm in _LOOPBACK_OR_WILDCARD_HOSTS or norm.startswith("127.")
 
 
 def pytest_configure(config):
@@ -136,6 +141,18 @@ def capture_raw_stdout_in_tests(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def assert_no_unhandled_firewall_violations():
+    """Fail teardown if any unhandled Live-Asset Firewall breach occurred (even if swallowed by except Exception)."""
+    consume_firewall_violations()
+    yield
+    violations = consume_firewall_violations()
+    assert not violations, (
+        "Unhandled Live-Asset Firewall violation(s) recorded during test execution:\n"
+        + "\n".join(f"  - {item}" for item in violations)
+    )
+
+
+@pytest.fixture(autouse=True)
 def isolate_microservice_sidecars(request, monkeypatch):
     """Hermetically isolate automated test runs from live self-declared localhost daemon ports."""
     is_legacy = request.node.get_closest_marker("legacy") is not None
@@ -158,10 +175,12 @@ def isolate_microservice_sidecars(request, monkeypatch):
         if _is_loopback_host(host) and port == OFFLINE_MOCK_PORT:
             return False
         if _is_loopback_host(host) and port in _active_protected_ports():
-            raise PermissionError(
+            msg = (
                 f"Live-Asset Firewall blocked canonical check_endpoint_reachable "
                 f"targeting live protected port {port} ({server_url!r})"
             )
+            record_firewall_violation(msg)
+            raise PermissionError(msg)
         return orig_check(server_url, connect_timeout=connect_timeout)
 
     monkeypatch.setattr(kardenwort_desk, "check_endpoint_reachable", sandboxed_check)
@@ -179,10 +198,12 @@ def isolate_microservice_sidecars(request, monkeypatch):
             service.is_healthy = False
             return False
         if _is_loopback_host(host) and service.port in _active_protected_ports():
-            raise PermissionError(
+            msg = (
                 f"Live-Asset Firewall blocked canonical probe_health "
                 f"targeting live protected port {service.port} ({host!r})"
             )
+            record_firewall_violation(msg)
+            raise PermissionError(msg)
         return orig_probe(self, service, timeout=timeout)
 
     monkeypatch.setattr(kardenwort_controller.ProcessSupervisor, "probe_health", sandboxed_probe)
@@ -205,10 +226,12 @@ def isolate_microservice_sidecars(request, monkeypatch):
                 ConnectionRefusedError(10061, f"Sandboxed port {port} blocked in test harness")
             )
         if _is_loopback_host(host) and port in _active_protected_ports():
-            raise PermissionError(
+            msg = (
                 f"Live-Asset Firewall blocked canonical urlopen "
                 f"targeting live protected port {port} ({req_url!r})"
             )
+            record_firewall_violation(msg)
+            raise PermissionError(msg)
         return orig_urlopen(url, data, timeout, *args, **kwargs)
 
     monkeypatch.setattr(urllib.request, "urlopen", sandboxed_urlopen)

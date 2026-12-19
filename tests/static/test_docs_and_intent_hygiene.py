@@ -4,12 +4,14 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from typing import Mapping
 
 import pytest
 
 from tests.static.conftest import format_violation
 
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 WIKI_ENV_VAR = "KARDENWORT_WIKI_ROOT"
 REQUIRED_STRUCTURAL_FILES = (
     "index.md",
@@ -81,12 +83,29 @@ def _find_broken_links_in_file(md_path: Path, root: Path) -> list[str]:
     return broken
 
 
+def resolve_wiki_root(
+    repo_root: Path = REPO_ROOT,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Resolve explicit KARDENWORT_WIKI_ROOT or auto-discover sibling wiki/ via linked openspec/."""
+    source_env = os.environ if env is None else env
+    raw = source_env.get(WIKI_ENV_VAR, "").strip()
+    if raw:
+        return Path(raw).resolve()
+    openspec_dir = repo_root / "openspec"
+    if not openspec_dir.exists():
+        return None
+    candidate = openspec_dir.resolve().parent / "wiki"
+    if candidate.is_dir() and (candidate / "index.md").is_file():
+        return candidate
+    return None
+
+
 @pytest.fixture(scope="session")
 def wiki_root() -> Path:
-    raw = os.environ.get(WIKI_ENV_VAR, "").strip()
-    if not raw:
-        pytest.skip(f"{WIKI_ENV_VAR} not set; skipping env-gated wiki hygiene checks.")
-    root = Path(raw).resolve()
+    root = resolve_wiki_root(REPO_ROOT)
+    if root is None:
+        pytest.skip(f"{WIKI_ENV_VAR} not set and no sibling wiki/ discovered; skipping wiki hygiene checks.")
     assert root.is_dir() and (root / "index.md").is_file(), format_violation(
         rule=f"{WIKI_ENV_VAR} MUST point to a valid OKF v0.3 knowledge bundle directory containing index.md.",
         because=f"Configured path {root} is missing or lacks index.md.",

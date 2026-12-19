@@ -327,19 +327,23 @@ class KardenwortDB:
             self.migrations_dir = self._DEFAULT_MIGRATIONS_DIR
 
         # Configure db logger destination
-        results_dir = workspace_dir / "results"
-        if resolved_paths and "results_dir" in resolved_paths:
-            r_dir = resolved_paths.get("results_dir")
-            if r_dir:
-                results_dir = Path(r_dir)
-        elif resolved_paths and "generated_results_dir" in resolved_paths:
-            r_dir = resolved_paths.get("generated_results_dir")
-            if r_dir:
-                results_dir = Path(r_dir)
+        results_dir = None
+        if resolved_paths and resolved_paths.get("results_dir"):
+            results_dir = Path(resolved_paths["results_dir"])
+        elif resolved_paths and resolved_paths.get("generated_results_dir"):
+            results_dir = Path(resolved_paths["generated_results_dir"])
         elif config and hasattr(config, "get"):
-            r_dir = config.get("settings", "results_dir", fallback=None)
+            r_dir = config.get("project_structure", "generated_results_dir", fallback=None) or config.get(
+                "settings", "results_dir", fallback=None
+            )
             if r_dir:
-                results_dir = Path(r_dir)
+                r_path = Path(r_dir)
+                results_dir = r_path if r_path.is_absolute() else (workspace_dir / r_path).resolve()
+        if results_dir is None:
+            if db_path and not self.db_path.is_relative_to(workspace_dir):
+                results_dir = self.db_path.parent / "results"
+            else:
+                results_dir = workspace_dir / "results"
 
 
         max_mb = 5.0

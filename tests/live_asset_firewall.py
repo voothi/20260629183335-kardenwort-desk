@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import sys
 import threading
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, NoReturn, Optional
 import urllib.parse
 
 from kardenwort_isolation import derive_protected_ports
@@ -120,9 +120,31 @@ class _FirewallState:
         self.policy: Optional[LiveAssetPolicy] = None
         self.hook_installed: bool = False
         self.ro_backup_depth: int = 0
+        self.expect_violation_depth: int = 0
+        self.violations: list[str] = []
 
 
 _STATE = _FirewallState()
+
+
+def record_firewall_violation(message: str) -> None:
+    """Record a blocked firewall event out-of-band unless suppressed by expect_firewall_violation()."""
+    with _STATE.lock:
+        if _STATE.expect_violation_depth <= 0:
+            _STATE.violations.append(message)
+
+
+def consume_firewall_violations() -> list[str]:
+    """Return and clear all out-of-band firewall violations recorded since the last reset."""
+    with _STATE.lock:
+        recorded = list(_STATE.violations)
+        _STATE.violations.clear()
+        return recorded
+
+
+def _raise_blocked(message: str) -> NoReturn:
+    record_firewall_violation(message)
+    raise PermissionError(message)
 
 
 def _is_write_open(mode: Any, flags: Any) -> bool:
@@ -145,13 +167,13 @@ def _check_mutation_target(raw_path: Any, policy: LiveAssetPolicy, event: str) -
         return
     norm = _norm_path(raw_path)
     if norm == policy.live_secrets_path:
-        raise PermissionError(f"Live-Asset Firewall blocked {event} on live secrets store: {raw_path}")
+        _raise_blocked(f"Live-Asset Firewall blocked {event} on live secrets store: {raw_path}")
     if norm == policy.live_config_path:
-        raise PermissionError(f"Live-Asset Firewall blocked {event} on live config.ini: {raw_path}")
+        _raise_blocked(f"Live-Asset Firewall blocked {event} on live config.ini: {raw_path}")
     if norm in policy.live_db_paths:
-        raise PermissionError(f"Live-Asset Firewall blocked {event} on live SQLite asset: {raw_path}")
+        _raise_blocked(f"Live-Asset Firewall blocked {event} on live SQLite asset: {raw_path}")
     if _is_under_protected_dir(norm, policy.live_dir_prefixes):
-        raise PermissionError(f"Live-Asset Firewall blocked {event} inside live directory: {raw_path}")
+        _raise_blocked(f"Live-Asset Firewall blocked {event} inside live directory: {raw_path}")
 
 
 def _parse_sqlite_target(raw: str) -> tuple[str, bool, bool]:
@@ -161,10 +183,13 @@ def _parse_sqlite_target(raw: str) -> tuple[str, bool, bool]:
     qs = urllib.parse.parse_qs(parts.query)
     modes = qs.get("mode", [])
     is_ro = bool(modes) and all(m == "ro" for m in modes)
+    netloc = urllib.parse.unquote(parts.netloc)
     path_text = urllib.parse.unquote(parts.path)
-    is_memory = path_text == ":memory:" or (bool(modes) and all(m == "memory" for m in modes))
-    if len(path_text) >= 3 and path_text[0] == "/" and path_text[2] == ":":
+    if len(netloc) == 2 and netloc[0].isalpha() and netloc[1] == ":":
+        path_text = netloc + path_text
+    elif len(path_text) >= 3 and path_text[0] == "/" and path_text[1].isalpha() and path_text[2] == ":":
         path_text = path_text[1:]
+    is_memory = path_text == ":memory:" or (bool(modes) and all(m == "memory" for m in modes))
     return path_text, is_ro, is_memory
 
 
@@ -183,7 +208,7 @@ def _handle_open_event(args: tuple[Any, ...], policy: LiveAssetPolicy) -> None:
     flags = args[2] if len(args) > 2 else None
     norm = _norm_path(raw_path)
     if norm == policy.live_secrets_path:
-        raise PermissionError(f"Live-Asset Firewall blocked open on live secrets store: {raw_path}")
+        _raise_blocked(f"Live-Asset Firewall blocked open on live secrets store: {raw_path}")
     if not _is_write_open(mode, flags):
         return
     _check_mutation_target(raw_path, policy, "open(write)")
@@ -202,17 +227,19 @@ def _handle_sqlite_event(args: tuple[Any, ...], policy: LiveAssetPolicy) -> None
     if raw == ":memory:":
         return
     fs_path, is_ro_uri, is_memory = _parse_sqlite_target(raw)
-    if is_memory or not fs_path:
+    if not fs_path or fs_path == ":memory:":
         return
     norm = _norm_path(fs_path)
     if norm in policy.live_db_paths:
-        if _STATE.ro_backup_depth > 0 and is_ro_uri:
+        if _STATE.ro_backup_depth > 0 and is_ro_uri and not is_memory:
             return
-        raise PermissionError(f"Live-Asset Firewall blocked sqlite3.connect to live database: {raw}")
+        _raise_blocked(f"Live-Asset Firewall blocked sqlite3.connect to live database: {raw}")
     if _is_under_protected_dir(norm, policy.live_dir_prefixes):
-        raise PermissionError(f"Live-Asset Firewall blocked sqlite3.connect inside live directory: {raw}")
+        _raise_blocked(f"Live-Asset Firewall blocked sqlite3.connect inside live directory: {raw}")
     if norm in (policy.live_config_path, policy.live_secrets_path):
-        raise PermissionError(f"Live-Asset Firewall blocked sqlite3.connect on live config/secrets: {raw}")
+        _raise_blocked(f"Live-Asset Firewall blocked sqlite3.connect on live config/secrets: {raw}")
+    if is_memory:
+        return
 
 
 def _handle_socket_event(event: str, args: tuple[Any, ...], policy: LiveAssetPolicy) -> None:
@@ -220,7 +247,7 @@ def _handle_socket_event(event: str, args: tuple[Any, ...], policy: LiveAssetPol
         return
     host, port = args[1][0], args[1][1]
     if isinstance(port, int) and port in policy.protected_ports and _is_loopback_or_wildcard(host):
-        raise PermissionError(
+        _raise_blocked(
             f"Live-Asset Firewall blocked {event} targeting live protected port {port} ({host!r})"
         )
 
@@ -236,7 +263,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     elif event in ("os.remove", "os.unlink", "os.mkdir", "os.rmdir", "os.truncate", "os.chmod"):
         if args:
             _check_mutation_target(args[0], policy, event)
-    elif event in ("os.rename", "os.replace"):
+    elif event in ("os.rename", "os.replace", "os.link", "os.symlink"):
         for idx in (0, 1):
             if len(args) > idx:
                 _check_mutation_target(args[idx], policy, event)
@@ -269,6 +296,7 @@ def disable_live_asset_firewall() -> None:
     with _STATE.lock:
         _STATE.enabled = False
         _STATE.ro_backup_depth = 0
+        _STATE.expect_violation_depth = 0
 
 
 def get_active_firewall_policy() -> Optional[LiveAssetPolicy]:
@@ -310,3 +338,15 @@ def allow_live_db_ro_backup() -> Iterator[None]:
     finally:
         with _STATE.lock:
             _STATE.ro_backup_depth = max(0, _STATE.ro_backup_depth - 1)
+
+
+@contextmanager
+def expect_firewall_violation() -> Iterator[None]:
+    """Suppress out-of-band violation recording strictly inside intentional negative firewall probes."""
+    with _STATE.lock:
+        _STATE.expect_violation_depth += 1
+    try:
+        yield
+    finally:
+        with _STATE.lock:
+            _STATE.expect_violation_depth = max(0, _STATE.expect_violation_depth - 1)

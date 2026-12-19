@@ -21,6 +21,7 @@ from kardenwort_isolation import OFFLINE_MOCK_PORT, derive_protected_ports, reso
 from kardenwort_state_runtime import refresh_preferences
 from tests.live_asset_firewall import (
     allow_live_db_ro_backup,
+    expect_firewall_violation,
     load_live_config,
     resolve_live_db_path,
 )
@@ -56,8 +57,9 @@ def _clone_live_db_wal_safe(live_db: Path, dest_db: Path) -> None:
     src_uri = f"{live_db.resolve().as_uri()}?mode=ro"
     with allow_live_db_ro_backup():
         # Defense-in-depth: direct non-URI/RW connect to live DB MUST stay blocked even inside backup scope
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            sqlite3.connect(str(live_db))
+        with expect_firewall_violation():
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                sqlite3.connect(str(live_db))
         src_conn = sqlite3.connect(src_uri, uri=True)
         try:
             dst_conn = sqlite3.connect(str(dest_db))
@@ -125,13 +127,17 @@ def _clone_controller_server(
     testing_port: int,
     protected_ports: frozenset[int],
 ) -> Iterator[tuple[str, Any, desk.SqliteStorageAdapter]]:
-    config, paths, gd, _ = desk.load_config(REPO_ROOT / "config.ini")
+    base_cfg_path = REPO_ROOT / "config.ini"
+    if not base_cfg_path.is_file():
+        base_cfg_path = REPO_ROOT / "config.ini.template"
+    config, paths, gd, _ = desk.load_config(base_cfg_path)
     results_dir = tmp_path / "results"
     favorites_dir = tmp_path / "favorites"
     results_dir.mkdir(parents=True, exist_ok=True)
     favorites_dir.mkdir(parents=True, exist_ok=True)
     secrets_file = tmp_path / "secrets.ini"
     secrets_file.write_text("", encoding="utf-8")
+    offline_url = f"http://127.0.0.1:{OFFLINE_MOCK_PORT}"
 
     config.read_dict({
         "secrets": {"secrets_file": str(secrets_file)},
@@ -143,6 +149,12 @@ def _clone_controller_server(
             "save_to_favorites_on_export": "true",
         },
         "server": {"enabled": "true", "host": "127.0.0.1", "api_key": CLONE_TOKEN},
+        "services": {
+            "spacy_server_url": offline_url,
+            "translation_server_url": offline_url,
+            "intellifiller_server_url": offline_url,
+            "anki_connect_url": offline_url,
+        },
     })
     paths = dict(paths)
     paths.update(
@@ -210,7 +222,9 @@ def test_track_b_wal_safe_online_clone_schema_restore_lookup_export_and_receipts
     assert clone_db.is_file() and clone_db.stat().st_size > 0
 
     # 1. Schema, migration idempotency, and integrity_check on the cloned real production DB
-    db = KardenwortDB(db_path=clone_db)
+    clone_results = tmp_path / "results"
+    clone_results.mkdir(parents=True, exist_ok=True)
+    db = KardenwortDB(db_path=clone_db, resolved_paths={"results_dir": clone_results})
     with db.get_connection(read_only=True) as conn:
         integrity = [tuple(r) for r in conn.execute("PRAGMA integrity_check;").fetchall()]
         assert integrity == [("ok",)], integrity

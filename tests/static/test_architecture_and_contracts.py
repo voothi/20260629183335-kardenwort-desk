@@ -5,10 +5,10 @@ import ast
 import concurrent.futures
 import configparser
 import json
-import os
 import re
 import sqlite3
 import subprocess
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -18,6 +18,7 @@ import pytest
 import kardenwort_desk as desk
 from tests.static import CANONICAL_TEST_MANIFEST, FROZEN_LEGACY_TEST_FILES
 from tests.static.conftest import AstParseCache, format_violation
+from tests.static.test_docs_and_intent_hygiene import resolve_wiki_root
 
 
 class CircularDependencyError(AssertionError):
@@ -36,7 +37,8 @@ BANNED_CORE_IMPORTS = frozenset({
     "subprocess",
     "aiohttp",
 })
-BANNED_PURE_IO_IMPORTS = BANNED_CORE_IMPORTS | frozenset({"os", "pathlib", "shutil"})
+BANNED_PURE_IO_IMPORTS = BANNED_CORE_IMPORTS | frozenset({"os", "pathlib", "shutil", "io", "builtins"})
+BANNED_CORE_WRITE_IMPORTS = frozenset({"io", "builtins"})
 BANNED_SHELL_MODULES = frozenset({
     "kardenwort_desk",
     "kardenwort_controller",
@@ -121,7 +123,9 @@ BOUNDED_EXTRACTED_MODULES = (
     "kardenwort_theme",
     "kardenwort_translation_validation",
     "kardenwort_unresolved_work",
+    "text_tokenizer",
 )
+_LEGACY_MONOLITH_NAMES = frozenset({"kardenwort_desk.py", "kardenwort_controller.py", "kardenwort_db.py"})
 GOVERNED_SHELL_SLICES: dict[str, frozenset[str]] = {
     "kardenwort_db.py": frozenset({
         "get_connection",
@@ -749,19 +753,21 @@ def _check_pure_module(ast_cache: AstParseCache, path: Path, banned_imports: fro
     imports = _collect_imports(tree)
     direct_calls, attr_calls = _collect_call_names(tree)
     issues: list[str] = []
-    bad_io = sorted(imports & banned_imports)
+    bad_io = sorted(imports & (banned_imports | BANNED_CORE_WRITE_IMPORTS))
     if bad_io:
         issues.append(f"{path.name}: banned I/O imports {bad_io}")
     bad_shell = sorted(imports & BANNED_SHELL_MODULES)
     if bad_shell:
         issues.append(f"{path.name}: shell imports {bad_shell}")
-    bad_calls = sorted((direct_calls & BANNED_DYNAMIC_CALLS) | (attr_calls & (BANNED_FS_WRITE_CALLS - {"open"})))
+    bad_calls = sorted((direct_calls & BANNED_DYNAMIC_CALLS) | (attr_calls & BANNED_FS_WRITE_CALLS))
     if bad_calls:
         issues.append(f"{path.name}: forbidden calls {bad_calls}")
     return issues
 
 
-def test_pure_domain_and_core_modules_have_no_io_or_shell_imports(ast_cache: AstParseCache, repo_root: Path) -> None:
+def test_pure_domain_and_core_modules_have_no_io_or_shell_imports(
+    ast_cache: AstParseCache, repo_root: Path, tmp_path: Path
+) -> None:
     violations: list[str] = []
     for name in PURE_DOMAIN_MODULES:
         violations.extend(_check_pure_module(ast_cache, repo_root / f"{name}.py", BANNED_PURE_IO_IMPORTS))
@@ -775,6 +781,17 @@ def test_pure_domain_and_core_modules_have_no_io_or_shell_imports(ast_cache: Ast
         rule="Pure functional core and contract modules MUST NOT import I/O, UI, DB, network, or shell modules.",
         because="; ".join(violations),
         fix="Move I/O or shell coordination out of the pure module into an imperative shell adapter.",
+    )
+    # Self-test: _check_pure_module MUST reject io.open and builtins.open write bypasses.
+    io_probe = tmp_path / "probe_io_write.py"
+    io_probe.write_text("import io\nio.open('leak.txt', 'w')\n", encoding="utf-8")
+    builtins_probe = tmp_path / "probe_builtins_write.py"
+    builtins_probe.write_text("import builtins\nbuiltins.open('leak.txt', 'w')\n", encoding="utf-8")
+    io_issues = _check_pure_module(ast_cache, io_probe, BANNED_CORE_IMPORTS)
+    builtins_issues = _check_pure_module(ast_cache, builtins_probe, BANNED_CORE_IMPORTS)
+    assert any("io" in msg for msg in io_issues) and any("open" in msg for msg in io_issues), io_issues
+    assert any("builtins" in msg for msg in builtins_issues) and any("open" in msg for msg in builtins_issues), (
+        builtins_issues
     )
 
 
@@ -833,6 +850,18 @@ def test_cycle_detector_raises_circular_dependency_error() -> None:
 
 
 def test_extracted_modules_meet_cyclomatic_complexity_ceiling(ast_cache: AstParseCache, repo_root: Path) -> None:
+    expected_bounded = {
+        p.stem for p in repo_root.glob("kardenwort_*.py") if p.name not in _LEGACY_MONOLITH_NAMES
+    } | {"text_tokenizer", "b64util"}
+    missing_bounded = sorted(expected_bounded - set(BOUNDED_EXTRACTED_MODULES))
+    assert not missing_bounded, format_violation(
+        rule=(
+            "BOUNDED_EXTRACTED_MODULES MUST dynamically cover every extracted "
+            "kardenwort_*.py + text_tokenizer + b64util."
+        ),
+        because=f"Unregistered extracted module(s): {missing_bounded}.",
+        fix="Add missing extracted modules to BOUNDED_EXTRACTED_MODULES so CC <= 7 is enforced.",
+    )
     violations: list[str] = []
     for name in BOUNDED_EXTRACTED_MODULES:
         tree = ast_cache.parse(repo_root / f"{name}.py")
@@ -1086,15 +1115,39 @@ _TRACKED_INI_SECRET_KEY_NAMES = frozenset({
     "token",
     "password",
     "secret",
+    "auth_key",
+    "access_key",
+    "private_key",
 })
-_TRACKED_INI_SECRET_KEY_SUFFIXES = ("_api_key", "_token", "_secret", "_password")
+_TRACKED_INI_SECRET_KEY_SUFFIXES = (
+    "_api_key",
+    "_token",
+    "_secret",
+    "_password",
+    "_auth_key",
+    "_access_key",
+    "_private_key",
+)
 
 
-def _is_tracked_ini_secret_key(key: str) -> bool:
+def _is_tracked_ini_secret_key(key: str, section: str = "") -> bool:
     low = key.strip().lower()
     if low in _TRACKED_INI_SECRET_KEY_NAMES:
         return True
+    if section.strip().lower() == "deepl" and low == "key":
+        return True
     return low.endswith(_TRACKED_INI_SECRET_KEY_SUFFIXES)
+
+
+def _has_url_userinfo(raw_val: str | None) -> bool:
+    text = (raw_val or "").strip()
+    if "://" not in text or "@" not in text:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except ValueError:
+        return False
+    return bool(parsed.username or parsed.password)
 
 
 def _list_tracked_ini_files(repo_root: Path) -> list[str]:
@@ -1121,11 +1174,11 @@ def _scan_ini_files_for_secrets(base_root: Path, rel_paths: Sequence[str]) -> li
             leaked.append(f"{rel_path}:<PARSE_ERROR:{type(exc).__name__}>")
             continue
         for key, raw_val in parsed_cfg.defaults().items():
-            if _is_tracked_ini_secret_key(key) and (raw_val or "").strip():
+            if (_is_tracked_ini_secret_key(key, "DEFAULT") and (raw_val or "").strip()) or _has_url_userinfo(raw_val):
                 leaked.append(f"{rel_path}:[DEFAULT] {key}")
         for section in parsed_cfg.sections():
             for key, raw_val in parsed_cfg.items(section):
-                if _is_tracked_ini_secret_key(key) and (raw_val or "").strip():
+                if (_is_tracked_ini_secret_key(key, section) and (raw_val or "").strip()) or _has_url_userinfo(raw_val):
                     leaked.append(f"{rel_path}:[{section}] {key}")
     return leaked
 
@@ -1175,9 +1228,16 @@ def test_config_template_and_runtime_default_parity(repo_root: Path, tmp_path: P
         "auth_token = leaked-4\n"
         "client_secret = leaked-5\n"
         "db_password = leaked-6\n"
+        "auth_key = leaked-7\n"
+        "aws_access_key = leaked-8\n"
+        "ssh_private_key = leaked-9\n"
+        "service_url = http://user:pass@127.0.0.1:8081\n"
+        "plain_url = http://127.0.0.1:8081\n"
         "prompt_template = non-secret-prompt\n"
         "empty_api_key =\n"
-        "; commented_token = ignored\n",
+        "; commented_token = ignored\n"
+        "[DeepL]\n"
+        "Key = leaked-deepl\n",
         encoding="utf-8",
     )
     probe_hits = _scan_ini_files_for_secrets(probe_dir, ["probe.ini"])
@@ -1188,6 +1248,11 @@ def test_config_template_and_runtime_default_parity(repo_root: Path, tmp_path: P
         "probe.ini:[probe] auth_token",
         "probe.ini:[probe] client_secret",
         "probe.ini:[probe] db_password",
+        "probe.ini:[probe] auth_key",
+        "probe.ini:[probe] aws_access_key",
+        "probe.ini:[probe] ssh_private_key",
+        "probe.ini:[probe] service_url",
+        "probe.ini:[DeepL] key",
     ], f"Secret-leak scanner self-check mismatch: {probe_hits}"
     _assert_loaded_template_owner_defaults(repo_root, tmp_path)
     # Owner Item 11A strict runtime fallback parity (empty config matches config.ini.template defaults).
@@ -1620,10 +1685,10 @@ def _route_covered_by_exact_paths(endpoint: str, exact_paths: frozenset[str]) ->
 
 
 def _wiki_documented_api_routes() -> list[str]:
-    wiki_root = os.environ.get("KARDENWORT_WIKI_ROOT", "").strip()
-    if not wiki_root:
+    wiki_root = resolve_wiki_root(Path(__file__).resolve().parents[2])
+    if wiki_root is None:
         return []
-    contract_path = Path(wiki_root) / "contracts" / "20261213181510-service-api-sse-and-error-contracts.md"
+    contract_path = wiki_root / "contracts" / "20261213181510-service-api-sse-and-error-contracts.md"
     if not contract_path.is_file():
         return []
     text = contract_path.read_text(encoding="utf-8")
@@ -1705,17 +1770,171 @@ def _node_calls_self_auth_token(node: ast.AST) -> bool:
     return False
 
 
+def _call_disables_require_configured(node: ast.Call) -> bool:
+    for kw in node.keywords:
+        if kw.arg == "require_configured":
+            return not (isinstance(kw.value, ast.Constant) and kw.value.value is True)
+    return False
+
+
+def _extract_string_set(node: ast.expr) -> set[str] | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return {node.value}
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        vals: set[str] = set()
+        for elt in node.elts:
+            if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                return None
+            vals.add(elt.value)
+        return vals
+    return None
+
+
+def _eval_method_predicate(test: ast.expr, http_method: str) -> bool | None:
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        inner = _eval_method_predicate(test.operand, http_method)
+        return None if inner is None else (not inner)
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
+        return None
+    if not (isinstance(test.left, ast.Name) and test.left.id == "method"):
+        return None
+    op = test.ops[0]
+    rhs = _extract_string_set(test.comparators[0])
+    if rhs is None:
+        return None
+    if isinstance(op, ast.Eq):
+        return len(rhs) == 1 and http_method in rhs
+    if isinstance(op, ast.NotEq):
+        return len(rhs) == 1 and http_method not in rhs
+    if isinstance(op, ast.In):
+        return http_method in rhs
+    if isinstance(op, ast.NotIn):
+        return http_method not in rhs
+    return None
+
+
+def _node_direct_auth_kind(
+    node: ast.AST,
+    http_method: str,
+    methods: Mapping[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    depth: int,
+) -> str:
+    found = "none"
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Call):
+            continue
+        is_self, target = _call_target_name(sub)
+        if not is_self:
+            continue
+        if target == "_authenticate_token":
+            if _call_disables_require_configured(sub):
+                return "unsafe_unconfigured"
+            found = "token"
+        elif target == "_require_credential_admission":
+            cand = "token" if _is_allow_browser_nav_false(sub) else "browser"
+            if found == "none":
+                found = cand
+        elif depth < 1 and target in methods:
+            helper_auth, _ = _block_method_auth(methods[target].body, http_method, methods, depth + 1)
+            if helper_auth == "unsafe_unconfigured":
+                return "unsafe_unconfigured"
+            if helper_auth in ("token", "browser") and found == "none":
+                found = helper_auth
+    return found
+
+
+def _merge_if_branch_auth(
+    b_auth: str,
+    b_exits: bool,
+    e_auth: str,
+    e_exits: bool,
+) -> tuple[str, bool]:
+    if "unsafe_unconfigured" in (b_auth, e_auth):
+        return "unsafe_unconfigured", False
+    if b_auth == "raised" and e_auth == "raised":
+        return "raised", True
+    if b_auth == "raised":
+        return e_auth, e_exits
+    if e_auth == "raised":
+        return b_auth, b_exits
+    if (b_exits and b_auth == "none") or (e_exits and e_auth == "none"):
+        return "none", True
+    if b_auth == "token" and e_auth == "token":
+        return "token", b_exits and e_exits
+    if b_auth in ("token", "browser") and e_auth in ("token", "browser"):
+        return "browser", b_exits and e_exits
+    return "none", b_exits and e_exits
+
+
+def _stmt_method_auth(
+    stmt: ast.stmt,
+    http_method: str,
+    methods: Mapping[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    depth: int,
+) -> tuple[str, bool]:
+    if isinstance(stmt, ast.Raise):
+        return "raised", True
+    if isinstance(stmt, ast.Return):
+        val_auth = _node_direct_auth_kind(stmt.value, http_method, methods, depth) if stmt.value else "none"
+        return val_auth, True
+    if isinstance(stmt, ast.If):
+        pred = _eval_method_predicate(stmt.test, http_method)
+        if pred is True:
+            return _block_method_auth(stmt.body, http_method, methods, depth)
+        if pred is False:
+            return _block_method_auth(stmt.orelse, http_method, methods, depth)
+        b_auth, b_exits = _block_method_auth(stmt.body, http_method, methods, depth)
+        e_auth, e_exits = _block_method_auth(stmt.orelse, http_method, methods, depth)
+        return _merge_if_branch_auth(b_auth, b_exits, e_auth, e_exits)
+    if isinstance(stmt, ast.Try):
+        if any(_except_catches_structured_error(h) for h in stmt.handlers):
+            if any(_node_calls_self_auth_token(s) for s in stmt.body):
+                return "none", False
+        return _block_method_auth(stmt.body, http_method, methods, depth)
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        return _block_method_auth(stmt.body, http_method, methods, depth)
+    return _node_direct_auth_kind(stmt, http_method, methods, depth), False
+
+
+def _block_method_auth(
+    stmts: Sequence[ast.stmt],
+    http_method: str,
+    methods: Mapping[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    depth: int,
+) -> tuple[str, bool]:
+    established = "none"
+    for stmt in stmts:
+        st_auth, st_exits = _stmt_method_auth(stmt, http_method, methods, depth)
+        if st_auth == "unsafe_unconfigured":
+            return "unsafe_unconfigured", False
+        if established == "none":
+            if st_auth == "raised":
+                return "raised", True
+            if st_auth in ("token", "browser"):
+                established = st_auth
+                if st_exits:
+                    return established, True
+            elif st_exits:
+                return "none", True
+        elif st_exits:
+            return established, True
+    return established, False
+
+
 def _analyze_handler_auth_ast(
     handler_name: str,
     methods: Mapping[str, ast.FunctionDef | ast.AsyncFunctionDef],
-) -> dict[str, bool]:
-    info = {
+    route_methods: tuple[str, ...] | None = None,
+) -> dict[str, object]:
+    info: dict[str, object] = {
         "has_auth_token": False,
         "has_token_only_admission": False,
         "has_browser_nav_admission": False,
         "has_optional_try_auth": False,
         "has_non_get_guarded_auth": False,
+        "has_unconfigured_auth_bypass": False,
         "rejects_query_token": False,
+        "method_auth": {},
     }
     visited: set[str] = set()
     queue_names: list[tuple[str, int]] = [(handler_name, 0)]
@@ -1736,6 +1955,8 @@ def _analyze_handler_auth_ast(
                 is_self, target = _call_target_name(node)
                 if is_self and target == "_authenticate_token":
                     info["has_auth_token"] = True
+                    if _call_disables_require_configured(node):
+                        info["has_unconfigured_auth_bypass"] = True
                 elif is_self and target == "_require_credential_admission":
                     if _is_allow_browser_nav_false(node):
                         info["has_token_only_admission"] = True
@@ -1750,6 +1971,16 @@ def _analyze_handler_auth_ast(
                     and target not in ("_authenticate_token", "_require_credential_admission")
                 ):
                     queue_names.append((target, depth + 1))
+
+    if handler_name in methods:
+        checked_methods = [m for m in (route_methods or ("GET", "POST")) if m != "OPTIONS"]
+        method_auth: dict[str, str] = {}
+        for http_method in checked_methods:
+            auth_res, _ = _block_method_auth(methods[handler_name].body, http_method, methods, 0)
+            method_auth[http_method] = auth_res
+            if auth_res == "unsafe_unconfigured":
+                info["has_unconfigured_auth_bypass"] = True
+        info["method_auth"] = method_auth
     return info
 
 
@@ -1757,8 +1988,13 @@ def _check_route_auth_policy_matches_ast(
     route_label: str,
     policy: str,
     route_methods: tuple[str, ...],
-    auth_info: Mapping[str, bool],
+    auth_info: Mapping[str, object],
 ) -> str | None:
+    if auth_info.get("has_unconfigured_auth_bypass"):
+        return f"{route_label} (require_configured=False bypass, ast={dict(auth_info)})"
+    non_opt = [m for m in route_methods if m != "OPTIONS"]
+    method_auth = auth_info.get("method_auth")
+    per_method = method_auth if isinstance(method_auth, Mapping) else {}
     if policy == "public":
         if (
             "POST" in route_methods
@@ -1769,18 +2005,25 @@ def _check_route_auth_policy_matches_ast(
             return f"{route_label} (declared=public, ast={dict(auth_info)})"
         return None
     if policy == "token_required":
-        enforces_token = auth_info["has_auth_token"] or auth_info["has_token_only_admission"]
-        skips_get = auth_info["has_non_get_guarded_auth"] and "GET" in route_methods
+        enforces_token = bool(auth_info["has_auth_token"] or auth_info["has_token_only_admission"])
+        all_branches_token = bool(non_opt) and all(per_method.get(m) in ("token", "raised") for m in non_opt)
         if (
             not enforces_token
+            or not all_branches_token
             or auth_info["has_browser_nav_admission"]
             or auth_info["has_optional_try_auth"]
-            or skips_get
         ):
             return f"{route_label} (declared=token_required, ast={dict(auth_info)})"
         return None
     if policy == "browser_or_token":
-        if not auth_info["has_browser_nav_admission"] or auth_info["has_optional_try_auth"]:
+        all_branches_guarded = bool(non_opt) and all(
+            per_method.get(m) in ("browser", "token", "raised") for m in non_opt
+        )
+        if (
+            not auth_info["has_browser_nav_admission"]
+            or not all_branches_guarded
+            or auth_info["has_optional_try_auth"]
+        ):
             return f"{route_label} (declared=browser_or_token, ast={dict(auth_info)})"
         return None
     if policy == "optional_token_redacted":
@@ -1796,7 +2039,8 @@ def _check_route_auth_policy_matches_ast(
         if (
             "GET" not in route_methods
             or "POST" not in route_methods
-            or not auth_info["has_non_get_guarded_auth"]
+            or per_method.get("GET") != "none"
+            or per_method.get("POST") != "token"
             or auth_info["has_browser_nav_admission"]
             or auth_info["has_optional_try_auth"]
         ):
@@ -1857,8 +2101,24 @@ def test_controller_declarative_route_table_parity(ast_cache: AstParseCache, rep
         for spec in all_specs
     ]
     route_checks.append(("/ (session query)", routes.ROOT_LOOKUP_HANDLER_NAME, "browser_or_token", ("GET", "OPTIONS")))
+    # Verify _authenticate_token itself defaults require_configured=True in its signature.
+    auth_fn = handler_ast_map.get("_authenticate_token")
+    assert auth_fn is not None, "ControllerRequestHandler._authenticate_token missing"
+    kw_defaults = dict(zip(
+        (arg.arg for arg in auth_fn.args.kwonlyargs),
+        auth_fn.args.kw_defaults,
+    ))
+    req_cfg_default = kw_defaults.get("require_configured")
+    assert isinstance(req_cfg_default, ast.Constant) and req_cfg_default.value is True, format_violation(
+        rule="ControllerRequestHandler._authenticate_token MUST default require_configured=True.",
+        because=(
+            "Observed kwonly default for require_configured="
+            f"{ast.dump(req_cfg_default) if req_cfg_default else None}."
+        ),
+        fix="Set require_configured: bool = True on ControllerRequestHandler._authenticate_token.",
+    )
     for route_label, hname, policy, rmethods in route_checks:
-        auth_info = _analyze_handler_auth_ast(hname, handler_ast_map)
+        auth_info = _analyze_handler_auth_ast(hname, handler_ast_map, rmethods)
         mismatch = _check_route_auth_policy_matches_ast(f"{route_label}->{hname}", policy, rmethods, auth_info)
         if mismatch is not None:
             policy_drift.append(mismatch)
@@ -1878,21 +2138,61 @@ def test_controller_declarative_route_table_parity(ast_cache: AstParseCache, rep
         "            pass\n"
         "    def h_unprotected(self, method, path, qs, match=None):\n"
         "        return None\n"
+        "    def h_post_only_branch(self, method, path, qs, match=None):\n"
+        "        if method == 'POST':\n"
+        "            self._authenticate_token(require_configured=True)\n"
+        "        self._send_json(200, {'ok': True})\n"
+        "    def h_early_return_bypass(self, method, path, qs, match=None):\n"
+        "        if qs.get('fast'):\n"
+        "            self._send_json(200, {'leak': True})\n"
+        "            return\n"
+        "        self._authenticate_token(require_configured=True)\n"
+        "    def h_require_cfg_false(self, method, path, qs, match=None):\n"
+        "        self._authenticate_token(require_configured=False)\n"
+        "    def h_both_branches_auth(self, method, path, qs, match=None):\n"
+        "        if method == 'POST':\n"
+        "            self._authenticate_token(require_configured=True)\n"
+        "        else:\n"
+        "            self._authenticate_token(require_configured=True)\n"
     )
     syn_cls = ast.parse(synthetic_src).body[0]
     syn_methods = {n.name: n for n in syn_cls.body if isinstance(n, ast.FunctionDef)}
     assert _check_route_auth_policy_matches_ast(
-        "/a", "browser_or_token", ("POST",), _analyze_handler_auth_ast("h_token_only", syn_methods)
+        "/a", "browser_or_token", ("POST",), _analyze_handler_auth_ast("h_token_only", syn_methods, ("POST",))
     ) is not None
     assert _check_route_auth_policy_matches_ast(
-        "/b", "token_required", ("GET",), _analyze_handler_auth_ast("h_opt_no_qs_guard", syn_methods)
+        "/b", "token_required", ("GET",), _analyze_handler_auth_ast("h_opt_no_qs_guard", syn_methods, ("GET",))
     ) is not None
     assert _check_route_auth_policy_matches_ast(
-        "/c", "token_required", ("POST",), _analyze_handler_auth_ast("h_unprotected", syn_methods)
+        "/c", "token_required", ("POST",), _analyze_handler_auth_ast("h_unprotected", syn_methods, ("POST",))
     ) is not None
     assert _check_route_auth_policy_matches_ast(
-        "/d", "optional_token_redacted", ("GET",), _analyze_handler_auth_ast("h_opt_no_qs_guard", syn_methods)
+        "/d", "optional_token_redacted", ("GET",), _analyze_handler_auth_ast("h_opt_no_qs_guard", syn_methods, ("GET",))
     ) is not None
+    assert _check_route_auth_policy_matches_ast(
+        "/e",
+        "token_required",
+        ("GET", "POST", "OPTIONS"),
+        _analyze_handler_auth_ast("h_post_only_branch", syn_methods, ("GET", "POST", "OPTIONS")),
+    ) is not None
+    assert _check_route_auth_policy_matches_ast(
+        "/f",
+        "token_required",
+        ("GET", "OPTIONS"),
+        _analyze_handler_auth_ast("h_early_return_bypass", syn_methods, ("GET", "OPTIONS")),
+    ) is not None
+    assert _check_route_auth_policy_matches_ast(
+        "/g",
+        "token_required",
+        ("POST", "OPTIONS"),
+        _analyze_handler_auth_ast("h_require_cfg_false", syn_methods, ("POST", "OPTIONS")),
+    ) is not None
+    assert _check_route_auth_policy_matches_ast(
+        "/h",
+        "token_required",
+        ("GET", "POST", "OPTIONS"),
+        _analyze_handler_auth_ast("h_both_branches_auth", syn_methods, ("GET", "POST", "OPTIONS")),
+    ) is None
     missing_state_routes = sorted(set(STATE_ROUTES) - exact_paths)
     assert not missing_state_routes, format_violation(
         rule="Every STATE_ROUTES entry MUST be declared in kardenwort_controller_routes.EXACT_ROUTE_TABLE.",

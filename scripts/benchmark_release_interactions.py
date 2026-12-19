@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,15 @@ HEADERS = [
 ]
 ZID = "20261026055331"
 BENCH_TOKEN = "bench-ephemeral-token"
+
+DEFAULT_DOM_OP_P95_BUDGETS_MS: dict[int, float] = {
+    100: 250.0,
+    1000: 750.0,
+    5000: 2500.0,
+}
+DEFAULT_STORAGE_P95_BUDGET_MS: float = 1000.0
+DEFAULT_PYTHON_RENDER_BUDGET_MS: float = 2000.0
+DEFAULT_PAGE_INIT_BUDGET_MS: float = 10000.0
 
 TRANSPORT = """<script>
 window.EventSource=undefined;
@@ -461,11 +471,80 @@ def storage_cases(desk: Any, directory: Path, sizes: list[int], samples: int) ->
     return cases
 
 
+def _dom_op_budget_for_rows(rows: int) -> float:
+    if rows in DEFAULT_DOM_OP_P95_BUDGETS_MS:
+        return DEFAULT_DOM_OP_P95_BUDGETS_MS[rows]
+    if rows <= 100:
+        return 250.0
+    if rows <= 1000:
+        return 750.0
+    return max(2500.0, rows * 0.5)
+
+
+def _check_browser_case_budgets(case: dict[str, Any], scale: float) -> list[str]:
+    violations: list[str] = []
+    rows = int(case.get("rows", 0))
+    mode = str(case.get("mode", "unknown"))
+    render_limit = DEFAULT_PYTHON_RENDER_BUDGET_MS * scale
+    init_limit = DEFAULT_PAGE_INIT_BUDGET_MS * scale
+    render_ms = float(case.get("python_render_ms", 0.0))
+    init_ms = float(case.get("page_initialize_ms", 0.0))
+    if render_ms > render_limit:
+        violations.append(f"browser[{rows}/{mode}].python_render_ms={render_ms:.1f}ms > {render_limit:.1f}ms")
+    if init_ms > init_limit:
+        violations.append(f"browser[{rows}/{mode}].page_initialize_ms={init_ms:.1f}ms > {init_limit:.1f}ms")
+    op_limit = _dom_op_budget_for_rows(rows) * scale
+    for op_name, stats in (case.get("operations") or {}).items():
+        p95 = float(stats.get("p95_ms", 0.0))
+        if p95 > op_limit:
+            violations.append(f"browser[{rows}/{mode}].{op_name}.p95_ms={p95:.1f}ms > {op_limit:.1f}ms")
+    return violations
+
+
+def _check_storage_case_budgets(case: dict[str, Any], scale: float) -> list[str]:
+    violations: list[str] = []
+    backend = str(case.get("backend", "unknown"))
+    rows = int(case.get("rows", 0))
+    limit = DEFAULT_STORAGE_P95_BUDGET_MS * scale
+    for metric in ("cold", "warm"):
+        stats = case.get(metric) or {}
+        p95 = float(stats.get("p95_ms", 0.0))
+        if p95 > limit:
+            violations.append(f"storage[{backend}/{rows}].{metric}.p95_ms={p95:.1f}ms > {limit:.1f}ms")
+    return violations
+
+
+def evaluate_latency_budgets(result: dict[str, Any], *, budget_scale: float = 1.0) -> list[str]:
+    """Return human-readable violations for any browser or storage latency exceeding its p95 ceiling."""
+    if budget_scale <= 0:
+        raise ValueError(f"budget_scale must be positive, got {budget_scale!r}")
+    violations: list[str] = []
+    for case in result.get("browser") or []:
+        violations.extend(_check_browser_case_budgets(case, budget_scale))
+    for case in result.get("storage") or []:
+        violations.extend(_check_storage_case_budgets(case, budget_scale))
+    return violations
+
+
+def _cleanup_default_temp_dir(path: Path) -> None:
+    shutil.rmtree(path, ignore_errors=True)
+    try:
+        path.parent.rmdir()
+    except OSError:
+        pass
+
+
 def run_benchmark(args: argparse.Namespace) -> int:
     import kardenwort_desk as desk
     from playwright.sync_api import sync_playwright
 
-    output = Path(args.output).resolve() if args.output else (
+    budget_scale = float(getattr(args, "budget_scale", 1.0))
+    if budget_scale <= 0:
+        raise ValueError(f"--budget-scale must be positive, got {budget_scale!r}")
+    enforce_budgets = not bool(getattr(args, "no_enforce_budgets", False))
+    explicit_output = bool(args.output)
+
+    output = Path(args.output).resolve() if explicit_output else (
         Path(tempfile.gettempdir()) / "kardenwort-e7-benchmarks" / f"run-{os.getpid()}"
     )
     output.mkdir(parents=True, exist_ok=True)
@@ -495,6 +574,8 @@ def run_benchmark(args: argparse.Namespace) -> int:
                 firewall_active=True,
                 samples=args.samples,
                 sizes=args.sizes,
+                budget_scale=budget_scale,
+                enforce_budgets=enforce_budgets,
                 browser=[],
                 storage=[],
             )
@@ -526,6 +607,8 @@ def run_benchmark(args: argparse.Namespace) -> int:
                 finally:
                     browser.close()
             result["storage"] = storage_cases(desk, tmp_root / "storage-performance", args.sizes, args.samples)
+            violations = evaluate_latency_budgets(result, budget_scale=budget_scale) if enforce_budgets else []
+            result["budget_violations"] = violations
             (output / "measurements.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         finally:
             disable_live_asset_firewall()
@@ -536,17 +619,49 @@ def run_benchmark(args: argparse.Namespace) -> int:
             if prev_sec_file is not None:
                 os.environ["KARDENWORT_SECRETS_FILE"] = prev_sec_file
 
-    print(f"[PASS] benchmark complete (firewall active, output={output / 'measurements.json'})")
+    if violations:
+        for item in violations:
+            print(f"[BUDGET EXCEEDED] {item}", flush=True)
+        print(
+            f"[FAIL] benchmark latency budget exceeded ({len(violations)} violation(s), "
+            f"output={output / 'measurements.json'})"
+        )
+        return 1
+
+    if not explicit_output:
+        _cleanup_default_temp_dir(output)
+        print(f"[PASS] benchmark complete (firewall active, budgets_enforced={enforce_budgets}, cleaned temp output)")
+    else:
+        print(
+            f"[PASS] benchmark complete (firewall active, budgets_enforced={enforce_budgets}, "
+            f"output={output / 'measurements.json'})"
+        )
     return 0
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sizes", type=int, nargs="+", default=[100, 1000, 5000])
     parser.add_argument("--samples", type=int, default=7)
     parser.add_argument("--output", default=None, help="Output directory (defaults to system temp dir)")
     parser.add_argument("--profile-init", action="store_true")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--budget-scale",
+        type=float,
+        default=1.0,
+        help="Multiplier applied to workstation-safe p95_ms latency budgets (default: 1.0)",
+    )
+    parser.add_argument(
+        "--no-enforce-budgets",
+        action="store_true",
+        default=False,
+        help="Report measurements without failing when p95_ms ceilings are exceeded",
+    )
+    return parser
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
     raise SystemExit(run_benchmark(args))
 
 

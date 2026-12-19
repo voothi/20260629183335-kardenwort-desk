@@ -1,6 +1,8 @@
 """E2E-02 (UC-02): Progressive skeletons, live SSE streaming, multi-tab sync, and watchdog settlement."""
 from __future__ import annotations
 
+import time
+
 import pytest
 from playwright.sync_api import expect
 
@@ -202,7 +204,12 @@ def test_e2e_02_ellipsis_translations_survive_orphan_cleanup_and_workspace_tabs_
                 };
                 try {
                     window._kwPollSessionStatus();
-                    for (let attempt = 0; attempt < 60 && heldPollCount === 0; attempt += 1) {
+                    const pollDeadline = performance.now() + 5000;
+                    for (
+                        let attempt = 0;
+                        attempt < 60 && heldPollCount === 0 && performance.now() < pollDeadline;
+                        attempt += 1
+                    ) {
                         await new Promise((r) => requestAnimationFrame(r));
                         window._kwPollSessionStatus();
                     }
@@ -336,8 +343,9 @@ def test_e2e_02_ellipsis_translations_survive_orphan_cleanup_and_workspace_tabs_
                     }"""
                 )
             e2e_page.wait_for_function("() => Boolean(window._kwWatchdogResolved)")
+            settle_deadline = time.monotonic() + 5.0
             for _ in range(300):
-                if failed_status_requests:
+                if failed_status_requests or time.monotonic() >= settle_deadline:
                     break
                 if len(settled_status_codes) >= 2 and not inflight_status:
                     break
@@ -651,7 +659,12 @@ def test_e2e_02_stop_polling_unblocks_restarted_poll_and_stop_clears_state(
                 };
                 try {
                     window._kwPollSessionStatus();
-                    for (let attempt = 0; attempt < 60 && heldPollCount === 0; attempt += 1) {
+                    const pollDeadline = performance.now() + 5000;
+                    for (
+                        let attempt = 0;
+                        attempt < 60 && heldPollCount === 0 && performance.now() < pollDeadline;
+                        attempt += 1
+                    ) {
                         await new Promise((r) => requestAnimationFrame(r));
                         window._kwPollSessionStatus();
                     }

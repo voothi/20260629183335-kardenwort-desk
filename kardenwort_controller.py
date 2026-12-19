@@ -166,7 +166,7 @@ def recovery_storage_rows(arbiter, adapter, zid, memo):
         headers, rows = reword.restored_manifest_rows(restored)
         return restored, headers, rows
     directory = resolve_results_dir(arbiter.resolved_paths, arbiter.config)
-    path = memo.get('tsv_path') or find_working_tsv(directory, zid)
+    path = memo.get('tsv_path') or find_working_tsv(directory, zid, storage_adapter=adapter)
     if not path:
         raise StructuredError(ErrorCode.NOT_FOUND, 'Committed recovery storage is unavailable')
     with adapter.file_lock(Path(path)):
@@ -7660,7 +7660,11 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         storage_adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
         is_sqlite = (getattr(storage_adapter, 'backend_name', '') == 'sqlite')
 
-        tsv_path = find_working_tsv(results_dir, zid) if results_dir and not is_sqlite else None
+        tsv_path = (
+            find_working_tsv(results_dir, zid, storage_adapter=storage_adapter)
+            if results_dir and not is_sqlite
+            else None
+        )
         session_found = False
         is_busy = False
         restored = None

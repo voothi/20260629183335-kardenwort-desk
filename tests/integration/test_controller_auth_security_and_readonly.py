@@ -28,6 +28,7 @@ import kardenwort_delivery as delivery
 import kardenwort_desk as desk
 import kardenwort_enrichment as enrichment
 from kardenwort_events import EventDispatcher
+from kardenwort_isolation import OFFLINE_MOCK_PORT
 import kardenwort_secrets as secrets_store
 from kardenwort_state_runtime import refresh_preferences
 from tests.browser_test_server import create_browser_test_server
@@ -531,7 +532,21 @@ def test_hostile_cors_duplicate_host_and_goldendict_iframe_csrf(tmp_path: Path):
 # =============================================================================
 
 def test_html_escaping_sinks_and_lookup_token_isolation(tmp_path: Path):
-    config, paths, gd, _ = desk.load_config(ROOT_DIR / "config.ini")
+    base_cfg_path = ROOT_DIR / "config.ini"
+    if not base_cfg_path.is_file():
+        base_cfg_path = ROOT_DIR / "config.ini.template"
+    config, paths, gd, _ = desk.load_config(base_cfg_path)
+    offline_url = f"http://127.0.0.1:{OFFLINE_MOCK_PORT}"
+    config.read_dict(
+        {
+            "services": {
+                "spacy_server_url": offline_url,
+                "translation_server_url": offline_url,
+                "intellifiller_server_url": offline_url,
+                "anki_connect_url": offline_url,
+            },
+        }
+    )
     config.set("storage", "backend", "tsv")
     config.set("rendering", "display_mode", "monolithic")
     config.set("sentences_mode", "enabled", "true")

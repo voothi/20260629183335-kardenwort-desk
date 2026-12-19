@@ -18,6 +18,7 @@ from typing import Any, Callable, Mapping
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+WIKI_ENV_VAR = "KARDENWORT_WIKI_ROOT"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -41,12 +42,15 @@ TIER_CHOICES = (
     "legacy",
 )
 CANONICAL_TARGETS = (
+    "b64util.py",
+    "text_tokenizer.py",
     "tests/static",
     "tests/unit",
     "tests/integration",
     "tests/e2e",
     "tests/ahk",
     "tests/fixtures",
+    "tests/browser_test_server.py",
     "tests/live_asset_firewall.py",
     "tests/conftest.py",
     "tests/owned_config_support.py",
@@ -123,12 +127,21 @@ def _print_outcome(outcome: StepOutcome, compact: bool) -> None:
         print(body)
 
 
+def _select_subprocess_summary(stdout: str, stderr: str, ok: bool, returncode: int) -> str:
+    fallback = f"exit {returncode}"
+    if ok and stdout.strip():
+        return _last_non_empty_line(stdout, fallback)
+    combined = "\n".join(part.strip() for part in (stdout, stderr) if part.strip())
+    return _last_non_empty_line(combined, fallback)
+
+
 def _run_subprocess(
     name: str,
     command: list[str],
     *,
     timeout: int = 1800,
     ok_codes: tuple[int, ...] = (0,),
+    env: Mapping[str, str] | None = None,
 ) -> StepOutcome:
     t0 = time.perf_counter()
     proc = subprocess.run(
@@ -138,11 +151,12 @@ def _run_subprocess(
         capture_output=True,
         text=True,
         timeout=timeout,
+        env=dict(env) if env is not None else None,
     )
     elapsed = time.perf_counter() - t0
     combined = "\n".join(part.strip() for part in (proc.stdout, proc.stderr) if part.strip())
     ok = proc.returncode in ok_codes
-    summary = _last_non_empty_line(combined, f"exit {proc.returncode}")
+    summary = _select_subprocess_summary(proc.stdout, proc.stderr, ok, proc.returncode)
     return StepOutcome(name=name, ok=ok, elapsed=elapsed, summary=summary, details=combined)
 
 
@@ -236,7 +250,7 @@ def _step_flake8_fatal() -> StepOutcome:
         return StepOutcome("flake8:fatal", False, time.perf_counter() - t0, "flake8 not found on PATH")
     targets = _fatal_lint_targets()
     proc = subprocess.run(
-        [*cmd, "--select=E9,F63,F7,F82", *targets],
+        [*cmd, "--select=E9,F63,F7,F82,F811,E722", *targets],
         cwd=REPO_ROOT,
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -390,8 +404,36 @@ def _step_optional_modern_linters() -> list[StepOutcome]:
     return outcomes
 
 
-def _step_pytest_static() -> StepOutcome:
-    return _run_subprocess(
+def _discover_wiki_root(
+    repo_root: Path = REPO_ROOT,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    source_env = os.environ if env is None else env
+    raw = source_env.get(WIKI_ENV_VAR, "").strip()
+    if raw:
+        return Path(raw).resolve()
+    openspec_dir = repo_root / "openspec"
+    if not openspec_dir.exists():
+        return None
+    candidate = openspec_dir.resolve().parent / "wiki"
+    if candidate.is_dir() and (candidate / "index.md").is_file():
+        return candidate
+    return None
+
+
+def _static_step_env() -> dict[str, str] | None:
+    if os.environ.get(WIKI_ENV_VAR, "").strip():
+        return None
+    discovered = _discover_wiki_root(REPO_ROOT)
+    if discovered is None:
+        return None
+    env = dict(os.environ)
+    env[WIKI_ENV_VAR] = str(discovered)
+    return env
+
+
+def _step_pytest_static(allow_skip: bool = False) -> StepOutcome:
+    outcome = _run_subprocess(
         "pytest:static",
         [
             sys.executable,
@@ -407,6 +449,12 @@ def _step_pytest_static() -> StepOutcome:
             "--tb=short",
         ],
         timeout=120,
+        env=_static_step_env(),
+    )
+    return _evaluate_skip_sensitive_outcome(
+        outcome,
+        allow_skip=allow_skip,
+        hint=f"set {WIKI_ENV_VAR} (or link openspec/ + wiki/) or pass --allow-skip",
     )
 
 
@@ -415,7 +463,7 @@ def _run_e0_parallel_checks(allow_skip: bool = False) -> list[StepOutcome]:
         _step_flake8_canonical,
         _step_flake8_fatal,
         _step_node_check,
-        _step_pytest_static,
+        lambda: _step_pytest_static(allow_skip=allow_skip),
         lambda: _step_openspec_validate(allow_skip=allow_skip),
     )
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(steps)) as pool:
@@ -441,9 +489,7 @@ def _run_pytest_tier(name: str, args: list[str], compact: bool) -> int:
     return 0 if outcome.ok else 1
 
 
-def _pytest_all_skipped(outcome: StepOutcome) -> bool:
-    if not outcome.ok:
-        return False
+def _extract_pytest_counts(outcome: StepOutcome) -> tuple[int, int] | None:
     lines = [line.strip() for line in outcome.details.splitlines() if line.strip()]
     if not lines and outcome.summary:
         lines = [outcome.summary.strip()]
@@ -453,12 +499,23 @@ def _pytest_all_skipped(outcome: StepOutcome) -> bool:
             skipped_match = _PYTEST_SKIPPED_RE.search(line)
             passed_count = int(passed_match.group(1)) if passed_match else 0
             skipped_count = int(skipped_match.group(1)) if skipped_match else 0
-            return passed_count == 0 and skipped_count > 0
-    return False
+            return passed_count, skipped_count
+    return None
 
 
-def _evaluate_e5_outcome(outcome: StepOutcome, allow_skip: bool) -> StepOutcome:
-    if not _pytest_all_skipped(outcome):
+def _pytest_has_skips(outcome: StepOutcome) -> bool:
+    if not outcome.ok:
+        return False
+    counts = _extract_pytest_counts(outcome)
+    return counts is not None and counts[1] > 0
+
+
+def _evaluate_skip_sensitive_outcome(
+    outcome: StepOutcome,
+    allow_skip: bool,
+    hint: str,
+) -> StepOutcome:
+    if not _pytest_has_skips(outcome):
         return outcome
     if allow_skip:
         return StepOutcome(
@@ -473,8 +530,16 @@ def _evaluate_e5_outcome(outcome: StepOutcome, allow_skip: bool) -> StepOutcome:
         outcome.name,
         False,
         outcome.elapsed,
-        f"E5 skipped all tests (0 passed; {outcome.summary}) -- expose AHK host or pass --allow-skip",
+        f"{outcome.name} reported skipped tests ({outcome.summary}) -- {hint}",
         details=outcome.details,
+    )
+
+
+def _evaluate_e5_outcome(outcome: StepOutcome, allow_skip: bool) -> StepOutcome:
+    return _evaluate_skip_sensitive_outcome(
+        outcome,
+        allow_skip=allow_skip,
+        hint="expose AHK host or pass --allow-skip",
     )
 
 
@@ -528,7 +593,18 @@ def _run_holdout(
             compact,
         )
         return 1
-    return _run_pytest_tier("holdout", [str(holdout_dir), "-q", "--tb=short"], compact)
+    outcome = _run_subprocess(
+        "holdout",
+        [sys.executable, "-m", "pytest", str(holdout_dir), "-q", "--tb=short"],
+        timeout=3600,
+    )
+    final = _evaluate_skip_sensitive_outcome(
+        outcome,
+        allow_skip=allow_skip,
+        hint="fix skipped holdout acceptance tests or pass --allow-skip",
+    )
+    _print_outcome(final, compact)
+    return 0 if final.ok else 1
 
 
 def _run_e7(compact: bool) -> int:
@@ -663,11 +739,18 @@ def _run_clone(
             compact,
         )
         return 1
-    return _run_pytest_tier(
+    outcome = _run_subprocess(
         "clone",
-        ["-c", "pytest-canonical.ini", "-m", "clone", "-q", "--tb=short"],
-        compact,
+        [sys.executable, "-m", "pytest", "-c", "pytest-canonical.ini", "-m", "clone", "-q", "--tb=short"],
+        timeout=3600,
     )
+    final = _evaluate_skip_sensitive_outcome(
+        outcome,
+        allow_skip=allow_skip,
+        hint="initialize live DB clone prerequisites or pass --allow-skip",
+    )
+    _print_outcome(final, compact)
+    return 0 if final.ok else 1
 
 
 def _dispatch_tier(tier: str, compact: bool, allow_skip: bool = False) -> int:

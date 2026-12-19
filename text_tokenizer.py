@@ -27,9 +27,11 @@ def strip_invisible_chars(text: str) -> str:
         return ""
     return INVISIBLE_CHARS_RE.sub("", text)
 
+
 def utf8_to_lower(s: str) -> str:
     """Lowercase string mapping custom Cyrillic and German umlauts."""
     return "".join(CYRILLIC_MAP.get(c, c.lower()) for c in s)
+
 
 def is_word_char(c: str) -> bool:
     """Check if character is a base word character (ASCII alnum or Russian/German mapping)."""
@@ -39,6 +41,7 @@ def is_word_char(c: str) -> bool:
         if ('a' <= c <= 'z') or ('A' <= c <= 'Z') or ('0' <= c <= '9'):
             return True
     return c in WORD_CHARS
+
 
 # Informal apostrophe-less contractions recognized by spaCy
 INFORMAL_CONTRACTIONS = {
@@ -88,6 +91,7 @@ INFORMAL_CONTRACTIONS = {
 # Explicit safeguards: English words or abbreviations that MUST NEVER be decomposed
 SAFEGUARD_WORDS = {"id", "wed", "were", "ill", "well", "shell", "canton", "cantor"}
 
+
 def split_informal_contraction(s: str) -> list:
     """
     Split informal English contractions without apostrophes (e.g. Ive -> ['I', 've'],
@@ -105,6 +109,7 @@ def split_informal_contraction(s: str) -> list:
         return [s[:split_idx], s[split_idx:]]
     return []
 
+
 def _sub_logical_idx(base_logical_idx: int, sub_step: int) -> float:
     """Return a strictly increasing sub-token logical_idx in (base, base + 1)."""
     if sub_step <= 9:
@@ -113,118 +118,162 @@ def _sub_logical_idx(base_logical_idx: int, sub_step: int) -> float:
     return base_logical_idx + 0.9 + 0.1 * (extra / (extra + 1))
 
 
+def _is_ass_tag_start(chars: list, i: int, n: int) -> bool:
+    return chars[i] == "{" and i + 1 < n and chars[i + 1] == "\\"
+
+
+def _is_ws_char(ch: str) -> bool:
+    return ch.isspace() or ch == "\u00a0"
+
+
+def _is_linebreak_escape(chars: list, i: int, n: int) -> bool:
+    return chars[i] == "\\" and i + 1 < n and chars[i + 1] in ("N", "n", "h")
+
+
+def _scan_ass_tag(chars: list, i: int, n: int) -> tuple[str, int]:
+    start = i
+    while i < n and chars[i] != "}":
+        i += 1
+    if i < n:
+        i += 1
+    return "".join(chars[start:i]), i
+
+
+def _scan_whitespace(chars: list, i: int, n: int) -> tuple[str, int]:
+    start = i
+    while i < n and _is_ws_char(chars[i]):
+        i += 1
+    return "".join(chars[start:i]), i
+
+
+def _is_intra_word_sep(chars: list, i: int, n: int, allow_connectors: bool) -> bool:
+    if i + 1 >= n or not is_word_char(chars[i + 1]):
+        return False
+    if chars[i] in APOSTROPHE_CHARS:
+        return True
+    return allow_connectors and chars[i] in ("_", ".")
+
+
+def _scan_word_chars(chars: list, i: int, n: int, allow_connectors: bool = False) -> tuple[str, int]:
+    start = i
+    while i < n and (is_word_char(chars[i]) or _is_intra_word_sep(chars, i, n, allow_connectors)):
+        i += 1
+    return "".join(chars[start:i]), i
+
+
+def _expand_word_subunits(raw_word: str) -> tuple[list, bool]:
+    camel_parts = split_camel_case(raw_word)
+    if len(camel_parts) > 1:
+        return camel_parts, True
+    contraction_parts = split_informal_contraction(raw_word)
+    if len(contraction_parts) > 1:
+        return contraction_parts, True
+    return [raw_word], False
+
+
+def _is_clean_unit_char(ch: str) -> bool:
+    return ch.isalnum() or ch in APOSTROPHE_CHARS or ch in WORD_CHARS
+
+
+def _build_word_subtoken(unit: str, logical_idx: int, visual_idx: int, comp_id) -> dict:
+    sub_tok = {
+        "text": unit,
+        "is_word": True,
+        "logical_idx": logical_idx,
+        "visual_idx": visual_idx,
+    }
+    if comp_id is not None:
+        sub_tok["compound_id"] = comp_id
+    cleaned_text = "".join(ch for ch in unit if _is_clean_unit_char(ch))
+    sub_tok["lower_clean"] = utf8_to_lower(cleaned_text)
+    return sub_tok
+
+
+def _append_word_tokens(raw_word: str, state: dict, tokens: list) -> None:
+    sub_units, is_compound = _expand_word_subunits(raw_word)
+    comp_id = None
+    if is_compound:
+        comp_id = state["compound_id"]
+        state["compound_id"] += 1
+    for unit in sub_units:
+        tokens.append(_build_word_subtoken(unit, state["logical_idx"], state["visual_idx"], comp_id))
+        state["logical_idx"] += 1
+        state["visual_idx"] += 1
+        state["sub_step"] = 0
+
+
+def _append_separator_token(text: str, state: dict, tokens: list, *, assign_logical: bool) -> None:
+    logical_idx = None
+    if assign_logical:
+        state["sub_step"] += 1
+        logical_idx = _sub_logical_idx(state["logical_idx"] - 1, state["sub_step"])
+    tokens.append(
+        {
+            "text": text,
+            "is_word": False,
+            "logical_idx": logical_idx,
+            "visual_idx": state["visual_idx"],
+        }
+    )
+    state["visual_idx"] += 1
+
+
+def _consume_internal_step(chars: list, i: int, n: int, keep_spaces: bool, state: dict, tokens: list) -> int:
+    if _is_ass_tag_start(chars, i, n):
+        tag_text, next_i = _scan_ass_tag(chars, i, n)
+        _append_separator_token(tag_text, state, tokens, assign_logical=False)
+        return next_i
+    if _is_ws_char(chars[i]):
+        ws_text, next_i = _scan_whitespace(chars, i, n)
+        if keep_spaces:
+            _append_separator_token(ws_text, state, tokens, assign_logical=True)
+        return next_i
+    if is_word_char(chars[i]):
+        raw_word, next_i = _scan_word_chars(chars, i, n, allow_connectors=False)
+        _append_word_tokens(raw_word, state, tokens)
+        return next_i
+    if _is_linebreak_escape(chars, i, n):
+        _append_separator_token(chars[i] + chars[i + 1], state, tokens, assign_logical=True)
+        return i + 2
+    _append_separator_token(chars[i], state, tokens, assign_logical=True)
+    return i + 1
+
+
 def build_word_list_internal(text: str, keep_spaces: bool = False) -> list:
     """Scanner-parser: tokenizes text into atoms matching Lua text_utils.lua build_word_list_internal."""
     tokens = []
     text = strip_invisible_chars(text)
     if not text:
         return tokens
-
     chars = list(text)
     i = 0
     n = len(chars)
-    curr_logical_idx = 1
-    curr_sub_step = 0
-    curr_visual_idx = 1
-    curr_compound_id = 1
-
+    state = {"logical_idx": 1, "sub_step": 0, "visual_idx": 1, "compound_id": 1}
     while i < n:
-        c = chars[i]
-        token = {
-            "text": "",
-            "is_word": False,
-            "logical_idx": None,
-            "visual_idx": curr_visual_idx
-        }
-
-        # 1. Handle ASS Tags (Atomize only if {\)
-        if c == "{" and i + 1 < n and chars[i + 1] == "\\":
-            start = i
-            while i < n and chars[i] != "}":
-                i += 1
-            if i < n:
-                i += 1
-            token["text"] = "".join(chars[start:i])
-
-        # 3. Handle Whitespace
-        elif c.isspace() or c == "\u00a0":
-            start = i
-            while i < n and (chars[i].isspace() or chars[i] == "\u00a0"):
-                i += 1
-            if keep_spaces:
-                token["text"] = "".join(chars[start:i])
-                curr_sub_step += 1
-                token["logical_idx"] = _sub_logical_idx(curr_logical_idx - 1, curr_sub_step)
-            else:
-                token = None
-
-        # 4. Handle Word Characters (Scanning contiguous blocks with intra-word apostrophes and camelCase splitting)
-        elif is_word_char(c):
-            start = i
-            while i < n:
-                if is_word_char(chars[i]):
-                    i += 1
-                elif chars[i] in APOSTROPHE_CHARS and i + 1 < n and is_word_char(chars[i + 1]):
-                    i += 1
-                else:
-                    break
-            raw_word = "".join(chars[start:i])
-            camel_parts = split_camel_case(raw_word)
-            if len(camel_parts) > 1:
-                sub_units = camel_parts
-                comp_id = curr_compound_id
-                curr_compound_id += 1
-            else:
-                contraction_parts = split_informal_contraction(raw_word)
-                if len(contraction_parts) > 1:
-                    sub_units = contraction_parts
-                    comp_id = curr_compound_id
-                    curr_compound_id += 1
-                else:
-                    sub_units = [raw_word]
-                    comp_id = None
-
-            for unit in sub_units:
-                sub_tok = {
-                    "text": unit,
-                    "is_word": True,
-                    "logical_idx": curr_logical_idx,
-                    "visual_idx": curr_visual_idx
-                }
-                if comp_id is not None:
-                    sub_tok["compound_id"] = comp_id
-                cleaned_text = "".join(ch for ch in unit if ch.isalnum() or ch in APOSTROPHE_CHARS or ch in WORD_CHARS)
-                sub_tok["lower_clean"] = utf8_to_lower(cleaned_text)
-                tokens.append(sub_tok)
-                curr_logical_idx += 1
-                curr_visual_idx += 1
-                curr_sub_step = 0
-            token = None
-
-        # 5. Handle Line Breaks (Atomize \N, \n, \h)
-        elif c == "\\" and i + 1 < n and chars[i + 1] in ("N", "n", "h"):
-            token["text"] = c + chars[i + 1]
-            curr_sub_step += 1
-            token["logical_idx"] = _sub_logical_idx(curr_logical_idx - 1, curr_sub_step)
-            i += 2
-
-        # 6. Handle Punctuation/Misc (Atomic Separator)
-        else:
-            token["text"] = c
-            curr_sub_step += 1
-            token["logical_idx"] = _sub_logical_idx(curr_logical_idx - 1, curr_sub_step)
-            i += 1
-
-        if token:
-            tokens.append(token)
-            curr_visual_idx += 1
-
+        i = _consume_internal_step(chars, i, n, keep_spaces, state, tokens)
     return tokens
+
 
 def build_word_list(text: str) -> list:
     """Returns list of plain word strings extracted from text."""
     tokens = build_word_list_internal(text, False)
     return [t["text"] for t in tokens if t["is_word"]]
+
+
+def _consume_orthographic_step(chars: list, i: int, n: int, visual_idx: int) -> tuple[dict, int]:
+    if _is_ass_tag_start(chars, i, n):
+        tok_text, next_i = _scan_ass_tag(chars, i, n)
+        return {"text": tok_text, "is_word": False, "visual_idx": visual_idx}, next_i
+    if _is_ws_char(chars[i]):
+        tok_text, next_i = _scan_whitespace(chars, i, n)
+        return {"text": tok_text, "is_word": False, "visual_idx": visual_idx}, next_i
+    if is_word_char(chars[i]):
+        tok_text, next_i = _scan_word_chars(chars, i, n, allow_connectors=True)
+        return {"text": tok_text, "is_word": True, "visual_idx": visual_idx}, next_i
+    if _is_linebreak_escape(chars, i, n):
+        return {"text": chars[i] + chars[i + 1], "is_word": False, "visual_idx": visual_idx}, i + 2
+    return {"text": chars[i], "is_word": False, "visual_idx": visual_idx}, i + 1
+
 
 def build_orthographic_token_spans(text: str) -> list:
     """Tokenizes text into top-level orthographic words and delimiters without camelCase decomposition."""
@@ -232,71 +281,22 @@ def build_orthographic_token_spans(text: str) -> list:
     text = strip_invisible_chars(text)
     if not text:
         return tokens
-
     chars = list(text)
     i = 0
     n = len(chars)
     curr_visual_idx = 1
-
     while i < n:
-        c = chars[i]
-        token = {
-            "text": "",
-            "is_word": False,
-            "visual_idx": curr_visual_idx
-        }
-
-        # 1. Handle ASS Tags (Atomize only if {\)
-        if c == "{" and i + 1 < n and chars[i + 1] == "\\":
-            start = i
-            while i < n and chars[i] != "}":
-                i += 1
-            if i < n:
-                i += 1
-            token["text"] = "".join(chars[start:i])
-
-        # 2. Handle Whitespace
-        elif c.isspace() or c == "\u00a0":
-            start = i
-            while i < n and (chars[i].isspace() or chars[i] == "\u00a0"):
-                i += 1
-            token["text"] = "".join(chars[start:i])
-
-        # 3. Handle Word Characters (Scanning contiguous blocks with intra-word apostrophes/connectors without camelCase splitting)
-        elif is_word_char(c):
-            start = i
-            while i < n:
-                if is_word_char(chars[i]):
-                    i += 1
-                elif chars[i] in APOSTROPHE_CHARS and i + 1 < n and is_word_char(chars[i + 1]):
-                    i += 1
-                elif chars[i] in ('_', '.') and i + 1 < n and is_word_char(chars[i + 1]):
-                    i += 1
-                else:
-                    break
-            raw_word = "".join(chars[start:i])
-            token["text"] = raw_word
-            token["is_word"] = True
-
-        # 4. Handle Line Breaks (\N, \n, \h)
-        elif c == "\\" and i + 1 < n and chars[i + 1] in ("N", "n", "h"):
-            token["text"] = c + chars[i + 1]
-            i += 2
-
-        # 5. Handle Punctuation/Misc
-        else:
-            token["text"] = c
-            i += 1
-
+        token, i = _consume_orthographic_step(chars, i, n, curr_visual_idx)
         tokens.append(token)
         curr_visual_idx += 1
-
     return tokens
+
 
 def build_orthographic_word_list(text: str) -> list:
     """Returns list of top-level orthographic word strings extracted from text."""
     tokens = build_orthographic_token_spans(text)
     return [t["text"] for t in tokens if t["is_word"]]
+
 
 def split_camel_case(s: str) -> list:
     """Split camelCase, PascalCase, or uppercase acronym boundaries into constituent words."""
@@ -306,6 +306,7 @@ def split_camel_case(s: str) -> list:
     if _ACRONYM_RE.match(s):
         return [s]
     return [p for p in _CAMEL_CASE_RE.findall(s) if p]
+
 
 def decompose_identifier(s: str) -> list:
     """
@@ -333,6 +334,7 @@ def decompose_identifier(s: str) -> list:
                 result.append(raw)
     return result
 
+
 def extract_identifier_subtokens(s: str) -> list:
     """
     Extract constituent subtokens from composite identifiers strictly preserving left-to-right appearance order.
@@ -355,5 +357,3 @@ def extract_identifier_subtokens(s: str) -> list:
             else:
                 result.append(raw)
     return result
-
-

@@ -23,8 +23,6 @@ per-file-ignores =
     kardenwort_desk.py:E1,E2,E3,E4,E5,E7,W,F401,F402,F541,F811,F841
     kardenwort_controller.py:E1,E2,E3,E4,E5,E7,W,F401,F402,F541,F811,F841
     kardenwort_db.py:E1,E2,E3,E4,E5,E7,W,F401,F402,F541,F811,F841
-    text_tokenizer.py:E1,E2,E3,E4,E5,E7,W,F401,F402,F541,F811,F841
-    b64util.py:E1,E2,E3,E4,E5,E7,W,F401,F402,F541,F811,F841
     http_server.py:E1,E2,E3,E4,E5,E7,W,F401,F402,F541,F811,F841
     install.py:E1,E2,E3,E4,E5,E7,W,F401,F402,F541,F811,F841
     scripts/audit_*.py:E1,E2,E3,E4,E5,E7,W,F401,F402,F541,F811,F841
@@ -36,4 +34,3 @@ per-file-ignores =
     tests/controller_test_support.py:E1,E2,E3,E4,E5,E7,W,F401,F402,F541,F811,F841
     tests/render_pipeline_support.py:E1,E2,E3,E4,E5,E7,W,F401,F402,F541,F811,F841
     tests/browser_test_clients.py:E1,E2,E3,E4,E5,E7,W,F401,F402,F541,F811,F841
-    tests/browser_test_server.py:E1,E2,E3,E4,E5,E7,W,F401,F402,F541,F811,F841

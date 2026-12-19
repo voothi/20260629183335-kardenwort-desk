@@ -75,6 +75,7 @@ class OwnedEventStreams:
 def owned_handler(handler):
     if hasattr(handler, '_handle_sse_events') and not hasattr(handler, '_event_dispatcher'):
         raise ValueError('Selected SSE runtime lacks the ownership hook; use its frozen historical fixtures')
+
     class OwnedHandler(handler):
         def _event_dispatcher(self):
             return self.server.streams
@@ -148,7 +149,8 @@ class _BrowserTestHTTPServer(ThreadingHTTPServer):
         with self.lock:
             cancelled = request in self.cancelled_connections
             transport_close = cancelled and shutdown_transport_error(error, trace)
-            destination = self.expected_disconnects if peer_transport_close(error, trace) or transport_close else self.errors
+            is_expected = peer_transport_close(error, trace) or transport_close
+            destination = self.expected_disconnects if is_expected else self.errors
             destination.append(error)
 
     def serve_forever(self, poll_interval=.02):
@@ -198,8 +200,10 @@ class _BrowserTestHTTPServer(ThreadingHTTPServer):
         try:
             connection.shutdown(socket.SHUT_RDWR)
         except OSError as error:
-            if error.errno not in {errno.ENOTCONN, errno.EBADF, errno.ECONNRESET, errno.ECONNABORTED,
-                                  10038, 10057, 10058}:
+            if error.errno not in {
+                errno.ENOTCONN, errno.EBADF, errno.ECONNRESET, errno.ECONNABORTED,
+                10038, 10057, 10058,
+            }:
                 self.errors.append(error)
 
     def server_close(self):
@@ -228,8 +232,10 @@ class _BrowserTestHTTPServer(ThreadingHTTPServer):
         live = [worker.name for worker in self.workers if worker.is_alive()]
         invalid = [not self.resources_stopped(), monotonic() >= deadline]
         if any(invalid):
-            failure = AssertionError(f'Owned HTTP cleanup exceeded its contract: workers={live}, '
-                f'streams={len(self.streams.handles)}, sockets={len(self.connections)}')
+            failure = AssertionError(
+                f'Owned HTTP cleanup exceeded its contract: workers={live}, '
+                f'streams={len(self.streams.handles)}, sockets={len(self.connections)}'
+            )
             for worker in self.workers:
                 if worker.is_alive():
                     failure.add_note(worker_stack(worker))

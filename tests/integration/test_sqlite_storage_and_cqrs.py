@@ -33,6 +33,8 @@ from kardenwort_sqlite_preferences import PreferenceConflict, PreferencesAdapter
 import kardenwort_state_backup as state_backup
 from tests.live_asset_firewall import (
     LiveAssetPolicy,
+    consume_firewall_violations,
+    expect_firewall_violation,
     get_active_firewall_policy,
     load_live_config,
     resolve_live_db_path,
@@ -1365,86 +1367,133 @@ def test_live_asset_and_port_firewall_blocks_live_mutations_secrets_and_ports(tm
         assert Path(protected_file).resolve().is_relative_to(tmp_guard_root)
 
     with temporary_firewall_policy(fake_policy):
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            open(fake_policy.live_db_path, "ab").close()
+        with expect_firewall_violation():
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                open(fake_policy.live_db_path, "ab").close()
 
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            sqlite3.connect(fake_policy.live_db_path)
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                sqlite3.connect(fake_policy.live_db_path)
 
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            sqlite3.connect(str(fake_policy.live_db_path).encode("utf-8"))
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                sqlite3.connect(str(fake_policy.live_db_path).encode("utf-8"))
 
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            sqlite3.connect(f"file:{fake_policy.live_db_path}?x=mode=memory", uri=True)
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                sqlite3.connect(f"file:{fake_policy.live_db_path}?x=mode=memory", uri=True)
 
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            sqlite3.connect(f"file:{fake_policy.live_db_path}?mode=rw&mode=memory", uri=True)
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                sqlite3.connect(f"file:{fake_policy.live_db_path}?mode=rw&mode=memory", uri=True)
 
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            sqlite3.connect(Path(fake_policy.live_results_dir) / "evil.db")
+            # Step 7.13 Task 4.3: reject mode=memory inside protected DB/dirs and preserve file://U:/... drive letters
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                sqlite3.connect(f"file:{fake_policy.live_db_path}?mode=memory", uri=True)
 
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            sqlite3.connect(str(Path(fake_policy.live_results_dir) / "evil_bytes.db").encode("utf-8"))
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                sqlite3.connect(f"file:{Path(fake_policy.live_results_dir) / 'mem_evil.db'}?mode=memory", uri=True)
 
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            sqlite3.connect(Path(fake_policy.live_favorites_dir) / "evil.db")
+            two_slash_uri = "file://" + Path(fake_policy.live_db_path).as_posix()
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                sqlite3.connect(two_slash_uri, uri=True)
 
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                sqlite3.connect(Path(fake_policy.live_results_dir) / "evil.db")
+
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                sqlite3.connect(str(Path(fake_policy.live_results_dir) / "evil_bytes.db").encode("utf-8"))
+
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                sqlite3.connect(Path(fake_policy.live_favorites_dir) / "evil.db")
+
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                open(fake_policy.live_config_path, "a", encoding="utf-8").close()
+
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                open(Path(fake_policy.live_results_dir) / "firewall_escape_probe.tmp", "w", encoding="utf-8").close()
+
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                open(Path(fake_policy.live_favorites_dir) / "firewall_escape_probe.tmp", "w", encoding="utf-8").close()
+
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                open(fake_policy.live_secrets_path, "r", encoding="utf-8").close()
+
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                open(fake_policy.live_secrets_path, "a", encoding="utf-8").close()
+
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                os.replace(probe_src, fake_policy.live_config_path)
+
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                os.link(probe_src, Path(fake_policy.live_results_dir) / "linked_escape.tmp")
+
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                os.symlink(probe_src, Path(fake_policy.live_results_dir) / "symlink_escape.tmp")
+
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                os.mkdir(Path(fake_policy.live_results_dir) / "blocked_sub")
+
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                os.rmdir(fake_existing_sub)
+            assert fake_existing_sub.is_dir()
+
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                os.truncate(fake_policy.live_config_path, 0)
+            assert fake_config_path.read_text(encoding="utf-8") == fake_cfg_text
+
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                os.chmod(fake_policy.live_config_path, 0o600)
+
+            for fake_port in sorted(fake_policy.protected_ports):
+                sock_conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                        sock_conn.connect(("127.0.0.1", fake_port))
+                finally:
+                    sock_conn.close()
+
+                sock_bind = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                        sock_bind.bind(("127.0.0.1", fake_port))
+                finally:
+                    sock_bind.close()
+
+            # Task 1.3: Canonical sidecar helpers fail fast with PermissionError on protected ports,
+            # while OFFLINE_MOCK_PORT (59999) remains cleanly simulated as offline.
+            sample_fake_port = min(fake_policy.protected_ports)
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                desk.check_endpoint_reachable(f"http://127.0.0.1:{sample_fake_port}")
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                desk.check_endpoint_reachable(f"http://0.0.0.0:{sample_fake_port}")
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                desk.query_spacy_server("Haus", server_url=f"http://127.0.0.1:{sample_fake_port}")
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                urllib.request.urlopen(f"http://127.0.0.1:{sample_fake_port}/health", timeout=0.5)
+            with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                urllib.request.urlopen(f"http://0.0.0.0:{sample_fake_port}/health", timeout=0.5)
+
+        # Step 7.13 Task 4.3: Out-of-band _STATE.violations records breaches even when swallowed by except Exception!
+        assert consume_firewall_violations() == []
+        try:
+            urllib.request.urlopen(f"http://0.0.0.0:{sample_fake_port}/health", timeout=0.5)
+        except Exception:
+            pass
+        try:
             open(fake_policy.live_config_path, "a", encoding="utf-8").close()
+        except Exception:
+            pass
+        swallowed_violations = consume_firewall_violations()
+        assert len(swallowed_violations) == 2, swallowed_violations
+        assert any(str(sample_fake_port) in v for v in swallowed_violations), swallowed_violations
+        assert any("config.ini" in v for v in swallowed_violations), swallowed_violations
 
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            open(Path(fake_policy.live_results_dir) / "firewall_escape_probe.tmp", "w", encoding="utf-8").close()
+        # Verify DigitalTwinSuite.apply_to_config wires anki_connect_url & _merge_twin_port_kwargs handles port=None
+        from tests.fixtures.sidecar_twins import _merge_twin_port_kwargs, digital_twin_suite
 
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            open(Path(fake_policy.live_favorites_dir) / "firewall_escape_probe.tmp", "w", encoding="utf-8").close()
-
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            open(fake_policy.live_secrets_path, "r", encoding="utf-8").close()
-
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            open(fake_policy.live_secrets_path, "a", encoding="utf-8").close()
-
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            os.replace(probe_src, fake_policy.live_config_path)
-
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            os.mkdir(Path(fake_policy.live_results_dir) / "blocked_sub")
-
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            os.rmdir(fake_existing_sub)
-        assert fake_existing_sub.is_dir()
-
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            os.truncate(fake_policy.live_config_path, 0)
-        assert fake_config_path.read_text(encoding="utf-8") == fake_cfg_text
-
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            os.chmod(fake_policy.live_config_path, 0o600)
-
-        for fake_port in sorted(fake_policy.protected_ports):
-            sock_conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-                    sock_conn.connect(("127.0.0.1", fake_port))
-            finally:
-                sock_conn.close()
-
-            sock_bind = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-                    sock_bind.bind(("127.0.0.1", fake_port))
-            finally:
-                sock_bind.close()
-
-        # Task 1.3: Canonical sidecar helpers fail fast with PermissionError on protected ports,
-        # while OFFLINE_MOCK_PORT (59999) remains cleanly simulated as offline.
-        sample_fake_port = min(fake_policy.protected_ports)
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            desk.check_endpoint_reachable(f"http://127.0.0.1:{sample_fake_port}")
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            desk.query_spacy_server("Haus", server_url=f"http://127.0.0.1:{sample_fake_port}")
-        with pytest.raises(PermissionError, match="Live-Asset Firewall"):
-            urllib.request.urlopen(f"http://127.0.0.1:{sample_fake_port}/health", timeout=0.5)
+        assert _merge_twin_port_kwargs({"port": None}, 52101, ()) == {"port": 52101}
+        assert _merge_twin_port_kwargs({"port": None}, 0, ()) == {}
+        with digital_twin_suite(protected_ports=fake_policy.protected_ports) as twin_suite:
+            twin_cfg = configparser.ConfigParser(interpolation=None)
+            twin_suite.apply_to_config(twin_cfg)
+            assert twin_cfg.get("services", "anki_connect_url") == twin_suite.ankiconnect_url
 
         assert desk.check_endpoint_reachable(f"http://127.0.0.1:{OFFLINE_MOCK_PORT}") is False
         with pytest.raises(urllib.error.URLError):

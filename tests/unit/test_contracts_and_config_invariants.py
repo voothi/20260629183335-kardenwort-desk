@@ -1512,29 +1512,91 @@ def test_run_goldens_cli_mutual_exclusion_and_output_verification(tmp_path: Path
     conn = sqlite3.connect(db_path)
     try:
         conn.execute("CREATE TABLE sessions (zid TEXT PRIMARY KEY)")
-        conn.execute("CREATE TABLE sentences (session_zid TEXT, sentence_index INTEGER)")
-        conn.execute("CREATE TABLE words (session_zid TEXT, lemma TEXT)")
+        conn.execute(
+            "CREATE TABLE sentences (session_zid TEXT, sentence_index INTEGER, sentence_destination TEXT)"
+        )
+        conn.execute("CREATE TABLE words (session_zid TEXT, lemma TEXT, word_destination TEXT)")
         conn.execute("INSERT INTO sessions (zid) VALUES (?)", (zid,))
-        conn.execute("INSERT INTO sentences (session_zid, sentence_index) VALUES (?, 1)", (zid,))
-        conn.execute("INSERT INTO sentences (session_zid, sentence_index) VALUES (?, 2)", (zid,))
-        conn.execute("INSERT INTO words (session_zid, lemma) VALUES (?, 'house')", (zid,))
+        conn.execute(
+            "INSERT INTO sentences (session_zid, sentence_index, sentence_destination) VALUES (?, 1, 'tr1')",
+            (zid,),
+        )
+        conn.execute(
+            "INSERT INTO sentences (session_zid, sentence_index, sentence_destination) VALUES (?, 2, 'tr2')",
+            (zid,),
+        )
+        conn.execute(
+            "INSERT INTO words (session_zid, lemma, word_destination) VALUES (?, 'house', 'дом')",
+            (zid,),
+        )
         conn.commit()
     finally:
         conn.close()
 
-    valid_html = f"<!DOCTYPE html><html><body><div>{zid}</div></body></html>"
+    bootstrap_tag = f'<script id="kardenwort-bootstrap" type="application/json">{{"zid": "{zid}"}}</script>'
+    valid_html = f"<!DOCTYPE html><html><body>{bootstrap_tag}<div>{zid}</div></body></html>"
     html_bytes, db_sents, db_words, passed = run_goldens._verify_isolated_golden_output(
-        valid_html, db_path, zid, "First sentence.\nSecond sentence.", ["s1", "s2"], 3, _SmcStub()
+        valid_html,
+        db_path,
+        zid,
+        "First sentence.\nSecond sentence.",
+        ["s1", "s2"],
+        3,
+        _SmcStub(),
+        spacy_requests=1,
+        translation_requests=1,
+        expect_text_translations=True,
+        expect_word_translations=True,
     )
     assert html_bytes == len(valid_html.encode("utf-8"))
     assert db_sents == 2 and db_words == 1 and passed is True
 
-    # Rejects empty HTML, missing <html>, missing ZID, window mismatch, missing DB, sentence mismatch, and zero words
-    for bad_html in ("", "   ", f"<div>{zid}</div>", "<html><body>no-id</body></html>"):
+    # Rejects empty HTML, missing <html>, missing ZID, missing/invalid bootstrap JSON, ZID mismatch
+    bad_htmls = (
+        "",
+        "   ",
+        f"<div>{zid}</div>",
+        "<html><body>no-id</body></html>",
+        f"<html><body><div>{zid}</div></body></html>",
+        f'<html><body><script id="kardenwort-bootstrap">{{bad json</script><div>{zid}</div></body></html>',
+        (
+            '<html><body><script id="kardenwort-bootstrap">'
+            f'{{"zid":"99999999999999"}}</script><div>{zid}</div></body></html>'
+        ),
+    )
+    for bad_html in bad_htmls:
         with pytest.raises(AssertionError):
             run_goldens._verify_isolated_golden_output(
                 bad_html, db_path, zid, "Hello world.", ["s1", "s2"], 3, _SmcStub()
             )
+    # Rejects per-fixture bounds violation, zero twin traffic, window mismatch, missing DB, sentence mismatch
+    with pytest.raises(AssertionError, match="outside"):
+        run_goldens._verify_isolated_golden_output(
+            valid_html,
+            db_path,
+            zid,
+            "Hello world.",
+            ["s1", "s2"],
+            3,
+            _SmcStub(),
+            fixture_name="20260807190100-golden.en",
+        )
+    with pytest.raises(AssertionError, match="SpaCy"):
+        run_goldens._verify_isolated_golden_output(
+            valid_html, db_path, zid, "Hello world.", ["s1", "s2"], 3, _SmcStub(), spacy_requests=0
+        )
+    with pytest.raises(AssertionError, match="Translation"):
+        run_goldens._verify_isolated_golden_output(
+            valid_html,
+            db_path,
+            zid,
+            "Hello world.",
+            ["s1", "s2"],
+            3,
+            _SmcStub(),
+            translation_requests=0,
+            expect_text_translations=True,
+        )
     with pytest.raises(AssertionError):
         run_goldens._verify_isolated_golden_output(
             valid_html, db_path, zid, "Hello world.", ["s1", "s2"], 2, _SmcStub()
@@ -1546,6 +1608,24 @@ def test_run_goldens_cli_mutual_exclusion_and_output_verification(tmp_path: Path
     with pytest.raises(AssertionError):
         run_goldens._verify_isolated_golden_output(
             valid_html, db_path, zid, "Hello world.", ["s1"], 2, _SmcStub()
+        )
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("UPDATE sentences SET sentence_destination = ''")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(AssertionError, match="sentence translations"):
+        run_goldens._verify_isolated_golden_output(
+            valid_html,
+            db_path,
+            zid,
+            "Hello world.",
+            ["s1", "s2"],
+            3,
+            _SmcStub(),
+            expect_text_translations=True,
         )
 
     conn = sqlite3.connect(db_path)
@@ -1580,8 +1660,37 @@ def test_quality_gate_non_silent_skip_failures_and_allow_skip_opt_in(tmp_path: P
     e5_opt = rqg._evaluate_e5_outcome(all_skipped, allow_skip=True)
     assert e5_opt.ok is True and e5_opt.skipped is True
 
+    # Step 7.13 Task 4.1: partial skips ALSO fail under allow_skip=False across E5, clone, holdout, and E0
+    partial_skip = rqg.StepOutcome(
+        "clone", True, 0.7, "1 passed, 2 skipped in 0.70s", details="1 passed, 2 skipped in 0.70s"
+    )
+    partial_fail = rqg._evaluate_skip_sensitive_outcome(partial_skip, allow_skip=False, hint="fix skips")
+    assert partial_fail.ok is False and partial_fail.skipped is False
+    partial_opt = rqg._evaluate_skip_sensitive_outcome(partial_skip, allow_skip=True, hint="fix skips")
+    assert partial_opt.ok is True and partial_opt.skipped is True
+
     e5_passed = rqg.StepOutcome("E5", True, 1.0, "11 passed in 1.00s", details="11 passed in 1.00s")
     assert rqg._evaluate_e5_outcome(e5_passed, allow_skip=False) == e5_passed
+
+    # Passing _run_subprocess prefers stdout summary over trailing stderr warnings
+    assert rqg._select_subprocess_summary(
+        "[PASS] isolated goldens (10 fixture(s))",
+        "DeprecationWarning: trailing stderr noise",
+        ok=True,
+        returncode=0,
+    ) == "[PASS] isolated goldens (10 fixture(s))"
+    assert "fatal stderr" in rqg._select_subprocess_summary("partial stdout", "fatal stderr", ok=False, returncode=1)
+
+    # Auto-discovery of sibling wiki/ when openspec/ exists
+    from tests.static import test_docs_and_intent_hygiene as wiki_mod
+
+    vault_like = tmp_path / "vault"
+    (vault_like / "openspec").mkdir(parents=True)
+    (vault_like / "wiki").mkdir(parents=True)
+    (vault_like / "wiki" / "index.md").write_text("---\nokf_version: '0.3'\n---\n", encoding="utf-8")
+    assert rqg._discover_wiki_root(vault_like, env={}) == (vault_like / "wiki").resolve()
+    assert wiki_mod.resolve_wiki_root(vault_like, env={}) == (vault_like / "wiki").resolve()
+    assert wiki_mod.resolve_wiki_root(tmp_path / "no-openspec", env={}) is None
 
     os_fail = rqg._step_openspec_validate(allow_skip=False, openspec_dir_exists=True, openspec_cmd=None)
     assert os_fail.ok is False and os_fail.skipped is False
@@ -1667,6 +1776,63 @@ def test_benchmark_storage_case_zids_are_distinct_and_valid():
     ]
     assert len(set(zids)) == 6
     assert all(len(z) == 14 and z.isascii() and z.isdigit() for z in zids)
+
+    # Step 7.13 Task 4.2: conservative p95_ms latency budget enforcement and CLI flags
+    parser = bench.build_arg_parser()
+    defaults = parser.parse_args([])
+    assert defaults.budget_scale == 1.0 and defaults.no_enforce_budgets is False
+    tuned = parser.parse_args(["--budget-scale", "1.5", "--no-enforce-budgets"])
+    assert tuned.budget_scale == 1.5 and tuned.no_enforce_budgets is True
+
+    passing_result = {
+        "browser": [
+            {
+                "rows": 100,
+                "mode": "lookup",
+                "python_render_ms": 120.0,
+                "page_initialize_ms": 800.0,
+                "operations": {"membership": {"p95_ms": 40.0}},
+            },
+            {
+                "rows": 1000,
+                "mode": "container",
+                "python_render_ms": 450.0,
+                "page_initialize_ms": 1500.0,
+                "operations": {"bulk": {"p95_ms": 200.0}},
+            },
+            {
+                "rows": 5000,
+                "mode": "lookup",
+                "python_render_ms": 900.0,
+                "page_initialize_ms": 4500.0,
+                "operations": {"filter": {"p95_ms": 850.0}},
+            },
+        ],
+        "storage": [
+            {"backend": "sqlite", "rows": 1000, "cold": {"p95_ms": 120.0}, "warm": {"p95_ms": 20.0}},
+        ],
+    }
+    assert bench.evaluate_latency_budgets(passing_result) == []
+
+    breaching_result = {
+        "browser": [
+            {
+                "rows": 100,
+                "mode": "lookup",
+                "python_render_ms": 2500.0,
+                "page_initialize_ms": 12000.0,
+                "operations": {"membership": {"p95_ms": 300.0}},
+            },
+        ],
+        "storage": [
+            {"backend": "sqlite", "rows": 100, "cold": {"p95_ms": 1500.0}, "warm": {"p95_ms": 1200.0}},
+        ],
+    }
+    violations = bench.evaluate_latency_budgets(breaching_result)
+    assert len(violations) == 5, violations
+    assert bench.evaluate_latency_budgets(breaching_result, budget_scale=2.0) == []
+    with pytest.raises(ValueError, match="positive"):
+        bench.evaluate_latency_budgets(passing_result, budget_scale=0.0)
 
 
 def test_bcp47_tsv_filename_parser_and_companion_txt_precedence(tmp_path: Path):

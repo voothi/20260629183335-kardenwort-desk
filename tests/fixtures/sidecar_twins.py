@@ -989,6 +989,7 @@ class DigitalTwinSuite:
         config.set("services", "spacy_server_url", self.spacy_url)
         config.set("services", "translation_server_url", self.translation_url)
         config.set("services", "intellifiller_server_url", self.intellifiller_url)
+        config.set("services", "anki_connect_url", self.ankiconnect_url)
 
 
 @contextmanager
@@ -1053,6 +1054,8 @@ def _merge_twin_port_kwargs(
     excluded_ports: tuple[int, ...],
 ) -> dict[str, Any]:
     merged = dict(base or {})
+    if merged.get("port") is None:
+        merged.pop("port", None)
     if port:
         merged.setdefault("port", port)
     if excluded_ports:

@@ -20,6 +20,7 @@ import pytest
 
 from kardenwort_controller import ControllerRequestHandler, ProcessSupervisor, SessionArbiter, _controller_runtime
 import kardenwort_desk as desk
+from kardenwort_isolation import OFFLINE_MOCK_PORT
 from kardenwort_state_runtime import preference_store
 from tests.browser_test_server import create_browser_test_server
 
@@ -451,18 +452,28 @@ def ahk_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ahk_env: AhkEnv) 
     results_dir = tmp_path / "results"
     results_dir.mkdir(parents=True, exist_ok=True)
     db_path = tmp_path / "ahk.db"
-    config, paths, goldendict, _ = desk.load_config(REPO_ROOT / "config.ini")
+    base_cfg_path = REPO_ROOT / "config.ini"
+    if not base_cfg_path.is_file():
+        base_cfg_path = REPO_ROOT / "config.ini.template"
+    config, paths, goldendict, _ = desk.load_config(base_cfg_path)
     if config.has_section("environment"):
         for key in list(config["environment"].keys()):
             if key in paths:
                 config.set("environment", key, str(paths[key]))
     config.set("environment", "kardenwort_workspace", str(tmp_path))
+    offline_url = f"http://127.0.0.1:{OFFLINE_MOCK_PORT}"
     config.read_dict(
         {
             "storage": {"backend": "sqlite", "sqlite_db_path": str(db_path)},
             "project_structure": {"generated_results_dir": str(results_dir)},
             "rendering": {"highlight_same_lemma": "false", "filter_selected_only": "false"},
             "server": {"enabled": "true", "host": "127.0.0.1", "api_key": AHK_TOKEN, "update_delivery": "controller"},
+            "services": {
+                "spacy_server_url": offline_url,
+                "translation_server_url": offline_url,
+                "intellifiller_server_url": offline_url,
+                "anki_connect_url": offline_url,
+            },
             "wordfill": {"enabled": "false"},
             "classification": {"enabled": "false"},
         }
