@@ -50,6 +50,7 @@ BANNED_DYNAMIC_CALLS = frozenset({"open", "exec", "eval", "__import__"})
 BANNED_IO_ATTR_CALLS = frozenset({"execute", "cursor", "connect", "urlopen", "get_connection"})
 
 PURE_DOMAIN_MODULES = (
+    "kardenwort_admin_contracts",
     "kardenwort_state_contract",
     "kardenwort_preference_contract",
     "kardenwort_restore_projection",
@@ -87,6 +88,7 @@ PURE_DESK_LINGUISTIC_FUNCS = frozenset({
 BOUNDED_EXTRACTED_MODULES = (
     "b64util",
     "http_server",
+    "kardenwort_admin_contracts",
     "kardenwort_alignment",
     "kardenwort_assets",
     "kardenwort_audio",

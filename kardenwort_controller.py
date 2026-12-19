@@ -13,6 +13,7 @@ import kardenwort_desk as _desk_module
 import kardenwort_enrichment as _enrichment_core
 import kardenwort_secrets as _secrets_store
 from kardenwort_db import QueryExecutionError, QuerySecurityError
+from kardenwort_admin_contracts import AdminContractError, BatchScope, decode_batch_scope
 import kardenwort_reword as reword
 from kardenwort_client_views import ClientViewConflict
 from kardenwort_state_http import STATE_ROUTES, dispatch_state, set_language
@@ -48,7 +49,7 @@ import ipaddress
 import concurrent.futures
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Callable, Dict, Any, List, Optional, Tuple
 from http.server import BaseHTTPRequestHandler
 from b64util import encode
 
@@ -6212,20 +6213,22 @@ def _is_expected_sse_disconnect(exc: BaseException) -> bool:
     return isinstance(exc, OSError) and getattr(exc, 'winerror', None) == 10038
 
 
-def _require_optional_typed(value: Any, expected_type: type, field_name: str, default_value: Any, type_label: str) -> Any:
-    if value is None:
-        return default_value
-    if not isinstance(value, expected_type):
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Field '{field_name}' must be {type_label}")
-    return value
+def _parse_batch_scope(body: Dict[str, Any]) -> BatchScope:
+    try:
+        return decode_batch_scope(body)
+    except AdminContractError as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
 
 
-def _parse_batch_scope(body: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[int], List[Any]]:
-    filter_params = _require_optional_typed(body.get('filter'), dict, 'filter', {}, 'an object')
-    excluded_zids = _require_optional_typed(body.get('excluded_zids'), list, 'excluded_zids', [], 'a list')
-    raw_pid = filter_params.get('project_id')
-    filter_pid = _parse_strict_int(raw_pid, 'filter.project_id', min_value=1) if raw_pid is not None else None
-    return filter_params, filter_pid, excluded_zids
+def _call_admin_db(fn: Callable[[], Any]) -> Any:
+    try:
+        return fn()
+    except QuerySecurityError as sec_err:
+        code = ErrorCode.NOT_FOUND if sec_err.error_code == "NOT_FOUND" else ErrorCode.INVALID_PAYLOAD
+        raise StructuredError(code, str(sec_err)) from sec_err
+    except QueryExecutionError as exec_err:
+        code = getattr(ErrorCode, exec_err.error_code, ErrorCode.INVALID_STATE)
+        raise StructuredError(code, str(exec_err), getattr(exec_err, "details", None)) from exec_err
 
 
 def _parse_scalar_retry_row_id(raw_row_ids: Any) -> int:
@@ -8986,7 +8989,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if method == 'GET':
             self._authenticate_token(require_configured=True)
             db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
-            tree = db.get_project_tree()
+            tree = _call_admin_db(db.get_project_tree)
             self._send_json(200, {"ok": True, "projects": tree})
             return
         elif method == 'POST':
@@ -8998,12 +9001,15 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'title' in project payload")
             slug = body.get('slug')
             parent_id = body.get('parent_id')
+            parsed_parent_id = _parse_strict_int(parent_id, 'parent_id', min_value=1) if parent_id is not None else None
             description = body.get('description', '')
-            project_id = db.create_project(
-                title=title,
-                slug=slug,
-                parent_id=_parse_strict_int(parent_id, 'parent_id', min_value=1) if parent_id is not None else None,
-                description=description
+            project_id = _call_admin_db(
+                lambda: db.create_project(
+                    title=title,
+                    slug=slug,
+                    parent_id=parsed_parent_id,
+                    description=description,
+                )
             )
             self._send_json(200, {"ok": True, "project_id": project_id})
             return
@@ -9022,11 +9028,11 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         updates = {k: v for k, v in body.items() if k in ('title', 'slug', 'description', 'parent_id', 'order_index')}
         if updates.get('parent_id') is not None:
             updates['parent_id'] = _parse_strict_int(updates['parent_id'], 'parent_id', min_value=1)
-        if updates.get('order_index') is not None:
+        if 'order_index' in updates:
             updates['order_index'] = _parse_strict_int(updates['order_index'], 'order_index', min_value=0)
         from kardenwort_db import KardenwortDB
         db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
-        ok = db.update_project(pid_int, updates)
+        ok = _call_admin_db(lambda: db.update_project(pid_int, updates))
         self._send_json(200, {"ok": ok, "project_id": pid_int})
         return
 
@@ -9059,10 +9065,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
         from kardenwort_db import KardenwortDB
         db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
-        try:
-            ok = db.link_session_to_project(pid_int, str(session_zid))
-        except QuerySecurityError as sec_err:
-            raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(sec_err)) from sec_err
+        ok = _call_admin_db(lambda: db.link_session_to_project(pid_int, str(session_zid)))
         self._send_json(200, {"ok": ok, "project_id": pid_int, "session_zid": session_zid})
         return
 
@@ -9075,35 +9078,31 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if project_id is None:
             raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload")
         pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
-
-        mode = body.get('mode', 'explicit')
-        session_zids = body.get('session_zids') or body.get('zids') or []
-        filter_params, filter_pid, excluded_zids = _parse_batch_scope(body)
+        scope = _parse_batch_scope(body)
 
         from kardenwort_db import KardenwortDB
         db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
 
-        try:
-            if mode == 'all_matching' or (not session_zids and body.get('all_matching')):
-                linked_count = db.link_sessions_batch(
+        if scope.mode == 'all_matching':
+            filt = scope.filter
+            linked_count = _call_admin_db(
+                lambda: db.link_sessions_batch(
                     project_id=pid_int,
                     session_zids=None,
-                    query=filter_params.get('query'),
-                    language=filter_params.get('language'),
-                    assigned=filter_params.get('assigned'),
-                    filter_project_id=filter_pid,
-                    excluded_zids=excluded_zids,
+                    query=filt.query,
+                    language=filt.language,
+                    assigned=filt.assigned,
+                    filter_project_id=filt.project_id,
+                    excluded_zids=list(scope.excluded_zids),
                 )
-            else:
-                if not isinstance(session_zids, list) or len(session_zids) == 0:
-                    raise StructuredError(ErrorCode.MISSING_FIELD, "Missing or empty 'session_zids' in payload")
-                clean_list = [str(z) for z in session_zids if str(z) not in excluded_zids]
-                linked_count = db.link_sessions_batch(
+            )
+        else:
+            linked_count = _call_admin_db(
+                lambda: db.link_sessions_batch(
                     project_id=pid_int,
-                    session_zids=clean_list,
+                    session_zids=list(scope.session_zids),
                 )
-        except QuerySecurityError as sec_err:
-            raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(sec_err)) from sec_err
+            )
         self._send_json(200, {"ok": True, "project_id": pid_int, "linked_count": linked_count})
         return
 
@@ -9154,12 +9153,14 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
         lang = body.get('language')
         req_zid = generate_server_zid(self.server)
-        res = aggregate_project_materials(
-            project_id=pid_int,
-            config=operation_configuration(self.server.config),
-            resolved_paths=self.server.resolved_paths,
-            language=lang,
-            zid=req_zid,
+        res = _call_admin_db(
+            lambda: aggregate_project_materials(
+                project_id=pid_int,
+                config=operation_configuration(self.server.config),
+                resolved_paths=self.server.resolved_paths,
+                language=lang,
+                zid=req_zid,
+            )
         )
         self._send_json(200, res)
         return
@@ -9190,14 +9191,16 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         cfg = operation_configuration(self.server.config)
         if not materialize:
             req_zid = generate_server_zid(self.server)
-            res = synthesize_project_materials(
-                project_id=pid_int,
-                config=cfg,
-                resolved_paths=self.server.resolved_paths,
-                language=lang,
-                zid=req_zid,
-                read_only=True,
-                enrich_headings=False,
+            res = _call_admin_db(
+                lambda: synthesize_project_materials(
+                    project_id=pid_int,
+                    config=cfg,
+                    resolved_paths=self.server.resolved_paths,
+                    language=lang,
+                    zid=req_zid,
+                    read_only=True,
+                    enrich_headings=False,
+                )
             )
             self._send_json(200, res)
             return
@@ -9237,14 +9240,16 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 f"Session ZID '{target_zid}' already belongs to another session",
             )
 
-        res = synthesize_project_materials(
-            project_id=pid_int,
-            config=cfg,
-            resolved_paths=self.server.resolved_paths,
-            language=lang,
-            zid=target_zid,
-            read_only=False,
-            enrich_headings=enrich_headings,
+        res = _call_admin_db(
+            lambda: synthesize_project_materials(
+                project_id=pid_int,
+                config=cfg,
+                resolved_paths=self.server.resolved_paths,
+                language=lang,
+                zid=target_zid,
+                read_only=False,
+                enrich_headings=enrich_headings,
+            )
         )
         sess_lang = res.get("source_language") or lang or "en"
         target_lang = res.get("target_language") or cfg.get(SEC_SETTINGS, "default_target_language", fallback="ru")
@@ -9294,13 +9299,15 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
         from kardenwort_db import KardenwortDB
         db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
-        sessions, total_count = db.search_sessions(
-            query=query,
-            language=language,
-            assigned=assigned_raw,
-            project_id=project_id,
-            limit=limit,
-            offset=offset,
+        sessions, total_count = _call_admin_db(
+            lambda: db.search_sessions(
+                query=query,
+                language=language,
+                assigned=assigned_raw,
+                project_id=project_id,
+                limit=limit,
+                offset=offset,
+            )
         )
         self._send_json(200, {
             "ok": True,
@@ -9332,28 +9339,28 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
         body = self._read_json_body()
         self._authenticate_token(body, require_configured=True)
-        mode = body.get('mode', 'explicit')
-        session_zids = body.get('session_zids') or body.get('zids') or []
-        filter_params, filter_pid, excluded_zids = _parse_batch_scope(body)
+        scope = _parse_batch_scope(body)
 
         from kardenwort_db import KardenwortDB
         db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
 
-        if mode == 'all_matching' or (not session_zids and body.get('all_matching')):
-            deleted_zids = db.soft_delete_sessions_batch_returning(
-                session_zids=None,
-                query=filter_params.get('query'),
-                language=filter_params.get('language'),
-                assigned=filter_params.get('assigned'),
-                project_id=filter_pid,
-                excluded_zids=excluded_zids,
+        if scope.mode == 'all_matching':
+            filt = scope.filter
+            deleted_zids = _call_admin_db(
+                lambda: db.soft_delete_sessions_batch_returning(
+                    session_zids=None,
+                    query=filt.query,
+                    language=filt.language,
+                    assigned=filt.assigned,
+                    project_id=filt.project_id,
+                    excluded_zids=list(scope.excluded_zids),
+                )
             )
         else:
-            if not isinstance(session_zids, list) or len(session_zids) == 0:
-                raise StructuredError(ErrorCode.MISSING_FIELD, "Missing or empty 'session_zids' in payload")
-            clean_list = [str(z) for z in session_zids if str(z) not in excluded_zids]
-            deleted_zids = db.soft_delete_sessions_batch_returning(
-                session_zids=clean_list
+            deleted_zids = _call_admin_db(
+                lambda: db.soft_delete_sessions_batch_returning(
+                    session_zids=list(scope.session_zids),
+                )
             )
         if deleted_zids and hasattr(self.server, 'arbiter') and self.server.arbiter:
             self.server.arbiter.invalidate_deleted_sessions(deleted_zids)
@@ -9516,7 +9523,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             return
         elif 'project_id' in body and body['project_id'] is not None:
             project_id = _parse_strict_int(body['project_id'], 'project_id', min_value=1)
-            ok = db.restore_project(project_id)
+            ok = _call_admin_db(lambda: db.restore_project(project_id))
             self._send_json(200, {"ok": ok, "restored_type": "project", "project_id": project_id})
             return
         else:

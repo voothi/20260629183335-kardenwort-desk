@@ -2032,3 +2032,76 @@ def test_task_1_4_backend_secrets_isolation_and_config_hygiene(tmp_path: Path, m
         cfg_text = (repo_root / cfg_name).read_text(encoding="utf-8-sig")
         secrets_block = cfg_text.split("[secrets]", 1)[1].split("[services]", 1)[0]
         assert "[server]" in secrets_block and "[deepl]" in secrets_block and "[intellifiller]" in secrets_block
+
+
+def test_admin_contracts_pure_scope_decoder_and_hierarchy_validators():
+    """Step 7.14 Phase 1: Direct unit coverage for pure kardenwort_admin_contracts helpers."""
+    import kardenwort_admin_contracts as ac
+
+    # 1. Batch scope valid decoding: explicit dedup/exclusions, aliases, global filter, legacy booleans
+    exp = ac.decode_batch_scope({"session_zids": ["s2", "s1", "s2"], "excluded_zids": ["s1"]})
+    assert exp == ac.BatchScope("explicit", ("s2",), None, ("s1",))
+
+    all_ex = ac.decode_batch_scope({"mode": "explicit", "zids": ["s1"], "excluded_zids": ["s1"]})
+    assert all_ex == ac.BatchScope("explicit", (), None, ("s1",))
+
+    glob = ac.decode_batch_scope(
+        {
+            "mode": "all_matching",
+            "filter": {"query": " abc ", "language": "de", "assigned": "ASSIGNED", "project_id": 7},
+            "excluded_zids": ["s9"],
+        }
+    )
+    assert glob == ac.BatchScope("all_matching", (), ac.BatchFilter("abc", "de", True, 7), ("s9",))
+
+    legacy_true = ac.decode_batch_scope({"all_matching": True, "filter": {}})
+    assert legacy_true == ac.BatchScope("all_matching", (), ac.BatchFilter(), ())
+
+    legacy_false = ac.decode_batch_scope({"all_matching": False, "session_zids": ["s1"]})
+    assert legacy_false == ac.BatchScope("explicit", ("s1",), None, ())
+
+    for bad_body in (
+        {"mode": "explicit", "session_zids": [], "all_matching": "false"},
+        {"mode": "all_matching", "all_matching": True, "filter": {}},
+        {"mode": "all_matching", "all_matching": False, "filter": {}},
+        {"all_matching": True},
+        {"session_zids": ["s1"], "zids": ["s1"]},
+        {"mode": "explicit", "session_zids": ["s1"], "filter": {}},
+        {"mode": "all_matching", "filter": {"assigned": "unassignd"}},
+        {"mode": "all_matching", "filter": {"assigned": 1}},
+        {"mode": "all_matching", "filter": {"language": "all"}},
+        {"mode": "all_matching", "filter": {"extra": "bad"}},
+    ):
+        with pytest.raises(ac.AdminContractError) as exc:
+            ac.decode_batch_scope(bad_body)
+        assert exc.value.error_code == "INVALID_PAYLOAD"
+
+    # 2. Pure hierarchy assignment, restore, path, and diagnostic analysis
+    active = {1: None, 2: 1, 3: 2, 4: None}
+    ac.validate_project_parent_assignment(active, 2, 4)
+    ac.validate_project_parent_assignment(active, 2, None)
+    for target, parent in ((1, 1), (1, 2), (1, 3), (2, 999)):
+        with pytest.raises(ac.AdminContractError):
+            ac.validate_project_parent_assignment(active, target, parent)
+
+    all_proj = {1: (None, "2026-01-01"), 2: (1, "2026-01-01")}
+    assert ac.plan_and_validate_project_restore(all_proj, 2, restore_parents=True) == ((2,), (1,))
+    with pytest.raises(ac.AdminContractError):
+        ac.plan_and_validate_project_restore(all_proj, 2, restore_parents=False)
+
+    damaged_rows = [
+        {"id": 1, "parent_id": None, "title": "Ok"},
+        {"id": 2, "parent_id": 3, "title": "CycA"},
+        {"id": 3, "parent_id": 2, "title": "CycB"},
+        {"id": 4, "parent_id": 99, "title": "Dangling"},
+    ]
+    diag = ac.diagnose_project_graph(damaged_rows)
+    assert diag["ok"] is False
+    assert diag["cycles"] == [[2, 3]]
+    assert diag["dangling_parents"] == [{"project_id": 4, "parent_id": 99}]
+    assert diag["unreachable_project_ids"] == [2, 3, 4]
+    with pytest.raises(ac.AdminContractError):
+        ac.resolve_project_ancestor_path({r["id"]: r for r in damaged_rows}, 2)
+    with pytest.raises(ac.AdminContractError):
+        ac.build_validated_project_tree(damaged_rows, {})
+    assert len(ac.build_validated_project_tree(damaged_rows, {}, project_id=1)) == 1

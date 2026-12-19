@@ -366,7 +366,10 @@ async function loadProjectTree() {
         state.projectTree = res.projects || [];
         renderProjectTree(state.projectTree, container);
     } catch (e) {
-        container.innerHTML = `<div class="empty-state">Failed to load project tree. Verify token or server connection.</div>`;
+        const detail = (e && e.message && e.status !== 401 && e.status !== 403)
+            ? e.message
+            : 'Failed to load project tree. Verify token or server connection.';
+        container.innerHTML = `<div class="empty-state" data-testid="admin-project-tree-error">${escapeHtml(detail)}</div>`;
     }
 }
 
@@ -562,6 +565,7 @@ async function deleteProject(projectId, title) {
         showToast(`Project moved to Recycle Bin`, 'success');
         loadProjectTree();
         loadTrash();
+        loadSessionsExplorer();
     } catch (e) {
         handleAdminActionError('Failed to delete project', e);
     }
@@ -854,10 +858,8 @@ async function openAssignProjectModal(session) {
     modal.classList.remove('hidden');
 
     try {
-        if (!state.projectTree || state.projectTree.length === 0) {
-            const res = await apiFetch('/api/v1/admin/projects');
-            state.projectTree = res.projects || [];
-        }
+        const res = await apiFetch('/api/v1/admin/projects');
+        state.projectTree = res.projects || [];
         const flatProjects = flattenProjectTree(state.projectTree);
         if (flatProjects.length === 0) {
             populateSelectOptions(select, [{ value: '', label: 'No projects available - create a project first' }]);
@@ -896,10 +898,8 @@ async function openBatchAssignProjectModal() {
     modal.classList.remove('hidden');
 
     try {
-        if (!state.projectTree || state.projectTree.length === 0) {
-            const res = await apiFetch('/api/v1/admin/projects');
-            state.projectTree = res.projects || [];
-        }
+        const res = await apiFetch('/api/v1/admin/projects');
+        state.projectTree = res.projects || [];
         const flatProjects = flattenProjectTree(state.projectTree);
         if (flatProjects.length === 0) {
             populateSelectOptions(select, [{ value: '', label: 'No projects available - create a project first' }]);
@@ -912,6 +912,63 @@ async function openBatchAssignProjectModal() {
     } catch (e) {
         populateSelectOptions(select, [{ value: '', label: 'Failed to load projects' }]);
     }
+}
+
+function normalizeAdminSessionFilter(explorer) {
+    const filter = {};
+    const rawQuery = explorer && typeof explorer.query === 'string' ? explorer.query.trim() : '';
+    if (rawQuery) {
+        filter.query = rawQuery;
+    }
+    const rawLang = explorer && typeof explorer.language === 'string' ? explorer.language.trim() : '';
+    if (rawLang && rawLang.toLowerCase() !== 'all') {
+        filter.language = rawLang;
+    }
+    const rawAssigned = explorer && typeof explorer.assigned === 'string' ? explorer.assigned.trim().toLowerCase() : '';
+    if (rawAssigned && rawAssigned !== 'all') {
+        filter.assigned = rawAssigned;
+    }
+    return filter;
+}
+
+function adminSessionFilterKey(filter) {
+    return JSON.stringify([filter.query || '', filter.language || '', filter.assigned || '']);
+}
+
+function collectOrderedSelectedZids() {
+    const sessions = state.sessionsExplorer.sessions || [];
+    const seen = new Set();
+    const ordered = [];
+    const selSet = state.sessionsExplorer.selectedZids;
+    sessions.forEach(s => {
+        if (selSet.has(s.zid) && !seen.has(s.zid)) {
+            seen.add(s.zid);
+            ordered.push(s.zid);
+        }
+    });
+    selSet.forEach(zid => {
+        if (!seen.has(zid)) {
+            seen.add(zid);
+            ordered.push(zid);
+        }
+    });
+    return ordered;
+}
+
+function buildAdminBatchScopePayload(projectId = null) {
+    const payload = {};
+    if (projectId !== null && projectId !== undefined) {
+        payload.project_id = projectId;
+    }
+    if (state.sessionsExplorer.allMatching) {
+        payload.mode = 'all_matching';
+        payload.filter = normalizeAdminSessionFilter(state.sessionsExplorer);
+        payload.excluded_zids = Array.from(state.sessionsExplorer.excludedZids);
+        return payload;
+    }
+    payload.mode = 'explicit';
+    payload.session_zids = collectOrderedSelectedZids();
+    return payload;
 }
 
 async function saveAssignProjectModal() {
@@ -927,41 +984,18 @@ async function saveAssignProjectModal() {
     if (mode === 'batch') {
         const totalSelected = getSelectedCount();
         if (totalSelected === 0) return;
+        const payload = buildAdminBatchScopePayload(parseInt(projectId, 10));
+        if (payload.mode === 'explicit' && payload.session_zids.length === 0) return;
 
         try {
-            let payload = {
-                project_id: parseInt(projectId)
-            };
-            if (state.sessionsExplorer.allMatching) {
-                payload.mode = 'all_matching';
-                payload.filter = {
-                    query: state.sessionsExplorer.query || undefined,
-                    language: state.sessionsExplorer.language || undefined,
-                    assigned: state.sessionsExplorer.assigned || undefined
-                };
-                payload.excluded_zids = Array.from(state.sessionsExplorer.excludedZids);
-            } else {
-                payload.mode = 'explicit';
-                const sessions = state.sessionsExplorer.sessions || [];
-                const tableOrderedZids = [];
-                const selSet = state.sessionsExplorer.selectedZids;
-                sessions.forEach(s => {
-                    if (selSet.has(s.zid)) tableOrderedZids.push(s.zid);
-                });
-                selSet.forEach(zid => {
-                    if (!tableOrderedZids.includes(zid)) tableOrderedZids.push(zid);
-                });
-                payload.session_zids = tableOrderedZids;
-            }
-
             const res = await apiFetch('/api/v1/admin/projects/batch-link', {
                 method: 'POST',
                 body: JSON.stringify(payload)
             });
 
-            showToast(`Assigned ${res.linked_count ?? totalSelected} session(s) to project`, 'success');
+            showToast(`Assigned ${res.linked_count ?? 0} session(s) to project`, 'success');
             document.getElementById('assign-project-modal').classList.add('hidden');
-            if (state.sessionsExplorer.assigned) {
+            if (normalizeAdminSessionFilter(state.sessionsExplorer).assigned) {
                 clearAllSelections();
             }
             await loadSessionsExplorer();
@@ -1016,7 +1050,9 @@ function initSessionsExplorer() {
     let debounceTimer = null;
     searchInput.addEventListener('input', () => {
         clearTimeout(debounceTimer);
+        sessionsSearchDebouncePending = true;
         debounceTimer = setTimeout(() => {
+            sessionsSearchDebouncePending = false;
             state.sessionsExplorer.query = searchInput.value.trim();
             state.sessionsExplorer.page = 1;
             clearAllSelections();
@@ -1025,6 +1061,12 @@ function initSessionsExplorer() {
     });
 
     langFilter.addEventListener('change', () => {
+        if (debounceTimer) {
+            clearTimeout(debounceTimer);
+            debounceTimer = null;
+            sessionsSearchDebouncePending = false;
+            state.sessionsExplorer.query = searchInput.value.trim();
+        }
         state.sessionsExplorer.language = langFilter.value;
         state.sessionsExplorer.page = 1;
         clearAllSelections();
@@ -1032,6 +1074,12 @@ function initSessionsExplorer() {
     });
 
     assignFilter.addEventListener('change', () => {
+        if (debounceTimer) {
+            clearTimeout(debounceTimer);
+            debounceTimer = null;
+            sessionsSearchDebouncePending = false;
+            state.sessionsExplorer.query = searchInput.value.trim();
+        }
         state.sessionsExplorer.assigned = assignFilter.value;
         state.sessionsExplorer.page = 1;
         clearAllSelections();
@@ -1287,6 +1335,9 @@ async function deleteBatchSelectedSessions() {
     const totalSelected = getSelectedCount();
     if (totalSelected === 0) return;
 
+    const confirmedPayload = buildAdminBatchScopePayload();
+    if (confirmedPayload.mode === 'explicit' && confirmedPayload.session_zids.length === 0) return;
+
     const ok = await showConfirmDialog(`Move ${totalSelected} session(s) to Recycle Bin?`, {
         title: 'Batch Delete Sessions',
         okLabel: `Delete (${totalSelected})`
@@ -1294,30 +1345,12 @@ async function deleteBatchSelectedSessions() {
     if (!ok) return;
 
     try {
-        let payload = {};
-        if (state.sessionsExplorer.allMatching) {
-            payload = {
-                mode: 'all_matching',
-                filter: {
-                    query: state.sessionsExplorer.query || undefined,
-                    language: state.sessionsExplorer.language || undefined,
-                    assigned: state.sessionsExplorer.assigned || undefined
-                },
-                excluded_zids: Array.from(state.sessionsExplorer.excludedZids)
-            };
-        } else {
-            payload = {
-                mode: 'explicit',
-                session_zids: Array.from(state.sessionsExplorer.selectedZids)
-            };
-        }
-
         const res = await apiFetch('/api/v1/admin/sessions/batch-delete', {
             method: 'POST',
-            body: JSON.stringify(payload)
+            body: JSON.stringify(confirmedPayload)
         });
 
-        showToast(`Moved ${res.deleted_count ?? totalSelected} session(s) to Recycle Bin`, 'success');
+        showToast(`Moved ${res.deleted_count ?? 0} session(s) to Recycle Bin`, 'success');
         clearAllSelections();
         loadSessionsExplorer();
         loadTrash();
@@ -1373,6 +1406,7 @@ let tsvInspectorSeq = 0;
 let tsvInspectorAbort = null;
 let sessionsExplorerSeq = 0;
 let sessionsExplorerAbort = null;
+let sessionsSearchDebouncePending = false;
 
 function cancelPendingTsvInspector() {
     tsvInspectorSeq += 1;
@@ -1475,21 +1509,27 @@ async function loadSessionsExplorer(force = false) {
     const pageInfo = document.getElementById('sessions-page-info');
     const totalInfo = document.getElementById('sessions-total-info');
 
-    const { page, pageSize, query, language, assigned } = state.sessionsExplorer;
+    const { page, pageSize } = state.sessionsExplorer;
+    const requestedFilter = normalizeAdminSessionFilter(state.sessionsExplorer);
+    const requestedKey = adminSessionFilterKey(requestedFilter);
     const offset = (page - 1) * pageSize;
 
     const params = new URLSearchParams();
     params.set('limit', pageSize);
     params.set('offset', offset);
-    if (query) params.set('query', query);
-    if (language) params.set('language', language);
-    if (assigned) params.set('assigned', assigned);
+    if (requestedFilter.query) params.set('query', requestedFilter.query);
+    if (requestedFilter.language) params.set('language', requestedFilter.language);
+    if (requestedFilter.assigned) params.set('assigned', requestedFilter.assigned);
 
     try {
         tbody.innerHTML = '<tr><td colspan="9" class="loading-spinner">Loading sessions library...</td></tr>';
         const fetchOpts = controller ? { signal: controller.signal } : {};
         const res = await apiFetch(`/api/v1/admin/sessions?${params.toString()}`, fetchOpts);
         if (isStaleOrAborted(reqSeq, sessionsExplorerSeq, controller, null)) return;
+        const currentKey = adminSessionFilterKey(normalizeAdminSessionFilter(state.sessionsExplorer));
+        if (sessionsSearchDebouncePending || currentKey !== requestedKey || state.sessionsExplorer.page !== page) {
+            return;
+        }
         state.sessionsExplorer.sessions = res.sessions || [];
         state.sessionsExplorer.totalCount = res.total_count || 0;
 
@@ -1839,6 +1879,7 @@ window.restoreTrash = async function(type, id) {
         showToast(`Restored ${type}`, 'success');
         loadTrash();
         loadProjectTree();
+        loadSessionsExplorer();
     } catch (e) {
         handleAdminActionError(`Failed to restore ${type}`, e);
     }

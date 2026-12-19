@@ -211,3 +211,274 @@ def test_e2e_12_admin_aria_attributes_and_malformed_bootstrap_fail_fast(
         assert any("Malformed #kardenwort-admin-bootstrap JSON" in msg for msg in errors), errors
     finally:
         tmp_page.close()
+
+
+def test_e2e_12_batch_scope_normalization_confirmation_pagination_rejection_and_cache_invalidation(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.14 Task 1.2: Admin UI batch scope normalization, ordering, rejection preservation, and cache fences."""
+    import json
+    from kardenwort_db import KardenwortDB
+
+    db = e2e_world.adapter.db
+    proj_id = db.create_project(title="Batch UI Target", slug="batch-ui-target")
+    zids = [
+        e2e_world.seed_two_sentence_session("20261219202101", language="de"),
+        e2e_world.seed_two_sentence_session("20261219202102", language="de"),
+        e2e_world.seed_two_sentence_session("20261219202103", language="fr"),
+    ]
+    for z in zids:
+        e2e_world.server.arbiter.sessions[z] = {"zid": z}
+        with e2e_world.server.arbiter.enrichment_queue._lock:
+            e2e_world.server.arbiter.enrichment_queue._progressive_generations[z] = 1
+
+    e2e_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+    e2e_page.get_by_test_id("admin-tab-sessions").click()
+    expect(e2e_page.get_by_test_id("admin-session-row")).to_have_count(3)
+
+    # 1. Explicit batch-link preserves table order and sends strict explicit payload (no filter/all_matching keys)
+    row_order = [
+        e2e_page.get_by_test_id("admin-session-row").nth(i).get_attribute("data-zid")
+        for i in range(3)
+    ]
+    captured_link_bodies: list[dict] = []
+
+    def _observe_link(route):
+        if "/api/v1/admin/projects/batch-link" in route.request.url:
+            captured_link_bodies.append(json.loads(route.request.post_data or "{}"))
+        route.continue_()
+
+    e2e_page.route("**/api/v1/admin/projects/batch-link", _observe_link)
+    try:
+        e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{row_order[0]}"] .session-row-checkbox').click()
+        e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{row_order[2]}"] .session-row-checkbox').click()
+        e2e_page.get_by_test_id("admin-batch-assign").click()
+        expect(e2e_page.get_by_test_id("admin-assign-modal")).to_be_visible()
+        e2e_page.get_by_test_id("admin-assign-select").select_option(str(proj_id))
+        with e2e_page.expect_response(lambda r: "/api/v1/admin/projects/batch-link" in r.url and r.status == 200):
+            e2e_page.get_by_test_id("admin-assign-save").click()
+    finally:
+        e2e_page.unroute("**/api/v1/admin/projects/batch-link", _observe_link)
+
+    assert len(captured_link_bodies) == 1
+    assert captured_link_bodies[0] == {
+        "project_id": proj_id,
+        "mode": "explicit",
+        "session_zids": [row_order[0], row_order[2]],
+    }
+    ro_db = KardenwortDB(db_path=e2e_world.db_path, read_only=True)
+    assert [r["session_zid"] for r in ro_db.get_project_sessions(proj_id)] == [row_order[0], row_order[2]]
+
+    # 2. Server rejection keeps current selection and filter without retrying with a wider scope
+    rejected_attempts = 0
+
+    def _reject_delete(route):
+        nonlocal rejected_attempts
+        rejected_attempts += 1
+        route.fulfill(
+            status=400,
+            content_type="application/json",
+            body=json.dumps({"error_code": "INVALID_PAYLOAD", "message": "Rejected test scope"}),
+        )
+
+    e2e_page.route("**/api/v1/admin/sessions/batch-delete", _reject_delete)
+    try:
+        e2e_page.get_by_test_id("admin-batch-delete").click()
+        expect(e2e_page.get_by_test_id("admin-confirm-modal")).to_be_visible()
+        expect(e2e_page.get_by_test_id("admin-confirm-message")).to_contain_text("2 session(s)")
+        with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions/batch-delete" in r.url and r.status == 400):
+            e2e_page.get_by_test_id("admin-confirm-ok").click()
+        expect(e2e_page.locator('[data-testid="admin-toast"][role="alert"]').first).to_be_visible()
+    finally:
+        e2e_page.unroute("**/api/v1/admin/sessions/batch-delete", _reject_delete)
+
+    assert rejected_attempts == 1
+    assert e2e_page.evaluate("() => window.state.sessionsExplorer.selectedZids.size") == 2
+    assert e2e_page.evaluate("() => window.state.sessionsExplorer.allMatching") is False
+
+    # 2b. Late list response for a prior filter cannot replace a newer filter or alter its rows
+    e2e_page.evaluate(
+        """() => {
+            const origFetch = window.fetch.bind(window);
+            window.__origFetch = origFetch;
+            window.__staleFetchRelease = null;
+            window.fetch = (url, opts) => {
+                if (typeof url === 'string' && url.includes('language=fr')) {
+                    return new Promise((resolve) => {
+                        window.__staleFetchRelease = () => {
+                            resolve(new Response(JSON.stringify({
+                                status: 'success',
+                                data: {
+                                    ok: true,
+                                    sessions: [{
+                                        zid: '20261219202103',
+                                        slug: 'stale-fr',
+                                        source_language: 'fr',
+                                        projects: [],
+                                    }],
+                                    total_count: 1,
+                                }
+                            }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+                        };
+                    });
+                }
+                return origFetch(url, opts);
+            };
+        }"""
+    )
+    try:
+        e2e_page.get_by_test_id("admin-sessions-lang-filter").select_option("fr")
+        with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and "language=de" in r.url):
+            e2e_page.get_by_test_id("admin-sessions-lang-filter").select_option("de")
+        expect(e2e_page.get_by_test_id("admin-session-row")).to_have_count(2)
+        e2e_page.evaluate("() => { if (window.__staleFetchRelease) window.__staleFetchRelease(); }")
+        # Trigger a microtask flush and confirm stale fr payload did not replace the newer de filter
+        lang_now = e2e_page.evaluate(
+            "async () => { await Promise.resolve(); return window.state.sessionsExplorer.language; }"
+        )
+        assert lang_now == "de"
+        expect(e2e_page.get_by_test_id("admin-session-row")).to_have_count(2)
+    finally:
+        e2e_page.evaluate(
+            "() => { if (window.__origFetch) { window.fetch = window.__origFetch; delete window.__origFetch; } }"
+        )
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and "language=" not in r.url):
+        e2e_page.get_by_test_id("admin-sessions-lang-filter").select_option("")
+
+    # 3. Cross-page all_matching batch-delete with normalized empty filter {} and exclusion
+    # Also verify all-excluded global batch-delete has zero effects before deleting 2 of 3 sessions
+    st_all_ex, body_all_ex = e2e_world.api_request(
+        "POST",
+        "/api/v1/admin/sessions/batch-delete",
+        body={"mode": "all_matching", "filter": {}, "excluded_zids": list(zids)},
+    )
+    assert st_all_ex == 200 and body_all_ex["data"]["deleted_count"] == 0
+    assert ro_db.search_sessions()[1] == 3
+
+    e2e_page.evaluate(
+        """() => {
+            window.state.sessionsExplorer.pageSize = 2;
+            window.state.sessionsExplorer.page = 1;
+            window.state.sessionsExplorer.language = 'all';
+            window.clearAllSelections();
+        }"""
+    )
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and r.status == 200):
+        e2e_page.evaluate("() => window.loadSessionsExplorer(true)")
+    expect(e2e_page.get_by_test_id("admin-session-row")).to_have_count(2)
+    e2e_page.get_by_test_id("admin-master-checkbox").click()
+    e2e_page.locator("#btn-select-all-matching").click()
+    # Exclude first row on page 1 so 2 of 3 sessions are deleted; verify pagination moves to page 2 cleanly
+    excluded_zid = e2e_page.get_by_test_id("admin-session-row").nth(0).get_attribute("data-zid")
+    e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{excluded_zid}"] .session-row-checkbox').click()
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and r.status == 200):
+        e2e_page.get_by_test_id("admin-sessions-next").click()
+    expect(e2e_page.get_by_test_id("admin-session-row")).to_have_count(1)
+    expect(e2e_page.locator("#sessions-selected-count")).to_have_text("2 selected")
+
+    captured_del_bodies: list[dict] = []
+
+    def _observe_delete(route):
+        captured_del_bodies.append(json.loads(route.request.post_data or "{}"))
+        route.continue_()
+
+    e2e_page.route("**/api/v1/admin/sessions/batch-delete", _observe_delete)
+    try:
+        e2e_page.get_by_test_id("admin-batch-delete").click()
+        expect(e2e_page.get_by_test_id("admin-confirm-modal")).to_be_visible()
+        expect(e2e_page.get_by_test_id("admin-confirm-message")).to_contain_text("2 session(s)")
+        with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions/batch-delete" in r.url and r.status == 200):
+            e2e_page.get_by_test_id("admin-confirm-ok").click()
+    finally:
+        e2e_page.unroute("**/api/v1/admin/sessions/batch-delete", _observe_delete)
+
+    assert len(captured_del_bodies) == 1
+    assert captured_del_bodies[0] == {
+        "mode": "all_matching",
+        "filter": {},
+        "excluded_zids": [excluded_zid],
+    }
+    expect(e2e_page.get_by_test_id("admin-session-row")).to_have_count(1)
+    assert ro_db.get_session(excluded_zid) is not None
+    assert excluded_zid in e2e_world.server.arbiter.sessions
+    for deleted_z in [z for z in zids if z != excluded_zid]:
+        assert ro_db.get_session(deleted_z) is None
+        assert deleted_z not in e2e_world.server.arbiter.sessions
+        with e2e_world.server.arbiter.enrichment_queue._lock:
+            assert e2e_world.server.arbiter.enrichment_queue._progressive_generations[deleted_z] == 2
+
+
+def test_e2e_12_f7_active_assignment_badges_dropdown_filters_and_trash_restore_parity(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.14 Task 1.3: Active assignment parity across badges, dropdown, filters, cross-page selection, Trash."""
+    from kardenwort_db import KardenwortDB
+
+    db = e2e_world.adapter.db
+    p_trash = db.create_project(title="Trashable Node", slug="trashable-node")
+    p_live_1 = db.create_project(title="Live Alpha", slug="live-alpha")
+    p_live_2 = db.create_project(title="Live Beta", slug="live-beta")
+
+    s_unassigned = e2e_world.seed_two_sentence_session("20261219202301")
+    s_trashed_only = e2e_world.seed_two_sentence_session("20261219202302")
+    s_mixed = e2e_world.seed_two_sentence_session("20261219202303")
+    s_live_only = e2e_world.seed_two_sentence_session("20261219202304")
+
+    assert db.link_session_to_project(p_trash, s_trashed_only) is True
+    assert db.link_session_to_project(p_live_1, s_mixed) is True
+    assert db.link_session_to_project(p_live_2, s_mixed) is True
+    assert db.link_session_to_project(p_trash, s_mixed) is True
+    assert db.link_session_to_project(p_live_1, s_live_only) is True
+    assert db.soft_delete_project(p_trash) is True
+
+    e2e_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+    e2e_page.get_by_test_id("admin-tab-sessions").click()
+    expect(e2e_page.get_by_test_id("admin-session-row")).to_have_count(4)
+
+    # 1. Badges reflect ONLY active projects (trashed-only has 0 badges; mixed has exactly 2 badges)
+    trashed_only_row = e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{s_trashed_only}"]')
+    mixed_row = e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{s_mixed}"]')
+    expect(trashed_only_row.locator(".project-tag")).to_have_count(0)
+    expect(mixed_row.locator(".project-tag")).to_have_count(2)
+
+    # 2. Master dropdown Assigned / Unassigned agrees with active assignment rules
+    e2e_page.locator("#btn-master-dropdown-toggle").click()
+    e2e_page.locator('#master-dropdown-menu .dropdown-item[data-select="assigned"]').click()
+    selected_assigned = sorted(e2e_page.evaluate("() => Array.from(window.state.sessionsExplorer.selectedZids)"))
+    assert selected_assigned == sorted([s_mixed, s_live_only])
+
+    e2e_page.locator("#btn-master-dropdown-toggle").click()
+    e2e_page.locator('#master-dropdown-menu .dropdown-item[data-select="unassigned"]').click()
+    selected_unassigned = sorted(e2e_page.evaluate("() => Array.from(window.state.sessionsExplorer.selectedZids)"))
+    assert selected_unassigned == sorted([s_unassigned, s_trashed_only])
+
+    # 3. Assigned and Unassigned filter dropdowns match totals, rows, and zero duplicates
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and "assigned=assigned" in r.url):
+        e2e_page.get_by_test_id("admin-sessions-assign-filter").select_option("assigned")
+    expect(e2e_page.get_by_test_id("admin-session-row")).to_have_count(2)
+    expect(e2e_page.locator("#sessions-total-info")).to_have_text("Total: 2 sessions")
+
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and "assigned=unassigned" in r.url):
+        e2e_page.get_by_test_id("admin-sessions-assign-filter").select_option("unassigned")
+    expect(e2e_page.get_by_test_id("admin-session-row")).to_have_count(2)
+    expect(e2e_page.locator("#sessions-total-info")).to_have_text("Total: 2 sessions")
+
+    # 4. Restore trashed project via Trash UI -> badge, filter totals, and SQLite readback all converge
+    e2e_page.get_by_test_id("admin-tab-trash").click()
+    trash_proj = e2e_page.locator(f'[data-testid="admin-trash-item"][data-trash-id="{p_trash}"]')
+    expect(trash_proj).to_be_visible()
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/trash/restore" in r.url and r.status == 200):
+        trash_proj.get_by_test_id("admin-trash-restore").click()
+
+    e2e_page.get_by_test_id("admin-tab-sessions").click()
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and "assigned=assigned" in r.url):
+        e2e_page.get_by_test_id("admin-sessions-assign-filter").select_option("assigned")
+    expect(e2e_page.get_by_test_id("admin-session-row")).to_have_count(3)
+    expect(trashed_only_row.locator(".project-tag")).to_have_count(1)
+    expect(mixed_row.locator(".project-tag")).to_have_count(3)
+
+    ro_db = KardenwortDB(db_path=e2e_world.db_path, read_only=True)
+    asgn_rows, asgn_total = ro_db.search_sessions(assigned="assigned")
+    assert asgn_total == 3 and {r["zid"] for r in asgn_rows} == {s_trashed_only, s_mixed, s_live_only}

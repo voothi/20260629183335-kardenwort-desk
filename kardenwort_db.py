@@ -17,7 +17,19 @@ import threading
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Dict, Any, List, Optional, Set, Tuple, Union, Generator
+from typing import Dict, Any, List, Optional, Sequence, Set, Tuple, Union, Generator
+from kardenwort_admin_contracts import (
+    AdminContractError,
+    MAX_PROJECT_HIERARCHY_DEPTH,
+    build_validated_project_tree,
+    diagnose_project_graph,
+    normalize_session_filter,
+    parse_positive_project_id,
+    parse_session_id_list,
+    plan_and_validate_project_restore,
+    resolve_project_ancestor_path,
+    validate_project_parent_assignment,
+)
 from kardenwort_translation_validation import is_stored_translation_failure
 from kardenwort_grammar import normalize_gender_code
 
@@ -1144,6 +1156,97 @@ class KardenwortDB:
             cursor.execute(sql, params)
             return [dict(r) for r in cursor.fetchall()]
 
+    _ACTIVE_PROJECT_LINK_SQL = (
+        "EXISTS (SELECT 1 FROM project_sessions ps "
+        "JOIN projects p ON p.id = ps.project_id "
+        "WHERE ps.session_zid = s.zid AND p.deleted_at IS NULL)"
+    )
+    _ACTIVE_SPECIFIC_PROJECT_LINK_SQL = (
+        "EXISTS (SELECT 1 FROM project_sessions ps "
+        "JOIN projects p ON p.id = ps.project_id "
+        "WHERE ps.session_zid = s.zid AND ps.project_id = ? AND p.deleted_at IS NULL)"
+    )
+
+    @classmethod
+    def _build_session_filter_where(
+        cls,
+        *,
+        query: Any = None,
+        language: Any = None,
+        assigned: Any = None,
+        project_id: Any = None,
+        excluded_zids: Any = None,
+        include_deleted: bool = False,
+        include_synthesized: bool = False,
+        strict_mutation: bool = False,
+    ) -> Tuple[str, List[Any]]:
+        try:
+            filt = normalize_session_filter(
+                query=query,
+                language=language,
+                assigned=assigned,
+                project_id=project_id,
+                strict_mutation=strict_mutation,
+            )
+            clean_excluded = (
+                parse_session_id_list(excluded_zids, "excluded_zids", allow_empty=True, require_list=False)
+                if excluded_zids is not None
+                else ()
+            )
+        except AdminContractError as err:
+            raise QuerySecurityError(err.error_code, err.message) from err
+
+        conditions: List[str] = []
+        params: List[Any] = []
+        if not include_deleted:
+            conditions.append("s.deleted_at IS NULL")
+        if not include_synthesized:
+            conditions.append("s.synthesized_project_id IS NULL")
+        if filt.query is not None:
+            clean_q = f"%{filt.query}%"
+            conditions.append("(s.zid LIKE ? OR s.slug LIKE ? OR s.source_raw_text LIKE ?)")
+            params.extend([clean_q, clean_q, clean_q])
+        if filt.language is not None:
+            conditions.append("s.source_language = ?")
+            params.append(filt.language)
+        if filt.project_id is not None:
+            conditions.append(cls._ACTIVE_SPECIFIC_PROJECT_LINK_SQL)
+            params.append(filt.project_id)
+        if filt.assigned is True:
+            conditions.append(cls._ACTIVE_PROJECT_LINK_SQL)
+        elif filt.assigned is False:
+            conditions.append(f"NOT {cls._ACTIVE_PROJECT_LINK_SQL}")
+        if clean_excluded:
+            placeholders = ",".join(["?"] * len(clean_excluded))
+            conditions.append(f"s.zid NOT IN ({placeholders})")
+            params.extend(clean_excluded)
+        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        return where_clause, params
+
+    @staticmethod
+    def _validate_explicit_batch_targets(
+        session_zids: Any,
+        excluded_zids: Any,
+        *,
+        has_filters: bool,
+    ) -> Tuple[str, ...]:
+        if has_filters:
+            raise QuerySecurityError(
+                "INVALID_PAYLOAD",
+                "Cannot combine explicit 'session_zids' with filter parameters",
+            )
+        try:
+            dedup = parse_session_id_list(session_zids, "session_zids", allow_empty=True, require_list=False)
+            ex_tuple = (
+                parse_session_id_list(excluded_zids, "excluded_zids", allow_empty=True, require_list=False)
+                if excluded_zids is not None
+                else ()
+            )
+        except AdminContractError as err:
+            raise QuerySecurityError(err.error_code, err.message) from err
+        ex_set = frozenset(ex_tuple)
+        return tuple(z for z in dedup if z not in ex_set)
+
     def search_sessions(
         self,
         query: Optional[str] = None,
@@ -1161,45 +1264,15 @@ class KardenwortDB:
         along with sentence_count, word_count, and linked projects.
         Returns (sessions_list, total_count).
         """
-        conditions: List[str] = []
-        params: List[Any] = []
-
-        if not include_deleted:
-            conditions.append("s.deleted_at IS NULL")
-        if not include_synthesized:
-            conditions.append("s.synthesized_project_id IS NULL")
-
-        if query and query.strip():
-            clean_q = f"%{query.strip()}%"
-            conditions.append("(s.zid LIKE ? OR s.slug LIKE ? OR s.source_raw_text LIKE ?)")
-            params.extend([clean_q, clean_q, clean_q])
-
-        if language and language.strip() and language.strip().lower() != "all":
-            conditions.append("s.source_language = ?")
-            params.append(language.strip())
-
-        if project_id is not None:
-            conditions.append("EXISTS (SELECT 1 FROM project_sessions ps WHERE ps.session_zid = s.zid AND ps.project_id = ?)")
-            params.append(project_id)
-
-        if assigned is not None:
-            if isinstance(assigned, bool):
-                is_assigned = assigned
-            else:
-                str_assigned = str(assigned).strip().lower()
-                if str_assigned in ("true", "1", "assigned"):
-                    is_assigned = True
-                elif str_assigned in ("false", "0", "unassigned"):
-                    is_assigned = False
-                else:
-                    is_assigned = None
-
-            if is_assigned is True:
-                conditions.append("EXISTS (SELECT 1 FROM project_sessions ps WHERE ps.session_zid = s.zid)")
-            elif is_assigned is False:
-                conditions.append("NOT EXISTS (SELECT 1 FROM project_sessions ps WHERE ps.session_zid = s.zid)")
-
-        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        where_clause, params = self._build_session_filter_where(
+            query=query,
+            language=language,
+            assigned=assigned,
+            project_id=project_id,
+            include_deleted=include_deleted,
+            include_synthesized=include_synthesized,
+            strict_mutation=False,
+        )
 
         with self.get_connection(read_only=True, zid=zid) as conn:
             cursor = conn.cursor()
@@ -1367,66 +1440,55 @@ class KardenwortDB:
         list of session ZIDs transitioned from active to soft-deleted.
         """
         now_iso = datetime.now(timezone.utc).isoformat()
-        conditions: List[str] = ["deleted_at IS NULL"]
-        params: List[Any] = [now_iso]
+        explicit_targets: Optional[Tuple[str, ...]] = None
+        where_clause = ""
+        query_params: List[Any] = []
 
         if session_zids is not None:
-            if not session_zids:
+            has_filters = any(v is not None for v in (query, language, assigned, project_id))
+            explicit_targets = self._validate_explicit_batch_targets(
+                session_zids, excluded_zids, has_filters=has_filters
+            )
+            if not explicit_targets:
                 return []
-            clean_zids = [str(z) for z in session_zids if str(z).strip()]
-            if not clean_zids:
-                return []
-            placeholders = ",".join(["?"] * len(clean_zids))
-            conditions.append(f"zid IN ({placeholders})")
-            params.extend(clean_zids)
         else:
-            conditions.append("synthesized_project_id IS NULL")
-            if query and query.strip():
-                clean_q = f"%{query.strip()}%"
-                conditions.append("(zid LIKE ? OR slug LIKE ? OR source_raw_text LIKE ?)")
-                params.extend([clean_q, clean_q, clean_q])
-
-            if language and language.strip() and language.strip().lower() != "all":
-                conditions.append("source_language = ?")
-                params.append(language.strip())
-
-            if project_id is not None:
-                conditions.append("EXISTS (SELECT 1 FROM project_sessions ps WHERE ps.session_zid = sessions.zid AND ps.project_id = ?)")
-                params.append(project_id)
-
-            if assigned is not None:
-                if isinstance(assigned, bool):
-                    is_assigned = assigned
-                else:
-                    str_assigned = str(assigned).strip().lower()
-                    if str_assigned in ("true", "1", "assigned"):
-                        is_assigned = True
-                    elif str_assigned in ("false", "0", "unassigned"):
-                        is_assigned = False
-                    else:
-                        is_assigned = None
-
-                if is_assigned is True:
-                    conditions.append("EXISTS (SELECT 1 FROM project_sessions ps WHERE ps.session_zid = sessions.zid)")
-                elif is_assigned is False:
-                    conditions.append("NOT EXISTS (SELECT 1 FROM project_sessions ps WHERE ps.session_zid = sessions.zid)")
-
-        if excluded_zids:
-            clean_ex = [str(z) for z in excluded_zids if str(z).strip()]
-            if clean_ex:
-                placeholders = ",".join(["?"] * len(clean_ex))
-                conditions.append(f"zid NOT IN ({placeholders})")
-                params.extend(clean_ex)
-
-        where_clause = f"WHERE {' AND '.join(conditions)}"
-        sql = f"UPDATE sessions SET deleted_at = ? {where_clause};"
+            where_clause, query_params = self._build_session_filter_where(
+                query=query,
+                language=language,
+                assigned=assigned,
+                project_id=project_id,
+                excluded_zids=excluded_zids,
+                include_deleted=False,
+                include_synthesized=False,
+                strict_mutation=True,
+            )
 
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
-            targets = [row[0] for row in conn.execute(f'SELECT zid FROM sessions {where_clause}', params[1:]).fetchall()]
+            if explicit_targets is not None:
+                placeholders = ",".join(["?"] * len(explicit_targets))
+                active_set = {
+                    row[0]
+                    for row in cursor.execute(
+                        f"SELECT zid FROM sessions WHERE zid IN ({placeholders}) AND deleted_at IS NULL;",
+                        list(explicit_targets),
+                    ).fetchall()
+                }
+                targets = [z for z in explicit_targets if z in active_set]
+            else:
+                targets = [
+                    row[0]
+                    for row in cursor.execute(
+                        f"SELECT s.zid FROM sessions s {where_clause};",
+                        query_params,
+                    ).fetchall()
+                ]
             if not targets:
                 return []
-            cursor.execute(sql, params)
+            cursor.executemany(
+                "UPDATE sessions SET deleted_at = ? WHERE zid = ? AND deleted_at IS NULL;",
+                [(now_iso, z) for z in targets],
+            )
             self._cleanup_session_runtime_state(conn, targets)
             return targets
 
@@ -1676,6 +1738,50 @@ class KardenwortDB:
     # ---------------------------------------------------------------------------
     # Normalized CRUD & Tree Primitives: Projects & Hierarchies
     # ---------------------------------------------------------------------------
+    @staticmethod
+    def _load_active_project_parents(cursor: sqlite3.Cursor) -> Dict[int, Optional[int]]:
+        rows = cursor.execute("SELECT id, parent_id FROM projects WHERE deleted_at IS NULL;").fetchall()
+        return {int(r["id"]): r["parent_id"] for r in rows}
+
+    @staticmethod
+    def _require_active_project(cursor: sqlite3.Cursor, project_id: int) -> None:
+        row = cursor.execute(
+            "SELECT id, deleted_at FROM projects WHERE id = ?;",
+            (project_id,),
+        ).fetchone()
+        if row is None or row["deleted_at"] is not None:
+            raise QuerySecurityError(
+                "INVALID_PAYLOAD",
+                f"Target project {project_id} does not exist or is in Trash.",
+            )
+
+    @staticmethod
+    def _validate_link_target_sessions(cursor: sqlite3.Cursor, targets: Sequence[str]) -> None:
+        placeholders = ",".join(["?"] * len(targets))
+        rows = cursor.execute(
+            f"SELECT zid, deleted_at, synthesized_project_id FROM sessions WHERE zid IN ({placeholders});",
+            list(targets),
+        ).fetchall()
+        by_zid = {str(r["zid"]): r for r in rows}
+        missing = [z for z in targets if z not in by_zid]
+        if missing:
+            raise QuerySecurityError(
+                "INVALID_PAYLOAD",
+                f"Cannot link missing session(s): {', '.join(missing)}.",
+            )
+        trashed = [z for z in targets if by_zid[z]["deleted_at"] is not None]
+        if trashed:
+            raise QuerySecurityError(
+                "INVALID_PAYLOAD",
+                f"Cannot link trashed session(s): {', '.join(trashed)}.",
+            )
+        synth = [z for z in targets if by_zid[z]["synthesized_project_id"] is not None]
+        if synth:
+            raise QuerySecurityError(
+                "INVALID_STATE",
+                f"Cannot link synthesized project session(s) ({', '.join(synth)}) into a project tree.",
+            )
+
     def create_project(
         self,
         title: str,
@@ -1688,7 +1794,7 @@ class KardenwortDB:
         """
         Creates a new project node in the hierarchy.
         """
-        clean_title = (title or "").strip()
+        clean_title = (title or "").strip() if isinstance(title, str) else ""
         if not clean_title:
             raise QuerySecurityError("INVALID_STATE", "Project title cannot be empty.")
 
@@ -1699,6 +1805,12 @@ class KardenwortDB:
 
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
+            if parent_id is not None:
+                active_parents = self._load_active_project_parents(cursor)
+                try:
+                    validate_project_parent_assignment(active_parents, None, parent_id)
+                except AdminContractError as err:
+                    raise QuerySecurityError(err.error_code, err.message) from err
             if order_index is None:
                 if parent_id is None:
                     cursor.execute("SELECT COALESCE(MAX(order_index) + 1, 0) FROM projects WHERE parent_id IS NULL AND deleted_at IS NULL;")
@@ -1771,7 +1883,7 @@ class KardenwortDB:
         self, project_id: int, updates: Dict[str, Any], zid: Optional[str] = None
     ) -> bool:
         """
-        Updates fields of an existing project record.
+        Updates fields of an existing project record, atomically validating parent hierarchy under write lock.
         """
         if not updates:
             return False
@@ -1780,6 +1892,10 @@ class KardenwortDB:
         valid_updates = {k: v for k, v in updates.items() if k in allowed_cols}
         if not valid_updates:
             return False
+        if "title" in valid_updates:
+            raw_title = valid_updates["title"]
+            if not isinstance(raw_title, str) or not raw_title.strip():
+                raise QuerySecurityError("INVALID_PAYLOAD", "Project title cannot be empty.")
         if "updated_at" not in valid_updates:
             valid_updates["updated_at"] = datetime.now(timezone.utc).isoformat()
 
@@ -1790,6 +1906,13 @@ class KardenwortDB:
         sql = f"UPDATE projects SET {', '.join(set_clauses)} WHERE id = ?;"
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
+            if "parent_id" in valid_updates:
+                self._require_active_project(cursor, project_id)
+                active_parents = self._load_active_project_parents(cursor)
+                try:
+                    validate_project_parent_assignment(active_parents, project_id, valid_updates["parent_id"])
+                except AdminContractError as err:
+                    raise QuerySecurityError(err.error_code, err.message) from err
             cursor.execute(sql, values)
             return cursor.rowcount > 0
 
@@ -1831,64 +1954,39 @@ class KardenwortDB:
         self, project_id: int, restore_parents: bool = True, zid: Optional[str] = None
     ) -> bool:
         """
-        Restores a soft-deleted project and its descendants, and optionally restores parent chain.
+        Restores a soft-deleted project and its descendants, and optionally restores parent chain,
+        after validating the effective active hierarchy inside the write transaction.
         Hard-deletes stale soft-deleted synthesized snapshots for restored projects so no
         stranded snapshots remain in Trash.
         """
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
-            restored_subtree = [
+            rows = cursor.execute("SELECT id, parent_id, deleted_at FROM projects;").fetchall()
+            all_projects = {int(r["id"]): (r["parent_id"], r["deleted_at"]) for r in rows}
+            try:
+                subtree, ancestors = plan_and_validate_project_restore(
+                    all_projects, project_id, restore_parents=restore_parents
+                )
+            except AdminContractError as err:
+                raise QuerySecurityError(err.error_code, err.message) from err
+            if not subtree:
+                return False
+
+            restored_ids = list(dict.fromkeys((*subtree, *ancestors)))
+            cursor.executemany(
+                "UPDATE projects SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL;",
+                [(pid,) for pid in restored_ids],
+            )
+            placeholders = ",".join(["?"] * len(restored_ids))
+            stale_zids = [
                 row[0]
                 for row in cursor.execute(
-                    """
-                    UPDATE projects SET deleted_at = NULL
-                    WHERE id IN (
-                        WITH RECURSIVE project_subtree(id, depth) AS (
-                            SELECT id, 0 FROM projects WHERE id = ?
-                            UNION ALL
-                            SELECT p.id, ps.depth + 1 FROM projects p JOIN project_subtree ps ON p.parent_id = ps.id WHERE ps.depth < 100
-                        )
-                        SELECT id FROM project_subtree
-                    ) AND deleted_at IS NOT NULL
-                    RETURNING id;
-                    """,
-                    (project_id,),
+                    f"DELETE FROM sessions WHERE synthesized_project_id IN ({placeholders}) AND deleted_at IS NOT NULL RETURNING zid;",
+                    restored_ids,
                 ).fetchall()
             ]
-            restored_ids = list(restored_subtree)
-
-            if restore_parents:
-                restored_ancestors = [
-                    row[0]
-                    for row in cursor.execute(
-                        """
-                        UPDATE projects SET deleted_at = NULL
-                        WHERE id IN (
-                            WITH RECURSIVE project_ancestors(parent_id, depth) AS (
-                                SELECT parent_id, 0 FROM projects WHERE id = ?
-                                UNION ALL
-                                SELECT p.parent_id, pa.depth + 1 FROM projects p JOIN project_ancestors pa ON p.id = pa.parent_id WHERE pa.depth < 100 AND p.parent_id IS NOT NULL
-                            )
-                            SELECT parent_id FROM project_ancestors WHERE parent_id IS NOT NULL
-                        ) AND deleted_at IS NOT NULL
-                        RETURNING id;
-                        """,
-                        (project_id,),
-                    ).fetchall()
-                ]
-                restored_ids.extend(restored_ancestors)
-
-            if restored_ids:
-                placeholders = ",".join(["?"] * len(restored_ids))
-                stale_zids = [
-                    row[0]
-                    for row in cursor.execute(
-                        f"DELETE FROM sessions WHERE synthesized_project_id IN ({placeholders}) AND deleted_at IS NOT NULL RETURNING zid;",
-                        restored_ids,
-                    ).fetchall()
-                ]
-                self._cleanup_session_runtime_state(conn, stale_zids)
-            return len(restored_subtree) > 0
+            self._cleanup_session_runtime_state(conn, stale_zids)
+            return True
 
     def delete_project(self, project_id: int, zid: Optional[str] = None) -> bool:
         """
@@ -1960,45 +2058,52 @@ class KardenwortDB:
             self._cleanup_session_runtime_state(conn, orphan_zids)
             return purged_count
 
+    def diagnose_project_hierarchy(
+        self,
+        include_deleted: bool = False,
+        max_depth: int = MAX_PROJECT_HIERARCHY_DEPTH,
+        zid: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Read-only bounded diagnostic inspection of the project hierarchy.
+        Detects cycles, dangling parents, unreachable active components, and excessive depth
+        without modifying any records.
+        """
+        del_clause = "" if include_deleted else "WHERE deleted_at IS NULL"
+        sql = f"SELECT * FROM projects {del_clause} ORDER BY order_index ASC, id ASC;"
+        with self.get_connection(read_only=True, zid=zid) as conn:
+            all_projects = [dict(r) for r in conn.execute(sql).fetchall()]
+        return diagnose_project_graph(all_projects, max_depth=max_depth)
+
     def get_project_path(
         self, project_id: int, include_deleted: bool = False, zid: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         """
-        Resolves ancestral path from root to current project node using recursive CTE.
-        Bounded by depth < 100.
+        Resolves ancestral path from root to current project node with bounded cycle and
+        dangling-parent detection.
         """
-        del_filter_base = "" if include_deleted else "AND deleted_at IS NULL"
-        del_filter_join = "" if include_deleted else "AND p.deleted_at IS NULL"
-        sql = f"""
-            WITH RECURSIVE project_path(id, parent_id, title, slug, description, order_index, created_at, updated_at, deleted_at, depth) AS (
-                SELECT id, parent_id, title, slug, description, order_index, created_at, updated_at, deleted_at, 0
-                FROM projects
-                WHERE id = ? {del_filter_base}
-                UNION ALL
-                SELECT p.id, p.parent_id, p.title, p.slug, p.description, p.order_index, p.created_at, p.updated_at, p.deleted_at, pp.depth + 1
-                FROM projects p
-                JOIN project_path pp ON p.id = pp.parent_id
-                WHERE pp.depth < 100 {del_filter_join}
-            )
-            SELECT id, parent_id, title, slug, description, order_index, created_at, updated_at, deleted_at
-            FROM project_path
-            ORDER BY depth DESC;
-        """
+        del_clause = "" if include_deleted else "WHERE deleted_at IS NULL"
+        sql = f"SELECT id, parent_id, title, slug, description, order_index, created_at, updated_at, deleted_at FROM projects {del_clause};"
         with self.get_connection(read_only=True, zid=zid) as conn:
-            cursor = conn.cursor()
-            cursor.execute(sql, (project_id,))
-            return [dict(r) for r in cursor.fetchall()]
+            rows = conn.execute(sql).fetchall()
+            projects_by_id = {int(r["id"]): dict(r) for r in rows}
+        try:
+            return resolve_project_ancestor_path(
+                projects_by_id, project_id, max_depth=MAX_PROJECT_HIERARCHY_DEPTH
+            )
+        except AdminContractError as err:
+            raise QueryExecutionError(err.error_code, err.message, details=err.details) from err
 
     def get_project_tree(
         self,
         project_id: Optional[int] = None,
         include_deleted: bool = False,
-        max_depth: int = 100,
+        max_depth: int = MAX_PROJECT_HIERARCHY_DEPTH,
         zid: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Returns a hierarchical project tree with nested 'children' and linked 'sessions'.
-        If project_id is None, returns all root projects with their nested trees.
+        If project_id is None, validates the full active graph and returns all root projects.
         """
         del_clause = "" if include_deleted else "WHERE deleted_at IS NULL"
         sql = f"SELECT * FROM projects {del_clause} ORDER BY order_index ASC, id ASC;"
@@ -2031,38 +2136,18 @@ class KardenwortDB:
             p_id = link["project_id"]
             project_sessions_map.setdefault(p_id, []).append(link)
 
-        raw_map: Dict[int, Dict[str, Any]] = {p["id"]: dict(p) for p in all_projects}
-        children_by_parent: Dict[int, List[int]] = {}
-        root_ids: List[int] = []
-        for p in all_projects:
-            pid = p["id"]
-            parent_id = p.get("parent_id")
-            if parent_id and parent_id in raw_map and parent_id != pid:
-                children_by_parent.setdefault(parent_id, []).append(pid)
-            else:
-                root_ids.append(pid)
-
-        effective_max_depth = max(0, int(max_depth)) if max_depth is not None else 100
-
-        def _build_node(pid: int, depth: int, ancestors: set) -> Dict[str, Any]:
-            node = dict(raw_map[pid])
-            node["sessions"] = list(project_sessions_map.get(pid, []))
-            node["children"] = []
-            if depth >= effective_max_depth:
-                return node
-            next_ancestors = ancestors | {pid}
-            for child_id in children_by_parent.get(pid, []):
-                if child_id in next_ancestors:
-                    continue
-                node["children"].append(_build_node(child_id, depth + 1, next_ancestors))
-            return node
-
-        if project_id is not None:
-            if project_id in raw_map:
-                return [_build_node(project_id, 0, set())]
-            return []
-
-        return [_build_node(rid, 0, set()) for rid in root_ids]
+        try:
+            return build_validated_project_tree(
+                all_projects,
+                project_sessions_map,
+                project_id=project_id,
+                max_depth=max_depth,
+                supported_depth=MAX_PROJECT_HIERARCHY_DEPTH,
+            )
+        except AdminContractError as err:
+            if err.error_code == "INVALID_PAYLOAD":
+                raise QuerySecurityError(err.error_code, err.message) from err
+            raise QueryExecutionError(err.error_code, err.message, details=err.details) from err
 
     # ---------------------------------------------------------------------------
     # Session Linking & Reordering Methods
@@ -2075,23 +2160,30 @@ class KardenwortDB:
         zid: Optional[str] = None,
     ) -> bool:
         """
-        Links a session to a project node with ordered sequencing.
+        Links an active non-synthesized session to an active project node with ordered sequencing.
         """
+        try:
+            clean_pid = parse_positive_project_id(project_id, "project_id")
+            clean_zids = parse_session_id_list([session_zid], "session_zid", allow_empty=False, require_list=False)
+        except AdminContractError as err:
+            raise QuerySecurityError(err.error_code, err.message) from err
+        clean_zid = clean_zids[0]
+
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
-            sess_row = cursor.execute(
-                "SELECT synthesized_project_id FROM sessions WHERE zid = ?;",
-                (session_zid,),
-            ).fetchone()
-            if sess_row is not None and sess_row["synthesized_project_id"] is not None:
-                raise QuerySecurityError(
-                    "INVALID_STATE",
-                    f"Cannot link synthesized project session '{session_zid}' into a project tree.",
-                )
+            self._require_active_project(cursor, clean_pid)
+            self._validate_link_target_sessions(cursor, (clean_zid,))
+
             if order_index is None:
+                existing = cursor.execute(
+                    "SELECT 1 FROM project_sessions WHERE project_id = ? AND session_zid = ?;",
+                    (clean_pid, clean_zid),
+                ).fetchone()
+                if existing is not None:
+                    return True
                 cursor.execute(
                     "SELECT COALESCE(MAX(order_index) + 1, 0) FROM project_sessions WHERE project_id = ?;",
-                    (project_id,),
+                    (clean_pid,),
                 )
                 calc_order = cursor.fetchone()[0]
             else:
@@ -2105,7 +2197,7 @@ class KardenwortDB:
                 ON CONFLICT(project_id, session_zid) DO UPDATE SET
                     order_index = excluded.order_index;
                 """,
-                (project_id, session_zid, calc_order, now_iso),
+                (clean_pid, clean_zid, calc_order, now_iso),
             )
             return cursor.rowcount > 0
 
@@ -2121,100 +2213,75 @@ class KardenwortDB:
         zid: Optional[str] = None,
     ) -> int:
         """
-        Links multiple sessions to a project node in a single atomic transaction.
-        Preserves sequential ordering by appending each session with an increasing order_index.
-        Returns the number of sessions linked.
+        Links multiple active non-synthesized sessions to an active project node in a single atomic transaction.
+        Preserves explicit selection order and existing idempotent order on re-link.
+        Returns the number of newly linked sessions committed.
         """
+        try:
+            clean_pid = parse_positive_project_id(project_id, "project_id")
+        except AdminContractError as err:
+            raise QuerySecurityError(err.error_code, err.message) from err
+
+        explicit_targets: Optional[Tuple[str, ...]] = None
+        where_clause = ""
+        query_params: List[Any] = []
+        if session_zids is not None:
+            has_filters = any(v is not None for v in (query, language, assigned, filter_project_id))
+            explicit_targets = self._validate_explicit_batch_targets(
+                session_zids, excluded_zids, has_filters=has_filters
+            )
+        else:
+            where_clause, query_params = self._build_session_filter_where(
+                query=query,
+                language=language,
+                assigned=assigned,
+                project_id=filter_project_id,
+                excluded_zids=excluded_zids,
+                include_deleted=False,
+                include_synthesized=False,
+                strict_mutation=True,
+            )
+
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
+            self._require_active_project(cursor, clean_pid)
 
-            targets: List[str] = []
-            if session_zids is not None:
-                clean_zids = [str(z) for z in session_zids if str(z).strip()]
-                if excluded_zids:
-                    ex_set = set(str(z) for z in excluded_zids if str(z).strip())
-                    clean_zids = [z for z in clean_zids if z not in ex_set]
-                targets = clean_zids
-                if targets:
-                    placeholders = ",".join(["?"] * len(targets))
-                    synth_rows = cursor.execute(
-                        f"SELECT zid FROM sessions WHERE zid IN ({placeholders}) AND synthesized_project_id IS NOT NULL;",
-                        targets,
-                    ).fetchall()
-                    if synth_rows:
-                        bad_zids = ", ".join(str(r[0]) for r in synth_rows)
-                        raise QuerySecurityError(
-                            "INVALID_STATE",
-                            f"Cannot link synthesized project session(s) ({bad_zids}) into a project tree.",
-                        )
+            if explicit_targets is not None:
+                if not explicit_targets:
+                    return 0
+                self._validate_link_target_sessions(cursor, explicit_targets)
+                targets = list(explicit_targets)
             else:
-                conditions: List[str] = ["deleted_at IS NULL", "synthesized_project_id IS NULL"]
-                params: List[Any] = []
-                if query and query.strip():
-                    clean_q = f"%{query.strip()}%"
-                    conditions.append("(zid LIKE ? OR slug LIKE ? OR source_raw_text LIKE ?)")
-                    params.extend([clean_q, clean_q, clean_q])
-
-                if language and language.strip() and language.strip().lower() != "all":
-                    conditions.append("source_language = ?")
-                    params.append(language.strip())
-
-                if filter_project_id is not None:
-                    conditions.append("EXISTS (SELECT 1 FROM project_sessions ps WHERE ps.session_zid = sessions.zid AND ps.project_id = ?)")
-                    params.append(filter_project_id)
-
-                if assigned is not None:
-                    if isinstance(assigned, bool):
-                        is_assigned = assigned
-                    else:
-                        str_assigned = str(assigned).strip().lower()
-                        if str_assigned in ("true", "1", "assigned"):
-                            is_assigned = True
-                        elif str_assigned in ("false", "0", "unassigned"):
-                            is_assigned = False
-                        else:
-                            is_assigned = None
-
-                    if is_assigned is True:
-                        conditions.append("EXISTS (SELECT 1 FROM project_sessions ps WHERE ps.session_zid = sessions.zid)")
-                    elif is_assigned is False:
-                        conditions.append("NOT EXISTS (SELECT 1 FROM project_sessions ps WHERE ps.session_zid = sessions.zid)")
-
-                if excluded_zids:
-                    clean_ex = [str(z) for z in excluded_zids if str(z).strip()]
-                    if clean_ex:
-                        placeholders = ",".join(["?"] * len(clean_ex))
-                        conditions.append(f"zid NOT IN ({placeholders})")
-                        params.extend(clean_ex)
-
-                where_clause = f"WHERE {' AND '.join(conditions)}"
-                cursor.execute(f"SELECT zid FROM sessions {where_clause} ORDER BY zid ASC;", params)
+                cursor.execute(f"SELECT s.zid FROM sessions s {where_clause} ORDER BY s.zid ASC;", query_params)
                 targets = [row[0] for row in cursor.fetchall()]
+                if not targets:
+                    return 0
 
-            if not targets:
+            existing_links = {
+                row[0]
+                for row in cursor.execute(
+                    "SELECT session_zid FROM project_sessions WHERE project_id = ?;",
+                    (clean_pid,),
+                ).fetchall()
+            }
+            new_targets = [z for z in targets if z not in existing_links]
+            if not new_targets:
                 return 0
 
             cursor.execute(
                 "SELECT COALESCE(MAX(order_index) + 1, 0) FROM project_sessions WHERE project_id = ?;",
-                (project_id,),
+                (clean_pid,),
             )
             base_order = cursor.fetchone()[0]
-
             now_iso = datetime.now(timezone.utc).isoformat()
-            linked_count = 0
-            for idx, sess_zid in enumerate(targets):
-                cursor.execute(
-                    """
-                    INSERT INTO project_sessions (project_id, session_zid, order_index, added_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(project_id, session_zid) DO UPDATE SET
-                        order_index = excluded.order_index;
-                    """,
-                    (project_id, sess_zid, base_order + idx, now_iso),
-                )
-                linked_count += 1
-
-            return linked_count
+            cursor.executemany(
+                """
+                INSERT INTO project_sessions (project_id, session_zid, order_index, added_at)
+                VALUES (?, ?, ?, ?);
+                """,
+                [(clean_pid, sess_zid, base_order + idx, now_iso) for idx, sess_zid in enumerate(new_targets)],
+            )
+            return len(new_targets)
 
 
     def unlink_session_from_project(
@@ -3463,10 +3530,11 @@ class QuerySecurityError(Exception):
 
 
 class QueryExecutionError(Exception):
-    def __init__(self, error_code: str, message: str):
+    def __init__(self, error_code: str, message: str, details: Optional[Dict[str, Any]] = None):
         super().__init__(message)
         self.error_code = error_code
         self.message = message
+        self.details = dict(details) if details else {}
 
 
 def repair_corrupted_extra_fields(db_path_or_db: Union[str, Path, KardenwortDB], zid: Optional[str] = None) -> int:

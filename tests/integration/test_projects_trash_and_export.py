@@ -1067,3 +1067,771 @@ def test_export_favorites_flow_preserves_sqlite_row_stale_for_und_and_bcp47_tsv_
         )
         assert res["delivery_state"] == "favorites_saved"
         assert res["exported_count"] == 1
+
+
+# =============================================================================
+# 6. Step 7.14 Phase 1: Admin Batch Scope (F1), Active Assignment Parity (F7),
+#    and Acyclic Project Hierarchy & Diagnostics (F6)
+# =============================================================================
+
+
+def _admin_json_request(
+    base_url: str,
+    token: str,
+    method: str,
+    path: str,
+    body: dict[str, Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    import urllib.error
+    import urllib.request
+
+    headers: dict[str, str] = {}
+    if token:
+        headers["X-API-Token"] = token
+    raw_data: bytes | None = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        raw_data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(f"{base_url}{path}", data=raw_data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            parsed = json.loads(resp.read().decode("utf-8"))
+            return resp.status, parsed
+    except urllib.error.HTTPError as err:
+        raw_err = err.read().decode("utf-8")
+        return err.code, json.loads(raw_err)
+
+
+def _seed_admin_session(
+    db: KardenwortDB,
+    zid: str,
+    *,
+    slug: str,
+    language: str = "de",
+    raw_text: str = "Beispieltext.",
+    synthesized_project_id: int | None = None,
+) -> None:
+    db.save_session_bundle(
+        session={
+            "zid": zid,
+            "slug": slug,
+            "source_language": language,
+            "target_language": "ru",
+            "text_mode": "single",
+            "source_raw_text": raw_text,
+            "synthesized_project_id": synthesized_project_id,
+        },
+        sentences=[{"session_zid": zid, "sentence_index": 1, "sentence_source": raw_text}],
+        words=[
+            {
+                "session_zid": zid,
+                "sentence_index": 1,
+                "token_order": 0,
+                "quotation": "Wort",
+                "lemma": "Wort",
+                "selected": 1,
+            }
+        ],
+    )
+
+
+class _AdminControllerFixture:
+    def __init__(self, tmp_path: Path, token: str = "phase1-admin-token") -> None:
+        self.tmp_path = tmp_path
+        self.token = token
+        self._cm: Any = None
+        self.env: dict[str, Any] = {}
+        self.server: Any = None
+        self.base_url: str = ""
+
+    def __enter__(self) -> "_AdminControllerFixture":
+        import threading
+        import time
+        from kardenwort_controller import (
+            ControllerRequestHandler,
+            ProcessSupervisor,
+            SessionArbiter,
+            _controller_runtime,
+        )
+        from kardenwort_state_runtime import refresh_preferences
+        from tests.browser_test_server import create_browser_test_server
+
+        self.env = _make_project_env(self.tmp_path)
+        cfg = self.env["config"]
+        paths = self.env["resolved_paths"]
+        cfg.read_dict({"server": {"enabled": "true", "host": "127.0.0.1", "port": "0", "api_key": self.token}})
+
+        self._cm = _controller_runtime(create_browser_test_server(ControllerRequestHandler))
+        server = self._cm.__enter__()
+        port = int(server.server_port)
+        cfg.set("server", "port", str(port))
+        cfg.set("server", "controller_port", str(port))
+        server.config = cfg
+        server.resolved_paths = paths
+        server.goldendict = {"server_enabled": True, "server_port": port, "server_api_key": self.token}
+        server.api_key = self.token
+        server.seq_counter = 0
+        server.seq_lock = threading.Lock()
+        server.start_time = time.time()
+        server.arbiter = SessionArbiter(cfg, paths, wordfill_cfg={"enabled": False})
+        server.arbiter.goldendict = server.goldendict
+        server.supervisor = ProcessSupervisor(cfg, paths, enabled=False)
+        server.wordfill = desk.resolve_wordfill_config(cfg, paths)
+        refresh_preferences(cfg, paths)
+        server.ui_cfg = desk.resolve_ui_config(cfg)
+        server.start()
+        self.server = server
+        self.base_url = f"http://127.0.0.1:{port}"
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        if self._cm is not None:
+            return bool(self._cm.__exit__(exc_type, exc_val, exc_tb))
+        return False
+
+
+def test_f1_admin_batch_scope_rejects_ambiguous_and_malformed_payloads_without_mutation(tmp_path: Path):
+    """Step 7.14 Task 1.1: Both admin batch endpoints reject ambiguous/malformed scope with 400 and zero effects."""
+    with _AdminControllerFixture(tmp_path) as fx:
+        db: KardenwortDB = fx.env["db"]
+        db_file: Path = fx.env["resolved_paths"]["sqlite_db_path"]
+        s1 = "20261219201101"
+        s2 = "20261219201102"
+        _seed_admin_session(db, s1, slug="alpha-de", language="de", raw_text="Alpha text.")
+        _seed_admin_session(db, s2, slug="beta-fr", language="fr", raw_text="Beta text.")
+        _seed_runtime_state(db, s1)
+        _seed_runtime_state(db, s2)
+        dest_pid = db.create_project(title="Destination", slug="destination")
+
+        # Warm arbiter cache and progressive generation fences to prove zero cache/worker side effects.
+        fx.server.arbiter.sessions[s1] = {"zid": s1}
+        fx.server.arbiter.sessions[s2] = {"zid": s2}
+        with fx.server.arbiter.enrichment_queue._lock:
+            fx.server.arbiter.enrichment_queue._progressive_generations[s1] = 1
+            fx.server.arbiter.enrichment_queue._progressive_generations[s2] = 1
+
+        invalid_payloads: list[dict[str, Any]] = [
+            {"mode": "explicit", "session_zids": [], "all_matching": "false"},
+            {"session_zids": [], "all_matching": "false"},
+            {"mode": "explicit", "session_zids": [], "all_matching": False},
+            {"session_zids": [], "all_matching": False},
+            {"mode": "explicit", "all_matching": True, "filter": {}},
+            {"mode": "all_matching", "all_matching": False, "filter": {}},
+            {"mode": "all_matching", "all_matching": True, "filter": {}},
+            {"all_matching": True},
+            {"all_matching": True, "filter": {}, "session_zids": [s1]},
+            {"all_matching": "true", "filter": {}},
+            {"all_matching": 1, "filter": {}},
+            {"mode": "everything", "session_zids": [s1]},
+            {"mode": 123, "session_zids": [s1]},
+            {"mode": "", "session_zids": [s1]},
+            {"mode": "explicit", "session_zids": [s1], "zids": [s2]},
+            {"mode": "explicit", "session_zids": [], "zids": [s1]},
+            {"mode": "explicit", "session_zids": [s1], "filter": {"language": "de"}},
+            {"mode": "explicit", "session_zids": [s1], "filter": {}},
+            {"mode": "explicit", "session_zids": []},
+            {"mode": "explicit"},
+            {"mode": "explicit", "session_zids": [""]},
+            {"mode": "explicit", "session_zids": [123]},
+            {"mode": "all_matching"},
+            {"mode": "all_matching", "filter": None},
+            {"mode": "all_matching", "filter": []},
+            {"mode": "all_matching", "filter": {}, "session_zids": [s1]},
+            {"mode": "all_matching", "filter": {"unknown_key": "x"}},
+            {"mode": "all_matching", "filter": {"assigned": "unassignd"}},
+            {"mode": "all_matching", "filter": {"assigned": 1}},
+            {"mode": "all_matching", "filter": {"assigned": 0}},
+            {"mode": "all_matching", "filter": {"assigned": ""}},
+            {"mode": "all_matching", "filter": {"assigned": None}},
+            {"mode": "all_matching", "filter": {"language": "all"}},
+            {"mode": "all_matching", "filter": {"language": "   "}},
+            {"mode": "all_matching", "filter": {"language": None}},
+            {"mode": "all_matching", "filter": {"query": "   "}},
+            {"mode": "all_matching", "filter": {"query": None}},
+            {"mode": "all_matching", "filter": {"project_id": True}},
+            {"mode": "all_matching", "filter": {"project_id": 0}},
+            {"mode": "all_matching", "filter": {"project_id": "1"}},
+            {"mode": "all_matching", "filter": {}, "excluded_zids": "bad"},
+            {"mode": "all_matching", "filter": {}, "excluded_zids": [123]},
+            {"mode": "all_matching", "filter": {}, "excluded_zids": [""]},
+            {"mode": "all_matching", "filter": {}, "excluded_zids": None},
+        ]
+
+        ro_db = KardenwortDB(db_path=db_file, migrations_dir=MIGRATIONS_DIR, read_only=True)
+        for endpoint in ("/api/v1/admin/sessions/batch-delete", "/api/v1/admin/projects/batch-link"):
+            for raw_payload in invalid_payloads:
+                payload = dict(raw_payload)
+                if endpoint.endswith("batch-link"):
+                    payload["project_id"] = dest_pid
+                status, body = _admin_json_request(fx.base_url, fx.token, "POST", endpoint, payload)
+                assert status == 400, f"{endpoint} {payload} returned {status}: {body}"
+                assert body.get("error_code") == "INVALID_PAYLOAD", f"{endpoint} {payload} body={body}"
+                assert body.get("message"), f"{endpoint} {payload} missing diagnostic message"
+
+                # Independent read-only SQLite readback + in-memory cache/generation check.
+                assert ro_db.get_session(s1) is not None, f"s1 mutated by {endpoint} {payload}"
+                assert ro_db.get_session(s2) is not None, f"s2 mutated by {endpoint} {payload}"
+                assert ro_db.get_deleted_sessions() == [], f"Trash mutated by {endpoint} {payload}"
+                assert ro_db.get_project_sessions(dest_pid) == [], f"Links mutated by {endpoint} {payload}"
+                assert _runtime_state_counts(ro_db, s1) == (1, 1, 1)
+                assert _runtime_state_counts(ro_db, s2) == (1, 1, 1)
+                assert s1 in fx.server.arbiter.sessions and s2 in fx.server.arbiter.sessions
+                with fx.server.arbiter.enrichment_queue._lock:
+                    assert fx.server.arbiter.enrichment_queue._progressive_generations[s1] == 1
+                    assert fx.server.arbiter.enrichment_queue._progressive_generations[s2] == 1
+
+
+def test_f1_admin_batch_scope_preserves_valid_explicit_filtered_and_library_wide_contracts(tmp_path: Path):
+    """Step 7.14 Tasks 1.1-1.2: Valid explicit/filtered/global batch requests obey exact ordering, dedup, and fences."""
+    with _AdminControllerFixture(tmp_path) as fx:
+        db: KardenwortDB = fx.env["db"]
+        db_file: Path = fx.env["resolved_paths"]["sqlite_db_path"]
+        ro_db = KardenwortDB(db_path=db_file, migrations_dir=MIGRATIONS_DIR, read_only=True)
+
+        s1 = "20261219201201"
+        s2 = "20261219201202"
+        s3 = "20261219201203"
+        s4 = "20261219201204-part2"
+        p1 = db.create_project(title="Deck A", slug="deck-a")
+        p2 = db.create_project(title="Deck B", slug="deck-b")
+        s_synth = "20261219201299"
+
+        _seed_admin_session(db, s1, slug="es-1", language="es", raw_text="Uno.")
+        _seed_admin_session(db, s2, slug="es-2", language="es", raw_text="Dos.")
+        _seed_admin_session(db, s3, slug="fr-1", language="fr", raw_text="Trois.")
+        _seed_admin_session(db, s4, slug="derived-de", language="de", raw_text="Vier.")
+        _seed_admin_session(db, s_synth, slug="synth-p1", language="es", raw_text="Synth.", synthesized_project_id=p1)
+
+        # 1. Explicit ordered list with duplicates and exclusion (and derived ID preserved)
+        st, body = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/batch-link",
+            {
+                "project_id": p1,
+                "mode": "explicit",
+                "session_zids": [s4, s1, s4, s2],
+                "excluded_zids": [s2],
+            },
+        )
+        assert st == 200 and body["data"]["linked_count"] == 2
+        assert [r["session_zid"] for r in ro_db.get_project_sessions(p1)] == [s4, s1]
+
+        # 2. Re-linking already linked sessions preserves exact existing order and appends only new links
+        st_relink, body_relink = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/batch-link",
+            {"project_id": p1, "zids": [s1, s2], "all_matching": False},
+        )
+        assert st_relink == 200 and body_relink["data"]["linked_count"] == 1
+        assert [r["session_zid"] for r in ro_db.get_project_sessions(p1)] == [s4, s1, s2]
+
+        # 3. All targets excluded in explicit mode is a safe zero-effect operation
+        st_zero, body_zero = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/batch-link",
+            {"project_id": p2, "mode": "explicit", "session_zids": [s1], "excluded_zids": [s1]},
+        )
+        assert st_zero == 200 and body_zero["data"]["linked_count"] == 0
+        assert ro_db.get_project_sessions(p2) == []
+
+        # 4. Filtered batch-link excludes synthesized snapshots and excluded_zids
+        st_filt, body_filt = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/batch-link",
+            {
+                "project_id": p2,
+                "mode": "all_matching",
+                "filter": {"language": "es"},
+                "excluded_zids": [s1],
+            },
+        )
+        assert st_filt == 200 and body_filt["data"]["linked_count"] == 1
+        assert [r["session_zid"] for r in ro_db.get_project_sessions(p2)] == [s2]
+
+        # 5. Warm caches for all active sessions; verify only actually deleted IDs are invalidated
+        for z in (s1, s2, s3, s4):
+            fx.server.arbiter.sessions[z] = {"zid": z}
+            with fx.server.arbiter.enrichment_queue._lock:
+                fx.server.arbiter.enrichment_queue._progressive_generations[z] = 1
+
+        st_del1, body_del1 = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/sessions/batch-delete",
+            {"mode": "explicit", "session_zids": [s1, s2], "excluded_zids": [s2]},
+        )
+        assert st_del1 == 200 and body_del1["data"]["deleted_count"] == 1
+        assert ro_db.get_session(s1) is None and ro_db.get_session(s2) is not None
+        assert s1 not in fx.server.arbiter.sessions and s2 in fx.server.arbiter.sessions
+        with fx.server.arbiter.enrichment_queue._lock:
+            assert fx.server.arbiter.enrichment_queue._progressive_generations[s1] == 2
+            assert fx.server.arbiter.enrichment_queue._progressive_generations[s2] == 1
+
+        # 6. Deliberate library-wide legacy all_matching=True with explicit filter={} and exclusions
+        st_del_all, body_del_all = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/sessions/batch-delete",
+            {"all_matching": True, "filter": {}, "excluded_zids": [s3]},
+        )
+        assert st_del_all == 200 and body_del_all["data"]["deleted_count"] == 2
+        assert ro_db.get_session(s2) is None and ro_db.get_session(s4) is None
+        assert ro_db.get_session(s3) is not None
+        assert ro_db.get_session(s_synth) is not None  # synthesized session protected from global batch-delete
+        assert s3 in fx.server.arbiter.sessions
+        assert s2 not in fx.server.arbiter.sessions and s4 not in fx.server.arbiter.sessions
+
+
+def test_f7_active_assignment_parity_across_search_counts_and_filtered_writes(tmp_path: Path):
+    """Step 7.14 Task 1.3: Search, counts, badges, project filters and filtered writes share active-link semantics."""
+    with _AdminControllerFixture(tmp_path) as fx:
+        db: KardenwortDB = fx.env["db"]
+        db_file: Path = fx.env["resolved_paths"]["sqlite_db_path"]
+        ro_db = KardenwortDB(db_path=db_file, migrations_dir=MIGRATIONS_DIR, read_only=True)
+
+        p_trash = db.create_project(title="Trashed Only Project", slug="trashed-only-proj")
+        p_live_1 = db.create_project(title="Live One", slug="live-one")
+        p_live_2 = db.create_project(title="Live Two", slug="live-two")
+        p_dest_assigned = db.create_project(title="Dest Assigned", slug="dest-assigned")
+        p_dest_trashed_src = db.create_project(title="Dest From Trashed", slug="dest-from-trashed")
+
+        s_unassigned = "20261219201301"
+        s_trashed_only = "20261219201302"
+        s_mixed = "20261219201303"
+        s_live_only = "20261219201304"
+
+        _seed_admin_session(db, s_unassigned, slug="unassigned-s", language="de", raw_text="Unassigned.")
+        _seed_admin_session(db, s_trashed_only, slug="trashed-only-s", language="de", raw_text="Trashed link only.")
+        _seed_admin_session(db, s_mixed, slug="mixed-s", language="de", raw_text="Mixed active and trashed.")
+        _seed_admin_session(db, s_live_only, slug="live-only-s", language="de", raw_text="Live only.")
+
+        assert db.link_session_to_project(p_trash, s_trashed_only) is True
+        assert db.link_session_to_project(p_live_1, s_mixed) is True
+        assert db.link_session_to_project(p_live_2, s_mixed) is True
+        assert db.link_session_to_project(p_trash, s_mixed) is True
+        assert db.link_session_to_project(p_live_1, s_live_only) is True
+
+        # Move p_trash into Recycle Bin via HTTP
+        st_del_p, _ = _admin_json_request(
+            fx.base_url, fx.token, "POST", "/api/v1/admin/projects/delete", {"project_id": p_trash}
+        )
+        assert st_del_p == 200
+
+        # 1. Unfiltered search: badges show ONLY active projects, zero duplicate rows
+        st_all, body_all = _admin_json_request(fx.base_url, fx.token, "GET", "/api/v1/admin/sessions")
+        assert st_all == 200
+        rows_all = body_all["data"]["sessions"]
+        assert body_all["data"]["total_count"] == 4
+        assert len({r["zid"] for r in rows_all}) == 4
+        by_zid = {r["zid"]: r for r in rows_all}
+        assert by_zid[s_unassigned]["projects"] == []
+        assert by_zid[s_trashed_only]["projects"] == []
+        assert {p["id"] for p in by_zid[s_mixed]["projects"]} == {p_live_1, p_live_2}
+        assert {p["id"] for p in by_zid[s_live_only]["projects"]} == {p_live_1}
+
+        # 2. Assigned filter excludes trashed-only session and counts mixed session once
+        st_asgn, body_asgn = _admin_json_request(
+            fx.base_url, fx.token, "GET", "/api/v1/admin/sessions?assigned=assigned"
+        )
+        assert st_asgn == 200
+        assert body_asgn["data"]["total_count"] == 2
+        assert {r["zid"] for r in body_asgn["data"]["sessions"]} == {s_mixed, s_live_only}
+
+        # 3. Unassigned filter includes trashed-only session and excludes mixed session
+        st_unasgn, body_unasgn = _admin_json_request(
+            fx.base_url, fx.token, "GET", "/api/v1/admin/sessions?assigned=unassigned"
+        )
+        assert st_unasgn == 200
+        assert body_unasgn["data"]["total_count"] == 2
+        assert {r["zid"] for r in body_unasgn["data"]["sessions"]} == {s_unassigned, s_trashed_only}
+
+        # 4. Trashed project_id query yields zero results
+        st_tp, body_tp = _admin_json_request(
+            fx.base_url, fx.token, "GET", f"/api/v1/admin/sessions?project_id={p_trash}"
+        )
+        assert st_tp == 200
+        assert body_tp["data"]["total_count"] == 0
+        assert body_tp["data"]["sessions"] == []
+
+        # 5. Filtered batch-link agrees with active assignment rules
+        st_bl_asgn, body_bl_asgn = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/batch-link",
+            {"project_id": p_dest_assigned, "mode": "all_matching", "filter": {"assigned": "assigned"}},
+        )
+        assert st_bl_asgn == 200 and body_bl_asgn["data"]["linked_count"] == 2
+        assert {r["session_zid"] for r in ro_db.get_project_sessions(p_dest_assigned)} == {s_mixed, s_live_only}
+
+        st_bl_tp, body_bl_tp = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/batch-link",
+            {"project_id": p_dest_trashed_src, "mode": "all_matching", "filter": {"project_id": p_trash}},
+        )
+        assert st_bl_tp == 200 and body_bl_tp["data"]["linked_count"] == 0
+        assert ro_db.get_project_sessions(p_dest_trashed_src) == []
+
+        # 6. Filtered batch-delete agrees with active assignment rules
+        st_bd_tp, body_bd_tp = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/sessions/batch-delete",
+            {"mode": "all_matching", "filter": {"project_id": p_trash}},
+        )
+        assert st_bd_tp == 200 and body_bd_tp["data"]["deleted_count"] == 0
+        assert ro_db.get_session(s_trashed_only) is not None
+
+        st_bd_asgn, body_bd_asgn = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/sessions/batch-delete",
+            {"mode": "all_matching", "filter": {"assigned": "assigned", "query": s_trashed_only}},
+        )
+        assert st_bd_asgn == 200 and body_bd_asgn["data"]["deleted_count"] == 0
+        assert ro_db.get_session(s_trashed_only) is not None
+
+        # 7. Restoring the trashed project restores membership across search, badges, and filtered writes
+        st_rest, _ = _admin_json_request(
+            fx.base_url, fx.token, "POST", "/api/v1/admin/trash/restore", {"project_id": p_trash}
+        )
+        assert st_rest == 200
+
+        st_asgn2, body_asgn2 = _admin_json_request(
+            fx.base_url, fx.token, "GET", "/api/v1/admin/sessions?assigned=assigned"
+        )
+        assert st_asgn2 == 200 and body_asgn2["data"]["total_count"] == 3
+        assert {r["zid"] for r in body_asgn2["data"]["sessions"]} == {s_trashed_only, s_mixed, s_live_only}
+
+        st_unasgn2, body_unasgn2 = _admin_json_request(
+            fx.base_url, fx.token, "GET", "/api/v1/admin/sessions?assigned=unassigned"
+        )
+        assert st_unasgn2 == 200 and body_unasgn2["data"]["total_count"] == 1
+        assert [r["zid"] for r in body_unasgn2["data"]["sessions"]] == [s_unassigned]
+
+        st_tp2, body_tp2 = _admin_json_request(
+            fx.base_url, fx.token, "GET", f"/api/v1/admin/sessions?project_id={p_trash}"
+        )
+        assert st_tp2 == 200 and body_tp2["data"]["total_count"] == 2
+        assert {r["zid"] for r in body_tp2["data"]["sessions"]} == {s_trashed_only, s_mixed}
+
+        st_bd_restored, body_bd_restored = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/sessions/batch-delete",
+            {"mode": "all_matching", "filter": {"assigned": "assigned", "query": s_trashed_only}},
+        )
+        assert st_bd_restored == 200 and body_bd_restored["data"]["deleted_count"] == 1
+        assert ro_db.get_session(s_trashed_only) is None
+
+
+def test_f6_project_hierarchy_acyclic_mutations_concurrency_and_diagnostics(tmp_path: Path):
+    """Step 7.14 Task 1.4: Acyclic project writes, concurrent opposite-move lock, depth bounds, and diagnostics."""
+    import threading
+    from kardenwort_db import QueryExecutionError, QuerySecurityError
+
+    with _AdminControllerFixture(tmp_path / "main") as fx:
+        db: KardenwortDB = fx.env["db"]
+        db_file: Path = fx.env["resolved_paths"]["sqlite_db_path"]
+        ro_db = KardenwortDB(db_path=db_file, migrations_dir=MIGRATIONS_DIR, read_only=True)
+
+        root_a = db.create_project(title="Root A", slug="root-a")
+        child_a = db.create_project(title="Child A", slug="child-a", parent_id=root_a)
+        grand_a = db.create_project(title="Grand A", slug="grand-a", parent_id=child_a)
+        root_b = db.create_project(title="Root B", slug="root-b")
+
+        s1 = "20261219201401"
+        s2 = "20261219201402"
+        _seed_admin_session(db, s1, slug="hier-1", language="de", raw_text="Eins.")
+        _seed_admin_session(db, s2, slug="hier-2", language="de", raw_text="Zwei.")
+        assert db.link_session_to_project(grand_a, s1, order_index=0) is True
+        assert db.link_session_to_project(grand_a, s2, order_index=1) is True
+
+        # 1. Self-parenting, direct child cycle, deep child cycle, missing parent all fail with 400
+        for bad_parent in (root_a, child_a, grand_a, 999999):
+            st, body = _admin_json_request(
+                fx.base_url,
+                fx.token,
+                "POST",
+                "/api/v1/admin/projects/update",
+                {"project_id": root_a, "parent_id": bad_parent},
+            )
+            assert st == 400, f"Expected 400 for parent_id={bad_parent}, got {st}: {body}"
+            assert body.get("error_code") == "INVALID_PAYLOAD"
+
+        # Original hierarchy, paths, linked session order, and synthesis/export remain intact
+        assert [n["id"] for n in ro_db.get_project_path(grand_a)] == [root_a, child_a, grand_a]
+        assert [s["session_zid"] for s in ro_db.get_project_sessions(grand_a)] == [s1, s2]
+        assert resolve_project_deck_path(grand_a, ro_db, language="de") == "German::Root A::Child A::Grand A"
+        synth = synthesize_project_materials(
+            root_a, db=db, config=fx.env["config"], resolved_paths=fx.env["resolved_paths"], language="de",
+            enrich_headings=False,
+        )
+        assert synth["ok"] is True and synth["total_sessions"] == 2
+
+        # 2. Trashed parent/destination rejected on create, update, link, batch-link; restore validates parents
+        assert db.soft_delete_project(root_b) is True
+        st_cr_tr, _ = _admin_json_request(
+            fx.base_url, fx.token, "POST", "/api/v1/admin/projects", {"title": "Under Trash", "parent_id": root_b}
+        )
+        assert st_cr_tr == 400
+        st_up_tr, _ = _admin_json_request(
+            fx.base_url, fx.token, "POST", "/api/v1/admin/projects/update", {"project_id": child_a, "parent_id": root_b}
+        )
+        assert st_up_tr == 400
+        st_ln_tr, _ = _admin_json_request(
+            fx.base_url, fx.token, "POST", "/api/v1/admin/projects/link", {"project_id": root_b, "session_zid": s1}
+        )
+        assert st_ln_tr == 400
+        st_bl_tr, _ = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/batch-link",
+            {"project_id": root_b, "mode": "explicit", "session_zids": [s1]},
+        )
+        assert st_bl_tr == 400
+
+        # Restore root_b, then test legal move under root_b and explicit move to null root
+        assert db.restore_project(root_b) is True
+        st_mv, _ = _admin_json_request(
+            fx.base_url, fx.token, "POST", "/api/v1/admin/projects/update", {"project_id": child_a, "parent_id": root_b}
+        )
+        assert st_mv == 200
+        assert [n["id"] for n in ro_db.get_project_path(grand_a)] == [root_b, child_a, grand_a]
+
+        st_null, _ = _admin_json_request(
+            fx.base_url, fx.token, "POST", "/api/v1/admin/projects/update", {"project_id": child_a, "parent_id": None}
+        )
+        assert st_null == 200
+        assert [n["id"] for n in ro_db.get_project_path(grand_a)] == [child_a, grand_a]
+
+        # Restore with restore_parents=False while parent remains trashed fails atomically
+        assert db.soft_delete_project(child_a) is True
+        with pytest.raises(QuerySecurityError):
+            db.restore_project(grand_a, restore_parents=False)
+        assert ro_db.get_project(grand_a) is None and ro_db.get_project(child_a) is None
+        assert db.restore_project(grand_a, restore_parents=True) is True
+        assert ro_db.get_project(grand_a) is not None and ro_db.get_project(child_a) is not None
+
+        # 3. Simultaneous opposite moves from two independent connections cannot create a cycle
+        race_a = db.create_project(title="Race A", slug="race-a")
+        race_b = db.create_project(title="Race B", slug="race-b")
+        barrier = threading.Barrier(2)
+        outcomes: list[tuple[str, str]] = []
+        lock = threading.Lock()
+
+        def _move_worker(src: int, dst: int, label: str) -> None:
+            worker_db = KardenwortDB(db_path=db_file, migrations_dir=MIGRATIONS_DIR)
+            barrier.wait(timeout=5.0)
+            try:
+                worker_db.update_project(src, {"parent_id": dst})
+                with lock:
+                    outcomes.append((label, "ok"))
+            except QuerySecurityError:
+                with lock:
+                    outcomes.append((label, "rejected"))
+
+        t1 = threading.Thread(target=_move_worker, args=(race_a, race_b, "a_to_b"))
+        t2 = threading.Thread(target=_move_worker, args=(race_b, race_a, "b_to_a"))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        assert not t1.is_alive() and not t2.is_alive()
+        assert sorted(status for _, status in outcomes) == ["ok", "rejected"]
+        diag_after_race = ro_db.diagnose_project_hierarchy()
+        assert diag_after_race["ok"] is True
+
+        def _collect_ids(nodes: list[dict[str, Any]]) -> list[int]:
+            out: list[int] = []
+            for node in nodes:
+                out.append(node["id"])
+                out.extend(_collect_ids(node.get("children", [])))
+            return out
+
+        tree_ids = _collect_ids(ro_db.get_project_tree())
+        assert tree_ids.count(race_a) == 1 and tree_ids.count(race_b) == 1
+
+    # 4. Depth limit enforcement (valid chain up to depth 100; depth 101 rejected; shallow max_depth=1 allowed)
+    depth_env = _make_project_env(tmp_path / "depth")
+    depth_db: KardenwortDB = depth_env["db"]
+    chain_ids: list[int] = []
+    prev_pid: int | None = None
+    for idx in range(101):  # depths 0..100
+        prev_pid = depth_db.create_project(title=f"Depth {idx}", parent_id=prev_pid)
+        chain_ids.append(prev_pid)
+    with pytest.raises(QuerySecurityError):
+        depth_db.create_project(title="Too Deep", parent_id=chain_ids[-1])
+    sub_root = depth_db.create_project(title="Sub Root")
+    depth_db.create_project(title="Sub Leaf", parent_id=sub_root)
+    with pytest.raises(QuerySecurityError):
+        depth_db.update_project(sub_root, {"parent_id": chain_ids[-2]})  # lands leaf at depth 101
+    shallow = depth_db.get_project_tree(project_id=chain_ids[0], max_depth=1)
+    assert len(shallow) == 1 and len(shallow[0]["children"]) == 1 and shallow[0]["children"][0]["children"] == []
+
+    # 5. Pre-existing damaged fixtures (temporary DBs) report explicit bounded diagnostics without modifying rows
+    with _AdminControllerFixture(tmp_path / "damaged") as dmg_fx:
+        dmg_db: KardenwortDB = dmg_fx.env["db"]
+        dmg_file: Path = dmg_fx.env["resolved_paths"]["sqlite_db_path"]
+        dmg_ro = KardenwortDB(db_path=dmg_file, migrations_dir=MIGRATIONS_DIR, read_only=True)
+
+        healthy = dmg_db.create_project(title="Healthy Root")
+        cyc_a = dmg_db.create_project(title="Cyc A")
+        cyc_b = dmg_db.create_project(title="Cyc B", parent_id=cyc_a)
+        orphan = dmg_db.create_project(title="Orphan Under Cycle", parent_id=cyc_b)
+        with dmg_db.get_connection() as conn:
+            conn.execute("UPDATE projects SET parent_id = ? WHERE id = ?;", (cyc_b, cyc_a))
+        before_rows = dmg_ro.list_projects(include_deleted=True)
+
+        diag = dmg_ro.diagnose_project_hierarchy()
+        assert diag["ok"] is False
+        assert set(diag["unreachable_project_ids"]) == {cyc_a, cyc_b, orphan}
+        assert diag["cycles"] == [[cyc_a, cyc_b]]
+        assert diag["issues"]
+
+        with pytest.raises(QueryExecutionError):
+            dmg_ro.get_project_tree()
+        with pytest.raises(QueryExecutionError):
+            dmg_ro.get_project_path(cyc_a)
+
+        # Unaffected healthy subtree remains readable
+        healthy_tree = dmg_ro.get_project_tree(project_id=healthy)
+        assert len(healthy_tree) == 1 and healthy_tree[0]["id"] == healthy
+
+        # HTTP GET /api/v1/admin/projects reports diagnostics instead of empty 200 success
+        st_get, body_get = _admin_json_request(dmg_fx.base_url, dmg_fx.token, "GET", "/api/v1/admin/projects")
+        assert st_get != 200
+        assert body_get.get("details", {}).get("diagnostics", {}).get("cycles") == [[cyc_a, cyc_b]]
+        assert dmg_ro.list_projects(include_deleted=True) == before_rows
+
+    # 6. Additional F6 damaged graphs: self-cycle, dangling trashed parent, excessive depth, damaged Trash restore
+    edge_env = _make_project_env(tmp_path / "damaged_edges")
+    edge_db: KardenwortDB = edge_env["db"]
+    self_p = edge_db.create_project(title="Self Cyc")
+    with edge_db.get_connection() as conn:
+        conn.execute("UPDATE projects SET parent_id = ? WHERE id = ?;", (self_p, self_p))
+    self_diag = edge_db.diagnose_project_hierarchy()
+    assert self_diag["ok"] is False and self_diag["cycles"] == [[self_p]]
+    with pytest.raises(QueryExecutionError):
+        edge_db.get_project_tree()
+    with pytest.raises(QueryExecutionError):
+        edge_db.get_project_path(self_p)
+
+    dangling_env = _make_project_env(tmp_path / "dangling")
+    dang_db: KardenwortDB = dangling_env["db"]
+    d_parent = dang_db.create_project(title="Trashed Parent")
+    d_child = dang_db.create_project(title="Active Child", parent_id=d_parent)
+    with dang_db.get_connection() as conn:
+        conn.execute("UPDATE projects SET deleted_at = '2026-12-19T00:00:00Z' WHERE id = ?;", (d_parent,))
+    dang_diag = dang_db.diagnose_project_hierarchy()
+    assert dang_diag["ok"] is False
+    assert dang_diag["dangling_parents"] == [{"project_id": d_child, "parent_id": d_parent}]
+    assert dang_diag["unreachable_project_ids"] == [d_child]
+    with pytest.raises(QueryExecutionError):
+        dang_db.get_project_tree()
+    with pytest.raises(QueryExecutionError):
+        dang_db.get_project_path(d_child)
+
+    # Damaged cycle inside Trash fails restore atomically without partially clearing deleted_at
+    t_a = dang_db.create_project(title="Trash Cyc A")
+    t_b = dang_db.create_project(title="Trash Cyc B", parent_id=t_a)
+    assert dang_db.soft_delete_project(t_a) is True
+    with dang_db.get_connection() as conn:
+        conn.execute("UPDATE projects SET parent_id = ? WHERE id = ?;", (t_b, t_a))
+    with pytest.raises(QuerySecurityError):
+        dang_db.restore_project(t_a, restore_parents=True)
+    assert dang_db.get_project(t_a) is None and dang_db.get_project(t_b) is None
+
+    # Excessive depth injected directly via SQL (depth 101) is diagnosed and bounded
+    deep_env = _make_project_env(tmp_path / "excessive_depth")
+    deep_db: KardenwortDB = deep_env["db"]
+    prev_id: int | None = None
+    for idx in range(101):
+        prev_id = deep_db.create_project(title=f"L{idx}", parent_id=prev_id)
+    with deep_db.get_connection() as conn:
+        cur = conn.execute(
+            "INSERT INTO projects (parent_id, title, slug, description, order_index) "
+            "VALUES (?, 'L101', 'l101', '', 0);",
+            (prev_id,),
+        )
+        too_deep_id = cur.lastrowid
+    deep_diag = deep_db.diagnose_project_hierarchy()
+    assert deep_diag["ok"] is False and too_deep_id in deep_diag["excessive_depth_project_ids"]
+    with pytest.raises(QueryExecutionError):
+        deep_db.get_project_tree()
+    with pytest.raises(QueryExecutionError):
+        deep_db.get_project_path(too_deep_id)
+
+
+def test_f1_f6_direct_storage_filter_rejection_atomic_target_validation_and_export_integrity(tmp_path: Path):
+    """Step 7.14 Tasks 1.2 & 1.4: Direct DB filter guards, atomic link target validation, and unchanged export path."""
+    from kardenwort_db import QuerySecurityError
+
+    env = _make_project_env(tmp_path)
+    db: KardenwortDB = env["db"]
+    p_valid = db.create_project(title="Valid Deck", slug="valid-deck")
+    s_live = "20261219201501"
+    s_trash = "20261219201502"
+    s_synth = "20261219201503"
+    _seed_admin_session(db, s_live, slug="live", language="de", raw_text="Lebendig.")
+    _seed_admin_session(db, s_trash, slug="trash", language="de", raw_text="Geloescht.")
+    _seed_admin_session(db, s_synth, slug="synth", language="de", raw_text="Synth.", synthesized_project_id=p_valid)
+    assert db.soft_delete_session(s_trash) is True
+
+    # 1. Direct DB mutation filters reject invalid types, wildcards, blanks, typos, and mixed scopes
+    for bad_kwargs in (
+        {"assigned": "unassignd"},
+        {"assigned": 1},
+        {"assigned": ""},
+        {"language": "all"},
+        {"language": "   "},
+        {"query": "   "},
+        {"project_id": True},
+        {"project_id": 0},
+        {"excluded_zids": "bad"},
+        {"session_zids": [123]},
+        {"session_zids": [s_live], "language": "de"},
+    ):
+        with pytest.raises(QuerySecurityError):
+            db.soft_delete_sessions_batch_returning(**bad_kwargs)
+        link_kwargs = dict(bad_kwargs)
+        if "project_id" in link_kwargs:
+            link_kwargs["filter_project_id"] = link_kwargs.pop("project_id")
+        with pytest.raises(QuerySecurityError):
+            db.link_sessions_batch(p_valid, **link_kwargs)
+
+    # Search rejects invalid assignment typo/non-bool int while keeping unfiltered/wildcard GET compatible
+    with pytest.raises(QuerySecurityError):
+        db.search_sessions(assigned="unassignd")
+    with pytest.raises(QuerySecurityError):
+        db.search_sessions(assigned=1)
+    assert db.search_sessions(language="all")[1] == 1
+
+    # 2. Batch-link validates missing, trashed, and synthesized targets atomically before inserting ANY link
+    for bad_target in ("20261219999999", s_trash, s_synth):
+        with pytest.raises(QuerySecurityError):
+            db.link_sessions_batch(p_valid, session_zids=[s_live, bad_target])
+        assert db.get_project_sessions(p_valid) == []
+
+    # 3. Valid link + aggregate_project_materials export stays intact
+    assert db.link_sessions_batch(p_valid, session_zids=[s_live]) == 1
+    agg = aggregate_project_materials(
+        project_id=p_valid, config=env["config"], resolved_paths=env["resolved_paths"], language="German"
+    )
+    assert agg["ok"] is True and agg["total_sessions"] == 1 and agg["total_words"] == 1

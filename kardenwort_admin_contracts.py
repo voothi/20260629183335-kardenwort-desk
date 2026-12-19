@@ -1,0 +1,825 @@
+"""Pure domain contracts for admin batch scopes, session filters, and project hierarchies."""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
+
+
+MAX_PROJECT_HIERARCHY_DEPTH = 100
+_ALLOWED_BATCH_MODES: FrozenSet[str] = frozenset({"explicit", "all_matching"})
+_ALLOWED_FILTER_KEYS: FrozenSet[str] = frozenset({"query", "language", "assigned", "project_id"})
+_ASSIGNED_STR_MAP: Dict[str, bool] = {
+    "assigned": True,
+    "true": True,
+    "1": True,
+    "unassigned": False,
+    "false": False,
+    "0": False,
+}
+
+
+class AdminContractError(ValueError):
+    """Structured pure-core validation or hierarchy integrity error."""
+
+    def __init__(
+        self,
+        error_code: str,
+        message: str,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.message = message
+        self.details: Dict[str, Any] = dict(details) if details else {}
+
+
+@dataclass(frozen=True)
+class BatchFilter:
+    """Validated session filter predicate shared by search and batch mutations."""
+
+    query: Optional[str] = None
+    language: Optional[str] = None
+    assigned: Optional[bool] = None
+    project_id: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class BatchScope:
+    """Validated admin batch mutation scope."""
+
+    mode: str
+    session_zids: Tuple[str, ...]
+    filter: Optional[BatchFilter]
+    excluded_zids: Tuple[str, ...]
+
+
+def parse_positive_project_id(raw: Any, field_name: str = "project_id") -> int:
+    """Validate a strict positive non-boolean integer project identifier."""
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise AdminContractError(
+            "INVALID_PAYLOAD",
+            f"Field '{field_name}' must be a positive integer",
+        )
+    return raw
+
+
+def _parse_assigned_str(raw: str, *, strict_mutation: bool, field_name: str) -> Optional[bool]:
+    norm = raw.strip().lower()
+    if norm in _ASSIGNED_STR_MAP:
+        return _ASSIGNED_STR_MAP[norm]
+    if not norm and not strict_mutation:
+        return None
+    raise AdminContractError(
+        "INVALID_PAYLOAD",
+        f"Field '{field_name}' must be a boolean or one of assigned/unassigned/true/false/1/0",
+    )
+
+
+def parse_assigned_filter(
+    raw: Any,
+    *,
+    strict_mutation: bool = True,
+    field_name: str = "assigned",
+) -> Optional[bool]:
+    """Validate assignment filter value without accepting numeric flags or typos."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return _parse_assigned_str(raw, strict_mutation=strict_mutation, field_name=field_name)
+    raise AdminContractError(
+        "INVALID_PAYLOAD",
+        f"Field '{field_name}' must be a boolean or supported assignment string",
+    )
+
+
+def parse_query_filter(
+    raw: Any,
+    *,
+    strict_mutation: bool = True,
+    field_name: str = "query",
+) -> Optional[str]:
+    """Validate session search query filter."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise AdminContractError("INVALID_PAYLOAD", f"Field '{field_name}' must be a string")
+    cleaned = raw.strip()
+    if cleaned:
+        return cleaned
+    if strict_mutation:
+        raise AdminContractError("INVALID_PAYLOAD", f"Field '{field_name}' must be a non-empty string")
+    return None
+
+
+def parse_language_filter(
+    raw: Any,
+    *,
+    strict_mutation: bool = True,
+    field_name: str = "language",
+) -> Optional[str]:
+    """Validate session language filter, rejecting wildcards and blanks in mutations."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise AdminContractError("INVALID_PAYLOAD", f"Field '{field_name}' must be a string")
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() == "all":
+        if strict_mutation:
+            raise AdminContractError(
+                "INVALID_PAYLOAD",
+                f"Field '{field_name}' must be a concrete non-empty language code; omit it for all languages",
+            )
+        return None
+    return cleaned
+
+
+def normalize_session_filter(
+    *,
+    query: Any = None,
+    language: Any = None,
+    assigned: Any = None,
+    project_id: Any = None,
+    strict_mutation: bool = True,
+    prefix: str = "",
+) -> BatchFilter:
+    """Validate and normalize filter fields for both search and batch commands."""
+    pid = (
+        parse_positive_project_id(project_id, f"{prefix}project_id")
+        if project_id is not None
+        else None
+    )
+    return BatchFilter(
+        query=parse_query_filter(query, strict_mutation=strict_mutation, field_name=f"{prefix}query"),
+        language=parse_language_filter(language, strict_mutation=strict_mutation, field_name=f"{prefix}language"),
+        assigned=parse_assigned_filter(assigned, strict_mutation=strict_mutation, field_name=f"{prefix}assigned"),
+        project_id=pid,
+    )
+
+
+def _validate_session_id_item(item: Any, field_name: str) -> str:
+    if not isinstance(item, str):
+        raise AdminContractError("INVALID_PAYLOAD", f"Each item in '{field_name}' must be a non-empty string")
+    cleaned = item.strip()
+    if not cleaned:
+        raise AdminContractError("INVALID_PAYLOAD", f"Each item in '{field_name}' must be a non-empty string")
+    return cleaned
+
+
+def parse_session_id_list(
+    raw: Any,
+    field_name: str,
+    *,
+    allow_empty: bool,
+    require_list: bool = True,
+) -> Tuple[str, ...]:
+    """Validate and stably deduplicate a list of non-blank session identifiers."""
+    valid_type = list if require_list else (list, tuple)
+    if not isinstance(raw, valid_type):
+        raise AdminContractError("INVALID_PAYLOAD", f"Field '{field_name}' must be a list of session IDs")
+    cleaned = tuple(dict.fromkeys(_validate_session_id_item(item, field_name) for item in raw))
+    if not allow_empty and not cleaned:
+        raise AdminContractError("INVALID_PAYLOAD", f"Field '{field_name}' must be a non-empty list")
+    return cleaned
+
+
+def parse_mutation_filter_object(raw_filter: Any) -> BatchFilter:
+    """Validate an explicit JSON filter object for global batch mutations."""
+    if not isinstance(raw_filter, dict):
+        raise AdminContractError("INVALID_PAYLOAD", "Field 'filter' must be an object")
+    unknown = sorted(str(key) for key in raw_filter if key not in _ALLOWED_FILTER_KEYS)
+    if unknown:
+        raise AdminContractError(
+            "INVALID_PAYLOAD",
+            f"Unrecognized filter key(s): {', '.join(unknown)}",
+        )
+    for key, val in raw_filter.items():
+        if val is None:
+            raise AdminContractError(
+                "INVALID_PAYLOAD",
+                f"Field 'filter.{key}' cannot be null; omit the key to leave unconstrained",
+            )
+    return normalize_session_filter(
+        query=raw_filter.get("query"),
+        language=raw_filter.get("language"),
+        assigned=raw_filter.get("assigned"),
+        project_id=raw_filter.get("project_id"),
+        strict_mutation=True,
+        prefix="filter.",
+    )
+
+
+def _parse_optional_mode(body: Mapping[str, Any]) -> Optional[str]:
+    if "mode" not in body:
+        return None
+    raw_mode = body["mode"]
+    if not isinstance(raw_mode, str) or raw_mode not in _ALLOWED_BATCH_MODES:
+        raise AdminContractError("INVALID_PAYLOAD", "Field 'mode' must be 'explicit' or 'all_matching'")
+    return raw_mode
+
+
+def _resolve_batch_mode(body: Mapping[str, Any]) -> str:
+    explicit_mode = _parse_optional_mode(body)
+    if "all_matching" not in body:
+        return explicit_mode or "explicit"
+    raw_flag = body["all_matching"]
+    if not isinstance(raw_flag, bool):
+        raise AdminContractError("INVALID_PAYLOAD", "Field 'all_matching' must be a boolean")
+    if raw_flag is True:
+        if explicit_mode is not None:
+            raise AdminContractError(
+                "INVALID_PAYLOAD",
+                "Conflicting selectors: legacy 'all_matching=true' cannot be combined with 'mode'",
+            )
+        return "all_matching"
+    if explicit_mode == "all_matching":
+        raise AdminContractError(
+            "INVALID_PAYLOAD",
+            "Conflicting selectors: 'mode=all_matching' cannot be combined with 'all_matching=false'",
+        )
+    return "explicit"
+
+
+def _resolve_explicit_key(body: Mapping[str, Any]) -> Optional[str]:
+    has_session_zids = "session_zids" in body
+    has_zids = "zids" in body
+    if has_session_zids and has_zids:
+        raise AdminContractError(
+            "INVALID_PAYLOAD",
+            "Conflicting selector aliases: provide either 'session_zids' or 'zids', not both",
+        )
+    if has_session_zids:
+        return "session_zids"
+    return "zids" if has_zids else None
+
+
+def _decode_explicit_scope(
+    body: Mapping[str, Any],
+    explicit_key: Optional[str],
+    excluded: Tuple[str, ...],
+) -> BatchScope:
+    if "filter" in body:
+        raise AdminContractError("INVALID_PAYLOAD", "Field 'filter' is not allowed in explicit batch mode")
+    if explicit_key is None:
+        raise AdminContractError(
+            "INVALID_PAYLOAD",
+            "Explicit batch mode requires a non-empty 'session_zids' or 'zids' list",
+        )
+    ordered = parse_session_id_list(body[explicit_key], explicit_key, allow_empty=False, require_list=True)
+    excluded_set = frozenset(excluded)
+    remaining = tuple(z for z in ordered if z not in excluded_set)
+    return BatchScope(mode="explicit", session_zids=remaining, filter=None, excluded_zids=excluded)
+
+
+def _decode_global_scope(
+    body: Mapping[str, Any],
+    explicit_key: Optional[str],
+    excluded: Tuple[str, ...],
+) -> BatchScope:
+    if explicit_key is not None:
+        raise AdminContractError(
+            "INVALID_PAYLOAD",
+            f"Field '{explicit_key}' cannot be combined with 'all_matching' batch mode",
+        )
+    if "filter" not in body:
+        raise AdminContractError(
+            "INVALID_PAYLOAD",
+            "Global 'all_matching' mode requires an explicit 'filter' object (use {} for entire library)",
+        )
+    batch_filter = parse_mutation_filter_object(body["filter"])
+    return BatchScope(mode="all_matching", session_zids=(), filter=batch_filter, excluded_zids=excluded)
+
+
+def decode_batch_scope(body: Mapping[str, Any]) -> BatchScope:
+    """Decode and validate an admin batch-delete or batch-link request payload."""
+    if not isinstance(body, Mapping):
+        raise AdminContractError("INVALID_PAYLOAD", "Batch payload must be an object")
+    excluded = (
+        parse_session_id_list(body["excluded_zids"], "excluded_zids", allow_empty=True, require_list=True)
+        if "excluded_zids" in body
+        else ()
+    )
+    explicit_key = _resolve_explicit_key(body)
+    mode = _resolve_batch_mode(body)
+    if mode == "all_matching":
+        return _decode_global_scope(body, explicit_key, excluded)
+    return _decode_explicit_scope(body, explicit_key, excluded)
+
+
+# ---------------------------------------------------------------------------
+# Pure Project Hierarchy Validation & Bounded Diagnostics (F6)
+# ---------------------------------------------------------------------------
+def _build_children_map(parent_by_id: Mapping[int, Optional[int]]) -> Dict[int, List[int]]:
+    children_map: Dict[int, List[int]] = {}
+    for pid, parent_id in parent_by_id.items():
+        if parent_id is not None and parent_id in parent_by_id and parent_id != pid:
+            children_map.setdefault(parent_id, []).append(pid)
+    return children_map
+
+
+def _next_validated_active_parent(
+    active_parents: Mapping[int, Optional[int]],
+    curr: int,
+    start_id: int,
+) -> Optional[int]:
+    nxt = active_parents[curr]
+    if nxt is not None and nxt not in active_parents:
+        raise AdminContractError(
+            "INVALID_STATE",
+            f"Target parent {start_id} has a damaged ancestor chain: project {curr} references "
+            f"missing or trashed parent {nxt}.",
+        )
+    return nxt
+
+
+def _walk_active_ancestors(
+    active_parents: Mapping[int, Optional[int]],
+    start_id: int,
+    forbidden_id: Optional[int],
+    max_depth: int,
+) -> int:
+    visited: Set[int] = set()
+    curr: Optional[int] = start_id
+    while curr is not None:
+        if forbidden_id is not None and curr == forbidden_id:
+            raise AdminContractError(
+                "INVALID_PAYLOAD",
+                f"Cannot move project {forbidden_id} beneath its own descendant {start_id}.",
+            )
+        if curr in visited:
+            raise AdminContractError(
+                "INVALID_STATE",
+                f"Target parent {start_id} belongs to an existing cycle involving project {curr}.",
+            )
+        visited.add(curr)
+        curr = _next_validated_active_parent(active_parents, curr, start_id)
+    depth = len(visited) - 1
+    if depth > max_depth:
+        raise AdminContractError(
+            "INVALID_STATE",
+            f"Target parent {start_id} exceeds maximum supported hierarchy depth ({max_depth}).",
+        )
+    return depth
+
+
+def _compute_subtree_height(children_map: Mapping[int, Sequence[int]], root_id: int) -> int:
+    max_height = 0
+    visited: Set[int] = {root_id}
+    queue: deque[Tuple[int, int]] = deque([(root_id, 0)])
+    while queue:
+        node_id, depth = queue.popleft()
+        if depth > max_height:
+            max_height = depth
+        for child_id in children_map.get(node_id, ()):
+            if child_id in visited:
+                raise AdminContractError(
+                    "INVALID_STATE",
+                    f"Project {root_id} subtree contains an existing cycle at project {child_id}.",
+                )
+            visited.add(child_id)
+            queue.append((child_id, depth + 1))
+    return max_height
+
+
+def _validate_target_parent_id(
+    active_parents: Mapping[int, Optional[int]],
+    target_id: Optional[int],
+    new_parent_id: int,
+    max_depth: int,
+) -> int:
+    clean_parent = parse_positive_project_id(new_parent_id, "parent_id")
+    if target_id is not None and clean_parent == target_id:
+        raise AdminContractError("INVALID_PAYLOAD", f"Project {target_id} cannot be its own parent.")
+    if clean_parent not in active_parents:
+        raise AdminContractError(
+            "INVALID_PAYLOAD",
+            f"Parent project {clean_parent} does not exist or is in Trash.",
+        )
+    return _walk_active_ancestors(active_parents, clean_parent, target_id, max_depth)
+
+
+def validate_project_parent_assignment(
+    active_parents: Mapping[int, Optional[int]],
+    target_id: Optional[int],
+    new_parent_id: Optional[int],
+    *,
+    max_depth: int = MAX_PROJECT_HIERARCHY_DEPTH,
+) -> None:
+    """Validate creating or reparenting a project under the active hierarchy."""
+    new_depth = 0
+    if new_parent_id is not None:
+        parent_depth = _validate_target_parent_id(active_parents, target_id, new_parent_id, max_depth)
+        new_depth = parent_depth + 1
+    subtree_height = 0
+    if target_id is not None:
+        effective = dict(active_parents)
+        effective[target_id] = new_parent_id
+        subtree_height = _compute_subtree_height(_build_children_map(effective), target_id)
+    if new_depth + subtree_height > max_depth:
+        raise AdminContractError(
+            "INVALID_PAYLOAD",
+            f"Project hierarchy depth ({new_depth + subtree_height}) exceeds maximum allowed depth ({max_depth}).",
+        )
+
+
+def _collect_deleted_subtree(
+    all_projects: Mapping[int, Tuple[Optional[int], Optional[str]]],
+    root_id: int,
+) -> Tuple[int, ...]:
+    deleted_children: Dict[int, List[int]] = {}
+    for pid, (parent_id, deleted_at) in all_projects.items():
+        if deleted_at is not None and parent_id is not None:
+            deleted_children.setdefault(parent_id, []).append(pid)
+    ordered: List[int] = []
+    seen: Set[int] = {root_id}
+    queue: deque[int] = deque([root_id])
+    while queue:
+        curr = queue.popleft()
+        ordered.append(curr)
+        for child_id in deleted_children.get(curr, ()):
+            if child_id not in seen:
+                seen.add(child_id)
+                queue.append(child_id)
+    return tuple(ordered)
+
+
+def _collect_deleted_ancestors(
+    all_projects: Mapping[int, Tuple[Optional[int], Optional[str]]],
+    start_parent: Optional[int],
+    project_id: int,
+) -> Tuple[int, ...]:
+    ancestors: List[int] = []
+    visited: Set[int] = {project_id}
+    curr = start_parent
+    while curr is not None:
+        if curr in visited:
+            raise AdminContractError(
+                "INVALID_STATE",
+                f"Cannot restore project {project_id}: ancestor hierarchy contains a cycle at project {curr}.",
+            )
+        if curr not in all_projects:
+            raise AdminContractError(
+                "INVALID_STATE",
+                f"Cannot restore project {project_id}: ancestor project {curr} does not exist.",
+            )
+        visited.add(curr)
+        parent_id, deleted_at = all_projects[curr]
+        if deleted_at is not None:
+            ancestors.append(curr)
+        curr = parent_id
+    return tuple(ancestors)
+
+
+def _validate_effective_node(
+    effective_parents: Mapping[int, Optional[int]],
+    node_id: int,
+    max_depth: int,
+) -> None:
+    visited: Set[int] = set()
+    curr: Optional[int] = node_id
+    while curr is not None:
+        if curr in visited:
+            raise AdminContractError(
+                "INVALID_STATE",
+                f"Restored hierarchy would contain a cycle involving project {curr}.",
+            )
+        visited.add(curr)
+        nxt = effective_parents[curr]
+        if nxt is not None and nxt not in effective_parents:
+            raise AdminContractError(
+                "INVALID_PAYLOAD",
+                f"Cannot restore project {node_id}: parent project {nxt} is missing or still in Trash.",
+            )
+        curr = nxt
+    if len(visited) - 1 > max_depth:
+        raise AdminContractError(
+            "INVALID_PAYLOAD",
+            f"Restored project {node_id} exceeds maximum allowed hierarchy depth ({max_depth}).",
+        )
+
+
+def _collect_affected_active_nodes(
+    effective_parents: Mapping[int, Optional[int]],
+    seed_ids: Sequence[int],
+) -> Set[int]:
+    children_map = _build_children_map(effective_parents)
+    affected: Set[int] = set(seed_ids)
+    queue: deque[int] = deque(seed_ids)
+    while queue:
+        curr = queue.popleft()
+        for child_id in children_map.get(curr, ()):
+            if child_id not in affected:
+                affected.add(child_id)
+                queue.append(child_id)
+    return affected
+
+
+def _build_effective_active_parents(
+    all_projects: Mapping[int, Tuple[Optional[int], Optional[str]]],
+    restore_set: Set[int],
+) -> Dict[int, Optional[int]]:
+    effective: Dict[int, Optional[int]] = {}
+    for pid, (parent_id, deleted_at) in all_projects.items():
+        if deleted_at is None or pid in restore_set:
+            effective[pid] = parent_id
+    return effective
+
+
+def plan_and_validate_project_restore(
+    all_projects: Mapping[int, Tuple[Optional[int], Optional[str]]],
+    project_id: int,
+    *,
+    restore_parents: bool = True,
+    max_depth: int = MAX_PROJECT_HIERARCHY_DEPTH,
+) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
+    """Plan a project restore and verify the effective active graph is valid."""
+    entry = all_projects.get(project_id)
+    if entry is None or entry[1] is None:
+        return (), ()
+    subtree = _collect_deleted_subtree(all_projects, project_id)
+    ancestors = _collect_deleted_ancestors(all_projects, entry[0], project_id) if restore_parents else ()
+    restore_set = set(subtree) | set(ancestors)
+    effective_parents = _build_effective_active_parents(all_projects, restore_set)
+    for node_id in sorted(_collect_affected_active_nodes(effective_parents, tuple(restore_set))):
+        _validate_effective_node(effective_parents, node_id, max_depth)
+    return subtree, ancestors
+
+
+def resolve_project_ancestor_path(
+    projects_by_id: Mapping[int, Mapping[str, Any]],
+    project_id: int,
+    *,
+    max_depth: int = MAX_PROJECT_HIERARCHY_DEPTH,
+) -> List[Dict[str, Any]]:
+    """Resolve root-to-node ancestor path with bounded cycle and dangling-parent checks."""
+    if project_id not in projects_by_id:
+        return []
+    chain: List[Dict[str, Any]] = []
+    visited: Set[int] = set()
+    curr: Optional[int] = project_id
+    while curr is not None:
+        if curr in visited:
+            raise AdminContractError(
+                "INVALID_STATE",
+                f"Project hierarchy cycle detected while resolving path for project {project_id} "
+                f"(repeated project {curr}).",
+                details={"project_id": project_id, "cycle_node": curr, "visited": sorted(visited)},
+            )
+        if len(chain) > max_depth:
+            raise AdminContractError(
+                "INVALID_STATE",
+                f"Project hierarchy exceeds maximum supported depth ({max_depth}) while resolving path "
+                f"for project {project_id}.",
+                details={"project_id": project_id, "max_supported_depth": max_depth},
+            )
+        row = projects_by_id.get(curr)
+        if row is None:
+            raise AdminContractError(
+                "INVALID_STATE",
+                f"Project hierarchy broken while resolving path for project {project_id}: "
+                f"missing or trashed ancestor {curr}.",
+                details={"project_id": project_id, "missing_ancestor_id": curr},
+            )
+        visited.add(curr)
+        chain.append(dict(row))
+        curr = row.get("parent_id")
+    chain.reverse()
+    return chain
+
+
+def _canonical_cycle(nodes: Sequence[int]) -> List[int]:
+    min_pos = min(range(len(nodes)), key=lambda idx: nodes[idx])
+    return list(nodes[min_pos:]) + list(nodes[:min_pos])
+
+
+def _extract_cycle_from_node(
+    parent_by_id: Mapping[int, Optional[int]],
+    start_id: int,
+    state: Dict[int, int],
+) -> Optional[List[int]]:
+    trail: List[int] = []
+    positions: Dict[int, int] = {}
+    curr: Optional[int] = start_id
+    cycle: Optional[List[int]] = None
+    while curr is not None and curr in parent_by_id and state.get(curr, 0) != 2:
+        if curr in positions:
+            cycle = _canonical_cycle(trail[positions[curr]:])
+            break
+        positions[curr] = len(trail)
+        trail.append(curr)
+        state[curr] = 1
+        curr = parent_by_id[curr]
+    for node_id in trail:
+        state[node_id] = 2
+    return cycle
+
+
+def _find_cycles_in_nodes(
+    parent_by_id: Mapping[int, Optional[int]],
+    node_ids: Sequence[int],
+) -> List[List[int]]:
+    state: Dict[int, int] = {}
+    found: Dict[Tuple[int, ...], List[int]] = {}
+    for node_id in sorted(node_ids):
+        if state.get(node_id, 0) == 2:
+            continue
+        cycle = _extract_cycle_from_node(parent_by_id, node_id, state)
+        if cycle is not None:
+            found[tuple(cycle)] = cycle
+    return [found[key] for key in sorted(found)]
+
+
+def _reachable_depths_from_roots(
+    all_projects: Sequence[Mapping[str, Any]],
+    children_map: Mapping[int, Sequence[int]],
+) -> Dict[int, int]:
+    depths: Dict[int, int] = {}
+    queue: deque[Tuple[int, int]] = deque()
+    for row in all_projects:
+        if row.get("parent_id") is None:
+            pid = int(row["id"])
+            depths[pid] = 0
+            queue.append((pid, 0))
+    while queue:
+        pid, depth = queue.popleft()
+        for child_id in children_map.get(pid, ()):
+            if child_id not in depths:
+                depths[child_id] = depth + 1
+                queue.append((child_id, depth + 1))
+    return depths
+
+
+def _format_hierarchy_issues(
+    cycles: Sequence[Sequence[int]],
+    dangling: Sequence[Mapping[str, int]],
+    unreachable: Sequence[int],
+    excessive: Sequence[int],
+    max_depth: int,
+) -> List[str]:
+    issues: List[str] = []
+    if cycles:
+        issues.append(f"Cycle(s) detected involving project IDs {list(cycles)}; break cycle by setting parent_id=NULL.")
+    if dangling:
+        issues.append(f"Dangling or trashed parent reference(s): {list(dangling)}.")
+    if unreachable:
+        issues.append(f"Unreachable active project ID(s) omitted from root discovery: {list(unreachable)}.")
+    if excessive:
+        issues.append(f"Project ID(s) exceed maximum supported depth {max_depth}: {list(excessive)}.")
+    return issues
+
+
+def _find_dangling_parents(parent_by_id: Mapping[int, Optional[int]]) -> List[Dict[str, int]]:
+    dangling: List[Dict[str, int]] = []
+    for pid, parent_id in sorted(parent_by_id.items()):
+        if parent_id is not None and parent_id not in parent_by_id:
+            dangling.append({"project_id": pid, "parent_id": parent_id})
+    return dangling
+
+
+def _partition_graph_depths(
+    parent_by_id: Mapping[int, Optional[int]],
+    depths: Mapping[int, int],
+    max_depth: int,
+) -> Tuple[List[int], List[int]]:
+    unreachable: List[int] = []
+    excessive: List[int] = []
+    for pid in sorted(parent_by_id):
+        depth = depths.get(pid)
+        if depth is None:
+            unreachable.append(pid)
+        elif depth > max_depth:
+            excessive.append(pid)
+    return unreachable, excessive
+
+
+def diagnose_project_graph(
+    all_projects: Sequence[Mapping[str, Any]],
+    *,
+    max_depth: int = MAX_PROJECT_HIERARCHY_DEPTH,
+) -> Dict[str, Any]:
+    """Perform bounded read-only diagnosis of a project hierarchy."""
+    parent_by_id: Dict[int, Optional[int]] = {int(row["id"]): row.get("parent_id") for row in all_projects}
+    dangling = _find_dangling_parents(parent_by_id)
+    children_map = _build_children_map(parent_by_id)
+    depths = _reachable_depths_from_roots(all_projects, children_map)
+    unreachable, excessive = _partition_graph_depths(parent_by_id, depths, max_depth)
+    cycles = _find_cycles_in_nodes(parent_by_id, unreachable)
+    issues = _format_hierarchy_issues(cycles, dangling, unreachable, excessive, max_depth)
+    return {
+        "ok": len(issues) == 0,
+        "max_supported_depth": max_depth,
+        "total_projects": len(parent_by_id),
+        "reachable_count": len(depths),
+        "unreachable_project_ids": unreachable,
+        "cycles": cycles,
+        "dangling_parents": dangling,
+        "excessive_depth_project_ids": excessive,
+        "issues": issues,
+    }
+
+
+def _parse_tree_max_depth(max_depth: Optional[int], supported_depth: int) -> int:
+    if max_depth is None:
+        return supported_depth
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
+        raise AdminContractError("INVALID_PAYLOAD", "Field 'max_depth' must be a non-negative integer")
+    return min(max_depth, supported_depth)
+
+
+def _validate_subtree_health(
+    children_map: Mapping[int, Sequence[int]],
+    root_id: int,
+    root_depth: int,
+    supported_depth: int,
+) -> None:
+    visited: Set[int] = {root_id}
+    queue: deque[Tuple[int, int]] = deque([(root_id, root_depth)])
+    while queue:
+        pid, depth = queue.popleft()
+        if depth > supported_depth:
+            raise AdminContractError(
+                "INVALID_STATE",
+                f"Project subtree rooted at {root_id} exceeds maximum supported depth ({supported_depth}) "
+                f"at project {pid}.",
+                details={"project_id": root_id, "exceeded_project_id": pid, "max_supported_depth": supported_depth},
+            )
+        for child_id in children_map.get(pid, ()):
+            if child_id in visited:
+                raise AdminContractError(
+                    "INVALID_STATE",
+                    f"Project subtree rooted at {root_id} contains a cycle involving project {child_id}.",
+                    details={"project_id": root_id, "cycle_node": child_id},
+                )
+            visited.add(child_id)
+            queue.append((child_id, depth + 1))
+
+
+def _build_tree_node(
+    raw_map: Mapping[int, Mapping[str, Any]],
+    children_map: Mapping[int, Sequence[int]],
+    sessions_by_project: Mapping[int, Sequence[Dict[str, Any]]],
+    pid: int,
+    depth: int,
+    effective_max_depth: int,
+) -> Dict[str, Any]:
+    node = dict(raw_map[pid])
+    node["sessions"] = list(sessions_by_project.get(pid, ()))
+    node["children"] = []
+    if depth >= effective_max_depth:
+        return node
+    for child_id in children_map.get(pid, ()):
+        node["children"].append(
+            _build_tree_node(raw_map, children_map, sessions_by_project, child_id, depth + 1, effective_max_depth)
+        )
+    return node
+
+
+def _true_root_ids(all_projects: Sequence[Mapping[str, Any]]) -> List[int]:
+    return [int(row["id"]) for row in all_projects if row.get("parent_id") is None]
+
+
+def _build_full_project_tree(
+    all_projects: Sequence[Mapping[str, Any]],
+    raw_map: Mapping[int, Mapping[str, Any]],
+    children_map: Mapping[int, Sequence[int]],
+    sessions_by_project: Mapping[int, Sequence[Dict[str, Any]]],
+    effective_max_depth: int,
+    supported_depth: int,
+) -> List[Dict[str, Any]]:
+    diag = diagnose_project_graph(all_projects, max_depth=supported_depth)
+    if not diag["ok"]:
+        raise AdminContractError(
+            "INVALID_STATE",
+            "Project hierarchy corruption detected: " + "; ".join(diag["issues"]),
+            details={"diagnostics": diag},
+        )
+    return [
+        _build_tree_node(raw_map, children_map, sessions_by_project, rid, 0, effective_max_depth)
+        for rid in _true_root_ids(all_projects)
+    ]
+
+
+def build_validated_project_tree(
+    all_projects: Sequence[Mapping[str, Any]],
+    sessions_by_project: Mapping[int, Sequence[Dict[str, Any]]],
+    *,
+    project_id: Optional[int] = None,
+    max_depth: Optional[int] = MAX_PROJECT_HIERARCHY_DEPTH,
+    supported_depth: int = MAX_PROJECT_HIERARCHY_DEPTH,
+) -> List[Dict[str, Any]]:
+    """Build a bounded project tree after verifying hierarchy health."""
+    effective_max_depth = _parse_tree_max_depth(max_depth, supported_depth)
+    raw_map: Dict[int, Dict[str, Any]] = {int(row["id"]): dict(row) for row in all_projects}
+    parent_by_id: Dict[int, Optional[int]] = {pid: row.get("parent_id") for pid, row in raw_map.items()}
+    children_map = _build_children_map(parent_by_id)
+    if project_id is None:
+        return _build_full_project_tree(
+            all_projects, raw_map, children_map, sessions_by_project, effective_max_depth, supported_depth
+        )
+    if project_id not in raw_map:
+        return []
+    ancestors = resolve_project_ancestor_path(raw_map, project_id, max_depth=supported_depth)
+    _validate_subtree_health(children_map, project_id, len(ancestors) - 1, supported_depth)
+    return [_build_tree_node(raw_map, children_map, sessions_by_project, project_id, 0, effective_max_depth)]
