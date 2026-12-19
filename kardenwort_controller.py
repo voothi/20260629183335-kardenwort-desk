@@ -825,7 +825,8 @@ def _resolve_rendered_session_zid(html_result: Any, fallback_zid: str) -> str:
             continue
         try:
             payload = json.loads(match.group(1))
-        except Exception:
+        except (ValueError, TypeError) as parse_err:
+            logger.debug("Skipping non-JSON rendered bootstrap script during ZID resolution: %s", parse_err)
             continue
         if isinstance(payload, dict):
             resolved = str(payload.get("session_zid") or payload.get("zid") or "").strip()
@@ -958,8 +959,8 @@ class WindowsJobObject:
             if created_handle and kernel32 is not None:
                 try:
                     kernel32.CloseHandle(created_handle)
-                except Exception:
-                    pass
+                except OSError as close_err:
+                    logger.debug("Failed closing Windows Job handle after init failure: %s", close_err)
             self.job_handle = None
 
     def assign_process(self, proc: subprocess.Popen) -> bool:
@@ -989,8 +990,8 @@ class WindowsJobObject:
             if owned_handle and kernel32 is not None:
                 try:
                     kernel32.CloseHandle(owned_handle)
-                except Exception:
-                    pass
+                except OSError as close_err:
+                    logger.debug("Failed closing Windows process handle after Job assignment: %s", close_err)
         return False
 
     def close(self):
@@ -1337,12 +1338,14 @@ class ProcessSupervisor:
                 if resp.status == 200:
                     try:
                         parsed = json.loads(resp.read().decode('utf-8'))
-                    except Exception:
+                    except (ValueError, UnicodeDecodeError):
                         parsed = {}
                     service.record_health(True, parsed if isinstance(parsed, dict) else {}, time.time())
                     return True
-        except Exception:
-            pass
+        except PermissionError:
+            raise
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as probe_err:
+            logger.debug("Sidecar health probe failed for %s: %s", service.name, probe_err)
         service.record_health(False, None, time.time())
         return False
 
@@ -3569,8 +3572,8 @@ class SessionArbiter:
         self.enrichment_queue = EnrichmentQueue(config, resolved_paths)
         try:
             register_failover_callback(self._on_global_failover)
-        except Exception:
-            pass
+        except Exception as reg_err:
+            logger.warning("Failed registering global failover callback: %s", reg_err)
 
     def _bump_session_revision_locked(self, session_zid: str, now: Optional[float] = None) -> int:
         rev = self._session_revisions.get(session_zid, 0) + 1
@@ -6948,8 +6951,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             if 0 < cl_int <= 65536:
                 try:
                     self.rfile.read(cl_int)
-                except Exception:
-                    pass
+                except (OSError, ValueError) as drain_err:
+                    logger.debug("Unread HTTP request body drain skipped: %s", drain_err)
         self._body_consumed = True
 
     def _handle_method(self, method: str):
@@ -7794,8 +7797,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 age_sec = (now - dt).total_seconds()
                 if abs(age_sec) <= 1800:
                     is_recent = True
-        except Exception:
-            pass
+        except (ValueError, TypeError, OverflowError) as ts_err:
+            logger.debug("Invalid ZID timestamp while evaluating recency (%s): %s", zid, ts_err)
         # If the progressive worker is still actively registered, the session is busy
         # regardless of age. This prevents premature Retry badges during slow Argos runs.
         if not is_busy and hasattr(self.server, 'arbiter') and self.server.arbiter:
@@ -8799,8 +8802,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             if arg == "--seq-num" and i + 1 < len(child_args):
                 try:
                     curr_seq = int(child_args[i + 1])
-                except Exception:
-                    pass
+                except (ValueError, TypeError) as seq_err:
+                    logger.warning("Invalid --seq-num %r in confirm-language args: %s", child_args[i + 1], seq_err)
                 i += 2
             elif arg == "--restore" and i + 1 < len(child_args):
                 t_path = child_args[i + 1]

@@ -65,6 +65,12 @@ def pytest_configure(config):
         config._live_firewall_policy = None
 
     config._owned_default_directory = tempfile.TemporaryDirectory(prefix="desk-pytest-")
+    owned_log_dir = Path(config._owned_default_directory.name) / "logs"
+    owned_log_dir.mkdir(parents=True, exist_ok=True)
+    config._owned_chrome_log = owned_log_dir / "chromium-debug.log"
+    config._prev_sslkeylogfile = os.environ.pop("SSLKEYLOGFILE", None)
+    config._prev_chrome_log_file = os.environ.get("CHROME_LOG_FILE")
+    os.environ["CHROME_LOG_FILE"] = str(config._owned_chrome_log)
     config._owned_default_config = DefaultConfiguration(
         Path(kardenwort_desk.__file__).resolve().parent,
         Path(config._owned_default_directory.name),
@@ -93,8 +99,26 @@ def isolate_external_secrets_home(tmp_path, monkeypatch):
     monkeypatch.setenv("KARDENWORT_HOME", str(secrets_home))
 
 
+@pytest.fixture(scope="session")
+def browser_type_launch_args(browser_type_launch_args, pytestconfig):
+    """Redirect Chromium debug logging away from repo root debug.log into pytest-owned temp storage."""
+    existing = list(browser_type_launch_args.get("args") or [])
+    chrome_log = getattr(pytestconfig, "_owned_chrome_log", None)
+    if chrome_log is not None and not any(str(a).startswith("--log-file=") for a in existing):
+        existing.append(f"--log-file={chrome_log}")
+    return {**browser_type_launch_args, "args": existing}
+
+
 def pytest_unconfigure(config):
     disable_live_asset_firewall()
+    prev_ssl = getattr(config, "_prev_sslkeylogfile", None)
+    if prev_ssl is not None:
+        os.environ["SSLKEYLOGFILE"] = prev_ssl
+    prev_chrome = getattr(config, "_prev_chrome_log_file", None)
+    if prev_chrome is None:
+        os.environ.pop("CHROME_LOG_FILE", None)
+    else:
+        os.environ["CHROME_LOG_FILE"] = prev_chrome
     config._owned_default_patch.undo()
     config._owned_default_directory.cleanup()
 

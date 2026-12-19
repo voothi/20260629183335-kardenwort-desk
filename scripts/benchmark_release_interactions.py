@@ -26,8 +26,9 @@ if str(ROOT) not in sys.path:
 
 from kardenwort_isolation import OFFLINE_MOCK_PORT, derive_protected_ports, resolve_testing_port  # noqa: E402
 from tests.live_asset_firewall import (  # noqa: E402
-    disable_live_asset_firewall,
-    install_live_asset_firewall,
+    FirewallViolationError,
+    checked_firewall_lifetime,
+    isolate_logging_env,
     load_live_config,
 )
 
@@ -52,6 +53,17 @@ DEFAULT_DOM_OP_P95_BUDGETS_MS: dict[int, float] = {
 DEFAULT_STORAGE_P95_BUDGET_MS: float = 1000.0
 DEFAULT_PYTHON_RENDER_BUDGET_MS: float = 2000.0
 DEFAULT_PAGE_INIT_BUDGET_MS: float = 10000.0
+REQUIRED_BROWSER_OPERATIONS: tuple[str, ...] = (
+    "membership",
+    "idle",
+    "filter",
+    "selection",
+    "translation",
+    "bulk",
+    "pending_membership",
+)
+REQUIRED_BROWSER_MODES: tuple[str, ...] = ("lookup", "container")
+REQUIRED_STORAGE_BACKENDS: tuple[str, ...] = ("sqlite", "tsv")
 
 TRANSPORT = """<script>
 window.EventSource=undefined;
@@ -481,66 +493,186 @@ def _dom_op_budget_for_rows(rows: int) -> float:
     return max(2500.0, rows * 0.5)
 
 
-def _check_browser_case_budgets(case: dict[str, Any], scale: float) -> list[str]:
+def _validate_budget_scale(scale: Any) -> float:
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)):
+        raise ValueError(f"budget_scale must be a positive finite number, got {scale!r}")
+    value = float(scale)
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"budget_scale must be positive and finite, got {scale!r}")
+    return value
+
+
+def _extract_nonneg_finite_metric(container: Any, key: str, label: str) -> tuple[float | None, str | None]:
+    if not isinstance(container, dict) or key not in container:
+        return None, f"{label}: missing required metric '{key}'"
+    raw = container[key]
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None, f"{label}: non-numeric metric '{key}'={raw!r}"
+    value = float(raw)
+    if not math.isfinite(value) or value < 0.0:
+        return None, f"{label}: invalid metric '{key}'={raw!r} (must be finite and >= 0)"
+    return value, None
+
+
+def _check_browser_case_budgets(case: dict[str, Any], scale: float, *, require_complete: bool = False) -> list[str]:
     violations: list[str] = []
-    rows = int(case.get("rows", 0))
-    mode = str(case.get("mode", "unknown"))
+    if not isinstance(case, dict):
+        return ["browser case entry must be a mapping"]
+    rows_raw = case.get("rows")
+    if isinstance(rows_raw, bool) or not isinstance(rows_raw, int) or rows_raw <= 0:
+        return [f"browser case missing positive integer rows: {rows_raw!r}"]
+    rows = rows_raw
+    mode = str(case.get("mode") or "")
+    if not mode:
+        violations.append(f"browser[{rows}]: missing mode")
+        mode = "unknown"
     render_limit = DEFAULT_PYTHON_RENDER_BUDGET_MS * scale
     init_limit = DEFAULT_PAGE_INIT_BUDGET_MS * scale
-    render_ms = float(case.get("python_render_ms", 0.0))
-    init_ms = float(case.get("page_initialize_ms", 0.0))
-    if render_ms > render_limit:
+    render_ms, render_err = _extract_nonneg_finite_metric(case, "python_render_ms", f"browser[{rows}/{mode}]")
+    if render_err:
+        violations.append(render_err)
+    elif render_ms is not None and render_ms > render_limit:
         violations.append(f"browser[{rows}/{mode}].python_render_ms={render_ms:.1f}ms > {render_limit:.1f}ms")
-    if init_ms > init_limit:
+    init_ms, init_err = _extract_nonneg_finite_metric(case, "page_initialize_ms", f"browser[{rows}/{mode}]")
+    if init_err:
+        violations.append(init_err)
+    elif init_ms is not None and init_ms > init_limit:
         violations.append(f"browser[{rows}/{mode}].page_initialize_ms={init_ms:.1f}ms > {init_limit:.1f}ms")
+
+    ops = case.get("operations")
+    if not isinstance(ops, dict) or not ops:
+        violations.append(f"browser[{rows}/{mode}]: missing or empty operations map")
+        return violations
+    if require_complete:
+        missing_ops = [op for op in REQUIRED_BROWSER_OPERATIONS if op not in ops]
+        if missing_ops:
+            violations.append(f"browser[{rows}/{mode}]: missing required operation(s): {', '.join(missing_ops)}")
     op_limit = _dom_op_budget_for_rows(rows) * scale
-    for op_name, stats in (case.get("operations") or {}).items():
-        p95 = float(stats.get("p95_ms", 0.0))
-        if p95 > op_limit:
+    for op_name, stats in ops.items():
+        p95, op_err = _extract_nonneg_finite_metric(stats, "p95_ms", f"browser[{rows}/{mode}].{op_name}")
+        if op_err:
+            violations.append(op_err)
+        elif p95 is not None and p95 > op_limit:
             violations.append(f"browser[{rows}/{mode}].{op_name}.p95_ms={p95:.1f}ms > {op_limit:.1f}ms")
     return violations
 
 
-def _check_storage_case_budgets(case: dict[str, Any], scale: float) -> list[str]:
+def _check_storage_case_budgets(case: dict[str, Any], scale: float, *, require_complete: bool = False) -> list[str]:
     violations: list[str] = []
-    backend = str(case.get("backend", "unknown"))
-    rows = int(case.get("rows", 0))
+    if not isinstance(case, dict):
+        return ["storage case entry must be a mapping"]
+    backend = str(case.get("backend") or "")
+    rows_raw = case.get("rows")
+    if isinstance(rows_raw, bool) or not isinstance(rows_raw, int) or rows_raw <= 0:
+        return [f"storage[{backend or 'unknown'}]: missing positive integer rows: {rows_raw!r}"]
+    if not backend:
+        violations.append(f"storage[{rows_raw}]: missing backend")
+        backend = "unknown"
+    rows = rows_raw
     limit = DEFAULT_STORAGE_P95_BUDGET_MS * scale
     for metric in ("cold", "warm"):
-        stats = case.get(metric) or {}
-        p95 = float(stats.get("p95_ms", 0.0))
-        if p95 > limit:
+        p95, err = _extract_nonneg_finite_metric(case.get(metric), "p95_ms", f"storage[{backend}/{rows}].{metric}")
+        if err:
+            violations.append(err)
+        elif p95 is not None and p95 > limit:
             violations.append(f"storage[{backend}/{rows}].{metric}.p95_ms={p95:.1f}ms > {limit:.1f}ms")
+    if require_complete:
+        for metric in ("two_clients", "eight_clients"):
+            _, err = _extract_nonneg_finite_metric(case.get(metric), "p95_ms", f"storage[{backend}/{rows}].{metric}")
+            if err:
+                violations.append(err)
     return violations
 
 
-def evaluate_latency_budgets(result: dict[str, Any], *, budget_scale: float = 1.0) -> list[str]:
-    """Return human-readable violations for any browser or storage latency exceeding its p95 ceiling."""
-    if budget_scale <= 0:
-        raise ValueError(f"budget_scale must be positive, got {budget_scale!r}")
+def _check_case_completeness(
+    browser_cases: list[Any],
+    storage_cases_list: list[Any],
+    expected_sizes: list[int] | tuple[int, ...] | None,
+) -> list[str]:
+    if not expected_sizes:
+        return []
     violations: list[str] = []
-    for case in result.get("browser") or []:
-        violations.extend(_check_browser_case_budgets(case, budget_scale))
-    for case in result.get("storage") or []:
-        violations.extend(_check_storage_case_budgets(case, budget_scale))
+    seen_browser = {
+        (c.get("rows"), c.get("mode")) for c in browser_cases if isinstance(c, dict)
+    }
+    for size in expected_sizes:
+        for mode in REQUIRED_BROWSER_MODES:
+            if (size, mode) not in seen_browser:
+                violations.append(f"missing required browser benchmark case: rows={size}, mode={mode}")
+    seen_storage = {
+        (c.get("backend"), c.get("rows")) for c in storage_cases_list if isinstance(c, dict)
+    }
+    for backend in REQUIRED_STORAGE_BACKENDS:
+        for size in expected_sizes:
+            if (backend, size) not in seen_storage:
+                violations.append(f"missing required storage benchmark case: backend={backend}, rows={size}")
     return violations
 
 
-def _cleanup_default_temp_dir(path: Path) -> None:
-    shutil.rmtree(path, ignore_errors=True)
+def evaluate_latency_budgets(
+    result: dict[str, Any],
+    *,
+    budget_scale: float = 1.0,
+    require_complete: bool = False,
+    expected_sizes: list[int] | tuple[int, ...] | None = None,
+) -> list[str]:
+    """Return human-readable violations for missing/invalid metrics or latencies exceeding p95 ceilings."""
+    scale = _validate_budget_scale(budget_scale)
+    if not isinstance(result, dict):
+        return ["benchmark result payload must be a mapping"]
+    violations: list[str] = []
+    browser_cases = result.get("browser")
+    storage_list = result.get("storage")
+    if not isinstance(browser_cases, list) or not browser_cases:
+        violations.append("missing required browser benchmark cases")
+        browser_cases = []
+    if not isinstance(storage_list, list) or not storage_list:
+        violations.append("missing required storage benchmark cases")
+        storage_list = []
+    for case in browser_cases:
+        violations.extend(_check_browser_case_budgets(case, scale, require_complete=require_complete))
+    for case in storage_list:
+        violations.extend(_check_storage_case_budgets(case, scale, require_complete=require_complete))
+    if require_complete:
+        violations.extend(_check_case_completeness(browser_cases, storage_list, expected_sizes))
+    return violations
+
+
+def _cleanup_default_temp_dir(path: Path) -> tuple[bool, str | None]:
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    if path.exists():
+        return False, f"directory still present after removal: {path}"
     try:
         path.parent.rmdir()
     except OSError:
         pass
+    return True, None
 
 
-def run_benchmark(args: argparse.Namespace) -> int:
+def run_benchmark(
+    args: argparse.Namespace,
+    *,
+    repo_root: Path | None = None,
+    workload_hook: Any = None,
+    teardown_hook: Any = None,
+) -> int:
     import kardenwort_desk as desk
     from playwright.sync_api import sync_playwright
 
-    budget_scale = float(getattr(args, "budget_scale", 1.0))
-    if budget_scale <= 0:
-        raise ValueError(f"--budget-scale must be positive, got {budget_scale!r}")
+    effective_root = Path(
+        repo_root if repo_root is not None else (getattr(args, "repo_root", None) or ROOT)
+    ).resolve()
+    budget_scale = _validate_budget_scale(getattr(args, "budget_scale", 1.0))
+    sizes = list(getattr(args, "sizes", []) or [])
+    if not sizes or any(isinstance(s, bool) or not isinstance(s, int) or s <= 0 for s in sizes):
+        raise ValueError(f"--sizes must be non-empty positive integers, got {sizes!r}")
+    samples = getattr(args, "samples", 7)
+    if isinstance(samples, bool) or not isinstance(samples, int) or samples <= 0:
+        raise ValueError(f"--samples must be a positive integer, got {samples!r}")
+
     enforce_budgets = not bool(getattr(args, "no_enforce_budgets", False))
     explicit_output = bool(args.output)
 
@@ -548,94 +680,163 @@ def run_benchmark(args: argparse.Namespace) -> int:
         Path(tempfile.gettempdir()) / "kardenwort-e7-benchmarks" / f"run-{os.getpid()}"
     )
     output.mkdir(parents=True, exist_ok=True)
+    measurements_path = output / "measurements.json"
 
     prev_home = os.environ.get("KARDENWORT_HOME")
     prev_sec_file = os.environ.get("KARDENWORT_SECRETS_FILE")
-    head = subprocess.run(
+    prev_ssl_log = os.environ.get("SSLKEYLOGFILE")
+    prev_chrome_log = os.environ.get("CHROME_LOG_FILE")
+    head_proc = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=ROOT,
         capture_output=True,
         text=True,
         check=True,
-    ).stdout.strip()
+    )
+    head = head_proc.stdout.strip()
+
+    result: dict[str, Any] = dict(
+        head=head,
+        firewall_active=True,
+        samples=samples,
+        sizes=sizes,
+        budget_scale=budget_scale,
+        enforce_budgets=enforce_budgets,
+        release_certifying=enforce_budgets,
+        browser=[],
+        storage=[],
+        budget_violations=[],
+        firewall_violations=[],
+        error=None,
+    )
+    violations: list[str] = []
+    firewall_error: FirewallViolationError | None = None
+    runtime_error: BaseException | None = None
 
     with tempfile.TemporaryDirectory(prefix="kardenwort-bench-") as tmp_root_str:
         tmp_root = Path(tmp_root_str)
         secrets_home = tmp_root / ".kardenwort-home"
         secrets_home.mkdir(parents=True, exist_ok=True)
         (secrets_home / "secrets.ini").write_text("", encoding="utf-8")
+        iso_env, chrome_log = isolate_logging_env(tmp_root / "logs")
 
-        install_live_asset_firewall(ROOT)
         os.environ["KARDENWORT_HOME"] = str(secrets_home)
         os.environ.pop("KARDENWORT_SECRETS_FILE", None)
+        os.environ.pop("SSLKEYLOGFILE", None)
+        os.environ["CHROME_LOG_FILE"] = iso_env["CHROME_LOG_FILE"]
         try:
-            result: dict[str, Any] = dict(
-                head=head,
-                firewall_active=True,
-                samples=args.samples,
-                sizes=args.sizes,
-                budget_scale=budget_scale,
-                enforce_budgets=enforce_budgets,
-                browser=[],
-                storage=[],
-            )
-            with sync_playwright() as p:
-                browser = p.chromium.launch()
-                try:
-                    for size in args.sizes:
-                        for mode in ("lookup", "container"):
-                            profile = output / f"current-{size}-{mode}-init.cpuprofile" if args.profile_init else None
-                            case = browser_case(
-                                browser,
-                                desk,
-                                tmp_root / f"browser-{size}-{mode}",
-                                size,
-                                mode,
-                                args.samples,
-                                profile,
-                            )
-                            case["version"] = "current"
-                            result["browser"].append(case)
-                            (output / "measurements.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-                            print(
-                                "current",
-                                size,
-                                mode,
-                                json.dumps({k: round(v["p95_ms"], 1) for k, v in case["operations"].items()}),
-                                flush=True,
-                            )
-                finally:
-                    browser.close()
-            result["storage"] = storage_cases(desk, tmp_root / "storage-performance", args.sizes, args.samples)
-            violations = evaluate_latency_budgets(result, budget_scale=budget_scale) if enforce_budgets else []
-            result["budget_violations"] = violations
-            (output / "measurements.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+            with checked_firewall_lifetime(effective_root, on_teardown=teardown_hook):
+                with sync_playwright() as p:
+                    browser = p.chromium.launch(args=[f"--log-file={chrome_log}"])
+                    try:
+                        for size in sizes:
+                            for mode in REQUIRED_BROWSER_MODES:
+                                profile = (
+                                    output / f"current-{size}-{mode}-init.cpuprofile"
+                                    if args.profile_init
+                                    else None
+                                )
+                                case = browser_case(
+                                    browser,
+                                    desk,
+                                    tmp_root / f"browser-{size}-{mode}",
+                                    size,
+                                    mode,
+                                    samples,
+                                    profile,
+                                )
+                                case["version"] = "current"
+                                result["browser"].append(case)
+                                measurements_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+                                print(
+                                    "current",
+                                    size,
+                                    mode,
+                                    json.dumps({k: round(v["p95_ms"], 1) for k, v in case["operations"].items()}),
+                                    flush=True,
+                                )
+                    finally:
+                        browser.close()
+                result["storage"] = storage_cases(desk, tmp_root / "storage-performance", sizes, samples)
+                if workload_hook is not None:
+                    workload_hook(tmp_root, result)
+                completeness_and_budget = evaluate_latency_budgets(
+                    result,
+                    budget_scale=budget_scale,
+                    require_complete=True,
+                    expected_sizes=sizes,
+                )
+                if enforce_budgets:
+                    violations = completeness_and_budget
+                else:
+                    # Completeness/validity checks still run even under --no-enforce-budgets diagnostic mode.
+                    violations = [
+                        v for v in completeness_and_budget if " > " not in v
+                    ]
+                result["budget_violations"] = violations
+        except FirewallViolationError as fw_exc:
+            firewall_error = fw_exc
+            result["firewall_violations"] = list(fw_exc.violations)
+            result["error"] = str(fw_exc)
+        except BaseException as exc:
+            runtime_error = exc
+            result["error"] = f"{type(exc).__name__}: {exc}"
         finally:
-            disable_live_asset_firewall()
             if prev_home is None:
                 os.environ.pop("KARDENWORT_HOME", None)
             else:
                 os.environ["KARDENWORT_HOME"] = prev_home
             if prev_sec_file is not None:
                 os.environ["KARDENWORT_SECRETS_FILE"] = prev_sec_file
+            if prev_ssl_log is not None:
+                os.environ["SSLKEYLOGFILE"] = prev_ssl_log
+            if prev_chrome_log is None:
+                os.environ.pop("CHROME_LOG_FILE", None)
+            else:
+                os.environ["CHROME_LOG_FILE"] = prev_chrome_log
+            measurements_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
 
+    if firewall_error is not None:
+        print(f"[FAIL] benchmark firewall violation(s) detected:\n{firewall_error}", flush=True)
+        return 1
+    if runtime_error is not None:
+        print(f"[FAIL] benchmark error: {type(runtime_error).__name__}: {runtime_error}", flush=True)
+        return 1
     if violations:
         for item in violations:
             print(f"[BUDGET EXCEEDED] {item}", flush=True)
         print(
-            f"[FAIL] benchmark latency budget exceeded ({len(violations)} violation(s), "
-            f"output={output / 'measurements.json'})"
+            f"[FAIL] benchmark latency/completeness gate failed ({len(violations)} violation(s), "
+            f"output={measurements_path})"
         )
         return 1
 
     if not explicit_output:
-        _cleanup_default_temp_dir(output)
-        print(f"[PASS] benchmark complete (firewall active, budgets_enforced={enforce_budgets}, cleaned temp output)")
+        cleaned, clean_err = _cleanup_default_temp_dir(output)
+        if not cleaned:
+            print(f"[FAIL] benchmark temp output cleanup failed ({output}): {clean_err}", flush=True)
+            return 1
+        if enforce_budgets:
+            print("[PASS] benchmark complete (firewall active, budgets_enforced=True, cleaned temp output)")
+        else:
+            print(
+                "[PASS] benchmark diagnostic run (non-certifying: --no-enforce-budgets, "
+                "firewall active, cleaned temp output)"
+            )
     else:
-        print(
-            f"[PASS] benchmark complete (firewall active, budgets_enforced={enforce_budgets}, "
-            f"output={output / 'measurements.json'})"
-        )
+        if not measurements_path.is_file():
+            print(f"[FAIL] benchmark explicit output missing at {measurements_path}", flush=True)
+            return 1
+        if enforce_budgets:
+            print(
+                f"[PASS] benchmark complete (firewall active, budgets_enforced=True, "
+                f"output={measurements_path})"
+            )
+        else:
+            print(
+                f"[PASS] benchmark diagnostic run (non-certifying: --no-enforce-budgets, "
+                f"firewall active, output={measurements_path})"
+            )
     return 0
 
 
@@ -645,6 +846,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--samples", type=int, default=7)
     parser.add_argument("--output", default=None, help="Output directory (defaults to system temp dir)")
     parser.add_argument("--profile-init", action="store_true")
+    parser.add_argument("--repo-root", default=None, help="Override protected repo root (isolated process tests)")
     parser.add_argument(
         "--budget-scale",
         type=float,
@@ -655,7 +857,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--no-enforce-budgets",
         action="store_true",
         default=False,
-        help="Report measurements without failing when p95_ms ceilings are exceeded",
+        help="Diagnostic opt-out (non-certifying): report measurements without failing p95_ms ceilings",
     )
     return parser
 

@@ -1,0 +1,390 @@
+{
+  "schema_version": 1,
+  "description": "Reviewed intentional JS entropy dispositions with concrete caller, contract, or tested behavior evidence (Step 7.14 Task 5.3). Wildcards and count-only allowances are forbidden; any unexpected, changed, or stale identity fails --tier entropy.",
+  "js_duplicates": {
+    "acknowledged: web/js/features/export.js, web/js/features/retext.js": {
+      "evidence": "Local IIFE response-acknowledgement predicates for distinct Export vs Re-text HTTP envelopes",
+      "reason": "Separate isolated feature FSMs with distinct envelope contracts; frozen tests inspect local FSM function names"
+    },
+    "active: web/js/features/export.js, web/js/features/retext.js, web/js/features/reword.js, web/js/features/update.js": {
+      "evidence": "Local IIFE active-request guards inside each toolbar operation FSM (tested by tests/test_toolbar_update_ownership.py)",
+      "reason": "Independent closure-scoped request-ownership predicates per toolbar operation"
+    },
+    "addClass: web/js/app.js, web/js/components/WorkspaceTabs.js": {
+      "evidence": "WorkspaceTabs.addClass delegates fail-fast via requireCanonical('addClass') to app.js canonical helper",
+      "reason": "Single canonical implementation in app.js with explicit fail-fast delegator in WorkspaceTabs IIFE"
+    },
+    "addEvent: web/js/app.js, web/js/components/WorkspaceTabs.js": {
+      "evidence": "WorkspaceTabs.addEvent delegates fail-fast via requireCanonical('addEvent') to app.js canonical helper",
+      "reason": "Single canonical implementation in app.js with explicit fail-fast delegator in WorkspaceTabs IIFE"
+    },
+    "apply: web/js/features/retext.js, web/js/features/reword.js": {
+      "evidence": "Local IIFE view-application transitions for sentence Re-text vs lemma Re-word FSMs",
+      "reason": "Separate feature FSMs with distinct projection contracts"
+    },
+    "applyRestoredView: web/js/app.js, web/js/features/sqlite-state.js": {
+      "evidence": "app.js projects card/token DOM focus; sqlite-state.js reconciles committed revision state and calls options.restore",
+      "reason": "Distinct imperative DOM projection vs pure SQLite state-client revision lifecycle"
+    },
+    "blocked: web/js/features/export.js, web/js/features/retext.js": {
+      "evidence": "Local IIFE duplicate-submission fences for Export vs Re-text FSMs",
+      "reason": "Distinct blocked phase sets per operation FSM"
+    },
+    "buildAppRowsCoordIndex: web/js/app.js, web/js/translation-validation.js": {
+      "evidence": "app.js delegates directly to requireSkeletonLifecycle().buildAppRowsCoordIndex() in translation-validation.js",
+      "reason": "Single canonical implementation in translation-validation.js; thin host bridge in app.js"
+    },
+    "busy: web/js/features/export.js, web/js/features/retext.js, web/js/features/reword.js, web/js/features/update.js": {
+      "evidence": "Local IIFE busy-phase predicates checked per FSM (including frozen test_toolbar_update_ownership.py)",
+      "reason": "Each operation defines its own distinct busy phase set"
+    },
+    "cancel: web/js/features/audio.js, web/js/features/sqlite-state.js": {
+      "evidence": "audio.js cancels active audio playback; sqlite-state.js aborts modal restoration dialog",
+      "reason": "Unrelated local closure callbacks in distinct feature modules"
+    },
+    "classify: web/js/features/export.js, web/js/features/retext.js": {
+      "evidence": "Local IIFE HTTP response classifiers for Export vs Re-text result contracts",
+      "reason": "Distinct domain response schemas and terminal outcomes"
+    },
+    "clearAllSelections: assets/admin.js, web/js/app.js": {
+      "evidence": "admin.js clears Admin sessions explorer selection set; app.js clears Desk lemma table selections",
+      "reason": "Separate HTML applications (admin.html vs index.html) with unrelated selection models"
+    },
+    "coordinate: web/js/features/reword.js, web/js/features/update.js": {
+      "evidence": "Local IIFE coordinate parsers (Update checked by frozen test_toolbar_update_ownership.py)",
+      "reason": "Module-local coordinate normalizers kept self-contained for zero-dependency feature tests"
+    },
+    "countPendingSkeletons: web/js/app.js, web/js/translation-validation.js": {
+      "evidence": "app.js binds getCardModels and delegates to translation-validation.js canonical implementation",
+      "reason": "Single canonical implementation in translation-validation.js; host adapter in app.js"
+    },
+    "create: web/js/features/export.js, web/js/features/preferences.js, web/js/features/retext.js, web/js/features/reword.js, web/js/features/sqlite-state.js, web/js/features/update.js": {
+      "evidence": "Standard factory entrypoint for each self-contained feature operation module",
+      "reason": "Conventional per-module factory name exposed on window.*Operation / window.SqliteStateClient"
+    },
+    "dismiss: web/js/app.js, web/js/features/export.js, web/js/features/retext.js, web/js/features/reword.js": {
+      "evidence": "app.js dismisses toolbar banners; feature FSMs transition retained feedback state on dismissal",
+      "reason": "Distinct UI banner dismissal vs operation-specific state-machine dismissal hooks"
+    },
+    "dispatch: web/js/services/sse.js, web/js/state/store.js": {
+      "evidence": "sse.js dispatches incoming SSE frames to listeners; store.js dispatches store actions",
+      "reason": "Unrelated transport vs state-store dispatch primitives"
+    },
+    "dispose: web/js/features/sqlite-state.js, web/js/features/workspace-presentation.js": {
+      "evidence": "sqlite-state.js aborts in-flight state client run; workspace-presentation.js tears down presentation listeners",
+      "reason": "Standard lifecycle teardown method in independent feature modules"
+    },
+    "escapeHtml: assets/admin.js, web/js/app.js, web/js/components/WorkspaceTabs.js": {
+      "evidence": "admin.js runs standalone on admin.html; app.js owns Desk escapeHtml; WorkspaceTabs delegates fail-fast to window.escapeHtml",
+      "reason": "Standalone Admin UI bundle cannot depend on Desk app.js; WorkspaceTabs delegates without duplicating logic"
+    },
+    "findRowProvenanceFallback: web/js/app.js, web/js/translation-validation.js": {
+      "evidence": "app.js delegates directly to requireSkeletonLifecycle().findRowProvenanceFallback()",
+      "reason": "Single canonical implementation in translation-validation.js; thin host bridge in app.js"
+    },
+    "finish: web/js/features/export.js, web/js/features/retext.js, web/js/features/sqlite-state.js": {
+      "evidence": "Local IIFE terminal settlement callbacks for Export, Re-text, and legacy-state import dialog",
+      "reason": "Distinct closure-scoped completion callbacks per feature module"
+    },
+    "flush: web/js/features/preferences.js, web/js/features/sqlite-state.js": {
+      "evidence": "preferences.js flushes preference writes; sqlite-state.js flushes client-view writes",
+      "reason": "Separate orthogonal state queues composed by app.js flushPendingSaves()"
+    },
+    "formatProviderSkeletonLabel: web/js/components/LemmaTable.js, web/js/components/WorkspaceTabs.js": {
+      "evidence": "LemmaTable owns canonical formatter; WorkspaceTabs fail-fast delegator asserted by tests/static/test_architecture_and_contracts.py",
+      "reason": "Explicit architectural fitness test requires fail-fast delegator symbol in WorkspaceTabs.js"
+    },
+    "getSessionLang: web/js/app.js, web/js/components/WorkspaceTabs.js": {
+      "evidence": "app.js reads Desk bootstrap/DOM language; WorkspaceTabs reads tab-card/host metadata fail-fast when invoked standalone",
+      "reason": "Separate bootstrap readers validated by WorkspaceTabs standalone and E2E tests"
+    },
+    "getSingleTokenWordsToPlay: web/js/app.js, web/js/features/audio.js": {
+      "evidence": "app.js delegates directly to requireAudioResolver().getSingleTokenWordsToPlay()",
+      "reason": "Single canonical implementation in audio.js; thin host bridge in app.js"
+    },
+    "getTextBaseProvider: web/js/components/TranslationView.js, web/js/components/WorkspaceTabs.js": {
+      "evidence": "TranslationView owns canonical provider getter; WorkspaceTabs fail-fast delegator asserted by tests/static/test_architecture_and_contracts.py and test_e2e_01",
+      "reason": "Explicit static and E2E contract tests require fail-fast delegator symbol in WorkspaceTabs.js"
+    },
+    "getTextMode: web/js/app.js, web/js/components/WorkspaceTabs.js": {
+      "evidence": "app.js reads #text-mode; WorkspaceTabs resolves bootstrap/host text_mode when rendered in tab container",
+      "reason": "Distinct module-scoped metadata accessors"
+    },
+    "init: web/js/app.js, web/js/components/WorkspaceTabs.js": {
+      "evidence": "app.js initializes Desk application; WorkspaceTabs.init initializes tab strip cards",
+      "reason": "Standard module initializer verb in unrelated modules"
+    },
+    "initWatchdog: web/js/app.js, web/js/services/sse.js": {
+      "evidence": "app.js delegates fail-fast to window.DeskWatchdog.init owned by sse.js",
+      "reason": "Single canonical watchdog implementation in sse.js; thin global bridge in app.js"
+    },
+    "isPairingEditableColumn: web/js/app.js, web/js/pairing-highlight.js": {
+      "evidence": "app.js binds Desk column config and delegates to pairing-highlight.js",
+      "reason": "Single canonical implementation in pairing-highlight.js; host adapter in app.js"
+    },
+    "isStoredTranslationFailure: web/js/app.js, web/js/components/WorkspaceTabs.js, web/js/translation-validation.js": {
+      "evidence": "translation-validation.js owns canonical predicate; app.js and WorkspaceTabs delegate fail-fast to window.isStoredTranslationFailure",
+      "reason": "Single canonical implementation with explicit fail-fast delegators"
+    },
+    "isUnfinishedTranslationValue: web/js/app.js, web/js/translation-validation.js": {
+      "evidence": "translation-validation.js owns canonical predicate; app.js delegates fail-fast to window.isUnfinishedTranslationValue",
+      "reason": "Single canonical implementation with explicit fail-fast delegator in app.js"
+    },
+    "normalizeCardSkeletons: web/js/app.js, web/js/translation-validation.js": {
+      "evidence": "app.js binds getCardModels and delegates to translation-validation.js",
+      "reason": "Single canonical implementation in translation-validation.js; host adapter in app.js"
+    },
+    "notify: web/js/features/retext.js, web/js/state/store.js": {
+      "evidence": "retext.js forwards toast feedback when request is active; store.js notifies subscribed listeners",
+      "reason": "Unrelated local helpers in distinct feature vs store modules"
+    },
+    "publish: web/js/features/audio.js, web/js/features/export.js, web/js/features/retext.js, web/js/features/reword.js, web/js/features/update.js": {
+      "evidence": "Local IIFE state-projection publisher inside each operation FSM",
+      "reason": "Consistent internal FSM transition/projection convention across independent modules"
+    },
+    "read: web/js/features/update.js, web/js/services/sse.js": {
+      "evidence": "update.js performs committed status read (checked by test_toolbar_update_ownership.py); sse.js reads stream chunks",
+      "reason": "Completely different domain operations (HTTP status read vs ReadableStream pump)"
+    },
+    "readBootstrapTimeoutMs: web/js/app.js, web/js/translation-validation.js": {
+      "evidence": "app.js delegates directly to requireSkeletonLifecycle().readBootstrapTimeoutMs()",
+      "reason": "Single canonical implementation in translation-validation.js; thin bridge in app.js"
+    },
+    "readJsonResponse: web/dict/article.js, web/js/app.js": {
+      "evidence": "web/dict/article.js is a standalone GoldenDict iframe script; web/js/app.js is the Desk SPA bundle",
+      "reason": "Separate browser documents with distinct fallback/error envelope handling"
+    },
+    "receive: web/js/features/retext.js, web/js/features/reword.js, web/js/features/sqlite-state.js": {
+      "evidence": "Local IIFE response ingestion handlers for Re-text, Re-word, and SQLite state snapshots",
+      "reason": "Distinct payload contracts in independent feature modules"
+    },
+    "reevaluateRowPairingHighlight: web/js/app.js, web/js/pairing-highlight.js": {
+      "evidence": "app.js binds tokenMap/row helpers and delegates to pairing-highlight.js",
+      "reason": "Single canonical implementation in pairing-highlight.js; host adapter in app.js"
+    },
+    "refresh: web/js/features/retext.js, web/js/features/update.js": {
+      "evidence": "retext.js refreshes saved Re-text view; update.js runs query-only committed status refresh (checked by test_toolbar_update_ownership.py)",
+      "reason": "Distinct operation-scoped refresh transitions"
+    },
+    "rejected: web/js/features/export.js, web/js/features/retext.js, web/js/features/update.js": {
+      "evidence": "Local IIFE HTTP error predicates (Update checked by test_toolbar_update_ownership.py)",
+      "reason": "Distinct envelope rejection predicates per toolbar operation"
+    },
+    "removeClass: web/js/app.js, web/js/components/WorkspaceTabs.js": {
+      "evidence": "WorkspaceTabs.removeClass delegates fail-fast via requireCanonical('removeClass') to app.js canonical helper",
+      "reason": "Single canonical implementation in app.js with explicit fail-fast delegator in WorkspaceTabs IIFE"
+    },
+    "repeat: web/js/features/export.js, web/js/features/retext.js": {
+      "evidence": "Local IIFE duplicate-gesture handlers for Export vs Re-text FSMs",
+      "reason": "Distinct duplicate-click messaging and fence contracts per operation"
+    },
+    "sanitizeSpokenText: web/js/app.js, web/js/components/LemmaTable.js": {
+      "evidence": "LemmaTable delegates to window.sanitizeSpokenText when app.js is loaded, keeping standalone fallback for isolated LemmaTable tests",
+      "reason": "Supports both live Desk delegation and standalone LemmaTable unit/DOM tests"
+    },
+    "send: web/js/features/export.js, web/js/features/retext.js, web/js/features/sqlite-state.js": {
+      "evidence": "Local IIFE transport invocation wrappers for Export, Re-text, and legacy import dialog",
+      "reason": "Separate closure-scoped request dispatchers in independent modules"
+    },
+    "sendPreference: web/js/app.js, web/js/features/sqlite-state.js": {
+      "evidence": "app.js guards server availability and calls stateClient.sendPreference in sqlite-state.js",
+      "reason": "Host command wrapper delegating to sqlite-state.js transport method"
+    },
+    "settle: web/js/features/preferences.js, web/js/features/reword.js": {
+      "evidence": "preferences.js settles preference write queue; reword.js settles pending Re-word batch",
+      "reason": "Distinct domain settlement lifecycles in independent feature modules"
+    },
+    "start: web/js/features/sqlite-state.js, web/js/services/sse.js": {
+      "evidence": "sqlite-state.js starts workspace view restoration; sse.js starts EventSource/fetch stream pump",
+      "reason": "Unrelated lifecycle start methods in state-client vs SSE transport"
+    },
+    "stripSkeletonPlaceholderNode: web/js/app.js, web/js/translation-validation.js": {
+      "evidence": "app.js delegates directly to requireSkeletonLifecycle().stripSkeletonPlaceholderNode()",
+      "reason": "Single canonical implementation in translation-validation.js; thin bridge in app.js"
+    },
+    "submit: web/js/features/export.js, web/js/features/preferences.js, web/js/features/retext.js, web/js/features/reword.js, web/js/features/update.js": {
+      "evidence": "Standard command submission entrypoint per feature FSM (Update checked by test_toolbar_update_ownership.py)",
+      "reason": "Uniform public command method name across independent operation FSMs"
+    },
+    "subscribe: web/js/services/sse.js, web/js/state/store.js": {
+      "evidence": "sse.js subscribes to stream channel; store.js subscribes to reactive state store",
+      "reason": "Standard observer verb in separate transport and store modules"
+    },
+    "title: web/js/features/action-feedback.js, web/js/features/reword.js": {
+      "evidence": "action-feedback.js formats banner aria title; reword.js formats Re-word status heading",
+      "reason": "Distinct local label helpers in independent modules"
+    },
+    "transition: web/js/features/export.js, web/js/features/retext.js, web/js/features/reword.js, web/js/features/update.js": {
+      "evidence": "Local IIFE FSM transition validators (Update checked by test_toolbar_update_ownership.py)",
+      "reason": "Each operation enforces its own distinct transition table"
+    },
+    "unwrap: web/js/features/export.js, web/js/features/retext.js": {
+      "evidence": "Local IIFE response-envelope unwrappers for Export vs Re-text payloads",
+      "reason": "Self-contained envelope parsers for zero-dependency feature tests"
+    },
+    "wrongOrigin: web/js/features/retext.js, web/js/features/update.js": {
+      "evidence": "Local IIFE origin mismatch predicates (Update checked by test_toolbar_update_ownership.py)",
+      "reason": "Distinct origin fields checked per operation (retext_request_id vs session_zid)"
+    }
+  },
+  "dead_window": {
+    "window.__mvpInitialized (web/js/app.js)": {
+      "evidence": "Called/inspected by frozen tests/test_hover_highlight_mvp.py",
+      "reason": "Preserved runtime initialization sentinel for frozen reference contract coverage"
+    },
+    "window._kwAdvanceActiveElapsedMs (web/js/services/sse.js)": {
+      "evidence": "Called by canonical tests/e2e/test_e2e_02_progressive_sse_and_watchdog.py and tests/unit/test_tokenizer_and_parity.py",
+      "reason": "Deterministic clock-advance hook avoiding real sleeps in watchdog E2E tests"
+    },
+    "window._kwWatchdog (web/js/services/sse.js)": {
+      "evidence": "Inspected by canonical tests/e2e/test_e2e_02_progressive_sse_and_watchdog.py",
+      "reason": "Observable watchdog FSM state handle for canonical and legacy tests"
+    },
+    "window._kwWatchdogMaxBudgetMs (web/js/services/sse.js)": {
+      "evidence": "Inspected by frozen tests/test_phase2_frontend_hygiene_watchdog_ux.py and tests/test_ui_interactions.py",
+      "reason": "Watchdog budget introspection constant preserved for frozen reference coverage"
+    },
+    "window.abortSaveSnapshot (web/js/app.js)": {
+      "evidence": "Native AHK host bridge invoked by kardenwort-window.ahk and tests/test_intent_contract_integrity.py",
+      "reason": "Required cross-process WebView2 host API for native AHK save rollback"
+    },
+    "window.acknowledgeSaveSnapshot (web/js/app.js)": {
+      "evidence": "Native AHK host bridge invoked by kardenwort-window.ahk and tests/test_release_save_convergence.py",
+      "reason": "Required cross-process WebView2 host API for native AHK save commit acknowledgement"
+    },
+    "window.audioPlayback (web/js/app.js)": {
+      "evidence": "Inspected by frozen tests/test_audio_browser.py and tests/test_table_rmb_audio.py",
+      "reason": "Browser audio playback controller handle preserved for reference coverage"
+    },
+    "window.captureSaveSnapshot (web/js/app.js)": {
+      "evidence": "Native AHK host bridge invoked by kardenwort-window.ahk and tests/test_release_save_convergence.py",
+      "reason": "Required cross-process WebView2 host API for native AHK save capture"
+    },
+    "window.clearAllSelectionsAndNotify (web/js/app.js)": {
+      "evidence": "Native AHK host bridge invoked by kardenwort-window.ahk and tests/test_ui_interactions.py",
+      "reason": "Required native AHK shortcut entrypoint to clear selections and notify host"
+    },
+    "window.copySelection (web/js/app.js)": {
+      "evidence": "Native AHK host bridge invoked by kardenwort-window.ahk",
+      "reason": "Required native AHK WebView2 clipboard copy entrypoint"
+    },
+    "window.editFocusedCell (web/js/app.js)": {
+      "evidence": "Native AHK host bridge invoked by kardenwort-window.ahk",
+      "reason": "Required native AHK keyboard shortcut entrypoint for inline cell editing"
+    },
+    "window.getFocusedRowId (web/js/app.js)": {
+      "evidence": "Called by frozen tests/test_restore_delete_undo_selection.py and tests/test_selected_rows_filter.py",
+      "reason": "Row focus introspection helper preserved for frozen reference coverage"
+    },
+    "window.getSelectedRows (web/js/app.js)": {
+      "evidence": "Native AHK host bridge invoked by kardenwort-window.ahk (4 call sites) and tests/test_ui_interactions.py",
+      "reason": "Required native AHK host API to read selected vocabulary rows"
+    },
+    "window.kwExportSelected (web/js/app.js)": {
+      "evidence": "Called by frozen tests/test_export_operation_outcomes.py and tests/test_toolbar_boundary_acceptance.py",
+      "reason": "Export command entrypoint preserved for frozen reference coverage"
+    },
+    "window.onSelectedClick (web/js/app.js)": {
+      "evidence": "Called by frozen tests/test_workspace_first_display.py",
+      "reason": "Filter-selected toggle entrypoint preserved for frozen reference coverage"
+    },
+    "window.refreshUpdateView (web/js/app.js)": {
+      "evidence": "Called by frozen tests/test_status_work_evidence_compatibility.py",
+      "reason": "Independent read-only Update view refresh entrypoint preserved for reference coverage"
+    },
+    "window.reserveTextRegions (web/js/app.js)": {
+      "evidence": "Called by frozen tests/test_intent_contract_integrity.py and tests/test_release_audit_boundaries.py",
+      "reason": "Layout reservation hook preserved for frozen reference coverage"
+    },
+    "window.selectAllInActiveEdit (web/js/app.js)": {
+      "evidence": "Native AHK host bridge invoked by kardenwort-window.ahk",
+      "reason": "Required native AHK Ctrl+A inline-editor selection bridge"
+    },
+    "window.startPolling (web/js/services/sse.js)": {
+      "evidence": "Native AHK host bridge invoked by kardenwort-window.ahk and canonical tests/e2e/test_e2e_02_progressive_sse_and_watchdog.py",
+      "reason": "Required native AHK and E2E polling fallback entrypoint"
+    },
+    "window.startSelectionBridge (web/js/app.js)": {
+      "evidence": "Native AHK host bridge invoked by kardenwort-window.ahk and tests/test_stream_gap_recovery.py",
+      "reason": "Required native AHK multi-window selection bridge initializer"
+    }
+  },
+  "console_debug": {
+    "web/js/app.js::settleTerminalCellSkeleton::[AHK] Host finished notification unavailable:": {
+      "evidence": "Terminal settlement already completes DOM skeleton removal before optional native AHK 'finished' ping",
+      "reason": "Native AHK bridge may be absent in browser mode or closing during terminal notification"
+    },
+    "web/js/app.js::isLangModalOpen::[Selection] Browser selection clear skipped:": {
+      "evidence": "Best-effort window.getSelection().removeAllRanges() during Escape/clear-selection UX",
+      "reason": "Detached or restricted WebView selection ranges can throw without affecting row selection state"
+    },
+    "web/js/app.js::notifyAHKSelection::[AHK] Host selection notification failed:": {
+      "evidence": "Desk DOM selection and HTTP persistence remain authoritative; AHK host mirror is optional",
+      "reason": "Native AHK host bridge may be absent or disconnected during window teardown"
+    },
+    "web/js/app.js::makeEditable::[Edit] Input text selection skipped:": {
+      "evidence": "Inline editor input is already mounted and focused; auto-selecting text is convenience only",
+      "reason": "Legacy WebView2/IE engines can throw on input.select() for transitioning inputs"
+    },
+    "web/js/app.js::clearDirty::[AHK] Host clearDirty notification failed:": {
+      "evidence": "Desk toolbar state updates immediately on the next line; AHK dirty-flag mirror is optional",
+      "reason": "Native AHK host bridge may be absent or closing when clearing dirty flag"
+    },
+    "web/js/app.js::copySelection::[Clipboard] execCommand copy unavailable:": {
+      "evidence": "Legacy fallback invoked by AHK copySelection command",
+      "reason": "Browser clipboard permission policies can reject legacy document.execCommand('copy')"
+    },
+    "web/js/app.js::getSessionZid::[URL] Query parameter probe unavailable:": {
+      "evidence": "Followed immediately by explicit DOM/bootstrap SESSION_ZID resolution chain",
+      "reason": "Legacy WebView environments without URLSearchParams fall through to explicit DOM metadata"
+    },
+    "web/js/app.js::resumeMountedStream::[SSE] Mounted recovery stopped:": {
+      "evidence": "reconcileStreamMembership intentionally rejects when superseded by newer save or navigation",
+      "reason": "Expected cancellation of stale membership recovery; active saves own persistence"
+    },
+    "web/js/app.js::performSilentAutoSaveOnClose::[AutoSave] Keepalive save request rejected on close:": {
+      "evidence": "Best-effort pagehide/visibilitychange flush; explicit Save button owns durable error reporting",
+      "reason": "Browser unload routinely aborts keepalive fetch promises during tab shutdown"
+    },
+    "web/js/app.js::performSilentAutoSaveOnClose::[AutoSave] sendBeacon fallback unavailable on close:": {
+      "evidence": "Secondary pagehide fallback when keepalive fetch synchronously throws",
+      "reason": "sendBeacon can be blocked or unavailable during page teardown"
+    },
+    "web/js/services/sse.js::disposeAttempt::[SSE] Reader cancel error ignored during dispose:": {
+      "evidence": "Lifecycle teardown in disposeAttempt() after reader reference is cleared",
+      "reason": "Cancelling an already-closed ReadableStream reader can throw during disconnect cleanup"
+    },
+    "web/js/services/sse.js::disposeAttempt::[SSE] AbortController abort error ignored during dispose:": {
+      "evidence": "Lifecycle teardown in disposeAttempt() after controller reference is cleared",
+      "reason": "Aborting an already-settled AbortController can throw in embedded engines during cleanup"
+    },
+    "web/js/services/sse.js::start::[SSE] Stale response reader cancel ignored:": {
+      "evidence": "Followed immediately by disposeAttempt(myAttempt) on superseded connection attempt",
+      "reason": "Cancelling a stale stream reader during supersession is best-effort cleanup"
+    },
+    "web/js/services/sse.js::classifyStreamEvent::[SSE] Non-JSON event forwarded directly to active handler:": {
+      "evidence": "Returns explicit {parseError: true, kind: 'session', ...} marker to caller instead of swallowing",
+      "reason": "Non-JSON frame is explicitly tagged and forwarded rather than dropped"
+    },
+    "web/js/services/sse.js::postToBus::[SSE] BroadcastChannel postMessage skipped:": {
+      "evidence": "Cross-tab BroadcastChannel fan-out is optional; each tab maintains its own authoritative SSE fallback",
+      "reason": "BroadcastChannel throws InvalidStateError if closed concurrently during tab teardown"
+    },
+    "web/js/services/sse.js::closeBus::[SSE] BroadcastChannel close skipped:": {
+      "evidence": "Lifecycle cleanup in closeBus() after detaching onmessage handler",
+      "reason": "Closing an already-closed BroadcastChannel is benign teardown cleanup"
+    },
+    "web/js/services/sse.js::becomeFollower::[SSE] Standby AbortController abort skipped:": {
+      "evidence": "Lifecycle cleanup in becomeFollower() before clearing standbyAbort and closing transport",
+      "reason": "Aborting a standby controller during leader/follower handoff is cleanup only"
+    },
+    "web/js/services/sse.js::notifyConnectionReady::[SSE] Membership recovery stopped:": {
+      "evidence": "Async membership reconciliation intentionally rejects when superseded by newer connection/save",
+      "reason": "Expected supersession cancellation; active connection/save owns state"
+    },
+    "web/js/services/sse.js::probePostTimeoutStatus::[Watchdog] Post-timeout status probe skipped:": {
+      "evidence": "Watchdog already reached terminal timeout state with visible UI retry banner before opportunistic probe",
+      "reason": "Post-timeout background check is strictly opportunistic; visible timeout feedback stays retained"
+    }
+  }
+}

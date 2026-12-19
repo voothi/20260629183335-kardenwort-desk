@@ -21,34 +21,25 @@
 
         var selectedRowIdsMap = {};
 
+        function requireCanonical(name) {
+            var w = (window);
+            if (typeof w[name] !== 'function') {
+                throw new Error('Required canonical ' + name + ' helper is unavailable');
+            }
+            return w[name];
+        }
+
         /**
          * @param {string|null|undefined} str
          * @returns {string}
          */
         function escapeHtml(str) {
-            var w = (window);
-            if (typeof w.escapeHtml === 'function') {
-                return w.escapeHtml(str);
-            }
-            throw new Error('Required canonical escapeHtml helper is unavailable');
+            return requireCanonical('escapeHtml')(str);
         }
 
         /** @param {unknown} value @returns {boolean} */
         function isStoredTranslationFailure(value) {
-            var w = (window);
-            if (typeof w.isStoredTranslationFailure === 'function') {
-                return w.isStoredTranslationFailure(value);
-            }
-            throw new Error('Required canonical isStoredTranslationFailure helper is unavailable');
-        }
-
-        /** @param {unknown} value @returns {boolean} */
-        function isUnfinishedTranslationValue(value) {
-            var w = (window);
-            if (typeof w.isUnfinishedTranslationValue === 'function') {
-                return w.isUnfinishedTranslationValue(value);
-            }
-            throw new Error('Required canonical isUnfinishedTranslationValue helper is unavailable');
+            return requireCanonical('isStoredTranslationFailure')(value);
         }
 
         /**
@@ -57,9 +48,7 @@
          * @param {EventListenerOrEventListenerObject|Function} fn
          */
         function addEvent(el, type, fn) {
-            var w = (window);
-            if (typeof w.addEvent !== 'function') throw new Error('Required canonical addEvent helper is unavailable');
-            return w.addEvent(el, type, fn);
+            return requireCanonical('addEvent')(el, type, fn);
         }
 
         /**
@@ -67,9 +56,7 @@
          * @param {string} cls
          */
         function addClass(el, cls) {
-            var w = (window);
-            if (typeof w.addClass !== 'function') throw new Error('Required canonical addClass helper is unavailable');
-            return w.addClass(el, cls);
+            return requireCanonical('addClass')(el, cls);
         }
 
         /**
@@ -77,9 +64,7 @@
          * @param {string} cls
          */
         function removeClass(el, cls) {
-            var w = (window);
-            if (typeof w.removeClass !== 'function') throw new Error('Required canonical removeClass helper is unavailable');
-            return w.removeClass(el, cls);
+            return requireCanonical('removeClass')(el, cls);
         }
 
         /**
@@ -159,98 +144,8 @@
             return w.formatProviderSkeletonLabel(provider);
         }
 
-        /**
-         * @param {string} prov
-         * @returns {string}
-         */
-        function formatProvenanceTooltip(prov) {
-            var w = (window);
-            if (typeof w.formatProvenanceTooltip !== 'function') throw new Error('Required canonical formatProvenanceTooltip helper is unavailable');
-            return w.formatProvenanceTooltip(prov);
-        }
-
-        /**
-         * @param {string} translation
-         * @param {string} provenance
-         * @returns {string}
-         */
-        function formatTranslationCellTooltip(translation, provenance) {
-            var w = (window);
-            if (typeof w.formatTranslationCellTooltip !== 'function') throw new Error('Required canonical formatTranslationCellTooltip helper is unavailable');
-            return w.formatTranslationCellTooltip(translation, provenance);
-        }
-
-        /**
-         * @param {string} sentenceText
-         * @param {string} inflectedVal
-         * @param {any} tokenOrder
-         * @param {string} lemma
-         * @returns {string}
-         */
-        function formatInflectedTooltip(sentenceText, inflectedVal, tokenOrder, lemma) {
-            var w = (window);
-            if (typeof w.formatInflectedTooltip !== 'function') throw new Error('Required canonical formatInflectedTooltip helper is unavailable');
-            return w.formatInflectedTooltip(sentenceText, inflectedVal, tokenOrder, lemma);
-        }
-
-        /**
-         * @param {string} lemma
-         * @param {string} gender
-         * @param {string} activeLang
-         * @param {string} pos
-         * @returns {string}
-         */
-        function formatLemmaTooltip(lemma, gender, activeLang, pos) {
-            var w = (window);
-            if (typeof w.formatLemmaTooltip !== 'function') throw new Error('Required canonical formatLemmaTooltip helper is unavailable');
-            return w.formatLemmaTooltip(lemma, gender, activeLang, pos);
-        }
-
-        /**
-         * @param {string} pos
-         * @returns {string}
-         */
-        function formatPosTooltip(pos) {
-            var w = (window);
-            if (typeof w.formatPosTooltip !== 'function') throw new Error('Required canonical formatPosTooltip helper is unavailable');
-            return w.formatPosTooltip(pos);
-        }
-
-        /**
-         * @param {string} gender
-         * @param {string} lemma
-         * @param {string} prov
-         * @returns {string}
-         */
-        function formatGenderTooltip(gender, lemma, prov) {
-            var w = (window);
-            if (typeof w.formatGenderTooltip !== 'function') throw new Error('Required canonical formatGenderTooltip helper is unavailable');
-            return w.formatGenderTooltip(gender, lemma, prov);
-        }
-
-        /**
-         * @param {string|undefined} gender
-         * @returns {string}
-         */
-        function formatGenderBadge(gender) {
-            var w = (window);
-            if (typeof w.formatGenderBadge !== 'function') throw new Error('Required canonical formatGenderBadge helper is unavailable');
-            return w.formatGenderBadge(gender);
-        }
-
-        function updateEmptySelectionState() {
-            var w = (window);
-            if (typeof w.updateEmptySelectionState === 'function') {
-                w.updateEmptySelectionState();
-            }
-        }
-
         function requireCanonicalSyncSelections() {
-            var w = (window);
-            if (typeof w.syncSelectionsToCardsAndState !== 'function') {
-                throw new Error('Required canonical syncSelectionsToCardsAndState helper is unavailable');
-            }
-            return w.syncSelectionsToCardsAndState();
+            return requireCanonical('syncSelectionsToCardsAndState')();
         }
 
         /**
@@ -804,7 +699,7 @@
                 var val = readAppRowFieldValue(appRows, subId, parentLem, spec) ||
                     readOccurrenceBaselineFieldValue(wordObj, subId, aidx, occKeys, spec, fallbackCards);
                 if (!val) continue;
-                if (spec.skipUnfinished && (isUnfinishedTranslationValue(val) || val === '-' || val === '--')) continue;
+                if (spec.skipUnfinished && (requireCanonical('isUnfinishedTranslationValue')(val) || val === '-' || val === '--')) continue;
                 if (vals.indexOf(val) === -1) vals.push(val);
             }
             return vals.length > 0 ? vals.join(spec.sep) : null;
@@ -1029,18 +924,18 @@
                     var posDisplay = escapeHtml(wordObj.pos || '');
 
                     var transClean = isSkel ? '' : String(wordObj.translation || '').trim();
-                    var transTooltip = (!isSkel && transClean) ? formatTranslationCellTooltip(transClean, effectiveProv) : '';
+                    var transTooltip = (!isSkel && transClean) ? requireCanonical('formatTranslationCellTooltip')(transClean, effectiveProv) : '';
                     var provData = effectiveProv ? (' data-provenance="' + escapeHtml(effectiveProv) + '"') : '';
                     var provTitle = transTooltip ? (' title="' + escapeHtml(transTooltip) + '"') : '';
                     var provAttr = provData + provTitle;
                     var allIdsAttr = (wordObj.all_row_ids && wordObj.all_row_ids.length > 0) ? (' data-all-row-ids="' + escapeHtml(wordObj.all_row_ids.join(',')) + '"') : '';
                     var cardSentenceText = (wordObj.sentence_text || (w.AppState ? w.AppState.sourceText : '') || '');
-                    var infTooltip = wordObj.inflected_tooltip || (appRow && appRow.inflected_tooltip) || formatInflectedTooltip(cardSentenceText, wordObj.inflected || '', wordObj.token_order || rIdStr, wordObj.lemma || '');
-                    var lemTooltip = formatLemmaTooltip(wordObj.lemma || '', wordObj.gender || '', activeLang, wordObj.pos || '');
+                    var infTooltip = wordObj.inflected_tooltip || (appRow && appRow.inflected_tooltip) || requireCanonical('formatInflectedTooltip')(cardSentenceText, wordObj.inflected || '', wordObj.token_order || rIdStr, wordObj.lemma || '');
+                    var lemTooltip = requireCanonical('formatLemmaTooltip')(wordObj.lemma || '', wordObj.gender || '', activeLang, wordObj.pos || '');
                     var ipaTooltip = (!isIpaSkel && wordObj.ipa) ? wordObj.ipa : '';
                     var morphTooltip = (!isMorphSkel && wordObj.morphology) ? wordObj.morphology : '';
-                    var posTooltip = formatPosTooltip(wordObj.pos || '');
-                    var genTooltip = formatGenderTooltip(wordObj.gender || '', wordObj.lemma || '', effectiveProv || wordObj.provenance || '');
+                    var posTooltip = requireCanonical('formatPosTooltip')(wordObj.pos || '');
+                    var genTooltip = requireCanonical('formatGenderTooltip')(wordObj.gender || '', wordObj.lemma || '', effectiveProv || wordObj.provenance || '');
 
                     var infTitleAttr = infTooltip ? (' title="' + escapeHtml(infTooltip) + '"') : '';
                     var lemTitleAttr = lemTooltip ? (' title="' + escapeHtml(lemTooltip) + '"') : '';
@@ -1063,7 +958,7 @@
                         '<td class="col-ipa" data-col="WordSourceIPA" data-testid="kw-cell-ipa"' + ipaTitleAttr + '><div class="scrollable-cell">' + ipaDisplay + '</div></td>' +
                         '<td class="col-morphology" data-col="WordSourceMorphologyAI" data-testid="kw-cell-morphology"' + morphTitleAttr + '><div class="scrollable-cell">' + morphDisplay + '</div></td>' +
                         '<td class="col-pos" data-col="WordSourcePOS" data-testid="kw-cell-pos"' + posTitleAttr + '><div class="scrollable-cell">' + posDisplay + '</div></td>' +
-                        '<td class="col-gender" data-col="WordSourceGender" data-testid="kw-cell-gender"' + genTitleAttr + '><div class="scrollable-cell">' + formatGenderBadge(wordObj.gender) + '</div></td>' +
+                        '<td class="col-gender" data-col="WordSourceGender" data-testid="kw-cell-gender"' + genTitleAttr + '><div class="scrollable-cell">' + requireCanonical('formatGenderBadge')(wordObj.gender) + '</div></td>' +
                         (wordObj.dynamic_tds || '') +
                         '</tr>'
                     );
@@ -1104,15 +999,15 @@
                 w.rebindTableRows(selectedIds);
             }
             if (typeof w.projectPendingEdits === 'function') w.projectPendingEdits();
-            if (typeof updateEmptySelectionState === 'function') {
-                updateEmptySelectionState();
+            if (typeof w.updateEmptySelectionState === 'function') {
+                w.updateEmptySelectionState();
             }
         }
 
         function buildProvenanceAttrs(prov) {
             if (!prov) return '';
             var attrs = ' data-provenance="' + escapeHtml(prov) + '"';
-            var tip = formatProvenanceTooltip(prov);
+            var tip = requireCanonical('formatProvenanceTooltip')(prov);
             if (tip) attrs += ' title="' + escapeHtml(tip) + '"';
             return attrs;
         }
@@ -1377,8 +1272,8 @@
                 if (lt) addClass(lt, 'kw-filter-selected-only');
                 var fb = document.getElementById('kw-btn-filter-selected');
                 if (fb) addClass(fb, 'btn-filter-active');
-                if (typeof updateEmptySelectionState === 'function') {
-                    updateEmptySelectionState();
+                if (typeof w.updateEmptySelectionState === 'function') {
+                    w.updateEmptySelectionState();
                 }
             } else {
                 var lt = document.getElementById('lemma-table');

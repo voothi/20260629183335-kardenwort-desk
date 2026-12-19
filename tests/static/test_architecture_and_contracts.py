@@ -2808,3 +2808,49 @@ def test_monolith_asts_are_parsed_at_most_once_per_session(ast_cache: AstParseCa
         because=f"kardenwort_desk.py parses={desk_parses}, kardenwort_controller.py parses={ctrl_parses}.",
         fix="Route all static AST checks through the session-scoped ast_cache fixture in tests/static/conftest.py.",
     )
+
+
+def _is_broad_exception_handler(handler: ast.ExceptHandler) -> bool:
+    if handler.type is None:
+        return True
+    if isinstance(handler.type, ast.Name) and handler.type.id in ("Exception", "BaseException"):
+        return True
+    if isinstance(handler.type, ast.Tuple):
+        return any(
+            isinstance(elt, ast.Name) and elt.id in ("Exception", "BaseException")
+            for elt in handler.type.elts
+        )
+    return False
+
+
+def _is_silent_handler_body(body: Sequence[ast.stmt]) -> bool:
+    if len(body) != 1:
+        return False
+    stmt = body[0]
+    if isinstance(stmt, (ast.Pass, ast.Continue)):
+        return True
+    return isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis
+
+
+def test_zero_broad_silent_python_exception_handlers(ast_cache: AstParseCache, repo_root: Path) -> None:
+    """Step 7.14 Task 5.4: Production Python modules, trace analysis, and gate scripts forbid broad silent handlers."""
+    targets = sorted(repo_root.glob("kardenwort_*.py")) + [
+        repo_root / "profiling" / "analyze_traces.py",
+        repo_root / "profiling" / "run_goldens.py",
+        repo_root / "scripts" / "benchmark_release_interactions.py",
+        repo_root / "scripts" / "run_quality_gate.py",
+    ]
+    violations: list[str] = []
+    for path in targets:
+        if not path.is_file():
+            continue
+        tree = ast_cache.parse(path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler) and _is_broad_exception_handler(node):
+                if _is_silent_handler_body(node.body):
+                    violations.append(f"{path.relative_to(repo_root).as_posix()}:{node.lineno}")
+    assert not violations, format_violation(
+        rule="Production Desk/controller/trace/gate Python files MUST NOT use broad silent exception handlers.",
+        because=f"Found broad silent except handler(s): {violations}.",
+        fix="Catch the narrow expected exception type(s) and emit observable logging or preserve the primary error.",
+    )

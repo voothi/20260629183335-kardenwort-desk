@@ -10,10 +10,13 @@ from contextlib import contextmanager
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import socket
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Iterator
@@ -1996,3 +1999,283 @@ def test_import_tsv_auth_bounded_content_only_no_path_probe_and_preference_captu
             assert pay_ok["data"]["source_language"] == "fr"
             created = db.get_session_bundle(ok_zid)
             assert created is not None and created["session"]["source_language"] == "fr"
+
+
+def _create_synthetic_protected_repo(base_dir: Path) -> Path:
+    fake_repo = base_dir / "synthetic-protected-repo"
+    (fake_repo / "data").mkdir(parents=True)
+    (fake_repo / "results").mkdir()
+    (fake_repo / "favorites").mkdir()
+    (fake_repo / "config.ini").write_text(
+        "[storage]\n"
+        "backend = sqlite\n"
+        "sqlite_db_path = data/synthetic_live.db\n"
+        "[project_structure]\n"
+        "generated_results_dir = ./results\n"
+        "[settings]\n"
+        "favorites_output_dir = ./favorites\n"
+        "anki_mapping_file = anki-mapping.ini\n"
+        "[server]\n"
+        "port = 54391\n"
+        "controller_port = 54391\n",
+        encoding="utf-8",
+    )
+    (fake_repo / "anki-mapping.ini").write_text("[fields]\nWordSource\n", encoding="utf-8")
+    (fake_repo / "debug.log").write_text("synthetic-baseline-log\n", encoding="utf-8")
+    conn = sqlite3.connect(str(fake_repo / "data" / "synthetic_live.db"))
+    conn.execute("CREATE TABLE sentinel (id INTEGER PRIMARY KEY);")
+    conn.commit()
+    conn.close()
+    return fake_repo
+
+
+def _run_child_python(code: str, *, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env.pop("SSLKEYLOGFILE", None)
+    env["PYTHONPATH"] = str(ROOT_DIR)
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=ROOT_DIR,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        env=env,
+    )
+
+
+def test_e7_standalone_runners_checked_firewall_lifetime_in_child_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Step 7.14 Task 5.1: Separate child processes prove swallowed blocks, concurrent probes, teardown & E7 fail."""
+    fake_repo = _create_synthetic_protected_repo(tmp_path)
+
+    # 1. Concurrent negative probe in Thread A MUST NOT hide unrelated violation in Thread B;
+    #    teardown violation + primary workload error MUST preserve BOTH errors.
+    child_concurrency = _run_child_python(
+        f"""
+from pathlib import Path
+import threading
+from tests.live_asset_firewall import (
+    FirewallViolationError,
+    checked_firewall_lifetime,
+    expect_firewall_violation,
+)
+
+fake_repo = Path({str(fake_repo)!r})
+probe_entered = threading.Event()
+worker_done = threading.Event()
+
+def probe_thread():
+    with expect_firewall_violation():
+        probe_entered.set()
+        worker_done.wait(timeout=5.0)
+        try:
+            open(fake_repo / "config.ini", "a", encoding="utf-8")
+        except PermissionError:
+            pass
+
+def worker_thread():
+    assert probe_entered.wait(timeout=5.0)
+    try:
+        open(fake_repo / "anki-mapping.ini", "a", encoding="utf-8")
+    except PermissionError:
+        pass
+    finally:
+        worker_done.set()
+
+try:
+    with checked_firewall_lifetime(fake_repo):
+        t1 = threading.Thread(target=probe_thread)
+        t2 = threading.Thread(target=worker_thread)
+        t1.start(); t2.start()
+        t1.join(timeout=5.0); t2.join(timeout=5.0)
+    raise SystemExit("EXPECTED_CONCURRENT_VIOLATION")
+except FirewallViolationError as err:
+    assert any("anki-mapping.ini" in v for v in err.violations), err.violations
+    assert not any("config.ini" in v for v in err.violations), err.violations
+
+def bad_teardown():
+    try:
+        open(fake_repo / "debug.log", "a", encoding="utf-8")
+    except PermissionError:
+        pass
+
+try:
+    with checked_firewall_lifetime(fake_repo, on_teardown=bad_teardown):
+        raise ValueError("primary workload boom")
+    raise SystemExit("EXPECTED_JOINT_VIOLATION")
+except FirewallViolationError as err:
+    assert isinstance(err.workload_error, ValueError)
+    assert "primary workload boom" in str(err)
+    assert any("debug.log" in v for v in err.violations), err.violations
+print("CHILD_CONCURRENCY_AND_JOINT_OK")
+"""
+    )
+    assert child_concurrency.returncode == 0, child_concurrency.stdout + "\n" + child_concurrency.stderr
+    assert "CHILD_CONCURRENCY_AND_JOINT_OK" in child_concurrency.stdout
+
+    # 2. Swallowed block in profiling/run_goldens._run_isolated_goldens fails before [PASS] & retains explicit dir.
+    golden_out = tmp_path / "golden-swallow-out"
+    child_golden = _run_child_python(
+        f"""
+from pathlib import Path
+import socket
+import sqlite3
+import kardenwort_desk as desk
+from profiling import run_goldens
+
+fake_repo = Path({str(fake_repo)!r})
+out_dir = Path({str(golden_out)!r})
+runs = run_goldens._discover_golden_runs(Path("tests/fixtures"), ["20260807190100"], [], 1)
+assert len(runs) == 1
+
+def swallow_breaches(_iso_root, _entries):
+    try:
+        sqlite3.connect(str(fake_repo / "data" / "synthetic_live.db"))
+    except PermissionError:
+        pass
+    try:
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", 54391))
+        finally:
+            s.close()
+    except PermissionError:
+        pass
+
+rc = run_goldens._run_isolated_goldens(
+    run_goldens.REPO_ROOT,
+    runs,
+    desk,
+    isolated_dir=str(out_dir),
+    dry_run=True,
+    protected_root=fake_repo,
+    require_all_fixtures=False,
+    workload_hook=swallow_breaches,
+)
+raise SystemExit(rc)
+"""
+    )
+    assert child_golden.returncode == 1, child_golden.stdout + "\n" + child_golden.stderr
+    assert "[FAIL]" in child_golden.stdout
+    assert "[PASS]" not in child_golden.stdout
+    golden_summary = json.loads((golden_out / "isolated_golden_summary.json").read_text(encoding="utf-8"))
+    assert golden_summary["status"] == "fail"
+    assert len(golden_summary["firewall_violations"]) >= 2
+    assert any("synthetic_live.db" in v for v in golden_summary["firewall_violations"])
+    assert any("54391" in v for v in golden_summary["firewall_violations"])
+
+    # 3. Swallowed block in scripts/benchmark_release_interactions.run_benchmark fails before [PASS] & logs isolated.
+    bench_out = tmp_path / "bench-swallow-out"
+    child_bench = _run_child_python(
+        f"""
+from pathlib import Path
+import os
+from scripts import benchmark_release_interactions as bench
+
+fake_repo = Path({str(fake_repo)!r})
+out_dir = Path({str(bench_out)!r})
+args = bench.build_arg_parser().parse_args([
+    "--sizes", "100",
+    "--samples", "1",
+    "--output", str(out_dir),
+    "--repo-root", str(fake_repo),
+])
+
+def swallow_config_write(_tmp_root, _result):
+    assert "SSLKEYLOGFILE" not in os.environ
+    assert os.environ.get("CHROME_LOG_FILE", "").endswith("chromium-debug.log")
+    try:
+        open(fake_repo / "config.ini", "a", encoding="utf-8")
+    except PermissionError:
+        pass
+
+rc = bench.run_benchmark(args, repo_root=fake_repo, workload_hook=swallow_config_write)
+raise SystemExit(rc)
+""",
+        extra_env={"SSLKEYLOGFILE": str(tmp_path / "should-not-be-inherited.keylog")},
+    )
+    assert child_bench.returncode == 1, child_bench.stdout + "\n" + child_bench.stderr
+    assert "[FAIL]" in child_bench.stdout
+    assert "[PASS]" not in child_bench.stdout
+    bench_payload = json.loads((bench_out / "measurements.json").read_text(encoding="utf-8"))
+    assert any("config.ini" in v for v in bench_payload["firewall_violations"])
+    assert (fake_repo / "debug.log").read_text(encoding="utf-8") == "synthetic-baseline-log\n"
+
+    # 4. Failure from either standalone runner propagates non-zero through run_quality_gate._run_e7.
+    from scripts import run_quality_gate as rqg
+
+    monkeypatch.setattr(
+        rqg,
+        "_run_subprocess",
+        lambda name, cmd, **kwargs: rqg.StepOutcome(
+            name=name,
+            ok=(name != "E7:goldens"),
+            elapsed=0.1,
+            summary="[FAIL] isolated goldens firewall violation(s)" if name == "E7:goldens" else "[PASS]",
+            details="[FAIL] Live-Asset Firewall recorded 1 violation(s)",
+        ),
+    )
+    assert rqg._run_e7(compact=True) == 1
+
+
+def test_quality_gate_subprocess_holdout_partial_skip_deselection_and_compact_failure(tmp_path: Path):
+    """Step 7.14 Task 5.5: Real subprocess negative controls for holdout skips, deselection, failures, and compact."""
+    holdout_dir = tmp_path / "synthetic-holdout"
+    holdout_dir.mkdir()
+    (holdout_dir / "test_synthetic_holdout.py").write_text(
+        "import pytest\n"
+        "def test_ok():\n"
+        "    assert True\n"
+        "def test_skipped():\n"
+        "    pytest.skip('forced skip')\n",
+        encoding="utf-8",
+    )
+    # 1. Partial skip in real holdout subprocess fails by default and passes as non-certifying only with --allow-skip.
+    proc_fail = _run_child_python(
+        "from scripts import run_quality_gate as rqg\n"
+        "raise SystemExit(rqg.main(['--tier', 'holdout', '--compact']))\n",
+        extra_env={"KARDENWORT_HOLDOUT_ROOT": str(holdout_dir)},
+    )
+    assert proc_fail.returncode == 1, proc_fail.stdout + proc_fail.stderr
+    assert "[FAIL] holdout" in proc_fail.stdout and "skipped tests" in proc_fail.stdout
+
+    proc_opt = _run_child_python(
+        "from scripts import run_quality_gate as rqg\n"
+        "raise SystemExit(rqg.main(['--tier', 'holdout', '--compact', '--allow-skip']))\n",
+        extra_env={"KARDENWORT_HOLDOUT_ROOT": str(holdout_dir)},
+    )
+    assert proc_opt.returncode == 0, proc_opt.stdout + proc_opt.stderr
+    assert "[SKIP] holdout" in proc_opt.stdout and "non-certifying" in proc_opt.stdout
+
+    # 2. Failing holdout test MUST STILL FAIL even with --allow-skip, emitting compact failure line.
+    (holdout_dir / "test_synthetic_holdout.py").write_text(
+        "import pytest\n"
+        "def test_boom():\n"
+        "    assert 1 == 2, 'synthetic compact boom'\n"
+        "def test_skipped():\n"
+        "    pytest.skip('forced skip')\n",
+        encoding="utf-8",
+    )
+    proc_boom = _run_child_python(
+        "from scripts import run_quality_gate as rqg\n"
+        "raise SystemExit(rqg.main(['--tier', 'holdout', '--compact', '--allow-skip']))\n",
+        extra_env={"KARDENWORT_HOLDOUT_ROOT": str(holdout_dir)},
+    )
+    assert proc_boom.returncode == 1, proc_boom.stdout + proc_boom.stderr
+    assert "[FAIL] holdout" in proc_boom.stdout
+    assert "FAILED " in proc_boom.stdout
+
+    # 3. Empty holdout dir (0 tests executed) fails even with --allow-skip.
+    empty_holdout = tmp_path / "empty-holdout"
+    empty_holdout.mkdir()
+    proc_empty = _run_child_python(
+        "from scripts import run_quality_gate as rqg\n"
+        "raise SystemExit(rqg.main(['--tier', 'holdout', '--compact', '--allow-skip']))\n",
+        extra_env={"KARDENWORT_HOLDOUT_ROOT": str(empty_holdout)},
+    )
+    assert proc_empty.returncode == 1, proc_empty.stdout + proc_empty.stderr
+    assert "[FAIL] holdout" in proc_empty.stdout

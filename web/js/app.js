@@ -5994,8 +5994,8 @@
                 try {
                     window.ahkCall('play', audioPythonExe + "\\n" + audioAnkiTtsCli + "\\n" + lang + "\\n" + escapedText);
                 } catch(e) {
-                    // Non-fatal: AHK host audio bridge may be absent or disconnected.
-                    console.debug("[AHK] Host audio playback call failed:", e);
+                    // Observable warning when native AHK audio bridge throws during user playback.
+                    console.warn("[AHK] Host audio playback call failed:", e);
                 }
             } else {
                 clientAudio().play(clean, lang);

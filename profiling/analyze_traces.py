@@ -77,20 +77,28 @@ def get_commit_for_time(commits, timestamp):
 class TeeLogger:
     def __init__(self, filename, quiet=True):
         self.filename = filename
-        self.file = open(filename, 'w', encoding='utf-8')
+        self.file = None
         self.quiet = quiet
-        
+
+    def _ensure_open(self):
+        if self.file is None or getattr(self.file, "closed", True):
+            self.file = open(self.filename, 'w', encoding='utf-8')
+        return self.file
+
     def __call__(self, *args, **kwargs):
         if not self.quiet:
             print(*args, **kwargs)
-        print(*args, file=self.file, **kwargs)
-        self.file.flush()
+        handle = self._ensure_open()
+        print(*args, file=handle, **kwargs)
+        handle.flush()
         
     def __del__(self):
-        try:
-            self.file.close()
-        except:
-            pass
+        file_obj = getattr(self, "file", None)
+        if file_obj is not None and not getattr(file_obj, "closed", True):
+            try:
+                file_obj.close()
+            except (OSError, ValueError):
+                return
 
 out = TeeLogger(Path(__file__).parent / 'speed_analysis.md', quiet=True)
 
@@ -151,8 +159,8 @@ def analyze():
                                     min_diff = diff
                                     best_match = g_zid
                             matched_golden_session = best_match
-                        except Exception:
-                            pass
+                        except ValueError as ts_err:
+                            print(f"Warning: invalid golden trace timestamp ({trace_zid!r}): {ts_err}", file=sys.stderr)
                             
                         if not matched_golden_session:
                             continue
@@ -385,8 +393,8 @@ def delete_trace_by_zid(target_zid):
                         if zid_val == target_zid or zid_val.startswith(target_zid):
                             deleted_count += 1
                             continue
-                    except Exception:
-                        pass
+                    except (ValueError, TypeError, AttributeError) as parse_err:
+                        print(f"Warning: preserving non-JSON trace line: {parse_err}", file=sys.stderr)
                     f_out.write(line)
                     kept_count += 1
                     

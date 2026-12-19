@@ -88,10 +88,6 @@
         throw new Error('LemmaTable requires canonical ' + fnName + ' from web/js/translation-validation.js');
     }
 
-    function isStoredTranslationFailure(value) {
-        return requireTranslationValidator('isStoredTranslationFailure')(value);
-    }
-
     function isUnfinishedTranslation(cell, raw) {
         return requireTranslationValidator('isUnfinishedTranslationText')(cell, raw);
     }
@@ -227,7 +223,7 @@
         if (sentIdx >= 0 && row[sentIdx] !== undefined && String(row[sentIdx]).trim() !== '') {
             word.sentence_idx = Number(row[sentIdx]);
         }
-        if (isStoredTranslationFailure(word.translation)) word.translation = '';
+        if (requireTranslationValidator('isStoredTranslationFailure')(word.translation)) word.translation = '';
         return word;
     }
 

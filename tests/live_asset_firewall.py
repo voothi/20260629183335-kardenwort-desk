@@ -4,11 +4,12 @@ from __future__ import annotations
 import configparser
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 import sys
 import threading
-from typing import Any, Iterator, NoReturn, Optional
+from typing import Any, Callable, Iterator, Mapping, NoReturn, Optional
 import urllib.parse
 
 from kardenwort_isolation import derive_protected_ports
@@ -77,6 +78,8 @@ class LiveAssetPolicy:
     live_favorites_dir: str
     live_dir_prefixes: tuple[str, ...]
     protected_ports: frozenset[int]
+    live_mapping_path: str = ""
+    live_debug_log_path: str = ""
 
     @classmethod
     def from_repo(cls, repo_root: Path) -> "LiveAssetPolicy":
@@ -99,6 +102,11 @@ class LiveAssetPolicy:
             live_cfg.get("settings", "favorites_output_dir", fallback="./favorites"),
             "./favorites",
         )
+        mapping_path = _resolve_repo_path(
+            root,
+            live_cfg.get("settings", "anki_mapping_file", fallback="anki-mapping.ini"),
+            "anki-mapping.ini",
+        )
         secrets_path = resolve_secrets_path(live_cfg, base_dir=root)
         return cls(
             repo_root=_norm_path(root),
@@ -110,6 +118,8 @@ class LiveAssetPolicy:
             live_favorites_dir=_norm_path(favorites_dir),
             live_dir_prefixes=(_norm_dir_prefix(results_dir), _norm_dir_prefix(favorites_dir)),
             protected_ports=derive_protected_ports(live_cfg),
+            live_mapping_path=_norm_path(mapping_path),
+            live_debug_log_path=_norm_path(root / "debug.log"),
         )
 
 
@@ -120,18 +130,52 @@ class _FirewallState:
         self.policy: Optional[LiveAssetPolicy] = None
         self.hook_installed: bool = False
         self.ro_backup_depth: int = 0
-        self.expect_violation_depth: int = 0
         self.violations: list[str] = []
 
 
 _STATE = _FirewallState()
+_THREAD_LOCAL = threading.local()
+
+
+def _get_expect_violation_depth() -> int:
+    return int(getattr(_THREAD_LOCAL, "expect_violation_depth", 0))
+
+
+def _set_expect_violation_depth(value: int) -> None:
+    _THREAD_LOCAL.expect_violation_depth = max(0, int(value))
+
+
+class FirewallViolationError(RuntimeError):
+    """Raised when checked_firewall_lifetime observes unexpected recorded firewall violations."""
+
+    def __init__(
+        self,
+        violations: tuple[str, ...] | list[str],
+        *,
+        workload_error: Optional[BaseException] = None,
+        teardown_error: Optional[BaseException] = None,
+    ) -> None:
+        self.violations: tuple[str, ...] = tuple(violations)
+        self.workload_error = workload_error
+        self.teardown_error = teardown_error
+        lines = [f"Live-Asset Firewall recorded {len(self.violations)} violation(s):"]
+        for item in self.violations[:10]:
+            lines.append(f"  - {item}")
+        if len(self.violations) > 10:
+            lines.append(f"  - ... ({len(self.violations) - 10} more)")
+        if workload_error is not None:
+            lines.append(f"Coexisting workload error: {type(workload_error).__name__}: {workload_error}")
+        if teardown_error is not None:
+            lines.append(f"Coexisting teardown error: {type(teardown_error).__name__}: {teardown_error}")
+        super().__init__("\n".join(lines))
 
 
 def record_firewall_violation(message: str) -> None:
-    """Record a blocked firewall event out-of-band unless suppressed by expect_firewall_violation()."""
+    """Record a blocked firewall event out-of-band unless suppressed on the current thread."""
+    if _get_expect_violation_depth() > 0:
+        return
     with _STATE.lock:
-        if _STATE.expect_violation_depth <= 0:
-            _STATE.violations.append(message)
+        _STATE.violations.append(message)
 
 
 def consume_firewall_violations() -> list[str]:
@@ -170,6 +214,10 @@ def _check_mutation_target(raw_path: Any, policy: LiveAssetPolicy, event: str) -
         _raise_blocked(f"Live-Asset Firewall blocked {event} on live secrets store: {raw_path}")
     if norm == policy.live_config_path:
         _raise_blocked(f"Live-Asset Firewall blocked {event} on live config.ini: {raw_path}")
+    if policy.live_mapping_path and norm == policy.live_mapping_path:
+        _raise_blocked(f"Live-Asset Firewall blocked {event} on live anki-mapping.ini: {raw_path}")
+    if policy.live_debug_log_path and norm == policy.live_debug_log_path:
+        _raise_blocked(f"Live-Asset Firewall blocked {event} on live debug.log: {raw_path}")
     if norm in policy.live_db_paths:
         _raise_blocked(f"Live-Asset Firewall blocked {event} on live SQLite asset: {raw_path}")
     if _is_under_protected_dir(norm, policy.live_dir_prefixes):
@@ -296,7 +344,7 @@ def disable_live_asset_firewall() -> None:
     with _STATE.lock:
         _STATE.enabled = False
         _STATE.ro_backup_depth = 0
-        _STATE.expect_violation_depth = 0
+    _set_expect_violation_depth(0)
 
 
 def get_active_firewall_policy() -> Optional[LiveAssetPolicy]:
@@ -304,6 +352,178 @@ def get_active_firewall_policy() -> Optional[LiveAssetPolicy]:
     if not _STATE.enabled:
         return None
     return _STATE.policy
+
+
+@contextmanager
+def checked_firewall_lifetime(
+    repo_root: Path,
+    *,
+    policy: Optional[LiveAssetPolicy] = None,
+    on_teardown: Optional[Callable[[], None]] = None,
+) -> Iterator[LiveAssetPolicy]:
+    """Single-owner checked firewall lifetime: runs teardown under enforcement and checks violations before exit."""
+    with _STATE.lock:
+        prev_policy = _STATE.policy
+        prev_enabled = _STATE.enabled
+        prev_depth = _STATE.ro_backup_depth
+        _STATE.enabled = False
+    try:
+        active_policy = LiveAssetPolicy.from_repo(repo_root) if policy is None else policy
+    except Exception:
+        with _STATE.lock:
+            _STATE.policy = prev_policy
+            _STATE.enabled = prev_enabled
+            _STATE.ro_backup_depth = prev_depth
+        raise
+
+    with _STATE.lock:
+        _STATE.policy = active_policy
+        if not _STATE.hook_installed:
+            sys.addaudithook(_audit_hook)
+            _STATE.hook_installed = True
+        _STATE.ro_backup_depth = 0
+        _STATE.violations.clear()
+        _STATE.enabled = True
+
+    workload_error: Optional[BaseException] = None
+    teardown_error: Optional[BaseException] = None
+    violations: list[str] = []
+    try:
+        try:
+            yield active_policy
+        except BaseException as exc:
+            workload_error = exc
+        if on_teardown is not None:
+            try:
+                on_teardown()
+            except BaseException as exc:
+                teardown_error = exc
+        violations = consume_firewall_violations()
+    finally:
+        with _STATE.lock:
+            _STATE.policy = prev_policy
+            _STATE.enabled = prev_enabled
+            _STATE.ro_backup_depth = prev_depth
+
+    if violations:
+        cause = workload_error if workload_error is not None else teardown_error
+        raise FirewallViolationError(
+            violations,
+            workload_error=workload_error,
+            teardown_error=teardown_error,
+        ) from cause
+    if workload_error is not None and teardown_error is not None:
+        raise RuntimeError(
+            f"Workload failed ({type(workload_error).__name__}: {workload_error}) "
+            f"and teardown failed ({type(teardown_error).__name__}: {teardown_error})"
+        ) from workload_error
+    if workload_error is not None:
+        raise workload_error
+    if teardown_error is not None:
+        raise teardown_error
+
+
+def isolate_logging_env(
+    log_dir: Path,
+    base_env: Optional[Mapping[str, str]] = None,
+) -> tuple[dict[str, str], Path]:
+    """Build an isolated subprocess/browser env with SSLKEYLOGFILE cleared and Chrome logs redirected."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    chrome_log = (log_dir / "chromium-debug.log").resolve()
+    env = dict(os.environ if base_env is None else base_env)
+    env.pop("SSLKEYLOGFILE", None)
+    env["CHROME_LOG_FILE"] = str(chrome_log)
+    return env, chrome_log
+
+
+def _hash_non_secret_file(path: Path, asset_class: str) -> dict[str, Any]:
+    record: dict[str, Any] = {"class": asset_class, "path": str(path)}
+    try:
+        if not path.exists():
+            record["status"] = "missing"
+            return record
+        digest = hashlib.sha256()
+        total = 0
+        with path.open("rb") as handle:
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                total += len(chunk)
+        record.update(status="present", size=total, sha256=digest.hexdigest().upper())
+        return record
+    except OSError as exc:
+        record.update(status="unreadable", error=f"{type(exc).__name__}: {exc}")
+        return record
+
+
+def _snapshot_live_dir(path: Path, asset_class: str) -> dict[str, Any]:
+    record: dict[str, Any] = {"class": asset_class, "path": str(path)}
+    try:
+        if not path.exists():
+            record["status"] = "missing"
+            return record
+        entries = sorted(p.name for p in path.iterdir())
+        listing_digest = hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
+        record.update(status="present", count=len(entries), digest=listing_digest)
+        return record
+    except OSError as exc:
+        record.update(status="unreadable", error=f"{type(exc).__name__}: {exc}")
+        return record
+
+
+def snapshot_protected_assets(repo_root: Path) -> dict[str, dict[str, Any]]:
+    """Capture hashes/inventories of non-secret protected assets and SQLite sidecars without touching secrets."""
+    root = Path(repo_root).resolve()
+    cfg = load_live_config(root)
+    live_db = resolve_live_db_path(root, cfg)
+    mapping_path = _resolve_repo_path(
+        root,
+        cfg.get("settings", "anki_mapping_file", fallback="anki-mapping.ini"),
+        "anki-mapping.ini",
+    )
+    results_dir = _resolve_repo_path(
+        root,
+        cfg.get("project_structure", "generated_results_dir", fallback="./results"),
+        "./results",
+    )
+    favorites_dir = _resolve_repo_path(
+        root,
+        cfg.get("settings", "favorites_output_dir", fallback="./favorites"),
+        "./favorites",
+    )
+    return {
+        "config.ini": _hash_non_secret_file(root / "config.ini", "config"),
+        "anki-mapping.ini": _hash_non_secret_file(mapping_path, "mapping"),
+        "debug.log": _hash_non_secret_file(root / "debug.log", "log"),
+        "db_main": _hash_non_secret_file(live_db, "db_main"),
+        "db_wal": _hash_non_secret_file(Path(str(live_db) + "-wal"), "db_sidecar"),
+        "db_shm": _hash_non_secret_file(Path(str(live_db) + "-shm"), "db_sidecar"),
+        "results_dir": _snapshot_live_dir(results_dir, "live_dir"),
+        "favorites_dir": _snapshot_live_dir(favorites_dir, "live_dir"),
+    }
+
+
+def diff_protected_assets(
+    before: Mapping[str, Mapping[str, Any]],
+    after: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return structured deltas for any changed or unreadable protected asset or sidecar."""
+    deltas: list[dict[str, Any]] = []
+    for key in sorted(set(before) | set(after)):
+        b_val = dict(before.get(key, {}))
+        a_val = dict(after.get(key, {}))
+        if b_val.get("status") == "unreadable" or a_val.get("status") == "unreadable" or b_val != a_val:
+            deltas.append(
+                {
+                    "key": key,
+                    "class": a_val.get("class") or b_val.get("class") or "unknown",
+                    "before": b_val,
+                    "after": a_val,
+                }
+            )
+    return deltas
 
 
 @contextmanager
@@ -342,11 +562,10 @@ def allow_live_db_ro_backup() -> Iterator[None]:
 
 @contextmanager
 def expect_firewall_violation() -> Iterator[None]:
-    """Suppress out-of-band violation recording strictly inside intentional negative firewall probes."""
-    with _STATE.lock:
-        _STATE.expect_violation_depth += 1
+    """Suppress out-of-band violation recording strictly on the current thread during negative probes."""
+    depth = _get_expect_violation_depth()
+    _set_expect_violation_depth(depth + 1)
     try:
         yield
     finally:
-        with _STATE.lock:
-            _STATE.expect_violation_depth = max(0, _STATE.expect_violation_depth - 1)
+        _set_expect_violation_depth(depth)

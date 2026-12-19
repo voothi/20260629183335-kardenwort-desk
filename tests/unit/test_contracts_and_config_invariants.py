@@ -2404,3 +2404,358 @@ def test_tsv_contracts_pure_identity_logical_stream_and_companion_matching():
         tc.reconstruct_migration_source_text(
             [{"sentence_index": 1, "sentence_source": ""}], filename="a.tsv"
         )
+
+
+def test_e7_benchmark_and_golden_completeness_scale_cleanup_and_asset_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Step 7.14 Tasks 5.1-5.2: Reject missing/invalid metrics, bad scales, incomplete runs and failed cleanup."""
+    import math
+    import shutil
+    import sqlite3
+
+    from profiling import run_goldens
+    from scripts import benchmark_release_interactions as bench
+    from tests.live_asset_firewall import (
+        diff_protected_assets,
+        isolate_logging_env,
+        snapshot_protected_assets,
+    )
+
+    # 1. Non-positive, non-finite, or boolean budget scales fail explicitly.
+    valid_min = {
+        "browser": [
+            {
+                "rows": 100,
+                "mode": "lookup",
+                "python_render_ms": 10.0,
+                "page_initialize_ms": 100.0,
+                "operations": {op: {"p95_ms": 5.0} for op in bench.REQUIRED_BROWSER_OPERATIONS},
+            },
+            {
+                "rows": 100,
+                "mode": "container",
+                "python_render_ms": 12.0,
+                "page_initialize_ms": 110.0,
+                "operations": {op: {"p95_ms": 6.0} for op in bench.REQUIRED_BROWSER_OPERATIONS},
+            },
+        ],
+        "storage": [
+            {
+                "backend": "sqlite",
+                "rows": 100,
+                "cold": {"p95_ms": 20.0},
+                "warm": {"p95_ms": 5.0},
+                "two_clients": {"p95_ms": 10.0},
+                "eight_clients": {"p95_ms": 15.0},
+            },
+            {
+                "backend": "tsv",
+                "rows": 100,
+                "cold": {"p95_ms": 25.0},
+                "warm": {"p95_ms": 8.0},
+                "two_clients": {"p95_ms": 12.0},
+                "eight_clients": {"p95_ms": 18.0},
+            },
+        ],
+    }
+    assert bench.evaluate_latency_budgets(valid_min, require_complete=True, expected_sizes=[100]) == []
+    for bad_scale in (0.0, -1.5, math.nan, math.inf, -math.inf, True):
+        with pytest.raises(ValueError, match="budget_scale"):
+            bench.evaluate_latency_budgets(valid_min, budget_scale=bad_scale)
+
+    # 2. Missing cases, missing metrics, negative or non-finite durations never default to 0.0.
+    empty_violations = bench.evaluate_latency_budgets({"browser": [], "storage": []})
+    assert any("missing required browser" in v for v in empty_violations)
+    assert any("missing required storage" in v for v in empty_violations)
+
+    missing_metric = {
+        "browser": [
+            {
+                "rows": 100,
+                "mode": "lookup",
+                "page_initialize_ms": -1.0,
+                "operations": {"membership": {"p95_ms": math.nan}},
+            }
+        ],
+        "storage": [{"backend": "sqlite", "rows": 100, "cold": {}, "warm": {"p95_ms": math.inf}}],
+    }
+    metric_violations = bench.evaluate_latency_budgets(
+        missing_metric, require_complete=True, expected_sizes=[100]
+    )
+    assert any("missing required metric 'python_render_ms'" in v for v in metric_violations)
+    assert any("invalid metric 'page_initialize_ms'" in v for v in metric_violations)
+    assert any("missing required operation(s)" in v for v in metric_violations)
+    assert any("invalid metric 'p95_ms'" in v for v in metric_violations)
+    assert any("missing required browser benchmark case: rows=100, mode=container" in v for v in metric_violations)
+    assert any("missing required storage benchmark case: backend=tsv, rows=100" in v for v in metric_violations)
+
+    # 3. Golden summary completeness requires all 10 fixtures when unfiltered & rejects invalid elapsed_ms.
+    fake_runs = [{"dir": Path("20260807190100-golden.en")}]
+    partial_entries = [
+        {"fixture": "20260807190100-golden.en", "elapsed_ms": -2.0, "checks_passed": True, "html_bytes": 0}
+    ]
+    golden_errs = run_goldens._validate_golden_summary_entries(
+        fake_runs, partial_entries, require_all_fixtures=True, dry_run=False
+    )
+    assert any("missing required golden fixture(s)" in e for e in golden_errs)
+    assert any("invalid elapsed_ms" in e for e in golden_errs)
+    assert any("invalid html_bytes" in e for e in golden_errs)
+
+    # 4. Cleanup verification fails honestly when removal fails instead of ignoring errors.
+    victim = tmp_path / "temp-out" / "run-1"
+    victim.mkdir(parents=True)
+    (victim / "measurements.json").write_text("{}", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(shutil, "rmtree", lambda p: (_ for _ in ()).throw(PermissionError("locked")))
+        ok_b, err_b = bench._cleanup_default_temp_dir(victim)
+        ok_g, err_g = run_goldens._cleanup_default_temp_dir(victim)
+    assert ok_b is False and "PermissionError" in (err_b or "")
+    assert ok_g is False and "PermissionError" in (err_g or "")
+    assert bench._cleanup_default_temp_dir(victim) == (True, None)
+    assert not victim.exists()
+
+    # 5. Logging env isolation clears SSLKEYLOGFILE and redirects CHROME_LOG_FILE to owned directory.
+    iso_env, chrome_log = isolate_logging_env(
+        tmp_path / "owned-logs", base_env={"SSLKEYLOGFILE": "C:/leaked/tls.log", "OTHER": "1"}
+    )
+    assert "SSLKEYLOGFILE" not in iso_env
+    assert iso_env["CHROME_LOG_FILE"] == str(chrome_log)
+    assert chrome_log.parent == (tmp_path / "owned-logs").resolve()
+
+    # 6. Owned reproduction of log-append and SQLite WAL/SHM sidecar observation without touching secrets.
+    fake_repo = tmp_path / "owned-repo"
+    (fake_repo / "data").mkdir(parents=True)
+    (fake_repo / "results").mkdir()
+    (fake_repo / "favorites").mkdir()
+    (fake_repo / "config.ini").write_text(
+        "[storage]\nsqlite_db_path = data/owned.db\n[settings]\nanki_mapping_file = anki-mapping.ini\n",
+        encoding="utf-8",
+    )
+    (fake_repo / "anki-mapping.ini").write_text("[fields]\nWordSource\n", encoding="utf-8")
+    (fake_repo / "debug.log").write_text("line1\n", encoding="utf-8")
+    owned_db = fake_repo / "data" / "owned.db"
+    c = sqlite3.connect(str(owned_db))
+    c.execute("PRAGMA journal_mode=WAL;")
+    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+    c.commit()
+    c.close()
+
+    snap_before = snapshot_protected_assets(fake_repo)
+    assert "secrets" not in " ".join(snap_before.keys())
+    # Reproducing 153-byte log append + WAL-mode mode=ro reader sidecar observation on owned copy.
+    (fake_repo / "debug.log").write_text("line1\n[owned-repro] appended line\n", encoding="utf-8")
+    ro_conn = sqlite3.connect(f"{owned_db.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        ro_conn.execute("SELECT COUNT(*) FROM t;").fetchone()
+        snap_during = snapshot_protected_assets(fake_repo)
+    finally:
+        ro_conn.close()
+    deltas = diff_protected_assets(snap_before, snap_during)
+    delta_classes = {d["key"]: d["class"] for d in deltas}
+    assert delta_classes.get("debug.log") == "log"
+    assert snap_during["db_main"]["sha256"] == snap_before["db_main"]["sha256"]
+    assert "db_shm" in delta_classes or "db_wal" in delta_classes
+
+
+def test_entropy_scanner_and_shared_gate_outcome_accounting_negative_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """Step 7.14 Tasks 5.3 & 5.5: Exact entropy identities (>50 items, swaps, stale, scan errors) & mandatory tiers."""
+    from scripts import run_quality_gate as rqg
+
+    # 1. Entropy: swapped identity at constant count MUST fail naming BOTH unexpected and stale.
+    reviewed = {
+        "dupA: a.js, b.js": {"evidence": "caller A", "reason": "distinct contracts"},
+        "dupB: a.js, b.js": {"evidence": "caller B", "reason": "distinct contracts"},
+    }
+    swapped_out = rqg._evaluate_entropy_category(
+        "entropy:js_duplicates",
+        ["dupA: a.js, b.js", "dupC: a.js, b.js"],
+        reviewed,
+        elapsed=0.01,
+        evidence_ref="scripts/entropy_dispositions.json",
+    )
+    assert swapped_out.ok is False
+    assert "UNEXPECTED: dupC: a.js, b.js" in swapped_out.details
+    assert "STALE: dupB: a.js, b.js" in swapped_out.details
+
+    # 2. Entropy: >50 unexpected items MUST ALL appear in compact output (zero 50-item truncation).
+    many_items = [f"dup_{i:03d}: a.js, b.js" for i in range(65)]
+    many_out = rqg._evaluate_entropy_category(
+        "entropy:js_duplicates",
+        many_items,
+        {},
+        elapsed=0.01,
+        evidence_ref="scripts/entropy_dispositions.json",
+    )
+    assert many_out.ok is False
+    rqg._print_outcome(many_out, compact=True)
+    printed_many = capsys.readouterr().out
+    assert "UNEXPECTED: dup_000: a.js, b.js" in printed_many
+    assert "UNEXPECTED: dup_064: a.js, b.js" in printed_many
+
+    # 3. Entropy: wildcard or blank evidence/reason dispositions MUST fail explicitly.
+    bad_disp = {
+        "dup*: a.js, b.js": {"evidence": "x", "reason": "y"},
+        "dupEmpty: a.js, b.js": {"evidence": "", "reason": "missing evidence"},
+    }
+    invalid_out = rqg._evaluate_entropy_category(
+        "entropy:js_duplicates",
+        [],
+        bad_disp,
+        elapsed=0.01,
+        evidence_ref="scripts/entropy_dispositions.json",
+    )
+    assert invalid_out.ok is False
+    assert "INVALID: wildcard forbidden" in invalid_out.details
+    assert "INVALID: disposition 'dupEmpty: a.js, b.js' missing non-empty evidence or reason" in invalid_out.details
+
+    # 4. Entropy: missing JS roots or missing dispositions file produces explicit SCAN_ERROR failure.
+    empty_repo = tmp_path / "empty-entropy-repo"
+    empty_repo.mkdir()
+    assert rqg._run_entropy(compact=True, repo_root=empty_repo, dispositions_path=tmp_path / "nope.json") == 1
+    scan_out = capsys.readouterr().out
+    assert "SCAN_ERROR:" in scan_out
+
+    # 5. Shared mandatory outcome accounting across E0 static, E1-E5, canonical, clone, holdout.
+    for tier in ("pytest:static", "E1", "E2", "E3", "E4", "E5", "canonical:pytest", "clone", "holdout"):
+        # Partial skip fails by default; diagnostic --allow-skip marks skipped & non-certifying.
+        part = rqg.StepOutcome(tier, True, 0.2, "3 passed, 1 skipped in 0.20s", details="3 passed, 1 skipped in 0.20s")
+        assert rqg._evaluate_mandatory_pytest_outcome(part, allow_skip=False, hint="fix").ok is False
+        opt = rqg._evaluate_mandatory_pytest_outcome(part, allow_skip=True, hint="fix")
+        assert opt.ok is True and opt.skipped is True and "non-certifying" in opt.summary
+
+        # Full skip fails by default.
+        full = rqg.StepOutcome(tier, True, 0.2, "4 skipped in 0.20s", details="4 skipped in 0.20s")
+        assert rqg._evaluate_mandatory_pytest_outcome(full, allow_skip=False, hint="fix").ok is False
+
+        # Missing/malformed summary ALWAYS fails, even with allow_skip=True.
+        malformed = rqg.StepOutcome(tier, True, 0.2, "all good", details="no pytest summary here")
+        assert rqg._evaluate_mandatory_pytest_outcome(malformed, allow_skip=False, hint="fix").ok is False
+        assert rqg._evaluate_mandatory_pytest_outcome(malformed, allow_skip=True, hint="fix").ok is False
+
+        # Deselected-only (0 passed) ALWAYS fails, even with allow_skip=True.
+        desel_zero = rqg.StepOutcome(tier, True, 0.1, "12 deselected in 0.10s", details="12 deselected in 0.10s")
+        assert rqg._evaluate_mandatory_pytest_outcome(desel_zero, allow_skip=False, hint="fix").ok is False
+        assert rqg._evaluate_mandatory_pytest_outcome(desel_zero, allow_skip=True, hint="fix").ok is False
+
+        # Intentional marker deselection WITH executed passing cases passes cleanly.
+        desel_ok = rqg.StepOutcome(
+            tier, True, 0.5, "10 passed, 50 deselected in 0.50s", details="10 passed, 50 deselected in 0.50s"
+        )
+        assert rqg._evaluate_mandatory_pytest_outcome(desel_ok, allow_skip=False, hint="fix").ok is True
+
+        # Failing subprocess NEVER erased by allow_skip=True.
+        failed_proc = rqg.StepOutcome(
+            tier, False, 0.4, "1 failed, 2 skipped in 0.40s", details="FAILED test_x\n1 failed, 2 skipped in 0.40s"
+        )
+        assert rqg._evaluate_mandatory_pytest_outcome(failed_proc, allow_skip=True, hint="fix").ok is False
+
+    # 6. _dispatch_tier enforces mandatory accounting on E1-E4 and canonical:pytest too.
+    monkeypatch.setattr(
+        rqg,
+        "_run_subprocess",
+        lambda name, cmd, **kwargs: rqg.StepOutcome(
+            name, True, 0.1, "5 passed, 1 skipped in 0.10s", details="5 passed, 1 skipped in 0.10s"
+        ),
+    )
+    for mandatory_tier in ("E1", "E2", "E3", "E4"):
+        assert rqg._dispatch_tier(mandatory_tier, compact=True, allow_skip=False) == 1
+        assert rqg._dispatch_tier(mandatory_tier, compact=True, allow_skip=True) == 0
+
+    # 7. E7 rejects diagnostic non-certifying opt-outs even if exit code was 0.
+    non_cert_e7 = rqg.StepOutcome(
+        "E7:benchmarks",
+        True,
+        1.0,
+        "[PASS] benchmark diagnostic run (non-certifying: --no-enforce-budgets)",
+        details="[PASS] benchmark diagnostic run (non-certifying: --no-enforce-budgets)",
+    )
+    assert rqg._evaluate_e7_step_outcome(non_cert_e7).ok is False
+
+    # 8. Optional linters remain reported separately as skipped without failing E0.
+    monkeypatch.setattr(rqg.shutil, "which", lambda tool: None)
+    opt_outcomes = rqg._step_optional_modern_linters()
+    assert len(opt_outcomes) == 1
+    assert opt_outcomes[0].name == "optional:linters" and opt_outcomes[0].ok is True and opt_outcomes[0].skipped is True
+
+
+def test_narrow_exception_cleanup_and_primary_error_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """Step 7.14 Task 5.4: Narrow cleanup preserves primary errors, re-raises PermissionError & logs bad cfg."""
+    import configparser
+    import logging
+    import os
+
+    import kardenwort_controller as ctrl
+    import kardenwort_desk as desk
+
+    # 1. file_lock preserves primary exception even if lock-file removal raises OSError during cleanup.
+    target = tmp_path / "locked.tsv"
+    target.write_text("x\n", encoding="utf-8")
+    real_remove = os.remove
+
+    def _fail_lock_remove(path):
+        if str(path).endswith(".lock"):
+            raise OSError("simulated locked unlink failure")
+        return real_remove(path)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "remove", _fail_lock_remove)
+        with pytest.raises(RuntimeError, match="primary body error"):
+            with desk.file_lock(target):
+                raise RuntimeError("primary body error")
+
+    # 2. get_deepl_key propagates PermissionError instead of swallowing it across encoding retries.
+    settings_file = tmp_path / "deepl-settings.ini"
+    settings_file.write_text("[Security]\nSecretsPath = sec.ini\n", encoding="utf-8")
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict({"environment": {"deepl_settings_file": str(settings_file)}})
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            configparser.ConfigParser,
+            "read",
+            lambda self, filenames, encoding=None: (_ for _ in ()).throw(PermissionError("firewall blocked secrets")),
+        )
+        with pytest.raises(PermissionError, match="firewall blocked secrets"):
+            desk.get_deepl_key(cfg, tmp_path)
+
+    # 3. ProcessSupervisor.probe_health propagates PermissionError instead of silently returning False.
+    sup_cfg = configparser.ConfigParser(interpolation=None)
+    sup_cfg.read_dict({"services": {"translation_server_url": "http://127.0.0.1:59123"}})
+    sup = ctrl.ProcessSupervisor(sup_cfg, {}, enabled=False)
+    try:
+        svc = sup.services["translation"]
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                ctrl.urllib.request,
+                "urlopen",
+                lambda *a, **kw: (_ for _ in ()).throw(PermissionError("firewall blocked port")),
+            )
+            with pytest.raises(PermissionError, match="firewall blocked port"):
+                sup.probe_health(svc, timeout=0.1)
+    finally:
+        sup.job.close()
+
+    # 4. SentencesModeConfig.from_config logs a warning on malformed config instead of silent pass.
+    bad_cfg = configparser.ConfigParser(interpolation=None)
+    bad_cfg.read_dict({"sentences_mode": {"enabled": "not-a-boolean"}})
+    with caplog.at_level(logging.WARNING, logger="kardenwort_desk"):
+        smc = desk.SentencesModeConfig.from_config(bad_cfg)
+    assert smc.enabled is False
+    assert any("sentences_mode" in rec.getMessage() for rec in caplog.records)
+
+    # 5. TeeLogger.__del__ cleanly handles OSError during finalizer without bare except.
+    from profiling import analyze_traces
+
+    class _BadStream:
+        closed = False
+
+        def close(self):
+            raise OSError("already closed handle")
+
+    tee = analyze_traces.TeeLogger.__new__(analyze_traces.TeeLogger)
+    tee.file = _BadStream()
+    tee.__del__()

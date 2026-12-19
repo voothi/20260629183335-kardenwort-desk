@@ -4,12 +4,14 @@ from __future__ import annotations
 import argparse
 import compileall
 import concurrent.futures
+import json
 import os
 import py_compile
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -73,15 +75,41 @@ COMPACT_FAIL_MARKERS = (
     "SyntaxError",
     ": E",
     ": F",
+    "UNEXPECTED:",
+    "STALE:",
+    "INVALID:",
+    "SCAN_ERROR:",
 )
 
 _JS_FUNC_RE = re.compile(r"^\s*(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(", re.M)
 _JS_WIN_EXPORT_RE = re.compile(r"\bwindow\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?!=)")
 _JS_CATCH_DEBUG_RE = re.compile(r"catch\s*(?:\([^)]*\))?\s*\{[^{}]{0,260}console\.debug\s*\(", re.S)
+_JS_DEBUG_TAG_RE = re.compile(r"console\.debug\s*\(\s*(['\"])([^'\"]+)\1")
+_JS_ENCLOSING_FUNC_RE = re.compile(
+    r"(?:window\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*function\b|(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\()"
+)
 _JS_IDENT_RE = re.compile(r"\b[A-Za-z_$][A-Za-z0-9_$]*\b")
-_PYTEST_SUMMARY_LINE_RE = re.compile(r"\b\d+\s+(?:passed|skipped|failed|error|errors|deselected)\b")
+_PYTEST_SUMMARY_LINE_RE = re.compile(
+    r"\b(?:\d+\s+(?:passed|skipped|failed|error|errors|deselected|xfailed|xpassed)|no tests ran)\b"
+)
 _PYTEST_PASSED_RE = re.compile(r"\b(\d+)\s+passed\b")
 _PYTEST_SKIPPED_RE = re.compile(r"\b(\d+)\s+skipped\b")
+_PYTEST_FAILED_RE = re.compile(r"\b(\d+)\s+failed\b")
+_PYTEST_ERRORS_RE = re.compile(r"\b(\d+)\s+errors?\b")
+_PYTEST_DESELECTED_RE = re.compile(r"\b(\d+)\s+deselected\b")
+_ENTROPY_DISPOSITIONS_PATH = REPO_ROOT / "scripts" / "entropy_dispositions.json"
+_WILDCARD_CHARS = frozenset({"*", "?"})
+
+
+@dataclass(frozen=True)
+class PytestOutcomeCounts:
+    """Parsed pytest summary counters for mandatory execution verification."""
+
+    passed: int
+    skipped: int
+    failed: int
+    errors: int
+    deselected: int
 
 
 @dataclass(frozen=True)
@@ -101,11 +129,11 @@ def _last_non_empty_line(text: str, fallback: str) -> str:
     return lines[-1] if lines else fallback
 
 
-def _compact_failure_lines(details: str) -> str:
+def _compact_failure_lines(details: str, *, unbounded: bool = False) -> str:
     lines = [line for line in details.splitlines() if line.strip()]
     filtered = [line for line in lines if any(marker in line for marker in COMPACT_FAIL_MARKERS)]
     chosen = filtered if filtered else lines[-20:]
-    return "\n".join(chosen[:60])
+    return "\n".join(chosen if unbounded else chosen[:60])
 
 
 def _outcome_tag(outcome: StepOutcome) -> str:
@@ -122,7 +150,8 @@ def _print_outcome(outcome: StepOutcome, compact: bool) -> None:
         if not compact or outcome.details.startswith("[INFO]"):
             print(outcome.details)
         return
-    body = _compact_failure_lines(outcome.details) if compact else outcome.details
+    unbounded = outcome.name.startswith("entropy:")
+    body = _compact_failure_lines(outcome.details, unbounded=unbounded) if compact else outcome.details
     if body:
         print(body)
 
@@ -133,6 +162,16 @@ def _select_subprocess_summary(stdout: str, stderr: str, ok: bool, returncode: i
         return _last_non_empty_line(stdout, fallback)
     combined = "\n".join(part.strip() for part in (stdout, stderr) if part.strip())
     return _last_non_empty_line(combined, fallback)
+
+
+def _build_subprocess_env(env: Mapping[str, str] | None) -> dict[str, str]:
+    merged = dict(os.environ if env is None else env)
+    merged.pop("SSLKEYLOGFILE", None)
+    if not merged.get("CHROME_LOG_FILE"):
+        log_dir = Path(tempfile.gettempdir()) / "kardenwort-quality-gate-logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        merged["CHROME_LOG_FILE"] = str((log_dir / f"chromium-gate-{os.getpid()}.log").resolve())
+    return merged
 
 
 def _run_subprocess(
@@ -151,7 +190,7 @@ def _run_subprocess(
         capture_output=True,
         text=True,
         timeout=timeout,
-        env=dict(env) if env is not None else None,
+        env=_build_subprocess_env(env),
     )
     elapsed = time.perf_counter() - t0
     combined = "\n".join(part.strip() for part in (proc.stdout, proc.stderr) if part.strip())
@@ -483,31 +522,114 @@ def _run_e0(compact: bool, allow_skip: bool = False) -> int:
     return 0
 
 
-def _run_pytest_tier(name: str, args: list[str], compact: bool) -> int:
+def _run_pytest_tier(
+    name: str,
+    args: list[str],
+    compact: bool,
+    *,
+    allow_skip: bool = False,
+    mandatory_accounting: bool = True,
+) -> int:
     outcome = _run_subprocess(name, [sys.executable, "-m", "pytest", *args], timeout=3600)
-    _print_outcome(outcome, compact)
-    return 0 if outcome.ok else 1
+    final = (
+        _evaluate_mandatory_pytest_outcome(
+            outcome,
+            allow_skip=allow_skip,
+            hint=f"resolve skipped or unexecuted tests in {name} or pass --allow-skip",
+        )
+        if mandatory_accounting
+        else outcome
+    )
+    _print_outcome(final, compact)
+    return 0 if final.ok else 1
 
 
-def _extract_pytest_counts(outcome: StepOutcome) -> tuple[int, int] | None:
+def _parse_pytest_summary(outcome: StepOutcome) -> PytestOutcomeCounts | None:
     lines = [line.strip() for line in outcome.details.splitlines() if line.strip()]
     if not lines and outcome.summary:
         lines = [outcome.summary.strip()]
     for line in reversed(lines):
         if _PYTEST_SUMMARY_LINE_RE.search(line):
-            passed_match = _PYTEST_PASSED_RE.search(line)
-            skipped_match = _PYTEST_SKIPPED_RE.search(line)
-            passed_count = int(passed_match.group(1)) if passed_match else 0
-            skipped_count = int(skipped_match.group(1)) if skipped_match else 0
-            return passed_count, skipped_count
+            passed_m = _PYTEST_PASSED_RE.search(line)
+            skipped_m = _PYTEST_SKIPPED_RE.search(line)
+            failed_m = _PYTEST_FAILED_RE.search(line)
+            errors_m = _PYTEST_ERRORS_RE.search(line)
+            deselected_m = _PYTEST_DESELECTED_RE.search(line)
+            return PytestOutcomeCounts(
+                passed=int(passed_m.group(1)) if passed_m else 0,
+                skipped=int(skipped_m.group(1)) if skipped_m else 0,
+                failed=int(failed_m.group(1)) if failed_m else 0,
+                errors=int(errors_m.group(1)) if errors_m else 0,
+                deselected=int(deselected_m.group(1)) if deselected_m else 0,
+            )
     return None
+
+
+def _extract_pytest_counts(outcome: StepOutcome) -> tuple[int, int] | None:
+    parsed = _parse_pytest_summary(outcome)
+    if parsed is None:
+        return None
+    return parsed.passed, parsed.skipped
 
 
 def _pytest_has_skips(outcome: StepOutcome) -> bool:
     if not outcome.ok:
         return False
-    counts = _extract_pytest_counts(outcome)
-    return counts is not None and counts[1] > 0
+    parsed = _parse_pytest_summary(outcome)
+    return parsed is not None and parsed.skipped > 0
+
+
+def _evaluate_mandatory_pytest_outcome(
+    outcome: StepOutcome,
+    *,
+    allow_skip: bool,
+    hint: str,
+) -> StepOutcome:
+    if not outcome.ok:
+        return outcome
+    parsed = _parse_pytest_summary(outcome)
+    if parsed is None:
+        return StepOutcome(
+            outcome.name,
+            False,
+            outcome.elapsed,
+            f"{outcome.name} missing or malformed pytest summary ({outcome.summary})",
+            details=outcome.details,
+        )
+    if parsed.failed > 0 or parsed.errors > 0:
+        return StepOutcome(
+            outcome.name,
+            False,
+            outcome.elapsed,
+            f"{outcome.name} reported failing/erroring tests ({outcome.summary})",
+            details=outcome.details,
+        )
+    if parsed.skipped > 0:
+        if allow_skip:
+            return StepOutcome(
+                outcome.name,
+                True,
+                outcome.elapsed,
+                f"{outcome.summary} (--allow-skip; non-certifying)",
+                details=outcome.details,
+                skipped=True,
+            )
+        return StepOutcome(
+            outcome.name,
+            False,
+            outcome.elapsed,
+            f"{outcome.name} reported skipped tests ({outcome.summary}) -- {hint}",
+            details=outcome.details,
+        )
+    if parsed.passed <= 0:
+        return StepOutcome(
+            outcome.name,
+            False,
+            outcome.elapsed,
+            f"{outcome.name} executed 0 tests ({outcome.summary})",
+            details=outcome.details,
+        )
+    return outcome
 
 
 def _evaluate_skip_sensitive_outcome(
@@ -515,28 +637,11 @@ def _evaluate_skip_sensitive_outcome(
     allow_skip: bool,
     hint: str,
 ) -> StepOutcome:
-    if not _pytest_has_skips(outcome):
-        return outcome
-    if allow_skip:
-        return StepOutcome(
-            outcome.name,
-            True,
-            outcome.elapsed,
-            f"{outcome.summary} (--allow-skip)",
-            details=outcome.details,
-            skipped=True,
-        )
-    return StepOutcome(
-        outcome.name,
-        False,
-        outcome.elapsed,
-        f"{outcome.name} reported skipped tests ({outcome.summary}) -- {hint}",
-        details=outcome.details,
-    )
+    return _evaluate_mandatory_pytest_outcome(outcome, allow_skip=allow_skip, hint=hint)
 
 
 def _evaluate_e5_outcome(outcome: StepOutcome, allow_skip: bool) -> StepOutcome:
-    return _evaluate_skip_sensitive_outcome(
+    return _evaluate_mandatory_pytest_outcome(
         outcome,
         allow_skip=allow_skip,
         hint="expose AHK host or pass --allow-skip",
@@ -607,29 +712,47 @@ def _run_holdout(
     return 0 if final.ok else 1
 
 
+def _evaluate_e7_step_outcome(outcome: StepOutcome) -> StepOutcome:
+    if not outcome.ok:
+        return outcome
+    text = outcome.details or outcome.summary
+    if "[FAIL]" in text or "non-certifying:" in text or "[PASS]" not in text:
+        return StepOutcome(
+            outcome.name,
+            False,
+            outcome.elapsed,
+            f"{outcome.name} did not produce a certifying [PASS] outcome ({outcome.summary})",
+            details=outcome.details,
+        )
+    return outcome
+
+
 def _run_e7(compact: bool) -> int:
     commands = (
         ("E7:benchmarks", [sys.executable, "scripts/benchmark_release_interactions.py"]),
         ("E7:goldens", [sys.executable, "profiling/run_goldens.py", "--isolated"]),
     )
     for name, cmd in commands:
-        outcome = _run_subprocess(name, cmd, timeout=1800)
+        outcome = _evaluate_e7_step_outcome(_run_subprocess(name, cmd, timeout=1800))
         _print_outcome(outcome, compact)
         if not outcome.ok:
             return 1
     return 0
 
 
-def _entropy_untracked_clutter() -> tuple[int, list[str]]:
+def _entropy_untracked_clutter(repo_root: Path = REPO_ROOT) -> tuple[int, list[str], str | None]:
     proc = subprocess.run(
         ["git", "status", "--porcelain", "--", "scratch", "tmp", "debug.log"],
-        cwd=REPO_ROOT,
+        cwd=repo_root,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
     )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip() or f"git status exited {proc.returncode}"
+        return 0, [], f"SCAN_ERROR: git status failed ({err})"
     items = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    return len(items), items
+    return len(items), items, None
 
 
 def _unlisted_canonical_files(tests_dir: Path) -> list[str]:
@@ -641,8 +764,8 @@ def _unlisted_canonical_files(tests_dir: Path) -> list[str]:
     return extra
 
 
-def _entropy_unlisted_tests() -> tuple[int, list[str]]:
-    tests_dir = REPO_ROOT / "tests"
+def _entropy_unlisted_tests(repo_root: Path = REPO_ROOT) -> tuple[int, list[str]]:
+    tests_dir = repo_root / "tests"
     legacy_paths = sorted(tests_dir.glob("test_*.py"))
     unlisted = [f"tests/{p.name}" for p in legacy_paths if p.name not in FROZEN_LEGACY_TEST_FILES]
     unlisted.extend(_unlisted_canonical_files(tests_dir))
@@ -651,59 +774,235 @@ def _entropy_unlisted_tests() -> tuple[int, list[str]]:
     return len(unlisted), unlisted
 
 
-def _collect_js_entropy_data() -> tuple[dict[str, set[str]], dict[str, set[str]], list[str], list[str]]:
-    js_files = sorted(list((REPO_ROOT / "web").rglob("*.js")) + list((REPO_ROOT / "assets").rglob("*.js")))
+def _extract_debug_catch_identities(rel: str, text: str) -> list[str]:
+    seen_counts: Counter[str] = Counter()
+    identities: list[str] = []
+    for match in _JS_CATCH_DEBUG_RE.finditer(text):
+        prefix = text[: match.start()]
+        enclosing = "<module>"
+        for func_m in _JS_ENCLOSING_FUNC_RE.finditer(prefix):
+            enclosing = func_m.group(1) or func_m.group(2)
+        window = text[match.start() : match.end() + 180]
+        tag_m = _JS_DEBUG_TAG_RE.search(window)
+        tag = tag_m.group(2) if tag_m else "<dynamic>"
+        base = f"{rel}::{enclosing}::{tag}"
+        seen_counts[base] += 1
+        ident = base if seen_counts[base] == 1 else f"{base}#{seen_counts[base]}"
+        identities.append(ident)
+    return identities
+
+
+def _collect_js_entropy_data(
+    repo_root: Path = REPO_ROOT,
+) -> tuple[dict[str, set[str]], dict[str, set[str]], list[str], list[str], list[str]]:
+    web_dir = repo_root / "web"
+    assets_dir = repo_root / "assets"
+    scan_errors: list[str] = []
+    if not web_dir.is_dir() or not assets_dir.is_dir():
+        scan_errors.append(
+            f"SCAN_ERROR: missing JS roots under {repo_root} "
+            f"(web={web_dir.is_dir()}, assets={assets_dir.is_dir()})"
+        )
+        return {}, {}, [], [], scan_errors
+    js_files = sorted(list(web_dir.rglob("*.js")) + list(assets_dir.rglob("*.js")))
+    if not js_files:
+        scan_errors.append(f"SCAN_ERROR: discovered 0 JS files under {web_dir} and {assets_dir}")
+        return {}, {}, [], [], scan_errors
     func_defs: dict[str, set[str]] = {}
     win_exports: dict[str, set[str]] = {}
     debug_catches: list[str] = []
     chunks: list[str] = []
     for path in js_files:
-        rel = path.relative_to(REPO_ROOT).as_posix()
-        text = path.read_text(encoding="utf-8")
+        rel = path.relative_to(repo_root).as_posix()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            scan_errors.append(f"SCAN_ERROR: failed reading {rel}: {type(exc).__name__}: {exc}")
+            continue
         chunks.append(text)
         for name in _JS_FUNC_RE.findall(text):
             func_defs.setdefault(name, set()).add(rel)
         for name in _JS_WIN_EXPORT_RE.findall(text):
             win_exports.setdefault(name, set()).add(rel)
-        for match in _JS_CATCH_DEBUG_RE.finditer(text):
-            line_no = text.count("\n", 0, match.start()) + 1
-            debug_catches.append(f"{rel}:{line_no}")
-    return func_defs, win_exports, debug_catches, chunks
+        debug_catches.extend(_extract_debug_catch_identities(rel, text))
+    return func_defs, win_exports, debug_catches, chunks, scan_errors
 
 
-def _dead_window_exports(win_exports: dict[str, set[str]], chunks: list[str]) -> list[str]:
-    extras = [REPO_ROOT / "web" / "index.html", REPO_ROOT / "kardenwort_desk.py"]
-    extra_texts = [p.read_text(encoding="utf-8", errors="ignore") for p in extras if p.is_file()]
+def _dead_window_exports(
+    win_exports: dict[str, set[str]],
+    chunks: list[str],
+    repo_root: Path = REPO_ROOT,
+) -> tuple[list[str], list[str]]:
+    extras = [repo_root / "web" / "index.html", repo_root / "kardenwort_desk.py"]
+    extra_texts: list[str] = []
+    scan_errors: list[str] = []
+    for p in extras:
+        if p.is_file():
+            try:
+                extra_texts.append(p.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError) as exc:
+                scan_errors.append(f"SCAN_ERROR: failed reading {p.name}: {type(exc).__name__}: {exc}")
     corpus = "\n".join(chunks + extra_texts)
     ident_counts = Counter(_JS_IDENT_RE.findall(corpus))
     assign_counts = Counter(_JS_WIN_EXPORT_RE.findall(corpus))
-    return [
+    dead = [
         f"window.{name} ({', '.join(sorted(files))})"
         for name, files in sorted(win_exports.items())
         if ident_counts[name] <= assign_counts[name]
     ]
+    return dead, scan_errors
 
 
-def _run_entropy(compact: bool) -> int:
-    t0 = time.perf_counter()
-    clutter_n, clutter = _entropy_untracked_clutter()
-    unlisted_n, unlisted = _entropy_unlisted_tests()
-    func_defs, win_exports, debug_catches, chunks = _collect_js_entropy_data()
-    dup_helpers = [f"{name}: {', '.join(sorted(files))}" for name, files in sorted(func_defs.items()) if len(files) > 1]
-    dead_wins = _dead_window_exports(win_exports, chunks)
-    elapsed = time.perf_counter() - t0
-    report = (
-        ("entropy:clutter", clutter_n == 0, f"{clutter_n} untracked scratch/tmp/debug.log entries", clutter),
-        ("entropy:test_manifest", unlisted_n == 0, f"{unlisted_n} unlisted test files outside manifests", unlisted),
-        ("entropy:js_duplicates", True, f"{len(dup_helpers)} duplicate JS helper names across files", dup_helpers),
-        ("entropy:dead_window", True, f"{len(dead_wins)} potentially unreferenced window.* exports", dead_wins),
-        ("entropy:console_debug", True, f"{len(debug_catches)} catch blocks logging console.debug", debug_catches),
+def _load_entropy_dispositions(
+    path: Path = _ENTROPY_DISPOSITIONS_PATH,
+) -> tuple[dict[str, dict[str, Any]] | None, str | None]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"SCAN_ERROR: cannot load entropy dispositions {path}: {type(exc).__name__}: {exc}"
+    if not isinstance(raw, dict):
+        return None, f"SCAN_ERROR: entropy dispositions {path} must be a JSON object"
+    required = ("js_duplicates", "dead_window", "console_debug")
+    out: dict[str, dict[str, Any]] = {}
+    for key in required:
+        val = raw.get(key)
+        if not isinstance(val, dict):
+            return None, f"SCAN_ERROR: entropy dispositions missing object section '{key}'"
+        out[key] = val
+    return out, None
+
+
+def _evaluate_entropy_category(
+    step_name: str,
+    observed_items: list[str],
+    reviewed_map: Mapping[str, Any],
+    *,
+    elapsed: float,
+    evidence_ref: str,
+    scan_errors: list[str] | None = None,
+) -> StepOutcome:
+    errors = list(scan_errors or [])
+    invalid_lines: list[str] = []
+    for key, meta in sorted(reviewed_map.items()):
+        if any(ch in key for ch in _WILDCARD_CHARS):
+            invalid_lines.append(f"INVALID: wildcard forbidden in disposition '{key}'")
+            continue
+        if not isinstance(meta, dict):
+            invalid_lines.append(f"INVALID: disposition '{key}' must be an object with evidence and reason")
+            continue
+        ev = str(meta.get("evidence") or "").strip()
+        rs = str(meta.get("reason") or "").strip()
+        if not ev or not rs:
+            invalid_lines.append(f"INVALID: disposition '{key}' missing non-empty evidence or reason")
+
+    observed_set = set(observed_items)
+    reviewed_set = set(reviewed_map.keys())
+    unexpected = sorted(observed_set - reviewed_set)
+    stale = sorted(reviewed_set - observed_set)
+
+    failure_lines: list[str] = []
+    failure_lines.extend(errors)
+    failure_lines.extend(invalid_lines)
+    failure_lines.extend(f"UNEXPECTED: {item}" for item in unexpected)
+    failure_lines.extend(f"STALE: {item}" for item in stale)
+    if failure_lines:
+        summary = (
+            f"{len(unexpected)} unexpected, {len(stale)} stale, "
+            f"{len(invalid_lines)} invalid, {len(errors)} scan error(s) "
+            f"(observed={len(observed_set)}, reviewed={len(reviewed_set)})"
+        )
+        return StepOutcome(step_name, False, elapsed, summary, details="\n".join(failure_lines))
+
+    summary = (
+        f"{len(observed_set)} reviewed intentional identities "
+        f"(0 unexpected, 0 stale; evidence={evidence_ref})"
     )
+    details = "\n".join(f"  - {item}" for item in sorted(observed_set))
+    return StepOutcome(step_name, True, elapsed, summary, details=details)
+
+
+def _run_entropy(
+    compact: bool,
+    *,
+    repo_root: Path = REPO_ROOT,
+    dispositions_path: Path = _ENTROPY_DISPOSITIONS_PATH,
+) -> int:
+    t0 = time.perf_counter()
+    clutter_n, clutter, clutter_err = _entropy_untracked_clutter(repo_root)
+    unlisted_n, unlisted = _entropy_unlisted_tests(repo_root)
+    func_defs, win_exports, debug_catches, chunks, js_scan_errors = _collect_js_entropy_data(repo_root)
+    dup_helpers = [f"{name}: {', '.join(sorted(files))}" for name, files in sorted(func_defs.items()) if len(files) > 1]
+    dead_wins, dead_scan_errors = _dead_window_exports(win_exports, chunks, repo_root)
+    dispositions, disp_err = _load_entropy_dispositions(dispositions_path)
+    elapsed = time.perf_counter() - t0
+    evidence_ref = (
+        dispositions_path.relative_to(repo_root).as_posix()
+        if dispositions_path.is_relative_to(repo_root)
+        else str(dispositions_path)
+    )
+
+    outcomes: list[StepOutcome] = []
+    if clutter_err:
+        outcomes.append(StepOutcome("entropy:clutter", False, elapsed, clutter_err, details=clutter_err))
+    else:
+        outcomes.append(
+            StepOutcome(
+                "entropy:clutter",
+                clutter_n == 0,
+                elapsed,
+                f"{clutter_n} untracked scratch/tmp/debug.log entries",
+                details="\n".join(f"UNEXPECTED: {item}" for item in clutter),
+            )
+        )
+    outcomes.append(
+        StepOutcome(
+            "entropy:test_manifest",
+            unlisted_n == 0,
+            elapsed,
+            f"{unlisted_n} unlisted test files outside manifests",
+            details="\n".join(f"UNEXPECTED: {item}" for item in unlisted),
+        )
+    )
+    if dispositions is None:
+        err_msg = disp_err or "SCAN_ERROR: entropy dispositions unavailable"
+        for name in ("entropy:js_duplicates", "entropy:dead_window", "entropy:console_debug"):
+            outcomes.append(StepOutcome(name, False, elapsed, err_msg, details=err_msg))
+    else:
+        outcomes.append(
+            _evaluate_entropy_category(
+                "entropy:js_duplicates",
+                dup_helpers,
+                dispositions["js_duplicates"],
+                elapsed=elapsed,
+                evidence_ref=evidence_ref,
+                scan_errors=js_scan_errors,
+            )
+        )
+        outcomes.append(
+            _evaluate_entropy_category(
+                "entropy:dead_window",
+                dead_wins,
+                dispositions["dead_window"],
+                elapsed=elapsed,
+                evidence_ref=evidence_ref,
+                scan_errors=js_scan_errors + dead_scan_errors,
+            )
+        )
+        outcomes.append(
+            _evaluate_entropy_category(
+                "entropy:console_debug",
+                debug_catches,
+                dispositions["console_debug"],
+                elapsed=elapsed,
+                evidence_ref=evidence_ref,
+                scan_errors=js_scan_errors,
+            )
+        )
+
     all_ok = True
-    for name, ok, summary, items in report:
-        details = "\n".join(f"  - {item}" for item in items[:50])
-        _print_outcome(StepOutcome(name, ok, elapsed, summary, details=details), compact)
-        if not ok:
+    for outcome in outcomes:
+        _print_outcome(outcome, compact)
+        if not outcome.ok:
             all_ok = False
     return 0 if all_ok else 1
 
@@ -768,7 +1067,14 @@ def _dispatch_tier(tier: str, compact: bool, allow_skip: bool = False) -> int:
         "legacy": ["-m", "legacy", "-q", "--tb=short"],
     }
     if tier in pytest_tiers:
-        return _run_pytest_tier(tier, pytest_tiers[tier], compact)
+        mandatory = tier not in {"E6", "legacy"}
+        return _run_pytest_tier(
+            tier,
+            pytest_tiers[tier],
+            compact,
+            allow_skip=allow_skip,
+            mandatory_accounting=mandatory,
+        )
     handlers: dict[str, Callable[[bool], int]] = {
         "E0": lambda c: _run_e0(c, allow_skip=allow_skip),
         "E5": lambda c: _run_e5(c, allow_skip=allow_skip),
@@ -780,6 +1086,8 @@ def _dispatch_tier(tier: str, compact: bool, allow_skip: bool = False) -> int:
             "canonical:pytest",
             ["-c", "pytest-canonical.ini", "-m", "not static and not ahk and not clone", "-q", "--tb=short"],
             c,
+            allow_skip=allow_skip,
+            mandatory_accounting=True,
         ),
     }
     return handlers[tier](compact)

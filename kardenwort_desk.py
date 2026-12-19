@@ -365,8 +365,8 @@ def check_coordination_busy(tsv_path: Path) -> bool:
                         fcntl.flock(f.fileno(), fcntl.LOCK_UN)
                     except OSError:
                         return True
-        except Exception:
-            pass
+        except OSError as probe_err:
+            logger.debug("Coordination lock probe skipped for %s: %s", lock_path, probe_err)
     return False
 
 
@@ -893,8 +893,8 @@ def query_translation_server(
                     if isinstance(err_result, dict) and (err_result.get("status") == "error" or "code" in err_result):
                         record_endpoint_success(server_url)
                         return err_result
-                except Exception:
-                    pass
+                except (ValueError, TypeError) as parse_err:
+                    logger.debug("Non-JSON translation error response from %s: %s", server_url, parse_err)
                 logger.debug(f"Translation HTTP microservice returned status {resp.status_code} at {server_url}")
         except Exception as e:
             record_endpoint_failure(server_url)
@@ -923,8 +923,8 @@ def query_translation_server(
                 if isinstance(err_result, dict) and (err_result.get("status") == "error" or "code" in err_result):
                     record_endpoint_success(server_url)
                     return err_result
-            except Exception:
-                pass
+            except (ValueError, UnicodeDecodeError, TypeError) as parse_err:
+                logger.debug("Non-JSON translation HTTPError body from %s: %s", server_url, parse_err)
             logger.debug(f"Translation HTTP microservice returned status {e.code} at {server_url}")
     except Exception as e:
         record_endpoint_failure(server_url)
@@ -1107,8 +1107,8 @@ def tokenize_text_with_fallback(
                 item = json.loads(line)
                 if isinstance(item, dict) and "word" in item:
                     tokens.append(item)
-            except Exception:
-                pass
+            except (ValueError, TypeError) as parse_err:
+                logger.debug("Skipping non-JSON tokenizer CLI stdout line: %s", parse_err)
         return tokens
     except Exception as e:
         logger.warning(f"CLI tokenization fallback failed: {e}")
@@ -1769,8 +1769,8 @@ class SentencesModeConfig:
                     if raw_tbp is not None:
                         tbp_val = str(raw_tbp).strip().lower()
                         tab_bar_position = tbp_val if tbp_val in ("top", "bottom", "inline") else "top"
-            except Exception:
-                pass
+            except (configparser.Error, ValueError, TypeError) as cfg_err:
+                logger.warning("Malformed [sentences_mode] option; falling back to defaults: %s", cfg_err)
 
         return cls(
             enabled=enabled,
@@ -2896,20 +2896,20 @@ def build_bracketed_sentence_context(
         for vi in target_visual_indices:
             try:
                 target_set.add(int(vi))
-            except Exception:
-                pass
+            except (ValueError, TypeError) as idx_err:
+                logger.debug("Ignoring non-integer visual index %r: %s", vi, idx_err)
     if target_visual_idx is not None:
         if isinstance(target_visual_idx, (list, set, tuple)):
             for vi in target_visual_idx:
                 try:
                     target_set.add(int(vi))
-                except Exception:
-                    pass
+                except (ValueError, TypeError) as idx_err:
+                    logger.debug("Ignoring non-integer visual index %r: %s", vi, idx_err)
         else:
             try:
                 target_set.add(int(target_visual_idx))
-            except Exception:
-                pass
+            except (ValueError, TypeError) as idx_err:
+                logger.debug("Ignoring non-integer visual index %r: %s", target_visual_idx, idx_err)
 
     if not target_set and target_occurrence is None and not target_word:
         return sentence_text
@@ -3543,9 +3543,7 @@ class DynamicStreamHandler(logging.StreamHandler):
             if stream is not None and not getattr(stream, "closed", False):
                 stream.flush()
         except (ValueError, OSError):
-            pass
-        except Exception:
-            pass
+            return
 
     def handleError(self, record):
         _, exc, _ = sys.exc_info()
@@ -3553,8 +3551,8 @@ class DynamicStreamHandler(logging.StreamHandler):
             return
         try:
             super().handleError(record)
-        except Exception:
-            pass
+        except (ValueError, OSError):
+            return
 
 def setup_logging(verbose=False, debug=False):
     for h in list(logger.handlers):
@@ -3592,7 +3590,10 @@ def get_deepl_key(config, base_dir):
             settings.read(settings_path, encoding=enc)
             read_success = True
             break
-        except Exception:
+        except PermissionError:
+            raise
+        except (UnicodeDecodeError, configparser.Error, OSError) as read_err:
+            logger.debug("DeepL settings decode attempt (%s) failed: %s", enc, read_err)
             continue
     if not read_success:
         logger.error(f"Failed to decode DeepL settings file {settings_path}")
@@ -3615,7 +3616,10 @@ def get_deepl_key(config, base_dir):
             secrets.read(secrets_path, encoding=enc)
             read_success = True
             break
-        except Exception:
+        except PermissionError:
+            raise
+        except (UnicodeDecodeError, configparser.Error, OSError) as read_err:
+            logger.debug("DeepL secrets decode attempt (%s) failed: %s", enc, read_err)
             continue
     if not read_success:
         logger.error(f"Failed to decode DeepL secrets file {secrets_path}")
@@ -4195,13 +4199,13 @@ class TsvStorageAdapter(StorageAdapter):
                 else:
                     import fcntl
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-            except Exception:
-                pass
+            except OSError as unlock_err:
+                logger.debug("File lock unlock cleanup failed for %s: %s", lock_file_path, unlock_err)
             lock_file.close()
             try:
                 os.remove(lock_file_path)
-            except Exception:
-                pass
+            except OSError as remove_err:
+                logger.debug("File lock removal cleanup skipped for %s: %s", lock_file_path, remove_err)
 
 
 def _has_stored_failure_in_fields(record: Dict[str, Any], fields: Tuple[str, ...]) -> bool:
@@ -7959,8 +7963,8 @@ def find_working_tsv(results_dir, zid, language="en", storage_adapter=None):
                     return results_dir / f"{zid}-{slug}.{source_lang}.tsv"
                 else:
                     return results_dir / f"{zid}.{source_lang}.tsv"
-        except Exception:
-            pass
+        except (sqlite3.Error, OSError, KeyError, TypeError, ValueError) as db_err:
+            logger.warning("SQLite fallback lookup failed in find_working_tsv for %s: %s", zid, db_err)
 
     return None
 
@@ -8055,8 +8059,8 @@ def run_google_translation(text, source, target, config, resolved_paths, zid=Non
                     if data.get("status") == "error" or "code" in data:
                         err_envelope = data
                         break
-                except Exception:
-                    pass
+                except (ValueError, TypeError, AttributeError) as parse_err:
+                    logger.debug("Non-JSON translation CLI stderr line: %s", parse_err)
         if not err_envelope:
             err_envelope = {
                 "status": "error",
@@ -8188,8 +8192,8 @@ def run_deepl_translation(text, source, target, config, resolved_paths, zid=None
                     if data.get("status") == "error" or "code" in data:
                         err_envelope = data
                         break
-                except Exception:
-                    pass
+                except (ValueError, TypeError, AttributeError) as parse_err:
+                    logger.debug("Non-JSON translation CLI stderr line: %s", parse_err)
         if not err_envelope:
             err_envelope = {
                 "status": "error",
@@ -11530,8 +11534,8 @@ def _prepare_lookup_tsv_impl(text, language, target_lang, config, resolved_paths
         if temp_dir_obj is not None:
             try:
                 temp_dir_obj.cleanup()
-            except Exception:
-                pass
+            except OSError as cleanup_err:
+                logger.warning("Temporary lookup directory cleanup failed: %s", cleanup_err)
 
     return str(zid) if is_sqlite else working_tsv_path
 
@@ -20896,7 +20900,8 @@ def get_batch_sibling_tsvs(working_tsv_path, max_delta_seconds=120):
             dt_sib = datetime.strptime(sib_zid, '%Y%m%d%H%M%S')
             if abs((dt_sib - dt_my).total_seconds()) <= max_delta_seconds:
                 siblings.append((sib_zid, sibling))
-        except Exception:
+        except ValueError as ts_err:
+            logger.debug("Ignoring malformed sibling ZID %r: %s", sib_zid, ts_err)
             continue
 
     siblings.sort(key=lambda x: x[0])
@@ -22848,8 +22853,8 @@ def get_ahk_executable():
             for sub in c_ahk.iterdir():
                 if sub.is_dir() and "autohotkey" in sub.name.lower():
                     possible_dirs.append(sub)
-    except Exception:
-        pass
+    except OSError as scan_err:
+        logger.debug("AHK installation directory scan skipped (%s): %s", c_ahk, scan_err)
 
     for p_dir in possible_dirs:
         for name in ahk_exes:
@@ -23375,9 +23380,9 @@ def cmd_delete_session(args):
                     p.unlink()
                 elif p.is_dir():
                     import shutil
-                    shutil.rmtree(p, ignore_errors=True)
-            except Exception:
-                pass
+                    shutil.rmtree(p)
+            except OSError as del_err:
+                logger.warning("Failed deleting session artifact %s: %s", p, del_err)
 
     res = {
         "ok": deleted,
