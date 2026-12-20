@@ -4171,8 +4171,16 @@ class TsvStorageAdapter(StorageAdapter):
         **kwargs,
     ) -> Tuple[List[str], List[str], List[List[str]]]:
         set_max_csv_field_size_limit()
-        raw_text = Path(tsv_path).read_bytes().decode("utf-8")
-        return tsv_contracts.parse_logical_tsv_stream(raw_text)
+        path = Path(tsv_path)
+        try:
+            raw_text = tsv_contracts.decode_strict_utf8(
+                path.read_bytes(),
+                label=f"TSV file '{path.name}'",
+                error_code="INVALID_STATE",
+            )
+            return tsv_contracts.parse_logical_tsv_stream(raw_text)
+        except tsv_contracts.TsvContractError as err:
+            raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
 
     @contextlib.contextmanager
     def file_lock(self, file_path: Path):
@@ -8306,13 +8314,16 @@ def is_network_online_multi(hosts, port=53, timeout=0.3):
     effective_timeout = timeout if (timeout is not None and timeout > 0) else 0.3
 
     def check_host(host):
+        target_host = host.strip()
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(effective_timeout)
-            s.connect((host.strip(), port))
-            s.close()
-            return True
-        except Exception:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(effective_timeout)
+                s.connect((target_host, port))
+                return True
+        except PermissionError:
+            raise
+        except (OSError, ValueError) as exc:
+            logger.debug("Network reachability probe failed for %s:%s (%s)", target_host, port, exc)
             return False
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(hosts)) as executor:
@@ -10497,13 +10508,6 @@ def _parse_bundle_filename_slug_and_language(filename: str) -> Tuple[str, str]:
     return ("" if has_zid else stem), parsed_lang
 
 
-def _is_translation_sidecar_txt(txt_path: Path, source_lang: str, target_lang: str) -> bool:
-    if not target_lang or target_lang == source_lang:
-        return False
-    txt_lang = _language_from_tsv_path(txt_path)
-    return bool(txt_lang and txt_lang.lower() == target_lang)
-
-
 def _resolve_companion_source_txt_with_origin(
     tsv_path: Path,
     zid: str,
@@ -10565,13 +10569,14 @@ def _tsv_rows_have_nonempty_sentence_source(
 
 def _read_validated_companion_source(txt_path: Path, *, has_nonempty_sentences: bool) -> str:
     raw_bytes = txt_path.read_bytes()
-    text = tsv_contracts.strip_leading_utf8_bom(raw_bytes.decode("utf-8"))
-    if has_nonempty_sentences and not text.strip():
-        raise StructuredError(
-            ErrorCode.INVALID_STATE,
-            f"Companion source text '{txt_path.name}' is empty for a non-empty session.",
+    try:
+        return tsv_contracts.validate_companion_source_text(
+            raw_bytes,
+            filename=txt_path.name,
+            has_nonempty_sentences=has_nonempty_sentences,
         )
-    return text
+    except tsv_contracts.TsvContractError as err:
+        raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
 
 
 def _language_from_config(config: Any) -> Optional[str]:
@@ -23557,40 +23562,6 @@ def _nonempty_or_none(val: str) -> Optional[str]:
 def _parse_tsv_int_or_default(raw: str, default: int) -> int:
     clean = raw.strip()
     return int(clean) if clean.isascii() and clean.isdigit() else default
-
-
-def _resolve_tsv_sentence_index(raw_s_val: str, sent_src_text: str, raw_map: Dict[Any, int]) -> int:
-    key = raw_s_val or sent_src_text
-    if not key:
-        return 1
-    if key not in raw_map:
-        raw_map[key] = len(raw_map) + 1
-    return raw_map[key]
-
-
-def _build_tsv_sentence_record(
-    row: List[str],
-    headers_lower: Dict[str, int],
-    col_spec: Dict[str, str],
-    file_zid: str,
-    norm_s_idx: int,
-    sent_src_text: str,
-) -> Dict[str, Any]:
-    sent_dst_col = "sentencedestination" if "sentencedestination" in headers_lower else col_spec["sent_dst"]
-    sent_dst2_col = "sentencedestination2" if "sentencedestination2" in headers_lower else col_spec["sent_dst2"]
-    return {
-        "session_zid": file_zid,
-        "sentence_index": norm_s_idx,
-        "sentence_source": sent_src_text,
-        "sentence_destination": _clean_tsv_translation_cell(
-            _tsv_row_col_val(row, headers_lower, sent_dst_col)
-        ),
-        "sentence_destination2": _clean_tsv_translation_cell(
-            _tsv_row_col_val(row, headers_lower, sent_dst2_col)
-        ),
-        "sentence_source_ipa": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, "sentencesourceipa")),
-        "sentence_source_audio": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, "sentencesourceaudio")),
-    }
 
 
 def _tsv_word_core_fields(

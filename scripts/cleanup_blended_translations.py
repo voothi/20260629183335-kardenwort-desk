@@ -57,7 +57,11 @@ def cleanup_blended_translations(db_path: Path, apply_changes: bool = False):
 
         try:
             ef = sanitize_extra_fields(ef_raw)
-        except Exception:
+        except (ValueError, TypeError) as exc:
+            print(
+                f"Warning: skipping word ID {w_id} (session={sess_zid}) with malformed extra_fields: {exc}",
+                file=sys.stderr,
+            )
             continue
 
         clean_ru = (ef.get("ru") or "").strip()
@@ -81,7 +85,11 @@ def cleanup_blended_translations(db_path: Path, apply_changes: bool = False):
                 )
                 if match_count == 1:
                     is_single_occurrence = True
-            except Exception:
+            except (ValueError, TypeError) as exc:
+                print(
+                    f"Warning: tokenization failed for word ID {w_id} (session={sess_zid}): {exc}",
+                    file=sys.stderr,
+                )
                 is_single_occurrence = False
 
         if not is_single_occurrence:

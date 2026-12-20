@@ -3031,3 +3031,102 @@ def test_f4_companion_source_matching_restore_migration_cli_and_concurrency(tmp_
     winner_bundle = mig_db.get_session_bundle(z_race)
     assert winner_bundle is not None and winner_bundle["session"]["source_raw_text"] == "Winner writer."
     assert winner_bundle["words"][0]["lemma"] == "Win"
+
+
+def test_r5_tsv_restore_invalid_utf8_companion_and_tsv_structured_state_error(tmp_path: Path):
+    """Audit 20261220000416 R5: Invalid UTF-8 companion/TSV raise StructuredError(INVALID_STATE)."""
+    results_dir = tmp_path / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict({"settings": {"default_target_language": "ru"}})
+    resolved_paths: dict[str, Any] = {"base_dir": tmp_path, "results_dir": results_dir}
+    adapter = desk.TsvStorageAdapter(config=cfg, resolved_paths=resolved_paths)
+
+    zid_comp = "20261220102001"
+    (results_dir / f"{zid_comp}-demo.de.tsv").write_bytes(
+        b"TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n0\t1\tHallo.\tHallo\n"
+    )
+    (results_dir / f"{zid_comp}-demo.txt").write_bytes(b"Lower ranked.")
+    (results_dir / f"{zid_comp}-demo.de.txt").write_bytes(b"Bad exact \xff\xfe")
+    with pytest.raises(StructuredError) as comp_err:
+        adapter.restore_session(zid_comp, results_dir=results_dir)
+    assert comp_err.value.error_code == ErrorCode.INVALID_STATE
+    assert "byte offset" in str(comp_err.value)
+
+    zid_tsv = "20261220102002"
+    (results_dir / f"{zid_tsv}-badtsv.de.tsv").write_bytes(
+        b"WordSource\tSentenceSource\nHaus\t\xff\xfe\n"
+    )
+    with pytest.raises(StructuredError) as tsv_err:
+        adapter.restore_session(zid_tsv, results_dir=results_dir)
+    assert tsv_err.value.error_code == ErrorCode.INVALID_STATE
+    assert "byte offset" in str(tsv_err.value)
+
+
+def test_r6_cleanup_blended_translations_narrow_exception_and_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    """Audit 20261220000416 R6: cleanup_blended_translations warns on malformed extra_fields and keeps going."""
+    from scripts import cleanup_blended_translations as cleanup_mod
+
+    db_file = tmp_path / "cleanup.db"
+    migrations_dir = Path(__file__).resolve().parents[2] / "schemas" / "migrations"
+    db = KardenwortDB(db_path=db_file, migrations_dir=migrations_dir)
+    db.run_migrations()
+    zid = "20261220102501"
+    db.save_session_bundle(
+        session={
+            "zid": zid,
+            "slug": "cleanup-demo",
+            "source_language": "de",
+            "target_language": "ru",
+            "text_mode": "single",
+            "source_raw_text": "Das Haus steht dort.",
+        },
+        sentences=[
+            {
+                "session_zid": zid,
+                "sentence_index": 1,
+                "sentence_source": "Das Haus steht dort.",
+                "sentence_destination": "Dom stoit tam.",
+            }
+        ],
+        words=[
+            {
+                "session_zid": zid,
+                "sentence_index": 1,
+                "token_order": 0,
+                "quotation": "Haus",
+                "lemma": "Haus",
+                "word_destination": "a, b",
+                "extra_fields": {"ru": "clean"},
+            },
+            {
+                "session_zid": zid,
+                "sentence_index": 1,
+                "token_order": 1,
+                "quotation": "dort",
+                "lemma": "dort",
+                "word_destination": "x, y",
+                "extra_fields": {"trigger_bad": "1"},
+            },
+        ],
+    )
+
+    real_sanitize = cleanup_mod.sanitize_extra_fields
+
+    def _guarded_sanitize(raw: Any) -> dict[str, Any]:
+        if isinstance(raw, str) and "trigger_bad" in raw:
+            raise ValueError("bad extra")
+        return real_sanitize(raw)
+
+    monkeypatch.setattr(cleanup_mod, "sanitize_extra_fields", _guarded_sanitize)
+    affected = cleanup_mod.cleanup_blended_translations(db_file, apply_changes=False)
+    captured = capsys.readouterr()
+    assert "Warning: skipping word ID" in captured.err
+    assert "bad extra" in captured.err
+    assert len(affected) == 1
+    assert affected[0]["lemma"] == "Haus"
+    assert affected[0]["new_destination"] == "clean"

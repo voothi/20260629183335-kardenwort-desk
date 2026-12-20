@@ -204,7 +204,8 @@ def main():
                    '--junitxml=' + str(evidence / (evidence_name + '.xml'))]
         if args.filter:
             command.extend(['-k', args.filter])
-        env = dict(os.environ, SSLKEYLOGFILE='', KARDENWORT_NATIVE_REPO='U:/voothi/20240411110510-autohotkey',
+        native_repo = os.environ.get('KARDENWORT_NATIVE_REPO', str(ROOT.parent / '20240411110510-autohotkey'))
+        env = dict(os.environ, SSLKEYLOGFILE='', KARDENWORT_NATIVE_REPO=native_repo,
                    PYTHONPATH=str(checkout))
         fixture_temp = checkout / 'system-temp'
         fixture_temp.mkdir()

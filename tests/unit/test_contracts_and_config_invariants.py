@@ -2876,3 +2876,121 @@ def test_audit_20261220000416_r1_r2_r3_r4_pure_contracts():
         with pytest.raises(tc.TsvContractError) as kw_err:
             tc.resolve_import_identity(**bad_kw)
         assert kw_err.value.error_code == "INVALID_PAYLOAD"
+
+
+def test_audit_20261220000416_r5_dead_code_and_strict_utf8_delegation(tmp_path: Path):
+    """Audit 20261220000416 R5: Dead TSV helpers removed and strict UTF-8 delegated to tsv_contracts."""
+    import ast
+
+    desk_path = Path(__file__).resolve().parents[2] / "kardenwort_desk.py"
+    desk_tree = ast.parse(desk_path.read_text(encoding="utf-8-sig"))
+    func_names = {
+        node.name
+        for node in ast.walk(desk_tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    for dead_name in (
+        "_is_translation_sidecar_txt",
+        "_resolve_tsv_sentence_index",
+        "_build_tsv_sentence_record",
+    ):
+        assert dead_name not in func_names
+        assert not hasattr(desk, dead_name)
+
+    called_attrs = {
+        node.func.attr
+        for node in ast.walk(desk_tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+    assert "validate_companion_source_text" in called_attrs
+    assert "decode_strict_utf8" in called_attrs
+
+    bad_txt = tmp_path / "bad.txt"
+    bad_txt.write_bytes(b"prefix \xff\xfe")
+    with pytest.raises(desk.StructuredError) as txt_err:
+        desk._read_validated_companion_source(bad_txt, has_nonempty_sentences=True)
+    assert txt_err.value.error_code == desk.ErrorCode.INVALID_STATE
+    assert "byte offset" in str(txt_err.value)
+
+    empty_txt = tmp_path / "empty.txt"
+    empty_txt.write_bytes(b"   \n")
+    with pytest.raises(desk.StructuredError) as empty_err:
+        desk._read_validated_companion_source(empty_txt, has_nonempty_sentences=True)
+    assert empty_err.value.error_code == desk.ErrorCode.INVALID_STATE
+
+    bad_tsv = tmp_path / "bad.tsv"
+    bad_tsv.write_bytes(b"WordSource\n\xff\xfe\n")
+    with pytest.raises(desk.StructuredError) as tsv_err:
+        desk.TsvStorageAdapter().load_tsv_rows(bad_tsv)
+    assert tsv_err.value.error_code == desk.ErrorCode.INVALID_STATE
+    assert "byte offset" in str(tsv_err.value)
+
+
+def test_audit_20261220000416_r6_network_probe_and_script_hygiene(monkeypatch: pytest.MonkeyPatch):
+    """Audit 20261220000416 R6: Context-managed sockets, PermissionError propagation, and script hygiene."""
+    import ast
+
+    repo_root = Path(__file__).resolve().parents[2]
+    events: dict[str, int] = {"entered": 0, "exited": 0}
+    behavior: dict[str, BaseException | None] = {"error": None}
+
+    class _FakeSocket:
+        def __init__(self, *_args, **_kwargs):
+            self.timeout = None
+
+        def __enter__(self):
+            events["entered"] += 1
+            return self
+
+        def __exit__(self, _exc_type, _exc, _tb):
+            events["exited"] += 1
+            return False
+
+        def settimeout(self, val):
+            self.timeout = val
+
+        def connect(self, _addr):
+            err = behavior["error"]
+            if err is not None:
+                raise err
+
+    monkeypatch.setattr(desk.socket, "socket", _FakeSocket)
+
+    for err, expected in (
+        (None, True),
+        (OSError("unreachable"), False),
+        (ValueError("bad port"), False),
+    ):
+        events["entered"] = 0
+        events["exited"] = 0
+        behavior["error"] = err
+        assert desk.is_network_online_multi(["127.0.0.1"], port=53, timeout=0.1) is expected
+        assert events == {"entered": 1, "exited": 1}
+
+    events["entered"] = 0
+    events["exited"] = 0
+    behavior["error"] = PermissionError("firewall blocked")
+    with pytest.raises(PermissionError, match="firewall blocked"):
+        desk.is_network_online_multi(["127.0.0.1"], port=53, timeout=0.1)
+    assert events == {"entered": 1, "exited": 1}
+
+    boundary_src = (repo_root / "scripts" / "run_release_boundary_contracts.py").read_text(encoding="utf-8")
+    assert "U:/voothi/20240411110510-autohotkey" not in boundary_src
+    assert (
+        "os.environ.get('KARDENWORT_NATIVE_REPO', str(ROOT.parent / '20240411110510-autohotkey'))"
+        in boundary_src
+    )
+
+    cleanup_tree = ast.parse(
+        (repo_root / "scripts" / "cleanup_blended_translations.py").read_text(encoding="utf-8")
+    )
+    broad_handlers = [
+        node.lineno
+        for node in ast.walk(cleanup_tree)
+        if isinstance(node, ast.ExceptHandler)
+        and (
+            node.type is None
+            or (isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException"))
+        )
+    ]
+    assert broad_handlers == []
