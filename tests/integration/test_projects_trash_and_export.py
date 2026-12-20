@@ -2882,3 +2882,1084 @@ def test_f1_membership_precondition_concurrent_writers_barrier(tmp_path: Path):
         winner_del = next(body for st, body in del_results if st == 200)
         assert winner_del["data"]["deleted_count"] == 3
         assert ro_db.search_sessions(language="de")[1] == 0
+
+
+# =============================================================================
+# 9. Step 7.15 Phase 4: Reversible TSV Transport & Migration (F4, F5)
+# =============================================================================
+
+
+def _assert_session_bundle_matches_expected(
+    bundle: dict[str, Any] | None,
+    *,
+    expected_session: dict[str, Any],
+    expected_sentences: list[dict[str, Any]],
+    expected_words: list[dict[str, Any]],
+    label: str,
+) -> None:
+    assert bundle is not None, label
+    sess = bundle["session"]
+    for key, val in expected_session.items():
+        assert sess[key] == val, (label, "session", key, sess[key], val)
+
+    got_sents = sorted(bundle["sentences"], key=lambda r: r["sentence_index"])
+    assert len(got_sents) == len(expected_sentences), (label, "sentences_len", got_sents)
+    for got_s, exp_s in zip(got_sents, expected_sentences):
+        for key, val in exp_s.items():
+            assert got_s[key] == val, (label, "sentence", exp_s["sentence_index"], key, got_s[key], val)
+
+    got_words = sorted(
+        bundle["words"],
+        key=lambda w: (w["sentence_index"], w["token_order"], str(w["lemma"] or "").lower()),
+    )
+    exp_words_sorted = sorted(
+        expected_words,
+        key=lambda w: (w["sentence_index"], w["token_order"], str(w["lemma"] or "").lower()),
+    )
+    assert len(got_words) == len(exp_words_sorted), (label, "words_len", got_words)
+    for got_w, exp_w in zip(got_words, exp_words_sorted):
+        for key, val in exp_w.items():
+            assert got_w[key] == val, (
+                label,
+                "word",
+                (exp_w["sentence_index"], exp_w["token_order"], exp_w["lemma"]),
+                key,
+                got_w[key],
+                val,
+            )
+
+
+def test_f4_real_92col_mapping_roundtrip_sparse_coords_contraction_zero_word_and_study_fields(tmp_path: Path):
+    """Step 7.15 Task 4.1: Lossless 92-col round-trip preserves sparse coords, contraction, zero-word & study fields."""
+    import kardenwort_tsv_contracts as tc
+
+    real_mapping_text = (ROOT_DIR / "anki-mapping.ini").read_text(encoding="utf-8-sig")
+    expected_92_headers = list(desk.load_anki_mapping(ROOT_DIR / "anki-mapping.ini")["fields"].keys())
+    assert len(expected_92_headers) == 92
+
+    zid_a = "20261220410001"
+    raw_text_a = "  Erster Satz im Park.  \n\n  Zweiter Satz.  \n123!"
+    expected_sess_a = {
+        "slug": "f4-real92-rich",
+        "source_language": "de",
+        "target_language": "ru",
+        "text_mode": "multi",
+        "source_raw_text": raw_text_a,
+    }
+    expected_sents_a = [
+        {
+            "sentence_index": 1,
+            "sentence_source": "  Erster Satz im Park.  ",
+            "sentence_destination": "  Main Dest 1.  ",
+            "sentence_destination2": "  Pad Dest 1.  ",
+            "sentence_source_ipa": "/\u02c8e\u02d0\u0250\u032fst\u0250/",
+            "sentence_source_audio": "[sound:s1.mp3]",
+            "text_provenance": "live:google",
+        },
+        {
+            "sentence_index": 2,
+            "sentence_source": "  Zweiter Satz.  ",
+            "sentence_destination": "  Main Dest 2.  ",
+            "sentence_destination2": "  Pad Dest 2.  ",
+            "sentence_source_ipa": None,
+            "sentence_source_audio": None,
+            "text_provenance": "live:deepl",
+        },
+        {
+            "sentence_index": 3,
+            "sentence_source": "123!",
+            "sentence_destination": "123-main!",
+            "sentence_destination2": "123-pad!",
+            "sentence_source_ipa": "/123/",
+            "sentence_source_audio": "[sound:s3.mp3]",
+            "text_provenance": "live:google",
+        },
+    ]
+    expected_words_a = [
+        {
+            "sentence_index": 1,
+            "token_order": 3,
+            "quotation": "Satz",
+            "inflected_form": "Satzes",
+            "lemma": "Satz",
+            "pos": "n.",
+            "gender": "m",
+            "morphology": "Noun|Masc|Gen|Sg",
+            "ipa": "/zats/",
+            "word_destination": "  \u043f\u0440\u0435\u0434\u043b\u043e\u0436\u0435\u043d\u0438\u0435  ",
+            "word_destination_inflected": "\u043f\u0440\u0435\u0434\u043b\u043e\u0436\u0435\u043d\u0438\u044f",
+            "selected": 1,
+            "leitner_box": 4,
+            "leitner_due": "2026-12-31",
+            "deck": "German::DeckA",
+            "classification_oxford": "A2",
+            "classification_goethe": "B1",
+            "word_provenance": "live:google",
+            "extra_fields": {
+                "Note": "Independent note 1",
+                "TextSourceURL": "https://example.test/article-1",
+                "WordSource2": "AltSatz2",
+                "WordSourceInflectedForm2": "AltSatzes2",
+                "Source": "Book A",
+                "SourceURL": "https://example.test/src-1",
+                "TextSource": "Chapter 1",
+                "TextDestination": "\u0413\u043b\u0430\u0432\u0430 1",
+                "WordRussian": "\u0444\u0440\u0430\u0437\u0430",
+                "Image": "<img src='a.png'>",
+                "ToggleAlwaysEmptyField": "keep-explicit",
+            },
+        },
+        {
+            "sentence_index": 1,
+            "token_order": 8,
+            "quotation": "Park",
+            "inflected_form": "Park",
+            "lemma": "Park",
+            "pos": "n.",
+            "gender": "m",
+            "morphology": None,
+            "ipa": None,
+            "word_destination": "\u043f\u0430\u0440\u043a",
+            "word_destination_inflected": None,
+            "selected": 0,
+            "leitner_box": 2,
+            "leitner_due": None,
+            "deck": None,
+            "classification_oxford": None,
+            "classification_goethe": None,
+            "word_provenance": "live:deepl",
+            "extra_fields": {
+                "Note": "",
+                "TextSourceURL": "",
+                "WordSource2": "",
+                "WordSourceInflectedForm2": "",
+            },
+        },
+        {
+            "sentence_index": 2,
+            "token_order": 0,
+            "quotation": "Zweiter",
+            "inflected_form": "Zweiter",
+            "lemma": "zweiter",
+            "pos": "adj.",
+            "gender": None,
+            "morphology": None,
+            "ipa": None,
+            "word_destination": "\u0432\u0442\u043e\u0440\u043e\u0439",
+            "word_destination_inflected": None,
+            "selected": 1,
+            "leitner_box": 1,
+            "leitner_due": None,
+            "deck": None,
+            "classification_oxford": None,
+            "classification_goethe": None,
+            "word_provenance": None,
+            "extra_fields": None,
+        },
+    ]
+
+    zid_b = "20261220410002"
+    expected_sess_b = {
+        "slug": "f4-im-contraction",
+        "source_language": "de",
+        "target_language": "ru",
+        "text_mode": "single",
+        "source_raw_text": "Ich bin im Haus.",
+    }
+    expected_sents_b = [
+        {
+            "sentence_index": 1,
+            "sentence_source": "Ich bin im Haus.",
+            "sentence_destination": "\u042f \u0432 \u0434\u043e\u043c\u0435.",
+            "sentence_destination2": "\u042f \u0432 \u0434\u043e\u043c\u0435 (2).",
+            "sentence_source_ipa": None,
+            "sentence_source_audio": None,
+            "text_provenance": "live:google",
+        },
+    ]
+    expected_words_b = [
+        {
+            "sentence_index": 1,
+            "token_order": 3,
+            "quotation": "im",
+            "inflected_form": "im",
+            "lemma": "in",
+            "pos": "prep.",
+            "gender": None,
+            "morphology": None,
+            "ipa": None,
+            "word_destination": "\u0432",
+            "word_destination_inflected": None,
+            "selected": 1,
+            "leitner_box": 1,
+            "leitner_due": None,
+            "deck": None,
+            "classification_oxford": None,
+            "classification_goethe": None,
+            "word_provenance": "live:google",
+            "extra_fields": {"Note": "prep-note", "WordSource2": "in-alt"},
+        },
+        {
+            "sentence_index": 1,
+            "token_order": 3,
+            "quotation": "im",
+            "inflected_form": "im",
+            "lemma": "dem",
+            "pos": "art.",
+            "gender": "n",
+            "morphology": None,
+            "ipa": None,
+            "word_destination": "\u0430\u0440\u0442\u0438\u043a\u043b\u044c",
+            "word_destination_inflected": None,
+            "selected": 0,
+            "leitner_box": 1,
+            "leitner_due": None,
+            "deck": None,
+            "classification_oxford": None,
+            "classification_goethe": None,
+            "word_provenance": "live:google",
+            "extra_fields": {"Note": "art-note", "WordSourceInflectedForm2": "dem-alt"},
+        },
+    ]
+
+    with _AdminControllerFixture(tmp_path / "primary", token="f4-real92-tok", mapping_text=real_mapping_text) as fx:
+        db: KardenwortDB = fx.env["db"]
+        db_file: Path = fx.env["resolved_paths"]["sqlite_db_path"]
+
+        db.save_session_bundle(
+            session={"zid": zid_a, **expected_sess_a},
+            sentences=[{"session_zid": zid_a, **s} for s in expected_sents_a],
+            words=[{"session_zid": zid_a, **w} for w in expected_words_a],
+        )
+        db.save_session_bundle(
+            session={"zid": zid_b, **expected_sess_b},
+            sentences=[{"session_zid": zid_b, **s} for s in expected_sents_b],
+            words=[{"session_zid": zid_b, **w} for w in expected_words_b],
+        )
+
+        # Download via both GET endpoints and confirm exact 92 study headers
+        dl_bytes_by_zid: dict[str, bytes] = {}
+        for z in (zid_a, zid_b):
+            st_1, b_1 = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{z}/tsv")
+            st_2, b_2 = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/admin/sessions/{z}/tsv")
+            assert st_1 == 200 and st_2 == 200
+            assert b_1 == b_2
+            _c, dl_headers, _r = tc.parse_logical_tsv_stream(b_1.decode("utf-8"))
+            assert len(dl_headers) == 92
+            assert dl_headers == expected_92_headers
+            dl_bytes_by_zid[z] = b_1
+
+        ro = KardenwortDB(db_path=db_file, read_only=True)
+        for src_zid, exp_sess, exp_sents, exp_words, base_idx in (
+            (zid_a, expected_sess_a, expected_sents_a, expected_words_a, 10),
+            (zid_b, expected_sess_b, expected_sents_b, expected_words_b, 20),
+        ):
+            raw_dl = dl_bytes_by_zid[src_zid]
+            text_dl = raw_dl.decode("utf-8")
+            for offset, (route, mode) in enumerate(
+                (
+                    ("/api/v1/sessions/import-tsv", "json"),
+                    ("/api/v1/admin/sessions/import-tsv", "json"),
+                    ("/api/v1/sessions/import-tsv", "raw"),
+                    ("/api/v1/admin/sessions/import-tsv", "raw"),
+                )
+            ):
+                new_zid = f"2026122041{base_idx + offset:04d}"
+                if mode == "json":
+                    st, pay = _admin_json_request(
+                        fx.base_url,
+                        fx.token,
+                        "POST",
+                        route,
+                        {"tsv_content": text_dl, "session_zid": new_zid},
+                    )
+                    assert st == 200, (route, mode, new_zid, st, pay)
+                else:
+                    st, body = _admin_raw_request(
+                        fx.base_url,
+                        fx.token,
+                        "POST",
+                        f"{route}?session_zid={new_zid}",
+                        raw_dl,
+                    )
+                    assert st == 200, (route, mode, new_zid, st, body.decode("utf-8"))
+
+                reopened = ro.get_session_bundle(new_zid)
+                _assert_session_bundle_matches_expected(
+                    reopened,
+                    expected_session=exp_sess,
+                    expected_sentences=exp_sents,
+                    expected_words=exp_words,
+                    label=f"{src_zid}:{route}:{mode}",
+                )
+
+        # Verify SqliteStorageAdapter.restore_session preserves explicit empty WordSource2 on (1, 8)
+        imported_a_zid = "20261220410010"
+        restored_a = SqliteStorageAdapter(
+            config=fx.env["config"],
+            resolved_paths=fx.env["resolved_paths"],
+            db_path=db_file,
+            read_only=True,
+        ).restore_session(imported_a_zid)
+        ws2_col = restored_a["headers"].index("WordSource2")
+        ws2_inf_col = restored_a["headers"].index("WordSourceInflectedForm2")
+        q_col = restored_a["headers"].index("Quotation")
+        by_q = {row[q_col]: row for row in restored_a["data_rows"]}
+        assert by_q["Satz"][ws2_col] == "AltSatz2"
+        assert by_q["Satz"][ws2_inf_col] == "AltSatzes2"
+        assert by_q["Park"][ws2_col] == ""
+        assert by_q["Park"][ws2_inf_col] == ""
+
+    # Cold database import of exact downloaded bytes
+    with _AdminControllerFixture(tmp_path / "cold", token="f4-cold-tok", mapping_text=real_mapping_text) as cold_fx:
+        cold_zid = "20261220410099"
+        st_cold, cold_body = _admin_raw_request(
+            cold_fx.base_url,
+            cold_fx.token,
+            "POST",
+            f"/api/v1/sessions/import-tsv?session_zid={cold_zid}",
+            dl_bytes_by_zid[zid_a],
+        )
+        assert st_cold == 200, (st_cold, cold_body.decode("utf-8"))
+        cold_ro = KardenwortDB(db_path=cold_fx.env["resolved_paths"]["sqlite_db_path"], read_only=True)
+        _assert_session_bundle_matches_expected(
+            cold_ro.get_session_bundle(cold_zid),
+            expected_session=expected_sess_a,
+            expected_sentences=expected_sents_a,
+            expected_words=expected_words_a,
+            label="cold-db",
+        )
+
+
+def test_f5_unicode_separators_padded_headers_aliases_query_multiplicity_and_oversized_ints(tmp_path: Path):
+    """Step 7.15 Task 4.2: Unicode separators, padded headers/aliases, query multiplicity, overflow & mappings."""
+    import subprocess
+    import sys
+
+    real_mapping_text = (ROOT_DIR / "anki-mapping.ini").read_text(encoding="utf-8-sig")
+
+    def _q(val: str) -> str:
+        return '"' + val.replace('"', '""') + '"'
+
+    src_uni = 'A\u2028B\u2029C\u0085D\u000bE\rF\r\nG\n# hash\t"q"'
+    dst_uni = 'X\u2028Y\u2029Z\u0085W\u000bV\r\nU'
+    unquoted_uni = 'Wort\u2028X\u2029Y\u0085Z\u000b'
+    uni_tsv = (
+        "\ufeff"
+        "# leading comment\r"
+        "\r\n"
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tSentenceDestination\t"
+        "Quotation\tWordSource\tWordDestination\tDeskSelected\n"
+        f"0\t1\t{_q(src_uni)}\t{_q(dst_uni)}\t{_q(unquoted_uni)}\t{unquoted_uni}\t"
+        "\u043f\u0435\u0440\u0435\u0432\u043e\u0434\t1\n"
+        f"2\t2\tPlain sentence.\tPlain dest.\tHaus\tHaus\t\u0434\u043e\u043c\t0\n"
+    )
+
+    with _AdminControllerFixture(tmp_path / "f5_http", token="f5-tok", mapping_text=real_mapping_text) as fx:
+        db: KardenwortDB = fx.env["db"]
+        db_file: Path = fx.env["resolved_paths"]["sqlite_db_path"]
+        ro = KardenwortDB(db_path=db_file, read_only=True)
+
+        # 1. Unicode separators, CR/LF/CRLF, BOM, quotes, tabs, blanks, hash lines across both aliases & modes
+        for idx, (route, mode) in enumerate(
+            (
+                ("/api/v1/sessions/import-tsv", "json"),
+                ("/api/v1/admin/sessions/import-tsv", "json"),
+                ("/api/v1/sessions/import-tsv", "raw"),
+                ("/api/v1/admin/sessions/import-tsv", "raw"),
+            ),
+            start=1,
+        ):
+            uzid = f"2026122042010{idx}"
+            if mode == "json":
+                st, pay = _admin_json_request(
+                    fx.base_url, fx.token, "POST", route, {"tsv_content": uni_tsv, "session_zid": uzid}
+                )
+                assert st == 200, (route, mode, st, pay)
+            else:
+                st, raw = _admin_raw_request(
+                    fx.base_url, fx.token, "POST", f"{route}?session_zid={uzid}", uni_tsv.encode("utf-8")
+                )
+                assert st == 200, (route, mode, st, raw.decode("utf-8"))
+            bundle = ro.get_session_bundle(uzid)
+            assert bundle is not None
+            sents = {s["sentence_index"]: s for s in bundle["sentences"]}
+            assert sents[1]["sentence_source"] == src_uni
+            assert sents[1]["sentence_destination"] == dst_uni
+            assert len(bundle["words"]) == 2
+            assert bundle["words"][0]["quotation"] == unquoted_uni
+            assert bundle["words"][0]["lemma"] == unquoted_uni
+            assert bundle["words"][1]["token_order"] == 2
+
+        # 2. Padded valid headers and word_translation / selected aliases survive
+        padded_ok_tsv = (
+            " TokenOrder \t SentenceSourceIndex \t SentenceSource \t WordSource \t word_translation \t selected \n"
+            "3\t1\tDas Haus.\tHaus\t\u0434\u043e\u043c\t1\n"
+        )
+        for idx, (route, mode) in enumerate(
+            (
+                ("/api/v1/sessions/import-tsv", "json"),
+                ("/api/v1/admin/sessions/import-tsv", "raw"),
+            ),
+            start=1,
+        ):
+            pzid = f"2026122042020{idx}"
+            if mode == "json":
+                st, pay = _admin_json_request(
+                    fx.base_url, fx.token, "POST", route, {"tsv_content": padded_ok_tsv, "session_zid": pzid}
+                )
+                assert st == 200, (route, st, pay)
+            else:
+                st, raw = _admin_raw_request(
+                    fx.base_url, fx.token, "POST", f"{route}?session_zid={pzid}", padded_ok_tsv.encode("utf-8")
+                )
+                assert st == 200, (route, st, raw.decode("utf-8"))
+            p_bundle = ro.get_session_bundle(pzid)
+            assert p_bundle is not None
+            pw = p_bundle["words"][0]
+            assert (pw["sentence_index"], pw["token_order"]) == (1, 3)
+            assert pw["word_destination"] == "\u0434\u043e\u043c"
+            assert pw["selected"] == 1
+
+        # 3. Partial layout with only SentenceDestination2 configured as primary
+        partial_sd2_tsv = (
+            "TokenOrder\tSentenceSourceIndex\tSentenceSource\tSentenceDestination2\tWordSource\n"
+            "0\t1\tDas Haus.\tPrimaryFromSD2\tHaus\n"
+        )
+        sd2_zid = "20261220420250"
+        st_sd2, pay_sd2 = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/sessions/import-tsv",
+            {"tsv_content": partial_sd2_tsv, "session_zid": sd2_zid},
+        )
+        assert st_sd2 == 200, (st_sd2, pay_sd2)
+        sd2_bundle = ro.get_session_bundle(sd2_zid)
+        assert sd2_bundle is not None
+        assert sd2_bundle["sentences"][0]["sentence_destination"] == "PrimaryFromSD2"
+        assert sd2_bundle["sentences"][0]["sentence_destination2"] is None
+
+        # Verify restore_session with a partial mapping (only SD2 configured as primary) projects PrimaryFromSD2
+        partial_map_file = tmp_path / "f5_http" / "partial-sd2-mapping.ini"
+        partial_map_file.write_text(
+            "[fields]\n"
+            "TokenOrder\nSentenceSourceIndex\nSentenceSource\nSentenceDestination2\n"
+            "Quotation\nWordSource\n\n"
+            "[desk_columns]\n"
+            "SentenceDestination2=sentence_destination\n",
+            encoding="utf-8",
+        )
+        partial_paths = dict(fx.env["resolved_paths"], anki_mapping_file=partial_map_file)
+        partial_restored = SqliteStorageAdapter(
+            config=fx.env["config"],
+            resolved_paths=partial_paths,
+            db_path=db_file,
+            read_only=True,
+        ).restore_session(sd2_zid)
+        p_sd2_col = partial_restored["headers"].index("SentenceDestination2")
+        assert partial_restored["data_rows"][0][p_sd2_col] == "PrimaryFromSD2"
+
+        # Verify unconfigured mapping stores SD2 in sentence_destination2 without copying to primary
+        uncfg_map_file = tmp_path / "f5_http" / "uncfg-sd2-mapping.ini"
+        uncfg_map_file.write_text(
+            "[fields]\n"
+            "TokenOrder\nSentenceSourceIndex\nSentenceSource\nSentenceDestination2\n"
+            "Quotation\nWordSource\n",
+            encoding="utf-8",
+        )
+        uncfg_bundle = desk.parse_tsv_to_bundle(
+            partial_sd2_tsv,
+            session_zid="20261220420251",
+            resolved_paths={"anki_mapping_file": uncfg_map_file},
+            allow_path=False,
+        )
+        assert uncfg_bundle["sentences"][0]["sentence_destination"] is None
+        assert uncfg_bundle["sentences"][0]["sentence_destination2"] == "PrimaryFromSD2"
+
+        # 4. Padded foreign owner, normalized duplicate headers, bad/mixed/oversized coords -> 400
+        bad_tsv_cases: list[tuple[str, str, bytes]] = [
+            (
+                "padded-foreign-owner",
+                "20261220420301",
+                b" SessionZid \tTokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n"
+                b"20261220999999\t0\t1\tDas Haus.\tHaus\n",
+            ),
+            (
+                "dup-padded-header",
+                "20261220420302",
+                b"WordSource\t WordSource \tSentenceSource\nHaus\tBaum\tSatz.\n",
+            ),
+            (
+                "dup-word-translation-alias",
+                "20261220420303",
+                b"WordSource\tWordDestination\t word_translation \tSentenceSource\nHaus\ta\tb\tSatz.\n",
+            ),
+            (
+                "dup-selected-alias",
+                "20261220420304",
+                b"WordSource\tDeskSelected\t selected \tSentenceSource\nHaus\t1\t0\tSatz.\n",
+            ),
+            (
+                "dup-session-zid-alias",
+                "20261220420305",
+                b" SessionZid \tsession_zid\tWordSource\tSentenceSource\n"
+                b"20261220420305\t20261220420305\tHaus\tSatz.\n",
+            ),
+            (
+                "padded-negative-token-order",
+                "20261220420306",
+                b" TokenOrder \tSentenceSourceIndex\tSentenceSource\tWordSource\n-1\t1\tSatz.\tHaus\n",
+            ),
+            (
+                "mixed-blank-token-order",
+                "20261220420307",
+                b"TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n0\t1\tSatz.\tHaus\n\t1\tSatz.\tBaum\n",
+            ),
+            (
+                "sqlite-int64-overflow-token-order",
+                "20261220420308",
+                b"TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n"
+                b"9223372036854775808\t1\tSatz.\tHaus\n",
+            ),
+            (
+                "coord-overflow-sentence-index",
+                "20261220420309",
+                b"TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n"
+                b"0\t2147483648\tSatz.\tHaus\n",
+            ),
+            (
+                "zero-based-shift-overflow",
+                "20261220420310",
+                b"TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n"
+                b"0\t0\tEins.\tHaus\n1\t2147483647\tZwei.\tBaum\n",
+            ),
+            (
+                "digit-budget-token-order",
+                "20261220420311",
+                b"TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n"
+                + (b"9" * 5000)
+                + b"\t1\tSatz.\tHaus\n",
+            ),
+            (
+                "digit-budget-sentence-index",
+                "20261220420312",
+                b"TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n0\t"
+                + (b"9" * 5000)
+                + b"\tSatz.\tHaus\n",
+            ),
+            (
+                "invalid-utf8",
+                "20261220420313",
+                b"WordSource\tSentenceSource\n\xff\xfe\tSatz.\n",
+            ),
+        ]
+        for label, bad_zid, payload_bytes in bad_tsv_cases:
+            for route in ("/api/v1/sessions/import-tsv", "/api/v1/admin/sessions/import-tsv"):
+                st_err, err_raw = _admin_raw_request(
+                    fx.base_url, fx.token, "POST", f"{route}?session_zid={bad_zid}", payload_bytes
+                )
+                err_json = json.loads(err_raw.decode("utf-8"))
+                assert st_err == 400, (label, route, st_err, err_json)
+                assert err_json.get("error_code") == "INVALID_PAYLOAD", (label, route, err_json)
+                err_msg = str(err_json.get("message", ""))
+                assert len(err_msg) < 512, (label, route, len(err_msg))
+                assert ro.get_session_bundle(bad_zid) is None, (label, route)
+
+        # 5. Duplicate query selectors, conflicting filenames/languages/slugs, conflicting JSON aliases -> 400
+        minimal_tsv = "TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n0\t1\tHallo.\tHallo\n"
+        bad_queries = [
+            "?session_zid=20261220420401&session_zid=20261220420402",
+            "?zid=20261220420401&zid=20261220420402",
+            "?session_zid=20261220420401&session_zid=",
+            "?filename=20261220420401-a.de.tsv&filename=20261220420402-b.de.tsv",
+            "?filename=alpha.de.tsv&filename=beta.de.tsv",
+            "?session_zid=20261220420401&language=de&language=en",
+            "?session_zid=20261220420401&slug=one&slug=two",
+        ]
+        for qs_str in bad_queries:
+            for route in ("/api/v1/sessions/import-tsv", "/api/v1/admin/sessions/import-tsv"):
+                st_r, raw_r = _admin_raw_request(
+                    fx.base_url, fx.token, "POST", f"{route}{qs_str}", minimal_tsv.encode("utf-8")
+                )
+                assert st_r == 400, (route, qs_str, st_r, raw_r.decode("utf-8"))
+                assert json.loads(raw_r.decode("utf-8")).get("error_code") == "INVALID_PAYLOAD"
+                st_j, pay_j = _admin_json_request(
+                    fx.base_url, fx.token, "POST", f"{route}{qs_str}", {"tsv_content": minimal_tsv}
+                )
+                assert st_j == 400, (route, qs_str, st_j, pay_j)
+                assert pay_j.get("error_code") == "INVALID_PAYLOAD"
+
+        st_dup_body, pay_dup_body = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/sessions/import-tsv",
+            {
+                "tsv_content": minimal_tsv,
+                "content": minimal_tsv + "1\t1\tExtra.\tExtra\n",
+                "session_zid": "20261220420499",
+            },
+        )
+        assert st_dup_body == 400 and pay_dup_body.get("error_code") == "INVALID_PAYLOAD"
+
+        # 6. Valid collision still returns 409 ROW_STALE and preserves Trash
+        trash_zid = "20261220420501"
+        _seed_admin_session(db, trash_zid, slug="keep-trash", language="de", raw_text="Trashed.")
+        assert db.soft_delete_session(trash_zid) is True
+        st_col, pay_col = _admin_json_request(
+            fx.base_url, fx.token, "POST", "/api/v1/sessions/import-tsv",
+            {"tsv_content": minimal_tsv, "session_zid": trash_zid},
+        )
+        assert st_col == 409 and pay_col.get("error_code") == "ROW_STALE"
+        assert trash_zid in {s["zid"] for s in db.get_deleted_sessions()}
+
+    # 7. Restore & CLI controls for Unicode separators, padded foreign owner, and oversized ints
+    mig_env = _make_project_env(tmp_path / "f5_cli", mapping_text=real_mapping_text)
+    res_dir: Path = mig_env["results_dir"]
+    cli_cfg = tmp_path / "f5_cli" / "config.ini"
+    cli_cfg.write_text(
+        "[storage]\nbackend = sqlite\n"
+        f"sqlite_db_path = {mig_env['resolved_paths']['sqlite_db_path']}\n"
+        "[settings]\ndefault_language = de\ndefault_target_language = ru\n"
+        f"anki_mapping_file = {mig_env['resolved_paths']['anki_mapping_file']}\n"
+        "[project_structure]\n"
+        f"generated_results_dir = {res_dir}\n"
+        "[environment]\n"
+        f"kardenwort_workspace = {tmp_path / 'f5_cli'}\n",
+        encoding="utf-8",
+    )
+
+    z_uni_cli = "20261220420601"
+    (res_dir / f"{z_uni_cli}-uni.de.tsv").write_bytes(uni_tsv.encode("utf-8"))
+    z_owner_cli = "20261220420602"
+    (res_dir / f"{z_owner_cli}-badowner.de.tsv").write_bytes(
+        b" SessionZid \tTokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n"
+        b"20261220999999\t0\t1\tSatz.\tHaus\n"
+    )
+    z_big_cli = "20261220420603"
+    (res_dir / f"{z_big_cli}-big.de.tsv").write_bytes(
+        b"TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n"
+        + (b"9" * 5000)
+        + b"\t1\tSatz.\tHaus\n"
+    )
+
+    tsv_adapter = TsvStorageAdapter(config=mig_env["config"], resolved_paths=mig_env["resolved_paths"])
+    restored_uni = tsv_adapter.restore_session(z_uni_cli, results_dir=res_dir)
+    assert len(restored_uni["data_rows"]) == 2
+    assert restored_uni["data_rows"][0][restored_uni["headers"].index("SentenceSource")] == src_uni
+    for bad_restore_zid in (z_owner_cli, z_big_cli):
+        with pytest.raises(StructuredError) as r_err:
+            tsv_adapter.restore_session(bad_restore_zid, results_dir=res_dir)
+        assert r_err.value.error_code == ErrorCode.INVALID_STATE
+
+    desk_script = str(Path(desk.__file__).resolve())
+    proc = subprocess.run(
+        [sys.executable, "-B", desk_script, "--config", str(cli_cfg), "migrate-tsvs-to-db", "--json"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
+    mig_out = json.loads(proc.stdout)
+    assert mig_out["ok"] is False
+    assert mig_out["migrated_sessions"] == 1
+    assert mig_out["failed_files"] == 2
+    cli_ro = KardenwortDB(db_path=mig_env["resolved_paths"]["sqlite_db_path"], read_only=True)
+    uni_b = cli_ro.get_session_bundle(z_uni_cli)
+    assert uni_b is not None and uni_b["sentences"][0]["sentence_source"] == src_uni
+    assert cli_ro.get_session_bundle(z_owner_cli) is None
+    assert cli_ro.get_session_bundle(z_big_cli) is None
+
+    # 8. Malformed mapping (duplicate column in [fields], ambiguous [desk_columns]) fails fast
+    bad_dup_map = tmp_path / "dup-map.ini"
+    bad_dup_map.write_text("[fields]\nWordSource\nwordsource\n", encoding="utf-8")
+    with pytest.raises(StructuredError) as dm_err:
+        desk.parse_tsv_to_bundle(
+            minimal_tsv,
+            session_zid="20261220420701",
+            resolved_paths={"anki_mapping_file": bad_dup_map},
+            allow_path=False,
+        )
+    assert dm_err.value.error_code == ErrorCode.INVALID_STATE
+
+    bad_ambig_map = tmp_path / "ambig-map.ini"
+    bad_ambig_map.write_text(
+        "[fields]\nColA\nColB\n[desk_columns]\nColA=lemma\nColB=lemma\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(StructuredError) as am_err:
+        desk.parse_tsv_to_bundle(
+            "ColA\tColB\tSentenceSource\na\tb\tSatz.\n",
+            session_zid="20261220420702",
+            resolved_paths={"anki_mapping_file": bad_ambig_map},
+            allow_path=False,
+        )
+    assert am_err.value.error_code == ErrorCode.INVALID_STATE
+
+
+def test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability(tmp_path: Path):
+    """Step 7.15 Task 4.6: Mixed migration with legacy, versioned, companion precedence, damage & rerun."""
+    import subprocess
+    import sys
+
+    real_mapping_text = (ROOT_DIR / "anki-mapping.ini").read_text(encoding="utf-8-sig")
+
+    # Export two versioned Desk downloads from a source controller instance
+    z_ver_nocomp = "20261220460101"
+    z_ver_comp = "20261220460102"
+    raw_nocomp_text = "  Erster Satz im Park.  \n\n123!"
+    with _AdminControllerFixture(tmp_path / "src_ctrl", token="p4-mig-tok", mapping_text=real_mapping_text) as fx:
+        src_db: KardenwortDB = fx.env["db"]
+        src_db.save_session_bundle(
+            session={
+                "zid": z_ver_nocomp,
+                "slug": "ver-nocomp",
+                "source_language": "de",
+                "target_language": "ru",
+                "text_mode": "multi",
+                "source_raw_text": raw_nocomp_text,
+            },
+            sentences=[
+                {
+                    "session_zid": z_ver_nocomp,
+                    "sentence_index": 1,
+                    "sentence_source": "  Erster Satz im Park.  ",
+                    "sentence_destination": "Main 1",
+                    "sentence_destination2": "Pad 1",
+                    "text_provenance": "live:google",
+                },
+                {
+                    "session_zid": z_ver_nocomp,
+                    "sentence_index": 2,
+                    "sentence_source": "123!",
+                    "sentence_destination": "123-m",
+                    "sentence_destination2": "123-p",
+                    "text_provenance": "live:google",
+                },
+            ],
+            words=[
+                {
+                    "session_zid": z_ver_nocomp,
+                    "sentence_index": 1,
+                    "token_order": 3,
+                    "quotation": "im",
+                    "lemma": "in",
+                    "word_destination": "\u0432",
+                    "selected": 1,
+                    "extra_fields": {"Note": "mig-note-in", "WordSource2": "in2"},
+                },
+                {
+                    "session_zid": z_ver_nocomp,
+                    "sentence_index": 1,
+                    "token_order": 3,
+                    "quotation": "im",
+                    "lemma": "dem",
+                    "word_destination": "\u0430\u0440\u0442",
+                    "selected": 0,
+                    "extra_fields": {"TextSourceURL": "https://mig.test", "WordSourceInflectedForm2": ""},
+                },
+            ],
+        )
+        src_db.save_session_bundle(
+            session={
+                "zid": z_ver_comp,
+                "slug": "ver-comp",
+                "source_language": "de",
+                "target_language": "ru",
+                "text_mode": "single",
+                "source_raw_text": "Default meta text.",
+            },
+            sentences=[
+                {
+                    "session_zid": z_ver_comp,
+                    "sentence_index": 1,
+                    "sentence_source": "Default meta text.",
+                    "sentence_destination": "Dest.",
+                }
+            ],
+            words=[
+                {
+                    "session_zid": z_ver_comp,
+                    "sentence_index": 1,
+                    "token_order": 5,
+                    "quotation": "Default",
+                    "lemma": "default",
+                }
+            ],
+        )
+        st1, dl_nocomp = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{z_ver_nocomp}/tsv")
+        st2, dl_comp = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{z_ver_comp}/tsv")
+        assert st1 == 200 and st2 == 200
+
+    # Prepare mixed migration directory
+    mig_root = tmp_path / "mixed_p4"
+    mig_env = _make_project_env(mig_root, mapping_text=real_mapping_text)
+    mig_db: KardenwortDB = mig_env["db"]
+    res_dir: Path = mig_env["results_dir"]
+    db_file: Path = mig_env["resolved_paths"]["sqlite_db_path"]
+
+    z_active = "20261220460201"
+    z_trashed = "20261220460202"
+    _seed_admin_session(mig_db, z_active, slug="keep-active", language="de", raw_text="Keep active.")
+    _seed_admin_session(mig_db, z_trashed, slug="keep-trashed", language="de", raw_text="Keep trashed.")
+    assert mig_db.soft_delete_session(z_trashed) is True
+    snap_active = _snapshot_session_tables(db_file, z_active)
+    snap_trashed = _snapshot_session_tables(db_file, z_trashed)
+
+    # 1) Legacy coordinate-free file
+    z_legacy = "20261220460103"
+    (res_dir / f"{z_legacy}-legacy.de.tsv").write_text(
+        "Quotation\tWordSource\tWordDestination\tSentenceSource\tSentenceDestination\n"
+        "Haus\tHaus\t\u0434\u043e\u043c\tDas Haus.\t\u0414\u043e\u043c.\n",
+        encoding="utf-8",
+    )
+    # 2) Versioned download with NO companion
+    (res_dir / f"{z_ver_nocomp}-ver-nocomp.de.tsv").write_bytes(dl_nocomp)
+    # 3) Versioned download WITH both exact and lower-ranked unsuffixed companion
+    (res_dir / f"{z_ver_comp}-ver-comp.de.tsv").write_bytes(dl_comp)
+    (res_dir / f"{z_ver_comp}-ver-comp.txt").write_text("Lower unsuffixed companion.", encoding="utf-8")
+    (res_dir / f"{z_ver_comp}-ver-comp.de.txt").write_text("Exact stem companion wins.", encoding="utf-8")
+    # 4) Damaged files: tampered metadata + mixed blank/explicit TokenOrder
+    z_dmg_meta = "20261220460104"
+    dmg_meta_path = res_dir / f"{z_dmg_meta}-tampered.de.tsv"
+    dmg_meta_path.write_bytes(dl_nocomp.replace(b"mig-note-in", b"tampered-note", 1))
+    z_dmg_mix = "20261220460105"
+    dmg_mix_path = res_dir / f"{z_dmg_mix}-mixed.de.tsv"
+    dmg_mix_path.write_text(
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n"
+        "0\t1\tSatz.\tHaus\n"
+        "\t1\tSatz.\tBaum\n",
+        encoding="utf-8",
+    )
+    # 5) Colliding existing active and trashed files
+    (res_dir / f"{z_active}-active.de.tsv").write_text(
+        "WordSource\tSentenceSource\nX\tOverwrite.\n", encoding="utf-8"
+    )
+    (res_dir / f"{z_trashed}-trashed.de.tsv").write_text(
+        "WordSource\tSentenceSource\nY\tRevive.\n", encoding="utf-8"
+    )
+
+    cfg_ini = mig_root / "config.ini"
+    cfg_ini.write_text(
+        "[storage]\nbackend = sqlite\n"
+        f"sqlite_db_path = {db_file}\n"
+        "[settings]\ndefault_language = de\ndefault_target_language = ru\n"
+        f"anki_mapping_file = {mig_env['resolved_paths']['anki_mapping_file']}\n"
+        "[project_structure]\n"
+        f"generated_results_dir = {res_dir}\n"
+        "[environment]\n"
+        f"kardenwort_workspace = {mig_root}\n",
+        encoding="utf-8",
+    )
+
+    desk_script = str(Path(desk.__file__).resolve())
+    proc1 = subprocess.run(
+        [sys.executable, "-B", desk_script, "--config", str(cfg_ini), "migrate-tsvs-to-db", "--json"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc1.returncode == 1, (proc1.returncode, proc1.stdout, proc1.stderr)
+    out1 = json.loads(proc1.stdout)
+    assert out1["ok"] is False
+    assert out1["migrated_sessions"] == 3
+    assert out1["legacy_inferred_sessions"] == 1
+    assert out1["skipped_sessions"] == 2
+    assert out1["failed_files"] == 2
+
+    by_zid = {d["zid"]: d for d in out1["migrated_details"]}
+    assert by_zid[z_legacy]["identity_mode"] == "legacy_inferred"
+    assert by_zid[z_legacy]["identity_inferred"] is True
+    assert by_zid[z_legacy]["warnings"]
+    assert by_zid[z_ver_nocomp]["identity_mode"] == "exact_metadata"
+    assert by_zid[z_ver_nocomp]["source_origin"] == "desk_metadata"
+    assert by_zid[z_ver_comp]["identity_mode"] == "exact_metadata"
+    assert by_zid[z_ver_comp]["source_origin"] == "companion_exact"
+
+    ro = KardenwortDB(db_path=db_file, read_only=True)
+    assert ro.get_session_bundle(z_dmg_meta) is None
+    assert ro.get_session_bundle(z_dmg_mix) is None
+    assert _snapshot_session_tables(db_file, z_active) == snap_active
+    assert _snapshot_session_tables(db_file, z_trashed) == snap_trashed
+
+    nc_b = ro.get_session_bundle(z_ver_nocomp)
+    assert nc_b is not None
+    assert nc_b["session"]["source_raw_text"] == raw_nocomp_text
+    assert [s["sentence_index"] for s in nc_b["sentences"]] == [1, 2]
+    assert [(w["sentence_index"], w["token_order"], w["lemma"]) for w in nc_b["words"]] == [
+        (1, 3, "in"),
+        (1, 3, "dem"),
+    ]
+    comp_b = ro.get_session_bundle(z_ver_comp)
+    assert comp_b is not None and comp_b["session"]["source_raw_text"] == "Exact stem companion wins."
+    assert comp_b["words"][0]["token_order"] == 5
+
+    # Remove damaged files and verify clean exit 0 + idempotent rerun
+    dmg_meta_path.unlink()
+    dmg_mix_path.unlink()
+    proc2 = subprocess.run(
+        [sys.executable, "-B", desk_script, "--config", str(cfg_ini), "migrate-tsvs-to-db", "--json"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc2.returncode == 0, (proc2.returncode, proc2.stdout, proc2.stderr)
+    out2 = json.loads(proc2.stdout)
+    assert out2["ok"] is True
+    assert out2["migrated_sessions"] == 0
+    assert out2["skipped_sessions"] == 5
+    assert out2["failed_files"] == 0
+
+
+def test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior(tmp_path: Path):
+    """Step 7.15 Task 4.6: External exports omit transport metadata; large round-trip & oversize limits hold."""
+    import time
+    import kardenwort_tsv_contracts as tc
+    from kardenwort_controller import MAX_IMPORT_TSV_BYTES
+
+    real_mapping_text = (ROOT_DIR / "anki-mapping.ini").read_text(encoding="utf-8-sig")
+    env = _make_project_env(tmp_path / "exp", mapping_text=real_mapping_text)
+    db: KardenwortDB = env["db"]
+    adapter: SqliteStorageAdapter = env["adapter"]
+    fav_dir: Path = env["favorites_dir"]
+
+    proj_id = db.create_project(title="ExportCheck")
+    zid_exp = "20261220460301"
+    db.save_session_bundle(
+        session={
+            "zid": zid_exp,
+            "slug": "ext-export",
+            "source_language": "de",
+            "target_language": "ru",
+            "text_mode": "single",
+            "source_raw_text": "Das Haus.",
+        },
+        sentences=[
+            {
+                "session_zid": zid_exp,
+                "sentence_index": 1,
+                "sentence_source": "Das Haus.",
+                "sentence_destination": "Dom.",
+                "sentence_destination2": "Dom2.",
+            }
+        ],
+        words=[
+            {
+                "session_zid": zid_exp,
+                "sentence_index": 1,
+                "token_order": 3,
+                "quotation": "Haus",
+                "lemma": "Haus",
+                "word_destination": "\u0434\u043e\u043c",
+                "selected": 1,
+                "extra_fields": {
+                    "Note": "export-note",
+                    "TextSourceURL": "https://exp.test",
+                    "WordSource2": "HausAlt",
+                    "WordSourceInflectedForm2": "HausInfAlt",
+                },
+            }
+        ],
+    )
+    assert db.link_session_to_project(proj_id, zid_exp) is True
+
+    # Favorites export keeps Line-1 92-column header and NO transport metadata comment
+    exp_res = adapter.export_favorites(zid_exp, language="German")
+    assert exp_res["delivery_state"] == "favorites_saved"
+    fav_files = list(fav_dir.glob("*.tsv"))
+    assert len(fav_files) == 1
+    fav_text = fav_files[0].read_text(encoding="utf-8")
+    assert tc.DESK_TSV_META_PREFIX not in fav_text
+    fav_lines = fav_text.splitlines()
+    assert not fav_lines[0].startswith("#")
+    fav_headers = fav_lines[0].split("\t")
+    assert len(fav_headers) == 92
+    fav_cells = fav_lines[1].split("\t")
+    assert fav_cells[fav_headers.index("Note")] == "export-note"
+    assert fav_cells[fav_headers.index("TextSourceURL")] == "https://exp.test"
+    assert fav_cells[fav_headers.index("WordSource2")] == "HausAlt"
+    assert fav_cells[fav_headers.index("WordSourceInflectedForm2")] == "HausInfAlt"
+
+    # Project deck aggregation omits transport metadata too
+    agg = aggregate_project_materials(
+        project_id=proj_id,
+        config=env["config"],
+        resolved_paths=env["resolved_paths"],
+        language="German",
+    )
+    assert agg["ok"] is True
+    agg_text = Path(agg["tsv_path"]).read_text(encoding="utf-8")
+    assert tc.DESK_TSV_META_PREFIX not in agg_text
+
+    # Bounded large-file round-trip (500 rows, 92 cols, sparse coords + zero-word sentence) & oversize rejection
+    with _AdminControllerFixture(tmp_path / "large", token="p4-large-tok", mapping_text=real_mapping_text) as fx:
+        ldb: KardenwortDB = fx.env["db"]
+        ldb_file: Path = fx.env["resolved_paths"]["sqlite_db_path"]
+        zid_large = "20261220460401"
+        sents_l = [
+            {
+                "session_zid": zid_large,
+                "sentence_index": i,
+                "sentence_source": f"Satz Nummer {i}.",
+                "sentence_destination": f"Main {i}.",
+                "sentence_destination2": f"Pad {i}.",
+            }
+            for i in range(1, 27)
+        ]
+        words_l = [
+            {
+                "session_zid": zid_large,
+                "sentence_index": (i // 20) + 1,
+                "token_order": (i % 20) * 2 + 1,
+                "quotation": f"Wort{i}",
+                "lemma": f"wort{i}",
+                "word_destination": f"tr{i}",
+                "selected": 1 if i % 5 == 0 else 0,
+            }
+            for i in range(500)
+        ]
+        ldb.save_session_bundle(
+            session={
+                "zid": zid_large,
+                "slug": "large-500",
+                "source_language": "de",
+                "target_language": "ru",
+                "text_mode": "multi",
+                "source_raw_text": "\n".join(s["sentence_source"] for s in sents_l),
+            },
+            sentences=sents_l,
+            words=words_l,
+        )
+
+        t0 = time.perf_counter()
+        st_dl, dl_bytes = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{zid_large}/tsv")
+        assert st_dl == 200 and len(dl_bytes) < MAX_IMPORT_TSV_BYTES
+        zid_re = "20261220460402"
+        st_re, re_body = _admin_raw_request(
+            fx.base_url, fx.token, "POST", f"/api/v1/sessions/import-tsv?session_zid={zid_re}", dl_bytes
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert st_re == 200, (st_re, re_body.decode("utf-8"))
+        assert elapsed_ms < 15000.0, f"500-row round-trip took {elapsed_ms:.1f}ms"
+        ro = KardenwortDB(db_path=ldb_file, read_only=True)
+        re_b = ro.get_session_bundle(zid_re)
+        assert re_b is not None
+        assert len(re_b["sentences"]) == 26
+        assert len(re_b["words"]) == 500
+        assert re_b["words"][-1]["token_order"] == (499 % 20) * 2 + 1
+
+        # Oversize JSON and raw metadata envelopes fail cleanly with HTTP 400
+        oversize_meta = (
+            f"{tc.DESK_TSV_META_PREFIX} " + ("a" * (tc.MAX_DESK_TSV_META_BYTES + 16))
+            + "\nTokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n0\t1\tS.\tW\n"
+        )
+        st_ov, pay_ov = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/sessions/import-tsv",
+            {"tsv_content": oversize_meta, "session_zid": "20261220460499"},
+        )
+        assert st_ov == 400 and pay_ov.get("error_code") == "INVALID_PAYLOAD"
+        assert ro.get_session_bundle("20261220460499") is None

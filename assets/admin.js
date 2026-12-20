@@ -1624,7 +1624,7 @@ async function deleteBatchSelectedSessions() {
 
 async function decodeUploadedTsvStrictUtf8(file) {
     const buffer = await file.arrayBuffer();
-    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
     try {
         return decoder.decode(buffer);
     } catch (_decodeErr) {
@@ -1692,7 +1692,8 @@ async function handleTsvFileUpload(files) {
             });
             successCount++;
             const createdZid = res.session_zid || fname;
-            const detail = `Imported ${createdZid} (${res.sentences_count} sent, ${res.words_count} words)`;
+            const inferredSuffix = res.identity_inferred ? '; legacy inferred coordinates' : '';
+            const detail = `Imported ${createdZid} (${res.sentences_count} sent, ${res.words_count} words${inferredSuffix})`;
             results.push({ filename: fname, outcome: 'imported', detail });
             showToast(`Ingested session ${createdZid} (${res.sentences_count} sent, ${res.words_count} words)`, 'success');
         } catch (err) {

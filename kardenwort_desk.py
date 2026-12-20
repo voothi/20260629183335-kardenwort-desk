@@ -2737,18 +2737,25 @@ def _remove_results_artifact(entry):
 
 
 @functools.lru_cache(maxsize=32)
-def _load_anki_mapping_cached(mapping_str: str):
+def _load_anki_mapping_cached(mapping_str: str, mtime_ns: int, size_bytes: int):
     mapping = configparser.ConfigParser(allow_no_value=True, interpolation=None)
     mapping.optionxform = str # Preserve case for Anki field names!
-    mapping.read(mapping_str, encoding='utf-8')
+    with open(mapping_str, 'r', encoding='utf-8-sig') as handle:
+        mapping.read_file(handle, source=mapping_str)
     return mapping
 
 def load_anki_mapping(mapping_path):
     if isinstance(mapping_path, (str, Path)):
-        return _load_anki_mapping_cached(str(mapping_path))
+        p = Path(mapping_path)
+        if not p.exists():
+            mapping = configparser.ConfigParser(allow_no_value=True, interpolation=None)
+            mapping.optionxform = str
+            return mapping
+        st = p.stat()
+        return _load_anki_mapping_cached(str(p), st.st_mtime_ns, st.st_size)
     mapping = configparser.ConfigParser(allow_no_value=True, interpolation=None)
     mapping.optionxform = str # Preserve case for Anki field names!
-    mapping.read(mapping_path, encoding='utf-8')
+    mapping.read(mapping_path, encoding='utf-8-sig')
     return mapping
 
 
@@ -3338,10 +3345,10 @@ def _resolve_header_index(
 
 def get_role_fields(mapping, headers):
     role_fields = {}
-    headers_lower = {h.lower(): h for h in headers}
+    headers_lower = {str(h).strip().lower(): h for h in headers}
     if mapping and 'desk_columns' in mapping:
         for field, role in mapping['desk_columns'].items():
-            field_lower = field.lower()
+            field_lower = field.strip().lower()
             if field_lower in headers_lower:
                 role_fields[role] = headers_lower[field_lower]
 
@@ -3353,6 +3360,8 @@ def get_role_fields(mapping, headers):
     if 'word_translation' not in role_fields:
         if 'worddestination' in headers_lower:
             role_fields['word_translation'] = headers_lower['worddestination']
+        elif 'word_destination' in headers_lower:
+            role_fields['word_translation'] = headers_lower['word_destination']
         elif 'word_translation' in headers_lower:
             role_fields['word_translation'] = headers_lower['word_translation']
     if 'morphology' not in role_fields and 'wordsourcemorphologyai' in headers_lower:
@@ -3369,8 +3378,11 @@ def get_role_fields(mapping, headers):
             role_fields['gender'] = headers_lower['wordsourcegender']
         elif 'gender' in headers_lower:
             role_fields['gender'] = headers_lower['gender']
-    if 'selected' not in role_fields and 'deskselected' in headers_lower:
-        role_fields['selected'] = headers_lower['deskselected']
+    if 'selected' not in role_fields:
+        if 'deskselected' in headers_lower:
+            role_fields['selected'] = headers_lower['deskselected']
+        elif 'selected' in headers_lower:
+            role_fields['selected'] = headers_lower['selected']
 
     sentence_index_col = role_fields.get('sentence_index') or headers_lower.get("sentencesourceindex", "SentenceSourceIndex")
     if mapping and 'fields_mapping.word' in mapping:
@@ -4088,7 +4100,11 @@ class TsvStorageAdapter(StorageAdapter):
         tsv_path = tsv_files[0]
         try:
             comments, headers, data_rows = self.load_tsv_rows(tsv_path)
-        except tsv_contracts.TsvContractError as err:
+            role_fields = _resolve_tsv_role_fields(headers, self.resolved_paths)
+            validation = tsv_contracts.validate_tsv_records_for_restore(
+                comments, headers, data_rows, session_zid=str(zid), role_fields=role_fields
+            )
+        except (tsv_contracts.TsvContractError, bundle_contracts.BundleContractError) as err:
             raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
 
         slug, source_language = _parse_tsv_filename_slug_and_language(tsv_path)
@@ -4119,6 +4135,9 @@ class TsvStorageAdapter(StorageAdapter):
             "data_rows": data_rows,
             "tsv_path": tsv_path,
             "txt_path": txt_path,
+            "identity_mode": validation["identity_mode"],
+            "identity_inferred": validation["identity_inferred"],
+            "warnings": validation["warnings"],
         }
 
     def get_cached_session(
@@ -5026,6 +5045,8 @@ class SqliteStorageAdapter(StorageAdapter):
                         col_sent_dst2 = headers_lower.get("sentencedestination2")
                         if col_sent_dst2 is None:
                             col_sent_dst2 = headers_lower.get(role_fields.get("sentence_destination2", "SentenceDestination2").lower())
+                        if col_sent_dst is not None and col_sent_dst == col_sent_dst2:
+                            col_sent_dst2 = None
                         col_sent_ipa = headers_lower.get("sentencesourceipa")
                         col_sent_aud = headers_lower.get("sentencesourceaudio")
                         col_sent_prov = headers_lower.get("text_provenance")
@@ -5548,6 +5569,9 @@ class SqliteStorageAdapter(StorageAdapter):
                         word["selected"] = 1
 
             restore_roles = self._role_fields(headers)
+            restore_plan = tsv_contracts.build_tsv_header_plan(headers, role_fields=restore_roles)
+            restore_sent_dst_idx = restore_plan.col("sentence_destination")
+            restore_sent_dst2_idx = restore_plan.col("sentence_destination2")
             selected_field = restore_roles.get('selected', 'DeskSelected').lower()
             quot_role_field = restore_roles.get('quotation', 'Quotation').lower()
             lemma_role_field = restore_roles.get('lemma', 'WordSource').lower()
@@ -5627,19 +5651,29 @@ class SqliteStorageAdapter(StorageAdapter):
                 indexed_extra_fields = case_insensitive_fields(extra_fields)
 
                 row_cells = []
-                for h, h_lower in header_pairs:
+                for h_idx, (h, h_lower) in enumerate(header_pairs):
                     if h_lower in ("quotation", quot_role_field):
                         row_cells.append(str(word.get("quotation") or ""))
                     elif h_lower in ("wordsource", "lemma", lemma_role_field):
                         row_cells.append(str(word.get("lemma") or ""))
                     elif h_lower == "wordsource2":
-                        val = extra_fields.get(h) if h in extra_fields else (word.get("lemma") or "")
-                        row_cells.append(str(val or ""))
+                        if h in extra_fields:
+                            val = extra_fields[h]
+                        elif h_lower in indexed_extra_fields:
+                            val = indexed_extra_fields[h_lower]
+                        else:
+                            val = word.get("lemma") or ""
+                        row_cells.append(str(val if val is not None else ""))
                     elif h_lower in ("wordsourceinflectedform", "inflected_form", "inflectedform", inflected_role_field):
                         row_cells.append(str(word.get("inflected_form") or ""))
                     elif h_lower in ("wordsourceinflectedform2", inflected2_role_field):
-                        val = extra_fields.get(h) if h in extra_fields else (word.get("inflected_form") or "")
-                        row_cells.append(str(val or ""))
+                        if h in extra_fields:
+                            val = extra_fields[h]
+                        elif h_lower in indexed_extra_fields:
+                            val = indexed_extra_fields[h_lower]
+                        else:
+                            val = word.get("inflected_form") or ""
+                        row_cells.append(str(val if val is not None else ""))
                     elif h_lower in ("worddestination", "word_destination", "word_translation", word_dest_role_field):
                         row_cells.append(sanitize_translation_value(word.get("word_destination") or ""))
                     elif h_lower in ("worddestinationinflectedform", "word_destination_inflected"):
@@ -5680,9 +5714,9 @@ class SqliteStorageAdapter(StorageAdapter):
                         row_cells.append(src_right)
                     elif h_lower == "sentencedestinationcontextleft":
                         row_cells.append(dst_left)
-                    elif h_lower == "sentencedestination2" or (h_lower == sent_dst2_role_field and h_lower != "sentencedestination"):
+                    elif restore_sent_dst2_idx is not None and h_idx == restore_sent_dst2_idx:
                         row_cells.append(dst2_curr)
-                    elif h_lower == "sentencedestination" or (h_lower == sent_dst_role_field and h_lower != "sentencedestination2"):
+                    elif restore_sent_dst_idx is not None and h_idx == restore_sent_dst_idx:
                         row_cells.append(dst_curr)
                     elif h_lower == "sentencedestinationcontextright":
                         row_cells.append(dst_right)
@@ -10718,11 +10752,10 @@ def _tsv_rows_have_nonempty_sentence_source(
 ) -> bool:
     if not headers or not data_rows:
         return False
-    headers_lower = {h.lower(): idx for idx, h in enumerate(headers)}
     role_fields = _resolve_tsv_role_fields(headers, resolved_paths)
-    col_spec = _tsv_bundle_column_spec(role_fields)
+    plan = tsv_contracts.build_tsv_header_plan(headers, role_fields=role_fields)
     for row in data_rows:
-        if _tsv_row_col_val(row, headers_lower, col_spec["sent_src"], "sentencesource").strip():
+        if plan.cell(row, "sentence_source").strip():
             return True
     return False
 
@@ -23642,15 +23675,17 @@ def require_import_lemma(lemma: str, row_number: int) -> str:
 
 
 def _resolve_tsv_role_fields(headers: List[str], resolved_paths: Optional[Dict[str, Any]]) -> Dict[str, str]:
-    mapping_file = resolved_paths.get("anki_mapping_file") if isinstance(resolved_paths, dict) else None
-    if not mapping_file or not Path(mapping_file).exists():
-        return {}
     try:
-        mapping = load_anki_mapping(mapping_file)
-        return get_role_fields(mapping, headers) if mapping else {}
-    except (OSError, configparser.Error, ValueError) as exc:
-        logger.warning(f"Failed loading anki mapping '{mapping_file}' during TSV bundle parsing: {exc}")
-        return {}
+        mapping = _load_optional_anki_mapping(resolved_paths)
+        if mapping is None:
+            return {}
+        tsv_contracts.validate_anki_mapping_sections(mapping)
+        return get_role_fields(mapping, headers)
+    except (OSError, configparser.Error, ValueError, tsv_contracts.TsvContractError) as exc:
+        raise StructuredError(
+            ErrorCode.INVALID_STATE,
+            f"Malformed or invalid anki_mapping_file during TSV processing: {exc}",
+        ) from exc
 
 
 def _clean_tsv_translation_cell(value: str) -> Optional[str]:
@@ -23660,175 +23695,99 @@ def _clean_tsv_translation_cell(value: str) -> Optional[str]:
     return value
 
 
-def _parse_tsv_token_order(raw_val: str, row_idx: int) -> int:
-    clean = str(raw_val).strip() if raw_val is not None else ""
-    if not clean:
-        return row_idx
-    if clean.isascii() and clean.isdigit():
-        return int(clean)
-    raise StructuredError(
-        ErrorCode.INVALID_PAYLOAD,
-        f"Invalid TokenOrder '{clean}' at TSV row {row_idx + 1}",
-    )
-
-
-_TSV_BUNDLE_KNOWN_COLS: FrozenSet[str] = frozenset({
-    "tokenorder", "token_order",
-    "quotation", "wordsource", "wordsourceinflectedform",
-    "worddestination", "worddestinationinflectedform",
-    "wordsourcemorphologyai", "wordsourceipa", "deskselected", "leitnerbox",
-    "leitnerdue", "deck", "classificationoxford", "classificationgoethe",
-    "sentencesourceindex", "sentencesource", "sentencedestination",
-    "sentencedestination2", "sentencesourceipa", "sentencesourceaudio",
-    "sentencesourcecontextleft", "sentencesourcecontextright",
-    "sentencedestinationcontextleft", "sentencedestinationcontextright",
-    "sentencedestination2contextleft", "sentencedestination2contextright",
-    "sentencesourcewordlist", "sentencesourcecloze",
-    "wordsource2", "wordsourceinflectedform2",
-    "wordsourcepos", "pos", "wordsourcegender", "gender",
-    "textsource", "textdestination", "textsourceurl", "source", "sourceurl",
-    "separatoraudio", "note", "note id", "togglealwaysemptyfield",
-})
-
-
-def _tsv_bundle_column_spec(role_fields: Dict[str, str]) -> Dict[str, str]:
-    return {
-        "sent_idx": role_fields.get("sentence_index", "SentenceSourceIndex"),
-        "sent_src": role_fields.get("sentence_source") or role_fields.get("sentence") or "SentenceSource",
-        "sent_dst": role_fields.get("sentence_destination", "SentenceDestination"),
-        "sent_dst2": role_fields.get("sentence_destination2", "SentenceDestination2"),
-        "lemma": role_fields.get("lemma", "WordSource"),
-        "inflected": role_fields.get("inflected", "WordSourceInflectedForm"),
-        "morph": role_fields.get("morphology", "WordSourceMorphologyAI"),
-        "ipa": role_fields.get("ipa", "WordSourceIPA"),
-        "w_dest": role_fields.get("word_translation", "WordDestination"),
-        "selected": role_fields.get("selected", "DeskSelected"),
-        "pos": role_fields.get("pos", "WordSourcePOS"),
-        "gender": role_fields.get("gender", "WordSourceGender"),
-        "deck": role_fields.get("deck", "Deck"),
-        "quot": role_fields.get("quotation", "Quotation"),
-    }
-
-
-def _tsv_bundle_known_cols(role_fields: Dict[str, str]) -> FrozenSet[str]:
-    return _TSV_BUNDLE_KNOWN_COLS | {str(v).strip().lower() for v in role_fields.values() if v}
-
-
-def _tsv_row_col_val(row: List[str], headers_lower: Dict[str, int], *col_names: str) -> str:
-    for col_name in col_names:
-        if not col_name:
-            continue
-        idx = headers_lower.get(col_name.lower())
-        if idx is not None and idx < len(row) and row[idx] != "":
-            return row[idx]
-    return ""
-
-
 def _nonempty_or_none(val: str) -> Optional[str]:
     return val if val else None
 
 
-def _parse_tsv_int_or_default(raw: str, default: int) -> int:
-    clean = raw.strip()
-    return int(clean) if clean.isascii() and clean.isdigit() else default
-
-
-def _tsv_word_core_fields(
+def _tsv_word_core_fields_from_plan(
+    plan: tsv_contracts.TsvHeaderPlan,
     row: List[str],
     row_idx: int,
-    headers_lower: Dict[str, int],
-    col_spec: Dict[str, str],
+    *,
+    token_order: int,
     strict_lemma: bool,
+    meta_row: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    token_order = _parse_tsv_token_order(_tsv_row_col_val(row, headers_lower, "tokenorder", "token_order"), row_idx)
-    quotation = _tsv_row_col_val(
-        row, headers_lower, col_spec["quot"], "quotation",
-        col_spec["inflected"], "wordsourceinflectedform", col_spec["lemma"], "wordsource",
-    )
-    raw_lemma = _tsv_row_col_val(row, headers_lower, col_spec["lemma"], "wordsource") or quotation
-    lemma = require_import_lemma(raw_lemma, row_idx + 1) if strict_lemma else raw_lemma
+    if meta_row is not None:
+        quotation = meta_row["quotation"]
+        lemma = meta_row["lemma"]
+    else:
+        quotation = (
+            plan.cell(row, "quotation")
+            or plan.cell(row, "inflected")
+            or plan.cell(row, "lemma")
+        )
+        raw_lemma = plan.cell(row, "lemma") or quotation
+        lemma = require_import_lemma(raw_lemma, row_idx + 1) if strict_lemma else raw_lemma
     return {
         "token_order": token_order,
         "quotation": quotation,
-        "inflected_form": _nonempty_or_none(
-            _tsv_row_col_val(row, headers_lower, col_spec["inflected"], "wordsourceinflectedform")
-        ),
+        "inflected_form": _nonempty_or_none(plan.cell(row, "inflected")),
         "lemma": lemma,
-        "pos": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, col_spec["pos"], "wordsourcepos", "pos")),
-        "gender": _grammar_normalize_gender_code(
-            _nonempty_or_none(_tsv_row_col_val(row, headers_lower, col_spec["gender"], "wordsourcegender", "gender"))
-        ),
-        "morphology": _nonempty_or_none(
-            _tsv_row_col_val(row, headers_lower, col_spec["morph"], "wordsourcemorphologyai")
-        ),
-        "ipa": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, col_spec["ipa"], "wordsourceipa")),
+        "pos": _nonempty_or_none(plan.cell(row, "pos")),
+        "gender": _grammar_normalize_gender_code(_nonempty_or_none(plan.cell(row, "gender"))),
+        "morphology": _nonempty_or_none(plan.cell(row, "morphology")),
+        "ipa": _nonempty_or_none(plan.cell(row, "ipa")),
     }
 
 
-def _tsv_word_study_fields(
+def _tsv_word_study_fields_from_plan(
+    plan: tsv_contracts.TsvHeaderPlan,
     row: List[str],
-    headers_lower: Dict[str, int],
-    col_spec: Dict[str, str],
+    row_idx: int,
+    *,
+    meta_row: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    sel_raw = _tsv_row_col_val(row, headers_lower, col_spec["selected"], "deskselected")
+    sel_raw = plan.cell(row, "selected")
+    if meta_row is not None:
+        word_prov = meta_row.get("word_provenance")
+    else:
+        word_prov = _nonempty_or_none(plan.cell(row, "word_provenance").strip())
     return {
-        "word_destination": _clean_tsv_translation_cell(
-            _tsv_row_col_val(row, headers_lower, col_spec["w_dest"], "worddestination")
-        ),
+        "word_destination": _clean_tsv_translation_cell(plan.cell(row, "word_translation")),
         "word_destination_inflected": _clean_tsv_translation_cell(
-            _tsv_row_col_val(row, headers_lower, "worddestinationinflectedform")
+            plan.cell(row, "word_destination_inflected")
         ),
-        "selected": 1 if str(sel_raw).strip() in ("1", "true", "True") else 0,
-        "leitner_box": _parse_tsv_int_or_default(_tsv_row_col_val(row, headers_lower, "leitnerbox"), 1),
-        "leitner_due": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, "leitnerdue")),
-        "deck": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, col_spec["deck"], "deck")),
-        "classification_oxford": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, "classificationoxford")),
-        "classification_goethe": _nonempty_or_none(_tsv_row_col_val(row, headers_lower, "classificationgoethe")),
+        "selected": 1 if sel_raw.strip() in ("1", "true", "True") else 0,
+        "leitner_box": tsv_contracts.parse_tsv_leitner_box(
+            plan.cell(row, "leitner_box"), row_idx=row_idx
+        ),
+        "leitner_due": _nonempty_or_none(plan.cell(row, "leitner_due")),
+        "deck": _nonempty_or_none(plan.cell(row, "deck")),
+        "classification_oxford": _nonempty_or_none(plan.cell(row, "classification_oxford")),
+        "classification_goethe": _nonempty_or_none(plan.cell(row, "classification_goethe")),
+        "word_provenance": word_prov,
     }
 
 
-def _extract_tsv_row_extra_fields(
-    headers: List[str], row: List[str], known_cols: FrozenSet[str]
-) -> Optional[Dict[str, Any]]:
-    extra: Dict[str, Any] = {}
-    for h_idx, h_name in enumerate(headers):
-        if h_name.lower() not in known_cols and h_idx < len(row) and row[h_idx]:
-            extra[h_name] = row[h_idx]
-    return extra or None
-
-
-def _build_tsv_sentence_observation(
+def _build_tsv_sentence_observation_from_plan(
+    plan: tsv_contracts.TsvHeaderPlan,
     row: List[str],
-    headers_lower: Dict[str, int],
-    col_spec: Dict[str, str],
-    sent_src_text: str,
 ) -> bundle_contracts.SentenceObservation:
-    sent_dst_col = ("sentencedestination" if "sentencedestination" in headers_lower else col_spec["sent_dst"]).lower()
-    sent_dst2_col = ("sentencedestination2" if "sentencedestination2" in headers_lower else col_spec["sent_dst2"]).lower()
-    prov_col = "text_provenance" if "text_provenance" in headers_lower else "sentence_provenance"
+    sent_src_text = plan.cell(row, "sentence_source")
     return bundle_contracts.SentenceObservation(
         sentence_source=bundle_contracts.classify_tabular_source(sent_src_text),
         sentence_destination=bundle_contracts.classify_tabular_dest(
-            _tsv_row_col_val(row, headers_lower, sent_dst_col),
-            present=(sent_dst_col in headers_lower),
+            plan.cell(row, "sentence_destination"),
+            present=plan.has("sentence_destination"),
             clear_empty=False,
         ),
         sentence_destination2=bundle_contracts.classify_tabular_dest(
-            _tsv_row_col_val(row, headers_lower, sent_dst2_col),
-            present=(sent_dst2_col in headers_lower),
+            plan.cell(row, "sentence_destination2"),
+            present=plan.has("sentence_destination2"),
             clear_empty=False,
         ),
         sentence_source_ipa=bundle_contracts.classify_tabular_optional_text(
-            _tsv_row_col_val(row, headers_lower, "sentencesourceipa"),
-            present=("sentencesourceipa" in headers_lower),
+            plan.cell(row, "sentence_source_ipa"),
+            present=plan.has("sentence_source_ipa"),
         ),
         sentence_source_audio=bundle_contracts.classify_tabular_optional_text(
-            _tsv_row_col_val(row, headers_lower, "sentencesourceaudio"),
-            present=("sentencesourceaudio" in headers_lower),
+            plan.cell(row, "sentence_source_audio"),
+            present=plan.has("sentence_source_audio"),
         ),
         text_provenance=bundle_contracts.classify_tabular_optional_text(
-            _tsv_row_col_val(row, headers_lower, prov_col),
-            present=(prov_col in headers_lower),
+            plan.cell(row, "text_provenance"),
+            present=plan.has("text_provenance"),
         ),
     )
 
@@ -23856,46 +23815,6 @@ def _reconcile_tsv_sentence_groups(
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
 
 
-def _prepare_tsv_bundle_extraction(
-    headers: List[str],
-    data_rows: List[List[str]],
-    file_zid: str,
-    role_fields: Dict[str, str],
-) -> Tuple[Dict[str, int], Dict[str, str], FrozenSet[str], List[int]]:
-    try:
-        tsv_contracts.validate_tsv_headers_and_rows(headers, data_rows, role_fields=role_fields)
-        headers_lower = {h.lower(): idx for idx, h in enumerate(headers)}
-        col_spec = _tsv_bundle_column_spec(role_fields)
-        known_cols = _tsv_bundle_known_cols(role_fields)
-        col_tab_zid = headers_lower.get("session_zid")
-        if col_tab_zid is None:
-            col_tab_zid = headers_lower.get("sessionzid")
-        if col_tab_zid is not None:
-            for row_idx, row in enumerate(data_rows):
-                if col_tab_zid < len(row):
-                    bundle_contracts.validate_tabular_session_owner(
-                        row[col_tab_zid], file_zid, row_index=row_idx
-                    )
-        has_sent_idx = (
-            col_spec["sent_idx"].lower() in headers_lower
-            or "sentencesourceindex" in headers_lower
-        )
-        raw_indices = [
-            _tsv_row_col_val(row, headers_lower, col_spec["sent_idx"], "sentencesourceindex")
-            for row in data_rows
-        ]
-        sent_sources = [
-            _tsv_row_col_val(row, headers_lower, col_spec["sent_src"], "sentencesource")
-            for row in data_rows
-        ]
-        sent_indices = tsv_contracts.resolve_tsv_sentence_indices(
-            raw_indices, sent_sources, session_zid=file_zid, has_sent_idx_col=has_sent_idx
-        )
-        return headers_lower, col_spec, known_cols, sent_indices
-    except (tsv_contracts.TsvContractError, bundle_contracts.BundleContractError) as err:
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
-
-
 def _validate_tsv_bundle_word_coords(word_list: List[Dict[str, Any]], file_zid: str) -> None:
     try:
         bundle_contracts.validate_unique_occurrence_coords(
@@ -23909,6 +23828,112 @@ def _validate_tsv_bundle_word_coords(word_list: List[Dict[str, Any]], file_zid: 
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
 
 
+def _extract_tsv_rows_bundle_parts_with_meta(
+    comments: List[str],
+    headers: List[str],
+    data_rows: List[List[str]],
+    file_zid: str,
+    resolved_paths: Optional[Dict[str, Any]],
+    *,
+    strict_lemma: bool,
+) -> Tuple[Dict[int, Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+    role_fields = _resolve_tsv_role_fields(headers, resolved_paths)
+    try:
+        plan = tsv_contracts.build_tsv_header_plan(headers, role_fields=role_fields)
+        tsv_contracts.validate_tsv_required_row_cells(plan, data_rows, require_coords=False)
+        tsv_contracts.validate_tsv_owner_column(plan, data_rows, file_zid)
+        desk_meta = tsv_contracts.parse_and_validate_desk_tsv_metadata(
+            comments, plan, data_rows, session_zid=file_zid
+        )
+    except (tsv_contracts.TsvContractError, bundle_contracts.BundleContractError) as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+
+    if desk_meta is not None:
+        sent_map: Dict[int, Dict[str, Any]] = {
+            int(s["sentence_index"]): {"session_zid": file_zid, **s}
+            for s in desk_meta["sentences"]
+        }
+        word_list: List[Dict[str, Any]] = []
+        for row_idx, row in enumerate(data_rows):
+            meta_row = desk_meta["rows"][row_idx]
+            core = _tsv_word_core_fields_from_plan(
+                plan, row, row_idx,
+                token_order=meta_row["token_order"],
+                strict_lemma=strict_lemma,
+                meta_row=meta_row,
+            )
+            study = _tsv_word_study_fields_from_plan(plan, row, row_idx, meta_row=meta_row)
+            extra = tsv_contracts.extract_row_extra_fields(
+                plan,
+                row,
+                lemma=core["lemma"],
+                inflected_form=core["inflected_form"],
+                explicit_extra_keys=meta_row.get("explicit_extra_keys") or (),
+            )
+            word_list.append({
+                "session_zid": file_zid,
+                "sentence_index": meta_row["sentence_index"],
+                **core,
+                **study,
+                "extra_fields": extra,
+            })
+        _validate_tsv_bundle_word_coords(word_list, file_zid)
+        return sent_map, word_list, {
+            "identity_mode": tsv_contracts.IDENTITY_MODE_EXACT_METADATA,
+            "identity_inferred": False,
+            "warnings": [],
+            "desk_meta": desk_meta,
+        }
+
+    try:
+        raw_s_indices = [plan.cell(row, "sentence_index") for row in data_rows]
+        sent_sources = [plan.cell(row, "sentence_source") for row in data_rows]
+        sent_indices, sent_inferred = tsv_contracts.resolve_tsv_sentence_indices_with_mode(
+            raw_s_indices, sent_sources, session_zid=file_zid, has_sent_idx_col=plan.has("sentence_index")
+        )
+        raw_t_orders = [plan.cell(row, "token_order") for row in data_rows]
+        token_orders, tok_inferred = tsv_contracts.resolve_tsv_token_orders(
+            raw_t_orders, session_zid=file_zid, has_token_order_col=plan.has("token_order")
+        )
+    except (tsv_contracts.TsvContractError, bundle_contracts.BundleContractError) as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+
+    obs_groups: Dict[int, List[bundle_contracts.SentenceObservation]] = {}
+    word_list = []
+    for row_idx, row in enumerate(data_rows):
+        norm_s_idx = sent_indices[row_idx]
+        obs_groups.setdefault(norm_s_idx, []).append(
+            _build_tsv_sentence_observation_from_plan(plan, row)
+        )
+        core = _tsv_word_core_fields_from_plan(
+            plan, row, row_idx, token_order=token_orders[row_idx], strict_lemma=strict_lemma
+        )
+        study = _tsv_word_study_fields_from_plan(plan, row, row_idx)
+        extra = tsv_contracts.extract_row_extra_fields(
+            plan, row, lemma=core["lemma"], inflected_form=core["inflected_form"]
+        )
+        word_list.append({
+            "session_zid": file_zid,
+            "sentence_index": norm_s_idx,
+            **core,
+            **study,
+            "extra_fields": extra,
+        })
+
+    _validate_tsv_bundle_word_coords(word_list, file_zid)
+    inferred = sent_inferred or tok_inferred
+    return _reconcile_tsv_sentence_groups(obs_groups, file_zid), word_list, {
+        "identity_mode": (
+            tsv_contracts.IDENTITY_MODE_LEGACY_INFERRED
+            if inferred
+            else tsv_contracts.IDENTITY_MODE_EXACT_EXPLICIT
+        ),
+        "identity_inferred": inferred,
+        "warnings": [tsv_contracts.LEGACY_INFERRED_WARNING] if inferred else [],
+        "desk_meta": None,
+    }
+
+
 def _extract_tsv_rows_bundle_parts(
     headers: List[str],
     data_rows: List[List[str]],
@@ -23916,30 +23941,12 @@ def _extract_tsv_rows_bundle_parts(
     resolved_paths: Optional[Dict[str, Any]],
     *,
     strict_lemma: bool,
+    comments: Optional[List[str]] = None,
 ) -> Tuple[Dict[int, Dict[str, Any]], List[Dict[str, Any]]]:
-    role_fields = _resolve_tsv_role_fields(headers, resolved_paths)
-    headers_lower, col_spec, known_cols, sent_indices = _prepare_tsv_bundle_extraction(
-        headers, data_rows, file_zid, role_fields
+    sent_map, word_list, _meta = _extract_tsv_rows_bundle_parts_with_meta(
+        list(comments or ()), headers, data_rows, file_zid, resolved_paths, strict_lemma=strict_lemma
     )
-    obs_groups: Dict[int, List[bundle_contracts.SentenceObservation]] = {}
-    word_list: List[Dict[str, Any]] = []
-
-    for row_idx, row in enumerate(data_rows):
-        norm_s_idx = sent_indices[row_idx]
-        sent_src_text = _tsv_row_col_val(row, headers_lower, col_spec["sent_src"], "sentencesource")
-        obs_groups.setdefault(norm_s_idx, []).append(
-            _build_tsv_sentence_observation(row, headers_lower, col_spec, sent_src_text)
-        )
-        word_list.append({
-            "session_zid": file_zid,
-            "sentence_index": norm_s_idx,
-            **_tsv_word_core_fields(row, row_idx, headers_lower, col_spec, strict_lemma),
-            **_tsv_word_study_fields(row, headers_lower, col_spec),
-            "extra_fields": _extract_tsv_row_extra_fields(headers, row, known_cols),
-        })
-
-    _validate_tsv_bundle_word_coords(word_list, file_zid)
-    return _reconcile_tsv_sentence_groups(obs_groups, file_zid), word_list
+    return sent_map, word_list
 
 
 def parse_tsv_to_bundle(
@@ -23988,7 +23995,7 @@ def parse_tsv_to_bundle(
     except OSError as err:
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Failed reading TSV input: {err}") from err
 
-    if not headers or not data_rows:
+    if not headers:
         raise StructuredError(
             ErrorCode.INVALID_PAYLOAD,
             "Invalid or empty TSV content provided for ingestion.",
@@ -24004,15 +24011,25 @@ def parse_tsv_to_bundle(
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
     file_zid = resolved_zid or generate_unique_zid()
 
-    # Determine language and slug
+    sent_map, word_list, meta_info = _extract_tsv_rows_bundle_parts_with_meta(
+        comments, headers, data_rows, file_zid, resolved_paths, strict_lemma=True
+    )
+    desk_meta = meta_info["desk_meta"]
+    if not data_rows and (desk_meta is None or not sent_map):
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            "Invalid or empty TSV content provided for ingestion.",
+        )
+
+    meta_sess = desk_meta["session"] if desk_meta is not None else {}
+    # Determine language and slug (explicit caller args override metadata, metadata overrides filename)
     detected_lang = language
-    detected_slug = slug or ""
-    if filename:
-        parsed_slug, parsed_lang = _parse_bundle_filename_slug_and_language(filename)
-        if not detected_lang and parsed_lang:
-            detected_lang = parsed_lang
-        if not detected_slug and parsed_slug:
-            detected_slug = parsed_slug
+    detected_slug = slug
+    parsed_slug, parsed_lang = _parse_bundle_filename_slug_and_language(filename) if filename else ("", "")
+    if not detected_lang:
+        detected_lang = meta_sess.get("source_language") or parsed_lang
+    if detected_slug is None:
+        detected_slug = meta_sess["slug"] if desk_meta is not None else parsed_slug
 
     if not detected_lang:
         detected_lang = (
@@ -24021,17 +24038,16 @@ def parse_tsv_to_bundle(
             else "en"
         )
 
-    sent_map, word_list = _extract_tsv_rows_bundle_parts(
-        headers, data_rows, file_zid, resolved_paths, strict_lemma=True
-    )
+    text_mode = meta_sess.get("text_mode") or ("multi" if len(sent_map) > 1 else "single")
+    if source_raw_text is None:
+        if desk_meta is not None:
+            source_raw_text = meta_sess["source_raw_text"]
+        else:
+            source_raw_text = "\n".join(
+                s["sentence_source"] for s in sent_map.values() if s.get("sentence_source")
+            )
 
-    text_mode = "multi" if len(sent_map) > 1 else "single"
-    if not source_raw_text:
-        source_raw_text = "\n".join(
-            s["sentence_source"] for s in sent_map.values() if s.get("sentence_source")
-        )
-
-    target_lang = (
+    target_lang = meta_sess.get("target_language") or (
         config.get(SEC_SETTINGS, "default_target_language", fallback="ru")
         if config and hasattr(config, "get")
         else "ru"
@@ -24039,7 +24055,7 @@ def parse_tsv_to_bundle(
 
     session_record = {
         "zid": file_zid,
-        "slug": detected_slug,
+        "slug": detected_slug or "",
         "source_language": detected_lang,
         "target_language": target_lang,
         "text_mode": text_mode,
@@ -24054,6 +24070,9 @@ def parse_tsv_to_bundle(
         "headers": headers,
         "data_rows": data_rows,
         "identity_explicit": is_explicit_identity,
+        "identity_mode": meta_info["identity_mode"],
+        "identity_inferred": meta_info["identity_inferred"],
+        "warnings": meta_info["warnings"],
     }
 
 
@@ -24063,6 +24082,7 @@ def _resolve_migration_source_text(
     slug: str,
     target_lang: str,
     sent_map: Dict[int, Dict[str, Any]],
+    desk_meta: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
     txt_path, origin = _resolve_companion_source_txt_with_origin(
         tsv_path, file_zid, slug, tsv_path.parent, target_lang=target_lang
@@ -24071,6 +24091,8 @@ def _resolve_migration_source_text(
     if txt_path is not None:
         source_text = _read_validated_companion_source(txt_path, has_nonempty_sentences=has_nonempty)
         return source_text, origin or "companion_exact"
+    if desk_meta is not None:
+        return desk_meta["session"]["source_raw_text"], "desk_metadata"
     try:
         reconstructed = tsv_contracts.reconstruct_migration_source_text(
             list(sent_map.values()), filename=tsv_path.name
@@ -24095,6 +24117,7 @@ def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid:
             "ok": True,
             "scanned_files": 0,
             "migrated_sessions": 0,
+            "legacy_inferred_sessions": 0,
             "skipped_sessions": 0,
             "skipped_files": 0,
             "failed_files": 0,
@@ -24136,6 +24159,7 @@ def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid:
         grouped_by_zid.setdefault(file_zid, []).append(tsv_path)
 
     migrated_sessions = 0
+    legacy_inferred_sessions = 0
     skipped_sessions = 0
     skipped_files = 0
     failed_files = len(unidentifiable_files)
@@ -24175,28 +24199,37 @@ def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid:
         tsv_path = group[0]
         try:
             with file_lock(tsv_path):
-                _comments, headers, data_rows = load_tsv_rows(tsv_path)
+                file_comments, headers, data_rows = load_tsv_rows(tsv_path)
 
-            if not data_rows:
+            if not data_rows and not tsv_contracts.has_desk_tsv_metadata_marker(file_comments):
                 skipped_sessions += 1
                 skipped_files += 1
                 continue
 
             slug, parsed_lang = _parse_tsv_filename_slug_and_language(tsv_path)
-            lang = parsed_lang or default_lang
+            sent_map, word_list, meta_info = _extract_tsv_rows_bundle_parts_with_meta(
+                file_comments, headers, data_rows, file_zid, resolved_paths, strict_lemma=False
+            )
+            desk_meta = meta_info["desk_meta"]
+            if not data_rows and (desk_meta is None or not sent_map):
+                skipped_sessions += 1
+                skipped_files += 1
+                continue
 
-            sent_map, word_list = _extract_tsv_rows_bundle_parts(
-                headers, data_rows, file_zid, resolved_paths, strict_lemma=False
-            )
+            meta_sess = desk_meta["session"] if desk_meta is not None else {}
+            lang = meta_sess.get("source_language") or parsed_lang or default_lang
+            eff_target_lang = meta_sess.get("target_language") or default_target_lang
+            eff_slug = slug or meta_sess.get("slug") or ""
+
             source_raw_text, source_origin = _resolve_migration_source_text(
-                tsv_path, file_zid, slug, default_target_lang, sent_map
+                tsv_path, file_zid, slug, eff_target_lang, sent_map, desk_meta=desk_meta
             )
-            text_mode = "multi" if len(sent_map) > 1 else "single"
+            text_mode = meta_sess.get("text_mode") or ("multi" if len(sent_map) > 1 else "single")
             session_record = {
                 "zid": file_zid,
-                "slug": slug,
+                "slug": eff_slug,
                 "source_language": lang,
-                "target_language": default_target_lang,
+                "target_language": eff_target_lang,
                 "text_mode": text_mode,
                 "source_raw_text": source_raw_text,
             }
@@ -24221,18 +24254,23 @@ def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid:
 
             existing_zids.add(file_zid)
             migrated_sessions += 1
+            if meta_info["identity_inferred"]:
+                legacy_inferred_sessions += 1
             total_sentences += len(sent_map)
             total_words += len(word_list)
             migrated_details.append({
                 "file": str(tsv_path),
                 "zid": file_zid,
                 "source_origin": source_origin,
+                "identity_mode": meta_info["identity_mode"],
+                "identity_inferred": meta_info["identity_inferred"],
+                "warnings": meta_info["warnings"],
                 "sentences": len(sent_map),
                 "words": len(word_list),
             })
             logger.info(
                 f"Migrated session {file_zid} ({len(sent_map)} sentences, {len(word_list)} words, "
-                f"source_origin={source_origin})"
+                f"source_origin={source_origin}, identity_mode={meta_info['identity_mode']})"
             )
 
         except Exception as e:
@@ -24244,6 +24282,7 @@ def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid:
         "ok": len(errors) == 0,
         "scanned_files": len(session_files),
         "migrated_sessions": migrated_sessions,
+        "legacy_inferred_sessions": legacy_inferred_sessions,
         "skipped_sessions": skipped_sessions,
         "skipped_files": skipped_files,
         "failed_files": failed_files,
@@ -24274,10 +24313,14 @@ def cmd_migrate_tsvs_to_db(args):
         out_stream.flush()
     else:
         lines = [
-            f"Scanned {res['scanned_files']} files: {res['migrated_sessions']} migrated, "
+            f"Scanned {res['scanned_files']} files: {res['migrated_sessions']} migrated "
+            f"({res.get('legacy_inferred_sessions', 0)} legacy inferred), "
             f"{res['skipped_sessions']} skipped ({res['skipped_files']} files), "
             f"{res['failed_files']} failed, {res['total_sentences']} sentences, {res['total_words']} words."
         ]
+        for detail in res.get('migrated_details') or ():
+            for warn in detail.get('warnings') or ():
+                lines.append(f"Warning migrating {detail['file']}: {warn}")
         for err in res.get('errors') or ():
             lines.append(f"Error migrating {err['file']}: {err['error']}")
         out_stream.write("\n".join(lines) + "\n")

@@ -3574,3 +3574,293 @@ def test_admin_membership_fingerprint_and_precondition_pure_contracts():
         with pytest.raises(ac.AdminContractError) as bad_err:
             ac.parse_admin_membership_token(bad)
         assert bad_err.value.error_code == "INVALID_PAYLOAD", bad
+
+
+def test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords():
+    """Step 7.15 Tasks 4.3-4.4: Continuous ASCII reader, header plan, mapping, query multiplicity & bounds."""
+    import kardenwort_tsv_contracts as tc
+
+    # 1. Continuous reader preserves U+2028, U+2029, U+0085, U+000B, CR/LF/CRLF, BOM, quotes, tabs, hash lines
+    src_uni = 'A\u2028B\u2029C\u0085D\u000bE\rF\r\nG\n# hash\t"q"'
+    raw = (
+        "\ufeff"
+        "# comment-cr\r"
+        "\r\n"
+        " TokenOrder \t SentenceSourceIndex \t SentenceSource \t WordSource \t word_translation \t selected \n"
+        '0\t1\t"' + src_uni.replace('"', '""') + '"\tHaus\u2028x\t\u0434\u043e\u043c\t1\n'
+    )
+    comments, headers, rows = tc.parse_logical_tsv_stream(raw)
+    assert comments == ["# comment-cr"]
+    assert len(rows) == 1
+    assert rows[0][2] == src_uni
+    assert rows[0][3] == "Haus\u2028x"
+
+    # 2. Header plan supports padded headers, aliases, field ownership, and partial SentenceDestination2 layout
+    plan = tc.build_tsv_header_plan(headers)
+    assert plan.col("token_order") == 0
+    assert plan.col("sentence_index") == 1
+    assert plan.col("sentence_source") == 2
+    assert plan.col("lemma") == 3
+    assert plan.col("word_translation") == 4
+    assert plan.col("selected") == 5
+    assert plan.cell(rows[0], "word_translation") == "\u0434\u043e\u043c"
+    assert plan.cell(rows[0], "selected") == "1"
+
+    partial_headers = ["TokenOrder", "SentenceSourceIndex", "SentenceSource", "SentenceDestination2", "WordSource"]
+    p_cfg = tc.build_tsv_header_plan(
+        partial_headers, role_fields={"sentence_destination": "SentenceDestination2"}
+    )
+    assert p_cfg.col("sentence_destination") == 3
+    assert p_cfg.col("sentence_destination2") is None
+
+    p_uncfg = tc.build_tsv_header_plan(partial_headers, role_fields={})
+    assert p_uncfg.col("sentence_destination") is None
+    assert p_uncfg.col("sentence_destination2") == 3
+
+    # Independent study fields (Note, TextSourceURL, WordSource2, WordSourceInflectedForm2) never dropped
+    study_headers = [
+        "WordSource",
+        "WordSourceInflectedForm",
+        "WordSource2",
+        "WordSourceInflectedForm2",
+        "Note",
+        "TextSourceURL",
+    ]
+    study_plan = tc.build_tsv_header_plan(study_headers)
+    assert study_plan.wordsource2_index == 2
+    assert study_plan.inflected2_index == 3
+    # Non-empty independent values kept
+    assert tc.extract_row_extra_fields(
+        study_plan,
+        ["Park", "Parks", "ParkAlt", "ParksAlt", "my note", "https://ex.test"],
+        lemma="Park",
+        inflected_form="Parks",
+    ) == {
+        "WordSource2": "ParkAlt",
+        "WordSourceInflectedForm2": "ParksAlt",
+        "Note": "my note",
+        "TextSourceURL": "https://ex.test",
+    }
+    # Explicit empty WordSource2 / WordSourceInflectedForm2 kept when lemma / inflected_form are non-empty
+    assert tc.extract_row_extra_fields(
+        study_plan,
+        ["Park", "Parks", "", "", "", ""],
+        lemma="Park",
+        inflected_form="Parks",
+    ) == {"WordSource2": "", "WordSourceInflectedForm2": ""}
+    # Matching default lemma/inflected values omitted unless listed in explicit_extra_keys
+    assert tc.extract_row_extra_fields(
+        study_plan,
+        ["Park", "Parks", "Park", "Parks", "", ""],
+        lemma="Park",
+        inflected_form="Parks",
+    ) is None
+    assert tc.extract_row_extra_fields(
+        study_plan,
+        ["Park", "Parks", "Park", "Parks", "", ""],
+        lemma="Park",
+        inflected_form="Parks",
+        explicit_extra_keys=("Note", "WordSource2"),
+    ) == {"Note": "", "WordSource2": "Park"}
+
+    # 3. Malformed mappings reject cleanly
+    bad_dup_map = {"fields": {"WordSource": None, "wordsource": None}}
+    with pytest.raises(tc.TsvContractError) as m1:
+        tc.validate_anki_mapping_sections(bad_dup_map)
+    assert m1.value.error_code == "INVALID_STATE"
+
+    bad_ambig_map = {"desk_columns": {"ColA": "lemma", "ColB": "lemma"}}
+    with pytest.raises(tc.TsvContractError) as m2:
+        tc.validate_anki_mapping_sections(bad_ambig_map)
+    assert m2.value.error_code == "INVALID_STATE"
+
+    # 4. Query multiplicity & JSON alias contradiction checks
+    assert tc.reduce_import_request_params(
+        {"session_zid": ["20261220440001"], "language": ["de"]},
+        body_filename="20261220440001-ok.de.tsv",
+    ) == ("20261220440001", True, "20261220440001-ok.de.tsv", "de", None)
+    for bad_qs in (
+        {"session_zid": ["20261220440001", "20261220440002"]},
+        {"zid": ["20261220440001", ""]},
+        {"filename": ["a.de.tsv", "b.de.tsv"]},
+        {"language": ["de", ""]},
+        {"slug": ["one", "two"]},
+    ):
+        with pytest.raises(tc.TsvContractError) as q_err:
+            tc.reduce_import_request_params(bad_qs)
+        assert q_err.value.error_code == "INVALID_PAYLOAD", bad_qs
+
+    with pytest.raises(tc.TsvContractError) as jb_err:
+        tc.extract_json_tsv_content({"tsv_content": "a\n", "content": "b\n"})
+    assert jb_err.value.error_code == "INVALID_PAYLOAD"
+    assert tc.extract_json_tsv_content({"tsv_content": "same\n", "tsv": "same\n"}) == "same\n"
+
+    # 5. Bounded coordinates, digit budget pre-int guard, shift overflow, and mixed blank rejection
+    with pytest.raises(tc.TsvContractError) as digit_err:
+        tc.resolve_tsv_token_orders(["9" * 5000], session_zid="X", has_token_order_col=True)
+    assert digit_err.value.error_code == "INVALID_PAYLOAD"
+    assert len(digit_err.value.message) < 256
+
+    with pytest.raises(tc.TsvContractError):
+        tc.resolve_tsv_token_orders(["9223372036854775808"], session_zid="X", has_token_order_col=True)
+    with pytest.raises(tc.TsvContractError):
+        tc.resolve_tsv_token_orders(["0", ""], session_zid="X", has_token_order_col=True)
+    with pytest.raises(tc.TsvContractError):
+        tc.resolve_tsv_sentence_indices(["0", "2147483647"], ["A", "B"], session_zid="X", has_sent_idx_col=True)
+    assert tc.resolve_tsv_token_orders(["3", "8"], session_zid="X", has_token_order_col=True) == ([3, 8], False)
+    assert tc.resolve_tsv_token_orders([], session_zid="X", has_token_order_col=False) == ([], True)
+    assert tc.parse_tsv_leitner_box("", row_idx=0) == 1
+    assert tc.parse_tsv_leitner_box("4", row_idx=0) == 4
+    with pytest.raises(tc.TsvContractError):
+        tc.parse_tsv_leitner_box("9" * 5000, row_idx=0)
+
+
+def test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference():
+    """Step 7.15 Task 4.4: Hand-crafted v1 reader checks BEFORE enabling writer."""
+    import json
+    import kardenwort_tsv_contracts as tc
+
+    headers = [
+        "TokenOrder",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "SentenceDestination",
+        "SentenceDestination2",
+        "Quotation",
+        "WordSource",
+        "WordDestination",
+        "Note",
+    ]
+    rows = [
+        ["3", "1", "  Erster Satz im Haus.  ", "Main 1", "Pad 1", "im", "in", "\u0432", "prep"],
+        ["3", "1", "  Erster Satz im Haus.  ", "Main 1", "Pad 1", "im", "dem", "\u0430\u0440\u0442", ""],
+    ]
+    plan = tc.build_tsv_header_plan(headers)
+
+    def _make_envelope() -> dict:
+        return {
+            "version": 1,
+            "headers_sha256": tc.compute_tsv_headers_sha256(headers),
+            "row_count": 2,
+            "session": {
+                "slug": "reader-first",
+                "source_language": "de",
+                "target_language": "ru",
+                "text_mode": "multi",
+                "source_raw_text": "  Erster Satz im Haus.  \n\n123!",
+            },
+            "sentences": [
+                {
+                    "sentence_index": 1,
+                    "sentence_source": "  Erster Satz im Haus.  ",
+                    "sentence_destination": "Main 1",
+                    "sentence_destination2": "Pad 1",
+                    "sentence_source_ipa": None,
+                    "sentence_source_audio": None,
+                    "text_provenance": "live:google",
+                },
+                {
+                    "sentence_index": 2,
+                    "sentence_source": "123!",
+                    "sentence_destination": "123-m",
+                    "sentence_destination2": "123-p",
+                    "sentence_source_ipa": "/123/",
+                    "sentence_source_audio": None,
+                    "text_provenance": "live:google",
+                },
+            ],
+            "rows": [
+                {
+                    "ordinal": 0,
+                    "sentence_index": 1,
+                    "token_order": 3,
+                    "quotation": "im",
+                    "lemma": "in",
+                    "row_sha256": tc.compute_tsv_row_sha256(rows[0], header_count=len(headers)),
+                    "word_provenance": "live:google",
+                },
+                {
+                    "ordinal": 1,
+                    "sentence_index": 1,
+                    "token_order": 3,
+                    "quotation": "im",
+                    "lemma": "dem",
+                    "row_sha256": tc.compute_tsv_row_sha256(rows[1], header_count=len(headers)),
+                    "word_provenance": None,
+                    "explicit_extra_keys": ["Note"],
+                },
+            ],
+        }
+
+    # 1. Valid hand-crafted envelope round-trips exact coords, contraction, zero-word sentence, and padding
+    valid_line = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(_make_envelope(), ensure_ascii=True)}"
+    parsed = tc.parse_and_validate_desk_tsv_metadata([valid_line], plan, rows, session_zid="20261220440099")
+    assert parsed is not None
+    assert parsed["version"] == 1
+    assert [s["sentence_index"] for s in parsed["sentences"]] == [1, 2]
+    assert parsed["rows"][1]["explicit_extra_keys"] == ("Note",)
+
+    # 2. Old comment-skipping TSV parser still sees exact headers & rows unchanged
+    raw_tsv = tc.serialize_logical_tsv([valid_line], headers, rows)
+    _c, old_h, old_r = tc.parse_logical_tsv_stream(raw_tsv)
+    assert old_h == headers and old_r == rows
+
+    # 3. Removed envelope behaves as historical legacy input (None metadata -> inference mode)
+    assert tc.parse_and_validate_desk_tsv_metadata([], plan, rows) is None
+    _s_idx, s_inferred = tc.resolve_tsv_sentence_indices_with_mode(
+        [], ["A", "B"], session_zid="X", has_sent_idx_col=False
+    )
+    assert s_inferred is True
+    assert "legacy" in tc.LEGACY_INFERRED_WARNING.lower()
+
+    # 4. Negative controls: version, duplicate keys, NaN, duplicate marker, forbidden keys, oversize, drift
+    bad_comment_lists: list[tuple[str, list[str], list[list[str]]]] = [
+        ("dup-marker", [valid_line, valid_line], rows),
+        ("bad-prefix-no-colon", ["# kardenwort-desk-tsv-meta {}"], rows),
+        ("bad-json", [f"{tc.DESK_TSV_META_PREFIX} {{broken"], rows),
+        ("dup-key", [f'{tc.DESK_TSV_META_PREFIX} {{"version":1,"version":1}}'], rows),
+        ("nan-const", [f'{tc.DESK_TSV_META_PREFIX} {{"version":NaN}}'], rows),
+        ("oversize", [f"{tc.DESK_TSV_META_PREFIX} " + ("x" * (tc.MAX_DESK_TSV_META_BYTES + 10))], rows),
+        ("reordered-rows", [valid_line], [rows[1], rows[0]]),
+        ("edited-cell", [valid_line], [rows[0], rows[1][:-1] + ["tampered"]]),
+    ]
+    for label, c_list, check_rows in bad_comment_lists:
+        with pytest.raises(tc.TsvContractError) as exc:
+            tc.parse_and_validate_desk_tsv_metadata(c_list, plan, check_rows)
+        assert exc.value.error_code == "INVALID_PAYLOAD", label
+
+    def _mutate(fn) -> dict:
+        env = _make_envelope()
+        fn(env)
+        return env
+
+    bad_envelopes: list[tuple[str, dict]] = [
+        ("ver-2", _mutate(lambda e: e.__setitem__("version", 2))),
+        ("ver-bool", _mutate(lambda e: e.__setitem__("version", True))),
+        ("forbidden-zid", _mutate(lambda e: e.__setitem__("session_zid", "20261220000001"))),
+        ("forbidden-path", _mutate(lambda e: e.__setitem__("path", "C:/secret"))),
+        ("row-count-drift", _mutate(lambda e: e.__setitem__("row_count", 3))),
+        ("headers-drift", _mutate(lambda e: e.__setitem__("headers_sha256", "0" * 64))),
+        ("unsorted-sents", _mutate(lambda e: e.__setitem__("sentences", list(reversed(e["sentences"]))))),
+        ("orphan-row-sent", _mutate(lambda e: e["rows"][0].__setitem__("sentence_index", 99))),
+        ("row-order-mismatch", _mutate(lambda e: e["rows"][0].__setitem__("ordinal", 1))),
+        ("visible-coord-conflict", _mutate(lambda e: e["rows"][0].__setitem__("token_order", 9))),
+        ("dup-occurrence", _mutate(lambda e: e["rows"][1].__setitem__("lemma", "in"))),
+        ("bad-extra-key-core", _mutate(lambda e: e["rows"][1].__setitem__("explicit_extra_keys", ["WordSource"]))),
+        ("bad-extra-key-missing", _mutate(lambda e: e["rows"][1].__setitem__("explicit_extra_keys", ["NoSuchCol"]))),
+        ("coord-bool", _mutate(lambda e: e["rows"][0].__setitem__("token_order", True))),
+        ("coord-neg", _mutate(lambda e: e["rows"][0].__setitem__("token_order", -1))),
+    ]
+    for label, env in bad_envelopes:
+        line = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(env, ensure_ascii=True)}"
+        with pytest.raises(tc.TsvContractError) as exc:
+            tc.parse_and_validate_desk_tsv_metadata([line], plan, rows)
+        assert exc.value.error_code == "INVALID_PAYLOAD", label
+
+    # Header reordering rejects with headers checksum mismatch
+    with pytest.raises(tc.TsvContractError):
+        tc.parse_and_validate_desk_tsv_metadata(
+            [valid_line],
+            tc.build_tsv_header_plan(list(reversed(headers))),
+            [list(reversed(r)) for r in rows],
+        )

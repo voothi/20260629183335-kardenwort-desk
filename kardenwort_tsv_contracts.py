@@ -1,16 +1,52 @@
-"""Pure domain contracts for TSV imports (F3), logical TSV streaming (F8), and companion matching (F4)."""
+"""Pure domain contracts for TSV transport, header planning, metadata binding, and companion matching.
+
+External editing behavior for versioned Desk TSV downloads:
+- Authenticated Desk downloads prepend a single leading comment line beginning with
+  ``# kardenwort-desk-tsv-meta:`` containing a bounded UTF-8 JSON envelope (version 1)
+  bound to the ordered headers, row count, sentence inventory, exact occurrence
+  coordinates, and per-row SHA-256 checksums.
+- The 92 study columns and external study exports are left completely unchanged.
+- Modifying headers, cells, row order, or metadata while keeping the metadata line
+  fails closed with HTTP 400 ``INVALID_PAYLOAD`` so accidental drift cannot import.
+- To intentionally edit a downloaded TSV in an external tool and re-import it,
+  remove the leading ``# kardenwort-desk-tsv-meta:`` line so the file enters the
+  legacy import path (reported with ``identity_mode='legacy_inferred'`` and an
+  explicit loss warning when coordinates are absent, or ``exact_explicit_columns``
+  when explicit ``TokenOrder`` and ``SentenceSourceIndex`` columns are supplied).
+"""
 from __future__ import annotations
 
 import csv
+from dataclasses import dataclass
+import hashlib
+import json
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import kardenwort_bundle_contracts as bundle_contracts
 
 
 ZERO_ZID_SENTINEL = "00000000000000"
+DESK_TSV_META_PREFIX = "# kardenwort-desk-tsv-meta:"
+DESK_TSV_META_VERSION = 1
+MAX_DESK_TSV_META_BYTES = 2 * 1024 * 1024
+MAX_DESK_TSV_PAYLOAD_BYTES = 10 * 1024 * 1024
+MAX_DESK_TSV_ROWS = 200_000
+
+IDENTITY_MODE_EXACT_METADATA = "exact_metadata"
+IDENTITY_MODE_EXACT_EXPLICIT = "exact_explicit_columns"
+IDENTITY_MODE_LEGACY_INFERRED = "legacy_inferred"
+LEGACY_INFERRED_WARNING = (
+    "Legacy TSV import without Desk transport metadata or explicit coordinates: "
+    "occurrence coordinates were deterministically inferred and may not preserve "
+    "sparse token orders, contractions, or zero-word sentences."
+)
+
 _LEADING_ZID_RE = re.compile(r"^(\d{14})")
 _BCP47_LANG_RE = re.compile(r"^[A-Za-z]{2,3}(?:[-_](?:[A-Za-z]{2,4}|\d{3}))*$")
+_ASCII_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
+_DESK_META_MARKER_RE = re.compile(r"^#\s*kardenwort-desk-tsv-meta(?:\b|:)")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _BASE_ROLE_SYNONYMS: Dict[str, Tuple[str, ...]] = {
     "token_order": ("tokenorder", "token_order"),
@@ -29,6 +65,103 @@ _BASE_ALIAS_TO_ROLE: Dict[str, str] = {
     for name in names
 }
 
+_DERIVED_CONTEXT_COLS: FrozenSet[str] = frozenset({
+    "sentencesourcecontextleft",
+    "sentencesourcecontextright",
+    "sentencedestinationcontextleft",
+    "sentencedestinationcontextright",
+    "sentencedestination2contextleft",
+    "sentencedestination2contextright",
+})
+
+_ROLE_RESOLUTION_SPEC: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]], ...] = (
+    ("session_zid", ("session_zid", "sessionzid"), (), ()),
+    ("token_order", ("tokenorder", "token_order"), ("token_order",), ()),
+    ("sentence_index", ("sentencesourceindex",), ("sentence_index",), ()),
+    ("sentence_source", ("sentencesource",), ("sentence_source", "sentence"), ()),
+    ("sentence_source_ipa", ("sentencesourceipa",), (), ()),
+    ("sentence_source_audio", ("sentencesourceaudio",), (), ()),
+    ("text_provenance", ("text_provenance", "sentence_provenance"), (), ()),
+    ("quotation", ("quotation",), ("quotation",), ()),
+    ("lemma", ("wordsource",), ("lemma",), ("lemma",)),
+    ("inflected", ("wordsourceinflectedform",), ("inflected",), ("inflected_form", "inflectedform")),
+    ("word_translation", ("worddestination",), ("word_translation",), ("word_destination", "word_translation")),
+    ("word_destination_inflected", ("worddestinationinflectedform",), (), ("word_destination_inflected",)),
+    ("selected", ("deskselected",), ("selected",), ("selected",)),
+    ("pos", ("wordsourcepos",), ("pos",), ("pos",)),
+    ("gender", ("wordsourcegender",), ("gender",), ("gender",)),
+    ("morphology", ("wordsourcemorphologyai",), ("morphology",), ("morphology", "morphologyai")),
+    ("ipa", ("wordsourceipa",), ("ipa",), ("ipa",)),
+    ("leitner_box", ("leitnerbox",), (), ("leitner_box",)),
+    ("leitner_due", ("leitnerdue",), (), ("leitner_due",)),
+    ("deck", ("deck",), ("deck",), ()),
+    (
+        "classification_oxford",
+        ("classificationoxford",),
+        ("oxford", "classification_oxford"),
+        ("classification_oxford",),
+    ),
+    (
+        "classification_goethe",
+        ("classificationgoethe",),
+        ("goethe", "classification_goethe"),
+        ("classification_goethe",),
+    ),
+    ("word_provenance", ("word_provenance", "provenance"), (), ()),
+)
+
+_META_TOP_KEYS: FrozenSet[str] = frozenset({
+    "version",
+    "headers_sha256",
+    "row_count",
+    "session",
+    "sentences",
+    "rows",
+})
+_META_SESSION_KEYS: FrozenSet[str] = frozenset({
+    "slug",
+    "source_language",
+    "target_language",
+    "text_mode",
+    "source_raw_text",
+})
+_META_SENTENCE_KEYS: FrozenSet[str] = frozenset({
+    "sentence_index",
+    "sentence_source",
+    "sentence_destination",
+    "sentence_destination2",
+    "sentence_source_ipa",
+    "sentence_source_audio",
+    "text_provenance",
+})
+_META_SENTENCE_OPTIONAL_KEYS: Tuple[str, ...] = (
+    "sentence_destination",
+    "sentence_destination2",
+    "sentence_source_ipa",
+    "sentence_source_audio",
+    "text_provenance",
+)
+_META_ROW_REQUIRED_KEYS: FrozenSet[str] = frozenset({
+    "ordinal",
+    "sentence_index",
+    "token_order",
+    "quotation",
+    "lemma",
+    "row_sha256",
+})
+_META_ROW_ALLOWED_KEYS: FrozenSet[str] = _META_ROW_REQUIRED_KEYS | frozenset({
+    "word_provenance",
+    "explicit_extra_keys",
+})
+_META_SENT_VISIBLE_PAIRS: Tuple[Tuple[str, str], ...] = (
+    ("sentence_source", "sentence_source"),
+    ("sentence_destination", "sentence_destination"),
+    ("sentence_destination2", "sentence_destination2"),
+    ("sentence_source_ipa", "sentence_source_ipa"),
+    ("sentence_source_audio", "sentence_source_audio"),
+    ("text_provenance", "text_provenance"),
+)
+
 
 class TsvContractError(ValueError):
     """Structured pure-core error for TSV ingestion, identity, streaming, and companion contracts."""
@@ -45,9 +178,41 @@ class TsvContractError(ValueError):
         self.details: Dict[str, Any] = dict(details) if details else {}
 
 
-# ---------------------------------------------------------------------------
-# Import Session Identity Resolution (F3)
-# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class TsvHeaderPlan:
+    """Canonical normalized header plan resolving roles, aliases, and consumed columns once."""
+
+    raw_headers: Tuple[str, ...]
+    clean_headers: Tuple[str, ...]
+    norm_headers: Tuple[str, ...]
+    index_by_norm: Mapping[str, int]
+    role_indices: Mapping[str, int]
+    consumed_indices: FrozenSet[int]
+    wordsource2_index: Optional[int]
+    inflected2_index: Optional[int]
+
+    def col(self, role: str) -> Optional[int]:
+        return self.role_indices.get(role)
+
+    def has(self, role: str) -> bool:
+        return role in self.role_indices
+
+    def cell(self, row: Sequence[str], role: str) -> str:
+        idx = self.role_indices.get(role)
+        if idx is None or idx >= len(row):
+            return ""
+        val = row[idx]
+        return "" if val is None else str(val)
+
+
+def bounded_diag(value: Any, max_len: int = 48) -> str:
+    """Format an untrusted value into a bounded diagnostic snippet."""
+    raw = repr(value)
+    if len(raw) <= max_len:
+        return raw
+    return f"{raw[:max_len]}... ({len(raw)} chars)"
+
+
 def _pure_basename(name_or_path: Any) -> str:
     if name_or_path is None:
         return ""
@@ -55,6 +220,9 @@ def _pure_basename(name_or_path: Any) -> str:
     return raw.rsplit("/", 1)[-1]
 
 
+# ---------------------------------------------------------------------------
+# Import Session Identity & Query Multiplicity Resolution (F3/F5)
+# ---------------------------------------------------------------------------
 def extract_filename_zid(filename: Any, *, reject_sentinel: bool = True) -> Optional[str]:
     """Extract leading 14-digit ZID from a filename; never silently return the all-zero sentinel."""
     base = _pure_basename(filename)
@@ -68,7 +236,7 @@ def extract_filename_zid(filename: Any, *, reject_sentinel: bool = True) -> Opti
         if reject_sentinel:
             raise TsvContractError(
                 "INVALID_PAYLOAD",
-                f"Invalid sentinel ZID '{ZERO_ZID_SENTINEL}' in filename '{base}'.",
+                f"Invalid sentinel ZID '{ZERO_ZID_SENTINEL}' in filename {bounded_diag(base)}.",
             )
         return None
     return candidate
@@ -87,7 +255,7 @@ def validate_explicit_import_zid(raw: Any, *, field_name: str) -> Optional[str]:
     if not cleaned or cleaned == ZERO_ZID_SENTINEL or cleaned != raw:
         raise TsvContractError(
             "INVALID_PAYLOAD",
-            f"Invalid '{field_name}' value '{raw}' for TSV import.",
+            f"Invalid '{field_name}' value {bounded_diag(raw)} for TSV import.",
         )
     return cleaned
 
@@ -98,8 +266,7 @@ def _collect_distinct_explicit_zids(fields: Sequence[Tuple[str, Any]]) -> Option
         val = validate_explicit_import_zid(raw_val, field_name=field_name)
         if val is not None:
             resolved.append(val)
-    unique = set(resolved)
-    if len(unique) > 1:
+    if len(set(resolved)) > 1:
         raise TsvContractError(
             "INVALID_PAYLOAD",
             "Conflicting session_zid/zid values supplied for TSV import.",
@@ -145,21 +312,17 @@ def resolve_import_identity(
     body_filename: Any = None,
 ) -> Tuple[Optional[str], bool]:
     """Resolve explicit and filename import identity once; reject contradictions and sentinels."""
-    explicit_zid = _collect_distinct_explicit_zids(
-        (
-            ("query.session_zid", query_session_zid),
-            ("query.zid", query_zid),
-            ("body.session_zid", body_session_zid),
-            ("body.zid", body_zid),
-        )
-    )
-    fname_zid = _collect_distinct_filename_zids(
-        (
-            ("filename", filename),
-            ("query.filename", query_filename),
-            ("body.filename", body_filename),
-        )
-    )
+    explicit_zid = _collect_distinct_explicit_zids((
+        ("query.session_zid", query_session_zid),
+        ("query.zid", query_zid),
+        ("body.session_zid", body_session_zid),
+        ("body.zid", body_zid),
+    ))
+    fname_zid = _collect_distinct_filename_zids((
+        ("filename", filename),
+        ("query.filename", query_filename),
+        ("body.filename", body_filename),
+    ))
     if explicit_zid and fname_zid and explicit_zid != fname_zid:
         raise TsvContractError(
             "INVALID_PAYLOAD",
@@ -167,6 +330,101 @@ def resolve_import_identity(
         )
     chosen = explicit_zid or fname_zid
     return chosen, (chosen is not None)
+
+
+def _reduce_query_zid_list(qs: Mapping[str, Sequence[str]], key: str) -> Optional[str]:
+    values = list(qs.get(key) or ())
+    if not values:
+        return None
+    validated = [validate_explicit_import_zid(val, field_name=f"query.{key}") for val in values]
+    if len(set(validated)) > 1:
+        raise TsvContractError("INVALID_PAYLOAD", f"Conflicting repeated query parameter '{key}'.")
+    return validated[0]
+
+
+def _has_blank_in_repeated(cleaned: Sequence[Optional[str]]) -> bool:
+    return len(cleaned) > 1 and any(item is None for item in cleaned)
+
+
+def _first_unique_non_none(cleaned: Sequence[Optional[str]], key: str) -> Optional[str]:
+    unique: Set[str] = set()
+    for item in cleaned:
+        if item is not None:
+            unique.add(item)
+    if len(unique) > 1:
+        raise TsvContractError("INVALID_PAYLOAD", f"Conflicting repeated query parameter '{key}'.")
+    return next(iter(unique), None)
+
+
+def _reduce_query_opt_list(qs: Mapping[str, Sequence[str]], key: str) -> Optional[str]:
+    values = list(qs.get(key) or ())
+    if not values:
+        return None
+    cleaned = [validate_optional_string_param(val, field_name=f"query.{key}") for val in values]
+    if _has_blank_in_repeated(cleaned):
+        raise TsvContractError("INVALID_PAYLOAD", f"Blank value in repeated query parameter '{key}'.")
+    return _first_unique_non_none(cleaned, key)
+
+
+def _reconcile_query_body_scalar(q_val: Optional[str], b_val: Optional[str], key: str) -> Optional[str]:
+    if q_val is not None and b_val is not None and q_val != b_val:
+        raise TsvContractError("INVALID_PAYLOAD", f"Conflicting query and body values for '{key}'.")
+    return b_val if b_val is not None else q_val
+
+
+def reduce_import_request_params(
+    qs: Mapping[str, Sequence[str]],
+    *,
+    body_session_zid: Any = None,
+    body_zid: Any = None,
+    body_filename: Any = None,
+    body_language: Any = None,
+    body_slug: Any = None,
+) -> Tuple[Optional[str], bool, Optional[str], Optional[str], Optional[str]]:
+    """Collect every query and body import selector and reject multiplicity or contradiction."""
+    q_session_zid = _reduce_query_zid_list(qs, "session_zid")
+    q_zid = _reduce_query_zid_list(qs, "zid")
+    q_filename = _reduce_query_opt_list(qs, "filename")
+    q_lang = _reduce_query_opt_list(qs, "language")
+    q_slug = _reduce_query_opt_list(qs, "slug")
+    b_filename = validate_optional_string_param(body_filename, field_name="body.filename")
+    b_lang = validate_optional_string_param(body_language, field_name="body.language")
+    b_slug = validate_optional_string_param(body_slug, field_name="body.slug")
+    resolved_zid, is_explicit = resolve_import_identity(
+        query_session_zid=q_session_zid,
+        query_zid=q_zid,
+        body_session_zid=body_session_zid,
+        body_zid=body_zid,
+        query_filename=q_filename,
+        body_filename=b_filename,
+    )
+    language = _reconcile_query_body_scalar(q_lang, b_lang, "language")
+    slug = _reconcile_query_body_scalar(q_slug, b_slug, "slug")
+    return resolved_zid, is_explicit, (b_filename or q_filename), language, slug
+
+
+def _collect_json_tsv_aliases(body: Mapping[str, Any]) -> List[str]:
+    present: List[str] = []
+    for key in ("tsv_content", "content", "tsv"):
+        val = body.get(key)
+        if val is None:
+            continue
+        if not isinstance(val, str):
+            raise TsvContractError("INVALID_PAYLOAD", f"'{key}' must be a string.")
+        present.append(val)
+    return present
+
+
+def extract_json_tsv_content(body: Mapping[str, Any]) -> str:
+    """Extract TSV string from JSON aliases while rejecting non-strings or contradictory duplicates."""
+    present = _collect_json_tsv_aliases(body)
+    if not present:
+        raise TsvContractError("MISSING_FIELD", "Missing 'tsv_content' in payload")
+    if len(set(present)) > 1:
+        raise TsvContractError("INVALID_PAYLOAD", "Conflicting TSV content aliases supplied in JSON payload.")
+    if not present[0]:
+        raise TsvContractError("MISSING_FIELD", "Missing 'tsv_content' in payload")
+    return present[0]
 
 
 def format_import_conflict_message(
@@ -184,7 +442,7 @@ def format_import_conflict_message(
 
 
 # ---------------------------------------------------------------------------
-# Strict UTF-8 & Logical Quoted TSV Stream Parsing / Serialization (F8)
+# Strict UTF-8 & Continuous ASCII-Line Logical TSV Reader / Serializer (F5/F8)
 # ---------------------------------------------------------------------------
 def decode_strict_utf8(
     raw_bytes: bytes,
@@ -207,16 +465,20 @@ def strip_leading_utf8_bom(text: str) -> str:
     return text[1:] if text.startswith("\ufeff") else text
 
 
-def _next_line_span(text: str, pos: int) -> Tuple[str, int]:
-    nl_idx = text.find("\n", pos)
-    if nl_idx == -1:
-        raw_line = text[pos:]
-        next_pos = len(text)
-    else:
-        raw_line = text[pos:nl_idx]
-        next_pos = nl_idx + 1
-    clean_line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
-    return clean_line, next_pos
+def _iter_ascii_lines(text: str) -> Iterator[str]:
+    """Yield lines split strictly on ASCII CR, LF, or CRLF, preserving Unicode separators as data."""
+    for match in _ASCII_LINE_RE.finditer(text):
+        chunk = match.group(0)
+        if chunk:
+            yield chunk
+
+
+def _strip_ascii_eol(raw_line: str) -> str:
+    if raw_line.endswith("\r\n"):
+        return raw_line[:-2]
+    if raw_line.endswith("\n") or raw_line.endswith("\r"):
+        return raw_line[:-1]
+    return raw_line
 
 
 def split_leading_tsv_metadata(text: str) -> Tuple[List[str], str]:
@@ -224,15 +486,14 @@ def split_leading_tsv_metadata(text: str) -> Tuple[List[str], str]:
     cleaned = strip_leading_utf8_bom(text)
     comments: List[str] = []
     pos = 0
-    total = len(cleaned)
-    while pos < total:
-        line_clean, next_pos = _next_line_span(cleaned, pos)
-        if line_clean == "":
-            pos = next_pos
+    for raw_line in _iter_ascii_lines(cleaned):
+        clean_line = _strip_ascii_eol(raw_line)
+        if clean_line == "":
+            pos += len(raw_line)
             continue
-        if line_clean.startswith("#"):
-            comments.append(line_clean)
-            pos = next_pos
+        if clean_line.startswith("#"):
+            comments.append(clean_line)
+            pos += len(raw_line)
             continue
         return comments, cleaned[pos:]
     return comments, ""
@@ -251,7 +512,7 @@ def normalize_tsv_text_input(source: Union[str, Sequence[str]]) -> str:
 def _read_logical_rows(body: str) -> List[List[str]]:
     if not body:
         return []
-    reader = csv.reader(body.splitlines(keepends=True), delimiter="\t", strict=True)
+    reader = csv.reader(_iter_ascii_lines(body), delimiter="\t", strict=True)
     rows: List[List[str]] = []
     try:
         for row in reader:
@@ -268,7 +529,7 @@ def _read_logical_rows(body: str) -> List[List[str]]:
 def parse_logical_tsv_stream(
     source: Union[str, Sequence[str]],
 ) -> Tuple[List[str], List[str], List[List[str]]]:
-    """Parse a continuous TSV stream into (comments, headers, data_rows) preserving quoted multiline fields."""
+    """Parse a continuous TSV stream preserving quoted newlines and Unicode separators."""
     raw_text = normalize_tsv_text_input(source)
     comments, body = split_leading_tsv_metadata(raw_text)
     rows = _read_logical_rows(body)
@@ -293,13 +554,63 @@ def serialize_logical_tsv(
     headers: Sequence[str],
     data_rows: Sequence[Sequence[Any]],
 ) -> str:
-    """Serialize comments, headers, and rows using RFC-4180-compatible TSV quoting preserving embedded newlines."""
+    """Serialize comments, headers, and rows using RFC-4180-compatible TSV quoting."""
     lines: List[str] = [f"{comment}\n" for comment in comments]
     if headers:
         lines.append(_format_tsv_row(headers) + "\n")
     for row in data_rows:
         lines.append(_format_tsv_row(row) + "\n")
     return "".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Mapping Validation & Canonical Header Plan (F4/F5)
+# ---------------------------------------------------------------------------
+def _validate_mapping_fields_section(fields: Sequence[str]) -> None:
+    seen: Set[str] = set()
+    for raw_name in fields:
+        norm = str(raw_name).strip().lower()
+        if not norm:
+            raise TsvContractError("INVALID_STATE", "Mapping [fields] contains an empty column name.")
+        if norm in seen:
+            raise TsvContractError(
+                "INVALID_STATE",
+                f"Mapping [fields] contains duplicate column {bounded_diag(raw_name)}.",
+            )
+        seen.add(norm)
+
+
+def _validate_mapping_desk_columns(desk_columns: Mapping[str, Any]) -> None:
+    seen_cols: Set[str] = set()
+    seen_roles: Dict[str, str] = {}
+    for raw_col, raw_role in desk_columns.items():
+        col_norm = str(raw_col).strip().lower()
+        role_norm = str(raw_role or "").strip().lower()
+        if not col_norm or not role_norm:
+            raise TsvContractError("INVALID_STATE", "Mapping [desk_columns] contains an empty column or role.")
+        if col_norm in seen_cols:
+            raise TsvContractError(
+                "INVALID_STATE",
+                f"Mapping [desk_columns] contains duplicate column {bounded_diag(raw_col)}.",
+            )
+        seen_cols.add(col_norm)
+        prev_col = seen_roles.get(role_norm)
+        if prev_col is not None:
+            raise TsvContractError(
+                "INVALID_STATE",
+                f"Ambiguous mapping [desk_columns]: '{prev_col}' and '{raw_col}' both map to role '{role_norm}'.",
+            )
+        seen_roles[role_norm] = str(raw_col)
+
+
+def validate_anki_mapping_sections(mapping: Any) -> None:
+    """Validate [fields] and [desk_columns] sections of an Anki mapping configuration."""
+    if not mapping:
+        return
+    if "fields" in mapping:
+        _validate_mapping_fields_section(list(mapping["fields"].keys()))
+    if "desk_columns" in mapping:
+        _validate_mapping_desk_columns(dict(mapping["desk_columns"]))
 
 
 def _register_custom_role_alias(
@@ -321,29 +632,161 @@ def _build_role_synonym_map(role_fields: Mapping[str, str]) -> Dict[str, str]:
     return alias_to_role
 
 
-def _check_header_duplicates(headers: Sequence[str], role_fields: Mapping[str, str]) -> None:
-    seen_lower: Set[str] = set()
-    seen_roles: Dict[str, str] = {}
-    alias_to_role = _build_role_synonym_map(role_fields)
-    for raw_header in headers:
-        norm = str(raw_header).strip().lower()
+def _normalize_headers(headers: Sequence[str]) -> Tuple[Tuple[str, ...], Tuple[str, ...], Dict[str, int]]:
+    clean_list: List[str] = []
+    norm_list: List[str] = []
+    index_by_norm: Dict[str, int] = {}
+    for idx, raw_header in enumerate(headers):
+        clean = str(raw_header).strip()
+        norm = clean.lower()
         if not norm:
             raise TsvContractError("INVALID_PAYLOAD", "TSV header row contains an empty column name.")
-        if norm in seen_lower:
+        if norm in index_by_norm:
             raise TsvContractError(
                 "INVALID_PAYLOAD",
-                f"Duplicate TSV header column '{raw_header}'.",
+                f"Duplicate TSV header column {bounded_diag(raw_header)}.",
             )
-        seen_lower.add(norm)
+        clean_list.append(clean)
+        norm_list.append(norm)
+        index_by_norm[norm] = idx
+    return tuple(clean_list), tuple(norm_list), index_by_norm
+
+
+def _check_header_role_duplicates(
+    headers: Sequence[str],
+    norm_headers: Sequence[str],
+    role_fields: Mapping[str, str],
+) -> None:
+    seen_roles: Dict[str, str] = {}
+    alias_to_role = _build_role_synonym_map(role_fields)
+    for raw_header, norm in zip(headers, norm_headers):
         role_key = alias_to_role.get(norm)
-        if role_key:
-            prev = seen_roles.get(role_key)
-            if prev is not None:
-                raise TsvContractError(
-                    "INVALID_PAYLOAD",
-                    f"Duplicate mapped TSV headers '{prev}' and '{raw_header}' for role '{role_key}'.",
-                )
-            seen_roles[role_key] = str(raw_header)
+        if not role_key:
+            continue
+        prev = seen_roles.get(role_key)
+        if prev is not None:
+            raise TsvContractError(
+                "INVALID_PAYLOAD",
+                f"Duplicate mapped TSV headers {bounded_diag(prev)} and {bounded_diag(raw_header)} "
+                f"for role '{role_key}'.",
+            )
+        seen_roles[role_key] = str(raw_header)
+
+
+def _lookup_norm_col(index_by_norm: Mapping[str, int], name: Any) -> Optional[int]:
+    if not name:
+        return None
+    norm = str(name).strip().lower()
+    return index_by_norm.get(norm) if norm else None
+
+
+def _first_present_col(index_by_norm: Mapping[str, int], candidates: Sequence[str]) -> Optional[int]:
+    for cand in candidates:
+        hit = index_by_norm.get(cand)
+        if hit is not None:
+            return hit
+    return None
+
+
+def _resolve_spec_role_col(
+    index_by_norm: Mapping[str, int],
+    norm_roles: Mapping[str, str],
+    canonical: Sequence[str],
+    role_keys: Sequence[str],
+    aliases: Sequence[str],
+) -> Optional[int]:
+    hit = _first_present_col(index_by_norm, canonical)
+    if hit is not None:
+        return hit
+    for rk in role_keys:
+        hit = _lookup_norm_col(index_by_norm, norm_roles.get(rk))
+        if hit is not None:
+            return hit
+    return _first_present_col(index_by_norm, aliases)
+
+
+def _resolve_plan_destination_cols(
+    index_by_norm: Mapping[str, int],
+    norm_roles: Mapping[str, str],
+) -> Tuple[Optional[int], Optional[int]]:
+    cfg_dst = _lookup_norm_col(index_by_norm, norm_roles.get("sentence_destination"))
+    cfg_dst2 = _lookup_norm_col(index_by_norm, norm_roles.get("sentence_destination2"))
+    canon_dst = index_by_norm.get("sentencedestination")
+    canon_dst2 = index_by_norm.get("sentencedestination2")
+    dst = canon_dst if canon_dst is not None else cfg_dst
+    dst2 = cfg_dst2 if cfg_dst2 is not None else canon_dst2
+    if dst is not None and dst == dst2:
+        dst2 = None
+    return dst, dst2
+
+
+def _assign_if_present(target: Dict[str, int], key: str, value: Optional[int]) -> None:
+    if value is not None:
+        target[key] = value
+
+
+def _normalize_role_fields_map(role_fields: Mapping[str, str]) -> Dict[str, str]:
+    normalized: Dict[str, str] = {}
+    for key, val in (role_fields or {}).items():
+        if val:
+            normalized[str(key).strip().lower()] = str(val).strip()
+    return normalized
+
+
+def _resolve_all_plan_roles(
+    index_by_norm: Mapping[str, int],
+    role_fields: Mapping[str, str],
+) -> Dict[str, int]:
+    norm_roles = _normalize_role_fields_map(role_fields)
+    resolved: Dict[str, int] = {}
+    for role, canonical, role_keys, aliases in _ROLE_RESOLUTION_SPEC:
+        hit = _resolve_spec_role_col(index_by_norm, norm_roles, canonical, role_keys, aliases)
+        _assign_if_present(resolved, role, hit)
+    dst, dst2 = _resolve_plan_destination_cols(index_by_norm, norm_roles)
+    _assign_if_present(resolved, "sentence_destination", dst)
+    _assign_if_present(resolved, "sentence_destination2", dst2)
+    return resolved
+
+
+def _compute_consumed_indices(
+    index_by_norm: Mapping[str, int],
+    role_indices: Mapping[str, int],
+) -> FrozenSet[int]:
+    consumed = set(role_indices.values())
+    for ctx_col in _DERIVED_CONTEXT_COLS:
+        idx = index_by_norm.get(ctx_col)
+        if idx is not None:
+            consumed.add(idx)
+    return frozenset(consumed)
+
+
+def build_tsv_header_plan(
+    headers: Sequence[str],
+    *,
+    role_fields: Mapping[str, str] = (),
+) -> TsvHeaderPlan:
+    """Validate headers and build one canonical plan honoring canonical names, roles, and aliases."""
+    if not headers:
+        raise TsvContractError("INVALID_PAYLOAD", "TSV input is missing a header row.")
+    rf = dict(role_fields) if role_fields else {}
+    clean_headers, norm_headers, index_by_norm = _normalize_headers(headers)
+    _check_header_role_duplicates(headers, norm_headers, rf)
+    role_indices = _resolve_all_plan_roles(index_by_norm, rf)
+    norm_roles = {str(k).strip().lower(): str(v).strip() for k, v in rf.items() if v}
+    ws2_idx = index_by_norm.get("wordsource2")
+    inf2_idx = _resolve_spec_role_col(
+        index_by_norm, norm_roles, ("wordsourceinflectedform2",), ("inflected2", "inflected_2"), ()
+    )
+    return TsvHeaderPlan(
+        raw_headers=tuple(str(h) for h in headers),
+        clean_headers=clean_headers,
+        norm_headers=norm_headers,
+        index_by_norm=index_by_norm,
+        role_indices=role_indices,
+        consumed_indices=_compute_consumed_indices(index_by_norm, role_indices),
+        wordsource2_index=ws2_idx,
+        inflected2_index=inf2_idx,
+    )
 
 
 def validate_tsv_headers_and_rows(
@@ -353,10 +796,8 @@ def validate_tsv_headers_and_rows(
     role_fields: Mapping[str, str],
 ) -> None:
     """Validate unique mapped headers and bounded record widths before bundle extraction."""
-    if not headers:
-        raise TsvContractError("INVALID_PAYLOAD", "TSV input is missing a header row.")
-    _check_header_duplicates(headers, role_fields)
-    col_count = len(headers)
+    plan = build_tsv_header_plan(headers, role_fields=role_fields)
+    col_count = len(plan.clean_headers)
     for idx, row in enumerate(data_rows):
         if len(row) > col_count:
             raise TsvContractError(
@@ -365,6 +806,107 @@ def validate_tsv_headers_and_rows(
             )
 
 
+def _should_keep_extra_cell(
+    plan: TsvHeaderPlan,
+    col_idx: int,
+    val: str,
+    lemma: str,
+    inflected_form: str,
+    explicit_keys: FrozenSet[str],
+) -> bool:
+    key = plan.clean_headers[col_idx]
+    if key in explicit_keys:
+        return True
+    if col_idx == plan.wordsource2_index:
+        return val != lemma
+    if col_idx == plan.inflected2_index:
+        return val != inflected_form
+    return val != ""
+
+
+def _raw_cell_text(row: Sequence[str], col_idx: int) -> str:
+    if col_idx >= len(row):
+        return ""
+    raw = row[col_idx]
+    return "" if raw is None else str(raw)
+
+
+def extract_row_extra_fields(
+    plan: TsvHeaderPlan,
+    row: Sequence[str],
+    *,
+    lemma: str,
+    inflected_form: Optional[str],
+    explicit_extra_keys: Sequence[str] = (),
+) -> Optional[Dict[str, Any]]:
+    """Extract all non-consumed columns including independent study fields and explicit empties."""
+    explicit_set = frozenset(explicit_extra_keys)
+    inf_str = inflected_form or ""
+    extra: Dict[str, Any] = {}
+    for col_idx, key in enumerate(plan.clean_headers):
+        if col_idx in plan.consumed_indices:
+            continue
+        val = _raw_cell_text(row, col_idx)
+        if _should_keep_extra_cell(plan, col_idx, val, lemma, inf_str, explicit_set):
+            extra[key] = val
+    return extra or None
+
+
+def validate_tsv_owner_column(
+    plan: TsvHeaderPlan,
+    data_rows: Sequence[Sequence[str]],
+    parent_zid: str,
+) -> None:
+    """Validate normalized session_zid/SessionZid owner cells against parent_zid."""
+    owner_idx = plan.col("session_zid")
+    if owner_idx is None:
+        return
+    for row_idx, row in enumerate(data_rows):
+        if owner_idx >= len(row):
+            continue
+        try:
+            bundle_contracts.validate_tabular_session_owner(row[owner_idx], parent_zid, row_index=row_idx)
+        except bundle_contracts.BundleContractError as err:
+            raise TsvContractError("INVALID_PAYLOAD", err.message) from err
+
+
+def _required_coord_indices(plan: TsvHeaderPlan, require_coords: bool) -> List[int]:
+    if not require_coords:
+        return []
+    result: List[int] = []
+    for role in ("sentence_index", "token_order"):
+        idx = plan.col(role)
+        if idx is not None:
+            result.append(idx)
+    return result
+
+
+def validate_tsv_required_row_cells(
+    plan: TsvHeaderPlan,
+    data_rows: Sequence[Sequence[str]],
+    *,
+    require_coords: bool = False,
+) -> None:
+    """Reject rows exceeding header width or truncating active required coordinate columns."""
+    col_count = len(plan.clean_headers)
+    req_cols = _required_coord_indices(plan, require_coords)
+    for row_idx, row in enumerate(data_rows):
+        if len(row) > col_count:
+            raise TsvContractError(
+                "INVALID_PAYLOAD",
+                f"TSV data row {row_idx + 1} has {len(row)} columns, exceeding {col_count} headers.",
+            )
+        for req_idx in req_cols:
+            if req_idx >= len(row):
+                raise TsvContractError(
+                    "INVALID_PAYLOAD",
+                    f"TSV data row {row_idx + 1} omits required column '{plan.clean_headers[req_idx]}'.",
+                )
+
+
+# ---------------------------------------------------------------------------
+# Bounded Coordinate & Study-Field Parsers (F5)
+# ---------------------------------------------------------------------------
 def _group_legacy_sentence_sources(sentence_sources: Sequence[str]) -> List[int]:
     raw_map: Dict[str, int] = {}
     resolved: List[int] = []
@@ -378,13 +920,14 @@ def _group_legacy_sentence_sources(sentence_sources: Sequence[str]) -> List[int]
     return resolved
 
 
-def _parse_optional_sentence_indices(
-    raw_indices: Sequence[str],
+def _parse_optional_coord_cells(
+    raw_values: Sequence[str],
     *,
+    label: str,
     session_zid: str,
 ) -> List[Optional[int]]:
     parsed: List[Optional[int]] = []
-    for raw in raw_indices:
+    for raw in raw_values:
         cleaned = str(raw).strip() if raw is not None else ""
         if not cleaned:
             parsed.append(None)
@@ -392,7 +935,11 @@ def _parse_optional_sentence_indices(
         try:
             parsed.append(
                 bundle_contracts.parse_strict_coord_int(
-                    cleaned, minimum=0, label="SentenceSourceIndex", session_zid=session_zid
+                    cleaned,
+                    minimum=0,
+                    maximum=bundle_contracts.MAX_COORD_INT,
+                    label=label,
+                    session_zid=session_zid,
                 )
             )
         except bundle_contracts.BundleContractError as err:
@@ -400,19 +947,56 @@ def _parse_optional_sentence_indices(
     return parsed
 
 
+def _require_all_present_coords(
+    parsed: Sequence[Optional[int]],
+    *,
+    label: str,
+    session_zid: str,
+) -> List[int]:
+    concrete: List[int] = []
+    for val in parsed:
+        if val is None:
+            raise TsvContractError(
+                "INVALID_PAYLOAD",
+                f"Missing {label} in TSV with explicit coordinates for session '{session_zid}'.",
+            )
+        concrete.append(int(val))
+    return concrete
+
+
 def _normalize_explicit_sentence_indices(
     parsed: Sequence[Optional[int]],
     *,
     session_zid: str,
 ) -> List[int]:
-    if any(val is None for val in parsed):
-        raise TsvContractError(
-            "INVALID_PAYLOAD",
-            f"Missing SentenceSourceIndex in TSV with explicit sentence coordinates for session '{session_zid}'.",
-        )
-    concrete = [int(val) for val in parsed if val is not None]
+    concrete = _require_all_present_coords(parsed, label="SentenceSourceIndex", session_zid=session_zid)
     shift = 1 if min(concrete) == 0 else 0
-    return [val + shift for val in concrete]
+    shifted: List[int] = []
+    for val in concrete:
+        adj = val + shift
+        if adj > bundle_contracts.MAX_COORD_INT:
+            raise TsvContractError(
+                "INVALID_PAYLOAD",
+                f"Invalid SentenceSourceIndex after zero-based normalization for session '{session_zid}'.",
+            )
+        shifted.append(adj)
+    return shifted
+
+
+def resolve_tsv_sentence_indices_with_mode(
+    raw_indices: Sequence[str],
+    sentence_sources: Sequence[str],
+    *,
+    session_zid: str,
+    has_sent_idx_col: bool,
+) -> Tuple[List[int], bool]:
+    """Resolve explicit or legacy TSV sentence indices and report whether inference occurred."""
+    if not has_sent_idx_col:
+        return _group_legacy_sentence_sources(sentence_sources), True
+    parsed = _parse_optional_coord_cells(raw_indices, label="SentenceSourceIndex", session_zid=session_zid)
+    if not any(val is not None for val in parsed):
+        return _group_legacy_sentence_sources(sentence_sources), True
+    return _normalize_explicit_sentence_indices(parsed, session_zid=session_zid), False
 
 
 def resolve_tsv_sentence_indices(
@@ -423,12 +1007,630 @@ def resolve_tsv_sentence_indices(
     has_sent_idx_col: bool,
 ) -> List[int]:
     """Resolve explicit or legacy TSV sentence indices strictly without silently coercing invalid values."""
-    if not has_sent_idx_col:
-        return _group_legacy_sentence_sources(sentence_sources)
-    parsed = _parse_optional_sentence_indices(raw_indices, session_zid=session_zid)
+    indices, _inferred = resolve_tsv_sentence_indices_with_mode(
+        raw_indices, sentence_sources, session_zid=session_zid, has_sent_idx_col=has_sent_idx_col
+    )
+    return indices
+
+
+def resolve_tsv_token_orders(
+    raw_orders: Sequence[str],
+    *,
+    session_zid: str,
+    has_token_order_col: bool,
+) -> Tuple[List[int], bool]:
+    """Resolve explicit or legacy TokenOrder values; reject mixed blank and explicit entries."""
+    if not has_token_order_col:
+        return list(range(len(raw_orders))), True
+    parsed = _parse_optional_coord_cells(raw_orders, label="TokenOrder", session_zid=session_zid)
     if not any(val is not None for val in parsed):
-        return _group_legacy_sentence_sources(sentence_sources)
-    return _normalize_explicit_sentence_indices(parsed, session_zid=session_zid)
+        return list(range(len(raw_orders))), True
+    return _require_all_present_coords(parsed, label="TokenOrder", session_zid=session_zid), False
+
+
+def parse_tsv_leitner_box(raw: Any, *, row_idx: int) -> int:
+    """Parse optional LeitnerBox integer strictly with digit budget and bounds."""
+    clean = "" if raw is None else str(raw).strip()
+    if not clean:
+        return 1
+    try:
+        return bundle_contracts.parse_strict_coord_int(
+            clean,
+            minimum=0,
+            maximum=bundle_contracts.MAX_COORD_INT,
+            label="LeitnerBox",
+            session_zid=f"row-{row_idx + 1}",
+        )
+    except bundle_contracts.BundleContractError as err:
+        raise TsvContractError("INVALID_PAYLOAD", err.message) from err
+
+
+# ---------------------------------------------------------------------------
+# Versioned Desk TSV Transport Metadata Reader (F4, Reader-First)
+# ---------------------------------------------------------------------------
+def compute_tsv_headers_sha256(headers: Sequence[str]) -> str:
+    """Compute canonical SHA-256 digest over ordered trimmed header names."""
+    payload = json.dumps([str(h).strip() for h in headers], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def compute_tsv_row_sha256(cells: Sequence[str], *, header_count: int) -> str:
+    """Compute canonical SHA-256 digest over a logical row cell array padded to header_count."""
+    padded = [("" if c is None else str(c)) for c in cells[:header_count]]
+    if len(padded) < header_count:
+        padded.extend([""] * (header_count - len(padded)))
+    payload = json.dumps(padded, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _no_duplicate_pairs_hook(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    obj: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise TsvContractError(
+                "INVALID_PAYLOAD",
+                f"Duplicate key {bounded_diag(key)} in Desk TSV metadata envelope.",
+            )
+        obj[key] = val
+    return obj
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise TsvContractError("INVALID_PAYLOAD", f"Invalid JSON constant {bounded_diag(token)} in Desk TSV metadata.")
+
+
+def _strict_json_loads(payload: str) -> Any:
+    try:
+        return json.loads(
+            payload,
+            object_pairs_hook=_no_duplicate_pairs_hook,
+            parse_constant=_reject_json_constant,
+        )
+    except TsvContractError:
+        raise
+    except (json.JSONDecodeError, ValueError, TypeError) as err:
+        raise TsvContractError("INVALID_PAYLOAD", f"Malformed Desk TSV metadata JSON: {err}") from err
+
+
+def _validate_meta_line_shape(line: str) -> str:
+    if "\r" in line or "\n" in line or not line.startswith(DESK_TSV_META_PREFIX):
+        raise TsvContractError("INVALID_PAYLOAD", "Malformed Desk TSV metadata prefix or line ending.")
+    if len(line.encode("utf-8")) > MAX_DESK_TSV_META_BYTES:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"Desk TSV metadata exceeds {MAX_DESK_TSV_META_BYTES} byte limit.",
+        )
+    return line
+
+
+def has_desk_tsv_metadata_marker(comments: Sequence[str]) -> bool:
+    """Return True if any leading comment starts with a Desk TSV metadata marker."""
+    return any(_DESK_META_MARKER_RE.match(str(c).lstrip().lower()) for c in comments)
+
+
+def extract_desk_tsv_metadata_line(comments: Sequence[str]) -> Optional[str]:
+    """Return the single Desk metadata comment line if present, or reject duplicates/oversize."""
+    matches = [c for c in comments if _DESK_META_MARKER_RE.match(str(c).lstrip().lower())]
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise TsvContractError("INVALID_PAYLOAD", "Duplicate Desk TSV metadata record.")
+    return _validate_meta_line_shape(str(matches[0]))
+
+
+def _require_exact_int(value: Any, *, field_name: str, minimum: int, maximum: int) -> int:
+    if type(value) is not int or value < minimum or value > maximum:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"Invalid integer '{field_name}' {bounded_diag(value)} in Desk TSV metadata.",
+        )
+    return value
+
+
+def _require_str(value: Any, *, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"Field '{field_name}' in Desk TSV metadata must be a string.",
+        )
+    return value
+
+
+def _require_optional_str(value: Any, *, field_name: str) -> Optional[str]:
+    if value is None:
+        return None
+    return _require_str(value, field_name=field_name)
+
+
+def _require_key_set(
+    obj: Any,
+    *,
+    allowed: FrozenSet[str],
+    required: FrozenSet[str],
+    label: str,
+) -> Mapping[str, Any]:
+    if not isinstance(obj, dict):
+        raise TsvContractError("INVALID_PAYLOAD", f"Desk TSV metadata '{label}' must be an object.")
+    keys = set(obj.keys())
+    unknown = sorted(keys - allowed)
+    if unknown:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"Desk TSV metadata '{label}' contains unsupported key(s): {unknown[:4]}.",
+        )
+    missing = sorted(required - keys)
+    if missing:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"Desk TSV metadata '{label}' is missing required key(s): {missing[:4]}.",
+        )
+    return obj
+
+
+def _validate_meta_session(raw: Any) -> Dict[str, str]:
+    obj = _require_key_set(raw, allowed=_META_SESSION_KEYS, required=_META_SESSION_KEYS, label="session")
+    text_mode = _require_str(obj["text_mode"], field_name="session.text_mode")
+    if text_mode not in ("single", "multi"):
+        raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata 'session.text_mode' must be single or multi.")
+    return {key: _require_str(obj[key], field_name=f"session.{key}") for key in _META_SESSION_KEYS}
+
+
+def _validate_meta_sentence_item(raw: Any, pos: int, prev_idx: Optional[int]) -> Dict[str, Any]:
+    obj = _require_key_set(
+        raw, allowed=_META_SENTENCE_KEYS, required=_META_SENTENCE_KEYS, label=f"sentences[{pos}]"
+    )
+    s_idx = _require_exact_int(
+        obj["sentence_index"], field_name="sentence_index", minimum=0, maximum=bundle_contracts.MAX_COORD_INT
+    )
+    if prev_idx is not None and s_idx <= prev_idx:
+        raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata sentences must be strictly ordered and unique.")
+    rec: Dict[str, Any] = {
+        "sentence_index": s_idx,
+        "sentence_source": _require_str(obj["sentence_source"], field_name="sentence_source"),
+    }
+    for key in _META_SENTENCE_OPTIONAL_KEYS:
+        rec[key] = _require_optional_str(obj[key], field_name=f"sentences[{pos}].{key}")
+    return rec
+
+
+def _validate_meta_sentences(raw: Any, row_count: int) -> Tuple[List[Dict[str, Any]], Dict[int, Dict[str, Any]]]:
+    if not isinstance(raw, list) or len(raw) > MAX_DESK_TSV_ROWS:
+        raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata 'sentences' must be a bounded array.")
+    if row_count > 0 and not raw:
+        raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata is missing sentence records for data rows.")
+    result: List[Dict[str, Any]] = []
+    by_idx: Dict[int, Dict[str, Any]] = {}
+    prev_idx: Optional[int] = None
+    for pos, item in enumerate(raw):
+        rec = _validate_meta_sentence_item(item, pos, prev_idx)
+        prev_idx = rec["sentence_index"]
+        result.append(rec)
+        by_idx[prev_idx] = rec
+    return result, by_idx
+
+
+def _validate_explicit_extra_keys(raw: Any, plan: TsvHeaderPlan, pos: int) -> Tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise TsvContractError("INVALID_PAYLOAD", f"rows[{pos}].explicit_extra_keys must be an array.")
+    seen: Set[str] = set()
+    clean_keys: List[str] = []
+    for item in raw:
+        key = _require_str(item, field_name=f"rows[{pos}].explicit_extra_keys[]")
+        idx = plan.index_by_norm.get(key.strip().lower())
+        if idx is None or idx in plan.consumed_indices:
+            raise TsvContractError("INVALID_PAYLOAD", f"Invalid explicit_extra_key {bounded_diag(key)} at row {pos}.")
+        clean_k = plan.clean_headers[idx]
+        if clean_k in seen:
+            raise TsvContractError("INVALID_PAYLOAD", f"Invalid explicit_extra_key {bounded_diag(key)} at row {pos}.")
+        seen.add(clean_k)
+        clean_keys.append(clean_k)
+    return tuple(clean_keys)
+
+
+def _check_visible_coord(plan: TsvHeaderPlan, row: Sequence[str], role: str, expected: int, pos: int) -> None:
+    if not plan.has(role):
+        return
+    raw_cell = plan.cell(row, role).strip()
+    if not raw_cell:
+        return
+    parsed = _parse_optional_coord_cells([raw_cell], label=role, session_zid=f"row-{pos + 1}")[0]
+    if parsed != expected:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"Desk TSV metadata '{role}' conflicts with visible cell at row {pos + 1}.",
+        )
+
+
+def _assert_visible_text(
+    plan: TsvHeaderPlan,
+    row: Sequence[str],
+    role: str,
+    expected: Any,
+    label: str,
+    pos: int,
+) -> None:
+    if not plan.has(role):
+        return
+    exp_text = "" if expected is None else str(expected)
+    if plan.cell(row, role) != exp_text:
+        raise TsvContractError("INVALID_PAYLOAD", f"Desk TSV metadata '{label}' mismatch at row {pos + 1}.")
+
+
+def _check_visible_row_agreement(
+    entry: Mapping[str, Any],
+    sent: Mapping[str, Any],
+    plan: TsvHeaderPlan,
+    row: Sequence[str],
+    pos: int,
+) -> None:
+    _check_visible_coord(plan, row, "sentence_index", entry["sentence_index"], pos)
+    _check_visible_coord(plan, row, "token_order", entry["token_order"], pos)
+    for role in ("quotation", "lemma", "word_provenance"):
+        _assert_visible_text(plan, row, role, entry[role], role, pos)
+    for role, field in _META_SENT_VISIBLE_PAIRS:
+        _assert_visible_text(plan, row, role, sent[field], field, pos)
+
+
+def _validate_meta_row_item(
+    raw: Any,
+    pos: int,
+    row: Sequence[str],
+    plan: TsvHeaderPlan,
+    sents_by_idx: Mapping[int, Mapping[str, Any]],
+) -> Dict[str, Any]:
+    obj = _require_key_set(
+        raw, allowed=_META_ROW_ALLOWED_KEYS, required=_META_ROW_REQUIRED_KEYS, label=f"rows[{pos}]"
+    )
+    ordinal = _require_exact_int(obj["ordinal"], field_name="ordinal", minimum=0, maximum=MAX_DESK_TSV_ROWS)
+    if ordinal != pos:
+        raise TsvContractError("INVALID_PAYLOAD", f"Desk TSV metadata row order mismatch at ordinal {pos}.")
+    s_idx = _require_exact_int(
+        obj["sentence_index"], field_name="sentence_index", minimum=0, maximum=bundle_contracts.MAX_COORD_INT
+    )
+    if s_idx not in sents_by_idx:
+        raise TsvContractError("INVALID_PAYLOAD", f"Desk TSV metadata row {pos} references unknown sentence_index.")
+    t_ord = _require_exact_int(
+        obj["token_order"], field_name="token_order", minimum=0, maximum=bundle_contracts.MAX_COORD_INT
+    )
+    digest = _require_str(obj["row_sha256"], field_name="row_sha256")
+    expected_digest = compute_tsv_row_sha256(row, header_count=len(plan.clean_headers))
+    if not _SHA256_HEX_RE.match(digest) or digest != expected_digest:
+        raise TsvContractError("INVALID_PAYLOAD", f"Desk TSV metadata row checksum mismatch at row {pos + 1}.")
+    entry = {
+        "ordinal": ordinal,
+        "sentence_index": s_idx,
+        "token_order": t_ord,
+        "quotation": _require_str(obj["quotation"], field_name="quotation"),
+        "lemma": _require_str(obj["lemma"], field_name="lemma"),
+        "row_sha256": digest,
+        "word_provenance": _require_optional_str(obj.get("word_provenance"), field_name="word_provenance"),
+        "explicit_extra_keys": _validate_explicit_extra_keys(obj.get("explicit_extra_keys"), plan, pos),
+    }
+    _check_visible_row_agreement(entry, sents_by_idx[s_idx], plan, row, pos)
+    return entry
+
+
+def _validate_entry_coords_unique(coords: Sequence[Tuple[int, int, Any, Any]], session_zid: str) -> None:
+    try:
+        bundle_contracts.validate_unique_occurrence_coords(coords, session_zid or "desk-tsv")
+    except bundle_contracts.BundleContractError as err:
+        raise TsvContractError("INVALID_PAYLOAD", err.message) from err
+
+
+def _validate_meta_rows(
+    raw: Any,
+    row_count: int,
+    data_rows: Sequence[Sequence[str]],
+    plan: TsvHeaderPlan,
+    sents_by_idx: Mapping[int, Mapping[str, Any]],
+    session_zid: str,
+) -> List[Dict[str, Any]]:
+    if not isinstance(raw, list) or len(raw) != row_count or len(data_rows) != row_count:
+        raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata row_count does not match logical rows.")
+    entries = [
+        _validate_meta_row_item(raw[pos], pos, data_rows[pos], plan, sents_by_idx)
+        for pos in range(row_count)
+    ]
+    coords = [(e["sentence_index"], e["token_order"], e["lemma"], e["quotation"]) for e in entries]
+    _validate_entry_coords_unique(coords, session_zid)
+    return entries
+
+
+def parse_and_validate_desk_tsv_metadata(
+    comments: Sequence[str],
+    plan: TsvHeaderPlan,
+    data_rows: Sequence[Sequence[str]],
+    *,
+    session_zid: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Parse and strictly validate a leading Desk metadata line, or return None if absent."""
+    meta_line = extract_desk_tsv_metadata_line(comments)
+    if meta_line is None:
+        return None
+    raw_json = meta_line[len(DESK_TSV_META_PREFIX):].strip()
+    if not raw_json:
+        raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata payload is empty.")
+    obj = _require_key_set(_strict_json_loads(raw_json), allowed=_META_TOP_KEYS, required=_META_TOP_KEYS, label="root")
+    version = _require_exact_int(obj["version"], field_name="version", minimum=1, maximum=1000)
+    if version != DESK_TSV_META_VERSION:
+        raise TsvContractError("INVALID_PAYLOAD", f"Unsupported Desk TSV metadata version {version}.")
+    hdr_sha = _require_str(obj["headers_sha256"], field_name="headers_sha256")
+    if not _SHA256_HEX_RE.match(hdr_sha) or hdr_sha != compute_tsv_headers_sha256(plan.clean_headers):
+        raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata headers checksum mismatch.")
+    row_count = _require_exact_int(obj["row_count"], field_name="row_count", minimum=0, maximum=MAX_DESK_TSV_ROWS)
+    session_meta = _validate_meta_session(obj["session"])
+    sentences_meta, sents_by_idx = _validate_meta_sentences(obj["sentences"], row_count)
+    rows_meta = _validate_meta_rows(obj["rows"], row_count, data_rows, plan, sents_by_idx, session_zid)
+    return {
+        "version": version,
+        "headers_sha256": hdr_sha,
+        "row_count": row_count,
+        "session": session_meta,
+        "sentences": sentences_meta,
+        "rows": rows_meta,
+    }
+
+
+def _sanitize_meta_dest(value: Any, sanitize_fn: Any) -> Optional[str]:
+    if value is None:
+        return None
+    text = sanitize_fn(value) if sanitize_fn is not None else str(value)
+    return text if text != "" else None
+
+
+def _build_meta_session_obj(session: Mapping[str, Any]) -> Dict[str, str]:
+    text_mode = str(session.get("text_mode") or "single")
+    if text_mode not in ("single", "multi"):
+        raise TsvContractError("INVALID_STATE", f"Unsupported session text_mode {bounded_diag(text_mode)}.")
+    return {
+        "slug": str(session.get("slug") or ""),
+        "source_language": str(session.get("source_language") or ""),
+        "target_language": str(session.get("target_language") or ""),
+        "text_mode": text_mode,
+        "source_raw_text": str(session.get("source_raw_text") or ""),
+    }
+
+
+def _build_meta_sentence_list(
+    sentences: Sequence[Mapping[str, Any]],
+    sanitize_fn: Any,
+) -> List[Dict[str, Any]]:
+    ordered = sorted(sentences, key=lambda rec: int(rec.get("sentence_index", 0)))
+    items: List[Dict[str, Any]] = []
+    for rec in ordered:
+        s_idx = _require_exact_int(
+            int(rec.get("sentence_index", 0)),
+            field_name="sentence_index",
+            minimum=0,
+            maximum=bundle_contracts.MAX_COORD_INT,
+        )
+        items.append({
+            "sentence_index": s_idx,
+            "sentence_source": str(rec.get("sentence_source") or ""),
+            "sentence_destination": _sanitize_meta_dest(rec.get("sentence_destination"), sanitize_fn),
+            "sentence_destination2": _sanitize_meta_dest(rec.get("sentence_destination2"), sanitize_fn),
+            "sentence_source_ipa": _opt_text_or_none(rec.get("sentence_source_ipa")),
+            "sentence_source_audio": _opt_text_or_none(rec.get("sentence_source_audio")),
+            "text_provenance": _opt_text_or_none(rec.get("text_provenance")),
+        })
+    return items
+
+
+def _opt_text_or_none(value: Any) -> Optional[str]:
+    if value is None or value == "":
+        return None
+    return str(value)
+
+
+def _needs_explicit_extra_key(
+    plan: TsvHeaderPlan,
+    col_idx: int,
+    val: str,
+    lemma: str,
+    inflected_form: str,
+) -> bool:
+    if val == "":
+        return True
+    if col_idx == plan.wordsource2_index and val == lemma:
+        return True
+    if col_idx == plan.inflected2_index and val == inflected_form:
+        return True
+    return False
+
+
+def _extra_key_if_needed(
+    raw_k: Any,
+    raw_v: Any,
+    plan: TsvHeaderPlan,
+    lemma: str,
+    inflected_form: str,
+) -> Optional[str]:
+    idx = plan.index_by_norm.get(str(raw_k).strip().lower())
+    if idx is None or idx in plan.consumed_indices:
+        return None
+    val = "" if raw_v is None else str(raw_v)
+    if _needs_explicit_extra_key(plan, idx, val, lemma, inflected_form):
+        return plan.clean_headers[idx]
+    return None
+
+
+def _collect_explicit_extra_keys(
+    word: Mapping[str, Any],
+    plan: TsvHeaderPlan,
+    *,
+    lemma: str,
+    inflected_form: str,
+) -> List[str]:
+    ef = word.get("extra_fields")
+    if not isinstance(ef, Mapping):
+        return []
+    keys: List[str] = []
+    seen: Set[str] = set()
+    for raw_k, raw_v in ef.items():
+        clean_k = _extra_key_if_needed(raw_k, raw_v, plan, lemma, inflected_form)
+        if clean_k is not None and clean_k not in seen:
+            seen.add(clean_k)
+            keys.append(clean_k)
+    return keys
+
+
+def _build_meta_row_entry(
+    pos: int,
+    word: Mapping[str, Any],
+    row: Sequence[str],
+    plan: TsvHeaderPlan,
+) -> Dict[str, Any]:
+    lemma = str(word.get("lemma") or "")
+    inf_form = str(word.get("inflected_form") or "")
+    s_idx = _require_exact_int(
+        int(word.get("sentence_index", 0)),
+        field_name="sentence_index",
+        minimum=0,
+        maximum=bundle_contracts.MAX_COORD_INT,
+    )
+    t_ord = _require_exact_int(
+        int(word.get("token_order", 0)),
+        field_name="token_order",
+        minimum=0,
+        maximum=bundle_contracts.MAX_COORD_INT,
+    )
+    entry: Dict[str, Any] = {
+        "ordinal": pos,
+        "sentence_index": s_idx,
+        "token_order": t_ord,
+        "quotation": str(word.get("quotation") or ""),
+        "lemma": lemma,
+        "row_sha256": compute_tsv_row_sha256(row, header_count=len(plan.clean_headers)),
+        "word_provenance": _opt_text_or_none(word.get("word_provenance")),
+    }
+    explicit_keys = _collect_explicit_extra_keys(word, plan, lemma=lemma, inflected_form=inf_form)
+    if explicit_keys:
+        entry["explicit_extra_keys"] = explicit_keys
+    return entry
+
+
+def build_desk_tsv_metadata_comment(
+    *,
+    session: Mapping[str, Any],
+    sentences: Sequence[Mapping[str, Any]],
+    words: Sequence[Mapping[str, Any]],
+    headers: Sequence[str],
+    data_rows: Sequence[Sequence[str]],
+    role_fields: Mapping[str, str] = (),
+    sanitize_translation_fn: Any = None,
+) -> str:
+    """Build a bounded single-line versioned Desk metadata comment without parent IDs or secrets."""
+    plan = build_tsv_header_plan(headers, role_fields=role_fields)
+    if len(words) != len(data_rows):
+        raise TsvContractError("INVALID_STATE", "Word count and TSV row count disagree during download export.")
+    if len(data_rows) > MAX_DESK_TSV_ROWS:
+        raise TsvContractError("INVALID_STATE", f"Row count exceeds {MAX_DESK_TSV_ROWS} limit.")
+    envelope = {
+        "version": DESK_TSV_META_VERSION,
+        "headers_sha256": compute_tsv_headers_sha256(plan.clean_headers),
+        "row_count": len(data_rows),
+        "session": _build_meta_session_obj(session),
+        "sentences": _build_meta_sentence_list(sentences, sanitize_translation_fn),
+        "rows": [
+            _build_meta_row_entry(pos, words[pos], data_rows[pos], plan)
+            for pos in range(len(data_rows))
+        ],
+    }
+    line = f"{DESK_TSV_META_PREFIX} {json.dumps(envelope, ensure_ascii=True, separators=(',', ':'))}"
+    if len(line.encode("utf-8")) > MAX_DESK_TSV_META_BYTES:
+        raise TsvContractError(
+            "INVALID_STATE",
+            f"Desk TSV metadata exceeds {MAX_DESK_TSV_META_BYTES} byte limit.",
+        )
+    return line
+
+
+def _col_cells(plan: TsvHeaderPlan, data_rows: Sequence[Sequence[str]], role: str) -> List[str]:
+    return [plan.cell(row, role) for row in data_rows]
+
+
+def _check_legacy_unique_coords(
+    plan: TsvHeaderPlan,
+    data_rows: Sequence[Sequence[str]],
+    s_indices: Sequence[int],
+    t_orders: Sequence[int],
+    session_zid: str,
+) -> None:
+    coords = [
+        (s_indices[i], t_orders[i], plan.cell(row, "lemma"), plan.cell(row, "quotation"))
+        for i, row in enumerate(data_rows)
+    ]
+    _validate_entry_coords_unique(coords, session_zid)
+
+
+def _legacy_mode_and_warnings(inferred: bool) -> Tuple[str, List[str]]:
+    if inferred:
+        return IDENTITY_MODE_LEGACY_INFERRED, [LEGACY_INFERRED_WARNING]
+    return IDENTITY_MODE_EXACT_EXPLICIT, []
+
+
+def _validate_legacy_restore_coords(
+    plan: TsvHeaderPlan,
+    data_rows: Sequence[Sequence[str]],
+    session_zid: str,
+) -> Tuple[str, bool, List[str]]:
+    s_indices, s_inf = resolve_tsv_sentence_indices_with_mode(
+        _col_cells(plan, data_rows, "sentence_index"),
+        _col_cells(plan, data_rows, "sentence_source"),
+        session_zid=session_zid,
+        has_sent_idx_col=plan.has("sentence_index"),
+    )
+    t_orders, t_inf = resolve_tsv_token_orders(
+        _col_cells(plan, data_rows, "token_order"),
+        session_zid=session_zid,
+        has_token_order_col=plan.has("token_order"),
+    )
+    inferred = s_inf or t_inf
+    if not inferred:
+        _check_legacy_unique_coords(plan, data_rows, s_indices, t_orders, session_zid)
+    mode, warnings = _legacy_mode_and_warnings(inferred)
+    return mode, inferred, warnings
+
+
+def validate_tsv_records_for_restore(
+    comments: Sequence[str],
+    headers: Sequence[str],
+    data_rows: Sequence[Sequence[str]],
+    *,
+    session_zid: str,
+    role_fields: Mapping[str, str] = (),
+) -> Dict[str, Any]:
+    """Validate headers, row widths, owner column, metadata, and coordinates for TSV restore."""
+    plan = build_tsv_header_plan(headers, role_fields=role_fields)
+    validate_tsv_required_row_cells(plan, data_rows, require_coords=False)
+    validate_tsv_owner_column(plan, data_rows, session_zid)
+    desk_meta = parse_and_validate_desk_tsv_metadata(comments, plan, data_rows, session_zid=session_zid)
+    if desk_meta is not None:
+        return {
+            "identity_mode": IDENTITY_MODE_EXACT_METADATA,
+            "identity_inferred": False,
+            "warnings": [],
+            "desk_meta": desk_meta,
+            "plan": plan,
+        }
+    if not data_rows:
+        return {
+            "identity_mode": IDENTITY_MODE_LEGACY_INFERRED,
+            "identity_inferred": False,
+            "warnings": [],
+            "desk_meta": None,
+            "plan": plan,
+        }
+    mode, inferred, warnings = _validate_legacy_restore_coords(plan, data_rows, session_zid)
+    return {
+        "identity_mode": mode,
+        "identity_inferred": inferred,
+        "warnings": warnings,
+        "desk_meta": None,
+        "plan": plan,
+    }
 
 
 # ---------------------------------------------------------------------------

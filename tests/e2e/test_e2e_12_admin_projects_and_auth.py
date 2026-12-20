@@ -906,3 +906,158 @@ def test_e2e_12_f1_debounce_modal_invalidation_same_filter_paging_and_stale_409(
         e2e_page.get_by_test_id("admin-confirm-ok").click()
     assert ro_db.search_sessions(language="de")[1] == 0
     assert ro_db.search_sessions(language="en")[1] == 2
+
+
+def test_e2e_12_f4_f5_download_browser_drop_unicode_separators_and_metadata_roundtrip(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.15 Tasks 4.2 & 4.5: Authenticated download, browser drop, Unicode separators & tamper rejection."""
+    from kardenwort_db import KardenwortDB
+
+    db = e2e_world.adapter.db
+    src_zid = "20261220421001"
+    db.save_session_bundle(
+        session={
+            "zid": src_zid,
+            "slug": "drop-rt",
+            "source_language": "de",
+            "target_language": "ru",
+            "text_mode": "multi",
+            "source_raw_text": "  Erster Satz im Haus.  \n\n123!",
+        },
+        sentences=[
+            {
+                "session_zid": src_zid,
+                "sentence_index": 1,
+                "sentence_source": "  Erster Satz im Haus.  ",
+                "sentence_destination": "  Main 1.  ",
+                "sentence_destination2": "  Pad 1.  ",
+                "text_provenance": "live:google",
+            },
+            {
+                "session_zid": src_zid,
+                "sentence_index": 2,
+                "sentence_source": "123!",
+                "sentence_destination": "123-main!",
+                "sentence_destination2": "123-pad!",
+                "text_provenance": "live:google",
+            },
+        ],
+        words=[
+            {
+                "session_zid": src_zid,
+                "sentence_index": 1,
+                "token_order": 3,
+                "quotation": "im",
+                "inflected_form": "im",
+                "lemma": "in",
+                "pos": "prep.",
+                "word_destination": "\u0432",
+                "selected": 1,
+                "word_provenance": "live:google",
+                "extra_fields": {"Note": "prep-drop-note"},
+            },
+            {
+                "session_zid": src_zid,
+                "sentence_index": 1,
+                "token_order": 3,
+                "quotation": "im",
+                "inflected_form": "im",
+                "lemma": "dem",
+                "pos": "art.",
+                "gender": "n",
+                "word_destination": "\u0430\u0440\u0442\u0438\u043a\u043b\u044c",
+                "selected": 0,
+                "word_provenance": "live:google",
+                "extra_fields": {"Note": "art-drop-note"},
+            },
+        ],
+    )
+
+    e2e_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+    e2e_page.get_by_test_id("admin-tab-sessions").click()
+    expect(e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{src_zid}"]')).to_be_visible()
+
+    # Fetch authenticated TSV bytes through the browser context
+    dl_text = e2e_page.evaluate(
+        """async (args) => {
+            const resp = await fetch(`/api/v1/sessions/${args.zid}/tsv`, {
+                headers: { 'X-API-Token': args.token },
+            });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            return await resp.text();
+        }""",
+        {"zid": src_zid, "token": e2e_world.token},
+    )
+    assert "# kardenwort-desk-tsv-meta:" in dl_text
+
+    def _q(val: str) -> str:
+        return '"' + val.replace('"', '""') + '"'
+
+    uni_src = 'Zeile\u2028A\u2029B\u0085C\u000bD\rE\r\nF\n# literal\t"q"'
+    uni_dst = "U\u2028V"
+    uni_tsv = (
+        "\ufeff"
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tSentenceDestination\t"
+        "Quotation\tWordSource\tWordDestination\tDeskSelected\n"
+        f"4\t1\t{_q(uni_src)}\t{_q(uni_dst)}\tZeile\tZeile\t\u0441\u0442\u0440\u043e\u043a\u0430\t1\n"
+    )
+    tampered_text = dl_text.replace("prep-drop-note", "TAMPERED-NOTE", 1)
+    assert tampered_text != dl_text
+
+    zid_rt = "20261220421002"
+    zid_uni = "20261220421003"
+    zid_tampered = "20261220421004"
+
+    e2e_page.evaluate(
+        """(spec) => {
+            const dt = new DataTransfer();
+            for (const item of spec) {
+                const file = new File([new Uint8Array(item.bytes)], item.name, { type: 'text/tab-separated-values' });
+                dt.items.add(file);
+            }
+            const zone = document.getElementById('sessions-drop-zone');
+            zone.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        }""",
+        [
+            {"name": f"{zid_rt}-roundtrip.de.tsv", "bytes": list(dl_text.encode("utf-8"))},
+            {"name": f"{zid_uni}-unicode.de.tsv", "bytes": list(uni_tsv.encode("utf-8"))},
+            {"name": f"{zid_tampered}-tampered.de.tsv", "bytes": list(tampered_text.encode("utf-8"))},
+        ],
+    )
+
+    expect(e2e_page.get_by_test_id("admin-import-result")).to_have_count(3)
+    expect(
+        e2e_page.locator(f'[data-testid="admin-import-result"][data-filename="{zid_rt}-roundtrip.de.tsv"]')
+    ).to_have_attribute("data-outcome", "imported")
+    expect(
+        e2e_page.locator(f'[data-testid="admin-import-result"][data-filename="{zid_uni}-unicode.de.tsv"]')
+    ).to_have_attribute("data-outcome", "imported")
+    expect(
+        e2e_page.locator(f'[data-testid="admin-import-result"][data-filename="{zid_tampered}-tampered.de.tsv"]')
+    ).to_have_attribute("data-outcome", "error")
+
+    ro_db = KardenwortDB(db_path=e2e_world.db_path, read_only=True)
+    rt_bundle = ro_db.get_session_bundle(zid_rt)
+    assert rt_bundle is not None
+    assert rt_bundle["session"]["source_raw_text"] == "  Erster Satz im Haus.  \n\n123!"
+    rt_sents = {s["sentence_index"]: s for s in rt_bundle["sentences"]}
+    assert sorted(rt_sents) == [1, 2]
+    assert rt_sents[1]["sentence_source"] == "  Erster Satz im Haus.  "
+    assert rt_sents[2]["sentence_source"] == "123!"
+    assert [(w["sentence_index"], w["token_order"], w["lemma"], w["selected"]) for w in rt_bundle["words"]] == [
+        (1, 3, "in", 1),
+        (1, 3, "dem", 0),
+    ]
+    assert {w["lemma"]: w["extra_fields"].get("Note") for w in rt_bundle["words"]} == {
+        "in": "prep-drop-note",
+        "dem": "art-drop-note",
+    }
+
+    uni_bundle = ro_db.get_session_bundle(zid_uni)
+    assert uni_bundle is not None
+    assert uni_bundle["sentences"][0]["sentence_source"] == uni_src
+    assert uni_bundle["sentences"][0]["sentence_destination"] == "U\u2028V"
+    assert uni_bundle["words"][0]["token_order"] == 4
+    assert ro_db.get_session_bundle(zid_tampered) is None

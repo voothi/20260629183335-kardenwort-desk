@@ -23,6 +23,7 @@ from kardenwort_admin_contracts import (
 )
 import kardenwort_bundle_contracts as bundle_contracts
 import kardenwort_tsv_contracts as tsv_contracts
+from kardenwort_translation_validation import sanitize_translation_value
 import kardenwort_reword as reword
 from kardenwort_client_views import ClientViewConflict
 from kardenwort_state_http import STATE_ROUTES, dispatch_state, set_language
@@ -6822,8 +6823,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Incomplete request body")
         return raw_body
 
-    def _read_json_body(self) -> dict:
-        raw_body = self._read_bounded_body(1024 * 1024)
+    def _read_json_body(self, max_bytes: int = 1024 * 1024) -> dict:
+        raw_body = self._read_bounded_body(max_bytes)
         if not raw_body:
             return {}
         try:
@@ -9453,6 +9454,37 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         lang_part = f".{lang}" if lang else ""
         return f"{target_zid}{slug_part}{lang_part}.tsv"
 
+    @staticmethod
+    def _serialize_session_download_tsv(adapter: Any, restored: Dict[str, Any]) -> bytes:
+        headers = list(restored.get("headers") or ())
+        data_rows = list(restored.get("data_rows") or ())
+        comments = list(restored.get("comments") or ())
+        if isinstance(restored.get("session"), dict) and "sentences" in restored and "words" in restored:
+            role_fields = adapter._role_fields(headers) if hasattr(adapter, "_role_fields") else {}
+            try:
+                meta_line = tsv_contracts.build_desk_tsv_metadata_comment(
+                    session=restored["session"],
+                    sentences=restored["sentences"],
+                    words=restored["words"],
+                    headers=headers,
+                    data_rows=data_rows,
+                    role_fields=role_fields,
+                    sanitize_translation_fn=sanitize_translation_value,
+                )
+            except tsv_contracts.TsvContractError as err:
+                raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
+            comments = [
+                c for c in comments if not str(c).startswith("# Restored from SQLite session ")
+            ]
+            comments = [meta_line, *comments]
+        tsv_data = tsv_contracts.serialize_logical_tsv(comments, headers, data_rows).encode("utf-8")
+        if len(tsv_data) > MAX_IMPORT_TSV_BYTES:
+            raise StructuredError(
+                ErrorCode.INVALID_STATE,
+                f"Serialized session TSV exceeds {MAX_IMPORT_TSV_BYTES} byte limit.",
+            )
+        return tsv_data
+
     def _route_session_tsv(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         session_tsv_match = match
         if method != 'GET':
@@ -9464,12 +9496,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if restored is None:
             raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{target_zid}' not found: {not_found_err}")
 
-        tsv_text = tsv_contracts.serialize_logical_tsv(
-            restored.get("comments", []),
-            restored.get("headers", []),
-            restored.get("data_rows", []),
-        )
-        tsv_data = tsv_text.encode('utf-8')
+        tsv_data = self._serialize_session_download_tsv(adapter, restored)
         filename = self._resolve_session_tsv_filename(adapter, target_zid, restored)
         self._send_bytes(
             200,
@@ -9519,11 +9546,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         qs: Dict[str, List[str]],
     ) -> Tuple[str, Optional[str], Optional[str], bool, Optional[str], Optional[str]]:
         content_type = self.headers.get('Content-Type', '')
-        q_filename = qs.get('filename', [None])[0]
-        q_session_zid = qs.get('session_zid', [None])[0]
-        q_zid = qs.get('zid', [None])[0]
-        q_lang = qs.get('language', [None])[0]
-        q_slug = qs.get('slug', [None])[0]
+        raw_query = urllib.parse.urlparse(getattr(self, 'path', '') or '').query
+        full_qs = urllib.parse.parse_qs(raw_query, keep_blank_values=True) if raw_query else qs
 
         body_session_zid = None
         body_zid = None
@@ -9532,13 +9556,18 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         body_slug = None
 
         if 'application/json' in content_type:
-            body = self._read_json_body()
+            body = self._read_json_body(max_bytes=MAX_IMPORT_TSV_BYTES)
             self._authenticate_token(body, require_configured=True)
-            tsv_content = body.get('tsv_content')
-            if tsv_content is None:
-                tsv_content = body.get('content')
-            if tsv_content is None:
-                tsv_content = body.get('tsv')
+            try:
+                tsv_content = tsv_contracts.extract_json_tsv_content(body)
+            except tsv_contracts.TsvContractError as err:
+                err_code = ErrorCode.MISSING_FIELD if err.error_code == "MISSING_FIELD" else ErrorCode.INVALID_PAYLOAD
+                raise StructuredError(err_code, err.message) from err
+            if len(tsv_content.encode("utf-8")) > MAX_IMPORT_TSV_BYTES:
+                raise StructuredError(
+                    ErrorCode.INVALID_PAYLOAD,
+                    f"TSV payload exceeds {MAX_IMPORT_TSV_BYTES} byte limit.",
+                )
             body_filename = body.get('filename')
             body_session_zid = body.get('session_zid')
             body_zid = body.get('zid')
@@ -9554,33 +9583,19 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             except tsv_contracts.TsvContractError as err:
                 raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
 
-        if not tsv_content:
-            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'tsv_content' in payload")
-        if not isinstance(tsv_content, str):
-            raise StructuredError(ErrorCode.INVALID_PAYLOAD, "'tsv_content' must be a string")
-
         try:
-            clean_q_filename = tsv_contracts.validate_optional_string_param(q_filename, field_name="query.filename")
-            clean_body_filename = tsv_contracts.validate_optional_string_param(
-                body_filename, field_name="body.filename"
-            )
-            clean_q_lang = tsv_contracts.validate_optional_string_param(q_lang, field_name="query.language")
-            clean_body_lang = tsv_contracts.validate_optional_string_param(body_lang, field_name="body.language")
-            clean_q_slug = tsv_contracts.validate_optional_string_param(q_slug, field_name="query.slug")
-            clean_body_slug = tsv_contracts.validate_optional_string_param(body_slug, field_name="body.slug")
-            resolved_zid, is_explicit_identity = tsv_contracts.resolve_import_identity(
-                query_session_zid=q_session_zid,
-                query_zid=q_zid,
-                body_session_zid=body_session_zid,
-                body_zid=body_zid,
-                query_filename=clean_q_filename,
-                body_filename=clean_body_filename,
+            resolved_zid, is_explicit_identity, filename, lang, slug = (
+                tsv_contracts.reduce_import_request_params(
+                    full_qs,
+                    body_session_zid=body_session_zid,
+                    body_zid=body_zid,
+                    body_filename=body_filename,
+                    body_language=body_lang,
+                    body_slug=body_slug,
+                )
             )
         except tsv_contracts.TsvContractError as err:
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
-        filename = clean_body_filename or clean_q_filename
-        lang = clean_body_lang or clean_q_lang
-        slug = clean_body_slug or clean_q_slug
         return tsv_content, filename, resolved_zid, is_explicit_identity, lang, slug
 
     def _route_import_tsv(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
@@ -9620,6 +9635,9 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             "source_language": bundle["session"].get("source_language", ""),
             "sentences_count": len(bundle["sentences"]),
             "words_count": len(bundle["words"]),
+            "identity_mode": bundle.get("identity_mode"),
+            "identity_inferred": bool(bundle.get("identity_inferred", False)),
+            "warnings": list(bundle.get("warnings") or ()),
             "zid": req_zid
         })
         return

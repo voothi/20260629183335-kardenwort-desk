@@ -27,6 +27,9 @@ VALID_TABULAR_AUTHORITIES = frozenset({
 })
 
 _ZERO_ZID_SENTINEL = "00000000000000"
+SQLITE_MAX_INT = (1 << 63) - 1
+MAX_COORD_INT = (1 << 31) - 1
+MAX_COORD_RAW_DIGITS = 19
 _HEADING_PREFIX_RE = re.compile(r"^\s*#{1,6}\s+")
 _APOSTROPHE_RE = re.compile(r"[’‘´ʼ]")
 _QUOTE_RE = re.compile(r"[“”«»]")
@@ -320,9 +323,18 @@ def validate_tabular_session_owner(cell_val: Any, parent_zid: str, *, row_index:
         )
 
 
+def _bounded_value_repr(value: Any, max_len: int = 48) -> str:
+    raw = repr(value)
+    if len(raw) <= max_len:
+        return raw
+    return f"{raw[:max_len]}... ({len(raw)} chars)"
+
+
 def _parse_digit_str(value: str) -> Optional[int]:
     raw = value.strip()
-    return int(raw) if raw and raw.isascii() and raw.isdigit() else None
+    if not raw or not raw.isascii() or not raw.isdigit() or len(raw) > MAX_COORD_RAW_DIGITS:
+        return None
+    return int(raw)
 
 
 def _coerce_coord_int(value: Any, label: str, session_zid: str) -> int:
@@ -332,16 +344,27 @@ def _coerce_coord_int(value: Any, label: str, session_zid: str) -> int:
         parsed = _parse_digit_str(value)
         if parsed is not None:
             return parsed
-    raise BundleContractError("INVALID_STATE", f"Invalid {label} '{value!r}' for session '{session_zid}'")
+    raise BundleContractError(
+        "INVALID_STATE",
+        f"Invalid {label} {_bounded_value_repr(value)} for session '{session_zid}'",
+    )
 
 
-def parse_strict_coord_int(value: Any, *, minimum: int, label: str, session_zid: str) -> int:
-    """Parse a strict non-boolean integer coordinate at or above minimum."""
+def parse_strict_coord_int(
+    value: Any,
+    *,
+    minimum: int,
+    label: str,
+    session_zid: str,
+    maximum: int = MAX_COORD_INT,
+) -> int:
+    """Parse a strict non-boolean integer coordinate within [minimum, min(maximum, SQLITE_MAX_INT)]."""
     number = _coerce_coord_int(value, label, session_zid)
-    if number < minimum:
+    upper = min(maximum, SQLITE_MAX_INT)
+    if number < minimum or number > upper:
         raise BundleContractError(
             "INVALID_STATE",
-            f"Invalid {label} '{value!r}' below {minimum} for session '{session_zid}'",
+            f"Invalid {label} {_bounded_value_repr(value)} outside [{minimum}, {upper}] for session '{session_zid}'",
         )
     return number
 
