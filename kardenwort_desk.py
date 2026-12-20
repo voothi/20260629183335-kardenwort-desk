@@ -3839,6 +3839,7 @@ class StorageAdapter:
         zid: Optional[str] = None,
         row_provenances: Optional[Dict[Any, str]] = None,
         text_provenance: Optional[str] = None,
+        save_mode: Optional[str] = None,
         **kwargs,
     ) -> Any:
         raise NotImplementedError
@@ -4027,6 +4028,7 @@ class TsvStorageAdapter(StorageAdapter):
         zid: Optional[str] = None,
         row_provenances: Optional[Dict[Any, str]] = None,
         text_provenance: Optional[str] = None,
+        save_mode: Optional[str] = None,
         **kwargs,
     ) -> Any:
         if working_tsv_path and headers is not None and data_rows is not None:
@@ -4297,21 +4299,16 @@ class SqliteStorageAdapter(StorageAdapter):
         sentence_idx: int,
         token_order: int,
         lemma: Optional[str],
+        *,
+        strict_contraction: bool = False,
     ) -> Dict[str, Any]:
-        raw = existing_words_by_coord.get((sentence_idx, token_order))
-        if not raw:
-            return {}
-        cands = [raw] if isinstance(raw, dict) else list(raw)
-        new_lemma = (lemma or "").strip().lower()
-        if new_lemma:
-            for cand in cands:
-                if (cand.get("lemma") or "").strip().lower() == new_lemma:
-                    return cand
-        if len(cands) == 1:
-            old_lemma = (cands[0].get("lemma") or "").strip().lower()
-            if not old_lemma or not new_lemma:
-                return cands[0]
-        return {}
+        return bundle_contracts.match_existing_word(
+            existing_words_by_coord,
+            sentence_idx,
+            token_order,
+            lemma,
+            strict_contraction=strict_contraction,
+        )
 
     @staticmethod
     def _clone_existing_extra_fields(existing_word: Dict[str, Any]) -> Dict[str, Any]:
@@ -4732,7 +4729,7 @@ class SqliteStorageAdapter(StorageAdapter):
                 ErrorCode.INVALID_STATE,
                 f"Invalid session ZID '{session_zid}' for legacy sentence identity adaptation.",
             )
-        from kardenwort_db import _normalize_sentence_text
+        plan_normalize = bundle_contracts.normalize_sentence_text
 
         with self.db.get_connection(zid=zid or session_zid) as conn:
             if not conn.in_transaction:
@@ -4751,7 +4748,7 @@ class SqliteStorageAdapter(StorageAdapter):
                 (session_zid,),
             ).fetchall()))
             plan = self._plan_legacy_zero_index_adaptation(
-                session_zid, sentences, words, _normalize_sentence_text
+                session_zid, sentences, words, plan_normalize
             )
             if plan is None:
                 return {
@@ -4792,6 +4789,7 @@ class SqliteStorageAdapter(StorageAdapter):
         row_provenances: Optional[Dict[Any, str]] = None,
         text_provenance: Optional[str] = None,
         synthesized_project_id: Optional[int] = None,
+        save_mode: Optional[str] = None,
         **kwargs,
     ) -> Any:
         try:
@@ -4805,10 +4803,11 @@ class SqliteStorageAdapter(StorageAdapter):
         except bundle_contracts.BundleContractError as err:
             raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
 
-        use_tabular = headers is not None and data_rows is not None and not (sentences and words)
+        has_tabular_pair = headers is not None and data_rows is not None
+        use_tabular_pre = has_tabular_pair and not (sentences is not None and words is not None)
         role_fields: Dict[str, str] = {}
         headers_lower: Dict[str, int] = {}
-        if use_tabular:
+        if use_tabular_pre:
             # Resolve mapping file strictly outside the SQLite write lock.
             headers_lower = {h.lower(): idx for idx, h in enumerate(headers)}
             role_fields = self._role_fields(headers)
@@ -4838,6 +4837,23 @@ class SqliteStorageAdapter(StorageAdapter):
                 )
                 ex_words_all = list(bundle.get("words", [])) if bundle else []
 
+                try:
+                    intent = bundle_contracts.resolve_save_intent(
+                        save_mode,
+                        has_sentences=(sentences is not None),
+                        has_words=(words is not None),
+                        has_headers=(headers is not None),
+                        has_data_rows=(data_rows is not None),
+                        has_existing_session=(existing_sess is not None),
+                        has_existing_words=bool(ex_words_all),
+                    )
+                except bundle_contracts.BundleContractError as err:
+                    raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
+
+                is_sparse_mode = intent.mode == bundle_contracts.SAVE_MODE_SPARSE
+                is_projection_mode = intent.mode == bundle_contracts.SAVE_MODE_PROJECTION
+                use_tabular = intent.input_kind in ("tabular", "hybrid")
+
                 eff_slug = slug or (existing_sess.get("slug", "") if existing_sess else "")
                 eff_source_lang = source_language or (existing_sess.get("source_language", "") if existing_sess else "")
                 eff_target_lang = target_language or (existing_sess.get("target_language", "") if existing_sess else "")
@@ -4846,7 +4862,7 @@ class SqliteStorageAdapter(StorageAdapter):
                     if (not existing_sess or text_mode != "single" or "text_mode" not in existing_sess)
                     else existing_sess.get("text_mode", "single")
                 )
-                eff_source_raw = source_raw_text or (existing_sess.get("source_raw_text", "") if existing_sess else "")
+                existing_raw_text = existing_sess.get("source_raw_text", "") if existing_sess else ""
                 eff_synth_pid = (
                     synthesized_project_id
                     if synthesized_project_id is not None
@@ -4854,17 +4870,6 @@ class SqliteStorageAdapter(StorageAdapter):
                 )
 
                 now_iso = datetime.now(timezone.utc).isoformat()
-                session_record = {
-                    "zid": session_zid,
-                    "slug": eff_slug or "",
-                    "source_language": eff_source_lang or "",
-                    "target_language": eff_target_lang or "",
-                    "text_mode": eff_text_mode or "single",
-                    "source_raw_text": eff_source_raw or "",
-                    "synthesized_project_id": eff_synth_pid,
-                    "created_at": existing_sess.get("created_at", now_iso) if existing_sess else now_iso,
-                    "updated_at": now_iso,
-                }
 
                 existing_words_by_coord: Dict[Tuple[Any, Any], List[Dict[str, Any]]] = {}
                 for w in ex_words_all:
@@ -4875,42 +4880,63 @@ class SqliteStorageAdapter(StorageAdapter):
                 norm_words: List[Dict[str, Any]] = []
 
                 try:
-                    if sentences is not None and not use_tabular:
+                    if intent.input_kind in ("structured", "sentences_only"):
                         norm_sentences = bundle_contracts.reconcile_direct_sentences(
-                            sentences,
+                            sentences or [],
                             session_zid=session_zid,
                             existing_by_idx=existing_sents_by_idx,
                             default_text_provenance=text_provenance,
+                            require_source=(intent.mode == bundle_contracts.SAVE_MODE_REPLACE),
+                            allow_sparse_inherit=is_sparse_mode,
                         )
-                    if words is not None:
+                    if intent.input_kind in ("structured", "words_only"):
                         allowed_legacy_sent_zero = (
                             any(s.get("sentence_index") == 0 for s in norm_sentences)
-                            or (sentences is None and 0 in existing_sents_by_idx)
+                            or (0 in existing_sents_by_idx)
                         )
                         parsed_direct_words: List[Tuple[int, int, int, Dict[str, Any]]] = []
-                        for w_idx, w in enumerate(words):
+                        for w_idx, w in enumerate(words or []):
                             w_dict = dict(w)
                             s_min = 0 if allowed_legacy_sent_zero else 1
                             s_coord = self._parse_strict_coord_int(
                                 w_dict.get("sentence_index"), minimum=s_min, label="sentence_index", session_zid=session_zid
                             )
-                            if "token_order" in w_dict and w_dict["token_order"] is not None:
+                            if is_sparse_mode:
+                                if "token_order" not in w_dict or w_dict["token_order"] is None:
+                                    raise StructuredError(
+                                        ErrorCode.INVALID_STATE,
+                                        f"Sparse word[{w_idx}] in session '{session_zid}' requires explicit token_order.",
+                                    )
+                                t_coord = self._parse_strict_coord_int(
+                                    w_dict["token_order"], minimum=0, label="token_order", session_zid=session_zid
+                                )
+                            elif "token_order" in w_dict and w_dict["token_order"] is not None:
                                 t_coord = self._parse_strict_coord_int(
                                     w_dict["token_order"], minimum=0, label="token_order", session_zid=session_zid
                                 )
                             else:
                                 t_coord = w_idx
+                            if not is_sparse_mode:
+                                bundle_contracts.validate_word_required_text(
+                                    w_dict, field_name="quotation", session_zid=session_zid, index=w_idx
+                                )
+                                bundle_contracts.validate_word_required_text(
+                                    w_dict, field_name="lemma", session_zid=session_zid, index=w_idx
+                                )
                             parsed_direct_words.append((w_idx, s_coord, t_coord, w_dict))
 
                         self._validate_unique_occurrence_coords(
                             [(s, t, w.get("lemma"), w.get("quotation")) for _, s, t, w in parsed_direct_words],
                             session_zid,
                         )
-                        effective_sent_set = (
-                            {s["sentence_index"] for s in norm_sentences}
-                            if sentences is not None
-                            else set(existing_sents_by_idx.keys())
-                        )
+                        if is_sparse_mode:
+                            effective_sent_set = set(existing_sents_by_idx.keys()) | {
+                                s["sentence_index"] for s in norm_sentences
+                            }
+                        elif intent.input_kind == "structured":
+                            effective_sent_set = {s["sentence_index"] for s in norm_sentences}
+                        else:
+                            effective_sent_set = set(existing_sents_by_idx.keys())
                         bundle_contracts.validate_word_sentence_references(
                             [s_coord for _, s_coord, _, _ in parsed_direct_words],
                             effective_sent_set,
@@ -4924,39 +4950,65 @@ class SqliteStorageAdapter(StorageAdapter):
                             w_dict["session_zid"] = session_zid
                             w_dict["sentence_index"] = s_coord
                             w_dict["token_order"] = t_coord
-                            w_dict["gender"] = _grammar_normalize_gender_code(w_dict.get("gender"))
-                            if is_stored_translation_failure(w_dict.get("word_destination")):
+                            if not is_sparse_mode or "gender" in w_dict:
+                                w_dict["gender"] = _grammar_normalize_gender_code(w_dict.get("gender"))
+                            if "word_destination" in w_dict and is_stored_translation_failure(w_dict.get("word_destination")):
                                 w_dict["word_destination"] = None
-                            if is_stored_translation_failure(w_dict.get("word_destination_inflected")):
+                            if "word_destination_inflected" in w_dict and is_stored_translation_failure(
+                                w_dict.get("word_destination_inflected")
+                            ):
                                 w_dict["word_destination_inflected"] = None
                             existing_w = self._matching_existing_word(
-                                existing_words_by_coord, s_coord, t_coord, w_dict.get("lemma")
+                                existing_words_by_coord,
+                                s_coord,
+                                t_coord,
+                                w_dict.get("lemma"),
+                                strict_contraction=is_sparse_mode,
                             )
-                            if "extra_fields" not in w_dict:
-                                if existing_w:
-                                    preserved_extra = self._clone_existing_extra_fields(existing_w)
-                                    w_dict["extra_fields"] = preserved_extra if preserved_extra else None
-                            else:
-                                explicit_extra = w_dict.get("extra_fields")
-                                if isinstance(explicit_extra, dict) and not explicit_extra:
-                                    w_dict["extra_fields"] = None
+                            if not is_sparse_mode:
+                                if "extra_fields" not in w_dict:
+                                    if existing_w:
+                                        preserved_extra = self._clone_existing_extra_fields(existing_w)
+                                        w_dict["extra_fields"] = preserved_extra if preserved_extra else None
+                                else:
+                                    explicit_extra = w_dict.get("extra_fields")
+                                    if isinstance(explicit_extra, dict) and not explicit_extra:
+                                        w_dict["extra_fields"] = None
 
-                            if row_provenances and not w_dict.get("word_provenance"):
-                                prov_from_arg = self._resolve_save_row_provenance(
-                                    row_provenances, s_coord, t_coord, w_idx,
-                                    unique_tokens=unique_direct_tokens, lemma=w_dict.get("lemma"),
+                            prov_from_arg = (
+                                self._resolve_save_row_provenance(
+                                    row_provenances,
+                                    s_coord,
+                                    t_coord,
+                                    w_idx,
+                                    unique_tokens=unique_direct_tokens,
+                                    lemma=w_dict.get("lemma"),
                                 )
-                                if prov_from_arg:
+                                if row_provenances
+                                else None
+                            )
+                            if is_sparse_mode:
+                                if prov_from_arg and not w_dict.get("word_provenance"):
                                     w_dict["word_provenance"] = prov_from_arg
-                            elif not w_dict.get("word_provenance") and existing_w:
-                                inc_dest = w_dict.get("word_destination")
-                                if inc_dest is None or inc_dest == existing_w.get("word_destination"):
-                                    if existing_w.get("word_provenance"):
-                                        w_dict["word_provenance"] = existing_w.get("word_provenance")
+                            else:
+                                explicit_w_prov = w_dict.get("word_provenance") or w_dict.get("provenance")
+                                explicit_w_clear = (
+                                    ("word_provenance" in w_dict and w_dict["word_provenance"] in (None, ""))
+                                    or ("provenance" in w_dict and w_dict["provenance"] in (None, ""))
+                                ) and not explicit_w_prov
+                                w_dict["word_provenance"] = bundle_contracts.resolve_word_provenance(
+                                    explicit_w_prov or prov_from_arg,
+                                    explicit_clear=explicit_w_clear and not prov_from_arg,
+                                    existing_prov=existing_w.get("word_provenance") if existing_w else None,
+                                    incoming_dest=w_dict.get("word_destination"),
+                                    existing_dest=existing_w.get("word_destination") if existing_w else None,
+                                    dest_failed=("word_destination" in w_dict and w_dict["word_destination"] is None),
+                                )
                             norm_words.append(w_dict)
 
                     if use_tabular:
                         selected_field = role_fields.get("selected", "DeskSelected").lower()
+                        is_sparse_tab = is_sparse_mode or is_projection_mode
 
                         def get_col_val(r: List[str], col_name: str, default: str = "") -> str:
                             idx = headers_lower.get(col_name.lower())
@@ -4979,6 +5031,13 @@ class SqliteStorageAdapter(StorageAdapter):
                         col_sent_prov = headers_lower.get("text_provenance")
                         if col_sent_prov is None:
                             col_sent_prov = headers_lower.get("sentence_provenance")
+                        col_word_prov = headers_lower.get("word_provenance")
+                        if col_word_prov is None:
+                            col_word_prov = headers_lower.get("provenance")
+                        col_selected = headers_lower.get(selected_field)
+                        col_box = headers_lower.get("leitnerbox")
+                        col_due = headers_lower.get("leitnerdue")
+                        col_deck = headers_lower.get("deck")
 
                         known_word_cols = {
                             "selected", selected_field,
@@ -4998,7 +5057,18 @@ class SqliteStorageAdapter(StorageAdapter):
                         }
                         known_word_cols.update(str(v).strip().lower() for v in role_fields.values() if v)
 
-                        is_multi_sentence_existing = len(existing_sents_by_idx) > 1
+                        hybrid_sent_pool: Dict[int, Dict[str, Any]] = {}
+                        if sentences is not None:
+                            for idx_s, s_rec in enumerate(sentences):
+                                s_pool_idx = self._parse_strict_coord_int(
+                                    s_rec.get("sentence_index"),
+                                    minimum=0,
+                                    label="sentence_index",
+                                    session_zid=session_zid,
+                                )
+                                hybrid_sent_pool[s_pool_idx] = dict(s_rec)
+                        multi_sent_pool = hybrid_sent_pool if sentences is not None else existing_sents_by_idx
+                        is_multi_sentence_existing = len(multi_sent_pool) > 1
                         word_list: List[Dict[str, Any]] = []
 
                         def _resolve_multi_sentence_idx(row: List[str], row_idx: int) -> int:
@@ -5014,7 +5084,7 @@ class SqliteStorageAdapter(StorageAdapter):
                                         f"Missing or invalid SentenceSourceIndex at row {row_idx} for multi-sentence session '{session_zid}'",
                                     )
                                 resolved = int(raw_s_idx)
-                                if resolved not in existing_sents_by_idx:
+                                if resolved not in multi_sent_pool:
                                     raise StructuredError(
                                         ErrorCode.INVALID_STATE,
                                         f"Unknown sentence_index {resolved} at row {row_idx} for multi-sentence session '{session_zid}'",
@@ -5025,7 +5095,7 @@ class SqliteStorageAdapter(StorageAdapter):
                                 if norm_src:
                                     matches = [
                                         idx
-                                        for idx, ex in existing_sents_by_idx.items()
+                                        for idx, ex in multi_sent_pool.items()
                                         if bundle_contracts.normalize_sentence_text(ex.get("sentence_source") or "") == norm_src
                                     ]
                                     if len(matches) == 1:
@@ -5043,10 +5113,10 @@ class SqliteStorageAdapter(StorageAdapter):
                                 data_rows=data_rows,
                                 col_sent_idx=col_sent_idx,
                                 col_sent_src=col_sent_src,
-                                existing_sents_by_idx=existing_sents_by_idx,
+                                existing_sents_by_idx=multi_sent_pool,
                                 explicit_sentences=sentences,
                                 text_mode=eff_text_mode,
-                                source_raw_text=eff_source_raw,
+                                source_raw_text=source_raw_text or existing_raw_text,
                                 normalize_sentence_fn=bundle_contracts.normalize_sentence_text,
                             )
                         )
@@ -5054,6 +5124,12 @@ class SqliteStorageAdapter(StorageAdapter):
                         col_t_ord = headers_lower.get("tokenorder")
                         if col_t_ord is None:
                             col_t_ord = headers_lower.get("token_order")
+                        if is_sparse_tab and col_t_ord is None:
+                            raise StructuredError(
+                                ErrorCode.INVALID_STATE,
+                                f"Tabular save_mode='{intent.mode}' requires explicit TokenOrder column "
+                                f"for session '{session_zid}'.",
+                            )
                         tabular_row_coords: List[Tuple[int, int]] = []
                         for row_idx, row in enumerate(data_rows):
                             row_s_idx = (
@@ -5066,6 +5142,12 @@ class SqliteStorageAdapter(StorageAdapter):
                                 if raw_t_ord is not None and str(raw_t_ord).strip() != "":
                                     row_t_ord = self._parse_strict_coord_int(
                                         raw_t_ord, minimum=0, label="TokenOrder", session_zid=session_zid
+                                    )
+                                elif is_sparse_tab:
+                                    raise StructuredError(
+                                        ErrorCode.INVALID_STATE,
+                                        f"Missing TokenOrder at row {row_idx} for save_mode='{intent.mode}' "
+                                        f"in session '{session_zid}'.",
                                     )
                                 else:
                                     row_t_ord = row_idx
@@ -5083,7 +5165,9 @@ class SqliteStorageAdapter(StorageAdapter):
                             s_idx, token_order = tabular_row_coords[row_idx]
                             obs = bundle_contracts.SentenceObservation(
                                 sentence_source=bundle_contracts.classify_tabular_source(
-                                    row[col_sent_src] if col_sent_src is not None and col_sent_src < len(row) else None
+                                    row[col_sent_src] if col_sent_src is not None and col_sent_src < len(row) else None,
+                                    sentence_index=s_idx,
+                                    session_zid=session_zid,
                                 ),
                                 sentence_destination=bundle_contracts.classify_tabular_dest(
                                     row[col_sent_dst] if col_sent_dst is not None and col_sent_dst < len(row) else None,
@@ -5139,20 +5223,37 @@ class SqliteStorageAdapter(StorageAdapter):
                             w_dest_inf_failed = is_stored_translation_failure(w_dest_inf)
                             if w_dest_inf_failed:
                                 w_dest_inf = ""
-                            sel_raw = get_col_val(row, selected_field)
-                            selected = 1 if str(sel_raw).strip() in ("1", "true", "True") else 0
+
+                            existing_w = self._matching_existing_word(
+                                existing_words_by_coord,
+                                s_idx,
+                                token_order,
+                                lemma,
+                                strict_contraction=is_sparse_tab,
+                            )
+                            if is_sparse_tab and col_selected is None:
+                                selected = existing_w.get("selected", 0)
+                            else:
+                                sel_raw = get_col_val(row, selected_field)
+                                selected = 1 if str(sel_raw).strip() in ("1", "true", "True") else 0
                             box_raw = get_col_val(row, "leitnerbox")
-                            box = int(box_raw) if (box_raw.isascii() and box_raw.isdigit()) else 1
-                            due = get_col_val(row, "leitnerdue") or None
-                            deck = get_col_val(row, "deck") or None
+                            if is_sparse_tab and (col_box is None or box_raw == ""):
+                                box = existing_w.get("leitner_box", 1)
+                            else:
+                                box = int(box_raw) if (box_raw.isascii() and box_raw.isdigit()) else 1
+                            if is_sparse_tab and col_due is None:
+                                due = existing_w.get("leitner_due")
+                            else:
+                                due = get_col_val(row, "leitnerdue") or None
+                            if is_sparse_tab and col_deck is None:
+                                deck = existing_w.get("deck")
+                            else:
+                                deck = get_col_val(row, "deck") or None
                             oxford = get_col_val(row, "classificationoxford") or None
                             goethe = get_col_val(row, "classificationgoethe") or None
                             pos_val = get_col_val(row, pos_col_name) or get_col_val(row, "wordsourcepos") or get_col_val(row, "pos") or None
                             gender_val = get_col_val(row, gender_col_name) or get_col_val(row, "wordsourcegender") or get_col_val(row, "gender") or None
 
-                            existing_w = self._matching_existing_word(
-                                existing_words_by_coord, s_idx, token_order, lemma
-                            )
                             merged_extra = self._merge_tabular_extra_fields(
                                 existing_w, headers, row, known_word_cols
                             )
@@ -5164,24 +5265,26 @@ class SqliteStorageAdapter(StorageAdapter):
                                 unique_tokens=unique_tabular_tokens,
                                 lemma=lemma,
                             )
+                            w_prov_raw = (
+                                str(row[col_word_prov]).strip()
+                                if col_word_prov is not None and col_word_prov < len(row) and row[col_word_prov] is not None
+                                else ""
+                            )
+                            w_prov_explicit = prov_from_arg or (w_prov_raw or None)
                             existing_w_dest = self._clean_existing_translation(existing_w.get("word_destination"))
                             existing_w_dest_inf = self._clean_existing_translation(existing_w.get("word_destination_inflected"))
                             existing_w_dest_scrubbed = (
                                 existing_w.get("word_destination") is not None and existing_w_dest is None
                             )
-                            effective_w_dest = (
-                                None
-                                if w_dest_failed
-                                else (
-                                    w_dest
-                                    if (w_dest and "skeleton-loader" not in w_dest)
-                                    else existing_w_dest
-                                )
-                            )
-                            effective_w_prov = (
-                                prov_from_arg
-                                if (w_dest_failed or (existing_w_dest_scrubbed and not w_dest))
-                                else (prov_from_arg or existing_w.get("word_provenance"))
+                            inc_w_dest = w_dest if (w_dest and "skeleton-loader" not in w_dest) else None
+                            effective_w_dest = None if w_dest_failed else (inc_w_dest if inc_w_dest is not None else existing_w_dest)
+                            effective_w_prov = bundle_contracts.resolve_word_provenance(
+                                w_prov_explicit,
+                                existing_prov=existing_w.get("word_provenance"),
+                                incoming_dest=inc_w_dest,
+                                existing_dest=existing_w_dest,
+                                dest_failed=w_dest_failed,
+                                existing_dest_scrubbed=existing_w_dest_scrubbed,
                             )
                             norm_gender = _grammar_normalize_gender_code(gender_val or existing_w.get("gender"))
 
@@ -5191,7 +5294,7 @@ class SqliteStorageAdapter(StorageAdapter):
                                 "token_order": token_order,
                                 "quotation": quotation,
                                 "inflected_form": inflected or existing_w.get("inflected_form") or None,
-                                "lemma": lemma or existing_w.get("lemma"),
+                                "lemma": lemma or existing_w.get("lemma") or "",
                                 "pos": pos_val or existing_w.get("pos") or None,
                                 "gender": norm_gender,
                                 "morphology": morph or existing_w.get("morphology") or None,
@@ -5205,7 +5308,7 @@ class SqliteStorageAdapter(StorageAdapter):
                                 "classification_oxford": oxford or existing_w.get("classification_oxford") or None,
                                 "classification_goethe": goethe or existing_w.get("classification_goethe") or None,
                                 "word_provenance": effective_w_prov,
-                                "extra_fields": merged_extra,
+                                "extra_fields": merged_extra or None,
                             })
 
                         self._validate_unique_occurrence_coords(
@@ -5213,52 +5316,108 @@ class SqliteStorageAdapter(StorageAdapter):
                             session_zid,
                         )
 
-                        if sentences is not None:
+                        if is_projection_mode:
+                            bundle_contracts.validate_word_sentence_references(
+                                [w["sentence_index"] for w in word_list],
+                                set(existing_sents_by_idx.keys()),
+                                session_zid,
+                            )
+                            return session_zid
+
+                        if intent.input_kind == "hybrid":
                             norm_sentences = bundle_contracts.reconcile_hybrid_sentences(
-                                sentences,
+                                sentences or [],
                                 tabular_groups,
                                 session_zid=session_zid,
                                 existing_by_idx=existing_sents_by_idx,
                                 default_text_provenance=text_provenance,
-                            )
-                            bundle_contracts.validate_word_sentence_references(
-                                [w["sentence_index"] for w in word_list],
-                                {s["sentence_index"] for s in norm_sentences},
-                                session_zid,
+                                save_mode=intent.mode,
+                                tabular_authority=intent.tabular_authority,
+                                session_source_raw_text=existing_raw_text,
                             )
                         else:
-                            sent_map: Dict[int, Dict[str, Any]] = {}
-                            if is_multi_sentence_existing or not tabular_groups:
-                                for k, ex_s in existing_sents_by_idx.items():
-                                    s_copy = dict(ex_s)
-                                    for dest_key in ("sentence_destination", "sentence_destination2"):
-                                        if is_stored_translation_failure(s_copy.get(dest_key)):
-                                            s_copy[dest_key] = ""
-                                    sent_map[k] = s_copy
-                            fallback_src = "" if (is_multi_sentence_existing or len(tabular_groups) > 1) else (eff_source_raw or "")
-                            for s_idx in sorted(tabular_groups):
-                                sent_map[s_idx] = bundle_contracts.reconcile_sentence_group(
-                                    tabular_groups[s_idx],
-                                    session_zid=session_zid,
-                                    sentence_index=s_idx,
-                                    existing_sentence=existing_sents_by_idx.get(s_idx),
-                                    is_multi_sentence_existing=is_multi_sentence_existing,
-                                    fallback_source_text=fallback_src,
-                                    default_text_provenance=text_provenance,
-                                )
-                            norm_sentences = [sent_map[k] for k in sorted(sent_map)]
+                            all_tab_sents = bundle_contracts.reconcile_tabular_sentences(
+                                tabular_groups,
+                                session_zid=session_zid,
+                                existing_by_idx=existing_sents_by_idx,
+                                existing_word_sent_indices={
+                                    int(w["sentence_index"]) for w in ex_words_all
+                                },
+                                save_mode=intent.mode,
+                                explicit_mode=intent.explicit_mode,
+                                fallback_source_text=(source_raw_text or existing_raw_text or ""),
+                                session_source_raw_text=existing_raw_text,
+                                default_text_provenance=text_provenance,
+                            )
+                            if is_sparse_mode:
+                                norm_sentences = [s for s in all_tab_sents if s["sentence_index"] in tabular_groups]
+                            else:
+                                norm_sentences = all_tab_sents
 
+                        if is_sparse_mode:
+                            effective_tab_sent_set = set(existing_sents_by_idx.keys()) | {
+                                s["sentence_index"] for s in norm_sentences
+                            }
+                        else:
+                            effective_tab_sent_set = {s["sentence_index"] for s in norm_sentences}
+                        bundle_contracts.validate_word_sentence_references(
+                            [w["sentence_index"] for w in word_list],
+                            effective_tab_sent_set,
+                            session_zid,
+                        )
                         norm_words = word_list
+
+                    if is_sparse_mode:
+                        effective_raw_map = dict(existing_sents_by_idx)
+                        for s in norm_sentences:
+                            effective_raw_map[int(s["sentence_index"])] = s
+                        final_sents_for_raw = list(effective_raw_map.values())
+                    elif norm_sentences:
+                        final_sents_for_raw = norm_sentences
+                    else:
+                        final_sents_for_raw = list(existing_sents_by_idx.values())
+
+                    eff_source_raw = bundle_contracts.resolve_session_source_raw_text(
+                        source_raw_text,
+                        existing_raw_text=existing_raw_text,
+                        final_sentences=final_sents_for_raw,
+                        existing_sentences_by_idx=existing_sents_by_idx,
+                        text_mode=eff_text_mode or "single",
+                        has_existing_session=(existing_sess is not None),
+                        session_zid=session_zid,
+                    )
                 except bundle_contracts.BundleContractError as err:
                     raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
 
-                self.db.save_session_bundle(
-                    session=session_record,
-                    sentences=norm_sentences,
-                    words=norm_words,
-                    zid=zid or session_zid,
-                    connection=conn,
+                session_record = {
+                    "zid": session_zid,
+                    "slug": eff_slug or "",
+                    "source_language": eff_source_lang or "",
+                    "target_language": eff_target_lang or "",
+                    "text_mode": eff_text_mode or "single",
+                    "source_raw_text": eff_source_raw,
+                    "synthesized_project_id": eff_synth_pid,
+                    "created_at": existing_sess.get("created_at", now_iso) if existing_sess else now_iso,
+                    "updated_at": now_iso,
+                }
+                bundle_save_mode = (
+                    bundle_contracts.SAVE_MODE_SPARSE
+                    if is_sparse_mode
+                    else bundle_contracts.SAVE_MODE_REPLACE
                 )
+                from kardenwort_db import QuerySecurityError
+                try:
+                    self.db.save_session_bundle(
+                        session=session_record,
+                        sentences=norm_sentences,
+                        words=norm_words,
+                        zid=zid or session_zid,
+                        connection=conn,
+                        save_mode=bundle_save_mode,
+                        _pre_reconciled=True,
+                    )
+                except QuerySecurityError as err:
+                    raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
             # SQLite persistence is complete and authoritative (zero mirror TSV written to results/)
 
         return session_zid
@@ -5732,6 +5891,7 @@ class SqliteStorageAdapter(StorageAdapter):
             data_rows=data_rows,
             working_tsv_path=None,
             zid=zid,
+            save_mode=bundle_contracts.SAVE_MODE_REPLACE,
         )
 
     def load_tsv_rows(
@@ -11522,6 +11682,7 @@ def _prepare_lookup_tsv_impl(text, language, target_lang, config, resolved_paths
                         data_rows=data_rows,
                         working_tsv_path=None,
                         zid=zid,
+                        save_mode=bundle_contracts.SAVE_MODE_REPLACE,
                     )
                 else:
                     if apply_padding:
@@ -13475,6 +13636,7 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
                 sentences=master_sentences,
                 working_tsv_path=None,
                 zid=zid,
+                save_mode=bundle_contracts.SAVE_MODE_REPLACE,
             )
         else:
             save_tsv_rows_safely(master_tsv_path, comments, headers, master_data_rows)
@@ -13620,6 +13782,7 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
                         sentences=child_sentences,
                         working_tsv_path=None,
                         zid=sub_zid,
+                        save_mode=bundle_contracts.SAVE_MODE_REPLACE,
                     )
                 else:
                     save_tsv_rows_safely(sub_tsv_path, comments, headers, sub_rows)
@@ -14008,6 +14171,7 @@ html, body {{
                             working_tsv_path=None,
                             row_provenances=occurrence_provenances or row_provenances,
                             zid=zid,
+                            save_mode=bundle_contracts.SAVE_MODE_REPLACE,
                         )
                     else:
                         with file_lock(working_tsv_path):
@@ -14134,6 +14298,7 @@ html, body {{
                         row_provenances=row_provenances,
                         text_provenance=sync_text_prov,
                         zid=zid,
+                        save_mode=bundle_contracts.SAVE_MODE_REPLACE,
                     )
                 if not is_sqlite:
                     eff_mode = _effective_text_mode(text, text_mode)
@@ -14169,6 +14334,7 @@ html, body {{
                     working_tsv_path=None,
                     row_provenances=row_provenances,
                     zid=zid,
+                    save_mode=bundle_contracts.SAVE_MODE_REPLACE,
                 )
             if not is_sqlite:
                 eff_mode = _effective_text_mode(text, text_mode)
@@ -14239,7 +14405,8 @@ html, body {{
                         session_zid=zid, slug=tsv_slug, source_language=language,
                         target_language=target_lang, text_mode=text_mode, source_raw_text=text,
                         comments=comments, headers=headers, data_rows=data_rows,
-                        working_tsv_path=None, row_provenances=occurrence_provenances or row_provenances, zid=zid)
+                        working_tsv_path=None, row_provenances=occurrence_provenances or row_provenances,
+                        zid=zid, save_mode=bundle_contracts.SAVE_MODE_REPLACE)
                 else:
                     with file_lock(working_tsv_path):
                         save_tsv_rows_safely(working_tsv_path, comments, headers, data_rows)
@@ -16491,6 +16658,7 @@ def _lookup_save_session_checked(
             text_mode=text_mode, source_raw_text=text, comments=comments, headers=headers,
             data_rows=data_rows, working_tsv_path=working_tsv_path, zid=zid,
             row_provenances=row_provenances, text_provenance=sent_prov,
+            save_mode=bundle_contracts.SAVE_MODE_REPLACE,
         )
     except Exception as save_err:
         if log_errors:
@@ -19156,6 +19324,7 @@ def cmd_reprocess(args):
                 data_rows=data_rows,
                 working_tsv_path=None,
                 zid=zid,
+                save_mode=bundle_contracts.SAVE_MODE_REPLACE,
             )
         else:
             with file_lock(tsv_path):
@@ -24039,6 +24208,7 @@ def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid:
                     words=word_list,
                     zid=zid or file_zid,
                     insert_only=True,
+                    save_mode=bundle_contracts.SAVE_MODE_REPLACE,
                 )
             except QuerySecurityError as conflict_err:
                 if conflict_err.error_code == "ROW_STALE":

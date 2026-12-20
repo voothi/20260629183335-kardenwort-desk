@@ -21,6 +21,7 @@ from kardenwort_admin_contracts import (
     decode_batch_scope,
     parse_admin_membership_token,
 )
+import kardenwort_bundle_contracts as bundle_contracts
 import kardenwort_tsv_contracts as tsv_contracts
 import kardenwort_reword as reword
 from kardenwort_client_views import ClientViewConflict
@@ -9325,6 +9326,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             data_rows=data_rows,
             sentences=sentences_payload,
             synthesized_project_id=pid_int,
+            save_mode=bundle_contracts.SAVE_MODE_REPLACE,
         )
         payload = dict(res)
         payload["session_zid"] = target_zid
@@ -9495,6 +9497,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     words=bundle["words"],
                     zid=req_zid,
                     insert_only=True,
+                    save_mode=bundle_contracts.SAVE_MODE_REPLACE,
                 )
             except QuerySecurityError as err:
                 if err.error_code != "ROW_STALE":

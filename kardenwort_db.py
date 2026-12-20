@@ -38,12 +38,18 @@ from kardenwort_admin_contracts import (
 )
 from kardenwort_bundle_contracts import (
     BundleContractError,
+    SAVE_MODE_REPLACE,
+    SAVE_MODE_SPARSE,
+    classify_direct_sentence,
     normalize_sentence_text,
     parse_strict_coord_int,
+    plan_sparse_word_merges,
     reconcile_direct_sentences,
+    resolve_session_source_raw_text,
     validate_child_owner,
     validate_parent_session_zid,
     validate_unique_occurrence_coords,
+    validate_word_required_text,
     validate_word_sentence_references,
 )
 from kardenwort_tsv_contracts import format_import_conflict_message
@@ -72,30 +78,6 @@ def _normalize_sentence_text(text: str) -> str:
     whitespace variances, and quotes/apostrophes.
     """
     return normalize_sentence_text(text)
-
-
-def _carry_media_value(
-    incoming_val: Optional[str], existing_val: Optional[str]
-) -> Optional[str]:
-    if incoming_val is None and existing_val:
-        return existing_val
-    return incoming_val
-
-
-def _resolve_preserved_sentence_media(
-    incoming: Dict[str, Any],
-    existing: Optional[Tuple[Optional[str], Optional[str], Optional[str]]],
-) -> Tuple[Optional[str], Optional[str]]:
-    inc_ipa = incoming.get("sentence_source_ipa")
-    inc_audio = incoming.get("sentence_source_audio")
-    if existing is None:
-        return inc_ipa, inc_audio
-    prev_source, prev_ipa, prev_audio = existing
-    if _normalize_sentence_text(prev_source or "") != _normalize_sentence_text(
-        incoming.get("sentence_source") or ""
-    ):
-        return inc_ipa, inc_audio
-    return _carry_media_value(inc_ipa, prev_ipa), _carry_media_value(inc_audio, prev_audio)
 
 
 
@@ -2673,10 +2655,30 @@ class KardenwortDB:
 
     def insert_sentences(self, sentences: List[Dict[str, Any]], zid: Optional[str] = None):
         """
-        Batch inserts or updates sentences for a session.
+        Batch inserts or updates sentences for a session via the unified sentence reducer.
         """
         if not sentences:
             return
+
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        try:
+            for idx, rec in enumerate(sentences):
+                if not isinstance(rec, dict):
+                    raise BundleContractError("INVALID_STATE", f"Sentence record at index {idx} must be a dict.")
+                s_zid = validate_parent_session_zid(rec.get("session_zid"))
+                s_idx = parse_strict_coord_int(
+                    rec.get("sentence_index"), minimum=0, label="sentence_index", session_zid=s_zid
+                )
+                classify_direct_sentence(
+                    rec,
+                    scrub_stored_failures=False,
+                    require_source=True,
+                    sentence_index=s_idx,
+                    session_zid=s_zid,
+                )
+                grouped.setdefault(s_zid, []).append(rec)
+        except BundleContractError as err:
+            raise QuerySecurityError(err.error_code, err.message) from err
 
         sql = """
             INSERT INTO sentences (
@@ -2690,45 +2692,40 @@ class KardenwortDB:
                 sentence_destination2 = excluded.sentence_destination2,
                 sentence_source_ipa = excluded.sentence_source_ipa,
                 sentence_source_audio = excluded.sentence_source_audio,
-                text_provenance = COALESCE(excluded.text_provenance, sentences.text_provenance);
+                text_provenance = excluded.text_provenance;
         """
-        session_zids = list(dict.fromkeys(s["session_zid"] for s in sentences))
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
-            existing_sent_media: Dict[
-                Tuple[str, int], Tuple[Optional[str], Optional[str], Optional[str]]
-            ] = {}
-            for s_zid in session_zids:
-                existing_rows = cursor.execute(
-                    "SELECT sentence_index, sentence_source, sentence_source_ipa, sentence_source_audio "
-                    "FROM sentences WHERE session_zid = ?;",
-                    (s_zid,),
-                ).fetchall()
-                for row in existing_rows:
-                    existing_sent_media[(s_zid, row["sentence_index"])] = (
-                        row["sentence_source"],
-                        row["sentence_source_ipa"],
-                        row["sentence_source_audio"],
-                    )
             records = []
-            for s in sentences:
-                key = (s["session_zid"], s["sentence_index"])
-                eff_ipa, eff_audio = _resolve_preserved_sentence_media(
-                    s, existing_sent_media.get(key)
-                )
-                existing_sent_media[key] = (s["sentence_source"], eff_ipa, eff_audio)
-                records.append(
-                    (
-                        s["session_zid"],
-                        s["sentence_index"],
-                        s["sentence_source"],
-                        s.get("sentence_destination"),
-                        s.get("sentence_destination2"),
-                        eff_ipa,
-                        eff_audio,
-                        s.get("text_provenance") or s.get("provenance"),
+            try:
+                for s_zid, group in grouped.items():
+                    existing_rows = cursor.execute(
+                        "SELECT sentence_index, sentence_source, sentence_destination, "
+                        "sentence_destination2, sentence_source_ipa, sentence_source_audio, "
+                        "text_provenance FROM sentences WHERE session_zid = ?;",
+                        (s_zid,),
+                    ).fetchall()
+                    existing_by_idx = {int(row["sentence_index"]): dict(row) for row in existing_rows}
+                    reconciled = reconcile_direct_sentences(
+                        group,
+                        session_zid=s_zid,
+                        existing_by_idx=existing_by_idx,
+                        scrub_stored_failures=False,
+                        require_source=True,
                     )
-                )
+                    for s in reconciled:
+                        records.append((
+                            s_zid,
+                            s["sentence_index"],
+                            s["sentence_source"],
+                            s.get("sentence_destination"),
+                            s.get("sentence_destination2"),
+                            s.get("sentence_source_ipa"),
+                            s.get("sentence_source_audio"),
+                            s.get("text_provenance"),
+                        ))
+            except BundleContractError as err:
+                raise QuerySecurityError(err.error_code, err.message) from err
             cursor.executemany(sql, records)
 
     def get_sentences_by_session(self, session_zid: str, zid: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -3633,6 +3630,8 @@ class KardenwortDB:
     def _validate_bundle_words(
         words: Sequence[Dict[str, Any]],
         session_zid: str,
+        *,
+        sparse: bool = False,
     ) -> List[Tuple[int, int, Dict[str, Any]]]:
         validated: List[Tuple[int, int, Dict[str, Any]]] = []
         occ_entries: List[Tuple[int, int, Any, Any]] = []
@@ -3641,15 +3640,76 @@ class KardenwortDB:
             s_idx = parse_strict_coord_int(
                 w.get("sentence_index"), minimum=0, label="sentence_index", session_zid=session_zid
             )
-            t_ord = (
-                parse_strict_coord_int(w["token_order"], minimum=0, label="token_order", session_zid=session_zid)
-                if "token_order" in w
-                else 0
-            )
+            if sparse:
+                if "token_order" not in w or w["token_order"] is None:
+                    raise BundleContractError(
+                        "INVALID_STATE",
+                        f"Sparse word[{idx}] in session '{session_zid}' requires explicit token_order.",
+                    )
+                t_ord = parse_strict_coord_int(
+                    w["token_order"], minimum=0, label="token_order", session_zid=session_zid
+                )
+            else:
+                t_ord = (
+                    parse_strict_coord_int(w["token_order"], minimum=0, label="token_order", session_zid=session_zid)
+                    if "token_order" in w
+                    else 0
+                )
+                validate_word_required_text(w, field_name="quotation", session_zid=session_zid, index=idx)
+                validate_word_required_text(w, field_name="lemma", session_zid=session_zid, index=idx)
             validated.append((s_idx, t_ord, w))
             occ_entries.append((s_idx, t_ord, w.get("lemma"), w.get("quotation")))
         validate_unique_occurrence_coords(occ_entries, session_zid)
         return validated
+
+    def _word_insert_tuple(self, session_zid: str, s_idx: int, t_ord: int, w: Dict[str, Any]) -> Tuple[Any, ...]:
+        return (
+            session_zid,
+            s_idx,
+            t_ord,
+            w["quotation"],
+            w.get("inflected_form"),
+            w["lemma"],
+            w.get("pos"),
+            self._cast_gender(w.get("gender")),
+            w.get("morphology"),
+            w.get("ipa"),
+            w.get("word_destination"),
+            w.get("word_destination_inflected"),
+            w.get("selected", 0),
+            w.get("leitner_box", 1),
+            w.get("leitner_due"),
+            w.get("deck"),
+            w.get("classification_oxford"),
+            w.get("classification_goethe"),
+            w.get("word_provenance") if "word_provenance" in w else w.get("provenance"),
+            self._serialize_extra_fields(w.get("extra_fields")),
+        )
+
+    def _word_update_tuple(self, session_zid: str, w: Dict[str, Any]) -> Tuple[Any, ...]:
+        return (
+            int(w["sentence_index"]),
+            int(w["token_order"]),
+            w["quotation"],
+            w.get("inflected_form"),
+            w["lemma"],
+            w.get("pos"),
+            self._cast_gender(w.get("gender")),
+            w.get("morphology"),
+            w.get("ipa"),
+            w.get("word_destination"),
+            w.get("word_destination_inflected"),
+            w.get("selected", 0),
+            w.get("leitner_box", 1),
+            w.get("leitner_due"),
+            w.get("deck"),
+            w.get("classification_oxford"),
+            w.get("classification_goethe"),
+            w.get("word_provenance"),
+            self._serialize_extra_fields(w.get("extra_fields")),
+            w["id"],
+            session_zid,
+        )
 
     def save_session_bundle(
         self,
@@ -3659,42 +3719,63 @@ class KardenwortDB:
         zid: Optional[str] = None,
         connection=None,
         insert_only: bool = False,
+        save_mode: str = SAVE_MODE_REPLACE,
+        _pre_reconciled: bool = False,
     ) -> str:
         """
         Saves a session, its reconciled sentences, and words inside a single atomic transaction
-        with strict parent-ownership and coordinate validation before any write or deletion.
+        with strict parent-ownership, source, and coordinate validation before any write or deletion.
         When insert_only=True, rejects any existing active, trashed, or synthesized session
         atomically with QuerySecurityError('ROW_STALE', ...).
+        When save_mode='sparse', updates only supplied sentences and matched words without deleting siblings.
         """
         try:
+            if save_mode not in (SAVE_MODE_REPLACE, SAVE_MODE_SPARSE):
+                raise BundleContractError(
+                    "INVALID_STATE",
+                    f"Unsupported save_mode {save_mode!r}; expected '{SAVE_MODE_REPLACE}' or '{SAVE_MODE_SPARSE}'.",
+                )
+            if insert_only and save_mode != SAVE_MODE_REPLACE:
+                raise BundleContractError(
+                    "INVALID_STATE",
+                    f"insert_only=True requires save_mode='{SAVE_MODE_REPLACE}', got '{save_mode}'.",
+                )
             if not isinstance(session, dict):
                 raise BundleContractError("INVALID_STATE", "Session bundle metadata must be a dictionary.")
             session_zid = validate_parent_session_zid(session.get("zid"))
-            validated_words = self._validate_bundle_words(words or (), session_zid)
-            # Validate supplied sentence ownership/indices before acquiring write lock.
+            is_sparse = save_mode == SAVE_MODE_SPARSE
+            validated_words = self._validate_bundle_words(words or (), session_zid, sparse=is_sparse)
+            # Validate supplied sentence ownership/indices/source before acquiring write lock.
             for idx, s in enumerate(sentences or ()):
                 validate_child_owner(s, session_zid, kind="sentences", index=idx)
-                parse_strict_coord_int(
+                s_idx = parse_strict_coord_int(
                     s.get("sentence_index"), minimum=0, label="sentence_index", session_zid=session_zid
                 )
+                if _pre_reconciled:
+                    if not isinstance(s.get("sentence_source"), str):
+                        raise BundleContractError(
+                            "INVALID_STATE",
+                            f"Pre-reconciled sentence_index {s_idx} in session '{session_zid}' requires string source.",
+                        )
+                else:
+                    classify_direct_sentence(
+                        s,
+                        scrub_stored_failures=False,
+                        require_source=(not is_sparse),
+                        sentence_index=s_idx,
+                        session_zid=session_zid,
+                    )
         except BundleContractError as err:
             raise QuerySecurityError(err.error_code, err.message) from err
 
-        slug = session.get("slug", "")
-        source_lang = session.get("source_language", "")
-        target_lang = session.get("target_language", "")
-        text_mode = session.get("text_mode", "single")
-        source_raw_text = session.get("source_raw_text", "")
-        synthesized_project_id = session.get("synthesized_project_id")
-        created_at = session.get("created_at") or datetime.now(timezone.utc).isoformat()
-        updated_at = session.get("updated_at") or datetime.now(timezone.utc).isoformat()
-
+        now_iso = datetime.now(timezone.utc).isoformat()
         with (nullcontext(connection) if connection is not None else self.get_connection(zid=zid)) as conn:
+            existing_sess_row = conn.execute(
+                "SELECT * FROM sessions WHERE zid = ?;",
+                (session_zid,),
+            ).fetchone()
+            existing_sess = dict(existing_sess_row) if existing_sess_row is not None else None
             if insert_only:
-                existing_sess = conn.execute(
-                    "SELECT deleted_at, synthesized_project_id FROM sessions WHERE zid = ?;",
-                    (session_zid,),
-                ).fetchone()
                 if existing_sess is not None:
                     raise QuerySecurityError(
                         "ROW_STALE",
@@ -3704,8 +3785,14 @@ class KardenwortDB:
                             synthesized_project_id=existing_sess["synthesized_project_id"],
                         ),
                     )
-                existing_by_idx = {}
+                existing_by_idx: Dict[int, Dict[str, Any]] = {}
+                existing_words: List[Dict[str, Any]] = []
             else:
+                if is_sparse and existing_sess is None:
+                    raise QuerySecurityError(
+                        "INVALID_STATE",
+                        f"Sparse save requires an existing session '{session_zid}'.",
+                    )
                 existing_rows = conn.execute(
                     "SELECT sentence_index, sentence_source, sentence_destination, sentence_destination2, "
                     "sentence_source_ipa, sentence_source_audio, text_provenance "
@@ -3713,28 +3800,99 @@ class KardenwortDB:
                     (session_zid,),
                 ).fetchall()
                 existing_by_idx = {int(row["sentence_index"]): dict(row) for row in existing_rows}
+                existing_words = (
+                    [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM words WHERE session_zid = ? ORDER BY id ASC;",
+                            (session_zid,),
+                        ).fetchall()
+                    ]
+                    if is_sparse
+                    else []
+                )
 
             try:
-                reconciled_sentences = (
-                    reconcile_direct_sentences(
+                if _pre_reconciled:
+                    reconciled_sentences = list(sentences or ())
+                elif sentences:
+                    reconciled_sentences = reconcile_direct_sentences(
                         sentences,
                         session_zid=session_zid,
                         existing_by_idx=existing_by_idx,
                         scrub_stored_failures=False,
+                        require_source=(not is_sparse),
+                        allow_sparse_inherit=is_sparse,
                     )
-                    if sentences
-                    else []
-                )
-                effective_sent_indices = (
-                    {s["sentence_index"] for s in reconciled_sentences}
-                    if reconciled_sentences
-                    else set(existing_by_idx.keys())
-                )
+                else:
+                    reconciled_sentences = []
+
+                if is_sparse:
+                    effective_sent_map = dict(existing_by_idx)
+                    for s in reconciled_sentences:
+                        effective_sent_map[int(s["sentence_index"])] = s
+                elif reconciled_sentences:
+                    effective_sent_map = {int(s["sentence_index"]): s for s in reconciled_sentences}
+                else:
+                    effective_sent_map = dict(existing_by_idx)
+
                 validate_word_sentence_references(
                     [s_idx for s_idx, _, _ in validated_words],
-                    effective_sent_indices,
+                    set(effective_sent_map.keys()),
                     session_zid,
                 )
+                word_updates: List[Dict[str, Any]] = []
+                word_inserts: List[Dict[str, Any]] = []
+                if is_sparse:
+                    word_updates, word_inserts = plan_sparse_word_merges(
+                        existing_words,
+                        [w for _, _, w in validated_words],
+                        session_zid=session_zid,
+                    )
+
+                eff_slug = (
+                    session.get("slug")
+                    if ("slug" in session or not is_sparse)
+                    else (existing_sess or {}).get("slug", "")
+                ) or ""
+                eff_source_lang = (
+                    session.get("source_language")
+                    if ("source_language" in session or not is_sparse)
+                    else (existing_sess or {}).get("source_language", "")
+                ) or ""
+                eff_target_lang = (
+                    session.get("target_language")
+                    if ("target_language" in session or not is_sparse)
+                    else (existing_sess or {}).get("target_language", "")
+                ) or ""
+                eff_text_mode = (
+                    session.get("text_mode")
+                    if ("text_mode" in session or not is_sparse)
+                    else (existing_sess or {}).get("text_mode", "single")
+                ) or "single"
+                eff_synth_pid = (
+                    session.get("synthesized_project_id")
+                    if "synthesized_project_id" in session
+                    else ((existing_sess or {}).get("synthesized_project_id") if is_sparse else None)
+                )
+                created_at = session.get("created_at") or (
+                    (existing_sess or {}).get("created_at") if is_sparse else None
+                ) or now_iso
+                updated_at = session.get("updated_at") or now_iso
+
+                if _pre_reconciled:
+                    source_raw_text = str(session.get("source_raw_text") or "")
+                else:
+                    supplied_raw = session.get("source_raw_text") if "source_raw_text" in session else None
+                    source_raw_text = resolve_session_source_raw_text(
+                        supplied_raw,
+                        existing_raw_text=(existing_sess or {}).get("source_raw_text"),
+                        final_sentences=list(effective_sent_map.values()),
+                        existing_sentences_by_idx=existing_by_idx,
+                        text_mode=eff_text_mode,
+                        has_existing_session=(existing_sess is not None),
+                        session_zid=session_zid,
+                    )
             except BundleContractError as err:
                 raise QuerySecurityError(err.error_code, err.message) from err
 
@@ -3748,7 +3906,10 @@ class KardenwortDB:
                             source_raw_text, synthesized_project_id, created_at, updated_at
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
                         """,
-                        (session_zid, slug, source_lang, target_lang, text_mode, source_raw_text, synthesized_project_id, created_at, updated_at),
+                        (
+                            session_zid, eff_slug, eff_source_lang, eff_target_lang, eff_text_mode,
+                            source_raw_text, eff_synth_pid, created_at, updated_at,
+                        ),
                     )
                 except sqlite3.IntegrityError as err:
                     if "sessions.zid" in str(err):
@@ -3774,88 +3935,115 @@ class KardenwortDB:
                         updated_at = excluded.updated_at,
                         deleted_at = NULL;
                     """,
-                    (session_zid, slug, source_lang, target_lang, text_mode, source_raw_text, synthesized_project_id, created_at, updated_at),
+                    (
+                        session_zid, eff_slug, eff_source_lang, eff_target_lang, eff_text_mode,
+                        source_raw_text, eff_synth_pid, created_at, updated_at,
+                    ),
                 )
 
-            # 2. Clear previous session words and sentences first in correct FK order (update mode only)
-            if not insert_only:
-                if validated_words or reconciled_sentences:
-                    conn.execute("DELETE FROM words WHERE session_zid = ?;", (session_zid,))
-                if reconciled_sentences:
-                    conn.execute("DELETE FROM sentences WHERE session_zid = ?;", (session_zid,))
-
-            # 3. Insert validated sentences strictly bound to parent session_zid
-            if reconciled_sentences:
-                sent_sql = """
-                    INSERT INTO sentences (
-                        session_zid, sentence_index, sentence_source, sentence_destination,
-                        sentence_destination2, sentence_source_ipa, sentence_source_audio,
-                        text_provenance
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
-                """
-                sent_records = [
-                    (
-                        session_zid,
-                        s["sentence_index"],
-                        s["sentence_source"],
-                        s.get("sentence_destination"),
-                        s.get("sentence_destination2"),
-                        s.get("sentence_source_ipa"),
-                        s.get("sentence_source_audio"),
-                        s.get("text_provenance"),
-                    )
-                    for s in reconciled_sentences
-                ]
-                conn.executemany(sent_sql, sent_records)
-
-            # 4. Insert validated words strictly bound to parent session_zid
-            if validated_words:
-                word_sql = """
-                    INSERT INTO words (
-                        session_zid, sentence_index, token_order, quotation, inflected_form,
-                        lemma, pos, gender, morphology, ipa, word_destination, word_destination_inflected,
-                        selected, leitner_box, leitner_due, deck, classification_oxford,
-                        classification_goethe, word_provenance, extra_fields
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                """
-                word_records = [
-                    (
-                        session_zid,
-                        s_idx,
-                        t_ord,
-                        w["quotation"],
-                        w.get("inflected_form"),
-                        w["lemma"],
-                        w.get("pos"),
-                        self._cast_gender(w.get("gender")),
-                        w.get("morphology"),
-                        w.get("ipa"),
-                        w.get("word_destination"),
-                        w.get("word_destination_inflected"),
-                        w.get("selected", 0),
-                        w.get("leitner_box", 1),
-                        w.get("leitner_due"),
-                        w.get("deck"),
-                        w.get("classification_oxford"),
-                        w.get("classification_goethe"),
-                        w.get("word_provenance") or w.get("provenance"),
-                        self._serialize_extra_fields(w.get("extra_fields")),
-                    )
-                    for s_idx, t_ord, w in validated_words
-                ]
-                conn.executemany(word_sql, word_records)
-
-            # 5. Prune orphaned overview_selections when session words/sentences are rewritten
-            if (validated_words or reconciled_sentences) and "overview_selections" in self._existing_tables(conn, ("overview_selections",)):
-                conn.execute(
-                    "DELETE FROM overview_selections "
-                    "WHERE session_zid = ? AND NOT EXISTS ("
-                    "SELECT 1 FROM words w "
-                    "WHERE w.session_zid = overview_selections.session_zid "
-                    "AND w.sentence_index = overview_selections.sentence_index "
-                    "AND w.token_order = overview_selections.token_order);",
-                    (session_zid,),
+            sent_records = [
+                (
+                    session_zid,
+                    s["sentence_index"],
+                    s["sentence_source"],
+                    s.get("sentence_destination"),
+                    s.get("sentence_destination2"),
+                    s.get("sentence_source_ipa"),
+                    s.get("sentence_source_audio"),
+                    s.get("text_provenance"),
                 )
+                for s in reconciled_sentences
+            ]
+            word_insert_sql = """
+                INSERT INTO words (
+                    session_zid, sentence_index, token_order, quotation, inflected_form,
+                    lemma, pos, gender, morphology, ipa, word_destination, word_destination_inflected,
+                    selected, leitner_box, leitner_due, deck, classification_oxford,
+                    classification_goethe, word_provenance, extra_fields
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """
+
+            if is_sparse:
+                if sent_records:
+                    conn.executemany(
+                        """
+                        INSERT INTO sentences (
+                            session_zid, sentence_index, sentence_source, sentence_destination,
+                            sentence_destination2, sentence_source_ipa, sentence_source_audio,
+                            text_provenance
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(session_zid, sentence_index) DO UPDATE SET
+                            sentence_source = excluded.sentence_source,
+                            sentence_destination = excluded.sentence_destination,
+                            sentence_destination2 = excluded.sentence_destination2,
+                            sentence_source_ipa = excluded.sentence_source_ipa,
+                            sentence_source_audio = excluded.sentence_source_audio,
+                            text_provenance = excluded.text_provenance;
+                        """,
+                        sent_records,
+                    )
+                if word_updates:
+                    conn.executemany(
+                        """
+                        UPDATE words SET
+                            sentence_index = ?, token_order = ?, quotation = ?, inflected_form = ?,
+                            lemma = ?, pos = ?, gender = ?, morphology = ?, ipa = ?,
+                            word_destination = ?, word_destination_inflected = ?, selected = ?,
+                            leitner_box = ?, leitner_due = ?, deck = ?, classification_oxford = ?,
+                            classification_goethe = ?, word_provenance = ?, extra_fields = ?
+                        WHERE id = ? AND session_zid = ?;
+                        """,
+                        [self._word_update_tuple(session_zid, w) for w in word_updates],
+                    )
+                if word_inserts:
+                    conn.executemany(
+                        word_insert_sql,
+                        [
+                            self._word_insert_tuple(session_zid, int(w["sentence_index"]), int(w["token_order"]), w)
+                            for w in word_inserts
+                        ],
+                    )
+            else:
+                # 2. Clear previous session words and sentences first in correct FK order (replace mode only)
+                if not insert_only:
+                    if validated_words or reconciled_sentences:
+                        conn.execute("DELETE FROM words WHERE session_zid = ?;", (session_zid,))
+                    if reconciled_sentences:
+                        conn.execute("DELETE FROM sentences WHERE session_zid = ?;", (session_zid,))
+
+                # 3. Insert validated sentences strictly bound to parent session_zid
+                if sent_records:
+                    conn.executemany(
+                        """
+                        INSERT INTO sentences (
+                            session_zid, sentence_index, sentence_source, sentence_destination,
+                            sentence_destination2, sentence_source_ipa, sentence_source_audio,
+                            text_provenance
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        sent_records,
+                    )
+
+                # 4. Insert validated words strictly bound to parent session_zid
+                if validated_words:
+                    conn.executemany(
+                        word_insert_sql,
+                        [self._word_insert_tuple(session_zid, s_idx, t_ord, w) for s_idx, t_ord, w in validated_words],
+                    )
+
+                # 5. Prune orphaned overview_selections when session words/sentences are rewritten
+                if (validated_words or reconciled_sentences) and "overview_selections" in self._existing_tables(
+                    conn, ("overview_selections",)
+                ):
+                    conn.execute(
+                        "DELETE FROM overview_selections "
+                        "WHERE session_zid = ? AND NOT EXISTS ("
+                        "SELECT 1 FROM words w "
+                        "WHERE w.session_zid = overview_selections.session_zid "
+                        "AND w.sentence_index = overview_selections.sentence_index "
+                        "AND w.token_order = overview_selections.token_order);",
+                        (session_zid,),
+                    )
 
         return session_zid
 

@@ -2287,6 +2287,259 @@ def test_bundle_contracts_pure_ownership_and_seeded_sentence_reducer_permutation
         )
 
 
+def test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse():
+    """Step 7.15 Tasks 3.3-3.4: Pure authority for intent, F2/F3 source rules, holistic, hybrid & sparse."""
+    import kardenwort_bundle_contracts as bc
+
+    # 1. Save intent resolution across valid modes and ambiguous combinations
+    i_struct = bc.resolve_save_intent(
+        bc.SAVE_MODE_REPLACE,
+        has_sentences=True, has_words=True, has_headers=False, has_data_rows=False,
+    )
+    assert i_struct.input_kind == "structured" and i_struct.replace_sentences and i_struct.replace_words
+
+    i_proj = bc.resolve_save_intent(
+        bc.SAVE_MODE_PROJECTION,
+        has_sentences=False, has_words=False, has_headers=True, has_data_rows=True,
+        has_existing_session=True,
+    )
+    assert not i_proj.replace_sentences and not i_proj.replace_words
+    assert i_proj.tabular_authority == bc.TABULAR_AUTHORITY_PROJECTION
+
+    i_sparse = bc.resolve_save_intent(
+        bc.SAVE_MODE_SPARSE,
+        has_sentences=False, has_words=True, has_headers=False, has_data_rows=False,
+        has_existing_session=True, has_existing_words=True,
+    )
+    assert not i_sparse.replace_sentences and not i_sparse.replace_words
+
+    for bad_intent_kwargs in (
+        {"save_mode": "bogus", "has_sentences": True, "has_words": True, "has_headers": False, "has_data_rows": False},
+        {
+            "save_mode": bc.SAVE_MODE_SPARSE, "insert_only": True,
+            "has_sentences": True, "has_words": True, "has_headers": False, "has_data_rows": False,
+            "has_existing_session": True,
+        },
+        {"save_mode": None, "has_sentences": False, "has_words": False, "has_headers": True, "has_data_rows": False},
+        {"save_mode": None, "has_sentences": False, "has_words": True, "has_headers": True, "has_data_rows": True},
+        {
+            "save_mode": None, "has_sentences": True, "has_words": False, "has_headers": False, "has_data_rows": False,
+            "has_existing_session": True, "has_existing_words": True,
+        },
+        {
+            "save_mode": None, "has_sentences": False, "has_words": True, "has_headers": False, "has_data_rows": False,
+            "has_existing_session": True, "has_existing_words": True,
+        },
+    ):
+        with pytest.raises(bc.BundleContractError) as intent_exc:
+            bc.resolve_save_intent(**bad_intent_kwargs)
+        assert intent_exc.value.error_code == "INVALID_STATE"
+
+    # 2. F2 source classification (omitted, None, wrong types, explicit blanks)
+    existing_s1 = {
+        "sentence_source": "Das Haus.",
+        "sentence_destination": "The house.",
+        "sentence_destination2": "That is the house.",
+        "sentence_source_ipa": "/das haus/",
+        "sentence_source_audio": "[sound:haus.mp3]",
+        "text_provenance": "live:old",
+    }
+    with pytest.raises(bc.BundleContractError):
+        bc.reconcile_direct_sentences(
+            [{"sentence_index": 1, "sentence_destination": "New"}],
+            session_zid="A", existing_by_idx={1: existing_s1}, require_source=True,
+        )
+    inh = bc.reconcile_direct_sentences(
+        [{"sentence_index": 1, "sentence_destination": "New"}],
+        session_zid="A", existing_by_idx={1: existing_s1}, require_source=False, allow_sparse_inherit=True,
+    )
+    assert inh[0]["sentence_source"] == "Das Haus."
+    assert inh[0]["sentence_destination"] == "New"
+    assert inh[0]["sentence_destination2"] == "That is the house."
+    assert inh[0]["text_provenance"] is None
+    with pytest.raises(bc.BundleContractError):
+        bc.reconcile_direct_sentences(
+            [{"sentence_index": 9, "sentence_destination": "New"}],
+            session_zid="A", existing_by_idx={1: existing_s1}, require_source=False, allow_sparse_inherit=True,
+        )
+    for bad_src in (None, 123, True, ["x"], {"a": 1}):
+        with pytest.raises(bc.BundleContractError):
+            bc.reconcile_direct_sentences(
+                [{"sentence_index": 1, "sentence_source": bad_src}],
+                session_zid="A", existing_by_idx={1: existing_s1}, require_source=False, allow_sparse_inherit=True,
+            )
+    for blank_src in ("", "   "):
+        bl = bc.reconcile_direct_sentences(
+            [{"sentence_index": 1, "sentence_source": blank_src, "sentence_destination": "Blank."}],
+            session_zid="A", existing_by_idx={1: existing_s1}, require_source=True,
+        )[0]
+        assert bl["sentence_source"] == blank_src
+        assert bl["sentence_destination"] == "Blank."
+        assert bl["sentence_destination2"] is None
+        assert bl["sentence_source_ipa"] is None
+        assert bl["sentence_source_audio"] is None
+        assert bl["text_provenance"] is None
+
+    # 3. F3 source change invalidates all dependent fields; same-source IPA clear preserves dest & prov
+    replaced = bc.reconcile_direct_sentences(
+        [{"sentence_index": 1, "sentence_source": "Ein Auto."}],
+        session_zid="A", existing_by_idx={1: existing_s1},
+    )[0]
+    assert replaced["sentence_source"] == "Ein Auto."
+    assert replaced["sentence_destination"] is None
+    assert replaced["sentence_destination2"] is None
+    assert replaced["sentence_source_ipa"] is None
+    assert replaced["sentence_source_audio"] is None
+    assert replaced["text_provenance"] is None
+
+    ipa_cleared = bc.reconcile_direct_sentences(
+        [{"sentence_index": 1, "sentence_source": "Das Haus.", "sentence_source_ipa": ""}],
+        session_zid="A", existing_by_idx={1: existing_s1},
+    )[0]
+    assert ipa_cleared["sentence_source_ipa"] == ""
+    assert ipa_cleared["sentence_destination"] == "The house."
+    assert ipa_cleared["text_provenance"] == "live:old"
+
+    one_cleared = bc.reconcile_direct_sentences(
+        [{"sentence_index": 1, "sentence_source": "Das Haus.", "sentence_destination": ""}],
+        session_zid="A", existing_by_idx={1: existing_s1},
+    )[0]
+    assert one_cleared["sentence_destination"] == ""
+    assert one_cleared["sentence_destination2"] == "That is the house."
+    assert one_cleared["text_provenance"] == "live:old"
+
+    both_cleared = bc.reconcile_direct_sentences(
+        [{
+            "sentence_index": 1, "sentence_source": "Das Haus.",
+            "sentence_destination": "", "sentence_destination2": "",
+        }],
+        session_zid="A", existing_by_idx={1: existing_s1},
+    )[0]
+    assert both_cleared["sentence_destination"] == ""
+    assert both_cleared["sentence_destination2"] == ""
+    assert both_cleared["text_provenance"] is None
+
+    # 4. Holistic overview detection (strict structural evidence; disabled in explicit_mode)
+    existing_multi = {
+        1: {"sentence_source": "Satz eins."},
+        2: {"sentence_source": "Satz zwei."},
+    }
+    single_change_grp = {
+        1: [bc.SentenceObservation(
+            bc.classify_tabular_source("Geaendert eins."),
+            bc.OMITTED_FACT, bc.OMITTED_FACT, bc.OMITTED_FACT, bc.OMITTED_FACT, bc.OMITTED_FACT,
+        )],
+    }
+    assert bc.detect_holistic_overview_indices(single_change_grp, existing_multi) == set()
+    banner_grp = {
+        1: [bc.SentenceObservation(
+            bc.classify_tabular_source("Holistic banner"),
+            bc.OMITTED_FACT, bc.OMITTED_FACT, bc.OMITTED_FACT, bc.OMITTED_FACT, bc.OMITTED_FACT,
+        )],
+        2: [bc.SentenceObservation(
+            bc.classify_tabular_source("Holistic banner"),
+            bc.OMITTED_FACT, bc.OMITTED_FACT, bc.OMITTED_FACT, bc.OMITTED_FACT, bc.OMITTED_FACT,
+        )],
+    }
+    assert bc.detect_holistic_overview_indices(banner_grp, existing_multi) == {1, 2}
+    echo_grp = {
+        1: [bc.SentenceObservation(
+            bc.classify_tabular_source("Satz eins. Satz zwei."),
+            bc.OMITTED_FACT, bc.OMITTED_FACT, bc.OMITTED_FACT, bc.OMITTED_FACT, bc.OMITTED_FACT,
+        )],
+    }
+    assert bc.detect_holistic_overview_indices(
+        echo_grp, existing_multi, session_source_raw_text="Satz eins.\nSatz zwei."
+    ) == {1}
+
+    # 5. Authoritative hybrid merges padded alias cleanly and rejects disagreements
+    auth_pad = [{
+        "sentence_index": 1, "sentence_source": "Das Haus.",
+        "sentence_destination": "The house.", "sentence_destination2": "That is the house.",
+    }]
+    padded_obs = [bc.SentenceObservation(
+        bc.classify_tabular_source("Das Haus."),
+        bc.classify_tabular_dest("That is the house.", present=True, clear_empty=False),
+        bc.OMITTED_FACT, bc.OMITTED_FACT, bc.OMITTED_FACT, bc.OMITTED_FACT,
+    )]
+    hyb_pad = bc.reconcile_hybrid_sentences(
+        auth_pad, {1: padded_obs}, session_zid="A", existing_by_idx={1: existing_s1},
+        tabular_authority=bc.TABULAR_AUTHORITY_AUTHORITATIVE,
+    )
+    assert hyb_pad[0]["sentence_destination"] == "The house."
+    assert hyb_pad[0]["sentence_destination2"] == "That is the house."
+
+    disagree_obs = [bc.SentenceObservation(
+        bc.classify_tabular_source("Das Haus."),
+        bc.classify_tabular_dest("Different house.", present=True, clear_empty=False),
+        bc.OMITTED_FACT, bc.OMITTED_FACT, bc.OMITTED_FACT, bc.OMITTED_FACT,
+    )]
+    with pytest.raises(bc.BundleContractError):
+        bc.reconcile_hybrid_sentences(
+            auth_pad, {1: disagree_obs}, session_zid="A", existing_by_idx={1: existing_s1},
+            tabular_authority=bc.TABULAR_AUTHORITY_AUTHORITATIVE,
+        )
+
+    # 6. source_raw_text coherence and sparse word merge planning (contraction & ambiguity)
+    assert bc.resolve_session_source_raw_text(
+        "Das Haus.", existing_raw_text="Das Haus.",
+        final_sentences=[{"sentence_index": 1, "sentence_source": "Ein Auto."}],
+        existing_sentences_by_idx={1: {"sentence_source": "Das Haus."}},
+        text_mode="single", has_existing_session=True, session_zid="A",
+    ) == "Ein Auto."
+    with pytest.raises(bc.BundleContractError):
+        bc.resolve_session_source_raw_text(
+            "Ein Fahrrad.", existing_raw_text="Das Haus.",
+            final_sentences=[{"sentence_index": 1, "sentence_source": "Ein Auto."}],
+            existing_sentences_by_idx={1: {"sentence_source": "Das Haus."}},
+            text_mode="single", has_existing_session=True, session_zid="A",
+        )
+
+    ex_words = [
+        {
+            "id": 10, "session_zid": "A", "sentence_index": 1, "token_order": 0,
+            "quotation": "Im", "lemma": "in", "word_destination": "v", "word_provenance": "live:old",
+        },
+        {
+            "id": 11, "session_zid": "A", "sentence_index": 1, "token_order": 0,
+            "quotation": "Im", "lemma": "der", "word_destination": "art", "word_provenance": "live:old",
+        },
+    ]
+    updates, inserts = bc.plan_sparse_word_merges(
+        ex_words,
+        [{"sentence_index": 1, "token_order": 0, "lemma": "in", "word_destination": "vo"}],
+        session_zid="A",
+    )
+    assert inserts == [] and len(updates) == 1
+    assert updates[0]["id"] == 10 and updates[0]["word_destination"] == "vo"
+    assert updates[0]["word_provenance"] is None
+    with pytest.raises(bc.BundleContractError):
+        bc.plan_sparse_word_merges(
+            ex_words,
+            [{"sentence_index": 1, "token_order": 0, "word_destination": "ambig"}],
+            session_zid="A",
+        )
+    with pytest.raises(bc.BundleContractError):
+        bc.plan_sparse_word_merges(
+            ex_words,
+            [{"sentence_index": 1, "token_order": 0, "quotation": "Am", "lemma": "an", "word_destination": "na"}],
+            session_zid="A",
+        )
+    single_non_contr = [{
+        "id": 12, "session_zid": "A", "sentence_index": 1, "token_order": 1,
+        "quotation": "Haus", "lemma": "Haus", "word_destination": "dom", "word_provenance": "live:old",
+    }]
+    sc_updates, sc_inserts = bc.plan_sparse_word_merges(
+        single_non_contr,
+        [{"sentence_index": 1, "token_order": 1, "word_destination": "dom-new"}],
+        session_zid="A",
+    )
+    assert sc_inserts == [] and len(sc_updates) == 1
+    assert sc_updates[0]["id"] == 12 and sc_updates[0]["lemma"] == "Haus"
+    assert sc_updates[0]["word_destination"] == "dom-new"
+    assert sc_updates[0]["word_provenance"] is None
+
+
 def test_tsv_contracts_pure_identity_logical_stream_and_companion_matching():
     """Step 7.14 Tasks 3.1-3.4: Pure unit invariants for kardenwort_tsv_contracts."""
     import kardenwort_tsv_contracts as tc
