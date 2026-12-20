@@ -12,12 +12,15 @@ import kardenwort_controller
 import kardenwort_desk
 from kardenwort_isolation import OFFLINE_MOCK_PORT, derive_protected_ports
 from tests.live_asset_firewall import (
-    consume_firewall_violations,
+    UnsafeTestStorageError,
+    collect_active_policies,
+    consume_firewall_violation_summary,
     disable_live_asset_firewall,
     get_active_firewall_policy,
     install_live_asset_firewall,
     load_live_config,
     record_firewall_violation,
+    validate_test_storage_paths,
 )
 
 
@@ -59,8 +62,22 @@ def pytest_configure(config):
     import tempfile
     from tests.owned_config_support import DefaultConfiguration
 
+    policies = collect_active_policies(REPO_ROOT)
+    extra_paths = {
+        "basetemp": getattr(config.option, "basetemp", None),
+        "log_file": getattr(config.option, "log_file", None),
+        "junitxml": getattr(config.option, "xmlpath", None),
+    }
+    try:
+        validate_test_storage_paths(policies, extra_paths=extra_paths)
+    except UnsafeTestStorageError as exc:
+        raise pytest.UsageError(str(exc)) from exc
+
     if not _is_explicit_live_e6_run(config):
-        config._live_firewall_policy = install_live_asset_firewall(REPO_ROOT)
+        config._live_firewall_policy = install_live_asset_firewall(
+            REPO_ROOT,
+            extra_policies=policies[1:],
+        )
     else:
         config._live_firewall_policy = None
 
@@ -111,16 +128,22 @@ def browser_type_launch_args(browser_type_launch_args, pytestconfig):
 
 def pytest_unconfigure(config):
     disable_live_asset_firewall()
-    prev_ssl = getattr(config, "_prev_sslkeylogfile", None)
-    if prev_ssl is not None:
-        os.environ["SSLKEYLOGFILE"] = prev_ssl
-    prev_chrome = getattr(config, "_prev_chrome_log_file", None)
-    if prev_chrome is None:
-        os.environ.pop("CHROME_LOG_FILE", None)
-    else:
-        os.environ["CHROME_LOG_FILE"] = prev_chrome
-    config._owned_default_patch.undo()
-    config._owned_default_directory.cleanup()
+    if hasattr(config, "_prev_sslkeylogfile"):
+        prev_ssl = config._prev_sslkeylogfile
+        if prev_ssl is not None:
+            os.environ["SSLKEYLOGFILE"] = prev_ssl
+    if hasattr(config, "_prev_chrome_log_file"):
+        prev_chrome = config._prev_chrome_log_file
+        if prev_chrome is None:
+            os.environ.pop("CHROME_LOG_FILE", None)
+        else:
+            os.environ["CHROME_LOG_FILE"] = prev_chrome
+    patch = getattr(config, "_owned_default_patch", None)
+    if patch is not None:
+        patch.undo()
+    owned_dir = getattr(config, "_owned_default_directory", None)
+    if owned_dir is not None:
+        owned_dir.cleanup()
 
 
 def _resolve_tier_marker(item_path: Path, tests_root: Path) -> str | None:
@@ -167,13 +190,15 @@ def capture_raw_stdout_in_tests(monkeypatch):
 @pytest.fixture(autouse=True)
 def assert_no_unhandled_firewall_violations():
     """Fail teardown if any unhandled Live-Asset Firewall breach occurred (even if swallowed by except Exception)."""
-    consume_firewall_violations()
+    consume_firewall_violation_summary()
     yield
-    violations = consume_firewall_violations()
-    assert not violations, (
-        "Unhandled Live-Asset Firewall violation(s) recorded during test execution:\n"
-        + "\n".join(f"  - {item}" for item in violations)
-    )
+    summary = consume_firewall_violation_summary()
+    if summary.total > 0:
+        lines = [f"Unhandled Live-Asset Firewall violation(s) recorded (total={summary.total}):"]
+        lines.extend(f"  - {item}" for item in summary.samples)
+        if summary.omitted > 0:
+            lines.append(f"  - ... ({summary.omitted} more omitted)")
+        pytest.fail("\n".join(lines))
 
 
 @pytest.fixture(autouse=True)

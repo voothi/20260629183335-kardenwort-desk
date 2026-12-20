@@ -27,9 +27,12 @@ if str(ROOT) not in sys.path:
 from kardenwort_isolation import OFFLINE_MOCK_PORT, derive_protected_ports, resolve_testing_port  # noqa: E402
 from tests.live_asset_firewall import (  # noqa: E402
     FirewallViolationError,
+    UnsafeTestStorageError,
     checked_firewall_lifetime,
+    collect_active_policies,
     isolate_logging_env,
     load_live_config,
+    validate_test_storage_paths,
 )
 
 
@@ -675,6 +678,14 @@ def run_benchmark(
 
     enforce_budgets = not bool(getattr(args, "no_enforce_budgets", False))
     explicit_output = bool(args.output)
+    try:
+        validate_test_storage_paths(
+            collect_active_policies(effective_root),
+            extra_paths={"output": args.output},
+        )
+    except UnsafeTestStorageError as exc:
+        print(f"[FAIL] benchmark unsafe storage path: {exc}", flush=True)
+        return 1
 
     output = Path(args.output).resolve() if explicit_output else (
         Path(tempfile.gettempdir()) / "kardenwort-e7-benchmarks" / f"run-{os.getpid()}"
@@ -707,6 +718,7 @@ def run_benchmark(
         storage=[],
         budget_violations=[],
         firewall_violations=[],
+        firewall_violation_total=0,
         error=None,
     )
     violations: list[str] = []
@@ -777,6 +789,7 @@ def run_benchmark(
         except FirewallViolationError as fw_exc:
             firewall_error = fw_exc
             result["firewall_violations"] = list(fw_exc.violations)
+            result["firewall_violation_total"] = fw_exc.total_count
             result["error"] = str(fw_exc)
         except BaseException as exc:
             runtime_error = exc

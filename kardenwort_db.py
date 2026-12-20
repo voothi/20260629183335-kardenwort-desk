@@ -14,6 +14,7 @@ import time
 import sqlite3
 import logging
 import threading
+import weakref
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from datetime import datetime, timezone
@@ -97,33 +98,106 @@ def _resolve_preserved_sentence_media(
 # ---------------------------------------------------------------------------
 # Structured Database Logger (results/db.log)
 # ---------------------------------------------------------------------------
+class _DestinationLock:
+    """Weak-referenceable lock wrapper shared per resolved physical log destination."""
+
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
+_DESTINATION_LOCKS: "weakref.WeakValueDictionary[str, _DestinationLock]" = weakref.WeakValueDictionary()
+_DESTINATION_LOCKS_GUARD = threading.Lock()
+
+
+def _log_destination_key(log_path: Path) -> str:
+    return os.path.normcase(os.path.realpath(os.path.abspath(str(log_path))))
+
+
+def _get_destination_lock(log_path: Path) -> _DestinationLock:
+    key = _log_destination_key(log_path)
+    with _DESTINATION_LOCKS_GUARD:
+        holder = _DESTINATION_LOCKS.get(key)
+        if holder is None:
+            holder = _DestinationLock()
+            _DESTINATION_LOCKS[key] = holder
+        return holder
+
+
+def _is_firewall_permission_error(exc: BaseException) -> bool:
+    return isinstance(exc, PermissionError) and "Live-Asset Firewall" in str(exc)
+
+
+def _config_results_dir(config: Optional[Any], workspace_dir: Path) -> Optional[Path]:
+    if not (config and hasattr(config, "get")):
+        return None
+    raw = config.get("project_structure", "generated_results_dir", fallback=None) or config.get(
+        "settings", "results_dir", fallback=None
+    )
+    if not raw:
+        return None
+    cfg_path = Path(raw)
+    return cfg_path.resolve() if cfg_path.is_absolute() else (workspace_dir / cfg_path).resolve()
+
+
+def _resolve_db_results_dir(
+    resolved_db_path: Path,
+    workspace_dir: Path,
+    config: Optional[Any],
+    resolved_paths: Optional[Dict[str, Any]],
+) -> Path:
+    explicit = resolved_paths and (
+        resolved_paths.get("results_dir") or resolved_paths.get("generated_results_dir")
+    )
+    if explicit:
+        return Path(explicit).resolve()
+    configured = _config_results_dir(config, workspace_dir)
+    if configured is not None:
+        return configured
+    default_live_db = (workspace_dir / "data" / "kardenwort.db").resolve()
+    if _log_destination_key(resolved_db_path) == _log_destination_key(default_live_db):
+        return (workspace_dir / "results").resolve()
+    return (resolved_db_path.parent / "results").resolve()
+
+
 class DBLogger:
     """
-    Dedicated database logger writing structured log lines to results/db.log
-    with automated size-based log rotation.
+    Per-handle database logger writing structured lines to a resolved db.log path
+    with size-based rotation coordinated per physical destination.
     """
 
     def __init__(self, log_path: Optional[Path] = None, max_mb: float = 5.0):
-        self.log_path = log_path
-        self.max_mb = max_mb
+        self.log_path: Optional[Path] = None
+        self.max_mb: float = max_mb
         self._lock = threading.Lock()
+        self._dest_lock_holder: Optional[_DestinationLock] = None
+        if log_path is not None:
+            self.set_log_path(log_path, max_mb=max_mb)
 
-    def set_log_path(self, log_path: Path, max_mb: float = 5.0):
-        self.log_path = log_path
-        self.max_mb = max_mb
+    def set_log_path(self, log_path: Optional[Path], max_mb: float = 5.0):
+        resolved = Path(log_path).resolve() if log_path is not None else None
+        holder = _get_destination_lock(resolved) if resolved is not None else None
+        with self._lock:
+            self.log_path = resolved
+            self.max_mb = max_mb
+            self._dest_lock_holder = holder
 
-    def _rotate_if_needed(self):
-        if not self.log_path or not self.log_path.exists():
+    def _rotate_if_needed(self, target_path: Optional[Path] = None, max_mb: Optional[float] = None):
+        dest = self.log_path if target_path is None else target_path
+        limit_mb = self.max_mb if max_mb is None else max_mb
+        if not dest or not dest.exists():
             return
         try:
-            if self.log_path.stat().st_size > self.max_mb * 1024 * 1024:
-                with open(self.log_path, "r", encoding="utf-8", errors="replace") as f:
+            if dest.stat().st_size > limit_mb * 1024 * 1024:
+                with open(dest, "r", encoding="utf-8", errors="replace") as f:
                     lines = f.readlines()
-                # Retain the last 50% of the log lines
-                with open(self.log_path, "w", encoding="utf-8") as f:
+                with open(dest, "w", encoding="utf-8") as f:
                     f.writelines(lines[len(lines) // 2:])
         except OSError as exc:
-            logger.debug("DB log rotation failed for %s: %s", self.log_path, exc)
+            if _is_firewall_permission_error(exc):
+                raise
+            logger.debug("DB log rotation failed for %s: %s", dest, exc)
 
     def log(
         self,
@@ -133,7 +207,11 @@ class DBLogger:
         duration_ms: Optional[float] = None,
         details: Optional[Dict[str, Any]] = None,
     ):
-        if not self.log_path:
+        with self._lock:
+            dest = self.log_path
+            limit_mb = self.max_mb
+            holder = self._dest_lock_holder
+        if dest is None or holder is None:
             return
         now_iso = datetime.now(timezone.utc).isoformat()
         zid_str = f" [ZID:{zid}]" if zid else ""
@@ -141,18 +219,18 @@ class DBLogger:
         detail_str = f" | {json.dumps(details, ensure_ascii=False)}" if details else ""
         line = f"{now_iso} [{level.upper()}] [KardenwortDB]{zid_str} {message}{dur_str}{detail_str}\n"
 
-        with self._lock:
+        with holder.lock:
             try:
-                self.log_path.parent.mkdir(parents=True, exist_ok=True)
-                self._rotate_if_needed()
-                with open(self.log_path, "a", encoding="utf-8") as f:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                self._rotate_if_needed(dest, limit_mb)
+                with open(dest, "a", encoding="utf-8") as f:
                     f.write(line)
             except OSError as exc:
-                logger.debug("DB log write failed for %s: %s", self.log_path, exc)
+                if _is_firewall_permission_error(exc):
+                    raise
+                logger.debug("DB log write failed for %s: %s", dest, exc)
 
 
-# Global singleton instance of DBLogger
-_GLOBAL_DB_LOGGER = DBLogger()
 # Journal-mode changes precede transactions. Serialize cold connection setup
 # across adapter instances; migration ownership is enforced separately by SQLite.
 _WAL_INITIALIZATION_LOCK = threading.Lock()
@@ -339,39 +417,19 @@ class KardenwortDB:
         else:
             self.migrations_dir = self._DEFAULT_MIGRATIONS_DIR
 
-        # Configure db logger destination
-        results_dir = None
-        if resolved_paths and resolved_paths.get("results_dir"):
-            results_dir = Path(resolved_paths["results_dir"])
-        elif resolved_paths and resolved_paths.get("generated_results_dir"):
-            results_dir = Path(resolved_paths["generated_results_dir"])
-        elif config and hasattr(config, "get"):
-            r_dir = config.get("project_structure", "generated_results_dir", fallback=None) or config.get(
-                "settings", "results_dir", fallback=None
-            )
-            if r_dir:
-                r_path = Path(r_dir)
-                results_dir = r_path if r_path.is_absolute() else (workspace_dir / r_path).resolve()
-        if results_dir is None:
-            if db_path and not self.db_path.is_relative_to(workspace_dir):
-                results_dir = self.db_path.parent / "results"
-            else:
-                results_dir = workspace_dir / "results"
-
-
-        max_mb = 5.0
-        if config and hasattr(config, "getfloat"):
-            max_mb = config.getfloat(
-                "profiling",
-                "trace_log_max_mb",
-                fallback=config.getfloat("settings", "trace_log_max_mb", fallback=5.0),
-            )
-
-        # Query-only handles must not create diagnostic directories or change
-        # the logger shared by writable application handles.
-        self.logger = DBLogger() if read_only else _GLOBAL_DB_LOGGER
-        if not read_only:
-            self.logger.set_log_path(results_dir / "db.log", max_mb=max_mb)
+        # Configure per-handle db logger destination; read-only handles stay inert.
+        if read_only:
+            self.logger = DBLogger(log_path=None)
+        else:
+            results_dir = _resolve_db_results_dir(self.db_path, workspace_dir, config, resolved_paths)
+            max_mb = 5.0
+            if config and hasattr(config, "getfloat"):
+                max_mb = config.getfloat(
+                    "profiling",
+                    "trace_log_max_mb",
+                    fallback=config.getfloat("settings", "trace_log_max_mb", fallback=5.0),
+                )
+            self.logger = DBLogger(log_path=results_dir / "db.log", max_mb=max_mb)
         self._wal_initialized: bool = False
 
     @property

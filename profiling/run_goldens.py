@@ -30,9 +30,12 @@ from kardenwort_isolation import OFFLINE_MOCK_PORT, TestingIsolationConfig, deri
 from tests.fixtures.sidecar_twins import digital_twin_suite  # noqa: E402
 from tests.live_asset_firewall import (  # noqa: E402
     FirewallViolationError,
+    UnsafeTestStorageError,
     checked_firewall_lifetime,
+    collect_active_policies,
     isolate_logging_env,
     load_live_config,
+    validate_test_storage_paths,
 )
 
 
@@ -486,6 +489,14 @@ def _run_isolated_goldens(
         return 1
 
     fw_root = Path(protected_root).resolve() if protected_root is not None else repo_root.resolve()
+    try:
+        validate_test_storage_paths(
+            collect_active_policies(fw_root),
+            extra_paths={"isolated_dir": isolated_dir},
+        )
+    except UnsafeTestStorageError as exc:
+        print(f"[FAIL] isolated goldens unsafe storage path: {exc}")
+        return 1
     live_cfg = load_live_config(fw_root)
     protected_ports = derive_protected_ports(live_cfg)
     testing_cfg = TestingIsolationConfig.from_config(live_cfg, protected_ports=protected_ports)
@@ -504,6 +515,7 @@ def _run_isolated_goldens(
     prev_chrome_log = os.environ.get("CHROME_LOG_FILE")
     summary_entries: list[dict[str, Any]] = []
     firewall_violations: list[str] = []
+    firewall_violation_total: int = 0
     completeness_errors: list[str] = []
     error_message: str | None = None
     failed = False
@@ -639,6 +651,7 @@ def _run_isolated_goldens(
     except FirewallViolationError as fw_exc:
         failed = True
         firewall_violations = list(fw_exc.violations)
+        firewall_violation_total = fw_exc.total_count
         error_message = str(fw_exc)
         (iso_root / "failure.log").write_text(traceback.format_exc(), encoding="utf-8")
         print(f"[FAIL] isolated goldens firewall violation(s): {error_message} (log: {iso_root / 'failure.log'})")
@@ -647,6 +660,11 @@ def _run_isolated_goldens(
         error_message = f"{type(exc).__name__}: {exc}"
         (iso_root / "failure.log").write_text(traceback.format_exc(), encoding="utf-8")
         print(f"[FAIL] isolated goldens error: {error_message} (log: {iso_root / 'failure.log'})")
+    except BaseException as exc:
+        failed = True
+        error_message = f"{type(exc).__name__}: {exc}"
+        (iso_root / "failure.log").write_text(traceback.format_exc(), encoding="utf-8")
+        print(f"[FAIL] isolated goldens aborted: {error_message} (log: {iso_root / 'failure.log'})")
     finally:
         if prev_home is None:
             os.environ.pop("KARDENWORT_HOME", None)
@@ -691,6 +709,7 @@ def _run_isolated_goldens(
                     "isolated_dir": str(iso_root),
                     "protected_ports": sorted(protected_ports),
                     "firewall_violations": firewall_violations,
+                    "firewall_violation_total": firewall_violation_total,
                     "completeness_errors": completeness_errors,
                     "error": error_message,
                     "runs": summary_entries,

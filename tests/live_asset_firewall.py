@@ -8,14 +8,18 @@ import hashlib
 import os
 from pathlib import Path
 import sys
+import tempfile
 import threading
-from typing import Any, Callable, Iterator, Mapping, NoReturn, Optional
+from typing import Any, Callable, Iterator, Mapping, NoReturn, Optional, Sequence
 import urllib.parse
 
 from kardenwort_isolation import derive_protected_ports
 from kardenwort_secrets import resolve_secrets_path
 
 
+MAX_VIOLATION_SAMPLES = 25
+STANDIN_PROTECTED_ROOT_ENV = "KARDENWORT_PROTECTED_STANDIN_ROOT"
+_STORAGE_ENV_KEYS = ("TEMP", "TMP", "TMPDIR", "CHROME_LOG_FILE")
 _WRITE_OPEN_FLAGS = (
     getattr(os, "O_WRONLY", 1)
     | getattr(os, "O_RDWR", 2)
@@ -31,8 +35,18 @@ def _norm_path(raw: Any) -> str:
     return os.path.normcase(os.path.abspath(text))
 
 
+def _real_norm_path(raw: Any) -> str:
+    text = os.fsdecode(os.fspath(raw))
+    return os.path.normcase(os.path.realpath(os.path.abspath(text)))
+
+
 def _norm_dir_prefix(path: Path) -> str:
     norm = _norm_path(path)
+    return norm if norm.endswith(os.sep) else norm + os.sep
+
+
+def _real_dir_prefix(path: Path) -> str:
+    norm = _real_norm_path(path)
     return norm if norm.endswith(os.sep) else norm + os.sep
 
 
@@ -80,6 +94,13 @@ class LiveAssetPolicy:
     protected_ports: frozenset[int]
     live_mapping_path: str = ""
     live_debug_log_path: str = ""
+    live_db_dir: str = ""
+    live_secrets_dir: str = ""
+    real_repo_root: str = ""
+    real_dir_prefixes: tuple[str, ...] = ()
+    real_admission_prefixes: tuple[str, ...] = ()
+    real_db_paths: frozenset[str] = frozenset()
+    real_protected_files: frozenset[str] = frozenset()
 
     @classmethod
     def from_repo(cls, repo_root: Path) -> "LiveAssetPolicy":
@@ -87,11 +108,13 @@ class LiveAssetPolicy:
         live_cfg = load_live_config(root)
         live_db = resolve_live_db_path(root, live_cfg)
         db_norm = _norm_path(live_db)
-        db_paths = frozenset({
-            db_norm,
-            _norm_path(str(live_db) + "-wal"),
-            _norm_path(str(live_db) + "-shm"),
-        })
+        db_file_objs = (
+            live_db,
+            Path(str(live_db) + "-wal"),
+            Path(str(live_db) + "-shm"),
+        )
+        db_paths = frozenset(_norm_path(p) for p in db_file_objs)
+        real_db_paths = frozenset(_real_norm_path(p) for p in db_file_objs)
         results_dir = _resolve_repo_path(
             root,
             live_cfg.get("project_structure", "generated_results_dir", fallback="./results"),
@@ -108,9 +131,18 @@ class LiveAssetPolicy:
             "anki-mapping.ini",
         )
         secrets_path = resolve_secrets_path(live_cfg, base_dir=root)
+        config_path = root / "config.ini"
+        debug_log_path = root / "debug.log"
+        real_files = frozenset(
+            _real_norm_path(p)
+            for p in (config_path, mapping_path, debug_log_path, secrets_path, *db_file_objs)
+        )
+        admission_dirs = (results_dir, favorites_dir, live_db.parent, secrets_path.parent)
+        real_admission = tuple(dict.fromkeys(_real_dir_prefix(d) for d in admission_dirs))
+        real_hook_dirs = tuple(dict.fromkeys((_real_dir_prefix(results_dir), _real_dir_prefix(favorites_dir))))
         return cls(
             repo_root=_norm_path(root),
-            live_config_path=_norm_path(root / "config.ini"),
+            live_config_path=_norm_path(config_path),
             live_db_path=db_norm,
             live_db_paths=db_paths,
             live_secrets_path=_norm_path(secrets_path),
@@ -119,8 +151,28 @@ class LiveAssetPolicy:
             live_dir_prefixes=(_norm_dir_prefix(results_dir), _norm_dir_prefix(favorites_dir)),
             protected_ports=derive_protected_ports(live_cfg),
             live_mapping_path=_norm_path(mapping_path),
-            live_debug_log_path=_norm_path(root / "debug.log"),
+            live_debug_log_path=_norm_path(debug_log_path),
+            live_db_dir=_real_norm_path(live_db.parent),
+            live_secrets_dir=_real_norm_path(secrets_path.parent),
+            real_repo_root=_real_norm_path(root),
+            real_dir_prefixes=real_hook_dirs,
+            real_admission_prefixes=real_admission,
+            real_db_paths=real_db_paths,
+            real_protected_files=real_files,
         )
+
+
+@dataclass(frozen=True)
+class ViolationSummary:
+    """Bounded firewall violation sample snapshot preserving the exact total event count."""
+
+    total: int
+    samples: tuple[str, ...]
+    omitted: int
+
+
+class UnsafeTestStorageError(RuntimeError):
+    """Raised when test temporary/diagnostic paths resolve inside a protected asset location."""
 
 
 class _FirewallState:
@@ -128,9 +180,11 @@ class _FirewallState:
         self.lock = threading.Lock()
         self.enabled: bool = False
         self.policy: Optional[LiveAssetPolicy] = None
+        self.extra_policies: tuple[LiveAssetPolicy, ...] = ()
         self.hook_installed: bool = False
         self.ro_backup_depth: int = 0
         self.violations: list[str] = []
+        self.violation_total: int = 0
 
 
 _STATE = _FirewallState()
@@ -152,17 +206,22 @@ class FirewallViolationError(RuntimeError):
         self,
         violations: tuple[str, ...] | list[str],
         *,
+        total_count: Optional[int] = None,
         workload_error: Optional[BaseException] = None,
         teardown_error: Optional[BaseException] = None,
     ) -> None:
-        self.violations: tuple[str, ...] = tuple(violations)
+        bounded = tuple(violations)[:MAX_VIOLATION_SAMPLES]
+        exact_total = len(violations) if total_count is None else max(int(total_count), len(bounded))
+        self.violations: tuple[str, ...] = bounded
+        self.total_count: int = exact_total
+        self.omitted_count: int = max(0, exact_total - len(bounded))
         self.workload_error = workload_error
         self.teardown_error = teardown_error
-        lines = [f"Live-Asset Firewall recorded {len(self.violations)} violation(s):"]
+        lines = [f"Live-Asset Firewall recorded {self.total_count} violation(s):"]
         for item in self.violations[:10]:
             lines.append(f"  - {item}")
-        if len(self.violations) > 10:
-            lines.append(f"  - ... ({len(self.violations) - 10} more)")
+        if self.total_count > min(10, len(self.violations)):
+            lines.append(f"  - ... ({self.total_count - min(10, len(self.violations))} more)")
         if workload_error is not None:
             lines.append(f"Coexisting workload error: {type(workload_error).__name__}: {workload_error}")
         if teardown_error is not None:
@@ -171,19 +230,28 @@ class FirewallViolationError(RuntimeError):
 
 
 def record_firewall_violation(message: str) -> None:
-    """Record a blocked firewall event out-of-band unless suppressed on the current thread."""
+    """Record a blocked firewall event out-of-band with bounded samples and exact count."""
     if _get_expect_violation_depth() > 0:
         return
     with _STATE.lock:
-        _STATE.violations.append(message)
+        _STATE.violation_total += 1
+        if len(_STATE.violations) < MAX_VIOLATION_SAMPLES:
+            _STATE.violations.append(message)
+
+
+def consume_firewall_violation_summary() -> ViolationSummary:
+    """Return bounded samples and exact count of recorded violations, then reset state."""
+    with _STATE.lock:
+        total = _STATE.violation_total
+        samples = tuple(_STATE.violations)
+        _STATE.violation_total = 0
+        _STATE.violations.clear()
+    return ViolationSummary(total=total, samples=samples, omitted=max(0, total - len(samples)))
 
 
 def consume_firewall_violations() -> list[str]:
-    """Return and clear all out-of-band firewall violations recorded since the last reset."""
-    with _STATE.lock:
-        recorded = list(_STATE.violations)
-        _STATE.violations.clear()
-        return recorded
+    """Return and clear bounded out-of-band firewall violation samples since the last reset."""
+    return list(consume_firewall_violation_summary().samples)
 
 
 def _raise_blocked(message: str) -> NoReturn:
@@ -206,21 +274,45 @@ def _is_under_protected_dir(norm_path: str, prefixes: tuple[str, ...]) -> bool:
     return False
 
 
+def _candidate_norms(raw_path: Any) -> tuple[str, ...]:
+    logical = _norm_path(raw_path)
+    resolved = _real_norm_path(raw_path)
+    return (logical,) if logical == resolved else (logical, resolved)
+
+
+def _matches_any(candidates: tuple[str, ...], exact: frozenset[str]) -> bool:
+    return any(cand in exact for cand in candidates)
+
+
+def _matches_dir_prefix(candidates: tuple[str, ...], policy: LiveAssetPolicy) -> bool:
+    return any(
+        _is_under_protected_dir(cand, policy.live_dir_prefixes)
+        or _is_under_protected_dir(cand, policy.real_dir_prefixes)
+        for cand in candidates
+    )
+
+
 def _check_mutation_target(raw_path: Any, policy: LiveAssetPolicy, event: str) -> None:
     if raw_path is None or isinstance(raw_path, int):
         return
-    norm = _norm_path(raw_path)
-    if norm == policy.live_secrets_path:
+    cands = _candidate_norms(raw_path)
+    real_secrets = _real_norm_path(policy.live_secrets_path)
+    if _matches_any(cands, frozenset({policy.live_secrets_path, real_secrets})):
         _raise_blocked(f"Live-Asset Firewall blocked {event} on live secrets store: {raw_path}")
-    if norm == policy.live_config_path:
+    real_cfg = _real_norm_path(policy.live_config_path)
+    if _matches_any(cands, frozenset({policy.live_config_path, real_cfg})):
         _raise_blocked(f"Live-Asset Firewall blocked {event} on live config.ini: {raw_path}")
-    if policy.live_mapping_path and norm == policy.live_mapping_path:
+    if policy.live_mapping_path and _matches_any(
+        cands, frozenset({policy.live_mapping_path, _real_norm_path(policy.live_mapping_path)})
+    ):
         _raise_blocked(f"Live-Asset Firewall blocked {event} on live anki-mapping.ini: {raw_path}")
-    if policy.live_debug_log_path and norm == policy.live_debug_log_path:
+    if policy.live_debug_log_path and _matches_any(
+        cands, frozenset({policy.live_debug_log_path, _real_norm_path(policy.live_debug_log_path)})
+    ):
         _raise_blocked(f"Live-Asset Firewall blocked {event} on live debug.log: {raw_path}")
-    if norm in policy.live_db_paths:
+    if _matches_any(cands, policy.live_db_paths) or _matches_any(cands, policy.real_protected_files):
         _raise_blocked(f"Live-Asset Firewall blocked {event} on live SQLite asset: {raw_path}")
-    if _is_under_protected_dir(norm, policy.live_dir_prefixes):
+    if _matches_dir_prefix(cands, policy):
         _raise_blocked(f"Live-Asset Firewall blocked {event} inside live directory: {raw_path}")
 
 
@@ -254,8 +346,8 @@ def _handle_open_event(args: tuple[Any, ...], policy: LiveAssetPolicy) -> None:
     raw_path = args[0]
     mode = args[1] if len(args) > 1 else None
     flags = args[2] if len(args) > 2 else None
-    norm = _norm_path(raw_path)
-    if norm == policy.live_secrets_path:
+    cands = _candidate_norms(raw_path)
+    if _matches_any(cands, frozenset({policy.live_secrets_path, _real_norm_path(policy.live_secrets_path)})):
         _raise_blocked(f"Live-Asset Firewall blocked open on live secrets store: {raw_path}")
     if not _is_write_open(mode, flags):
         return
@@ -277,14 +369,20 @@ def _handle_sqlite_event(args: tuple[Any, ...], policy: LiveAssetPolicy) -> None
     fs_path, is_ro_uri, is_memory = _parse_sqlite_target(raw)
     if not fs_path or fs_path == ":memory:":
         return
-    norm = _norm_path(fs_path)
-    if norm in policy.live_db_paths:
+    cands = _candidate_norms(fs_path)
+    if _matches_any(cands, policy.live_db_paths) or _matches_any(cands, policy.real_db_paths):
         if _STATE.ro_backup_depth > 0 and is_ro_uri and not is_memory:
             return
         _raise_blocked(f"Live-Asset Firewall blocked sqlite3.connect to live database: {raw}")
-    if _is_under_protected_dir(norm, policy.live_dir_prefixes):
+    if _matches_dir_prefix(cands, policy):
         _raise_blocked(f"Live-Asset Firewall blocked sqlite3.connect inside live directory: {raw}")
-    if norm in (policy.live_config_path, policy.live_secrets_path):
+    cfg_sec = frozenset({
+        policy.live_config_path,
+        policy.live_secrets_path,
+        _real_norm_path(policy.live_config_path),
+        _real_norm_path(policy.live_secrets_path),
+    })
+    if _matches_any(cands, cfg_sec):
         _raise_blocked(f"Live-Asset Firewall blocked sqlite3.connect on live config/secrets: {raw}")
     if is_memory:
         return
@@ -300,28 +398,137 @@ def _handle_socket_event(event: str, args: tuple[Any, ...], policy: LiveAssetPol
         )
 
 
-def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
-    if not _STATE.enabled:
-        return
-    policy = _STATE.policy
-    if policy is None:
-        return
+_SINGLE_TARGET_EVENTS = frozenset({"os.remove", "os.unlink", "os.mkdir", "os.rmdir", "os.truncate", "os.chmod"})
+_DUAL_TARGET_EVENTS = frozenset({"os.rename", "os.replace", "os.link", "os.symlink"})
+
+
+def _check_mutation_event(event: str, args: tuple[Any, ...], policy: LiveAssetPolicy) -> None:
+    if event in _SINGLE_TARGET_EVENTS and args:
+        _check_mutation_target(args[0], policy, event)
+    elif event in _DUAL_TARGET_EVENTS:
+        for target in args[:2]:
+            _check_mutation_target(target, policy, event)
+
+
+def _check_event_against_policy(event: str, args: tuple[Any, ...], policy: LiveAssetPolicy) -> None:
     if event == "open":
         _handle_open_event(args, policy)
-    elif event in ("os.remove", "os.unlink", "os.mkdir", "os.rmdir", "os.truncate", "os.chmod"):
-        if args:
-            _check_mutation_target(args[0], policy, event)
-    elif event in ("os.rename", "os.replace", "os.link", "os.symlink"):
-        for idx in (0, 1):
-            if len(args) > idx:
-                _check_mutation_target(args[idx], policy, event)
+    elif event in _SINGLE_TARGET_EVENTS or event in _DUAL_TARGET_EVENTS:
+        _check_mutation_event(event, args, policy)
     elif event == "sqlite3.connect":
         _handle_sqlite_event(args, policy)
     elif event in ("socket.connect", "socket.bind"):
         _handle_socket_event(event, args, policy)
 
 
-def install_live_asset_firewall(repo_root: Path) -> LiveAssetPolicy:
+def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
+    if not _STATE.enabled or getattr(_THREAD_LOCAL, "in_audit_hook", False):
+        return
+    primary = _STATE.policy
+    if primary is None:
+        return
+    extras = _STATE.extra_policies
+    _THREAD_LOCAL.in_audit_hook = True
+    try:
+        _check_event_against_policy(event, args, primary)
+        for extra in extras:
+            _check_event_against_policy(event, args, extra)
+    finally:
+        _THREAD_LOCAL.in_audit_hook = False
+
+
+def collect_active_policies(
+    repo_root: Path,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> tuple[LiveAssetPolicy, ...]:
+    """Return primary repo policy plus optional additive stand-in policy from env."""
+    policies = [LiveAssetPolicy.from_repo(repo_root)]
+    source_env = os.environ if env is None else env
+    standin_raw = str(source_env.get(STANDIN_PROTECTED_ROOT_ENV, "") or "").strip()
+    if standin_raw:
+        standin_path = Path(standin_raw)
+        if _real_norm_path(standin_path) != _real_norm_path(repo_root):
+            policies.append(LiveAssetPolicy.from_repo(standin_path))
+    return tuple(policies)
+
+
+def _env_storage_candidates(env: Mapping[str, str]) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for key in _STORAGE_ENV_KEYS:
+        raw = str(env.get(key, "") or "").strip()
+        if raw:
+            out.append((key, raw))
+    return out
+
+
+def _tempdir_storage_candidates() -> list[tuple[str, str]]:
+    try:
+        td = tempfile.gettempdir()
+        return [("tempfile.gettempdir", td)] if td else []
+    except OSError:
+        return []
+
+
+def _extra_storage_candidates(extra_paths: Optional[Mapping[str, Any]]) -> list[tuple[str, str]]:
+    if not extra_paths:
+        return []
+    return [
+        (label, str(val).strip())
+        for label, val in extra_paths.items()
+        if val is not None and str(val).strip()
+    ]
+
+
+def _collect_storage_candidates(
+    env: Mapping[str, str],
+    extra_paths: Optional[Mapping[str, Any]],
+) -> list[tuple[str, str]]:
+    return (
+        _env_storage_candidates(env)
+        + _tempdir_storage_candidates()
+        + _extra_storage_candidates(extra_paths)
+    )
+
+
+def _check_single_storage_candidate(label: str, raw_path: str, policy: LiveAssetPolicy) -> None:
+    resolved = _real_norm_path(raw_path)
+    if resolved == policy.real_repo_root or resolved == policy.repo_root:
+        raise UnsafeTestStorageError(
+            f"Refusing unsafe test storage path {label}={raw_path!r}: resolves to protected repository root "
+            f"{policy.real_repo_root!r}. Use an external directory or <checkout>/tmp/."
+        )
+    if resolved in policy.real_protected_files or resolved in policy.live_db_paths:
+        raise UnsafeTestStorageError(
+            f"Refusing unsafe test storage path {label}={raw_path!r}: resolves to protected asset file."
+        )
+    if _is_under_protected_dir(resolved, policy.real_admission_prefixes):
+        raise UnsafeTestStorageError(
+            f"Refusing unsafe test storage path {label}={raw_path!r}: resolves inside protected directory "
+            f"under {policy.real_repo_root!r}. Use an external directory or <checkout>/tmp/."
+        )
+
+
+def validate_test_storage_paths(
+    policies: Sequence[LiveAssetPolicy] | LiveAssetPolicy,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    extra_paths: Optional[Mapping[str, Any]] = None,
+) -> None:
+    """Validate resolved temporary and diagnostic destinations before fixture allocation."""
+    policy_tuple = (policies,) if isinstance(policies, LiveAssetPolicy) else tuple(policies)
+    source_env = os.environ if env is None else env
+    candidates = _collect_storage_candidates(source_env, extra_paths)
+    for label, raw_path in candidates:
+        for policy in policy_tuple:
+            _check_single_storage_candidate(label, raw_path, policy)
+
+
+def install_live_asset_firewall(
+    repo_root: Path,
+    *,
+    extra_policies: Sequence[LiveAssetPolicy] = (),
+) -> LiveAssetPolicy:
     """Compute live-asset policy from repo config and enable the process-wide audit firewall."""
     with _STATE.lock:
         was_enabled = _STATE.enabled
@@ -329,6 +536,7 @@ def install_live_asset_firewall(repo_root: Path) -> LiveAssetPolicy:
         try:
             policy = LiveAssetPolicy.from_repo(repo_root)
             _STATE.policy = policy
+            _STATE.extra_policies = tuple(extra_policies)
             if not _STATE.hook_installed:
                 sys.addaudithook(_audit_hook)
                 _STATE.hook_installed = True
@@ -364,6 +572,7 @@ def checked_firewall_lifetime(
     """Single-owner checked firewall lifetime: runs teardown under enforcement and checks violations before exit."""
     with _STATE.lock:
         prev_policy = _STATE.policy
+        prev_extras = _STATE.extra_policies
         prev_enabled = _STATE.enabled
         prev_depth = _STATE.ro_backup_depth
         _STATE.enabled = False
@@ -372,22 +581,25 @@ def checked_firewall_lifetime(
     except Exception:
         with _STATE.lock:
             _STATE.policy = prev_policy
+            _STATE.extra_policies = prev_extras
             _STATE.enabled = prev_enabled
             _STATE.ro_backup_depth = prev_depth
         raise
 
     with _STATE.lock:
         _STATE.policy = active_policy
+        _STATE.extra_policies = ()
         if not _STATE.hook_installed:
             sys.addaudithook(_audit_hook)
             _STATE.hook_installed = True
         _STATE.ro_backup_depth = 0
         _STATE.violations.clear()
+        _STATE.violation_total = 0
         _STATE.enabled = True
 
     workload_error: Optional[BaseException] = None
     teardown_error: Optional[BaseException] = None
-    violations: list[str] = []
+    summary = ViolationSummary(total=0, samples=(), omitted=0)
     try:
         try:
             yield active_policy
@@ -398,17 +610,19 @@ def checked_firewall_lifetime(
                 on_teardown()
             except BaseException as exc:
                 teardown_error = exc
-        violations = consume_firewall_violations()
+        summary = consume_firewall_violation_summary()
     finally:
         with _STATE.lock:
             _STATE.policy = prev_policy
+            _STATE.extra_policies = prev_extras
             _STATE.enabled = prev_enabled
             _STATE.ro_backup_depth = prev_depth
 
-    if violations:
+    if summary.total > 0:
         cause = workload_error if workload_error is not None else teardown_error
         raise FirewallViolationError(
-            violations,
+            summary.samples,
+            total_count=summary.total,
             workload_error=workload_error,
             teardown_error=teardown_error,
         ) from cause
@@ -531,12 +745,14 @@ def temporary_firewall_policy(policy: LiveAssetPolicy) -> Iterator[LiveAssetPoli
     """Temporarily activate an isolated LiveAssetPolicy (e.g. tmp_path fake repo) and restore prior state."""
     with _STATE.lock:
         prev_policy = _STATE.policy
+        prev_extras = _STATE.extra_policies
         prev_enabled = _STATE.enabled
         prev_depth = _STATE.ro_backup_depth
         if not _STATE.hook_installed:
             sys.addaudithook(_audit_hook)
             _STATE.hook_installed = True
         _STATE.policy = policy
+        _STATE.extra_policies = ()
         _STATE.enabled = True
         _STATE.ro_backup_depth = 0
     try:
@@ -544,6 +760,7 @@ def temporary_firewall_policy(policy: LiveAssetPolicy) -> Iterator[LiveAssetPoli
     finally:
         with _STATE.lock:
             _STATE.policy = prev_policy
+            _STATE.extra_policies = prev_extras
             _STATE.enabled = prev_enabled
             _STATE.ro_backup_depth = prev_depth
 

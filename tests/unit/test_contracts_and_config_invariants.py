@@ -2644,7 +2644,9 @@ def test_entropy_scanner_and_shared_gate_outcome_accounting_negative_controls(
         desel_ok = rqg.StepOutcome(
             tier, True, 0.5, "10 passed, 50 deselected in 0.50s", details="10 passed, 50 deselected in 0.50s"
         )
-        assert rqg._evaluate_mandatory_pytest_outcome(desel_ok, allow_skip=False, hint="fix").ok is True
+        assert rqg._evaluate_mandatory_pytest_outcome(
+            desel_ok, allow_skip=False, hint="fix", expected_deselected=50
+        ).ok is True
 
         # Failing subprocess NEVER erased by allow_skip=True.
         failed_proc = rqg.StepOutcome(
@@ -2653,13 +2655,66 @@ def test_entropy_scanner_and_shared_gate_outcome_accounting_negative_controls(
         assert rqg._evaluate_mandatory_pytest_outcome(failed_proc, allow_skip=True, hint="fix").ok is False
 
     # 6. _dispatch_tier enforces mandatory accounting on E1-E4 and canonical:pytest too.
-    monkeypatch.setattr(
-        rqg,
-        "_run_subprocess",
-        lambda name, cmd, **kwargs: rqg.StepOutcome(
-            name, True, 0.1, "5 passed, 1 skipped in 0.10s", details="5 passed, 1 skipped in 0.10s"
-        ),
-    )
+    import json
+
+    def _fake_tier_subprocess(name, cmd, **kwargs):
+        if "--kw-gate-report" not in cmd:
+            return rqg.StepOutcome(
+                name, True, 0.1, "5 passed, 1 skipped in 0.10s", details="5 passed, 1 skipped in 0.10s"
+            )
+        report_path = Path(cmd[cmd.index("--kw-gate-report") + 1])
+        run_id = cmd[cmd.index("--kw-gate-run-id") + 1]
+        mode = cmd[cmd.index("--kw-gate-mode") + 1]
+        inv = rqg._load_reviewed_inventory()
+        base_name = name.removesuffix(":discover")
+        tier_key = {"E1": "unit", "E2": "e2", "E3": "integration", "E4": "e2e"}.get(base_name, "unit")
+        selected = list(inv["populations"].get(tier_key, []))
+        deselected = list(inv["deselected_by_tier"].get(base_name, []))
+        if mode == "collect":
+            all_ids = selected + deselected
+            payload = {
+                "schema_version": 1,
+                "run_id": run_id,
+                "mode": "collect",
+                "finalized": True,
+                "exitstatus": 0,
+                "collection_errors": [],
+                "internal_errors": [],
+                "collected_files": sorted({nid.split("::", 1)[0] for nid in all_ids}),
+                "selected": all_ids,
+                "deselected": [],
+                "item_markers": inv.get("item_markers", {}),
+                "phases": {},
+            }
+            report_path.write_text(json.dumps(payload), encoding="utf-8")
+            return rqg.StepOutcome(name, True, 0.05, f"{len(all_ids)} tests collected", details="")
+        phases = {
+            nid: {
+                "setup": ["passed"],
+                "call": ["skipped" if idx == len(selected) - 1 else "passed"],
+                "teardown": ["passed"],
+            }
+            for idx, nid in enumerate(selected)
+        }
+        payload = {
+            "schema_version": 1,
+            "run_id": run_id,
+            "mode": "execute",
+            "finalized": True,
+            "exitstatus": 0,
+            "collection_errors": [],
+            "internal_errors": [],
+            "collected_files": sorted({nid.split("::", 1)[0] for nid in selected + deselected}),
+            "selected": selected,
+            "deselected": deselected,
+            "item_markers": {},
+            "phases": phases,
+        }
+        report_path.write_text(json.dumps(payload), encoding="utf-8")
+        summary = f"{max(0, len(selected) - 1)} passed, 1 skipped in 0.10s"
+        return rqg.StepOutcome(name, True, 0.1, summary, details=summary)
+
+    monkeypatch.setattr(rqg, "_run_subprocess", _fake_tier_subprocess)
     for mandatory_tier in ("E1", "E2", "E3", "E4"):
         assert rqg._dispatch_tier(mandatory_tier, compact=True, allow_skip=False) == 1
         assert rqg._dispatch_tier(mandatory_tier, compact=True, allow_skip=True) == 0
@@ -2994,3 +3049,227 @@ def test_audit_20261220000416_r6_network_probe_and_script_hygiene(monkeypatch: p
         )
     ]
     assert broad_handlers == []
+
+
+def test_phase1_quality_gate_exact_population_and_terminal_report_controls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Step 7.15 Task 1.5: Reject deselection, xfail, xpass, swaps, dupes, stale reports, env narrowing, timeout."""
+    import json
+    import sys
+
+    from scripts import run_quality_gate as rqg
+
+    assert hasattr(rqg, "_verify_tier_execution_report")
+    assert hasattr(rqg, "_verify_discovered_against_inventory")
+    assert hasattr(rqg, "_validate_caller_pytest_env")
+
+    # 1. Direct summary evaluator rejects xfail, xpass, and unexpected deselection even with allow_skip=True
+    for bad_summary in (
+        "1 passed, 637 xfailed in 0.50s",
+        "1 passed, 637 xpassed in 0.50s",
+        "1 passed, 637 deselected in 0.50s",
+        "10 passed, 49 deselected in 0.50s",
+    ):
+        outcome = rqg.StepOutcome("E1", True, 0.5, bad_summary, details=bad_summary)
+        expected_desel = 50 if "49 deselected" in bad_summary else 0
+        assert rqg._evaluate_mandatory_pytest_outcome(
+            outcome, allow_skip=False, hint="fix", expected_deselected=expected_desel
+        ).ok is False
+        assert rqg._evaluate_mandatory_pytest_outcome(
+            outcome, allow_skip=True, hint="fix", expected_deselected=expected_desel
+        ).ok is False
+
+    ok_desel = rqg.StepOutcome("E1", True, 0.5, "10 passed, 50 deselected in 0.50s", details="10 passed, 50 deselected")
+    assert rqg._evaluate_mandatory_pytest_outcome(
+        ok_desel, allow_skip=False, hint="fix", expected_deselected=50
+    ).ok is True
+
+    # 2. Machine-readable report verifier negative controls
+    def _write_report(name: str, payload: dict) -> Path:
+        path = tmp_path / name
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def _base_report(run_id: str = "run-ok", selected=None, deselected=None, phases=None, **overrides) -> dict:
+        sel = list(selected if selected is not None else ["tests/a.py::test_1", "tests/a.py::test_2"])
+        des = list(deselected if deselected is not None else ["tests/b.py::test_clone"])
+        ph = (
+            phases
+            if phases is not None
+            else {nid: {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]} for nid in sel}
+        )
+        data = {
+            "schema_version": 1,
+            "run_id": run_id,
+            "mode": "execute",
+            "finalized": True,
+            "exitstatus": 0,
+            "collection_errors": [],
+            "internal_errors": [],
+            "selected": sel,
+            "deselected": des,
+            "phases": ph,
+        }
+        data.update(overrides)
+        return data
+
+    exp_sel = ["tests/a.py::test_1", "tests/a.py::test_2"]
+    exp_desel = ["tests/b.py::test_clone"]
+    ok_proc = rqg.StepOutcome(
+        "E3", True, 0.2, "2 passed, 1 deselected in 0.20s", details="2 passed, 1 deselected in 0.20s"
+    )
+    good = rqg._verify_tier_execution_report(
+        "E3",
+        _write_report("good.json", _base_report()),
+        "run-ok",
+        exp_sel,
+        exp_desel,
+        allow_skip=False,
+        hint="fix",
+        elapsed=0.2,
+        proc_outcome=ok_proc,
+    )
+    assert good.ok is True and good.certifying is True and good.skipped is False
+
+    bad_reports = [
+        ("stale_id", _base_report(run_id="old-run"), "run-ok"),
+        ("unfinalized", _base_report(finalized=False), "run-ok"),
+        ("wrong_mode", _base_report(mode="collect"), "run-ok"),
+        ("collection_err", _base_report(collection_errors=["tests/a.py: SyntaxError"]), "run-ok"),
+        (
+            "unexpected_desel",
+            _base_report(
+                selected=["tests/a.py::test_1"],
+                deselected=["tests/b.py::test_clone", "tests/a.py::test_2"],
+                phases={"tests/a.py::test_1": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]}},
+            ),
+            "run-ok",
+        ),
+        (
+            "dup_selected",
+            _base_report(selected=["tests/a.py::test_1", "tests/a.py::test_1", "tests/a.py::test_2"]),
+            "run-ok",
+        ),
+        (
+            "swapped_id",
+            _base_report(
+                selected=["tests/a.py::test_1", "tests/a.py::test_other"],
+                phases={
+                    "tests/a.py::test_1": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                    "tests/a.py::test_other": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                },
+            ),
+            "run-ok",
+        ),
+        (
+            "xfail_report",
+            _base_report(
+                phases={
+                    "tests/a.py::test_1": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                    "tests/a.py::test_2": {"setup": ["passed"], "call": ["xfail"], "teardown": ["passed"]},
+                }
+            ),
+            "run-ok",
+        ),
+        (
+            "xpass_report",
+            _base_report(
+                phases={
+                    "tests/a.py::test_1": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                    "tests/a.py::test_2": {"setup": ["passed"], "call": ["xpass"], "teardown": ["passed"]},
+                }
+            ),
+            "run-ok",
+        ),
+        (
+            "missing_teardown",
+            _base_report(
+                phases={
+                    "tests/a.py::test_1": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                    "tests/a.py::test_2": {"setup": ["passed"], "call": ["passed"]},
+                }
+            ),
+            "run-ok",
+        ),
+        (
+            "teardown_failed",
+            _base_report(
+                phases={
+                    "tests/a.py::test_1": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                    "tests/a.py::test_2": {"setup": ["passed"], "call": ["passed"], "teardown": ["failed"]},
+                }
+            ),
+            "run-ok",
+        ),
+    ]
+    for label, payload, expected_id in bad_reports:
+        res_strict = rqg._verify_tier_execution_report(
+            "E3",
+            _write_report(f"{label}.json", payload),
+            expected_id,
+            exp_sel,
+            exp_desel,
+            allow_skip=False,
+            hint="fix",
+            elapsed=0.2,
+            proc_outcome=ok_proc,
+        )
+        res_opt = rqg._verify_tier_execution_report(
+            "E3",
+            tmp_path / f"{label}.json",
+            expected_id,
+            exp_sel,
+            exp_desel,
+            allow_skip=True,
+            hint="fix",
+            elapsed=0.2,
+            proc_outcome=ok_proc,
+        )
+        assert res_strict.ok is False, f"{label} unexpectedly passed strict"
+        assert res_opt.ok is False, f"{label} unexpectedly passed with allow_skip=True"
+
+    # Skip report fails strictly and passes ONLY as non-certifying with allow_skip=True
+    skip_proc = rqg.StepOutcome(
+        "E3", True, 0.2, "1 passed, 1 skipped, 1 deselected in 0.20s", details="1 passed, 1 skipped, 1 deselected"
+    )
+    skip_path = _write_report(
+        "skip.json",
+        _base_report(
+            phases={
+                "tests/a.py::test_1": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                "tests/a.py::test_2": {"setup": ["passed"], "call": ["skipped"], "teardown": ["passed"]},
+            }
+        ),
+    )
+    assert rqg._verify_tier_execution_report(
+        "E3", skip_path, "run-ok", exp_sel, exp_desel, allow_skip=False, hint="fix", elapsed=0.2, proc_outcome=skip_proc
+    ).ok is False
+    skip_opt = rqg._verify_tier_execution_report(
+        "E3", skip_path, "run-ok", exp_sel, exp_desel, allow_skip=True, hint="fix", elapsed=0.2, proc_outcome=skip_proc
+    )
+    assert skip_opt.ok is True and skip_opt.skipped is True and skip_opt.certifying is False
+    assert "non-certifying" in skip_opt.summary
+
+    # 3. Reviewed inventory comparison detects missing/swapped baseline IDs and allows recorded additions
+    assert rqg._verify_discovered_against_inventory(
+        "E1", ["t::a", "t::b"], ["t::a", "t::c"]
+    )[0] is False
+    ok_add, add_info = rqg._verify_discovered_against_inventory(
+        "E1", ["t::a", "t::b", "t::new"], ["t::a", "t::b"]
+    )
+    assert ok_add is True and "t::new" in add_info
+
+    # 4. Caller env narrowing via PYTEST_ADDOPTS is rejected
+    assert rqg._validate_caller_pytest_env({"PYTEST_ADDOPTS": "-k test_one"}) is not None
+    assert rqg._validate_caller_pytest_env({}) is None
+
+    # 5. Subprocess timeout returns structured failing StepOutcome without crashing caller
+    timed = rqg._run_subprocess(
+        "timeout-probe",
+        [sys.executable, "-c", "import threading; threading.Event().wait(10)"],
+        timeout=1,
+    )
+    assert timed.ok is False and "timed out" in timed.summary.lower()
+    assert timed.name == "timeout-probe"

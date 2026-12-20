@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +25,12 @@ WIKI_ENV_VAR = "KARDENWORT_WIKI_ROOT"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tests.live_asset_firewall import resolve_live_db_path  # noqa: E402
+from tests.live_asset_firewall import (  # noqa: E402
+    UnsafeTestStorageError,
+    collect_active_policies,
+    resolve_live_db_path,
+    validate_test_storage_paths,
+)
 from tests.static import CANONICAL_TEST_MANIFEST, FROZEN_LEGACY_TEST_FILES  # noqa: E402
 
 
@@ -58,6 +64,7 @@ CANONICAL_TARGETS = (
     "tests/owned_config_support.py",
     "tests/schema_validator.py",
     "scripts/run_quality_gate.py",
+    "scripts/quality_gate_report_plugin.py",
     "scripts/benchmark_release_interactions.py",
     "profiling/run_goldens.py",
 )
@@ -97,7 +104,11 @@ _PYTEST_SKIPPED_RE = re.compile(r"\b(\d+)\s+skipped\b")
 _PYTEST_FAILED_RE = re.compile(r"\b(\d+)\s+failed\b")
 _PYTEST_ERRORS_RE = re.compile(r"\b(\d+)\s+errors?\b")
 _PYTEST_DESELECTED_RE = re.compile(r"\b(\d+)\s+deselected\b")
+_PYTEST_XFAILED_RE = re.compile(r"\b(\d+)\s+xfailed\b")
+_PYTEST_XPASSED_RE = re.compile(r"\b(\d+)\s+xpassed\b")
 _ENTROPY_DISPOSITIONS_PATH = REPO_ROOT / "scripts" / "entropy_dispositions.json"
+_GATE_INVENTORY_PATH = REPO_ROOT / "scripts" / "quality_gate_inventory.json"
+_GATE_PLUGIN_MODULE = "scripts.quality_gate_report_plugin"
 _WILDCARD_CHARS = frozenset({"*", "?"})
 
 
@@ -110,6 +121,8 @@ class PytestOutcomeCounts:
     failed: int
     errors: int
     deselected: int
+    xfailed: int = 0
+    xpassed: int = 0
 
 
 @dataclass(frozen=True)
@@ -122,6 +135,21 @@ class StepOutcome:
     summary: str
     details: str = ""
     skipped: bool = False
+    certifying: bool = True
+
+
+@dataclass(frozen=True)
+class TierSpec:
+    """Declarative specification for an independently verified pytest quality-gate tier."""
+
+    name: str
+    inventory_key: str | None
+    pytest_args: tuple[str, ...]
+    hint: str
+    selector: Callable[[str, frozenset[str]], bool]
+    config_file: str | None = "pytest-canonical.ini"
+    use_static_env: bool = False
+    allow_all_skipped_opt_in: bool = False
 
 
 def _last_non_empty_line(text: str, fallback: str) -> str:
@@ -164,14 +192,66 @@ def _select_subprocess_summary(stdout: str, stderr: str, ok: bool, returncode: i
     return _last_non_empty_line(combined, fallback)
 
 
-def _build_subprocess_env(env: Mapping[str, str] | None) -> dict[str, str]:
+def _validate_caller_pytest_env(env: Mapping[str, str] | None = None) -> str | None:
+    source_env = os.environ if env is None else env
+    addopts = str(source_env.get("PYTEST_ADDOPTS", "") or "").strip()
+    if addopts:
+        return f"unauthorized PYTEST_ADDOPTS environment override detected: {addopts!r}"
+    return None
+
+
+def _validate_gate_admission(name: str, env: Mapping[str, str] | None = None) -> StepOutcome | None:
+    try:
+        validate_test_storage_paths(collect_active_policies(REPO_ROOT, env=env), env=env)
+    except UnsafeTestStorageError as exc:
+        return StepOutcome(name, False, 0.0, str(exc), details=str(exc), certifying=False)
+    env_err = _validate_caller_pytest_env(env)
+    if env_err:
+        return StepOutcome(name, False, 0.0, env_err, details=env_err, certifying=False)
+    return None
+
+
+def _prepend_pythonpath(merged: dict[str, str], repo_str: str) -> None:
+    existing_pp = merged.get("PYTHONPATH", "")
+    parts = [p for p in existing_pp.split(os.pathsep) if p] if existing_pp else []
+    if repo_str not in parts:
+        merged["PYTHONPATH"] = os.pathsep.join([repo_str, *parts])
+
+
+def _ensure_chrome_log_file(merged: dict[str, str], log_dir: Path | None) -> None:
+    if merged.get("CHROME_LOG_FILE"):
+        return
+    target_dir = log_dir or (Path(tempfile.gettempdir()) / "kardenwort-quality-gate-logs")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    merged["CHROME_LOG_FILE"] = str((target_dir / f"chromium-gate-{os.getpid()}.log").resolve())
+
+
+def _build_subprocess_env(
+    env: Mapping[str, str] | None,
+    *,
+    log_dir: Path | None = None,
+    strip_pytest_addopts: bool = False,
+    clear_live_e6: bool = True,
+) -> dict[str, str]:
     merged = dict(os.environ if env is None else env)
     merged.pop("SSLKEYLOGFILE", None)
-    if not merged.get("CHROME_LOG_FILE"):
-        log_dir = Path(tempfile.gettempdir()) / "kardenwort-quality-gate-logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        merged["CHROME_LOG_FILE"] = str((log_dir / f"chromium-gate-{os.getpid()}.log").resolve())
+    if clear_live_e6:
+        merged.pop("KARDENWORT_ALLOW_LIVE_E6", None)
+    if strip_pytest_addopts:
+        merged.pop("PYTEST_ADDOPTS", None)
+    _prepend_pythonpath(merged, str(REPO_ROOT))
+    _ensure_chrome_log_file(merged, log_dir)
     return merged
+
+
+def _format_timeout_partial(exc: subprocess.TimeoutExpired) -> str:
+    parts: list[str] = []
+    for stream in (exc.stdout, exc.stderr):
+        if isinstance(stream, bytes):
+            parts.append(stream.decode("utf-8", errors="replace").strip())
+        elif isinstance(stream, str):
+            parts.append(stream.strip())
+    return "\n".join(p for p in parts if p)
 
 
 def _run_subprocess(
@@ -181,17 +261,35 @@ def _run_subprocess(
     timeout: int = 1800,
     ok_codes: tuple[int, ...] = (0,),
     env: Mapping[str, str] | None = None,
+    log_dir: Path | None = None,
+    strip_pytest_addopts: bool = False,
+    clear_live_e6: bool = True,
 ) -> StepOutcome:
     t0 = time.perf_counter()
-    proc = subprocess.run(
-        command,
-        cwd=REPO_ROOT,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=_build_subprocess_env(env),
-    )
+    try:
+        proc = subprocess.run(
+            command,
+            cwd=REPO_ROOT,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=_build_subprocess_env(
+                env,
+                log_dir=log_dir,
+                strip_pytest_addopts=strip_pytest_addopts,
+                clear_live_e6=clear_live_e6,
+            ),
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed = time.perf_counter() - t0
+        partial = _format_timeout_partial(exc)
+        msg = f"{name} timed out after {timeout}s"
+        return StepOutcome(name=name, ok=False, elapsed=elapsed, summary=msg, details=partial or msg, certifying=False)
+    except OSError as exc:
+        elapsed = time.perf_counter() - t0
+        msg = f"{name} failed to start: {type(exc).__name__}: {exc}"
+        return StepOutcome(name=name, ok=False, elapsed=elapsed, summary=msg, details=msg, certifying=False)
     elapsed = time.perf_counter() - t0
     combined = "\n".join(part.strip() for part in (proc.stdout, proc.stderr) if part.strip())
     ok = proc.returncode in ok_codes
@@ -217,6 +315,7 @@ def _flake8_canonical_targets() -> list[str]:
 def _canonical_python_files() -> list[Path]:
     found = [
         REPO_ROOT / "scripts" / "run_quality_gate.py",
+        REPO_ROOT / "scripts" / "quality_gate_report_plugin.py",
         REPO_ROOT / "scripts" / "benchmark_release_interactions.py",
         REPO_ROOT / "profiling" / "run_goldens.py",
         REPO_ROOT / "tests" / "live_asset_firewall.py",
@@ -310,14 +409,17 @@ def _step_flake8_fatal() -> StepOutcome:
 
 
 def _check_single_js(path: Path) -> tuple[Path, int, str]:
-    proc = subprocess.run(
-        ["node", "--check", str(path)],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    return path, proc.returncode, proc.stderr.strip()
+    try:
+        proc = subprocess.run(
+            ["node", "--check", str(path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return path, proc.returncode, proc.stderr.strip()
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return path, 1, f"{type(exc).__name__}: {exc}"
 
 
 def _step_node_check() -> StepOutcome:
@@ -385,6 +487,7 @@ def _step_openspec_validate(
                 time.perf_counter() - t0,
                 f"{reason}; skipped (--allow-skip)",
                 skipped=True,
+                certifying=False,
             )
         return StepOutcome(
             "openspec:validate",
@@ -472,45 +575,37 @@ def _static_step_env() -> dict[str, str] | None:
 
 
 def _step_pytest_static(allow_skip: bool = False) -> StepOutcome:
-    outcome = _run_subprocess(
-        "pytest:static",
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-c",
-            "pytest-canonical.ini",
-            "-m",
-            "static",
-            "-k",
-            "not test_all_javascript_files_pass_node_syntax_check",
-            "-q",
-            "--tb=short",
-        ],
-        timeout=120,
-        env=_static_step_env(),
-    )
-    return _evaluate_skip_sensitive_outcome(
-        outcome,
+    return _run_verified_pytest_tier(
+        _TIER_SPECS["pytest:static"],
         allow_skip=allow_skip,
-        hint=f"set {WIKI_ENV_VAR} (or link openspec/ + wiki/) or pass --allow-skip",
     )
 
 
 def _run_e0_parallel_checks(allow_skip: bool = False) -> list[StepOutcome]:
-    steps: tuple[Callable[[], StepOutcome], ...] = (
-        _step_flake8_canonical,
-        _step_flake8_fatal,
-        _step_node_check,
-        lambda: _step_pytest_static(allow_skip=allow_skip),
-        lambda: _step_openspec_validate(allow_skip=allow_skip),
+    named_steps: tuple[tuple[str, Callable[[], StepOutcome]], ...] = (
+        ("flake8:canonical", _step_flake8_canonical),
+        ("flake8:fatal", _step_flake8_fatal),
+        ("node --check", _step_node_check),
+        ("pytest:static", lambda: _step_pytest_static(allow_skip=allow_skip)),
+        ("openspec:validate", lambda: _step_openspec_validate(allow_skip=allow_skip)),
     )
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(steps)) as pool:
-        futures = [pool.submit(fn) for fn in steps]
-        return [fut.result() for fut in futures]
+    outcomes: list[StepOutcome] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(named_steps)) as pool:
+        futures = [(name, pool.submit(fn)) for name, fn in named_steps]
+        for name, fut in futures:
+            try:
+                outcomes.append(fut.result())
+            except Exception as exc:
+                msg = f"{name} worker failed: {type(exc).__name__}: {exc}"
+                outcomes.append(StepOutcome(name, False, 0.0, msg, details=msg, certifying=False))
+    return outcomes
 
 
 def _run_e0(compact: bool, allow_skip: bool = False) -> int:
+    admission_err = _validate_gate_admission("admission:E0")
+    if admission_err is not None:
+        _print_outcome(admission_err, compact)
+        return 1
     compile_outcome = _step_py_compile()
     _print_outcome(compile_outcome, compact)
     if not compile_outcome.ok:
@@ -522,6 +617,589 @@ def _run_e0(compact: bool, allow_skip: bool = False) -> int:
     return 0
 
 
+def _load_reviewed_inventory(path: Path = _GATE_INVENTORY_PATH) -> dict[str, Any]:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+        raise ValueError(f"Invalid quality-gate inventory schema at {path}")
+    return raw
+
+
+def _bounded_diff_lines(label: str, items: list[str], limit: int = 15) -> list[str]:
+    if not items:
+        return []
+    lines = [f"{label} ({len(items)}):"]
+    lines.extend(f"  - {item}" for item in items[:limit])
+    if len(items) > limit:
+        lines.append(f"  - ... ({len(items) - limit} more)")
+    return lines
+
+
+def _verify_discovered_against_inventory(
+    tier_name: str,
+    discovered: list[str],
+    baseline: list[str],
+) -> tuple[bool, str]:
+    disc_set = set(discovered)
+    base_set = set(baseline)
+    missing = sorted(base_set - disc_set)
+    added = sorted(disc_set - base_set)
+    if missing:
+        lines = [f"{tier_name} missing reviewed baseline test ID(s):"]
+        lines.extend(_bounded_diff_lines("MISSING", missing))
+        lines.extend(_bounded_diff_lines("ADDED", added))
+        return False, "\n".join(lines)
+    if added:
+        return True, f"[INFO] {tier_name} discovered {len(added)} new test ID(s): " + ", ".join(added[:10])
+    return True, ""
+
+
+def _validate_gate_report_payload(
+    data: Any,
+    expected_run_id: str,
+    expected_mode: str,
+) -> str | None:
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        return "invalid gate report schema_version"
+    if data.get("run_id") != expected_run_id:
+        return f"stale/mismatched run_id (expected {expected_run_id!r}, got {data.get('run_id')!r})"
+    if data.get("mode") != expected_mode:
+        return f"unexpected report mode (expected {expected_mode!r}, got {data.get('mode')!r})"
+    if data.get("finalized") is not True:
+        return "gate report was not finalized (abnormal termination)"
+    return _check_report_errors(data)
+
+
+def _check_report_errors(data: Mapping[str, Any]) -> str | None:
+    if data.get("collection_errors"):
+        return f"collection error(s): {data['collection_errors'][0]}"
+    if data.get("internal_errors"):
+        return f"pytest internal error(s): {data['internal_errors'][0]}"
+    return None
+
+
+def _load_valid_gate_report(
+    report_path: Path,
+    expected_run_id: str,
+    expected_mode: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    if not report_path.is_file():
+        return None, f"missing finalized gate report: {report_path}"
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"malformed gate report {report_path}: {type(exc).__name__}: {exc}"
+    err = _validate_gate_report_payload(data, expected_run_id, expected_mode)
+    return (None, err) if err else (data, None)
+
+
+def _find_duplicates(items: list[str]) -> list[str]:
+    counts = Counter(items)
+    return sorted(key for key, count in counts.items() if count > 1)
+
+
+def _check_node_selection_sets(
+    report: Mapping[str, Any],
+    expected_selected: list[str],
+    expected_deselected: list[str],
+) -> list[str]:
+    obs_sel = report.get("selected")
+    obs_des = report.get("deselected")
+    if not isinstance(obs_sel, list) or not isinstance(obs_des, list):
+        return ["gate report missing selected/deselected lists"]
+    errors: list[str] = []
+    for label, vals in (("selected", obs_sel), ("deselected", obs_des)):
+        dups = _find_duplicates(vals)
+        if dups:
+            errors.extend(_bounded_diff_lines(f"DUPLICATE {label}", dups))
+    exp_sel_set, obs_sel_set = set(expected_selected), set(obs_sel)
+    exp_des_set, obs_des_set = set(expected_deselected), set(obs_des)
+    errors.extend(_bounded_diff_lines("MISSING selected", sorted(exp_sel_set - obs_sel_set)))
+    errors.extend(_bounded_diff_lines("UNEXPECTED selected", sorted(obs_sel_set - exp_sel_set)))
+    errors.extend(_bounded_diff_lines("MISSING deselected", sorted(exp_des_set - obs_des_set)))
+    errors.extend(_bounded_diff_lines("UNEXPECTED deselected", sorted(obs_des_set - exp_des_set)))
+    return errors
+
+
+def _phase_lists(node_phases: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
+    return (
+        list(node_phases.get("setup") or ()),
+        list(node_phases.get("call") or ()),
+        list(node_phases.get("teardown") or ()),
+    )
+
+
+def _first_disallowed_outcome(all_outcomes: tuple[str, ...]) -> str | None:
+    for bad in ("failed", "xfail", "xpass"):
+        if bad in all_outcomes:
+            return bad
+    return None
+
+
+def _find_phase_record_error(
+    nodeid: str,
+    setup: list[str],
+    call: list[str],
+    teardown: list[str],
+) -> str | None:
+    if not setup or not teardown:
+        return f"{nodeid}: incomplete setup/teardown phases (setup={setup}, call={call}, teardown={teardown})"
+    if any(len(ph) > 1 for ph in (setup, call, teardown)):
+        return f"{nodeid}: duplicate phase execution (setup={setup}, call={call}, teardown={teardown})"
+    disallowed = _first_disallowed_outcome((*setup, *call, *teardown))
+    return f"{nodeid}: disallowed outcome '{disallowed}'" if disallowed is not None else None
+
+
+def _check_skipped_or_passed_phase(
+    nodeid: str,
+    setup: list[str],
+    call: list[str],
+    teardown: list[str],
+) -> tuple[str | None, bool]:
+    if "skipped" in (*setup, *call, *teardown):
+        if setup == ["skipped"] or call == ["skipped"]:
+            return None, True
+        return f"{nodeid}: unexpected skip in teardown ({teardown})", False
+    if setup != ["passed"] or call != ["passed"] or teardown != ["passed"]:
+        return f"{nodeid}: non-passing phase record (setup={setup}, call={call}, teardown={teardown})", False
+    return None, False
+
+
+def _classify_node_phase_record(nodeid: str, node_phases: Any) -> tuple[str | None, bool]:
+    if not isinstance(node_phases, dict):
+        return f"{nodeid}: missing phase record", False
+    setup, call, teardown = _phase_lists(node_phases)
+    err = _find_phase_record_error(nodeid, setup, call, teardown)
+    if err is not None:
+        return err, False
+    return _check_skipped_or_passed_phase(nodeid, setup, call, teardown)
+
+
+def _audit_report_phases(
+    phases: Any,
+    expected_selected: list[str],
+) -> tuple[list[str], int, int]:
+    if not isinstance(phases, dict):
+        return ["gate report missing phases mapping"], 0, 0
+    errors: list[str] = []
+    unexpected_nodes = sorted(set(phases.keys()) - set(expected_selected))
+    errors.extend(_bounded_diff_lines("UNEXPECTED phase node", unexpected_nodes))
+    skipped_count = 0
+    passed_count = 0
+    for nodeid in expected_selected:
+        err, is_skip = _classify_node_phase_record(nodeid, phases.get(nodeid))
+        if err is not None:
+            errors.append(err)
+        elif is_skip:
+            skipped_count += 1
+        else:
+            passed_count += 1
+    return errors, passed_count, skipped_count
+
+
+def _format_verification_failures(
+    tier_name: str,
+    elapsed: float,
+    all_errors: list[str],
+) -> StepOutcome:
+    detail_lines = all_errors[:40]
+    if len(all_errors) > 40:
+        detail_lines.append(f"... ({len(all_errors) - 40} more)")
+    return StepOutcome(
+        tier_name,
+        False,
+        elapsed,
+        f"{tier_name} population/terminal verification failed ({len(all_errors)} issue(s))",
+        details="\n".join(detail_lines),
+        certifying=False,
+    )
+
+
+def _build_skip_report_outcome(
+    tier_name: str,
+    elapsed: float,
+    passed_count: int,
+    skipped_count: int,
+    *,
+    allow_skip: bool,
+    allow_all_skipped_opt_in: bool,
+    hint: str,
+    details: str,
+) -> StepOutcome:
+    if allow_skip and (passed_count > 0 or allow_all_skipped_opt_in):
+        return StepOutcome(
+            tier_name,
+            True,
+            elapsed,
+            f"{passed_count} passed, {skipped_count} skipped (--allow-skip; non-certifying)",
+            details=details,
+            skipped=True,
+            certifying=False,
+        )
+    return StepOutcome(
+        tier_name,
+        False,
+        elapsed,
+        f"{tier_name} reported skipped tests ({passed_count} passed, {skipped_count} skipped) -- {hint}",
+        details=details,
+        certifying=False,
+    )
+
+
+def _verify_tier_execution_report(
+    tier_name: str,
+    report_path: Path,
+    expected_run_id: str,
+    expected_selected: list[str],
+    expected_deselected: list[str],
+    *,
+    allow_skip: bool,
+    hint: str,
+    elapsed: float,
+    proc_outcome: StepOutcome,
+    allow_all_skipped_opt_in: bool = False,
+) -> StepOutcome:
+    if not proc_outcome.ok:
+        return StepOutcome(
+            tier_name,
+            False,
+            elapsed,
+            proc_outcome.summary,
+            details=proc_outcome.details,
+            certifying=False,
+        )
+    report, load_err = _load_valid_gate_report(report_path, expected_run_id, "execute")
+    if load_err or report is None:
+        msg = f"{tier_name} report verification failed: {load_err}"
+        return StepOutcome(tier_name, False, elapsed, msg, details=proc_outcome.details or msg, certifying=False)
+    sel_errors = _check_node_selection_sets(report, expected_selected, expected_deselected)
+    phase_errors, passed_count, skipped_count = _audit_report_phases(report.get("phases"), expected_selected)
+    all_errors = sel_errors + phase_errors
+    if all_errors:
+        return _format_verification_failures(tier_name, elapsed, all_errors)
+    if skipped_count > 0:
+        return _build_skip_report_outcome(
+            tier_name,
+            elapsed,
+            passed_count,
+            skipped_count,
+            allow_skip=allow_skip,
+            allow_all_skipped_opt_in=allow_all_skipped_opt_in,
+            hint=hint,
+            details=proc_outcome.details,
+        )
+    return _evaluate_mandatory_pytest_outcome(
+        proc_outcome,
+        allow_skip=allow_skip,
+        hint=hint,
+        expected_deselected=len(expected_deselected),
+        allow_all_skipped_opt_in=allow_all_skipped_opt_in,
+    )
+
+
+def _build_discovery_command(
+    spec: TierSpec,
+    extra_targets: tuple[str, ...],
+    disc_path: Path,
+    disc_id: str,
+) -> list[str]:
+    cmd = [sys.executable, "-m", "pytest"]
+    if spec.config_file:
+        cmd.extend(["-c", spec.config_file])
+    cmd.extend([
+        *extra_targets,
+        "--collect-only",
+        "-o",
+        "addopts=",
+        "-p",
+        _GATE_PLUGIN_MODULE,
+        "--kw-gate-report",
+        str(disc_path),
+        "--kw-gate-run-id",
+        disc_id,
+        "--kw-gate-mode",
+        "collect",
+        "-q",
+    ])
+    return cmd
+
+
+def _norm_file_key(raw_path: str | Path) -> str:
+    return os.path.normcase(os.path.realpath(os.path.abspath(str(raw_path))))
+
+
+def _missing_manifest_test_files(tests_dir: Path) -> list[str]:
+    missing: list[str] = []
+    for tier, allowed in CANONICAL_TEST_MANIFEST.items():
+        tier_dir = tests_dir / tier
+        missing.extend(
+            f"tests/{tier}/{name}"
+            for name in sorted(allowed)
+            if name.startswith("test_") and not (tier_dir / name).is_file()
+        )
+    return missing
+
+
+def _check_canonical_file_integrity(tier_name: str) -> str | None:
+    tests_dir = REPO_ROOT / "tests"
+    missing = _missing_manifest_test_files(tests_dir)
+    if missing:
+        return "\n".join(_bounded_diff_lines(f"{tier_name} missing manifest file(s)", missing))
+    unlisted = _unlisted_canonical_files(tests_dir)
+    if unlisted:
+        return "\n".join(_bounded_diff_lines(f"{tier_name} unlisted canonical test file(s)", unlisted))
+    return None
+
+
+def _check_holdout_file_integrity(
+    tier_name: str,
+    holdout_dir: Path,
+    collected_files: list[str],
+) -> str | None:
+    disk_files = sorted(holdout_dir.rglob("test_*.py"))
+    if not disk_files:
+        return f"{tier_name} found 0 test_*.py files under {holdout_dir}"
+    collected_norm = {_norm_file_key(p) for p in collected_files}
+    missing = [str(p) for p in disk_files if _norm_file_key(p) not in collected_norm]
+    if missing:
+        return "\n".join(_bounded_diff_lines(f"{tier_name} uncollected holdout file(s)", missing))
+    return None
+
+
+def _check_discovered_files(
+    spec: TierSpec,
+    extra_targets: tuple[str, ...],
+    report: Mapping[str, Any],
+) -> str | None:
+    if spec.inventory_key is not None:
+        return _check_canonical_file_integrity(spec.name)
+    if spec.name == "holdout" and extra_targets:
+        return _check_holdout_file_integrity(
+            spec.name, Path(extra_targets[0]), list(report.get("collected_files") or ())
+        )
+    return None
+
+
+def _split_by_selector(
+    spec: TierSpec,
+    collected: list[str],
+    item_markers: Mapping[str, Any],
+) -> tuple[list[str], list[str]]:
+    selected: list[str] = []
+    deselected: list[str] = []
+    for nid in collected:
+        target = selected if spec.selector(nid, frozenset(item_markers.get(nid) or ())) else deselected
+        target.append(nid)
+    return selected, deselected
+
+
+def _partition_discovered_nodes(
+    spec: TierSpec,
+    report: Mapping[str, Any],
+) -> tuple[list[str], list[str], str, str | None]:
+    collected = list(report.get("selected") or ())
+    dups = _find_duplicates(collected)
+    if dups:
+        return [], [], "", "\n".join(_bounded_diff_lines(f"{spec.name} duplicate collected IDs", dups))
+    expected_selected, expected_deselected = _split_by_selector(spec, collected, report.get("item_markers") or {})
+    if not expected_selected:
+        return [], [], "", f"{spec.name} discovery selected 0 tests"
+    if spec.inventory_key is None:
+        return expected_selected, expected_deselected, "", None
+    baseline = list(_load_reviewed_inventory()["populations"].get(spec.inventory_key, ()))
+    ok_inv, info_note = _verify_discovered_against_inventory(spec.name, expected_selected, baseline)
+    return ([], [], "", info_note) if not ok_inv else (expected_selected, expected_deselected, info_note, None)
+
+
+def _safe_report_stem(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
+
+
+def _discover_tier_population(
+    spec: TierSpec,
+    *,
+    temp_dir: Path,
+    extra_targets: tuple[str, ...] = (),
+    env: Mapping[str, str] | None = None,
+) -> tuple[list[str], list[str], str, str | None]:
+    safe_name = _safe_report_stem(spec.name)
+    disc_id = f"collect-{safe_name}-{uuid.uuid4().hex}"
+    disc_path = temp_dir / f"{disc_id}.json"
+    cmd = _build_discovery_command(spec, extra_targets, disc_path, disc_id)
+    outcome = _run_subprocess(
+        f"{spec.name}:discover",
+        cmd,
+        timeout=300,
+        env=env,
+        log_dir=temp_dir / "logs",
+        strip_pytest_addopts=True,
+    )
+    if not outcome.ok:
+        return [], [], "", f"{spec.name} discovery failed: {outcome.summary}\n{outcome.details}"
+    report, load_err = _load_valid_gate_report(disc_path, disc_id, "collect")
+    if load_err or report is None:
+        return [], [], "", f"{spec.name} discovery report invalid: {load_err}"
+    file_err = _check_discovered_files(spec, extra_targets, report)
+    if file_err is not None:
+        return [], [], "", file_err
+    return _partition_discovered_nodes(spec, report)
+
+
+def _build_execute_command(
+    spec: TierSpec,
+    extra_targets: tuple[str, ...],
+    extra_exec_args: tuple[str, ...],
+    exec_path: Path,
+    exec_id: str,
+) -> list[str]:
+    cmd = [sys.executable, "-m", "pytest"]
+    if spec.config_file:
+        cmd.extend(["-c", spec.config_file])
+    cmd.extend([
+        *extra_targets,
+        *spec.pytest_args,
+        *extra_exec_args,
+        "-p",
+        _GATE_PLUGIN_MODULE,
+        "--kw-gate-report",
+        str(exec_path),
+        "--kw-gate-run-id",
+        exec_id,
+        "--kw-gate-mode",
+        "execute",
+    ])
+    return cmd
+
+
+def _attach_info_note(verified: StepOutcome, info_note: str) -> StepOutcome:
+    if verified.ok and info_note and not verified.details:
+        return StepOutcome(
+            verified.name,
+            verified.ok,
+            verified.elapsed,
+            verified.summary,
+            details=info_note,
+            skipped=verified.skipped,
+            certifying=verified.certifying,
+        )
+    return verified
+
+
+def _run_verified_pytest_tier(
+    spec: TierSpec,
+    *,
+    allow_skip: bool = False,
+    extra_targets: tuple[str, ...] = (),
+    extra_exec_args: tuple[str, ...] = (),
+    env: Mapping[str, str] | None = None,
+) -> StepOutcome:
+    admission_err = _validate_gate_admission(spec.name, env=env)
+    if admission_err is not None:
+        return admission_err
+    step_env = _static_step_env() if (env is None and spec.use_static_env) else env
+    t0 = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="kw-gate-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        expected_selected, expected_deselected, info_note, disc_err = _discover_tier_population(
+            spec, temp_dir=tmp_dir, extra_targets=extra_targets, env=step_env
+        )
+        if disc_err is not None:
+            return StepOutcome(
+                spec.name, False, time.perf_counter() - t0, disc_err.splitlines()[0], details=disc_err, certifying=False
+            )
+        exec_id = f"exec-{_safe_report_stem(spec.name)}-{uuid.uuid4().hex}"
+        exec_path = tmp_dir / f"{exec_id}.json"
+        cmd = _build_execute_command(spec, extra_targets, extra_exec_args, exec_path, exec_id)
+        proc_outcome = _run_subprocess(
+            spec.name, cmd, timeout=3600, env=step_env, log_dir=tmp_dir / "logs", strip_pytest_addopts=True
+        )
+        verified = _verify_tier_execution_report(
+            spec.name,
+            exec_path,
+            exec_id,
+            expected_selected,
+            expected_deselected,
+            allow_skip=allow_skip,
+            hint=spec.hint,
+            elapsed=time.perf_counter() - t0,
+            proc_outcome=proc_outcome,
+            allow_all_skipped_opt_in=spec.allow_all_skipped_opt_in,
+        )
+    return _attach_info_note(verified, info_note)
+
+
+_TIER_SPECS: dict[str, TierSpec] = {
+    "pytest:static": TierSpec(
+        name="pytest:static",
+        inventory_key="pytest:static",
+        pytest_args=("-m", "static", "-k", "not test_all_javascript_files_pass_node_syntax_check", "-q", "--tb=short"),
+        hint=f"set {WIKI_ENV_VAR} (or link openspec/ + wiki/) or pass --allow-skip",
+        selector=lambda nid, m: "static" in m and "test_all_javascript_files_pass_node_syntax_check" not in nid.lower(),
+        use_static_env=True,
+    ),
+    "E1": TierSpec(
+        name="E1",
+        inventory_key="unit",
+        pytest_args=("-m", "unit", "-q", "--tb=short"),
+        hint="resolve skipped or unexecuted tests in E1 or pass --allow-skip",
+        selector=lambda _nid, m: "unit" in m,
+    ),
+    "E2": TierSpec(
+        name="E2",
+        inventory_key="e2",
+        pytest_args=("-m", "static or smoke", "-q", "--tb=short"),
+        hint="resolve skipped or unexecuted tests in E2 or pass --allow-skip",
+        selector=lambda _nid, m: "static" in m or "smoke" in m,
+        use_static_env=True,
+    ),
+    "E3": TierSpec(
+        name="E3",
+        inventory_key="integration",
+        pytest_args=("-m", "integration and not clone", "-q", "--tb=short"),
+        hint="resolve skipped or unexecuted tests in E3 or pass --allow-skip",
+        selector=lambda _nid, m: "integration" in m and "clone" not in m,
+    ),
+    "E4": TierSpec(
+        name="E4",
+        inventory_key="e2e",
+        pytest_args=("-m", "e2e", "-q", "--tb=short"),
+        hint="resolve skipped or unexecuted tests in E4 or pass --allow-skip",
+        selector=lambda _nid, m: "e2e" in m,
+    ),
+    "E5": TierSpec(
+        name="E5",
+        inventory_key="ahk",
+        pytest_args=("-m", "ahk", "-q", "--tb=short"),
+        hint="expose AHK host or pass --allow-skip",
+        selector=lambda _nid, m: "ahk" in m,
+        allow_all_skipped_opt_in=True,
+    ),
+    "clone": TierSpec(
+        name="clone",
+        inventory_key="clone",
+        pytest_args=("-m", "clone", "-q", "--tb=short"),
+        hint="initialize live DB clone prerequisites or pass --allow-skip",
+        selector=lambda _nid, m: "clone" in m,
+        allow_all_skipped_opt_in=True,
+    ),
+    "holdout": TierSpec(
+        name="holdout",
+        inventory_key=None,
+        pytest_args=("-q", "--tb=short"),
+        hint="fix skipped holdout acceptance tests or pass --allow-skip",
+        selector=lambda _nid, _m: True,
+        config_file=None,
+        allow_all_skipped_opt_in=True,
+    ),
+    "canonical:pytest": TierSpec(
+        name="canonical:pytest",
+        inventory_key="canonical",
+        pytest_args=("-m", "not static and not ahk and not clone", "-q", "--tb=short"),
+        hint="resolve skipped or unexecuted tests in canonical:pytest or pass --allow-skip",
+        selector=lambda _nid, m: "static" not in m and "ahk" not in m and "clone" not in m,
+    ),
+}
+
+
 def _run_pytest_tier(
     name: str,
     args: list[str],
@@ -530,6 +1208,14 @@ def _run_pytest_tier(
     allow_skip: bool = False,
     mandatory_accounting: bool = True,
 ) -> int:
+    if mandatory_accounting and name in _TIER_SPECS:
+        final = _run_verified_pytest_tier(_TIER_SPECS[name], allow_skip=allow_skip)
+        _print_outcome(final, compact)
+        return 0 if final.ok else 1
+    admission_err = _validate_gate_admission(name)
+    if admission_err is not None:
+        _print_outcome(admission_err, compact)
+        return 1
     outcome = _run_subprocess(name, [sys.executable, "-m", "pytest", *args], timeout=3600)
     final = (
         _evaluate_mandatory_pytest_outcome(
@@ -555,12 +1241,16 @@ def _parse_pytest_summary(outcome: StepOutcome) -> PytestOutcomeCounts | None:
             failed_m = _PYTEST_FAILED_RE.search(line)
             errors_m = _PYTEST_ERRORS_RE.search(line)
             deselected_m = _PYTEST_DESELECTED_RE.search(line)
+            xfailed_m = _PYTEST_XFAILED_RE.search(line)
+            xpassed_m = _PYTEST_XPASSED_RE.search(line)
             return PytestOutcomeCounts(
                 passed=int(passed_m.group(1)) if passed_m else 0,
                 skipped=int(skipped_m.group(1)) if skipped_m else 0,
                 failed=int(failed_m.group(1)) if failed_m else 0,
                 errors=int(errors_m.group(1)) if errors_m else 0,
                 deselected=int(deselected_m.group(1)) if deselected_m else 0,
+                xfailed=int(xfailed_m.group(1)) if xfailed_m else 0,
+                xpassed=int(xpassed_m.group(1)) if xpassed_m else 0,
             )
     return None
 
@@ -579,11 +1269,58 @@ def _pytest_has_skips(outcome: StepOutcome) -> bool:
     return parsed is not None and parsed.skipped > 0
 
 
+def _check_mandatory_summary_errors(
+    outcome: StepOutcome,
+    parsed: PytestOutcomeCounts,
+    expected_deselected: int,
+) -> str | None:
+    if parsed.failed > 0 or parsed.errors > 0:
+        return f"{outcome.name} reported failing/erroring tests ({outcome.summary})"
+    if parsed.xfailed > 0 or parsed.xpassed > 0:
+        return f"{outcome.name} reported disallowed xfail/xpass ({outcome.summary})"
+    if parsed.deselected != expected_deselected:
+        return (
+            f"{outcome.name} deselection mismatch "
+            f"(observed={parsed.deselected}, expected={expected_deselected}; {outcome.summary})"
+        )
+    return None
+
+
+def _handle_mandatory_skips(
+    outcome: StepOutcome,
+    parsed: PytestOutcomeCounts,
+    *,
+    allow_skip: bool,
+    allow_all_skipped_opt_in: bool,
+    hint: str,
+) -> StepOutcome:
+    if allow_skip and (parsed.passed > 0 or allow_all_skipped_opt_in):
+        return StepOutcome(
+            outcome.name,
+            True,
+            outcome.elapsed,
+            f"{outcome.summary} (--allow-skip; non-certifying)",
+            details=outcome.details,
+            skipped=True,
+            certifying=False,
+        )
+    return StepOutcome(
+        outcome.name,
+        False,
+        outcome.elapsed,
+        f"{outcome.name} reported skipped tests ({outcome.summary}) -- {hint}",
+        details=outcome.details,
+        certifying=False,
+    )
+
+
 def _evaluate_mandatory_pytest_outcome(
     outcome: StepOutcome,
     *,
     allow_skip: bool,
     hint: str,
+    expected_deselected: int = 0,
+    allow_all_skipped_opt_in: bool = False,
 ) -> StepOutcome:
     if not outcome.ok:
         return outcome
@@ -595,31 +1332,14 @@ def _evaluate_mandatory_pytest_outcome(
             outcome.elapsed,
             f"{outcome.name} missing or malformed pytest summary ({outcome.summary})",
             details=outcome.details,
+            certifying=False,
         )
-    if parsed.failed > 0 or parsed.errors > 0:
-        return StepOutcome(
-            outcome.name,
-            False,
-            outcome.elapsed,
-            f"{outcome.name} reported failing/erroring tests ({outcome.summary})",
-            details=outcome.details,
-        )
+    summary_err = _check_mandatory_summary_errors(outcome, parsed, expected_deselected)
+    if summary_err is not None:
+        return StepOutcome(outcome.name, False, outcome.elapsed, summary_err, details=outcome.details, certifying=False)
     if parsed.skipped > 0:
-        if allow_skip:
-            return StepOutcome(
-                outcome.name,
-                True,
-                outcome.elapsed,
-                f"{outcome.summary} (--allow-skip; non-certifying)",
-                details=outcome.details,
-                skipped=True,
-            )
-        return StepOutcome(
-            outcome.name,
-            False,
-            outcome.elapsed,
-            f"{outcome.name} reported skipped tests ({outcome.summary}) -- {hint}",
-            details=outcome.details,
+        return _handle_mandatory_skips(
+            outcome, parsed, allow_skip=allow_skip, allow_all_skipped_opt_in=allow_all_skipped_opt_in, hint=hint
         )
     if parsed.passed <= 0:
         return StepOutcome(
@@ -628,6 +1348,7 @@ def _evaluate_mandatory_pytest_outcome(
             outcome.elapsed,
             f"{outcome.name} executed 0 tests ({outcome.summary})",
             details=outcome.details,
+            certifying=False,
         )
     return outcome
 
@@ -636,8 +1357,17 @@ def _evaluate_skip_sensitive_outcome(
     outcome: StepOutcome,
     allow_skip: bool,
     hint: str,
+    *,
+    expected_deselected: int = 0,
+    allow_all_skipped_opt_in: bool = False,
 ) -> StepOutcome:
-    return _evaluate_mandatory_pytest_outcome(outcome, allow_skip=allow_skip, hint=hint)
+    return _evaluate_mandatory_pytest_outcome(
+        outcome,
+        allow_skip=allow_skip,
+        hint=hint,
+        expected_deselected=expected_deselected,
+        allow_all_skipped_opt_in=allow_all_skipped_opt_in,
+    )
 
 
 def _evaluate_e5_outcome(outcome: StepOutcome, allow_skip: bool) -> StepOutcome:
@@ -645,16 +1375,12 @@ def _evaluate_e5_outcome(outcome: StepOutcome, allow_skip: bool) -> StepOutcome:
         outcome,
         allow_skip=allow_skip,
         hint="expose AHK host or pass --allow-skip",
+        allow_all_skipped_opt_in=True,
     )
 
 
 def _run_e5(compact: bool, allow_skip: bool = False) -> int:
-    outcome = _run_subprocess(
-        "E5",
-        [sys.executable, "-m", "pytest", "-c", "pytest-canonical.ini", "-m", "ahk", "-q", "--tb=short"],
-        timeout=3600,
-    )
-    final = _evaluate_e5_outcome(outcome, allow_skip=allow_skip)
+    final = _run_verified_pytest_tier(_TIER_SPECS["E5"], allow_skip=allow_skip)
     _print_outcome(final, compact)
     return 0 if final.ok else 1
 
@@ -667,6 +1393,10 @@ def _run_holdout(
 ) -> int:
     t0 = time.perf_counter()
     source_env = os.environ if env is None else env
+    admission_err = _validate_gate_admission("holdout", env=source_env)
+    if admission_err is not None:
+        _print_outcome(admission_err, compact)
+        return 1
     raw = source_env.get(HOLDOUT_ENV_VAR, "").strip()
     if not raw:
         if allow_skip:
@@ -677,6 +1407,7 @@ def _run_holdout(
                     time.perf_counter() - t0,
                     f"{HOLDOUT_ENV_VAR} not set; skipping external black-box acceptance (--allow-skip)",
                     skipped=True,
+                    certifying=False,
                 ),
                 compact,
             )
@@ -687,6 +1418,7 @@ def _run_holdout(
                 False,
                 time.perf_counter() - t0,
                 f"{HOLDOUT_ENV_VAR} not set (set {HOLDOUT_ENV_VAR} or pass --allow-skip)",
+                certifying=False,
             ),
             compact,
         )
@@ -694,19 +1426,22 @@ def _run_holdout(
     holdout_dir = Path(raw).resolve()
     if not holdout_dir.is_dir():
         _print_outcome(
-            StepOutcome("holdout", False, time.perf_counter() - t0, f"directory not found: {holdout_dir}"),
+            StepOutcome(
+                "holdout",
+                False,
+                time.perf_counter() - t0,
+                f"directory not found: {holdout_dir}",
+                certifying=False,
+            ),
             compact,
         )
         return 1
-    outcome = _run_subprocess(
-        "holdout",
-        [sys.executable, "-m", "pytest", str(holdout_dir), "-q", "--tb=short"],
-        timeout=3600,
-    )
-    final = _evaluate_skip_sensitive_outcome(
-        outcome,
+    final = _run_verified_pytest_tier(
+        _TIER_SPECS["holdout"],
         allow_skip=allow_skip,
-        hint="fix skipped holdout acceptance tests or pass --allow-skip",
+        extra_targets=(str(holdout_dir),),
+        extra_exec_args=("-W", "error::pytest.PytestUnhandledThreadExceptionWarning"),
+        env=source_env,
     )
     _print_outcome(final, compact)
     return 0 if final.ok else 1
@@ -1014,6 +1749,10 @@ def _run_clone(
     live_db_path: Path | None = None,
 ) -> int:
     t0 = time.perf_counter()
+    admission_err = _validate_gate_admission("clone")
+    if admission_err is not None:
+        _print_outcome(admission_err, compact)
+        return 1
     db_path = resolve_live_db_path(REPO_ROOT) if live_db_path is None else live_db_path
     if not db_path.is_file():
         if allow_skip:
@@ -1024,6 +1763,7 @@ def _run_clone(
                     time.perf_counter() - t0,
                     f"live SQLite DB not found at {db_path}; skipping Track B clone smoke (--allow-skip)",
                     skipped=True,
+                    certifying=False,
                 ),
                 compact,
             )
@@ -1034,25 +1774,21 @@ def _run_clone(
                 False,
                 time.perf_counter() - t0,
                 f"live SQLite DB not found at {db_path} (initialize live DB or pass --allow-skip)",
+                certifying=False,
             ),
             compact,
         )
         return 1
-    outcome = _run_subprocess(
-        "clone",
-        [sys.executable, "-m", "pytest", "-c", "pytest-canonical.ini", "-m", "clone", "-q", "--tb=short"],
-        timeout=3600,
-    )
-    final = _evaluate_skip_sensitive_outcome(
-        outcome,
-        allow_skip=allow_skip,
-        hint="initialize live DB clone prerequisites or pass --allow-skip",
-    )
+    final = _run_verified_pytest_tier(_TIER_SPECS["clone"], allow_skip=allow_skip)
     _print_outcome(final, compact)
     return 0 if final.ok else 1
 
 
 def _dispatch_tier(tier: str, compact: bool, allow_skip: bool = False) -> int:
+    admission_err = _validate_gate_admission(f"admission:{tier}")
+    if admission_err is not None:
+        _print_outcome(admission_err, compact)
+        return 1
     pytest_tiers: dict[str, list[str]] = {
         "E1": ["-c", "pytest-canonical.ini", "-m", "unit", "-q", "--tb=short"],
         "E2": ["-c", "pytest-canonical.ini", "-m", "static or smoke", "-q", "--tb=short"],

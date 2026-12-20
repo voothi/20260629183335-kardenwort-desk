@@ -3132,3 +3132,271 @@ def test_r6_cleanup_blended_translations_narrow_exception_and_warning(
     assert len(affected) == 1
     assert affected[0]["lemma"] == "Haus"
     assert affected[0]["new_destination"] == "clean"
+
+
+# =============================================================================
+# 10. Step 7.15 Phase 1: Bounded Isolation, Alias Safety & DBLogger Ownership
+# =============================================================================
+
+
+def _create_phase1_standin_repo(root: Path) -> Path:
+    (root / "data").mkdir(parents=True, exist_ok=True)
+    (root / "results").mkdir(parents=True, exist_ok=True)
+    (root / "favorites").mkdir(parents=True, exist_ok=True)
+    (root / "tmp" / "owned").mkdir(parents=True, exist_ok=True)
+    (root / "config.ini").write_text(
+        "[storage]\n"
+        "sqlite_db_path = data/standin.db\n"
+        "[project_structure]\n"
+        "generated_results_dir = ./results\n"
+        "[settings]\n"
+        "favorites_output_dir = ./favorites\n"
+        "anki_mapping_file = anki-mapping.ini\n",
+        encoding="utf-8",
+    )
+    (root / "anki-mapping.ini").write_text("[fields]\nWordSource\n", encoding="utf-8")
+    (root / "debug.log").write_text("standin-log\n", encoding="utf-8")
+    seed = sqlite3.connect(str(root / "data" / "standin.db"))
+    try:
+        seed.execute("CREATE TABLE sentinel (id INTEGER PRIMARY KEY)")
+        seed.commit()
+    finally:
+        seed.close()
+    return root
+
+
+def _make_dir_alias(alias_path: Path, target_path: Path) -> None:
+    import subprocess
+
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(alias_path), str(target_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+    else:
+        os.symlink(target_path, alias_path, target_is_directory=True)
+
+
+def _remove_dir_alias(alias_path: Path) -> None:
+    if not alias_path.exists() and not alias_path.is_symlink():
+        return
+    if os.name == "nt":
+        os.rmdir(alias_path)
+    else:
+        alias_path.unlink()
+
+
+def test_phase1_unsafe_temp_root_junction_and_bounded_firewall_violations(tmp_path: Path):
+    """Step 7.15 Task 1.3: Junction alias enforcement, bounded violation summary, and preflight admission."""
+    import subprocess
+    import sys
+
+    from tests import live_asset_firewall as fw
+
+    fake_repo = _create_phase1_standin_repo(tmp_path / "standin_repo")
+    alias_results = tmp_path / "alias_results_junction"
+    external_owned = tmp_path / "external_owned_tmp"
+    external_owned.mkdir(parents=True, exist_ok=True)
+    _make_dir_alias(alias_results, fake_repo / "results")
+    try:
+        fake_policy = fw.LiveAssetPolicy.from_repo(fake_repo)
+        assert hasattr(fw, "MAX_VIOLATION_SAMPLES")
+        assert hasattr(fw, "consume_firewall_violation_summary")
+        assert hasattr(fw, "validate_test_storage_paths")
+        assert hasattr(fw, "UnsafeTestStorageError")
+
+        with temporary_firewall_policy(fake_policy):
+            # 1. Junction alias pointing into protected results/ must be blocked by audit hook
+            with expect_firewall_violation():
+                with pytest.raises(PermissionError, match="Live-Asset Firewall"):
+                    open(alias_results / "escape.tmp", "w", encoding="utf-8").close()
+            assert not (fake_repo / "results" / "escape.tmp").exists()
+
+            # 2. 150 swallowed violations keep exact total=150 with bounded samples
+            fw.consume_firewall_violation_summary()
+            for _ in range(150):
+                try:
+                    open(fake_policy.live_config_path, "a", encoding="utf-8").close()
+                except PermissionError:
+                    pass
+            summary = fw.consume_firewall_violation_summary()
+            assert summary.total == 150
+            assert len(summary.samples) <= fw.MAX_VIOLATION_SAMPLES
+            assert summary.omitted == 150 - len(summary.samples)
+
+        # 3. Storage admission rejects direct, junction, file, and repo-root targets; allows tmp/ and external
+        unsafe_cases = [
+            ({"TEMP": str(fake_repo / "results")}, None),
+            ({"TEMP": str(alias_results)}, None),
+            ({"TMP": str(fake_repo / "favorites" / "nested")}, None),
+            ({"TEMP": str(fake_repo / "data")}, None),
+            ({"CHROME_LOG_FILE": str(fake_repo / "debug.log")}, None),
+            ({"TEMP": str(fake_repo)}, None),
+            ({}, {"basetemp": str(alias_results / "bt")}),
+        ]
+        for env_override, extra in unsafe_cases:
+            check_env = {"TEMP": str(external_owned), "TMP": str(external_owned)}
+            check_env.update(env_override)
+            with pytest.raises(fw.UnsafeTestStorageError):
+                fw.validate_test_storage_paths(fake_policy, env=check_env, extra_paths=extra)
+
+        for ok_temp in (fake_repo / "tmp" / "owned", external_owned):
+            fw.validate_test_storage_paths(
+                fake_policy,
+                env={"TEMP": str(ok_temp), "TMP": str(ok_temp)},
+                extra_paths={"basetemp": str(ok_temp / "bt")},
+            )
+
+        # 4. Real child pytest and quality gate refuse unsafe stand-in junction root promptly with zero writes
+        repo_root = Path(__file__).resolve().parents[2]
+        child_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("SSLKEYLOGFILE", "KARDENWORT_ALLOW_LIVE_E6", "PYTEST_ADDOPTS")
+        }
+        child_env.update(
+            {
+                "KARDENWORT_PROTECTED_STANDIN_ROOT": str(fake_repo),
+                "TEMP": str(alias_results),
+                "TMP": str(alias_results),
+            }
+        )
+        t0 = time.perf_counter()
+        proc_pytest = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-c",
+                "pytest-canonical.ini",
+                "tests/unit/test_contracts_and_config_invariants.py",
+                "--basetemp",
+                str(fake_repo / "results" / "bt"),
+                "--collect-only",
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            env=child_env,
+            timeout=15,
+        )
+        assert (time.perf_counter() - t0) < 15.0
+        assert proc_pytest.returncode != 0
+        combined_pytest = proc_pytest.stdout + proc_pytest.stderr
+        assert "AttributeError" not in combined_pytest, combined_pytest
+        assert "protected" in combined_pytest.lower(), combined_pytest
+
+        t1 = time.perf_counter()
+        proc_gate = subprocess.run(
+            [sys.executable, "scripts/run_quality_gate.py", "--tier", "E1", "--compact"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            env=child_env,
+            timeout=15,
+        )
+        assert (time.perf_counter() - t1) < 15.0
+        assert proc_gate.returncode != 0
+        combined_gate = proc_gate.stdout + proc_gate.stderr
+        assert "protected" in combined_gate.lower(), combined_gate
+        assert list((fake_repo / "results").iterdir()) == []
+    finally:
+        _remove_dir_alias(alias_results)
+
+
+def test_phase1_checkout_local_migration_logging_and_interleaved_db_handles(
+    tmp_path: Path,
+):
+    """Step 7.15 Task 1.3: Checkout-local DB logs stay local; writable A/B & RO handles never cross-write."""
+    import threading
+
+    from tests import live_asset_firewall as fw
+
+    fake_repo = _create_phase1_standin_repo(tmp_path / "checkout_standin")
+    fake_policy = fw.LiveAssetPolicy.from_repo(fake_repo)
+    migrations_dir = Path(__file__).resolve().parents[2] / "schemas" / "migrations"
+
+    class _StandinKardenwortDB(KardenwortDB):
+        _WORKSPACE_DIR = fake_repo
+
+    # 1. Checkout-local migration under fake_repo/tmp/mig/ writes db.log next to itself, NOT fake_repo/results/
+    with temporary_firewall_policy(fake_policy):
+        consume_firewall_violations()
+        mig_db_path = fake_repo / "tmp" / "mig" / "contract.db"
+        mig_db = _StandinKardenwortDB(db_path=mig_db_path, migrations_dir=migrations_dir)
+        mig_db.run_migrations()
+        mig_db.run_migrations()
+        assert consume_firewall_violations() == []
+    assert not (fake_repo / "results" / "db.log").exists()
+    mig_log = fake_repo / "tmp" / "mig" / "results" / "db.log"
+    assert mig_log.is_file()
+
+    # 2. Interleaved writable A/B and read-only handles maintain strict per-handle logger ownership
+    root_a = tmp_path / "root_a"
+    root_b = tmp_path / "root_b"
+    root_ro = tmp_path / "root_ro"
+    root_a.mkdir()
+    root_b.mkdir()
+    root_ro.mkdir()
+
+    ro_seed_path = root_ro / "ro.db"
+    seed_conn = sqlite3.connect(str(ro_seed_path))
+    try:
+        seed_conn.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        seed_conn.commit()
+    finally:
+        seed_conn.close()
+
+    db_a = KardenwortDB(db_path=root_a / "a.db", resolved_paths={"results_dir": root_a / "results"})
+    db_b = KardenwortDB(db_path=root_b / "b.db", resolved_paths={"results_dir": root_b / "results"})
+    db_ro_a = KardenwortDB(db_path=root_a / "a.db", read_only=True)
+    db_ro_isolated = KardenwortDB(db_path=ro_seed_path, read_only=True)
+
+    db_a.logger.log("INFO", "A_LINE_1")
+    db_b.logger.log("INFO", "B_LINE_1")
+    with db_ro_isolated.get_connection(read_only=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM probe").fetchone()[0] == 0
+    db_a.logger.log("INFO", "A_LINE_2")
+    db_b.logger.log("INFO", "B_LINE_2")
+    assert db_ro_a.logger.log_path is None
+    assert db_ro_isolated.logger.log_path is None
+
+    log_a = (root_a / "results" / "db.log").read_text(encoding="utf-8")
+    log_b = (root_b / "results" / "db.log").read_text(encoding="utf-8")
+    assert "A_LINE_1" in log_a and "A_LINE_2" in log_a
+    assert "B_LINE_1" not in log_a and "B_LINE_2" not in log_a
+    assert "B_LINE_1" in log_b and "B_LINE_2" in log_b
+    assert "A_LINE_1" not in log_b and "A_LINE_2" not in log_b
+    assert not (root_ro / "results").exists()
+
+    # 3. Concurrent writable handles sharing one destination coordinate rotation without corrupting lines
+    shared_log = root_a / "results" / "shared.log"
+    db_a1 = KardenwortDB(db_path=root_a / "a.db", resolved_paths={"results_dir": root_a / "results"})
+    db_a2 = KardenwortDB(db_path=root_a / "a.db", resolved_paths={"results_dir": root_a / "results"})
+    db_a1.logger.set_log_path(shared_log, max_mb=0.001)
+    db_a2.logger.set_log_path(shared_log, max_mb=0.001)
+
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def _emit(tag: str, target_logger: Any) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            for idx in range(40):
+                target_logger.log("INFO", f"{tag}:{idx}")
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_emit, args=("H1", db_a1.logger))
+    t2 = threading.Thread(target=_emit, args=("H2", db_a2.logger))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert errors == []
+    lines = shared_log.read_text(encoding="utf-8").splitlines()
+    assert lines and all("[KardenwortDB]" in ln for ln in lines)

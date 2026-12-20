@@ -2281,3 +2281,89 @@ def test_quality_gate_subprocess_holdout_partial_skip_deselection_and_compact_fa
     )
     assert proc_empty.returncode == 1, proc_empty.stdout + proc_empty.stderr
     assert "[FAIL] holdout" in proc_empty.stdout
+
+
+def test_phase1_quality_gate_subprocess_negative_controls(tmp_path: Path):
+    """Step 7.15 Task 1.5: Real holdout subprocess rejects xfail, xpass, env narrowing, teardown & collect errors."""
+    import sys
+    from scripts import run_quality_gate as rqg
+
+    cases = [
+        (
+            "xfail",
+            "import pytest\n"
+            "def test_ok():\n    assert True\n"
+            "@pytest.mark.xfail(reason='hide fail')\n"
+            "def test_xf():\n    assert False\n",
+            {},
+        ),
+        (
+            "xpass",
+            "import pytest\n"
+            "def test_ok():\n    assert True\n"
+            "@pytest.mark.xfail(strict=False, reason='unexpected pass')\n"
+            "def test_xp():\n    assert True\n",
+            {},
+        ),
+        (
+            "env_narrow",
+            "def test_ok():\n    assert True\n"
+            "def test_other():\n    assert True\n",
+            {"PYTEST_ADDOPTS": "-k test_ok"},
+        ),
+        (
+            "teardown_err",
+            "import pytest\n"
+            "@pytest.fixture\n"
+            "def bad_td():\n    yield\n    raise RuntimeError('boom teardown')\n"
+            "def test_td(bad_td):\n    assert True\n",
+            {},
+        ),
+        (
+            "collect_err",
+            "def test_broken(:\n    pass\n",
+            {},
+        ),
+    ]
+    for label, source, extra_env in cases:
+        case_dir = tmp_path / f"holdout-{label}"
+        case_dir.mkdir()
+        (case_dir / "test_case.py").write_text(source, encoding="utf-8")
+        env = {"KARDENWORT_HOLDOUT_ROOT": str(case_dir), **extra_env}
+        proc = _run_child_python(
+            "from scripts import run_quality_gate as rqg\n"
+            "raise SystemExit(rqg.main(['--tier', 'holdout', '--compact', '--allow-skip']))\n",
+            extra_env=env,
+        )
+        assert proc.returncode == 1, f"{label} should fail: {proc.stdout}\n{proc.stderr}"
+        assert "[PASS] holdout" not in proc.stdout, f"{label} emitted certifying PASS: {proc.stdout}"
+
+    # Clean passing holdout certifies without modifying external files or leaving temp report dirs
+    clean_dir = tmp_path / "holdout-clean"
+    clean_dir.mkdir()
+    test_file = clean_dir / "test_clean.py"
+    test_src = "def test_a():\n    assert 1 == 1\ndef test_b():\n    assert 2 == 2\n"
+    test_file.write_text(test_src, encoding="utf-8")
+    owned_tmp = tmp_path / "owned-gate-tmp"
+    owned_tmp.mkdir()
+    proc_ok = _run_child_python(
+        "from scripts import run_quality_gate as rqg\n"
+        "raise SystemExit(rqg.main(['--tier', 'holdout', '--compact']))\n",
+        extra_env={
+            "KARDENWORT_HOLDOUT_ROOT": str(clean_dir),
+            "TEMP": str(owned_tmp),
+            "TMP": str(owned_tmp),
+        },
+    )
+    assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
+    assert "[PASS] holdout" in proc_ok.stdout
+    assert test_file.read_text(encoding="utf-8") == test_src
+    assert list(owned_tmp.glob("kw-gate-*")) == []
+
+    # Timeout control via real short child process
+    timed = rqg._run_subprocess(
+        "holdout-timeout",
+        [sys.executable, "-c", "import threading; threading.Event().wait(30)"],
+        timeout=1,
+    )
+    assert timed.ok is False and "timed out" in timed.summary.lower()
