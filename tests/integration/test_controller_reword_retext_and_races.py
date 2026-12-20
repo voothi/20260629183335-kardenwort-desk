@@ -284,11 +284,13 @@ def _reword_world(
     lemma_chain: str = "google, deepl",
     ai_enrich_fn: Any = None,
     ai_gated: bool = False,
+    mapping_text: str | None = None,
+    seed_default: bool = True,
 ) -> Iterator[_RewordEnv]:
     owner = tmp_path / f"world_{backend}_{provider}"
     owner.mkdir(parents=True, exist_ok=True)
     mapping = owner / "anki-mapping.ini"
-    mapping.write_text(REWORD_MAPPING, encoding="utf-8")
+    mapping.write_text(mapping_text if mapping_text is not None else REWORD_MAPPING, encoding="utf-8")
     deepl_settings = owner / "deepl-settings.ini"
     deepl_secrets = owner / "deepl-secrets.ini"
     deepl_settings.write_text("[Security]\nSecretsPath=deepl-secrets.ini\n", encoding="utf-8")
@@ -386,7 +388,8 @@ def _reword_world(
                 trans_twin=trans_twin,
                 ai_twin=ai_twin,
             )
-            env.seed(ZID, BASE_ROWS)
+            if seed_default:
+                env.seed(ZID, BASE_ROWS)
             try:
                 yield env
             finally:
@@ -689,6 +692,182 @@ def test_http_retext_auth_failover_persistence_and_cold_recovery(tmp_path: Path,
             assert cold["data"]["text_provenance"] == "live:deepl"
             assert "deepl: Haus." in cold["data"]["translatedText"]
             assert "deepl: Baum." in cold["data"]["translatedText"]
+
+
+def _build_real_92col_rows(
+    headers: list[str],
+    specs: list[tuple[str, str, str, str, str, str]],
+) -> list[list[str]]:
+    """Build 92-column rows for the tracked anki-mapping.ini layout."""
+    col = {name: idx for idx, name in enumerate(headers)}
+    rows: list[list[str]] = []
+    for sent_idx, lemma, word_dest, sent_src, sent_dst, sent_dst2 in specs:
+        row = [""] * len(headers)
+        row[col["Quotation"]] = lemma
+        row[col["WordSource"]] = lemma
+        row[col["WordDestination"]] = word_dest
+        row[col["SentenceSourceIndex"]] = sent_idx
+        row[col["SentenceSource"]] = sent_src
+        row[col["SentenceDestination"]] = sent_dst
+        row[col["SentenceDestination2"]] = sent_dst2
+        row[col["DeskSelected"]] = "0"
+        rows.append(row)
+    return rows
+
+
+def _seed_real_92col_session(
+    env: _RewordEnv,
+    zid: str,
+    headers: list[str],
+    specs: list[tuple[str, str, str, str, str, str]],
+    *,
+    text: str = "Haus.\nBaum.",
+) -> dict[str, str]:
+    rows = _build_real_92col_rows(headers, specs)
+    sentences = [
+        {
+            "session_zid": zid,
+            "sentence_index": int(sent_idx),
+            "sentence_source": sent_src,
+            "sentence_destination": sent_dst,
+            "sentence_destination2": sent_dst2,
+        }
+        for sent_idx, _lemma, _wdest, sent_src, sent_dst, sent_dst2 in specs
+    ]
+    working = env.tsv_path(zid)
+    env.adapter.save_session(
+        session_zid=zid,
+        slug=f"sess-{zid}",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text=text,
+        headers=list(headers),
+        data_rows=rows,
+        comments=[],
+        working_tsv_path=working,
+        row_provenances={idx: "fixture:initial" for idx in range(len(rows))},
+        sentences=sentences,
+    )
+    load_target = zid if env.backend == "sqlite" else working
+    comments, cached_headers, cached_rows = env.adapter.load_tsv_rows(load_target)
+    mapping = desk.load_anki_mapping(env.paths["anki_mapping_file"])
+    roles = desk.get_role_fields(mapping, cached_headers)
+    with env.arbiter._lock:
+        env.arbiter.sessions[zid] = {
+            "session_zid": zid,
+            "language": "de",
+            "target_lang": "ru",
+            "text": text,
+            "text_mode": "multi",
+            "headers": cached_headers,
+            "data_rows": cached_rows,
+            "comments": comments,
+            "tsv_path": str(working),
+            "role_fields": roles,
+            "row_provenances": {idx: "fixture:initial" for idx in range(len(rows))},
+            "lock": threading.RLock(),
+        }
+        env.arbiter._bump_session_revision_locked(zid)
+    env.zids.append(zid)
+    return roles
+
+
+def _sentence_cols_by_index(headers: list[str], rows: list[list[str]]) -> dict[int, tuple[str, str]]:
+    idx_col = headers.index("SentenceSourceIndex")
+    dst_col = headers.index("SentenceDestination")
+    dst2_col = headers.index("SentenceDestination2")
+    return {int(r[idx_col]): (r[dst_col], r[dst2_col]) for r in rows}
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "tsv"])
+def test_persist_retext_rows_real_92col_mapping_preserves_dual_destination(tmp_path: Path, backend: str):
+    """F7: _persist_retext_rows keeps SentenceDestination (main) and SentenceDestination2 (padded) distinct."""
+    real_mapping_text = (ROOT_DIR / "anki-mapping.ini").read_text(encoding="utf-8")
+    real_mapping = desk.load_anki_mapping(ROOT_DIR / "anki-mapping.ini")
+    headers_92 = list(real_mapping["fields"].keys())
+    assert len(headers_92) == 92
+
+    zid = "20261220121101"
+    specs = [
+        ("1", "Haus", "house", "Haus.", "StaleMain1", "StalePad1"),
+        ("2", "Baum", "tree", "Baum.", "StaleMain2", "StalePad2"),
+    ]
+    expected_cols = {1: ("Main1", "Pad1"), 2: ("Main2", "Pad2")}
+
+    with _reword_world(tmp_path, backend=backend, mapping_text=real_mapping_text, seed_default=False) as env:
+        roles = _seed_real_92col_session(env, zid, headers_92, specs)
+        assert roles["sentence_destination"] == "SentenceDestination2"
+
+        raw = desk.ProvenanceDict(
+            {0: "Main1", 1: "Main2", "PADDED": {0: "Pad1", 1: "Pad2"}},
+            provenance="live:google",
+        )
+        result = env.arbiter._persist_retext_updates(
+            zid,
+            raw,
+            sentence_map={1: "Main1", 2: "Main2"},
+            padded_map={1: "Pad1", 2: "Pad2"},
+        )
+
+        assert _sentence_cols_by_index(result["headers"], result["data_rows"]) == expected_cols
+        warm = env.arbiter.sessions[zid]
+        assert _sentence_cols_by_index(warm["headers"], warm["data_rows"]) == expected_cols
+        assert result["fingerprint"] == warm["fingerprint"]
+
+        if backend == "tsv":
+            _, disk_headers, disk_rows = desk.load_tsv_rows(env.tsv_path(zid))
+            assert _sentence_cols_by_index(disk_headers, disk_rows) == expected_cols
+            assert result["fingerprint"] == desk.compute_content_fingerprint(disk_rows)
+        else:
+            restored = env.adapter.restore_session(zid)
+            assert _sentence_cols_by_index(restored["headers"], restored["data_rows"]) == expected_cols
+            assert result["fingerprint"] == desk.canonical_sqlite_fingerprint(restored)
+            db_sents = {
+                s["sentence_index"]: (s["sentence_destination"], s["sentence_destination2"])
+                for s in env.adapter.db.get_sentences_by_session(zid)
+            }
+            assert db_sents == expected_cols
+
+
+def test_sqlite_retry_session_rows_real_92col_mapping_preserves_dual_destination(tmp_path: Path, monkeypatch):
+    """F7: SQLite retry_session_rows keeps SentenceDestination (main) and SentenceDestination2 (padded) distinct."""
+    real_mapping_text = (ROOT_DIR / "anki-mapping.ini").read_text(encoding="utf-8")
+    real_mapping = desk.load_anki_mapping(ROOT_DIR / "anki-mapping.ini")
+    headers_92 = list(real_mapping["fields"].keys())
+    assert len(headers_92) == 92
+
+    zid = "20261220121102"
+    specs = [
+        ("1", "Haus", "house", "Haus.", "", "StalePad1"),
+        ("2", "Baum", "tree", "Baum.", "", "StalePad2"),
+    ]
+    expected_cols = {1: ("RetryMain1", "RetryPad1"), 2: ("RetryMain2", "RetryPad2")}
+
+    monkeypatch.setattr(
+        "kardenwort_controller.translate_source_text",
+        lambda *_a, **_kw: desk.ProvenanceDict(
+            {0: "RetryMain1", 1: "RetryMain2", "PADDED": {0: "RetryPad1", 1: "RetryPad2"}},
+            provenance="live:google",
+        ),
+    )
+
+    with _reword_world(tmp_path, backend="sqlite", mapping_text=real_mapping_text, seed_default=False) as env:
+        roles = _seed_real_92col_session(env, zid, headers_92, specs)
+        assert roles["sentence_destination"] == "SentenceDestination2"
+
+        result = env.arbiter.retry_session_rows(zid, language="de")
+        warm = env.arbiter.sessions[zid]
+        assert _sentence_cols_by_index(warm["headers"], warm["data_rows"]) == expected_cols
+
+        restored = env.adapter.restore_session(zid)
+        assert _sentence_cols_by_index(restored["headers"], restored["data_rows"]) == expected_cols
+        db_sents = {
+            s["sentence_index"]: (s["sentence_destination"], s["sentence_destination2"])
+            for s in env.adapter.db.get_sentences_by_session(zid)
+        }
+        assert db_sents == expected_cols
+        assert result["fingerprint"] == warm["fingerprint"] == desk.canonical_sqlite_fingerprint(restored)
 
 
 # =============================================================================

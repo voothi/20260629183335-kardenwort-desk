@@ -1,6 +1,7 @@
 """Env-gated OKF v0.3 + ZID knowledge bundle and Layer-1 portability hygiene suite."""
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -36,6 +37,13 @@ _LAYER1_LEAK_RE = re.compile(
     r"overview_selections|session_provider_state|save_receipts|data-testid|"
     r"#[0-9a-fA-F]{6}\b|\b\d+px\b)"
 )
+_ERROR_CONTRACT_REL = Path("contracts") / "20261213181510-service-api-sse-and-error-contracts.md"
+_ERROR_STATUS_SECTION_RE = re.compile(
+    r"## 3\. HTTP Status and Closed Error Catalog Contract(.*?)(?:\n## \d+\.|\Z)",
+    re.S,
+)
+_HTTP_STATUS_ROW_RE = re.compile(r"^\|\s*`(\d{3})`\s*\|\s*([^|]+)\|")
+_ERROR_CODE_TOKEN_RE = re.compile(r"`([A-Z][A-Z0-9_]+)`")
 
 
 def _parse_frontmatter(text: str) -> dict[str, str]:
@@ -178,4 +186,83 @@ def test_wiki_product_layer1_has_zero_implementation_leakage_and_covers_all_ucs(
             "Move implementation details into Layer 2 (contracts/) or Layer 3 (architecture/) "
             "and cover all UC-01..UC-12."
         ),
+    )
+
+
+def _parse_wiki_http_error_status_table(contract_path: Path) -> tuple[dict[str, int], dict[str, list[int]]]:
+    text = contract_path.read_text(encoding="utf-8")
+    section_match = _ERROR_STATUS_SECTION_RE.search(text)
+    assert section_match is not None, format_violation(
+        rule="Linked wiki contract doc MUST include Section 3 HTTP status table.",
+        because=f"Missing '## 3. HTTP Status and Closed Error Catalog Contract' in {contract_path}.",
+        fix="Restore Section 3 and its markdown HTTP status table in the contract document.",
+    )
+    status_by_code: dict[str, int] = {}
+    duplicates: dict[str, list[int]] = {}
+    for line in section_match.group(1).splitlines():
+        row_match = _HTTP_STATUS_ROW_RE.match(line.strip())
+        if not row_match:
+            continue
+        http_status = int(row_match.group(1))
+        for code in _ERROR_CODE_TOKEN_RE.findall(row_match.group(2)):
+            if code in status_by_code:
+                duplicates.setdefault(code, [status_by_code[code]]).append(http_status)
+            else:
+                status_by_code[code] = http_status
+    assert status_by_code, format_violation(
+        rule="Linked wiki contract Section 3 MUST contain a non-empty HTTP status markdown table.",
+        because=f"Parsed 0 error codes from Section 3 of {contract_path}.",
+        fix="Populate rows formatted as '| `<status>` | `<ERROR_CODE>`, ... | ... |'.",
+    )
+    return status_by_code, duplicates
+
+
+def test_wiki_http_error_status_table_matches_runtime_matrix_and_catalog(wiki_root: Path) -> None:
+    import kardenwort_controller as controller
+
+    contract_path = wiki_root / _ERROR_CONTRACT_REL
+    assert contract_path.is_file(), format_violation(
+        rule="Linked wiki error contract document MUST exist when wiki_root is available.",
+        because=f"Missing contract file: {contract_path}.",
+        fix="Restore wiki/contracts/20261213181510-service-api-sse-and-error-contracts.md.",
+    )
+
+    catalog = json.loads((REPO_ROOT / "schemas" / "error_catalog.json").read_text(encoding="utf-8"))
+    catalog_code_list = [entry["code"] for entry in catalog["error_codes"]]
+    assert len(catalog_code_list) == len(set(catalog_code_list)), format_violation(
+        rule="schemas/error_catalog.json MUST NOT contain duplicate error codes.",
+        because=f"Found duplicates among {len(catalog_code_list)} entries in schemas/error_catalog.json.",
+        fix="Deduplicate error_codes entries in schemas/error_catalog.json.",
+    )
+    catalog_codes = set(catalog_code_list)
+    matrix = dict(controller.ERROR_STATUS_MATRIX)
+    matrix_codes = set(matrix.keys())
+    assert matrix_codes == catalog_codes, format_violation(
+        rule="Runtime ERROR_STATUS_MATRIX MUST match schemas/error_catalog.json 1:1.",
+        because=(
+            f"missing_from_matrix={sorted(catalog_codes - matrix_codes)}, "
+            f"extra_in_matrix={sorted(matrix_codes - catalog_codes)}."
+        ),
+        fix="Synchronize kardenwort_controller.ERROR_STATUS_MATRIX with schemas/error_catalog.json.",
+    )
+
+    wiki_statuses, wiki_dups = _parse_wiki_http_error_status_table(contract_path)
+    wiki_codes = set(wiki_statuses.keys())
+    missing_in_wiki = sorted(matrix_codes - wiki_codes)
+    extra_in_wiki = sorted(wiki_codes - matrix_codes)
+    mismatched = {
+        code: (matrix[code], wiki_statuses[code])
+        for code in sorted(matrix_codes & wiki_codes)
+        if wiki_statuses[code] != matrix[code]
+    }
+    assert not wiki_dups and not missing_in_wiki and not extra_in_wiki and not mismatched, format_violation(
+        rule=(
+            "Every code in ERROR_STATUS_MATRIX and schemas/error_catalog.json MUST appear once "
+            "with matching HTTP status in wiki/contracts/20261213181510-service-api-sse-and-error-contracts.md."
+        ),
+        because=(
+            f"duplicates={wiki_dups}, missing_in_wiki={missing_in_wiki}, "
+            f"extra_in_wiki={extra_in_wiki}, status_mismatches_matrix_vs_wiki={mismatched}."
+        ),
+        fix="Reconcile Section 3 HTTP status table in the wiki contract doc with ERROR_STATUS_MATRIX.",
     )

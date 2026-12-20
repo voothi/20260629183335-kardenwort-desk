@@ -4,6 +4,7 @@ from __future__ import annotations
 import configparser
 import logging
 import math
+from pathlib import Path
 
 import pytest
 
@@ -107,6 +108,72 @@ def test_alignment_retry_authoritative_validation_and_row_patching():
     assert patched == [["1", "New1", "Pad1"], ["2", "New2", ""]]
     with pytest.raises(ValueError, match="SentenceSourceIndex"):
         alignment.patch_translation_rows([["Old1"]], ["SentenceDestination"], {}, {1: "A", 2: "B"}, {})
+
+
+def test_alignment_patch_translation_rows_real_92col_dual_and_single_destination():
+    """UC-02/F7: Real 92-col anki-mapping.ini keeps main and padded columns distinct and avoids single-col clobber."""
+    mapping_path = Path(__file__).resolve().parents[2] / "anki-mapping.ini"
+    mapping = desk.load_anki_mapping(mapping_path)
+    headers = list(mapping["fields"].keys())
+    assert len(headers) == 92
+    assert "SentenceDestination" in headers
+    assert "SentenceDestination2" in headers
+
+    roles = desk.get_role_fields(mapping, headers)
+    assert roles["sentence_destination"] == "SentenceDestination2"
+
+    idx_col = headers.index("SentenceSourceIndex")
+    dst_col = headers.index("SentenceDestination")
+    dst2_col = headers.index("SentenceDestination2")
+
+    rows = []
+    for sent_idx, stale_main, stale_pad in (
+        ("1", "StaleMain1", "StalePad1"),
+        ("2", "StaleMain2", "StalePad2"),
+    ):
+        row = [""] * len(headers)
+        row[idx_col] = sent_idx
+        row[dst_col] = stale_main
+        row[dst2_col] = stale_pad
+        rows.append(row)
+
+    patched = alignment.patch_translation_rows(
+        rows,
+        headers,
+        roles,
+        {1: "MainOne", 2: "MainTwo"},
+        {1: "PadOne", 2: "PadTwo"},
+    )
+    assert [r[dst_col] for r in patched] == ["MainOne", "MainTwo"]
+    assert [r[dst2_col] for r in patched] == ["PadOne", "PadTwo"]
+
+    partial = alignment.patch_translation_rows(
+        rows,
+        headers,
+        roles,
+        {1: "MainOne", 2: "MainTwo"},
+        {1: "PadOne"},
+    )
+    assert [r[dst_col] for r in partial] == ["MainOne", "MainTwo"]
+    assert [r[dst2_col] for r in partial] == ["PadOne", "StalePad2"]
+
+    single_sd2 = alignment.patch_translation_rows(
+        [["1", "Old1"], ["2", "Old2"]],
+        ["SentenceSourceIndex", "SentenceDestination2"],
+        {"sentence_destination": "SentenceDestination2"},
+        {1: "Main1", 2: "Main2"},
+        {1: "Pad1", 2: "Pad2"},
+    )
+    assert single_sd2 == [["1", "Main1"], ["2", "Main2"]]
+
+    single_custom = alignment.patch_translation_rows(
+        [["1", "Old1"]],
+        ["SentenceSourceIndex", "CustomDest"],
+        {"sentence_destination": "CustomDest"},
+        {1: "Main1"},
+        {1: "Pad1"},
+    )
+    assert single_custom == [["1", "Main1"]]
 
 
 # ---------------------------------------------------------------------------

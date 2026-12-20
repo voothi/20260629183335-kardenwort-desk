@@ -2394,7 +2394,7 @@ def test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically(tmp
         st_cyc, pay_cyc = _admin_json_request(
             fx.base_url, fx.token, "POST", "/api/v1/admin/projects/delete", {"project_id": cyc_a}
         )
-        assert st_cyc != 200, (st_cyc, pay_cyc)
+        assert st_cyc == 500, (st_cyc, pay_cyc)
         assert pay_cyc.get("error_code") == "INVALID_STATE", pay_cyc
         assert pay_cyc.get("details"), pay_cyc
         assert _snapshot_deleted(db_file) == (before_projects, before_sessions)
