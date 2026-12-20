@@ -494,3 +494,385 @@ def test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_s
         assert len(aborted_retexts) == 1
     finally:
         e2e_page.unroute("**/session/retext")
+
+
+def _expire_toasts(page) -> None:
+    page.evaluate("() => document.querySelectorAll('.kw-toast').forEach(el => el.remove())")
+
+
+def _trigger_update(page, mode: str) -> None:
+    if mode == "button":
+        page.locator("#kw-btn-update").click()
+    else:
+        page.keyboard.press("F5")
+
+
+@pytest.mark.parametrize("trigger_mode", ["button", "f5"])
+def test_e2e_08_f6_update_and_f5_reject_incomplete_malformed_vanished_and_stale_evidence(
+    e2e_world: E2EWorld,
+    e2e_page,
+    trigger_mode: str,
+) -> None:
+    """Task 5.1/5.2/5.3: Update button and F5 separately reject F6 false-success shapes."""
+    zid = f"202612201908{'11' if trigger_mode == 'button' else '12'}"
+    e2e_world.seed_two_sentence_session(zid)
+    with e2e_world.adapter.db.get_connection() as conn:
+        conn.execute(
+            "UPDATE sentences SET sentence_destination = '[FAILED]', sentence_destination2 = '[FAILED]', "
+            "text_provenance = NULL WHERE session_zid = ? AND sentence_index = 1;",
+            (zid,),
+        )
+    e2e_world.open_desk(e2e_page, zid)
+    status_region = e2e_page.get_by_role("status", name="Update status", exact=True)
+    toolbar = e2e_page.get_by_test_id("kw-action-toolbar")
+    box_before = toolbar.bounding_box()
+    assert box_before is not None
+
+    # 1. Absent unresolved_work on initial read -> refreshes with unknown status, dispatches zero mutations.
+    mutated: list[str] = []
+    e2e_page.route("**/session/retext", lambda r: (mutated.append("retext"), r.abort("failed")))
+    e2e_page.route("**/session/reword", lambda r: (mutated.append("reword"), r.abort("failed")))
+
+    def _absent_work(route) -> None:
+        resp = route.fetch()
+        body = resp.json()
+        body["data"].pop("unresolved_work", None)
+        route.fulfill(response=resp, json=body)
+
+    e2e_page.route("**/session/status?*", _absent_work)
+    try:
+        _trigger_update(e2e_page, trigger_mode)
+        expect(status_region).to_be_visible()
+        _expire_toasts(e2e_page)
+        expect(status_region).to_have_attribute("data-update-phase", "refreshed")
+        expect(status_region).to_contain_text("unknown")
+        assert mutated == []
+    finally:
+        e2e_page.unroute("**/session/status?*", _absent_work)
+        e2e_page.unroute("**/session/retext")
+        e2e_page.unroute("**/session/reword")
+
+    # 2. Malformed initial buckets -> fails visibly with zero mutations.
+    e2e_world.reload_desk(e2e_page)
+    e2e_page.route("**/session/retext", lambda r: (mutated.append("retext"), r.abort("failed")))
+
+    def _bad_buckets(route) -> None:
+        resp = route.fetch()
+        body = resp.json()
+        body["data"]["unresolved_work"] = {
+            "text": {"state": "failed", "sentence_indices": [1], "buckets": {"bogus": [1]}},
+            "lemmas": [],
+        }
+        route.fulfill(response=resp, json=body)
+
+    e2e_page.route("**/session/status?*", _bad_buckets)
+    try:
+        _trigger_update(e2e_page, trigger_mode)
+        expect(status_region).to_be_visible()
+        _expire_toasts(e2e_page)
+        expect(status_region).to_have_attribute("data-update-phase", "failed")
+        assert mutated == []
+    finally:
+        e2e_page.unroute("**/session/status?*", _bad_buckets)
+        e2e_page.unroute("**/session/retext")
+
+    # 3. Post-recovery F6 matrix (empty text, failed without indices, unknown+empty lemmas,
+    # vanished target, stale revision) must NEVER announce 'Session updated'.
+    f6_cases = [
+        ("empty_text", lambda d: d.update(unresolved_work={"text": {}, "lemmas": []})),
+        (
+            "failed_no_idx",
+            lambda d: d.update(unresolved_work={"text": {"state": "failed", "sentence_indices": []}, "lemmas": []}),
+        ),
+        (
+            "unknown_empty_lemmas",
+            lambda d: d.update(unresolved_work={"text": {"state": "unknown", "sentence_indices": []}, "lemmas": []}),
+        ),
+        (
+            "vanished_target",
+            lambda d: d.update(
+                unresolved_work={"text": {"state": "complete", "sentence_indices": []}, "lemmas": []},
+                work_coverage={
+                    "version": 1,
+                    "available": True,
+                    "session_zid": zid,
+                    "revision": d.get("work_coverage", {}).get("revision", 0),
+                    "truncated": False,
+                    "sentences": [{"sentence_index": 2, "state": "complete"}],
+                    "lemmas": [],
+                },
+            ),
+        ),
+        (
+            "stale_session",
+            lambda d: d.update(
+                unresolved_work={"text": {"state": "complete", "sentence_indices": []}, "lemmas": []},
+                work_coverage={
+                    "version": 1,
+                    "available": True,
+                    "session_zid": "99999999999999",
+                    "revision": d.get("work_coverage", {}).get("revision", 0),
+                    "truncated": False,
+                    "sentences": [{"sentence_index": 1, "state": "complete"}],
+                    "lemmas": [],
+                },
+            ),
+        ),
+    ]
+    for case_name, mutate_fn in f6_cases:
+        with e2e_world.adapter.db.get_connection() as conn:
+            conn.execute(
+                "UPDATE sentences SET sentence_destination = '[FAILED]', sentence_destination2 = '[FAILED]', "
+                "text_provenance = NULL WHERE session_zid = ? AND sentence_index = 1;",
+                (zid,),
+            )
+        e2e_world.reload_desk(e2e_page)
+        seen_status = [0]
+
+        def _make_tamper(mut_fn, seen_counter):
+            def _tamper(route) -> None:
+                if "committed=1" not in route.request.url:
+                    route.continue_()
+                    return
+                seen_counter[0] += 1
+                resp = route.fetch()
+                body = resp.json()
+                if seen_counter[0] >= 2:
+                    mut_fn(body["data"])
+                route.fulfill(response=resp, json=body)
+            return _tamper
+
+        _tamper_after_recovery = _make_tamper(mutate_fn, seen_status)
+
+        e2e_page.route("**/session/status?*", _tamper_after_recovery)
+        try:
+            _trigger_update(e2e_page, trigger_mode)
+            expect(status_region).to_be_visible()
+            expect(status_region).to_have_attribute("data-update-phase", "unknown")
+            _expire_toasts(e2e_page)
+            expect(status_region).to_contain_text("unknown")
+            assert "Session updated" not in (status_region.text_content() or ""), case_name
+            expect(e2e_page.locator("#kw-btn-update")).to_be_disabled()
+            expect(status_region.get_by_role("button", name="Refresh view", exact=True)).to_be_enabled()
+        finally:
+            e2e_page.unroute("**/session/status?*", _tamper_after_recovery)
+
+    box_after = toolbar.bounding_box()
+    assert box_after is not None
+    assert abs(box_after["y"] - box_before["y"]) < 0.5
+    assert abs(box_after["height"] - box_before["height"]) < 0.5
+
+
+def test_e2e_08_f6_post_toast_outcomes_failed_projection_contraction_and_late_remount(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Task 5.3: Distinct post-toast outcomes, ignored/thrown projections, contraction siblings, and remount."""
+    zid = "20261220190821"
+    _seed_contraction_session(e2e_world, zid)
+    e2e_world.open_desk(e2e_page, zid)
+    status_region = e2e_page.get_by_role("status", name="Update status", exact=True)
+
+    # 1. Contraction sibling 'der' alone in coverage MUST NOT certify failed 'in' at (1, 0).
+    reword_calls: list[dict] = []
+    status_calls = [0]
+
+    def _sibling_only_after(route) -> None:
+        if "committed=1" not in route.request.url:
+            route.continue_()
+            return
+        status_calls[0] += 1
+        resp = route.fetch()
+        body = resp.json()
+        if status_calls[0] >= 2:
+            body["data"]["unresolved_work"] = {"text": {"state": "complete", "sentence_indices": []}, "lemmas": []}
+            body["data"]["work_coverage"] = {
+                "version": 1,
+                "available": True,
+                "session_zid": zid,
+                "revision": body["data"].get("work_coverage", {}).get("revision", 0),
+                "truncated": False,
+                "sentences": [{"sentence_index": 1, "state": "complete"}],
+                "lemmas": [{"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"}],
+            }
+        route.fulfill(response=resp, json=body)
+
+    e2e_page.route("**/session/reword", lambda r: (reword_calls.append(r.request.post_data_json or {}), r.continue_()))
+    e2e_page.route("**/session/status?*", _sibling_only_after)
+    try:
+        e2e_page.locator("#kw-btn-update").click()
+        expect(status_region).to_have_attribute("data-update-phase", "unknown")
+        _expire_toasts(e2e_page)
+        expect(status_region).to_contain_text("unknown")
+        assert len(reword_calls) == 1
+        # Duplicate Update click and F5 while uncertain issue zero extra mutations.
+        e2e_page.evaluate("() => { void window.onUpdateClick(); }")
+        e2e_page.keyboard.press("F5")
+        assert len(reword_calls) == 1
+    finally:
+        e2e_page.unroute("**/session/status?*", _sibling_only_after)
+        e2e_page.unroute("**/session/reword")
+
+    # 2. Real ignored projection (receiveUpdate returns false on post-recovery read) -> saved_view_failed,
+    # then query-only Refresh view applies committed state with zero extra mutations.
+    with e2e_world.adapter.db.get_connection() as conn:
+        conn.execute(
+            "UPDATE sentences SET sentence_destination = '[FAILED]', text_provenance = NULL "
+            "WHERE session_zid = ? AND sentence_index = 1;",
+            (zid,),
+        )
+    e2e_world.reload_desk(e2e_page)
+    retext_calls: list[int] = []
+    e2e_page.route("**/session/retext", lambda r: (retext_calls.append(1), r.continue_()))
+    e2e_page.evaluate(
+        """() => {
+            window.__origReceive = window.receiveUpdate;
+            window.__ignoreCount = 0;
+            window.receiveUpdate = function(data) {
+                if (data && data.translatedText && String(data.translatedText).includes('google:')) {
+                    window.__ignoreCount++;
+                    return false;
+                }
+                return window.__origReceive.call(this, data);
+            };
+        }"""
+    )
+    try:
+        e2e_page.locator("#kw-btn-update").click()
+        expect(status_region).to_have_attribute("data-update-phase", "saved_view_failed")
+        _expire_toasts(e2e_page)
+        expect(status_region).to_contain_text("view projection failed")
+        expect(e2e_page.locator("#kw-btn-update")).to_be_disabled()
+        assert e2e_page.evaluate("() => window.__ignoreCount") >= 1
+        assert len(retext_calls) == 1
+        # Restore receiveUpdate and run query-only Refresh view -> recovers UI & re-enables Update with 0 extra retext.
+        e2e_page.evaluate("() => { window.receiveUpdate = window.__origReceive; }")
+        status_region.get_by_role("button", name="Refresh view", exact=True).click()
+        expect(e2e_page.locator("#kw-btn-update")).to_be_enabled()
+        assert len(retext_calls) == 1
+    finally:
+        e2e_page.unroute("**/session/retext")
+
+    # 3. Skipped & refused remain distinguishable after toast expiry.
+    with e2e_world.adapter.db.get_connection() as conn:
+        conn.execute(
+            "UPDATE sentences SET sentence_destination = '[FAILED]', text_provenance = NULL "
+            "WHERE session_zid = ? AND sentence_index = 1;",
+            (zid,),
+        )
+    e2e_world.reload_desk(e2e_page)
+    e2e_page.route(
+        "**/session/retext",
+        lambda r: r.fulfill(
+            status=200,
+            content_type="application/json",
+            body='{"status":"success","data":{"status":"skipped","message":"Skip reason kept"}}',
+        ),
+    )
+    try:
+        e2e_page.locator("#kw-btn-update").click()
+        expect(status_region).to_have_attribute("data-update-phase", "skipped")
+        _expire_toasts(e2e_page)
+        expect(status_region).to_contain_text("Skip reason kept")
+        expect(e2e_page.locator("#kw-btn-update")).to_be_enabled()
+    finally:
+        e2e_page.unroute("**/session/retext")
+
+    e2e_page.evaluate(
+        "() => { window.__origRetext = window.onRetextClick; "
+        "window.onRetextClick = () => Promise.resolve({phase: 'refused', message: 'Refuse reason kept'}); }"
+    )
+    try:
+        e2e_page.keyboard.press("F5")
+        expect(status_region).to_have_attribute("data-update-phase", "refused")
+        _expire_toasts(e2e_page)
+        expect(status_region).to_contain_text("Refuse reason kept")
+        expect(e2e_page.locator("#kw-btn-update")).to_be_enabled()
+        assert "Update refused" in e2e_page.title()
+    finally:
+        e2e_page.evaluate("() => { if (window.__origRetext) window.onRetextClick = window.__origRetext; }")
+
+    # 4. Late remount (rotated __deskInstanceId) drops late status response without applying or announcing.
+    held: list = []
+    e2e_page.route("**/session/status?*", lambda r: held.append(r))
+    try:
+        e2e_page.evaluate(
+            "() => { window.__remountDone = false; "
+            "void window.onUpdateClick().then(() => { window.__remountDone = true; }); }"
+        )
+        e2e_page.wait_for_function("() => true")
+        deadline_found = False
+        for _ in range(100):
+            if held:
+                deadline_found = True
+                break
+            e2e_page.evaluate("() => new Promise(r => requestAnimationFrame(r))")
+        assert deadline_found, "Expected held /session/status request"
+        resp = held[0].fetch()
+        before_html = e2e_page.locator("#translation-container").inner_html()
+        e2e_page.evaluate("() => { window.__deskInstanceId = 'remounted-instance-99'; }")
+        held[0].fulfill(response=resp)
+        e2e_page.wait_for_function("() => window.__remountDone === true")
+        assert e2e_page.locator("#translation-container").inner_html() == before_html
+        assert e2e_page.locator(".kw-toast-success", has_text="Session updated").count() == 0
+    finally:
+        e2e_page.unroute("**/session/status?*")
+
+
+def test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Task 5.6: Controlled SQLite sentence-read failure settles skeletons cleanly with zero provider calls."""
+    zid = "20261220190921"
+    e2e_world.seed_two_sentence_session(zid, empty_translations=True)
+    bundle = e2e_world.adapter.restore_session(zid)
+    with e2e_world.server.arbiter._lock:
+        e2e_world.server.arbiter.sessions[zid] = {
+            "session_zid": zid,
+            "language": "de",
+            "target_lang": "ru",
+            "text": bundle["source_text"],
+            "text_mode": "multi",
+            "headers": list(bundle["headers"]),
+            "data_rows": [list(r) for r in bundle["data_rows"]],
+            "comments": list(bundle.get("comments") or []),
+            "tsv_path": str(e2e_world.results_dir / f"{zid}.de.tsv"),
+        }
+    e2e_world.open_desk(e2e_page, zid)
+    e2e_page.evaluate(
+        """() => {
+            const tc = document.getElementById('translation-container');
+            if (tc) {
+                tc.setAttribute('data-pending', 'true');
+                tc.innerHTML = '<span class="skeleton-loader" data-pending="true">Translating...</span>';
+            }
+        }"""
+    )
+    expect(e2e_page.locator("#translation-container [data-pending='true']")).to_have_count(1)
+    before_calls = len(e2e_world.twins.translation.requests)
+    with e2e_world.adapter.db.get_connection() as conn:
+        conn.execute("ALTER TABLE sentences RENAME TO sentences_offline;")
+    try:
+        orig_text = e2e_world.config.get("triggers", "run_text_translation", fallback="manual")
+        e2e_world.config.set("triggers", "run_text_translation", "auto")
+        try:
+            import sqlite3
+            with pytest.raises(sqlite3.OperationalError):
+                e2e_world.server.arbiter.enrichment_queue._execute_progressive_task(
+                    zid,
+                    e2e_world.server.arbiter,
+                    language="de",
+                    target_lang="ru",
+                    text_mode="multi",
+                    skip_intellifiller=True,
+                )
+        finally:
+            e2e_world.config.set("triggers", "run_text_translation", orig_text)
+        assert len(e2e_world.twins.translation.requests) == before_calls
+        expect(e2e_page.locator("#translation-container [data-pending='true']")).to_have_count(0)
+        expect(e2e_page.locator("#translation-container .skeleton-loader")).to_have_count(0)
+        assert e2e_page.locator(".kw-toast-success", has_text="Session updated").count() == 0
+    finally:
+        with e2e_world.adapter.db.get_connection() as conn:
+            conn.execute("ALTER TABLE sentences_offline RENAME TO sentences;")

@@ -3950,12 +3950,13 @@
         };
 
         window.receiveUpdate = function(data) {
-            if (retextOperation && retextOperation.ignoreStream(data)) return;
+            if (retextOperation && retextOperation.ignoreStream(data)) return false;
             if (window.AppStore) window.AppStore.applyDeltas(data);
             else {
                 if (!window.AppState.applyDeltas) throw new Error('Required delta merger is unavailable');
                 window.AppState.applyDeltas(data);
             }
+            return true;
         };
 
         var spEl = document.getElementById('sentence-provenance');
@@ -10771,16 +10772,22 @@
         function safeOperationError(error) {
             return window.RewordOperation.error(error, [getApiToken()]);
         }
+        function updateButtonLocked(state) {
+            return window.UpdateOperation.busy(state) || state.phase === 'unknown' || state.phase === 'saved_view_failed';
+        }
         function projectUpdate(state) {
             recordActionFeedback('Update',state);
             var button = document.getElementById('kw-btn-update');
-            var busy = window.UpdateOperation.busy(state) || state.phase === 'unknown';
+            var busy = window.UpdateOperation.busy(state);
             if (button) {
-                button.disabled = busy || isServerDisabled();
+                button.disabled = updateButtonLocked(state) || isServerDisabled();
                 button.textContent = busy ? 'Updating...' : 'Update';
             }
             var region = document.getElementById('kw-update-status');
-            if (region) region.hidden = state.phase === 'succeeded';
+            if (region) {
+                region.hidden = state.phase === 'succeeded';
+                region.setAttribute('data-update-phase', state.phase || '');
+            }
             var message = document.getElementById('kw-update-message');
             if (message) message.textContent = state.message;
         }
@@ -10842,7 +10849,7 @@
         var updateOperation = window.UpdateOperation.create({
             origin: operationOrigin, current: currentOperation,
             save: function() { return window.flushPendingSaves(); },
-            read: readUpdate, apply: function(payload) { window.receiveUpdate(payload); },
+            read: readUpdate, apply: function(payload) { return window.receiveUpdate(payload); },
             text: sendRecoveryRetext,
             words: sendRecoveryReword, project: projectUpdate, error: safeOperationError,
             notify: function(message, kind) { window.showToast(message, kind); }

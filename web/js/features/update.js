@@ -1,6 +1,14 @@
 /** Update owns its read and observed recovery; effects are supplied by the host. */
 (function () {
     'use strict';
+    var WORK_STATES = ['complete', 'pending', 'missing', 'failed', 'unknown'];
+    var BUCKET_KEYS = ['failed', 'missing', 'unknown'];
+    var CMD_OUTCOMES = ['succeeded', 'skipped', 'refused', 'failed', 'unknown', 'saved_view_failed'];
+    var COVERAGE_VERSION = 1;
+
+    function isPlainObject(value) {
+        return value !== null && typeof value === 'object' && !Array.isArray(value);
+    }
     function coordinate(value, minimum) {
         return typeof value !== 'boolean' && value !== null && String(value).trim() !== '' &&
             Number.isInteger(Number(value)) && Number(value) >= minimum;
@@ -12,7 +20,7 @@
         return typeof data.translatedText === 'string' || validRows(data.rows) || Array.isArray(data.sentences);
     }
     function validRows(rows) {
-        return rows !== null && typeof rows === 'object' && !Array.isArray(rows);
+        return isPlainObject(rows);
     }
     function wrongOrigin(data, session) {
         return data.session_zid !== undefined && data.session_zid !== session;
@@ -36,9 +44,98 @@
     function updateLemmaKey(item) {
         return Number(item.sentence_idx) + ':' + Number(item.token_order) + ':' + updateLemmaText(item);
     }
+    function validIndexList(list, minimum) {
+        if (!Array.isArray(list)) return false;
+        var seen = Object.create(null);
+        for (var i = 0; i < list.length; i++) {
+            if (!coordinate(list[i], minimum)) return false;
+            var key = String(Number(list[i]));
+            if (seen[key]) return false;
+            seen[key] = true;
+        }
+        return true;
+    }
+    function validateBucketEntry(key, values, seen) {
+        if (BUCKET_KEYS.indexOf(key) === -1 || !validIndexList(values, 1) || !values.length) {
+            throw new Error('Malformed unresolved work buckets');
+        }
+        values.forEach(function(idx) {
+            var numKey = String(Number(idx));
+            if (seen[numKey]) throw new Error('Duplicate index across unresolved work buckets');
+            seen[numKey] = true;
+        });
+    }
+    function validateBucketEntries(buckets) {
+        if (!isPlainObject(buckets)) throw new Error('Malformed unresolved work buckets');
+        var seen = Object.create(null);
+        var keys = Object.keys(buckets);
+        if (!keys.length) throw new Error('Malformed unresolved work buckets');
+        keys.forEach(function(key) { validateBucketEntry(key, buckets[key], seen); });
+        return seen;
+    }
+    function sortedUniqueNumbers(list) {
+        return list.map(Number).sort(function(a, b) { return a - b; });
+    }
+    function assertBucketUnionMatches(text, seen) {
+        var union = Object.keys(seen).map(Number).sort(function(a, b) { return a - b; });
+        var expected = sortedUniqueNumbers(text.sentence_indices);
+        if (JSON.stringify(union) !== JSON.stringify(expected)) {
+            throw new Error('Unresolved work buckets disagree with sentence_indices');
+        }
+        if (BUCKET_KEYS.indexOf(text.state) !== -1 && !Array.isArray(text.buckets[text.state])) {
+            throw new Error('Unresolved work state missing from buckets');
+        }
+    }
+    function validateBuckets(text) {
+        if (text.buckets === undefined) return;
+        if (text.state === 'complete' || text.state === 'pending') {
+            throw new Error('Unexpected buckets for settled or pending text state');
+        }
+        assertBucketUnionMatches(text, validateBucketEntries(text.buckets));
+    }
+    function validateTextIndicesForState(text) {
+        if (!validIndexList(text.sentence_indices, 1)) {
+            throw new Error('Invalid recovery sentence identity');
+        }
+        if (text.state === 'complete' && text.sentence_indices.length) {
+            throw new Error('Complete text evidence cannot list unresolved sentences');
+        }
+        var needsIndices = text.state === 'missing' || text.state === 'failed';
+        if (needsIndices && !text.sentence_indices.length) {
+            throw new Error('Missing recovery sentence identity');
+        }
+    }
+    function validateTextEvidence(text) {
+        if (!isPlainObject(text) || WORK_STATES.indexOf(text.state) === -1) {
+            throw new Error('Invalid unresolved text evidence');
+        }
+        validateTextIndicesForState(text);
+        validateBuckets(text);
+    }
+    function validOptionalLemma(value) {
+        return value === undefined || value === null || typeof value === 'string';
+    }
+    function validateLemmaItem(item) {
+        if (!isPlainObject(item) || WORK_STATES.indexOf(item.state) === -1) {
+            throw new Error('Invalid unresolved lemma evidence');
+        }
+        if (!coordinate(item.sentence_idx, 1) || !coordinate(item.token_order, 0)) {
+            throw new Error('Missing recovery occurrence identity');
+        }
+        if (!validOptionalLemma(item.target_lemma)) {
+            throw new Error('Invalid recovery target_lemma');
+        }
+    }
+    function validateWorkEvidence(work) {
+        if (!isPlainObject(work) || !Array.isArray(work.lemmas)) {
+            throw new Error('Invalid unresolved work evidence');
+        }
+        validateTextEvidence(work.text);
+        work.lemmas.forEach(validateLemmaItem);
+    }
     function actionableTextIndices(text) {
         var buckets = text.buckets;
-        if (!buckets || typeof buckets !== 'object') return text.sentence_indices.map(Number);
+        if (!isPlainObject(buckets)) return text.sentence_indices.map(Number);
         var out = [];
         ['failed', 'missing'].forEach(function(key) {
             if (Array.isArray(buckets[key])) out = out.concat(buckets[key].map(Number));
@@ -46,48 +143,57 @@
         return out.length ? out : text.sentence_indices.map(Number);
     }
     function textTarget(text) {
-        if (['missing', 'failed'].indexOf(text.state) === -1) return false;
-        if (!Array.isArray(text.sentence_indices) || !text.sentence_indices.length) {
-            throw new Error('Missing recovery sentence identity');
-        }
-        if (!text.sentence_indices.every(function(index) { return coordinate(index, 1); })) {
-            throw new Error('Invalid recovery sentence identity');
-        }
-        return true;
+        validateTextEvidence(text);
+        return text.state === 'missing' || text.state === 'failed';
+    }
+    function hasUnknownTextBucket(text) {
+        var buckets = text.buckets;
+        return Boolean(isPlainObject(buckets) && Array.isArray(buckets.unknown) && buckets.unknown.length);
+    }
+    function hasLemmaState(lemmas, state) {
+        return lemmas.some(function(i) { return i.state === state; });
     }
     function observedWorkState(work) {
-        var hasPending = work.text.state === 'pending' || work.lemmas.some(function(i) { return i.state === 'pending'; });
-        if (hasPending) return 'pending';
-        var hasUnknown = work.text.state === 'unknown' ||
-            !!(work.text.buckets && Array.isArray(work.text.buckets.unknown) && work.text.buckets.unknown.length) ||
-            work.lemmas.some(function(i) { return i.state === 'unknown'; });
-        return hasUnknown ? 'unknown' : 'complete';
+        if (work.text.state === 'pending' || hasLemmaState(work.lemmas, 'pending')) return 'pending';
+        if (work.text.state === 'unknown' || hasUnknownTextBucket(work.text) || hasLemmaState(work.lemmas, 'unknown')) {
+            return 'unknown';
+        }
+        return 'complete';
     }
     function targets(work) {
         if (!work) return {text: false, lemmas: []};
-        if (!work.text || !Array.isArray(work.lemmas)) throw new Error('Invalid unresolved work evidence');
-        var lemmas = work.lemmas.filter(function(item) { return ['missing', 'failed'].indexOf(item.state) !== -1; });
-        lemmas.forEach(function(item) {
-            if (!coordinate(item.sentence_idx, 1) || !coordinate(item.token_order, 0)) {
-                throw new Error('Missing recovery occurrence identity');
-            }
-        });
+        validateWorkEvidence(work);
+        var lemmas = work.lemmas.filter(function(item) { return item.state === 'missing' || item.state === 'failed'; });
         return {text: textTarget(work.text), lemmas: lemmas};
     }
-    function recoveryPlan(work) {
+    function optionalRevision(initialPayload) {
+        var cov = initialPayload && initialPayload.work_coverage;
+        return (isPlainObject(cov) && coordinate(cov.revision, 0)) ? Number(cov.revision) : undefined;
+    }
+    function recoveryPlan(initialPayload) {
+        var rev = optionalRevision(initialPayload);
+        var work = initialPayload ? initialPayload.unresolved_work : null;
+        if (work === undefined || work === null) {
+            return {text: false, textIndices: [], lemmas: [], observed: 'unknown', revision: rev};
+        }
         var resolved = targets(work);
-        if (!work) return {text: false, textIndices: [], lemmas: [], observed: 'complete'};
         return {
             text: resolved.text,
             textIndices: resolved.text ? actionableTextIndices(work.text) : [],
             lemmas: resolved.lemmas,
-            observed: observedWorkState(work)
+            observed: observedWorkState(work),
+            revision: rev
         };
     }
     function transition(state, phase, message) {
-        var allowed = {saving: ['reading', 'failed'], reading: ['recovering', 'succeeded', 'failed', 'unknown'],
-            recovering: ['succeeded', 'failed', 'unknown'], failed: ['saving'],
-            unknown: [], succeeded: ['saving']};
+        var allowed = {
+            saving: ['reading', 'failed'],
+            reading: ['recovering', 'succeeded', 'refreshed', 'failed', 'unknown'],
+            recovering: ['succeeded', 'skipped', 'refused', 'partial', 'failed', 'saved_view_failed', 'unknown'],
+            saved_view_failed: ['succeeded', 'failed', 'saving'],
+            refreshed: ['saving'], skipped: ['saving'], refused: ['saving'],
+            partial: ['saving'], failed: ['saving'], succeeded: ['saving'], unknown: []
+        };
         if ((allowed[state.phase] || []).indexOf(phase) === -1) throw new Error('Invalid Update transition');
         return {phase: phase, message: message || ''};
     }
@@ -100,12 +206,9 @@
         return 'failed';
     }
     function fulfilledOutcomeStatus(value) {
-        var raw = value && typeof value === 'object' ? (value.status || value.phase) : '';
+        var raw = isPlainObject(value) ? (value.status || value.phase) : '';
         if (raw === 'uncertain') return 'unknown';
-        if (['succeeded', 'skipped', 'refused', 'failed', 'unknown', 'saved_view_failed'].indexOf(raw) !== -1) {
-            return raw;
-        }
-        return 'unknown';
+        return CMD_OUTCOMES.indexOf(raw) !== -1 ? raw : 'unknown';
     }
     function normalizeCommandOutcome(kind, settled, formatError) {
         if (settled.status === 'rejected') {
@@ -115,6 +218,43 @@
         var msg = settled.value && typeof settled.value.message === 'string' ? settled.value.message : '';
         if (!msg && status === 'unknown') msg = kind + ' outcome was not acknowledged';
         return {kind: kind, status: status, message: msg};
+    }
+    function validateCoverageSentence(item) {
+        return isPlainObject(item) && coordinate(item.sentence_index, 1) && WORK_STATES.indexOf(item.state) !== -1;
+    }
+    function validateCoverageLemma(item) {
+        var validCoords = coordinate(item.sentence_idx, 1) && coordinate(item.token_order, 0);
+        return isPlainObject(item) && validCoords && WORK_STATES.indexOf(item.state) !== -1 && validOptionalLemma(item.target_lemma);
+    }
+    function coverageOriginValid(cov, origin) {
+        if (!origin || !origin.session) return true;
+        return cov.session_zid === origin.session;
+    }
+    function coverageRevisionValid(cov, minRevision) {
+        if (minRevision === undefined) return cov.revision === undefined || coordinate(cov.revision, 0);
+        return coordinate(cov.revision, 0) && Number(cov.revision) >= Number(minRevision);
+    }
+    function validateCoverageArrays(cov) {
+        if (!Array.isArray(cov.sentences) || !cov.sentences.every(validateCoverageSentence)) {
+            return {valid: false, reason: 'Malformed committed sentence coverage'};
+        }
+        if (!Array.isArray(cov.lemmas) || !cov.lemmas.every(validateCoverageLemma)) {
+            return {valid: false, reason: 'Malformed committed lemma coverage'};
+        }
+        return {valid: true, reason: ''};
+    }
+    function validateCoverage(cov, origin, minRevision) {
+        if (!isPlainObject(cov)) return {valid: false, reason: 'Committed coverage evidence is unavailable'};
+        if (cov.version !== COVERAGE_VERSION || cov.available !== true) {
+            return {valid: false, reason: 'Committed coverage evidence is incompatible or unavailable'};
+        }
+        if (!coverageOriginValid(cov, origin)) {
+            return {valid: false, reason: 'Committed coverage session origin mismatch'};
+        }
+        if (!coverageRevisionValid(cov, minRevision)) {
+            return {valid: false, reason: 'Committed coverage revision is stale or invalid'};
+        }
+        return validateCoverageArrays(cov);
     }
     function lemmaMatchesRequested(reqItem, afterItem) {
         if (Number(reqItem.sentence_idx) !== Number(afterItem.sentence_idx)) return false;
@@ -128,7 +268,7 @@
         var state = afterWork.text.state;
         if (state === 'complete') return false;
         if (state === 'unknown' || state === 'pending') return true;
-        var still = (afterWork.text.sentence_indices || []).map(Number);
+        var still = afterWork.text.sentence_indices.map(Number);
         return requested.textIndices.some(function(idx) { return still.indexOf(idx) !== -1; });
     }
     function unresolvedLemmasRemain(requested, afterWork) {
@@ -138,24 +278,90 @@
             });
         });
     }
-    function checkCommittedResolution(requested, afterPayload) {
+    function sentenceAffirmativelyComplete(idx, covSentences) {
+        return covSentences.some(function(item) {
+            return Number(item.sentence_index) === Number(idx) && item.state === 'complete';
+        });
+    }
+    function sameCoordLemmaCount(reqItem, covLemmas) {
+        return covLemmas.filter(function(item) {
+            return Number(item.sentence_idx) === Number(reqItem.sentence_idx) &&
+                Number(item.token_order) === Number(reqItem.token_order);
+        }).length;
+    }
+    function lemmaAffirmativelyComplete(reqItem, covLemmas) {
+        var reqLem = updateLemmaText(reqItem);
+        return covLemmas.some(function(item) {
+            if (Number(item.sentence_idx) !== Number(reqItem.sentence_idx)) return false;
+            if (Number(item.token_order) !== Number(reqItem.token_order)) return false;
+            if (item.state !== 'complete') return false;
+            var covLem = updateLemmaText(item);
+            if (reqLem) return covLem === reqLem;
+            return !covLem && sameCoordLemmaCount(reqItem, covLemmas) === 1;
+        });
+    }
+    function allRequestedAffirmativelyCovered(requested, cov) {
+        var textOk = requested.textIndices.every(function(idx) {
+            return sentenceAffirmativelyComplete(idx, cov.sentences);
+        });
+        var lemmasOk = requested.lemmas.every(function(item) {
+            return lemmaAffirmativelyComplete(item, cov.lemmas);
+        });
+        return textOk && lemmasOk;
+    }
+    function invalidResolution(reason) {
+        return {valid: false, unresolved: true, reason: reason};
+    }
+    function validateResolutionInputs(afterPayload, origin, minRevision) {
         if (!afterPayload || !afterPayload.unresolved_work) {
-            return {valid: false, unresolved: true, reason: 'Committed verification evidence is unavailable'};
+            return invalidResolution('Committed verification evidence is unavailable');
         }
+        try {
+            validateWorkEvidence(afterPayload.unresolved_work);
+        } catch (err) {
+            return invalidResolution(err.message || 'Malformed committed verification evidence');
+        }
+        return validateCoverage(afterPayload.work_coverage, origin, minRevision);
+    }
+    function textResolutionUncertain(requested, afterWork) {
+        if (!requested.textIndices.length) return false;
+        var state = afterWork.text.state;
+        return state === 'unknown' || state === 'pending' || hasUnknownTextBucket(afterWork.text);
+    }
+    function lemmaResolutionUncertain(requested, afterWork) {
+        return requested.lemmas.some(function(reqItem) {
+            return afterWork.lemmas.some(function(afterItem) {
+                var uncertain = afterItem.state === 'unknown' || afterItem.state === 'pending';
+                return uncertain && lemmaMatchesRequested(reqItem, afterItem);
+            });
+        });
+    }
+    function checkCommittedResolution(requested, afterPayload, origin) {
+        var check = validateResolutionInputs(afterPayload, origin, requested.revision);
+        if (!check.valid) return invalidResolution(check.reason);
         var afterWork = afterPayload.unresolved_work;
-        if (!afterWork.text || !Array.isArray(afterWork.lemmas)) {
-            return {valid: false, unresolved: true, reason: 'Malformed committed verification evidence'};
+        if (textResolutionUncertain(requested, afterWork) || lemmaResolutionUncertain(requested, afterWork)) {
+            return invalidResolution('Committed verification evidence is unknown or pending');
         }
-        var unresolved = unresolvedTextRemains(requested, afterWork) || unresolvedLemmasRemain(requested, afterWork);
-        return {valid: true, unresolved: unresolved, reason: unresolved ? 'unresolved work remains' : ''};
+        if (unresolvedTextRemains(requested, afterWork) || unresolvedLemmasRemain(requested, afterWork)) {
+            return {valid: true, unresolved: true, reason: 'unresolved work remains'};
+        }
+        if (!allRequestedAffirmativelyCovered(requested, afterPayload.work_coverage)) {
+            return invalidResolution('Requested targets were not affirmatively verified in committed coverage');
+        }
+        return {valid: true, unresolved: false, reason: ''};
     }
     function outcomeLabel(outcome) {
         var prefix = outcome.kind === 'text' ? 'Text' : 'Words';
         if (outcome.status === 'succeeded') return prefix + ' saved';
-        if (outcome.status === 'skipped') return 'recovery skipped: ' + (outcome.message || prefix + ' skipped');
-        if (outcome.status === 'refused') return 'recovery refused: ' + (outcome.message || prefix + ' refused');
-        if (outcome.status === 'unknown') return 'outcome unknown: ' + (outcome.message || prefix + ' uncertain');
-        return 'recovery failed: ' + (outcome.message || prefix + ' failed');
+        var labels = {
+            skipped: ['recovery skipped: ', ' skipped'],
+            refused: ['recovery refused: ', ' refused'],
+            saved_view_failed: [prefix + ' saved; view refresh required: ', ''],
+            unknown: ['outcome unknown: ', ' uncertain']
+        };
+        var spec = labels[outcome.status] || ['recovery failed: ', ' failed'];
+        return spec[0] + (outcome.message || (prefix + spec[1]));
     }
     function composeRecoveryMessage(outcomes, resolution) {
         var parts = outcomes.map(outcomeLabel);
@@ -165,33 +371,46 @@
     function isReadbackUnknown(error) {
         return !!(error && (error.unknown === true || error.message === 'Session status request timed out'));
     }
-    function evaluateRecoverySettlement(outcomes, requested, readOutcome) {
+    function classifyReadErrorSettlement(outcomes, readOutcome) {
         var hasUnknownCmd = outcomes.some(function(o) { return o.status === 'unknown'; });
-        if (readOutcome.error) {
-            var unk = hasUnknownCmd || isReadbackUnknown(readOutcome.error);
-            var base = unk ? 'Update outcome unknown; server work may still be active: ' : 'View refreshed; recovery failed: ';
-            return {phase: unk ? 'unknown' : 'failed', message: base + readOutcome.errorText, toastKind: 'error'};
-        }
-        var resolution = checkCommittedResolution(requested, readOutcome.payload);
-        if (hasUnknownCmd || !resolution.valid) {
-            return {
-                phase: 'unknown',
-                message: 'Update outcome unknown; ' + composeRecoveryMessage(outcomes, resolution),
-                toastKind: 'error'
-            };
-        }
+        var unk = hasUnknownCmd || isReadbackUnknown(readOutcome.error);
+        var base = unk ? 'Update outcome unknown; server work may still be active: ' : 'View refreshed; recovery failed: ';
+        return {phase: unk ? 'unknown' : 'failed', message: base + readOutcome.errorText, toastKind: 'error'};
+    }
+    function classifyCommittedPhase(outcomes, resolution) {
         var allSucceeded = outcomes.every(function(o) { return o.status === 'succeeded'; });
-        if (allSucceeded && !resolution.unresolved) {
-            return {phase: 'succeeded', message: 'Session updated', toastKind: 'success'};
+        if (allSucceeded && !resolution.unresolved) return {phase: 'succeeded', message: 'Session updated', toastKind: 'success'};
+        if (outcomes.every(function(o) { return o.status === 'skipped'; })) {
+            return {phase: 'skipped', message: composeRecoveryMessage(outcomes, resolution), toastKind: 'warning'};
+        }
+        if (outcomes.every(function(o) { return o.status === 'refused'; })) {
+            return {phase: 'refused', message: composeRecoveryMessage(outcomes, resolution), toastKind: 'warning'};
+        }
+        if (outcomes.some(function(o) { return o.status === 'succeeded'; })) {
+            return {phase: 'partial', message: composeRecoveryMessage(outcomes, resolution), toastKind: 'error'};
         }
         return {phase: 'failed', message: composeRecoveryMessage(outcomes, resolution), toastKind: 'error'};
     }
+    function evaluateRecoverySettlement(outcomes, requested, readOutcome, origin) {
+        if (readOutcome.error) return classifyReadErrorSettlement(outcomes, readOutcome);
+        var hasUnknownCmd = outcomes.some(function(o) { return o.status === 'unknown'; });
+        var resolution = checkCommittedResolution(requested, readOutcome.payload, origin);
+        if (hasUnknownCmd || !resolution.valid) {
+            return {phase: 'unknown', message: 'Update outcome unknown; ' + composeRecoveryMessage(outcomes, resolution), toastKind: 'error'};
+        }
+        var hasSavedViewFail = outcomes.some(function(o) { return o.status === 'saved_view_failed'; });
+        if (readOutcome.applyError || hasSavedViewFail) {
+            var reason = readOutcome.applyErrorText || composeRecoveryMessage(outcomes, resolution);
+            return {phase: 'saved_view_failed', message: 'Update saved; view projection failed: ' + reason, toastKind: 'error'};
+        }
+        return classifyCommittedPhase(outcomes, resolution);
+    }
     function noMutationOutcome(work) {
         if (work.observed === 'pending') {
-            return {phase: 'succeeded', message: 'View refreshed; server work is still pending.', toastKind: 'info'};
+            return {phase: 'refreshed', message: 'View refreshed; server work is still pending.', toastKind: 'info'};
         }
         if (work.observed === 'unknown') {
-            return {phase: 'succeeded', message: 'View refreshed; translation status is unknown.', toastKind: 'info'};
+            return {phase: 'refreshed', message: 'View refreshed; translation status is unknown.', toastKind: 'info'};
         }
         return {phase: 'succeeded', message: 'Session updated', toastKind: 'success'};
     }
@@ -202,11 +421,15 @@
             item.state = transition(item.state, phase, message);
             if (active(item)) options.project(item.state);
         }
+        function applyView(data) {
+            var applied = options.apply(data);
+            if (applied === false) throw new Error('View projection was ignored');
+        }
         function read(item, readOpts) {
             return options.read(item.origin, readOpts || {committed: true, fresh: true}).then(function(response) {
                 if (!active(item)) throw new Error('Inactive Update origin');
                 var data = view(response, item.origin.session);
-                options.apply(data);
+                applyView(data);
                 return data;
             });
         }
@@ -221,44 +444,55 @@
                     });
                 });
         }
+        function safeApplyAfter(item, data) {
+            try {
+                applyView(data);
+                return {payload: data, error: null, errorText: '', applyError: null, applyErrorText: ''};
+            } catch (applyErr) {
+                return {payload: data, error: null, errorText: '', applyError: applyErr, applyErrorText: options.error(applyErr)};
+            }
+        }
         function readCommittedAfter(item) {
-            return read(item, {committed: true, fresh: true}).then(function(data) {
-                return {payload: data, error: null, errorText: ''};
+            return options.read(item.origin, {committed: true, fresh: true}).then(function(response) {
+                if (!active(item)) throw new Error('Inactive Update origin');
+                return safeApplyAfter(item, view(response, item.origin.session));
             }, function(err) {
-                return {payload: null, error: err, errorText: options.error(err)};
+                return {payload: null, error: err, errorText: options.error(err), applyError: null, applyErrorText: ''};
             });
         }
         function recover(item, initialPayload) {
-            var work = recoveryPlan(initialPayload.unresolved_work);
+            var work = recoveryPlan(initialPayload);
             if (!work.text && !work.lemmas.length) return Promise.resolve(noMutationOutcome(work));
             publish(item, 'recovering', 'View refreshed; recovery pending.');
             return dispatchCommands(item, work).then(function(outcomes) {
                 if (!active(item)) throw new Error('Inactive Update origin');
                 return readCommittedAfter(item).then(function(readOutcome) {
-                    return evaluateRecoverySettlement(outcomes, work, readOutcome);
+                    return evaluateRecoverySettlement(outcomes, work, readOutcome, item.origin);
                 });
             });
         }
+        function failurePrefix(phase) {
+            if (phase === 'saving') return 'Update stopped because Save failed: ';
+            if (phase === 'recovering') return 'View refreshed; recovery failed: ';
+            return 'Update failed: ';
+        }
         function failure(item, error) {
             if (!active(item)) return;
-            var phase = 'failed';
-            var prefix;
-            if (item.state.phase === 'saving') {
-                prefix = 'Update stopped because Save failed: ';
-            } else if (isReadbackUnknown(error)) {
-                phase = 'unknown';
-                prefix = 'Update outcome unknown; server work may still be active: ';
-            } else {
-                prefix = item.state.phase === 'recovering' ? 'View refreshed; recovery failed: ' : 'Update failed: ';
-            }
+            var unknown = item.state.phase !== 'saving' && isReadbackUnknown(error);
+            var phase = unknown ? 'unknown' : 'failed';
+            var prefix = unknown ? 'Update outcome unknown; server work may still be active: ' : failurePrefix(item.state.phase);
             publish(item, phase, prefix + options.error(error));
             options.notify(item.state.message, 'error');
         }
         function locked() {
-            return request && active(request) && (busy(request.state) || request.state.phase === 'unknown');
+            if (!request || !active(request)) return false;
+            return busy(request.state) || request.state.phase === 'unknown' || request.state.phase === 'saved_view_failed';
         }
         function submit() {
-            if (locked()) return request.promise;
+            if (locked()) {
+                options.project(request.state);
+                return request.promise;
+            }
             var item = {origin: options.origin(), id: ++sequence, state: {phase: 'saving', message: 'Updating...'}};
             request = item;
             options.project(item.state);
@@ -275,14 +509,23 @@
             }).catch(function(error) { failure(item, error); });
             return item.promise;
         }
+        function finishRefresh(origin) {
+            if (request && active(request) && request.state.phase === 'saved_view_failed') {
+                publish(request, 'succeeded', 'View refreshed; saved updates applied.');
+                options.notify('View refreshed; saved updates applied.', 'info');
+                return;
+            }
+            options.notify('View refreshed; recovery status is unchanged.', 'info');
+        }
         function refresh() {
             var origin = options.origin();
             return Promise.resolve().then(options.save).then(function() {
+                if (!options.current(origin)) return null;
                 return options.read(origin, {committed: true, fresh: true});
             }).then(function(response) {
-                if (!options.current(origin)) return;
-                options.apply(view(response, origin.session));
-                options.notify('View refreshed; recovery status is unchanged.', 'info');
+                if (!response || !options.current(origin)) return;
+                applyView(view(response, origin.session));
+                finishRefresh(origin);
             }).catch(function(error) { options.notify('View refresh failed: ' + options.error(error), 'error'); });
         }
         return {submit: submit, refresh: refresh, snapshot: function() { return request && request.state; }};

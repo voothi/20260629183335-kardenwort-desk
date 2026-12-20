@@ -23,7 +23,7 @@ import urllib.request
 
 import pytest
 
-from kardenwort_db import KardenwortDB
+from kardenwort_db import KardenwortDB, QueryExecutionError
 import kardenwort_desk as desk
 from kardenwort_desk import ErrorCode, SqliteStorageAdapter, StructuredError
 from kardenwort_isolation import OFFLINE_MOCK_PORT, derive_protected_ports
@@ -4229,3 +4229,161 @@ def test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity
     assert r_sents[1]["sentence_destination"] == "Race S1."
     assert r_sents[2]["sentence_destination"] == "Race S2."
     assert r_sents[3]["sentence_source"] == "123!"
+
+
+# =============================================================================
+# 10. Phase 5 (Task 5.6): Strict extra_fields & Mapping Failure Controls
+# =============================================================================
+
+@pytest.mark.parametrize(
+    "bad_raw,secret_token",
+    [
+        ("{broken-secret-payload", "broken-secret-payload"),
+        ("[1, 2, 3]", "[1, 2, 3]"),
+        ('{"Note": "keep", "extra_fields": "{nested-secret-broken"}', "nested-secret-broken"),
+        ('{"Note": "keep", "extra_fields": [9, 8]}', "[9, 8]"),
+    ],
+    ids=["invalid-outer-json", "non-dict-outer", "invalid-nested-json", "non-dict-nested"],
+)
+def test_task_5_6_malformed_extra_fields_fails_fast_without_losing_bytes(
+    tmp_path: Path, bad_raw: str, secret_token: str
+):
+    """Task 5.6: Malformed outer/nested extra_fields fail fast without leaking content or mutating raw bytes."""
+    import urllib.error
+    import urllib.request
+    from kardenwort_bundle_contracts import SAVE_MODE_SPARSE
+    from kardenwort_controller import ControllerRequestHandler, ProcessSupervisor, SessionArbiter, _controller_runtime
+    from tests.browser_test_server import create_browser_test_server
+
+    cfg, resolved_paths, adapter = _make_sqlite_env(tmp_path)
+    db = adapter.db
+    zid = "20261220190910"
+    adapter.save_session(
+        session_zid=zid,
+        slug="bad-ef",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Haus.",
+        headers=["TokenOrder", "Quotation", "WordSource", "WordDestination", "SentenceSourceIndex", "SentenceSource"],
+        data_rows=[["0", "Haus", "Haus", "dom", "1", "Haus."]],
+    )
+    with db.get_connection() as conn:
+        word_id = conn.execute("SELECT id FROM words WHERE session_zid = ?;", (zid,)).fetchone()["id"]
+        conn.execute("UPDATE words SET extra_fields = ? WHERE id = ?;", (bad_raw, word_id))
+
+    def _raw_bytes() -> str:
+        with db.get_connection(read_only=True) as conn:
+            return conn.execute("SELECT extra_fields FROM words WHERE id = ?;", (word_id,)).fetchone()["extra_fields"]
+
+    def _assert_safe_err(exc: BaseException) -> None:
+        msg = str(exc)
+        assert secret_token not in msg, f"Leaked raw content in error: {msg}"
+        assert (f"word_id={word_id}" in msg) or ("extra_fields" in msg)
+
+    for call in (
+        lambda: db.get_words_by_session(zid, parse_json=True),
+        lambda: db.get_session_bundle(zid),
+        lambda: adapter.restore_session(zid),
+        lambda: db.batch_update_words(zid, [{"sentence_index": 1, "token_order": 0, "updates": {"Note": "x"}}]),
+        lambda: adapter.update_word(zid, 1, 0, "Note", "x"),
+        lambda: db.repair_corrupted_extra_fields(),
+        lambda: adapter.save_session(
+            session_zid=zid,
+            words=[{"sentence_index": 1, "token_order": 0, "lemma": "Haus", "word_destination": "new"}],
+            save_mode=SAVE_MODE_SPARSE,
+        ),
+    ):
+        with pytest.raises(QueryExecutionError) as exc_info:
+            call()
+        _assert_safe_err(exc_info.value)
+        assert _raw_bytes() == bad_raw
+
+    # Real HTTP GET /api/v1/sessions/<zid>/tsv returns HTTP 500 without leaking raw bytes.
+    token = "ef-secret-token"
+    if not cfg.has_section("server"):
+        cfg.add_section("server")
+    cfg.set("server", "api_key", token)
+    with _controller_runtime(create_browser_test_server(ControllerRequestHandler)) as server:
+        server.config = cfg
+        server.resolved_paths = resolved_paths
+        server.api_key = token
+        server.goldendict = {"server_api_key": token}
+        server.arbiter = SessionArbiter(cfg, resolved_paths)
+        server.arbiter.storage_adapter = adapter
+        server.supervisor = ProcessSupervisor(cfg, resolved_paths, enabled=False)
+        server.start()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{server.server_port}/api/v1/sessions/{zid}/tsv",
+            headers={"X-API-Token": token},
+        )
+        with pytest.raises(urllib.error.HTTPError) as http_err:
+            urllib.request.urlopen(req, timeout=5)
+        assert http_err.value.code == 500
+        body = http_err.value.read().decode("utf-8", errors="replace")
+        assert secret_token not in body
+        assert _raw_bytes() == bad_raw
+
+    # Valid optional absence and supported nested legacy JSON remain readable.
+    for ok_val, expected in (
+        (None, None),
+        ("", ""),
+        ("{}", {}),
+        ('{"extra_fields": "{\\"legacy_note\\": \\"ok\\"}"}', {"legacy_note": "ok"}),
+    ):
+        with db.get_connection() as conn:
+            conn.execute("UPDATE words SET extra_fields = ? WHERE id = ?;", (ok_val, word_id))
+        w = db.get_words_by_session(zid, parse_json=True)[0]
+        assert w["extra_fields"] == expected
+
+
+@pytest.mark.parametrize(
+    "case_kind,raw_bytes",
+    [
+        ("broken_ini", b"SECRET_MAPPING_LINE_XYZ = bad\n[fields]\nWordSource\n"),
+        ("dup_fields", b"[fields]\nWordSource\nwordsource\n"),
+        ("ambig_roles", b"[fields]\nA\nB\n\n[desk_columns]\nA=lemma\nB=lemma\n"),
+        ("bad_utf8", b"[fields]\n\xff\xfe\n"),
+    ],
+)
+def test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks(
+    tmp_path: Path, case_kind: str, raw_bytes: bytes
+):
+    """Task 5.6: Malformed configured anki-mapping.ini fails fast across Desk, adapter, and controller."""
+    from kardenwort_controller import SessionArbiter
+
+    bad_map = tmp_path / f"bad_{case_kind}.ini"
+    bad_map.write_bytes(raw_bytes)
+    cfg, resolved_paths, adapter = _make_sqlite_env(tmp_path)
+    bad_paths = dict(resolved_paths, anki_mapping_file=bad_map)
+    adapter.resolved_paths = bad_paths
+    cfg.set("settings", "anki_mapping_file", str(bad_map))
+
+    def _assert_no_leak(exc: BaseException) -> None:
+        msg = str(exc)
+        assert "SECRET_MAPPING_LINE_XYZ" not in msg
+        assert bad_map.name in msg
+
+    for fn in (
+        lambda: desk.load_anki_mapping(bad_map),
+        lambda: desk._load_optional_anki_mapping(bad_paths),
+        lambda: desk.resolve_canonical_anki_headers(bad_paths, cfg),
+        lambda: adapter._default_role_fields_from_mapping(),
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            fn()
+        _assert_no_leak(exc_info.value)
+
+    arbiter = SessionArbiter(cfg, bad_paths)
+    try:
+        with pytest.raises(StructuredError) as ctrl_err:
+            arbiter.enrichment_queue._enrichment_role_columns()
+        assert ctrl_err.value.error_code == ErrorCode.CONFIGURATION_ERROR
+        _assert_no_leak(ctrl_err.value)
+    finally:
+        arbiter.enrichment_queue.shutdown()
+
+    # Absent optional mapping retains documented default behavior.
+    absent_paths = dict(resolved_paths, anki_mapping_file=tmp_path / "does_not_exist.ini")
+    assert desk._load_optional_anki_mapping(absent_paths) is None
+    assert desk.resolve_canonical_anki_headers(absent_paths, None) == list(desk.CANONICAL_ANKI_92_HEADERS)

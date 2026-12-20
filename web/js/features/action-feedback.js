@@ -3,7 +3,7 @@
     'use strict';
     function label(action,phase) {
         var outcomes = {failed:'failed',unknown:'needs attention',uncertain:'needs attention',
-            partial:'needs attention',saved_view_failed:'view needs refresh',skipped:'skipped'};
+            partial:'needs attention',saved_view_failed:'view needs refresh',skipped:'skipped',refused:'refused'};
         if (outcomes[phase]) return action + ' ' + outcomes[phase];
         if (['saving','pending','reading','recovering','applying'].indexOf(phase) !== -1) return action + ' pending';
         return '';

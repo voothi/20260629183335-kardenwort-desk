@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import configparser
+import json
 import logging
 import math
 from pathlib import Path
+import re
+import subprocess
 
 import pytest
 
@@ -634,3 +637,373 @@ def test_extraction_rows_and_provider_diagnostics_redaction():
     assert envelope["error_code"] == "TIMEOUT"
     assert envelope["retryable"] is True
     assert secret not in envelope["message"]
+
+
+# ---------------------------------------------------------------------------
+# 6. F6 Affirmative Committed Coverage & UpdateOperation Pure Contracts
+# ---------------------------------------------------------------------------
+
+
+def test_f6_unresolved_work_bounded_affirmative_coverage():
+    """Task 5.1/5.2: Additive work_coverage reports resolved and pending coordinates with bounds."""
+    assert unresolved.COVERAGE_VERSION == 1
+    assert unresolved.unavailable_coverage() == {
+        "version": 1,
+        "available": False,
+        "truncated": False,
+        "sentences": [],
+        "lemmas": [],
+    }
+
+    bundle = {
+        "session": {"worker_status": "finished"},
+        "sentences": [
+            {
+                "sentence_index": 1,
+                "sentence_source": "Im Haus.",
+                "sentence_destination": "A pause... then more.",
+                "text_provenance": "live:google",
+            },
+            {
+                "sentence_index": 2,
+                "sentence_source": "Leer.",
+                "sentence_destination": "",
+                "text_provenance": "live:google",
+            },
+        ],
+        "words": [
+            {
+                "sentence_index": 1,
+                "token_order": 0,
+                "lemma": "in",
+                "word_destination": "в",
+                "word_provenance": "live:google",
+            },
+            {
+                "sentence_index": 1,
+                "token_order": 0,
+                "lemma": "der",
+                "word_destination": "[FAILED]",
+                "word_provenance": "",
+            },
+        ],
+    }
+    cov = unresolved.project_sqlite_work_coverage(bundle)
+    assert cov == {
+        "version": 1,
+        "available": True,
+        "truncated": False,
+        "sentences": [
+            {"sentence_index": 1, "state": "complete"},
+            {"sentence_index": 2, "state": "complete"},
+        ],
+        "lemmas": [
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "der"},
+        ],
+    }
+    # Legacy zero-based sentence guard and absent bundle return unavailable coverage.
+    assert unresolved.project_sqlite_work_coverage(None) == unresolved.unavailable_coverage()
+    assert unresolved.project_sqlite_work_coverage(
+        {"session": {}, "sentences": [{"sentence_index": 0, "sentence_destination": "x"}], "words": []}
+    ) == unresolved.unavailable_coverage()
+
+    # Worker running marks all coverage entries pending.
+    pending_cov = unresolved.project_sqlite_work_coverage(
+        dict(bundle, session={"worker_status": "running"})
+    )
+    assert all(item["state"] == "pending" for item in pending_cov["sentences"])
+    assert all(item["state"] == "pending" for item in pending_cov["lemmas"])
+
+    # Bounded truncation sets truncated=True and caps sentence and lemma lists.
+    many_sents = [
+        {"sentence_index": i + 1, "sentence_destination": "ok", "text_provenance": "live:google"}
+        for i in range(unresolved.MAX_COVERAGE_SENTENCES + 5)
+    ]
+    many_words = [
+        {
+            "sentence_index": 1,
+            "token_order": i,
+            "lemma": f"w{i}",
+            "word_destination": "ok",
+            "word_provenance": "live:google",
+        }
+        for i in range(unresolved.MAX_COVERAGE_LEMMAS + 5)
+    ]
+    trunc_cov = unresolved.project_sqlite_work_coverage(
+        {"session": {"worker_status": "finished"}, "sentences": many_sents, "words": many_words}
+    )
+    assert trunc_cov["truncated"] is True
+    assert len(trunc_cov["sentences"]) == unresolved.MAX_COVERAGE_SENTENCES
+    assert len(trunc_cov["lemmas"]) == unresolved.MAX_COVERAGE_LEMMAS
+
+
+def _run_update_js_probe(expression: str, payload: object) -> object:
+    script = (
+        "const fs=require('fs'),vm=require('vm'),ctx={window:{},console:console};"
+        "vm.runInNewContext(fs.readFileSync('web/js/features/update.js','utf8'),ctx);"
+        "const input=JSON.parse(process.argv[1]);"
+        f"Promise.resolve(({expression})(ctx.window.UpdateOperation,input))"
+        ".then(out=>process.stdout.write(JSON.stringify(out)))"
+        ".catch(err=>{process.stderr.write(String(err&&err.stack||err));process.exit(2);});"
+    )
+    proc = subprocess.run(
+        ["node", "-e", script, json.dumps(payload)],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    return json.loads(proc.stdout)
+
+
+def test_f6_update_js_affirmative_evidence_matrix_and_cc_ceiling():
+    """Task 5.1/5.2/5.3: UpdateOperation rejects incomplete, malformed, vanished, stale, and unapplied evidence."""
+    base_origin = {"session": "20261220190001"}
+    good_cov = {
+        "version": 1,
+        "available": True,
+        "session_zid": base_origin["session"],
+        "revision": 2,
+        "truncated": False,
+        "sentences": [{"sentence_index": 1, "state": "complete"}],
+        "lemmas": [
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"},
+        ],
+    }
+    good_work = {"text": {"state": "complete", "sentence_indices": []}, "lemmas": []}
+
+    # 1. targets(null) preserves exact public shape {text, lemmas}.
+    targets_res = _run_update_js_probe(
+        "(op) => { const r = op.targets(null); return {keys: Object.keys(r), value: r}; }",
+        {},
+    )
+    assert targets_res == {"keys": ["text", "lemmas"], "value": {"text": False, "lemmas": []}}
+
+    # 2. Malformed unresolved_work shapes must throw in targets() instead of returning silent success.
+    bad_works = [
+        {"text": {}, "lemmas": []},
+        {"text": {"state": "failed", "sentence_indices": []}, "lemmas": []},
+        {"text": {"state": "missing", "sentence_indices": []}, "lemmas": []},
+        {"text": {"state": "complete", "sentence_indices": [1]}, "lemmas": []},
+        {"text": {"state": "failed", "sentence_indices": [1], "buckets": "bad"}, "lemmas": []},
+        {"text": {"state": "failed", "sentence_indices": [1], "buckets": {"bogus": [1]}}, "lemmas": []},
+        {"text": {"state": "failed", "sentence_indices": [1], "buckets": {"failed": "not-arr"}}, "lemmas": []},
+        {"text": {"state": "failed", "sentence_indices": [1], "buckets": {"failed": [0]}}, "lemmas": []},
+        {"text": {"state": "failed", "sentence_indices": [1], "buckets": {"failed": [1], "missing": [1]}},
+         "lemmas": []},
+        {"text": {"state": "failed", "sentence_indices": [1], "buckets": {"failed": [2]}}, "lemmas": []},
+    ]
+    for bad in bad_works:
+        threw = _run_update_js_probe(
+            "(op, w) => { try { op.targets(w); return false; } catch (e) { return true; } }",
+            bad,
+        )
+        assert threw is True, f"Expected targets() to reject malformed work: {bad}"
+
+    # 3. evaluateRecoverySettlement requires affirmative coverage & valid work after recovery.
+    req_text = {
+        "text": True,
+        "textIndices": [1],
+        "lemmas": [{"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "in"}],
+        "revision": 1,
+    }
+    settlement_cases = [
+        # Valid affirmative proof succeeds.
+        ({"unresolved_work": good_work, "work_coverage": good_cov}, "succeeded"),
+        # Empty text object after recovery -> unknown.
+        ({"unresolved_work": {"text": {}, "lemmas": []}, "work_coverage": good_cov}, "unknown"),
+        # Failed text without indices -> unknown.
+        (
+            {"unresolved_work": {"text": {"state": "failed", "sentence_indices": []}, "lemmas": []},
+             "work_coverage": good_cov},
+            "unknown",
+        ),
+        # Unknown text with empty lemmas -> unknown.
+        (
+            {"unresolved_work": {"text": {"state": "unknown", "sentence_indices": []}, "lemmas": []},
+             "work_coverage": good_cov},
+            "unknown",
+        ),
+        # Absent work_coverage -> unknown (cannot certify vanished targets).
+        ({"unresolved_work": good_work}, "unknown"),
+        # Unavailable coverage -> unknown.
+        ({"unresolved_work": good_work, "work_coverage": dict(good_cov, available=False)}, "unknown"),
+        # Wrong coverage version -> unknown.
+        ({"unresolved_work": good_work, "work_coverage": dict(good_cov, version=2)}, "unknown"),
+        # Wrong session origin in coverage -> unknown.
+        ({"unresolved_work": good_work, "work_coverage": dict(good_cov, session_zid="99999999999999")}, "unknown"),
+        # Stale revision in coverage -> unknown.
+        ({"unresolved_work": good_work, "work_coverage": dict(good_cov, revision=0)}, "unknown"),
+        # Vanished sentence target (omitted from coverage) -> unknown.
+        ({"unresolved_work": good_work, "work_coverage": dict(good_cov, sentences=[])}, "unknown"),
+        # Vanished lemma target (only contraction sibling 'der' present) -> unknown.
+        (
+            {
+                "unresolved_work": good_work,
+                "work_coverage": dict(
+                    good_cov,
+                    lemmas=[{"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"}],
+                ),
+            },
+            "unknown",
+        ),
+        # Missing target_lemma in coverage cannot satisfy named 'in'.
+        (
+            {
+                "unresolved_work": good_work,
+                "work_coverage": dict(
+                    good_cov,
+                    lemmas=[{"sentence_idx": 1, "token_order": 0, "state": "complete"}],
+                ),
+            },
+            "unknown",
+        ),
+        # Truncated coverage missing the requested target -> unknown.
+        (
+            {
+                "unresolved_work": good_work,
+                "work_coverage": dict(good_cov, truncated=True, lemmas=[]),
+            },
+            "unknown",
+        ),
+    ]
+    for payload, expected_phase in settlement_cases:
+        res = _run_update_js_probe(
+            """(op, inp) => op.evaluateRecoverySettlement(
+                [{kind: 'text', status: 'succeeded', message: ''}, {kind: 'words', status: 'succeeded', message: ''}],
+                inp.req,
+                {payload: inp.payload, error: null, errorText: '', applyError: null, applyErrorText: ''},
+                inp.origin
+            )""",
+            {"req": req_text, "payload": payload, "origin": base_origin},
+        )
+        assert res["phase"] == expected_phase, (payload, res)
+        if expected_phase != "succeeded":
+            assert res["message"] != "Session updated", (payload, res)
+
+    # 4. Absent unresolved_work on initial read refreshes with unknown status & zero mutations.
+    absent_init = _run_update_js_probe(
+        """async (op, origin) => {
+            const notes = [];
+            let calls = {text: 0, words: 0};
+            const mgr = op.create({
+                origin: () => origin,
+                current: () => true,
+                save: async () => {},
+                read: async () => ({ok: true, data: {data: {
+                    session_zid: origin.session, stage: 'finished', translatedText: 'ok'
+                }}}),
+                apply: () => true,
+                text: async () => { calls.text++; return {status: 'succeeded'}; },
+                words: async () => { calls.words++; return {status: 'succeeded'}; },
+                project: () => {},
+                error: e => String(e && e.message || e),
+                notify: (msg, kind) => notes.push({msg, kind}),
+            });
+            await mgr.submit();
+            return {state: mgr.snapshot(), notes, calls};
+        }""",
+        base_origin,
+    )
+    assert absent_init["calls"] == {"text": 0, "words": 0}
+    assert absent_init["state"]["phase"] == "refreshed"
+    assert "unknown" in absent_init["state"]["message"].lower()
+    assert all(n["msg"] != "Session updated" for n in absent_init["notes"])
+
+    # 5. Ignored stream (apply returns false) and thrown projection settle as saved_view_failed after commit.
+    for apply_mode in ("false", "throw"):
+        apply_body = "() => false" if apply_mode == "false" else "() => { throw new Error('DOM projection boom'); }"
+        proj_res = _run_update_js_probe(
+            f"""async (op, inp) => {{
+                let readCount = 0;
+                const notes = [];
+                const mgr = op.create({{
+                    origin: () => inp.origin,
+                    current: () => true,
+                    save: async () => {{}},
+                    read: async () => {{
+                        readCount++;
+                        if (readCount === 1) {{
+                            return {{ok: true, data: {{data: {{
+                                session_zid: inp.origin.session, stage: 'finished', translatedText: 'old',
+                                unresolved_work: {{text: {{state: 'failed', sentence_indices: [1]}}, lemmas: []}},
+                                work_coverage: Object.assign({{}}, inp.cov, {{
+                                    revision: 1, sentences: [{{sentence_index: 1, state: 'failed'}}]
+                                }}),
+                            }}}}}};
+                        }}
+                        return {{ok: true, data: {{data: {{
+                            session_zid: inp.origin.session, stage: 'finished', translatedText: 'new',
+                            unresolved_work: {{text: {{state: 'complete', sentence_indices: []}}, lemmas: []}},
+                            work_coverage: inp.cov,
+                        }}}}}};
+                    }},
+                    apply: (data) => readCount === 1 ? true : ({apply_body})(),
+                    text: async () => ({{status: 'succeeded', message: ''}}),
+                    words: async () => ({{status: 'succeeded', message: ''}}),
+                    project: () => {{}},
+                    error: e => String(e && e.message || e),
+                    notify: (msg, kind) => notes.push({{msg, kind}}),
+                }});
+                await mgr.submit();
+                return {{state: mgr.snapshot(), notes}};
+            }}""",
+            {"origin": base_origin, "cov": good_cov},
+        )
+        assert proj_res["state"]["phase"] == "saved_view_failed", (apply_mode, proj_res)
+        assert all(n["msg"] != "Session updated" for n in proj_res["notes"])
+
+    # 6. Mixed/skipped/refused outcome phases stay distinct.
+    for cmd_statuses, expected_phase in (
+        ([{"kind": "text", "status": "skipped", "message": "skip"}], "skipped"),
+        ([{"kind": "text", "status": "refused", "message": "refused"}], "refused"),
+        (
+            [
+                {"kind": "text", "status": "succeeded", "message": ""},
+                {"kind": "words", "status": "failed", "message": "boom"},
+            ],
+            "partial",
+        ),
+        (
+            [
+                {"kind": "text", "status": "succeeded", "message": ""},
+                {"kind": "words", "status": "skipped", "message": "skip"},
+            ],
+            "partial",
+        ),
+    ):
+        mixed = _run_update_js_probe(
+            """(op, inp) => op.evaluateRecoverySettlement(
+                inp.outcomes,
+                inp.req,
+                {
+                    payload: {unresolved_work: inp.work, work_coverage: inp.cov},
+                    error: null,
+                    errorText: '',
+                    applyError: null,
+                    applyErrorText: ''
+                },
+                inp.origin
+            )""",
+            {"outcomes": cmd_statuses, "req": req_text, "work": good_work, "cov": good_cov, "origin": base_origin},
+        )
+        assert mixed["phase"] == expected_phase, (cmd_statuses, mixed)
+
+    # 7. Every function in web/js/features/update.js stays at CC <= 7 and pure (no browser I/O globals).
+    update_src = Path("web/js/features/update.js").read_text(encoding="utf-8")
+    assert not re.search(r"\b(?:fetch|document|localStorage|sessionStorage)\b", update_src)
+    from tests.test_preference_js_structure import function_body
+
+    func_names = [
+        name
+        for name in re.findall(r"\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", update_src)
+        if name != "create"  # closure factory whose inner functions are each measured below
+    ]
+    assert func_names
+    scores = {
+        name: 1 + len(re.findall(r"\b(?:if|for|while|case|catch)\b|&&|\|\||\?", function_body(update_src, name)))
+        for name in func_names
+    }
+    assert max(scores.values()) <= 7, scores

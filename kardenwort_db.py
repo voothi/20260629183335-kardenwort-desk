@@ -282,58 +282,100 @@ class KardenwortConnection(sqlite3.Connection):
             self._close_preserving_primary(has_primary=primary_failed)
 
 
-def sanitize_extra_fields(data: Any) -> Dict[str, Any]:
-    """
-    Sanitizes extra_fields by recursively unwrapping any nested 'extra_fields'
-    or 'extrafields' dictionaries/strings, flattening them into a single clean dictionary,
-    and ensuring no recursive 'extra_fields' or 'extrafields' subkey remains.
-    """
+_MAX_EXTRA_FIELDS_DEPTH = 32
+
+
+def _extra_fields_error(record_label: str, detail: str):
+    scope = f" for {record_label}" if record_label else ""
+    return QueryExecutionError("INVALID_STATE", f"Malformed extra_fields{scope}: {detail}")
+
+
+def _parse_outer_extra_fields(data: Any, record_label: str) -> Optional[Dict[str, Any]]:
     if data is None:
         return {}
+    if isinstance(data, dict):
+        return dict(data)
     if isinstance(data, str):
-        data = data.strip()
-        if not data:
+        cleaned = data.strip()
+        if not cleaned:
             return {}
         try:
-            data = json.loads(data)
-        except Exception:
-            return {}
-    if not isinstance(data, dict):
-        return {}
+            parsed = json.loads(cleaned)
+        except (ValueError, TypeError) as exc:
+            raise _extra_fields_error(record_label, f"invalid JSON ({type(exc).__name__})") from None
+        if not isinstance(parsed, dict):
+            raise _extra_fields_error(record_label, f"expected JSON object, got {type(parsed).__name__}")
+        return parsed
+    raise _extra_fields_error(record_label, f"expected object or JSON string, got {type(data).__name__}")
 
-    merged: Dict[str, Any] = {}
-    queue: List[Dict[str, Any]] = [dict(data)]
 
-    while queue:
-        curr = queue.pop(0)
-        for k, v in list(curr.items()):
-            k_norm = k.strip().lower().replace("_", "")
-            if k_norm == "extrafields":
-                parsed_nested = None
-                if isinstance(v, str):
-                    v_clean = v.strip()
-                    if v_clean:
-                        try:
-                            parsed_nested = json.loads(v_clean)
-                        except Exception:
-                            parsed_nested = None
-                elif isinstance(v, dict):
-                    parsed_nested = dict(v)
-                if isinstance(parsed_nested, dict):
-                    queue.append(parsed_nested)
-            else:
-                if k not in merged or (merged[k] is None and v is not None):
-                    merged[k] = v
+def _parse_nested_extra_value(value: Any, record_label: str) -> Optional[Dict[str, Any]]:
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        try:
+            parsed = json.loads(cleaned)
+        except (ValueError, TypeError) as exc:
+            raise _extra_fields_error(record_label, f"invalid nested JSON ({type(exc).__name__})") from None
+        if not isinstance(parsed, dict):
+            raise _extra_fields_error(record_label, f"expected nested JSON object, got {type(parsed).__name__}")
+        return parsed
+    raise _extra_fields_error(record_label, f"expected nested object or JSON string, got {type(value).__name__}")
 
-    # Clean occurrence_data if present
-    if "occurrence_data" in merged and isinstance(merged["occurrence_data"], dict):
-        occ = merged["occurrence_data"]
+
+def _strip_occurrence_extra_keys(merged: Dict[str, Any]) -> None:
+    occ = merged.get("occurrence_data")
+    if isinstance(occ, dict):
         occ.pop("extra_fields", None)
         occ.pop("extrafields", None)
-
     merged.pop("extra_fields", None)
     merged.pop("extrafields", None)
+
+
+def _merge_extra_entry(
+    key: str,
+    value: Any,
+    merged: Dict[str, Any],
+    queue: List[Tuple[Dict[str, Any], int]],
+    depth: int,
+    record_label: str,
+) -> None:
+    k_norm = key.strip().lower().replace("_", "")
+    if k_norm == "extrafields":
+        if depth >= _MAX_EXTRA_FIELDS_DEPTH:
+            raise _extra_fields_error(record_label, "nesting depth exceeded")
+        nested = _parse_nested_extra_value(value, record_label)
+        if nested is not None:
+            queue.append((nested, depth + 1))
+        return
+    if key not in merged or (merged[key] is None and value is not None):
+        merged[key] = value
+
+
+def parse_extra_fields_strict(data: Any, *, record_label: str = "") -> Dict[str, Any]:
+    """Strictly parse and unwrap extra_fields JSON without leaking raw content or inventing defaults."""
+    root = _parse_outer_extra_fields(data, record_label)
+    merged: Dict[str, Any] = {}
+    queue: List[Tuple[Dict[str, Any], int]] = [(root, 0)]
+    while queue:
+        curr, depth = queue.pop(0)
+        for key, value in list(curr.items()):
+            _merge_extra_entry(key, value, merged, queue, depth, record_label)
+    _strip_occurrence_extra_keys(merged)
     return merged
+
+
+def sanitize_extra_fields(data: Any) -> Dict[str, Any]:
+    """Legacy compat wrapper; production paths MUST call parse_extra_fields_strict."""
+    try:
+        return parse_extra_fields_strict(data)
+    except QueryExecutionError:
+        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -589,7 +631,7 @@ class KardenwortDB:
                 if sanitized_rows > 0:
                     self.logger.log("INFO", f"Sanitized legacy extra_fields in {sanitized_rows} rows", zid=zid)
             except Exception as se:
-                self.logger.log("WARNING", f"Auto-sanitization of extra_fields skipped: {se}", zid=zid)
+                self.logger.log("WARNING", f"Auto-sanitization of extra_fields skipped ({type(se).__name__}): {se}", zid=zid)
 
             total_dur = (time.perf_counter() - start_t) * 1000.0
             result = {
@@ -2955,27 +2997,20 @@ class KardenwortDB:
     def _serialize_extra_fields(self, extra_fields: Any) -> Optional[str]:
         if extra_fields is None:
             return None
-        if isinstance(extra_fields, (dict, list)):
-            if isinstance(extra_fields, dict):
-                extra_fields = sanitize_extra_fields(extra_fields)
-            return json.dumps(extra_fields, ensure_ascii=False)
-        if isinstance(extra_fields, str):
-            extra_fields = extra_fields.strip()
-            if not extra_fields:
-                return None
-            try:
-                parsed = json.loads(extra_fields)
-                if isinstance(parsed, dict):
-                    parsed = sanitize_extra_fields(parsed)
-                    return json.dumps(parsed, ensure_ascii=False)
-            except (ValueError, TypeError) as exc:
-                self.logger.log("WARN", f"Failed parsing extra_fields JSON string during serialization: {exc}")
-        return str(extra_fields)
+        if isinstance(extra_fields, str) and not extra_fields.strip():
+            return None
+        cleaned = parse_extra_fields_strict(extra_fields, record_label="serialize")
+        return json.dumps(cleaned, ensure_ascii=False)
 
     def _deserialize_extra_fields(self, record: Dict[str, Any]) -> Dict[str, Any]:
         raw = record.get("extra_fields")
         if raw:
-            record["extra_fields"] = sanitize_extra_fields(raw)
+            label = f"word_id={record.get('id', '?')}"
+            try:
+                record["extra_fields"] = parse_extra_fields_strict(raw, record_label=label)
+            except QueryExecutionError as exc:
+                self.logger.log("ERROR", str(exc))
+                raise
         return record
 
     def insert_word(self, word: Dict[str, Any], zid: Optional[str] = None) -> int:
@@ -3290,7 +3325,12 @@ class KardenwortDB:
                 raw_ef = r["extra_fields"]
                 if not raw_ef or not predicate(raw_ef):
                     continue
-                cleaned = sanitize_extra_fields(raw_ef)
+                label = f"word_id={r['id']}"
+                try:
+                    cleaned = parse_extra_fields_strict(raw_ef, record_label=label)
+                except QueryExecutionError as exc:
+                    self.logger.log("ERROR", str(exc))
+                    raise
                 new_serialized = self._serialize_extra_fields(cleaned)
                 if new_serialized != raw_ef:
                     to_update.append((new_serialized, r["id"]))
@@ -3442,7 +3482,7 @@ class KardenwortDB:
         if col_name == "gender":
             return cls._cast_gender(f_v)
         if col_name == "extra_fields":
-            return serialize_fn(sanitize_extra_fields(f_v))
+            return serialize_fn(parse_extra_fields_strict(f_v, record_label="batch_update"))
         return f_v
 
     @staticmethod
@@ -3460,9 +3500,9 @@ class KardenwortDB:
         custom_fields.pop("extra_fields", None)
         custom_fields.pop("extrafields", None)
         if "extra_fields" in direct_cols and custom_fields:
-            base_ef = sanitize_extra_fields(direct_cols["extra_fields"])
+            base_ef = parse_extra_fields_strict(direct_cols["extra_fields"], record_label="batch_merge")
             base_ef.update(custom_fields)
-            direct_cols["extra_fields"] = serialize_fn(sanitize_extra_fields(base_ef))
+            direct_cols["extra_fields"] = serialize_fn(parse_extra_fields_strict(base_ef, record_label="batch_merge"))
             return {}
         return custom_fields
 
@@ -3515,11 +3555,12 @@ class KardenwortDB:
         updated = 0
         cursor.execute(f"SELECT id, extra_fields FROM words WHERE id IN ({placeholders});", target_ids)
         for row in cursor.fetchall():
-            ef_dict = sanitize_extra_fields(row["extra_fields"])
+            label = f"word_id={row['id']}"
+            ef_dict = parse_extra_fields_strict(row["extra_fields"], record_label=label)
             ef_dict.update(custom_fields)
             cursor.execute(
                 "UPDATE words SET extra_fields = ? WHERE id = ?;",
-                (serialize_fn(sanitize_extra_fields(ef_dict)), row["id"]),
+                (serialize_fn(parse_extra_fields_strict(ef_dict, record_label=label)), row["id"]),
             )
             if not has_direct and cursor.rowcount > 0:
                 updated += cursor.rowcount
@@ -3612,6 +3653,14 @@ class KardenwortDB:
 
         return updated_count
 
+    @staticmethod
+    def _is_malformed_extra_fields_raw(raw: str) -> bool:
+        try:
+            parse_extra_fields_strict(raw)
+        except QueryExecutionError:
+            return True
+        return False
+
     def repair_corrupted_extra_fields(self, zid: Optional[str] = None) -> int:
         """
         Scans the words table for records with corrupted, bloated, or recursively nested extra_fields,
@@ -3619,7 +3668,12 @@ class KardenwortDB:
         Returns the number of rows repaired.
         """
         return self._sanitize_extra_fields_where(
-            lambda raw: '"extra_fields"' in raw or '"extrafields"' in raw or len(raw) > 2048,
+            lambda raw: (
+                '"extra_fields"' in raw
+                or '"extrafields"' in raw
+                or len(raw) > 2048
+                or self._is_malformed_extra_fields_raw(raw)
+            ),
             zid=zid,
         )
 

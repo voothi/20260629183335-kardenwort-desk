@@ -1470,3 +1470,400 @@ def test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_
         assert set(db_words.keys()) == {(1, 1)}
         restored = env.adapter.restore_session(zid)
         assert len(restored["data_rows"]) == 1
+
+
+# =============================================================================
+# 7. Phase 5 (F6): Affirmative work_coverage on /session/status & Vanished Target
+# =============================================================================
+
+def test_session_status_reports_affirmative_work_coverage_and_detects_vanished_target(tmp_path: Path):
+    """Task 5.1/5.2: /session/status (warm, cold, committed=1) returns bounded affirmative work_coverage."""
+    zid = "20261220190101"
+    contraction_rows = [
+        ["0", "Im", "in", "[FAILED]", "1", "Im Haus.", "A pause... then more.", "", "", "0"],
+        ["0", "Im", "der", "art", "1", "Im Haus.", "A pause... then more.", "", "", "0"],
+    ]
+    with _reword_world(tmp_path, backend="sqlite", provider="google", seed_default=False) as env:
+        env.seed(zid, contraction_rows, text="Im Haus.", text_mode="single")
+        with env.adapter.db.get_connection() as conn:
+            conn.execute(
+                "UPDATE sentences SET text_provenance = 'live:google' WHERE session_zid = ? AND sentence_index = 1;",
+                (zid,),
+            )
+            conn.execute(
+                "UPDATE words SET word_destination = '[FAILED]', word_provenance = NULL "
+                "WHERE session_zid = ? AND lemma = 'in';",
+                (zid,),
+            )
+            conn.execute(
+                "UPDATE words SET word_provenance = 'live:google' WHERE session_zid = ? AND lemma = 'der';",
+                (zid,),
+            )
+
+        # Warm, cold, and committed=1 agree on unresolved_work and affirmative work_coverage.
+        for mode in ("warm", "cold", "committed"):
+            if mode == "cold":
+                env.arbiter.sessions.clear()
+            suffix = "&committed=1" if mode == "committed" else ""
+            st, body = _get_json(env.port, f"/session/status?zid={zid}{suffix}")
+            assert st == 200, (mode, body)
+            data = body["data"]
+            assert data["unresolved_work"] == {
+                "text": {"state": "complete", "sentence_indices": []},
+                "lemmas": [{"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "in"}],
+            }
+            cov = data["work_coverage"]
+            assert cov["version"] == 1
+            assert cov["available"] is True
+            assert cov["session_zid"] == zid
+            assert type(cov["revision"]) is int and cov["revision"] >= 0
+            assert cov["truncated"] is False
+            assert cov["sentences"] == [{"sentence_index": 1, "state": "complete"}]
+            assert cov["lemmas"] == [
+                {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "in"},
+                {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"},
+            ]
+
+        # Vanished target: concurrent delete removes failed 'in' while 'der' remains.
+        with env.adapter.db.get_connection() as conn:
+            conn.execute("DELETE FROM words WHERE session_zid = ? AND lemma = 'in';", (zid,))
+        st_del, body_del = _get_json(env.port, f"/session/status?zid={zid}&committed=1")
+        assert st_del == 200, body_del
+        del_data = body_del["data"]
+        assert del_data["unresolved_work"]["lemmas"] == []
+        # Coverage omits 'in' while retaining 'der', allowing affirmative check to catch the vanished row.
+        assert del_data["work_coverage"]["lemmas"] == [
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"}
+        ]
+
+        # Running worker projects pending across both unresolved_work and work_coverage.
+        with env.adapter.db.get_connection() as conn:
+            conn.execute("UPDATE sessions SET worker_status = 'running' WHERE zid = ?;", (zid,))
+        st_pend, body_pend = _get_json(env.port, f"/session/status?zid={zid}&committed=1")
+        assert st_pend == 200, body_pend
+        assert body_pend["data"]["unresolved_work"]["text"]["state"] == "pending"
+        assert body_pend["data"]["work_coverage"]["sentences"] == [{"sentence_index": 1, "state": "pending"}]
+        assert body_pend["data"]["work_coverage"]["lemmas"] == [
+            {"sentence_idx": 1, "token_order": 0, "state": "pending", "target_lemma": "der"}
+        ]
+
+        # Legacy zero-based sentence_index reports unavailable coverage.
+        legacy_zid = "20261220190102"
+        env.adapter.save_session(
+            session_zid=legacy_zid,
+            slug="legacy-zero",
+            source_language="de",
+            target_language="ru",
+            text_mode="single",
+            source_raw_text="Der Hund.",
+            headers=["WordSource", "WordDestination", "TokenOrder"],
+            data_rows=[["Hund", "", "0"]],
+            sentences=[{"sentence_index": 0, "sentence_source": "Der Hund.", "sentence_destination": "The dog."}],
+        )
+        st_leg, body_leg = _get_json(env.port, f"/session/status?zid={legacy_zid}")
+        assert st_leg == 200, body_leg
+        assert body_leg["data"]["work_coverage"]["available"] is False
+        assert body_leg["data"]["work_coverage"]["version"] == 1
+        assert body_leg["data"]["work_coverage"]["session_zid"] == legacy_zid
+
+
+# =============================================================================
+# 8. Phase 5 (Task 5.5): Independent Real-Mapping Re-text & Retry Verification
+# =============================================================================
+
+@pytest.mark.parametrize("backend", ["sqlite", "tsv"])
+def test_task_5_5_http_retext_and_retry_real_92col_mapping_empty_unchanged_failed_late(
+    tmp_path: Path, backend: str
+):
+    """Task 5.5: Independent HTTP Re-text/Retry check with real 92-col mapping and translated padding."""
+    real_mapping_text = (ROOT_DIR / "anki-mapping.ini").read_text(encoding="utf-8")
+    real_mapping = desk.load_anki_mapping(ROOT_DIR / "anki-mapping.ini")
+    headers_92 = list(real_mapping["fields"].keys())
+    assert len(headers_92) == 92
+
+    gate = threading.Event()
+    entered = threading.Event()
+    state = {"mode": "normal", "prefix": "p1"}
+
+    def _custom_translate(provider: str, text: str, _source: str, _target: str) -> str:
+        if state["mode"] == "empty":
+            return ""
+        if state["mode"] == "gated":
+            entered.set()
+            assert gate.wait(timeout=5.0)
+        lines = text.splitlines()
+        return "\n".join(f"{state['prefix']} {provider}: {line}" for line in lines)
+
+    def _expected_dual(prefix: str, provider: str) -> dict[int, tuple[str, str]]:
+        m1 = f"{prefix} {provider}: Haus eins."
+        m2 = f"{prefix} {provider}: Baum zwei."
+        padded = desk.pad_translated_sentences([m1, m2], words_before=1, words_after=1, max_words=0)
+        assert padded[0] != m1 and padded[1] != m2
+        return {1: (m1, padded[0]), 2: (m2, padded[1])}
+
+    zid = "20261220190501"
+    specs = [
+        ("1", "Haus", "house", "Haus eins.", "OldMain1", "OldPad1"),
+        ("2", "Baum", "tree", "Baum zwei.", "OldMain2", "OldPad2"),
+    ]
+
+    with _reword_world(
+        tmp_path,
+        backend=backend,
+        mapping_text=real_mapping_text,
+        seed_default=False,
+        failover_strategy="strict",
+        text_chain="google",
+    ) as env:
+        env.trans_twin._translate_fn = _custom_translate
+        env.config.set("settings", "anki_context_mode", "both")
+        env.config.set("settings", "anki_translated_context_words_before", "1")
+        env.config.set("settings", "anki_translated_context_words_after", "1")
+        if not env.config.has_section("translation"):
+            env.config.add_section("translation")
+        env.config.set("translation", "translation_max_retries", "1")
+        roles = _seed_real_92col_session(env, zid, headers_92, specs, text="Haus eins.\nBaum zwei.")
+        assert roles["sentence_destination"] == "SentenceDestination2"
+        if backend == "tsv":
+            env.tsv_path(zid).with_suffix(".txt").write_text("Haus eins.\nBaum zwei.", encoding="utf-8")
+
+        def _assert_all_layers(expected_cols: dict[int, tuple[str, str]], returned_data: dict[str, Any]) -> None:
+            ret_rows = returned_data["data_rows"]
+            assert _sentence_cols_by_index(headers_92, ret_rows) == expected_cols
+            warm = env.arbiter.sessions[zid]
+            assert _sentence_cols_by_index(warm["headers"], warm["data_rows"]) == expected_cols
+            assert returned_data["fingerprint"] == warm["fingerprint"]
+            if backend == "sqlite":
+                reopened = desk.SqliteStorageAdapter(
+                    config=env.config,
+                    resolved_paths=env.paths,
+                    db_path=env.paths["sqlite_db_path"],
+                    read_only=True,
+                )
+                restored = reopened.restore_session(zid)
+                assert _sentence_cols_by_index(restored["headers"], restored["data_rows"]) == expected_cols
+                db_sents = {
+                    s["sentence_index"]: (s["sentence_destination"], s["sentence_destination2"])
+                    for s in reopened.db.get_sentences_by_session(zid)
+                }
+                assert db_sents == expected_cols
+                assert returned_data["fingerprint"] == desk.canonical_sqlite_fingerprint(restored)
+            else:
+                _, disk_h, disk_r = desk.load_tsv_rows(env.tsv_path(zid))
+                assert _sentence_cols_by_index(disk_h, disk_r) == expected_cols
+                assert returned_data["fingerprint"] == desk.compute_content_fingerprint(disk_r)
+
+        # 1. Normal Re-text through real HTTP + real TranslationTwin produces distinct main != padded.
+        st_ok, body_ok = _post_json(
+            env.port, "/session/retext", {"session_zid": zid, "language": "de", "text_mode": "multi"}
+        )
+        assert st_ok == 200, body_ok
+        exp1 = _expected_dual("p1", "google")
+        _assert_all_layers(exp1, body_ok["data"])
+
+        # 2. Unchanged Re-text keeps exact main/padded and fingerprint inputs consistent.
+        st_same, body_same = _post_json(
+            env.port, "/session/retext", {"session_zid": zid, "language": "de", "text_mode": "multi"}
+        )
+        assert st_same == 200, body_same
+        _assert_all_layers(exp1, body_same["data"])
+
+        # 3. Empty provider output rejects with HTTP 500 DESK_FAILED and preserves all layers.
+        before_empty = env.snapshot()
+        before_fp = env.arbiter.sessions[zid]["fingerprint"]
+        state["mode"] = "empty"
+        st_empty, body_empty = _post_json(
+            env.port, "/session/retext", {"session_zid": zid, "language": "de", "text_mode": "multi"}
+        )
+        assert st_empty == 500 and body_empty["error_code"] == "DESK_FAILED", body_empty
+        assert env.snapshot() == before_empty
+        assert env.arbiter.sessions[zid]["fingerprint"] == before_fp
+
+        # 4. Late Re-text racing with concurrent WordDestination edit preserves BOTH edit and dual destinations.
+        state["mode"] = "gated"
+        state["prefix"] = "p2"
+        holder: dict[str, Any] = {}
+
+        def _run_late_retext() -> None:
+            holder["result"] = _post_json(
+                env.port, "/session/retext", {"session_zid": zid, "language": "de", "text_mode": "multi"}
+            )
+
+        t = threading.Thread(target=_run_late_retext)
+        t.start()
+        try:
+            assert entered.wait(timeout=5.0)
+            edit_item = {
+                "row_id": 0,
+                "sentence_idx": 1,
+                "token_order": 0,
+                "column": "WordDestination",
+                "value": "concurrent-haus",
+            }
+            if backend == "sqlite":
+                env.arbiter.save_session(zid, [edit_item], language="de")
+            else:
+                with pytest.raises(StructuredError) as man_err:
+                    env.arbiter.save_session(zid, [edit_item], language="de")
+                assert man_err.value.error_code == ErrorCode.INVALID_STATE
+        finally:
+            gate.set()
+            t.join(timeout=5.0)
+        st_late, body_late = holder["result"]
+        assert st_late == 200, body_late
+        exp2 = _expected_dual("p2", "google")
+        _assert_all_layers(exp2, body_late["data"])
+
+        def _word_dest_s1() -> str:
+            if backend == "sqlite":
+                return env.values(zid)[(1, 0)]
+            _, h_cur, r_cur = desk.load_tsv_rows(env.tsv_path(zid))
+            s_i = h_cur.index("SentenceSourceIndex")
+            w_i = h_cur.index("WordDestination")
+            return next(row[w_i] for row in r_cur if int(row[s_i]) == 1)
+
+        expected_w0 = "concurrent-haus" if backend == "sqlite" else "house"
+        assert _word_dest_s1() == expected_w0
+
+        # 5. Retry recovers cleared sentences with distinct main != padded across all layers.
+        state["mode"] = "normal"
+        state["prefix"] = "p3"
+        if backend == "sqlite":
+            with env.adapter.db.get_connection() as conn:
+                conn.execute("UPDATE sentences SET sentence_destination = '' WHERE session_zid = ?;", (zid,))
+        else:
+            comments, h_disk, r_disk = desk.load_tsv_rows(env.tsv_path(zid))
+            sd_idx = h_disk.index("SentenceDestination")
+            for row in r_disk:
+                row[sd_idx] = ""
+            desk.save_tsv_rows_safely(env.tsv_path(zid), comments, h_disk, r_disk)
+            env.arbiter.sessions[zid]["data_rows"] = r_disk
+        st_ret, body_ret = _post_json(env.port, "/session/retry", {"session_zid": zid, "language": "de"})
+        assert st_ret == 200, body_ret
+        exp3 = _expected_dual("p3", "google")
+        _assert_all_layers(exp3, body_ret["data"])
+        assert _word_dest_s1() == expected_w0
+
+        # 6. Failed provider (503 strict) rejects Re-text with zero mutations (run last because cooldown triggers).
+        before_fail = env.snapshot()
+        env.trans_twin.set_provider_mode("google", "503")
+        st_fail, body_fail = _post_json(
+            env.port, "/session/retext", {"session_zid": zid, "language": "de", "text_mode": "multi"}
+        )
+        assert st_fail == 500 and body_fail["error_code"] == "DESK_FAILED", body_fail
+        assert env.snapshot() == before_fail
+        env.trans_twin.set_provider_mode("google", "ok")
+
+
+def test_task_5_5_single_destination_mapping_never_clobbers_main_with_padded(tmp_path: Path):
+    """Task 5.5: Single-destination layout stores main exactly once without padded overwrite."""
+    mapping_text = REWORD_MAPPING
+    zid = "20261220190502"
+    with _reword_world(tmp_path, backend="sqlite", mapping_text=mapping_text, seed_default=False) as env:
+        env.config.set("settings", "anki_context_mode", "both")
+        env.config.set("settings", "anki_translated_context_words_before", "1")
+        env.config.set("settings", "anki_translated_context_words_after", "1")
+        env.seed(zid, [["0", "Haus", "Haus", "house", "1", "Haus eins.", "Old1.", "/h/", "n.", "0"],
+                       ["0", "Baum", "Baum", "tree", "2", "Baum zwei.", "Old2.", "/b/", "n.", "0"]],
+                 text="Haus eins.\nBaum zwei.", text_mode="multi")
+        st, body = _post_json(env.port, "/session/retext", {"session_zid": zid, "language": "de", "text_mode": "multi"})
+        assert st == 200, body
+        h = env.arbiter.sessions[zid]["headers"]
+        r = body["data"]["data_rows"]
+        s_col = h.index("SentenceSourceIndex")
+        d_col = h.index("SentenceDestination")
+        got = {int(row[s_col]): row[d_col] for row in r}
+        assert got == {1: "google: Haus eins.", 2: "google: Baum zwei."}
+
+
+# =============================================================================
+# 9. Phase 5 (Task 5.6): Failed Sentence Read Is Distinct From Empty Work
+# =============================================================================
+
+@pytest.mark.parametrize("cached_sent_dest", ["Cached house.", ""], ids=["cached-complete", "cached-empty"])
+def test_task_5_6_failed_sqlite_sentence_read_emits_failure_without_provider_dispatch(
+    tmp_path: Path, cached_sent_dest: str
+):
+    """Task 5.6: Failed authoritative SQLite sentence read never falls back to empty/cached work."""
+    zid = "20261220190901"
+    rows = [["0", "Haus", "Haus", "", "1", "Private source sentence.", cached_sent_dest, "", "", "0"]]
+    with _reword_world(tmp_path, backend="sqlite", provider="google", seed_default=False) as env:
+        env.config.set("triggers", "run_text_translation", "auto")
+        env.config.set("triggers", "run_lemma_base_translation", "auto")
+        env.config.set("triggers", "run_lemma_enrichment", "manual")
+        env.seed(zid, rows, text="Private source sentence.", text_mode="single")
+        before_words = env.adapter.db.get_words_by_session(zid)
+        with env.adapter.db.get_connection() as conn:
+            conn.execute("ALTER TABLE sentences RENAME TO sentences_offline;")
+        ch = env.subscribe(zid)
+        import sqlite3
+        with pytest.raises(sqlite3.OperationalError):
+            env.arbiter.enrichment_queue._execute_progressive_task(
+                zid, env.arbiter, language="de", target_lang="ru", text_mode="single", skip_intellifiller=True
+            )
+        events_out = _drain(ch)
+        assert env.trans_twin.requests == [], (
+            f"Provider must not run on failed sentence read: {env.trans_twin.requests}"
+        )
+        assert not any(
+            ev.get("status") == "success"
+            for ev in events_out
+            if ev.get("stage") in ("translated_text", "translated", "finished")
+        ), events_out
+        text_evts = [ev for ev in events_out if ev.get("stage") == "translated_text"]
+        assert text_evts, events_out
+        t_ev = text_evts[-1]
+        assert t_ev["status"] == "failed"
+        assert t_ev["text_translation_failed"] is True
+        err = t_ev["error"]
+        assert err["code"] == "QUERY_FAILED"
+        assert "Private source sentence" not in err["message"]
+        assert "sentences_offline" not in err["message"]
+        assert err["details"]["error_class"]
+        fin_evts = [ev for ev in events_out if ev.get("stage") == "finished"]
+        assert fin_evts and fin_evts[-1]["status"] == "failed", events_out
+        assert env.adapter.db.get_worker_status(zid)["worker_status"] == "failed"
+        assert env.adapter.db.get_words_by_session(zid) == before_words
+
+
+def test_task_5_6_zero_row_sqlite_and_tsv_progressive_retain_documented_behavior(tmp_path: Path):
+    """Task 5.6: Genuine zero-row SQLite sentence reads and TSV backend still run normally."""
+    zid_sq = "20261220190902"
+    with _reword_world(tmp_path / "sq", backend="sqlite", provider="google", seed_default=False) as env:
+        env.config.set("triggers", "run_text_translation", "auto")
+        env.config.set("triggers", "run_lemma_base_translation", "auto")
+        env.config.set("triggers", "run_lemma_enrichment", "manual")
+        env.seed(
+            zid_sq,
+            [["0", "Haus", "Haus", "house", "1", "Haus.", "", "", "", "0"]],
+            text="Haus.",
+            text_mode="single",
+        )
+        with env.adapter.db.get_connection() as conn:
+            conn.execute("DELETE FROM sentences WHERE session_zid = ?;", (zid_sq,))
+        ch = env.subscribe(zid_sq)
+        env.arbiter.enrichment_queue._execute_progressive_task(
+            zid_sq, env.arbiter, language="de", target_lang="ru", text_mode="single", skip_intellifiller=True
+        )
+        assert env.trans_twin.requests, "Genuine zero-row SQLite read should still allow text translation"
+        zero_evts = _drain(ch)
+        assert not any(
+            (ev.get("error") or {}).get("code") == "QUERY_FAILED" for ev in zero_evts
+        ), zero_evts
+
+    zid_tsv = "20261220190903"
+    with _reword_world(tmp_path / "tsv", backend="tsv", provider="google", seed_default=False) as env:
+        env.config.set("triggers", "run_text_translation", "auto")
+        env.config.set("triggers", "run_lemma_base_translation", "auto")
+        env.config.set("triggers", "run_lemma_enrichment", "manual")
+        env.seed(
+            zid_tsv,
+            [["0", "Haus", "Haus", "house", "1", "Haus.", "", "", "", "0"]],
+            text="Haus.",
+            text_mode="single",
+        )
+        ch = env.subscribe(zid_tsv)
+        env.arbiter.enrichment_queue._execute_progressive_task(
+            zid_tsv, env.arbiter, language="de", target_lang="ru", text_mode="single", skip_intellifiller=True
+        )
+        assert any(ev.get("stage") == "finished" and ev.get("status") == "success" for ev in _drain(ch))

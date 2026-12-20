@@ -1,6 +1,7 @@
 from kardenwort_state_runtime import (OperationConfiguration, operation_preferences,
                                       operation_configuration, preference_operation)
 import kardenwort_progressive_completion as progressive
+import configparser
 import copy
 import math
 import sys
@@ -12,7 +13,11 @@ import sqlite3
 import kardenwort_desk as _desk_module
 import kardenwort_enrichment as _enrichment_core
 import kardenwort_secrets as _secrets_store
-from kardenwort_db import QueryExecutionError, QuerySecurityError
+from kardenwort_db import (
+    QueryExecutionError,
+    QuerySecurityError,
+    parse_extra_fields_strict,
+)
 from kardenwort_admin_contracts import (
     ADMIN_MEMBERSHIP_HEADER,
     AdminContractError,
@@ -421,7 +426,7 @@ def committed_recovery_snapshot(arbiter, zid):
         memo = dict(raw_session) if raw_session is not None else {}
         pre_revision = _session_cache_revision(raw_session)
     restored, headers, rows = recovery_storage_rows(arbiter, adapter, zid, memo)
-    mapping = load_anki_mapping(arbiter.resolved_paths['anki_mapping_file'])
+    mapping = _load_controller_mapping(arbiter.resolved_paths['anki_mapping_file'])
     roles = get_role_fields(mapping, headers)
     rows = recovery_row_order(rows, headers, roles, memo)
     if adapter.backend_name != 'sqlite':
@@ -438,7 +443,7 @@ def committed_recovery_snapshot(arbiter, zid):
             current.update(headers=headers, data_rows=rows,
                 fingerprint=snapshot['fingerprint'], translatedText=snapshot['translatedText'])
             _bump_arbiter_revision_locked(arbiter, zid)
-    snapshot['unresolved_work'] = read_unresolved_work(arbiter, zid, restored)
+    _attach_work_evidence(snapshot, arbiter, zid, restored)
     return snapshot
 
 
@@ -505,19 +510,68 @@ def _read_sqlite_bundle_strict(adapter: Any, zid: str, restored: Any) -> Any:
         raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
 
 
-def read_unresolved_work(arbiter, zid, restored=None):
-    from kardenwort_unresolved_work import project_work, project_sqlite_work, unavailable_work
+def _load_controller_mapping(mapping_path):
+    if mapping_path is None:
+        return None
+    p = Path(mapping_path)
+    if not p.exists():
+        return None
+    try:
+        return load_anki_mapping(p)
+    except (configparser.Error, UnicodeDecodeError, ValueError, OSError) as exc:
+        raise StructuredError(
+            ErrorCode.CONFIGURATION_ERROR,
+            f"Malformed configured anki_mapping_file '{p.name}' ({type(exc).__name__})",
+        ) from None
+
+
+def _read_work_source(arbiter, zid, restored=None):
     adapter = getattr(arbiter, "storage_adapter", None) or get_storage_adapter(
         arbiter.config, arbiter.resolved_paths, read_only=True
     )
     if adapter.backend_name == 'sqlite':
-        return project_sqlite_work(_read_sqlite_bundle_strict(adapter, zid, restored))
+        return 'sqlite', _read_sqlite_bundle_strict(adapter, zid, restored), {}
     if restored is None:
         restored, _ = _restore_session_strict(adapter, zid)
     if not restored:
+        return 'tsv', None, {}
+    mapping = _load_controller_mapping(arbiter.resolved_paths['anki_mapping_file'])
+    roles = get_role_fields(mapping, restored.get('headers') or [])
+    return 'tsv', restored, roles
+
+
+def _attach_work_evidence(target, arbiter, zid, restored=None):
+    from kardenwort_unresolved_work import (
+        project_sqlite_work,
+        project_sqlite_work_coverage,
+        project_work,
+        project_work_coverage,
+        unavailable_coverage,
+        unavailable_work,
+    )
+    backend, source, roles = _read_work_source(arbiter, zid, restored)
+    if backend == 'sqlite':
+        work = project_sqlite_work(source)
+        coverage = project_sqlite_work_coverage(source)
+    elif source is None:
+        work = unavailable_work()
+        coverage = unavailable_coverage()
+    else:
+        work = project_work(source, roles)
+        coverage = project_work_coverage(source, roles)
+    coverage = dict(coverage, session_zid=zid, revision=arbiter._current_session_revision(zid))
+    target['unresolved_work'] = work
+    target['work_coverage'] = coverage
+
+
+def read_unresolved_work(arbiter, zid, restored=None):
+    from kardenwort_unresolved_work import project_work, project_sqlite_work, unavailable_work
+    backend, source, roles = _read_work_source(arbiter, zid, restored)
+    if backend == 'sqlite':
+        return project_sqlite_work(source)
+    if source is None:
         return unavailable_work()
-    mapping = load_anki_mapping(arbiter.resolved_paths['anki_mapping_file'])
-    return project_work(restored, get_role_fields(mapping, restored.get('headers') or []))
+    return project_work(source, roles)
 
 
 def validated_retext_request_id(value):
@@ -2075,17 +2129,14 @@ class EnrichmentQueue:
             raw = self.config.get(SEC_SETTINGS, "anki_mapping_file", fallback="./anki-mapping.ini")
             mp = Path(raw) if raw else None
         if mp and mp.exists():
-            try:
-                mapping = load_anki_mapping(mp)
-                pool = list(mapping["fields"].keys()) if "fields" in mapping else []
-                if "desk_columns" in mapping:
-                    pool.extend(mapping["desk_columns"].keys())
-                roles = get_role_fields(mapping, pool)
-                for role in defaults:
-                    if roles.get(role):
-                        defaults[role] = roles[role]
-            except Exception as exc:
-                logger.warning(f"Failed to resolve enrichment role columns from {mp}: {exc}")
+            mapping = _load_controller_mapping(mp)
+            pool = list(mapping["fields"].keys()) if "fields" in mapping else []
+            if "desk_columns" in mapping:
+                pool.extend(mapping["desk_columns"].keys())
+            roles = get_role_fields(mapping, pool)
+            for role in defaults:
+                if roles.get(role):
+                    defaults[role] = roles[role]
         return defaults
 
     @operation_preferences
@@ -2535,6 +2586,18 @@ class EnrichmentQueue:
             eff_trace_id, sess_row_provs, generation)
         self._complete_progressive_task(arbiter, storage_adapter, request)
 
+    def _emit_fallback_failed_completion(self, arbiter, adapter, request):
+        fallback_event = progressive.finished_event({}, '', {}, request.error)
+        if request.path and request.rows and request.headers:
+            safe_write_update_js(
+                request.path, request.rows, request.headers, request.roles,
+                stage='finished', status='failed', error=request.error,
+                zid=request.session_zid, trace_id=request.trace_id,
+                config=self.config, resolved_paths=self.resolved_paths,
+                storage_adapter=adapter, emit_controller=False,
+            )
+        arbiter.emit_event(request.session_zid, fallback_event)
+
     def _complete_progressive_task(self, arbiter, adapter, request):
         status_error = self._record_completion_status(adapter, request)
         publication_error = None
@@ -2542,6 +2605,15 @@ class EnrichmentQueue:
             self._publish_current_completion(arbiter, adapter, request)
         except Exception as error:
             publication_error = error
+            if request.error is not None:
+                try:
+                    self._emit_fallback_failed_completion(arbiter, adapter, request)
+                except Exception as fb_err:
+                    logger.warning(
+                        "Fallback progressive failure event emission failed for %s (%s)",
+                        request.session_zid,
+                        type(fb_err).__name__,
+                    )
         raise_progressive_finalization_errors(status_error, publication_error)
 
     def _record_completion_status(self, adapter, request):
@@ -3193,6 +3265,21 @@ class EnrichmentQueue:
             return None, True
         return stage_err, False
 
+    def _read_progressive_sqlite_sentences(self, storage_adapter, session_zid):
+        try:
+            return storage_adapter.db.get_sentences_by_session(session_zid) or [], None
+        except Exception as exc:
+            err_cls = type(exc).__name__
+            logger.error("Authoritative sentence read failed for session %s (%s)", session_zid, err_cls)
+            err_dict = progressive.sentence_stage_error(
+                RuntimeError(f"Authoritative sentence read failed ({err_cls})"),
+                provider='storage',
+                code='QUERY_FAILED',
+            )
+            err_dict['details']['phase'] = 'sentence_read'
+            err_dict['details']['error_class'] = err_cls
+            return None, err_dict
+
     def _start_progressive_worker_state(self, storage_adapter, session_zid, is_sqlite):
         if not (is_sqlite and hasattr(storage_adapter, 'db')):
             return None, None
@@ -3244,7 +3331,7 @@ class EnrichmentQueue:
         is_sqlite = (getattr(storage_adapter, 'backend_name', '') == 'sqlite')
         results_dir = resolve_results_dir(self.resolved_paths, self.config)
         mapping_path = Path(self.resolved_paths['anki_mapping_file']) if (self.resolved_paths and 'anki_mapping_file' in self.resolved_paths) else None
-        mapping = load_anki_mapping(mapping_path) if mapping_path and mapping_path.exists() else None
+        mapping = _load_controller_mapping(mapping_path) if mapping_path and mapping_path.exists() else None
 
         worker_error = None
         startup_error = None
@@ -3333,6 +3420,22 @@ class EnrichmentQueue:
                 min_sentence=0, lemma_field=role_fields.get('lemma'),
             ) if is_sqlite else None
 
+            # Stage 1 pre-read: fail fast on unreadable authoritative SQLite sentences BEFORE
+            # emitting source fingerprint or dispatching any translation provider.
+            db_sents = []
+            if is_sqlite and hasattr(storage_adapter, 'db'):
+                db_sents, sentence_read_error = self._read_progressive_sqlite_sentences(
+                    storage_adapter, session_zid
+                )
+                if sentence_read_error is not None:
+                    worker_error = progressive.combine_worker_errors(worker_error, sentence_read_error)
+                    self._emit_translated_text_stage(
+                        arbiter, storage_adapter, session_zid, tsv_path, data_rows, headers, role_fields,
+                        sess_lang, eff_trace_id, compute_content_fingerprint(data_rows), "", [],
+                        sentence_read_error, None, None,
+                    )
+                    return
+
             # Emit initial source stage if not already emitted
             sorted_rows = sort_session_data_rows(data_rows, headers, sess_lang, self.config, self.resolved_paths, role_fields=role_fields)
             safe_write_update_js(tsv_path, sorted_rows, headers, role_fields, stage="source", zid=session_zid, trace_id=eff_trace_id, config=self.config, resolved_paths=self.resolved_paths, storage_adapter=storage_adapter, emit_controller=False)
@@ -3346,12 +3449,6 @@ class EnrichmentQueue:
 
             # Stage 1: Text / Sentence Translation
             run_text = self.config.get(SEC_TRIGGERS, 'run_text_translation', fallback='auto') if self.config else 'auto'
-            db_sents = []
-            if is_sqlite and hasattr(storage_adapter, 'db'):
-                try:
-                    db_sents = storage_adapter.db.get_sentences_by_session(session_zid) or []
-                except Exception:
-                    db_sents = []
             sentence_translated = (
                 progressive.sentences_complete(db_sents)
                 if db_sents
@@ -4104,7 +4201,7 @@ class SessionArbiter:
         from kardenwort_alignment import patch_translation_rows
         with self._tsv_or_noop_gate(adapter, session_zid), adapter.file_lock(path):
             comments, headers, rows = adapter.load_tsv_rows(path)
-            roles = memo.get('role_fields') or get_role_fields(load_anki_mapping(self.resolved_paths['anki_mapping_file']), headers)
+            roles = memo.get('role_fields') or get_role_fields(_load_controller_mapping(self.resolved_paths['anki_mapping_file']), headers)
             try:
                 rows = patch_translation_rows(rows, headers, roles, main, padded)
             except ValueError as exc:
@@ -4982,7 +5079,7 @@ class SessionArbiter:
         with storage_adapter.file_lock(tsv_path):
             comments, headers, data_rows = storage_adapter.load_tsv_rows(tsv_path)
 
-        mapping = load_anki_mapping(self.resolved_paths['anki_mapping_file'])
+        mapping = _load_controller_mapping(self.resolved_paths['anki_mapping_file'])
         role_fields = get_role_fields(mapping, headers)
         # Preserve the active render's row order only for a complete row snapshot.
         # Status delivery may cache projected rows without its headers contract.
@@ -5554,7 +5651,7 @@ class SessionArbiter:
         with storage_adapter.file_lock(tsv_path):
             comments, headers, data_rows = storage_adapter.load_tsv_rows(tsv_path)
 
-        mapping = load_anki_mapping(self.resolved_paths['anki_mapping_file'])
+        mapping = _load_controller_mapping(self.resolved_paths['anki_mapping_file'])
         role_fields = get_role_fields(mapping, headers)
         col_lemma = headers.index(role_fields['lemma']) if 'lemma' in role_fields and role_fields['lemma'] in headers else (headers.index('WordSource') if 'WordSource' in headers else -1)
         col_word_dest = headers.index(role_fields['word_translation']) if 'word_translation' in role_fields and role_fields['word_translation'] in headers else (headers.index('WordDestination') if 'WordDestination' in headers else -1)
@@ -7553,7 +7650,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         elif operation_configuration(self.server.config) and hasattr(operation_configuration(self.server.config), "get"):
             raw_mp = operation_configuration(self.server.config).get(SEC_SETTINGS, "anki_mapping_file", fallback="./anki-mapping.ini")
             mapping_path = Path(raw_mp)
-        mapping = load_anki_mapping(mapping_path) if mapping_path and mapping_path.exists() else None
+        mapping = _load_controller_mapping(mapping_path) if mapping_path and mapping_path.exists() else None
 
         safe_sess = None
         if hasattr(self.server, 'arbiter') and self.server.arbiter:
@@ -7691,7 +7788,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                             })
                 safe_sess["sentences"] = s_list
 
-            safe_sess['unresolved_work'] = read_unresolved_work(self.server.arbiter, zid)
+            _attach_work_evidence(safe_sess, self.server.arbiter, zid)
             self._send_json(200, safe_sess)
             return
 
@@ -7909,7 +8006,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if not active_p:
             active_p = active_lemma_p or active_text_p
 
-        self._send_json(200, {
+        status_payload = {
             "ok": True,
             "zid": zid,
             "session_zid": zid,
@@ -7932,8 +8029,9 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             "textProvenance": eff_text_prov,
             "translatedText": translated_html,
             "sentences": sentences_list,
-            "unresolved_work": read_unresolved_work(self.server.arbiter, zid, restored),
-        })
+        }
+        _attach_work_evidence(status_payload, self.server.arbiter, zid, restored)
+        self._send_json(200, status_payload)
         return
 
     def _route_api_render(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):

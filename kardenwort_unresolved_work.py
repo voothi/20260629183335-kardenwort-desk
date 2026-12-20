@@ -2,6 +2,11 @@
 from kardenwort_translation_validation import is_stored_translation_failure
 
 
+COVERAGE_VERSION = 1
+MAX_COVERAGE_SENTENCES = 512
+MAX_COVERAGE_LEMMAS = 4096
+
+
 def value_state(value, provenance=''):
     if is_stored_translation_failure(value):
         return 'failed'
@@ -135,12 +140,64 @@ def unavailable_work():
     return dict(text=dict(state='unknown', sentence_indices=[]), lemmas=[])
 
 
-def project_sqlite_work(bundle):
-    # Legacy root index zero cannot authorize positive occurrence recovery.
-    if not bundle or any(record['sentence_index'] == 0 for record in bundle['sentences']):
-        return unavailable_work()
+def unavailable_coverage():
+    return dict(version=COVERAGE_VERSION, available=False, truncated=False, sentences=[], lemmas=[])
+
+
+def _bounded_items(items, limit):
+    if len(items) > limit:
+        return items[:limit], True
+    return items, False
+
+
+def _sentence_coverage_items(sentences, pending):
+    return [
+        dict(sentence_index=index, state='pending' if pending else state)
+        for index, state in sentence_states(sentences)
+    ]
+
+
+def _lemma_coverage_item(row, headers, roles, index, provenances, pending):
+    sentence = cell(row, headers, roles.get('sentence_index', 'SentenceSourceIndex'))
+    token = cell(row, headers, 'TokenOrder')
+    if sentence is None or token is None:
+        return None
+    prov = provenances.get(index, provenances.get(str(index), ''))
+    state = value_state(cell(row, headers, roles.get('word_translation', 'WordDestination')), prov)
+    lemma = cell(row, headers, roles.get('lemma', 'WordSource'))
+    return _lemma_work_item(sentence, token, 'pending' if pending else state, lemma)
+
+
+def lemma_coverage(headers, rows, roles, provenances, pending):
+    items = []
+    for index, row in enumerate(rows):
+        item = _lemma_coverage_item(row, headers, roles, index, provenances, pending)
+        if item is not None:
+            items.append(item)
+    return items
+
+
+def project_work_coverage(restored, roles):
+    headers = restored.get('headers') or []
+    rows = restored.get('data_rows') or []
+    worker = (restored.get('session') or {}).get('worker_status')
+    pending = worker in ('queued', 'running')
+    raw_sentences = _sentence_coverage_items(restored.get('sentences') or [], pending)
+    raw_lemmas = lemma_coverage(headers, rows, roles, restored.get('row_provenances') or {}, pending)
+    sentences, sent_trunc = _bounded_items(raw_sentences, MAX_COVERAGE_SENTENCES)
+    lemmas, lem_trunc = _bounded_items(raw_lemmas, MAX_COVERAGE_LEMMAS)
+    return dict(
+        version=COVERAGE_VERSION,
+        available=True,
+        truncated=sent_trunc or lem_trunc,
+        sentences=sentences,
+        lemmas=lemmas,
+    )
+
+
+def _sqlite_bundle_to_restored(bundle):
     words = bundle['words']
-    restored = dict(
+    return dict(
         headers=['TokenOrder', 'SentenceSourceIndex', 'WordSource', 'WordDestination'],
         data_rows=[
             [word['token_order'], word['sentence_index'], word.get('lemma'), word.get('word_destination')]
@@ -150,4 +207,16 @@ def project_sqlite_work(bundle):
         sentences=bundle['sentences'],
         session=bundle['session'],
     )
-    return project_work(restored, {})
+
+
+def project_sqlite_work(bundle):
+    # Legacy root index zero cannot authorize positive occurrence recovery.
+    if not bundle or any(record['sentence_index'] == 0 for record in bundle['sentences']):
+        return unavailable_work()
+    return project_work(_sqlite_bundle_to_restored(bundle), {})
+
+
+def project_sqlite_work_coverage(bundle):
+    if not bundle or any(record['sentence_index'] == 0 for record in bundle['sentences']):
+        return unavailable_coverage()
+    return project_work_coverage(_sqlite_bundle_to_restored(bundle), {})

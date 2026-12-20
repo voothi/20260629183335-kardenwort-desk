@@ -2738,10 +2738,18 @@ def _remove_results_artifact(entry):
 
 @functools.lru_cache(maxsize=32)
 def _load_anki_mapping_cached(mapping_str: str, mtime_ns: int, size_bytes: int):
+    name = Path(mapping_str).name
     mapping = configparser.ConfigParser(allow_no_value=True, interpolation=None)
     mapping.optionxform = str # Preserve case for Anki field names!
-    with open(mapping_str, 'r', encoding='utf-8-sig') as handle:
-        mapping.read_file(handle, source=mapping_str)
+    try:
+        with open(mapping_str, 'r', encoding='utf-8-sig') as handle:
+            mapping.read_file(handle, source=mapping_str)
+    except (configparser.Error, UnicodeDecodeError) as exc:
+        raise ValueError(f"Malformed or unreadable anki_mapping_file '{name}' ({type(exc).__name__})") from None
+    try:
+        tsv_contracts.validate_anki_mapping_sections(mapping)
+    except tsv_contracts.TsvContractError as exc:
+        raise ValueError(f"Malformed or invalid anki_mapping_file '{name}': {exc.message}") from None
     return mapping
 
 def load_anki_mapping(mapping_path):
@@ -2755,7 +2763,11 @@ def load_anki_mapping(mapping_path):
         return _load_anki_mapping_cached(str(p), st.st_mtime_ns, st.st_size)
     mapping = configparser.ConfigParser(allow_no_value=True, interpolation=None)
     mapping.optionxform = str # Preserve case for Anki field names!
-    mapping.read(mapping_path, encoding='utf-8-sig')
+    try:
+        mapping.read(mapping_path, encoding='utf-8-sig')
+        tsv_contracts.validate_anki_mapping_sections(mapping)
+    except (configparser.Error, UnicodeDecodeError, tsv_contracts.TsvContractError) as exc:
+        raise ValueError(f"Malformed or unreadable anki_mapping_file ({type(exc).__name__})") from None
     return mapping
 
 
@@ -2770,8 +2782,8 @@ def _load_optional_anki_mapping(resolved_paths: Optional[Dict[str, Any]]):
         return None
     try:
         return load_anki_mapping(mapping_file)
-    except (configparser.Error, UnicodeDecodeError, OSError) as exc:
-        raise ValueError(f"Malformed or unreadable anki_mapping_file '{mapping_file}': {exc}") from exc
+    except (configparser.Error, UnicodeDecodeError, OSError, ValueError) as exc:
+        raise ValueError(f"Malformed or unreadable anki_mapping_file '{mapping_file.name}' ({type(exc).__name__})") from None
 
 def build_field_mapping(mapping, mode):
     field_mapping = dict(mapping[f'fields_mapping.{mode}'])
@@ -3299,18 +3311,15 @@ def resolve_canonical_anki_headers(
     headers: List[str] = []
     mapping_path = _resolve_anki_mapping_path(resolved_paths, config)
     if mapping_path and mapping_path.exists():
-        try:
-            mapping = load_anki_mapping(mapping_path)
-            if "fields" in mapping:
-                headers = list(mapping["fields"].keys())
-            if "desk_columns" in mapping:
-                existing_h = {h.lower() for h in headers}
-                for dc in mapping["desk_columns"].keys():
-                    if dc.lower() not in existing_h:
-                        headers.append(dc)
-                        existing_h.add(dc.lower())
-        except Exception:
-            headers = []
+        mapping = load_anki_mapping(mapping_path)
+        if "fields" in mapping:
+            headers = list(mapping["fields"].keys())
+        if "desk_columns" in mapping:
+            existing_h = {h.lower() for h in headers}
+            for dc in mapping["desk_columns"].keys():
+                if dc.lower() not in existing_h:
+                    headers.append(dc)
+                    existing_h.add(dc.lower())
     return headers if headers else list(CANONICAL_ANKI_92_HEADERS)
 
 
@@ -4331,17 +4340,11 @@ class SqliteStorageAdapter(StorageAdapter):
 
     @staticmethod
     def _clone_existing_extra_fields(existing_word: Dict[str, Any]) -> Dict[str, Any]:
-        raw = existing_word.get("extra_fields") if existing_word else None
-        if isinstance(raw, dict):
-            return dict(raw)
-        if isinstance(raw, str) and raw.strip():
-            try:
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict):
-                    return dict(parsed)
-            except Exception:
-                return {}
-        return {}
+        if not existing_word:
+            return {}
+        from kardenwort_db import parse_extra_fields_strict
+        label = f"word_id={existing_word.get('id', '?')}"
+        return dict(parse_extra_fields_strict(existing_word.get("extra_fields"), record_label=label))
 
     @staticmethod
     def _merge_tabular_extra_fields(
@@ -5506,14 +5509,10 @@ class SqliteStorageAdapter(StorageAdapter):
             # Preserve and append any unmapped custom columns found in extra_fields
             extra_headers = []
             seen_headers = {header.lower() for header in headers}
+            from kardenwort_db import parse_extra_fields_strict
             for word in db_words:
-                ef = word.get("extra_fields")
-                if isinstance(ef, str):
-                    try:
-                        ef = json.loads(ef)
-                    except Exception:
-                        ef = {}
-                if isinstance(ef, dict):
+                ef = parse_extra_fields_strict(word.get("extra_fields"), record_label=f"word_id={word.get('id', '?')}")
+                if ef:
                     for k in ef.keys():
                         k_norm = k.strip().lower().replace("_", "")
                         if k_norm in ("extrafields", "occurrencedata"):
@@ -5642,12 +5641,9 @@ class SqliteStorageAdapter(StorageAdapter):
                 sent_ipa = sent_record.get("sentence_source_ipa") or ""
                 sent_audio = sent_record.get("sentence_source_audio") or ""
 
-                extra_fields = word.get("extra_fields") or {}
-                if isinstance(extra_fields, str):
-                    try:
-                        extra_fields = json.loads(extra_fields)
-                    except Exception:
-                        extra_fields = {}
+                extra_fields = parse_extra_fields_strict(
+                    word.get("extra_fields"), record_label=f"word_id={word.get('id', '?')}"
+                )
                 indexed_extra_fields = case_insensitive_fields(extra_fields)
 
                 row_cells = []
@@ -6259,13 +6255,8 @@ class SqliteStorageAdapter(StorageAdapter):
                 cursor.execute(f"UPDATE words SET {db_col} = ? WHERE id = ?;", (cast_val, resolved_id))
                 return cursor.rowcount > 0
 
-            raw_ef = target_row["extra_fields"]
-            ef_dict = {}
-            if raw_ef:
-                try:
-                    ef_dict = json.loads(raw_ef)
-                except Exception:
-                    ef_dict = {}
+            from kardenwort_db import parse_extra_fields_strict
+            ef_dict = parse_extra_fields_strict(target_row["extra_fields"], record_label=f"word_id={resolved_id}")
             if f_norm == "extrafields":
                 try:
                     parsed = json.loads(value) if isinstance(value, str) else value
@@ -6519,14 +6510,10 @@ class SqliteStorageAdapter(StorageAdapter):
                          (value, provenance, session_zid, index))
 
     @staticmethod
-    def _strip_stale_retext_fields(raw_extra_fields: str) -> Tuple[bool, Optional[str]]:
+    def _strip_stale_retext_fields(raw_extra_fields: str, *, record_label: str = "") -> Tuple[bool, Optional[str]]:
         """Remove legacy SentenceDestination keys from one word's extra_fields JSON."""
-        try:
-            fields = json.loads(raw_extra_fields)
-        except (TypeError, ValueError):
-            return False, None
-        if not isinstance(fields, dict):
-            return False, None
+        from kardenwort_db import parse_extra_fields_strict
+        fields = parse_extra_fields_strict(raw_extra_fields, record_label=record_label)
         before = len(fields)
         fields.pop("SentenceDestination", None)
         fields.pop("SentenceDestination2", None)
@@ -6542,7 +6529,9 @@ class SqliteStorageAdapter(StorageAdapter):
             (session_zid,),
         ).fetchall()
         for word in words:
-            removed, new_val = SqliteStorageAdapter._strip_stale_retext_fields(word['extra_fields'])
+            removed, new_val = SqliteStorageAdapter._strip_stale_retext_fields(
+                word['extra_fields'], record_label=f"word_id={word['id']}"
+            )
             if removed:
                 conn.execute(
                     "UPDATE words SET extra_fields = ? WHERE id = ?",
@@ -6584,16 +6573,7 @@ class SqliteStorageAdapter(StorageAdapter):
             return cursor.rowcount > 0
 
     def _default_role_fields_from_mapping(self) -> Dict[str, str]:
-        mapping_path = (self.resolved_paths or {}).get("anki_mapping_file")
-        if not mapping_path:
-            return {}
-        try:
-            mapping = load_anki_mapping(mapping_path)
-        except Exception as exc:
-            logger.debug(
-                f"Could not load anki_mapping_file '{mapping_path}' for batch_update_words role mapping: {exc}"
-            )
-            return {}
+        mapping = _load_optional_anki_mapping(self.resolved_paths)
         if not mapping or "desk_columns" not in mapping:
             return {}
         return {
@@ -10414,7 +10394,34 @@ def format_translated_html(sentence_translations, text_mode="single", text="", c
 
 
 
-def translate_source_text(text, source_lang, target_lang, text_mode, config, resolved_paths, provider, chunk_callback=None, zid=None, trace_id=None):
+def _ordered_int_translation_keys(translations):
+    return sorted(
+        k for k in translations.keys() if isinstance(k, int) and not isinstance(k, bool)
+    )
+
+
+def _attach_multi_translated_padding(translations, config):
+    if not config or not isinstance(translations, dict):
+        return translations
+    sbc = SentenceBoundaryConfig.from_config(config)
+    if sbc.context_mode not in ('both', 'multi'):
+        return translations
+    if sbc.translated_words_before <= 0 and sbc.translated_words_after <= 0:
+        return translations
+    int_keys = _ordered_int_translation_keys(translations)
+    if len(int_keys) <= 1:
+        return translations
+    padded_array = pad_translated_sentences(
+        [str(translations.get(k) or "").strip() for k in int_keys],
+        words_before=sbc.translated_words_before,
+        words_after=sbc.translated_words_after,
+        max_words=sbc.translated_max_words,
+    )
+    translations['PADDED'] = {k: padded_array[pos] for pos, k in enumerate(int_keys)}
+    return translations
+
+
+def translate_source_text(text, source_lang, target_lang, text_mode, config, resolved_paths, provider, chunk_callback=None, zid=None, trace_id=None, _allow_multi_padding=True):
     import time
 
     eff_mode = _effective_text_mode(text, text_mode)
@@ -10463,7 +10470,8 @@ def translate_source_text(text, source_lang, target_lang, text_mode, config, res
                 # updates even when native padding is applied afterwards.
                 unpadded_translations = translate_source_text(
                     "\n".join(pseudo_lines), source_lang, target_lang, 'multi',
-                    config, resolved_paths, provider, chunk_callback=chunk_callback, zid=zid, trace_id=trace_id
+                    config, resolved_paths, provider, chunk_callback=chunk_callback, zid=zid, trace_id=trace_id,
+                    _allow_multi_padding=False,
                 )
 
                 sorted_int_keys = sorted([i for i in unpadded_translations.keys() if isinstance(i, int) or (isinstance(i, str) and i.isdigit())], key=int)
@@ -10560,6 +10568,8 @@ def translate_source_text(text, source_lang, target_lang, text_mode, config, res
                 f"Line-by-line translation failed at line {failed_idx}: {failed_err}",
                 partial_dict=translations
             )
+        if _allow_multi_padding:
+            _attach_multi_translated_padding(translations, config)
         return translations
 
     chunks = _build_chunks(lines, chunk_size, config)
@@ -10649,6 +10659,8 @@ def translate_source_text(text, source_lang, target_lang, text_mode, config, res
         if chunk_callback:
             chunk_callback(translations)
 
+    if _allow_multi_padding:
+        _attach_multi_translated_padding(translations, config)
     return translations
 
 class IntelliFillerError(Exception):
@@ -10871,13 +10883,7 @@ def _run_headless_intellifiller_impl(tsv_path, prompt_name, config, resolved_pat
                 comments, headers, data_rows = load_tsv_rows(tsv_path)
                 lang = _resolve_headless_language(language, comments, tsv_path, config)
 
-                mapping = None
-                mapping_file = resolved_paths.get('anki_mapping_file') if isinstance(resolved_paths, dict) else None
-                if mapping_file and Path(mapping_file).exists():
-                    try:
-                        mapping = load_anki_mapping(mapping_file)
-                    except (OSError, configparser.Error, ValueError) as map_err:
-                        logger.warning(f"Failed loading anki mapping '{mapping_file}': {map_err}")
+                mapping = _load_optional_anki_mapping(resolved_paths)
 
                 from kardenwort_enrichment import target_columns, row_needs_enrichment
                 role_fields = get_role_fields(mapping, headers) if mapping else {}
@@ -11012,23 +11018,19 @@ def _run_headless_intellifiller_impl(tsv_path, prompt_name, config, resolved_pat
                 rows_str = ",".join(str(r) for r in selected_rows)
                 cmd.extend(["--selected-rows", rows_str])
 
-            try:
-                mapping_file = resolved_paths.get('anki_mapping_file') if resolved_paths else None
-                if mapping_file:
-                    mapping = load_anki_mapping(mapping_file)
-                    headers = []
-                    with open(temp_tsv_path, 'r', encoding='utf-8') as f:
-                        for line in f:
-                            if not line.startswith('#'):
-                                headers = [h.strip() for h in line.split('\t')]
-                                break
-                    from kardenwort_enrichment import target_column
-                    role_fields = get_role_fields(mapping, headers)
-                    target_field = target_column(role_fields, prompt_name)
-                    if target_field:
-                        cmd.extend(["--target-field", target_field])
-            except (KeyError, OSError, configparser.Error, ValueError, TypeError) as map_err:
-                logger.warning(f"Skipping --target-field resolution for headless IntelliFiller CLI: {map_err}")
+            mapping = _load_optional_anki_mapping(resolved_paths)
+            if mapping is not None:
+                headers = []
+                with open(temp_tsv_path, 'r', encoding='utf-8') as f:
+                    for line in f:
+                        if not line.startswith('#'):
+                            headers = [h.strip() for h in line.split('\t')]
+                            break
+                from kardenwort_enrichment import target_column
+                role_fields = get_role_fields(mapping, headers)
+                target_field = target_column(role_fields, prompt_name)
+                if target_field:
+                    cmd.extend(["--target-field", target_field])
 
             timeout = config.getint(SEC_TIMEOUTS, 'intellifiller_timeout', fallback=120)
             redacted_cmd = _redact_cli_secret_args(cmd)
@@ -14088,12 +14090,12 @@ html, body {{
     row_occurrences = {}
     occurrence_provenances = {}
     if isinstance(preloaded_bundle, dict) and preloaded_bundle.get("words"):
-        from kardenwort_db import sanitize_extra_fields as _san_ef
+        from kardenwort_db import parse_extra_fields_strict as _parse_ef
         bundle_words = preloaded_bundle["words"]
         shared_bundle_pairs = _shared_word_str_pairs(bundle_words)
         for w in bundle_words:
             occ_map_key = _word_occurrence_map_key(w, shared_bundle_pairs)
-            _occ = _san_ef(w.get("extra_fields")).get("occurrence_data")
+            _occ = _parse_ef(w.get("extra_fields"), record_label=f"word_id={w.get('id', '?')}").get("occurrence_data")
             if isinstance(_occ, dict) and len(_occ) > 0:
                 row_occurrences[occ_map_key] = sanitize_occurrence_translations(_occ)
             w_prov = w.get("word_provenance")
@@ -14110,11 +14112,11 @@ html, body {{
             if candidate_zid and str(candidate_zid).strip() and str(candidate_zid).strip() != "00000000000000":
                 db_words = storage_adapter.db.get_words_by_session(str(candidate_zid).strip())
                 if db_words:
-                    from kardenwort_db import sanitize_extra_fields as _san_ef
+                    from kardenwort_db import parse_extra_fields_strict as _parse_ef
                     shared_db_pairs = _shared_word_str_pairs(db_words)
                     for w in db_words:
                         occ_map_key = _word_occurrence_map_key(w, shared_db_pairs)
-                        _occ = _san_ef(w.get("extra_fields")).get("occurrence_data")
+                        _occ = _parse_ef(w.get("extra_fields"), record_label=f"word_id={w.get('id', '?')}").get("occurrence_data")
                         if isinstance(_occ, dict) and len(_occ) > 0:
                             row_occurrences[occ_map_key] = sanitize_occurrence_translations(_occ)
                         w_prov = w.get("word_provenance")
@@ -14270,10 +14272,7 @@ html, body {{
             if isinstance(preloaded_bundle, dict) and preloaded_bundle.get("sentences"):
                 existing_db_sents = list(preloaded_bundle["sentences"])
             else:
-                try:
-                    existing_db_sents = storage_adapter.db.get_sentences_by_session(str(zid).strip())
-                except Exception:
-                    existing_db_sents = None
+                existing_db_sents = storage_adapter.db.get_sentences_by_session(str(zid).strip())
             if existing_db_sents and progressive.sentences_complete(existing_db_sents):
                 sentence_translated = True
 
@@ -20444,8 +20443,28 @@ def _progressive_worker_stage_translation_impl(tsv_path, args, config, resolved_
         if is_sqlite and hasattr(storage_adapter, 'db'):
             try:
                 db_sents = storage_adapter.db.get_sentences_by_session(zid) or []
-            except Exception:
-                db_sents = []
+            except Exception as read_err:
+                err_cls = type(read_err).__name__
+                logger.error("[%s] Authoritative sentence read failed (%s)", zid, err_cls)
+                stage_error = progressive.combine_worker_errors(
+                    stage_error,
+                    progressive.sentence_stage_error(
+                        RuntimeError(f"Authoritative sentence read failed ({err_cls})"),
+                        provider='storage',
+                        code='QUERY_FAILED',
+                    ),
+                )
+                stage_error['details']['phase'] = 'sentence_read'
+                stage_error['details']['error_class'] = err_cls
+                sorted_rows = sort_rows_by_frequency(data_rows, headers, lang, config, resolved_paths, role_fields=role_fields)
+                safe_write_update_js(
+                    tsv_path, sorted_rows, headers, role_fields,
+                    stage="translated_text", status="failed", error=stage_error,
+                    translated_text="", zid=zid, trace_id=trace_id,
+                    text_translation_status="failed", text_translation_failed=True,
+                    config=config, resolved_paths=resolved_paths, storage_adapter=storage_adapter,
+                )
+                return stage_error
 
         if db_sents:
             sentence_translated = progressive.sentences_complete(db_sents)
@@ -21889,8 +21908,8 @@ def _word_selection_identity(word, keys):
 
 
 def reword_occurrence_fields(word, values, selection, roles, manifest, keys):
-    from kardenwort_db import sanitize_extra_fields
-    extra = sanitize_extra_fields(word.get('extra_fields'))
+    from kardenwort_db import parse_extra_fields_strict
+    extra = parse_extra_fields_strict(word.get('extra_fields'), record_label=f"word_id={word.get('id', '?')}")
     occurrences = extra.get('occurrence_data', {})
     if not occurrences and not selection.visuals:
         return None
@@ -21948,14 +21967,14 @@ def _lookup_occ_map(mapping, sent_idx, token_order, lemma=""):
 
 
 def reword_query_occurrences(adapter, session_zid):
-    from kardenwort_db import sanitize_extra_fields
+    from kardenwort_db import parse_extra_fields_strict
     if getattr(adapter, 'backend_name', '') != 'sqlite':
         return {}
     words = adapter.db.get_words_by_session(session_zid)
     shared = _shared_word_str_pairs(words)
     return {_word_occurrence_map_key(word, shared): occurrence
             for word in words
-            if (occurrence := sanitize_extra_fields(word.get('extra_fields')).get('occurrence_data'))}
+            if (occurrence := parse_extra_fields_strict(word.get('extra_fields'), record_label=f"word_id={word.get('id', '?')}").get('occurrence_data'))}
 
 
 def reword_query_provenances(adapter, session_zid):
@@ -22039,9 +22058,9 @@ def commit_reword_sqlite(adapter, session_zid, changes, selection, roles, rows, 
         keys = reword.row_keys(
             rows, headers, roles.get('sentence_index', 'SentenceSourceIndex'), lemma_field=roles.get('lemma')
         )
-        from kardenwort_db import sanitize_extra_fields
+        from kardenwort_db import parse_extra_fields_strict
         change_pairs = {(k[0], k[1]) for k in changes}
-        contextual = any(sanitize_extra_fields(word.get('extra_fields')).get('occurrence_data')
+        contextual = any(parse_extra_fields_strict(word.get('extra_fields'), record_label=f"word_id={word.get('id', '?')}").get('occurrence_data')
                          for word in words if (word['sentence_index'], word['token_order']) in change_pairs)
         manifest = reword_source_manifest(rows, headers, roles, source, config) if contextual or selection.visuals else {}
         updates = reword_sqlite_updates(words, changes, selection, roles, manifest, keys)
@@ -22797,15 +22816,10 @@ def cmd_merge(args):
             all_data_rows = []
             texts_by_lang = {}
 
-            try:
-                mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
-                role_fields = get_role_fields(mapping, first_headers)
-                sentence_index_col = role_fields.get('sentence_index', 'SentenceSourceIndex')
-                col_index = first_headers.index(sentence_index_col) if sentence_index_col in first_headers else -1
-            except Exception as e:
-                logger.warning(f"Failed to load sentence_index mapping: {e}")
-                col_index = first_headers.index('SentenceSourceIndex') if 'SentenceSourceIndex' in first_headers else -1
-                role_fields = {}
+            mapping = _load_optional_anki_mapping(resolved_paths)
+            role_fields = get_role_fields(mapping, first_headers) if mapping else {}
+            sentence_index_col = role_fields.get('sentence_index', 'SentenceSourceIndex')
+            col_index = first_headers.index(sentence_index_col) if sentence_index_col in first_headers else -1
 
             current_line_offset = 0
             for f, comments, headers, rows in loaded_files:
