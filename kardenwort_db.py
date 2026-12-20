@@ -27,6 +27,7 @@ from kardenwort_admin_contracts import (
     parse_positive_project_id,
     parse_session_id_list,
     plan_and_validate_project_restore,
+    plan_and_validate_project_soft_delete,
     resolve_project_ancestor_path,
     validate_project_parent_assignment,
 )
@@ -1918,35 +1919,37 @@ class KardenwortDB:
 
     def soft_delete_project(self, project_id: int, zid: Optional[str] = None) -> bool:
         """
-        Soft-deletes a project and its entire descendant subtree (depth < 100),
+        Soft-deletes a project and its validated active descendant subtree (depth <= 100),
         along with any synthesized snapshot sessions belonging to that subtree.
         """
         now_iso = datetime.now(timezone.utc).isoformat()
-        subtree_sql = """
-            WITH RECURSIVE project_subtree(id, depth) AS (
-                SELECT id, 0 FROM projects WHERE id = ?
-                UNION ALL
-                SELECT p.id, ps.depth + 1 FROM projects p JOIN project_subtree ps ON p.parent_id = ps.id WHERE ps.depth < 100
-            )
-            SELECT id FROM project_subtree
-        """
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
+            active_parents = self._load_active_project_parents(cursor)
+            try:
+                target_ids = plan_and_validate_project_soft_delete(active_parents, project_id)
+            except AdminContractError as err:
+                raise QueryExecutionError(err.error_code, err.message, details=err.details) from err
+            if not target_ids:
+                return False
+
+            placeholders = ",".join(["?"] * len(target_ids))
             synth_zids = [
                 row[0]
                 for row in cursor.execute(
-                    f"SELECT zid FROM sessions WHERE synthesized_project_id IN ({subtree_sql});",
-                    (project_id,),
+                    f"SELECT zid FROM sessions WHERE synthesized_project_id IN ({placeholders});",
+                    target_ids,
                 ).fetchall()
             ]
             cursor.execute(
-                f"UPDATE sessions SET deleted_at = ? WHERE synthesized_project_id IN ({subtree_sql}) AND deleted_at IS NULL;",
-                (now_iso, project_id),
+                f"UPDATE sessions SET deleted_at = ? "
+                f"WHERE synthesized_project_id IN ({placeholders}) AND deleted_at IS NULL;",
+                (now_iso, *target_ids),
             )
             self._cleanup_session_runtime_state(conn, synth_zids)
             cursor.execute(
-                f"UPDATE projects SET deleted_at = ? WHERE id IN ({subtree_sql}) AND deleted_at IS NULL;",
-                (now_iso, project_id),
+                f"UPDATE projects SET deleted_at = ? WHERE id IN ({placeholders}) AND deleted_at IS NULL;",
+                (now_iso, *target_ids),
             )
             return cursor.rowcount > 0
 

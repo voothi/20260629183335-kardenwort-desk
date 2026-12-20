@@ -64,7 +64,7 @@
         return hasUnknown ? 'unknown' : 'complete';
     }
     function targets(work) {
-        if (!work) return {text: false, textIndices: [], lemmas: [], observed: 'complete'};
+        if (!work) return {text: false, lemmas: []};
         if (!work.text || !Array.isArray(work.lemmas)) throw new Error('Invalid unresolved work evidence');
         var lemmas = work.lemmas.filter(function(item) { return ['missing', 'failed'].indexOf(item.state) !== -1; });
         lemmas.forEach(function(item) {
@@ -72,11 +72,15 @@
                 throw new Error('Missing recovery occurrence identity');
             }
         });
-        var needsText = textTarget(work.text);
+        return {text: textTarget(work.text), lemmas: lemmas};
+    }
+    function recoveryPlan(work) {
+        var resolved = targets(work);
+        if (!work) return {text: false, textIndices: [], lemmas: [], observed: 'complete'};
         return {
-            text: needsText,
-            textIndices: needsText ? actionableTextIndices(work.text) : [],
-            lemmas: lemmas,
+            text: resolved.text,
+            textIndices: resolved.text ? actionableTextIndices(work.text) : [],
+            lemmas: resolved.lemmas,
             observed: observedWorkState(work)
         };
     }
@@ -225,7 +229,7 @@
             });
         }
         function recover(item, initialPayload) {
-            var work = targets(initialPayload.unresolved_work);
+            var work = recoveryPlan(initialPayload.unresolved_work);
             if (!work.text && !work.lemmas.length) return Promise.resolve(noMutationOutcome(work));
             publish(item, 'recovering', 'View refreshed; recovery pending.');
             return dispatchCommands(item, work).then(function(outcomes) {

@@ -9051,7 +9051,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
         from kardenwort_db import KardenwortDB
         db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
-        ok = db.soft_delete_project(pid_int)
+        ok = _call_admin_db(lambda: db.soft_delete_project(pid_int))
         self._send_json(200, {"ok": ok, "project_id": pid_int})
         return
 
@@ -9467,12 +9467,14 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         q_filename = qs.get('filename', [None])[0]
         q_session_zid = qs.get('session_zid', [None])[0]
         q_zid = qs.get('zid', [None])[0]
-        lang = qs.get('language', [None])[0]
-        slug = qs.get('slug', [None])[0]
+        q_lang = qs.get('language', [None])[0]
+        q_slug = qs.get('slug', [None])[0]
 
         body_session_zid = None
         body_zid = None
-        filename = q_filename
+        body_filename = None
+        body_lang = None
+        body_slug = None
 
         if 'application/json' in content_type:
             body = self._read_json_body()
@@ -9482,12 +9484,11 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 tsv_content = body.get('content')
             if tsv_content is None:
                 tsv_content = body.get('tsv')
-            if 'filename' in body and body.get('filename') is not None:
-                filename = body.get('filename')
+            body_filename = body.get('filename')
             body_session_zid = body.get('session_zid')
             body_zid = body.get('zid')
-            lang = body.get('language') or lang
-            slug = body.get('slug') or slug
+            body_lang = body.get('language')
+            body_slug = body.get('slug')
         else:
             self._authenticate_token(require_configured=True)
             tsv_bytes = self._read_bounded_body(MAX_IMPORT_TSV_BYTES)
@@ -9504,15 +9505,27 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, "'tsv_content' must be a string")
 
         try:
+            clean_q_filename = tsv_contracts.validate_optional_string_param(q_filename, field_name="query.filename")
+            clean_body_filename = tsv_contracts.validate_optional_string_param(
+                body_filename, field_name="body.filename"
+            )
+            clean_q_lang = tsv_contracts.validate_optional_string_param(q_lang, field_name="query.language")
+            clean_body_lang = tsv_contracts.validate_optional_string_param(body_lang, field_name="body.language")
+            clean_q_slug = tsv_contracts.validate_optional_string_param(q_slug, field_name="query.slug")
+            clean_body_slug = tsv_contracts.validate_optional_string_param(body_slug, field_name="body.slug")
             resolved_zid, is_explicit_identity = tsv_contracts.resolve_import_identity(
                 query_session_zid=q_session_zid,
                 query_zid=q_zid,
                 body_session_zid=body_session_zid,
                 body_zid=body_zid,
-                filename=filename,
+                query_filename=clean_q_filename,
+                body_filename=clean_body_filename,
             )
         except tsv_contracts.TsvContractError as err:
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+        filename = clean_body_filename or clean_q_filename
+        lang = clean_body_lang or clean_q_lang
+        slug = clean_body_slug or clean_q_slug
         return tsv_content, filename, resolved_zid, is_explicit_identity, lang, slug
 
     def _route_import_tsv(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):

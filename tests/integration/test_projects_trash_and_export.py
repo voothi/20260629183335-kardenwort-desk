@@ -1136,9 +1136,15 @@ def _seed_admin_session(
 
 
 class _AdminControllerFixture:
-    def __init__(self, tmp_path: Path, token: str = "phase1-admin-token") -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        token: str = "phase1-admin-token",
+        mapping_text: str | None = None,
+    ) -> None:
         self.tmp_path = tmp_path
         self.token = token
+        self.mapping_text = mapping_text
         self._cm: Any = None
         self.env: dict[str, Any] = {}
         self.server: Any = None
@@ -1156,7 +1162,7 @@ class _AdminControllerFixture:
         from kardenwort_state_runtime import refresh_preferences
         from tests.browser_test_server import create_browser_test_server
 
-        self.env = _make_project_env(self.tmp_path)
+        self.env = _make_project_env(self.tmp_path, mapping_text=self.mapping_text)
         cfg = self.env["config"]
         paths = self.env["resolved_paths"]
         cfg.read_dict({"server": {"enabled": "true", "host": "127.0.0.1", "port": "0", "api_key": self.token}})
@@ -2188,3 +2194,298 @@ def test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_reject
             assert st_err == 400, (label, st_err, err_json)
             assert err_json.get("error_code") == "INVALID_PAYLOAD", (label, err_json)
             assert ro.get_session_bundle(bad_zid) is None, (label, bad_zid)
+
+
+def test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration(tmp_path: Path):
+    """Audit 20261220000416 R1: Real 92-col anki-mapping.ini round-trips HTTP download/import and CLI migration."""
+    import kardenwort_tsv_contracts as tc
+
+    real_mapping_text = (ROOT_DIR / "anki-mapping.ini").read_text(encoding="utf-8-sig")
+    src_1 = 'Zeile 1\n"Zitat"\t# hash'
+    dst_1 = "Primäre Übersetzung 1."
+    dst2_1 = "Sekundäre Übersetzung 1."
+    src_2 = "Zweiter Satz."
+    dst_2 = "Primäre Übersetzung 2."
+    dst2_2 = "Sekundäre Übersetzung 2."
+    source_raw_text = f"{src_1}\n{src_2}"
+
+    with _AdminControllerFixture(tmp_path / "http", token="r1-92col-token", mapping_text=real_mapping_text) as fx:
+        db: KardenwortDB = fx.env["db"]
+        db_file: Path = fx.env["resolved_paths"]["sqlite_db_path"]
+        orig_zid = "20261220090001"
+        db.save_session_bundle(
+            session={
+                "zid": orig_zid,
+                "slug": "real92-roundtrip",
+                "source_language": "de",
+                "target_language": "ru",
+                "text_mode": "multi",
+                "source_raw_text": source_raw_text,
+            },
+            sentences=[
+                {
+                    "session_zid": orig_zid,
+                    "sentence_index": 1,
+                    "sentence_source": src_1,
+                    "sentence_destination": dst_1,
+                    "sentence_destination2": dst2_1,
+                },
+                {
+                    "session_zid": orig_zid,
+                    "sentence_index": 2,
+                    "sentence_source": src_2,
+                    "sentence_destination": dst_2,
+                    "sentence_destination2": dst2_2,
+                },
+            ],
+            words=[
+                {
+                    "session_zid": orig_zid,
+                    "sentence_index": 1,
+                    "token_order": 0,
+                    "quotation": "Zeile",
+                    "lemma": "Zeile",
+                    "word_destination": "строка",
+                    "selected": 1,
+                },
+                {
+                    "session_zid": orig_zid,
+                    "sentence_index": 2,
+                    "token_order": 0,
+                    "quotation": "Zweiter",
+                    "lemma": "zweiter",
+                    "word_destination": "второй",
+                    "selected": 0,
+                },
+            ],
+        )
+
+        st_dl, dl_bytes = _admin_raw_request(
+            fx.base_url, fx.token, "GET", f"/api/v1/admin/sessions/{orig_zid}/tsv"
+        )
+        assert st_dl == 200
+        dl_text = dl_bytes.decode("utf-8")
+        _comments, dl_headers, _dl_rows = tc.parse_logical_tsv_stream(dl_text)
+        assert len(dl_headers) == 92
+        assert "SentenceDestination" in dl_headers and "SentenceDestination2" in dl_headers
+
+        json_reimp_zid = "20261220090002"
+        st_json_reimp, pay_json_reimp = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/sessions/import-tsv",
+            {"tsv_content": dl_text, "session_zid": json_reimp_zid, "language": "de"},
+        )
+        assert st_json_reimp == 200, (st_json_reimp, pay_json_reimp)
+
+        raw_reimp_zid = "20261220090003"
+        st_raw_reimp, raw_reimp_bytes = _admin_raw_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            f"/api/v1/admin/sessions/import-tsv?session_zid={raw_reimp_zid}&language=de",
+            dl_bytes,
+        )
+        assert st_raw_reimp == 200, (st_raw_reimp, raw_reimp_bytes.decode("utf-8"))
+
+        ro = KardenwortDB(db_path=db_file, read_only=True)
+        for check_zid in (json_reimp_zid, raw_reimp_zid):
+            bundle = ro.get_session_bundle(check_zid)
+            assert bundle is not None
+            sents = {s["sentence_index"]: s for s in bundle["sentences"]}
+            assert sents[1]["sentence_source"] == src_1
+            assert sents[1]["sentence_destination"] == dst_1
+            assert sents[1]["sentence_destination2"] == dst2_1
+            assert sents[2]["sentence_source"] == src_2
+            assert sents[2]["sentence_destination"] == dst_2
+            assert sents[2]["sentence_destination2"] == dst2_2
+
+        dup_cases = [
+            (
+                "20261220090004",
+                "TokenOrder\tSentenceDestination\tSentenceDestination\tWordSource\n0\tA\tB\tHaus\n",
+            ),
+            (
+                "20261220090005",
+                "TokenOrder\tWordSource\tlemma\tSentenceSource\n0\tHaus\tHaus\tDas Haus.\n",
+            ),
+        ]
+        for dup_zid, dup_tsv in dup_cases:
+            st_dup, pay_dup = _admin_json_request(
+                fx.base_url,
+                fx.token,
+                "POST",
+                "/api/v1/sessions/import-tsv",
+                {"tsv_content": dup_tsv, "session_zid": dup_zid, "language": "de"},
+            )
+            assert st_dup == 400, (dup_zid, st_dup, pay_dup)
+            assert pay_dup.get("error_code") == "INVALID_PAYLOAD"
+            assert ro.get_session_bundle(dup_zid) is None
+
+    mig_env = _make_project_env(tmp_path / "mig", mapping_text=real_mapping_text)
+    mig_zid = "20261220090010"
+    (mig_env["results_dir"] / f"{mig_zid}-real92.de.tsv").write_bytes(dl_bytes)
+    (mig_env["results_dir"] / f"{mig_zid}-real92.de.txt").write_bytes(source_raw_text.encode("utf-8"))
+    mig_res = desk.migrate_tsvs_to_db(
+        mig_env["results_dir"],
+        config=mig_env["config"],
+        resolved_paths=mig_env["resolved_paths"],
+    )
+    assert mig_res["migrated_sessions"] == 1, mig_res
+    assert mig_res["failed_files"] == 0, mig_res
+    mig_ro = KardenwortDB(db_path=mig_env["resolved_paths"]["sqlite_db_path"], read_only=True)
+    mig_bundle = mig_ro.get_session_bundle(mig_zid)
+    assert mig_bundle is not None
+    assert mig_bundle["session"]["source_raw_text"] == source_raw_text
+    mig_sents = {s["sentence_index"]: s for s in mig_bundle["sentences"]}
+    assert mig_sents[1]["sentence_destination"] == dst_1
+    assert mig_sents[1]["sentence_destination2"] == dst2_1
+    assert mig_sents[2]["sentence_destination"] == dst_2
+    assert mig_sents[2]["sentence_destination2"] == dst2_2
+
+
+def test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically(tmp_path: Path):
+    """Audit 20261220000416 R3: soft_delete_project validates cycles and depth atomically."""
+    from kardenwort_db import QueryExecutionError
+
+    def _snapshot_deleted(db_path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        ro = KardenwortDB(db_path=db_path, migrations_dir=MIGRATIONS_DIR, read_only=True)
+        projects = ro.list_projects(include_deleted=True)
+        with ro.get_connection(read_only=True) as conn:
+            sess_deleted = {
+                str(r["zid"]): r["deleted_at"]
+                for r in conn.execute("SELECT zid, deleted_at FROM sessions ORDER BY zid ASC;").fetchall()
+            }
+        return projects, sess_deleted
+
+    with _AdminControllerFixture(tmp_path / "cycle", token="r3-token") as fx:
+        db: KardenwortDB = fx.env["db"]
+        db_file: Path = fx.env["resolved_paths"]["sqlite_db_path"]
+
+        healthy_root = db.create_project(title="Healthy Root", slug="healthy-root")
+        healthy_child = db.create_project(title="Healthy Child", slug="healthy-child", parent_id=healthy_root)
+        user_zid = "20261220091001"
+        healthy_synth_zid = "20261220091002"
+        cyc_synth_zid = "20261220091003"
+        _seed_admin_session(db, user_zid, slug="user-sess", language="de", raw_text="User.")
+        _seed_admin_session(
+            db, healthy_synth_zid, slug="healthy-synth", language="de",
+            raw_text="Synth healthy.", synthesized_project_id=healthy_root,
+        )
+        assert db.link_session_to_project(healthy_root, user_zid) is True
+
+        cyc_a = db.create_project(title="Cyc A", slug="cyc-a")
+        cyc_b = db.create_project(title="Cyc B", slug="cyc-b", parent_id=cyc_a)
+        _seed_admin_session(
+            db, cyc_synth_zid, slug="cyc-synth", language="de",
+            raw_text="Synth cycle.", synthesized_project_id=cyc_a,
+        )
+        with db.get_connection() as conn:
+            conn.execute("UPDATE projects SET parent_id = ? WHERE id = ?;", (cyc_b, cyc_a))
+
+        before_projects, before_sessions = _snapshot_deleted(db_file)
+        with pytest.raises(QueryExecutionError) as direct_err:
+            db.soft_delete_project(cyc_a)
+        assert direct_err.value.error_code == "INVALID_STATE"
+        assert direct_err.value.details
+        assert _snapshot_deleted(db_file) == (before_projects, before_sessions)
+
+        st_cyc, pay_cyc = _admin_json_request(
+            fx.base_url, fx.token, "POST", "/api/v1/admin/projects/delete", {"project_id": cyc_a}
+        )
+        assert st_cyc != 200, (st_cyc, pay_cyc)
+        assert pay_cyc.get("error_code") == "INVALID_STATE", pay_cyc
+        assert pay_cyc.get("details"), pay_cyc
+        assert _snapshot_deleted(db_file) == (before_projects, before_sessions)
+
+        st_ok, pay_ok = _admin_json_request(
+            fx.base_url, fx.token, "POST", "/api/v1/admin/projects/delete", {"project_id": healthy_root}
+        )
+        assert st_ok == 200 and pay_ok["data"]["ok"] is True
+        ro = KardenwortDB(db_path=db_file, migrations_dir=MIGRATIONS_DIR, read_only=True)
+        assert ro.get_project(healthy_root) is None
+        assert ro.get_project(healthy_child) is None
+        assert ro.get_session(healthy_synth_zid) is None
+        assert ro.get_session(user_zid) is not None
+
+        assert db.soft_delete_project(999999) is False
+        assert db.soft_delete_project(healthy_root) is False
+        for absent_id in (999999, healthy_root):
+            st_abs, pay_abs = _admin_json_request(
+                fx.base_url, fx.token, "POST", "/api/v1/admin/projects/delete", {"project_id": absent_id}
+            )
+            assert st_abs == 200 and pay_abs["data"]["ok"] is False
+
+    depth_env = _make_project_env(tmp_path / "depth")
+    depth_db: KardenwortDB = depth_env["db"]
+    depth_file: Path = depth_env["resolved_paths"]["sqlite_db_path"]
+    root_id: int | None = None
+    prev_id: int | None = None
+    for idx in range(101):
+        prev_id = depth_db.create_project(title=f"Depth {idx}", parent_id=prev_id)
+        if root_id is None:
+            root_id = prev_id
+    with depth_db.get_connection() as conn:
+        cur = conn.execute(
+            "INSERT INTO projects (parent_id, title, slug, description, order_index) "
+            "VALUES (?, 'Depth 101', 'depth-101', '', 0);",
+            (prev_id,),
+        )
+        too_deep_id = int(cur.lastrowid)
+
+    for target_id in (root_id, too_deep_id):
+        with pytest.raises(QueryExecutionError) as depth_err:
+            depth_db.soft_delete_project(int(target_id))
+        assert depth_err.value.error_code == "INVALID_STATE"
+    ro_depth = KardenwortDB(db_path=depth_file, migrations_dir=MIGRATIONS_DIR, read_only=True)
+    assert all(p["deleted_at"] is None for p in ro_depth.list_projects(include_deleted=True))
+
+
+def test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames(tmp_path: Path):
+    """Audit 20261220000416 R4: Non-string params and conflicting query/body filenames return HTTP 400."""
+    with _AdminControllerFixture(tmp_path / "r4", token="r4-token") as fx:
+        db_file: Path = fx.env["resolved_paths"]["sqlite_db_path"]
+        ro = KardenwortDB(db_path=db_file, read_only=True)
+        minimal_tsv = "TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\n0\t1\tHallo.\tHallo\n"
+
+        invalid_fields: list[tuple[str, list[Any]]] = [
+            ("filename", [123, True, False, [], {}]),
+            ("language", [123, True, False, 0, []]),
+            ("slug", [123, True, False, 0, {}]),
+        ]
+        for route in ("/api/v1/sessions/import-tsv", "/api/v1/admin/sessions/import-tsv"):
+            for field_name, bad_values in invalid_fields:
+                for bad_val in bad_values:
+                    st, pay = _admin_json_request(
+                        fx.base_url,
+                        fx.token,
+                        "POST",
+                        route,
+                        {"tsv_content": minimal_tsv, field_name: bad_val},
+                    )
+                    assert st == 400, (route, field_name, bad_val, st, pay)
+                    assert pay.get("error_code") == "INVALID_PAYLOAD", (route, field_name, bad_val, pay)
+
+            st_conf, pay_conf = _admin_json_request(
+                fx.base_url,
+                fx.token,
+                "POST",
+                f"{route}?filename=20261219199901-a.de.tsv",
+                {"tsv_content": minimal_tsv, "filename": "20261219199902-b.de.tsv"},
+            )
+            assert st_conf == 400, (route, st_conf, pay_conf)
+            assert pay_conf.get("error_code") == "INVALID_PAYLOAD", (route, pay_conf)
+            assert ro.get_session_bundle("20261219199901") is None
+            assert ro.get_session_bundle("20261219199902") is None
+
+        st_match, pay_match = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/sessions/import-tsv?filename=20261219199903-a.de.tsv",
+            {"tsv_content": minimal_tsv, "filename": "20261219199903-b.de.tsv"},
+        )
+        assert st_match == 200, (st_match, pay_match)
+        assert pay_match["data"]["session_zid"] == "20261219199903"
+        assert ro.get_session_bundle("20261219199903") is not None

@@ -2759,3 +2759,120 @@ def test_narrow_exception_cleanup_and_primary_error_preservation(
     tee = analyze_traces.TeeLogger.__new__(analyze_traces.TeeLogger)
     tee.file = _BadStream()
     tee.__del__()
+
+
+def test_audit_20261220000416_r1_r2_r3_r4_pure_contracts():
+    """Audit 20261220000416 (R1-R4): Pure regression controls for 92-col mapping, targets, soft-delete, and typing."""
+    import json
+    import subprocess
+    import kardenwort_admin_contracts as ac
+    import kardenwort_tsv_contracts as tc
+
+    # R1: Real tracked 92-column anki-mapping.ini keeps SentenceDestination and SentenceDestination2 distinct
+    mapping_path = Path(__file__).resolve().parents[2] / "anki-mapping.ini"
+    mapping = desk.load_anki_mapping(mapping_path)
+    headers = list(mapping["fields"])
+    assert len(headers) == 92
+    assert "SentenceDestination" in headers and "SentenceDestination2" in headers
+    assert mapping["desk_columns"]["SentenceDestination2"] == "sentence_destination"
+    role_fields = desk.get_role_fields(mapping, headers)
+    assert role_fields["sentence_destination"] == "SentenceDestination2"
+    tc.validate_tsv_headers_and_rows(headers, [[""] * len(headers)], role_fields=role_fields)
+
+    for bad_headers, bad_roles in (
+        (["SentenceDestination", "sentencedestination"], {}),
+        (["WordSource", "lemma"], {}),
+        (["SentenceDestination", "CustomSentDest"], {"sentence_destination": "CustomSentDest"}),
+        (["WordSource", "CustomLemma"], {"lemma": "CustomLemma"}),
+    ):
+        with pytest.raises(tc.TsvContractError) as col_err:
+            tc.validate_tsv_headers_and_rows(bad_headers, [[""] * len(bad_headers)], role_fields=bad_roles)
+        assert col_err.value.error_code == "INVALID_PAYLOAD"
+
+    # R2: UpdateOperation.targets(work) returns strictly {text, lemmas} with no extra keys
+    node_script = (
+        "const fs=require('fs'),vm=require('vm'),ctx={window:{},console:console};"
+        "vm.runInNewContext(fs.readFileSync('web/js/features/update.js','utf8'),ctx);"
+        "const res=ctx.window.UpdateOperation.targets(JSON.parse(process.argv[1]));"
+        "process.stdout.write(JSON.stringify({keys:Object.keys(res),value:res}));"
+    )
+    target_cases = [
+        (None, {"text": False, "lemmas": []}),
+        (
+            {
+                "text": {"state": "unknown", "sentence_indices": [1], "buckets": {"unknown": [1]}},
+                "lemmas": [{"sentence_idx": 1, "token_order": 0, "state": "unknown"}],
+            },
+            {"text": False, "lemmas": []},
+        ),
+        (
+            {
+                "text": {"state": "failed", "sentence_indices": [1]},
+                "lemmas": [{"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "Haus"}],
+            },
+            {
+                "text": True,
+                "lemmas": [{"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "Haus"}],
+            },
+        ),
+    ]
+    for work_input, expected_val in target_cases:
+        proc = subprocess.run(
+            ["node", "-e", node_script, json.dumps(work_input)],
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        parsed = json.loads(proc.stdout)
+        assert parsed["keys"] == ["text", "lemmas"], parsed
+        assert parsed["value"] == expected_val, parsed
+
+    # R3: Pure transactional soft-delete planner validates ancestors, cycles, dangling refs, and depth
+    healthy = {1: None, 2: 1, 3: 2, 4: None}
+    assert ac.plan_and_validate_project_soft_delete(healthy, 1) == (1, 2, 3)
+    assert ac.plan_and_validate_project_soft_delete(healthy, 999) == ()
+
+    chain_100 = {i: (None if i == 1 else i - 1) for i in range(1, 102)}
+    assert ac.plan_and_validate_project_soft_delete(chain_100, 1) == tuple(range(1, 102))
+
+    chain_101 = {i: (None if i == 1 else i - 1) for i in range(1, 103)}
+    for bad_graph, target_id in (
+        ({6: 7, 7: 6}, 6),
+        ({5: 5}, 5),
+        ({6: 7, 7: 6, 8: 7}, 8),
+        ({10: 99}, 10),
+        (chain_101, 1),
+        (chain_101, 102),
+    ):
+        with pytest.raises(ac.AdminContractError) as sd_err:
+            ac.plan_and_validate_project_soft_delete(bad_graph, target_id)
+        assert sd_err.value.error_code == "INVALID_STATE"
+
+    # R4: Strict optional string validation and dual query/body filename reconciliation
+    assert tc.validate_optional_string_param(None, field_name="x") is None
+    assert tc.validate_optional_string_param("  de  ", field_name="x") == "de"
+    assert tc.validate_optional_string_param("   ", field_name="x") is None
+    for bad_str in (123, True, False, 0, [], {}):
+        with pytest.raises(tc.TsvContractError) as str_err:
+            tc.validate_optional_string_param(bad_str, field_name="filename")
+        assert str_err.value.error_code == "INVALID_PAYLOAD"
+
+    with pytest.raises(tc.TsvContractError) as conflict_err:
+        tc.resolve_import_identity(
+            query_filename="20261219199901-a.de.tsv",
+            body_filename="20261219199902-b.de.tsv",
+        )
+    assert conflict_err.value.error_code == "INVALID_PAYLOAD"
+    assert tc.resolve_import_identity(
+        query_filename="20261219199901-a.de.tsv",
+        body_filename="20261219199901-b.de.tsv",
+    ) == ("20261219199901", True)
+    assert tc.resolve_import_identity(
+        query_filename="20261219199901-a.de.tsv",
+        body_filename="unnumbered.de.tsv",
+    ) == ("20261219199901", True)
+    for bad_kw in ({"body_filename": 123}, {"filename": True}):
+        with pytest.raises(tc.TsvContractError) as kw_err:
+            tc.resolve_import_identity(**bad_kw)
+        assert kw_err.value.error_code == "INVALID_PAYLOAD"

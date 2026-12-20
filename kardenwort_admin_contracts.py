@@ -547,6 +547,83 @@ def plan_and_validate_project_restore(
     return subtree, ancestors
 
 
+def _validate_active_ancestor_depth(
+    active_parents: Mapping[int, Optional[int]],
+    project_id: int,
+    max_depth: int,
+) -> int:
+    visited: Set[int] = set()
+    curr: Optional[int] = project_id
+    while curr is not None:
+        if curr in visited:
+            raise AdminContractError(
+                "INVALID_STATE",
+                f"Cannot soft-delete project {project_id}: ancestor hierarchy contains a cycle at project {curr}.",
+                details={"project_id": project_id, "cycle_node": curr, "visited": sorted(visited)},
+            )
+        if curr not in active_parents:
+            raise AdminContractError(
+                "INVALID_STATE",
+                f"Cannot soft-delete project {project_id}: ancestor project {curr} is missing or already in Trash.",
+                details={"project_id": project_id, "missing_ancestor_id": curr},
+            )
+        visited.add(curr)
+        curr = active_parents[curr]
+    depth = len(visited) - 1
+    if depth > max_depth:
+        raise AdminContractError(
+            "INVALID_STATE",
+            f"Cannot soft-delete project {project_id}: ancestor depth ({depth}) exceeds maximum ({max_depth}).",
+            details={"project_id": project_id, "max_supported_depth": max_depth},
+        )
+    return depth
+
+
+def _collect_validated_active_subtree(
+    children_map: Mapping[int, Sequence[int]],
+    root_id: int,
+    root_depth: int,
+    max_depth: int,
+) -> Tuple[int, ...]:
+    ordered: List[int] = []
+    visited: Set[int] = {root_id}
+    queue: deque[Tuple[int, int]] = deque([(root_id, root_depth)])
+    while queue:
+        pid, depth = queue.popleft()
+        if depth > max_depth:
+            raise AdminContractError(
+                "INVALID_STATE",
+                f"Cannot soft-delete project {root_id}: subtree exceeds maximum supported depth ({max_depth}) "
+                f"at project {pid}.",
+                details={"project_id": root_id, "exceeded_project_id": pid, "max_supported_depth": max_depth},
+            )
+        ordered.append(pid)
+        for child_id in children_map.get(pid, ()):
+            if child_id in visited:
+                raise AdminContractError(
+                    "INVALID_STATE",
+                    f"Cannot soft-delete project {root_id}: subtree contains a cycle at project {child_id}.",
+                    details={"project_id": root_id, "cycle_node": child_id},
+                )
+            visited.add(child_id)
+            queue.append((child_id, depth + 1))
+    return tuple(ordered)
+
+
+def plan_and_validate_project_soft_delete(
+    active_parents: Mapping[int, Optional[int]],
+    project_id: int,
+    *,
+    max_depth: int = MAX_PROJECT_HIERARCHY_DEPTH,
+) -> Tuple[int, ...]:
+    """Validate ancestry and active descendant subtree before soft-deleting a project."""
+    if project_id not in active_parents:
+        return ()
+    root_depth = _validate_active_ancestor_depth(active_parents, project_id, max_depth)
+    children_map = _build_children_map(active_parents)
+    return _collect_validated_active_subtree(children_map, project_id, root_depth, max_depth)
+
+
 def resolve_project_ancestor_path(
     projects_by_id: Mapping[int, Mapping[str, Any]],
     project_id: int,

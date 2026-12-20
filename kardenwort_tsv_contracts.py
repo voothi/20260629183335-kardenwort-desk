@@ -23,6 +23,11 @@ _BASE_ROLE_SYNONYMS: Dict[str, Tuple[str, ...]] = {
     "word_translation": ("worddestination", "word_destination", "word_translation"),
     "selected": ("deskselected", "selected"),
 }
+_BASE_ALIAS_TO_ROLE: Dict[str, str] = {
+    name: role_key
+    for role_key, names in _BASE_ROLE_SYNONYMS.items()
+    for name in names
+}
 
 
 class TsvContractError(ValueError):
@@ -102,6 +107,33 @@ def _collect_distinct_explicit_zids(fields: Sequence[Tuple[str, Any]]) -> Option
     return resolved[0] if resolved else None
 
 
+def validate_optional_string_param(raw: Any, *, field_name: str) -> Optional[str]:
+    """Validate an optional string import parameter without coercing non-string values."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"Field '{field_name}' must be a string.",
+        )
+    return raw.strip() or None
+
+
+def _collect_distinct_filename_zids(fields: Sequence[Tuple[str, Any]]) -> Optional[str]:
+    resolved: List[str] = []
+    for field_name, raw_val in fields:
+        cleaned = validate_optional_string_param(raw_val, field_name=field_name)
+        fname_zid = extract_filename_zid(cleaned, reject_sentinel=True)
+        if fname_zid is not None:
+            resolved.append(fname_zid)
+    if len(set(resolved)) > 1:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            "Conflicting filename ZID values supplied for TSV import.",
+        )
+    return resolved[0] if resolved else None
+
+
 def resolve_import_identity(
     *,
     query_session_zid: Any = None,
@@ -109,6 +141,8 @@ def resolve_import_identity(
     body_session_zid: Any = None,
     body_zid: Any = None,
     filename: Any = None,
+    query_filename: Any = None,
+    body_filename: Any = None,
 ) -> Tuple[Optional[str], bool]:
     """Resolve explicit and filename import identity once; reject contradictions and sentinels."""
     explicit_zid = _collect_distinct_explicit_zids(
@@ -119,7 +153,13 @@ def resolve_import_identity(
             ("body.zid", body_zid),
         )
     )
-    fname_zid = extract_filename_zid(filename, reject_sentinel=True)
+    fname_zid = _collect_distinct_filename_zids(
+        (
+            ("filename", filename),
+            ("query.filename", query_filename),
+            ("body.filename", body_filename),
+        )
+    )
     if explicit_zid and fname_zid and explicit_zid != fname_zid:
         raise TsvContractError(
             "INVALID_PAYLOAD",
@@ -262,14 +302,22 @@ def serialize_logical_tsv(
     return "".join(lines)
 
 
+def _register_custom_role_alias(
+    alias_to_role: Dict[str, str],
+    role_key: str,
+    col_name: Any,
+) -> None:
+    if role_key not in _BASE_ROLE_SYNONYMS or not col_name:
+        return
+    col_norm = str(col_name).strip().lower()
+    if col_norm and col_norm not in alias_to_role:
+        alias_to_role[col_norm] = role_key
+
+
 def _build_role_synonym_map(role_fields: Mapping[str, str]) -> Dict[str, str]:
-    alias_to_role: Dict[str, str] = {}
-    for role_key, names in _BASE_ROLE_SYNONYMS.items():
-        for name in names:
-            alias_to_role[name] = role_key
+    alias_to_role: Dict[str, str] = dict(_BASE_ALIAS_TO_ROLE)
     for role_key, col_name in (role_fields or {}).items():
-        if role_key in _BASE_ROLE_SYNONYMS and col_name:
-            alias_to_role[str(col_name).strip().lower()] = role_key
+        _register_custom_role_alias(alias_to_role, role_key, col_name)
     return alias_to_role
 
 
