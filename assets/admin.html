@@ -83,9 +83,9 @@
             </div>
 
             <!-- Batch Action Toolbar & Selection Banner -->
-            <div id="sessions-batch-toolbar" data-testid="admin-batch-toolbar" class="batch-toolbar hidden">
+            <div id="sessions-batch-toolbar" data-testid="admin-batch-toolbar" role="region" aria-label="Batch session actions" class="batch-toolbar hidden">
                 <div class="batch-toolbar-info">
-                    <span id="sessions-selected-count" class="batch-count-badge">0 selected</span>
+                    <span id="sessions-selected-count" class="batch-count-badge" aria-live="polite">0 selected</span>
                 </div>
                 <div class="batch-toolbar-actions">
                     <button id="btn-batch-assign-sessions" data-testid="admin-batch-assign" class="btn btn-primary btn-sm">+ Assign to Node</button>
@@ -94,7 +94,7 @@
                 </div>
             </div>
 
-            <div id="sessions-selection-banner" class="selection-banner hidden">
+            <div id="sessions-selection-banner" class="selection-banner hidden" role="status" aria-live="polite">
                 <span id="selection-banner-text">All sessions on this page are selected.</span>
                 <button type="button" id="btn-select-all-matching" class="btn-banner-action">Select all matching sessions in library</button>
             </div>
@@ -105,13 +105,13 @@
                         <tr>
                             <th style="width: 48px;" class="th-checkbox">
                                 <div class="checkbox-dropdown-container">
-                                    <input type="checkbox" id="master-sessions-checkbox" data-testid="admin-master-checkbox" aria-label="Select all sessions on page" title="Select all on this page" />
-                                    <button type="button" id="btn-master-dropdown-toggle" class="btn-dropdown-arrow" title="Selection options">&#9662;</button>
-                                    <div id="master-dropdown-menu" class="select-dropdown-menu hidden">
-                                        <button type="button" class="dropdown-item" data-select="all">All</button>
-                                        <button type="button" class="dropdown-item" data-select="none">None</button>
-                                        <button type="button" class="dropdown-item" data-select="assigned">Assigned</button>
-                                        <button type="button" class="dropdown-item" data-select="unassigned">Unassigned</button>
+                                    <input type="checkbox" id="master-sessions-checkbox" data-testid="admin-master-checkbox" aria-label="Select all sessions on page" aria-disabled="false" title="Select all on this page" />
+                                    <button type="button" id="btn-master-dropdown-toggle" class="btn-dropdown-arrow" aria-haspopup="menu" aria-expanded="false" aria-controls="master-dropdown-menu" aria-disabled="false" title="Selection options">&#9662;</button>
+                                    <div id="master-dropdown-menu" class="select-dropdown-menu hidden" role="menu">
+                                        <button type="button" class="dropdown-item" role="menuitem" data-select="all">All</button>
+                                        <button type="button" class="dropdown-item" role="menuitem" data-select="none">None</button>
+                                        <button type="button" class="dropdown-item" role="menuitem" data-select="assigned">Assigned</button>
+                                        <button type="button" class="dropdown-item" role="menuitem" data-select="unassigned">Unassigned</button>
                                     </div>
                                 </div>
                             </th>

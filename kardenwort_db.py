@@ -21,8 +21,11 @@ from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Sequence, Set, Tuple, Union, Generator
 from kardenwort_admin_contracts import (
     AdminContractError,
+    AdminMembershipPrecondition,
+    BatchFilter,
     MAX_PROJECT_HIERARCHY_DEPTH,
     build_validated_project_tree,
+    compute_admin_membership_fingerprint,
     diagnose_project_graph,
     normalize_session_filter,
     parse_positive_project_id,
@@ -31,6 +34,7 @@ from kardenwort_admin_contracts import (
     plan_and_validate_project_soft_delete,
     resolve_project_ancestor_path,
     validate_project_parent_assignment,
+    verify_admin_membership_match,
 )
 from kardenwort_bundle_contracts import (
     BundleContractError,
@@ -1306,6 +1310,150 @@ class KardenwortDB:
         ex_set = frozenset(ex_tuple)
         return tuple(z for z in dedup if z not in ex_set)
 
+    @staticmethod
+    def _fetch_sessions_page_details(
+        cursor: sqlite3.Cursor,
+        where_clause: str,
+        params: List[Any],
+        limit: int,
+        offset: int,
+    ) -> List[Dict[str, Any]]:
+        data_sql = f"""
+            SELECT
+                s.zid,
+                s.slug,
+                s.source_language,
+                s.target_language,
+                s.text_mode,
+                s.source_raw_text,
+                s.created_at,
+                s.updated_at,
+                s.deleted_at,
+                (SELECT COUNT(*) FROM sentences sn WHERE sn.session_zid = s.zid) AS sentence_count,
+                (SELECT COUNT(*) FROM words w WHERE w.session_zid = s.zid) AS word_count
+            FROM sessions s
+            {where_clause}
+            ORDER BY s.created_at DESC
+            LIMIT ? OFFSET ?;
+        """
+        cursor.execute(data_sql, list(params) + [limit, offset])
+        sessions = [dict(r) for r in cursor.fetchall()]
+        if not sessions:
+            return sessions
+
+        session_zids = [s["zid"] for s in sessions]
+        placeholders = ",".join(["?"] * len(session_zids))
+        proj_sql = f"""
+            SELECT ps.session_zid, p.id, p.title, p.slug, p.parent_id
+            FROM project_sessions ps
+            JOIN projects p ON ps.project_id = p.id
+            WHERE ps.session_zid IN ({placeholders}) AND p.deleted_at IS NULL
+            ORDER BY p.order_index ASC, p.id ASC;
+        """
+        cursor.execute(proj_sql, session_zids)
+        proj_map: Dict[str, List[Dict[str, Any]]] = {}
+        for pr in cursor.fetchall():
+            proj_map.setdefault(pr["session_zid"], []).append({
+                "id": pr["id"],
+                "title": pr["title"],
+                "slug": pr["slug"],
+                "parent_id": pr["parent_id"],
+            })
+
+        sel_sql = f"""
+            SELECT session_zid, COUNT(*) AS selected_count FROM (
+                SELECT session_zid, sentence_index, token_order
+                FROM words
+                WHERE session_zid IN ({placeholders}) AND selected = 1
+                UNION
+                SELECT session_zid, sentence_index, token_order
+                FROM overview_selections
+                WHERE session_zid IN ({placeholders}) AND selected = 1
+            )
+            GROUP BY session_zid;
+        """
+        cursor.execute(sel_sql, session_zids + session_zids)
+        sel_map = {r["session_zid"]: r["selected_count"] for r in cursor.fetchall()}
+
+        for s in sessions:
+            s["projects"] = proj_map.get(s["zid"], [])
+            s["token_count"] = s["word_count"]
+            s["selected_count"] = sel_map.get(s["zid"], 0)
+        return sessions
+
+    def _fetch_eligible_session_zids(
+        self,
+        cursor: sqlite3.Cursor,
+        batch_filter: BatchFilter,
+    ) -> List[str]:
+        where_clause, params = self._build_session_filter_where(
+            query=batch_filter.query,
+            language=batch_filter.language,
+            assigned=batch_filter.assigned,
+            project_id=batch_filter.project_id,
+            excluded_zids=None,
+            include_deleted=False,
+            include_synthesized=False,
+            strict_mutation=False,
+        )
+        rows = cursor.execute(
+            f"SELECT s.zid FROM sessions s {where_clause} ORDER BY s.zid ASC;",
+            params,
+        ).fetchall()
+        return [str(row[0]) for row in rows]
+
+    def _verify_batch_membership_precondition(
+        self,
+        cursor: sqlite3.Cursor,
+        expected_membership: AdminMembershipPrecondition,
+        *,
+        target_filter: Optional[BatchFilter] = None,
+        explicit_targets: Optional[Sequence[str]] = None,
+    ) -> List[str]:
+        effective_filter = expected_membership.filter if target_filter is None else target_filter
+        if target_filter is not None and expected_membership.filter != target_filter:
+            raise QueryExecutionError(
+                "ROW_STALE",
+                "Confirmed filter does not match the current request; refresh and confirm again.",
+                details={"reason": "filter_mismatch"},
+            )
+        eligible_zids = self._fetch_eligible_session_zids(cursor, effective_filter)
+        try:
+            verify_admin_membership_match(
+                expected_membership,
+                effective_filter,
+                eligible_zids,
+                explicit_targets=explicit_targets,
+            )
+        except AdminContractError as err:
+            raise QueryExecutionError(err.error_code, err.message, details=err.details) from err
+        return eligible_zids
+
+    @staticmethod
+    def _parse_mutation_filter_and_exclusions(
+        query: Any,
+        language: Any,
+        assigned: Any,
+        project_id: Any,
+        excluded_zids: Any,
+    ) -> Tuple[BatchFilter, Tuple[str, ...]]:
+        try:
+            batch_filter = normalize_session_filter(
+                query=query,
+                language=language,
+                assigned=assigned,
+                project_id=project_id,
+                strict_mutation=True,
+            )
+            excluded = (
+                parse_session_id_list(excluded_zids, "excluded_zids", allow_empty=True, require_list=False)
+                if excluded_zids is not None
+                else ()
+            )
+        except AdminContractError as err:
+            raise QuerySecurityError(err.error_code, err.message) from err
+        return batch_filter, excluded
+
     def search_sessions(
         self,
         query: Optional[str] = None,
@@ -1335,82 +1483,63 @@ class KardenwortDB:
 
         with self.get_connection(read_only=True, zid=zid) as conn:
             cursor = conn.cursor()
-            # 1. Count total matching sessions
-            count_sql = f"SELECT COUNT(*) FROM sessions s {where_clause};"
-            cursor.execute(count_sql, params)
-            total_count = cursor.fetchone()[0]
-
+            total_count = cursor.execute(f"SELECT COUNT(*) FROM sessions s {where_clause};", params).fetchone()[0]
             if total_count == 0:
                 return [], 0
-
-            # 2. Fetch paginated session records with sentence and word counts
-            data_sql = f"""
-                SELECT 
-                    s.zid, 
-                    s.slug, 
-                    s.source_language, 
-                    s.target_language, 
-                    s.text_mode, 
-                    s.source_raw_text,
-                    s.created_at, 
-                    s.updated_at,
-                    s.deleted_at,
-                    (SELECT COUNT(*) FROM sentences sn WHERE sn.session_zid = s.zid) AS sentence_count,
-                    (SELECT COUNT(*) FROM words w WHERE w.session_zid = s.zid) AS word_count
-                FROM sessions s
-                {where_clause}
-                ORDER BY s.created_at DESC
-                LIMIT ? OFFSET ?;
-            """
-            fetch_params = list(params) + [limit, offset]
-            cursor.execute(data_sql, fetch_params)
-            sessions = [dict(r) for r in cursor.fetchall()]
-
-            # 3. Batch attach linked projects for the fetched sessions
-            if sessions:
-                session_zids = [s["zid"] for s in sessions]
-                placeholders = ",".join(["?"] * len(session_zids))
-                proj_sql = f"""
-                    SELECT ps.session_zid, p.id, p.title, p.slug, p.parent_id
-                    FROM project_sessions ps
-                    JOIN projects p ON ps.project_id = p.id
-                    WHERE ps.session_zid IN ({placeholders}) AND p.deleted_at IS NULL
-                    ORDER BY p.order_index ASC, p.id ASC;
-                """
-                cursor.execute(proj_sql, session_zids)
-                proj_rows = cursor.fetchall()
-                proj_map: Dict[str, List[Dict[str, Any]]] = {}
-                for pr in proj_rows:
-                    sz = pr["session_zid"]
-                    proj_map.setdefault(sz, []).append({
-                        "id": pr["id"],
-                        "title": pr["title"],
-                        "slug": pr["slug"],
-                        "parent_id": pr["parent_id"],
-                    })
-
-                sel_sql = f"""
-                    SELECT session_zid, COUNT(*) AS selected_count FROM (
-                        SELECT session_zid, sentence_index, token_order
-                        FROM words
-                        WHERE session_zid IN ({placeholders}) AND selected = 1
-                        UNION
-                        SELECT session_zid, sentence_index, token_order
-                        FROM overview_selections
-                        WHERE session_zid IN ({placeholders}) AND selected = 1
-                    )
-                    GROUP BY session_zid;
-                """
-                cursor.execute(sel_sql, session_zids + session_zids)
-                sel_rows = cursor.fetchall()
-                sel_map = {r["session_zid"]: r["selected_count"] for r in sel_rows}
-
-                for s in sessions:
-                    s["projects"] = proj_map.get(s["zid"], [])
-                    s["token_count"] = s["word_count"]
-                    s["selected_count"] = sel_map.get(s["zid"], 0)
-
+            sessions = self._fetch_sessions_page_details(cursor, where_clause, params, limit, offset)
             return sessions, total_count
+
+    def search_sessions_with_membership(
+        self,
+        query: Optional[str] = None,
+        language: Optional[str] = None,
+        assigned: Optional[Union[bool, str]] = None,
+        project_id: Optional[int] = None,
+        limit: int = 50,
+        offset: int = 0,
+        include_deleted: bool = False,
+        include_synthesized: bool = False,
+        zid: Optional[str] = None,
+    ) -> Tuple[List[Dict[str, Any]], int, str]:
+        """
+        Retrieves paginated sessions plus deterministic membership fingerprint computed from
+        the exact same SQLite read snapshot as total_count.
+        """
+        try:
+            batch_filter = normalize_session_filter(
+                query=query,
+                language=language,
+                assigned=assigned,
+                project_id=project_id,
+                strict_mutation=False,
+            )
+        except AdminContractError as err:
+            raise QuerySecurityError(err.error_code, err.message) from err
+        where_clause, params = self._build_session_filter_where(
+            query=query,
+            language=language,
+            assigned=assigned,
+            project_id=project_id,
+            include_deleted=include_deleted,
+            include_synthesized=include_synthesized,
+            strict_mutation=False,
+        )
+
+        with self.get_connection(read_only=True, zid=zid) as conn:
+            cursor = conn.cursor()
+            eligible_zids = [
+                str(row[0])
+                for row in cursor.execute(
+                    f"SELECT s.zid FROM sessions s {where_clause} ORDER BY s.zid ASC;",
+                    params,
+                ).fetchall()
+            ]
+            total_count = len(eligible_zids)
+            membership_fp = compute_admin_membership_fingerprint(batch_filter, eligible_zids)
+            if total_count == 0:
+                return [], 0, membership_fp
+            sessions = self._fetch_sessions_page_details(cursor, where_clause, params, limit, offset)
+            return sessions, total_count, membership_fp
 
     @staticmethod
     def _existing_tables(conn: KardenwortConnection, names: Tuple[str, ...]) -> set:
@@ -1484,6 +1613,89 @@ class KardenwortDB:
             self._cleanup_session_runtime_state(conn, targets)
             return cursor.rowcount > 0
 
+    def _prepare_batch_scope_plan(
+        self,
+        *,
+        session_zids: Optional[List[str]],
+        query: Optional[str],
+        language: Optional[str],
+        assigned: Optional[Union[bool, str]],
+        project_id: Optional[int],
+        excluded_zids: Optional[List[str]],
+        has_precondition: bool,
+    ) -> Tuple[Optional[Tuple[str, ...]], Optional[BatchFilter], Set[str], str, List[Any]]:
+        if session_zids is not None:
+            has_filters = any(v is not None for v in (query, language, assigned, project_id))
+            explicit = self._validate_explicit_batch_targets(session_zids, excluded_zids, has_filters=has_filters)
+            return explicit, None, set(), "", []
+        batch_filter, ex_tuple = self._parse_mutation_filter_and_exclusions(
+            query, language, assigned, project_id, excluded_zids
+        )
+        if has_precondition:
+            return None, batch_filter, set(ex_tuple), "", []
+        where_clause, query_params = self._build_session_filter_where(
+            query=query,
+            language=language,
+            assigned=assigned,
+            project_id=project_id,
+            excluded_zids=excluded_zids,
+            include_deleted=False,
+            include_synthesized=False,
+            strict_mutation=True,
+        )
+        return None, batch_filter, set(ex_tuple), where_clause, query_params
+
+    def _resolve_preconditioned_targets_in_tx(
+        self,
+        cursor: sqlite3.Cursor,
+        *,
+        explicit_targets: Optional[Tuple[str, ...]],
+        batch_filter: Optional[BatchFilter],
+        excluded_set: Set[str],
+        expected_membership: AdminMembershipPrecondition,
+    ) -> List[str]:
+        if explicit_targets is not None:
+            self._verify_batch_membership_precondition(
+                cursor, expected_membership, explicit_targets=explicit_targets
+            )
+            return list(explicit_targets)
+        full_zids = self._verify_batch_membership_precondition(
+            cursor, expected_membership, target_filter=batch_filter
+        )
+        return [z for z in full_zids if z not in excluded_set]
+
+    def _resolve_delete_targets_in_tx(
+        self,
+        cursor: sqlite3.Cursor,
+        *,
+        explicit_targets: Optional[Tuple[str, ...]],
+        batch_filter: Optional[BatchFilter],
+        excluded_set: Set[str],
+        where_clause: str,
+        query_params: List[Any],
+        expected_membership: Optional[AdminMembershipPrecondition],
+    ) -> List[str]:
+        if expected_membership is not None:
+            return self._resolve_preconditioned_targets_in_tx(
+                cursor,
+                explicit_targets=explicit_targets,
+                batch_filter=batch_filter,
+                excluded_set=excluded_set,
+                expected_membership=expected_membership,
+            )
+        if explicit_targets is None:
+            rows = cursor.execute(f"SELECT s.zid FROM sessions s {where_clause};", query_params).fetchall()
+            return [row[0] for row in rows]
+        placeholders = ",".join(["?"] * len(explicit_targets))
+        active_set = {
+            row[0]
+            for row in cursor.execute(
+                f"SELECT zid FROM sessions WHERE zid IN ({placeholders}) AND deleted_at IS NULL;",
+                list(explicit_targets),
+            ).fetchall()
+        }
+        return [z for z in explicit_targets if z in active_set]
+
     def soft_delete_sessions_batch_returning(
         self,
         session_zids: Optional[List[str]] = None,
@@ -1493,55 +1705,36 @@ class KardenwortDB:
         project_id: Optional[int] = None,
         excluded_zids: Optional[List[str]] = None,
         zid: Optional[str] = None,
+        expected_membership: Optional[AdminMembershipPrecondition] = None,
     ) -> List[str]:
         """
         Soft-deletes multiple sessions in a single transaction and returns the exact
         list of session ZIDs transitioned from active to soft-deleted.
         """
         now_iso = datetime.now(timezone.utc).isoformat()
-        explicit_targets: Optional[Tuple[str, ...]] = None
-        where_clause = ""
-        query_params: List[Any] = []
-
-        if session_zids is not None:
-            has_filters = any(v is not None for v in (query, language, assigned, project_id))
-            explicit_targets = self._validate_explicit_batch_targets(
-                session_zids, excluded_zids, has_filters=has_filters
-            )
-            if not explicit_targets:
-                return []
-        else:
-            where_clause, query_params = self._build_session_filter_where(
-                query=query,
-                language=language,
-                assigned=assigned,
-                project_id=project_id,
-                excluded_zids=excluded_zids,
-                include_deleted=False,
-                include_synthesized=False,
-                strict_mutation=True,
-            )
+        explicit_targets, batch_filter, excluded_set, where_clause, query_params = self._prepare_batch_scope_plan(
+            session_zids=session_zids,
+            query=query,
+            language=language,
+            assigned=assigned,
+            project_id=project_id,
+            excluded_zids=excluded_zids,
+            has_precondition=(expected_membership is not None),
+        )
+        if explicit_targets == () and expected_membership is None:
+            return []
 
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
-            if explicit_targets is not None:
-                placeholders = ",".join(["?"] * len(explicit_targets))
-                active_set = {
-                    row[0]
-                    for row in cursor.execute(
-                        f"SELECT zid FROM sessions WHERE zid IN ({placeholders}) AND deleted_at IS NULL;",
-                        list(explicit_targets),
-                    ).fetchall()
-                }
-                targets = [z for z in explicit_targets if z in active_set]
-            else:
-                targets = [
-                    row[0]
-                    for row in cursor.execute(
-                        f"SELECT s.zid FROM sessions s {where_clause};",
-                        query_params,
-                    ).fetchall()
-                ]
+            targets = self._resolve_delete_targets_in_tx(
+                cursor,
+                explicit_targets=explicit_targets,
+                batch_filter=batch_filter,
+                excluded_set=excluded_set,
+                where_clause=where_clause,
+                query_params=query_params,
+                expected_membership=expected_membership,
+            )
             if not targets:
                 return []
             cursor.executemany(
@@ -2262,6 +2455,85 @@ class KardenwortDB:
             )
             return cursor.rowcount > 0
 
+    @classmethod
+    def _require_active_project_for_batch(
+        cls,
+        cursor: sqlite3.Cursor,
+        project_id: int,
+        *,
+        stale_on_missing: bool,
+    ) -> None:
+        if not stale_on_missing:
+            cls._require_active_project(cursor, project_id)
+            return
+        row = cursor.execute(
+            "SELECT id, deleted_at FROM projects WHERE id = ?;",
+            (project_id,),
+        ).fetchone()
+        if row is None or row["deleted_at"] is not None:
+            raise QueryExecutionError(
+                "ROW_STALE",
+                f"Target project {project_id} is no longer active; refresh and confirm again.",
+                details={"reason": "stale_project", "project_id": project_id},
+            )
+
+    def _resolve_link_targets_in_tx(
+        self,
+        cursor: sqlite3.Cursor,
+        *,
+        explicit_targets: Optional[Tuple[str, ...]],
+        batch_filter: Optional[BatchFilter],
+        excluded_set: Set[str],
+        where_clause: str,
+        query_params: List[Any],
+        expected_membership: Optional[AdminMembershipPrecondition],
+    ) -> List[str]:
+        if expected_membership is not None:
+            return self._resolve_preconditioned_targets_in_tx(
+                cursor,
+                explicit_targets=explicit_targets,
+                batch_filter=batch_filter,
+                excluded_set=excluded_set,
+                expected_membership=expected_membership,
+            )
+        if explicit_targets is None:
+            cursor.execute(f"SELECT s.zid FROM sessions s {where_clause} ORDER BY s.zid ASC;", query_params)
+            return [row[0] for row in cursor.fetchall()]
+        if not explicit_targets:
+            return []
+        self._validate_link_target_sessions(cursor, explicit_targets)
+        return list(explicit_targets)
+
+    @staticmethod
+    def _insert_new_project_links(
+        cursor: sqlite3.Cursor,
+        project_id: int,
+        targets: Sequence[str],
+    ) -> int:
+        existing_links = {
+            row[0]
+            for row in cursor.execute(
+                "SELECT session_zid FROM project_sessions WHERE project_id = ?;",
+                (project_id,),
+            ).fetchall()
+        }
+        new_targets = [z for z in targets if z not in existing_links]
+        if not new_targets:
+            return 0
+        base_order = cursor.execute(
+            "SELECT COALESCE(MAX(order_index) + 1, 0) FROM project_sessions WHERE project_id = ?;",
+            (project_id,),
+        ).fetchone()[0]
+        now_iso = datetime.now(timezone.utc).isoformat()
+        cursor.executemany(
+            """
+            INSERT INTO project_sessions (project_id, session_zid, order_index, added_at)
+            VALUES (?, ?, ?, ?);
+            """,
+            [(project_id, sess_zid, base_order + idx, now_iso) for idx, sess_zid in enumerate(new_targets)],
+        )
+        return len(new_targets)
+
     def link_sessions_batch(
         self,
         project_id: int,
@@ -2272,6 +2544,7 @@ class KardenwortDB:
         filter_project_id: Optional[int] = None,
         excluded_zids: Optional[List[str]] = None,
         zid: Optional[str] = None,
+        expected_membership: Optional[AdminMembershipPrecondition] = None,
     ) -> int:
         """
         Links multiple active non-synthesized sessions to an active project node in a single atomic transaction.
@@ -2283,66 +2556,33 @@ class KardenwortDB:
         except AdminContractError as err:
             raise QuerySecurityError(err.error_code, err.message) from err
 
-        explicit_targets: Optional[Tuple[str, ...]] = None
-        where_clause = ""
-        query_params: List[Any] = []
-        if session_zids is not None:
-            has_filters = any(v is not None for v in (query, language, assigned, filter_project_id))
-            explicit_targets = self._validate_explicit_batch_targets(
-                session_zids, excluded_zids, has_filters=has_filters
-            )
-        else:
-            where_clause, query_params = self._build_session_filter_where(
-                query=query,
-                language=language,
-                assigned=assigned,
-                project_id=filter_project_id,
-                excluded_zids=excluded_zids,
-                include_deleted=False,
-                include_synthesized=False,
-                strict_mutation=True,
-            )
+        explicit_targets, batch_filter, excluded_set, where_clause, query_params = self._prepare_batch_scope_plan(
+            session_zids=session_zids,
+            query=query,
+            language=language,
+            assigned=assigned,
+            project_id=filter_project_id,
+            excluded_zids=excluded_zids,
+            has_precondition=(expected_membership is not None),
+        )
 
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
-            self._require_active_project(cursor, clean_pid)
-
-            if explicit_targets is not None:
-                if not explicit_targets:
-                    return 0
-                self._validate_link_target_sessions(cursor, explicit_targets)
-                targets = list(explicit_targets)
-            else:
-                cursor.execute(f"SELECT s.zid FROM sessions s {where_clause} ORDER BY s.zid ASC;", query_params)
-                targets = [row[0] for row in cursor.fetchall()]
-                if not targets:
-                    return 0
-
-            existing_links = {
-                row[0]
-                for row in cursor.execute(
-                    "SELECT session_zid FROM project_sessions WHERE project_id = ?;",
-                    (clean_pid,),
-                ).fetchall()
-            }
-            new_targets = [z for z in targets if z not in existing_links]
-            if not new_targets:
+            self._require_active_project_for_batch(
+                cursor, clean_pid, stale_on_missing=(expected_membership is not None)
+            )
+            targets = self._resolve_link_targets_in_tx(
+                cursor,
+                explicit_targets=explicit_targets,
+                batch_filter=batch_filter,
+                excluded_set=excluded_set,
+                where_clause=where_clause,
+                query_params=query_params,
+                expected_membership=expected_membership,
+            )
+            if not targets:
                 return 0
-
-            cursor.execute(
-                "SELECT COALESCE(MAX(order_index) + 1, 0) FROM project_sessions WHERE project_id = ?;",
-                (clean_pid,),
-            )
-            base_order = cursor.fetchone()[0]
-            now_iso = datetime.now(timezone.utc).isoformat()
-            cursor.executemany(
-                """
-                INSERT INTO project_sessions (project_id, session_zid, order_index, added_at)
-                VALUES (?, ?, ?, ?);
-                """,
-                [(clean_pid, sess_zid, base_order + idx, now_iso) for idx, sess_zid in enumerate(new_targets)],
-            )
-            return len(new_targets)
+            return self._insert_new_project_links(cursor, clean_pid, targets)
 
 
     def unlink_session_from_project(

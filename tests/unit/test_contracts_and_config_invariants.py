@@ -3273,3 +3273,51 @@ def test_phase1_quality_gate_exact_population_and_terminal_report_controls(
     )
     assert timed.ok is False and "timed out" in timed.summary.lower()
     assert timed.name == "timeout-probe"
+
+
+def test_admin_membership_fingerprint_and_precondition_pure_contracts():
+    """Step 7.15 Task 2.4: Deterministic fingerprint, strict header parser, and membership mismatch rules."""
+    import base64
+    import json
+    import kardenwort_admin_contracts as ac
+
+    f_de = ac.BatchFilter(language="de")
+    f_all = ac.BatchFilter()
+    fp_a = ac.compute_admin_membership_fingerprint(f_de, ["s2", "s1", "s2"])
+    fp_b = ac.compute_admin_membership_fingerprint(f_de, ["s1", "s2"])
+    fp_all = ac.compute_admin_membership_fingerprint(f_all, ["s1", "s2"])
+    assert fp_a == fp_b
+    assert fp_a != fp_all
+
+    parsed = ac.parse_admin_membership_token(fp_a)
+    assert parsed.filter == f_de and parsed.raw == fp_a
+    ac.verify_admin_membership_match(parsed, f_de, ["s2", "s1"], explicit_targets=["s1"])
+
+    # Equal-count swap, filter mismatch, and ineligible explicit target reject with ROW_STALE
+    with pytest.raises(ac.AdminContractError) as swap_err:
+        ac.verify_admin_membership_match(parsed, f_de, ["s1", "s3"])
+    assert swap_err.value.error_code == "ROW_STALE"
+
+    with pytest.raises(ac.AdminContractError) as filt_err:
+        ac.verify_admin_membership_match(parsed, f_all, ["s1", "s2"])
+    assert filt_err.value.error_code == "ROW_STALE"
+
+    # Malformed, blank, non-string, and malleable base64 tokens reject with INVALID_PAYLOAD
+    non_canonical = base64.urlsafe_b64encode(
+        json.dumps({"assigned": None, "language": "de", "project_id": None, "query": None}).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+    bad_tokens = (
+        None,
+        123,
+        "",
+        "   ",
+        "v2." + fp_a.split(".", 1)[1],
+        "v1.bad!." + ("a" * 64),
+        f"v1.{non_canonical}.{'a' * 64}",
+        "v1.e30." + ("a" * 64),
+        "v1." + ("A" * 5000),
+    )
+    for bad in bad_tokens:
+        with pytest.raises(ac.AdminContractError) as bad_err:
+            ac.parse_admin_membership_token(bad)
+        assert bad_err.value.error_code == "INVALID_PAYLOAD", bad

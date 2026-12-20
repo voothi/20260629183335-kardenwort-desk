@@ -13,7 +13,14 @@ import kardenwort_desk as _desk_module
 import kardenwort_enrichment as _enrichment_core
 import kardenwort_secrets as _secrets_store
 from kardenwort_db import QueryExecutionError, QuerySecurityError
-from kardenwort_admin_contracts import AdminContractError, BatchScope, decode_batch_scope
+from kardenwort_admin_contracts import (
+    ADMIN_MEMBERSHIP_HEADER,
+    AdminContractError,
+    AdminMembershipPrecondition,
+    BatchScope,
+    decode_batch_scope,
+    parse_admin_membership_token,
+)
 import kardenwort_tsv_contracts as tsv_contracts
 import kardenwort_reword as reword
 from kardenwort_client_views import ClientViewConflict
@@ -6416,7 +6423,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             pna = (self._single_header('Access-Control-Request-Private-Network') or '').strip().lower()
             if pna == 'true':
                 self.send_header('Access-Control-Allow-Private-Network', 'true')
-        self.send_header('Access-Control-Allow-Headers', 'X-API-Token, X-ZID, Content-Type, Authorization')
+        self.send_header(
+            'Access-Control-Allow-Headers',
+            f'X-API-Token, X-ZID, {ADMIN_MEMBERSHIP_HEADER}, Content-Type, Authorization',
+        )
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
 
     @staticmethod
@@ -6676,7 +6686,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             if (allow_opaque and origin == 'null') or origin.lower() in (f'http://{host_l}', f'https://{host_l}'):
                 self.send_header('Access-Control-Allow-Origin', origin)
                 self.send_header('Vary', 'Origin')
-        self.send_header('Access-Control-Allow-Headers', 'X-API-Token, X-ZID, Content-Type, Authorization')
+        self.send_header(
+            'Access-Control-Allow-Headers',
+            f'X-API-Token, X-ZID, {ADMIN_MEMBERSHIP_HEADER}, Content-Type, Authorization',
+        )
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
 
     def _send_bytes(self, status_code, body, content_type, *, credential_bearing: bool = False, allow_opaque_cors: bool = True, extra_headers=None):
@@ -9091,6 +9104,20 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"ok": ok, "project_id": pid_int, "session_zid": session_zid})
         return
 
+    def _parse_admin_membership_precondition(self) -> Optional[AdminMembershipPrecondition]:
+        raw_values = self.headers.get_all(ADMIN_MEMBERSHIP_HEADER) if self.headers else None
+        if not raw_values:
+            return None
+        if len(raw_values) > 1:
+            raise StructuredError(
+                ErrorCode.INVALID_PAYLOAD,
+                f"Duplicate '{ADMIN_MEMBERSHIP_HEADER}' header",
+            )
+        try:
+            return parse_admin_membership_token(raw_values[0])
+        except AdminContractError as err:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+
     def _route_admin_projects_batch_link(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         if method != 'POST':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
@@ -9101,6 +9128,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload")
         pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
         scope = _parse_batch_scope(body)
+        precondition = self._parse_admin_membership_precondition()
 
         from kardenwort_db import KardenwortDB
         db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
@@ -9116,6 +9144,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     assigned=filt.assigned,
                     filter_project_id=filt.project_id,
                     excluded_zids=list(scope.excluded_zids),
+                    expected_membership=precondition,
                 )
             )
         else:
@@ -9123,6 +9152,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 lambda: db.link_sessions_batch(
                     project_id=pid_int,
                     session_zids=list(scope.session_zids),
+                    expected_membership=precondition,
                 )
             )
         self._send_json(200, {"ok": True, "project_id": pid_int, "linked_count": linked_count})
@@ -9321,8 +9351,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
         from kardenwort_db import KardenwortDB
         db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths, read_only=True)
-        sessions, total_count = _call_admin_db(
-            lambda: db.search_sessions(
+        sessions, total_count, membership_fingerprint = _call_admin_db(
+            lambda: db.search_sessions_with_membership(
                 query=query,
                 language=language,
                 assigned=assigned_raw,
@@ -9337,6 +9367,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             "total_count": total_count,
             "limit": limit,
             "offset": offset,
+            "membership_fingerprint": membership_fingerprint,
         })
         return
 
@@ -9362,6 +9393,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         body = self._read_json_body()
         self._authenticate_token(body, require_configured=True)
         scope = _parse_batch_scope(body)
+        precondition = self._parse_admin_membership_precondition()
 
         from kardenwort_db import KardenwortDB
         db = KardenwortDB(config=operation_configuration(self.server.config), resolved_paths=self.server.resolved_paths)
@@ -9376,12 +9408,14 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     assigned=filt.assigned,
                     project_id=filt.project_id,
                     excluded_zids=list(scope.excluded_zids),
+                    expected_membership=precondition,
                 )
             )
         else:
             deleted_zids = _call_admin_db(
                 lambda: db.soft_delete_sessions_batch_returning(
                     session_zids=list(scope.session_zids),
+                    expected_membership=precondition,
                 )
             )
         if deleted_zids and hasattr(self.server, 'arbiter') and self.server.arbiter:

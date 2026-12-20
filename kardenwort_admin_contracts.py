@@ -1,11 +1,20 @@
 """Pure domain contracts for admin batch scopes, session filters, and project hierarchies."""
 from __future__ import annotations
 
+import base64
 from collections import deque
 from dataclasses import dataclass
+import hashlib
+import hmac
+import json
+import re
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
 
+ADMIN_MEMBERSHIP_HEADER = "X-Admin-Membership-Fingerprint"
+MAX_ADMIN_MEMBERSHIP_HEADER_LEN = 4096
+_MEMBERSHIP_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+_MEMBERSHIP_B64_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 MAX_PROJECT_HIERARCHY_DEPTH = 100
 _ALLOWED_BATCH_MODES: FrozenSet[str] = frozenset({"explicit", "all_matching"})
 _ALLOWED_FILTER_KEYS: FrozenSet[str] = frozenset({"query", "language", "assigned", "project_id"})
@@ -900,3 +909,150 @@ def build_validated_project_tree(
     ancestors = resolve_project_ancestor_path(raw_map, project_id, max_depth=supported_depth)
     _validate_subtree_health(children_map, project_id, len(ancestors) - 1, supported_depth)
     return [_build_tree_node(raw_map, children_map, sessions_by_project, project_id, 0, effective_max_depth)]
+
+
+# ---------------------------------------------------------------------------
+# Pure Membership Fingerprint & Precondition Contracts (F1)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class AdminMembershipPrecondition:
+    """Validated browser membership precondition header bound to a canonical filter."""
+
+    raw: str
+    filter: BatchFilter
+    digest: str
+
+
+def _invalid_membership_header() -> AdminContractError:
+    return AdminContractError("INVALID_PAYLOAD", f"Invalid '{ADMIN_MEMBERSHIP_HEADER}' header")
+
+
+def canonical_session_filter_dict(batch_filter: Optional[BatchFilter]) -> Dict[str, Any]:
+    """Return canonical four-key representation of a session filter."""
+    filt = batch_filter if batch_filter is not None else BatchFilter()
+    return {
+        "assigned": filt.assigned,
+        "language": filt.language,
+        "project_id": filt.project_id,
+        "query": filt.query,
+    }
+
+
+def _encode_canonical_filter_b64(batch_filter: Optional[BatchFilter]) -> str:
+    payload = json.dumps(
+        canonical_session_filter_dict(batch_filter),
+        separators=(",", ":"),
+        sort_keys=True,
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def compute_admin_membership_fingerprint(
+    batch_filter: Optional[BatchFilter],
+    eligible_zids: Sequence[str],
+) -> str:
+    """Compute a deterministic versioned fingerprint over filter and sorted eligible IDs."""
+    sorted_zids = sorted({str(z).strip() for z in eligible_zids if str(z).strip()})
+    digest_payload = json.dumps(
+        {"v": 1, "filter": canonical_session_filter_dict(batch_filter), "zids": sorted_zids},
+        separators=(",", ":"),
+        sort_keys=True,
+        ensure_ascii=False,
+    ).encode("utf-8")
+    digest = hashlib.sha256(digest_payload).hexdigest()
+    return f"v1.{_encode_canonical_filter_b64(batch_filter)}.{digest}"
+
+
+def _parse_canonical_assigned(raw: Any) -> Optional[bool]:
+    if raw is None or isinstance(raw, bool):
+        return raw
+    raise _invalid_membership_header()
+
+
+def _parse_canonical_str_field(raw: Any, *, disallow_all: bool = False) -> Optional[str]:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise _invalid_membership_header()
+    if not raw or raw != raw.strip():
+        raise _invalid_membership_header()
+    if disallow_all and raw.lower() == "all":
+        raise _invalid_membership_header()
+    return raw
+
+
+def _parse_canonical_project_id(raw: Any) -> Optional[int]:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise _invalid_membership_header()
+    return raw
+
+
+def _decode_canonical_filter_b64(b64_part: str) -> BatchFilter:
+    if not _MEMBERSHIP_B64_RE.fullmatch(b64_part):
+        raise _invalid_membership_header()
+    padded = b64_part + ("=" * (-len(b64_part) % 4))
+    try:
+        raw_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise _invalid_membership_header() from exc
+    if not isinstance(parsed, dict) or set(parsed.keys()) != _ALLOWED_FILTER_KEYS:
+        raise _invalid_membership_header()
+    filt = BatchFilter(
+        query=_parse_canonical_str_field(parsed["query"]),
+        language=_parse_canonical_str_field(parsed["language"], disallow_all=True),
+        assigned=_parse_canonical_assigned(parsed["assigned"]),
+        project_id=_parse_canonical_project_id(parsed["project_id"]),
+    )
+    if _encode_canonical_filter_b64(filt) != b64_part:
+        raise _invalid_membership_header()
+    return filt
+
+
+def parse_admin_membership_token(raw_value: Any) -> AdminMembershipPrecondition:
+    """Parse and strictly validate an X-Admin-Membership-Fingerprint header value."""
+    if not isinstance(raw_value, str):
+        raise _invalid_membership_header()
+    cleaned = raw_value.strip()
+    if not cleaned or len(cleaned) > MAX_ADMIN_MEMBERSHIP_HEADER_LEN:
+        raise _invalid_membership_header()
+    parts = cleaned.split(".")
+    if len(parts) != 3 or parts[0] != "v1" or not _MEMBERSHIP_DIGEST_RE.fullmatch(parts[2]):
+        raise _invalid_membership_header()
+    filt = _decode_canonical_filter_b64(parts[1])
+    return AdminMembershipPrecondition(raw=cleaned, filter=filt, digest=parts[2])
+
+
+def verify_admin_membership_match(
+    expected: AdminMembershipPrecondition,
+    actual_filter: BatchFilter,
+    actual_eligible_zids: Sequence[str],
+    *,
+    explicit_targets: Optional[Sequence[str]] = None,
+) -> None:
+    """Verify confirmed filter, full eligible ID set, and explicit target eligibility."""
+    if expected.filter != actual_filter:
+        raise AdminContractError(
+            "ROW_STALE",
+            "Confirmed filter does not match the current request; refresh and confirm again.",
+            details={"reason": "filter_mismatch"},
+        )
+    actual_fp = compute_admin_membership_fingerprint(actual_filter, actual_eligible_zids)
+    if not hmac.compare_digest(actual_fp, expected.raw):
+        raise AdminContractError(
+            "ROW_STALE",
+            "Confirmed session membership changed; refresh and confirm again.",
+            details={"reason": "membership_changed", "actual_count": len(actual_eligible_zids)},
+        )
+    if explicit_targets:
+        eligible_set = frozenset(actual_eligible_zids)
+        ineligible = [z for z in explicit_targets if z not in eligible_set]
+        if ineligible:
+            raise AdminContractError(
+                "ROW_STALE",
+                "One or more confirmed sessions are no longer eligible; refresh and confirm again.",
+                details={"reason": "explicit_target_ineligible", "ineligible_zids": ineligible},
+            )

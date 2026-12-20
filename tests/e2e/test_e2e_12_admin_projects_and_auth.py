@@ -596,3 +596,313 @@ def test_e2e_12_f3_f8_mixed_browser_drop_strict_utf8_and_collision_protection(
         trashed_after = dict(conn.execute("SELECT * FROM sessions WHERE zid = ?;", (z_trashed,)).fetchone())
     assert trashed_after == trashed_before
     assert ro_db.get_session_bundle("20261219221204") is None
+
+
+def _seed_bulk_sessions(db, items: list[tuple[str, str, str]]) -> None:
+    """Seed many minimal active sessions in one transaction for bulk F1 admin tests."""
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc).isoformat()
+    with db.get_connection() as conn:
+        for idx, (zid, slug, lang) in enumerate(items):
+            ts = f"2026-12-20T00:{idx // 60:02d}:{idx % 60:02d}+00:00"
+            conn.execute(
+                """
+                INSERT INTO sessions
+                    (zid, slug, source_language, target_language, text_mode, source_raw_text, created_at, updated_at)
+                VALUES (?, ?, ?, 'ru', 'single', ?, ?, ?);
+                """,
+                (zid, slug, lang, f"Sample {slug}.", ts, now),
+            )
+            conn.execute(
+                "INSERT INTO sentences (session_zid, sentence_index, sentence_source) VALUES (?, 1, ?);",
+                (zid, f"Sample {slug}."),
+            )
+            conn.execute(
+                """
+                INSERT INTO words (session_zid, sentence_index, token_order, quotation, lemma, selected)
+                VALUES (?, 1, 0, 'Sample', 'Sample', 1);
+                """,
+                (zid,),
+            )
+
+
+def _snapshot_explorer_db_state(db_path, keep_project_id: int, target_project_id: int) -> dict:
+    from kardenwort_db import KardenwortDB
+
+    ro_db = KardenwortDB(db_path=db_path, read_only=True)
+    with ro_db.get_connection(read_only=True) as conn:
+        active_rows = conn.execute(
+            "SELECT zid, source_language FROM sessions WHERE deleted_at IS NULL ORDER BY zid ASC;"
+        ).fetchall()
+        selected_rows = conn.execute(
+            "SELECT session_zid, COUNT(*) AS cnt FROM words "
+            "WHERE selected = 1 GROUP BY session_zid ORDER BY session_zid ASC;"
+        ).fetchall()
+    return {
+        "active": [(str(r["zid"]), str(r["source_language"])) for r in active_rows],
+        "selected": [(str(r["session_zid"]), int(r["cnt"])) for r in selected_rows],
+        "keep_links": [r["session_zid"] for r in ro_db.get_project_sessions(keep_project_id)],
+        "target_links": [r["session_zid"] for r in ro_db.get_project_sessions(target_project_id)],
+    }
+
+
+def _assert_f1_controls_fenced(e2e_page) -> None:
+    expect(e2e_page.locator("#sessions-selection-banner")).to_be_hidden()
+    expect(e2e_page.get_by_test_id("admin-batch-toolbar")).to_be_hidden()
+    expect(e2e_page.get_by_test_id("admin-master-checkbox")).to_be_disabled()
+    expect(e2e_page.get_by_test_id("admin-master-checkbox")).to_have_attribute("aria-disabled", "true")
+    expect(e2e_page.locator("#btn-master-dropdown-toggle")).to_be_disabled()
+    expect(e2e_page.locator("#btn-master-dropdown-toggle")).to_have_attribute("aria-disabled", "true")
+
+
+def _attempt_fenced_batch_gestures(e2e_page) -> None:
+    e2e_page.evaluate(
+        """() => {
+            const ids = ['btn-select-all-matching', 'btn-batch-delete-sessions', 'btn-batch-assign-sessions'];
+            for (const id of ids) {
+                const el = document.getElementById(id);
+                if (!el) continue;
+                el.click();
+                el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+                el.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+            }
+            if (typeof window.deleteBatchSelectedSessions === 'function') {
+                void window.deleteBatchSelectedSessions();
+            }
+            if (typeof window.openBatchAssignProjectModal === 'function') {
+                void window.openBatchAssignProjectModal();
+            }
+        }"""
+    )
+    e2e_page.keyboard.press("Enter")
+    e2e_page.keyboard.press("Space")
+
+
+def test_e2e_12_f1_failed_broadening_fences_banner_keyboard_and_batch_mutations(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.15 Task 2.1: Failed broadening from 51 de -> all (53) fences banner, keyboard, delete, assign."""
+    import json
+
+    db = e2e_world.adapter.db
+    p_keep = db.create_project(title="Keep Links", slug="keep-links")
+    p_target = db.create_project(title="F1 Target", slug="f1-target")
+    de_items = [(f"202612200100{i:02d}", f"de-{i:02d}", "de") for i in range(1, 52)]
+    en_items = [(f"202612200200{i:02d}", f"en-{i:02d}", "en") for i in range(1, 3)]
+    _seed_bulk_sessions(db, de_items + en_items)
+    assert db.link_session_to_project(p_keep, de_items[0][0]) is True
+    assert db.link_session_to_project(p_keep, en_items[0][0]) is True
+
+    warm_zids = [de_items[0][0], de_items[1][0], en_items[0][0], en_items[1][0]]
+    for z in warm_zids:
+        e2e_world.server.arbiter.sessions[z] = {"zid": z}
+        with e2e_world.server.arbiter.enrichment_queue._lock:
+            e2e_world.server.arbiter.enrichment_queue._progressive_generations[z] = 1
+
+    before_db = _snapshot_explorer_db_state(e2e_world.db_path, p_keep, p_target)
+    assert len(before_db["active"]) == 53
+
+    e2e_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+    e2e_page.get_by_test_id("admin-tab-sessions").click()
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and "language=de" in r.url):
+        e2e_page.get_by_test_id("admin-sessions-lang-filter").select_option("de")
+
+    expect(e2e_page.get_by_test_id("admin-session-row")).to_have_count(50)
+    expect(e2e_page.locator("#sessions-total-info")).to_have_text("Total: 51 sessions")
+    e2e_page.get_by_test_id("admin-master-checkbox").click()
+    expect(e2e_page.locator("#sessions-selection-banner")).to_be_visible()
+    expect(e2e_page.locator("#btn-select-all-matching")).to_have_text("Select all 51 sessions in library")
+
+    batch_requests: list[tuple[str, str]] = []
+    held_all_routes: list = []
+
+    def _observe_batch(route) -> None:
+        batch_requests.append((route.request.url, route.request.post_data or ""))
+        route.abort()
+
+    def _hold_all_languages(route) -> None:
+        if "language=" not in route.request.url:
+            held_all_routes.append(route)
+            return
+        route.continue_()
+
+    def _is_sessions_list_url(url: str) -> bool:
+        return "/api/v1/admin/sessions?" in url
+
+    e2e_page.route("**/api/v1/admin/sessions/batch-delete", _observe_batch)
+    e2e_page.route("**/api/v1/admin/projects/batch-link", _observe_batch)
+    e2e_page.route(_is_sessions_list_url, _hold_all_languages)
+    try:
+        e2e_page.get_by_test_id("admin-sessions-lang-filter").select_option("")
+        expect(e2e_page.locator("#sessions-table-body td.loading-spinner")).to_be_visible()
+        assert len(held_all_routes) == 1
+        _assert_f1_controls_fenced(e2e_page)
+        _attempt_fenced_batch_gestures(e2e_page)
+        assert batch_requests == []
+
+        held_all_routes.pop(0).fulfill(
+            status=500,
+            content_type="application/json",
+            body=json.dumps({"error_code": "INVALID_STATE", "message": "Injected list failure"}),
+        )
+        expect(e2e_page.get_by_test_id("admin-sessions-error")).to_be_visible()
+        expect(e2e_page.get_by_test_id("admin-sessions-retry")).to_be_visible()
+        expect(e2e_page.locator("#sessions-total-info")).not_to_contain_text("51")
+        _assert_f1_controls_fenced(e2e_page)
+        _attempt_fenced_batch_gestures(e2e_page)
+        assert batch_requests == []
+    finally:
+        e2e_page.unroute("**/api/v1/admin/sessions/batch-delete", _observe_batch)
+        e2e_page.unroute("**/api/v1/admin/projects/batch-link", _observe_batch)
+        e2e_page.unroute(_is_sessions_list_url, _hold_all_languages)
+
+    after_db = _snapshot_explorer_db_state(e2e_world.db_path, p_keep, p_target)
+    assert after_db == before_db
+    for z in warm_zids:
+        assert z in e2e_world.server.arbiter.sessions
+        with e2e_world.server.arbiter.enrichment_queue._lock:
+            assert e2e_world.server.arbiter.enrichment_queue._progressive_generations[z] == 1
+
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and r.status == 200):
+        e2e_page.get_by_test_id("admin-sessions-retry").click()
+    expect(e2e_page.get_by_test_id("admin-session-row")).to_have_count(50)
+    expect(e2e_page.locator("#sessions-total-info")).to_have_text("Total: 53 sessions")
+
+
+def test_e2e_12_f1_debounce_modal_invalidation_same_filter_paging_and_stale_409(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.15 Task 2.1: Debounce fences open modals, same-filter paging retains scope, swap yields 409."""
+    import json
+    from kardenwort_db import KardenwortDB
+
+    db = e2e_world.adapter.db
+    db.create_project(title="Assign Fence Target", slug="assign-fence-target")
+    de_items = [(f"202612200300{i:02d}", f"fde-{i:02d}", "de") for i in range(1, 6)]
+    en_items = [(f"202612200400{i:02d}", f"fen-{i:02d}", "en") for i in range(1, 3)]
+    _seed_bulk_sessions(db, de_items + en_items)
+
+    e2e_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+    e2e_page.get_by_test_id("admin-tab-sessions").click()
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and "language=de" in r.url):
+        e2e_page.get_by_test_id("admin-sessions-lang-filter").select_option("de")
+    expect(e2e_page.get_by_test_id("admin-session-row")).to_have_count(5)
+
+    # 1. Debounced search input immediately closes open confirm modal and prevents Enter dispatch
+    deb_delete_calls: list[str] = []
+
+    def _obs_deb_delete(route) -> None:
+        deb_delete_calls.append(route.request.url)
+        route.abort()
+
+    e2e_page.route("**/api/v1/admin/sessions/batch-delete", _obs_deb_delete)
+    try:
+        e2e_page.get_by_test_id("admin-master-checkbox").click()
+        e2e_page.get_by_test_id("admin-batch-delete").click()
+        expect(e2e_page.get_by_test_id("admin-confirm-modal")).to_be_visible()
+        with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and "query=fde-01" in r.url):
+            e2e_page.get_by_test_id("admin-sessions-search").fill("fde-01")
+            expect(e2e_page.get_by_test_id("admin-confirm-modal")).to_be_hidden()
+            e2e_page.keyboard.press("Enter")
+        assert deb_delete_calls == []
+    finally:
+        e2e_page.unroute("**/api/v1/admin/sessions/batch-delete", _obs_deb_delete)
+
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and "query=" not in r.url):
+        e2e_page.get_by_test_id("admin-sessions-search").fill("")
+    expect(e2e_page.get_by_test_id("admin-session-row")).to_have_count(5)
+
+    # 2. Assignment filter change closes open batch assign modal
+    e2e_page.get_by_test_id("admin-master-checkbox").click()
+    e2e_page.get_by_test_id("admin-batch-assign").click()
+    expect(e2e_page.get_by_test_id("admin-assign-modal")).to_be_visible()
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and "assigned=unassigned" in r.url):
+        e2e_page.get_by_test_id("admin-sessions-assign-filter").select_option("unassigned")
+    expect(e2e_page.get_by_test_id("admin-assign-modal")).to_be_hidden()
+
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and "assigned=" not in r.url):
+        e2e_page.get_by_test_id("admin-sessions-assign-filter").select_option("")
+
+    # 3. Same-filter paging preserves cross-page selection and exclusions
+    e2e_page.evaluate("() => { window.state.sessionsExplorer.pageSize = 3; window.state.sessionsExplorer.page = 1; }")
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and "limit=3" in r.url):
+        e2e_page.evaluate("() => window.loadSessionsExplorer(true)")
+    expect(e2e_page.get_by_test_id("admin-session-row")).to_have_count(3)
+    e2e_page.get_by_test_id("admin-master-checkbox").click()
+    e2e_page.locator("#btn-select-all-matching").click()
+    excluded_zid = e2e_page.get_by_test_id("admin-session-row").nth(0).get_attribute("data-zid")
+    e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{excluded_zid}"] .session-row-checkbox').click()
+    expect(e2e_page.locator("#sessions-selected-count")).to_have_text("4 selected")
+
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and "offset=3" in r.url):
+        e2e_page.get_by_test_id("admin-sessions-next").click()
+    expect(e2e_page.get_by_test_id("admin-session-row")).to_have_count(2)
+    expect(e2e_page.locator("#sessions-selected-count")).to_have_text("4 selected")
+
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions?" in r.url and "offset=0" in r.url):
+        e2e_page.get_by_test_id("admin-sessions-prev").click()
+    expect(
+        e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{excluded_zid}"] .session-row-checkbox')
+    ).not_to_be_checked()
+
+    # 4. Concurrent equal-count swap after opening confirm modal yields 409 ROW_STALE with zero retry
+    e2e_page.get_by_test_id("admin-batch-clear").click()
+    e2e_page.get_by_test_id("admin-master-checkbox").click()
+    e2e_page.locator("#btn-select-all-matching").click()
+    e2e_page.get_by_test_id("admin-batch-delete").click()
+    expect(e2e_page.get_by_test_id("admin-confirm-modal")).to_be_visible()
+    expect(e2e_page.get_by_test_id("admin-confirm-message")).to_contain_text("5 session(s)")
+
+    leaving_zid = de_items[0][0]
+    joining_zid = "20261220030099"
+    assert db.soft_delete_session(leaving_zid) is True
+    _seed_bulk_sessions(db, [(joining_zid, "fde-99", "de")])
+    for z in [item[0] for item in de_items[1:]] + [joining_zid]:
+        e2e_world.server.arbiter.sessions[z] = {"zid": z}
+        with e2e_world.server.arbiter.enrichment_queue._lock:
+            e2e_world.server.arbiter.enrichment_queue._progressive_generations[z] = 1
+
+    observed_deletes: list[dict] = []
+
+    def _observe_stale_delete(route) -> None:
+        observed_deletes.append({
+            "body": json.loads(route.request.post_data or "{}"),
+            "headers": dict(route.request.headers),
+        })
+        route.continue_()
+
+    e2e_page.route("**/api/v1/admin/sessions/batch-delete", _observe_stale_delete)
+    try:
+        with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions/batch-delete" in r.url) as resp_info:
+            e2e_page.get_by_test_id("admin-confirm-ok").click()
+        assert resp_info.value.status == 409
+        expect(e2e_page.locator('[data-testid="admin-toast"][role="alert"]').first).to_be_visible()
+    finally:
+        e2e_page.unroute("**/api/v1/admin/sessions/batch-delete", _observe_stale_delete)
+
+    assert len(observed_deletes) == 1
+    assert observed_deletes[0]["body"] == {"mode": "all_matching", "filter": {"language": "de"}, "excluded_zids": []}
+    assert observed_deletes[0]["headers"].get("x-admin-membership-fingerprint")
+
+    ro_db = KardenwortDB(db_path=e2e_world.db_path, read_only=True)
+    de_rows, de_total = ro_db.search_sessions(language="de")
+    assert de_total == 5
+    expected_de = {item[0] for item in de_items[1:]} | {joining_zid}
+    assert {r["zid"] for r in de_rows} == expected_de
+    for z in expected_de:
+        assert z in e2e_world.server.arbiter.sessions
+        with e2e_world.server.arbiter.enrichment_queue._lock:
+            assert e2e_world.server.arbiter.enrichment_queue._progressive_generations[z] == 1
+
+    # Fresh confirmation after refresh succeeds cleanly
+    expect(e2e_page.get_by_test_id("admin-session-row")).to_have_count(3)
+    e2e_page.get_by_test_id("admin-master-checkbox").click()
+    e2e_page.locator("#btn-select-all-matching").click()
+    e2e_page.get_by_test_id("admin-batch-delete").click()
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions/batch-delete" in r.url and r.status == 200):
+        e2e_page.get_by_test_id("admin-confirm-ok").click()
+    assert ro_db.search_sessions(language="de")[1] == 0
+    assert ro_db.search_sessions(language="en")[1] == 2

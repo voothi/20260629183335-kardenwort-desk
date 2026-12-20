@@ -38,6 +38,16 @@ const state = {
         language: '',
         assigned: '',
         loading: false,
+        status: 'ready',
+        generation: 0,
+        acceptedGeneration: 0,
+        acceptedFilter: {},
+        acceptedFilterKey: '["","",""]',
+        acceptedTotalCount: 0,
+        acceptedPage: 1,
+        acceptedMembershipFingerprint: null,
+        pendingBatchAction: null,
+        batchMutationInFlight: false,
         selectedZids: new Set(),
         allMatching: false,
         excludedZids: new Set(),
@@ -589,6 +599,8 @@ async function exportProjectDeck(projectId, title) {
 // 4. Modals (Project Create/Edit, Session Link & Confirmation)
 // ---------------------------------------------------------------------------
 let confirmModalResolver = null;
+let confirmModalBatchGeneration = null;
+const ADMIN_MEMBERSHIP_HEADER = 'X-Admin-Membership-Fingerprint';
 
 async function copyInspectorText(viewer) {
     try {
@@ -608,6 +620,7 @@ function showConfirmDialog(message, options = {}) {
     const cancelBtn = document.getElementById('btn-confirm-cancel');
 
     if (confirmModalResolver) {
+        confirmModalBatchGeneration = null;
         confirmModalResolver(false);
         confirmModalResolver = null;
     }
@@ -623,11 +636,13 @@ function showConfirmDialog(message, options = {}) {
         okBtn.className = 'btn btn-danger';
     }
 
+    confirmModalBatchGeneration = typeof options.batchGeneration === 'number' ? options.batchGeneration : null;
     modal.classList.remove('hidden');
     okBtn.focus();
 
     return new Promise((resolve) => {
         confirmModalResolver = (val) => {
+            confirmModalBatchGeneration = null;
             modal.classList.add('hidden');
             confirmModalResolver = null;
             resolve(val);
@@ -650,8 +665,14 @@ function initModals() {
     document.getElementById('btn-link-modal-cancel').addEventListener('click', () => linkModal.classList.add('hidden'));
     document.getElementById('btn-link-modal-save').addEventListener('click', saveLinkSessionModal);
 
-    document.getElementById('btn-assign-modal-close').addEventListener('click', () => assignModal.classList.add('hidden'));
-    document.getElementById('btn-assign-modal-cancel').addEventListener('click', () => assignModal.classList.add('hidden'));
+    const closeAssignModal = () => {
+        if (state.sessionsExplorer.pendingBatchAction) {
+            state.sessionsExplorer.pendingBatchAction = null;
+        }
+        assignModal.classList.add('hidden');
+    };
+    document.getElementById('btn-assign-modal-close').addEventListener('click', closeAssignModal);
+    document.getElementById('btn-assign-modal-cancel').addEventListener('click', closeAssignModal);
     document.getElementById('btn-assign-modal-save').addEventListener('click', saveAssignProjectModal);
 
     // TSV Inspector Modal Events
@@ -677,9 +698,18 @@ function initModals() {
 
     // Confirmation Modal Events
     const closeConfirm = (val) => {
+        let resolvedVal = val;
+        if (
+            resolvedVal === true &&
+            confirmModalBatchGeneration !== null &&
+            (!isAdminExplorerReady() || state.sessionsExplorer.acceptedGeneration !== confirmModalBatchGeneration)
+        ) {
+            resolvedVal = false;
+        }
         if (confirmModalResolver) {
-            confirmModalResolver(val);
+            confirmModalResolver(resolvedVal);
         } else {
+            confirmModalBatchGeneration = null;
             confirmModal.classList.add('hidden');
         }
     };
@@ -875,22 +905,23 @@ async function openAssignProjectModal(session) {
 }
 
 async function openBatchAssignProjectModal() {
-    const totalSelected = getSelectedCount();
-    if (totalSelected === 0) return;
+    const frozen = freezeAdminBatchAction('batch-link');
+    if (!frozen) return;
+    state.sessionsExplorer.pendingBatchAction = frozen;
 
     const modal = document.getElementById('assign-project-modal');
     const modeInput = document.getElementById('assign-modal-mode');
     if (modeInput) modeInput.value = 'batch';
     const titleEl = document.getElementById('assign-modal-title');
-    if (titleEl) titleEl.textContent = `Assign ${totalSelected} Sessions to Project Node`;
+    if (titleEl) titleEl.textContent = `Assign ${frozen.count} Sessions to Project Node`;
     const labelEl = document.getElementById('assign-modal-session-label');
     if (labelEl) labelEl.textContent = 'Selected Sessions';
 
     const infoBox = document.getElementById('assign-modal-session-info');
-    if (state.sessionsExplorer.allMatching) {
-        infoBox.innerHTML = `<strong>All ${totalSelected} matching sessions</strong> across the library will be linked.`;
+    if (frozen.mode === 'all_matching') {
+        infoBox.innerHTML = `<strong>All ${frozen.count} matching sessions</strong> across the library will be linked.`;
     } else {
-        infoBox.innerHTML = `<strong>${totalSelected} selected session(s)</strong> will be linked in table order.`;
+        infoBox.innerHTML = `<strong>${frozen.count} selected session(s)</strong> will be linked in table order.`;
     }
 
     const select = document.getElementById('assign-project-select');
@@ -899,6 +930,7 @@ async function openBatchAssignProjectModal() {
 
     try {
         const res = await apiFetch('/api/v1/admin/projects');
+        if (!isAdminBatchActionValid(frozen) || state.sessionsExplorer.pendingBatchAction !== frozen) return;
         state.projectTree = res.projects || [];
         const flatProjects = flattenProjectTree(state.projectTree);
         if (flatProjects.length === 0) {
@@ -910,6 +942,7 @@ async function openBatchAssignProjectModal() {
             flatProjects.map(p => ({ value: p.id, label: p.label }))
         );
     } catch (e) {
+        if (state.sessionsExplorer.pendingBatchAction !== frozen) return;
         populateSelectOptions(select, [{ value: '', label: 'Failed to load projects' }]);
     }
 }
@@ -935,6 +968,117 @@ function adminSessionFilterKey(filter) {
     return JSON.stringify([filter.query || '', filter.language || '', filter.assigned || '']);
 }
 
+function isAdminExplorerReady() {
+    const exp = state.sessionsExplorer;
+    return (
+        exp.status === 'ready' &&
+        !sessionsSearchDebouncePending &&
+        !exp.batchMutationInFlight &&
+        exp.generation === exp.acceptedGeneration
+    );
+}
+
+function invalidateAdminBatchModals() {
+    state.sessionsExplorer.pendingBatchAction = null;
+    if (confirmModalBatchGeneration !== null) {
+        const resolver = confirmModalResolver;
+        confirmModalBatchGeneration = null;
+        if (resolver) {
+            resolver(false);
+        } else {
+            const confirmModal = document.getElementById('confirm-modal');
+            if (confirmModal) confirmModal.classList.add('hidden');
+        }
+    }
+    const assignModal = document.getElementById('assign-project-modal');
+    const modeInput = document.getElementById('assign-modal-mode');
+    if (assignModal && modeInput && modeInput.value === 'batch' && !assignModal.classList.contains('hidden')) {
+        assignModal.classList.add('hidden');
+    }
+}
+
+function applyAdminSelectionFence(ready) {
+    const controlIds = [
+        'master-sessions-checkbox',
+        'btn-master-dropdown-toggle',
+        'btn-select-all-matching',
+        'btn-batch-assign-sessions',
+        'btn-batch-delete-sessions',
+        'btn-batch-clear-selection',
+    ];
+    for (const id of controlIds) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        el.disabled = !ready;
+        el.setAttribute('aria-disabled', ready ? 'false' : 'true');
+    }
+    if (!ready) {
+        const dropdownMenu = document.getElementById('master-dropdown-menu');
+        const dropdownToggle = document.getElementById('btn-master-dropdown-toggle');
+        const batchToolbar = document.getElementById('sessions-batch-toolbar');
+        const selectionBanner = document.getElementById('sessions-selection-banner');
+        const masterCheckbox = document.getElementById('master-sessions-checkbox');
+        const prevBtn = document.getElementById('btn-sessions-prev');
+        const nextBtn = document.getElementById('btn-sessions-next');
+        if (dropdownMenu) dropdownMenu.classList.add('hidden');
+        if (dropdownToggle) dropdownToggle.setAttribute('aria-expanded', 'false');
+        if (batchToolbar) batchToolbar.classList.add('hidden');
+        if (selectionBanner) selectionBanner.classList.add('hidden');
+        if (masterCheckbox) {
+            masterCheckbox.checked = false;
+            masterCheckbox.indeterminate = false;
+        }
+        if (prevBtn) prevBtn.disabled = true;
+        if (nextBtn) nextBtn.disabled = true;
+    }
+}
+
+function beginAdminExplorerTransition(clearSelection) {
+    if (sessionsExplorerAbort) {
+        sessionsExplorerAbort.abort();
+        sessionsExplorerAbort = null;
+    }
+    const reqSeq = ++sessionsExplorerSeq;
+    const exp = state.sessionsExplorer;
+    exp.generation = reqSeq;
+    exp.status = 'loading';
+    exp.loading = true;
+    invalidateAdminBatchModals();
+    if (clearSelection) {
+        clearAllSelections();
+    }
+    updateSelectionUI();
+    return reqSeq;
+}
+
+function renderAdminSessionsErrorState(tbody) {
+    tbody.textContent = '';
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 9;
+    td.className = 'empty-state';
+    td.setAttribute('role', 'alert');
+    td.setAttribute('data-testid', 'admin-sessions-error');
+
+    const wrap = document.createElement('div');
+    wrap.className = 'sessions-error-state';
+    const msg = document.createElement('span');
+    msg.textContent = 'Failed to load sessions.';
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.id = 'btn-retry-sessions';
+    retryBtn.setAttribute('data-testid', 'admin-sessions-retry');
+    retryBtn.className = 'btn btn-secondary btn-sm';
+    retryBtn.textContent = 'Retry';
+    retryBtn.addEventListener('click', () => loadSessionsExplorer(true));
+
+    wrap.appendChild(msg);
+    wrap.appendChild(retryBtn);
+    td.appendChild(wrap);
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+}
+
 function collectOrderedSelectedZids() {
     const sessions = state.sessionsExplorer.sessions || [];
     const seen = new Set();
@@ -955,26 +1099,65 @@ function collectOrderedSelectedZids() {
     return ordered;
 }
 
-function buildAdminBatchScopePayload(projectId = null) {
+function freezeAdminBatchAction(actionKind) {
+    if (!isAdminExplorerReady()) return null;
+    const exp = state.sessionsExplorer;
+    const count = getSelectedCount();
+    if (count === 0) return null;
+    const mode = exp.allMatching ? 'all_matching' : 'explicit';
+    const sessionZids = mode === 'explicit' ? collectOrderedSelectedZids() : [];
+    if (mode === 'explicit' && sessionZids.length === 0) return null;
+    const acceptedFilter = Object.assign({}, exp.acceptedFilter || {});
+    return Object.freeze({
+        action: actionKind,
+        mode,
+        filter: Object.freeze(acceptedFilter),
+        sessionZids: Object.freeze(sessionZids),
+        excludedZids: Object.freeze(mode === 'all_matching' ? Array.from(exp.excludedZids) : []),
+        count,
+        generation: exp.acceptedGeneration,
+        membershipFingerprint: exp.acceptedMembershipFingerprint || null,
+    });
+}
+
+function isAdminBatchActionValid(frozen) {
+    const exp = state.sessionsExplorer;
+    return Boolean(
+        frozen &&
+        isAdminExplorerReady() &&
+        exp.acceptedGeneration === frozen.generation &&
+        (exp.acceptedMembershipFingerprint || null) === frozen.membershipFingerprint
+    );
+}
+
+function buildAdminBatchPayloadFromFrozen(frozen, projectId = null) {
     const payload = {};
     if (projectId !== null && projectId !== undefined) {
         payload.project_id = projectId;
     }
-    if (state.sessionsExplorer.allMatching) {
+    if (frozen.mode === 'all_matching') {
         payload.mode = 'all_matching';
-        payload.filter = normalizeAdminSessionFilter(state.sessionsExplorer);
-        payload.excluded_zids = Array.from(state.sessionsExplorer.excludedZids);
+        payload.filter = Object.assign({}, frozen.filter);
+        payload.excluded_zids = Array.from(frozen.excludedZids);
         return payload;
     }
     payload.mode = 'explicit';
-    payload.session_zids = collectOrderedSelectedZids();
+    payload.session_zids = Array.from(frozen.sessionZids);
     return payload;
+}
+
+function buildAdminBatchHeaders(frozen) {
+    if (frozen && frozen.membershipFingerprint) {
+        return { [ADMIN_MEMBERSHIP_HEADER]: frozen.membershipFingerprint };
+    }
+    return {};
 }
 
 async function saveAssignProjectModal() {
     const modeInput = document.getElementById('assign-modal-mode');
     const mode = modeInput ? modeInput.value : 'single';
     const projectId = document.getElementById('assign-project-select').value;
+    const saveBtn = document.getElementById('btn-assign-modal-save');
 
     if (!projectId) {
         showToast('Please select a target project', 'error');
@@ -982,26 +1165,51 @@ async function saveAssignProjectModal() {
     }
 
     if (mode === 'batch') {
-        const totalSelected = getSelectedCount();
-        if (totalSelected === 0) return;
-        const payload = buildAdminBatchScopePayload(parseInt(projectId, 10));
+        const frozen = state.sessionsExplorer.pendingBatchAction;
+        if (!isAdminBatchActionValid(frozen)) {
+            invalidateAdminBatchModals();
+            showToast('Selection changed; please review and confirm again.', 'error');
+            return;
+        }
+        const payload = buildAdminBatchPayloadFromFrozen(frozen, parseInt(projectId, 10));
         if (payload.mode === 'explicit' && payload.session_zids.length === 0) return;
 
+        state.sessionsExplorer.batchMutationInFlight = true;
+        if (saveBtn) saveBtn.disabled = true;
+        updateSelectionUI();
+        let shouldReload = false;
         try {
             const res = await apiFetch('/api/v1/admin/projects/batch-link', {
                 method: 'POST',
+                headers: buildAdminBatchHeaders(frozen),
                 body: JSON.stringify(payload)
             });
 
             showToast(`Assigned ${res.linked_count ?? 0} session(s) to project`, 'success');
+            state.sessionsExplorer.pendingBatchAction = null;
             document.getElementById('assign-project-modal').classList.add('hidden');
-            if (normalizeAdminSessionFilter(state.sessionsExplorer).assigned) {
+            if (normalizeAdminSessionFilter(frozen.filter).assigned) {
                 clearAllSelections();
             }
-            await loadSessionsExplorer();
-            loadProjectTree();
+            shouldReload = true;
         } catch (e) {
-            handleAdminActionError('Failed to batch-assign sessions', e);
+            if (e && e.status === 409) {
+                state.sessionsExplorer.pendingBatchAction = null;
+                document.getElementById('assign-project-modal').classList.add('hidden');
+                clearAllSelections();
+                shouldReload = true;
+            } else {
+                handleAdminActionError('Failed to batch-assign sessions', e);
+            }
+        } finally {
+            state.sessionsExplorer.batchMutationInFlight = false;
+            if (saveBtn) saveBtn.disabled = false;
+        }
+        if (shouldReload) {
+            await loadSessionsExplorer(true);
+            loadProjectTree();
+        } else {
+            updateSelectionUI();
         }
         return;
     }
@@ -1017,7 +1225,7 @@ async function saveAssignProjectModal() {
         });
         showToast('Session assigned to project', 'success');
         document.getElementById('assign-project-modal').classList.add('hidden');
-        if (state.sessionsExplorer.assigned === 'unassigned') {
+        if (state.sessionsExplorer.acceptedFilter && state.sessionsExplorer.acceptedFilter.assigned === 'unassigned') {
             state.sessionsExplorer.selectedZids.delete(sessionZid);
             state.sessionsExplorer.excludedZids.delete(sessionZid);
             updateSelectionUI();
@@ -1051,11 +1259,11 @@ function initSessionsExplorer() {
     searchInput.addEventListener('input', () => {
         clearTimeout(debounceTimer);
         sessionsSearchDebouncePending = true;
+        beginAdminExplorerTransition(true);
         debounceTimer = setTimeout(() => {
             sessionsSearchDebouncePending = false;
             state.sessionsExplorer.query = searchInput.value.trim();
             state.sessionsExplorer.page = 1;
-            clearAllSelections();
             loadSessionsExplorer();
         }, 300);
     });
@@ -1069,7 +1277,7 @@ function initSessionsExplorer() {
         }
         state.sessionsExplorer.language = langFilter.value;
         state.sessionsExplorer.page = 1;
-        clearAllSelections();
+        beginAdminExplorerTransition(true);
         loadSessionsExplorer();
     });
 
@@ -1082,21 +1290,25 @@ function initSessionsExplorer() {
         }
         state.sessionsExplorer.assigned = assignFilter.value;
         state.sessionsExplorer.page = 1;
-        clearAllSelections();
+        beginAdminExplorerTransition(true);
         loadSessionsExplorer();
     });
 
     prevBtn.addEventListener('click', () => {
+        if (!isAdminExplorerReady()) return;
         if (state.sessionsExplorer.page > 1) {
             state.sessionsExplorer.page--;
+            beginAdminExplorerTransition(false);
             loadSessionsExplorer();
         }
     });
 
     nextBtn.addEventListener('click', () => {
-        const totalPages = Math.ceil(state.sessionsExplorer.totalCount / state.sessionsExplorer.pageSize) || 1;
+        if (!isAdminExplorerReady()) return;
+        const totalPages = Math.ceil(state.sessionsExplorer.acceptedTotalCount / state.sessionsExplorer.pageSize) || 1;
         if (state.sessionsExplorer.page < totalPages) {
             state.sessionsExplorer.page++;
+            beginAdminExplorerTransition(false);
             loadSessionsExplorer();
         }
     });
@@ -1104,6 +1316,7 @@ function initSessionsExplorer() {
     // Master Checkbox and Dropdown Menu Listeners
     if (masterCheckbox) {
         masterCheckbox.addEventListener('change', () => {
+            if (!isAdminExplorerReady()) return;
             if (masterCheckbox.checked) {
                 const sessions = state.sessionsExplorer.sessions || [];
                 sessions.forEach(s => setSessionSelected(s.zid, true));
@@ -1117,17 +1330,23 @@ function initSessionsExplorer() {
     if (dropdownToggle && dropdownMenu) {
         dropdownToggle.addEventListener('click', (e) => {
             e.stopPropagation();
-            dropdownMenu.classList.toggle('hidden');
+            if (!isAdminExplorerReady()) return;
+            const willOpen = dropdownMenu.classList.contains('hidden');
+            dropdownMenu.classList.toggle('hidden', !willOpen);
+            dropdownToggle.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
         });
 
         document.addEventListener('click', () => {
             dropdownMenu.classList.add('hidden');
+            dropdownToggle.setAttribute('aria-expanded', 'false');
         });
 
         dropdownMenu.querySelectorAll('.dropdown-item').forEach(item => {
             item.addEventListener('click', (e) => {
                 e.stopPropagation();
                 dropdownMenu.classList.add('hidden');
+                dropdownToggle.setAttribute('aria-expanded', 'false');
+                if (!isAdminExplorerReady()) return;
                 const selType = item.getAttribute('data-select');
                 const sessions = state.sessionsExplorer.sessions || [];
                 if (selType === 'all') {
@@ -1148,6 +1367,7 @@ function initSessionsExplorer() {
 
     if (bannerBtn) {
         bannerBtn.addEventListener('click', () => {
+            if (!isAdminExplorerReady()) return;
             if (state.sessionsExplorer.allMatching) {
                 clearAllSelections();
             } else {
@@ -1161,6 +1381,7 @@ function initSessionsExplorer() {
 
     if (batchClearBtn) {
         batchClearBtn.addEventListener('click', () => {
+            if (!isAdminExplorerReady()) return;
             clearAllSelections();
             updateSelectionUI();
         });
@@ -1218,10 +1439,11 @@ function isSessionSelected(zid) {
 }
 
 function getSelectedCount() {
-    if (state.sessionsExplorer.allMatching) {
-        return Math.max(0, state.sessionsExplorer.totalCount - state.sessionsExplorer.excludedZids.size);
+    const exp = state.sessionsExplorer;
+    if (exp.allMatching) {
+        return Math.max(0, exp.acceptedTotalCount - exp.excludedZids.size);
     }
-    return state.sessionsExplorer.selectedZids.size;
+    return exp.selectedZids.size;
 }
 
 function clearAllSelections() {
@@ -1248,6 +1470,7 @@ function setSessionSelected(zid, selected) {
 }
 
 function handleRowCheckboxClick(zid, index, isShift) {
+    if (!isAdminExplorerReady()) return;
     const curSelected = isSessionSelected(zid);
     const targetState = !curSelected;
 
@@ -1269,7 +1492,14 @@ function handleRowCheckboxClick(zid, index, isShift) {
 }
 
 function updateSelectionUI() {
-    const sessions = state.sessionsExplorer.sessions || [];
+    const ready = isAdminExplorerReady();
+    applyAdminSelectionFence(ready);
+    if (!ready) {
+        return;
+    }
+
+    const exp = state.sessionsExplorer;
+    const sessions = exp.sessions || [];
     const masterCheckbox = document.getElementById('master-sessions-checkbox');
     const batchToolbar = document.getElementById('sessions-batch-toolbar');
     const selectedCountBadge = document.getElementById('sessions-selected-count');
@@ -1317,14 +1547,14 @@ function updateSelectionUI() {
 
     // Cross-page Banner state
     if (selectionBanner && bannerText && bannerBtn) {
-        if (state.sessionsExplorer.allMatching) {
+        if (exp.allMatching) {
             selectionBanner.classList.remove('hidden');
             bannerText.textContent = `All ${totalSelected} matching sessions in library are selected.`;
             bannerBtn.textContent = 'Clear selection';
-        } else if (sessions.length > 0 && pageSelectedCount === sessions.length && state.sessionsExplorer.totalCount > sessions.length) {
+        } else if (sessions.length > 0 && pageSelectedCount === sessions.length && exp.acceptedTotalCount > sessions.length) {
             selectionBanner.classList.remove('hidden');
             bannerText.textContent = `All ${sessions.length} sessions on this page are selected.`;
-            bannerBtn.textContent = `Select all ${state.sessionsExplorer.totalCount} sessions in library`;
+            bannerBtn.textContent = `Select all ${exp.acceptedTotalCount} sessions in library`;
         } else {
             selectionBanner.classList.add('hidden');
         }
@@ -1332,31 +1562,63 @@ function updateSelectionUI() {
 }
 
 async function deleteBatchSelectedSessions() {
-    const totalSelected = getSelectedCount();
-    if (totalSelected === 0) return;
+    const frozen = freezeAdminBatchAction('batch-delete');
+    if (!frozen) return;
+    state.sessionsExplorer.pendingBatchAction = frozen;
 
-    const confirmedPayload = buildAdminBatchScopePayload();
-    if (confirmedPayload.mode === 'explicit' && confirmedPayload.session_zids.length === 0) return;
-
-    const ok = await showConfirmDialog(`Move ${totalSelected} session(s) to Recycle Bin?`, {
+    const ok = await showConfirmDialog(`Move ${frozen.count} session(s) to Recycle Bin?`, {
         title: 'Batch Delete Sessions',
-        okLabel: `Delete (${totalSelected})`
+        okLabel: `Delete (${frozen.count})`,
+        batchGeneration: frozen.generation,
     });
-    if (!ok) return;
+    if (!ok) {
+        if (state.sessionsExplorer.pendingBatchAction === frozen) {
+            state.sessionsExplorer.pendingBatchAction = null;
+        }
+        return;
+    }
+    if (!isAdminBatchActionValid(frozen) || state.sessionsExplorer.pendingBatchAction !== frozen) {
+        invalidateAdminBatchModals();
+        showToast('Selection changed; please review and confirm again.', 'error');
+        return;
+    }
 
+    const confirmedPayload = buildAdminBatchPayloadFromFrozen(frozen);
+    state.sessionsExplorer.batchMutationInFlight = true;
+    updateSelectionUI();
+    let shouldReload = false;
+    let deletedOk = false;
     try {
         const res = await apiFetch('/api/v1/admin/sessions/batch-delete', {
             method: 'POST',
+            headers: buildAdminBatchHeaders(frozen),
             body: JSON.stringify(confirmedPayload)
         });
 
         showToast(`Moved ${res.deleted_count ?? 0} session(s) to Recycle Bin`, 'success');
+        state.sessionsExplorer.pendingBatchAction = null;
         clearAllSelections();
-        loadSessionsExplorer();
-        loadTrash();
-        loadProjectTree();
+        deletedOk = true;
+        shouldReload = true;
     } catch (e) {
-        handleAdminActionError('Failed to delete selected sessions', e);
+        if (e && e.status === 409) {
+            state.sessionsExplorer.pendingBatchAction = null;
+            clearAllSelections();
+            shouldReload = true;
+        } else {
+            handleAdminActionError('Failed to delete selected sessions', e);
+        }
+    } finally {
+        state.sessionsExplorer.batchMutationInFlight = false;
+    }
+    if (shouldReload) {
+        loadSessionsExplorer(true);
+        if (deletedOk) {
+            loadTrash();
+            loadProjectTree();
+        }
+    } else {
+        updateSelectionUI();
     }
 }
 
@@ -1555,10 +1817,13 @@ async function openTsvInspectorModal(session) {
 }
 
 async function loadSessionsExplorer(force = false) {
-    if (sessionsExplorerAbort) {
-        sessionsExplorerAbort.abort();
-    }
-    const reqSeq = ++sessionsExplorerSeq;
+    const exp = state.sessionsExplorer;
+    const { page, pageSize } = exp;
+    const requestedFilter = normalizeAdminSessionFilter(exp);
+    const requestedKey = adminSessionFilterKey(requestedFilter);
+    const prevAcceptedFilterKey = exp.acceptedFilterKey;
+    const prevAcceptedFingerprint = exp.acceptedMembershipFingerprint;
+    const reqSeq = beginAdminExplorerTransition(requestedKey !== prevAcceptedFilterKey);
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     sessionsExplorerAbort = controller;
 
@@ -1567,10 +1832,6 @@ async function loadSessionsExplorer(force = false) {
     const nextBtn = document.getElementById('btn-sessions-next');
     const pageInfo = document.getElementById('sessions-page-info');
     const totalInfo = document.getElementById('sessions-total-info');
-
-    const { page, pageSize } = state.sessionsExplorer;
-    const requestedFilter = normalizeAdminSessionFilter(state.sessionsExplorer);
-    const requestedKey = adminSessionFilterKey(requestedFilter);
     const offset = (page - 1) * pageSize;
 
     const params = new URLSearchParams();
@@ -1582,38 +1843,79 @@ async function loadSessionsExplorer(force = false) {
 
     try {
         tbody.innerHTML = '<tr><td colspan="9" class="loading-spinner">Loading sessions library...</td></tr>';
+        if (pageInfo) pageInfo.textContent = 'Loading...';
+        if (totalInfo) totalInfo.textContent = 'Total: loading...';
         const fetchOpts = controller ? { signal: controller.signal } : {};
         const res = await apiFetch(`/api/v1/admin/sessions?${params.toString()}`, fetchOpts);
         if (isStaleOrAborted(reqSeq, sessionsExplorerSeq, controller, null)) return;
-        const currentKey = adminSessionFilterKey(normalizeAdminSessionFilter(state.sessionsExplorer));
-        if (sessionsSearchDebouncePending || currentKey !== requestedKey || state.sessionsExplorer.page !== page) {
+        const currentKey = adminSessionFilterKey(normalizeAdminSessionFilter(exp));
+        if (sessionsSearchDebouncePending || currentKey !== requestedKey || exp.page !== page) {
             return;
         }
-        state.sessionsExplorer.sessions = res.sessions || [];
-        state.sessionsExplorer.totalCount = res.total_count || 0;
 
-        const totalPages = Math.max(1, Math.ceil(state.sessionsExplorer.totalCount / pageSize));
+        const totalCount = res.total_count || 0;
+        const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
         if (page > totalPages) {
-            state.sessionsExplorer.page = totalPages;
+            exp.page = totalPages;
             if (sessionsExplorerAbort === controller) sessionsExplorerAbort = null;
             return loadSessionsExplorer(force);
         }
 
-        renderSessionsExplorerTable(state.sessionsExplorer.sessions);
+        const incomingFp = (typeof res.membership_fingerprint === 'string' && res.membership_fingerprint)
+            ? res.membership_fingerprint
+            : null;
+        if (requestedKey !== prevAcceptedFilterKey) {
+            clearAllSelections();
+        } else if (prevAcceptedFingerprint && incomingFp && incomingFp !== prevAcceptedFingerprint && getSelectedCount() > 0) {
+            clearAllSelections();
+            showToast('Library membership changed; selection was cleared.', 'info');
+        }
+
+        exp.sessions = res.sessions || [];
+        exp.totalCount = totalCount;
+        exp.acceptedFilter = Object.assign({}, requestedFilter);
+        exp.acceptedFilterKey = requestedKey;
+        exp.acceptedTotalCount = totalCount;
+        exp.acceptedPage = page;
+        exp.acceptedGeneration = reqSeq;
+        exp.acceptedMembershipFingerprint = incomingFp;
+        exp.loading = false;
+        exp.status = 'ready';
+
+        renderSessionsExplorerTable(exp.sessions);
 
         pageInfo.textContent = `Page ${page} of ${totalPages}`;
-        totalInfo.textContent = `Total: ${state.sessionsExplorer.totalCount} sessions`;
+        totalInfo.textContent = `Total: ${exp.acceptedTotalCount} sessions`;
         prevBtn.disabled = page <= 1;
         nextBtn.disabled = page >= totalPages;
     } catch (e) {
         if (isStaleOrAborted(reqSeq, sessionsExplorerSeq, controller, e)) return;
-        tbody.innerHTML = '<tr><td colspan="9" class="empty-state">Failed to load sessions.</td></tr>';
+        exp.sessions = [];
+        exp.totalCount = 0;
+        exp.acceptedTotalCount = 0;
+        exp.acceptedMembershipFingerprint = null;
+        exp.loading = false;
+        exp.status = 'failed';
+        clearAllSelections();
+        invalidateAdminBatchModals();
+        renderAdminSessionsErrorState(tbody);
+        if (pageInfo) pageInfo.textContent = 'Page --';
+        if (totalInfo) totalInfo.textContent = 'Total: unavailable';
+        updateSelectionUI();
     } finally {
         if (sessionsExplorerAbort === controller) sessionsExplorerAbort = null;
     }
 }
 
 function renderSessionsExplorerTable(sessions) {
+    const exp = state.sessionsExplorer;
+    if (exp.status === 'ready' && exp.acceptedGeneration === 0 && exp.generation === 0) {
+        const currentFilter = normalizeAdminSessionFilter(exp);
+        exp.acceptedFilter = currentFilter;
+        exp.acceptedFilterKey = adminSessionFilterKey(currentFilter);
+        exp.acceptedTotalCount = exp.totalCount || 0;
+        exp.acceptedPage = exp.page || 1;
+    }
     const tbody = document.getElementById('sessions-table-body');
     if (!sessions || sessions.length === 0) {
         tbody.innerHTML = '<tr><td colspan="9" class="empty-state">No matching sessions found.</td></tr>';

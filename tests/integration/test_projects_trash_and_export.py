@@ -2489,3 +2489,396 @@ def test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_file
         assert st_match == 200, (st_match, pay_match)
         assert pay_match["data"]["session_zid"] == "20261219199903"
         assert ro.get_session_bundle("20261219199903") is not None
+
+
+# =============================================================================
+# 8. Step 7.15 Phase 2: Membership Precondition Controls (F1, Task 2.2)
+# =============================================================================
+
+
+def _admin_json_request_with_headers(
+    base_url: str,
+    token: str,
+    method: str,
+    path: str,
+    body: dict[str, Any] | None = None,
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    import urllib.error
+    import urllib.request
+
+    headers: dict[str, str] = {}
+    if token:
+        headers["X-API-Token"] = token
+    if extra_headers:
+        headers.update(extra_headers)
+    raw_data: bytes | None = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        raw_data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(f"{base_url}{path}", data=raw_data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        return err.code, json.loads(err.read().decode("utf-8"))
+
+
+def _get_membership_fp(base_url: str, token: str, query_string: str = "") -> tuple[dict[str, Any], str]:
+    suffix = f"?{query_string}" if query_string else ""
+    st, body = _admin_json_request(base_url, token, "GET", f"/api/v1/admin/sessions{suffix}")
+    assert st == 200, (st, body)
+    data = body["data"]
+    fp = data.get("membership_fingerprint")
+    assert isinstance(fp, str) and fp, f"Expected membership_fingerprint in list response: {data}"
+    return data, fp
+
+
+def _warm_session_caches(fx: _AdminControllerFixture, zids: list[str]) -> None:
+    for z in zids:
+        fx.server.arbiter.sessions[z] = {"zid": z}
+        with fx.server.arbiter.enrichment_queue._lock:
+            fx.server.arbiter.enrichment_queue._progressive_generations[z] = 1
+
+
+def _assert_caches_untouched(fx: _AdminControllerFixture, zids: list[str]) -> None:
+    for z in zids:
+        assert z in fx.server.arbiter.sessions
+        with fx.server.arbiter.enrichment_queue._lock:
+            assert fx.server.arbiter.enrichment_queue._progressive_generations[z] == 1
+
+
+def test_f1_membership_precondition_equal_count_swap_eligibility_and_exclusions(tmp_path: Path):
+    """Step 7.15 Task 2.2: Fingerprint rejects equal-count swaps, eligibility drift, and excluded-member drift."""
+    hdr = "X-Admin-Membership-Fingerprint"
+    with _AdminControllerFixture(tmp_path / "p2_swap", token="p2-swap-token") as fx:
+        db: KardenwortDB = fx.env["db"]
+        ro_db = KardenwortDB(db_path=fx.env["resolved_paths"]["sqlite_db_path"], read_only=True)
+        p_target = db.create_project(title="Target", slug="target")
+        p_alt = db.create_project(title="Alt", slug="alt")
+        de1, de2, de3, de_swap = "20261220100101", "20261220100102", "20261220100103", "20261220100104"
+        en1, en2 = "20261220100201", "20261220100202"
+        for z, lang in ((de1, "de"), (de2, "de"), (de3, "de"), (en1, "en")):
+            _seed_admin_session(db, z, slug=f"s-{z[-2:]}", language=lang)
+        _warm_session_caches(fx, [de1, de2, de3, en1])
+
+        # Same filter across pages produces identical deterministic fingerprint
+        p1_data, fp_de_p1 = _get_membership_fp(fx.base_url, fx.token, "language=de&limit=2&offset=0")
+        p2_data, fp_de_p2 = _get_membership_fp(fx.base_url, fx.token, "language=de&limit=2&offset=2")
+        assert p1_data["total_count"] == 3 and p2_data["total_count"] == 3
+        assert fp_de_p1 == fp_de_p2
+
+        # Unrelated session outside filter does NOT invalidate de fingerprint
+        _seed_admin_session(db, en2, slug="en-extra", language="en")
+        # Equal-count swap INSIDE de filter DOES invalidate both batch-link and batch-delete
+        assert db.soft_delete_session(de1) is True
+        _seed_admin_session(db, de_swap, slug="de-swap", language="de")
+        assert ro_db.search_sessions(language="de")[1] == 3
+        _warm_session_caches(fx, [de_swap])
+
+        for path, payload in (
+            (
+                "/api/v1/admin/projects/batch-link",
+                {"project_id": p_target, "mode": "all_matching", "filter": {"language": "de"}, "excluded_zids": []},
+            ),
+            (
+                "/api/v1/admin/sessions/batch-delete",
+                {"mode": "all_matching", "filter": {"language": "de"}, "excluded_zids": []},
+            ),
+            (
+                "/api/v1/admin/sessions/batch-delete",
+                {"mode": "all_matching", "filter": {"language": "de"}, "excluded_zids": [de1, de2, de3]},
+            ),
+        ):
+            st, res = _admin_json_request_with_headers(
+                fx.base_url, fx.token, "POST", path, payload, {hdr: fp_de_p1}
+            )
+            assert st == 409 and res.get("error_code") == "ROW_STALE", (path, st, res)
+
+        assert ro_db.get_project_sessions(p_target) == []
+        assert {r["zid"] for r in ro_db.search_sessions(language="de")[0]} == {de2, de3, de_swap}
+        _assert_caches_untouched(fx, [de2, de3, de_swap, en1])
+
+        # Excluded member swap inside filter still yields 409 ROW_STALE (compared BEFORE exclusions)
+        _, fp_de_fresh = _get_membership_fp(fx.base_url, fx.token, "language=de")
+        de_swap2 = "20261220100105"
+        assert db.soft_delete_session(de3) is True
+        _seed_admin_session(db, de_swap2, slug="de-swap2", language="de")
+        st_ex, res_ex = _admin_json_request_with_headers(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/sessions/batch-delete",
+            {"mode": "all_matching", "filter": {"language": "de"}, "excluded_zids": [de3]},
+            {hdr: fp_de_fresh},
+        )
+        assert st_ex == 409 and res_ex.get("error_code") == "ROW_STALE"
+
+        # Unrelated en addition still succeeds with valid de fingerprint; all-excluded returns 0
+        _, fp_de_now = _get_membership_fp(fx.base_url, fx.token, "language=de")
+        _seed_admin_session(db, "20261220100299", slug="en-unrel", language="en")
+        st_noop, res_noop = _admin_json_request_with_headers(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/sessions/batch-delete",
+            {"mode": "all_matching", "filter": {"language": "de"}, "excluded_zids": [de2, de_swap, de_swap2]},
+            {hdr: fp_de_now},
+        )
+        assert st_noop == 200 and res_noop["data"]["deleted_count"] == 0
+
+        # Eligibility change via project Trash / restore / link invalidates assigned=unassigned precondition
+        _, fp_unassigned = _get_membership_fp(fx.base_url, fx.token, "assigned=unassigned")
+        assert db.link_session_to_project(p_alt, en1) is True
+        st_elig, res_elig = _admin_json_request_with_headers(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/batch-link",
+            {"project_id": p_target, "mode": "all_matching", "filter": {"assigned": "unassigned"}},
+            {hdr: fp_unassigned},
+        )
+        assert st_elig == 409 and res_elig.get("error_code") == "ROW_STALE"
+        assert ro_db.get_project_sessions(p_target) == []
+
+        # Trashing p_alt makes en1 unassigned again; re-read fp_assigned then trash p_alt -> 409
+        _, fp_assigned = _get_membership_fp(fx.base_url, fx.token, "assigned=assigned")
+        assert db.soft_delete_project(p_alt) is True
+        st_tr, res_tr = _admin_json_request_with_headers(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/sessions/batch-delete",
+            {"mode": "all_matching", "filter": {"assigned": "assigned"}},
+            {hdr: fp_assigned},
+        )
+        assert st_tr == 409 and res_tr.get("error_code") == "ROW_STALE"
+        assert ro_db.get_session(en1) is not None
+
+
+def test_f1_membership_precondition_explicit_stale_project_headers_and_duplicates(tmp_path: Path):
+    """Step 7.15 Task 2.2: Explicit scope, stale project, malformed headers, duplicates, and legacy direct APIs."""
+    hdr = "X-Admin-Membership-Fingerprint"
+    with _AdminControllerFixture(tmp_path / "p2_exp", token="p2-exp-token") as fx:
+        db: KardenwortDB = fx.env["db"]
+        ro_db = KardenwortDB(db_path=fx.env["resolved_paths"]["sqlite_db_path"], read_only=True)
+        p_live = db.create_project(title="Live Dest", slug="live-dest")
+        p_gone = db.create_project(title="Gone Dest", slug="gone-dest")
+        s1, s2, s3 = "20261220101101", "20261220101102", "20261220101103"
+        for z in (s1, s2, s3):
+            _seed_admin_session(db, z, slug=f"e-{z[-2:]}", language="de")
+        _warm_session_caches(fx, [s1, s2, s3])
+
+        # Malformed / blank precondition headers are rejected (400 INVALID_PAYLOAD), never ignored
+        for bad_hdr in ("", "   ", "not-a-token", "v1.bad!.deadbeef", "v1.e30." + ("a" * 64)):
+            st_bad, res_bad = _admin_json_request_with_headers(
+                fx.base_url,
+                fx.token,
+                "POST",
+                "/api/v1/admin/sessions/batch-delete",
+                {"mode": "explicit", "session_zids": [s1]},
+                {hdr: bad_hdr},
+            )
+            assert st_bad == 400 and res_bad.get("error_code") == "INVALID_PAYLOAD", (bad_hdr, st_bad, res_bad)
+
+        # Mismatched filter token (de token sent with filter={}) yields 409 ROW_STALE
+        _, fp_de = _get_membership_fp(fx.base_url, fx.token, "language=de")
+        st_mm, res_mm = _admin_json_request_with_headers(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/sessions/batch-delete",
+            {"mode": "all_matching", "filter": {}, "excluded_zids": []},
+            {hdr: fp_de},
+        )
+        assert st_mm == 409 and res_mm.get("error_code") == "ROW_STALE"
+
+        # Stale/trashed target project with precondition returns 409 ROW_STALE (direct API still returns 400)
+        _, fp_all = _get_membership_fp(fx.base_url, fx.token)
+        assert db.soft_delete_project(p_gone) is True
+        st_proj, res_proj = _admin_json_request_with_headers(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/batch-link",
+            {"project_id": p_gone, "mode": "explicit", "session_zids": [s1]},
+            {hdr: fp_all},
+        )
+        assert st_proj == 409 and res_proj.get("error_code") == "ROW_STALE"
+        st_proj_direct, _ = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/batch-link",
+            {"project_id": p_gone, "mode": "explicit", "session_zids": [s1]},
+        )
+        assert st_proj_direct == 400
+
+        # Valid explicit ordered link preserves order; duplicate link under filter={} is idempotent 0
+        st_ln1, res_ln1 = _admin_json_request_with_headers(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/batch-link",
+            {"project_id": p_live, "mode": "explicit", "session_zids": [s3, s1]},
+            {hdr: fp_all},
+        )
+        assert st_ln1 == 200 and res_ln1["data"]["linked_count"] == 2
+        assert [r["session_zid"] for r in ro_db.get_project_sessions(p_live)] == [s3, s1]
+        st_ln2, res_ln2 = _admin_json_request_with_headers(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/batch-link",
+            {"project_id": p_live, "mode": "explicit", "session_zids": [s3, s1]},
+            {hdr: fp_all},
+        )
+        assert st_ln2 == 200 and res_ln2["data"]["linked_count"] == 0
+        assert [r["session_zid"] for r in ro_db.get_project_sessions(p_live)] == [s3, s1]
+
+        # Explicit link under assigned=unassigned fails with 409 when a requested ID is already linked
+        _, fp_un = _get_membership_fp(fx.base_url, fx.token, "assigned=unassigned")
+        assert db.link_session_to_project(p_live, s2) is True
+        st_inelig, res_inelig = _admin_json_request_with_headers(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/batch-link",
+            {"project_id": p_live, "mode": "explicit", "session_zids": [s2]},
+            {hdr: fp_un},
+        )
+        assert st_inelig == 409 and res_inelig.get("error_code") == "ROW_STALE"
+
+        # Explicit delete where one target is already deleted rejects ALL targets atomically
+        _, fp_before_del = _get_membership_fp(fx.base_url, fx.token)
+        assert db.soft_delete_session(s1) is True
+        st_part, res_part = _admin_json_request_with_headers(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/sessions/batch-delete",
+            {"mode": "explicit", "session_zids": [s2, s1]},
+            {hdr: fp_before_del},
+        )
+        assert st_part == 409 and res_part.get("error_code") == "ROW_STALE"
+        assert ro_db.get_session(s2) is not None and ro_db.get_session(s3) is not None
+
+        # Duplicate batch-delete submission: first 200, second 409 ROW_STALE
+        _, fp_del_ok = _get_membership_fp(fx.base_url, fx.token)
+        st_d1, res_d1 = _admin_json_request_with_headers(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/sessions/batch-delete",
+            {"mode": "explicit", "session_zids": [s2]},
+            {hdr: fp_del_ok},
+        )
+        assert st_d1 == 200 and res_d1["data"]["deleted_count"] == 1
+        st_d2, res_d2 = _admin_json_request_with_headers(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/sessions/batch-delete",
+            {"mode": "explicit", "session_zids": [s2]},
+            {hdr: fp_del_ok},
+        )
+        assert st_d2 == 409 and res_d2.get("error_code") == "ROW_STALE"
+        assert ro_db.get_session(s3) is not None
+
+        # Explicit all-excluded: fresh fp -> 200/0, stale fp -> 409 ROW_STALE
+        _, fp_s3 = _get_membership_fp(fx.base_url, fx.token)
+        st_ae_ok, res_ae_ok = _admin_json_request_with_headers(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/sessions/batch-delete",
+            {"mode": "explicit", "session_zids": [s3], "excluded_zids": [s3]},
+            {hdr: fp_s3},
+        )
+        assert st_ae_ok == 200 and res_ae_ok["data"]["deleted_count"] == 0
+        st_ae_stale, res_ae_stale = _admin_json_request_with_headers(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/sessions/batch-delete",
+            {"mode": "explicit", "session_zids": [s3], "excluded_zids": [s3]},
+            {hdr: fp_del_ok},
+        )
+        assert st_ae_stale == 409 and res_ae_stale.get("error_code") == "ROW_STALE"
+
+
+def test_f1_membership_precondition_concurrent_writers_barrier(tmp_path: Path):
+    """Step 7.15 Task 2.2: Concurrent writers racing on one fingerprint yield exactly one 200 and one 409."""
+    import threading
+
+    hdr = "X-Admin-Membership-Fingerprint"
+    with _AdminControllerFixture(tmp_path / "p2_race", token="p2-race-token") as fx:
+        db: KardenwortDB = fx.env["db"]
+        ro_db = KardenwortDB(db_path=fx.env["resolved_paths"]["sqlite_db_path"], read_only=True)
+        p_a = db.create_project(title="Race A", slug="race-a")
+        p_b = db.create_project(title="Race B", slug="race-b")
+        zids = ["20261220102101", "20261220102102", "20261220102103"]
+        for z in zids:
+            _seed_admin_session(db, z, slug=f"r-{z[-2:]}", language="de")
+
+        # Race 1: batch-link under assigned=unassigned
+        _, fp_un = _get_membership_fp(fx.base_url, fx.token, "assigned=unassigned")
+        link_barrier = threading.Barrier(2)
+        link_results: list[tuple[int, dict[str, Any]]] = []
+        link_lock = threading.Lock()
+
+        def _link_worker(pid: int) -> None:
+            link_barrier.wait(timeout=5)
+            res = _admin_json_request_with_headers(
+                fx.base_url,
+                fx.token,
+                "POST",
+                "/api/v1/admin/projects/batch-link",
+                {"project_id": pid, "mode": "all_matching", "filter": {"assigned": "unassigned"}},
+                {hdr: fp_un},
+            )
+            with link_lock:
+                link_results.append(res)
+
+        t1 = threading.Thread(target=_link_worker, args=(p_a,))
+        t2 = threading.Thread(target=_link_worker, args=(p_b,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        assert sorted(st for st, _ in link_results) == [200, 409], link_results
+        loser_link = next(body for st, body in link_results if st == 409)
+        assert loser_link.get("error_code") == "ROW_STALE"
+        assert sorted([len(ro_db.get_project_sessions(p_a)), len(ro_db.get_project_sessions(p_b))]) == [0, 3]
+
+        # Race 2: batch-delete on all matching
+        _, fp_del = _get_membership_fp(fx.base_url, fx.token, "language=de")
+        del_barrier = threading.Barrier(2)
+        del_results: list[tuple[int, dict[str, Any]]] = []
+        del_lock = threading.Lock()
+
+        def _del_worker() -> None:
+            del_barrier.wait(timeout=5)
+            res = _admin_json_request_with_headers(
+                fx.base_url,
+                fx.token,
+                "POST",
+                "/api/v1/admin/sessions/batch-delete",
+                {"mode": "all_matching", "filter": {"language": "de"}, "excluded_zids": []},
+                {hdr: fp_del},
+            )
+            with del_lock:
+                del_results.append(res)
+
+        d1 = threading.Thread(target=_del_worker)
+        d2 = threading.Thread(target=_del_worker)
+        d1.start()
+        d2.start()
+        d1.join(timeout=10)
+        d2.join(timeout=10)
+        assert sorted(st for st, _ in del_results) == [200, 409], del_results
+        loser_del = next(body for st, body in del_results if st == 409)
+        assert loser_del.get("error_code") == "ROW_STALE"
+        winner_del = next(body for st, body in del_results if st == 200)
+        assert winner_del["data"]["deleted_count"] == 3
+        assert ro_db.search_sessions(language="de")[1] == 0
