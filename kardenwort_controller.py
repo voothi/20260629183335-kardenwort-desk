@@ -4083,6 +4083,14 @@ class SessionArbiter:
         with self._lock:
             return self._session_revisions.get(session_zid, 0)
 
+    @staticmethod
+    def _refresh_sqlite_restored_rows(adapter, session_zid, headers, rows):
+        fresh = _restore_sqlite_session_for_fingerprint(adapter, session_zid)
+        if not _is_restored_rows_dict(fresh):
+            return headers, rows, None
+        fresh_headers, fresh_rows = reword.restored_manifest_rows(fresh)
+        return list(fresh_headers), [list(r) for r in fresh_rows], fresh
+
     def _persist_retext_rows(self, adapter, path, session_zid, memo, main, padded, provenance, req_zid):
         from kardenwort_alignment import patch_translation_rows
         with self._tsv_or_noop_gate(adapter, session_zid), adapter.file_lock(path):
@@ -4094,6 +4102,7 @@ class SessionArbiter:
                 raise StructuredError(ErrorCode.INVALID_STATE, str(exc)) from exc
             if adapter.backend_name == 'sqlite':
                 adapter.persist_retext(session_zid, main, padded, provenance=provenance, zid=req_zid)
+                headers, rows, _ = self._refresh_sqlite_restored_rows(adapter, session_zid, headers, rows)
             else:
                 adapter.save_tsv_rows_safely(path, comments, headers, rows)
         return comments, headers, rows, roles
@@ -5471,10 +5480,12 @@ class SessionArbiter:
         self, storage_adapter, session_zid: str, tsv_path, source_raw_text: str, text_mode: str,
         sentence_translations_raw: Any, role_fields: Dict[str, str],
     ):
+        from kardenwort_alignment import resolve_destination_columns
         with self._session_io_gate(session_zid), storage_adapter.file_lock(tsv_path):
             comments, disk_headers, disk_rows = storage_adapter.load_tsv_rows(tsv_path)
-            col_sent_dest = self._resolve_role_col(disk_headers, role_fields, 'sentence_destination', 'SentenceDestination')
-            col_sent_dest2 = self._resolve_role_col(disk_headers, role_fields, 'sentence_destination2', 'SentenceDestination2')
+            dest_col, dest2_col = resolve_destination_columns(disk_headers, role_fields)
+            col_sent_dest = -1 if dest_col is None else dest_col
+            col_sent_dest2 = -1 if dest2_col is None else dest2_col
             col_sent_idx = self._resolve_role_col(disk_headers, role_fields, 'sentence_index', 'SentenceSourceIndex')
             resolve_translations(
                 source_raw_text, text_mode, disk_rows, col_sent_idx, col_sent_dest,
@@ -5675,10 +5686,9 @@ class SessionArbiter:
         need_sentence_trans = False
         text_provider = None
         if row_ids is None and token_orders is None and target_coordinates is None:
-            col_sentence_dest = headers.index(role_fields['sentence_destination']) if 'sentence_destination' in role_fields and role_fields['sentence_destination'] in headers else -1
-            sd2_col_name = role_fields.get('sentence_destination2') or 'SentenceDestination2'
-            col_sentence_dest2 = headers.index(sd2_col_name) if sd2_col_name in headers else (headers.index('SentenceDestination2') if 'SentenceDestination2' in headers else -1)
-            col_sentence_index = headers.index(role_fields.get('sentence_index', 'SentenceSourceIndex')) if role_fields.get('sentence_index', 'SentenceSourceIndex') in headers else -1
+            from kardenwort_alignment import resolve_destination_columns
+            dest_col, _ = resolve_destination_columns(headers, role_fields)
+            col_sentence_dest = -1 if dest_col is None else dest_col
 
             source_raw_text = ""
             text_mode = 'single'
@@ -5743,7 +5753,15 @@ class SessionArbiter:
                 storage_adapter.db.get_sentences_by_session(session_zid)
             )
 
-        new_fp = _session_fingerprint(storage_adapter, session_zid, data_rows, headers, role_fields)
+        fresh_restored = None
+        if is_sqlite and retry_text_plan:
+            headers, data_rows, fresh_restored = self._refresh_sqlite_restored_rows(
+                storage_adapter, session_zid, headers, data_rows,
+            )
+
+        new_fp = _session_fingerprint(
+            storage_adapter, session_zid, data_rows, headers, role_fields, restored=fresh_restored,
+        )
         if is_sqlite and translated_map:
             sib_provs = {lemma: fast_prov for lemma in translated_map} if fast_prov else None
             with committed_delivery(session_zid, new_fp):

@@ -125,6 +125,19 @@ def test_alignment_patch_translation_rows_real_92col_dual_and_single_destination
     idx_col = headers.index("SentenceSourceIndex")
     dst_col = headers.index("SentenceDestination")
     dst2_col = headers.index("SentenceDestination2")
+    assert alignment.resolve_destination_columns(headers, roles) == (dst_col, dst2_col)
+    assert alignment.resolve_destination_columns(
+        ["SentenceSourceIndex", "SentenceDestination2"],
+        {"sentence_destination": "SentenceDestination2"},
+    ) == (1, None)
+    assert alignment.resolve_destination_columns(
+        ["SentenceSourceIndex", "SentenceDestination", "CustomDest2"],
+        {"sentence_destination": "SentenceDestination", "sentence_destination2": "CustomDest2"},
+    ) == (1, 2)
+    assert alignment.resolve_destination_columns(
+        ["SentenceSourceIndex", "CustomDest"],
+        {"sentence_destination": "CustomDest"},
+    ) == (1, None)
 
     rows = []
     for sent_idx, stale_main, stale_pad in (

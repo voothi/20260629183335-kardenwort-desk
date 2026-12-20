@@ -780,6 +780,21 @@ def _sentence_cols_by_index(headers: list[str], rows: list[list[str]]) -> dict[i
     return {int(r[idx_col]): (r[dst_col], r[dst2_col]) for r in rows}
 
 
+def _sentence_context_cols_by_index(
+    headers: list[str],
+    rows: list[list[str]],
+) -> dict[int, tuple[str, str, str, str]]:
+    idx_col = headers.index("SentenceSourceIndex")
+    dst_l = headers.index("SentenceDestinationContextLeft")
+    dst_r = headers.index("SentenceDestinationContextRight")
+    dst2_l = headers.index("SentenceDestination2ContextLeft")
+    dst2_r = headers.index("SentenceDestination2ContextRight")
+    return {
+        int(r[idx_col]): (r[dst_l], r[dst_r], r[dst2_l], r[dst2_r])
+        for r in rows
+    }
+
+
 @pytest.mark.parametrize("backend", ["sqlite", "tsv"])
 def test_persist_retext_rows_real_92col_mapping_preserves_dual_destination(tmp_path: Path, backend: str):
     """F7: _persist_retext_rows keeps SentenceDestination (main) and SentenceDestination2 (padded) distinct."""
@@ -820,8 +835,15 @@ def test_persist_retext_rows_real_92col_mapping_preserves_dual_destination(tmp_p
             assert _sentence_cols_by_index(disk_headers, disk_rows) == expected_cols
             assert result["fingerprint"] == desk.compute_content_fingerprint(disk_rows)
         else:
+            expected_ctx = {1: ("", "Main2", "", "Pad2"), 2: ("Main1", "", "Pad1", "")}
             restored = env.adapter.restore_session(zid)
             assert _sentence_cols_by_index(restored["headers"], restored["data_rows"]) == expected_cols
+            assert _sentence_context_cols_by_index(result["headers"], result["data_rows"]) == expected_ctx
+            assert (
+                _sentence_context_cols_by_index(warm["headers"], warm["data_rows"])
+                == _sentence_context_cols_by_index(restored["headers"], restored["data_rows"])
+                == expected_ctx
+            )
             assert result["fingerprint"] == desk.canonical_sqlite_fingerprint(restored)
             db_sents = {
                 s["sentence_index"]: (s["sentence_destination"], s["sentence_destination2"])
@@ -843,6 +865,7 @@ def test_sqlite_retry_session_rows_real_92col_mapping_preserves_dual_destination
         ("2", "Baum", "tree", "Baum.", "", "StalePad2"),
     ]
     expected_cols = {1: ("RetryMain1", "RetryPad1"), 2: ("RetryMain2", "RetryPad2")}
+    expected_ctx = {1: ("", "RetryMain2", "", "RetryPad2"), 2: ("RetryMain1", "", "RetryPad1", "")}
 
     monkeypatch.setattr(
         "kardenwort_controller.translate_source_text",
@@ -862,12 +885,53 @@ def test_sqlite_retry_session_rows_real_92col_mapping_preserves_dual_destination
 
         restored = env.adapter.restore_session(zid)
         assert _sentence_cols_by_index(restored["headers"], restored["data_rows"]) == expected_cols
+        assert (
+            _sentence_context_cols_by_index(warm["headers"], warm["data_rows"])
+            == _sentence_context_cols_by_index(restored["headers"], restored["data_rows"])
+            == expected_ctx
+        )
         db_sents = {
             s["sentence_index"]: (s["sentence_destination"], s["sentence_destination2"])
             for s in env.adapter.db.get_sentences_by_session(zid)
         }
         assert db_sents == expected_cols
         assert result["fingerprint"] == warm["fingerprint"] == desk.canonical_sqlite_fingerprint(restored)
+
+
+def test_tsv_retry_session_rows_real_92col_mapping_preserves_dual_destination(tmp_path: Path, monkeypatch):
+    """F7: Legacy TSV retry_session_rows keeps SentenceDestination (main) and SentenceDestination2 (padded)."""
+    real_mapping_text = (ROOT_DIR / "anki-mapping.ini").read_text(encoding="utf-8")
+    real_mapping = desk.load_anki_mapping(ROOT_DIR / "anki-mapping.ini")
+    headers_92 = list(real_mapping["fields"].keys())
+    assert len(headers_92) == 92
+
+    zid = "20261220121103"
+    specs = [
+        ("1", "Haus", "house", "Haus.", "", "StalePad1"),
+        ("2", "Baum", "tree", "Baum.", "", "StalePad2"),
+    ]
+    expected_cols = {1: ("RetryMain1", "RetryPad1"), 2: ("RetryMain2", "RetryPad2")}
+
+    monkeypatch.setattr(
+        "kardenwort_controller.translate_source_text",
+        lambda *_a, **_kw: desk.ProvenanceDict(
+            {0: "RetryMain1", 1: "RetryMain2", "PADDED": {0: "RetryPad1", 1: "RetryPad2"}},
+            provenance="live:google",
+        ),
+    )
+
+    with _reword_world(tmp_path, backend="tsv", mapping_text=real_mapping_text, seed_default=False) as env:
+        roles = _seed_real_92col_session(env, zid, headers_92, specs)
+        assert roles["sentence_destination"] == "SentenceDestination2"
+        env.tsv_path(zid).with_suffix(".txt").write_text("Haus.\nBaum.", encoding="utf-8")
+
+        result = env.arbiter.retry_session_rows(zid, language="de")
+        warm = env.arbiter.sessions[zid]
+        assert _sentence_cols_by_index(warm["headers"], warm["data_rows"]) == expected_cols
+
+        _, disk_headers, disk_rows = desk.load_tsv_rows(env.tsv_path(zid))
+        assert _sentence_cols_by_index(disk_headers, disk_rows) == expected_cols
+        assert result["fingerprint"] == warm["fingerprint"] == desk.compute_content_fingerprint(disk_rows)
 
 
 # =============================================================================

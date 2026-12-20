@@ -39,7 +39,7 @@ _LAYER1_LEAK_RE = re.compile(
 )
 _ERROR_CONTRACT_REL = Path("contracts") / "20261213181510-service-api-sse-and-error-contracts.md"
 _ERROR_STATUS_SECTION_RE = re.compile(
-    r"## 3\. HTTP Status and Closed Error Catalog Contract(.*?)(?:\n## \d+\.|\Z)",
+    r"## 3\. HTTP Status and Closed Error Catalog Contract(.*?)(?:\n## |\Z)",
     re.S,
 )
 _HTTP_STATUS_ROW_RE = re.compile(r"^\|\s*`(\d{3})`\s*\|\s*([^|]+)\|")
@@ -266,3 +266,17 @@ def test_wiki_http_error_status_table_matches_runtime_matrix_and_catalog(wiki_ro
         ),
         fix="Reconcile Section 3 HTTP status table in the wiki contract doc with ERROR_STATUS_MATRIX.",
     )
+
+
+def test_parse_wiki_http_error_status_table_stops_at_unnumbered_heading(tmp_path: Path) -> None:
+    doc = tmp_path / "contract.md"
+    doc.write_text(
+        "## 3. HTTP Status and Closed Error Catalog Contract\n"
+        "| HTTP Status | Canonical Error Code(s) | Exact Semantic Meaning |\n"
+        "|---|---|---|\n"
+        "| `500` | `INVALID_STATE` | Runtime inconsistency. |\n\n"
+        "## Unnumbered Appendix\n"
+        "| `418` | `FAKE_CODE` | Should not be parsed. |\n",
+        encoding="utf-8",
+    )
+    assert _parse_wiki_http_error_status_table(doc) == ({"INVALID_STATE": 500}, {})

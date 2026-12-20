@@ -1088,6 +1088,28 @@ def test_error_catalog_and_production_err_literal_parity(ast_cache: AstParseCach
         ),
         fix="Synchronize schemas/error_catalog.json and kardenwort_desk.ErrorCode.",
     )
+    import kardenwort_controller as controller
+
+    matrix = dict(controller.ERROR_STATUS_MATRIX)
+    matrix_codes = set(matrix.keys())
+    assert matrix_codes == catalog_codes, format_violation(
+        rule="Runtime ERROR_STATUS_MATRIX MUST match schemas/error_catalog.json 1:1.",
+        because=(
+            f"missing_from_matrix={sorted(catalog_codes - matrix_codes)}, "
+            f"extra_in_matrix={sorted(matrix_codes - catalog_codes)}."
+        ),
+        fix="Synchronize kardenwort_controller.ERROR_STATUS_MATRIX with schemas/error_catalog.json.",
+    )
+    invalid_statuses = {
+        code: status
+        for code, status in sorted(matrix.items())
+        if type(status) is not int or not (400 <= status <= 599)
+    }
+    assert not invalid_statuses, format_violation(
+        rule="Every ERROR_STATUS_MATRIX value MUST be an integer HTTP error status in 400..599.",
+        because=f"Invalid HTTP status mappings: {invalid_statuses}.",
+        fix="Assign integer HTTP 4xx/5xx statuses in kardenwort_controller.ERROR_STATUS_MATRIX.",
+    )
     emitted: set[str] = set()
     for mod_path in ast_cache.desk_module_paths():
         for text in _iter_non_doc_strings(ast_cache.parse(mod_path)):

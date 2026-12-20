@@ -157,10 +157,16 @@ def patch_destination(row, column, value):
     row[column] = value
 
 
-def _resolve_destination_columns(headers, roles):
-    destination2 = column_index(headers, 'SentenceDestination2')
-    primary = roles.get('sentence_destination') or 'SentenceDestination'
-    destination = column_index(headers, primary)
+def _secondary_destination_column(headers, roles):
+    custom = roles.get('sentence_destination2')
+    if custom and custom in headers:
+        return headers.index(custom)
+    return column_index(headers, 'SentenceDestination2')
+
+
+def resolve_destination_columns(headers, roles):
+    destination2 = _secondary_destination_column(headers, roles)
+    destination = column_index(headers, roles.get('sentence_destination') or 'SentenceDestination')
     if destination != destination2 or destination is None:
         return destination, destination2
     canonical = column_index(headers, 'SentenceDestination')
@@ -173,7 +179,7 @@ def patch_translation_rows(rows, headers, roles, main, padded):
     sentence_column = column_index(headers, roles.get('sentence_index', 'SentenceSourceIndex'))
     if sentence_column is None and len(main) > 1:
         raise ValueError('Cannot align multi-sentence retext without SentenceSourceIndex column')
-    destination, destination2 = _resolve_destination_columns(headers, roles)
+    destination, destination2 = resolve_destination_columns(headers, roles)
     result = [list(row) for row in rows]
     for row in result:
         index = row_sentence_index(row, sentence_column, main)
