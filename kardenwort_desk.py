@@ -21311,7 +21311,7 @@ def cross_pollinate_from_siblings(working_tsv_path, data_rows, headers, role_fie
             try:
                 with file_lock(sibling):
                     sib_comments, sib_headers, sib_rows = load_tsv_rows(sibling)
-            except (OSError, UnicodeDecodeError, csv.Error, ValueError) as exc:
+            except (OSError, UnicodeDecodeError, csv.Error, ValueError, StructuredError) as exc:
                 logger.warning("Skipping unreadable sibling TSV %s during cross-pollination: %s", sibling, exc)
                 continue
 

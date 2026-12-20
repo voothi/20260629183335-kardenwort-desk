@@ -1522,8 +1522,10 @@ def test_tsv_restore_3_and_5_char_languages_txt_io_propagation_and_api_render_pa
         assert restored_reg["source_language"] == "zh-cn"
         assert Path(restored_reg["tsv_path"]) == reg_tsv
 
-        with pytest.raises(UnicodeDecodeError):
+        with pytest.raises(desk.StructuredError) as bad_txt_exc:
             tsv_adapter.restore_session(bad_txt_zid)
+        assert bad_txt_exc.value.error_code == desk.ErrorCode.INVALID_STATE
+        assert "byte offset" in str(bad_txt_exc.value)
 
         hdrs = {"X-API-Token": server.api_key}
         st_api, _, pay_api = _http_json(
@@ -1597,14 +1599,14 @@ def test_session_status_warm_cache_and_tsv_io_faults_return_500(tmp_path: Path):
             headers=hdrs,
         )
         assert st_bad_tsv == 500, pay_bad_tsv
-        assert pay_bad_tsv["error_code"] == "CONFIGURATION_ERROR"
+        assert pay_bad_tsv["error_code"] == "INVALID_STATE"
 
         st_bad_txt, _, pay_bad_txt = _http_json(
             f"{server_url}/session/status?zid={bad_txt_zid}",
             headers=hdrs,
         )
         assert st_bad_txt == 500, pay_bad_txt
-        assert pay_bad_txt["error_code"] == "CONFIGURATION_ERROR"
+        assert pay_bad_txt["error_code"] == "INVALID_STATE"
 
         st_missing, _, pay_missing = _http_json(
             f"{server_url}/session/status?zid=20261216999888",
@@ -1789,7 +1791,7 @@ def test_sibling_routes_propagate_storage_faults_500_and_warm_tsv_unresolved_wor
     with _controller_world(tmp_path) as (server_url, server, _, _):
         hdrs = {"X-API-Token": server.api_key}
 
-        # 1. Corrupt TSV/TXT files return HTTP 500 CONFIGURATION_ERROR across render, lookup, and tsv routes
+        # 1. Corrupt TSV/TXT UTF-8 files return HTTP 500 INVALID_STATE across render, lookup, and tsv routes
         tsv_dir = tmp_path / "sibling_tsv" / "results"
         tsv_dir.mkdir(parents=True, exist_ok=True)
         bad_tsv_zid = "20261218202301"
@@ -1821,7 +1823,7 @@ def test_sibling_routes_propagate_storage_faults_500_and_warm_tsv_unresolved_wor
                 ):
                     st, _, pay = _http_json(f"{server_url}{route}", headers=hdrs)
                     assert st == 500, (route, st, pay)
-                    assert pay.get("error_code") == "CONFIGURATION_ERROR"
+                    assert pay.get("error_code") == "INVALID_STATE"
         finally:
             with ctrl._DRAFT_SESSIONS_LOCK:
                 ctrl._DRAFT_SESSIONS.pop(bad_tsv_zid, None)

@@ -2847,8 +2847,10 @@ def test_f4_companion_source_matching_restore_migration_cli_and_concurrency(tmp_
 
     # Invalid UTF-8 companion fails explicitly without replacing bytes
     (comp_dir / f"{z_exact}-dr.smith.de.txt").write_bytes(b"\xff\xfe\x80invalid")
-    with pytest.raises(UnicodeDecodeError):
+    with pytest.raises(StructuredError) as bad_utf8_exc:
         tsv_adapter.restore_session(z_exact, results_dir=comp_dir)
+    assert bad_utf8_exc.value.error_code == ErrorCode.INVALID_STATE
+    assert "byte offset" in str(bad_utf8_exc.value)
 
     # Empty companion for non-empty source fails explicitly
     (comp_dir / f"{z_exact}-dr.smith.de.txt").write_text("   \n", encoding="utf-8")
