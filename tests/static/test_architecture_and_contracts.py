@@ -63,6 +63,7 @@ PURE_DOMAIN_MODULES = (
     "kardenwort_lookup_flow",
     "kardenwort_lemma_routing",
     "kardenwort_controller_routes",
+    "kardenwort_unresolved_work",
     "text_tokenizer",
     "b64util",
 )
@@ -138,6 +139,20 @@ GOVERNED_SHELL_SLICES: dict[str, frozenset[str]] = {
         "_configure_connection",
         "_apply_migration",
         "_wal_size",
+        "_rotate_if_needed",
+        "log",
+        "_truncate_log_file_half",
+        "_format_db_log_line",
+        "_parse_outer_extra_fields",
+        "_parse_nested_extra_value",
+        "_strip_occurrence_extra_keys",
+        "_merge_extra_entry",
+        "parse_extra_fields_strict",
+        "_deserialize_extra_fields",
+        "_serialize_extra_fields",
+        "search_sessions",
+        "link_sessions_batch",
+        "soft_delete_sessions_batch_returning",
     }),
     "kardenwort_desk.py": frozenset({
         "enrich_session_intellifiller",
@@ -186,6 +201,15 @@ GOVERNED_SHELL_SLICES: dict[str, frozenset[str]] = {
         "_fast_path_apply_offline_precheck",
         "_fast_path_resolve_initial_provider",
         "_fast_path_run_batch_tiers",
+        "_ordered_int_translation_keys",
+        "_can_attach_multi_translated_padding",
+        "_attach_multi_translated_padding",
+        "_build_tsv_word_record",
+        "_extract_tsv_rows_from_desk_meta",
+        "_resolve_legacy_tsv_coords",
+        "_extract_tsv_rows_from_legacy_plan",
+        "_extract_tsv_rows_bundle_parts_with_meta",
+        "_extract_tsv_rows_bundle_parts",
     }),
     "kardenwort_controller.py": frozenset({
         "_dispatch_route",
@@ -238,6 +262,15 @@ GOVERNED_SHELL_SLICES: dict[str, frozenset[str]] = {
         "_translate_retext",
         "_align_retext",
         "_publish_retext_result",
+        "_load_controller_mapping",
+        "_read_work_source",
+        "_attach_work_evidence",
+        "read_unresolved_work",
+        "_read_progressive_sqlite_sentences",
+        "_emit_fallback_failed_completion",
+        "_build_download_tsv_comments",
+        "_serialize_session_download_tsv",
+        "restored_occurrence_metadata",
     }),
 }
 
@@ -261,17 +294,17 @@ _CONTROLLER_ROUTE_CC_RATCHET: dict[str, int] = {
     "_route_internal_stage": 5,
     "_route_session_save": 10,
     "_route_session_retext": 4,
-    "_route_session_reword": 8,
+    "_route_session_reword": 7,
     "_route_session_retry": 4,
     "_route_session_export": 1,
     "_route_progressive_enqueue": 8,
-    "_route_queue_status": 9,
+    "_route_queue_status": 8,
     "_route_worker_status": 2,
-    "_route_session_status": 229,
-    "_route_api_render": 65,
+    "_route_session_status": 223,
+    "_route_api_render": 64,
     "_route_verify_language": 6,
-    "_route_lookup_or_session_render": 105,
-    "_route_api_lookup": 49,
+    "_route_lookup_or_session_render": 98,
+    "_route_api_lookup": 44,
     "_route_api_tag": 17,
     "_route_api_export": 1,
     "_route_confirm_language": 58,
@@ -283,17 +316,17 @@ _CONTROLLER_ROUTE_CC_RATCHET: dict[str, int] = {
     "_route_admin_projects": 5,
     "_route_admin_projects_update": 7,
     "_route_admin_projects_delete": 3,
-    "_route_admin_projects_link": 5,
-    "_route_admin_projects_batch_link": 13,
+    "_route_admin_projects_link": 4,
+    "_route_admin_projects_batch_link": 4,
     "_route_admin_projects_unlink": 4,
     "_route_admin_projects_reorder": 4,
     "_route_admin_projects_export_deck": 3,
     "_route_admin_projects_synthesize": 28,
     "_route_admin_sessions": 8,
     "_route_admin_sessions_delete": 7,
-    "_route_admin_sessions_batch_delete": 14,
-    "_route_session_tsv": 18,
-    "_route_import_tsv": 13,
+    "_route_admin_sessions_batch_delete": 6,
+    "_route_session_tsv": 3,
+    "_route_import_tsv": 3,
     "_route_admin_trash": 2,
     "_route_admin_trash_restore": 9,
     "_route_admin_trash_purge": 6,
@@ -2556,6 +2589,61 @@ _GOVERNED_JS_SLICES: dict[str, tuple[str, ...]] = {
         "getTableRowWordsToPlay",
         "getSingleTokenWordsToPlay",
     ),
+    "assets/admin.js": (
+        "invalidateAdminBatchModals",
+        "_closeAdminBatchConfirmModal",
+        "_closeAdminBatchAssignModal",
+        "applyAdminSelectionFence",
+        "_hideAdminElementById",
+        "_resetAdminMasterCheckbox",
+        "_disableAdminPaginationButtons",
+        "_applyAdminUnreadyFence",
+        "beginAdminExplorerTransition",
+        "freezeAdminBatchAction",
+        "_resolveAdminBatchTargetIds",
+        "isAdminBatchActionValid",
+        "isAdminExplorerReady",
+        "buildAdminBatchPayloadFromFrozen",
+        "buildAdminBatchHeaders",
+        "renderAdminSessionsErrorState",
+    ),
+    "web/js/features/update.js": (
+        "allRequestedAffirmativelyCovered",
+        "applyView",
+        "assertBucketUnionMatches",
+        "classifyCommittedPhase",
+        "classifyReadErrorSettlement",
+        "coverageOriginValid",
+        "coverageRevisionValid",
+        "failurePrefix",
+        "finishRefresh",
+        "hasLemmaState",
+        "hasUnknownTextBucket",
+        "invalidResolution",
+        "isPlainObject",
+        "lemmaAffirmativelyComplete",
+        "lemmaResolutionUncertain",
+        "optionalRevision",
+        "safeApplyAfter",
+        "sameCoordLemmaCount",
+        "sentenceAffirmativelyComplete",
+        "sortedUniqueNumbers",
+        "textResolutionUncertain",
+        "validIndexList",
+        "validOptionalLemma",
+        "validateBucketEntries",
+        "validateBucketEntry",
+        "validateBuckets",
+        "validateCoverage",
+        "validateCoverageArrays",
+        "validateCoverageLemma",
+        "validateCoverageSentence",
+        "validateLemmaItem",
+        "validateResolutionInputs",
+        "validateTextEvidence",
+        "validateTextIndicesForState",
+        "validateWorkEvidence",
+    ),
 }
 
 
@@ -2875,4 +2963,258 @@ def test_zero_broad_silent_python_exception_handlers(ast_cache: AstParseCache, r
         rule="Production Desk/controller/trace/gate Python files MUST NOT use broad silent exception handlers.",
         because=f"Found broad silent except handler(s): {violations}.",
         fix="Catch the narrow expected exception type(s) and emit observable logging or preserve the primary error.",
+    )
+
+
+CRITICAL_PATH_NO_SENTINEL_HANDLERS: dict[str, frozenset[str]] = {
+    "kardenwort_controller.py": frozenset({
+        "restored_occurrence_metadata",
+        "recovery_update_rows",
+        "committed_recovery_snapshot",
+        "_load_controller_mapping",
+        "_read_work_source",
+        "_attach_work_evidence",
+        "read_unresolved_work",
+        "_read_progressive_sqlite_sentences",
+        "_enrichment_role_columns",
+        "_serialize_session_download_tsv",
+        "_parse_import_tsv_request",
+        "_insert_imported_bundle",
+    }),
+    "kardenwort_db.py": frozenset({
+        "_parse_outer_extra_fields",
+        "_parse_nested_extra_value",
+        "parse_extra_fields_strict",
+        "_deserialize_extra_fields",
+        "_serialize_extra_fields",
+        "save_session_bundle",
+        "search_sessions",
+        "link_sessions_batch",
+        "soft_delete_sessions_batch_returning",
+    }),
+    "kardenwort_desk.py": frozenset({
+        "load_anki_mapping",
+        "_load_optional_anki_mapping",
+        "_extract_tsv_rows_bundle_parts_with_meta",
+        "parse_tsv_to_bundle",
+        "migrate_tsvs_to_db",
+        "save_session",
+        "restore_session",
+        "reword_occurrence_fields",
+        "reword_query_occurrences",
+        "commit_reword_sqlite",
+        "persist_retext",
+    }),
+}
+
+_EXPLICIT_ERROR_CALL_NAMES = frozenset({
+    "sentence_stage_error",
+    "combine_worker_errors",
+    "StructuredError",
+    "QueryExecutionError",
+    "AdminContractError",
+    "BundleContractError",
+    "TsvContractError",
+})
+_DEFAULT_ZERO_ARG_CONSTRUCTORS = frozenset({"dict", "list", "set", "tuple", "str", "int"})
+
+
+def _is_default_sentinel_expr(expr: ast.expr | None) -> bool:
+    if expr is None:
+        return True
+    if isinstance(expr, ast.Constant) and expr.value in (None, False, 0, "", b""):
+        return True
+    if isinstance(expr, ast.Dict):
+        return len(expr.keys) == 0
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return len(expr.elts) == 0
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+        return (
+            expr.func.id in _DEFAULT_ZERO_ARG_CONSTRUCTORS
+            and not expr.args
+            and not expr.keywords
+        )
+    return False
+
+
+def _handler_propagates_explicit_error(handler: ast.ExceptHandler) -> bool:
+    direct, attrs = _collect_call_names(handler)
+    if (direct | attrs) & _EXPLICIT_ERROR_CALL_NAMES:
+        return True
+    return any(isinstance(node, ast.Raise) for stmt in handler.body for node in ast.walk(stmt))
+
+
+def _find_default_or_sentinel_stmt(stmts: Sequence[ast.stmt]) -> str | None:
+    for stmt in stmts:
+        if isinstance(stmt, ast.Return) and _is_default_sentinel_expr(stmt.value):
+            return f"return {ast.unparse(stmt.value) if stmt.value is not None else 'None'}"
+        if isinstance(stmt, ast.Assign) and _is_default_sentinel_expr(stmt.value):
+            return f"{ast.unparse(stmt.targets[0])} = {ast.unparse(stmt.value)}"
+        if isinstance(stmt, ast.AnnAssign) and stmt.value is not None and _is_default_sentinel_expr(stmt.value):
+            return f"{ast.unparse(stmt.target)} = {ast.unparse(stmt.value)}"
+        if isinstance(stmt, ast.If):
+            hit = _find_default_or_sentinel_stmt(stmt.body) or _find_default_or_sentinel_stmt(stmt.orelse)
+            if hit:
+                return hit
+    return None
+
+
+def _handler_hides_error_with_default_or_sentinel(handler: ast.ExceptHandler) -> str | None:
+    if not _is_broad_exception_handler(handler):
+        return None
+    if _handler_propagates_explicit_error(handler):
+        return None
+    return _find_default_or_sentinel_stmt(handler.body)
+
+
+def _scan_tree_for_sentinel_handlers(tree: ast.AST, label: str, target_funcs: frozenset[str] | None) -> list[str]:
+    hits: list[str] = []
+    if target_funcs is None:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler):
+                reason = _handler_hides_error_with_default_or_sentinel(node)
+                if reason:
+                    hits.append(f"{label}:{node.lineno} ({reason})")
+        return hits
+    for func in _module_functions(tree):
+        if func.name not in target_funcs:
+            continue
+        for node in ast.walk(func):
+            if isinstance(node, ast.ExceptHandler):
+                reason = _handler_hides_error_with_default_or_sentinel(node)
+                if reason:
+                    hits.append(f"{label}:{node.lineno} in {func.name} ({reason})")
+    return hits
+
+
+def _scan_sanitize_extra_fields_usage(ast_cache: AstParseCache, repo_root: Path) -> list[str]:
+    hits: list[str] = []
+    for path in sorted(repo_root.glob("kardenwort_*.py")):
+        if path.name == "kardenwort_db.py":
+            continue
+        tree = ast_cache.parse(path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and any(a.name == "sanitize_extra_fields" for a in node.names):
+                hits.append(f"{path.name}:{node.lineno} imports sanitize_extra_fields")
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id == "sanitize_extra_fields":
+                    hits.append(f"{path.name}:{node.lineno} calls sanitize_extra_fields")
+                elif isinstance(node.func, ast.Attribute) and node.func.attr == "sanitize_extra_fields":
+                    hits.append(f"{path.name}:{node.lineno} calls .sanitize_extra_fields")
+    return hits
+
+
+def test_critical_paths_forbid_broad_default_or_sentinel_handlers(
+    ast_cache: AstParseCache,
+    repo_root: Path,
+) -> None:
+    """Task 6.1: Critical paths and pure cores forbid broad default/sentinel handlers and lossy extra_fields."""
+    # Negative fixtures: scanner MUST reject broad handlers substituting defaults/sentinels.
+    neg_cases = (
+        ("return_empty_dict", "def f():\n    try:\n        x()\n    except Exception:\n        return {}\n"),
+        ("return_empty_list", "def f():\n    try:\n        x()\n    except Exception:\n        return []\n"),
+        ("bare_assign_list", "def f():\n    try:\n        x()\n    except:\n        rows = []\n"),
+        ("base_assign_none", "def f():\n    try:\n        x()\n    except BaseException:\n        data = None\n"),
+        (
+            "logged_return_dict",
+            "def f():\n    try:\n        x()\n    except Exception as exc:\n"
+            "        logger.warning('%s', exc)\n        return {}\n",
+        ),
+    )
+    for case_name, snippet in neg_cases:
+        found = _scan_tree_for_sentinel_handlers(ast.parse(snippet, filename=case_name), case_name, None)
+        assert found, f"Sentinel-handler scanner missed negative fixture {case_name!r}"
+
+    # Positive controls: documented recovery carrying an explicit error or narrow/re-raise MUST pass.
+    pos_cases = (
+        (
+            "explicit_error_tuple",
+            "def f():\n    try:\n        x()\n    except Exception as exc:\n"
+            "        return None, sentence_stage_error(exc, provider='storage', code='QUERY_FAILED')\n",
+        ),
+        (
+            "narrow_raise_domain",
+            "def f():\n    try:\n        x()\n    except ValueError as exc:\n"
+            "        raise QueryExecutionError('INVALID_STATE', str(exc)) from None\n",
+        ),
+        ("narrow_reraise", "def f():\n    try:\n        x()\n    except (ValueError, TypeError):\n        raise\n"),
+    )
+    for case_name, snippet in pos_cases:
+        found = _scan_tree_for_sentinel_handlers(ast.parse(snippet, filename=case_name), case_name, None)
+        assert not found, f"Sentinel-handler scanner wrongly flagged positive control {case_name!r}: {found}"
+
+    violations: list[str] = []
+    missing_funcs: list[str] = []
+    for filename, target_funcs in CRITICAL_PATH_NO_SENTINEL_HANDLERS.items():
+        tree = ast_cache.parse(repo_root / filename)
+        present = {func.name for func in _module_functions(tree)}
+        missing_funcs.extend(f"{filename}:{name}" for name in sorted(target_funcs - present))
+        violations.extend(_scan_tree_for_sentinel_handlers(tree, filename, target_funcs))
+    for mod_name in (*PURE_DOMAIN_MODULES, *EXTRACTED_PURE_BOUNDARY_MODULES):
+        mod_path = repo_root / f"{mod_name}.py"
+        violations.extend(_scan_tree_for_sentinel_handlers(ast_cache.parse(mod_path), mod_path.name, None))
+    violations.extend(_scan_sanitize_extra_fields_usage(ast_cache, repo_root))
+
+    assert not missing_funcs and not violations, format_violation(
+        rule=(
+            "Critical paths and pure cores MUST NOT hide failures with broad default/sentinel "
+            "handlers or call lossy sanitize_extra_fields."
+        ),
+        because=f"missing={missing_funcs}, violations={violations}.",
+        fix="Propagate explicit domain errors or use parse_extra_fields_strict with record labels.",
+    )
+
+
+_POSITIONAL_DOM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("tds_or_cells_index", re.compile(r"\b(?:tds|cells)\s*\[\s*\d+\s*\]")),
+    ("member_cells_index", re.compile(r"\.cells\s*\[\s*\d+\s*\]")),
+    ("row_children_index", re.compile(r"\b(?:row|tr)\.children\s*\[\s*\d+\s*\]")),
+    ("query_all_td_index", re.compile(r"""querySelectorAll\s*\(\s*['"]td['"]\s*\)\s*\[\s*\d+\s*\]""")),
+)
+
+
+def _scan_js_for_positional_dom_indexing(source: str, rel_path: str) -> list[str]:
+    stripped = _strip_js_comments(source)
+    hits: list[str] = []
+    for line_no, line in enumerate(stripped.splitlines(), start=1):
+        for label, pattern in _POSITIONAL_DOM_PATTERNS:
+            if pattern.search(line):
+                hits.append(f"{rel_path}:{line_no} ({label})")
+                break
+    return hits
+
+
+def test_frontend_js_enforces_semantic_dom_targeting(repo_root: Path) -> None:
+    """Task 6.1: Frontend JS MUST target table cells semantically without positional numeric indexing."""
+    neg_samples = (
+        "const val = tds[0].textContent;\n"
+        "const col = cells[2].innerText;\n"
+        "const cell = row.cells[1];\n"
+        "const child = tr.children[0];\n"
+        "const q = row.querySelectorAll('td')[3];\n"
+    )
+    neg_hits = _scan_js_for_positional_dom_indexing(neg_samples, "probe_bad.js")
+    assert len(neg_hits) == 5, f"Positional DOM scanner missed patterns: {neg_hits}"
+
+    pos_samples = (
+        "// Legacy note: avoid tds[0] and row.cells[1]\n"
+        "const trans = tr.querySelector('.col-translation');\n"
+        "const src = tr.querySelector('td[data-col=\"WordSource\"]');\n"
+        "const lemma = tr.querySelector('[data-testid=\"kw-cell-lemma\"]');\n"
+    )
+    assert _scan_js_for_positional_dom_indexing(pos_samples, "probe_good.js") == []
+
+    js_files = sorted(list((repo_root / "web").rglob("*.js")) + list((repo_root / "assets").rglob("*.js")))
+    assert len(js_files) >= 21, f"Expected >= 21 JS files, found {len(js_files)}"
+    violations: list[str] = []
+    for js_path in js_files:
+        rel = js_path.relative_to(repo_root).as_posix()
+        violations.extend(_scan_js_for_positional_dom_indexing(js_path.read_text(encoding="utf-8"), rel))
+    assert not violations, format_violation(
+        rule=(
+            "Frontend JS MUST use semantic selectors (.col-*, [data-col], [data-testid]) "
+            "instead of positional td indexing."
+        ),
+        because=f"Found positional DOM cell indexing: {violations}.",
+        fix="Replace positional cell indexing with explicit semantic selectors.",
     )

@@ -169,17 +169,36 @@ class DBLogger:
             self.max_mb = max_mb
             self._dest_lock_holder = holder
 
+    @staticmethod
+    def _truncate_log_file_half(dest: Path, limit_mb: float) -> None:
+        if not dest.exists() or dest.stat().st_size <= limit_mb * 1024 * 1024:
+            return
+        with open(dest, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+        with open(dest, "w", encoding="utf-8") as f:
+            f.writelines(lines[len(lines) // 2:])
+
+    @staticmethod
+    def _format_db_log_line(
+        level: str,
+        message: str,
+        zid: Optional[str],
+        duration_ms: Optional[float],
+        details: Optional[Dict[str, Any]],
+    ) -> str:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        zid_str = f" [ZID:{zid}]" if zid else ""
+        dur_str = f" ({duration_ms:.2f}ms)" if duration_ms is not None else ""
+        detail_str = f" | {json.dumps(details, ensure_ascii=False)}" if details else ""
+        return f"{now_iso} [{level.upper()}] [KardenwortDB]{zid_str} {message}{dur_str}{detail_str}\n"
+
     def _rotate_if_needed(self, target_path: Optional[Path] = None, max_mb: Optional[float] = None):
         dest = self.log_path if target_path is None else target_path
         limit_mb = self.max_mb if max_mb is None else max_mb
-        if not dest or not dest.exists():
+        if not dest:
             return
         try:
-            if dest.stat().st_size > limit_mb * 1024 * 1024:
-                with open(dest, "r", encoding="utf-8", errors="replace") as f:
-                    lines = f.readlines()
-                with open(dest, "w", encoding="utf-8") as f:
-                    f.writelines(lines[len(lines) // 2:])
+            self._truncate_log_file_half(dest, limit_mb)
         except OSError as exc:
             if _is_firewall_permission_error(exc):
                 raise
@@ -199,11 +218,7 @@ class DBLogger:
             holder = self._dest_lock_holder
         if dest is None or holder is None:
             return
-        now_iso = datetime.now(timezone.utc).isoformat()
-        zid_str = f" [ZID:{zid}]" if zid else ""
-        dur_str = f" ({duration_ms:.2f}ms)" if duration_ms is not None else ""
-        detail_str = f" | {json.dumps(details, ensure_ascii=False)}" if details else ""
-        line = f"{now_iso} [{level.upper()}] [KardenwortDB]{zid_str} {message}{dur_str}{detail_str}\n"
+        line = self._format_db_log_line(level, message, zid, duration_ms, details)
 
         with holder.lock:
             try:

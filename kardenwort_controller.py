@@ -203,11 +203,15 @@ def recovery_row_order(rows, headers, roles, memo):
 
 def restored_occurrence_metadata(restored):
     """Project occurrence facts without reading outside the restored transaction."""
-    from kardenwort_db import sanitize_extra_fields
     words = restored.get('words', [])
     shared = _shared_word_str_pairs(words)
-    occurrences = {_word_occurrence_map_key(word, shared):
-        sanitize_extra_fields(word.get('extra_fields')).get('occurrence_data', {}) for word in words}
+    occurrences = {
+        _word_occurrence_map_key(word, shared): parse_extra_fields_strict(
+            word.get('extra_fields'),
+            record_label=f"word_id={word.get('id', '?')}",
+        ).get('occurrence_data', {})
+        for word in words
+    }
     provenances = {_word_occurrence_map_key(word, shared):
         word.get('word_provenance', '') for word in words}
     return dict(row_occurrences=occurrences, occurrence_provenances=provenances)
@@ -9553,28 +9557,40 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         return f"{target_zid}{slug_part}{lang_part}.tsv"
 
     @staticmethod
+    def _strip_legacy_restore_comments(comments: List[str]) -> List[str]:
+        return [c for c in comments if not str(c).startswith("# Restored from SQLite session ")]
+
+    @staticmethod
+    def _build_download_tsv_comments(
+        adapter: Any,
+        restored: Dict[str, Any],
+        headers: List[str],
+        data_rows: List[List[str]],
+    ) -> List[str]:
+        comments = list(restored.get("comments") or ())
+        has_bundle = isinstance(restored.get("session"), dict) and {"sentences", "words"}.issubset(restored)
+        if not has_bundle:
+            return comments
+        role_fields = adapter._role_fields(headers) if hasattr(adapter, "_role_fields") else {}
+        try:
+            meta_line = tsv_contracts.build_desk_tsv_metadata_comment(
+                session=restored["session"],
+                sentences=restored["sentences"],
+                words=restored["words"],
+                headers=headers,
+                data_rows=data_rows,
+                role_fields=role_fields,
+                sanitize_translation_fn=sanitize_translation_value,
+            )
+        except tsv_contracts.TsvContractError as err:
+            raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
+        return [meta_line, *ControllerRequestHandler._strip_legacy_restore_comments(comments)]
+
+    @staticmethod
     def _serialize_session_download_tsv(adapter: Any, restored: Dict[str, Any]) -> bytes:
         headers = list(restored.get("headers") or ())
         data_rows = list(restored.get("data_rows") or ())
-        comments = list(restored.get("comments") or ())
-        if isinstance(restored.get("session"), dict) and "sentences" in restored and "words" in restored:
-            role_fields = adapter._role_fields(headers) if hasattr(adapter, "_role_fields") else {}
-            try:
-                meta_line = tsv_contracts.build_desk_tsv_metadata_comment(
-                    session=restored["session"],
-                    sentences=restored["sentences"],
-                    words=restored["words"],
-                    headers=headers,
-                    data_rows=data_rows,
-                    role_fields=role_fields,
-                    sanitize_translation_fn=sanitize_translation_value,
-                )
-            except tsv_contracts.TsvContractError as err:
-                raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
-            comments = [
-                c for c in comments if not str(c).startswith("# Restored from SQLite session ")
-            ]
-            comments = [meta_line, *comments]
+        comments = ControllerRequestHandler._build_download_tsv_comments(adapter, restored, headers, data_rows)
         tsv_data = tsv_contracts.serialize_logical_tsv(comments, headers, data_rows).encode("utf-8")
         if len(tsv_data) > MAX_IMPORT_TSV_BYTES:
             raise StructuredError(

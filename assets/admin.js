@@ -978,23 +978,59 @@ function isAdminExplorerReady() {
     );
 }
 
-function invalidateAdminBatchModals() {
-    state.sessionsExplorer.pendingBatchAction = null;
-    if (confirmModalBatchGeneration !== null) {
-        const resolver = confirmModalResolver;
-        confirmModalBatchGeneration = null;
-        if (resolver) {
-            resolver(false);
-        } else {
-            const confirmModal = document.getElementById('confirm-modal');
-            if (confirmModal) confirmModal.classList.add('hidden');
-        }
+function _closeAdminBatchConfirmModal() {
+    if (confirmModalBatchGeneration === null) return;
+    const resolver = confirmModalResolver;
+    confirmModalBatchGeneration = null;
+    if (resolver) {
+        resolver(false);
+        return;
     }
+    const confirmModal = document.getElementById('confirm-modal');
+    if (confirmModal) confirmModal.classList.add('hidden');
+}
+
+function _closeAdminBatchAssignModal() {
     const assignModal = document.getElementById('assign-project-modal');
     const modeInput = document.getElementById('assign-modal-mode');
     if (assignModal && modeInput && modeInput.value === 'batch' && !assignModal.classList.contains('hidden')) {
         assignModal.classList.add('hidden');
     }
+}
+
+function invalidateAdminBatchModals() {
+    state.sessionsExplorer.pendingBatchAction = null;
+    _closeAdminBatchConfirmModal();
+    _closeAdminBatchAssignModal();
+}
+
+function _hideAdminElementById(id) {
+    const el = document.getElementById(id);
+    if (el) el.classList.add('hidden');
+}
+
+function _resetAdminMasterCheckbox() {
+    const masterCheckbox = document.getElementById('master-sessions-checkbox');
+    if (!masterCheckbox) return;
+    masterCheckbox.checked = false;
+    masterCheckbox.indeterminate = false;
+}
+
+function _disableAdminPaginationButtons() {
+    const prevBtn = document.getElementById('btn-sessions-prev');
+    const nextBtn = document.getElementById('btn-sessions-next');
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
+}
+
+function _applyAdminUnreadyFence() {
+    _hideAdminElementById('master-dropdown-menu');
+    const dropdownToggle = document.getElementById('btn-master-dropdown-toggle');
+    if (dropdownToggle) dropdownToggle.setAttribute('aria-expanded', 'false');
+    _hideAdminElementById('sessions-batch-toolbar');
+    _hideAdminElementById('sessions-selection-banner');
+    _resetAdminMasterCheckbox();
+    _disableAdminPaginationButtons();
 }
 
 function applyAdminSelectionFence(ready) {
@@ -1012,25 +1048,7 @@ function applyAdminSelectionFence(ready) {
         el.disabled = !ready;
         el.setAttribute('aria-disabled', ready ? 'false' : 'true');
     }
-    if (!ready) {
-        const dropdownMenu = document.getElementById('master-dropdown-menu');
-        const dropdownToggle = document.getElementById('btn-master-dropdown-toggle');
-        const batchToolbar = document.getElementById('sessions-batch-toolbar');
-        const selectionBanner = document.getElementById('sessions-selection-banner');
-        const masterCheckbox = document.getElementById('master-sessions-checkbox');
-        const prevBtn = document.getElementById('btn-sessions-prev');
-        const nextBtn = document.getElementById('btn-sessions-next');
-        if (dropdownMenu) dropdownMenu.classList.add('hidden');
-        if (dropdownToggle) dropdownToggle.setAttribute('aria-expanded', 'false');
-        if (batchToolbar) batchToolbar.classList.add('hidden');
-        if (selectionBanner) selectionBanner.classList.add('hidden');
-        if (masterCheckbox) {
-            masterCheckbox.checked = false;
-            masterCheckbox.indeterminate = false;
-        }
-        if (prevBtn) prevBtn.disabled = true;
-        if (nextBtn) nextBtn.disabled = true;
-    }
+    if (!ready) _applyAdminUnreadyFence();
 }
 
 function beginAdminExplorerTransition(clearSelection) {
@@ -1099,21 +1117,28 @@ function collectOrderedSelectedZids() {
     return ordered;
 }
 
+function _resolveAdminBatchTargetIds(exp) {
+    const mode = exp.allMatching ? 'all_matching' : 'explicit';
+    const sessionZids = mode === 'explicit' ? collectOrderedSelectedZids() : [];
+    const excludedZids = mode === 'all_matching' ? Array.from(exp.excludedZids) : [];
+    if (mode === 'explicit' && sessionZids.length === 0) return null;
+    return { mode, sessionZids, excludedZids };
+}
+
 function freezeAdminBatchAction(actionKind) {
     if (!isAdminExplorerReady()) return null;
     const exp = state.sessionsExplorer;
     const count = getSelectedCount();
     if (count === 0) return null;
-    const mode = exp.allMatching ? 'all_matching' : 'explicit';
-    const sessionZids = mode === 'explicit' ? collectOrderedSelectedZids() : [];
-    if (mode === 'explicit' && sessionZids.length === 0) return null;
+    const targets = _resolveAdminBatchTargetIds(exp);
+    if (!targets) return null;
     const acceptedFilter = Object.assign({}, exp.acceptedFilter || {});
     return Object.freeze({
         action: actionKind,
-        mode,
+        mode: targets.mode,
         filter: Object.freeze(acceptedFilter),
-        sessionZids: Object.freeze(sessionZids),
-        excludedZids: Object.freeze(mode === 'all_matching' ? Array.from(exp.excludedZids) : []),
+        sessionZids: Object.freeze(targets.sessionZids),
+        excludedZids: Object.freeze(targets.excludedZids),
         count,
         generation: exp.acceptedGeneration,
         membershipFingerprint: exp.acceptedMembershipFingerprint || null,

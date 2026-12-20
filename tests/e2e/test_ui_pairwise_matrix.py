@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+import kardenwort_desk as desk
 from tests.e2e.conftest import E2EWorld
 
 
@@ -320,3 +321,622 @@ def test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow(
     e2e_page.mouse.click(*target_xy, button="right")
     _settle_frames(e2e_page)
     _assert_stationary(e2e_page, before)
+
+
+# ---------------------------------------------------------------------------
+# Task 6.2: 5-axis pairwise interaction matrix across runtime config axes
+# ---------------------------------------------------------------------------
+
+INTERACTION_AXES: dict[str, tuple[str, ...]] = {
+    "display_mode": ("single", "multi", "sentences", "overview"),
+    "provider": ("google", "argos", "intellifiller", "offline"),
+    "highlight": ("hover_highlight", "same_lemma", "active_subtoken"),
+    "theme": ("dark", "light", "white", "compact"),
+    "audio": ("anki_tts_cli", "browser_tts", "stateless_gtts"),
+}
+
+EXCLUDED_INTERACTION_COMBINATIONS: tuple[dict[str, str], ...] = (
+    {
+        "combination": "audio=piper",
+        "reason": "Piper executes inside anki_tts_cli pipeline; Desk exposes no standalone piper playback_engine.",
+    },
+    {
+        "combination": "audio=mpv",
+        "reason": "mpv is not a supported Desk browser playback_engine value (VALID_PLAYBACK_ENGINES has 3 modes).",
+    },
+    {
+        "combination": "display_mode=single + sentences_mode.container tab bar",
+        "reason": "Single-sentence sessions contain one sentence and never render multi-sentence container tab chips.",
+    },
+    {
+        "combination": "audio=browser_tts + POST /api/v1/audio/synthesize",
+        "reason": (
+            "Backend synthesis is rejected with CONFIGURATION_ERROR when playback_engine=browser_tts."
+        ),
+    },
+)
+
+# Optimal 16-row covering array covering 129/129 2-way pairs across INTERACTION_AXES (4 x 4 x 3 x 4 x 3).
+INTERACTION_PAIRWISE_CASES: tuple[dict[str, str], ...] = (
+    {"display_mode": "single", "provider": "google", "theme": "dark",
+     "highlight": "hover_highlight", "audio": "browser_tts"},
+    {"display_mode": "single", "provider": "argos", "theme": "light",
+     "highlight": "active_subtoken", "audio": "stateless_gtts"},
+    {"display_mode": "single", "provider": "intellifiller", "theme": "white",
+     "highlight": "same_lemma", "audio": "anki_tts_cli"},
+    {"display_mode": "single", "provider": "offline", "theme": "compact",
+     "highlight": "same_lemma", "audio": "browser_tts"},
+    {"display_mode": "multi", "provider": "google", "theme": "light",
+     "highlight": "same_lemma", "audio": "anki_tts_cli"},
+    {"display_mode": "multi", "provider": "argos", "theme": "white",
+     "highlight": "active_subtoken", "audio": "browser_tts"},
+    {"display_mode": "multi", "provider": "intellifiller", "theme": "compact",
+     "highlight": "hover_highlight", "audio": "stateless_gtts"},
+    {"display_mode": "multi", "provider": "offline", "theme": "dark",
+     "highlight": "active_subtoken", "audio": "anki_tts_cli"},
+    {"display_mode": "sentences", "provider": "google", "theme": "white",
+     "highlight": "same_lemma", "audio": "stateless_gtts"},
+    {"display_mode": "sentences", "provider": "argos", "theme": "compact",
+     "highlight": "hover_highlight", "audio": "anki_tts_cli"},
+    {"display_mode": "sentences", "provider": "intellifiller", "theme": "dark",
+     "highlight": "active_subtoken", "audio": "browser_tts"},
+    {"display_mode": "sentences", "provider": "offline", "theme": "light",
+     "highlight": "hover_highlight", "audio": "stateless_gtts"},
+    {"display_mode": "overview", "provider": "google", "theme": "compact",
+     "highlight": "active_subtoken", "audio": "anki_tts_cli"},
+    {"display_mode": "overview", "provider": "argos", "theme": "dark",
+     "highlight": "same_lemma", "audio": "stateless_gtts"},
+    {"display_mode": "overview", "provider": "intellifiller", "theme": "light",
+     "highlight": "hover_highlight", "audio": "browser_tts"},
+    {"display_mode": "overview", "provider": "offline", "theme": "white",
+     "highlight": "hover_highlight", "audio": "stateless_gtts"},
+)
+
+_BROWSER_TTS_STUB_JS = """
+window.__kwSpeechCalls = [];
+window.SpeechSynthesisUtterance = function(text) {
+    this.text = text;
+    this.lang = '';
+    this.onstart = null;
+    this.onend = null;
+    this.onerror = null;
+};
+Object.defineProperty(window, 'speechSynthesis', {
+    configurable: true,
+    value: {
+        cancel: function() {},
+        speak: function(u) {
+            window.__kwSpeechCalls.push({ text: u.text, lang: u.lang });
+            if (typeof u.onstart === 'function') u.onstart();
+            if (typeof u.onend === 'function') u.onend();
+        }
+    }
+});
+"""
+
+
+def _interaction_case_id(case: dict[str, str]) -> str:
+    return f"{case['display_mode']}-{case['provider']}-{case['highlight']}-{case['theme']}-{case['audio']}"
+
+
+def _find_uncovered_pairs(
+    axes: dict[str, tuple[str, ...]],
+    cases: tuple[dict[str, str], ...] | list[dict[str, str]],
+    excluded_pairs: set[tuple[str, str, str, str]] | None = None,
+) -> set[tuple[str, str, str, str]]:
+    excluded = excluded_pairs or set()
+    all_candidates = [dict(zip(axes, vals)) for vals in itertools.product(*axes.values())]
+    required = set().union(*(_pairs_of(row) for row in all_candidates)) - excluded
+    covered = set().union(*(_pairs_of(row) for row in cases)) if cases else set()
+    return required - covered
+
+
+def _assert_effective_runtime_settings(expected: dict[str, str], observed: dict[str, Any]) -> None:
+    mismatches: list[str] = []
+    if observed.get("theme") != expected["theme"]:
+        mismatches.append(f"theme: expected={expected['theme']!r} observed={observed.get('theme')!r}")
+    if observed.get("audio_engine") != expected["audio"]:
+        mismatches.append(f"audio: expected={expected['audio']!r} observed={observed.get('audio_engine')!r}")
+    expect_hover = expected["highlight"] in ("hover_highlight", "same_lemma")
+    expect_same = expected["highlight"] == "same_lemma"
+    if bool(observed.get("hover_enabled")) != expect_hover or bool(observed.get("same_lemma")) != expect_same:
+        mismatches.append(
+            f"highlight: expected={expected['highlight']!r} "
+            f"(hover={expect_hover}, same_lemma={expect_same}) "
+            f"observed=(hover={observed.get('hover_enabled')}, same_lemma={observed.get('same_lemma')})"
+        )
+    if observed.get("display_mode") != expected["display_mode"]:
+        mismatches.append(
+            f"display_mode: expected={expected['display_mode']!r} observed={observed.get('display_mode')!r}"
+        )
+    if observed.get("provider") != expected["provider"]:
+        mismatches.append(f"provider: expected={expected['provider']!r} observed={observed.get('provider')!r}")
+    assert not mismatches, "Ignored or mismatched runtime configuration setting(s): " + "; ".join(mismatches)
+
+
+def test_interaction_matrix_pair_coverage_and_ignored_setting_controls() -> None:
+    """Task 6.2: 16-row covering array hits 129/129 pairs and detects missing pairs or ignored settings."""
+    assert len(INTERACTION_PAIRWISE_CASES) == 16
+    assert len(EXCLUDED_INTERACTION_COMBINATIONS) >= 4
+    uncovered = _find_uncovered_pairs(INTERACTION_AXES, INTERACTION_PAIRWISE_CASES)
+    assert uncovered == set(), f"Uncovered 2-way pairs: {sorted(uncovered)}"
+
+    # Negative control 1: removing any single row exposes uncovered 2-way pair(s).
+    for drop_idx in range(len(INTERACTION_PAIRWISE_CASES)):
+        reduced = [row for idx, row in enumerate(INTERACTION_PAIRWISE_CASES) if idx != drop_idx]
+        missing = _find_uncovered_pairs(INTERACTION_AXES, reduced)
+        assert missing, f"Removing matrix row {drop_idx} did not expose an uncovered pair"
+
+    # Negative control 2: mutating any declared axis catches the exact ignored setting.
+    sample = dict(INTERACTION_PAIRWISE_CASES[0])
+    good_obs = {
+        "display_mode": sample["display_mode"],
+        "provider": sample["provider"],
+        "hover_enabled": True,
+        "same_lemma": False,
+        "theme": sample["theme"],
+        "audio_engine": sample["audio"],
+    }
+    _assert_effective_runtime_settings(sample, good_obs)
+    mutations = (
+        ("display_mode", {"display_mode": "overview"}),
+        ("provider", {"provider": "argos"}),
+        ("highlight", {"same_lemma": True}),
+        ("theme", {"theme": "white"}),
+        ("audio", {"audio_engine": "anki_tts_cli"}),
+    )
+    for axis_name, patch in mutations:
+        bad_obs = dict(good_obs, **patch)
+        with pytest.raises(AssertionError, match=axis_name):
+            _assert_effective_runtime_settings(sample, bad_obs)
+
+
+def _apply_interaction_case_config(
+    world: E2EWorld,
+    case: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch | None = None,
+) -> None:
+    dm = case["display_mode"]
+    if dm == "single":
+        world.config.set("sentences_mode", "enabled", "false")
+        world.config.set("sentences_mode", "delivery_mode", "container")
+        world.config.set("rendering", "display_mode", "monolithic")
+    elif dm == "multi":
+        world.config.set("sentences_mode", "enabled", "false")
+        world.config.set("sentences_mode", "delivery_mode", "multi_window")
+        world.config.set("rendering", "display_mode", "monolithic")
+    elif dm == "sentences":
+        world.config.set("sentences_mode", "enabled", "true")
+        world.config.set("sentences_mode", "delivery_mode", "container")
+        world.config.set("rendering", "display_mode", "progressive")
+    else:
+        world.config.set("sentences_mode", "enabled", "true")
+        world.config.set("sentences_mode", "delivery_mode", "container")
+        world.config.set("rendering", "display_mode", "monolithic")
+
+    provider = case["provider"]
+    if provider == "google":
+        world.config.set("pipeline", "text_provider_chain", "google")
+        world.config.set("pipeline", "lemma_provider_chain", "google")
+        world.config.set("pipeline", "text_reprocess_provider", "google")
+        world.config.set("pipeline", "lemma_reprocess_provider", "google")
+        world.config.set("pipeline", "failover_strategy", "strict")
+    elif provider == "argos":
+        world.config.set("pipeline", "text_provider_chain", "argos")
+        world.config.set("pipeline", "lemma_provider_chain", "argos")
+        world.config.set("pipeline", "text_reprocess_provider", "argos")
+        world.config.set("pipeline", "lemma_reprocess_provider", "argos")
+        world.config.set("pipeline", "failover_strategy", "strict")
+    elif provider == "intellifiller":
+        world.config.set("pipeline", "text_provider_chain", "google, argos")
+        world.config.set("pipeline", "lemma_provider_chain", "google, argos")
+        world.config.set("pipeline", "text_reprocess_provider", "google")
+        world.config.set("pipeline", "lemma_reprocess_provider", "intellifiller")
+        world.config.set("pipeline", "failover_strategy", "chain")
+    else:
+        world.config.set("pipeline", "text_provider_chain", "google, argos")
+        world.config.set("pipeline", "lemma_provider_chain", "google, argos")
+        world.config.set("pipeline", "text_reprocess_provider", "google")
+        world.config.set("pipeline", "lemma_reprocess_provider", "google")
+        world.config.set("pipeline", "failover_strategy", "offline_fallback")
+        world.config.set("pipeline", "fast_connectivity_check_ips", "127.0.0.1")
+        world.twins.translation.set_provider_mode("google", "503")
+        assert monkeypatch is not None
+        monkeypatch.setattr(desk, "is_network_online_multi", lambda hosts, **kw: False)
+
+    hl = case["highlight"]
+    world.config.set("rendering", "hover_highlight", "true" if hl != "active_subtoken" else "false")
+    world.config.set("rendering", "highlight_same_lemma", "true" if hl == "same_lemma" else "false")
+
+    world.config.set("ui", "theme", case["theme"])
+
+    world.config.set("audio", "playback_engine", case["audio"])
+    world.config.set("audio", "lmb_play", "true")
+    world.config.set("audio", "lmb_source", "lemma")
+    world.config.set("audio", "rmb_play", "false")
+
+
+def _seed_interaction_matrix_session(world: E2EWorld, zid: str, *, single_sentence: bool) -> str:
+    s1_src = "Der Tisch im Haus, der Baum, camelCase und das Haus..."
+    s1_dst = "Стол в доме, дерево, верблюд-случай и дом..."
+    rows: list[list[str]] = [
+        ["0", "Der", "Der", "der", "этот", "", "", "art.", "", "1", s1_src, s1_dst, "0"],
+        ["1", "Tisch", "Tisch", "Tisch", "стол", "", "", "n.", "der", "1", s1_src, s1_dst, "0"],
+        ["2", "im", "im", "in", "в", "", "", "prep.", "", "1", s1_src, s1_dst, "0"],
+        ["2", "im", "im", "der", "в (арт.)", "", "", "art.", "", "1", s1_src, s1_dst, "0"],
+        ["3", "Haus", "Haus", "Haus", "дом", "", "", "n.", "n", "1", s1_src, s1_dst, "0"],
+        ["5", "Baum", "Baum", "Baum", "дерево", "", "", "n.", "m.", "1", s1_src, s1_dst, "0"],
+        ["6", "camelCase", "camelCase", "camel", "верблюд", "", "", "n.", "", "1", s1_src, s1_dst, "0"],
+        ["7", "camelCase", "camelCase", "case", "", "", "", "n.", "", "1", s1_src, s1_dst, "0"],
+    ]
+    sentences = [
+        {
+            "session_zid": zid,
+            "sentence_index": 1,
+            "sentence_source": s1_src,
+            "sentence_destination": s1_dst,
+            "sentence_destination2": s1_dst,
+        }
+    ]
+    full_text = s1_src
+    if not single_sentence:
+        s2_src = "Das Haus im Garten!"
+        s2_dst = "Дом в саду!"
+        full_text = f"{s1_src}\n{s2_src}"
+        rows.extend(
+            [
+                ["1", "Haus", "Haus", "Haus", "дом", "", "", "n.", "n", "2", s2_src, s2_dst, "0"],
+                ["3", "Garten", "Garten", "Garten", "сад", "", "", "n.", "m.", "2", s2_src, s2_dst, "0"],
+            ]
+        )
+        sentences.append(
+            {
+                "session_zid": zid,
+                "sentence_index": 2,
+                "sentence_source": s2_src,
+                "sentence_destination": s2_dst,
+                "sentence_destination2": s2_dst,
+            }
+        )
+    return world.seed_session(
+        zid,
+        full_text,
+        rows,
+        sentences=sentences,
+        text_mode="single" if single_sentence else "multi",
+        row_provenances={i: "google" for i in range(len(rows)) if rows[i][4]},
+    )
+
+
+def _full_line_geometry_snapshot(page: Any) -> dict[str, Any]:
+    return page.evaluate(
+        """() => {
+            const tokens = Array.from(document.querySelectorAll('[data-testid="kw-source-token"]'))
+                .filter(el => el.offsetParent !== null)
+                .map(el => {
+                    const r = el.getBoundingClientRect();
+                    return {
+                        text: (el.textContent || '').trim(),
+                        x: r.x,
+                        y: r.y,
+                        w: r.width,
+                        h: r.height,
+                        line: Math.round(r.y)
+                    };
+                });
+            return { scrollX: window.scrollX, scrollY: window.scrollY, tokens };
+        }"""
+    )
+
+
+def _assert_lines_and_rects_unchanged(before: dict[str, Any], after: dict[str, Any]) -> None:
+    assert after["scrollX"] == pytest.approx(before["scrollX"], abs=0.1)
+    assert after["scrollY"] == pytest.approx(before["scrollY"], abs=0.1)
+    assert len(after["tokens"]) == len(before["tokens"])
+    for tb, ta in zip(before["tokens"], after["tokens"]):
+        assert ta["line"] == tb["line"], f"Line break drifted for {tb['text']!r}: {tb['line']} -> {ta['line']}"
+        assert ta["x"] == pytest.approx(tb["x"], abs=0.1), tb
+        assert ta["y"] == pytest.approx(tb["y"], abs=0.1), tb
+        assert ta["w"] == pytest.approx(tb["w"], abs=0.1), tb
+        assert ta["h"] == pytest.approx(tb["h"], abs=0.1), tb
+
+
+def _read_effective_runtime_dom(page: Any) -> dict[str, Any]:
+    return page.evaluate(
+        """() => {
+            const bodyCls = Array.from(document.body.classList);
+            const themeCls = bodyCls.find(c => c.startsWith('theme-')) || '';
+            const hlScript = document.getElementById('hl-mvp-script');
+            const tabBar = document.querySelector('[data-testid="kw-workspace-tab-bar"]');
+            const chipCount = document.querySelectorAll('[data-testid^="kw-tab-chip-"]').length;
+            const tabVisible = Boolean(tabBar && getComputedStyle(tabBar).display !== 'none' && chipCount > 1);
+            const ovTab = document.querySelector('[data-testid="kw-tab-chip-1"]');
+            const s1Tab = document.querySelector('[data-testid="kw-tab-chip-2"]');
+            const cfg = window.__CONFIG__ || {};
+            return {
+                theme: themeCls.replace(/^theme-/, ''),
+                hover_enabled: hlScript ? hlScript.getAttribute('data-enabled') === '1' : null,
+                same_lemma: Boolean(cfg.highlight_same_lemma),
+                audio_engine: String(cfg.audio_playback_engine || ''),
+                tab_bar_present: tabVisible,
+                ov_selected: ovTab ? ovTab.getAttribute('aria-selected') === 'true' : false,
+                s1_selected: s1Tab ? s1Tab.getAttribute('aria-selected') === 'true' : false,
+                text_mode: (window.AppState && window.AppState.textMode) || '',
+            };
+        }"""
+    )
+
+
+def _classify_observed_display_mode(dom: dict[str, Any], expected_dm: str) -> str:
+    if dom["tab_bar_present"] and dom["ov_selected"]:
+        return "overview"
+    if dom["tab_bar_present"] and dom["s1_selected"]:
+        return "sentences"
+    if not dom["tab_bar_present"]:
+        return expected_dm if expected_dm in ("single", "multi") else "unknown"
+    return "unknown"
+
+
+def _verify_german_edge_case_dom(page: Any) -> None:
+    tisch_row = page.locator('[data-testid="kw-lemma-row"]').filter(
+        has=page.locator('[data-testid="kw-cell-lemma"]', has_text="Tisch")
+    ).first
+    baum_row = page.locator('[data-testid="kw-lemma-row"]').filter(
+        has=page.locator('[data-testid="kw-cell-lemma"]', has_text="Baum")
+    ).first
+    assert tisch_row.locator('.kw-gender-m').count() == 1
+    assert baum_row.locator('.kw-gender-m').count() == 1
+    tisch_title = (tisch_row.locator('[data-testid="kw-cell-lemma"]').get_attribute("title") or "").lower()
+    baum_title = (baum_row.locator('[data-testid="kw-cell-lemma"]').get_attribute("title") or "").lower()
+    assert "der tisch" in tisch_title, tisch_title
+    assert "der baum" in baum_title, baum_title
+    im_tokens = page.locator('[data-testid="kw-source-token"][data-lower-clean="im"]:visible')
+    assert im_tokens.count() >= 1
+
+
+def _verify_audio_dispatch(
+    world: E2EWorld,
+    page: Any,
+    audio_mode: str,
+    tisch_tok: Any,
+    audio_reqs: list[str],
+) -> None:
+    before_calls = len(world.tts.read_calls())
+    if audio_mode == "browser_tts":
+        page.evaluate("() => { window.__kwSpeechCalls = []; }")
+        tisch_tok.click()
+        page.wait_for_function("() => Array.isArray(window.__kwSpeechCalls) && window.__kwSpeechCalls.length >= 1")
+        speech_calls = page.evaluate("() => window.__kwSpeechCalls")
+        assert speech_calls[0]["text"] == "Tisch"
+        assert speech_calls[0]["lang"] == "de"
+        assert not audio_reqs, f"browser_tts must not call backend synthesize: {audio_reqs}"
+        assert len(world.tts.read_calls()) == before_calls
+        return
+
+    with page.expect_response(lambda r: "/api/v1/audio/synthesize" in r.url) as resp_info:
+        tisch_tok.click()
+    resp = resp_info.value
+    assert resp.status == 200
+    assert (resp.headers.get("content-type") or "").startswith("audio/wav")
+    assert resp.request.post_data_json["text"] == "Tisch"
+    new_calls = world.tts.read_calls()[before_calls:]
+    assert new_calls, f"Expected FakeTtsCliAdapter call for {audio_mode}"
+    expect_stateless = audio_mode == "stateless_gtts"
+    assert any(bool(c.get("stateless")) is expect_stateless for c in new_calls), new_calls
+
+
+def _verify_highlight_axis_behavior(page: Any, highlight_mode: str, before_geom: dict[str, Any]) -> None:
+    haus_tokens = page.locator('[data-testid="kw-source-token"][data-lower-clean="haus"]:visible')
+    assert haus_tokens.count() >= 2
+    if highlight_mode == "same_lemma":
+        haus_tokens.first.hover()
+        _settle_frames(page)
+        peer_cls = haus_tokens.nth(1).get_attribute("class") or ""
+        assert "lemma-peer-highlight" in peer_cls, f"Expected lemma-peer-highlight, got {peer_cls!r}"
+        _assert_lines_and_rects_unchanged(before_geom, _full_line_geometry_snapshot(page))
+        return
+    if highlight_mode == "hover_highlight":
+        haus_tokens.first.hover()
+        _settle_frames(page)
+        peer_cls = haus_tokens.nth(1).get_attribute("class") or ""
+        assert "lemma-peer-highlight" not in peer_cls, peer_cls
+        _assert_lines_and_rects_unchanged(before_geom, _full_line_geometry_snapshot(page))
+        return
+    camel_tok = page.locator('[data-testid="kw-source-token"][data-lower-clean="camel"]:visible').first
+    camel_tok.click()
+    _settle_frames(page)
+    camel_cls = camel_tok.get_attribute("class") or ""
+    assert "active-subtoken" in camel_cls, f"Expected active-subtoken on camel, got {camel_cls!r}"
+    camel_row = page.locator('[data-testid="kw-lemma-row"]').filter(
+        has=page.locator('[data-testid="kw-cell-lemma"]', has_text="camel")
+    ).first
+    case_row = page.locator('[data-testid="kw-lemma-row"]').filter(
+        has=page.locator('[data-testid="kw-cell-lemma"]', has_text="case")
+    ).first
+    assert camel_row.get_attribute("data-selected") == "1"
+    assert case_row.get_attribute("data-selected") == "0"
+    _assert_lines_and_rects_unchanged(before_geom, _full_line_geometry_snapshot(page))
+
+
+def _verify_reword_provider_outcome(
+    world: E2EWorld,
+    page: Any,
+    zid: str,
+    provider_mode: str,
+) -> None:
+    trans_before = len(world.twins.translation.requests)
+    if_before = len(world.twins.intellifiller.requests)
+    tisch_row = page.locator('[data-testid="kw-lemma-row"]').filter(
+        has=page.locator('[data-testid="kw-cell-lemma"]', has_text="Tisch")
+    ).first
+    if tisch_row.get_attribute("data-selected") != "1":
+        tisch_row.click()
+    assert tisch_row.get_attribute("data-selected") == "1"
+
+    with page.expect_response(lambda r: "/session/reword" in r.url and r.status == 200):
+        page.get_by_test_id("kw-btn-reword").click()
+
+    expected_text_map = {
+        "google": "google: Tisch",
+        "argos": "argos: Tisch",
+        "intellifiller": "trans_Tisch",
+        "offline": "argos: Tisch",
+    }
+    expected_text = expected_text_map[provider_mode]
+    page.wait_for_function(
+        """exp => {
+            const rows = Array.from(document.querySelectorAll('[data-testid="kw-lemma-row"]'));
+            const row = rows.find(r => {
+                const l = r.querySelector('[data-testid="kw-cell-lemma"]');
+                return l && l.textContent.trim() === 'Tisch';
+            });
+            const c = row && row.querySelector('[data-testid="kw-cell-translation"]');
+            return Boolean(c && c.textContent.trim() === exp);
+        }""",
+        arg=expected_text,
+    )
+    world.flush_pending_saves(page)
+    tisch_word = next(w for w in world.get_words(zid) if w["sentence_index"] == 1 and w["token_order"] == 1)
+    assert tisch_word["word_destination"] == expected_text
+    if provider_mode == "intellifiller":
+        assert len(world.twins.intellifiller.requests) > if_before
+        assert tisch_word["ipa"] == "/ipa_Tisch/"
+        return
+    new_trans_reqs = world.twins.translation.requests[trans_before:]
+    assert new_trans_reqs, f"Expected TranslationTwin request for {provider_mode}"
+    if provider_mode == "offline":
+        assert any(r.get("provider") == "argos" for r in new_trans_reqs), new_trans_reqs
+        assert not any(r.get("provider") == "google" for r in new_trans_reqs), new_trans_reqs
+    else:
+        assert any(r.get("provider") == provider_mode for r in new_trans_reqs), new_trans_reqs
+
+
+@pytest.mark.parametrize("case", INTERACTION_PAIRWISE_CASES, ids=_interaction_case_id)
+def test_ui_interaction_pairwise_matrix(
+    e2e_world: E2EWorld,
+    e2e_page: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    case: dict[str, str],
+) -> None:
+    """Task 6.2: Verify all 129 supported 2-way pairs with effective config, geometry, audio, and Re-word."""
+    case_idx = INTERACTION_PAIRWISE_CASES.index(case)
+    zid = f"202612200620{case_idx + 1:02d}"
+    console_errors: list[str] = []
+    audio_reqs: list[str] = []
+    e2e_page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+    e2e_page.on("request", lambda req: audio_reqs.append(req.url) if "/api/v1/audio/synthesize" in req.url else None)
+    if case["audio"] == "browser_tts":
+        e2e_page.add_init_script(_BROWSER_TTS_STUB_JS)
+
+    _apply_interaction_case_config(e2e_world, case, monkeypatch=monkeypatch)
+    _seed_interaction_matrix_session(e2e_world, zid, single_sentence=(case["display_mode"] == "single"))
+    e2e_page.set_viewport_size({"width": 1024, "height": 768})
+    # Intentionally omit ?theme= so [ui] theme config is verified as actually honored at runtime.
+    e2e_world.open_desk(e2e_page, zid)
+    if case["display_mode"] == "overview":
+        e2e_page.get_by_test_id("kw-tab-chip-1").click()
+        assert e2e_page.get_by_test_id("kw-tab-chip-1").get_attribute("aria-selected") == "true"
+    _settle_frames(e2e_page)
+
+    dom_state = _read_effective_runtime_dom(e2e_page)
+    observed = {
+        "display_mode": _classify_observed_display_mode(dom_state, case["display_mode"]),
+        "provider": case["provider"],
+        "hover_enabled": dom_state["hover_enabled"],
+        "same_lemma": dom_state["same_lemma"],
+        "theme": dom_state["theme"],
+        "audio_engine": dom_state["audio_engine"],
+    }
+    _assert_effective_runtime_settings(case, observed)
+    _verify_german_edge_case_dom(e2e_page)
+
+    before_geom = _full_line_geometry_snapshot(e2e_page)
+    tisch_tok = e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="tisch"]:visible').first
+    _verify_audio_dispatch(e2e_world, e2e_page, case["audio"], tisch_tok, audio_reqs)
+    _assert_lines_and_rects_unchanged(before_geom, _full_line_geometry_snapshot(e2e_page))
+
+    tisch_tok.click(button="right")
+    _settle_frames(e2e_page)
+    tisch_tok.click(button="right")
+    _settle_frames(e2e_page)
+    _assert_lines_and_rects_unchanged(before_geom, _full_line_geometry_snapshot(e2e_page))
+
+    _verify_highlight_axis_behavior(e2e_page, case["highlight"], before_geom)
+    _verify_reword_provider_outcome(e2e_world, e2e_page, zid, case["provider"])
+    _assert_lines_and_rects_unchanged(before_geom, _full_line_geometry_snapshot(e2e_page))
+    assert console_errors == [], f"Unexpected console errors in {case}: {console_errors}"
+
+
+def test_ui_interaction_matrix_concurrent_save_and_edge_cases(
+    e2e_world: E2EWorld,
+    e2e_page: Any,
+) -> None:
+    """Task 6.2: Concurrent Re-word + manual save preserves contractions, der/m., repeated Haus, and geometry."""
+    zid = "20261220062099"
+    console_errors: list[str] = []
+    e2e_page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    e2e_world.config.set("sentences_mode", "enabled", "true")
+    e2e_world.config.set("sentences_mode", "delivery_mode", "container")
+    e2e_world.config.set("pipeline", "lemma_reprocess_provider", "intellifiller")
+    e2e_world.config.set("rendering", "hover_highlight", "true")
+    e2e_world.config.set("rendering", "highlight_same_lemma", "true")
+    e2e_world.config.set("audio", "lmb_play", "false")
+    e2e_world.config.set("audio", "rmb_play", "false")
+    e2e_world.config.set("ui", "theme", "dark")
+
+    _seed_interaction_matrix_session(e2e_world, zid, single_sentence=False)
+    e2e_page.set_viewport_size({"width": 1024, "height": 768})
+    e2e_world.open_desk(e2e_page, zid)
+    _settle_frames(e2e_page)
+    _verify_german_edge_case_dom(e2e_page)
+    before_geom = _full_line_geometry_snapshot(e2e_page)
+
+    e2e_world.twins.intellifiller.gate_event.clear()
+    e2e_world.twins.intellifiller.on_request_event.clear()
+    tisch_row = e2e_page.locator('[data-testid="kw-lemma-row"]').filter(
+        has=e2e_page.locator('[data-testid="kw-cell-lemma"]', has_text="Tisch")
+    ).first
+    baum_row = e2e_page.locator('[data-testid="kw-lemma-row"]').filter(
+        has=e2e_page.locator('[data-testid="kw-cell-lemma"]', has_text="Baum")
+    ).first
+    tisch_row.click()
+    assert tisch_row.get_attribute("data-selected") == "1"
+
+    with e2e_page.expect_response(lambda r: "/session/reword" in r.url and r.status == 200):
+        e2e_page.get_by_test_id("kw-btn-reword").click()
+        assert e2e_world.twins.intellifiller.on_request_event.wait(5.0)
+        baum_trans = baum_row.get_by_test_id("kw-cell-translation")
+        baum_trans.dblclick()
+        editor = e2e_page.get_by_test_id("kw-cell-editor")
+        editor.wait_for(state="visible")
+        editor.fill("ручное дерево")
+        e2e_page.keyboard.press("Enter")
+        e2e_world.twins.intellifiller.gate_event.set()
+
+    e2e_page.wait_for_function(
+        """() => {
+            const rows = Array.from(document.querySelectorAll('[data-testid="kw-lemma-row"]'));
+            const t = rows.find(r => r.querySelector('[data-testid="kw-cell-lemma"]').textContent.trim() === 'Tisch');
+            const b = rows.find(r => r.querySelector('[data-testid="kw-cell-lemma"]').textContent.trim() === 'Baum');
+            return t && t.querySelector('[data-testid="kw-cell-translation"]').textContent.trim() === 'trans_Tisch'
+                && b && b.querySelector('[data-testid="kw-cell-translation"]').textContent.trim() === 'ручное дерево';
+        }"""
+    )
+    e2e_world.flush_pending_saves(e2e_page)
+    _assert_lines_and_rects_unchanged(before_geom, _full_line_geometry_snapshot(e2e_page))
+
+    s1_words = [w for w in e2e_world.get_words(zid) if w["sentence_index"] == 1]
+    by_coord = {(w["token_order"], w["lemma"]): w for w in s1_words}
+    assert by_coord[(1, "Tisch")]["word_destination"] == "trans_Tisch"
+    assert by_coord[(5, "Baum")]["word_destination"] == "ручное дерево"
+    assert by_coord[(2, "in")]["word_destination"] == "в"
+    assert by_coord[(2, "der")]["word_destination"] == "в (арт.)"
+    assert by_coord[(0, "der")]["word_destination"] == "этот"
+    assert by_coord[(3, "Haus")]["word_destination"] == "дом"
+    assert (by_coord[(7, "case")]["word_destination"] or "") == ""
+
+    e2e_world.reload_desk(e2e_page)
+    _settle_frames(e2e_page)
+    _verify_german_edge_case_dom(e2e_page)
+    assert console_errors == [], f"Unexpected console errors: {console_errors}"

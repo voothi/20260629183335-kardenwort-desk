@@ -10400,13 +10400,17 @@ def _ordered_int_translation_keys(translations):
     )
 
 
+def _can_attach_multi_translated_padding(translations, sbc) -> bool:
+    if sbc.context_mode not in ('both', 'multi'):
+        return False
+    return sbc.translated_words_before > 0 or sbc.translated_words_after > 0
+
+
 def _attach_multi_translated_padding(translations, config):
     if not config or not isinstance(translations, dict):
         return translations
     sbc = SentenceBoundaryConfig.from_config(config)
-    if sbc.context_mode not in ('both', 'multi'):
-        return translations
-    if sbc.translated_words_before <= 0 and sbc.translated_words_after <= 0:
+    if not _can_attach_multi_translated_padding(translations, sbc):
         return translations
     int_keys = _ordered_int_translation_keys(translations)
     if len(int_keys) <= 1:
@@ -10417,7 +10421,7 @@ def _attach_multi_translated_padding(translations, config):
         words_after=sbc.translated_words_after,
         max_words=sbc.translated_max_words,
     )
-    translations['PADDED'] = {k: padded_array[pos] for pos, k in enumerate(int_keys)}
+    translations['PADDED'] = dict(zip(int_keys, padded_array))
     return translations
 
 
@@ -23842,6 +23846,138 @@ def _validate_tsv_bundle_word_coords(word_list: List[Dict[str, Any]], file_zid: 
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
 
 
+def _build_tsv_word_record(
+    plan: Any,
+    row: List[str],
+    row_idx: int,
+    file_zid: str,
+    sentence_index: int,
+    token_order: int,
+    *,
+    strict_lemma: bool,
+    meta_row: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    core = _tsv_word_core_fields_from_plan(
+        plan,
+        row,
+        row_idx,
+        token_order=token_order,
+        strict_lemma=strict_lemma,
+        meta_row=meta_row,
+    )
+    study = _tsv_word_study_fields_from_plan(plan, row, row_idx, meta_row=meta_row)
+    extra_keys = (meta_row.get("explicit_extra_keys") or ()) if meta_row is not None else ()
+    extra = tsv_contracts.extract_row_extra_fields(
+        plan,
+        row,
+        lemma=core["lemma"],
+        inflected_form=core["inflected_form"],
+        explicit_extra_keys=extra_keys,
+    )
+    return {
+        "session_zid": file_zid,
+        "sentence_index": sentence_index,
+        **core,
+        **study,
+        "extra_fields": extra,
+    }
+
+
+def _extract_tsv_rows_from_desk_meta(
+    plan: Any,
+    data_rows: List[List[str]],
+    desk_meta: Dict[str, Any],
+    file_zid: str,
+    *,
+    strict_lemma: bool,
+) -> Tuple[Dict[int, Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+    sent_map: Dict[int, Dict[str, Any]] = {
+        int(s["sentence_index"]): {"session_zid": file_zid, **s}
+        for s in desk_meta["sentences"]
+    }
+    word_list = [
+        _build_tsv_word_record(
+            plan,
+            row,
+            row_idx,
+            file_zid,
+            meta_row["sentence_index"],
+            meta_row["token_order"],
+            strict_lemma=strict_lemma,
+            meta_row=meta_row,
+        )
+        for row_idx, row in enumerate(data_rows)
+        for meta_row in (desk_meta["rows"][row_idx],)
+    ]
+    _validate_tsv_bundle_word_coords(word_list, file_zid)
+    return sent_map, word_list, {
+        "identity_mode": tsv_contracts.IDENTITY_MODE_EXACT_METADATA,
+        "identity_inferred": False,
+        "warnings": [],
+        "desk_meta": desk_meta,
+    }
+
+
+def _resolve_legacy_tsv_coords(
+    plan: Any,
+    data_rows: List[List[str]],
+    file_zid: str,
+) -> Tuple[List[int], List[int], bool]:
+    try:
+        raw_s_indices = [plan.cell(row, "sentence_index") for row in data_rows]
+        sent_sources = [plan.cell(row, "sentence_source") for row in data_rows]
+        sent_indices, sent_inferred = tsv_contracts.resolve_tsv_sentence_indices_with_mode(
+            raw_s_indices, sent_sources, session_zid=file_zid, has_sent_idx_col=plan.has("sentence_index")
+        )
+        raw_t_orders = [plan.cell(row, "token_order") for row in data_rows]
+        token_orders, tok_inferred = tsv_contracts.resolve_tsv_token_orders(
+            raw_t_orders, session_zid=file_zid, has_token_order_col=plan.has("token_order")
+        )
+    except (tsv_contracts.TsvContractError, bundle_contracts.BundleContractError) as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+    return sent_indices, token_orders, (sent_inferred or tok_inferred)
+
+
+def _extract_tsv_rows_from_legacy_plan(
+    plan: Any,
+    data_rows: List[List[str]],
+    file_zid: str,
+    *,
+    strict_lemma: bool,
+) -> Tuple[Dict[int, Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+    sent_indices, token_orders, inferred = _resolve_legacy_tsv_coords(plan, data_rows, file_zid)
+    obs_groups: Dict[int, List[bundle_contracts.SentenceObservation]] = {}
+    word_list: List[Dict[str, Any]] = []
+    for row_idx, row in enumerate(data_rows):
+        norm_s_idx = sent_indices[row_idx]
+        obs_groups.setdefault(norm_s_idx, []).append(
+            _build_tsv_sentence_observation_from_plan(plan, row)
+        )
+        word_list.append(
+            _build_tsv_word_record(
+                plan,
+                row,
+                row_idx,
+                file_zid,
+                norm_s_idx,
+                token_orders[row_idx],
+                strict_lemma=strict_lemma,
+            )
+        )
+
+    _validate_tsv_bundle_word_coords(word_list, file_zid)
+    return _reconcile_tsv_sentence_groups(obs_groups, file_zid), word_list, {
+        "identity_mode": (
+            tsv_contracts.IDENTITY_MODE_LEGACY_INFERRED
+            if inferred
+            else tsv_contracts.IDENTITY_MODE_EXACT_EXPLICIT
+        ),
+        "identity_inferred": inferred,
+        "warnings": [tsv_contracts.LEGACY_INFERRED_WARNING] if inferred else [],
+        "desk_meta": None,
+    }
+
+
 def _extract_tsv_rows_bundle_parts_with_meta(
     comments: List[str],
     headers: List[str],
@@ -23863,89 +23999,10 @@ def _extract_tsv_rows_bundle_parts_with_meta(
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
 
     if desk_meta is not None:
-        sent_map: Dict[int, Dict[str, Any]] = {
-            int(s["sentence_index"]): {"session_zid": file_zid, **s}
-            for s in desk_meta["sentences"]
-        }
-        word_list: List[Dict[str, Any]] = []
-        for row_idx, row in enumerate(data_rows):
-            meta_row = desk_meta["rows"][row_idx]
-            core = _tsv_word_core_fields_from_plan(
-                plan, row, row_idx,
-                token_order=meta_row["token_order"],
-                strict_lemma=strict_lemma,
-                meta_row=meta_row,
-            )
-            study = _tsv_word_study_fields_from_plan(plan, row, row_idx, meta_row=meta_row)
-            extra = tsv_contracts.extract_row_extra_fields(
-                plan,
-                row,
-                lemma=core["lemma"],
-                inflected_form=core["inflected_form"],
-                explicit_extra_keys=meta_row.get("explicit_extra_keys") or (),
-            )
-            word_list.append({
-                "session_zid": file_zid,
-                "sentence_index": meta_row["sentence_index"],
-                **core,
-                **study,
-                "extra_fields": extra,
-            })
-        _validate_tsv_bundle_word_coords(word_list, file_zid)
-        return sent_map, word_list, {
-            "identity_mode": tsv_contracts.IDENTITY_MODE_EXACT_METADATA,
-            "identity_inferred": False,
-            "warnings": [],
-            "desk_meta": desk_meta,
-        }
-
-    try:
-        raw_s_indices = [plan.cell(row, "sentence_index") for row in data_rows]
-        sent_sources = [plan.cell(row, "sentence_source") for row in data_rows]
-        sent_indices, sent_inferred = tsv_contracts.resolve_tsv_sentence_indices_with_mode(
-            raw_s_indices, sent_sources, session_zid=file_zid, has_sent_idx_col=plan.has("sentence_index")
+        return _extract_tsv_rows_from_desk_meta(
+            plan, data_rows, desk_meta, file_zid, strict_lemma=strict_lemma
         )
-        raw_t_orders = [plan.cell(row, "token_order") for row in data_rows]
-        token_orders, tok_inferred = tsv_contracts.resolve_tsv_token_orders(
-            raw_t_orders, session_zid=file_zid, has_token_order_col=plan.has("token_order")
-        )
-    except (tsv_contracts.TsvContractError, bundle_contracts.BundleContractError) as err:
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
-
-    obs_groups: Dict[int, List[bundle_contracts.SentenceObservation]] = {}
-    word_list = []
-    for row_idx, row in enumerate(data_rows):
-        norm_s_idx = sent_indices[row_idx]
-        obs_groups.setdefault(norm_s_idx, []).append(
-            _build_tsv_sentence_observation_from_plan(plan, row)
-        )
-        core = _tsv_word_core_fields_from_plan(
-            plan, row, row_idx, token_order=token_orders[row_idx], strict_lemma=strict_lemma
-        )
-        study = _tsv_word_study_fields_from_plan(plan, row, row_idx)
-        extra = tsv_contracts.extract_row_extra_fields(
-            plan, row, lemma=core["lemma"], inflected_form=core["inflected_form"]
-        )
-        word_list.append({
-            "session_zid": file_zid,
-            "sentence_index": norm_s_idx,
-            **core,
-            **study,
-            "extra_fields": extra,
-        })
-
-    _validate_tsv_bundle_word_coords(word_list, file_zid)
-    inferred = sent_inferred or tok_inferred
-    return _reconcile_tsv_sentence_groups(obs_groups, file_zid), word_list, {
-        "identity_mode": (
-            tsv_contracts.IDENTITY_MODE_LEGACY_INFERRED
-            if inferred
-            else tsv_contracts.IDENTITY_MODE_EXACT_EXPLICIT
-        ),
-        "identity_inferred": inferred,
-        "warnings": [tsv_contracts.LEGACY_INFERRED_WARNING] if inferred else [],
-        "desk_meta": None,
-    }
+    return _extract_tsv_rows_from_legacy_plan(plan, data_rows, file_zid, strict_lemma=strict_lemma)
 
 
 def _extract_tsv_rows_bundle_parts(

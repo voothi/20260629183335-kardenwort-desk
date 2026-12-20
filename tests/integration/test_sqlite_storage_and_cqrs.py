@@ -4387,3 +4387,64 @@ def test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_le
     absent_paths = dict(resolved_paths, anki_mapping_file=tmp_path / "does_not_exist.ini")
     assert desk._load_optional_anki_mapping(absent_paths) is None
     assert desk.resolve_canonical_anki_headers(absent_paths, None) == list(desk.CANONICAL_ANKI_92_HEADERS)
+
+
+def test_task_6_3_controller_occurrence_metadata_and_recovery_reject_malformed_extra_fields(tmp_path: Path):
+    """Task 6.3: restored_occurrence_metadata and committed_recovery_snapshot fail fast on corrupt extra_fields."""
+    from kardenwort_controller import SessionArbiter, committed_recovery_snapshot, restored_occurrence_metadata
+    from kardenwort_db import QueryExecutionError
+
+    cfg, resolved_paths, adapter = _make_sqlite_env(tmp_path)
+    zid = "20261220203001"
+    headers = ["TokenOrder", "Quotation", "WordSource", "WordDestination", "SentenceSourceIndex", "SentenceSource"]
+    adapter.save_session(
+        session_zid=zid,
+        slug="corrupt-recovery-meta",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Haus.",
+        headers=headers,
+        data_rows=[["0", "Haus", "Haus", "дом", "1", "Haus."]],
+        sentences=[
+            {
+                "session_zid": zid,
+                "sentence_index": 1,
+                "sentence_source": "Haus.",
+                "sentence_destination": "Дом.",
+            }
+        ],
+    )
+    secret_payload = '{"SECRET_EXTRA_FIELDS_LEAK": broken'
+    with adapter.db.get_connection() as conn:
+        word_row = conn.execute("SELECT id FROM words WHERE session_zid = ?;", (zid,)).fetchone()
+        assert word_row is not None
+        word_id = int(word_row["id"])
+        conn.execute("UPDATE words SET extra_fields = ? WHERE id = ?;", (secret_payload, word_id))
+
+    with pytest.raises(QueryExecutionError) as direct_err:
+        restored_occurrence_metadata({
+            "words": [
+                {
+                    "id": word_id,
+                    "sentence_index": 1,
+                    "token_order": 0,
+                    "lemma": "Haus",
+                    "extra_fields": secret_payload,
+                    "word_provenance": "",
+                }
+            ]
+        })
+    assert direct_err.value.error_code == "INVALID_STATE"
+    assert f"word_id={word_id}" in str(direct_err.value)
+    assert "SECRET_EXTRA_FIELDS_LEAK" not in str(direct_err.value)
+
+    arbiter = SessionArbiter(cfg, resolved_paths)
+    arbiter.storage_adapter = adapter
+    try:
+        with pytest.raises(QueryExecutionError) as snap_err:
+            committed_recovery_snapshot(arbiter, zid)
+        assert snap_err.value.error_code == "INVALID_STATE"
+        assert "SECRET_EXTRA_FIELDS_LEAK" not in str(snap_err.value)
+    finally:
+        arbiter.enrichment_queue.shutdown()
