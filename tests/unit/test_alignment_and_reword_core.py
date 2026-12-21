@@ -1007,3 +1007,270 @@ def test_f6_update_js_affirmative_evidence_matrix_and_cc_ceiling():
         for name in func_names
     }
     assert max(scores.values()) <= 7, scores
+
+
+def test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls():
+    """Phase 5 Tasks 5.1/5.2: Producer and update.js reject duplicate, contradictory, coerced, and unsafe inputs."""
+    origin = {"session": "20261221510001"}
+
+    # 1. Producer coordinate strictness (zero token_order & canonical decimals accepted; coercion rejected)
+    assert unresolved.coordinate(0, 0) == 0
+    assert unresolved.coordinate("0", 0) == 0
+    assert unresolved.coordinate(1, 1) == 1
+    assert unresolved.coordinate("42", 0) == 42
+    bad_coords = [
+        True, False, None, [1], {}, "", " ", " 1 ", "+1", "-1", "01",
+        "0x1", "1e2", "1.0", 1.5, "\u0661", unresolved.MAX_COORD_INT + 1,
+    ]
+    for bad in bad_coords:
+        with pytest.raises(ValueError):
+            unresolved.coordinate(bad, 0)
+
+    # 2. Producer duplicate rejection (sentences & lemmas) while keeping contraction siblings valid
+    with pytest.raises(ValueError, match="Duplicate sentence"):
+        unresolved.sentence_states([
+            {"sentence_index": 1, "sentence_destination": "ok", "text_provenance": "live:google"},
+            {"sentence_index": 1, "sentence_destination": "[FAILED]", "text_provenance": ""},
+        ])
+    dup_headers = ["TokenOrder", "SentenceSourceIndex", "WordSource", "WordDestination"]
+    with pytest.raises(ValueError, match="Duplicate occurrence"):
+        unresolved.lemma_work(
+            dup_headers,
+            [["0", "1", "Haus", "[FAILED]"], ["0", "1", "haus", "[FAILED]"]],
+            {},
+            {},
+        )
+    with pytest.raises(ValueError, match="Duplicate occurrence"):
+        unresolved.lemma_coverage(
+            dup_headers,
+            [["0", "1", "Haus", "dom"], ["0", "1", "haus", "[FAILED]"]],
+            {},
+            {0: "live:google"},
+            False,
+        )
+    # Distinct contraction siblings at token_order=0 are permitted
+    cov_ok = unresolved.project_work_coverage(
+        {
+            "session": {"worker_status": "finished"},
+            "sentences": [{"sentence_index": 1, "sentence_destination": "ok", "text_provenance": "live:google"}],
+            "headers": dup_headers,
+            "data_rows": [["0", "1", "in", "v"], ["0", "1", "der", "art"]],
+            "row_provenances": {0: "live:google", 1: "live:google"},
+        },
+        {},
+    )
+    assert len(cov_ok["lemmas"]) == 2
+
+    # 3. Producer validate_work_envelope positive & negative controls
+    valid_work = {"text": {"state": "complete", "sentence_indices": []}, "lemmas": []}
+    valid_cov = {
+        "version": 1,
+        "available": True,
+        "truncated": False,
+        "session_zid": origin["session"],
+        "sentences": [{"sentence_index": 1, "state": "complete"}],
+        "lemmas": [
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"},
+        ],
+    }
+    parsed = unresolved.validate_work_envelope(valid_work, valid_cov, session_zid=origin["session"])
+    assert parsed["revision"] is None
+    assert parsed["sentences_by_idx"] == {1: "complete"}
+
+    bad_envelopes = [
+        (valid_work, dict(valid_cov, sentences=[
+            {"sentence_index": 1, "state": "complete"}, {"sentence_index": 1, "state": "failed"},
+        ])),
+        (valid_work, dict(valid_cov, sentences=[
+            {"sentence_index": 1, "state": "failed"}, {"sentence_index": 1, "state": "complete"},
+        ])),
+        (valid_work, dict(valid_cov, sentences=[
+            {"sentence_index": 1, "state": "complete"}, {"sentence_index": 1, "state": "complete"},
+        ])),
+        (valid_work, dict(valid_cov, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "IN"},
+        ])),
+        (valid_work, dict(valid_cov, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+        ])),
+        (valid_work, dict(valid_cov, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+        ])),
+        (valid_work, dict(valid_cov, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": ""},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"},
+        ])),
+        (valid_work, dict(valid_cov, revision="0x1")),
+        (valid_work, dict(valid_cov, revision=True)),
+        (valid_work, dict(valid_cov, revision=(1 << 53))),
+        (valid_work, dict(valid_cov, session_zid="99999999999999")),
+        ({"text": {"state": "failed", "sentence_indices": [1], "buckets": {"bad": [1]}}, "lemmas": []}, valid_cov),
+        ({"text": {"state": "complete", "sentence_indices": []}, "lemmas": []},
+         dict(valid_cov, sentences=[{"sentence_index": 1, "state": "failed"}])),
+        ({"text": {"state": "failed", "sentence_indices": [1]}, "lemmas": []}, valid_cov),
+    ]
+    for bw, bc in bad_envelopes:
+        with pytest.raises(ValueError):
+            unresolved.validate_work_envelope(bw, bc, session_zid=origin["session"])
+
+    # 4. JS initial-dispatch negative controls (0 mutations, never 'Session updated')
+    js_bad_initial = [
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": [[1]]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": [True]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": [{}]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": [""]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": [" 1 "]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": ["+1"]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": ["01"]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": ["0x1"]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": ["1e2"]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": ["1.0"]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": [2147483648]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": [1], "buckets": {"bogus": [1]}},
+                             "lemmas": []}},
+        {"unresolved_work": dict(valid_work, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "in"},
+        ])},
+        {"unresolved_work": dict(valid_work, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": ""},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision="0x1")},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=9007199254740993)},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=[1])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision="1e2")},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, session_zid="99999999999999")},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, sentences=[
+            {"sentence_index": 1, "state": "complete"}, {"sentence_index": 1, "state": "failed"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, sentences=[
+            {"sentence_index": 1, "state": "failed"}, {"sentence_index": 1, "state": "complete"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, sentences=[
+            {"sentence_index": 1, "state": "complete"}, {"sentence_index": 1, "state": "complete"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "in"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+        ])},
+        {"unresolved_work": valid_work,
+         "work_coverage": dict(valid_cov, sentences=[{"sentence_index": 1, "state": "failed"}])},
+    ]
+    for bad_payload in js_bad_initial:
+        res = _run_update_js_probe(
+            """async (op, inp) => {
+                let calls = {text: 0, words: 0};
+                const notes = [];
+                const data = Object.assign({session_zid: inp.origin.session, stage: 'finished', translatedText: 'x'},
+                    inp.payload);
+                const mgr = op.create({
+                    origin: () => inp.origin,
+                    current: () => true,
+                    save: async () => {},
+                    read: async () => ({ok: true, data: {data}}),
+                    apply: () => true,
+                    text: async () => { calls.text++; return {status: 'succeeded'}; },
+                    words: async () => { calls.words++; return {status: 'succeeded'}; },
+                    project: () => {},
+                    error: e => String(e && e.message || e),
+                    notify: (msg, kind) => notes.push({msg, kind}),
+                });
+                await mgr.submit();
+                return {phase: mgr.snapshot().phase, calls, notes};
+            }""",
+            {"origin": origin, "payload": bad_payload},
+        )
+        assert res["calls"] == {"text": 0, "words": 0}, (bad_payload, res)
+        assert res["phase"] == "failed", (bad_payload, res)
+        assert all(n["msg"] != "Session updated" for n in res["notes"]), (bad_payload, res)
+
+    # 5. JS settlement negative controls & positive controls (canonical strings, zero token_order, absent rev)
+    req = {
+        "text": True,
+        "textIndices": [1],
+        "lemmas": [{"sentence_idx": "1", "token_order": "0", "state": "failed", "target_lemma": "in"}],
+        "revision": 1,
+    }
+    js_bad_settlement = [
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, sentences=[
+            {"sentence_index": 1, "state": "complete"}, {"sentence_index": 1, "state": "failed"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, sentences=[
+            {"sentence_index": 1, "state": "failed"}, {"sentence_index": 1, "state": "complete"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, sentences=[
+            {"sentence_index": 1, "state": "complete"}, {"sentence_index": 1, "state": "complete"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "IN"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision="0x2")},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=9007199254740993)},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, sentences=[
+            {"sentence_index": "01", "state": "complete"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": ""},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"},
+        ])},
+    ]
+    for bad_after in js_bad_settlement:
+        settled = _run_update_js_probe(
+            """(op, inp) => op.evaluateRecoverySettlement(
+                [{kind: 'text', status: 'succeeded', message: ''}, {kind: 'words', status: 'succeeded', message: ''}],
+                inp.req,
+                {payload: inp.payload, error: null, errorText: '', applyError: null, applyErrorText: ''},
+                inp.origin
+            )""",
+            {"req": req, "payload": bad_after, "origin": origin},
+        )
+        assert settled["phase"] == "unknown", (bad_after, settled)
+        assert settled["message"] != "Session updated"
+
+    # Positive control: canonical decimal strings + token_order="0" + optional absent revision succeed cleanly
+    pos_cov = dict(
+        valid_cov,
+        sentences=[{"sentence_index": "1", "state": "complete"}],
+        lemmas=[
+            {"sentence_idx": "1", "token_order": "0", "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": "1", "token_order": "0", "state": "complete", "target_lemma": "der"},
+        ],
+    )
+    req_no_rev = {"text": True, "textIndices": [1], "lemmas": [
+        {"sentence_idx": "1", "token_order": "0", "state": "failed", "target_lemma": "in"}
+    ]}
+    ok_res = _run_update_js_probe(
+        """(op, inp) => op.evaluateRecoverySettlement(
+            [{kind: 'text', status: 'succeeded', message: ''}, {kind: 'words', status: 'succeeded', message: ''}],
+            inp.req,
+            {payload: inp.payload, error: null, errorText: '', applyError: null, applyErrorText: ''},
+            inp.origin
+        )""",
+        {"req": req_no_rev, "payload": {"unresolved_work": valid_work, "work_coverage": pos_cov}, "origin": origin},
+    )
+    assert ok_res == {"phase": "succeeded", "message": "Session updated", "toastKind": "success"}

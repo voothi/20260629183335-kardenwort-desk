@@ -5,13 +5,32 @@
     var BUCKET_KEYS = ['failed', 'missing', 'unknown'];
     var CMD_OUTCOMES = ['succeeded', 'skipped', 'refused', 'failed', 'unknown', 'saved_view_failed'];
     var COVERAGE_VERSION = 1;
+    var MAX_COORD_INT = 2147483647;
+    var MAX_SAFE_REV = Number.MAX_SAFE_INTEGER;
+    var CANONICAL_UINT_RE = /^(?:0|[1-9][0-9]*)$/;
 
     function isPlainObject(value) {
         return value !== null && typeof value === 'object' && !Array.isArray(value);
     }
+    function parseCanonicalUint(value) {
+        if (typeof value === 'string' && CANONICAL_UINT_RE.test(value)) {
+            var num = Number(value);
+            return Number.isSafeInteger(num) ? num : null;
+        }
+        return null;
+    }
+    function parseStrictBoundedInt(value, minimum, maximum) {
+        var parsed = typeof value === 'number'
+            ? (Number.isSafeInteger(value) ? value : null)
+            : parseCanonicalUint(value);
+        if (parsed === null || parsed < minimum || parsed > maximum) return null;
+        return parsed;
+    }
     function coordinate(value, minimum) {
-        return typeof value !== 'boolean' && value !== null && String(value).trim() !== '' &&
-            Number.isInteger(Number(value)) && Number(value) >= minimum;
+        return parseStrictBoundedInt(value, minimum, MAX_COORD_INT) !== null;
+    }
+    function strictCovRevision(value) {
+        return parseStrictBoundedInt(value, 0, MAX_SAFE_REV) !== null;
     }
     function payload(response) {
         return response.data && response.data.data ? response.data.data : response.data;
@@ -43,6 +62,9 @@
     }
     function updateLemmaKey(item) {
         return Number(item.sentence_idx) + ':' + Number(item.token_order) + ':' + updateLemmaText(item);
+    }
+    function updateCoordPairKey(item) {
+        return Number(item.sentence_idx) + ':' + Number(item.token_order);
     }
     function validIndexList(list, minimum) {
         if (!Array.isArray(list)) return false;
@@ -126,12 +148,39 @@
             throw new Error('Invalid recovery target_lemma');
         }
     }
+    function assertNoBlankLemmaCollision(coordLemmas) {
+        Object.keys(coordLemmas).forEach(function(coord) {
+            var set = coordLemmas[coord];
+            if (set.count > 1 && set.hasBlank) {
+                throw new Error('Ambiguous blank target_lemma sharing occurrence coordinate');
+            }
+        });
+    }
+    function registerLemmaFact(seen, coordLemmas, item, label) {
+        var key = updateLemmaKey(item);
+        if (seen[key] !== undefined) throw new Error('Duplicate ' + label + ' lemma identity');
+        seen[key] = item.state;
+        var coord = updateCoordPairKey(item);
+        if (!coordLemmas[coord]) coordLemmas[coord] = {count: 0, hasBlank: false};
+        coordLemmas[coord].count += 1;
+        if (!updateLemmaText(item)) coordLemmas[coord].hasBlank = true;
+    }
+    function assertUniqueWorkLemmas(lemmas) {
+        var seen = Object.create(null);
+        var coordLemmas = Object.create(null);
+        lemmas.forEach(function(item) {
+            validateLemmaItem(item);
+            registerLemmaFact(seen, coordLemmas, item, 'unresolved_work');
+        });
+        assertNoBlankLemmaCollision(coordLemmas);
+        return {byKey: seen, coordLemmas: coordLemmas};
+    }
     function validateWorkEvidence(work) {
         if (!isPlainObject(work) || !Array.isArray(work.lemmas)) {
             throw new Error('Invalid unresolved work evidence');
         }
         validateTextEvidence(work.text);
-        work.lemmas.forEach(validateLemmaItem);
+        assertUniqueWorkLemmas(work.lemmas);
     }
     function actionableTextIndices(text) {
         var buckets = text.buckets;
@@ -167,16 +216,182 @@
         return {text: textTarget(work.text), lemmas: lemmas};
     }
     function optionalRevision(initialPayload) {
-        var cov = initialPayload && initialPayload.work_coverage;
-        return (isPlainObject(cov) && coordinate(cov.revision, 0)) ? Number(cov.revision) : undefined;
+        var cov = initialPayload ? initialPayload.work_coverage : undefined;
+        if (cov === undefined) return undefined;
+        if (!isPlainObject(cov)) throw new Error('Malformed work coverage');
+        if (cov.revision === undefined) return undefined;
+        if (!strictCovRevision(cov.revision)) throw new Error('Invalid coverage revision');
+        return Number(cov.revision);
     }
-    function recoveryPlan(initialPayload) {
+    function validateCoverageSentence(item) {
+        return isPlainObject(item) && coordinate(item.sentence_index, 1) && WORK_STATES.indexOf(item.state) !== -1;
+    }
+    function validateCoverageLemma(item) {
+        var validCoords = coordinate(item.sentence_idx, 1) && coordinate(item.token_order, 0);
+        return isPlainObject(item) && validCoords && WORK_STATES.indexOf(item.state) !== -1 && validOptionalLemma(item.target_lemma);
+    }
+    function coverageOriginValid(cov, origin) {
+        if (!origin || !origin.session) return true;
+        return cov.session_zid === origin.session;
+    }
+    function coverageRevisionValid(cov, minRevision) {
+        if (minRevision === undefined) return cov.revision === undefined || strictCovRevision(cov.revision);
+        return strictCovRevision(cov.revision) && Number(cov.revision) >= Number(minRevision);
+    }
+    function indexCovSentenceStates(sentences) {
+        var byIdx = Object.create(null);
+        for (var i = 0; i < sentences.length; i++) {
+            var item = sentences[i];
+            if (!validateCoverageSentence(item)) {
+                return {valid: false, reason: 'Malformed committed sentence coverage', byIdx: null};
+            }
+            var key = String(Number(item.sentence_index));
+            if (byIdx[key] !== undefined) {
+                return {valid: false, reason: 'Duplicate committed sentence coverage', byIdx: null};
+            }
+            byIdx[key] = item.state;
+        }
+        return {valid: true, reason: '', byIdx: byIdx};
+    }
+    function indexCovLemmaFacts(lemmas) {
+        var byKey = Object.create(null);
+        var coordLemmas = Object.create(null);
+        for (var i = 0; i < lemmas.length; i++) {
+            var item = lemmas[i];
+            if (!validateCoverageLemma(item)) {
+                return {valid: false, reason: 'Malformed committed lemma coverage', byKey: null, coordLemmas: null};
+            }
+            try {
+                registerLemmaFact(byKey, coordLemmas, item, 'work_coverage');
+            } catch (err) {
+                return {valid: false, reason: err.message, byKey: null, coordLemmas: null};
+            }
+        }
+        try {
+            assertNoBlankLemmaCollision(coordLemmas);
+        } catch (err) {
+            return {valid: false, reason: err.message, byKey: null, coordLemmas: null};
+        }
+        return {valid: true, reason: '', byKey: byKey, coordLemmas: coordLemmas};
+    }
+    function validateCoverageArrays(cov) {
+        if (cov.truncated !== undefined && typeof cov.truncated !== 'boolean') {
+            return {valid: false, reason: 'Malformed committed coverage truncation flag'};
+        }
+        if (!Array.isArray(cov.sentences)) return {valid: false, reason: 'Malformed committed sentence coverage'};
+        var sentRes = indexCovSentenceStates(cov.sentences);
+        if (!sentRes.valid) return {valid: false, reason: sentRes.reason};
+        if (!Array.isArray(cov.lemmas)) return {valid: false, reason: 'Malformed committed lemma coverage'};
+        var lemRes = indexCovLemmaFacts(cov.lemmas);
+        if (!lemRes.valid) return {valid: false, reason: lemRes.reason};
+        return {valid: true, reason: '', sentMap: sentRes.byIdx, lemMap: lemRes.byKey, coordLemmas: lemRes.coordLemmas};
+    }
+    function validateCoverage(cov, origin, minRevision) {
+        if (!isPlainObject(cov)) return {valid: false, reason: 'Committed coverage evidence is unavailable'};
+        if (cov.version !== COVERAGE_VERSION || cov.available !== true) {
+            return {valid: false, reason: 'Committed coverage evidence is incompatible or unavailable'};
+        }
+        if (!coverageOriginValid(cov, origin)) {
+            return {valid: false, reason: 'Committed coverage session origin mismatch'};
+        }
+        if (!coverageRevisionValid(cov, minRevision)) {
+            return {valid: false, reason: 'Committed coverage revision is stale or invalid'};
+        }
+        return validateCoverageArrays(cov);
+    }
+    function bucketStateForIndex(buckets, idxKey) {
+        if (!isPlainObject(buckets)) return null;
+        for (var i = 0; i < BUCKET_KEYS.length; i++) {
+            var key = BUCKET_KEYS[i];
+            if (Array.isArray(buckets[key]) && buckets[key].map(Number).indexOf(Number(idxKey)) !== -1) {
+                return key;
+            }
+        }
+        return null;
+    }
+    function expectedWorkSentenceState(text, idxKey) {
+        var bState = bucketStateForIndex(text.buckets, idxKey);
+        if (bState !== null) return bState;
+        if (text.sentence_indices.map(Number).indexOf(Number(idxKey)) !== -1) return text.state;
+        return text.state === 'complete' ? 'complete' : null;
+    }
+    function isActionableSentConflict(expected, covState) {
+        return (expected === 'failed' || expected === 'missing') && covState === 'complete';
+    }
+    function isSentenceStateContradicted(text, idxKey, covState, strictAll) {
+        if (text.state === 'complete' && covState !== 'complete') return true;
+        var expected = expectedWorkSentenceState(text, idxKey);
+        if (expected === null) return false;
+        return strictAll ? expected !== covState : isActionableSentConflict(expected, covState);
+    }
+    function hasSentenceCoverageConflict(text, covSentMap, strictAll) {
+        var keys = Object.keys(covSentMap);
+        for (var i = 0; i < keys.length; i++) {
+            if (isSentenceStateContradicted(text, keys[i], covSentMap[keys[i]], strictAll)) return true;
+        }
+        return false;
+    }
+    function isLemmaStateContradicted(wState, covState, strictAll) {
+        if (strictAll) return wState !== covState;
+        if ((wState === 'failed' || wState === 'missing') && covState === 'complete') return true;
+        if (wState === 'complete' && covState !== 'complete') return true;
+        return false;
+    }
+    function workLemmaConflictsWithCov(item, covLemMap, covCoordLemmas, strictAll) {
+        var key = updateLemmaKey(item);
+        if (covLemMap[key] !== undefined && isLemmaStateContradicted(item.state, covLemMap[key], strictAll)) {
+            return true;
+        }
+        var coord = updateCoordPairKey(item);
+        return !updateLemmaText(item) && Boolean(covCoordLemmas[coord] && covCoordLemmas[coord].count > 1);
+    }
+    function hasLemmaCoverageConflict(workLemmas, covLemMap, covCoordLemmas, strictAll) {
+        var workMap = Object.create(null);
+        for (var i = 0; i < workLemmas.length; i++) {
+            var item = workLemmas[i];
+            workMap[updateLemmaKey(item)] = item.state;
+            if (workLemmaConflictsWithCov(item, covLemMap, covCoordLemmas, strictAll)) return true;
+        }
+        var covKeys = Object.keys(covLemMap);
+        for (var j = 0; j < covKeys.length; j++) {
+            var ck = covKeys[j];
+            if (covLemMap[ck] !== 'complete' && workMap[ck] === undefined) return true;
+        }
+        return false;
+    }
+    function assertInitialCovHeader(cov, origin) {
+        if (!isPlainObject(cov) || cov.version !== COVERAGE_VERSION || typeof cov.available !== 'boolean') {
+            throw new Error('Incompatible work_coverage envelope');
+        }
+        if (!coverageOriginValid(cov, origin)) throw new Error('Initial coverage session origin mismatch');
+        if (!coverageRevisionValid(cov, undefined)) throw new Error('Invalid initial coverage revision');
+    }
+    function assertInitialCovAgreement(work, arrCheck) {
+        if (hasSentenceCoverageConflict(work.text, arrCheck.sentMap, false)) {
+            throw new Error('Initial coverage disagrees with unresolved text evidence');
+        }
+        if (hasLemmaCoverageConflict(work.lemmas, arrCheck.lemMap, arrCheck.coordLemmas, false)) {
+            throw new Error('Initial coverage disagrees with unresolved lemma evidence');
+        }
+    }
+    function validateInitialCovEnvelope(initialPayload, work, origin) {
+        var cov = initialPayload ? initialPayload.work_coverage : undefined;
+        if (cov === undefined) return;
+        assertInitialCovHeader(cov, origin);
+        if (!cov.available) return;
+        var arrCheck = validateCoverageArrays(cov);
+        if (!arrCheck.valid) throw new Error(arrCheck.reason);
+        if (work) assertInitialCovAgreement(work, arrCheck);
+    }
+    function recoveryPlan(initialPayload, origin) {
         var rev = optionalRevision(initialPayload);
         var work = initialPayload ? initialPayload.unresolved_work : null;
         if (work === undefined || work === null) {
+            validateInitialCovEnvelope(initialPayload, null, origin);
             return {text: false, textIndices: [], lemmas: [], observed: 'unknown', revision: rev};
         }
         var resolved = targets(work);
+        validateInitialCovEnvelope(initialPayload, work, origin);
         return {
             text: resolved.text,
             textIndices: resolved.text ? actionableTextIndices(work.text) : [],
@@ -218,43 +433,6 @@
         var msg = settled.value && typeof settled.value.message === 'string' ? settled.value.message : '';
         if (!msg && status === 'unknown') msg = kind + ' outcome was not acknowledged';
         return {kind: kind, status: status, message: msg};
-    }
-    function validateCoverageSentence(item) {
-        return isPlainObject(item) && coordinate(item.sentence_index, 1) && WORK_STATES.indexOf(item.state) !== -1;
-    }
-    function validateCoverageLemma(item) {
-        var validCoords = coordinate(item.sentence_idx, 1) && coordinate(item.token_order, 0);
-        return isPlainObject(item) && validCoords && WORK_STATES.indexOf(item.state) !== -1 && validOptionalLemma(item.target_lemma);
-    }
-    function coverageOriginValid(cov, origin) {
-        if (!origin || !origin.session) return true;
-        return cov.session_zid === origin.session;
-    }
-    function coverageRevisionValid(cov, minRevision) {
-        if (minRevision === undefined) return cov.revision === undefined || coordinate(cov.revision, 0);
-        return coordinate(cov.revision, 0) && Number(cov.revision) >= Number(minRevision);
-    }
-    function validateCoverageArrays(cov) {
-        if (!Array.isArray(cov.sentences) || !cov.sentences.every(validateCoverageSentence)) {
-            return {valid: false, reason: 'Malformed committed sentence coverage'};
-        }
-        if (!Array.isArray(cov.lemmas) || !cov.lemmas.every(validateCoverageLemma)) {
-            return {valid: false, reason: 'Malformed committed lemma coverage'};
-        }
-        return {valid: true, reason: ''};
-    }
-    function validateCoverage(cov, origin, minRevision) {
-        if (!isPlainObject(cov)) return {valid: false, reason: 'Committed coverage evidence is unavailable'};
-        if (cov.version !== COVERAGE_VERSION || cov.available !== true) {
-            return {valid: false, reason: 'Committed coverage evidence is incompatible or unavailable'};
-        }
-        if (!coverageOriginValid(cov, origin)) {
-            return {valid: false, reason: 'Committed coverage session origin mismatch'};
-        }
-        if (!coverageRevisionValid(cov, minRevision)) {
-            return {valid: false, reason: 'Committed coverage revision is stale or invalid'};
-        }
-        return validateCoverageArrays(cov);
     }
     function lemmaMatchesRequested(reqItem, afterItem) {
         if (Number(reqItem.sentence_idx) !== Number(afterItem.sentence_idx)) return false;
@@ -336,6 +514,18 @@
             });
         });
     }
+    function hasSettlementConflict(afterWork, check) {
+        return hasSentenceCoverageConflict(afterWork.text, check.sentMap, true) ||
+            hasLemmaCoverageConflict(afterWork.lemmas, check.lemMap, check.coordLemmas, true);
+    }
+    function hasAnyUnresolvedTarget(requested, afterWork) {
+        return unresolvedTextRemains(requested, afterWork) || unresolvedLemmasRemain(requested, afterWork);
+    }
+    function validateWorkResolutionMessage(requested, afterWork) {
+        return hasAnyUnresolvedTarget(requested, afterWork)
+            ? 'unresolved work remains: committed coverage disagrees with unresolved buckets'
+            : 'Committed coverage disagrees with unresolved work';
+    }
     function checkCommittedResolution(requested, afterPayload, origin) {
         var check = validateResolutionInputs(afterPayload, origin, requested.revision);
         if (!check.valid) return invalidResolution(check.reason);
@@ -343,7 +533,10 @@
         if (textResolutionUncertain(requested, afterWork) || lemmaResolutionUncertain(requested, afterWork)) {
             return invalidResolution('Committed verification evidence is unknown or pending');
         }
-        if (unresolvedTextRemains(requested, afterWork) || unresolvedLemmasRemain(requested, afterWork)) {
+        if (hasSettlementConflict(afterWork, check)) {
+            return invalidResolution(validateWorkResolutionMessage(requested, afterWork));
+        }
+        if (hasAnyUnresolvedTarget(requested, afterWork)) {
             return {valid: true, unresolved: true, reason: 'unresolved work remains'};
         }
         if (!allRequestedAffirmativelyCovered(requested, afterPayload.work_coverage)) {
@@ -461,7 +654,7 @@
             });
         }
         function recover(item, initialPayload) {
-            var work = recoveryPlan(initialPayload);
+            var work = recoveryPlan(initialPayload, item.origin);
             if (!work.text && !work.lemmas.length) return Promise.resolve(noMutationOutcome(work));
             publish(item, 'recovering', 'View refreshed; recovery pending.');
             return dispatchCommands(item, work).then(function(outcomes) {

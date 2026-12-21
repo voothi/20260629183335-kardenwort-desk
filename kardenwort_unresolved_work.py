@@ -1,10 +1,17 @@
 """Read-only work evidence from raw stored values, before display sanitization."""
+import re
+
 from kardenwort_translation_validation import is_stored_translation_failure
 
 
 COVERAGE_VERSION = 1
 MAX_COVERAGE_SENTENCES = 512
 MAX_COVERAGE_LEMMAS = 4096
+MAX_COORD_INT = 2_147_483_647
+MAX_REVISION_INT = (1 << 53) - 1
+WORK_STATES = frozenset({'complete', 'pending', 'missing', 'failed', 'unknown'})
+BUCKET_KEYS = frozenset({'failed', 'missing', 'unknown'})
+_CANONICAL_UINT_RE = re.compile(r'^(?:0|[1-9][0-9]*)$')
 
 
 def value_state(value, provenance=''):
@@ -25,13 +32,48 @@ def committed_sentence_record(records, index):
     return record if state == 'complete' else None
 
 
-def coordinate(value, minimum):
-    if isinstance(value, bool):
-        raise ValueError('Boolean occurrence coordinate')
-    number = int(str(value))
-    if number < minimum:
+def coordinate(value, minimum, maximum=MAX_COORD_INT):
+    if type(value) is int:
+        number = value
+    elif type(value) is str and _CANONICAL_UINT_RE.fullmatch(value) is not None:
+        number = int(value)
+    else:
+        raise ValueError('Invalid occurrence coordinate')
+    if number < minimum or number > maximum:
         raise ValueError('Invalid occurrence coordinate')
     return number
+
+
+def _lemma_identity_key(item):
+    raw_lemma = item.get('target_lemma')
+    norm = raw_lemma.strip().lower() if isinstance(raw_lemma, str) else ''
+    return (int(item['sentence_idx']), int(item['token_order']), norm)
+
+
+def _assert_unique_sentence_states(states):
+    seen = set()
+    for index, _state in states:
+        if index in seen:
+            raise ValueError('Duplicate sentence coordinate')
+        seen.add(index)
+
+
+def _assert_no_blank_lemma_collision(coord_lemmas):
+    for lemmas in coord_lemmas.values():
+        if len(lemmas) > 1 and '' in lemmas:
+            raise ValueError('Ambiguous blank target_lemma sharing occurrence coordinate')
+
+
+def _assert_unique_lemma_items(items):
+    seen = set()
+    coord_lemmas = {}
+    for item in items:
+        key = _lemma_identity_key(item)
+        if key in seen:
+            raise ValueError('Duplicate occurrence identity')
+        seen.add(key)
+        coord_lemmas.setdefault((key[0], key[1]), set()).add(key[2])
+    _assert_no_blank_lemma_collision(coord_lemmas)
 
 
 def cell(row, headers, column):
@@ -87,13 +129,20 @@ def lemma_work(headers, rows, roles, provenances):
         if sentence is None or token is None:
             continue  # Missing identity cannot authorize mutation.
         output.append(_lemma_work_item(sentence, token, state, cell(row, headers, lemma_col)))
+    _assert_unique_lemma_items(output)
     return output
 
 
 def sentence_states(sentences):
-    return [(coordinate(record['sentence_index'], 1),
-             value_state(record.get('sentence_destination'), record.get('text_provenance', '')))
-            for record in sentences]
+    states = [
+        (
+            coordinate(record['sentence_index'], 1),
+            value_state(record.get('sentence_destination'), record.get('text_provenance', '')),
+        )
+        for record in sentences
+    ]
+    _assert_unique_sentence_states(states)
+    return states
 
 
 def _unresolved_buckets(states):
@@ -174,6 +223,7 @@ def lemma_coverage(headers, rows, roles, provenances, pending):
         item = _lemma_coverage_item(row, headers, roles, index, provenances, pending)
         if item is not None:
             items.append(item)
+    _assert_unique_lemma_items(items)
     return items
 
 
@@ -220,3 +270,189 @@ def project_sqlite_work_coverage(bundle):
     if not bundle or any(record['sentence_index'] == 0 for record in bundle['sentences']):
         return unavailable_coverage()
     return project_work_coverage(_sqlite_bundle_to_restored(bundle), {})
+
+
+def _unique_index_list(raw_list, minimum):
+    if not isinstance(raw_list, list):
+        raise ValueError('Invalid recovery sentence index list')
+    seen = set()
+    parsed = []
+    for raw in raw_list:
+        idx = coordinate(raw, minimum)
+        if idx in seen:
+            raise ValueError('Duplicate recovery sentence index')
+        seen.add(idx)
+        parsed.append(idx)
+    return parsed
+
+
+def _validate_single_bucket(key, raw_values, seen_indices):
+    if key not in BUCKET_KEYS:
+        raise ValueError('Malformed unresolved work bucket key')
+    indices = _unique_index_list(raw_values, 1)
+    if not indices:
+        raise ValueError('Empty unresolved work bucket')
+    for idx in indices:
+        if idx in seen_indices:
+            raise ValueError('Duplicate index across unresolved work buckets')
+        seen_indices[idx] = key
+
+
+def _check_bucket_union(text, sent_indices, raw_buckets, seen_indices):
+    if sorted(seen_indices) != sorted(sent_indices):
+        raise ValueError('Unresolved work buckets disagree with sentence_indices')
+    if text['state'] in BUCKET_KEYS and text['state'] not in raw_buckets:
+        raise ValueError('Unresolved work state missing from buckets')
+
+
+def _validate_work_buckets(text, sent_indices):
+    raw_buckets = text.get('buckets')
+    if raw_buckets is None:
+        return {}
+    if text['state'] in ('complete', 'pending') or not isinstance(raw_buckets, dict) or not raw_buckets:
+        raise ValueError('Malformed unresolved work buckets')
+    seen_indices = {}
+    for key, values in raw_buckets.items():
+        _validate_single_bucket(key, values, seen_indices)
+    _check_bucket_union(text, sent_indices, raw_buckets, seen_indices)
+    return seen_indices
+
+
+def _validate_work_text_envelope(text):
+    if not isinstance(text, dict) or text.get('state') not in WORK_STATES:
+        raise ValueError('Invalid unresolved text evidence')
+    indices = _unique_index_list(text.get('sentence_indices'), 1)
+    state = text['state']
+    if state == 'complete' and indices:
+        raise ValueError('Complete text evidence cannot list unresolved sentences')
+    if state in ('missing', 'failed') and not indices:
+        raise ValueError('Missing recovery sentence identity')
+    bucket_map = _validate_work_buckets(text, indices)
+    return state, indices, bucket_map
+
+
+def _validate_lemma_entry(item):
+    if not isinstance(item, dict) or item.get('state') not in WORK_STATES:
+        raise ValueError('Invalid lemma work evidence')
+    raw_lemma = item.get('target_lemma')
+    if raw_lemma is not None and not isinstance(raw_lemma, str):
+        raise ValueError('Invalid target_lemma type')
+    norm = raw_lemma.strip().lower() if isinstance(raw_lemma, str) else ''
+    s_idx = coordinate(item.get('sentence_idx'), 1)
+    t_ord = coordinate(item.get('token_order'), 0)
+    return (s_idx, t_ord, norm), item['state']
+
+
+def _validate_unique_lemma_list(raw_lemmas):
+    if not isinstance(raw_lemmas, list):
+        raise ValueError('Invalid lemma evidence list')
+    by_key = {}
+    coord_lemmas = {}
+    for item in raw_lemmas:
+        key, state = _validate_lemma_entry(item)
+        if key in by_key:
+            raise ValueError('Duplicate lemma identity')
+        by_key[key] = state
+        coord_lemmas.setdefault((key[0], key[1]), set()).add(key[2])
+    _assert_no_blank_lemma_collision(coord_lemmas)
+    return by_key
+
+
+def _validate_coverage_revision(cov, min_revision):
+    has_rev = 'revision' in cov and cov['revision'] is not None
+    if not has_rev:
+        if min_revision is not None:
+            raise ValueError('Missing required coverage revision')
+        return None
+    rev = coordinate(cov['revision'], 0, MAX_REVISION_INT)
+    if min_revision is not None and rev < coordinate(min_revision, 0, MAX_REVISION_INT):
+        raise ValueError('Stale coverage revision')
+    return rev
+
+
+def _assert_coverage_flags_and_origin(cov, session_zid):
+    if type(cov.get('available')) is not bool or type(cov.get('truncated')) is not bool:
+        raise ValueError('Malformed work_coverage flags')
+    if session_zid is not None and cov.get('session_zid') != session_zid:
+        raise ValueError('Coverage session origin mismatch')
+
+
+def _validate_coverage_header(cov, session_zid, min_revision):
+    if not isinstance(cov, dict) or type(cov.get('version')) is not int:
+        raise ValueError('Malformed work_coverage envelope')
+    if cov['version'] != COVERAGE_VERSION:
+        raise ValueError('Incompatible work_coverage version')
+    _assert_coverage_flags_and_origin(cov, session_zid)
+    return _validate_coverage_revision(cov, min_revision)
+
+
+def _validate_coverage_sentences(raw_sentences):
+    if not isinstance(raw_sentences, list):
+        raise ValueError('Malformed work_coverage sentences')
+    by_idx = {}
+    for item in raw_sentences:
+        if not isinstance(item, dict) or item.get('state') not in WORK_STATES:
+            raise ValueError('Malformed work_coverage sentence entry')
+        s_idx = coordinate(item.get('sentence_index'), 1)
+        if s_idx in by_idx:
+            raise ValueError('Duplicate work_coverage sentence entry')
+        by_idx[s_idx] = item['state']
+    return by_idx
+
+
+def _expected_work_sent_state(s_idx, text_state, sent_indices, bucket_map):
+    if s_idx in bucket_map:
+        return bucket_map[s_idx]
+    if s_idx in sent_indices:
+        return text_state
+    return 'complete' if text_state == 'complete' else None
+
+
+def _check_single_sentence_agreement(text_info, s_idx, cov_state):
+    text_state, sent_indices, bucket_map = text_info
+    if text_state == 'complete' and cov_state != 'complete':
+        raise ValueError('Coverage contradicts complete text state')
+    expected = _expected_work_sent_state(s_idx, text_state, sent_indices, bucket_map)
+    if expected is not None and expected != cov_state:
+        raise ValueError('Coverage disagrees with unresolved text buckets')
+
+
+def _assert_sentence_cross_consistency(text_info, cov_sents, truncated):
+    text_state, sent_indices, _bucket_map = text_info
+    for s_idx, cov_state in cov_sents.items():
+        _check_single_sentence_agreement(text_info, s_idx, cov_state)
+    if not truncated and text_state in ('missing', 'failed') and any(idx not in cov_sents for idx in sent_indices):
+        raise ValueError('Unresolved sentence missing from coverage')
+
+
+def _check_work_lemma_in_coverage(key, w_state, cov_lemmas, truncated):
+    if key in cov_lemmas and cov_lemmas[key] != w_state:
+        raise ValueError('Coverage disagrees with unresolved lemma state')
+    if not truncated and key not in cov_lemmas:
+        raise ValueError('Unresolved lemma missing from coverage')
+
+
+def _assert_lemma_cross_consistency(work_lemmas, cov_lemmas, truncated):
+    for key, w_state in work_lemmas.items():
+        _check_work_lemma_in_coverage(key, w_state, cov_lemmas, truncated)
+    for key, c_state in cov_lemmas.items():
+        if c_state != 'complete' and work_lemmas.get(key) != c_state:
+            raise ValueError('Non-complete coverage lemma contradicts unresolved_work')
+
+
+def validate_work_envelope(unresolved_work, work_coverage=None, *, session_zid=None, min_revision=None):
+    """Validate unresolved_work and optional work_coverage in one strict typed pass."""
+    if not isinstance(unresolved_work, dict):
+        raise ValueError('Malformed unresolved_work envelope')
+    text_info = _validate_work_text_envelope(unresolved_work.get('text'))
+    work_lemmas = _validate_unique_lemma_list(unresolved_work.get('lemmas'))
+    if work_coverage is None:
+        return dict(sentences_by_idx={}, lemmas_by_key=work_lemmas, revision=None)
+    rev = _validate_coverage_header(work_coverage, session_zid, min_revision)
+    if not work_coverage['available']:
+        return dict(sentences_by_idx={}, lemmas_by_key=work_lemmas, revision=rev)
+    cov_sents = _validate_coverage_sentences(work_coverage.get('sentences'))
+    cov_lemmas = _validate_unique_lemma_list(work_coverage.get('lemmas'))
+    _assert_sentence_cross_consistency(text_info, cov_sents, work_coverage['truncated'])
+    _assert_lemma_cross_consistency(work_lemmas, cov_lemmas, work_coverage['truncated'])
+    return dict(sentences_by_idx=cov_sents, lemmas_by_key=cov_lemmas, revision=rev)

@@ -433,31 +433,35 @@ def _find_uncovered_pairs(
 
 def _assert_effective_runtime_settings(expected: dict[str, str], observed: dict[str, Any]) -> None:
     mismatches: list[str] = []
-    if observed.get("theme") != expected["theme"]:
-        mismatches.append(f"theme: expected={expected['theme']!r} observed={observed.get('theme')!r}")
-    if observed.get("audio_engine") != expected["audio"]:
-        mismatches.append(f"audio: expected={expected['audio']!r} observed={observed.get('audio_engine')!r}")
-    expect_hover = expected["highlight"] in ("hover_highlight", "same_lemma")
-    expect_same = expected["highlight"] == "same_lemma"
-    if bool(observed.get("hover_enabled")) != expect_hover or bool(observed.get("same_lemma")) != expect_same:
-        mismatches.append(
-            f"highlight: expected={expected['highlight']!r} "
-            f"(hover={expect_hover}, same_lemma={expect_same}) "
-            f"observed=(hover={observed.get('hover_enabled')}, same_lemma={observed.get('same_lemma')})"
-        )
-    if observed.get("display_mode") != expected["display_mode"]:
-        mismatches.append(
-            f"display_mode: expected={expected['display_mode']!r} observed={observed.get('display_mode')!r}"
-        )
-    if observed.get("provider") != expected["provider"]:
-        mismatches.append(f"provider: expected={expected['provider']!r} observed={observed.get('provider')!r}")
+    for axis_name in sorted(INTERACTION_AXES):
+        val = observed.get(axis_name)
+        if val == "unknown" or val is None:
+            mismatches.append(f"{axis_name}: expected={expected[axis_name]!r} observed={val!r}")
+        elif val != expected[axis_name]:
+            mismatches.append(f"{axis_name}: expected={expected[axis_name]!r} observed={val!r}")
     assert not mismatches, "Ignored or mismatched runtime configuration setting(s): " + "; ".join(mismatches)
 
 
+def _evaluate_observed_matrix_coverage(
+    observed_tuples: list[dict[str, Any]],
+) -> set[tuple[str, str, str, str]]:
+    unknown_entries = [
+        (idx, axis, row.get(axis))
+        for idx, row in enumerate(observed_tuples)
+        for axis in sorted(INTERACTION_AXES)
+        if row.get(axis) not in INTERACTION_AXES[axis]
+    ]
+    assert not unknown_entries, f"Unknown or unsupported observed axis value(s): {unknown_entries}"
+    projected = [{axis: str(row[axis]) for axis in INTERACTION_AXES} for row in observed_tuples]
+    return _find_uncovered_pairs(INTERACTION_AXES, projected)
+
+
 def test_interaction_matrix_pair_coverage_and_ignored_setting_controls() -> None:
-    """Task 6.2: 16-row covering array hits 129/129 pairs and detects missing pairs or ignored settings."""
+    """Task 6.2 / Phase 5 F9: 16-row covering array hits 129/129 observed pairs and catches falsifications."""
     assert len(INTERACTION_PAIRWISE_CASES) == 16
     assert len(EXCLUDED_INTERACTION_COMBINATIONS) >= 4
+    for excl in EXCLUDED_INTERACTION_COMBINATIONS:
+        assert excl.get("combination", "").strip() and excl.get("reason", "").strip()
     uncovered = _find_uncovered_pairs(INTERACTION_AXES, INTERACTION_PAIRWISE_CASES)
     assert uncovered == set(), f"Uncovered 2-way pairs: {sorted(uncovered)}"
 
@@ -467,35 +471,102 @@ def test_interaction_matrix_pair_coverage_and_ignored_setting_controls() -> None
         missing = _find_uncovered_pairs(INTERACTION_AXES, reduced)
         assert missing, f"Removing matrix row {drop_idx} did not expose an uncovered pair"
 
-    # Negative control 2: mutating any declared axis catches the exact ignored setting.
-    sample = dict(INTERACTION_PAIRWISE_CASES[0])
-    good_obs = {
-        "display_mode": sample["display_mode"],
-        "provider": sample["provider"],
-        "hover_enabled": True,
-        "same_lemma": False,
-        "theme": sample["theme"],
-        "audio_engine": sample["audio"],
+    # Negative control 2: no-tab DOM falsification (same no-tab DOM with unknown/wrong runtime mode fails both).
+    no_tab_single_dom = {
+        "tab_bar_present": False,
+        "ov_selected": False,
+        "s1_selected": False,
+        "text_mode": "single",
+        "row_sentence_indices": [1],
+        "source_line_indices": [0],
+        "source_br_count": 0,
     }
-    _assert_effective_runtime_settings(sample, good_obs)
-    mutations = (
-        ("display_mode", {"display_mode": "overview"}),
-        ("provider", {"provider": "argos"}),
-        ("highlight", {"same_lemma": True}),
-        ("theme", {"theme": "white"}),
-        ("audio", {"audio_engine": "anki_tts_cli"}),
-    )
-    for axis_name, patch in mutations:
-        bad_obs = dict(good_obs, **patch)
+    no_tab_multi_dom = {
+        "tab_bar_present": False,
+        "ov_selected": False,
+        "s1_selected": False,
+        "text_mode": "multi",
+        "row_sentence_indices": [1, 2],
+        "source_line_indices": [0, 1],
+        "source_br_count": 1,
+    }
+    assert _classify_observed_display_mode(no_tab_single_dom) == "single"
+    assert _classify_observed_display_mode(no_tab_multi_dom) == "multi"
+    for bad_mode in ("", "unknown", "multi"):
+        assert _classify_observed_display_mode(dict(no_tab_single_dom, text_mode=bad_mode)) == "unknown"
+    for bad_mode in ("", "unknown", "single"):
+        assert _classify_observed_display_mode(dict(no_tab_multi_dom, text_mode=bad_mode)) == "unknown"
+
+    # Negative control 3: provider boundary falsification catches wrong twin, missing IPA, and bad probe.
+    assert _classify_observed_provider({
+        "new_trans_reqs": [{"provider": "google"}], "new_if_reqs": [],
+        "offline_probe_false_count": 0, "rendered_text": "google: Tisch",
+        "db_word_destination": "google: Tisch", "db_ipa": "",
+    }) == "google"
+    assert _classify_observed_provider({
+        "new_trans_reqs": [{"provider": "argos"}], "new_if_reqs": [],
+        "offline_probe_false_count": 0, "rendered_text": "argos: Tisch",
+        "db_word_destination": "argos: Tisch", "db_ipa": "",
+    }) == "argos"
+    assert _classify_observed_provider({
+        "new_trans_reqs": [{"provider": "argos"}], "new_if_reqs": [],
+        "offline_probe_false_count": 1, "rendered_text": "argos: Tisch",
+        "db_word_destination": "argos: Tisch", "db_ipa": "",
+    }) == "offline"
+    assert _classify_observed_provider({
+        "new_trans_reqs": [], "new_if_reqs": [{"lemma": "Tisch"}],
+        "offline_probe_false_count": 0, "rendered_text": "trans_Tisch",
+        "db_word_destination": "trans_Tisch", "db_ipa": "/ipa_Tisch/",
+    }) == "intellifiller"
+    # Wrong/incomplete boundary evidence yields "unknown" or wrong provider, never expected substitution.
+    assert _classify_observed_provider({
+        "new_trans_reqs": [], "new_if_reqs": [{"lemma": "Tisch"}],
+        "offline_probe_false_count": 0, "rendered_text": "trans_Tisch",
+        "db_word_destination": "trans_Tisch", "db_ipa": "",
+    }) == "unknown"
+    assert _classify_observed_provider({
+        "new_trans_reqs": [{"provider": "google"}], "new_if_reqs": [],
+        "offline_probe_false_count": 1, "rendered_text": "google: Tisch",
+        "db_word_destination": "google: Tisch", "db_ipa": "",
+    }) == "unknown"
+    assert _classify_observed_provider({
+        "new_trans_reqs": [{"provider": "google"}], "new_if_reqs": [],
+        "offline_probe_false_count": 0, "rendered_text": "stale",
+        "db_word_destination": "google: Tisch", "db_ipa": "",
+    }) == "unknown"
+
+    # Negative control 4: mutating any declared axis or observed tuple exposes mismatch & uncovered pairs.
+    sample = dict(INTERACTION_PAIRWISE_CASES[0])
+    _assert_effective_runtime_settings(sample, dict(sample))
+    for axis_name, bad_val in (
+        ("display_mode", "overview"),
+        ("provider", "argos"),
+        ("highlight", "same_lemma"),
+        ("theme", "white"),
+        ("audio", "anki_tts_cli"),
+        ("display_mode", "unknown"),
+        ("provider", "unknown"),
+    ):
         with pytest.raises(AssertionError, match=axis_name):
-            _assert_effective_runtime_settings(sample, bad_obs)
+            _assert_effective_runtime_settings(sample, dict(sample, **{axis_name: bad_val}))
+
+    # Even while static INTERACTION_PAIRWISE_CASES covers 129/129, one ignored observed setting drops coverage.
+    assert _evaluate_observed_matrix_coverage(list(INTERACTION_PAIRWISE_CASES)) == set()
+    drifted_obs = [dict(r) for r in INTERACTION_PAIRWISE_CASES]
+    drifted_obs[0]["provider"] = "argos"
+    assert _evaluate_observed_matrix_coverage(drifted_obs) != set()
+    unknown_obs = [dict(r) for r in INTERACTION_PAIRWISE_CASES]
+    unknown_obs[0]["display_mode"] = "unknown"
+    with pytest.raises(AssertionError, match="Unknown or unsupported"):
+        _evaluate_observed_matrix_coverage(unknown_obs)
 
 
 def _apply_interaction_case_config(
     world: E2EWorld,
     case: dict[str, str],
     monkeypatch: pytest.MonkeyPatch | None = None,
-) -> None:
+) -> dict[str, int]:
+    offline_probe_state = {"false_count": 0}
     dm = case["display_mode"]
     if dm == "single":
         world.config.set("sentences_mode", "enabled", "false")
@@ -541,8 +612,20 @@ def _apply_interaction_case_config(
         world.config.set("pipeline", "failover_strategy", "offline_fallback")
         world.config.set("pipeline", "fast_connectivity_check_ips", "127.0.0.1")
         world.twins.translation.set_provider_mode("google", "503")
-        assert monkeypatch is not None
-        monkeypatch.setattr(desk, "is_network_online_multi", lambda hosts, **kw: False)
+
+    if monkeypatch is not None:
+        real_probe = desk.is_network_online_multi
+
+        def _wrapped_probe(hosts: Any, **kw: Any) -> bool:
+            if provider == "offline":
+                offline_probe_state["false_count"] += 1
+                return False
+            online = bool(real_probe(hosts, **kw))
+            if not online:
+                offline_probe_state["false_count"] += 1
+            return online
+
+        monkeypatch.setattr(desk, "is_network_online_multi", _wrapped_probe)
 
     hl = case["highlight"]
     world.config.set("rendering", "hover_highlight", "true" if hl != "active_subtoken" else "false")
@@ -554,6 +637,7 @@ def _apply_interaction_case_config(
     world.config.set("audio", "lmb_play", "true")
     world.config.set("audio", "lmb_source", "lemma")
     world.config.set("audio", "rmb_play", "false")
+    return offline_probe_state
 
 
 def _seed_interaction_matrix_session(world: E2EWorld, zid: str, *, single_sentence: bool) -> str:
@@ -653,6 +737,18 @@ def _read_effective_runtime_dom(page: Any) -> dict[str, Any]:
             const ovTab = document.querySelector('[data-testid="kw-tab-chip-1"]');
             const s1Tab = document.querySelector('[data-testid="kw-tab-chip-2"]');
             const cfg = window.__CONFIG__ || {};
+            const rowSentSet = new Set();
+            document.querySelectorAll('[data-testid="kw-lemma-row"]').forEach(el => {
+                const raw = Number(el.getAttribute('data-sentence-idx'));
+                if (Number.isInteger(raw) && raw > 0) rowSentSet.add(raw);
+            });
+            const lineSet = new Set();
+            document.querySelectorAll('[data-testid="kw-source-token"]').forEach(el => {
+                if (el.offsetParent === null) return;
+                const raw = Number(el.getAttribute('data-line-idx'));
+                if (Number.isInteger(raw) && raw >= 0) lineSet.add(raw);
+            });
+            const brCount = document.querySelectorAll('[data-testid="kw-source-container"] br').length;
             return {
                 theme: themeCls.replace(/^theme-/, ''),
                 hover_enabled: hlScript ? hlScript.getAttribute('data-enabled') === '1' : null,
@@ -661,19 +757,63 @@ def _read_effective_runtime_dom(page: Any) -> dict[str, Any]:
                 tab_bar_present: tabVisible,
                 ov_selected: ovTab ? ovTab.getAttribute('aria-selected') === 'true' : false,
                 s1_selected: s1Tab ? s1Tab.getAttribute('aria-selected') === 'true' : false,
-                text_mode: (window.AppState && window.AppState.textMode) || '',
+                text_mode: (window.AppState && window.AppState.bootstrap && window.AppState.bootstrap.text_mode) || '',
+                row_sentence_indices: Array.from(rowSentSet).sort((a, b) => a - b),
+                source_line_indices: Array.from(lineSet).sort((a, b) => a - b),
+                source_br_count: brCount,
             };
         }"""
     )
 
 
-def _classify_observed_display_mode(dom: dict[str, Any], expected_dm: str) -> str:
-    if dom["tab_bar_present"] and dom["ov_selected"]:
-        return "overview"
-    if dom["tab_bar_present"] and dom["s1_selected"]:
-        return "sentences"
-    if not dom["tab_bar_present"]:
-        return expected_dm if expected_dm in ("single", "multi") else "unknown"
+def _classify_observed_display_mode(dom: dict[str, Any]) -> str:
+    if dom.get("tab_bar_present"):
+        if dom.get("ov_selected") and not dom.get("s1_selected"):
+            return "overview"
+        if dom.get("s1_selected") and not dom.get("ov_selected"):
+            return "sentences"
+        return "unknown"
+    text_mode = dom.get("text_mode")
+    row_sents = dom.get("row_sentence_indices") or []
+    src_lines = dom.get("source_line_indices") or []
+    br_count = int(dom.get("source_br_count") or 0)
+    if text_mode == "single" and len(row_sents) == 1 and len(src_lines) == 1 and br_count == 0:
+        return "single"
+    if text_mode == "multi" and len(row_sents) >= 2 and len(src_lines) >= 2 and br_count >= 1:
+        return "multi"
+    return "unknown"
+
+
+def _classify_observed_highlight(dom: dict[str, Any], probe: dict[str, Any]) -> str:
+    if dom.get("hover_enabled") is True and bool(dom.get("same_lemma")) is True:
+        return "same_lemma" if probe.get("peer_highlighted") else "unknown"
+    if dom.get("hover_enabled") is True and bool(dom.get("same_lemma")) is False:
+        return "hover_highlight" if probe.get("peer_highlighted") is False else "unknown"
+    if dom.get("hover_enabled") is False and bool(dom.get("same_lemma")) is False:
+        ok = (
+            bool(probe.get("active_subtoken_marked"))
+            and bool(probe.get("camel_selected"))
+            and bool(probe.get("case_unselected"))
+        )
+        return "active_subtoken" if ok else "unknown"
+    return "unknown"
+
+
+def _classify_observed_provider(evidence: dict[str, Any]) -> str:
+    rendered = evidence.get("rendered_text")
+    db_dest = evidence.get("db_word_destination")
+    if not rendered or rendered != db_dest:
+        return "unknown"
+    new_trans_reqs = evidence.get("new_trans_reqs") or []
+    new_if_reqs = evidence.get("new_if_reqs") or []
+    offline_false = int(evidence.get("offline_probe_false_count") or 0)
+    if new_if_reqs and not new_trans_reqs and db_dest == "trans_Tisch" and evidence.get("db_ipa") == "/ipa_Tisch/":
+        return "intellifiller"
+    trans_providers = {r.get("provider") for r in new_trans_reqs}
+    if not new_if_reqs and trans_providers == {"google"} and offline_false == 0 and db_dest == "google: Tisch":
+        return "google"
+    if not new_if_reqs and trans_providers == {"argos"} and db_dest == "argos: Tisch":
+        return "offline" if offline_false >= 1 else "argos"
     return "unknown"
 
 
@@ -725,47 +865,44 @@ def _verify_audio_dispatch(
     assert any(bool(c.get("stateless")) is expect_stateless for c in new_calls), new_calls
 
 
-def _verify_highlight_axis_behavior(page: Any, highlight_mode: str, before_geom: dict[str, Any]) -> None:
+def _observe_highlight_axis_behavior(
+    page: Any, dom_state: dict[str, Any], before_geom: dict[str, Any]
+) -> dict[str, Any]:
     haus_tokens = page.locator('[data-testid="kw-source-token"][data-lower-clean="haus"]:visible')
     assert haus_tokens.count() >= 2
-    if highlight_mode == "same_lemma":
+    if dom_state.get("hover_enabled") is True:
         haus_tokens.first.hover()
         _settle_frames(page)
         peer_cls = haus_tokens.nth(1).get_attribute("class") or ""
-        assert "lemma-peer-highlight" in peer_cls, f"Expected lemma-peer-highlight, got {peer_cls!r}"
         _assert_lines_and_rects_unchanged(before_geom, _full_line_geometry_snapshot(page))
-        return
-    if highlight_mode == "hover_highlight":
-        haus_tokens.first.hover()
-        _settle_frames(page)
-        peer_cls = haus_tokens.nth(1).get_attribute("class") or ""
-        assert "lemma-peer-highlight" not in peer_cls, peer_cls
-        _assert_lines_and_rects_unchanged(before_geom, _full_line_geometry_snapshot(page))
-        return
+        return {"peer_highlighted": "lemma-peer-highlight" in peer_cls}
     camel_tok = page.locator('[data-testid="kw-source-token"][data-lower-clean="camel"]:visible').first
     camel_tok.click()
     _settle_frames(page)
     camel_cls = camel_tok.get_attribute("class") or ""
-    assert "active-subtoken" in camel_cls, f"Expected active-subtoken on camel, got {camel_cls!r}"
     camel_row = page.locator('[data-testid="kw-lemma-row"]').filter(
         has=page.locator('[data-testid="kw-cell-lemma"]', has_text="camel")
     ).first
     case_row = page.locator('[data-testid="kw-lemma-row"]').filter(
         has=page.locator('[data-testid="kw-cell-lemma"]', has_text="case")
     ).first
-    assert camel_row.get_attribute("data-selected") == "1"
-    assert case_row.get_attribute("data-selected") == "0"
     _assert_lines_and_rects_unchanged(before_geom, _full_line_geometry_snapshot(page))
+    return {
+        "active_subtoken_marked": "active-subtoken" in camel_cls,
+        "camel_selected": camel_row.get_attribute("data-selected") == "1",
+        "case_unselected": case_row.get_attribute("data-selected") == "0",
+    }
 
 
-def _verify_reword_provider_outcome(
+def _observe_reword_provider_outcome(
     world: E2EWorld,
     page: Any,
     zid: str,
-    provider_mode: str,
-) -> None:
+    offline_probe_state: dict[str, int],
+) -> dict[str, Any]:
     trans_before = len(world.twins.translation.requests)
     if_before = len(world.twins.intellifiller.requests)
+    probe_before = int(offline_probe_state.get("false_count") or 0)
     tisch_row = page.locator('[data-testid="kw-lemma-row"]').filter(
         has=page.locator('[data-testid="kw-cell-lemma"]', has_text="Tisch")
     ).first
@@ -776,78 +913,58 @@ def _verify_reword_provider_outcome(
     with page.expect_response(lambda r: "/session/reword" in r.url and r.status == 200):
         page.get_by_test_id("kw-btn-reword").click()
 
-    expected_text_map = {
-        "google": "google: Tisch",
-        "argos": "argos: Tisch",
-        "intellifiller": "trans_Tisch",
-        "offline": "argos: Tisch",
-    }
-    expected_text = expected_text_map[provider_mode]
     page.wait_for_function(
-        """exp => {
+        """() => {
             const rows = Array.from(document.querySelectorAll('[data-testid="kw-lemma-row"]'));
             const row = rows.find(r => {
                 const l = r.querySelector('[data-testid="kw-cell-lemma"]');
                 return l && l.textContent.trim() === 'Tisch';
             });
             const c = row && row.querySelector('[data-testid="kw-cell-translation"]');
-            return Boolean(c && c.textContent.trim() === exp);
-        }""",
-        arg=expected_text,
+            const txt = c ? c.textContent.trim() : '';
+            return Boolean(txt && txt !== 'стол');
+        }"""
     )
+    rendered_text = (tisch_row.locator('[data-testid="kw-cell-translation"]').text_content() or "").strip()
     world.flush_pending_saves(page)
     tisch_word = next(w for w in world.get_words(zid) if w["sentence_index"] == 1 and w["token_order"] == 1)
-    assert tisch_word["word_destination"] == expected_text
-    if provider_mode == "intellifiller":
-        assert len(world.twins.intellifiller.requests) > if_before
-        assert tisch_word["ipa"] == "/ipa_Tisch/"
-        return
-    new_trans_reqs = world.twins.translation.requests[trans_before:]
-    assert new_trans_reqs, f"Expected TranslationTwin request for {provider_mode}"
-    if provider_mode == "offline":
-        assert any(r.get("provider") == "argos" for r in new_trans_reqs), new_trans_reqs
-        assert not any(r.get("provider") == "google" for r in new_trans_reqs), new_trans_reqs
-    else:
-        assert any(r.get("provider") == provider_mode for r in new_trans_reqs), new_trans_reqs
+    return {
+        "new_trans_reqs": list(world.twins.translation.requests[trans_before:]),
+        "new_if_reqs": list(world.twins.intellifiller.requests[if_before:]),
+        "offline_probe_false_count": int(offline_probe_state.get("false_count") or 0) - probe_before,
+        "rendered_text": rendered_text,
+        "db_word_destination": str(tisch_word.get("word_destination") or ""),
+        "db_ipa": str(tisch_word.get("ipa") or ""),
+    }
 
 
-@pytest.mark.parametrize("case", INTERACTION_PAIRWISE_CASES, ids=_interaction_case_id)
-def test_ui_interaction_pairwise_matrix(
+@pytest.fixture(scope="module")
+def _observed_interaction_registry():
+    registry: dict[str, dict[str, str]] = {}
+    yield registry
+    if len(registry) == len(INTERACTION_PAIRWISE_CASES):
+        uncovered = _evaluate_observed_matrix_coverage(list(registry.values()))
+        assert uncovered == set(), f"Observed pairwise matrix missed 2-way pairs: {sorted(uncovered)}"
+
+
+def _observe_interaction_case(
     e2e_world: E2EWorld,
     e2e_page: Any,
-    monkeypatch: pytest.MonkeyPatch,
+    zid: str,
     case: dict[str, str],
-) -> None:
-    """Task 6.2: Verify all 129 supported 2-way pairs with effective config, geometry, audio, and Re-word."""
-    case_idx = INTERACTION_PAIRWISE_CASES.index(case)
-    zid = f"202612200620{case_idx + 1:02d}"
-    console_errors: list[str] = []
-    audio_reqs: list[str] = []
-    e2e_page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
-    e2e_page.on("request", lambda req: audio_reqs.append(req.url) if "/api/v1/audio/synthesize" in req.url else None)
-    if case["audio"] == "browser_tts":
-        e2e_page.add_init_script(_BROWSER_TTS_STUB_JS)
-
-    _apply_interaction_case_config(e2e_world, case, monkeypatch=monkeypatch)
-    _seed_interaction_matrix_session(e2e_world, zid, single_sentence=(case["display_mode"] == "single"))
-    e2e_page.set_viewport_size({"width": 1024, "height": 768})
+    offline_probe_state: dict[str, int],
+    audio_reqs: list[str],
+    *,
+    click_overview: bool,
+) -> dict[str, str]:
     # Intentionally omit ?theme= so [ui] theme config is verified as actually honored at runtime.
     e2e_world.open_desk(e2e_page, zid)
-    if case["display_mode"] == "overview":
+    if click_overview:
         e2e_page.get_by_test_id("kw-tab-chip-1").click()
         assert e2e_page.get_by_test_id("kw-tab-chip-1").get_attribute("aria-selected") == "true"
     _settle_frames(e2e_page)
 
     dom_state = _read_effective_runtime_dom(e2e_page)
-    observed = {
-        "display_mode": _classify_observed_display_mode(dom_state, case["display_mode"]),
-        "provider": case["provider"],
-        "hover_enabled": dom_state["hover_enabled"],
-        "same_lemma": dom_state["same_lemma"],
-        "theme": dom_state["theme"],
-        "audio_engine": dom_state["audio_engine"],
-    }
-    _assert_effective_runtime_settings(case, observed)
     _verify_german_edge_case_dom(e2e_page)
 
     before_geom = _full_line_geometry_snapshot(e2e_page)
@@ -861,10 +978,86 @@ def test_ui_interaction_pairwise_matrix(
     _settle_frames(e2e_page)
     _assert_lines_and_rects_unchanged(before_geom, _full_line_geometry_snapshot(e2e_page))
 
-    _verify_highlight_axis_behavior(e2e_page, case["highlight"], before_geom)
-    _verify_reword_provider_outcome(e2e_world, e2e_page, zid, case["provider"])
+    hl_probe = _observe_highlight_axis_behavior(e2e_page, dom_state, before_geom)
+    provider_evidence = _observe_reword_provider_outcome(e2e_world, e2e_page, zid, offline_probe_state)
     _assert_lines_and_rects_unchanged(before_geom, _full_line_geometry_snapshot(e2e_page))
+    return {
+        "display_mode": _classify_observed_display_mode(dom_state),
+        "provider": _classify_observed_provider(provider_evidence),
+        "highlight": _classify_observed_highlight(dom_state, hl_probe),
+        "theme": dom_state["theme"],
+        "audio": dom_state["audio_engine"],
+    }
+
+
+@pytest.mark.parametrize("case", INTERACTION_PAIRWISE_CASES, ids=_interaction_case_id)
+def test_ui_interaction_pairwise_matrix(
+    e2e_world: E2EWorld,
+    e2e_page: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    _observed_interaction_registry: dict[str, dict[str, str]],
+    case: dict[str, str],
+) -> None:
+    """Task 6.2 / Phase 5 F9: Verify 129/129 observed 2-way pairs with zero expected-value substitution."""
+    case_idx = INTERACTION_PAIRWISE_CASES.index(case)
+    zid = f"202612200620{case_idx + 1:02d}"
+    console_errors: list[str] = []
+    audio_reqs: list[str] = []
+    e2e_page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+    e2e_page.on("request", lambda req: audio_reqs.append(req.url) if "/api/v1/audio/synthesize" in req.url else None)
+    if case["audio"] == "browser_tts":
+        e2e_page.add_init_script(_BROWSER_TTS_STUB_JS)
+
+    offline_probe_state = _apply_interaction_case_config(e2e_world, case, monkeypatch=monkeypatch)
+    _seed_interaction_matrix_session(e2e_world, zid, single_sentence=(case["display_mode"] == "single"))
+    e2e_page.set_viewport_size({"width": 1024, "height": 768})
+    observed = _observe_interaction_case(
+        e2e_world,
+        e2e_page,
+        zid,
+        case,
+        offline_probe_state,
+        audio_reqs,
+        click_overview=(case["display_mode"] == "overview"),
+    )
+    _assert_effective_runtime_settings(case, observed)
+    _observed_interaction_registry[_interaction_case_id(case)] = observed
     assert console_errors == [], f"Unexpected console errors in {case}: {console_errors}"
+
+
+def test_ui_interaction_matrix_forced_ignored_settings_detected_live(
+    e2e_world: E2EWorld,
+    e2e_page: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Phase 5 Task 5.5: Live ignored provider and swapped display_mode fail observed verification."""
+    # 1. Expected provider='google', forced runtime provider='argos' -> AssertionError mentions 'provider'
+    fake_google_case = {
+        "display_mode": "single",
+        "provider": "google",
+        "highlight": "hover_highlight",
+        "theme": "dark",
+        "audio": "browser_tts",
+    }
+    e2e_page.add_init_script(_BROWSER_TTS_STUB_JS)
+    offline_state = _apply_interaction_case_config(e2e_world, fake_google_case, monkeypatch=monkeypatch)
+    e2e_world.config.set("pipeline", "lemma_reprocess_provider", "argos")
+    zid_p = "20261221550001"
+    _seed_interaction_matrix_session(e2e_world, zid_p, single_sentence=True)
+    e2e_page.set_viewport_size({"width": 1024, "height": 768})
+    audio_reqs: list[str] = []
+    obs_p = _observe_interaction_case(
+        e2e_world, e2e_page, zid_p, fake_google_case, offline_state, audio_reqs, click_overview=False
+    )
+    assert obs_p["display_mode"] == "single"
+    assert obs_p["provider"] == "argos"
+    with pytest.raises(AssertionError, match="provider"):
+        _assert_effective_runtime_settings(fake_google_case, obs_p)
+
+    # 2. Expected display_mode='multi', seeded single-sentence no-tab DOM -> AssertionError mentions 'display_mode'
+    fake_multi_case = dict(fake_google_case, display_mode="multi", provider="argos")
+    with pytest.raises(AssertionError, match="display_mode"):
+        _assert_effective_runtime_settings(fake_multi_case, obs_p)
 
 
 def test_ui_interaction_matrix_concurrent_save_and_edge_cases(

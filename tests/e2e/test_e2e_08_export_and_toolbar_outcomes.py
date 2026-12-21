@@ -430,6 +430,11 @@ def test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_s
             "text": {"state": "missing", "sentence_indices": [1], "buckets": {"missing": [1]}},
             "lemmas": [],
         }
+        cov = body["data"].get("work_coverage")
+        if isinstance(cov, dict) and isinstance(cov.get("sentences"), list):
+            for entry in cov["sentences"]:
+                if isinstance(entry, dict) and entry.get("sentence_index") == 1:
+                    entry["state"] = "missing"
         route.fulfill(response=resp, json=body)
 
     e2e_page.route("**/session/status?*", _stale_after_retext)
@@ -876,3 +881,183 @@ def test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider
     finally:
         with e2e_world.adapter.db.get_connection() as conn:
             conn.execute("ALTER TABLE sentences_offline RENAME TO sentences;")
+
+
+@pytest.mark.parametrize("trigger_mode", ["button", "f5"])
+def test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_and_retext_dual_dest(
+    e2e_world: E2EWorld,
+    e2e_page,
+    trigger_mode: str,
+) -> None:
+    """Phase 5 Task 5.3: Update/F5 pending save, dual-dest Re-text, contradictions, coercion, and remount."""
+    zid = f"202612215300{'01' if trigger_mode == 'button' else '02'}"
+    e2e_world.seed_two_sentence_session(zid)
+    with e2e_world.adapter.db.get_connection() as conn:
+        conn.execute(
+            "UPDATE sentences SET sentence_destination = '[FAILED]', sentence_destination2 = 'distinct-padded-kept', "
+            "text_provenance = NULL WHERE session_zid = ? AND sentence_index = 1;",
+            (zid,),
+        )
+    e2e_world.open_desk(e2e_page, zid)
+    status_region = e2e_page.get_by_role("status", name="Update status", exact=True)
+
+    # 1. Pending save commits BEFORE recovery read; Re-text preserves distinct main & padded destinations.
+    order_log: list[str] = []
+    e2e_page.route("**/session/save", lambda r: (order_log.append("save"), r.continue_()))
+    e2e_page.route(
+        "**/session/status?*",
+        lambda r: (order_log.append("status_committed") if "committed=1" in r.request.url else None, r.continue_()),
+    )
+    try:
+        trans_cell = e2e_page.get_by_test_id("kw-cell-translation").first
+        trans_cell.dblclick()
+        editor = e2e_page.get_by_test_id("kw-cell-editor")
+        editor.fill("kept-pending-edit")
+        e2e_page.keyboard.press("Enter")
+        _trigger_update(e2e_page, trigger_mode)
+        expect(e2e_page.locator(".kw-toast-success", has_text="Session updated")).to_have_count(1)
+        assert order_log.index("save") < order_log.index("status_committed")
+    finally:
+        e2e_page.unroute("**/session/save")
+        e2e_page.unroute("**/session/status?*")
+
+    sents_after = {s["sentence_index"]: s for s in e2e_world.get_sentences(zid)}
+    assert sents_after[1]["sentence_destination"] and sents_after[1]["sentence_destination"] != "[FAILED]"
+    assert sents_after[1]["sentence_destination2"] == "distinct-padded-kept"
+    assert sents_after[1]["sentence_destination"] != sents_after[1]["sentence_destination2"]
+    assert any(w["word_destination"] == "kept-pending-edit" for w in e2e_world.get_words(zid))
+
+    # 2. Initial coercion / unsafe revision blocks dispatch with 0 mutations.
+    for bad_label, mut_fn in (
+        ("array_idx", lambda d: d.update(unresolved_work={
+            "text": {"state": "failed", "sentence_indices": [[1]]}, "lemmas": []
+        })),
+        ("hex_rev", lambda d: d["work_coverage"].update(revision="0x1")),
+        ("unsafe_rev", lambda d: d["work_coverage"].update(revision=9007199254740993)),
+    ):
+        with e2e_world.adapter.db.get_connection() as conn:
+            conn.execute(
+                "UPDATE sentences SET sentence_destination = '[FAILED]', text_provenance = NULL "
+                "WHERE session_zid = ? AND sentence_index = 1;",
+                (zid,),
+            )
+        e2e_world.reload_desk(e2e_page)
+        mut_calls: list[str] = []
+        e2e_page.route("**/session/retext", lambda r: (mut_calls.append("retext"), r.abort("failed")))
+        e2e_page.route("**/session/reword", lambda r: (mut_calls.append("reword"), r.abort("failed")))
+
+        def _make_bad_init(fn):
+            def _handler(route) -> None:
+                if "committed=1" not in route.request.url:
+                    route.continue_()
+                    return
+                resp = route.fetch()
+                body = resp.json()
+                fn(body["data"])
+                route.fulfill(response=resp, json=body)
+            return _handler
+
+        bad_init_fn = _make_bad_init(mut_fn)
+        e2e_page.route("**/session/status?*", bad_init_fn)
+        try:
+            _trigger_update(e2e_page, trigger_mode)
+            expect(status_region).to_have_attribute("data-update-phase", "failed")
+            assert mut_calls == [], bad_label
+            assert e2e_page.locator(".kw-toast-success", has_text="Session updated").count() == 0
+        finally:
+            e2e_page.unroute("**/session/status?*", bad_init_fn)
+            e2e_page.unroute("**/session/retext")
+            e2e_page.unroute("**/session/reword")
+
+    # 3. Post-recovery contradictory duplicates (both orders), identical duplicate, and bucket disagreement.
+    contradictions = (
+        ("dup_complete_then_failed", lambda d: d["work_coverage"].update(sentences=[
+            {"sentence_index": 1, "state": "complete"}, {"sentence_index": 1, "state": "failed"},
+        ])),
+        ("dup_failed_then_complete", lambda d: d["work_coverage"].update(sentences=[
+            {"sentence_index": 1, "state": "failed"}, {"sentence_index": 1, "state": "complete"},
+        ])),
+        ("dup_identical", lambda d: d["work_coverage"].update(sentences=[
+            {"sentence_index": 1, "state": "complete"}, {"sentence_index": 1, "state": "complete"},
+        ])),
+        ("bucket_disagree", lambda d: (
+            d.update(unresolved_work={
+                "text": {"state": "missing", "sentence_indices": [1], "buckets": {"missing": [1]}},
+                "lemmas": [],
+            }),
+            d["work_coverage"].update(sentences=[{"sentence_index": 1, "state": "complete"}]),
+        )),
+    )
+    for label, mut_fn in contradictions:
+        with e2e_world.adapter.db.get_connection() as conn:
+            conn.execute(
+                "UPDATE sentences SET sentence_destination = '[FAILED]', text_provenance = NULL "
+                "WHERE session_zid = ? AND sentence_index = 1;",
+                (zid,),
+            )
+        e2e_world.reload_desk(e2e_page)
+        seen = [0]
+        retext_cnt: list[int] = []
+
+        def _make_after_mut(fn, counter):
+            def _handler(route) -> None:
+                if "committed=1" not in route.request.url:
+                    route.continue_()
+                    return
+                counter[0] += 1
+                resp = route.fetch()
+                body = resp.json()
+                if counter[0] >= 2:
+                    fn(body["data"])
+                route.fulfill(response=resp, json=body)
+            return _handler
+
+        after_fn = _make_after_mut(mut_fn, seen)
+        e2e_page.route("**/session/retext", lambda r: (retext_cnt.append(1), r.continue_()))
+        e2e_page.route("**/session/status?*", after_fn)
+        try:
+            _trigger_update(e2e_page, trigger_mode)
+            expect(status_region).to_have_attribute("data-update-phase", "unknown")
+            _expire_toasts(e2e_page)
+            expect(status_region).to_contain_text("unknown")
+            assert "Session updated" not in (status_region.text_content() or ""), label
+            assert len(retext_cnt) == 1, label
+            # Duplicate trigger while uncertain + query-only Refresh view add zero extra mutations.
+            e2e_page.evaluate("() => { void window.onUpdateClick(); }")
+            status_region.get_by_role("button", name="Refresh view", exact=True).click()
+            expect(e2e_page.locator(".kw-toast-info").last).to_contain_text("View refreshed")
+            assert len(retext_cnt) == 1, label
+        finally:
+            e2e_page.unroute("**/session/status?*", after_fn)
+            e2e_page.unroute("**/session/retext")
+
+    # 4. Partial success (text saved, word failed) & single resolved contraction sibling.
+    zid_c = f"202612215300{'11' if trigger_mode == 'button' else '12'}"
+    _seed_contraction_session(e2e_world, zid_c)
+    with e2e_world.adapter.db.get_connection() as conn:
+        conn.execute(
+            "UPDATE sentences SET sentence_destination = '[FAILED]', text_provenance = NULL "
+            "WHERE session_zid = ? AND sentence_index = 1;",
+            (zid_c,),
+        )
+    e2e_world.open_desk(e2e_page, zid_c)
+    e2e_page.route(
+        "**/session/reword",
+        lambda r: r.fulfill(
+            status=503,
+            content_type="application/json",
+            body='{"status":"error","message":"Word retry down","trace_id":"p5-part-1"}',
+        ),
+    )
+    try:
+        _trigger_update(e2e_page, trigger_mode)
+        expect(status_region).to_have_attribute("data-update-phase", "partial")
+        expect(status_region).to_contain_text("Text saved")
+        expect(status_region).to_contain_text("p5-part-1")
+        assert e2e_page.locator(".kw-toast-success", has_text="Session updated").count() == 0
+    finally:
+        e2e_page.unroute("**/session/reword")
+
+    # Complete recovery once word provider responds cleanly yields exactly one 'Session updated'.
+    _trigger_update(e2e_page, trigger_mode)
+    expect(e2e_page.locator(".kw-toast-success", has_text="Session updated")).to_have_count(1)
