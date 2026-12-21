@@ -4176,3 +4176,219 @@ def test_phase1_quality_gate_unpinned_groups_and_inventory_parity():
         e1_spec, {"selected": all_nodes, "item_markers": remarked_markers}, inventory=inv
     )
     assert err_rem is not None and "REMARKED" in err_rem
+
+
+def test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview():
+    """Step 7.16 Phase 2: Pure planner checks for intent, anchors, coherence, extras, and Overview slots."""
+    import kardenwort_bundle_contracts as bc
+    import kardenwort_tsv_contracts as tc
+
+    base_sess = {
+        "zid": "20261221101001",
+        "slug": "p2-unit",
+        "source_language": "de",
+        "target_language": "en",
+        "text_mode": "multi",
+        "source_raw_text": "  Das Haus im Baum.  \n\nDer Hund.",
+    }
+    ex_sents = {
+        1: {"sentence_index": 1, "sentence_source": "  Das Haus im Baum.  ", "sentence_destination": "S1"},
+        2: {"sentence_index": 2, "sentence_source": "Der Hund.", "sentence_destination": "S2"},
+    }
+    ex_words = [
+        {
+            "id": 1, "session_zid": base_sess["zid"], "sentence_index": 1, "token_order": 3,
+            "quotation": "im", "lemma": "in", "word_destination": "in",
+            "extra_fields": {"Note": "keep-n", "TextSourceURL": "https://ex.test", "WordSource2": "in2"},
+        },
+        {
+            "id": 2, "session_zid": base_sess["zid"], "sentence_index": 1, "token_order": 3,
+            "quotation": "im", "lemma": "dem", "word_destination": "the",
+        },
+        {
+            "id": 3, "session_zid": base_sess["zid"], "sentence_index": 1, "token_order": 8,
+            "quotation": "Baum", "lemma": "Baum", "word_destination": "tree",
+        },
+        {
+            "id": 4, "session_zid": base_sess["zid"], "sentence_index": 2, "token_order": 0,
+            "quotation": "Hund", "lemma": "Hund", "word_destination": "dog",
+        },
+    ]
+
+    # 1. Unmarked compatibility write rejects missing sibling, partial contraction, and identity swap
+    for bad_words in (
+        [ex_words[0], ex_words[1], ex_words[3]],
+        [ex_words[0], ex_words[2], ex_words[3]],
+        [
+            ex_words[0],
+            ex_words[1],
+            {**ex_words[2], "id": None, "lemma": "Busch", "quotation": "Busch"},
+            ex_words[3],
+        ],
+    ):
+        with pytest.raises(bc.BundleContractError) as exc:
+            bc.plan_session_bundle_persistence(
+                session={"zid": base_sess["zid"]},
+                sentences=list(ex_sents.values()),
+                words=bad_words,
+                save_mode=None,
+                insert_only=False,
+                existing_session=base_sess,
+                existing_sentences_by_idx=ex_sents,
+                existing_words=ex_words,
+                existing_overview_coords={(1, 3), (2, 0)},
+                now_iso="2026-12-21T10:00:00+00:00",
+            )
+        assert exc.value.error_code == "INVALID_STATE"
+
+    # 2. Explicit empty clear vs blank zero-word sentence vs raw-only drift & whitespace preservation
+    empty_plan = bc.plan_session_bundle_persistence(
+        session={"zid": base_sess["zid"], "source_raw_text": ""},
+        sentences=[],
+        words=[],
+        save_mode=bc.SAVE_MODE_REPLACE,
+        insert_only=False,
+        existing_session=base_sess,
+        existing_sentences_by_idx=ex_sents,
+        existing_words=ex_words,
+        existing_overview_coords={(1, 3), (2, 0)},
+        now_iso="2026-12-21T10:00:00+00:00",
+    )
+    assert empty_plan.clear_all_sentences and empty_plan.clear_all_words and empty_plan.clear_all_overview
+    assert empty_plan.session_record["source_raw_text"] == ""
+
+    blank_zero_plan = bc.plan_session_bundle_persistence(
+        session={"zid": base_sess["zid"], "source_raw_text": ""},
+        sentences=[{"sentence_index": 1, "sentence_source": ""}],
+        words=[],
+        save_mode=bc.SAVE_MODE_REPLACE,
+        insert_only=False,
+        existing_session=base_sess,
+        existing_sentences_by_idx=ex_sents,
+        existing_words=ex_words,
+        existing_overview_coords={(1, 3), (2, 0)},
+        now_iso="2026-12-21T10:00:00+00:00",
+    )
+    assert len(blank_zero_plan.sentences_to_upsert) == 1
+    assert blank_zero_plan.sentences_to_upsert[0]["sentence_source"] == ""
+    assert blank_zero_plan.clear_all_words is True
+    assert set(blank_zero_plan.overview_coords_to_delete) == {(1, 3), (2, 0)}
+
+    # Unchanged raw formatting preserved when source_raw_text omitted
+    keep_raw = bc.plan_session_bundle_persistence(
+        session={"zid": base_sess["zid"]},
+        sentences=None,
+        words=[{"sentence_index": 1, "token_order": 3, "lemma": "in", "extra_fields": {"Note": ""}}],
+        save_mode=bc.SAVE_MODE_SPARSE,
+        insert_only=False,
+        existing_session=base_sess,
+        existing_sentences_by_idx=ex_sents,
+        existing_words=ex_words,
+        existing_overview_coords={(1, 3), (2, 0)},
+        now_iso="2026-12-21T10:00:00+00:00",
+    )
+    assert keep_raw.session_record["source_raw_text"] == base_sess["source_raw_text"]
+    assert keep_raw.words_to_update[0]["extra_fields"] == {
+        "TextSourceURL": "https://ex.test",
+        "WordSource2": "in2",
+    }
+    assert keep_raw.overview_coords_to_delete == ()
+
+    # Explicit empty WordSource2 preserved in per-key merge
+    ws2_keep = bc.plan_session_bundle_persistence(
+        session={"zid": base_sess["zid"]},
+        sentences=None,
+        words=[{"sentence_index": 1, "token_order": 3, "lemma": "in", "extra_fields": {"WordSource2": ""}}],
+        save_mode=bc.SAVE_MODE_SPARSE,
+        insert_only=False,
+        existing_session=base_sess,
+        existing_sentences_by_idx=ex_sents,
+        existing_words=ex_words,
+        existing_overview_coords=set(),
+        now_iso="2026-12-21T10:00:00+00:00",
+    )
+    assert ws2_keep.words_to_update[0]["extra_fields"]["WordSource2"] == ""
+    assert ws2_keep.words_to_update[0]["extra_fields"]["Note"] == "keep-n"
+
+    # Padded multi-sentence raw text coherence succeeds; drifting raw text fails
+    assert bc.resolve_session_source_raw_text(
+        "Alpha beta.\n\nGamma delta.",
+        existing_raw_text=None,
+        final_sentences=[
+            {"sentence_index": 1, "sentence_source": "Alpha beta. Gamma"},
+            {"sentence_index": 2, "sentence_source": "beta. Gamma delta."},
+        ],
+        existing_sentences_by_idx={},
+        text_mode="multi",
+        has_existing_session=False,
+        session_zid="20261221101002",
+    ) == "Alpha beta.\n\nGamma delta."
+    with pytest.raises(bc.BundleContractError):
+        bc.resolve_session_source_raw_text(
+            "Alpha beta.\n\nCompletely wrong.",
+            existing_raw_text=None,
+            final_sentences=[
+                {"sentence_index": 1, "sentence_source": "Alpha beta. Gamma"},
+                {"sentence_index": 2, "sentence_source": "beta. Gamma delta."},
+            ],
+            existing_sentences_by_idx={},
+            text_mode="multi",
+            has_existing_session=False,
+            session_zid="20261221101002",
+        )
+
+    # 3. Sparse changed sentence rejects omitted words or partial words; clears old sentence when complete
+    with pytest.raises(bc.BundleContractError):
+        bc.plan_session_bundle_persistence(
+            session={"zid": base_sess["zid"]},
+            sentences=[{"sentence_index": 1, "sentence_source": "Ein Auto."}],
+            words=[{"sentence_index": 2, "token_order": 0, "lemma": "Hund", "word_destination": "dog-2"}],
+            save_mode=bc.SAVE_MODE_SPARSE,
+            insert_only=False,
+            existing_session=base_sess,
+            existing_sentences_by_idx=ex_sents,
+            existing_words=ex_words,
+            existing_overview_coords={(1, 3), (2, 0)},
+            now_iso="2026-12-21T10:00:00+00:00",
+        )
+    sp_replace_s1 = bc.plan_session_bundle_persistence(
+        session={"zid": base_sess["zid"]},
+        sentences=[{"sentence_index": 1, "sentence_source": "Ein Auto."}],
+        words=[{"sentence_index": 1, "token_order": 0, "quotation": "Auto", "lemma": "Auto"}],
+        save_mode=bc.SAVE_MODE_SPARSE,
+        insert_only=False,
+        existing_session=base_sess,
+        existing_sentences_by_idx=ex_sents,
+        existing_words=ex_words,
+        existing_overview_coords={(1, 3), (2, 0)},
+        now_iso="2026-12-21T10:00:00+00:00",
+    )
+    assert sp_replace_s1.changed_sentence_word_clears == (1,)
+    assert sp_replace_s1.overview_coords_to_delete == ((1, 3),)
+
+    # 4. Row id / word_id conflict & padded owner/id header plan checks on real 92-col mapping
+    with pytest.raises(bc.BundleContractError):
+        bc.plan_session_bundle_persistence(
+            session={"zid": base_sess["zid"]},
+            sentences=None,
+            words=[{"id": 1, "word_id": 2, "sentence_index": 1, "token_order": 3, "lemma": "in"}],
+            save_mode=bc.SAVE_MODE_SPARSE,
+            insert_only=False,
+            existing_session=base_sess,
+            existing_sentences_by_idx=ex_sents,
+            existing_words=ex_words,
+            existing_overview_coords=set(),
+            now_iso="2026-12-21T10:00:00+00:00",
+        )
+    mapping_path = Path(__file__).resolve().parents[2] / "anki-mapping.ini"
+    real_mapping = desk.load_anki_mapping(mapping_path)
+    real_headers = list(real_mapping["fields"])
+    real_roles = desk.get_role_fields(real_mapping, real_headers)
+    real_plan = tc.build_tsv_header_plan(real_headers, role_fields=real_roles)
+    assert len(real_plan.clean_headers) == 92
+    padded_plan = tc.build_tsv_header_plan([" SessionZid ", " word_id ", "TokenOrder", "WordSource"])
+    assert padded_plan.col("session_zid") == 0 and 0 in padded_plan.consumed_indices
+    assert padded_plan.col("word_id") == 1 and 1 in padded_plan.consumed_indices
+    for bad_hdr in (["id", "word_id", "WordSource"], ["pos", "WordSourcePOS", "WordSource"]):
+        with pytest.raises(tc.TsvContractError):
+            tc.build_tsv_header_plan(bad_hdr)

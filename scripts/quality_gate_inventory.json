@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "reviewed_revision": "1b425fa742b99c0b49fbcc3f5e3b87fb5caf0b51+step7.16-phase1",
-  "total_collected": 725,
+  "total_collected": 728,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -902,6 +902,12 @@
       "integration"
     ],
     "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity": [
+      "integration"
+    ],
+    "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_f3_f5_mutation_policy_controls": [
+      "integration"
+    ],
+    "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences": [
       "integration"
     ],
     "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]": [
@@ -1805,6 +1811,9 @@
       "unit"
     ],
     "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse": [
+      "unit"
+    ],
+    "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview": [
       "unit"
     ],
     "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene": [
@@ -2890,6 +2899,8 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_f2_direct_source_validation_and_historical_parity",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_f3_source_replacement_invalidates_dependents_and_metadata",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_f3_f5_mutation_policy_controls",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -3110,6 +3121,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_state_contract_client_and_occurrence_identities",
       "tests/unit/test_contracts_and_config_invariants.py::test_state_runtime_owner_empty_backend_and_item11a_default_alignment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -3623,6 +3635,8 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_f2_direct_source_validation_and_historical_parity",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_f3_source_replacement_invalidates_dependents_and_metadata",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_f3_f5_mutation_policy_controls",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -3916,6 +3930,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_state_contract_client_and_occurrence_identities",
       "tests/unit/test_contracts_and_config_invariants.py::test_state_runtime_owner_empty_backend_and_item11a_default_alignment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -4391,6 +4406,8 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_f2_direct_source_validation_and_historical_parity",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_f3_source_replacement_invalidates_dependents_and_metadata",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_f3_f5_mutation_policy_controls",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -4720,6 +4737,8 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_f2_direct_source_validation_and_historical_parity",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_f3_source_replacement_invalidates_dependents_and_metadata",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_f3_f5_mutation_policy_controls",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -4940,6 +4959,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_state_contract_client_and_occurrence_identities",
       "tests/unit/test_contracts_and_config_invariants.py::test_state_runtime_owner_empty_backend_and_item11a_default_alignment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -5460,6 +5480,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_state_contract_client_and_occurrence_identities",
       "tests/unit/test_contracts_and_config_invariants.py::test_state_runtime_owner_empty_backend_and_item11a_default_alignment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -5848,6 +5869,8 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_f2_direct_source_validation_and_historical_parity",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_f3_source_replacement_invalidates_dependents_and_metadata",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_f3_f5_mutation_policy_controls",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -6102,6 +6125,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_state_contract_client_and_occurrence_identities",
       "tests/unit/test_contracts_and_config_invariants.py::test_state_runtime_owner_empty_backend_and_item11a_default_alignment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -6563,6 +6587,8 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_f2_direct_source_validation_and_historical_parity",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_f3_source_replacement_invalidates_dependents_and_metadata",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_f3_f5_mutation_policy_controls",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -6817,6 +6843,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_state_contract_client_and_occurrence_identities",
       "tests/unit/test_contracts_and_config_invariants.py::test_state_runtime_owner_empty_backend_and_item11a_default_alignment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -7338,6 +7365,8 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_f2_direct_source_validation_and_historical_parity",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_f3_source_replacement_invalidates_dependents_and_metadata",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_f3_f5_mutation_policy_controls",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -7592,6 +7621,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_state_contract_client_and_occurrence_identities",
       "tests/unit/test_contracts_and_config_invariants.py::test_state_runtime_owner_empty_backend_and_item11a_default_alignment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -8065,6 +8095,8 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_f2_direct_source_validation_and_historical_parity",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_f3_source_replacement_invalidates_dependents_and_metadata",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_f3_f5_mutation_policy_controls",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -8286,6 +8318,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_state_contract_client_and_occurrence_identities",
       "tests/unit/test_contracts_and_config_invariants.py::test_state_runtime_owner_empty_backend_and_item11a_default_alignment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",

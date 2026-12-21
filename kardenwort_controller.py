@@ -2998,7 +2998,22 @@ class EnrichmentQueue:
             if not _sqlite_session_active(storage_adapter, session_zid):
                 raise StructuredError(ErrorCode.NOT_FOUND, f"Session {session_zid} was deleted before word batch commit")
             if sqlite_updates:
-                updated = storage_adapter.batch_update_words(session_zid=session_zid, updates_list=sqlite_updates, zid=req_zid)
+                try:
+                    updated = storage_adapter.batch_update_words(
+                        session_zid=session_zid, updates_list=sqlite_updates, zid=req_zid
+                    )
+                except StructuredError as exc:
+                    if exc.error_code == ErrorCode.ROW_STALE:
+                        raise StructuredError(
+                            ErrorCode.NOT_FOUND, f"Session {session_zid} was deleted during word batch commit"
+                        ) from exc
+                    raise
+                except QuerySecurityError as exc:
+                    if exc.error_code == "ROW_STALE":
+                        raise StructuredError(
+                            ErrorCode.NOT_FOUND, f"Session {session_zid} was deleted during word batch commit"
+                        ) from exc
+                    raise
                 if updated == 0 and not _sqlite_session_active(storage_adapter, session_zid):
                     raise StructuredError(ErrorCode.NOT_FOUND, f"Session {session_zid} was deleted during word batch commit")
             return
@@ -4829,7 +4844,13 @@ class SessionArbiter:
                 sib_tsv = None
                 if is_sqlite:
                     if updates:
-                        storage_adapter.batch_update_words(session_zid=sib_zid, updates_list=updates, zid=sib_zid)
+                        try:
+                            storage_adapter.batch_update_words(session_zid=sib_zid, updates_list=updates, zid=sib_zid)
+                        except (StructuredError, QuerySecurityError) as exc:
+                            if getattr(exc, "error_code", None) in (ErrorCode.ROW_STALE, "ROW_STALE"):
+                                logger.debug("Skipping trashed sibling %s during enrichment propagation", sib_zid)
+                                continue
+                            raise
                 else:
                     sib_tsv = find_working_tsv(results_dir, sib_zid, sess_lang, storage_adapter=storage_adapter)
                     if sib_tsv:
@@ -5530,7 +5551,13 @@ class SessionArbiter:
                 sib_tsv = None
                 if is_sqlite:
                     if updates:
-                        storage_adapter.batch_update_words(session_zid=sib_zid, updates_list=updates, zid=sib_zid)
+                        try:
+                            storage_adapter.batch_update_words(session_zid=sib_zid, updates_list=updates, zid=sib_zid)
+                        except (StructuredError, QuerySecurityError) as exc:
+                            if getattr(exc, "error_code", None) in (ErrorCode.ROW_STALE, "ROW_STALE"):
+                                logger.debug("Skipping trashed sibling %s during translation propagation", sib_zid)
+                                continue
+                            raise
                 else:
                     sib_tsv = find_working_tsv(results_dir, sib_zid, sess_lang, storage_adapter=storage_adapter)
                     if sib_tsv:

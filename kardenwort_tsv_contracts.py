@@ -49,15 +49,28 @@ _DESK_META_MARKER_RE = re.compile(r"^#\s*kardenwort-desk-tsv-meta(?:\b|:)")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _BASE_ROLE_SYNONYMS: Dict[str, Tuple[str, ...]] = {
+    "word_id": ("word_id", "wordid", "id"),
     "token_order": ("tokenorder", "token_order"),
     "session_zid": ("session_zid", "sessionzid"),
     "sentence_index": ("sentencesourceindex",),
     "sentence_source": ("sentencesource",),
     "sentence_destination": ("sentencedestination",),
     "sentence_destination2": ("sentencedestination2",),
+    "text_provenance": ("text_provenance", "sentence_provenance"),
     "lemma": ("wordsource", "lemma"),
+    "inflected": ("wordsourceinflectedform", "inflected_form", "inflectedform"),
     "word_translation": ("worddestination", "word_destination", "word_translation"),
+    "word_destination_inflected": ("worddestinationinflectedform", "word_destination_inflected"),
     "selected": ("deskselected", "selected"),
+    "pos": ("wordsourcepos", "pos"),
+    "gender": ("wordsourcegender", "gender"),
+    "ipa": ("wordsourceipa", "ipa"),
+    "morphology": ("wordsourcemorphologyai", "morphology", "morphologyai"),
+    "leitner_box": ("leitnerbox", "leitner_box"),
+    "leitner_due": ("leitnerdue", "leitner_due"),
+    "classification_oxford": ("classificationoxford", "classification_oxford"),
+    "classification_goethe": ("classificationgoethe", "classification_goethe"),
+    "word_provenance": ("word_provenance", "provenance"),
 }
 _BASE_ALIAS_TO_ROLE: Dict[str, str] = {
     name: role_key
@@ -76,6 +89,7 @@ _DERIVED_CONTEXT_COLS: FrozenSet[str] = frozenset({
 
 _ROLE_RESOLUTION_SPEC: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]], ...] = (
     ("session_zid", ("session_zid", "sessionzid"), (), ()),
+    ("word_id", ("word_id", "wordid", "id"), (), ()),
     ("token_order", ("tokenorder", "token_order"), ("token_order",), ()),
     ("sentence_index", ("sentencesourceindex",), ("sentence_index",), ()),
     ("sentence_source", ("sentencesource",), ("sentence_source", "sentence"), ()),

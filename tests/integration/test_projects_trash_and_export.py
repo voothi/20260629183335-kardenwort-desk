@@ -286,6 +286,7 @@ def test_project_hierarchy_linking_synthesis_and_aggregation(tmp_path: Path):
     assert synth_rows_by_word["Mond"][note_b_col] == "beta-val"
 
     # Persisting synthesized session links synthesized_project_id cleanly
+    # Step 7.16 coherence policy: pass authoritative heading+member sentences matching source_raw_text.
     synth_zid = "20261214110099"
     adapter.save_session(
         session_zid=synth_zid,
@@ -294,9 +295,11 @@ def test_project_hierarchy_linking_synthesis_and_aggregation(tmp_path: Path):
         target_language="ru",
         text_mode="multi",
         source_raw_text=synth["source_raw_text"],
+        sentences=[{**s, "session_zid": synth_zid} for s in synth["sentences"]],
         headers=synth_headers,
         data_rows=synth["data_rows"],
         synthesized_project_id=root_id,
+        save_mode="replace",
     )
     synth_session = db.get_session(synth_zid)
     assert synth_session is not None

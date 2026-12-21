@@ -4793,6 +4793,462 @@ class SqliteStorageAdapter(StorageAdapter):
             "updated_views": len(view_updates),
         }
 
+    def _assert_active_session_in_conn(self, conn, session_zid: str) -> None:
+        from kardenwort_db import QuerySecurityError
+        try:
+            self.db._assert_session_not_trashed(conn, session_zid)
+        except QuerySecurityError as err:
+            raise StructuredError(ErrorCode.ROW_STALE, err.message) from err
+
+    @staticmethod
+    def _ensure_headers_with_token_order(
+        headers: List[str],
+        data_rows: List[List[str]],
+    ) -> Tuple[List[str], List[List[str]]]:
+        if any(str(h).strip().lower() in ("tokenorder", "token_order") for h in headers):
+            return headers, data_rows
+        return list(headers) + ["TokenOrder"], [list(r) + [str(i)] for i, r in enumerate(data_rows)]
+
+    def _build_adapter_session_record(
+        self,
+        session_zid: str,
+        *,
+        slug: str,
+        source_language: str,
+        target_language: str,
+        text_mode: str,
+        source_raw_text: Optional[str],
+        synthesized_project_id: Optional[int],
+        existing_sess: Optional[Dict[str, Any]],
+        now_iso: str,
+    ) -> Dict[str, Any]:
+        eff_slug = slug or (existing_sess.get("slug", "") if existing_sess else "")
+        eff_src_lang = source_language or (existing_sess.get("source_language", "") if existing_sess else "")
+        eff_tgt_lang = target_language or (existing_sess.get("target_language", "") if existing_sess else "")
+        eff_text_mode = (
+            text_mode
+            if (not existing_sess or text_mode != "single" or "text_mode" not in existing_sess)
+            else existing_sess.get("text_mode", "single")
+        )
+        rec: Dict[str, Any] = {
+            "zid": session_zid,
+            "slug": eff_slug or "",
+            "source_language": eff_src_lang or "",
+            "target_language": eff_tgt_lang or "",
+            "text_mode": eff_text_mode or "single",
+            "created_at": existing_sess.get("created_at", now_iso) if existing_sess else now_iso,
+            "updated_at": now_iso,
+        }
+        if synthesized_project_id is not None:
+            rec["synthesized_project_id"] = synthesized_project_id
+        elif existing_sess is not None and "synthesized_project_id" in existing_sess:
+            rec["synthesized_project_id"] = existing_sess.get("synthesized_project_id")
+        if source_raw_text is not None:
+            rec["source_raw_text"] = source_raw_text
+        return rec
+
+    def _extract_tabular_bundle_inputs(
+        self,
+        *,
+        session_zid: str,
+        header_plan: Any,
+        data_rows: List[List[str]],
+        sentences: Optional[List[Dict[str, Any]]],
+        existing_sess: Optional[Dict[str, Any]],
+        existing_sents_by_idx: Dict[int, Dict[str, Any]],
+        existing_words_by_coord: Dict[Tuple[Any, Any], List[Dict[str, Any]]],
+        existing_raw_text: str,
+        eff_text_mode: str,
+        source_raw_text: Optional[str],
+        row_provenances: Optional[Dict[Any, str]],
+        clear_sentence_destinations: bool,
+        is_sparse_tab: bool,
+    ) -> Tuple[Dict[int, List[Any]], List[Dict[str, Any]]]:
+        clean_headers = list(header_plan.clean_headers)
+
+        def _val(r: List[str], role: str, default: str = "") -> str:
+            idx = header_plan.col(role)
+            return r[idx] if idx is not None and idx < len(r) else default
+
+        def _val_idx(r: List[str], idx: Optional[int], default: str = "") -> str:
+            return r[idx] if idx is not None and idx < len(r) else default
+
+        col_sent_idx = header_plan.col("sentence_index")
+        col_sent_src = header_plan.col("sentence_source")
+        col_sent_dst = header_plan.col("sentence_destination")
+        col_sent_dst2 = header_plan.col("sentence_destination2")
+        col_sent_ipa = header_plan.col("sentence_source_ipa")
+        col_sent_aud = header_plan.col("sentence_source_audio")
+        col_sent_prov = header_plan.col("text_provenance")
+        col_word_prov = header_plan.col("word_provenance")
+        col_word_id = header_plan.col("word_id")
+        col_selected = header_plan.col("selected")
+        col_box = header_plan.col("leitner_box")
+        col_due = header_plan.col("leitner_due")
+        col_deck = header_plan.col("deck")
+        col_t_ord = header_plan.col("token_order")
+        col_lemma = header_plan.col("lemma")
+        col_quot = header_plan.col("quotation")
+        col_inf = header_plan.col("inflected")
+        col_morph = header_plan.col("morphology")
+        col_ipa = header_plan.col("ipa")
+        col_w_dest = header_plan.col("word_translation")
+        col_w_dest_inf = header_plan.col("word_destination_inflected")
+        col_ox = header_plan.col("classification_oxford")
+        col_go = header_plan.col("classification_goethe")
+        col_pos = header_plan.col("pos")
+        col_gen = header_plan.col("gender")
+
+        known_word_cols = {clean_headers[i].lower() for i in header_plan.consumed_indices}
+
+        hybrid_sent_pool: Dict[int, Dict[str, Any]] = {}
+        if sentences is not None:
+            for s_rec in sentences:
+                s_pool_idx = self._parse_strict_coord_int(
+                    s_rec.get("sentence_index"), minimum=0, label="sentence_index", session_zid=session_zid
+                )
+                hybrid_sent_pool[s_pool_idx] = dict(s_rec)
+        multi_sent_pool = hybrid_sent_pool if sentences is not None else existing_sents_by_idx
+        is_multi_sentence_existing = len(multi_sent_pool) > 1
+
+        def _resolve_multi_sentence_idx(row: List[str], row_idx: int) -> int:
+            if col_sent_idx is not None:
+                raw_s_idx = (
+                    str(row[col_sent_idx]).strip()
+                    if col_sent_idx < len(row) and row[col_sent_idx] is not None
+                    else ""
+                )
+                if not raw_s_idx.isascii() or not raw_s_idx.isdigit():
+                    raise StructuredError(
+                        ErrorCode.INVALID_STATE,
+                        f"Missing or invalid SentenceSourceIndex at row {row_idx} for multi-sentence session '{session_zid}'",
+                    )
+                resolved = int(raw_s_idx)
+                if resolved not in multi_sent_pool:
+                    raise StructuredError(
+                        ErrorCode.INVALID_STATE,
+                        f"Unknown sentence_index {resolved} at row {row_idx} for multi-sentence session '{session_zid}'",
+                    )
+                return resolved
+            if col_sent_src is not None and col_sent_src < len(row) and row[col_sent_src] is not None:
+                norm_src = bundle_contracts.normalize_sentence_text(str(row[col_sent_src]))
+                if norm_src:
+                    matches = [
+                        idx
+                        for idx, ex in multi_sent_pool.items()
+                        if bundle_contracts.normalize_sentence_text(ex.get("sentence_source") or "") == norm_src
+                    ]
+                    if len(matches) == 1:
+                        return matches[0]
+            raise StructuredError(
+                ErrorCode.INVALID_STATE,
+                f"Cannot resolve canonical sentence identity at row {row_idx} for multi-sentence session '{session_zid}'",
+            )
+
+        resolved_row_sent_indices = (
+            None
+            if is_multi_sentence_existing
+            else self._resolve_single_unit_sentence_indices(
+                session_zid=session_zid,
+                data_rows=data_rows,
+                col_sent_idx=col_sent_idx,
+                col_sent_src=col_sent_src,
+                existing_sents_by_idx=multi_sent_pool,
+                explicit_sentences=sentences,
+                text_mode=eff_text_mode,
+                source_raw_text=(source_raw_text if source_raw_text is not None else existing_raw_text),
+                normalize_sentence_fn=bundle_contracts.normalize_sentence_text,
+            )
+        )
+
+        require_explicit_tok = is_sparse_tab or (existing_sess is not None)
+        if require_explicit_tok and col_t_ord is None:
+            raise StructuredError(
+                ErrorCode.INVALID_STATE,
+                f"Tabular save for session '{session_zid}' requires explicit TokenOrder column.",
+            )
+        tabular_row_coords: List[Tuple[int, int]] = []
+        for row_idx, row in enumerate(data_rows):
+            row_s_idx = (
+                _resolve_multi_sentence_idx(row, row_idx)
+                if is_multi_sentence_existing
+                else resolved_row_sent_indices[row_idx]
+            )
+            if col_t_ord is not None:
+                raw_t_ord = row[col_t_ord] if col_t_ord < len(row) else ""
+                if raw_t_ord is not None and str(raw_t_ord).strip() != "":
+                    row_t_ord = self._parse_strict_coord_int(
+                        raw_t_ord, minimum=0, label="TokenOrder", session_zid=session_zid
+                    )
+                elif require_explicit_tok:
+                    raise StructuredError(
+                        ErrorCode.INVALID_STATE,
+                        f"Missing TokenOrder at row {row_idx} for session '{session_zid}'.",
+                    )
+                else:
+                    row_t_ord = row_idx
+            else:
+                row_t_ord = row_idx
+            tabular_row_coords.append((row_s_idx, row_t_ord))
+
+        unique_tabular_tokens = (
+            not is_multi_sentence_existing
+            and len({s for s, _ in tabular_row_coords}) <= 1
+            and progressive._token_aliases_safe(tabular_row_coords)
+        )
+
+        tabular_groups: Dict[int, List[bundle_contracts.SentenceObservation]] = {}
+        for row_idx, row in enumerate(data_rows):
+            s_idx, _token_order = tabular_row_coords[row_idx]
+            obs = bundle_contracts.SentenceObservation(
+                sentence_source=bundle_contracts.classify_tabular_source(
+                    row[col_sent_src] if col_sent_src is not None and col_sent_src < len(row) else None,
+                    sentence_index=s_idx,
+                    session_zid=session_zid,
+                ),
+                sentence_destination=bundle_contracts.classify_tabular_dest(
+                    row[col_sent_dst] if col_sent_dst is not None and col_sent_dst < len(row) else None,
+                    present=(col_sent_dst is not None),
+                    clear_empty=clear_sentence_destinations,
+                ),
+                sentence_destination2=bundle_contracts.classify_tabular_dest(
+                    row[col_sent_dst2] if col_sent_dst2 is not None and col_sent_dst2 < len(row) else None,
+                    present=(col_sent_dst2 is not None),
+                    clear_empty=clear_sentence_destinations,
+                ),
+                sentence_source_ipa=bundle_contracts.classify_tabular_optional_text(
+                    row[col_sent_ipa] if col_sent_ipa is not None and col_sent_ipa < len(row) else None,
+                    present=(col_sent_ipa is not None),
+                ),
+                sentence_source_audio=bundle_contracts.classify_tabular_optional_text(
+                    row[col_sent_aud] if col_sent_aud is not None and col_sent_aud < len(row) else None,
+                    present=(col_sent_aud is not None),
+                ),
+                text_provenance=bundle_contracts.classify_tabular_optional_text(
+                    row[col_sent_prov] if col_sent_prov is not None and col_sent_prov < len(row) else None,
+                    present=(col_sent_prov is not None),
+                ),
+            )
+            tabular_groups.setdefault(s_idx, []).append(obs)
+
+        changed_sent_indices = self._changed_sentence_indices_for_inheritance(
+            existing_sents_by_idx,
+            sentences=sentences,
+            tabular_groups=tabular_groups if sentences is None else None,
+        )
+
+        word_list: List[Dict[str, Any]] = []
+        for row_idx, row in enumerate(data_rows):
+            s_idx, token_order = tabular_row_coords[row_idx]
+            lemma = _val_idx(row, col_lemma)
+            inflected = _val_idx(row, col_inf)
+            quotation = _val_idx(row, col_quot) or inflected or lemma or ""
+            morph = _val_idx(row, col_morph)
+            ipa = _val_idx(row, col_ipa)
+            w_dest = _val_idx(row, col_w_dest)
+            w_dest_failed = is_stored_translation_failure(w_dest)
+            if w_dest_failed:
+                w_dest = ""
+            w_dest_inf = _val_idx(row, col_w_dest_inf)
+            w_dest_inf_failed = is_stored_translation_failure(w_dest_inf)
+            if w_dest_inf_failed:
+                w_dest_inf = ""
+            raw_wid = _val_idx(row, col_word_id).strip() if col_word_id is not None else ""
+
+            existing_w = (
+                {}
+                if s_idx in changed_sent_indices
+                else self._matching_existing_word(
+                    existing_words_by_coord,
+                    s_idx,
+                    token_order,
+                    lemma,
+                    strict_contraction=is_sparse_tab,
+                )
+            )
+            if is_sparse_tab and col_selected is None:
+                selected = existing_w.get("selected", 0)
+            else:
+                selected = 1 if str(_val(row, "selected")).strip() in ("1", "true", "True") else 0
+            box_raw = _val_idx(row, col_box)
+            if is_sparse_tab and (col_box is None or box_raw == ""):
+                box = existing_w.get("leitner_box", 1)
+            else:
+                box = int(box_raw) if (box_raw.isascii() and box_raw.isdigit()) else 1
+            due = existing_w.get("leitner_due") if (is_sparse_tab and col_due is None) else (_val_idx(row, col_due) or None)
+            deck = existing_w.get("deck") if (is_sparse_tab and col_deck is None) else (_val_idx(row, col_deck) or None)
+            oxford = _val_idx(row, col_ox) or None
+            goethe = _val_idx(row, col_go) or None
+            pos_val = _val_idx(row, col_pos) or None
+            gender_val = _val_idx(row, col_gen) or None
+
+            merged_extra = self._merge_tabular_extra_fields(existing_w, clean_headers, row, known_word_cols)
+            prov_from_arg = self._resolve_save_row_provenance(
+                row_provenances, s_idx, token_order, row_idx, unique_tokens=unique_tabular_tokens, lemma=lemma,
+            )
+            w_prov_raw = (
+                str(row[col_word_prov]).strip()
+                if col_word_prov is not None and col_word_prov < len(row) and row[col_word_prov] is not None
+                else ""
+            )
+            w_prov_explicit = prov_from_arg or (w_prov_raw or None)
+            existing_w_dest = self._clean_existing_translation(existing_w.get("word_destination"))
+            existing_w_dest_inf = self._clean_existing_translation(existing_w.get("word_destination_inflected"))
+            existing_w_dest_scrubbed = existing_w.get("word_destination") is not None and existing_w_dest is None
+            inc_w_dest = w_dest if (w_dest and "skeleton-loader" not in w_dest) else None
+            effective_w_dest = (
+                None if w_dest_failed else (inc_w_dest if inc_w_dest is not None else existing_w_dest)
+            )
+            effective_w_prov = bundle_contracts.resolve_word_provenance(
+                w_prov_explicit,
+                existing_prov=existing_w.get("word_provenance"),
+                incoming_dest=inc_w_dest,
+                existing_dest=existing_w_dest,
+                dest_failed=w_dest_failed,
+                existing_dest_scrubbed=existing_w_dest_scrubbed,
+            )
+            norm_gender = _grammar_normalize_gender_code(gender_val or existing_w.get("gender"))
+            w_entry: Dict[str, Any] = {
+                "session_zid": session_zid,
+                "sentence_index": s_idx,
+                "token_order": token_order,
+                "quotation": quotation,
+                "inflected_form": inflected or existing_w.get("inflected_form") or None,
+                "lemma": lemma or existing_w.get("lemma") or "",
+                "pos": pos_val or existing_w.get("pos") or None,
+                "gender": norm_gender,
+                "morphology": morph or existing_w.get("morphology") or None,
+                "ipa": ipa or existing_w.get("ipa") or None,
+                "word_destination": effective_w_dest or None,
+                "word_destination_inflected": None if w_dest_inf_failed else (w_dest_inf or existing_w_dest_inf or None),
+                "selected": selected,
+                "leitner_box": box,
+                "leitner_due": due,
+                "deck": deck,
+                "classification_oxford": oxford or existing_w.get("classification_oxford") or None,
+                "classification_goethe": goethe or existing_w.get("classification_goethe") or None,
+                "word_provenance": effective_w_prov,
+                "extra_fields": merged_extra or None,
+            }
+            if raw_wid:
+                w_entry["word_id"] = raw_wid
+            word_list.append(w_entry)
+        return tabular_groups, word_list
+
+    @staticmethod
+    def _changed_sentence_indices_for_inheritance(
+        existing_sents_by_idx: Dict[int, Dict[str, Any]],
+        *,
+        sentences: Optional[List[Dict[str, Any]]] = None,
+        tabular_groups: Optional[Dict[int, List[Any]]] = None,
+    ) -> Set[int]:
+        changed: Set[int] = set()
+        if not existing_sents_by_idx:
+            return changed
+        norm_fn = bundle_contracts.normalize_sentence_text
+        if sentences is not None:
+            for rec in sentences:
+                raw_idx = rec.get("sentence_index")
+                if not isinstance(raw_idx, int) or isinstance(raw_idx, bool):
+                    continue
+                if raw_idx in existing_sents_by_idx and "sentence_source" in rec and isinstance(rec["sentence_source"], str):
+                    old_norm = norm_fn(str(existing_sents_by_idx[raw_idx].get("sentence_source") or ""))
+                    if norm_fn(rec["sentence_source"]) != old_norm:
+                        changed.add(raw_idx)
+        elif tabular_groups is not None:
+            for s_idx, obs_list in tabular_groups.items():
+                if s_idx not in existing_sents_by_idx:
+                    continue
+                old_norm = norm_fn(str(existing_sents_by_idx[s_idx].get("sentence_source") or ""))
+                for obs in obs_list:
+                    if obs.sentence_source.state == bundle_contracts.FIELD_VALUE:
+                        if norm_fn(obs.sentence_source.value or "") != old_norm:
+                            changed.add(s_idx)
+                            break
+        return changed
+
+    def _prepare_direct_words_for_bundle(
+        self,
+        words: List[Dict[str, Any]],
+        *,
+        session_zid: str,
+        existing_words_by_coord: Dict[Tuple[Any, Any], List[Dict[str, Any]]],
+        row_provenances: Optional[Dict[Any, str]],
+        is_sparse_mode: bool,
+        changed_sent_indices: Set[int] = (),
+    ) -> List[Dict[str, Any]]:
+        norm_words: List[Dict[str, Any]] = []
+        valid_pairs: List[Tuple[int, int]] = []
+        for w in words:
+            s_v, t_v = w.get("sentence_index"), w.get("token_order")
+            if isinstance(s_v, int) and not isinstance(s_v, bool) and isinstance(t_v, int) and not isinstance(t_v, bool):
+                valid_pairs.append((s_v, t_v))
+        unique_direct_tokens = progressive._token_aliases_safe(valid_pairs) if valid_pairs else False
+        for w_idx, w in enumerate(words):
+            w_dict = dict(w)
+            if not is_sparse_mode or "gender" in w_dict:
+                w_dict["gender"] = _grammar_normalize_gender_code(w_dict.get("gender"))
+            if "word_destination" in w_dict and is_stored_translation_failure(w_dict.get("word_destination")):
+                w_dict["word_destination"] = None
+            if "word_destination_inflected" in w_dict and is_stored_translation_failure(
+                w_dict.get("word_destination_inflected")
+            ):
+                w_dict["word_destination_inflected"] = None
+            s_raw, t_raw = w_dict.get("sentence_index"), w_dict.get("token_order")
+            if (
+                s_raw is not None
+                and t_raw is not None
+                and not isinstance(s_raw, bool)
+                and not isinstance(t_raw, bool)
+                and str(s_raw).strip().isascii()
+                and str(s_raw).strip().isdigit()
+                and str(t_raw).strip().isascii()
+                and str(t_raw).strip().isdigit()
+            ):
+                s_coord, t_coord = int(str(s_raw).strip()), int(str(t_raw).strip())
+                existing_w = (
+                    {}
+                    if s_coord in changed_sent_indices
+                    else self._matching_existing_word(
+                        existing_words_by_coord, s_coord, t_coord, w_dict.get("lemma"),
+                        strict_contraction=is_sparse_mode,
+                    )
+                )
+                if not is_sparse_mode:
+                    if "extra_fields" not in w_dict:
+                        if existing_w:
+                            preserved_extra = self._clone_existing_extra_fields(existing_w)
+                            w_dict["extra_fields"] = preserved_extra if preserved_extra else None
+                    elif isinstance(w_dict.get("extra_fields"), dict) and not w_dict["extra_fields"]:
+                        w_dict["extra_fields"] = None
+                prov_from_arg = (
+                    self._resolve_save_row_provenance(
+                        row_provenances, s_coord, t_coord, w_idx,
+                        unique_tokens=unique_direct_tokens, lemma=w_dict.get("lemma"),
+                    )
+                    if row_provenances
+                    else None
+                )
+                if is_sparse_mode:
+                    if prov_from_arg and not w_dict.get("word_provenance"):
+                        w_dict["word_provenance"] = prov_from_arg
+                else:
+                    explicit_w_prov = w_dict.get("word_provenance") or w_dict.get("provenance")
+                    explicit_w_clear = (
+                        ("word_provenance" in w_dict and w_dict["word_provenance"] in (None, ""))
+                        or ("provenance" in w_dict and w_dict["provenance"] in (None, ""))
+                    ) and not explicit_w_prov
+                    w_dict["word_provenance"] = bundle_contracts.resolve_word_provenance(
+                        explicit_w_prov or prov_from_arg,
+                        explicit_clear=explicit_w_clear and not prov_from_arg,
+                        existing_prov=existing_w.get("word_provenance") if existing_w else None,
+                        incoming_dest=w_dict.get("word_destination"),
+                        existing_dest=existing_w.get("word_destination") if existing_w else None,
+                        dest_failed=("word_destination" in w_dict and w_dict["word_destination"] is None),
+                    )
+            norm_words.append(w_dict)
+        return norm_words
+
     def save_session(
         self,
         session_zid: str,
@@ -4800,7 +5256,7 @@ class SqliteStorageAdapter(StorageAdapter):
         source_language: str = "",
         target_language: str = "",
         text_mode: str = "single",
-        source_raw_text: str = "",
+        source_raw_text: Optional[str] = None,
         sentences: Optional[List[Dict[str, Any]]] = None,
         words: Optional[List[Dict[str, Any]]] = None,
         comments: Optional[List[str]] = None,
@@ -4816,6 +5272,12 @@ class SqliteStorageAdapter(StorageAdapter):
     ) -> Any:
         try:
             session_zid = bundle_contracts.validate_parent_session_zid(session_zid)
+            bundle_contracts._classify_input_kind(
+                has_sentences=(sentences is not None),
+                has_words=(words is not None),
+                has_headers=(headers is not None),
+                has_data_rows=(data_rows is not None),
+            )
             if sentences is not None:
                 for idx, s in enumerate(sentences):
                     bundle_contracts.validate_child_owner(s, session_zid, kind="sentences", index=idx)
@@ -4826,622 +5288,128 @@ class SqliteStorageAdapter(StorageAdapter):
             raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
 
         has_tabular_pair = headers is not None and data_rows is not None
-        use_tabular_pre = has_tabular_pair and not (sentences is not None and words is not None)
-        role_fields: Dict[str, str] = {}
-        headers_lower: Dict[str, int] = {}
-        if use_tabular_pre:
-            # Resolve mapping file strictly outside the SQLite write lock.
-            headers_lower = {h.lower(): idx for idx, h in enumerate(headers)}
+        use_tabular = has_tabular_pair and not (sentences is not None and words is not None)
+        header_plan = None
+        if use_tabular:
+            # Resolve mapping file and normalize/validate headers strictly outside the SQLite write lock.
             role_fields = self._role_fields(headers)
-            col_tab_zid = headers_lower.get("session_zid")
-            if col_tab_zid is None:
-                col_tab_zid = headers_lower.get("sessionzid")
-            if col_tab_zid is not None:
-                try:
-                    for row_idx, row in enumerate(data_rows):
-                        if col_tab_zid < len(row):
-                            bundle_contracts.validate_tabular_session_owner(
-                                row[col_tab_zid], session_zid, row_index=row_idx
-                            )
-                except bundle_contracts.BundleContractError as err:
-                    raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
+            try:
+                header_plan = tsv_contracts.build_tsv_header_plan(headers, role_fields=role_fields)
+                tsv_contracts.validate_tsv_required_row_cells(header_plan, data_rows, require_coords=False)
+                tsv_contracts.validate_tsv_owner_column(header_plan, data_rows, session_zid)
+            except tsv_contracts.TsvContractError as err:
+                raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
 
         clear_sentence_destinations = bool(kwargs.get("clear_sentence_destinations", False))
+        from kardenwort_db import QuerySecurityError
 
         with TraceTimer("sqlite_save", session_zid, self.config, self.resolved_paths):
             with self.db.get_connection(zid=zid or session_zid) as conn:
-                bundle = self.db.get_session_bundle(session_zid, parse_json=True, zid=zid, connection=conn)
-                existing_sess = bundle.get("session") if bundle and bundle.get("session") else None
-                existing_sents_by_idx: Dict[int, Dict[str, Any]] = (
-                    {int(s["sentence_index"]): dict(s) for s in bundle.get("sentences", [])}
-                    if bundle
-                    else {}
-                )
-                ex_words_all = list(bundle.get("words", [])) if bundle else []
-
-                try:
-                    intent = bundle_contracts.resolve_save_intent(
-                        save_mode,
-                        has_sentences=(sentences is not None),
-                        has_words=(words is not None),
-                        has_headers=(headers is not None),
-                        has_data_rows=(data_rows is not None),
-                        has_existing_session=(existing_sess is not None),
-                        has_existing_words=bool(ex_words_all),
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                existing_sess_row = conn.execute(
+                    "SELECT * FROM sessions WHERE zid = ?;",
+                    (session_zid,),
+                ).fetchone()
+                existing_sess = dict(existing_sess_row) if existing_sess_row is not None else None
+                if existing_sess is not None and existing_sess.get("deleted_at") is not None:
+                    raise StructuredError(
+                        ErrorCode.ROW_STALE,
+                        f"Session '{session_zid}' is in Trash and cannot be modified; restore it explicitly first.",
                     )
-                except bundle_contracts.BundleContractError as err:
-                    raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
 
-                is_sparse_mode = intent.mode == bundle_contracts.SAVE_MODE_SPARSE
-                is_projection_mode = intent.mode == bundle_contracts.SAVE_MODE_PROJECTION
-                use_tabular = intent.input_kind in ("tabular", "hybrid")
-
-                eff_slug = slug or (existing_sess.get("slug", "") if existing_sess else "")
-                eff_source_lang = source_language or (existing_sess.get("source_language", "") if existing_sess else "")
-                eff_target_lang = target_language or (existing_sess.get("target_language", "") if existing_sess else "")
-                eff_text_mode = (
-                    text_mode
-                    if (not existing_sess or text_mode != "single" or "text_mode" not in existing_sess)
-                    else existing_sess.get("text_mode", "single")
-                )
-                existing_raw_text = existing_sess.get("source_raw_text", "") if existing_sess else ""
-                eff_synth_pid = (
-                    synthesized_project_id
-                    if synthesized_project_id is not None
-                    else (existing_sess.get("synthesized_project_id") if existing_sess else None)
-                )
-
-                now_iso = datetime.now(timezone.utc).isoformat()
+                existing_sents_by_idx: Dict[int, Dict[str, Any]] = {}
+                ex_words_all: List[Dict[str, Any]] = []
+                if existing_sess is not None:
+                    existing_sents_by_idx = {
+                        int(r["sentence_index"]): dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM sentences WHERE session_zid = ?;", (session_zid,)
+                        ).fetchall()
+                    }
+                    ex_words_all = [
+                        self.db._deserialize_extra_fields(dict(r))
+                        for r in conn.execute(
+                            "SELECT * FROM words WHERE session_zid = ? ORDER BY id ASC;", (session_zid,)
+                        ).fetchall()
+                    ]
 
                 existing_words_by_coord: Dict[Tuple[Any, Any], List[Dict[str, Any]]] = {}
                 for w in ex_words_all:
                     if w.get("sentence_index") is not None and w.get("token_order") is not None:
-                        existing_words_by_coord.setdefault((w.get("sentence_index"), w.get("token_order")), []).append(w)
+                        existing_words_by_coord.setdefault((w["sentence_index"], w["token_order"]), []).append(w)
 
-                norm_sentences: List[Dict[str, Any]] = []
-                norm_words: List[Dict[str, Any]] = []
+                now_iso = datetime.now(timezone.utc).isoformat()
+                session_record = self._build_adapter_session_record(
+                    session_zid,
+                    slug=slug,
+                    source_language=source_language,
+                    target_language=target_language,
+                    text_mode=text_mode,
+                    source_raw_text=source_raw_text,
+                    synthesized_project_id=synthesized_project_id,
+                    existing_sess=existing_sess,
+                    now_iso=now_iso,
+                )
+                is_sparse_mode = save_mode == bundle_contracts.SAVE_MODE_SPARSE
+                is_sparse_tab = save_mode in (bundle_contracts.SAVE_MODE_SPARSE, bundle_contracts.SAVE_MODE_PROJECTION)
+                tabular_groups = None
+                tabular_words = None
+                direct_words = words
 
                 try:
-                    if intent.input_kind in ("structured", "sentences_only"):
-                        norm_sentences = bundle_contracts.reconcile_direct_sentences(
-                            sentences or [],
-                            session_zid=session_zid,
-                            existing_by_idx=existing_sents_by_idx,
-                            default_text_provenance=text_provenance,
-                            require_source=(intent.mode == bundle_contracts.SAVE_MODE_REPLACE),
-                            allow_sparse_inherit=is_sparse_mode,
-                        )
-                    if intent.input_kind in ("structured", "words_only"):
-                        allowed_legacy_sent_zero = (
-                            any(s.get("sentence_index") == 0 for s in norm_sentences)
-                            or (0 in existing_sents_by_idx)
-                        )
-                        parsed_direct_words: List[Tuple[int, int, int, Dict[str, Any]]] = []
-                        for w_idx, w in enumerate(words or []):
-                            w_dict = dict(w)
-                            s_min = 0 if allowed_legacy_sent_zero else 1
-                            s_coord = self._parse_strict_coord_int(
-                                w_dict.get("sentence_index"), minimum=s_min, label="sentence_index", session_zid=session_zid
-                            )
-                            if is_sparse_mode:
-                                if "token_order" not in w_dict or w_dict["token_order"] is None:
-                                    raise StructuredError(
-                                        ErrorCode.INVALID_STATE,
-                                        f"Sparse word[{w_idx}] in session '{session_zid}' requires explicit token_order.",
-                                    )
-                                t_coord = self._parse_strict_coord_int(
-                                    w_dict["token_order"], minimum=0, label="token_order", session_zid=session_zid
-                                )
-                            elif "token_order" in w_dict and w_dict["token_order"] is not None:
-                                t_coord = self._parse_strict_coord_int(
-                                    w_dict["token_order"], minimum=0, label="token_order", session_zid=session_zid
-                                )
-                            else:
-                                t_coord = w_idx
-                            if not is_sparse_mode:
-                                bundle_contracts.validate_word_required_text(
-                                    w_dict, field_name="quotation", session_zid=session_zid, index=w_idx
-                                )
-                                bundle_contracts.validate_word_required_text(
-                                    w_dict, field_name="lemma", session_zid=session_zid, index=w_idx
-                                )
-                            parsed_direct_words.append((w_idx, s_coord, t_coord, w_dict))
-
-                        self._validate_unique_occurrence_coords(
-                            [(s, t, w.get("lemma"), w.get("quotation")) for _, s, t, w in parsed_direct_words],
-                            session_zid,
-                        )
-                        if is_sparse_mode:
-                            effective_sent_set = set(existing_sents_by_idx.keys()) | {
-                                s["sentence_index"] for s in norm_sentences
-                            }
-                        elif intent.input_kind == "structured":
-                            effective_sent_set = {s["sentence_index"] for s in norm_sentences}
-                        else:
-                            effective_sent_set = set(existing_sents_by_idx.keys())
-                        bundle_contracts.validate_word_sentence_references(
-                            [s_coord for _, s_coord, _, _ in parsed_direct_words],
-                            effective_sent_set,
-                            session_zid,
-                        )
-
-                        unique_direct_tokens = progressive._token_aliases_safe(
-                            [(s, t) for _, s, t, _ in parsed_direct_words]
-                        )
-                        for w_idx, s_coord, t_coord, w_dict in parsed_direct_words:
-                            w_dict["session_zid"] = session_zid
-                            w_dict["sentence_index"] = s_coord
-                            w_dict["token_order"] = t_coord
-                            if not is_sparse_mode or "gender" in w_dict:
-                                w_dict["gender"] = _grammar_normalize_gender_code(w_dict.get("gender"))
-                            if "word_destination" in w_dict and is_stored_translation_failure(w_dict.get("word_destination")):
-                                w_dict["word_destination"] = None
-                            if "word_destination_inflected" in w_dict and is_stored_translation_failure(
-                                w_dict.get("word_destination_inflected")
-                            ):
-                                w_dict["word_destination_inflected"] = None
-                            existing_w = self._matching_existing_word(
-                                existing_words_by_coord,
-                                s_coord,
-                                t_coord,
-                                w_dict.get("lemma"),
-                                strict_contraction=is_sparse_mode,
-                            )
-                            if not is_sparse_mode:
-                                if "extra_fields" not in w_dict:
-                                    if existing_w:
-                                        preserved_extra = self._clone_existing_extra_fields(existing_w)
-                                        w_dict["extra_fields"] = preserved_extra if preserved_extra else None
-                                else:
-                                    explicit_extra = w_dict.get("extra_fields")
-                                    if isinstance(explicit_extra, dict) and not explicit_extra:
-                                        w_dict["extra_fields"] = None
-
-                            prov_from_arg = (
-                                self._resolve_save_row_provenance(
-                                    row_provenances,
-                                    s_coord,
-                                    t_coord,
-                                    w_idx,
-                                    unique_tokens=unique_direct_tokens,
-                                    lemma=w_dict.get("lemma"),
-                                )
-                                if row_provenances
-                                else None
-                            )
-                            if is_sparse_mode:
-                                if prov_from_arg and not w_dict.get("word_provenance"):
-                                    w_dict["word_provenance"] = prov_from_arg
-                            else:
-                                explicit_w_prov = w_dict.get("word_provenance") or w_dict.get("provenance")
-                                explicit_w_clear = (
-                                    ("word_provenance" in w_dict and w_dict["word_provenance"] in (None, ""))
-                                    or ("provenance" in w_dict and w_dict["provenance"] in (None, ""))
-                                ) and not explicit_w_prov
-                                w_dict["word_provenance"] = bundle_contracts.resolve_word_provenance(
-                                    explicit_w_prov or prov_from_arg,
-                                    explicit_clear=explicit_w_clear and not prov_from_arg,
-                                    existing_prov=existing_w.get("word_provenance") if existing_w else None,
-                                    incoming_dest=w_dict.get("word_destination"),
-                                    existing_dest=existing_w.get("word_destination") if existing_w else None,
-                                    dest_failed=("word_destination" in w_dict and w_dict["word_destination"] is None),
-                                )
-                            norm_words.append(w_dict)
-
                     if use_tabular:
-                        selected_field = role_fields.get("selected", "DeskSelected").lower()
-                        is_sparse_tab = is_sparse_mode or is_projection_mode
-
-                        def get_col_val(r: List[str], col_name: str, default: str = "") -> str:
-                            idx = headers_lower.get(col_name.lower())
-                            return r[idx] if idx is not None and idx < len(r) else default
-
-                        col_sent_idx = headers_lower.get("sentencesourceindex")
-                        if col_sent_idx is None:
-                            col_sent_idx = headers_lower.get(role_fields.get("sentence_index", "SentenceSourceIndex").lower())
-                        col_sent_src = headers_lower.get("sentencesource")
-                        if col_sent_src is None:
-                            col_sent_src = headers_lower.get(role_fields.get("sentence_source", "SentenceSource").lower())
-                        col_sent_dst = headers_lower.get("sentencedestination")
-                        if col_sent_dst is None:
-                            col_sent_dst = headers_lower.get(role_fields.get("sentence_destination", "SentenceDestination").lower())
-                        col_sent_dst2 = headers_lower.get("sentencedestination2")
-                        if col_sent_dst2 is None:
-                            col_sent_dst2 = headers_lower.get(role_fields.get("sentence_destination2", "SentenceDestination2").lower())
-                        if col_sent_dst is not None and col_sent_dst == col_sent_dst2:
-                            col_sent_dst2 = None
-                        col_sent_ipa = headers_lower.get("sentencesourceipa")
-                        col_sent_aud = headers_lower.get("sentencesourceaudio")
-                        col_sent_prov = headers_lower.get("text_provenance")
-                        if col_sent_prov is None:
-                            col_sent_prov = headers_lower.get("sentence_provenance")
-                        col_word_prov = headers_lower.get("word_provenance")
-                        if col_word_prov is None:
-                            col_word_prov = headers_lower.get("provenance")
-                        col_selected = headers_lower.get(selected_field)
-                        col_box = headers_lower.get("leitnerbox")
-                        col_due = headers_lower.get("leitnerdue")
-                        col_deck = headers_lower.get("deck")
-
-                        known_word_cols = {
-                            "selected", selected_field,
-                            "tokenorder", "token_order",
-                            "word_provenance", "provenance", "text_provenance", "sentence_provenance",
-                            "session_zid", "sessionzid",
-                            "quotation", "wordsource", "wordsourceinflectedform",
-                            "worddestination", "worddestinationinflectedform",
-                            "wordsourcemorphologyai", "wordsourceipa", "deskselected", "leitnerbox",
-                            "leitnerdue", "deck", "classificationoxford", "classificationgoethe",
-                            "wordsourcepos", "pos", "wordsourcegender", "gender",
-                            "sentencesourceindex", "sentencesource", "sentencedestination",
-                            "sentencedestination2", "sentencesourceipa", "sentencesourceaudio",
-                            "sentencesourcecontextleft", "sentencesourcecontextright",
-                            "sentencedestinationcontextleft", "sentencedestinationcontextright",
-                            "sentencedestination2contextleft", "sentencedestination2contextright",
-                        }
-                        known_word_cols.update(str(v).strip().lower() for v in role_fields.values() if v)
-
-                        hybrid_sent_pool: Dict[int, Dict[str, Any]] = {}
-                        if sentences is not None:
-                            for idx_s, s_rec in enumerate(sentences):
-                                s_pool_idx = self._parse_strict_coord_int(
-                                    s_rec.get("sentence_index"),
-                                    minimum=0,
-                                    label="sentence_index",
-                                    session_zid=session_zid,
-                                )
-                                hybrid_sent_pool[s_pool_idx] = dict(s_rec)
-                        multi_sent_pool = hybrid_sent_pool if sentences is not None else existing_sents_by_idx
-                        is_multi_sentence_existing = len(multi_sent_pool) > 1
-                        word_list: List[Dict[str, Any]] = []
-
-                        def _resolve_multi_sentence_idx(row: List[str], row_idx: int) -> int:
-                            if col_sent_idx is not None:
-                                raw_s_idx = (
-                                    str(row[col_sent_idx]).strip()
-                                    if col_sent_idx < len(row) and row[col_sent_idx] is not None
-                                    else ""
-                                )
-                                if not raw_s_idx.isascii() or not raw_s_idx.isdigit():
-                                    raise StructuredError(
-                                        ErrorCode.INVALID_STATE,
-                                        f"Missing or invalid SentenceSourceIndex at row {row_idx} for multi-sentence session '{session_zid}'",
-                                    )
-                                resolved = int(raw_s_idx)
-                                if resolved not in multi_sent_pool:
-                                    raise StructuredError(
-                                        ErrorCode.INVALID_STATE,
-                                        f"Unknown sentence_index {resolved} at row {row_idx} for multi-sentence session '{session_zid}'",
-                                    )
-                                return resolved
-                            if col_sent_src is not None and col_sent_src < len(row) and row[col_sent_src] is not None:
-                                norm_src = bundle_contracts.normalize_sentence_text(str(row[col_sent_src]))
-                                if norm_src:
-                                    matches = [
-                                        idx
-                                        for idx, ex in multi_sent_pool.items()
-                                        if bundle_contracts.normalize_sentence_text(ex.get("sentence_source") or "") == norm_src
-                                    ]
-                                    if len(matches) == 1:
-                                        return matches[0]
-                            raise StructuredError(
-                                ErrorCode.INVALID_STATE,
-                                f"Cannot resolve canonical sentence identity at row {row_idx} for multi-sentence session '{session_zid}'",
+                        if save_mode == bundle_contracts.SAVE_MODE_PROJECTION and existing_sess is None:
+                            raise bundle_contracts.BundleContractError(
+                                "INVALID_STATE",
+                                f"save_mode='{bundle_contracts.SAVE_MODE_PROJECTION}' requires an existing session.",
                             )
-
-                        resolved_row_sent_indices = (
-                            None
-                            if is_multi_sentence_existing
-                            else self._resolve_single_unit_sentence_indices(
-                                session_zid=session_zid,
-                                data_rows=data_rows,
-                                col_sent_idx=col_sent_idx,
-                                col_sent_src=col_sent_src,
-                                existing_sents_by_idx=multi_sent_pool,
-                                explicit_sentences=sentences,
-                                text_mode=eff_text_mode,
-                                source_raw_text=source_raw_text or existing_raw_text,
-                                normalize_sentence_fn=bundle_contracts.normalize_sentence_text,
-                            )
+                        tabular_groups, tabular_words = self._extract_tabular_bundle_inputs(
+                            session_zid=session_zid,
+                            header_plan=header_plan,
+                            data_rows=data_rows,
+                            sentences=sentences,
+                            existing_sess=existing_sess,
+                            existing_sents_by_idx=existing_sents_by_idx,
+                            existing_words_by_coord=existing_words_by_coord,
+                            existing_raw_text=str((existing_sess or {}).get("source_raw_text") or ""),
+                            eff_text_mode=session_record["text_mode"],
+                            source_raw_text=source_raw_text,
+                            row_provenances=row_provenances,
+                            clear_sentence_destinations=clear_sentence_destinations,
+                            is_sparse_tab=is_sparse_tab,
                         )
-
-                        col_t_ord = headers_lower.get("tokenorder")
-                        if col_t_ord is None:
-                            col_t_ord = headers_lower.get("token_order")
-                        if is_sparse_tab and col_t_ord is None:
-                            raise StructuredError(
-                                ErrorCode.INVALID_STATE,
-                                f"Tabular save_mode='{intent.mode}' requires explicit TokenOrder column "
-                                f"for session '{session_zid}'.",
-                            )
-                        tabular_row_coords: List[Tuple[int, int]] = []
-                        for row_idx, row in enumerate(data_rows):
-                            row_s_idx = (
-                                _resolve_multi_sentence_idx(row, row_idx)
-                                if is_multi_sentence_existing
-                                else resolved_row_sent_indices[row_idx]
-                            )
-                            if col_t_ord is not None:
-                                raw_t_ord = row[col_t_ord] if col_t_ord < len(row) else ""
-                                if raw_t_ord is not None and str(raw_t_ord).strip() != "":
-                                    row_t_ord = self._parse_strict_coord_int(
-                                        raw_t_ord, minimum=0, label="TokenOrder", session_zid=session_zid
-                                    )
-                                elif is_sparse_tab:
-                                    raise StructuredError(
-                                        ErrorCode.INVALID_STATE,
-                                        f"Missing TokenOrder at row {row_idx} for save_mode='{intent.mode}' "
-                                        f"in session '{session_zid}'.",
-                                    )
-                                else:
-                                    row_t_ord = row_idx
-                            else:
-                                row_t_ord = row_idx
-                            tabular_row_coords.append((row_s_idx, row_t_ord))
-                        unique_tabular_tokens = (
-                            not is_multi_sentence_existing
-                            and len({s for s, _ in tabular_row_coords}) <= 1
-                            and progressive._token_aliases_safe(tabular_row_coords)
+                    elif words is not None:
+                        changed_direct = self._changed_sentence_indices_for_inheritance(
+                            existing_sents_by_idx, sentences=sentences
                         )
-
-                        tabular_groups: Dict[int, List[bundle_contracts.SentenceObservation]] = {}
-                        for row_idx, row in enumerate(data_rows):
-                            s_idx, token_order = tabular_row_coords[row_idx]
-                            obs = bundle_contracts.SentenceObservation(
-                                sentence_source=bundle_contracts.classify_tabular_source(
-                                    row[col_sent_src] if col_sent_src is not None and col_sent_src < len(row) else None,
-                                    sentence_index=s_idx,
-                                    session_zid=session_zid,
-                                ),
-                                sentence_destination=bundle_contracts.classify_tabular_dest(
-                                    row[col_sent_dst] if col_sent_dst is not None and col_sent_dst < len(row) else None,
-                                    present=(col_sent_dst is not None),
-                                    clear_empty=clear_sentence_destinations,
-                                ),
-                                sentence_destination2=bundle_contracts.classify_tabular_dest(
-                                    row[col_sent_dst2] if col_sent_dst2 is not None and col_sent_dst2 < len(row) else None,
-                                    present=(col_sent_dst2 is not None),
-                                    clear_empty=clear_sentence_destinations,
-                                ),
-                                sentence_source_ipa=bundle_contracts.classify_tabular_optional_text(
-                                    row[col_sent_ipa] if col_sent_ipa is not None and col_sent_ipa < len(row) else None,
-                                    present=(col_sent_ipa is not None),
-                                ),
-                                sentence_source_audio=bundle_contracts.classify_tabular_optional_text(
-                                    row[col_sent_aud] if col_sent_aud is not None and col_sent_aud < len(row) else None,
-                                    present=(col_sent_aud is not None),
-                                ),
-                                text_provenance=bundle_contracts.classify_tabular_optional_text(
-                                    row[col_sent_prov] if col_sent_prov is not None and col_sent_prov < len(row) else None,
-                                    present=(col_sent_prov is not None),
-                                ),
-                            )
-                            tabular_groups.setdefault(s_idx, []).append(obs)
-
-                            # Extract word fields (honoring configured role_fields alongside canonical defaults)
-                            lemma_col_name = role_fields.get("lemma", "WordSource")
-                            inflected_col_name = role_fields.get("inflected", "WordSourceInflectedForm")
-                            morph_col_name = role_fields.get("morphology", "WordSourceMorphologyAI")
-                            ipa_col_name = role_fields.get("ipa", "WordSourceIPA")
-                            word_dest_col_name = role_fields.get("word_translation", "WordDestination")
-                            pos_col_name = role_fields.get("pos", "WordSourcePOS")
-                            gender_col_name = role_fields.get("gender", "WordSourceGender")
-
-                            quotation = (
-                                get_col_val(row, "quotation")
-                                or get_col_val(row, inflected_col_name)
-                                or get_col_val(row, "wordsourceinflectedform")
-                                or get_col_val(row, lemma_col_name)
-                                or get_col_val(row, "wordsource")
-                                or ""
-                            )
-                            lemma = get_col_val(row, lemma_col_name) or get_col_val(row, "wordsource")
-                            inflected = get_col_val(row, inflected_col_name) or get_col_val(row, "wordsourceinflectedform")
-                            morph = get_col_val(row, morph_col_name) or get_col_val(row, "wordsourcemorphologyai")
-                            ipa = get_col_val(row, ipa_col_name) or get_col_val(row, "wordsourceipa")
-                            w_dest = get_col_val(row, word_dest_col_name) or get_col_val(row, "worddestination")
-                            w_dest_failed = is_stored_translation_failure(w_dest)
-                            if w_dest_failed:
-                                w_dest = ""
-                            w_dest_inf = get_col_val(row, "worddestinationinflectedform")
-                            w_dest_inf_failed = is_stored_translation_failure(w_dest_inf)
-                            if w_dest_inf_failed:
-                                w_dest_inf = ""
-
-                            existing_w = self._matching_existing_word(
-                                existing_words_by_coord,
-                                s_idx,
-                                token_order,
-                                lemma,
-                                strict_contraction=is_sparse_tab,
-                            )
-                            if is_sparse_tab and col_selected is None:
-                                selected = existing_w.get("selected", 0)
-                            else:
-                                sel_raw = get_col_val(row, selected_field)
-                                selected = 1 if str(sel_raw).strip() in ("1", "true", "True") else 0
-                            box_raw = get_col_val(row, "leitnerbox")
-                            if is_sparse_tab and (col_box is None or box_raw == ""):
-                                box = existing_w.get("leitner_box", 1)
-                            else:
-                                box = int(box_raw) if (box_raw.isascii() and box_raw.isdigit()) else 1
-                            if is_sparse_tab and col_due is None:
-                                due = existing_w.get("leitner_due")
-                            else:
-                                due = get_col_val(row, "leitnerdue") or None
-                            if is_sparse_tab and col_deck is None:
-                                deck = existing_w.get("deck")
-                            else:
-                                deck = get_col_val(row, "deck") or None
-                            oxford = get_col_val(row, "classificationoxford") or None
-                            goethe = get_col_val(row, "classificationgoethe") or None
-                            pos_val = get_col_val(row, pos_col_name) or get_col_val(row, "wordsourcepos") or get_col_val(row, "pos") or None
-                            gender_val = get_col_val(row, gender_col_name) or get_col_val(row, "wordsourcegender") or get_col_val(row, "gender") or None
-
-                            merged_extra = self._merge_tabular_extra_fields(
-                                existing_w, headers, row, known_word_cols
-                            )
-                            prov_from_arg = self._resolve_save_row_provenance(
-                                row_provenances,
-                                s_idx,
-                                token_order,
-                                row_idx,
-                                unique_tokens=unique_tabular_tokens,
-                                lemma=lemma,
-                            )
-                            w_prov_raw = (
-                                str(row[col_word_prov]).strip()
-                                if col_word_prov is not None and col_word_prov < len(row) and row[col_word_prov] is not None
-                                else ""
-                            )
-                            w_prov_explicit = prov_from_arg or (w_prov_raw or None)
-                            existing_w_dest = self._clean_existing_translation(existing_w.get("word_destination"))
-                            existing_w_dest_inf = self._clean_existing_translation(existing_w.get("word_destination_inflected"))
-                            existing_w_dest_scrubbed = (
-                                existing_w.get("word_destination") is not None and existing_w_dest is None
-                            )
-                            inc_w_dest = w_dest if (w_dest and "skeleton-loader" not in w_dest) else None
-                            effective_w_dest = None if w_dest_failed else (inc_w_dest if inc_w_dest is not None else existing_w_dest)
-                            effective_w_prov = bundle_contracts.resolve_word_provenance(
-                                w_prov_explicit,
-                                existing_prov=existing_w.get("word_provenance"),
-                                incoming_dest=inc_w_dest,
-                                existing_dest=existing_w_dest,
-                                dest_failed=w_dest_failed,
-                                existing_dest_scrubbed=existing_w_dest_scrubbed,
-                            )
-                            norm_gender = _grammar_normalize_gender_code(gender_val or existing_w.get("gender"))
-
-                            word_list.append({
-                                "session_zid": session_zid,
-                                "sentence_index": s_idx,
-                                "token_order": token_order,
-                                "quotation": quotation,
-                                "inflected_form": inflected or existing_w.get("inflected_form") or None,
-                                "lemma": lemma or existing_w.get("lemma") or "",
-                                "pos": pos_val or existing_w.get("pos") or None,
-                                "gender": norm_gender,
-                                "morphology": morph or existing_w.get("morphology") or None,
-                                "ipa": ipa or existing_w.get("ipa") or None,
-                                "word_destination": effective_w_dest or None,
-                                "word_destination_inflected": None if w_dest_inf_failed else (w_dest_inf or existing_w_dest_inf or None),
-                                "selected": selected,
-                                "leitner_box": box,
-                                "leitner_due": due,
-                                "deck": deck,
-                                "classification_oxford": oxford or existing_w.get("classification_oxford") or None,
-                                "classification_goethe": goethe or existing_w.get("classification_goethe") or None,
-                                "word_provenance": effective_w_prov,
-                                "extra_fields": merged_extra or None,
-                            })
-
-                        self._validate_unique_occurrence_coords(
-                            [(w["sentence_index"], w["token_order"], w.get("lemma"), w.get("quotation")) for w in word_list],
-                            session_zid,
+                        direct_words = self._prepare_direct_words_for_bundle(
+                            words,
+                            session_zid=session_zid,
+                            existing_words_by_coord=existing_words_by_coord,
+                            row_provenances=row_provenances,
+                            is_sparse_mode=is_sparse_mode,
+                            changed_sent_indices=changed_direct,
                         )
-
-                        if is_projection_mode:
-                            bundle_contracts.validate_word_sentence_references(
-                                [w["sentence_index"] for w in word_list],
-                                set(existing_sents_by_idx.keys()),
-                                session_zid,
-                            )
-                            return session_zid
-
-                        if intent.input_kind == "hybrid":
-                            norm_sentences = bundle_contracts.reconcile_hybrid_sentences(
-                                sentences or [],
-                                tabular_groups,
-                                session_zid=session_zid,
-                                existing_by_idx=existing_sents_by_idx,
-                                default_text_provenance=text_provenance,
-                                save_mode=intent.mode,
-                                tabular_authority=intent.tabular_authority,
-                                session_source_raw_text=existing_raw_text,
-                            )
-                        else:
-                            all_tab_sents = bundle_contracts.reconcile_tabular_sentences(
-                                tabular_groups,
-                                session_zid=session_zid,
-                                existing_by_idx=existing_sents_by_idx,
-                                existing_word_sent_indices={
-                                    int(w["sentence_index"]) for w in ex_words_all
-                                },
-                                save_mode=intent.mode,
-                                explicit_mode=intent.explicit_mode,
-                                fallback_source_text=(source_raw_text or existing_raw_text or ""),
-                                session_source_raw_text=existing_raw_text,
-                                default_text_provenance=text_provenance,
-                            )
-                            if is_sparse_mode:
-                                norm_sentences = [s for s in all_tab_sents if s["sentence_index"] in tabular_groups]
-                            else:
-                                norm_sentences = all_tab_sents
-
-                        if is_sparse_mode:
-                            effective_tab_sent_set = set(existing_sents_by_idx.keys()) | {
-                                s["sentence_index"] for s in norm_sentences
-                            }
-                        else:
-                            effective_tab_sent_set = {s["sentence_index"] for s in norm_sentences}
-                        bundle_contracts.validate_word_sentence_references(
-                            [w["sentence_index"] for w in word_list],
-                            effective_tab_sent_set,
-                            session_zid,
-                        )
-                        norm_words = word_list
-
-                    if is_sparse_mode:
-                        effective_raw_map = dict(existing_sents_by_idx)
-                        for s in norm_sentences:
-                            effective_raw_map[int(s["sentence_index"])] = s
-                        final_sents_for_raw = list(effective_raw_map.values())
-                    elif norm_sentences:
-                        final_sents_for_raw = norm_sentences
-                    else:
-                        final_sents_for_raw = list(existing_sents_by_idx.values())
-
-                    eff_source_raw = bundle_contracts.resolve_session_source_raw_text(
-                        source_raw_text,
-                        existing_raw_text=existing_raw_text,
-                        final_sentences=final_sents_for_raw,
-                        existing_sentences_by_idx=existing_sents_by_idx,
-                        text_mode=eff_text_mode or "single",
-                        has_existing_session=(existing_sess is not None),
-                        session_zid=session_zid,
-                    )
                 except bundle_contracts.BundleContractError as err:
                     raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
 
-                session_record = {
-                    "zid": session_zid,
-                    "slug": eff_slug or "",
-                    "source_language": eff_source_lang or "",
-                    "target_language": eff_target_lang or "",
-                    "text_mode": eff_text_mode or "single",
-                    "source_raw_text": eff_source_raw,
-                    "synthesized_project_id": eff_synth_pid,
-                    "created_at": existing_sess.get("created_at", now_iso) if existing_sess else now_iso,
-                    "updated_at": now_iso,
-                }
-                bundle_save_mode = (
-                    bundle_contracts.SAVE_MODE_SPARSE
-                    if is_sparse_mode
-                    else bundle_contracts.SAVE_MODE_REPLACE
-                )
-                from kardenwort_db import QuerySecurityError
                 try:
                     self.db.save_session_bundle(
                         session=session_record,
-                        sentences=norm_sentences,
-                        words=norm_words,
+                        sentences=sentences,
+                        words=direct_words,
                         zid=zid or session_zid,
                         connection=conn,
-                        save_mode=bundle_save_mode,
-                        _pre_reconciled=True,
+                        save_mode=save_mode,
+                        tabular_sentence_groups=tabular_groups,
+                        tabular_word_rows=tabular_words,
+                        has_tabular=use_tabular,
+                        default_text_provenance=text_provenance,
                     )
                 except QuerySecurityError as err:
-                    raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
+                    code = ErrorCode.ROW_STALE if err.error_code == "ROW_STALE" else ErrorCode.INVALID_STATE
+                    raise StructuredError(code, err.message) from err
             # SQLite persistence is complete and authoritative (zero mirror TSV written to results/)
 
         return session_zid
@@ -5916,6 +5884,7 @@ class SqliteStorageAdapter(StorageAdapter):
             source_language=lang_val,
             target_language=kwargs.get("target_language", "ru"),
             text_mode=kwargs.get("text_mode", "single"),
+            source_raw_text=None,
             comments=comments,
             headers=headers,
             data_rows=data_rows,
@@ -6237,6 +6206,9 @@ class SqliteStorageAdapter(StorageAdapter):
                         break
 
         with (contextlib.nullcontext(_connection) if _connection is not None else self.db.get_connection(zid=zid)) as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            self._assert_active_session_in_conn(conn, session_zid)
             cursor = conn.cursor()
             target_row = self._resolve_target_word_row(
                 conn,
@@ -6293,6 +6265,9 @@ class SqliteStorageAdapter(StorageAdapter):
         s_idx_int = int(sentence_idx) if sentence_idx is not None else None
         is_overview = bool(overview) or (s_idx_int == 0)
         with (contextlib.nullcontext(_connection) if _connection is not None else self.db.get_connection(zid=zid)) as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            self._assert_active_session_in_conn(conn, session_zid)
             if is_overview:
                 target = self._resolve_overview_selection_target(
                     conn,
@@ -6456,6 +6431,9 @@ class SqliteStorageAdapter(StorageAdapter):
     ):
         """Delete exact word records or restore an acknowledged Undo snapshot."""
         with (contextlib.nullcontext(_connection) if _connection is not None else self.db.get_connection(zid=zid)) as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            self._assert_active_session_in_conn(conn, session_zid)
             if not deleted:
                 self._restore_deleted_words(conn, session_zid, token_order, restore)
                 return []
@@ -6494,6 +6472,7 @@ class SqliteStorageAdapter(StorageAdapter):
     def persist_retext(self, session_zid, main, padded, provenance=None, zid=None, *, connection=None):
         """Commit a translation patch, context fields and provenance together."""
         with (contextlib.nullcontext(connection) if connection is not None else self.db.get_connection(zid=zid)) as conn:
+            self._assert_active_session_in_conn(conn, session_zid)
             self._persist_retext_sentences(conn, session_zid, main, 'sentence_destination', provenance)
             self._persist_retext_sentences(conn, session_zid, padded, 'sentence_destination2', provenance)
             self._persist_retext_context(conn, session_zid, main, padded)
@@ -6559,6 +6538,9 @@ class SqliteStorageAdapter(StorageAdapter):
             raise ValueError(f"Unsupported sentence target_field: {target_field!r}")
         col = target_field
         with self.db.get_connection(zid=zid) as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            self._assert_active_session_in_conn(conn, session_zid)
             cursor = conn.cursor()
             if provenance:
                 cursor.execute(
@@ -6595,7 +6577,12 @@ class SqliteStorageAdapter(StorageAdapter):
         eff_roles = role_fields if role_fields is not None else self._default_role_fields_from_mapping()
         if eff_roles and updates_list:
             updates_list = [_canonicalize_batch_update_item(item, eff_roles) for item in updates_list]
-        return self.db.batch_update_words(session_zid, updates_list, zid=zid)
+        from kardenwort_db import QuerySecurityError
+        try:
+            return self.db.batch_update_words(session_zid, updates_list, zid=zid)
+        except QuerySecurityError as err:
+            code = ErrorCode.ROW_STALE if err.error_code == "ROW_STALE" else ErrorCode.INVALID_STATE
+            raise StructuredError(code, err.message) from err
 
     def enrich_session_intellifiller(
         self, session_zid: str, prompt_name: str, selected_rows=None, reprocess=False,
@@ -11708,6 +11695,7 @@ def _prepare_lookup_tsv_impl(text, language, target_lang, config, resolved_paths
                         )
                         or None
                     )
+                    headers, data_rows = SqliteStorageAdapter._ensure_headers_with_token_order(headers, data_rows)
                     storage_adapter.save_session(
                         session_zid=zid,
                         slug=slug_val,
@@ -13662,6 +13650,9 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
                     "sentence_destination2": s_dst2,
                     "text_provenance": split_text_provenance if s_dst else None,
                 })
+            master_headers, master_data_rows = SqliteStorageAdapter._ensure_headers_with_token_order(
+                headers, master_data_rows
+            )
             storage_adapter.save_session(
                 session_zid=zid,
                 slug=master_slug,
@@ -13670,7 +13661,7 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
                 text_mode="multi" if text_mode == "multi" else "single",
                 source_raw_text=text,
                 comments=comments,
-                headers=headers,
+                headers=master_headers,
                 data_rows=master_data_rows,
                 sentences=master_sentences,
                 working_tsv_path=None,
@@ -13808,6 +13799,7 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
                         "sentence_destination2": sub_trans_padded,
                         "text_provenance": split_text_provenance if sub_trans else None,
                     }]
+                    sub_headers, sub_rows = SqliteStorageAdapter._ensure_headers_with_token_order(headers, sub_rows)
                     storage_adapter.save_session(
                         session_zid=sub_zid,
                         slug=sub_slug,
@@ -13816,7 +13808,7 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
                         text_mode="single",
                         source_raw_text=sub_text,
                         comments=comments,
-                        headers=headers,
+                        headers=sub_headers,
                         data_rows=sub_rows,
                         sentences=child_sentences,
                         working_tsv_path=None,
@@ -24313,6 +24305,7 @@ def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid:
                     zid=zid or file_zid,
                     insert_only=True,
                     save_mode=bundle_contracts.SAVE_MODE_REPLACE,
+                    allow_companion_source_text=(source_origin in ("companion_exact", "companion_unsuffixed")),
                 )
             except QuerySecurityError as conflict_err:
                 if conflict_err.error_code == "ROW_STALE":

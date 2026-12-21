@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
-from typing import AbstractSet, Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
 from kardenwort_translation_validation import is_stored_translation_failure
 
@@ -34,6 +34,8 @@ _HEADING_PREFIX_RE = re.compile(r"^\s*#{1,6}\s+")
 _APOSTROPHE_RE = re.compile(r"[’‘´ʼ]")
 _QUOTE_RE = re.compile(r"[“”«»]")
 _WHITESPACE_RE = re.compile(r"\s+")
+_UNICODE_WORD_RE = re.compile(r"\w+", re.UNICODE)
+_EXPLICIT_EMPTY_STUDY_KEYS = frozenset({"WordSource2", "WordSourceInflectedForm2"})
 _DIRECT_SENTENCE_STR_FIELDS = (
     "sentence_destination",
     "sentence_destination2",
@@ -89,6 +91,24 @@ class SaveIntent:
     replace_words: bool
     tabular_authority: str
     explicit_mode: bool
+
+
+@dataclass(frozen=True)
+class PersistencePlan:
+    """Validated, side-effect-free persistence plan computed once against the locked baseline."""
+
+    session_zid: str
+    intent: SaveIntent
+    is_projection: bool
+    session_record: Dict[str, Any]
+    clear_all_sentences: bool
+    clear_all_words: bool
+    changed_sentence_word_clears: Tuple[int, ...]
+    sentences_to_upsert: Tuple[Dict[str, Any], ...]
+    words_to_update: Tuple[Dict[str, Any], ...]
+    words_to_insert: Tuple[Dict[str, Any], ...]
+    overview_coords_to_delete: Tuple[Tuple[int, int], ...]
+    clear_all_overview: bool
 
 
 OMITTED_FACT = FieldFact(FIELD_OMITTED, None)
@@ -1412,6 +1432,145 @@ def _source_raw_unchanged_or_empty(supplied: str, existing_raw: str) -> bool:
     return supplied == "" or normalize_sentence_text(supplied) == normalize_sentence_text(existing_raw)
 
 
+def _tokenize_source_words(text: str) -> Tuple[str, ...]:
+    return tuple(_UNICODE_WORD_RE.findall(normalize_sentence_text(text).lower()))
+
+
+def _find_contiguous_slice(
+    haystack: Sequence[str],
+    needle: Sequence[str],
+    min_start: int,
+) -> Optional[int]:
+    n_len = len(needle)
+    limit = len(haystack) - n_len + 1
+    for start in range(min_start, max(min_start, limit)):
+        if haystack[start : start + n_len] == needle:
+            return start
+    return None
+
+
+def _multi_tokens_cover_raw(
+    raw_tokens: Tuple[str, ...],
+    ordered_sources: Sequence[str],
+) -> bool:
+    if not raw_tokens:
+        return all(not _tokenize_source_words(src) for src in ordered_sources)
+    covered: Set[int] = set()
+    cursor = 0
+    for src in ordered_sources:
+        sent_tokens = _tokenize_source_words(src)
+        if not sent_tokens:
+            continue
+        pos = _find_contiguous_slice(raw_tokens, sent_tokens, cursor)
+        if pos is None:
+            return False
+        covered.update(range(pos, pos + len(sent_tokens)))
+        cursor = pos
+    return len(covered) == len(raw_tokens)
+
+
+def _is_multi_raw_coherent(
+    supplied: str,
+    final_sentences: Sequence[Mapping[str, Any]],
+) -> bool:
+    ordered = sorted(final_sentences, key=lambda s: int(s.get("sentence_index", 0)))
+    ordered_sources = [str(s.get("sentence_source") or "") for s in ordered]
+    if normalize_sentence_text(supplied) == normalize_sentence_text(" ".join(ordered_sources)):
+        return True
+    return _multi_tokens_cover_raw(_tokenize_source_words(supplied), ordered_sources)
+
+
+def _validate_single_raw_coherent(supplied: str, sent_source: str, session_zid: str) -> None:
+    s_norm = normalize_sentence_text(sent_source)
+    r_norm = normalize_sentence_text(supplied)
+    if not s_norm:
+        if r_norm:
+            raise BundleContractError(
+                "INVALID_STATE",
+                f"Inconsistent non-empty source_raw_text with blank sentence_source for session '{session_zid}'.",
+            )
+        return
+    if not r_norm or (r_norm != s_norm and r_norm not in s_norm and s_norm not in r_norm):
+        raise BundleContractError(
+            "INVALID_STATE",
+            f"Inconsistent source_raw_text and sentence_source for session '{session_zid}'.",
+        )
+
+
+def _validate_source_raw_coherence(
+    supplied: str,
+    final_sentences: Sequence[Mapping[str, Any]],
+    session_zid: str,
+) -> None:
+    if not final_sentences:
+        if normalize_sentence_text(supplied) != "":
+            raise BundleContractError(
+                "INVALID_STATE",
+                f"Non-empty source_raw_text is inconsistent with empty sentences for session '{session_zid}'.",
+            )
+        return
+    if len(final_sentences) == 1:
+        _validate_single_raw_coherent(supplied, str(final_sentences[0].get("sentence_source") or ""), session_zid)
+        return
+    if not _is_multi_raw_coherent(supplied, final_sentences):
+        raise BundleContractError(
+            "INVALID_STATE",
+            f"Inconsistent multi-sentence source_raw_text for session '{session_zid}'.",
+        )
+
+
+def _resolve_new_session_raw_text(
+    supplied_raw_text: Optional[str],
+    final_sentences: Sequence[Mapping[str, Any]],
+    *,
+    text_mode: str,
+    session_zid: str,
+    allow_companion_source_text: bool,
+) -> str:
+    if supplied_raw_text is None:
+        return _join_sentence_sources(final_sentences, text_mode)
+    supplied = str(supplied_raw_text)
+    if supplied == "" and final_sentences:
+        return _join_sentence_sources(final_sentences, text_mode)
+    if not allow_companion_source_text:
+        _validate_source_raw_coherence(supplied, final_sentences, session_zid)
+    return supplied
+
+
+def _resolve_unchanged_raw_text(
+    supplied_raw_text: Optional[str],
+    existing_raw: str,
+    final_sentences: Sequence[Mapping[str, Any]],
+    session_zid: str,
+) -> str:
+    if supplied_raw_text is None:
+        return existing_raw
+    supplied = str(supplied_raw_text)
+    if normalize_sentence_text(supplied) == normalize_sentence_text(existing_raw):
+        return supplied if supplied != "" else existing_raw
+    _validate_source_raw_coherence(supplied, final_sentences, session_zid)
+    return supplied
+
+
+def _resolve_changed_raw_text(
+    supplied_raw_text: Optional[str],
+    existing_raw: str,
+    final_sentences: Sequence[Mapping[str, Any]],
+    *,
+    text_mode: str,
+    session_zid: str,
+) -> str:
+    if not final_sentences:
+        candidate = existing_raw if supplied_raw_text is None else str(supplied_raw_text)
+        _validate_source_raw_coherence(candidate, final_sentences, session_zid)
+        return candidate
+    supplied = _raw_text_or_empty(supplied_raw_text)
+    if _source_raw_unchanged_or_empty(supplied, existing_raw):
+        return _join_sentence_sources(final_sentences, text_mode)
+    _validate_source_raw_coherence(supplied, final_sentences, session_zid)
+    return supplied
+
+
 def resolve_session_source_raw_text(
     supplied_raw_text: Optional[str],
     *,
@@ -1421,17 +1580,23 @@ def resolve_session_source_raw_text(
     text_mode: str,
     has_existing_session: bool,
     session_zid: str = "",
+    allow_companion_source_text: bool = False,
 ) -> str:
-    """Derive coherent session source_raw_text from authoritative sentences when sources change."""
-    supplied = _raw_text_or_empty(supplied_raw_text)
+    """Derive or validate coherent session source_raw_text against authoritative sentences."""
     existing_raw = _raw_text_or_empty(existing_raw_text)
     if not has_existing_session:
-        return supplied if supplied != "" else _join_sentence_sources(final_sentences, text_mode)
+        return _resolve_new_session_raw_text(
+            supplied_raw_text,
+            final_sentences,
+            text_mode=text_mode,
+            session_zid=session_zid,
+            allow_companion_source_text=allow_companion_source_text,
+        )
     if not _sentences_source_changed(final_sentences, existing_sentences_by_idx):
-        return supplied if supplied != "" else existing_raw
-    if _source_raw_unchanged_or_empty(supplied, existing_raw):
-        return _join_sentence_sources(final_sentences, text_mode)
-    return _validate_single_source_raw_consistency(supplied, final_sentences, session_zid)
+        return _resolve_unchanged_raw_text(supplied_raw_text, existing_raw, final_sentences, session_zid)
+    return _resolve_changed_raw_text(
+        supplied_raw_text, existing_raw, final_sentences, text_mode=text_mode, session_zid=session_zid
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1543,12 +1708,43 @@ def _resolve_sparse_word_provenance(
     )
 
 
-def _apply_sparse_extra_fields(merged: Dict[str, Any], incoming_w: Mapping[str, Any]) -> None:
+def _validate_extra_mapping(raw_val: Any, label: str) -> Dict[str, Any]:
+    if not isinstance(raw_val, dict):
+        raise BundleContractError("INVALID_STATE", f"Invalid extra_fields for {label}: expected mapping or null.")
+    for key in raw_val:
+        if str(key).strip().lower().replace("_", "") == "extrafields":
+            raise BundleContractError("INVALID_STATE", f"Recursive extra_fields key forbidden for {label}.")
+    return raw_val
+
+
+def _merge_single_extra_key(target: Dict[str, Any], key: str, val: Any) -> None:
+    if val is None or (val == "" and key not in _EXPLICIT_EMPTY_STUDY_KEYS):
+        target.pop(key, None)
+    else:
+        target[key] = val
+
+
+def _is_whole_map_clear(val: Any) -> bool:
+    return val is None or (isinstance(val, dict) and not val)
+
+
+def _apply_sparse_extra_fields(
+    merged: Dict[str, Any],
+    existing_w: Mapping[str, Any],
+    incoming_w: Mapping[str, Any],
+) -> None:
     if "extra_fields" not in incoming_w:
         return
     val = incoming_w["extra_fields"]
-    if isinstance(val, dict) and not val:
+    if _is_whole_map_clear(val):
         merged["extra_fields"] = None
+        return
+    patch = _validate_extra_mapping(val, "sparse word update")
+    base = existing_w.get("extra_fields")
+    out = dict(base) if isinstance(base, dict) else {}
+    for key, entry_val in patch.items():
+        _merge_single_extra_key(out, key, entry_val)
+    merged["extra_fields"] = out or None
 
 
 def _merge_single_sparse_word(
@@ -1557,10 +1753,10 @@ def _merge_single_sparse_word(
 ) -> Dict[str, Any]:
     merged = dict(existing_w)
     for key, val in incoming_w.items():
-        if key != "id":
+        if key not in ("id", "word_id", "extra_fields"):
             merged[key] = val
     merged["word_provenance"] = _resolve_sparse_word_provenance(existing_w, incoming_w)
-    _apply_sparse_extra_fields(merged, incoming_w)
+    _apply_sparse_extra_fields(merged, existing_w, incoming_w)
     return merged
 
 
@@ -1572,9 +1768,864 @@ def _build_new_sparse_word(
 ) -> Dict[str, Any]:
     validate_word_required_text(incoming_w, field_name="quotation", session_zid=session_zid, index=index)
     validate_word_required_text(incoming_w, field_name="lemma", session_zid=session_zid, index=index)
-    created = dict(incoming_w)
+    created = {k: v for k, v in incoming_w.items() if k not in ("id", "word_id")}
     created.setdefault("word_provenance", incoming_w.get("provenance"))
     return created
+
+
+def _index_words_by_id(words: Sequence[Mapping[str, Any]]) -> Dict[int, Dict[str, Any]]:
+    result: Dict[int, Dict[str, Any]] = {}
+    for w in words:
+        if w.get("id") is not None:
+            result[int(w["id"])] = dict(w)
+    return result
+
+
+def _extract_incoming_word_id(word: Mapping[str, Any], session_zid: str, index: int) -> Optional[int]:
+    raw_id = word.get("id")
+    raw_wid = word.get("word_id")
+    if raw_id is None and raw_wid is None:
+        return None
+    if raw_id is not None and raw_wid is not None and str(raw_id).strip() != str(raw_wid).strip():
+        raise BundleContractError(
+            "INVALID_STATE",
+            f"Conflicting id ({raw_id!r}) and word_id ({raw_wid!r}) on word[{index}] in session '{session_zid}'.",
+        )
+    chosen = raw_id if raw_id is not None else raw_wid
+    return parse_strict_coord_int(chosen, minimum=1, label="word_id", session_zid=session_zid)
+
+
+def _check_anchor_field_match(
+    word: Mapping[str, Any],
+    existing: Mapping[str, Any],
+    field_name: str,
+    session_zid: str,
+    word_id: int,
+) -> None:
+    if field_name not in word or word[field_name] in (None, ""):
+        return
+    if _norm_identity_text(word[field_name]) != _norm_identity_text(existing.get(field_name)):
+        raise BundleContractError(
+            "INVALID_STATE",
+            f"Row id {word_id} conflicts with supplied {field_name} in session '{session_zid}'.",
+        )
+
+
+def validate_word_id_anchor(
+    word: Mapping[str, Any],
+    existing_words_by_id: Mapping[int, Mapping[str, Any]],
+    *,
+    session_zid: str,
+    index: int,
+    has_existing_session: bool,
+) -> Optional[int]:
+    """Validate optional id/word_id anchor against coordinates, lemma, and quotation."""
+    word_id = _extract_incoming_word_id(word, session_zid, index)
+    if word_id is None:
+        return None
+    if not has_existing_session or word_id not in existing_words_by_id:
+        raise BundleContractError(
+            "INVALID_STATE",
+            f"Unknown or foreign word id {word_id} on word[{index}] in session '{session_zid}'.",
+        )
+    ex = existing_words_by_id[word_id]
+    if (int(word["sentence_index"]), int(word["token_order"])) != (
+        int(ex["sentence_index"]),
+        int(ex["token_order"]),
+    ):
+        raise BundleContractError(
+            "INVALID_STATE",
+            f"Row id {word_id} conflicts with supplied coordinates in session '{session_zid}'.",
+        )
+    _check_anchor_field_match(word, ex, "lemma", session_zid, word_id)
+    _check_anchor_field_match(word, ex, "quotation", session_zid, word_id)
+    return word_id
+
+
+def _occurrence_identity_tuple(word: Mapping[str, Any]) -> Tuple[int, int, str, str]:
+    return (
+        int(word["sentence_index"]),
+        int(word["token_order"]),
+        _norm_identity_text(word.get("lemma")),
+        _norm_identity_text(word.get("quotation")),
+    )
+
+
+def validate_unmarked_compatibility_write(
+    *,
+    existing_sentences_by_idx: Mapping[int, Mapping[str, Any]],
+    final_sentences_by_idx: Mapping[int, Mapping[str, Any]],
+    existing_words: Sequence[Mapping[str, Any]],
+    final_words: Sequence[Mapping[str, Any]],
+    session_zid: str,
+) -> None:
+    """Reject unmarked existing-session writes that drop sentences, words, or replace identities."""
+    missing_sents = sorted(set(existing_sentences_by_idx) - set(final_sentences_by_idx))
+    if missing_sents:
+        raise BundleContractError(
+            "INVALID_STATE",
+            f"Unmarked save for session '{session_zid}' omits existing sentence(s) {missing_sents}; "
+            "pass save_mode='replace' or save_mode='sparse'.",
+        )
+    final_identities = {_occurrence_identity_tuple(w) for w in final_words}
+    missing_words = [
+        _occurrence_identity_tuple(w)
+        for w in existing_words
+        if _occurrence_identity_tuple(w) not in final_identities
+    ]
+    if missing_words:
+        raise BundleContractError(
+            "INVALID_STATE",
+            f"Unmarked save for session '{session_zid}' drops or replaces existing occurrence(s) "
+            f"{missing_words[:3]}; pass save_mode='replace' or save_mode='sparse'.",
+        )
+
+
+def _constituent_signature(
+    sent_source: str,
+    words_at_coord: Sequence[Mapping[str, Any]],
+) -> Tuple[str, FrozenSet[Tuple[str, str]]]:
+    members = frozenset(
+        (_norm_identity_text(w.get("lemma")), _norm_identity_text(w.get("quotation")))
+        for w in words_at_coord
+    )
+    return normalize_sentence_text(sent_source), members
+
+
+def _group_words_by_coord(
+    words: Sequence[Mapping[str, Any]],
+) -> Dict[Tuple[int, int], List[Mapping[str, Any]]]:
+    grouped: Dict[Tuple[int, int], List[Mapping[str, Any]]] = {}
+    for w in words:
+        grouped.setdefault((int(w["sentence_index"]), int(w["token_order"])), []).append(w)
+    return grouped
+
+
+def _sent_source_at(sent_map: Mapping[int, Mapping[str, Any]], s_idx: int) -> str:
+    row = sent_map.get(s_idx)
+    return str(row.get("sentence_source") or "") if row else ""
+
+
+def _overview_coord_matches(
+    coord: Tuple[int, int],
+    old_by_coord: Mapping[Tuple[int, int], Sequence[Mapping[str, Any]]],
+    new_by_coord: Mapping[Tuple[int, int], Sequence[Mapping[str, Any]]],
+    existing_sentences_by_idx: Mapping[int, Mapping[str, Any]],
+    final_sentences_by_idx: Mapping[int, Mapping[str, Any]],
+) -> bool:
+    old_w = old_by_coord.get(coord, ())
+    new_w = new_by_coord.get(coord, ())
+    if not old_w or not new_w:
+        return False
+    old_sig = _constituent_signature(_sent_source_at(existing_sentences_by_idx, coord[0]), old_w)
+    new_sig = _constituent_signature(_sent_source_at(final_sentences_by_idx, coord[0]), new_w)
+    return old_sig == new_sig
+
+
+def plan_overview_selection_deletions(
+    existing_overview_coords: AbstractSet[Tuple[int, int]],
+    *,
+    existing_words: Sequence[Mapping[str, Any]],
+    final_words: Sequence[Mapping[str, Any]],
+    existing_sentences_by_idx: Mapping[int, Mapping[str, Any]],
+    final_sentences_by_idx: Mapping[int, Mapping[str, Any]],
+) -> Tuple[Tuple[int, int], ...]:
+    """Delete Overview slots unless sentence source and full constituent set match exactly."""
+    if not existing_overview_coords:
+        return ()
+    old_by_coord = _group_words_by_coord(existing_words)
+    new_by_coord = _group_words_by_coord(final_words)
+    return tuple(
+        coord
+        for coord in sorted(existing_overview_coords)
+        if not _overview_coord_matches(
+            coord, old_by_coord, new_by_coord, existing_sentences_by_idx, final_sentences_by_idx
+        )
+    )
+
+
+def _check_sparse_word_token_order(
+    word: Mapping[str, Any],
+    *,
+    index: int,
+    session_zid: str,
+) -> int:
+    if "token_order" not in word or word["token_order"] is None or word["token_order"] == "":
+        raise BundleContractError(
+            "INVALID_STATE",
+            f"Word[{index}] in session '{session_zid}' requires explicit token_order.",
+        )
+    return parse_strict_coord_int(word["token_order"], minimum=0, label="token_order", session_zid=session_zid)
+
+
+def _has_explicit_token_order(word: Mapping[str, Any]) -> bool:
+    return "token_order" in word and word["token_order"] not in (None, "")
+
+
+def _normalize_single_word_for_plan(
+    raw_w: Mapping[str, Any],
+    *,
+    idx: int,
+    has_tok: bool,
+    session_zid: str,
+    has_existing_session: bool,
+    require_full_text: bool,
+    existing_words_by_id: Mapping[int, Mapping[str, Any]],
+) -> Dict[str, Any]:
+    validate_child_owner(raw_w, session_zid, kind="words", index=idx)
+    w = dict(raw_w)
+    s_idx = parse_strict_coord_int(
+        w.get("sentence_index"), minimum=0, label="sentence_index", session_zid=session_zid
+    )
+    t_ord = (
+        _check_sparse_word_token_order(w, index=idx, session_zid=session_zid)
+        if (has_existing_session or has_tok)
+        else idx
+    )
+    w["session_zid"] = session_zid
+    w["sentence_index"] = s_idx
+    w["token_order"] = t_ord
+    validate_word_id_anchor(
+        w, existing_words_by_id, session_zid=session_zid, index=idx, has_existing_session=has_existing_session
+    )
+    if require_full_text:
+        validate_word_required_text(w, field_name="quotation", session_zid=session_zid, index=idx)
+        validate_word_required_text(w, field_name="lemma", session_zid=session_zid, index=idx)
+    return w
+
+
+def _normalize_word_coords_for_plan(
+    words: Sequence[Mapping[str, Any]],
+    *,
+    session_zid: str,
+    has_existing_session: bool,
+    require_full_text: bool,
+    existing_words_by_id: Mapping[int, Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    has_tok = [_has_explicit_token_order(w) for w in words]
+    if not has_existing_session and any(has_tok) and not all(has_tok):
+        raise BundleContractError(
+            "INVALID_STATE",
+            f"Mixed explicit and missing token_order values for new session '{session_zid}'.",
+        )
+    normalized = [
+        _normalize_single_word_for_plan(
+            raw_w,
+            idx=idx,
+            has_tok=has_tok[idx],
+            session_zid=session_zid,
+            has_existing_session=has_existing_session,
+            require_full_text=require_full_text,
+            existing_words_by_id=existing_words_by_id,
+        )
+        for idx, raw_w in enumerate(words)
+    ]
+    validate_unique_occurrence_coords(
+        [(w["sentence_index"], w["token_order"], w.get("lemma"), w.get("quotation")) for w in normalized],
+        session_zid,
+    )
+    return normalized
+
+
+def _find_sparse_changed_sent_indices(
+    reconciled_sentences: Sequence[Mapping[str, Any]],
+    existing_by_idx: Mapping[int, Mapping[str, Any]],
+) -> Set[int]:
+    changed: Set[int] = set()
+    for sent in reconciled_sentences:
+        s_idx = int(sent["sentence_index"])
+        if s_idx not in existing_by_idx:
+            continue
+        old_norm = normalize_sentence_text(str(existing_by_idx[s_idx].get("sentence_source") or ""))
+        new_norm = normalize_sentence_text(str(sent.get("sentence_source") or ""))
+        if old_norm != new_norm:
+            changed.add(s_idx)
+    return changed
+
+
+def _validate_one_changed_sentence_words(
+    s_idx: int,
+    incoming_words: Sequence[Mapping[str, Any]],
+    *,
+    has_words: bool,
+    session_zid: str,
+) -> None:
+    if not has_words:
+        raise BundleContractError(
+            "INVALID_STATE",
+            f"Sparse source change for sentence_index {s_idx} in session '{session_zid}' "
+            "requires authoritative replacement words.",
+        )
+    sent_words = [w for w in incoming_words if int(w["sentence_index"]) == s_idx]
+    if not sent_words and len(incoming_words) > 0:
+        raise BundleContractError(
+            "INVALID_STATE",
+            f"Sparse source change for sentence_index {s_idx} in session '{session_zid}' "
+            "omits replacement words for that sentence.",
+        )
+    for idx, w in enumerate(sent_words):
+        validate_word_required_text(w, field_name="quotation", session_zid=session_zid, index=idx)
+        validate_word_required_text(w, field_name="lemma", session_zid=session_zid, index=idx)
+
+
+def _validate_sparse_changed_sentence_words(
+    changed_indices: AbstractSet[int],
+    existing_words: Sequence[Mapping[str, Any]],
+    incoming_words: Sequence[Mapping[str, Any]],
+    *,
+    has_words: bool,
+    session_zid: str,
+) -> Tuple[int, ...]:
+    existing_word_sents = {int(w["sentence_index"]) for w in existing_words}
+    clears = [s_idx for s_idx in sorted(changed_indices) if s_idx in existing_word_sents]
+    for s_idx in clears:
+        _validate_one_changed_sentence_words(
+            s_idx, incoming_words, has_words=has_words, session_zid=session_zid
+        )
+    return tuple(clears)
+
+
+def _partition_words_by_sentence(
+    words: Sequence[Mapping[str, Any]],
+    excluded_sents: AbstractSet[int],
+) -> Tuple[List[Mapping[str, Any]], List[Mapping[str, Any]]]:
+    kept: List[Mapping[str, Any]] = []
+    cleared: List[Mapping[str, Any]] = []
+    for w in words:
+        (cleared if int(w["sentence_index"]) in excluded_sents else kept).append(w)
+    return kept, cleared
+
+
+def _split_sparse_words_for_clears(
+    existing_words: Sequence[Mapping[str, Any]],
+    incoming_words: Sequence[Mapping[str, Any]],
+    changed_clears: AbstractSet[int],
+    *,
+    session_zid: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    kept_existing, _ = _partition_words_by_sentence(existing_words, changed_clears)
+    normal_incoming, cleared_incoming = _partition_words_by_sentence(incoming_words, changed_clears)
+    fresh_incoming = [
+        _build_new_sparse_word(w, session_zid=session_zid, index=i)
+        for i, w in enumerate(cleared_incoming)
+    ]
+    updates, inserts = plan_sparse_word_merges(kept_existing, normal_incoming, session_zid=session_zid)
+    updated_ids = {u["id"] for u in updates}
+    untouched = [dict(w) for w in kept_existing if w["id"] not in updated_ids]
+    return updates, inserts + fresh_incoming, untouched + updates + inserts + fresh_incoming
+
+
+def _pick_session_str(
+    session: Mapping[str, Any],
+    existing: Mapping[str, Any],
+    key: str,
+    *,
+    keep_ex: bool,
+    default: str = "",
+) -> str:
+    val = session.get(key) if (key in session or not keep_ex) else existing.get(key, default)
+    return str(val or default)
+
+
+def _pick_session_synth_pid(
+    session: Mapping[str, Any],
+    existing: Mapping[str, Any],
+    *,
+    keep_ex: bool,
+) -> Any:
+    if "synthesized_project_id" in session:
+        return session.get("synthesized_project_id")
+    return existing.get("synthesized_project_id") if keep_ex else None
+
+
+def _pick_created_at(
+    session: Mapping[str, Any],
+    existing: Mapping[str, Any],
+    *,
+    keep_ex: bool,
+    now_iso: str,
+) -> str:
+    if session.get("created_at"):
+        return str(session["created_at"])
+    return str(existing.get("created_at") or now_iso) if keep_ex else now_iso
+
+
+def _merge_session_record_fields(
+    session: Mapping[str, Any],
+    existing_sess: Optional[Mapping[str, Any]],
+    *,
+    session_zid: str,
+    is_sparse: bool,
+    source_raw_text: str,
+    now_iso: str,
+) -> Dict[str, Any]:
+    ex = existing_sess or {}
+    keep_ex = is_sparse and existing_sess is not None
+    return {
+        "zid": session_zid,
+        "slug": _pick_session_str(session, ex, "slug", keep_ex=keep_ex),
+        "source_language": _pick_session_str(session, ex, "source_language", keep_ex=keep_ex),
+        "target_language": _pick_session_str(session, ex, "target_language", keep_ex=keep_ex),
+        "text_mode": _pick_session_str(session, ex, "text_mode", keep_ex=keep_ex, default="single"),
+        "source_raw_text": source_raw_text,
+        "synthesized_project_id": _pick_session_synth_pid(session, ex, keep_ex=keep_ex),
+        "created_at": _pick_created_at(session, ex, keep_ex=keep_ex, now_iso=now_iso),
+        "updated_at": session.get("updated_at") or now_iso,
+    }
+
+
+def _resolve_tabular_plan_sentences(
+    *,
+    intent: SaveIntent,
+    session_zid: str,
+    existing_by_idx: Mapping[int, Mapping[str, Any]],
+    existing_words: Sequence[Mapping[str, Any]],
+    tabular_sentence_groups: Mapping[int, Sequence[SentenceObservation]],
+    existing_raw_text: str,
+    default_text_provenance: Optional[str],
+    fallback_source_text: str,
+) -> List[Dict[str, Any]]:
+    all_tab = reconcile_tabular_sentences(
+        tabular_sentence_groups,
+        session_zid=session_zid,
+        existing_by_idx=existing_by_idx,
+        existing_word_sent_indices={int(w["sentence_index"]) for w in existing_words},
+        save_mode=intent.mode,
+        explicit_mode=intent.explicit_mode,
+        fallback_source_text=fallback_source_text,
+        session_source_raw_text=existing_raw_text,
+        default_text_provenance=default_text_provenance,
+    )
+    if intent.mode == SAVE_MODE_SPARSE:
+        return [s for s in all_tab if s["sentence_index"] in tabular_sentence_groups]
+    return all_tab
+
+
+def _resolve_plan_sentences(
+    *,
+    intent: SaveIntent,
+    session_zid: str,
+    sentences: Optional[Sequence[Mapping[str, Any]]],
+    existing_by_idx: Mapping[int, Mapping[str, Any]],
+    existing_words: Sequence[Mapping[str, Any]],
+    tabular_sentence_groups: Optional[Mapping[int, Sequence[SentenceObservation]]],
+    existing_raw_text: str,
+    default_text_provenance: Optional[str],
+    fallback_source_text: str,
+) -> List[Dict[str, Any]]:
+    if intent.input_kind == "hybrid":
+        return reconcile_hybrid_sentences(
+            sentences or (),
+            tabular_sentence_groups or {},
+            session_zid=session_zid,
+            existing_by_idx=existing_by_idx,
+            default_text_provenance=default_text_provenance,
+            save_mode=intent.mode,
+            tabular_authority=intent.tabular_authority,
+            session_source_raw_text=existing_raw_text,
+        )
+    if intent.input_kind == "tabular":
+        return _resolve_tabular_plan_sentences(
+            intent=intent,
+            session_zid=session_zid,
+            existing_by_idx=existing_by_idx,
+            existing_words=existing_words,
+            tabular_sentence_groups=tabular_sentence_groups or {},
+            existing_raw_text=existing_raw_text,
+            default_text_provenance=default_text_provenance,
+            fallback_source_text=fallback_source_text,
+        )
+    if not sentences:
+        return []
+    is_sparse = intent.mode == SAVE_MODE_SPARSE
+    return reconcile_direct_sentences(
+        sentences,
+        session_zid=session_zid,
+        existing_by_idx=existing_by_idx,
+        default_text_provenance=default_text_provenance,
+        scrub_stored_failures=False,
+        require_source=(not is_sparse),
+        allow_sparse_inherit=is_sparse,
+    )
+
+
+def _plan_empty_projection_result(session_zid: str, intent: SaveIntent) -> PersistencePlan:
+    return PersistencePlan(
+        session_zid=session_zid,
+        intent=intent,
+        is_projection=True,
+        session_record={},
+        clear_all_sentences=False,
+        clear_all_words=False,
+        changed_sentence_word_clears=(),
+        sentences_to_upsert=(),
+        words_to_update=(),
+        words_to_insert=(),
+        overview_coords_to_delete=(),
+        clear_all_overview=False,
+    )
+
+
+def _compute_replace_clear_flags(
+    intent: SaveIntent,
+    *,
+    is_explicit_empty_clear: bool,
+    sentences_supplied_empty: bool,
+    words_supplied_empty: bool,
+    reconciled_sentences: Sequence[Mapping[str, Any]],
+    words_count: int,
+) -> Tuple[bool, bool, bool]:
+    if is_explicit_empty_clear:
+        return True, True, True
+    clear_words = (intent.replace_words and (words_count > 0 or words_supplied_empty)) or bool(reconciled_sentences)
+    clear_sents = bool(reconciled_sentences) or (sentences_supplied_empty and words_supplied_empty)
+    clear_ov = False
+    return clear_sents, clear_words, clear_ov
+
+
+def _effective_sentence_map_for_plan(
+    *,
+    is_sparse: bool,
+    is_explicit_empty_clear: bool,
+    reconciled_sentences: Sequence[Mapping[str, Any]],
+    existing_by_idx: Mapping[int, Mapping[str, Any]],
+) -> Dict[int, Mapping[str, Any]]:
+    if is_explicit_empty_clear:
+        return {}
+    if is_sparse:
+        merged = dict(existing_by_idx)
+        for sent in reconciled_sentences:
+            merged[int(sent["sentence_index"])] = sent
+        return merged
+    if reconciled_sentences:
+        return {int(sent["sentence_index"]): sent for sent in reconciled_sentences}
+    return dict(existing_by_idx)
+
+
+def _effective_raw_supplied(session: Mapping[str, Any]) -> Optional[str]:
+    val = session.get("source_raw_text")
+    return None if val is None else str(val)
+
+
+def _should_treat_sents_present(
+    sentences: Optional[Sequence[Mapping[str, Any]]],
+    words: Optional[Sequence[Mapping[str, Any]]],
+    *,
+    has_existing: bool,
+    has_tabular: bool,
+) -> bool:
+    if sentences is None:
+        return False
+    if sentences or words is None or not words:
+        return True
+    return (not has_existing) or has_tabular
+
+
+def _select_incoming_raw_words(
+    intent: SaveIntent,
+    words: Optional[Sequence[Mapping[str, Any]]],
+    tabular_word_rows: Optional[Sequence[Mapping[str, Any]]],
+) -> Sequence[Mapping[str, Any]]:
+    if intent.input_kind == "tabular":
+        return tabular_word_rows or ()
+    if intent.input_kind == "hybrid" and words is None:
+        return tabular_word_rows or ()
+    return words or ()
+
+
+def _check_unmarked_replace_if_needed(
+    *,
+    has_existing: bool,
+    intent: SaveIntent,
+    existing_sentences_by_idx: Mapping[int, Mapping[str, Any]],
+    effective_sent_map: Mapping[int, Mapping[str, Any]],
+    existing_words: Sequence[Mapping[str, Any]],
+    final_words: Sequence[Mapping[str, Any]],
+    session_zid: str,
+) -> None:
+    if has_existing and intent.mode == SAVE_MODE_REPLACE and not intent.explicit_mode:
+        validate_unmarked_compatibility_write(
+            existing_sentences_by_idx=existing_sentences_by_idx,
+            final_sentences_by_idx=effective_sent_map,
+            existing_words=existing_words,
+            final_words=final_words,
+            session_zid=session_zid,
+        )
+
+
+def _compute_plan_flags_and_ov(
+    *,
+    intent: SaveIntent,
+    is_empty_clear: bool,
+    sentences: Optional[Sequence[Mapping[str, Any]]],
+    words: Optional[Sequence[Mapping[str, Any]]],
+    reconciled_sents: Sequence[Mapping[str, Any]],
+    norm_words: Sequence[Mapping[str, Any]],
+    existing_overview_coords: AbstractSet[Tuple[int, int]],
+    existing_words: Sequence[Mapping[str, Any]],
+    final_words: Sequence[Mapping[str, Any]],
+    existing_sentences_by_idx: Mapping[int, Mapping[str, Any]],
+    effective_sent_map: Mapping[int, Mapping[str, Any]],
+) -> Tuple[bool, bool, bool, Tuple[Tuple[int, int], ...]]:
+    if intent.mode == SAVE_MODE_SPARSE:
+        ov_del = plan_overview_selection_deletions(
+            existing_overview_coords,
+            existing_words=existing_words,
+            final_words=final_words,
+            existing_sentences_by_idx=existing_sentences_by_idx,
+            final_sentences_by_idx=effective_sent_map,
+        )
+        return False, False, False, ov_del
+    clear_s, clear_w, clear_ov = _compute_replace_clear_flags(
+        intent,
+        is_explicit_empty_clear=is_empty_clear,
+        sentences_supplied_empty=(sentences is not None and len(sentences) == 0),
+        words_supplied_empty=(words is not None and len(words) == 0),
+        reconciled_sentences=reconciled_sents,
+        words_count=len(norm_words),
+    )
+    ov_del = () if is_empty_clear else plan_overview_selection_deletions(
+        existing_overview_coords,
+        existing_words=existing_words,
+        final_words=final_words,
+        existing_sentences_by_idx=existing_sentences_by_idx,
+        final_sentences_by_idx=effective_sent_map,
+    )
+    return clear_s, clear_w, clear_ov, ov_del
+
+
+def _resolve_plan_text_mode(
+    session: Mapping[str, Any],
+    existing_session: Optional[Mapping[str, Any]],
+    *,
+    is_sparse: bool,
+    has_existing: bool,
+) -> str:
+    if "text_mode" in session or not (is_sparse and has_existing):
+        return str(session.get("text_mode") or "single")
+    return str((existing_session or {}).get("text_mode") or "single")
+
+
+def _should_treat_as_explicit_empty_clear(
+    intent: SaveIntent,
+    sentences: Optional[Sequence[Mapping[str, Any]]],
+    words: Optional[Sequence[Mapping[str, Any]]],
+) -> bool:
+    return (
+        intent.mode == SAVE_MODE_REPLACE
+        and intent.explicit_mode
+        and sentences is not None
+        and words is not None
+        and len(sentences) == 0
+        and len(words) == 0
+    )
+
+
+def _finalize_plan_words(
+    *,
+    intent: SaveIntent,
+    session_zid: str,
+    existing_words: Sequence[Mapping[str, Any]],
+    norm_words: List[Dict[str, Any]],
+    reconciled_sentences: Sequence[Mapping[str, Any]],
+    existing_by_idx: Mapping[int, Mapping[str, Any]],
+    has_words_input: bool,
+) -> Tuple[Tuple[int, ...], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    if intent.mode == SAVE_MODE_SPARSE:
+        changed = _find_sparse_changed_sent_indices(reconciled_sentences, existing_by_idx)
+        clears = _validate_sparse_changed_sentence_words(
+            changed, existing_words, norm_words, has_words=has_words_input, session_zid=session_zid
+        )
+        updates, inserts, final_words = _split_sparse_words_for_clears(
+            existing_words, norm_words, set(clears), session_zid=session_zid
+        )
+        return clears, updates, inserts, final_words
+    final_words = norm_words if (intent.replace_words and (norm_words or has_words_input)) else list(existing_words)
+    return (), [], norm_words, final_words
+
+
+def _resolve_non_empty_clear_sentences(
+    is_empty_clear: bool,
+    **kwargs: Any,
+) -> List[Dict[str, Any]]:
+    if is_empty_clear:
+        return []
+    return _resolve_plan_sentences(**kwargs)
+
+
+def _assemble_non_projection_plan(
+    *,
+    session_zid: str,
+    intent: SaveIntent,
+    session: Mapping[str, Any],
+    sentences: Optional[Sequence[Mapping[str, Any]]],
+    words: Optional[Sequence[Mapping[str, Any]]],
+    treat_sents_present: bool,
+    norm_words: List[Dict[str, Any]],
+    has_words_input: bool,
+    existing_session: Optional[Mapping[str, Any]],
+    existing_sentences_by_idx: Mapping[int, Mapping[str, Any]],
+    existing_words: Sequence[Mapping[str, Any]],
+    existing_overview_coords: AbstractSet[Tuple[int, int]],
+    tabular_sentence_groups: Optional[Mapping[int, Sequence[SentenceObservation]]],
+    default_text_provenance: Optional[str],
+    allow_companion_source_text: bool,
+    insert_only: bool,
+    now_iso: str,
+) -> PersistencePlan:
+    is_sparse = intent.mode == SAVE_MODE_SPARSE
+    has_existing = existing_session is not None
+    is_empty_clear = _should_treat_as_explicit_empty_clear(intent, sentences, words)
+    existing_raw = str((existing_session or {}).get("source_raw_text") or "")
+    reconciled_sents = _resolve_non_empty_clear_sentences(
+        is_empty_clear,
+        intent=intent,
+        session_zid=session_zid,
+        sentences=sentences if treat_sents_present else None,
+        existing_by_idx=existing_sentences_by_idx,
+        existing_words=existing_words,
+        tabular_sentence_groups=tabular_sentence_groups,
+        existing_raw_text=existing_raw,
+        default_text_provenance=default_text_provenance,
+        fallback_source_text=str(session.get("source_raw_text") or existing_raw),
+    )
+    eff_sent_map = _effective_sentence_map_for_plan(
+        is_sparse=is_sparse,
+        is_explicit_empty_clear=is_empty_clear,
+        reconciled_sentences=reconciled_sents,
+        existing_by_idx=existing_sentences_by_idx,
+    )
+    validate_word_sentence_references([w["sentence_index"] for w in norm_words], set(eff_sent_map), session_zid)
+    changed_clears, w_updates, w_inserts, final_words = _finalize_plan_words(
+        intent=intent,
+        session_zid=session_zid,
+        existing_words=existing_words,
+        norm_words=norm_words,
+        reconciled_sentences=reconciled_sents,
+        existing_by_idx=existing_sentences_by_idx,
+        has_words_input=has_words_input,
+    )
+    _check_unmarked_replace_if_needed(
+        has_existing=has_existing,
+        intent=intent,
+        existing_sentences_by_idx=existing_sentences_by_idx,
+        effective_sent_map=eff_sent_map,
+        existing_words=existing_words,
+        final_words=final_words,
+        session_zid=session_zid,
+    )
+    eff_mode = _resolve_plan_text_mode(session, existing_session, is_sparse=is_sparse, has_existing=has_existing)
+    raw_text = resolve_session_source_raw_text(
+        _effective_raw_supplied(session),
+        existing_raw_text=existing_raw,
+        final_sentences=list(eff_sent_map.values()),
+        existing_sentences_by_idx=existing_sentences_by_idx,
+        text_mode=eff_mode,
+        has_existing_session=has_existing,
+        session_zid=session_zid,
+        allow_companion_source_text=(allow_companion_source_text and insert_only),
+    )
+    session_record = _merge_session_record_fields(
+        session, existing_session, session_zid=session_zid,
+        is_sparse=is_sparse, source_raw_text=raw_text, now_iso=now_iso,
+    )
+    clear_s, clear_w, clear_ov, ov_del = _compute_plan_flags_and_ov(
+        intent=intent,
+        is_empty_clear=is_empty_clear,
+        sentences=sentences,
+        words=words,
+        reconciled_sents=reconciled_sents,
+        norm_words=norm_words,
+        existing_overview_coords=existing_overview_coords,
+        existing_words=existing_words,
+        final_words=final_words,
+        existing_sentences_by_idx=existing_sentences_by_idx,
+        effective_sent_map=eff_sent_map,
+    )
+    return PersistencePlan(
+        session_zid=session_zid,
+        intent=intent,
+        is_projection=False,
+        session_record=session_record,
+        clear_all_sentences=clear_s,
+        clear_all_words=clear_w,
+        changed_sentence_word_clears=changed_clears,
+        sentences_to_upsert=tuple(reconciled_sents),
+        words_to_update=tuple(w_updates),
+        words_to_insert=tuple(w_inserts),
+        overview_coords_to_delete=ov_del,
+        clear_all_overview=clear_ov,
+    )
+
+
+def plan_session_bundle_persistence(
+    *,
+    session: Mapping[str, Any],
+    sentences: Optional[Sequence[Mapping[str, Any]]],
+    words: Optional[Sequence[Mapping[str, Any]]],
+    save_mode: Optional[str],
+    insert_only: bool,
+    existing_session: Optional[Mapping[str, Any]],
+    existing_sentences_by_idx: Mapping[int, Mapping[str, Any]],
+    existing_words: Sequence[Mapping[str, Any]],
+    existing_overview_coords: AbstractSet[Tuple[int, int]],
+    now_iso: str,
+    tabular_sentence_groups: Optional[Mapping[int, Sequence[SentenceObservation]]] = None,
+    tabular_word_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+    has_tabular: bool = False,
+    default_text_provenance: Optional[str] = None,
+    allow_companion_source_text: bool = False,
+) -> PersistencePlan:
+    """Compute one validated persistence plan against the locked database baseline."""
+    if not isinstance(session, Mapping):
+        raise BundleContractError("INVALID_STATE", "Session bundle metadata must be a dictionary.")
+    session_zid = validate_parent_session_zid(session.get("zid"))
+    has_existing = existing_session is not None
+    treat_sents = _should_treat_sents_present(
+        sentences, words, has_existing=has_existing, has_tabular=has_tabular
+    )
+    intent = resolve_save_intent(
+        save_mode,
+        has_sentences=treat_sents,
+        has_words=(words is not None),
+        has_headers=has_tabular,
+        has_data_rows=has_tabular,
+        insert_only=insert_only,
+        has_existing_session=has_existing,
+        has_existing_words=bool(existing_words),
+    )
+    raw_words = _select_incoming_raw_words(intent, words, tabular_word_rows)
+    norm_words = _normalize_word_coords_for_plan(
+        raw_words,
+        session_zid=session_zid,
+        has_existing_session=has_existing,
+        require_full_text=(intent.mode == SAVE_MODE_REPLACE),
+        existing_words_by_id=_index_words_by_id(existing_words),
+    )
+    if intent.mode == SAVE_MODE_PROJECTION:
+        validate_word_sentence_references(
+            [w["sentence_index"] for w in norm_words], set(existing_sentences_by_idx), session_zid
+        )
+        return _plan_empty_projection_result(session_zid, intent)
+    return _assemble_non_projection_plan(
+        session_zid=session_zid,
+        intent=intent,
+        session=session,
+        sentences=sentences,
+        words=words,
+        treat_sents_present=treat_sents,
+        norm_words=norm_words,
+        has_words_input=((words is not None) or (tabular_word_rows is not None)),
+        existing_session=existing_session,
+        existing_sentences_by_idx=existing_sentences_by_idx,
+        existing_words=existing_words,
+        existing_overview_coords=existing_overview_coords,
+        tabular_sentence_groups=tabular_sentence_groups,
+        default_text_provenance=default_text_provenance,
+        allow_companion_source_text=allow_companion_source_text,
+        insert_only=insert_only,
+        now_iso=now_iso,
+    )
 
 
 def plan_sparse_word_merges(

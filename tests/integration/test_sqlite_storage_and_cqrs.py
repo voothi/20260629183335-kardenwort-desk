@@ -2277,6 +2277,7 @@ def test_f2_bundle_ownership_enforced_at_adapter_and_db_boundaries(tmp_path: Pat
     assert _snapshot_full_session_state(db_path, zid_b) == snap_b
 
     # 4. Valid local save: absent + matching child owners, distinct contraction lemmas, and words-only update
+    # Step 7.16 storage-router policy: explicit replace intent required when replacing occurrence identity.
     adapter.save_session(
         session_zid=zid_b,
         sentences=[{"sentence_index": 1, "sentence_source": "Im Haus B.", "sentence_destination": "V dome B."}],
@@ -2291,6 +2292,7 @@ def test_f2_bundle_ownership_enforced_at_adapter_and_db_boundaries(tmp_path: Pat
                 "word_destination": "art",
             },
         ],
+        save_mode="replace",
     )
     assert _snapshot_full_session_state(db_path, zid_a) == snap_a
     b_words = db.get_words_by_session(zid_b)
@@ -2300,13 +2302,15 @@ def test_f2_bundle_ownership_enforced_at_adapter_and_db_boundaries(tmp_path: Pat
     ]
 
     # Valid words-only update through DB keeps sentence 1 intact and leaves A untouched
+    # Step 7.16 coherence & explicit intent: match updated sentence 1 source_raw_text and declare replace.
     db.save_session_bundle(
-        session=session_b_meta,
+        session={**session_b_meta, "source_raw_text": "Im Haus B."},
         sentences=[],
         words=[
             {"sentence_index": 1, "token_order": 0, "quotation": "Im", "lemma": "in", "word_destination": "v-only"},
             {"sentence_index": 1, "token_order": 0, "quotation": "Im", "lemma": "der", "word_destination": "art-only"},
         ],
+        save_mode="replace",
     )
     assert _snapshot_full_session_state(db_path, zid_a) == snap_a
     assert len(db.get_sentences_by_session(zid_b)) == 1
@@ -2439,6 +2443,7 @@ def test_f5_order_independent_sentence_reconciliation_first_and_last_row_edits(t
             assert _snapshot_full_session_state(db_path, zid_first) == snap_before_conflict
 
     # 3. Source change drops omitted old media; same normalized source preserves omitted media
+    # Step 7.16 storage-router policy: explicit replace intent required when omitting word 3 (Haus).
     adapter.save_session(
         session_zid=zid_first,
         headers=headers,
@@ -2446,6 +2451,7 @@ def test_f5_order_independent_sentence_reconciliation_first_and_last_row_edits(t
             ["0", "1", "Geaenderter Satz.", "Changed dest.", "", "", "", "Das", "der", "to", "1"],
             ["1", "1", "", "", "", "", "", "alte", "alt", "staryi", "0"],
         ],
+        save_mode="replace",
     )
     after_src_change = db.get_sentences_by_session(zid_first)[0]
     assert after_src_change["sentence_source"] == "Geaenderter Satz."
@@ -3757,12 +3763,14 @@ def test_step715_phase3_f3_source_replacement_invalidates_dependents_and_metadat
                       "word_destination": "car"}
             new_w2 = {k: v for k, v in exp_w2.items() if k != "id"}
 
+            # Step 7.16 storage-router policy: explicit replace intent required when replacing Haus with Auto.
             if path_kind == "adapter_direct":
                 adapter.save_session(
                     session_zid=zid,
                     sentences=[new_s1, new_s2],
                     words=[new_w1, new_w2],
                     text_provenance=prov,
+                    save_mode="replace",
                 )
             elif path_kind == "db_bundle":
                 db.save_session_bundle(
@@ -3773,13 +3781,17 @@ def test_step715_phase3_f3_source_replacement_invalidates_dependents_and_metadat
                     },
                     sentences=[new_s1, new_s2],
                     words=[new_w1, new_w2],
+                    save_mode="replace",
                 )
             elif path_kind == "tabular":
                 rows = [
                     ["0", "1", "Ein Auto.", d1 or "", d2 or "", "", "", prov or "", "Auto", "Auto", "car"],
                     ["0", "2", "Der Baum.", "", "", "", "", "", "Baum", "Baum", "tree"],
                 ]
-                adapter.save_session(session_zid=zid, headers=headers, data_rows=rows, text_provenance=prov)
+                adapter.save_session(
+                    session_zid=zid, headers=headers, data_rows=rows,
+                    text_provenance=prov, save_mode="replace",
+                )
             elif path_kind == "hybrid":
                 rows = [
                     ["0", "1", "Ein Auto.", d1 or "", d2 or "", "", "", prov or "", "Auto", "Auto", "car"],
@@ -3791,6 +3803,7 @@ def test_step715_phase3_f3_source_replacement_invalidates_dependents_and_metadat
                     headers=headers,
                     data_rows=rows,
                     text_provenance=prov,
+                    save_mode="replace",
                 )
             else:
                 db.insert_sentences([new_s1, new_s2])
@@ -3802,6 +3815,7 @@ def test_step715_phase3_f3_source_replacement_invalidates_dependents_and_metadat
                     },
                     sentences=[new_s1, new_s2],
                     words=[new_w1, new_w2],
+                    save_mode="replace",
                 )
                 # Re-verify insert_sentences directly on a fresh seed (without bundle overwrite)
                 zid_ins = f"202612201703{case_num:02d}"
@@ -3920,6 +3934,7 @@ def test_step715_phase3_f3_source_replacement_invalidates_dependents_and_metadat
         session_zid=single_zid,
         headers=headers,
         data_rows=[["0", "1", "Ein Auto.", "", "", "", "", "", "Auto", "Auto", "car"]],
+        save_mode="replace",
     )
     single_ro = KardenwortDB(db_path=db_path, read_only=True).get_session_bundle(single_zid)
     assert single_ro is not None
@@ -4448,3 +4463,828 @@ def test_task_6_3_controller_occurrence_metadata_and_recovery_reject_malformed_e
         assert "SECRET_EXTRA_FIELDS_LEAK" not in str(snap_err.value)
     finally:
         arbiter.enrichment_queue.shutdown()
+
+
+# =============================================================================
+# 12. Step 7.16 Phase 2: Transactional Mutation Policy & Trash Fence (F3, F5)
+# =============================================================================
+
+
+def _seed_phase2_policy_session(adapter: SqliteStorageAdapter, zid: str) -> None:
+    adapter.save_session(
+        session_zid=zid,
+        slug=f"p2-{zid}",
+        source_language="de",
+        target_language="en",
+        text_mode="multi",
+        source_raw_text="Das Haus im Baum.\nDer Hund.",
+        sentences=[
+            {
+                "session_zid": zid,
+                "sentence_index": 1,
+                "sentence_source": "Das Haus im Baum.",
+                "sentence_destination": "The house in the tree.",
+                "sentence_source_ipa": "/das haus/",
+                "sentence_source_audio": "[sound:s1.mp3]",
+                "text_provenance": "live:s1",
+            },
+            {
+                "session_zid": zid,
+                "sentence_index": 2,
+                "sentence_source": "Der Hund.",
+                "sentence_destination": "The dog.",
+                "text_provenance": "live:s2",
+            },
+        ],
+        words=[
+            {
+                "session_zid": zid,
+                "sentence_index": 1,
+                "token_order": 3,
+                "quotation": "im",
+                "lemma": "in",
+                "word_destination": "in",
+                "selected": 1,
+                "word_provenance": "live:in",
+                "extra_fields": {"Note": "note-in", "TextSourceURL": "https://ex.test/in"},
+            },
+            {
+                "session_zid": zid,
+                "sentence_index": 1,
+                "token_order": 3,
+                "quotation": "im",
+                "lemma": "dem",
+                "word_destination": "the",
+                "selected": 0,
+                "word_provenance": "live:dem",
+                "extra_fields": {"Note": "note-dem", "TextSourceURL": "https://ex.test/dem"},
+            },
+            {
+                "session_zid": zid,
+                "sentence_index": 1,
+                "token_order": 8,
+                "quotation": "Baum",
+                "lemma": "Baum",
+                "word_destination": "tree",
+                "selected": 0,
+                "word_provenance": "live:baum",
+                "extra_fields": {"Note": "note-baum", "TextSourceURL": "https://ex.test/baum"},
+            },
+            {
+                "session_zid": zid,
+                "sentence_index": 2,
+                "token_order": 0,
+                "quotation": "Hund",
+                "lemma": "Hund",
+                "word_destination": "dog",
+                "selected": 0,
+                "word_provenance": "live:hund",
+            },
+        ],
+        save_mode="replace",
+    )
+    adapter.update_word_selection(zid, 1, 3, True, overview=True)
+    adapter.update_word_selection(zid, 2, 0, True, overview=True)
+    with adapter.db.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO save_receipts (request_id, session_zid, digest, expires_at, outcome) "
+            "VALUES (?, ?, 'dg-p2', 9999999999, '{}');",
+            (f"rcpt-{zid}", zid),
+        )
+        conn.execute(
+            "INSERT INTO client_view_state (session_zid, client_id, active_card, active_tokens, revision, touched_at) "
+            "VALUES (?, 'client-p2', 1, '[]', 1, 1700000000);",
+            (zid,),
+        )
+        conn.execute(
+            "INSERT INTO session_provider_state (session_zid, field, value) "
+            "VALUES (?, 'active_text_provider', 'google');",
+            (zid,),
+        )
+
+
+def _check_rejects_and_unchanged(
+    failures: list[str],
+    label: str,
+    fn: Any,
+    expected_exc: type[BaseException],
+    expected_code: Any,
+    db_path: Path,
+    zid: str,
+    snap: dict[str, Any],
+) -> None:
+    try:
+        fn()
+        failures.append(f"{label}: expected {expected_exc.__name__}({expected_code}), succeeded")
+    except expected_exc as exc:
+        got_code = getattr(exc, "error_code", None)
+        if expected_code is not None and got_code != expected_code:
+            failures.append(f"{label}: expected code {expected_code}, got {got_code} ({exc})")
+    except BaseException as exc:
+        failures.append(f"{label}: unexpected {type(exc).__name__}: {exc}")
+    after = _snapshot_full_session_state(db_path, zid)
+    if after != snap:
+        failures.append(f"{label}: DB state mutated despite rejection")
+
+
+def test_step716_phase2_f3_f5_mutation_policy_controls(tmp_path: Path):
+    """Step 7.16 Task 2.2 (F3, F5): Independent second-connection controls for all 10 mutation defects."""
+    from kardenwort_bundle_contracts import SAVE_MODE_REPLACE, SAVE_MODE_SPARSE
+    from kardenwort_db import QuerySecurityError
+
+    _, resolved_paths, adapter = _make_sqlite_env(tmp_path)
+    db_path = Path(resolved_paths["sqlite_db_path"])
+    db = adapter.db
+    failures: list[str] = []
+
+    zid = "20261221100101"
+    _seed_phase2_policy_session(adapter, zid)
+    snap = _snapshot_full_session_state(db_path, zid)
+    orig_sents = snap["sentences"]
+    orig_words = snap["words"]
+    s1_orig = orig_sents[0]
+    s2_orig = orig_sents[1]
+    w_in = [w for w in orig_words if w["sentence_index"] == 1 and w["lemma"] == "in"][0]
+    w_dem = [w for w in orig_words if w["sentence_index"] == 1 and w["lemma"] == "dem"][0]
+    w_baum = [w for w in orig_words if w["sentence_index"] == 1 and w["lemma"] == "Baum"][0]
+    w_hund = [w for w in orig_words if w["sentence_index"] == 2 and w["lemma"] == "Hund"][0]
+
+    # 1. Implicit same-sentence structured deletion (omits Baum at (1, 8))
+    _check_rejects_and_unchanged(
+        failures, "1_implicit_structured_word_delete",
+        lambda: adapter.save_session(
+            session_zid=zid,
+            sentences=[dict(s1_orig), dict(s2_orig)],
+            words=[dict(w_in), dict(w_dem), dict(w_hund)],
+        ),
+        StructuredError, ErrorCode.INVALID_STATE, db_path, zid, snap,
+    )
+
+    # 2. Implicit same-sentence tabular deletion (omits Baum at (1, 8))
+    tab_hdr = ["TokenOrder", "SentenceSourceIndex", "SentenceSource", "Quotation", "WordSource", "WordDestination"]
+    _check_rejects_and_unchanged(
+        failures, "2_implicit_tabular_word_delete",
+        lambda: adapter.save_session(
+            session_zid=zid,
+            headers=tab_hdr,
+            data_rows=[
+                ["3", "1", "Das Haus im Baum.", "im", "in", "in"],
+                ["3", "1", "Das Haus im Baum.", "im", "dem", "the"],
+                ["0", "2", "Der Hund.", "Hund", "Hund", "dog"],
+            ],
+        ),
+        StructuredError, ErrorCode.INVALID_STATE, db_path, zid, snap,
+    )
+
+    # 3. Implicit partial contraction deletion (omits dem at (1, 3))
+    _check_rejects_and_unchanged(
+        failures, "3a_implicit_structured_partial_contraction",
+        lambda: adapter.save_session(
+            session_zid=zid,
+            sentences=[dict(s1_orig), dict(s2_orig)],
+            words=[dict(w_in), dict(w_baum), dict(w_hund)],
+        ),
+        StructuredError, ErrorCode.INVALID_STATE, db_path, zid, snap,
+    )
+    _check_rejects_and_unchanged(
+        failures, "3b_implicit_tabular_partial_contraction",
+        lambda: adapter.save_session(
+            session_zid=zid,
+            headers=tab_hdr,
+            data_rows=[
+                ["3", "1", "Das Haus im Baum.", "im", "in", "in"],
+                ["8", "1", "Das Haus im Baum.", "Baum", "Baum", "tree"],
+                ["0", "2", "Der Hund.", "Hund", "Hund", "dog"],
+            ],
+        ),
+        StructuredError, ErrorCode.INVALID_STATE, db_path, zid, snap,
+    )
+
+    # 4. Missing token_order inference on existing-session edit
+    no_tok_word = {k: v for k, v in w_baum.items() if k not in ("id", "token_order")}
+    _check_rejects_and_unchanged(
+        failures, "4a_missing_token_order_existing_replace",
+        lambda: adapter.save_session(
+            session_zid=zid,
+            sentences=[dict(s1_orig), dict(s2_orig)],
+            words=[dict(w_in), dict(w_dem), no_tok_word, dict(w_hund)],
+            save_mode=SAVE_MODE_REPLACE,
+        ),
+        StructuredError, ErrorCode.INVALID_STATE, db_path, zid, snap,
+    )
+    _check_rejects_and_unchanged(
+        failures, "4b_missing_token_order_existing_tabular",
+        lambda: adapter.save_session(
+            session_zid=zid,
+            headers=["SentenceSourceIndex", "SentenceSource", "Quotation", "WordSource", "WordDestination"],
+            data_rows=[
+                ["1", "Das Haus im Baum.", "im", "in", "in"],
+                ["1", "Das Haus im Baum.", "im", "dem", "the"],
+                ["1", "Das Haus im Baum.", "Baum", "Baum", "tree"],
+                ["2", "Der Hund.", "Hund", "Hund", "dog"],
+            ],
+            save_mode=SAVE_MODE_REPLACE,
+        ),
+        StructuredError, ErrorCode.INVALID_STATE, db_path, zid, snap,
+    )
+
+    # 5. Raw-only drift on creation, replacement, and sparse raw-only edit
+    new_zid = "20261221100102"
+    try:
+        adapter.save_session(
+            session_zid=new_zid,
+            slug="raw-drift-new",
+            source_language="de",
+            target_language="en",
+            text_mode="single",
+            source_raw_text="Ein Auto.",
+            sentences=[{"sentence_index": 1, "sentence_source": "Das Haus."}],
+            words=[{"sentence_index": 1, "token_order": 0, "quotation": "Haus", "lemma": "Haus"}],
+            save_mode=SAVE_MODE_REPLACE,
+        )
+        failures.append("5a_raw_drift_create: expected INVALID_STATE, succeeded")
+    except StructuredError as exc:
+        if exc.error_code != ErrorCode.INVALID_STATE:
+            failures.append(f"5a_raw_drift_create: wrong code {exc.error_code}")
+    if _snapshot_full_session_state(db_path, new_zid)["session"] is not None:
+        failures.append("5a_raw_drift_create: session created despite raw drift")
+
+    _check_rejects_and_unchanged(
+        failures, "5b_raw_drift_sparse_raw_only",
+        lambda: adapter.save_session(
+            session_zid=zid,
+            source_raw_text="Ein Auto.",
+            save_mode=SAVE_MODE_SPARSE,
+        ),
+        StructuredError, ErrorCode.INVALID_STATE, db_path, zid, snap,
+    )
+    _check_rejects_and_unchanged(
+        failures, "5c_raw_drift_replace",
+        lambda: adapter.save_session(
+            session_zid=zid,
+            source_raw_text="Ein Auto.\nDer Hund.",
+            sentences=[dict(s1_orig), dict(s2_orig)],
+            words=[dict(w_in), dict(w_dem), dict(w_baum), dict(w_hund)],
+            save_mode=SAVE_MODE_REPLACE,
+        ),
+        StructuredError, ErrorCode.INVALID_STATE, db_path, zid, snap,
+    )
+
+    # 6. Sparse source replacement without replacement words for changed sentence rejects
+    _check_rejects_and_unchanged(
+        failures, "6_sparse_source_change_stale_words",
+        lambda: adapter.save_session(
+            session_zid=zid,
+            sentences=[{"sentence_index": 1, "sentence_source": "Ein Auto."}],
+            save_mode=SAVE_MODE_SPARSE,
+        ),
+        StructuredError, ErrorCode.INVALID_STATE, db_path, zid, snap,
+    )
+
+    # 7. Sparse nested extra_fields per-key merge and named clear preserve TextSourceURL
+    zid_ef = "20261221100103"
+    _seed_phase2_policy_session(adapter, zid_ef)
+    ef_before = _snapshot_full_session_state(db_path, zid_ef)
+    ef_in_id = [w["id"] for w in ef_before["words"] if w["sentence_index"] == 1 and w["lemma"] == "in"][0]
+    try:
+        adapter.save_session(
+            session_zid=zid_ef,
+            words=[{
+                "sentence_index": 1,
+                "token_order": 3,
+                "lemma": "in",
+                "extra_fields": {"Note": "updated"},
+            }],
+            save_mode=SAVE_MODE_SPARSE,
+        )
+        ef_after = KardenwortDB(db_path=db_path, read_only=True).get_word(ef_in_id, parse_json=True)
+        if ef_after is None or ef_after["extra_fields"] != {
+            "Note": "updated", "TextSourceURL": "https://ex.test/in"
+        }:
+            failures.append(f"7a_sparse_extra_merge: got {ef_after and ef_after['extra_fields']}")
+        adapter.save_session(
+            session_zid=zid_ef,
+            words=[{
+                "sentence_index": 1,
+                "token_order": 3,
+                "lemma": "in",
+                "extra_fields": {"Note": None},
+            }],
+            save_mode=SAVE_MODE_SPARSE,
+        )
+        ef_cleared = KardenwortDB(db_path=db_path, read_only=True).get_word(ef_in_id, parse_json=True)
+        if ef_cleared is None or ef_cleared["extra_fields"] != {"TextSourceURL": "https://ex.test/in"}:
+            failures.append(f"7b_sparse_extra_named_clear: got {ef_cleared and ef_cleared['extra_fields']}")
+        adapter.save_session(
+            session_zid=zid_ef,
+            words=[{"sentence_index": 1, "token_order": 3, "lemma": "in", "extra_fields": {}}],
+            save_mode=SAVE_MODE_SPARSE,
+        )
+        ef_whole = KardenwortDB(db_path=db_path, read_only=True).get_word(ef_in_id, parse_json=True)
+        if ef_whole is None or ef_whole["extra_fields"] is not None:
+            failures.append(f"7c_sparse_extra_whole_clear: got {ef_whole and ef_whole['extra_fields']}")
+    except BaseException as exc:
+        failures.append(f"7_sparse_extra_fields: unexpected {type(exc).__name__}: {exc}")
+
+    # 8. Explicit empty replacement clears both child sets and overview_selections
+    zid_clr = "20261221100104"
+    _seed_phase2_policy_session(adapter, zid_clr)
+    clr_before = _snapshot_full_session_state(db_path, zid_clr)
+    _check_rejects_and_unchanged(
+        failures, "8a_empty_replace_nonempty_raw",
+        lambda: adapter.save_session(
+            session_zid=zid_clr,
+            source_raw_text="Das Haus im Baum.\nDer Hund.",
+            sentences=[],
+            words=[],
+            save_mode=SAVE_MODE_REPLACE,
+        ),
+        StructuredError, ErrorCode.INVALID_STATE, db_path, zid_clr, clr_before,
+    )
+    try:
+        adapter.save_session(
+            session_zid=zid_clr,
+            source_raw_text="",
+            sentences=[],
+            words=[],
+            save_mode=SAVE_MODE_REPLACE,
+        )
+        clr_after = _snapshot_full_session_state(db_path, zid_clr)
+        if clr_after["sentences"] or clr_after["words"] or clr_after["overview_selections"]:
+            failures.append(
+                f"8b_empty_replace_clear: leftovers s={len(clr_after['sentences'])} "
+                f"w={len(clr_after['words'])} ov={len(clr_after['overview_selections'])}"
+            )
+        if (clr_after["session"] or {}).get("source_raw_text") != "":
+            failures.append("8b_empty_replace_clear: source_raw_text not empty")
+    except BaseException as exc:
+        failures.append(f"8b_empty_replace_clear: unexpected {type(exc).__name__}: {exc}")
+
+    # 9. Padded foreign owner, duplicate role alias, and conflicting row id anchor
+    _check_rejects_and_unchanged(
+        failures, "9a_padded_foreign_owner_header",
+        lambda: adapter.save_session(
+            session_zid=zid,
+            headers=[" SessionZid ", "TokenOrder", "SentenceSourceIndex", "SentenceSource", "Quotation", "WordSource"],
+            data_rows=[
+                ["99999999999999", "3", "1", "Das Haus im Baum.", "im", "in"],
+                ["99999999999999", "3", "1", "Das Haus im Baum.", "im", "dem"],
+                ["99999999999999", "8", "1", "Das Haus im Baum.", "Baum", "Baum"],
+                ["99999999999999", "0", "2", "Der Hund.", "Hund", "Hund"],
+            ],
+            save_mode=SAVE_MODE_REPLACE,
+        ),
+        StructuredError, ErrorCode.INVALID_STATE, db_path, zid, snap,
+    )
+    _check_rejects_and_unchanged(
+        failures, "9b_duplicate_role_alias_header",
+        lambda: adapter.save_session(
+            session_zid=zid,
+            headers=["TokenOrder", "token_order", "SentenceSourceIndex", "SentenceSource", "Quotation", "WordSource"],
+            data_rows=[["3", "3", "1", "Das Haus im Baum.", "im", "in"]],
+            save_mode=SAVE_MODE_SPARSE,
+        ),
+        StructuredError, ErrorCode.INVALID_STATE, db_path, zid, snap,
+    )
+    _check_rejects_and_unchanged(
+        failures, "9c_conflicting_word_id_anchor",
+        lambda: adapter.save_session(
+            session_zid=zid,
+            words=[{
+                "id": w_in["id"],
+                "sentence_index": 1,
+                "token_order": 8,
+                "lemma": "Baum",
+                "word_destination": "bad",
+            }],
+            save_mode=SAVE_MODE_SPARSE,
+        ),
+        StructuredError, ErrorCode.INVALID_STATE, db_path, zid, snap,
+    )
+
+    # 10a. Trash fencing across adapter & low-level DB writers
+    zid_trash = "20261221100105"
+    _seed_phase2_policy_session(adapter, zid_trash)
+    assert db.soft_delete_session(zid_trash) is True
+    trash_snap = _snapshot_full_session_state(db_path, zid_trash)
+    t_words = trash_snap["words"]
+    t_word_id = t_words[0]["id"]
+    trash_checks: list[tuple[str, Any, type[BaseException], Any]] = [
+        (
+            "10a_save_session_sparse",
+            lambda: adapter.save_session(
+                session_zid=zid_trash,
+                words=[{"sentence_index": 1, "token_order": 8, "lemma": "Baum", "word_destination": "revived"}],
+                save_mode=SAVE_MODE_SPARSE,
+            ),
+            StructuredError, ErrorCode.ROW_STALE,
+        ),
+        (
+            "10a_save_session_replace",
+            lambda: adapter.save_session(
+                session_zid=zid_trash,
+                sentences=trash_snap["sentences"],
+                words=trash_snap["words"],
+                save_mode=SAVE_MODE_REPLACE,
+            ),
+            StructuredError, ErrorCode.ROW_STALE,
+        ),
+        (
+            "10a_db_bundle_sparse",
+            lambda: db.save_session_bundle(
+                session={"zid": zid_trash},
+                sentences=[],
+                words=[{"sentence_index": 1, "token_order": 8, "lemma": "Baum", "word_destination": "revived"}],
+                save_mode=SAVE_MODE_SPARSE,
+            ),
+            QuerySecurityError, "ROW_STALE",
+        ),
+        (
+            "10a_db_bundle_replace",
+            lambda: db.save_session_bundle(
+                session={"zid": zid_trash, "slug": "rev", "source_language": "de", "target_language": "en"},
+                sentences=trash_snap["sentences"],
+                words=trash_snap["words"],
+                save_mode=SAVE_MODE_REPLACE,
+            ),
+            QuerySecurityError, "ROW_STALE",
+        ),
+        (
+            "10a_insert_session",
+            lambda: db.insert_session({"zid": zid_trash, "slug": "rev"}),
+            QuerySecurityError, "ROW_STALE",
+        ),
+        (
+            "10a_update_session",
+            lambda: db.update_session(zid_trash, {"slug": "rev"}),
+            QuerySecurityError, "ROW_STALE",
+        ),
+        (
+            "10a_insert_sentences",
+            lambda: db.insert_sentences([
+                {"session_zid": zid_trash, "sentence_index": 1, "sentence_source": "Revived."}
+            ]),
+            QuerySecurityError, "ROW_STALE",
+        ),
+        (
+            "10a_insert_words",
+            lambda: db.insert_words([
+                {"session_zid": zid_trash, "sentence_index": 1, "token_order": 9, "quotation": "X", "lemma": "X"}
+            ]),
+            QuerySecurityError, "ROW_STALE",
+        ),
+        (
+            "10a_db_update_word",
+            lambda: db.update_word(t_word_id, {"word_destination": "revived"}),
+            QuerySecurityError, "ROW_STALE",
+        ),
+        (
+            "10a_db_batch_update_words",
+            lambda: db.batch_update_words(
+                zid_trash,
+                [{"sentence_index": 1, "token_order": 8, "updates": {"word_destination": "revived"}}],
+            ),
+            QuerySecurityError, "ROW_STALE",
+        ),
+        (
+            "10a_adapter_persist_retext",
+            lambda: adapter.persist_retext(zid_trash, {1: "Rev"}, {1: "Rev"}),
+            StructuredError, ErrorCode.ROW_STALE,
+        ),
+        (
+            "10a_adapter_update_sentence",
+            lambda: adapter.update_sentence_translation(zid_trash, 1, "Rev"),
+            StructuredError, ErrorCode.ROW_STALE,
+        ),
+        (
+            "10a_adapter_update_selection",
+            lambda: adapter.update_word_selection(zid_trash, 1, 8, True),
+            StructuredError, ErrorCode.ROW_STALE,
+        ),
+        (
+            "10a_adapter_persist_deletion",
+            lambda: adapter.persist_word_deletion(zid_trash, 1, 8, True),
+            StructuredError, ErrorCode.ROW_STALE,
+        ),
+    ]
+    for label, fn, exc_cls, exp_code in trash_checks:
+        _check_rejects_and_unchanged(failures, label, fn, exc_cls, exp_code, db_path, zid_trash, trash_snap)
+
+    if db.set_worker_status(zid_trash, "running") is not False:
+        failures.append("10a_set_worker_status: expected False on trashed session")
+    if db.update_worker_heartbeat(zid_trash) is not False:
+        failures.append("10a_update_worker_heartbeat: expected False on trashed session")
+    if _snapshot_full_session_state(db_path, zid_trash) != trash_snap:
+        failures.append("10a_worker_status: mutated trashed session")
+
+    # 10b. Reused-coordinate and partial-contraction Overview selection invalidation
+    zid_ov = "20261221100106"
+    _seed_phase2_policy_session(adapter, zid_ov)
+    ov_snap = _snapshot_full_session_state(db_path, zid_ov)
+    ov_s1, ov_s2 = ov_snap["sentences"]
+    ov_in = [w for w in ov_snap["words"] if w["sentence_index"] == 1 and w["lemma"] == "in"][0]
+    ov_baum = [w for w in ov_snap["words"] if w["sentence_index"] == 1 and w["lemma"] == "Baum"][0]
+    ov_hund = [w for w in ov_snap["words"] if w["sentence_index"] == 2 and w["lemma"] == "Hund"][0]
+    adapter.save_session(
+        session_zid=zid_ov,
+        sentences=[dict(ov_s1), dict(ov_s2)],
+        words=[
+            dict(ov_in),
+            {
+                "session_zid": zid_ov, "sentence_index": 1, "token_order": 3,
+                "quotation": "im", "lemma": "der", "word_destination": "the-new",
+            },
+            dict(ov_baum),
+            dict(ov_hund),
+        ],
+        save_mode=SAVE_MODE_REPLACE,
+    )
+    ov_after = _snapshot_full_session_state(db_path, zid_ov)
+    kept_ov = {(r["sentence_index"], r["token_order"]) for r in ov_after["overview_selections"] if r["selected"] == 1}
+    if kept_ov != {(2, 0)}:
+        failures.append(f"10b_partial_contraction_overview: expected {{(2, 0)}}, got {kept_ov}")
+
+    assert not failures, "Pre-fix/policy failures:\n- " + "\n- ".join(failures)
+
+
+def test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Step 7.16 Task 2.6: Late SQL rollback, concurrent delete races, arbiter refusal, and positive controls."""
+    import threading
+    from kardenwort_bundle_contracts import SAVE_MODE_REPLACE, SAVE_MODE_SPARSE
+    from kardenwort_controller import SessionArbiter
+    from kardenwort_db import QuerySecurityError
+    from kardenwort_save_receipts import SaveReceipt
+
+    cfg, resolved_paths, adapter = _make_sqlite_env(tmp_path)
+    db_path = Path(resolved_paths["sqlite_db_path"])
+    db = adapter.db
+
+    zid_main = "20261221102001"
+    zid_sib = "20261221102002"
+    _seed_phase2_policy_session(adapter, zid_main)
+    _seed_phase2_policy_session(adapter, zid_sib)
+    snap_main = _snapshot_full_session_state(db_path, zid_main)
+    snap_sib = _snapshot_full_session_state(db_path, zid_sib)
+    s1, s2 = snap_main["sentences"]
+    w_in, w_dem, w_baum, w_hund = snap_main["words"]
+
+    # 1. Late SQL failure during words INSERT rolls back completely and leaves sibling untouched
+    with db.get_connection() as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_p2_late_word BEFORE INSERT ON words "
+            "WHEN NEW.quotation = 'TRIGGER_FAIL_P2' "
+            "BEGIN SELECT RAISE(ABORT, 'late word failure'); END;"
+        )
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            adapter.save_session(
+                session_zid=zid_main,
+                sentences=[
+                    {**s1, "sentence_source": "Ein Auto."},
+                    dict(s2),
+                ],
+                words=[
+                    {
+                        "session_zid": zid_main, "sentence_index": 1, "token_order": 0,
+                        "quotation": "Auto", "lemma": "Auto", "word_destination": "car",
+                    },
+                    {
+                        "session_zid": zid_main, "sentence_index": 1, "token_order": 1,
+                        "quotation": "TRIGGER_FAIL_P2", "lemma": "fail",
+                    },
+                    dict(w_hund),
+                ],
+                save_mode=SAVE_MODE_REPLACE,
+            )
+    finally:
+        with db.get_connection() as conn:
+            conn.execute("DROP TRIGGER IF EXISTS fail_p2_late_word;")
+    assert _snapshot_full_session_state(db_path, zid_main) == snap_main
+    assert _snapshot_full_session_state(db_path, zid_sib) == snap_sib
+
+    # 2. Late SQL failure during overview_selections DELETE rolls back sentences and words too
+    with db.get_connection() as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_p2_late_ov BEFORE DELETE ON overview_selections "
+            "WHEN OLD.session_zid = '20261221102001' AND OLD.sentence_index = 1 AND OLD.token_order = 3 "
+            "BEGIN SELECT RAISE(ABORT, 'late overview delete failure'); END;"
+        )
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            adapter.save_session(
+                session_zid=zid_main,
+                sentences=[{**s1, "sentence_source": "Ein Auto."}, dict(s2)],
+                words=[
+                    {
+                        "session_zid": zid_main, "sentence_index": 1, "token_order": 0,
+                        "quotation": "Auto", "lemma": "Auto", "word_destination": "car",
+                    },
+                    dict(w_hund),
+                ],
+                save_mode=SAVE_MODE_REPLACE,
+            )
+    finally:
+        with db.get_connection() as conn:
+            conn.execute("DROP TRIGGER IF EXISTS fail_p2_late_ov;")
+    assert _snapshot_full_session_state(db_path, zid_main) == snap_main
+    assert _snapshot_full_session_state(db_path, zid_sib) == snap_sib
+
+    # 3. Concurrent soft_delete_session vs delayed save/batch/worker never revives Trash
+    race_ops = (
+        ("sparse", lambda a, z, s, w: a.save_session(
+            session_zid=z,
+            words=[{"sentence_index": 1, "token_order": 8, "lemma": "Baum", "word_destination": "race"}],
+            save_mode=SAVE_MODE_SPARSE,
+        )),
+        ("replace", lambda a, z, s, w: a.save_session(
+            session_zid=z, sentences=s, words=w, save_mode=SAVE_MODE_REPLACE,
+        )),
+        ("bundle", lambda a, z, s, w: a.db.save_session_bundle(
+            session={"zid": z, "slug": f"p2-{z}", "source_language": "de", "target_language": "en"},
+            sentences=s, words=w, save_mode=SAVE_MODE_REPLACE,
+        )),
+        ("batch", lambda a, z, s, w: a.batch_update_words(
+            z, [{"sentence_index": 1, "token_order": 8, "updates": {"word_destination": "race"}}],
+        )),
+        ("worker_status", lambda a, z, s, w: a.db.set_worker_status(z, "running")),
+        ("worker_hb", lambda a, z, s, w: a.db.update_worker_heartbeat(z)),
+    )
+    for idx, (op_name, op_fn) in enumerate(race_ops):
+        rzid = f"202612211021{idx:02d}"
+        _seed_phase2_policy_session(adapter, rzid)
+        r_snap = _snapshot_full_session_state(db_path, rzid)
+        barrier = threading.Barrier(2)
+        unexpected: list[BaseException] = []
+
+        def _deleter() -> None:
+            local_db = KardenwortDB(db_path=db_path)
+            try:
+                barrier.wait(timeout=5.0)
+                assert local_db.soft_delete_session(rzid) is True
+            except BaseException as exc:
+                unexpected.append(exc)
+
+        def _writer() -> None:
+            local_adapter = SqliteStorageAdapter(config=cfg, resolved_paths=resolved_paths, db_path=db_path)
+            try:
+                barrier.wait(timeout=5.0)
+                op_fn(local_adapter, rzid, r_snap["sentences"], r_snap["words"])
+            except (StructuredError, QuerySecurityError) as exc:
+                if getattr(exc, "error_code", None) not in (ErrorCode.ROW_STALE, "ROW_STALE"):
+                    unexpected.append(exc)
+            except BaseException as exc:
+                unexpected.append(exc)
+
+        t_del = threading.Thread(target=_deleter)
+        t_wrt = threading.Thread(target=_writer)
+        t_del.start()
+        t_wrt.start()
+        t_del.join(timeout=10.0)
+        t_wrt.join(timeout=10.0)
+        assert not t_del.is_alive() and not t_wrt.is_alive(), op_name
+        assert unexpected == [], (op_name, unexpected)
+        end_snap = _snapshot_full_session_state(db_path, rzid)
+        assert end_snap["session"] is not None and end_snap["session"]["deleted_at"] is not None, op_name
+
+    # 4. SessionArbiter.save_session refusal leaves cache, SSE events, and save_receipts untouched
+    rng = random.Random(20261221)
+    epoch_now = int(time.time())
+    arbiter = SessionArbiter(cfg, resolved_paths)
+    arbiter.storage_adapter = adapter
+    emitted: list[dict[str, Any]] = []
+    monkeypatch.setattr(arbiter, "emit_event", lambda _zid, payload: emitted.append(payload))
+    try:
+        restored_main = adapter.restore_session(zid_main)
+        orig_fp = desk.canonical_sqlite_fingerprint(restored_main)
+        m_headers, m_rows = desk.reword.restored_manifest_rows(restored_main)
+        arbiter.sessions[zid_main] = {
+            "fingerprint": orig_fp,
+            "headers": list(m_headers),
+            "data_rows": [list(r) for r in m_rows],
+            "language": "de",
+        }
+        bad_delta = [{
+            "row_id": 8, "sentence_idx": 1, "token_order": 8,
+            "column": "_delete", "value": True,
+        }]
+        bad_rcpt = SaveReceipt.from_snapshot(_next_receipt_id(rng, epoch_now), zid_main, bad_delta, "wrong-fp", "de")
+        with pytest.raises(StructuredError) as stale_exc:
+            arbiter.save_session(zid_main, bad_delta, fingerprint="wrong-fp", language="de", receipt=bad_rcpt)
+        assert stale_exc.value.error_code == ErrorCode.ROW_STALE
+        assert arbiter.sessions[zid_main]["fingerprint"] == orig_fp
+        assert emitted == []
+        assert _snapshot_full_session_state(db_path, zid_main) == snap_main
+
+        # Late SQL trigger failure on words DELETE also prevents cache/SSE/receipt commit
+        with db.get_connection() as conn:
+            conn.execute(
+                "CREATE TRIGGER fail_p2_arb_del BEFORE DELETE ON words "
+                "WHEN OLD.session_zid = '20261221102001' AND OLD.token_order = 8 "
+                "BEGIN SELECT RAISE(ABORT, 'arbiter late delete failure'); END;"
+            )
+        try:
+            trig_delta = [{
+                "row_id": 8, "sentence_idx": 1, "token_order": 8,
+                "column": "_delete", "value": True,
+            }]
+            trig_rcpt = SaveReceipt.from_snapshot(_next_receipt_id(rng, epoch_now), zid_main, trig_delta, orig_fp, "de")
+            with pytest.raises(sqlite3.IntegrityError):
+                arbiter.save_session(zid_main, trig_delta, fingerprint=orig_fp, language="de", receipt=trig_rcpt)
+        finally:
+            with db.get_connection() as conn:
+                conn.execute("DROP TRIGGER IF EXISTS fail_p2_arb_del;")
+        assert arbiter.sessions[zid_main]["fingerprint"] == orig_fp
+        assert emitted == []
+        assert _snapshot_full_session_state(db_path, zid_main) == snap_main
+    finally:
+        arbiter.enrichment_queue.shutdown()
+
+    # 5. Positive controls: raw formatting preservation, blank zero-word sentence, explicit restore, Undo & cold reload
+    zid_pos = "20261221102301"
+    raw_fmt = "  Das Haus im Baum.  \n\nDer Hund."
+    adapter.save_session(
+        session_zid=zid_pos,
+        slug="pos-fmt",
+        source_language="de",
+        target_language="en",
+        text_mode="multi",
+        source_raw_text=raw_fmt,
+        sentences=[
+            {"sentence_index": 1, "sentence_source": "  Das Haus im Baum.  ", "sentence_destination": "S1"},
+            {"sentence_index": 2, "sentence_source": "Der Hund.", "sentence_destination": "S2"},
+        ],
+        words=[
+            {"sentence_index": 1, "token_order": 0, "quotation": "Haus", "lemma": "Haus", "word_destination": "house"},
+            {"sentence_index": 2, "token_order": 0, "quotation": "Hund", "lemma": "Hund", "word_destination": "dog"},
+        ],
+        save_mode=SAVE_MODE_REPLACE,
+    )
+    adapter.update_word_selection(zid_pos, 1, 0, True, overview=True)
+    adapter.update_word_selection(zid_pos, 2, 0, True, overview=True)
+    adapter.save_session(
+        session_zid=zid_pos,
+        words=[{"sentence_index": 1, "token_order": 0, "lemma": "Haus", "word_destination": "home"}],
+        save_mode=SAVE_MODE_SPARSE,
+    )
+    assert KardenwortDB(db_path=db_path, read_only=True).get_session(zid_pos)["source_raw_text"] == raw_fmt
+
+    # Reused coordinate (1, 0) Haus -> Auto removes (1, 0) Overview slot while preserving (2, 0) across cold reload
+    adapter.save_session(
+        session_zid=zid_pos,
+        sentences=[
+            {"sentence_index": 1, "sentence_source": "  Das Haus im Baum.  ", "sentence_destination": "S1"},
+            {"sentence_index": 2, "sentence_source": "Der Hund.", "sentence_destination": "S2"},
+        ],
+        words=[
+            {"sentence_index": 1, "token_order": 0, "quotation": "Auto", "lemma": "Auto", "word_destination": "car"},
+            {"sentence_index": 2, "token_order": 0, "quotation": "Hund", "lemma": "Hund", "word_destination": "dog"},
+        ],
+        save_mode=SAVE_MODE_REPLACE,
+    )
+    fresh = SqliteStorageAdapter(config=cfg, resolved_paths=resolved_paths, db_path=db_path)
+    assert fresh.get_overview_selection_coords(zid_pos) == {(2, 0)}
+
+    # Delete and Undo via core_edit_save with SaveReceipt on surviving word (2, 0)
+    del_req_id = _next_receipt_id(rng, epoch_now)
+    del_delta = [{"row_id": 0, "sentence_idx": 2, "token_order": 0, "column": "_delete", "value": True}]
+    del_rcpt = SaveReceipt.from_snapshot(del_req_id, zid_pos, del_delta, None, "de")
+    desk.core_edit_save(zid_pos, del_delta, cfg, resolved_paths, language="de", receipt=del_rcpt)
+    assert len(fresh.db.get_words_by_session(zid_pos)) == 1
+    undo_delta = [{
+        "row_id": 0, "sentence_idx": 2, "token_order": 0,
+        "column": "_delete", "value": False, "restore_receipt": del_req_id,
+    }]
+    undo_rcpt = SaveReceipt.from_snapshot(_next_receipt_id(rng, epoch_now), zid_pos, undo_delta, None, "de")
+    desk.core_edit_save(zid_pos, undo_delta, cfg, resolved_paths, language="de", receipt=undo_rcpt)
+    assert len(fresh.db.get_words_by_session(zid_pos)) == 2
+    assert fresh.get_overview_selection_coords(zid_pos) == {(2, 0)}
+
+    # Explicit blank zero-word sentence distinct from empty clear
+    zid_blank = "20261221102302"
+    adapter.save_session(
+        session_zid=zid_blank,
+        slug="blank-zero",
+        source_language="de",
+        target_language="en",
+        text_mode="single",
+        source_raw_text="",
+        sentences=[{"sentence_index": 1, "sentence_source": ""}],
+        words=[],
+        save_mode=SAVE_MODE_REPLACE,
+    )
+    blank_ro = KardenwortDB(db_path=db_path, read_only=True).get_session_bundle(zid_blank)
+    assert blank_ro is not None and len(blank_ro["sentences"]) == 1 and blank_ro["words"] == []
+    assert blank_ro["sentences"][0]["sentence_source"] == ""
+
+    # Explicit restore revives trashed session and makes writes succeed again
+    assert db.soft_delete_session(zid_blank) is True
+    assert db.restore_session(zid_blank) is True
+    adapter.save_session(
+        session_zid=zid_blank,
+        sentences=[{"sentence_index": 1, "sentence_source": "", "sentence_destination": "Restored."}],
+        save_mode=SAVE_MODE_SPARSE,
+    )
+    assert db.get_sentences_by_session(zid_blank)[0]["sentence_destination"] == "Restored."

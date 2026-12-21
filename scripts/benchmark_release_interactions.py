@@ -437,17 +437,18 @@ def storage_cases(desk: Any, directory: Path, sizes: list[int], samples: int) ->
             server.arbiter.storage_adapter = adapter
             for size_idx, count in enumerate(sizes):
                 case_zid = _storage_case_zid(backend_idx, size_idx)
-                _, rows = payload(count)
+                lemmas, rows = payload(count)
                 adapter.save_session(
                     session_zid=case_zid,
                     slug="performance",
                     source_language="de",
                     target_language="en",
-                    source_raw_text="Words.",
-                    text_mode="single",
+                    source_raw_text="\n".join(lemma + "." for lemma in lemmas),
+                    text_mode="multi",
                     headers=HEADERS,
                     data_rows=rows,
                     working_tsv_path=Path(server.resolved_paths["results_dir"]) / (case_zid + "-performance.de.tsv"),
+                    save_mode="replace",
                 )
 
                 def read(client=None, *, zid=case_zid):
