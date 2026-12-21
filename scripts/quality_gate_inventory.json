@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "reviewed_revision": "1b425fa742b99c0b49fbcc3f5e3b87fb5caf0b51+step7.16-phase1",
-  "total_collected": 728,
+  "total_collected": 732,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -216,6 +216,9 @@
     "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]": [
       "e2e",
       "smoke"
+    ],
+    "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]": [
+      "e2e"
     ],
     "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls": [
       "e2e"
@@ -803,6 +806,12 @@
       "integration"
     ],
     "tests/integration/test_projects_trash_and_export.py::test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames": [
+      "integration"
+    ],
+    "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f1_project_materialization_collisions_admission_and_races": [
+      "integration"
+    ],
+    "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity": [
       "integration"
     ],
     "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity": [
@@ -1816,6 +1825,9 @@
     "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview": [
       "unit"
     ],
+    "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts": [
+      "unit"
+    ],
     "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene": [
       "unit"
     ],
@@ -2704,6 +2716,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_f7_active_assignment_badges_dropdown_filters_and_trash_restore_parity[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
       "tests/e2e/test_ui_pairwise_matrix.py::test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow[chromium]",
@@ -2866,6 +2879,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
       "tests/integration/test_projects_trash_and_export.py::test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically",
       "tests/integration/test_projects_trash_and_export.py::test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames",
+      "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f1_project_materialization_collisions_admission_and_races",
+      "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -3122,6 +3137,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_state_runtime_owner_empty_backend_and_item11a_default_alignment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -3438,6 +3454,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_f7_active_assignment_badges_dropdown_filters_and_trash_restore_parity[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
       "tests/e2e/test_ui_pairwise_matrix.py::test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow[chromium]",
@@ -3602,6 +3619,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
       "tests/integration/test_projects_trash_and_export.py::test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically",
       "tests/integration/test_projects_trash_and_export.py::test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames",
+      "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f1_project_materialization_collisions_admission_and_races",
+      "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -3931,6 +3950,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_state_runtime_owner_empty_backend_and_item11a_default_alignment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -4210,6 +4230,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_f7_active_assignment_badges_dropdown_filters_and_trash_restore_parity[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
       "tests/e2e/test_ui_pairwise_matrix.py::test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow[chromium]",
@@ -4373,6 +4394,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
       "tests/integration/test_projects_trash_and_export.py::test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically",
       "tests/integration/test_projects_trash_and_export.py::test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames",
+      "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f1_project_materialization_collisions_admission_and_races",
+      "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -4541,6 +4564,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_f4_f5_download_browser_drop_unicode_separators_and_metadata_roundtrip[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_f7_active_assignment_badges_dropdown_filters_and_trash_restore_parity[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
       "tests/e2e/test_ui_pairwise_matrix.py::test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow[chromium]",
@@ -4704,6 +4728,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
       "tests/integration/test_projects_trash_and_export.py::test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically",
       "tests/integration/test_projects_trash_and_export.py::test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames",
+      "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f1_project_materialization_collisions_admission_and_races",
+      "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -4960,6 +4986,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_state_runtime_owner_empty_backend_and_item11a_default_alignment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -5237,6 +5264,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_f7_active_assignment_badges_dropdown_filters_and_trash_restore_parity[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
       "tests/e2e/test_ui_pairwise_matrix.py::test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow[chromium]",
@@ -5481,6 +5509,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_state_runtime_owner_empty_backend_and_item11a_default_alignment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -5836,6 +5865,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
       "tests/integration/test_projects_trash_and_export.py::test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically",
       "tests/integration/test_projects_trash_and_export.py::test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames",
+      "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f1_project_materialization_collisions_admission_and_races",
+      "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -6126,6 +6157,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_state_runtime_owner_empty_backend_and_item11a_default_alignment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -6391,6 +6423,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_f7_active_assignment_badges_dropdown_filters_and_trash_restore_parity[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
       "tests/e2e/test_ui_pairwise_matrix.py::test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow[chromium]",
@@ -6554,6 +6587,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
       "tests/integration/test_projects_trash_and_export.py::test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically",
       "tests/integration/test_projects_trash_and_export.py::test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames",
+      "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f1_project_materialization_collisions_admission_and_races",
+      "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -6844,6 +6879,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_state_runtime_owner_empty_backend_and_item11a_default_alignment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -7170,6 +7206,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_f7_active_assignment_badges_dropdown_filters_and_trash_restore_parity[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
       "tests/e2e/test_ui_pairwise_matrix.py::test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow[chromium]",
@@ -7332,6 +7369,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
       "tests/integration/test_projects_trash_and_export.py::test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically",
       "tests/integration/test_projects_trash_and_export.py::test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames",
+      "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f1_project_materialization_collisions_admission_and_races",
+      "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -7622,6 +7661,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_state_runtime_owner_empty_backend_and_item11a_default_alignment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -7899,6 +7939,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_f7_active_assignment_badges_dropdown_filters_and_trash_restore_parity[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
       "tests/e2e/test_ui_pairwise_matrix.py::test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow[chromium]",
@@ -8062,6 +8103,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
       "tests/integration/test_projects_trash_and_export.py::test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically",
       "tests/integration/test_projects_trash_and_export.py::test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames",
+      "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f1_project_materialization_collisions_admission_and_races",
+      "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -8319,6 +8362,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_state_runtime_owner_empty_backend_and_item11a_default_alignment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",

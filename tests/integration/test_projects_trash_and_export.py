@@ -3966,3 +3966,686 @@ def test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior(
         )
         assert st_ov == 400 and pay_ov.get("error_code") == "INVALID_PAYLOAD"
         assert ro.get_session_bundle("20261220460499") is None
+
+
+# =============================================================================
+# 7. Step 7.16 Phase 3: Project Materialization Collisions, Admission & Races (F1)
+# =============================================================================
+
+
+def _seed_original_session(db: KardenwortDB, zid: str, *, text: str = "Original.") -> None:
+    db.save_session_bundle(
+        session={
+            "zid": zid,
+            "slug": "orig",
+            "source_language": "de",
+            "target_language": "ru",
+            "text_mode": "single",
+            "source_raw_text": text,
+        },
+        sentences=[{"session_zid": zid, "sentence_index": 1, "sentence_source": text}],
+        words=[
+            {
+                "session_zid": zid,
+                "sentence_index": 1,
+                "token_order": 0,
+                "quotation": text.rstrip("."),
+                "lemma": text.rstrip("."),
+                "selected": 1,
+            }
+        ],
+    )
+
+
+def _post_synth_with_token(
+    base_url: str,
+    token: str | None,
+    body: dict[str, Any],
+) -> tuple[int, dict[str, Any]]:
+    import urllib.error
+    import urllib.request
+
+    headers = {"Content-Type": "application/json"}
+    if token is not None:
+        headers["X-API-Token"] = token
+    req = urllib.request.Request(
+        f"{base_url}/api/v1/admin/projects/synthesize",
+        data=json.dumps(body).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        return err.code, json.loads(err.read().decode("utf-8"))
+
+
+def test_step716_phase3_f1_project_materialization_collisions_admission_and_races(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Step 7.16 Task 3.1/3.2/3.3: Create-only project materialization, strict admission, replay, races."""
+    import threading
+    import kardenwort_controller as controller
+
+    with _AdminControllerFixture(tmp_path / "f1", token="p3-f1-tok") as fx:
+        db: KardenwortDB = fx.env["db"]
+        db_file: Path = fx.env["resolved_paths"]["sqlite_db_path"]
+        ro_db = KardenwortDB(db_path=db_file, read_only=True)
+        proj_id = db.create_project(title="P3 Book", slug="p3-book")
+        proj_other = db.create_project(title="P3 Other", slug="p3-other")
+        src_zid = "20261221190001"
+        _seed_original_session(db, src_zid, text="Haus.")
+        assert db.link_session_to_project(proj_id, src_zid) is True
+
+        # 1. Unauthorized requests (missing token, wrong token, blank key) reject before effects
+        z_unauth = "20261221190010"
+        st_m, pay_m = _post_synth_with_token(
+            fx.base_url, None, {"project_id": proj_id, "materialize": True, "session_zid": z_unauth}
+        )
+        assert st_m == 403 and pay_m.get("error_code") == "UNAUTHORIZED"
+        st_w, pay_w = _post_synth_with_token(
+            fx.base_url, "wrong", {"project_id": proj_id, "materialize": True, "session_zid": z_unauth}
+        )
+        assert st_w == 403 and pay_w.get("error_code") == "UNAUTHORIZED"
+        assert ro_db.get_session(z_unauth) is None
+
+        # 2. Malformed flags, aliases, ZIDs, and languages return 400 INVALID_PAYLOAD before effects
+        bad_bodies: list[dict[str, Any]] = [
+            {"project_id": proj_id, "materialize": "false", "session_zid": "20261221190011"},
+            {"project_id": proj_id, "materialize": "true", "session_zid": "20261221190012"},
+            {"project_id": proj_id, "materialize": None, "session_zid": "20261221190013"},
+            {"project_id": proj_id, "materialize": 1, "session_zid": "20261221190014"},
+            {"project_id": proj_id, "materialize": 0, "session_zid": "20261221190015"},
+            {"project_id": proj_id, "materialize": [], "session_zid": "20261221190016"},
+            {"project_id": proj_id, "materialize": {}, "session_zid": "20261221190017"},
+            {"project_id": proj_id, "materialize": True, "enrich_headings": "false", "session_zid": "20261221190018"},
+            {"project_id": proj_id, "materialize": True, "enrich_headings": 1, "session_zid": "20261221190019"},
+            {
+                "project_id": proj_id,
+                "materialize": True,
+                "session_zid": "20261221190020",
+                "zid": "20261221190021",
+            },
+            {"project_id": proj_id, "project": proj_other, "materialize": False},
+            {"project_id": proj_id, "materialize": True, "session_zid": "00000000000000"},
+            {"project_id": proj_id, "materialize": True, "session_zid": "123"},
+            {"project_id": proj_id, "materialize": True, "session_zid": 20261221190022},
+            {"project_id": proj_id, "materialize": True, "language": "", "session_zid": "20261221190023"},
+            {"project_id": proj_id, "materialize": True, "language": 123, "session_zid": "20261221190024"},
+            {"project_id": proj_id, "materialize": True, "language": ["de"], "session_zid": "20261221190025"},
+        ]
+        for bad in bad_bodies:
+            st_b, pay_b = _admin_json_request(
+                fx.base_url, fx.token, "POST", "/api/v1/admin/projects/synthesize", bad
+            )
+            assert st_b == 400 and pay_b.get("error_code") == "INVALID_PAYLOAD", (bad, st_b, pay_b)
+        for z_check in range(20261221190011, 20261221190026):
+            assert ro_db.get_session(str(z_check)) is None
+
+        # 3. Active collision -> 409 ROW_STALE (bundle untouched)
+        z_active = "20261221190031"
+        _seed_original_session(db, z_active, text="Active.")
+        active_before = ro_db.get_session_bundle(z_active)
+        st_act, pay_act = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/synthesize",
+            {"project_id": proj_id, "materialize": True, "session_zid": z_active},
+        )
+        assert st_act == 409 and pay_act.get("error_code") == "ROW_STALE", (st_act, pay_act)
+        assert ro_db.get_session_bundle(z_active) == active_before
+
+        # 4. Trashed collision -> 409 ROW_STALE (deleted_at and children untouched)
+        z_trashed = "20261221190032"
+        _seed_original_session(db, z_trashed, text="Trashed.")
+        assert db.soft_delete_session(z_trashed) is True
+        with ro_db.get_connection(read_only=True) as conn:
+            trashed_before = dict(conn.execute("SELECT * FROM sessions WHERE zid = ?;", (z_trashed,)).fetchone())
+        st_tr, pay_tr = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/synthesize",
+            {"project_id": proj_id, "materialize": True, "session_zid": z_trashed},
+        )
+        assert st_tr == 409 and pay_tr.get("error_code") == "ROW_STALE", (st_tr, pay_tr)
+        with ro_db.get_connection(read_only=True) as conn:
+            trashed_after = dict(conn.execute("SELECT * FROM sessions WHERE zid = ?;", (z_trashed,)).fetchone())
+        assert trashed_after == trashed_before
+
+        # 5. Single dispatcher hook for barrier/race/stale-input/count verification (1 mock total)
+        orig_synth = controller.synthesize_project_materials
+        hook_state: dict[str, Any] = {"mode": None, "calls": 0, "prep_done": None, "resume": None, "barrier": None}
+
+        def _hooked_synth(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            res = orig_synth(*args, **kwargs)
+            if not kwargs.get("read_only"):
+                hook_state["calls"] += 1
+                mode = hook_state["mode"]
+                if mode == "pause" and kwargs.get("zid") == hook_state.get("target_zid"):
+                    hook_state["prep_done"].set()
+                    assert hook_state["resume"].wait(timeout=10), "Barrier timeout"
+                elif mode == "barrier" and kwargs.get("zid") == hook_state.get("target_zid"):
+                    hook_state["barrier"].wait()
+            return res
+
+        monkeypatch.setattr(controller, "synthesize_project_materials", _hooked_synth)
+
+        # 5a. Passive GET and POST materialize=false perform zero writes & zero enrichment
+        st_gp, _ = _admin_json_request(
+            fx.base_url, fx.token, "GET", f"/api/v1/admin/projects/synthesize?project_id={proj_id}"
+        )
+        st_pp, _ = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/synthesize",
+            {"project_id": proj_id, "materialize": False, "enrich_headings": True},
+        )
+        assert st_gp == 200 and st_pp == 200 and hook_state["calls"] == 0
+
+        # 5b. Barrier pause after preparation -> independent writer commits Original. -> 409
+        z_race = "20261221190033"
+        prep_done = threading.Event()
+        resume_prep = threading.Event()
+        hook_state.update(mode="pause", target_zid=z_race, prep_done=prep_done, resume=resume_prep)
+        race_out: list[tuple[int, dict[str, Any]]] = []
+        t_race = threading.Thread(
+            target=lambda: race_out.append(
+                _admin_json_request(
+                    fx.base_url,
+                    fx.token,
+                    "POST",
+                    "/api/v1/admin/projects/synthesize",
+                    {"project_id": proj_id, "materialize": True, "session_zid": z_race},
+                )
+            )
+        )
+        t_race.start()
+        assert prep_done.wait(timeout=10), "Preparation never reached barrier"
+        _seed_original_session(db, z_race, text="Original.")
+        resume_prep.set()
+        t_race.join(timeout=10)
+        assert len(race_out) == 1
+        assert race_out[0][0] == 409 and race_out[0][1].get("error_code") == "ROW_STALE", race_out[0]
+        winner_bundle = ro_db.get_session_bundle(z_race)
+        assert winner_bundle is not None and winner_bundle["session"]["source_raw_text"] == "Original."
+
+        # 6. Simultaneous identical commands -> both 200, one created and one reused
+        z_ident = "20261221190034"
+        hook_state.update(mode="barrier", target_zid=z_ident, barrier=threading.Barrier(2, timeout=10))
+        ident_out: list[tuple[int, dict[str, Any]]] = []
+        ident_lock = threading.Lock()
+
+        def _run_ident() -> None:
+            r = _admin_json_request(
+                fx.base_url,
+                fx.token,
+                "POST",
+                "/api/v1/admin/projects/synthesize",
+                {"project_id": proj_id, "materialize": True, "session_zid": z_ident},
+            )
+            with ident_lock:
+                ident_out.append(r)
+
+        t1 = threading.Thread(target=_run_ident)
+        t2 = threading.Thread(target=_run_ident)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        assert len(ident_out) == 2
+        assert sorted(r[0] for r in ident_out) == [200, 200], ident_out
+        assert sorted(bool(r[1]["data"].get("reused")) for r in ident_out) == [False, True], ident_out
+        assert ro_db.get_project_materialization_receipt(z_ident) is not None
+
+        # 7. Simultaneous conflicting commands -> winner 200, loser 409 ROW_STALE
+        z_conf = "20261221190035"
+        hook_state.update(mode="barrier", target_zid=z_conf, barrier=threading.Barrier(2, timeout=10))
+        conf_out: list[tuple[str, int, dict[str, Any]]] = []
+        conf_lock = threading.Lock()
+
+        def _run_conf(label: str, body: dict[str, Any]) -> None:
+            st, pay = _admin_json_request(
+                fx.base_url, fx.token, "POST", "/api/v1/admin/projects/synthesize", body
+            )
+            with conf_lock:
+                conf_out.append((label, st, pay))
+
+        tc1 = threading.Thread(
+            target=_run_conf,
+            args=("de", {"project_id": proj_id, "materialize": True, "language": "de", "session_zid": z_conf}),
+        )
+        tc2 = threading.Thread(
+            target=_run_conf,
+            args=("en", {"project_id": proj_id, "materialize": True, "language": "en", "session_zid": z_conf}),
+        )
+        tc1.start()
+        tc2.start()
+        tc1.join(timeout=10)
+        tc2.join(timeout=10)
+        assert sorted(r[1] for r in conf_out) == [200, 409], conf_out
+        loser = next(r for r in conf_out if r[1] == 409)
+        assert loser[2].get("error_code") == "ROW_STALE", loser
+        winner = next(r for r in conf_out if r[1] == 200)
+        conf_bundle = ro_db.get_session_bundle(z_conf)
+        assert conf_bundle is not None and conf_bundle["session"]["source_language"] == winner[0]
+
+        # 8. Stale preparation rejection: member changes during prep & project deleted during prep
+        adapter: SqliteStorageAdapter = fx.env["adapter"]
+        z_stale_mem = "20261221190036"
+        pd_mem, rs_mem = threading.Event(), threading.Event()
+        hook_state.update(mode="pause", target_zid=z_stale_mem, prep_done=pd_mem, resume=rs_mem)
+        stale_mem_out: list[tuple[int, dict[str, Any]]] = []
+        t_sm = threading.Thread(
+            target=lambda: stale_mem_out.append(
+                _admin_json_request(
+                    fx.base_url,
+                    fx.token,
+                    "POST",
+                    "/api/v1/admin/projects/synthesize",
+                    {"project_id": proj_id, "materialize": True, "session_zid": z_stale_mem},
+                )
+            )
+        )
+        t_sm.start()
+        try:
+            assert pd_mem.wait(timeout=10)
+            assert adapter.update_sentence_translation(src_zid, 1, "Changed during prep.") is True
+        finally:
+            rs_mem.set()
+            t_sm.join(timeout=10)
+        assert stale_mem_out[0][0] == 409 and stale_mem_out[0][1].get("error_code") == "ROW_STALE"
+        assert ro_db.get_session(z_stale_mem) is None
+        assert ro_db.get_project_materialization_receipt(z_stale_mem) is None
+
+        z_stale_del = "20261221190037"
+        proj_del = db.create_project(title="Del During Prep", slug="del-prep")
+        assert db.link_session_to_project(proj_del, src_zid) is True
+        pd_del, rs_del = threading.Event(), threading.Event()
+        hook_state.update(mode="pause", target_zid=z_stale_del, prep_done=pd_del, resume=rs_del)
+        stale_del_out: list[tuple[int, dict[str, Any]]] = []
+        t_sd = threading.Thread(
+            target=lambda: stale_del_out.append(
+                _admin_json_request(
+                    fx.base_url,
+                    fx.token,
+                    "POST",
+                    "/api/v1/admin/projects/synthesize",
+                    {"project_id": proj_del, "materialize": True, "session_zid": z_stale_del},
+                )
+            )
+        )
+        t_sd.start()
+        try:
+            assert pd_del.wait(timeout=10)
+            assert db.soft_delete_project(proj_del) is True
+        finally:
+            rs_del.set()
+            t_sd.join(timeout=10)
+        assert stale_del_out[0][0] == 409 and stale_del_out[0][1].get("error_code") == "ROW_STALE"
+        assert ro_db.get_session(z_stale_del) is None
+
+        # 9. Final-child SQL failure rolls back session, sentences, words, overview, receipt, and arbiter cache
+        z_fail = "20261221190038"
+        hook_state.update(mode=None)
+        with db.get_connection() as conn:
+            conn.execute(
+                "CREATE TRIGGER trg_abort_final_word BEFORE INSERT ON words "
+                "WHEN NEW.session_zid = '20261221190038' AND NEW.lemma = 'Haus' "
+                "BEGIN SELECT RAISE(ABORT, 'injected final child failure'); END;"
+            )
+        try:
+            st_fl, _ = _admin_json_request(
+                fx.base_url,
+                fx.token,
+                "POST",
+                "/api/v1/admin/projects/synthesize",
+                {"project_id": proj_id, "materialize": True, "session_zid": z_fail},
+            )
+            assert st_fl >= 500
+        finally:
+            with db.get_connection() as conn:
+                conn.execute("DROP TRIGGER IF EXISTS trg_abort_final_word;")
+        assert ro_db.get_session(z_fail) is None
+        with ro_db.get_connection(read_only=True) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM sentences WHERE session_zid = ?;", (z_fail,)).fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM words WHERE session_zid = ?;", (z_fail,)).fetchone()[0] == 0
+            assert conn.execute(
+                "SELECT COUNT(*) FROM overview_selections WHERE session_zid = ?;", (z_fail,)
+            ).fetchone()[0] == 0
+        assert ro_db.get_project_materialization_receipt(z_fail) is None
+        assert z_fail not in fx.server.arbiter.sessions
+
+        # 10. Server-generated ZID allocation & missing-proof synthesized target rejected
+        st_auto, pay_auto = _admin_json_request(
+            fx.base_url, fx.token, "POST", "/api/v1/admin/projects/synthesize",
+            {"project_id": proj_id, "materialize": True},
+        )
+        assert st_auto == 200 and pay_auto["data"]["reused"] is False
+        auto_zid = pay_auto["data"]["session_zid"]
+        assert len(auto_zid) == 14 and auto_zid.isdigit() and ro_db.get_session(auto_zid) is not None
+
+        z_noproof = "20261221190039"
+        _seed_admin_session(db, z_noproof, slug="no-proof", synthesized_project_id=proj_id)
+        st_np, pay_np = _admin_json_request(
+            fx.base_url, fx.token, "POST", "/api/v1/admin/projects/synthesize",
+            {"project_id": proj_id, "materialize": True, "session_zid": z_noproof},
+        )
+        assert st_np == 409 and pay_np.get("error_code") == "ROW_STALE"
+
+        # 11. Cold replay across server restart & differing intent rejection
+        pre_restart_calls = hook_state["calls"]
+        with _AdminControllerFixture(tmp_path / "f1", token="p3-f1-tok") as fx2:
+            st_rep, pay_rep = _admin_json_request(
+                fx2.base_url, fx2.token, "POST", "/api/v1/admin/projects/synthesize",
+                {"project_id": proj_id, "materialize": True, "session_zid": z_ident},
+            )
+            assert st_rep == 200 and pay_rep["data"]["reused"] is True
+            assert hook_state["calls"] == pre_restart_calls
+            for conflict_body in (
+                {"project_id": proj_other, "materialize": True, "session_zid": z_ident},
+                {"project_id": proj_id, "materialize": True, "language": "de", "session_zid": z_ident},
+                {"project_id": proj_id, "materialize": True, "enrich_headings": True, "session_zid": z_ident},
+            ):
+                st_cf, pay_cf = _admin_json_request(
+                    fx2.base_url, fx2.token, "POST", "/api/v1/admin/projects/synthesize", conflict_body
+                )
+                assert st_cf == 409 and pay_cf.get("error_code") == "ROW_STALE", (conflict_body, st_cf, pay_cf)
+
+        # 12. Durable receipt cleanup lifecycle across soft-delete, restore, and purge
+        assert db.soft_delete_session(auto_zid) is True
+        assert ro_db.get_project_materialization_receipt(auto_zid) is None
+        assert db.soft_delete_project(proj_id) is True
+        assert ro_db.get_project_materialization_receipt(z_ident) is None
+        assert ro_db.get_project_materialization_receipt(z_conf) is None
+        assert db.restore_project(proj_id) is True
+        assert db.purge_deleted_projects(older_than_days=0) >= 1
+        assert ro_db.get_project_materialization_receipt(z_ident) is None
+
+    # Blank configured API key must fail closed with 403 TOKEN_NOT_CONFIGURED
+    with _AdminControllerFixture(tmp_path / "f1_blank", token="") as fx_blank:
+        b_pid = fx_blank.env["db"].create_project(title="Blank Key Proj", slug="blank-key")
+        st_bk, pay_bk = _post_synth_with_token(
+            fx_blank.base_url, "", {"project_id": b_pid, "materialize": True, "session_zid": "20261221190099"}
+        )
+        assert st_bk == 403 and pay_bk.get("error_code") == "TOKEN_NOT_CONFIGURED", (st_bk, pay_bk)
+
+
+def test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity(tmp_path: Path):
+    """Step 7.16 Task 3.4/3.5: Structured occurrence identity, dual destinations, and separate selections."""
+    import urllib.request
+
+    real_mapping_text = (ROOT_DIR / "anki-mapping.ini").read_text(encoding="utf-8")
+    with _AdminControllerFixture(tmp_path / "f4", token="p3-f4-tok", mapping_text=real_mapping_text) as fx:
+        db: KardenwortDB = fx.env["db"]
+        adapter: SqliteStorageAdapter = fx.env["adapter"]
+        db_file: Path = fx.env["resolved_paths"]["sqlite_db_path"]
+        ro_db = KardenwortDB(db_path=db_file, read_only=True)
+        ro_adapter = SqliteStorageAdapter(
+            config=fx.env["config"],
+            resolved_paths=fx.env["resolved_paths"],
+            db_path=db_file,
+            read_only=True,
+        )
+
+        root_id = db.create_project(title="Kapitel Eins", slug="kapitel-eins")
+
+        # Member 1: Im Haus. with contraction (1,3) in/dem (Overview-only) and sparse (1,8) Haus (child-only)
+        m1 = "20261221191001"
+        db.save_session_bundle(
+            session={
+                "zid": m1,
+                "slug": "im-haus",
+                "source_language": "de",
+                "target_language": "ru",
+                "text_mode": "single",
+                "source_raw_text": "Im Haus.",
+            },
+            sentences=[
+                {
+                    "session_zid": m1,
+                    "sentence_index": 1,
+                    "sentence_source": "Im Haus.",
+                    "sentence_destination": "Main trans 1.",
+                    "sentence_destination2": "Pad trans 1.",
+                    "text_provenance": "live:google",
+                }
+            ],
+            words=[
+                {
+                    "session_zid": m1,
+                    "sentence_index": 1,
+                    "token_order": 3,
+                    "quotation": "im",
+                    "inflected_form": "im",
+                    "lemma": "in",
+                    "pos": "prep.",
+                    "word_destination": "v",
+                    "selected": 0,
+                    "word_provenance": "live:google",
+                    "extra_fields": {"NoteAlpha": "alpha-in"},
+                },
+                {
+                    "session_zid": m1,
+                    "sentence_index": 1,
+                    "token_order": 3,
+                    "quotation": "im",
+                    "inflected_form": "im",
+                    "lemma": "dem",
+                    "pos": "art.",
+                    "gender": "n",
+                    "word_destination": "artikl",
+                    "selected": 0,
+                    "word_provenance": "live:deepl",
+                    "extra_fields": {"NoteAlpha": "alpha-dem"},
+                },
+                {
+                    "session_zid": m1,
+                    "sentence_index": 1,
+                    "token_order": 8,
+                    "quotation": "Haus",
+                    "inflected_form": "Haus",
+                    "lemma": "Haus",
+                    "pos": "n.",
+                    "gender": "n",
+                    "word_destination": "dom",
+                    "selected": 1,
+                    "word_provenance": "corpus:wordfill",
+                    "extra_fields": {"NoteAlpha": "alpha-haus"},
+                },
+            ],
+        )
+        with db.get_connection() as conn:
+            db.insert_overview_selections_in_tx(conn, m1, [(1, 3)])
+
+        # Member 2: legacy sentence_index=0 with repeated lemma Haus and NoteBeta extra column
+        m2 = "20261221191002"
+        db.save_session_bundle(
+            session={
+                "zid": m2,
+                "slug": "legacy-zero",
+                "source_language": "de",
+                "target_language": "ru",
+                "text_mode": "single",
+                "source_raw_text": "Das Haus.",
+            },
+            sentences=[
+                {
+                    "session_zid": m2,
+                    "sentence_index": 0,
+                    "sentence_source": "Das Haus.",
+                    "sentence_destination": "Legacy main.",
+                    "sentence_destination2": "Legacy pad.",
+                }
+            ],
+            words=[
+                {
+                    "session_zid": m2,
+                    "sentence_index": 0,
+                    "token_order": 5,
+                    "quotation": "Haus",
+                    "inflected_form": "Haus",
+                    "lemma": "Haus",
+                    "word_destination": "dom-2",
+                    "selected": 1,
+                    "extra_fields": {"NoteBeta": "beta-haus"},
+                }
+            ],
+        )
+
+        # Member 3: zero-word sentence
+        m3 = "20261221191003"
+        db.save_session_bundle(
+            session={
+                "zid": m3,
+                "slug": "zero-word",
+                "source_language": "de",
+                "target_language": "ru",
+                "text_mode": "single",
+                "source_raw_text": "123!",
+            },
+            sentences=[
+                {
+                    "session_zid": m3,
+                    "sentence_index": 1,
+                    "sentence_source": "123!",
+                    "sentence_destination": "123-main!",
+                    "sentence_destination2": "123-pad!",
+                }
+            ],
+            words=[],
+        )
+
+        assert db.link_session_to_project(root_id, m1, order_index=0) is True
+        assert db.link_session_to_project(root_id, m2, order_index=1) is True
+        assert db.link_session_to_project(root_id, m3, order_index=2) is True
+
+        m1_before = ro_db.get_session_bundle(m1)
+        m2_before = ro_db.get_session_bundle(m2)
+        m3_before = ro_db.get_session_bundle(m3)
+
+        # a) Preview GET
+        st_prev, pay_prev = _admin_json_request(
+            fx.base_url, fx.token, "GET", f"/api/v1/admin/projects/synthesize?project_id={root_id}"
+        )
+        assert st_prev == 200
+        prev = pay_prev["data"]
+        assert "TokenOrder" not in prev["headers"]
+        assert "NoteAlpha" in prev["headers"] and "NoteBeta" in prev["headers"]
+        assert prev["total_words"] == 3  # in, dem, Haus (repeated Haus counted once)
+        prev_coords = [(w["sentence_index"], w["token_order"], w["lemma"]) for w in prev["words"]]
+        assert (2, 3, "in") in prev_coords
+        assert (2, 3, "dem") in prev_coords
+        assert (2, 8, "Haus") in prev_coords
+        assert (3, 5, "Haus") in prev_coords
+        assert [s["sentence_index"] for s in prev["sentences"]] == [1, 2, 3, 4]
+        assert prev["sentences"][1]["sentence_destination"] == "Main trans 1."
+        assert prev["sentences"][1]["sentence_destination2"] == "Pad trans 1."
+        assert prev["sentences"][3]["sentence_source"] == "123!"
+
+        # b) Materialize POST + retry
+        synth_zid = "20261221191099"
+        st_mat, pay_mat = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/synthesize",
+            {"project_id": root_id, "materialize": True, "session_zid": synth_zid},
+        )
+        assert st_mat == 200 and pay_mat["data"]["reused"] is False
+        st_mat2, pay_mat2 = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/projects/synthesize",
+            {"project_id": root_id, "materialize": True, "session_zid": synth_zid},
+        )
+        assert st_mat2 == 200 and pay_mat2["data"]["reused"] is True
+
+        # c) Cold SQLite readback verifies exact coordinates, provenance, extras, dual dest, separate selections
+        bundle = ro_db.get_session_bundle(synth_zid)
+        assert bundle is not None
+        sents_by_idx = {s["sentence_index"]: s for s in bundle["sentences"]}
+        assert sorted(sents_by_idx) == [1, 2, 3, 4]
+        assert sents_by_idx[2]["sentence_destination"] == "Main trans 1."
+        assert sents_by_idx[2]["sentence_destination2"] == "Pad trans 1."
+        assert sents_by_idx[2]["text_provenance"] == "live:google"
+        assert sents_by_idx[3]["sentence_destination"] == "Legacy main."
+        assert sents_by_idx[3]["sentence_destination2"] == "Legacy pad."
+        assert sents_by_idx[4]["sentence_source"] == "123!"
+
+        words_by_key = {(w["sentence_index"], w["token_order"], w["lemma"]): w for w in bundle["words"]}
+        assert set(words_by_key) == {
+            (2, 3, "in"),
+            (2, 3, "dem"),
+            (2, 8, "Haus"),
+            (3, 5, "Haus"),
+        }
+        assert words_by_key[(2, 3, "in")]["word_provenance"] == "live:google"
+        assert words_by_key[(2, 3, "in")]["selected"] == 0
+        assert words_by_key[(2, 3, "in")]["extra_fields"]["NoteAlpha"] == "alpha-in"
+        assert words_by_key[(2, 3, "dem")]["word_provenance"] == "live:deepl"
+        assert words_by_key[(2, 3, "dem")]["selected"] == 0
+        assert words_by_key[(2, 3, "dem")]["extra_fields"]["NoteAlpha"] == "alpha-dem"
+        assert words_by_key[(2, 8, "Haus")]["word_provenance"] == "corpus:wordfill"
+        assert words_by_key[(2, 8, "Haus")]["selected"] == 1
+        assert words_by_key[(3, 5, "Haus")]["extra_fields"]["NoteBeta"] == "beta-haus"
+        assert ro_adapter.get_overview_selection_coords(synth_zid) == {(2, 3)}
+
+        # Source sessions untouched
+        assert ro_db.get_session_bundle(m1) == m1_before
+        assert ro_db.get_session_bundle(m2) == m2_before
+        assert ro_db.get_session_bundle(m3) == m3_before
+
+        # d) Rendered project Desk HTML keeps union on Overview and independent child flags
+        fx.env["resolved_paths"].setdefault("kardenwort_workspace", fx.tmp_path)
+        req_proj = urllib.request.Request(
+            f"{fx.base_url}/?project_id={root_id}",
+            headers={"X-API-Token": fx.token},
+        )
+        with urllib.request.urlopen(req_proj, timeout=10) as resp:
+            proj_html = resp.read().decode("utf-8")
+        assert resp.status == 200 and "Im Haus." in proj_html and "123!" in proj_html
+
+        req_sess = urllib.request.Request(
+            f"{fx.base_url}/?session_zid={synth_zid}",
+            headers={"X-API-Token": fx.token},
+        )
+        with urllib.request.urlopen(req_sess, timeout=10) as resp:
+            sess_html = resp.read().decode("utf-8")
+        assert resp.status == 200 and "Im Haus." in sess_html
+
+        # Study export carries zero synthetic TokenOrder column
+        agg = aggregate_project_materials(
+            project_id=root_id,
+            config=fx.env["config"],
+            resolved_paths=fx.env["resolved_paths"],
+            language="German",
+        )
+        assert agg["ok"] is True
+        agg_lines = [
+            ln for ln in Path(agg["tsv_path"]).read_text(encoding="utf-8").splitlines()
+            if not ln.startswith("#")
+        ]
+        assert "TokenOrder" not in agg_lines[0].split("\t")
+        exp = adapter.export_favorites(m1, language="German")
+        assert exp["delivery_state"] == "favorites_saved"
+        fav_files = list(fx.env["favorites_dir"].glob(f"{m1}-*.tsv"))
+        assert len(fav_files) == 1
+        assert "TokenOrder" not in fav_files[0].read_text(encoding="utf-8").splitlines()[0].split("\t")
+
+        # Purge & restore leave source sessions intact and clean up snapshot + receipt
+        assert db.soft_delete_project(root_id) is True
+        assert ro_db.get_session(synth_zid) is None
+        assert ro_db.get_project_materialization_receipt(synth_zid) is None
+        assert db.restore_project(root_id) is True
+        assert ro_db.get_session_bundle(m1) == m1_before
+        assert ro_db.get_session_bundle(m2) == m2_before
+        assert ro_db.get_session_bundle(m3) == m3_before
+        assert db.delete_project(root_id) is True
+        assert ro_db.get_session(synth_zid) is None
+        assert ro_db.get_project_materialization_receipt(synth_zid) is None

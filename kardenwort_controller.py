@@ -147,6 +147,7 @@ from kardenwort_desk import (
     spawn_ahk,
 )
 
+import kardenwort_admin_contracts as admin_contracts
 import kardenwort_lemma_routing as lemma_routing
 import kardenwort_provider_diagnostics as provider_diagnostics
 
@@ -6514,6 +6515,10 @@ def _restore_tsv_session_for_status(
         return _load_tsv_fallback_snapshot(storage_adapter, zid, tsv_path)
 
 
+class _ProjectZidCollisionRetry(Exception):
+    """Internal retry sentinel when a server-generated materialization ZID collides."""
+
+
 class ControllerRequestHandler(BaseHTTPRequestHandler):
     """
     Central Controller daemon request handler supporting REST API, process supervision,
@@ -9348,38 +9353,225 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, res)
         return
 
+    @staticmethod
+    def _allocate_project_materialize_zid(attempt: int) -> str:
+        return (datetime.now(timezone.utc) + timedelta(seconds=attempt)).strftime("%Y%m%d%H%M%S")
+
+    @staticmethod
+    def _build_reused_project_payload(
+        adapter: Any,
+        target_zid: str,
+        req: admin_contracts.ProjectSynthesisRequest,
+        connection=None,
+    ) -> Dict[str, Any]:
+        restored_existing = adapter.restore_session(target_zid, connection=connection)
+        return {
+            "ok": True,
+            "materialized": True,
+            "reused": True,
+            "session_zid": target_zid,
+            "project_id": req.project_id,
+            "slug": restored_existing.get("slug") or f"project_{req.project_id}",
+            "source_language": restored_existing.get("source_language") or req.effective_language or "en",
+            "target_language": restored_existing.get("target_language") or "ru",
+            "fingerprint": canonical_sqlite_fingerprint(restored_existing),
+        }
+
+    @staticmethod
+    def _verify_or_reject_existing_project_target(
+        db: Any,
+        adapter: Any,
+        existing_row: Any,
+        target_zid: str,
+        req: admin_contracts.ProjectSynthesisRequest,
+        *,
+        is_explicit_identity: bool,
+        connection=None,
+    ) -> Optional[Dict[str, Any]]:
+        if existing_row is None:
+            return None
+        if not is_explicit_identity:
+            raise _ProjectZidCollisionRetry()
+        existing = dict(existing_row)
+        receipt = db.get_project_materialization_receipt(target_zid, connection=connection)
+        is_valid_replay = (
+            existing.get("deleted_at") is None
+            and existing.get("synthesized_project_id") == req.project_id
+            and admin_contracts.verify_project_materialization_receipt(
+                receipt,
+                session_zid=target_zid,
+                project_id=req.project_id,
+                normalized_language=req.normalized_language,
+                enrich_headings=req.enrich_headings,
+            )
+        )
+        if not is_valid_replay:
+            raise StructuredError(
+                ErrorCode.ROW_STALE,
+                f"Session ZID '{target_zid}' is occupied or has incompatible/missing materialization proof",
+            )
+        return ControllerRequestHandler._build_reused_project_payload(
+            adapter, target_zid, req, connection=connection
+        )
+
+    @staticmethod
+    def _build_materialized_bundle_records(
+        res: Dict[str, Any],
+        target_zid: str,
+        req: admin_contracts.ProjectSynthesisRequest,
+        cfg: Any,
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        sess_lang = res.get("source_language") or req.effective_language or "en"
+        target_lang = res.get("target_language") or cfg.get(SEC_SETTINGS, "default_target_language", fallback="ru")
+        slug = res.get("slug") or f"project_{req.project_id}"
+        raw_text = res.get("source_raw_text")
+        if raw_text is None:
+            raw_text = res.get("source_text", "")
+        session_rec = {
+            "zid": target_zid,
+            "slug": slug,
+            "source_language": sess_lang,
+            "target_language": target_lang,
+            "text_mode": "multi",
+            "source_raw_text": raw_text,
+            "synthesized_project_id": req.project_id,
+        }
+        rebound_sents = [{**s, "session_zid": target_zid} for s in (res.get("sentences") or ())]
+        rebound_words = [{**w, "session_zid": target_zid} for w in (res.get("words") or ())]
+        return session_rec, rebound_sents, rebound_words
+
+    @staticmethod
+    def _commit_project_materialization_tx(
+        db: Any,
+        adapter: Any,
+        res: Dict[str, Any],
+        target_zid: str,
+        req: admin_contracts.ProjectSynthesisRequest,
+        cfg: Any,
+        *,
+        is_explicit_identity: bool,
+    ) -> Tuple[Dict[str, Any], bool]:
+        session_rec, rebound_sents, rebound_words = ControllerRequestHandler._build_materialized_bundle_records(
+            res, target_zid, req, cfg
+        )
+        digest = admin_contracts.compute_project_materialization_digest(
+            target_zid, req.project_id, req.normalized_language, req.enrich_headings
+        )
+        with db.get_connection(zid=target_zid) as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            existing_row = conn.execute("SELECT * FROM sessions WHERE zid = ?;", (target_zid,)).fetchone()
+            reused = ControllerRequestHandler._verify_or_reject_existing_project_target(
+                db,
+                adapter,
+                existing_row,
+                target_zid,
+                req,
+                is_explicit_identity=is_explicit_identity,
+                connection=conn,
+            )
+            if reused is not None:
+                return reused, True
+            current_fp = db.compute_project_synthesis_inputs_fingerprint(req.project_id, connection=conn)
+            if current_fp is None or current_fp != res.get("inputs_fingerprint"):
+                raise StructuredError(
+                    ErrorCode.ROW_STALE,
+                    f"Project '{req.project_id}' inputs changed during materialization; retry with a fresh command",
+                )
+            try:
+                db.save_session_bundle(
+                    session=session_rec,
+                    sentences=rebound_sents,
+                    words=rebound_words,
+                    zid=target_zid,
+                    connection=conn,
+                    insert_only=True,
+                    save_mode=bundle_contracts.SAVE_MODE_REPLACE,
+                )
+            except QuerySecurityError as err:
+                code = ErrorCode.ROW_STALE if err.error_code == "ROW_STALE" else ErrorCode.INVALID_STATE
+                raise StructuredError(code, err.message) from err
+            db.insert_overview_selections_in_tx(conn, target_zid, res.get("member_overview_selections") or ())
+            db.insert_project_materialization_receipt(
+                session_zid=target_zid,
+                project_id=req.project_id,
+                normalized_language=req.normalized_language,
+                enrich_headings=req.enrich_headings,
+                command_digest=digest,
+                connection=conn,
+            )
+        payload = dict(res)
+        payload["session_zid"] = target_zid
+        payload["materialized"] = True
+        payload["reused"] = False
+        return payload, False
+
+    def _decode_project_synthesis_request(
+        self, method: str, qs: Dict[str, List[str]]
+    ) -> admin_contracts.ProjectSynthesisRequest:
+        try:
+            if method == 'POST':
+                body = self._read_json_body()
+                self._authenticate_token(body, require_configured=True)
+                return admin_contracts.decode_project_synthesis_post_request(body)
+            self._authenticate_token(require_configured=True)
+            return admin_contracts.decode_project_synthesis_get_request(qs)
+        except admin_contracts.AdminContractError as err:
+            code = ErrorCode.MISSING_FIELD if err.error_code == "MISSING_FIELD" else ErrorCode.INVALID_PAYLOAD
+            raise StructuredError(code, err.message) from err
+
+    def _materialize_project_snapshot(
+        self, cfg: Any, req: admin_contracts.ProjectSynthesisRequest
+    ) -> Dict[str, Any]:
+        adapter = get_storage_adapter(cfg, self.server.resolved_paths)
+        db = adapter.db
+        is_explicit = req.requested_session_zid is not None
+        initial_zid = req.requested_session_zid or self._allocate_project_materialize_zid(0)
+        db.run_migrations(zid=initial_zid)
+        if is_explicit:
+            with db.get_connection(read_only=True, zid=initial_zid) as ro_conn:
+                existing_row = ro_conn.execute("SELECT * FROM sessions WHERE zid = ?;", (initial_zid,)).fetchone()
+                reused = self._verify_or_reject_existing_project_target(
+                    db, adapter, existing_row, initial_zid, req, is_explicit_identity=True, connection=ro_conn
+                )
+            if reused is not None:
+                return reused
+        prepared = _call_admin_db(
+            lambda: synthesize_project_materials(
+                project_id=req.project_id,
+                config=cfg,
+                resolved_paths=self.server.resolved_paths,
+                language=req.effective_language,
+                zid=initial_zid,
+                read_only=False,
+                enrich_headings=req.enrich_headings,
+            )
+        )
+        max_attempts = 1 if is_explicit else 8
+        for attempt in range(max_attempts):
+            target_zid = initial_zid if attempt == 0 else self._allocate_project_materialize_zid(attempt)
+            try:
+                payload, _ = self._commit_project_materialization_tx(
+                    db, adapter, prepared, target_zid, req, cfg, is_explicit_identity=is_explicit
+                )
+                return payload
+            except _ProjectZidCollisionRetry:
+                continue
+        raise StructuredError(ErrorCode.ROW_STALE, "Unable to allocate a fresh session ZID for materialization")
+
     def _route_admin_projects_synthesize(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         if method not in ('GET', 'POST'):
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
-        materialize = False
-        enrich_headings = False
-        requested_session_zid = None
-        if method == 'POST':
-            body = self._read_json_body()
-            self._authenticate_token(body, require_configured=True)
-            project_id = body.get('project_id')
-            lang = body.get('language')
-            materialize = bool(body.get('materialize', False))
-            enrich_headings = bool(body.get('enrich_headings', False))
-            requested_session_zid = body.get('session_zid') or body.get('zid')
-        else:
-            self._authenticate_token(require_configured=True)
-            project_id = qs.get('project_id', [None])[0] or qs.get('project', [None])[0]
-            lang = qs.get('language', [None])[0]
-
-        if project_id is None:
-            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload/parameters")
-        pid_int = _parse_strict_int(project_id, 'project_id', min_value=1, allow_str=(method == 'GET'))
-
+        req = self._decode_project_synthesis_request(method, qs)
         cfg = operation_configuration(self.server.config)
-        if not materialize:
+        if not req.materialize:
             req_zid = generate_server_zid(self.server)
             res = _call_admin_db(
                 lambda: synthesize_project_materials(
-                    project_id=pid_int,
+                    project_id=req.project_id,
                     config=cfg,
                     resolved_paths=self.server.resolved_paths,
-                    language=lang,
+                    language=req.effective_language,
                     zid=req_zid,
                     read_only=True,
                     enrich_headings=False,
@@ -9387,81 +9579,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             )
             self._send_json(200, res)
             return
-
-        # Explicit authenticated materialization mode (POST with materialize=true)
-        if requested_session_zid is not None:
-            req_zid_str = str(requested_session_zid).strip()
-            if len(req_zid_str) != 14 or not req_zid_str.isascii() or not req_zid_str.isdigit() or req_zid_str == '0' * 14:
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Invalid 'session_zid' for project materialization (expected 14-digit ZID)")
-            target_zid = req_zid_str
-        else:
-            target_zid = generate_unique_zid()
-
-        adapter = get_storage_adapter(cfg, self.server.resolved_paths)
-        project_marker = f"(ID: {pid_int})"
-        existing = adapter.db.get_session(target_zid) if getattr(adapter, 'backend_name', '') == 'sqlite' else None
-
-        if existing is not None:
-            proj_meta = adapter.db.get_project(pid_int)
-            expected_slug = (proj_meta.get("slug") or f"project_{pid_int}") if proj_meta else f"project_{pid_int}"
-            if existing.get("synthesized_project_id") == pid_int:
-                restored_existing = adapter.restore_session(target_zid)
-                self._send_json(200, {
-                    "ok": True,
-                    "materialized": True,
-                    "reused": True,
-                    "session_zid": target_zid,
-                    "project_id": pid_int,
-                    "slug": restored_existing.get("slug") or expected_slug,
-                    "source_language": restored_existing.get("source_language") or lang or "en",
-                    "target_language": restored_existing.get("target_language") or "ru",
-                    "fingerprint": canonical_sqlite_fingerprint(restored_existing),
-                })
-                return
-            raise StructuredError(
-                ErrorCode.ROW_STALE,
-                f"Session ZID '{target_zid}' already belongs to another session",
-            )
-
-        res = _call_admin_db(
-            lambda: synthesize_project_materials(
-                project_id=pid_int,
-                config=cfg,
-                resolved_paths=self.server.resolved_paths,
-                language=lang,
-                zid=target_zid,
-                read_only=False,
-                enrich_headings=enrich_headings,
-            )
-        )
-        sess_lang = res.get("source_language") or lang or "en"
-        target_lang = res.get("target_language") or cfg.get(SEC_SETTINGS, "default_target_language", fallback="ru")
-        slug = res.get("slug") or f"project_{pid_int}"
-        source_text = res.get("source_text", "")
-        headers = res.get("headers", [])
-        data_rows = res.get("data_rows", [])
-        comments = list(res.get("comments") or [])
-        if not any(project_marker in str(c) for c in comments):
-            comments.append(f"# Synthesized Project Session: {res.get('project_title', '')} {project_marker}")
-        sentences_payload = res.get("sentences")
-        adapter.save_session(
-            session_zid=target_zid,
-            slug=slug,
-            source_language=sess_lang,
-            target_language=target_lang,
-            text_mode="multi",
-            source_raw_text=source_text,
-            comments=comments,
-            headers=headers,
-            data_rows=data_rows,
-            sentences=sentences_payload,
-            synthesized_project_id=pid_int,
-            save_mode=bundle_contracts.SAVE_MODE_REPLACE,
-        )
-        payload = dict(res)
-        payload["session_zid"] = target_zid
-        payload["materialized"] = True
-        payload["reused"] = False
+        payload = self._materialize_project_snapshot(cfg, req)
         self._send_json(200, payload)
         return
 

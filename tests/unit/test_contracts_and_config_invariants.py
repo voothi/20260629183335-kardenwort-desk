@@ -4392,3 +4392,99 @@ def test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview():
     for bad_hdr in (["id", "word_id", "WordSource"], ["pos", "WordSourcePOS", "WordSource"]):
         with pytest.raises(tc.TsvContractError):
             tc.build_tsv_header_plan(bad_hdr)
+
+
+def test_step716_phase3_project_synthesis_admission_and_receipt_contracts():
+    """Step 7.16 Task 3.2/3.3: Pure strict admission, alias checks, and durable receipt digest."""
+    import kardenwort_admin_contracts as ac
+
+    # 1. Default omitted booleans and language normalization
+    req_def = ac.decode_project_synthesis_post_request({"project_id": 7})
+    assert req_def.project_id == 7
+    assert req_def.materialize is False
+    assert req_def.enrich_headings is False
+    assert req_def.normalized_language == "auto"
+    assert req_def.effective_language is None
+    assert req_def.requested_session_zid is None
+
+    req_explicit = ac.decode_project_synthesis_post_request({
+        "project_id": 7,
+        "project": 7,
+        "materialize": True,
+        "enrich_headings": True,
+        "language": " DE ",
+        "session_zid": "20261221190001",
+        "zid": "20261221190001",
+    })
+    assert req_explicit.materialize is True
+    assert req_explicit.enrich_headings is True
+    assert req_explicit.normalized_language == "de"
+    assert req_explicit.effective_language == "de"
+    assert req_explicit.requested_session_zid == "20261221190001"
+
+    req_auto = ac.decode_project_synthesis_post_request({"project_id": 7, "language": "AUTO"})
+    assert req_auto.normalized_language == "auto" and req_auto.effective_language is None
+
+    # 2. Strict JSON boolean rejection
+    for bad_bool in ("false", "true", "", None, 0, 1, [], {}):
+        for flag in ("materialize", "enrich_headings"):
+            with pytest.raises(ac.AdminContractError) as exc:
+                ac.decode_project_synthesis_post_request({"project_id": 1, flag: bad_bool})
+            assert exc.value.error_code == "INVALID_PAYLOAD"
+
+    # 3. Strict target ZID, alias agreement, and language validation
+    for bad_zid in ("00000000000000", "2026122119000", " 20261221190001", 20261221190001, None, ""):
+        with pytest.raises(ac.AdminContractError) as exc:
+            ac.decode_project_synthesis_post_request({"project_id": 1, "session_zid": bad_zid})
+        assert exc.value.error_code == "INVALID_PAYLOAD"
+    with pytest.raises(ac.AdminContractError):
+        ac.decode_project_synthesis_post_request({
+            "project_id": 1, "session_zid": "20261221190001", "zid": "20261221190002"
+        })
+    with pytest.raises(ac.AdminContractError):
+        ac.decode_project_synthesis_post_request({"project_id": 1, "project": 2})
+    for bad_lang in ("", "   ", "de;drop", 123, ["de"]):
+        with pytest.raises(ac.AdminContractError):
+            ac.decode_project_synthesis_post_request({"project_id": 1, "language": bad_lang})
+
+    # 4. Passive GET decoder ignores materialization and checks alias consistency
+    g_req = ac.decode_project_synthesis_get_request({"project_id": ["5"], "project": ["5"], "language": ["de"]})
+    assert g_req.project_id == 5 and g_req.materialize is False and g_req.enrich_headings is False
+    assert g_req.normalized_language == "de"
+    with pytest.raises(ac.AdminContractError):
+        ac.decode_project_synthesis_get_request({"project_id": ["5", "6"]})
+    with pytest.raises(ac.AdminContractError):
+        ac.decode_project_synthesis_get_request({"project_id": ["5"], "project": ["6"]})
+    with pytest.raises(ac.AdminContractError) as miss_exc:
+        ac.decode_project_synthesis_get_request({})
+    assert miss_exc.value.error_code == "MISSING_FIELD"
+
+    # 5. Durable receipt digest binding
+    digest = ac.compute_project_materialization_digest("20261221190001", 7, "auto", False)
+    receipt = {
+        "session_zid": "20261221190001",
+        "schema_version": 1,
+        "project_id": 7,
+        "normalized_language": "auto",
+        "enrich_headings": 0,
+        "command_digest": digest,
+    }
+    assert ac.verify_project_materialization_receipt(
+        receipt, session_zid="20261221190001", project_id=7, normalized_language="auto", enrich_headings=False
+    ) is True
+    assert ac.verify_project_materialization_receipt(
+        receipt, session_zid="20261221190001", project_id=7, normalized_language="de", enrich_headings=False
+    ) is False
+    assert ac.verify_project_materialization_receipt(
+        receipt, session_zid="20261221190001", project_id=7, normalized_language="auto", enrich_headings=True
+    ) is False
+    assert ac.verify_project_materialization_receipt(
+        receipt, session_zid="20261221190001", project_id=8, normalized_language="auto", enrich_headings=False
+    ) is False
+    assert ac.verify_project_materialization_receipt(
+        {**receipt, "schema_version": 2},
+        session_zid="20261221190001", project_id=7, normalized_language="auto", enrich_headings=False,
+    ) is False
+    assert ac.verify_project_materialization_receipt(
+        None, session_zid="20261221190001", project_id=7, normalized_language="auto", enrich_headings=False
+    ) is False

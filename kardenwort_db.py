@@ -10,6 +10,7 @@ import os
 import sys
 import re
 import json
+import hashlib
 import time
 import sqlite3
 import logging
@@ -1616,7 +1617,15 @@ class KardenwortDB:
     ) -> None:
         if not target_zids:
             return
-        tables = self._existing_tables(conn, ("client_view_state", "session_provider_state", "save_receipts"))
+        tables = self._existing_tables(
+            conn,
+            (
+                "client_view_state",
+                "session_provider_state",
+                "save_receipts",
+                "project_materialization_receipts",
+            ),
+        )
         params = [(z,) for z in target_zids]
         if "client_view_state" in tables:
             conn.executemany("DELETE FROM client_view_state WHERE session_zid = ?;", params)
@@ -1624,9 +1633,22 @@ class KardenwortDB:
             conn.executemany("DELETE FROM session_provider_state WHERE session_zid = ?;", params)
         if "save_receipts" in tables:
             conn.executemany("DELETE FROM save_receipts WHERE session_zid = ?;", params)
+        if "project_materialization_receipts" in tables:
+            conn.executemany(
+                "DELETE FROM project_materialization_receipts WHERE session_zid = ?;",
+                params,
+            )
 
     def _purge_orphan_runtime_state_in_conn(self, conn: KardenwortConnection) -> int:
-        tables = self._existing_tables(conn, ("client_view_state", "session_provider_state", "save_receipts"))
+        tables = self._existing_tables(
+            conn,
+            (
+                "client_view_state",
+                "session_provider_state",
+                "save_receipts",
+                "project_materialization_receipts",
+            ),
+        )
         removed = 0
         if "client_view_state" in tables:
             cur = conn.execute(
@@ -1644,6 +1666,13 @@ class KardenwortDB:
             cur = conn.execute(
                 "DELETE FROM save_receipts WHERE NOT EXISTS ("
                 "SELECT 1 FROM sessions s WHERE s.zid = save_receipts.session_zid AND s.deleted_at IS NULL);"
+            )
+            removed += cur.rowcount or 0
+        if "project_materialization_receipts" in tables:
+            cur = conn.execute(
+                "DELETE FROM project_materialization_receipts WHERE NOT EXISTS ("
+                "SELECT 1 FROM sessions s "
+                "WHERE s.zid = project_materialization_receipts.session_zid AND s.deleted_at IS NULL);"
             )
             removed += cur.rowcount or 0
         return removed
@@ -2144,7 +2173,12 @@ class KardenwortDB:
             return cursor.lastrowid
 
     def get_project(
-        self, project_id: int, include_deleted: bool = False, zid: Optional[str] = None
+        self,
+        project_id: int,
+        include_deleted: bool = False,
+        zid: Optional[str] = None,
+        *,
+        connection=None,
     ) -> Optional[Dict[str, Any]]:
         """
         Fetches a project record by ID.
@@ -2153,7 +2187,7 @@ class KardenwortDB:
         if not include_deleted:
             sql += " AND deleted_at IS NULL"
         sql += ";"
-        with self.get_connection(read_only=True, zid=zid) as conn:
+        with (nullcontext(connection) if connection is not None else self.get_connection(read_only=True, zid=zid)) as conn:
             cursor = conn.cursor()
             cursor.execute(sql, (project_id,))
             row = cursor.fetchone()
@@ -2391,7 +2425,12 @@ class KardenwortDB:
         return diagnose_project_graph(all_projects, max_depth=max_depth)
 
     def get_project_path(
-        self, project_id: int, include_deleted: bool = False, zid: Optional[str] = None
+        self,
+        project_id: int,
+        include_deleted: bool = False,
+        zid: Optional[str] = None,
+        *,
+        connection=None,
     ) -> List[Dict[str, Any]]:
         """
         Resolves ancestral path from root to current project node with bounded cycle and
@@ -2399,7 +2438,7 @@ class KardenwortDB:
         """
         del_clause = "" if include_deleted else "WHERE deleted_at IS NULL"
         sql = f"SELECT id, parent_id, title, slug, description, order_index, created_at, updated_at, deleted_at FROM projects {del_clause};"
-        with self.get_connection(read_only=True, zid=zid) as conn:
+        with (nullcontext(connection) if connection is not None else self.get_connection(read_only=True, zid=zid)) as conn:
             rows = conn.execute(sql).fetchall()
             projects_by_id = {int(r["id"]): dict(r) for r in rows}
         try:
@@ -2415,6 +2454,8 @@ class KardenwortDB:
         include_deleted: bool = False,
         max_depth: int = MAX_PROJECT_HIERARCHY_DEPTH,
         zid: Optional[str] = None,
+        *,
+        connection=None,
     ) -> List[Dict[str, Any]]:
         """
         Returns a hierarchical project tree with nested 'children' and linked 'sessions'.
@@ -2422,7 +2463,7 @@ class KardenwortDB:
         """
         del_clause = "" if include_deleted else "WHERE deleted_at IS NULL"
         sql = f"SELECT * FROM projects {del_clause} ORDER BY order_index ASC, id ASC;"
-        with self.get_connection(read_only=True, zid=zid) as conn:
+        with (nullcontext(connection) if connection is not None else self.get_connection(read_only=True, zid=zid)) as conn:
             cursor = conn.cursor()
             cursor.execute(sql)
             all_projects = [dict(r) for r in cursor.fetchall()]
@@ -2682,6 +2723,8 @@ class KardenwortDB:
         project_id: int,
         include_deleted_sessions: bool = False,
         zid: Optional[str] = None,
+        *,
+        connection=None,
     ) -> List[Dict[str, Any]]:
         """
         Returns all sessions linked to a project ordered by order_index ASC, added_at ASC.
@@ -2696,10 +2739,212 @@ class KardenwortDB:
             WHERE ps.project_id = ?
             ORDER BY ps.order_index ASC, ps.added_at ASC;
         """
-        with self.get_connection(read_only=True, zid=zid) as conn:
+        with (nullcontext(connection) if connection is not None else self.get_connection(read_only=True, zid=zid)) as conn:
             cursor = conn.cursor()
             cursor.execute(sql, (project_id,))
             return [dict(r) for r in cursor.fetchall()]
+
+    def get_project_materialization_receipt(
+        self,
+        session_zid: str,
+        *,
+        connection=None,
+        zid: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch durable project materialization command proof for session_zid, if present."""
+        with (nullcontext(connection) if connection is not None else self.get_connection(read_only=True, zid=zid)) as conn:
+            if "project_materialization_receipts" not in self._existing_tables(
+                conn, ("project_materialization_receipts",)
+            ):
+                return None
+            row = conn.execute(
+                "SELECT session_zid, schema_version, project_id, normalized_language, "
+                "enrich_headings, command_digest, created_at "
+                "FROM project_materialization_receipts WHERE session_zid = ?;",
+                (session_zid,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def insert_project_materialization_receipt(
+        self,
+        *,
+        session_zid: str,
+        project_id: int,
+        normalized_language: str,
+        enrich_headings: bool,
+        command_digest: str,
+        connection,
+    ) -> None:
+        """Insert durable versioned project materialization receipt inside the caller's transaction."""
+        connection.execute(
+            "INSERT INTO project_materialization_receipts "
+            "(session_zid, schema_version, project_id, normalized_language, enrich_headings, command_digest) "
+            "VALUES (?, 1, ?, ?, ?, ?);",
+            (
+                session_zid,
+                int(project_id),
+                str(normalized_language),
+                1 if enrich_headings else 0,
+                str(command_digest),
+            ),
+        )
+
+    def insert_overview_selections_in_tx(
+        self,
+        conn: KardenwortConnection,
+        session_zid: str,
+        coords: Sequence[Tuple[int, int]],
+    ) -> None:
+        """Insert independent Overview-only selection coordinates inside the caller's transaction."""
+        if not coords:
+            return
+        if "overview_selections" not in self._existing_tables(conn, ("overview_selections",)):
+            return
+        unique_coords = sorted({(int(c[0]), int(c[1])) for c in coords})
+        conn.executemany(
+            "INSERT OR IGNORE INTO overview_selections (session_zid, sentence_index, token_order, selected) "
+            "VALUES (?, ?, ?, 1);",
+            [(session_zid, s_idx, t_ord) for s_idx, t_ord in unique_coords],
+        )
+
+    def _collect_project_synthesis_session_snapshot(
+        self,
+        conn: KardenwortConnection,
+        session_zid: str,
+        has_overview_table: bool,
+    ) -> Optional[Dict[str, Any]]:
+        s_row = conn.execute(
+            "SELECT zid, slug, source_language, target_language, text_mode, source_raw_text "
+            "FROM sessions WHERE zid = ? AND deleted_at IS NULL;",
+            (session_zid,),
+        ).fetchone()
+        if s_row is None:
+            return None
+        sents = [
+            [
+                r["sentence_index"],
+                r["sentence_source"],
+                r["sentence_destination"],
+                r["sentence_destination2"],
+                r["sentence_source_ipa"],
+                r["sentence_source_audio"],
+                r["text_provenance"],
+            ]
+            for r in conn.execute(
+                "SELECT sentence_index, sentence_source, sentence_destination, sentence_destination2, "
+                "sentence_source_ipa, sentence_source_audio, text_provenance "
+                "FROM sentences WHERE session_zid = ? ORDER BY sentence_index ASC;",
+                (session_zid,),
+            ).fetchall()
+        ]
+        words = [
+            [
+                r["sentence_index"],
+                r["token_order"],
+                r["quotation"],
+                r["inflected_form"],
+                r["lemma"],
+                r["pos"],
+                r["gender"],
+                r["morphology"],
+                r["ipa"],
+                r["word_destination"],
+                r["word_destination_inflected"],
+                r["selected"],
+                r["leitner_box"],
+                r["leitner_due"],
+                r["deck"],
+                r["classification_oxford"],
+                r["classification_goethe"],
+                r["word_provenance"],
+                r["extra_fields"],
+            ]
+            for r in conn.execute(
+                "SELECT sentence_index, token_order, quotation, inflected_form, lemma, pos, gender, "
+                "morphology, ipa, word_destination, word_destination_inflected, selected, leitner_box, "
+                "leitner_due, deck, classification_oxford, classification_goethe, word_provenance, "
+                "extra_fields FROM words WHERE session_zid = ? "
+                "ORDER BY sentence_index ASC, token_order ASC, id ASC;",
+                (session_zid,),
+            ).fetchall()
+        ]
+        ov_rows: List[List[Any]] = []
+        if has_overview_table:
+            ov_rows = [
+                [r["sentence_index"], r["token_order"], r["selected"]]
+                for r in conn.execute(
+                    "SELECT sentence_index, token_order, selected FROM overview_selections "
+                    "WHERE session_zid = ? ORDER BY sentence_index ASC, token_order ASC;",
+                    (session_zid,),
+                ).fetchall()
+            ]
+        return {
+            "session": [
+                s_row["zid"],
+                s_row["slug"],
+                s_row["source_language"],
+                s_row["target_language"],
+                s_row["text_mode"],
+                s_row["source_raw_text"],
+            ],
+            "sentences": sents,
+            "words": words,
+            "overview_selections": ov_rows,
+        }
+
+    def compute_project_synthesis_inputs_fingerprint(
+        self,
+        project_id: int,
+        *,
+        connection,
+    ) -> Optional[str]:
+        """Compute canonical SHA-256 fingerprint of active project hierarchy, links, and member content."""
+        proj = self.get_project(project_id, include_deleted=False, connection=connection)
+        if proj is None:
+            return None
+        ancestors = self.get_project_path(project_id, include_deleted=False, connection=connection)
+        trees = self.get_project_tree(project_id=project_id, include_deleted=False, connection=connection)
+        if not trees:
+            return None
+        has_overview = "overview_selections" in self._existing_tables(connection, ("overview_selections",))
+        nodes_payload: List[Dict[str, Any]] = []
+        sessions_payload: Dict[str, Dict[str, Any]] = {}
+
+        def _walk(node: Dict[str, Any]) -> None:
+            nid = int(node["id"])
+            links = self.get_project_sessions(nid, include_deleted_sessions=False, connection=connection)
+            link_items = []
+            for lk in links:
+                sz = str(lk["session_zid"])
+                link_items.append([sz, int(lk["order_index"])])
+                if sz not in sessions_payload:
+                    snap = self._collect_project_synthesis_session_snapshot(connection, sz, has_overview)
+                    if snap is not None:
+                        sessions_payload[sz] = snap
+            nodes_payload.append(
+                {
+                    "id": nid,
+                    "parent_id": node.get("parent_id"),
+                    "title": node.get("title"),
+                    "slug": node.get("slug"),
+                    "order_index": node.get("order_index"),
+                    "links": link_items,
+                }
+            )
+            for child in node.get("children", []):
+                _walk(child)
+
+        for root in trees:
+            _walk(root)
+        payload = {
+            "v": 1,
+            "project_id": int(project_id),
+            "ancestors": [[int(a["id"]), a.get("title"), a.get("slug")] for a in ancestors],
+            "nodes": nodes_payload,
+            "sessions": sessions_payload,
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
 
     def get_session_projects(
         self,

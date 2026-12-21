@@ -29,6 +29,7 @@ const state = {
     deletedSessions: [],
     deletedProjects: [],
     telemetry: null,
+    projectMaterialize: {},
     sessionsExplorer: {
         sessions: [],
         totalCount: 0,
@@ -2035,12 +2036,12 @@ function openSessionInDict(zid) {
     window.open(url, '_blank');
 }
 
-let _lastMaterializeZid = 0;
+let _lastMaterializeEpochSec = 0;
 
-function _generateMaterializeZid() {
-    const d = new Date();
+function _formatUtcZidFromEpochSec(epochSec) {
+    const d = new Date(epochSec * 1000);
     const pad = (n) => String(n).padStart(2, '0');
-    const raw = Number(
+    return (
         String(d.getUTCFullYear()) +
         pad(d.getUTCMonth() + 1) +
         pad(d.getUTCDate()) +
@@ -2048,15 +2049,49 @@ function _generateMaterializeZid() {
         pad(d.getUTCMinutes()) +
         pad(d.getUTCSeconds())
     );
-    const next = raw <= _lastMaterializeZid ? _lastMaterializeZid + 1 : raw;
-    _lastMaterializeZid = next;
-    return String(next);
+}
+
+function _generateMaterializeZid() {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const nextSec = nowSec <= _lastMaterializeEpochSec ? _lastMaterializeEpochSec + 1 : nowSec;
+    _lastMaterializeEpochSec = nextSec;
+    return _formatUtcZidFromEpochSec(nextSec);
+}
+
+function _getProjectMaterializeEntry(projectId) {
+    const key = String(projectId);
+    if (!state.projectMaterialize || typeof state.projectMaterialize !== 'object') {
+        state.projectMaterialize = {};
+    }
+    if (!state.projectMaterialize[key]) {
+        state.projectMaterialize[key] = {
+            inFlight: false,
+            uncertainZid: null,
+            uncertainKey: null,
+        };
+    }
+    return state.projectMaterialize[key];
+}
+
+function _isUncertainMaterializeError(err) {
+    if (!err || typeof err.status !== 'number') {
+        return true;
+    }
+    return err.status >= 500;
 }
 
 async function openProjectInDesk(projectId) {
+    const entry = _getProjectMaterializeEntry(projectId);
+    if (entry.inFlight) {
+        return;
+    }
+    const intentKey = JSON.stringify([Number(projectId), 'auto', false]);
+    const cmdZid = (entry.uncertainZid && entry.uncertainKey === intentKey)
+        ? entry.uncertainZid
+        : _generateMaterializeZid();
+    entry.inFlight = true;
     // Obtain popup synchronously within the original user gesture to prevent popup blocking
     const popup = window.open('about:blank', '_blank');
-    const cmdZid = _generateMaterializeZid();
     try {
         const res = await apiFetch('/api/v1/admin/projects/synthesize', {
             method: 'POST',
@@ -2070,6 +2105,8 @@ async function openProjectInDesk(projectId) {
         if (!persistedZid) {
             throw new Error('Project materialization did not return a persisted session identity');
         }
+        entry.uncertainZid = null;
+        entry.uncertainKey = null;
         const targetUrl = `/?session_zid=${encodeURIComponent(persistedZid)}&theme=${encodeURIComponent(getActiveAdminTheme())}`;
         if (popup) {
             popup.location.href = targetUrl;
@@ -2080,10 +2117,19 @@ async function openProjectInDesk(projectId) {
         if (popup && typeof popup.close === 'function') {
             popup.close();
         }
+        if (_isUncertainMaterializeError(e)) {
+            entry.uncertainZid = cmdZid;
+            entry.uncertainKey = intentKey;
+        } else {
+            entry.uncertainZid = null;
+            entry.uncertainKey = null;
+        }
         console.error('[Admin] openProjectInDesk failed:', e);
         if (!e || !e._toastShown) {
             showToast(`Failed to open project in Desk: ${e && e.message ? e.message : 'Unknown error'}`, 'error');
         }
+    } finally {
+        entry.inFlight = false;
     }
 }
 

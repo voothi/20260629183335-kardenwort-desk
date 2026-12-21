@@ -1061,3 +1061,206 @@ def test_e2e_12_f4_f5_download_browser_drop_unicode_separators_and_metadata_roun
     assert uni_bundle["sentences"][0]["sentence_destination"] == "U\u2028V"
     assert uni_bundle["words"][0]["token_order"] == 4
     assert ro_db.get_session_bundle(zid_tampered) is None
+
+
+def test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.16 Task 3.2/3.5: Uncertain retry identity, double-dispatch fence, and Desk occurrence parity."""
+    import json
+    from kardenwort_db import KardenwortDB
+
+    db = e2e_world.adapter.db
+    proj_id = db.create_project(title="E2E P3 Book", slug="e2e-p3-book")
+    src_zid = "20261221192001"
+    db.save_session_bundle(
+        session={
+            "zid": src_zid,
+            "slug": "im-haus-e2e",
+            "source_language": "de",
+            "target_language": "ru",
+            "text_mode": "single",
+            "source_raw_text": "Im Haus.",
+        },
+        sentences=[
+            {
+                "session_zid": src_zid,
+                "sentence_index": 1,
+                "sentence_source": "Im Haus.",
+                "sentence_destination": "Main e2e.",
+                "sentence_destination2": "Pad e2e.",
+                "text_provenance": "live:google",
+            }
+        ],
+        words=[
+            {
+                "session_zid": src_zid,
+                "sentence_index": 1,
+                "token_order": 3,
+                "quotation": "im",
+                "inflected_form": "im",
+                "lemma": "in",
+                "pos": "prep.",
+                "word_destination": "v",
+                "selected": 0,
+                "word_provenance": "live:google",
+            },
+            {
+                "session_zid": src_zid,
+                "sentence_index": 1,
+                "token_order": 3,
+                "quotation": "im",
+                "inflected_form": "im",
+                "lemma": "dem",
+                "pos": "art.",
+                "word_destination": "artikl",
+                "selected": 0,
+                "word_provenance": "live:deepl",
+            },
+            {
+                "session_zid": src_zid,
+                "sentence_index": 1,
+                "token_order": 8,
+                "quotation": "Haus",
+                "inflected_form": "Haus",
+                "lemma": "Haus",
+                "pos": "n.",
+                "word_destination": "dom",
+                "selected": 1,
+                "word_provenance": "corpus:wordfill",
+            },
+        ],
+    )
+    with db.get_connection() as conn:
+        db.insert_overview_selections_in_tx(conn, src_zid, [(1, 3)])
+    assert db.link_session_to_project(proj_id, src_zid) is True
+
+    e2e_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+    open_btn = e2e_page.locator(f'[data-testid="admin-project-open-desk"][data-id="{proj_id}"]')
+    expect(open_btn).to_be_visible()
+
+    # 1. Calendar-free UTC rollover across midnight (never produces ...235960)
+    rollover = e2e_page.evaluate(
+        """() => {
+            const origNow = Date.now;
+            try {
+                const startMs = Date.UTC(2026, 11, 21, 23, 59, 59);
+                Date.now = () => startMs;
+                const a = _generateMaterializeZid();
+                const b = _generateMaterializeZid();
+                return [a, b];
+            } finally {
+                Date.now = origNow;
+            }
+        }"""
+    )
+    assert rollover == ["20261221235959", "20261222000000"], rollover
+
+    # Stub window.open to observe popup lifecycle without opening stray windows
+    e2e_page.evaluate(
+        """() => {
+            window.__popups = [];
+            window.open = (url) => {
+                const p = { initialUrl: url, href: null, closed: false, close() { this.closed = true; } };
+                Object.defineProperty(p, 'location', {
+                    get() { return { get href() { return p.href; }, set href(v) { p.href = v; } }; }
+                });
+                window.__popups.push(p);
+                return p;
+            };
+        }"""
+    )
+
+    # 2. Double-dispatch fence + lost response after server commit -> retry reuses exact session_zid
+    sent_bodies: list[dict] = []
+    held_routes: list = []
+    drop_next = {"value": True}
+
+    def _intercept_synth(route) -> None:
+        body = json.loads(route.request.post_data or "{}")
+        sent_bodies.append(body)
+        if drop_next["value"]:
+            # Hold briefly so second click exercises in-flight fence before server commits & response drops
+            held_routes.append(route)
+            return
+        route.continue_()
+
+    e2e_page.route("**/api/v1/admin/projects/synthesize", _intercept_synth)
+    try:
+        open_btn.click()
+        e2e_page.wait_for_function("() => window.__popups.length === 1")
+        # Rapid second click while first POST is in flight must be ignored
+        open_btn.click()
+        assert len(sent_bodies) == 1
+        assert e2e_page.evaluate("() => window.__popups.length") == 1
+
+        # Commit on the real server, then drop the response so browser sees an uncertain network failure
+        first_zid = sent_bodies[0]["session_zid"]
+        st_commit, pay_commit = e2e_world.api_request(
+            "POST",
+            "/api/v1/admin/projects/synthesize",
+            body={"project_id": proj_id, "materialize": True, "session_zid": first_zid},
+        )
+        assert st_commit == 200 and pay_commit["data"]["reused"] is False
+        drop_next["value"] = False
+        held_routes.pop(0).abort("failed")
+
+        expect(e2e_page.locator('[data-testid="admin-toast"][role="alert"]').first).to_be_visible()
+        assert e2e_page.evaluate("() => window.__popups[0].closed") is True
+        assert e2e_page.evaluate("() => window.__popups[0].href") is None
+        retained = e2e_page.evaluate(f"() => window.state.projectMaterialize['{proj_id}'].uncertainZid")
+        assert retained == first_zid
+
+        # Retry click sends the exact same session_zid -> server returns reused=true -> navigates once
+        with e2e_page.expect_response(
+            lambda r: "/api/v1/admin/projects/synthesize" in r.url and r.status == 200
+        ) as retry_resp:
+            open_btn.click()
+        retry_payload = retry_resp.value.json()
+        assert retry_payload["data"]["reused"] is True
+        assert sent_bodies[1]["session_zid"] == first_zid
+        expect(e2e_page.locator('[data-testid="admin-toast"]').first).to_be_visible()
+        nav_href = e2e_page.evaluate("() => window.__popups[1].href")
+        assert f"session_zid={first_zid}" in nav_href
+
+        # Deliberate new open after confirmed success allocates a distinct fresh ZID
+        with e2e_page.expect_response(
+            lambda r: "/api/v1/admin/projects/synthesize" in r.url and r.status == 200
+        ) as fresh_resp:
+            open_btn.click()
+        fresh_payload = fresh_resp.value.json()
+        fresh_zid = sent_bodies[2]["session_zid"]
+        assert fresh_zid != first_zid
+        assert fresh_payload["data"]["reused"] is False
+    finally:
+        e2e_page.unroute("**/api/v1/admin/projects/synthesize", _intercept_synth)
+
+    # 3. Verify cold SQLite preserved (2,3) in/dem, (2,8) Haus, and independent child/Overview selections
+    ro_db = KardenwortDB(db_path=e2e_world.db_path, read_only=True)
+    snap_bundle = ro_db.get_session_bundle(first_zid)
+    assert snap_bundle is not None
+    by_key = {(w["sentence_index"], w["token_order"], w["lemma"]): w for w in snap_bundle["words"]}
+    assert set(by_key) == {(2, 3, "in"), (2, 3, "dem"), (2, 8, "Haus")}
+    assert by_key[(2, 3, "in")]["selected"] == 0
+    assert by_key[(2, 3, "dem")]["selected"] == 0
+    assert by_key[(2, 8, "Haus")]["selected"] == 1
+    assert e2e_world.adapter.get_overview_selection_coords(first_zid) == {(2, 3)}
+
+    # 4. Open materialized Desk page and confirm Overview displays the union (in, dem, Haus)
+    #    while sentence tab 2 (chip 3) keeps child-only selection (Haus selected, in/dem unselected)
+    e2e_world.open_desk(e2e_page, first_zid)
+    tab_overview = e2e_page.get_by_test_id("kw-tab-chip-1")
+    tab_overview.click()
+    expect(tab_overview).to_have_attribute("aria-selected", "true")
+    ov_sel_rows = e2e_page.locator('[data-testid="kw-lemma-row"][data-selected="1"]')
+    expect(ov_sel_rows).to_have_count(3)
+    joined_ov = " ".join(ov_sel_rows.all_text_contents())
+    assert "Haus" in joined_ov and "in" in joined_ov and "dem" in joined_ov, joined_ov
+
+    tab_s2 = e2e_page.get_by_test_id("kw-tab-chip-3")
+    tab_s2.click()
+    expect(tab_s2).to_have_attribute("aria-selected", "true")
+    s2_sel_rows = e2e_page.locator('[data-testid="kw-lemma-row"][data-selected="1"]')
+    expect(s2_sel_rows).to_have_count(1)
+    assert "Haus" in (s2_sel_rows.first.text_content() or "")

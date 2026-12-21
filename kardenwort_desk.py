@@ -4287,9 +4287,28 @@ class SqliteStorageAdapter(StorageAdapter):
             self.db.run_migrations()
         self._tsv_fallback = TsvStorageAdapter(config=config, resolved_paths=resolved_paths)
 
+    @staticmethod
+    def _effective_overview_coords_for_display(
+        words: Sequence[Any],
+        overview_coords: Set[Tuple[int, int]],
+        *,
+        is_synthesized: bool,
+    ) -> Set[Tuple[int, int]]:
+        if not is_synthesized:
+            return set(overview_coords)
+        child_coords = {
+            (int(w["sentence_index"]), int(w["token_order"]))
+            for w in words
+            if int(w["selected"] or 0) == 1
+        }
+        return set(overview_coords) | child_coords
+
     def _read_shared_selection(self, session_zid, zid=None):
         with self.db.get_connection(read_only=True, zid=zid) as conn:
-            session = conn.execute('SELECT 1 FROM sessions WHERE zid = ? AND deleted_at IS NULL', (session_zid,)).fetchone()
+            session = conn.execute(
+                'SELECT synthesized_project_id FROM sessions WHERE zid = ? AND deleted_at IS NULL',
+                (session_zid,),
+            ).fetchone()
             if session is None:
                 raise StructuredError(ErrorCode.NOT_FOUND, 'Session selection membership is unavailable')
             words = conn.execute(
@@ -4298,9 +4317,14 @@ class SqliteStorageAdapter(StorageAdapter):
                 (session_zid,),
             ).fetchall()
             overview_coords = self.get_overview_selection_coords(session_zid, zid=zid, _connection=conn)
+            effective_overview = self._effective_overview_coords_for_display(
+                words,
+                overview_coords,
+                is_synthesized=(session["synthesized_project_id"] is not None),
+            )
             return project_shared_selection(
                 words,
-                overview_selections=overview_coords,
+                overview_selections=effective_overview,
                 allow_blank_lemma=True,
             )
 
@@ -6936,12 +6960,18 @@ def resolve_project_deck_path(
     project_id: int,
     db: Any,
     language: Optional[str] = None,
+    *,
+    connection=None,
 ) -> str:
     """
     Resolves recursive project ancestral path from root to node and formats
     hierarchical deck name (e.g. Language::Book::Volume::Chapter).
     """
-    path_nodes = db.get_project_path(project_id)
+    path_nodes = (
+        db.get_project_path(project_id, connection=connection)
+        if connection is not None
+        else db.get_project_path(project_id)
+    )
     titles = [n["title"] for n in path_nodes if n.get("title")]
 
     parts = []
@@ -7517,6 +7547,112 @@ def export_order_is_unambiguous(rows, headers, roles, language, config, resolved
     return sort_session_data_rows(rows, headers, language, config, resolved_paths, role_fields=roles) == rows
 
 
+def sort_paired_rows_by_frequency(
+    paired_entries: List[Tuple[Dict[str, Any], List[str]]],
+    headers: List[str],
+    lang: str,
+    config: Optional[Any],
+    resolved_paths: Optional[Dict[str, Any]],
+    role_fields: Optional[Dict[str, Any]] = None,
+) -> List[Tuple[Dict[str, Any], List[str]]]:
+    """Sort (word_record, display_row) pairs in lockstep by configured language frequency."""
+    if not paired_entries or not headers:
+        return paired_entries
+    lemma_col = role_fields.get('lemma', 'WordSource') if isinstance(role_fields, dict) else 'WordSource'
+    col_lemma = headers.index(lemma_col) if lemma_col in headers else -1
+    if col_lemma == -1:
+        return paired_entries
+    try:
+        kardenwort_workspace = resolved_paths.get('kardenwort_workspace') if resolved_paths else None
+        lemma_index_rel = (
+            config.get(SEC_LANGUAGES, f'{lang}_lemma_index', fallback="")
+            if config and hasattr(config, "get")
+            else ""
+        )
+        if not lemma_index_rel:
+            return paired_entries
+        lemma_index_file = (Path(kardenwort_workspace) / lemma_index_rel) if kardenwort_workspace else Path(lemma_index_rel)
+        if not lemma_index_file.exists():
+            return paired_entries
+        lemma_index = load_lemma_frequency_index_cached(lemma_index_file)
+        if not lemma_index:
+            return paired_entries
+        sorted_pairs = list(paired_entries)
+        sorted_pairs.sort(
+            key=lambda pair: get_lemma_sort_key(
+                pair[1][col_lemma].strip() if len(pair[1]) > col_lemma else "",
+                lemma_index,
+                language=lang,
+            )
+        )
+        return sorted_pairs
+    except Exception as sort_err:
+        logger.warning(f"Failed to sort paired rows by frequency: {sort_err}")
+        return paired_entries
+
+
+def _copy_synthesis_word_record(
+    word_orig: Dict[str, Any],
+    *,
+    session_zid: str,
+    sentence_index: int,
+    token_order: int,
+    deck_path: str,
+) -> Dict[str, Any]:
+    raw_ef = word_orig.get("extra_fields")
+    if isinstance(raw_ef, dict):
+        ef_copy = json.loads(json.dumps(raw_ef))
+    elif isinstance(raw_ef, str):
+        ef_copy = raw_ef
+    else:
+        ef_copy = None
+    sel_bit = 1 if str(word_orig.get("selected", 0)).strip().lower() in ("1", "true") else 0
+    return {
+        "session_zid": session_zid,
+        "sentence_index": int(sentence_index),
+        "token_order": int(token_order),
+        "quotation": str(word_orig.get("quotation") or ""),
+        "inflected_form": word_orig.get("inflected_form"),
+        "lemma": str(word_orig.get("lemma") or ""),
+        "pos": word_orig.get("pos"),
+        "gender": word_orig.get("gender"),
+        "morphology": word_orig.get("morphology"),
+        "ipa": word_orig.get("ipa"),
+        "word_destination": word_orig.get("word_destination"),
+        "word_destination_inflected": word_orig.get("word_destination_inflected"),
+        "selected": sel_bit,
+        "leitner_box": word_orig.get("leitner_box", 1),
+        "leitner_due": word_orig.get("leitner_due"),
+        "deck": deck_path,
+        "classification_oxford": word_orig.get("classification_oxford"),
+        "classification_goethe": word_orig.get("classification_goethe"),
+        "word_provenance": word_orig.get("word_provenance"),
+        "extra_fields": ef_copy,
+    }
+
+
+def _extract_child_selected_coords(
+    overview_data_rows: List[List[str]],
+    col_index: int,
+    col_token_order: int,
+    col_highlighted: int,
+) -> Set[Tuple[int, int]]:
+    coords: Set[Tuple[int, int]] = set()
+    if col_highlighted == -1 or col_token_order == -1:
+        return coords
+    for r_i, row in enumerate(overview_data_rows):
+        if len(row) <= col_highlighted or str(row[col_highlighted]).strip().lower() not in ("1", "true"):
+            continue
+        t_ord = _parse_int_order(row[col_token_order]) if len(row) > col_token_order else None
+        if t_ord is None:
+            continue
+        s_idx = _parse_int_order(row[col_index]) if (col_index != -1 and len(row) > col_index) else 1
+        if s_idx is None or s_idx < 0:
+            s_idx = 1
+        coords.add((s_idx, t_ord))
+    return coords
+
+
 def synthesize_project_materials(
     project_id: int,
     db: Optional[Any] = None,
@@ -7530,12 +7666,16 @@ def synthesize_project_materials(
     """
     Synthesizes continuous reading and study materials across all sessions in a project
     and its descendant subprojects ordered sequentially by order_index.
-    Restores session bundles from SQLite in memory, populates hierarchical deck tags,
-    and returns a unified multi-chapter reader structure.
+    Reads one consistent SQLite snapshot before optional heading enrichment, carries
+    structured occurrence records paired 1:1 with display rows through remapping and
+    frequency sorting, and keeps child words.selected independent from Overview slots.
     """
     from kardenwort_db import KardenwortDB
     if enrich_headings is None:
         enrich_headings = not read_only
+    raw_lang = str(language).strip() if language is not None else ""
+    eff_input_lang: Optional[str] = None if (not raw_lang or raw_lang.lower() == "auto") else raw_lang
+
     if db is None:
         db = KardenwortDB(config=config, resolved_paths=resolved_paths, read_only=read_only)
     if read_only and not db.db_path.exists():
@@ -7550,46 +7690,17 @@ def synthesize_project_materials(
         read_only=read_only,
     )
 
-    project = db.get_project(project_id)
-    if not project:
-        raise StructuredError(ErrorCode.NOT_FOUND, f"Project with ID '{project_id}' not found.")
-
-    trees = db.get_project_tree(project_id)
-    if not trees:
-        raise StructuredError(ErrorCode.NOT_FOUND, f"No project tree found for ID '{project_id}'.")
-
-    inferred_lang = None
-    if not language:
-        def _find_session_lang(node: Dict[str, Any]) -> Optional[str]:
-            for s in db.get_project_sessions(node.get("id", 0)):
-                sl = s.get("source_language")
-                if sl and str(sl).strip():
-                    return str(sl).strip()
-            for ch in node.get("children", []):
-                cl = _find_session_lang(ch)
-                if cl:
-                    return cl
-            return None
-
-        for root in trees:
-            inferred_lang = _find_session_lang(root)
-            if inferred_lang:
-                break
-
-    lang = language or inferred_lang or (
-        config.get(SEC_SETTINGS, "default_language", fallback="en")
-        if config and hasattr(config, "get")
-        else "en"
-    )
-
+    target_synth_zid = zid or f"project_{project_id}"
+    paired_entries: List[Tuple[Dict[str, Any], List[str]]] = []
     all_data_rows: List[List[str]] = []
     all_sentences: List[Dict[str, Any]] = []
     source_texts: List[str] = []
     headers: List[str] = []
     chapters: List[Dict[str, Any]] = []
+    persisted_overview_coords: Set[Tuple[int, int]] = set()
+    heading_descriptors: List[Dict[str, Any]] = []
     total_sessions = 0
     global_sentence_offset = 0
-    pending_heading_lemmas: List[Dict[str, Any]] = []
 
     target_lang = (
         config.get(SEC_SETTINGS, "default_target_language", fallback="ru")
@@ -7602,29 +7713,231 @@ def synthesize_project_materials(
         else "none"
     )
 
-    def _collect(node: Dict[str, Any], level: int = 0):
-        nonlocal headers, total_sessions, global_sentence_offset
-        p_id = node["id"]
-        title = str(node.get("title", "") or "").strip()
-        deck_path = resolve_project_deck_path(p_id, db, language=lang)
-        sessions = db.get_project_sessions(p_id)
+    with db.get_connection(read_only=True, zid=zid) as read_conn:
+        project = db.get_project(project_id, connection=read_conn)
+        if not project:
+            raise StructuredError(ErrorCode.NOT_FOUND, f"Project with ID '{project_id}' not found.")
 
-        target_synth_zid = zid or f"project_{project_id}"
+        trees = db.get_project_tree(project_id, connection=read_conn)
+        if not trees:
+            raise StructuredError(ErrorCode.NOT_FOUND, f"No project tree found for ID '{project_id}'.")
 
-        # 1. Inject node title as Markdown heading if present
-        if title:
-            heading_hashes = '#' * min(level + 1, 6)
-            heading_text = f"{heading_hashes} {title}"
-            source_texts.append(heading_text)
+        inferred_lang = None
+        if not eff_input_lang:
+            def _find_session_lang(node: Dict[str, Any]) -> Optional[str]:
+                for s in db.get_project_sessions(node.get("id", 0), connection=read_conn):
+                    sl = s.get("source_language")
+                    if sl and str(sl).strip():
+                        return str(sl).strip()
+                for ch in node.get("children", []):
+                    cl = _find_session_lang(ch)
+                    if cl:
+                        return cl
+                return None
 
-            heading_sent_idx = 1 + global_sentence_offset
-            global_sentence_offset += 1
+            for root in trees:
+                inferred_lang = _find_session_lang(root)
+                if inferred_lang:
+                    break
 
-            heading_translation = ""
-            if enrich_headings and provider and provider != "none":
+        lang = eff_input_lang or inferred_lang or (
+            config.get(SEC_SETTINGS, "default_language", fallback="en")
+            if config and hasattr(config, "get")
+            else "en"
+        )
+        inputs_fingerprint = db.compute_project_synthesis_inputs_fingerprint(
+            project_id, connection=read_conn
+        )
+
+        def _collect_from_snapshot(node: Dict[str, Any], level: int = 0) -> None:
+            nonlocal headers, total_sessions, global_sentence_offset
+            p_id = node["id"]
+            title = str(node.get("title", "") or "").strip()
+            deck_path = resolve_project_deck_path(p_id, db, language=lang, connection=read_conn)
+            sessions = db.get_project_sessions(p_id, connection=read_conn)
+
+            if title:
+                heading_hashes = '#' * min(level + 1, 6)
+                heading_text = f"{heading_hashes} {title}"
+                source_texts.append(heading_text)
+
+                heading_sent_idx = 1 + global_sentence_offset
+                global_sentence_offset += 1
+
+                heading_sent = {
+                    "session_zid": target_synth_zid,
+                    "sentence_index": heading_sent_idx,
+                    "sentence_source": heading_text,
+                    "sentence_destination": heading_text,
+                    "project_id": p_id,
+                    "deck": deck_path,
+                }
+                all_sentences.append(heading_sent)
+                heading_descriptors.append({
+                    "title": title,
+                    "heading_text": heading_text,
+                    "sentence_index": heading_sent_idx,
+                    "deck": deck_path,
+                    "sentence_ref": heading_sent,
+                })
+
+            for sess in sessions:
+                s_zid = sess["session_zid"]
+                if sess.get("source_language") == "und" and lang in ("en", "de"):
+                    continue
+                restored = adapter.restore_session(
+                    s_zid, include_overview_selections=False, connection=read_conn
+                )
+                member_ov_coords = adapter.get_overview_selection_coords(
+                    s_zid, zid=s_zid, _connection=read_conn
+                )
+                sess_headers = list(restored.get("headers") or [])
+                if sess_headers:
+                    _extend_synthesis_headers(headers, sess_headers, all_data_rows)
+
+                sess_rows = restored.get("data_rows", [])
+                sess_words = restored.get("words", [])
+                sess_sents = restored.get("sentences", [])
+                sess_text = restored.get("source_text") or restored.get("source_raw_text") or ""
+                if sess_text:
+                    source_texts.append(sess_text)
+
+                sess_roles = adapter._role_fields(headers) if headers else {}
+                deck_idx = _resolve_header_index(headers, sess_roles, ("deck",), ("Deck",)) if headers else -1
+                sent_idx_col = (
+                    _resolve_header_index(headers, sess_roles, ("sentence_index",), ("SentenceSourceIndex",))
+                    if headers
+                    else -1
+                )
+
+                remapped_rows = [
+                    _remap_synthesis_row(row, sess_headers, headers) if (sess_headers and headers) else list(row)
+                    for row in sess_rows
+                ]
+                has_zero_sent = (
+                    any(int(s.get("sentence_index", 1)) == 0 for s in sess_sents)
+                    or any(int(w.get("sentence_index", 1)) == 0 for w in sess_words)
+                    or any(int(ov_s) == 0 for ov_s, _ in member_ov_coords)
+                    or (
+                        sent_idx_col != -1
+                        and any(len(r) > sent_idx_col and str(r[sent_idx_col]).strip() == "0" for r in remapped_rows)
+                    )
+                )
+                zero_shift = 1 if has_zero_sent else 0
+                has_paired_words = len(sess_words) == len(remapped_rows)
+
+                for r_pos, row_copy in enumerate(remapped_rows):
+                    if deck_idx != -1:
+                        if len(row_copy) > deck_idx:
+                            row_copy[deck_idx] = deck_path
+                        else:
+                            row_copy.extend([""] * (deck_idx - len(row_copy) + 1))
+                            row_copy[deck_idx] = deck_path
+
+                    if has_paired_words:
+                        word_orig = sess_words[r_pos]
+                        orig_s_idx = int(word_orig.get("sentence_index", 1))
+                        mapped_s_idx = orig_s_idx + zero_shift + global_sentence_offset
+                        t_ord = int(word_orig.get("token_order", r_pos))
+                        word_copy = _copy_synthesis_word_record(
+                            word_orig,
+                            session_zid=target_synth_zid,
+                            sentence_index=mapped_s_idx,
+                            token_order=t_ord,
+                            deck_path=deck_path,
+                        )
+                    else:
+                        mapped_s_idx = 1 + global_sentence_offset
+                        if sent_idx_col != -1 and len(row_copy) > sent_idx_col:
+                            raw_s = str(row_copy[sent_idx_col]).strip()
+                            if raw_s.isascii() and raw_s.isdigit():
+                                mapped_s_idx = int(raw_s) + zero_shift + global_sentence_offset
+                        word_copy = {
+                            "session_zid": target_synth_zid,
+                            "sentence_index": mapped_s_idx,
+                            "token_order": r_pos,
+                            "quotation": "",
+                            "lemma": "",
+                            "selected": 0,
+                            "deck": deck_path,
+                        }
+
+                    if sent_idx_col != -1 and len(row_copy) > sent_idx_col:
+                        row_copy[sent_idx_col] = str(mapped_s_idx)
+
+                    all_data_rows.append(row_copy)
+                    paired_entries.append((word_copy, row_copy))
+
+                for ov_s, ov_t in member_ov_coords:
+                    persisted_overview_coords.add(
+                        (int(ov_s) + zero_shift + global_sentence_offset, int(ov_t))
+                    )
+
+                if sess_sents:
+                    for sent in sess_sents:
+                        sent_copy = dict(sent)
+                        orig_s_idx = int(sent_copy.get("sentence_index", 1))
+                        sent_copy["session_zid"] = target_synth_zid
+                        sent_copy["sentence_index"] = orig_s_idx + zero_shift + global_sentence_offset
+                        sent_copy["project_id"] = p_id
+                        sent_copy["deck"] = deck_path
+                        all_sentences.append(sent_copy)
+                    max_s = max(int(s.get("sentence_index", 1)) + zero_shift for s in sess_sents)
+                    global_sentence_offset += max_s
+                elif sess_rows:
+                    all_sentences.append({
+                        "session_zid": target_synth_zid,
+                        "sentence_index": 1 + global_sentence_offset,
+                        "sentence_source": sess_text or "",
+                        "sentence_destination": "",
+                        "project_id": p_id,
+                        "deck": deck_path,
+                    })
+                    global_sentence_offset += 1
+
+                chapters.append({
+                    "project_id": p_id,
+                    "project_title": node.get("title", ""),
+                    "deck": deck_path,
+                    "session_zid": s_zid,
+                    "word_count": len(sess_rows),
+                })
+                total_sessions += 1
+
+            for child in node.get("children", []):
+                _collect_from_snapshot(child, level=level + 1)
+
+        for root_node in trees:
+            _collect_from_snapshot(root_node, level=0)
+
+    if not headers:
+        headers = resolve_canonical_anki_headers(resolved_paths, config)
+
+    # Explicit heading enrichment runs strictly outside the SQLite read snapshot.
+    if enrich_headings and heading_descriptors and headers:
+        synth_roles = adapter._role_fields(headers)
+        col_quot = _resolve_header_index(headers, synth_roles, ("quotation",), ("Quotation",))
+        col_lemma = _resolve_header_index(headers, synth_roles, ("lemma",), ("WordSource",))
+        col_inflected = _resolve_header_index(headers, synth_roles, ("inflected",), ("WordSourceInflectedForm",))
+        col_sent_src = _resolve_header_index(headers, synth_roles, ("sentence_source", "sentence"), ("SentenceSource",))
+        col_sent_dest = _resolve_header_index(
+            headers, synth_roles, ("sentence_destination_clean", "sentence_destination"), ("SentenceDestination",)
+        )
+        col_sent_idx = _resolve_header_index(headers, synth_roles, ("sentence_index",), ("SentenceSourceIndex",))
+        col_deck = _resolve_header_index(headers, synth_roles, ("deck",), ("Deck",))
+        col_sel = _resolve_header_index(headers, synth_roles, ("selected",), ("DeskSelected",))
+
+        for item in heading_descriptors:
+            h_title = item["title"]
+            h_text = item["heading_text"]
+            s_idx = item["sentence_index"]
+            d_path = item["deck"]
+
+            h_trans = ""
+            if provider and provider != "none":
                 try:
-                    heading_translation = translate_text(
-                        heading_text,
+                    h_trans = translate_text(
+                        h_text,
                         source=lang,
                         target=target_lang,
                         config=config,
@@ -7634,160 +7947,38 @@ def synthesize_project_materials(
                     ) or ""
                 except Exception as ex:
                     logger.debug(f"Heading translation failed: {ex}")
-                    heading_translation = ""
+                    h_trans = ""
+            if not h_trans.strip():
+                h_trans = h_text
+            item["sentence_ref"]["sentence_destination"] = h_trans
 
-            if not heading_translation.strip():
-                heading_translation = heading_text
-
-            all_sentences.append({
-                "session_zid": target_synth_zid,
-                "sentence_index": heading_sent_idx,
-                "sentence_source": heading_text,
-                "sentence_destination": heading_translation,
-                "project_id": p_id,
-                "deck": deck_path,
-            })
-
-            if enrich_headings:
-                # Lemmatize heading title (admitted command path only)
+            tokens = []
+            try:
+                tokens = tokenize_text_with_fallback(
+                    h_title,
+                    language=lang,
+                    config=config,
+                    resolved_paths=resolved_paths or {},
+                    zid=zid,
+                )
+            except Exception as tok_err:
+                logger.debug(f"Heading tokenization failed: {tok_err}")
                 tokens = []
-                try:
-                    tokens = tokenize_text_with_fallback(
-                        title,
-                        language=lang,
-                        config=config,
-                        resolved_paths=resolved_paths or {},
-                        zid=zid,
-                    )
-                except Exception as tok_err:
-                    logger.debug(f"Heading tokenization failed: {tok_err}")
-                    tokens = []
 
-                heading_words = []
-                if tokens:
-                    for tok in tokens:
-                        w = tok.get("word") or tok.get("text") or ""
-                        lem = tok.get("lemma") or w
-                        if w and (tok.get("is_word", True) or any(c.isalpha() for c in w)):
-                            if any(c.isalpha() for c in w):
-                                heading_words.append((w, lem))
-                else:
-                    raw_words = re.findall(r'\b[^\W\d_]+\b', title, re.UNICODE)
-                    for w in raw_words:
-                        if w.strip():
-                            heading_words.append((w.strip(), w.strip()))
+            heading_words: List[Tuple[str, str]] = []
+            if tokens:
+                for tok in tokens:
+                    w = tok.get("word") or tok.get("text") or ""
+                    lem = tok.get("lemma") or w
+                    if w and (tok.get("is_word", True) or any(c.isalpha() for c in w)):
+                        if any(c.isalpha() for c in w):
+                            heading_words.append((w, lem))
+            else:
+                for w in re.findall(r'\b[^\W\d_]+\b', h_title, re.UNICODE):
+                    if w.strip():
+                        heading_words.append((w.strip(), w.strip()))
 
-                if heading_words:
-                    pending_heading_lemmas.append({
-                        "words": heading_words,
-                        "heading_text": heading_text,
-                        "heading_translation": heading_translation,
-                        "sentence_index": heading_sent_idx,
-                        "deck": deck_path,
-                    })
-
-        for sess in sessions:
-            s_zid = sess["session_zid"]
-            sess_meta = db.get_session(s_zid)
-            if sess_meta and sess_meta.get("source_language") == "und" and lang in ("en", "de"):
-                continue
-            restored = adapter.restore_session(s_zid, include_overview_selections=True)
-            sess_headers = list(restored.get("headers") or [])
-            if sess_headers:
-                _extend_synthesis_headers(headers, sess_headers, all_data_rows)
-
-            sess_rows = restored.get("data_rows", [])
-            sess_sents = restored.get("sentences", [])
-            sess_text = restored.get("source_text") or restored.get("source_raw_text") or ""
-            if sess_text:
-                source_texts.append(sess_text)
-
-            sess_roles = adapter._role_fields(headers) if headers else {}
-            deck_idx = _resolve_header_index(headers, sess_roles, ("deck",), ("Deck",)) if headers else -1
-            sent_idx_col = _resolve_header_index(headers, sess_roles, ("sentence_index",), ("SentenceSourceIndex",)) if headers else -1
-
-            remapped_rows = [
-                _remap_synthesis_row(row, sess_headers, headers) if (sess_headers and headers) else list(row)
-                for row in sess_rows
-            ]
-            has_zero_sent = any(s.get("sentence_index") == 0 for s in sess_sents) or (
-                sent_idx_col != -1
-                and any(len(r) > sent_idx_col and str(r[sent_idx_col]).strip() == "0" for r in remapped_rows)
-            )
-            zero_shift = 1 if has_zero_sent else 0
-
-            for row_copy in remapped_rows:
-                if deck_idx != -1:
-                    if len(row_copy) > deck_idx:
-                        row_copy[deck_idx] = deck_path
-                    else:
-                        row_copy.extend([""] * (deck_idx - len(row_copy) + 1))
-                        row_copy[deck_idx] = deck_path
-
-                if sent_idx_col != -1 and len(row_copy) > sent_idx_col:
-                    raw_s = str(row_copy[sent_idx_col]).strip()
-                    if raw_s.isascii() and raw_s.isdigit():
-                        row_copy[sent_idx_col] = str(int(raw_s) + zero_shift + global_sentence_offset)
-
-                all_data_rows.append(row_copy)
-
-            if sess_sents:
-                for sent in sess_sents:
-                    sent_copy = dict(sent)
-                    orig_s_idx = int(sent_copy.get("sentence_index", 1))
-                    sent_copy["session_zid"] = target_synth_zid
-                    sent_copy["sentence_index"] = orig_s_idx + zero_shift + global_sentence_offset
-                    sent_copy["project_id"] = p_id
-                    sent_copy["deck"] = deck_path
-                    all_sentences.append(sent_copy)
-                max_s = max(int(s.get("sentence_index", 1)) + zero_shift for s in sess_sents)
-                global_sentence_offset += max_s
-            elif sess_rows:
-                all_sentences.append({
-                    "session_zid": target_synth_zid,
-                    "sentence_index": 1 + global_sentence_offset,
-                    "sentence_source": sess_text or "",
-                    "sentence_destination": "",
-                    "project_id": p_id,
-                    "deck": deck_path,
-                })
-                global_sentence_offset += 1
-
-            chapters.append({
-                "project_id": p_id,
-                "project_title": node.get("title", ""),
-                "deck": deck_path,
-                "session_zid": s_zid,
-                "word_count": len(sess_rows),
-            })
-            total_sessions += 1
-
-        for child in node.get("children", []):
-            _collect(child, level=level + 1)
-
-    for root_node in trees:
-        _collect(root_node, level=0)
-
-    if not headers:
-        headers = resolve_canonical_anki_headers(resolved_paths, config)
-
-    if pending_heading_lemmas and headers:
-        synth_roles = adapter._role_fields(headers)
-        col_quot = _resolve_header_index(headers, synth_roles, ("quotation",), ("Quotation",))
-        col_lemma = _resolve_header_index(headers, synth_roles, ("lemma",), ("WordSource",))
-        col_inflected = _resolve_header_index(headers, synth_roles, ("inflected",), ("WordSourceInflectedForm",))
-        col_sent_src = _resolve_header_index(headers, synth_roles, ("sentence_source", "sentence"), ("SentenceSource",))
-        col_sent_dest = _resolve_header_index(headers, synth_roles, ("sentence_destination_clean", "sentence_destination"), ("SentenceDestination",))
-        col_sent_idx = _resolve_header_index(headers, synth_roles, ("sentence_index",), ("SentenceSourceIndex",))
-        col_deck = _resolve_header_index(headers, synth_roles, ("deck",), ("Deck",))
-        col_sel = _resolve_header_index(headers, synth_roles, ("selected",), ("DeskSelected",))
-
-        for item in pending_heading_lemmas:
-            h_text = item["heading_text"]
-            h_trans = item.get("heading_translation") or h_text
-            s_idx = item["sentence_index"]
-            d_path = item["deck"]
-            for w, lem in item["words"]:
+            for tok_pos, (w, lem) in enumerate(heading_words):
                 h_row = [""] * len(headers)
                 if col_quot != -1:
                     h_row[col_quot] = w
@@ -7805,13 +7996,29 @@ def synthesize_project_materials(
                     h_row[col_deck] = d_path
                 if col_sel != -1:
                     h_row[col_sel] = "1"
-                all_data_rows.append(h_row)
+                h_word = {
+                    "session_zid": target_synth_zid,
+                    "sentence_index": s_idx,
+                    "token_order": tok_pos,
+                    "quotation": w,
+                    "inflected_form": w,
+                    "lemma": lem,
+                    "selected": 1,
+                    "deck": d_path,
+                }
+                paired_entries.append((h_word, h_row))
 
-    combined_text = "\n".join(t.strip() for t in source_texts if t.strip())
-    final_roles = adapter._role_fields(headers) if headers else {}
-    all_data_rows = sort_rows_by_frequency(
-        all_data_rows, headers, lang, config, resolved_paths, role_fields=final_roles
+    combined_text = (
+        "\n".join(str(s.get("sentence_source") or "") for s in all_sentences)
+        if all_sentences
+        else "\n".join(t.strip() for t in source_texts if t.strip())
     )
+    final_roles = adapter._role_fields(headers) if headers else {}
+    paired_entries = sort_paired_rows_by_frequency(
+        paired_entries, headers, lang, config, resolved_paths, role_fields=final_roles
+    )
+    all_words = [pair[0] for pair in paired_entries]
+    all_data_rows = [pair[1] for pair in paired_entries]
 
     col_lem = _resolve_header_index(headers, final_roles, ("lemma",), ("WordSource",)) if headers else -1
     unique_lemmas = {
@@ -7821,9 +8028,17 @@ def synthesize_project_materials(
     } if col_lem != -1 else set()
     total_words_count = len(unique_lemmas) if unique_lemmas else len(all_data_rows)
 
+    child_selected_coords = {
+        (int(w["sentence_index"]), int(w["token_order"]))
+        for w in all_words
+        if int(w.get("selected") or 0) == 1
+    }
+    member_overview_coords = sorted(persisted_overview_coords)
+    display_overview_coords = sorted(persisted_overview_coords | child_selected_coords)
+
     return {
         "ok": True,
-        "session_zid": zid or f"project_{project_id}",
+        "session_zid": target_synth_zid,
         "project_id": project_id,
         "project_title": project.get("title", ""),
         "slug": project.get("slug") or f"project_{project_id}",
@@ -7834,7 +8049,11 @@ def synthesize_project_materials(
         "source_raw_text": combined_text,
         "headers": headers,
         "data_rows": all_data_rows,
+        "words": all_words,
         "sentences": all_sentences,
+        "overview_selections": display_overview_coords,
+        "member_overview_selections": member_overview_coords,
+        "inputs_fingerprint": inputs_fingerprint,
         "total_sessions": total_sessions,
         "total_words": total_words_count,
         "comments": [f"# Synthesized Project Session: {project.get('title')} (ID: {project_id})"],
@@ -15541,13 +15760,26 @@ html, body {{
         is_container = (smc.delivery_mode == "container")
         saved_overview_selections = set()
         if is_container and isinstance(preloaded_bundle, dict) and preloaded_bundle.get("overview_selections") is not None:
-            saved_overview_selections = set(preloaded_bundle.get("overview_selections") or ())
+            saved_overview_selections = {
+                tuple(item) if isinstance(item, list) else item
+                for item in (preloaded_bundle.get("overview_selections") or ())
+            }
         elif is_container and zid and str(zid).strip() and str(zid).strip() != "00000000000000":
+            zid_clean = str(zid).strip()
             try:
                 if hasattr(storage_adapter, "get_overview_selection_coords"):
-                    saved_overview_selections = storage_adapter.get_overview_selection_coords(str(zid).strip())
+                    saved_overview_selections = set(storage_adapter.get_overview_selection_coords(zid_clean))
                 else:
-                    saved_overview_selections = storage_adapter.get_overview_selections(str(zid).strip())
+                    saved_overview_selections = set(storage_adapter.get_overview_selections(zid_clean))
+                if is_sqlite and hasattr(storage_adapter, "db"):
+                    sess_meta_ov = storage_adapter.db.get_session(zid_clean)
+                    if sess_meta_ov and sess_meta_ov.get("synthesized_project_id") is not None:
+                        saved_overview_selections = (
+                            saved_overview_selections
+                            | _extract_child_selected_coords(
+                                overview_data_rows, col_index, col_token_order, col_highlighted
+                            )
+                        )
             except Exception as e:
                 logger.warning(f"[{zid}] Failed to retrieve overview selections: {e}")
                 saved_overview_selections = set()
@@ -22410,9 +22642,15 @@ def core_edit_save(
                     overview_coords = storage_adapter.get_overview_selection_coords(
                         session_zid, zid=zid, _connection=conn
                     )
+                    is_synth = (updated_restored.get("session") or {}).get("synthesized_project_id") is not None
+                    effective_overview = SqliteStorageAdapter._effective_overview_coords_for_display(
+                        updated_restored.get("words", []),
+                        overview_coords,
+                        is_synthesized=is_synth,
+                    )
                     committed_shared_selection = build_committed_shared_selection(
                         updated_restored.get("words", []),
-                        overview_selections=overview_coords,
+                        overview_selections=effective_overview,
                     )
                 if snapshot_out is not None:
                     manifest_headers, manifest_rows = reword.restored_manifest_rows(updated_restored)

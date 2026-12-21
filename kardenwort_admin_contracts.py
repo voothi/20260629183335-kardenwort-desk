@@ -15,6 +15,7 @@ ADMIN_MEMBERSHIP_HEADER = "X-Admin-Membership-Fingerprint"
 MAX_ADMIN_MEMBERSHIP_HEADER_LEN = 4096
 _MEMBERSHIP_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _MEMBERSHIP_B64_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_SYNTH_LANG_RE = re.compile(r"^[a-z]{2,16}(?:-[a-z0-9]{2,8})?$")
 MAX_PROJECT_HIERARCHY_DEPTH = 100
 _ALLOWED_BATCH_MODES: FrozenSet[str] = frozenset({"explicit", "all_matching"})
 _ALLOWED_FILTER_KEYS: FrozenSet[str] = frozenset({"query", "language", "assigned", "project_id"})
@@ -1056,3 +1057,243 @@ def verify_admin_membership_match(
                 "One or more confirmed sessions are no longer eligible; refresh and confirm again.",
                 details={"reason": "explicit_target_ineligible", "ineligible_zids": ineligible},
             )
+
+
+# ---------------------------------------------------------------------------
+# Pure Project Synthesis Admission & Durable Receipt Contracts (F1)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ProjectSynthesisRequest:
+    """Validated project synthesis or materialization request contract."""
+
+    project_id: int
+    materialize: bool
+    enrich_headings: bool
+    normalized_language: str
+    effective_language: Optional[str]
+    requested_session_zid: Optional[str]
+
+
+def parse_strict_optional_bool(body: Mapping[str, Any], field_name: str) -> bool:
+    """Parse an optional strict JSON boolean (omission -> False; rejects strings, ints, null)."""
+    if field_name not in body:
+        return False
+    raw = body[field_name]
+    if not isinstance(raw, bool):
+        raise AdminContractError(
+            "INVALID_PAYLOAD",
+            f"Field '{field_name}' must be a JSON boolean (true or false)",
+        )
+    return raw
+
+
+def normalize_project_synthesis_language(raw: Any) -> Tuple[str, Optional[str]]:
+    """Normalize project synthesis language intent ('auto' when omitted/None)."""
+    if raw is None:
+        return "auto", None
+    if not isinstance(raw, str):
+        raise AdminContractError("INVALID_PAYLOAD", "Field 'language' must be a string or null")
+    cleaned = raw.strip().lower()
+    if cleaned == "auto":
+        return "auto", None
+    if not _SYNTH_LANG_RE.fullmatch(cleaned):
+        raise AdminContractError(
+            "INVALID_PAYLOAD",
+            "Field 'language' must be 'auto' or a valid language code",
+        )
+    return cleaned, cleaned
+
+
+def parse_strict_target_zid(raw: Any, field_name: str = "session_zid") -> str:
+    """Validate an explicit non-sentinel 14-digit ASCII string session ZID without whitespace."""
+    if not isinstance(raw, str):
+        raise AdminContractError(
+            "INVALID_PAYLOAD",
+            f"Field '{field_name}' must be a 14-digit string ZID",
+        )
+    if len(raw) != 14 or not raw.isascii() or not raw.isdigit() or raw == "00000000000000":
+        raise AdminContractError(
+            "INVALID_PAYLOAD",
+            f"Invalid '{field_name}' for project materialization (expected non-sentinel 14-digit ZID)",
+        )
+    return raw
+
+
+def _agree_optional_pair(
+    primary: Optional[Any],
+    alias: Optional[Any],
+    message: str,
+) -> Any:
+    if primary is not None and alias is not None and primary != alias:
+        raise AdminContractError("INVALID_PAYLOAD", message)
+    return primary if primary is not None else alias
+
+
+def _parse_optional_zid(body: Mapping[str, Any], field_name: str) -> Optional[str]:
+    if field_name not in body:
+        return None
+    return parse_strict_target_zid(body[field_name], field_name)
+
+
+def resolve_project_synthesis_target_zid(body: Mapping[str, Any]) -> Optional[str]:
+    """Validate session_zid and zid aliases when supplied and reject disagreements."""
+    primary = _parse_optional_zid(body, "session_zid")
+    alias = _parse_optional_zid(body, "zid")
+    if primary is None and alias is None:
+        return None
+    return _agree_optional_pair(
+        primary,
+        alias,
+        "Conflicting target aliases: 'session_zid' and 'zid' must agree",
+    )
+
+
+def _parse_positive_project_id_str(raw: str, field_name: str) -> int:
+    if not raw or raw != raw.strip() or not raw.isascii() or not raw.isdigit():
+        raise AdminContractError(
+            "INVALID_PAYLOAD",
+            f"Field '{field_name}' must be a positive integer",
+        )
+    return parse_positive_project_id(int(raw), field_name)
+
+
+def _parse_project_id_value(raw: Any, field_name: str, *, allow_str: bool) -> int:
+    if allow_str and isinstance(raw, str):
+        return _parse_positive_project_id_str(raw, field_name)
+    return parse_positive_project_id(raw, field_name)
+
+
+def _extract_single_query_value(qs: Mapping[str, Sequence[str]], key: str) -> Tuple[bool, Any]:
+    if key not in qs:
+        return False, None
+    values = qs[key]
+    if not values:
+        return False, None
+    if len(values) != 1:
+        raise AdminContractError("INVALID_PAYLOAD", f"Query parameter '{key}' must appear at most once")
+    return True, values[0]
+
+
+def _extract_body_alias_value(body: Mapping[str, Any], key: str) -> Tuple[bool, Any]:
+    if key not in body:
+        return False, None
+    return True, body[key]
+
+
+def _combine_project_id_aliases(
+    has_pid: bool,
+    raw_pid: Any,
+    has_alias: bool,
+    raw_alias: Any,
+    *,
+    allow_str: bool,
+) -> int:
+    if not has_pid and not has_alias:
+        raise AdminContractError("MISSING_FIELD", "Missing 'project_id' in payload/parameters")
+    pid_val = _parse_project_id_value(raw_pid, "project_id", allow_str=allow_str) if has_pid else None
+    alias_val = _parse_project_id_value(raw_alias, "project", allow_str=allow_str) if has_alias else None
+    return int(
+        _agree_optional_pair(
+            pid_val,
+            alias_val,
+            "Conflicting project aliases: 'project_id' and 'project' must agree",
+        )
+    )
+
+
+def resolve_project_id_aliases(mapping_or_qs: Mapping[str, Any], *, allow_str: bool) -> int:
+    """Validate project_id and project aliases across JSON bodies or query mappings."""
+    if allow_str:
+        has_pid, raw_pid = _extract_single_query_value(mapping_or_qs, "project_id")
+        has_alias, raw_alias = _extract_single_query_value(mapping_or_qs, "project")
+    else:
+        has_pid, raw_pid = _extract_body_alias_value(mapping_or_qs, "project_id")
+        has_alias, raw_alias = _extract_body_alias_value(mapping_or_qs, "project")
+    return _combine_project_id_aliases(has_pid, raw_pid, has_alias, raw_alias, allow_str=allow_str)
+
+
+def decode_project_synthesis_post_request(body: Mapping[str, Any]) -> ProjectSynthesisRequest:
+    """Decode and strictly validate POST /api/v1/admin/projects/synthesize payload."""
+    if not isinstance(body, Mapping):
+        raise AdminContractError("INVALID_PAYLOAD", "Synthesis payload must be a JSON object")
+    project_id = resolve_project_id_aliases(body, allow_str=False)
+    materialize = parse_strict_optional_bool(body, "materialize")
+    enrich_headings = parse_strict_optional_bool(body, "enrich_headings")
+    norm_lang, eff_lang = normalize_project_synthesis_language(body.get("language"))
+    target_zid = resolve_project_synthesis_target_zid(body)
+    return ProjectSynthesisRequest(
+        project_id=project_id,
+        materialize=materialize,
+        enrich_headings=enrich_headings,
+        normalized_language=norm_lang,
+        effective_language=eff_lang,
+        requested_session_zid=target_zid,
+    )
+
+
+def decode_project_synthesis_get_request(qs: Mapping[str, Sequence[str]]) -> ProjectSynthesisRequest:
+    """Decode passive GET /api/v1/admin/projects/synthesize query parameters."""
+    project_id = resolve_project_id_aliases(qs, allow_str=True)
+    has_lang, raw_lang = _extract_single_query_value(qs, "language")
+    norm_lang, eff_lang = normalize_project_synthesis_language(raw_lang if has_lang else None)
+    return ProjectSynthesisRequest(
+        project_id=project_id,
+        materialize=False,
+        enrich_headings=False,
+        normalized_language=norm_lang,
+        effective_language=eff_lang,
+        requested_session_zid=None,
+    )
+
+
+def compute_project_materialization_digest(
+    session_zid: str,
+    project_id: int,
+    normalized_language: str,
+    enrich_headings: bool,
+) -> str:
+    """Compute canonical SHA-256 command digest binding replay to exact command intent."""
+    payload = json.dumps(
+        {
+            "v": 1,
+            "session_zid": str(session_zid),
+            "project_id": int(project_id),
+            "language": str(normalized_language),
+            "enrich_headings": bool(enrich_headings),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _receipt_fields_tuple(receipt: Mapping[str, Any]) -> Tuple[Any, Any, Any, Any, Any]:
+    return (
+        receipt.get("schema_version"),
+        receipt.get("session_zid"),
+        receipt.get("project_id"),
+        receipt.get("normalized_language"),
+        receipt.get("enrich_headings"),
+    )
+
+
+def verify_project_materialization_receipt(
+    receipt: Optional[Mapping[str, Any]],
+    *,
+    session_zid: str,
+    project_id: int,
+    normalized_language: str,
+    enrich_headings: bool,
+) -> bool:
+    """Verify durable receipt matches target, schema version, project, language, and heading intent."""
+    if not isinstance(receipt, Mapping):
+        return False
+    expected_fields = (1, session_zid, int(project_id), normalized_language, 1 if enrich_headings else 0)
+    if _receipt_fields_tuple(receipt) != expected_fields:
+        return False
+    expected_digest = compute_project_materialization_digest(
+        session_zid, project_id, normalized_language, enrich_headings
+    )
+    actual_digest = str(receipt.get("command_digest") or "")
+    return hmac.compare_digest(actual_digest, expected_digest)
