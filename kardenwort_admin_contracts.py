@@ -8,13 +8,14 @@ import hashlib
 import hmac
 import json
 import re
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 
 ADMIN_MEMBERSHIP_HEADER = "X-Admin-Membership-Fingerprint"
 MAX_ADMIN_MEMBERSHIP_HEADER_LEN = 4096
 _MEMBERSHIP_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _MEMBERSHIP_B64_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_FINGERPRINT_STREAM_CHUNK = 2048
 _SYNTH_LANG_RE = re.compile(r"^[a-z]{2,16}(?:-[a-z0-9]{2,8})?$")
 MAX_PROJECT_HIERARCHY_DEPTH = 100
 _ALLOWED_BATCH_MODES: FrozenSet[str] = frozenset({"explicit", "all_matching"})
@@ -939,14 +940,80 @@ def canonical_session_filter_dict(batch_filter: Optional[BatchFilter]) -> Dict[s
     }
 
 
-def _encode_canonical_filter_b64(batch_filter: Optional[BatchFilter]) -> str:
-    payload = json.dumps(
+class OutOfOrderMembershipStreamError(ValueError):
+    """Raised when an ordered membership ZID stream is not in canonical ascending order."""
+
+
+def _encode_canonical_filter_json(batch_filter: Optional[BatchFilter]) -> bytes:
+    return json.dumps(
         canonical_session_filter_dict(batch_filter),
         separators=(",", ":"),
         sort_keys=True,
         ensure_ascii=False,
     ).encode("utf-8")
-    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def _encode_canonical_filter_b64_from_bytes(filter_bytes: bytes) -> str:
+    return base64.urlsafe_b64encode(filter_bytes).decode("ascii").rstrip("=")
+
+
+def _encode_canonical_filter_b64(batch_filter: Optional[BatchFilter]) -> str:
+    return _encode_canonical_filter_b64_from_bytes(_encode_canonical_filter_json(batch_filter))
+
+
+def _new_membership_hasher(filter_bytes: bytes) -> Any:
+    hasher = hashlib.sha256()
+    hasher.update(b'{"filter":')
+    hasher.update(filter_bytes)
+    hasher.update(b',"v":1,"zids":[')
+    return hasher
+
+
+def _finalize_membership_fingerprint(filter_bytes: bytes, hasher: Any) -> str:
+    hasher.update(b"]}")
+    return f"v1.{_encode_canonical_filter_b64_from_bytes(filter_bytes)}.{hasher.hexdigest()}"
+
+
+def _encode_zid_chunk(chunk: List[str]) -> str:
+    for item in chunk:
+        if not (item.isascii() and item.isdigit()):
+            return json.dumps(chunk, separators=(",", ":"), ensure_ascii=False)[1:-1]
+    return '"' + '","'.join(chunk) + '"'
+
+
+def _flush_zid_chunk(hasher: Any, chunk: List[str], is_first: bool) -> bool:
+    if not chunk:
+        return is_first
+    raw = _encode_zid_chunk(chunk)
+    hasher.update((raw if is_first else "," + raw).encode("utf-8"))
+    chunk.clear()
+    return False
+
+
+def compute_admin_membership_fingerprint_from_ordered_stream(
+    batch_filter: Optional[BatchFilter],
+    ordered_zids: Iterable[str],
+) -> Tuple[int, str]:
+    """Stream canonical ascending ZIDs directly into SHA-256 without buffering the full set."""
+    filter_bytes = _encode_canonical_filter_json(batch_filter)
+    hasher = _new_membership_hasher(filter_bytes)
+    chunk: List[str] = []
+    prev: Optional[str] = None
+    is_first = True
+    row_count = 0
+    for raw_zid in ordered_zids:
+        row_count += 1
+        z = str(raw_zid).strip()
+        if not z or z == prev:
+            continue
+        if prev is not None and z < prev:
+            raise OutOfOrderMembershipStreamError("Stream ZIDs are not in canonical ascending order")
+        prev = z
+        chunk.append(z)
+        if len(chunk) >= _FINGERPRINT_STREAM_CHUNK:
+            is_first = _flush_zid_chunk(hasher, chunk, is_first)
+    _flush_zid_chunk(hasher, chunk, is_first)
+    return row_count, _finalize_membership_fingerprint(filter_bytes, hasher)
 
 
 def compute_admin_membership_fingerprint(
@@ -955,14 +1022,12 @@ def compute_admin_membership_fingerprint(
 ) -> str:
     """Compute a deterministic versioned fingerprint over filter and sorted eligible IDs."""
     sorted_zids = sorted({str(z).strip() for z in eligible_zids if str(z).strip()})
-    digest_payload = json.dumps(
-        {"v": 1, "filter": canonical_session_filter_dict(batch_filter), "zids": sorted_zids},
-        separators=(",", ":"),
-        sort_keys=True,
-        ensure_ascii=False,
-    ).encode("utf-8")
-    digest = hashlib.sha256(digest_payload).hexdigest()
-    return f"v1.{_encode_canonical_filter_b64(batch_filter)}.{digest}"
+    filter_bytes = _encode_canonical_filter_json(batch_filter)
+    hasher = _new_membership_hasher(filter_bytes)
+    is_first = True
+    for idx in range(0, len(sorted_zids), _FINGERPRINT_STREAM_CHUNK):
+        is_first = _flush_zid_chunk(hasher, sorted_zids[idx : idx + _FINGERPRINT_STREAM_CHUNK], is_first)
+    return _finalize_membership_fingerprint(filter_bytes, hasher)
 
 
 def _parse_canonical_assigned(raw: Any) -> Optional[bool]:
@@ -1027,6 +1092,35 @@ def parse_admin_membership_token(raw_value: Any) -> AdminMembershipPrecondition:
     return AdminMembershipPrecondition(raw=cleaned, filter=filt, digest=parts[2])
 
 
+def verify_admin_membership_digest_result(
+    expected: AdminMembershipPrecondition,
+    actual_filter: BatchFilter,
+    actual_fp: str,
+    actual_count: int,
+    *,
+    ineligible_targets: Sequence[str] = (),
+) -> None:
+    """Verify confirmed filter, precomputed fingerprint digest, and explicit target eligibility."""
+    if expected.filter != actual_filter:
+        raise AdminContractError(
+            "ROW_STALE",
+            "Confirmed filter does not match the current request; refresh and confirm again.",
+            details={"reason": "filter_mismatch"},
+        )
+    if not hmac.compare_digest(actual_fp, expected.raw):
+        raise AdminContractError(
+            "ROW_STALE",
+            "Confirmed session membership changed; refresh and confirm again.",
+            details={"reason": "membership_changed", "actual_count": actual_count},
+        )
+    if ineligible_targets:
+        raise AdminContractError(
+            "ROW_STALE",
+            "One or more confirmed sessions are no longer eligible; refresh and confirm again.",
+            details={"reason": "explicit_target_ineligible", "ineligible_zids": list(ineligible_targets)},
+        )
+
+
 def verify_admin_membership_match(
     expected: AdminMembershipPrecondition,
     actual_filter: BatchFilter,
@@ -1035,28 +1129,18 @@ def verify_admin_membership_match(
     explicit_targets: Optional[Sequence[str]] = None,
 ) -> None:
     """Verify confirmed filter, full eligible ID set, and explicit target eligibility."""
-    if expected.filter != actual_filter:
-        raise AdminContractError(
-            "ROW_STALE",
-            "Confirmed filter does not match the current request; refresh and confirm again.",
-            details={"reason": "filter_mismatch"},
-        )
     actual_fp = compute_admin_membership_fingerprint(actual_filter, actual_eligible_zids)
-    if not hmac.compare_digest(actual_fp, expected.raw):
-        raise AdminContractError(
-            "ROW_STALE",
-            "Confirmed session membership changed; refresh and confirm again.",
-            details={"reason": "membership_changed", "actual_count": len(actual_eligible_zids)},
-        )
+    ineligible: List[str] = []
     if explicit_targets:
         eligible_set = frozenset(actual_eligible_zids)
         ineligible = [z for z in explicit_targets if z not in eligible_set]
-        if ineligible:
-            raise AdminContractError(
-                "ROW_STALE",
-                "One or more confirmed sessions are no longer eligible; refresh and confirm again.",
-                details={"reason": "explicit_target_ineligible", "ineligible_zids": ineligible},
-            )
+    verify_admin_membership_digest_result(
+        expected,
+        actual_filter,
+        actual_fp,
+        len(actual_eligible_zids),
+        ineligible_targets=ineligible,
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -2399,7 +2399,7 @@ def load_config(config_path=None):
     # 2. Settings paths
     if SEC_SETTINGS in config:
         # favorites_output_dir is relative to config.ini location
-        fav_dir = config[SEC_SETTINGS].get('favorites_output_dir', './favorites')
+        fav_dir = (config[SEC_SETTINGS].get('favorites_output_dir') or '').strip() or './favorites'
         if not Path(fav_dir).is_absolute():
             resolved_paths['favorites_output_dir'] = (base_dir / fav_dir).resolve()
         else:
@@ -2414,6 +2414,8 @@ def load_config(config_path=None):
 
         if not resolved_paths['anki_mapping_file'].exists():
             raise ConfigError(f"anki_mapping_file path configured for 'anki_mapping_file' does not exist: {resolved_paths['anki_mapping_file']}")
+    else:
+        resolved_paths['favorites_output_dir'] = (base_dir / 'favorites').resolve()
 
     # 3. Project structure paths
     if SEC_PROJECT_STRUCTURE in config:
@@ -2657,6 +2659,41 @@ def reject_undetermined_language(language: Optional[str], context: str = "reword
             ErrorCode.INVALID_PAYLOAD,
             f"Cannot {context} session with undetermined source language ('und'); select a specific language first.",
         )
+
+def _resolve_path_anchor(resolved_paths: Any) -> Optional[Path]:
+    if not isinstance(resolved_paths, dict):
+        return None
+    for key in ('base_dir', 'kardenwort_workspace'):
+        val = resolved_paths.get(key)
+        if val:
+            return Path(val).resolve()
+    for key in ('generated_results_dir', 'results_dir', 'sqlite_db_path'):
+        val = resolved_paths.get(key)
+        if val:
+            return Path(val).resolve().parent
+    return None
+
+
+def _configured_favorites_dir(kw_config: Any) -> str:
+    if kw_config is None or not hasattr(kw_config, 'get'):
+        return './favorites'
+    configured = kw_config.get(SEC_SETTINGS, 'favorites_output_dir', fallback='./favorites')
+    cleaned = str(configured or '').strip()
+    return cleaned if cleaned else './favorites'
+
+
+def resolve_favorites_output_dir(resolved_paths: Any, kw_config: Any = None) -> Path:
+    raw_path = (
+        str(resolved_paths.get('favorites_output_dir') or '').strip()
+        if isinstance(resolved_paths, dict)
+        else ''
+    )
+    fav_path = Path(raw_path or _configured_favorites_dir(kw_config))
+    if fav_path.is_absolute():
+        return fav_path.resolve()
+    anchor = _resolve_path_anchor(resolved_paths)
+    return (anchor / fav_path).resolve() if anchor is not None else fav_path.resolve()
+
 
 def resolve_results_dir(resolved_paths, kw_config):
     if not isinstance(resolved_paths, dict):
@@ -6851,8 +6888,7 @@ class SqliteStorageAdapter(StorageAdapter):
             logger.warning(f"Failed to resolve project hierarchical deck: {e}")
 
         # Resolve destination path
-        fav_dir = Path(self.resolved_paths.get("favorites_output_dir") or "favorites")
-        fav_dir.mkdir(parents=True, exist_ok=True)
+        fav_dir = resolve_favorites_output_dir(self.resolved_paths, self.config)
 
         fav_prefix = ""
         if self.config and hasattr(self.config, "get"):
@@ -6870,8 +6906,9 @@ class SqliteStorageAdapter(StorageAdapter):
         if save_to_favorites_override is not None:
             save_to_favorites = save_to_favorites_override
 
-        results_dir = Path(self.resolved_paths.get("results_dir") or "results")
+        results_dir = resolve_results_dir(self.resolved_paths, self.config)
         import_path = dest_path if save_to_favorites else (results_dir / f"temp_import_{dest_filename}")
+        import_path.parent.mkdir(parents=True, exist_ok=True)
 
         comments = []
         with self._tsv_fallback.file_lock(import_path):
@@ -7099,7 +7136,7 @@ def aggregate_project_materials(
         headers = resolve_canonical_anki_headers(resolved_paths, config)
 
     # Destination directories
-    fav_dir = Path(resolved_paths.get("favorites_output_dir") if resolved_paths else "favorites")
+    fav_dir = resolve_favorites_output_dir(resolved_paths, config)
     fav_dir.mkdir(parents=True, exist_ok=True)
 
     slug = project.get("slug") or f"project_{project_id}"
@@ -19246,7 +19283,7 @@ def execute_export(tsv_path, actual_export_rows, config, resolved_paths, results
         except Exception as e:
             logger.warning(f"Failed to auto-save DeskSelected to source TSV: {e}")
 
-    fav_dir = Path(resolved_paths['favorites_output_dir'])
+    fav_dir = resolve_favorites_output_dir(resolved_paths, config)
     fav_dir.mkdir(parents=True, exist_ok=True)
 
     fav_prefix = config.get(SEC_SETTINGS, 'favorites_prefix', fallback='')

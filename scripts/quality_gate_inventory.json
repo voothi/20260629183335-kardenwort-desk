@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "reviewed_revision": "1b425fa742b99c0b49fbcc3f5e3b87fb5caf0b51+step7.16-phase1",
-  "total_collected": 740,
+  "total_collected": 744,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -816,6 +816,15 @@
     "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability": [
       "integration"
     ],
+    "tests/integration/test_projects_trash_and_export.py::test_phase6_cascade_project_purge_reports_exact_total_purged_count": [
+      "integration"
+    ],
+    "tests/integration/test_projects_trash_and_export.py::test_phase6_export_favorites_and_project_export_never_drift_to_cwd": [
+      "integration"
+    ],
+    "tests/integration/test_projects_trash_and_export.py::test_phase6_streaming_membership_db_parity_unicode_pages_and_padded_zids": [
+      "integration"
+    ],
     "tests/integration/test_projects_trash_and_export.py::test_project_hierarchy_linking_synthesis_and_aggregation": [
       "integration"
     ],
@@ -1497,6 +1506,9 @@
       "unit"
     ],
     "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts": [
+      "unit"
+    ],
+    "tests/unit/test_contracts_and_config_invariants.py::test_phase6_streaming_membership_fingerprint_reference_byte_parity": [
       "unit"
     ],
     "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges": [
@@ -2907,6 +2919,9 @@
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_cascade_project_purge_reports_exact_total_purged_count",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_export_favorites_and_project_export_never_drift_to_cwd",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_streaming_membership_db_parity_unicode_pages_and_padded_zids",
       "tests/integration/test_projects_trash_and_export.py::test_project_hierarchy_linking_synthesis_and_aggregation",
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
       "tests/integration/test_projects_trash_and_export.py::test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically",
@@ -3079,6 +3094,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_phase6_streaming_membership_fingerprint_reference_byte_parity",
       "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[ true -True]",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[0-False0]",
@@ -3655,6 +3671,9 @@
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_cascade_project_purge_reports_exact_total_purged_count",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_export_favorites_and_project_export_never_drift_to_cwd",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_streaming_membership_db_parity_unicode_pages_and_padded_zids",
       "tests/integration/test_projects_trash_and_export.py::test_project_hierarchy_linking_synthesis_and_aggregation",
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
       "tests/integration/test_projects_trash_and_export.py::test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically",
@@ -3900,6 +3919,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_phase6_streaming_membership_fingerprint_reference_byte_parity",
       "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[ true -True]",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[0-False0]",
@@ -4438,6 +4458,9 @@
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_cascade_project_purge_reports_exact_total_purged_count",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_export_favorites_and_project_export_never_drift_to_cwd",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_streaming_membership_db_parity_unicode_pages_and_padded_zids",
       "tests/integration/test_projects_trash_and_export.py::test_project_hierarchy_linking_synthesis_and_aggregation",
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
       "tests/integration/test_projects_trash_and_export.py::test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically",
@@ -4778,6 +4801,9 @@
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_cascade_project_purge_reports_exact_total_purged_count",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_export_favorites_and_project_export_never_drift_to_cwd",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_streaming_membership_db_parity_unicode_pages_and_padded_zids",
       "tests/integration/test_projects_trash_and_export.py::test_project_hierarchy_linking_synthesis_and_aggregation",
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
       "tests/integration/test_projects_trash_and_export.py::test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically",
@@ -4950,6 +4976,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_phase6_streaming_membership_fingerprint_reference_byte_parity",
       "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[ true -True]",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[0-False0]",
@@ -5479,6 +5506,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_phase6_streaming_membership_fingerprint_reference_byte_parity",
       "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[ true -True]",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[0-False0]",
@@ -5925,6 +5953,9 @@
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_cascade_project_purge_reports_exact_total_purged_count",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_export_favorites_and_project_export_never_drift_to_cwd",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_streaming_membership_db_parity_unicode_pages_and_padded_zids",
       "tests/integration/test_projects_trash_and_export.py::test_project_hierarchy_linking_synthesis_and_aggregation",
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
       "tests/integration/test_projects_trash_and_export.py::test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically",
@@ -6131,6 +6162,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_phase6_streaming_membership_fingerprint_reference_byte_parity",
       "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[ true -True]",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[0-False0]",
@@ -6655,6 +6687,9 @@
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_cascade_project_purge_reports_exact_total_purged_count",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_export_favorites_and_project_export_never_drift_to_cwd",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_streaming_membership_db_parity_unicode_pages_and_padded_zids",
       "tests/integration/test_projects_trash_and_export.py::test_project_hierarchy_linking_synthesis_and_aggregation",
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
       "tests/integration/test_projects_trash_and_export.py::test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically",
@@ -6861,6 +6896,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_phase6_streaming_membership_fingerprint_reference_byte_parity",
       "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[ true -True]",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[0-False0]",
@@ -7445,6 +7481,9 @@
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_cascade_project_purge_reports_exact_total_purged_count",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_export_favorites_and_project_export_never_drift_to_cwd",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_streaming_membership_db_parity_unicode_pages_and_padded_zids",
       "tests/integration/test_projects_trash_and_export.py::test_project_hierarchy_linking_synthesis_and_aggregation",
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
       "tests/integration/test_projects_trash_and_export.py::test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically",
@@ -7651,6 +7690,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_phase6_streaming_membership_fingerprint_reference_byte_parity",
       "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[ true -True]",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[0-False0]",
@@ -8187,6 +8227,9 @@
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_cascade_project_purge_reports_exact_total_purged_count",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_export_favorites_and_project_export_never_drift_to_cwd",
+      "tests/integration/test_projects_trash_and_export.py::test_phase6_streaming_membership_db_parity_unicode_pages_and_padded_zids",
       "tests/integration/test_projects_trash_and_export.py::test_project_hierarchy_linking_synthesis_and_aggregation",
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
       "tests/integration/test_projects_trash_and_export.py::test_r3_soft_delete_project_rejects_cycles_and_depth_overflow_atomically",
@@ -8360,6 +8403,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_phase6_streaming_membership_fingerprint_reference_byte_parity",
       "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[ true -True]",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[0-False0]",

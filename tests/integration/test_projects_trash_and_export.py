@@ -22,6 +22,7 @@ from kardenwort_desk import (
     TsvStorageAdapter,
     aggregate_project_materials,
     get_storage_adapter,
+    load_config,
     resolve_project_deck_path,
     synthesize_project_deck_descriptions,
     synthesize_project_materials,
@@ -5056,3 +5057,238 @@ def test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomi
         fav_text = fav_files[0].read_text(encoding="utf-8")
         assert "# kardenwort-desk-tsv-meta:" not in fav_text
         assert "TokenOrder" not in fav_text.splitlines()[0].split("\t")
+
+
+def test_phase6_streaming_membership_db_parity_unicode_pages_and_padded_zids(tmp_path: Path):
+    """Phase 6 Task 6.2: DB streaming fingerprint matches reference bytes across filters, pages & padded ZIDs."""
+    import base64
+    import hashlib
+    import kardenwort_admin_contracts as ac
+
+    def _ref_fp(batch_filter: ac.BatchFilter, zids: list[str]) -> str:
+        filt_dict = ac.canonical_session_filter_dict(batch_filter)
+        filt_bytes = json.dumps(
+            filt_dict, separators=(",", ":"), sort_keys=True, ensure_ascii=False
+        ).encode("utf-8")
+        filt_b64 = base64.urlsafe_b64encode(filt_bytes).decode("ascii").rstrip("=")
+        sorted_zids = sorted({str(z).strip() for z in zids if str(z).strip()})
+        digest_bytes = json.dumps(
+            {"v": 1, "filter": filt_dict, "zids": sorted_zids},
+            separators=(",", ":"),
+            sort_keys=True,
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return f"v1.{filt_b64}.{hashlib.sha256(digest_bytes).hexdigest()}"
+
+    with _AdminControllerFixture(tmp_path / "p6_stream", token="p6-stream-token") as fx:
+        db: KardenwortDB = fx.env["db"]
+        ro_db = KardenwortDB(db_path=fx.env["resolved_paths"]["sqlite_db_path"], read_only=True)
+        proj_id = db.create_project(title="Stream Proj", slug="stream-proj")
+
+        zids = [
+            "20261221600001",
+            "20261221600002",
+            "20261221600003",
+            "20261221600004",
+            "20261221600005",
+        ]
+        _seed_admin_session(db, zids[0], slug="u-one", language="de", raw_text="Übung café eins.")
+        _seed_admin_session(db, zids[1], slug="u-two", language="de", raw_text="Übung café zwei.")
+        _seed_admin_session(db, zids[2], slug="plain-de", language="de", raw_text="Normal drei.")
+        _seed_admin_session(db, zids[3], slug="plain-en", language="en", raw_text="English four.")
+        _seed_admin_session(db, zids[4], slug="jp-en", language="en", raw_text="日本語 five.")
+        assert db.link_session_to_project(proj_id, zids[0]) is True
+        assert db.link_session_to_project(proj_id, zids[3]) is True
+
+        cases = [
+            ({}, ac.BatchFilter(), zids),
+            ({"limit": 2, "offset": 0}, ac.BatchFilter(), zids),
+            ({"limit": 2, "offset": 2}, ac.BatchFilter(), zids),
+            ({"limit": 2, "offset": 99}, ac.BatchFilter(), zids),
+            ({"language": "de"}, ac.BatchFilter(language="de"), zids[:3]),
+            ({"query": "Übung"}, ac.BatchFilter(query="Übung"), zids[:2]),
+            ({"query": "日本語"}, ac.BatchFilter(query="日本語"), [zids[4]]),
+            ({"assigned": "assigned"}, ac.BatchFilter(assigned=True), [zids[0], zids[3]]),
+            ({"assigned": "unassigned"}, ac.BatchFilter(assigned=False), [zids[1], zids[2], zids[4]]),
+            ({"project_id": proj_id}, ac.BatchFilter(project_id=proj_id), [zids[0], zids[3]]),
+            ({"language": "fr"}, ac.BatchFilter(language="fr"), []),
+        ]
+        for kwargs, expected_filter, expected_zids in cases:
+            base_rows, base_total = ro_db.search_sessions(**kwargs)
+            fp_rows, fp_total, got_fp = ro_db.search_sessions_with_membership(**kwargs)
+            assert base_total == fp_total == len(expected_zids), kwargs
+            assert len(base_rows) == len(fp_rows), kwargs
+            assert got_fp == _ref_fp(expected_filter, expected_zids), kwargs
+
+        # Legacy whitespace-padded ZID sorts before '2' in raw SQLite but after in stripped order
+        padded_zid = " 20261221699999"
+        with db.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    zid, slug, source_language, target_language, text_mode, source_raw_text
+                ) VALUES (?, 'padded', 'de', 'ru', 'single', 'Padded.');
+                """,
+                (padded_zid,),
+            )
+        all_with_padded = [*zids, padded_zid]
+        _, total_pad, fp_pad = ro_db.search_sessions_with_membership()
+        assert total_pad == len(all_with_padded)
+        assert fp_pad == _ref_fp(ac.BatchFilter(), all_with_padded)
+
+        # Preconditioned mutation still matches valid token and rejects stale token (409 ROW_STALE)
+        hdr = "X-Admin-Membership-Fingerprint"
+        st_stale, res_stale = _admin_json_request_with_headers(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/sessions/batch-delete",
+            {"mode": "explicit", "session_zids": [zids[2]]},
+            {hdr: _ref_fp(ac.BatchFilter(), zids)},
+        )
+        assert st_stale == 409 and res_stale.get("error_code") == "ROW_STALE"
+
+        st_ok, res_ok = _admin_json_request_with_headers(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/admin/sessions/batch-delete",
+            {"mode": "explicit", "session_zids": [zids[2]]},
+            {hdr: fp_pad},
+        )
+        assert st_ok == 200 and res_ok["data"]["deleted_count"] == 1
+        assert ro_db.get_session(zids[2]) is None
+
+
+def test_phase6_export_favorites_and_project_export_never_drift_to_cwd(tmp_path: Path, monkeypatch):
+    """Phase 6 Task 6.5: Export destinations resolve against workspace/config anchors, never process cwd."""
+    import configparser
+
+    decoy_cwd = tmp_path / "decoy_cwd"
+    decoy_cwd.mkdir()
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    mapping = ws / "anki-mapping.ini"
+    mapping.write_text(EXPORT_MAPPING, encoding="utf-8")
+    db_file = ws / "cwd_guard.db"
+    db = KardenwortDB(db_path=db_file, migrations_dir=MIGRATIONS_DIR)
+    db.run_migrations()
+
+    monkeypatch.chdir(decoy_cwd)
+
+    cfg_file = ws / "config.ini"
+    cfg_file.write_text(
+        "[environment]\n"
+        f"kardenwort_workspace = {ws}\n"
+        "[settings]\n"
+        "favorites_output_dir = ./favorites\n"
+        "anki_mapping_file = ./anki-mapping.ini\n"
+        "save_to_favorites_on_export = false\n"
+        "send_to_anki_after_export = false\n"
+        "[project_structure]\n"
+        "generated_results_dir = ./results\n"
+        "[storage]\n"
+        "backend = sqlite\n"
+        f"sqlite_db_path = {db_file}\n",
+        encoding="utf-8",
+    )
+    cfg, paths, _, _ = load_config(cfg_file)
+    adapter = SqliteStorageAdapter(config=cfg, resolved_paths=paths, db_path=db_file)
+    zid = "20261221650001"
+    adapter.save_session(
+        session_zid=zid,
+        slug="cwd-safe",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Haus.",
+        sentences=[{"sentence_index": 1, "sentence_source": "Haus.", "sentence_destination": "dom."}],
+        words=[{
+            "sentence_index": 1,
+            "token_order": 0,
+            "quotation": "Haus",
+            "lemma": "Haus",
+            "word_destination": "dom",
+            "selected": 1,
+        }],
+    )
+
+    res_temp = adapter.export_favorites(zid, language="de", save_to_favorites_override=False)
+    assert res_temp["delivery_state"] == "ready"
+    assert (ws / "results" / f"temp_import_{zid}-cwd-safe.de.tsv").is_file()
+    assert not (ws / "favorites").exists()
+    assert list(decoy_cwd.iterdir()) == []
+
+    cfg_omitted = configparser.ConfigParser(interpolation=None)
+    cfg_omitted.read_dict({
+        "settings": {"save_to_favorites_on_export": "true", "send_to_anki_after_export": "false"},
+        "storage": {"backend": "sqlite", "sqlite_db_path": str(db_file)},
+    })
+    paths_omitted = {"base_dir": ws, "anki_mapping_file": mapping, "sqlite_db_path": db_file}
+    adapter_omitted = SqliteStorageAdapter(config=cfg_omitted, resolved_paths=paths_omitted, db_path=db_file)
+    res_fav = adapter_omitted.export_favorites(zid, language="de")
+    assert res_fav["delivery_state"] == "favorites_saved"
+    assert (ws / "favorites" / f"{zid}-cwd-safe.de.tsv").is_file()
+    assert list(decoy_cwd.iterdir()) == []
+
+    pid = db.create_project(title="Anchored Project")
+    assert db.link_session_to_project(pid, zid) is True
+    res_proj = aggregate_project_materials(pid, config=cfg_omitted, resolved_paths=paths_omitted, language="de")
+    assert res_proj["ok"] is True
+    assert Path(res_proj["tsv_path"]).resolve().parent == (ws / "favorites").resolve()
+    assert Path(res_proj["tsv_path"]).is_file()
+    assert list(decoy_cwd.iterdir()) == []
+
+    cfg_blank = ws / "config_blank.ini"
+    cfg_blank.write_text(
+        f"[environment]\nkardenwort_workspace = {ws}\n"
+        "[settings]\nfavorites_output_dir =   \nanki_mapping_file = ./anki-mapping.ini\n",
+        encoding="utf-8",
+    )
+    _, paths_blank, _, _ = load_config(cfg_blank)
+    assert paths_blank["favorites_output_dir"] == (ws / "favorites").resolve()
+
+    cfg_absent = ws / "config_absent.ini"
+    cfg_absent.write_text(f"[environment]\nkardenwort_workspace = {ws}\n", encoding="utf-8")
+    _, paths_absent, _, _ = load_config(cfg_absent)
+    assert paths_absent["favorites_output_dir"] == (ws / "favorites").resolve()
+    assert list(decoy_cwd.iterdir()) == []
+
+
+def test_phase6_cascade_project_purge_reports_exact_total_purged_count(tmp_path: Path):
+    """Phase 6 Task 6.5: Cascaded project purge reports exact total rows deleted including descendants."""
+    with _AdminControllerFixture(tmp_path / "p6_purge", token="p6-purge-token") as fx:
+        db: KardenwortDB = fx.env["db"]
+        ro_db = KardenwortDB(db_path=fx.env["resolved_paths"]["sqlite_db_path"], read_only=True)
+
+        p_root = db.create_project(title="Root")
+        p_child = db.create_project(title="Child", parent_id=p_root)
+        p_grand = db.create_project(title="Grandchild", parent_id=p_child)
+        p_flat = db.create_project(title="Flat")
+        p_keep = db.create_project(title="Keep")
+
+        synth_zids = [("20261221651001", p_root), ("20261221651002", p_child), ("20261221651003", p_grand)]
+        for szid, pid in synth_zids:
+            _seed_admin_session(db, szid, slug=f"synth-{pid}", synthesized_project_id=pid)
+            _seed_runtime_state(db, szid)
+
+        assert db.soft_delete_project(p_root) is True
+        assert db.soft_delete_project(p_flat) is True
+
+        st_purge, res_purge = _admin_json_request(fx.base_url, fx.token, "POST", "/api/v1/admin/trash/purge", {})
+        assert st_purge == 200 and res_purge["data"]["ok"] is True
+        assert res_purge["data"]["purged_projects"] == 4, res_purge
+        with ro_db.get_connection(read_only=True) as conn:
+            assert [r[0] for r in conn.execute("SELECT id FROM projects;").fetchall()] == [p_keep]
+            assert conn.execute("SELECT zid FROM sessions WHERE synthesized_project_id IS NOT NULL;").fetchall() == []
+        for szid, _ in synth_zids:
+            assert _runtime_state_counts(ro_db, szid) == (0, 0, 0)
+
+        p_old = db.create_project(title="Aged Parent")
+        p_recent = db.create_project(title="Recent Child", parent_id=p_old)
+        with db.get_connection() as conn:
+            conn.execute("UPDATE projects SET deleted_at = datetime('now', '-40 days') WHERE id = ?;", (p_old,))
+            conn.execute("UPDATE projects SET deleted_at = datetime('now', '-5 days') WHERE id = ?;", (p_recent,))
+        assert db.purge_deleted_projects(older_than_days=30) == 2
+        assert db.purge_deleted_projects() == 0
+        assert ro_db.get_project(p_keep) is not None

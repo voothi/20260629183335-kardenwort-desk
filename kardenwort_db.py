@@ -16,7 +16,8 @@ import sqlite3
 import logging
 import threading
 import weakref
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
+from operator import itemgetter
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Sequence, Set, Tuple, Union, Generator
@@ -25,8 +26,10 @@ from kardenwort_admin_contracts import (
     AdminMembershipPrecondition,
     BatchFilter,
     MAX_PROJECT_HIERARCHY_DEPTH,
+    OutOfOrderMembershipStreamError,
     build_validated_project_tree,
     compute_admin_membership_fingerprint,
+    compute_admin_membership_fingerprint_from_ordered_stream,
     diagnose_project_graph,
     normalize_session_filter,
     parse_positive_project_id,
@@ -35,6 +38,7 @@ from kardenwort_admin_contracts import (
     plan_and_validate_project_soft_delete,
     resolve_project_ancestor_path,
     validate_project_parent_assignment,
+    verify_admin_membership_digest_result,
     verify_admin_membership_match,
 )
 from kardenwort_bundle_contracts import (
@@ -1443,12 +1447,80 @@ class KardenwortDB:
             s["selected_count"] = sel_map.get(s["zid"], 0)
         return sessions
 
-    def _fetch_eligible_session_zids(
+    @staticmethod
+    def _open_ordered_session_zid_cursor(
+        cursor: sqlite3.Cursor,
+        where_clause: str,
+        params: List[Any],
+    ) -> sqlite3.Cursor:
+        id_cursor = cursor.connection.cursor()
+        id_cursor.row_factory = None
+        id_cursor.execute(f"SELECT s.zid FROM sessions s {where_clause} ORDER BY s.zid ASC;", params)
+        return id_cursor
+
+    def _compute_snapshot_membership_fingerprint(
         self,
         cursor: sqlite3.Cursor,
         batch_filter: BatchFilter,
+        where_clause: str,
+        params: List[Any],
+    ) -> Tuple[int, str]:
+        id_cursor = self._open_ordered_session_zid_cursor(cursor, where_clause, params)
+        try:
+            return compute_admin_membership_fingerprint_from_ordered_stream(
+                batch_filter,
+                map(itemgetter(0), id_cursor),
+            )
+        except OutOfOrderMembershipStreamError:
+            zids = self._fetch_ordered_session_zids_list(cursor, where_clause, params)
+            return len(zids), compute_admin_membership_fingerprint(batch_filter, zids)
+        finally:
+            id_cursor.close()
+
+    def _fetch_ordered_session_zids_list(
+        self,
+        cursor: sqlite3.Cursor,
+        where_clause: str,
+        params: List[Any],
     ) -> List[str]:
-        where_clause, params = self._build_session_filter_where(
+        id_cursor = self._open_ordered_session_zid_cursor(cursor, where_clause, params)
+        try:
+            return [str(row[0]) for row in id_cursor.fetchall()]
+        finally:
+            id_cursor.close()
+
+    @staticmethod
+    def _iter_ordered_session_zids(
+        cursor: sqlite3.Cursor,
+        where_clause: str,
+        params: List[Any],
+        *,
+        collect_into: Optional[List[str]] = None,
+        tracked_targets: Optional[Set[str]] = None,
+    ) -> Generator[str, None, None]:
+        id_cursor = cursor.connection.cursor()
+        id_cursor.row_factory = None
+        try:
+            id_cursor.execute(f"SELECT s.zid FROM sessions s {where_clause} ORDER BY s.zid ASC;", params)
+            while True:
+                batch = id_cursor.fetchmany(2048)
+                if not batch:
+                    break
+                for row in batch:
+                    zid = str(row[0])
+                    if collect_into is not None:
+                        collect_into.append(zid)
+                    if tracked_targets:
+                        tracked_targets.discard(zid)
+                    yield zid
+        finally:
+            id_cursor.close()
+
+    def _build_session_filter_where_for_filter(
+        self,
+        batch_filter: BatchFilter,
+    ) -> Tuple[str, List[Any]]:
+        return self._build_session_filter_where(
             query=batch_filter.query,
             language=batch_filter.language,
             assigned=batch_filter.assigned,
@@ -1458,11 +1530,63 @@ class KardenwortDB:
             include_synthesized=False,
             strict_mutation=False,
         )
-        rows = cursor.execute(
-            f"SELECT s.zid FROM sessions s {where_clause} ORDER BY s.zid ASC;",
-            params,
-        ).fetchall()
-        return [str(row[0]) for row in rows]
+
+    @staticmethod
+    def _missing_explicit_targets(
+        explicit_targets: Optional[Sequence[str]],
+        tracked: Optional[Set[str]],
+    ) -> List[str]:
+        if not explicit_targets or not tracked:
+            return []
+        return [z for z in explicit_targets if z in tracked]
+
+    def _fetch_eligible_session_zids(
+        self,
+        cursor: sqlite3.Cursor,
+        batch_filter: BatchFilter,
+    ) -> List[str]:
+        where_clause, params = self._build_session_filter_where_for_filter(batch_filter)
+        return self._fetch_ordered_session_zids_list(cursor, where_clause, params)
+
+    def _verify_membership_stream_in_tx(
+        self,
+        cursor: sqlite3.Cursor,
+        expected_membership: AdminMembershipPrecondition,
+        effective_filter: BatchFilter,
+        where_clause: str,
+        params: List[Any],
+        explicit_targets: Optional[Sequence[str]],
+    ) -> List[str]:
+        collected: Optional[List[str]] = [] if explicit_targets is None else None
+        tracked = set(explicit_targets) if explicit_targets else None
+        with closing(
+            self._iter_ordered_session_zids(
+                cursor, where_clause, params, collect_into=collected, tracked_targets=tracked
+            )
+        ) as stream:
+            row_count, actual_fp = compute_admin_membership_fingerprint_from_ordered_stream(
+                effective_filter, stream
+            )
+        ineligible = self._missing_explicit_targets(explicit_targets, tracked)
+        verify_admin_membership_digest_result(
+            expected_membership, effective_filter, actual_fp, row_count, ineligible_targets=ineligible
+        )
+        return [] if collected is None else collected
+
+    def _verify_membership_fallback_in_tx(
+        self,
+        cursor: sqlite3.Cursor,
+        expected_membership: AdminMembershipPrecondition,
+        effective_filter: BatchFilter,
+        where_clause: str,
+        params: List[Any],
+        explicit_targets: Optional[Sequence[str]],
+    ) -> List[str]:
+        eligible_zids = self._fetch_ordered_session_zids_list(cursor, where_clause, params)
+        verify_admin_membership_match(
+            expected_membership, effective_filter, eligible_zids, explicit_targets=explicit_targets
+        )
+        return [] if explicit_targets is not None else eligible_zids
 
     def _verify_batch_membership_precondition(
         self,
@@ -1472,24 +1596,27 @@ class KardenwortDB:
         target_filter: Optional[BatchFilter] = None,
         explicit_targets: Optional[Sequence[str]] = None,
     ) -> List[str]:
-        effective_filter = expected_membership.filter if target_filter is None else target_filter
         if target_filter is not None and expected_membership.filter != target_filter:
             raise QueryExecutionError(
                 "ROW_STALE",
                 "Confirmed filter does not match the current request; refresh and confirm again.",
                 details={"reason": "filter_mismatch"},
             )
-        eligible_zids = self._fetch_eligible_session_zids(cursor, effective_filter)
+        effective_filter = expected_membership.filter if target_filter is None else target_filter
+        where_clause, params = self._build_session_filter_where_for_filter(effective_filter)
         try:
-            verify_admin_membership_match(
-                expected_membership,
-                effective_filter,
-                eligible_zids,
-                explicit_targets=explicit_targets,
+            return self._verify_membership_stream_in_tx(
+                cursor, expected_membership, effective_filter, where_clause, params, explicit_targets
             )
+        except OutOfOrderMembershipStreamError:
+            try:
+                return self._verify_membership_fallback_in_tx(
+                    cursor, expected_membership, effective_filter, where_clause, params, explicit_targets
+                )
+            except AdminContractError as err:
+                raise QueryExecutionError(err.error_code, err.message, details=err.details) from err
         except AdminContractError as err:
             raise QueryExecutionError(err.error_code, err.message, details=err.details) from err
-        return eligible_zids
 
     @staticmethod
     def _parse_mutation_filter_and_exclusions(
@@ -1589,15 +1716,9 @@ class KardenwortDB:
 
         with self.get_connection(read_only=True, zid=zid) as conn:
             cursor = conn.cursor()
-            eligible_zids = [
-                str(row[0])
-                for row in cursor.execute(
-                    f"SELECT s.zid FROM sessions s {where_clause} ORDER BY s.zid ASC;",
-                    params,
-                ).fetchall()
-            ]
-            total_count = len(eligible_zids)
-            membership_fp = compute_admin_membership_fingerprint(batch_filter, eligible_zids)
+            total_count, membership_fp = self._compute_snapshot_membership_fingerprint(
+                cursor, batch_filter, where_clause, params
+            )
             if total_count == 0:
                 return [], 0, membership_fp
             sessions = self._fetch_sessions_page_details(cursor, where_clause, params, limit, offset)
@@ -2391,8 +2512,10 @@ class KardenwortDB:
 
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
+            before_count = int(cursor.execute("SELECT COUNT(*) FROM projects;").fetchone()[0])
             cursor.execute(f"DELETE FROM projects WHERE {where_clause};", params)
-            purged_count = cursor.rowcount
+            after_count = int(cursor.execute("SELECT COUNT(*) FROM projects;").fetchone()[0])
+            purged_count = before_count - after_count
             orphan_zids = [
                 row[0]
                 for row in cursor.execute(

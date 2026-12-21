@@ -4754,3 +4754,79 @@ def test_phase4_v2_envelope_reader_and_legacy_projection_contracts():
             base_plan=plan, words=[{}], parsed_extras=[bad_extra]
         )
         assert blocked.export_blocked_reason is not None
+
+
+def test_phase6_streaming_membership_fingerprint_reference_byte_parity():
+    """Phase 6 Task 6.2: Streaming fingerprint matches independent reference bytes across edge cases."""
+    import base64
+    import hashlib
+    import json
+    import kardenwort_admin_contracts as ac
+
+    def _ref_fp(batch_filter: ac.BatchFilter, zids: list[str]) -> str:
+        filt_dict = ac.canonical_session_filter_dict(batch_filter)
+        filt_bytes = json.dumps(
+            filt_dict, separators=(",", ":"), sort_keys=True, ensure_ascii=False
+        ).encode("utf-8")
+        filt_b64 = base64.urlsafe_b64encode(filt_bytes).decode("ascii").rstrip("=")
+        sorted_zids = sorted({str(z).strip() for z in zids if str(z).strip()})
+        digest_bytes = json.dumps(
+            {"v": 1, "filter": filt_dict, "zids": sorted_zids},
+            separators=(",", ":"),
+            sort_keys=True,
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return f"v1.{filt_b64}.{hashlib.sha256(digest_bytes).hexdigest()}"
+
+    filters = (
+        ac.BatchFilter(),
+        ac.BatchFilter(query="Übung café 日本語", language="de", assigned=True, project_id=42),
+        ac.BatchFilter(query='a"b\\c\n', language="fr", assigned=False, project_id=7),
+    )
+    chunk_zids = [f"202612{i:08d}" for i in range(4500)]
+    special_zids = sorted([
+        'z"quote',
+        "z\\slash",
+        "z\ttab",
+        "z_ü_日本語",
+        "20261221000001",
+    ])
+    for filt in filters:
+        for label, seq in (
+            ("empty", []),
+            ("single", ["20261221000001"]),
+            ("multi_chunk", chunk_zids),
+            ("special_json_chars", special_zids),
+            ("dup_and_blank", ["", "  ", "20261221000001", "20261221000001", "20261221000002"]),
+        ):
+            expected = _ref_fp(filt, seq)
+            got_seq = ac.compute_admin_membership_fingerprint(filt, list(reversed(seq)))
+            cnt, got_stream = ac.compute_admin_membership_fingerprint_from_ordered_stream(filt, iter(seq))
+            assert got_seq == expected, (label, filt)
+            assert got_stream == expected, (label, filt)
+            assert cnt == len(seq), (label, cnt, len(seq))
+
+    with pytest.raises(ac.OutOfOrderMembershipStreamError):
+        ac.compute_admin_membership_fingerprint_from_ordered_stream(
+            ac.BatchFilter(), iter(["20261221000002", "20261221000001"])
+        )
+
+    f_de = ac.BatchFilter(language="de")
+    fp_ok = ac.compute_admin_membership_fingerprint(f_de, ["s1", "s2"])
+    parsed = ac.parse_admin_membership_token(fp_ok)
+    ac.verify_admin_membership_digest_result(parsed, f_de, fp_ok, 2)
+
+    with pytest.raises(ac.AdminContractError) as mm_err:
+        ac.verify_admin_membership_digest_result(parsed, ac.BatchFilter(), fp_ok, 2)
+    assert mm_err.value.error_code == "ROW_STALE" and mm_err.value.details["reason"] == "filter_mismatch"
+
+    fp_bad = ac.compute_admin_membership_fingerprint(f_de, ["s1", "s3"])
+    with pytest.raises(ac.AdminContractError) as ch_err:
+        ac.verify_admin_membership_digest_result(parsed, f_de, fp_bad, 2)
+    assert ch_err.value.error_code == "ROW_STALE" and ch_err.value.details["reason"] == "membership_changed"
+
+    with pytest.raises(ac.AdminContractError) as in_err:
+        ac.verify_admin_membership_digest_result(parsed, f_de, fp_ok, 2, ineligible_targets=["s9"])
+    assert in_err.value.error_code == "ROW_STALE"
+    assert in_err.value.details["reason"] == "explicit_target_ineligible"
+    assert in_err.value.details["ineligible_zids"] == ["s9"]
