@@ -9706,19 +9706,17 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         return [c for c in comments if not str(c).startswith("# Restored from SQLite session ")]
 
     @staticmethod
-    def _build_download_tsv_comments(
+    def _build_download_meta_line(
         adapter: Any,
         restored: Dict[str, Any],
         headers: List[str],
         data_rows: List[List[str]],
-    ) -> List[str]:
-        comments = list(restored.get("comments") or ())
-        has_bundle = isinstance(restored.get("session"), dict) and {"sentences", "words"}.issubset(restored)
-        if not has_bundle:
-            return comments
+    ) -> str:
         role_fields = adapter._role_fields(headers) if hasattr(adapter, "_role_fields") else {}
+        ov_coords = restored.get("overview_selection_coords")
+        leg_ev = restored.get("legacy_extra_evidence")
         try:
-            meta_line = tsv_contracts.build_desk_tsv_metadata_comment(
+            return tsv_contracts.build_desk_tsv_metadata_comment(
                 session=restored["session"],
                 sentences=restored["sentences"],
                 words=restored["words"],
@@ -9726,9 +9724,26 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 data_rows=data_rows,
                 role_fields=role_fields,
                 sanitize_translation_fn=sanitize_translation_value,
+                overview_selections=() if ov_coords is None else ov_coords,
+                legacy_evidence=() if leg_ev is None else leg_ev,
             )
         except tsv_contracts.TsvContractError as err:
             raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
+
+    @staticmethod
+    def _build_download_tsv_comments(
+        adapter: Any,
+        restored: Dict[str, Any],
+        headers: List[str],
+        data_rows: List[List[str]],
+    ) -> List[str]:
+        comments = list(restored.get("comments") or ())
+        if restored.get("legacy_export_blocked_reason"):
+            raise StructuredError(ErrorCode.AMBIGUOUS_OCCURRENCE, str(restored["legacy_export_blocked_reason"]))
+        has_bundle = isinstance(restored.get("session"), dict) and {"sentences", "words"}.issubset(restored)
+        if not has_bundle:
+            return comments
+        meta_line = ControllerRequestHandler._build_download_meta_line(adapter, restored, headers, data_rows)
         return [meta_line, *ControllerRequestHandler._strip_legacy_restore_comments(comments)]
 
     @staticmethod
@@ -9744,6 +9759,40 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             )
         return tsv_data
 
+    @staticmethod
+    def _read_session_for_download(adapter: Any, target_zid: str) -> Dict[str, Any]:
+        """Read restored session rows and independent Overview coordinates from one read-only snapshot."""
+        db = getattr(adapter, "db", None)
+        if db is None or not hasattr(db, "get_connection"):
+            restored, not_found_err = _restore_session_strict(adapter, target_zid)
+            if restored is None:
+                raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{target_zid}' not found: {not_found_err}")
+            return restored
+        with db.get_connection(read_only=True) as conn:
+            try:
+                restored = adapter.restore_session(
+                    target_zid, include_overview_selections=False, connection=conn
+                )
+                overview_coords = (
+                    adapter.get_overview_selection_coords(target_zid, zid=target_zid, _connection=conn)
+                    if hasattr(adapter, "get_overview_selection_coords")
+                    else set()
+                )
+            except Exception as exc:
+                if _is_not_found_fault(exc):
+                    raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{target_zid}' not found: {exc}") from exc
+                raise _translate_storage_fault(exc, f"session '{target_zid}'") from exc
+        restored["overview_selection_coords"] = sorted(overview_coords)
+        return restored
+
+    @staticmethod
+    def _session_tsv_response_headers(filename: str, restored: Dict[str, Any]) -> Dict[str, str]:
+        headers = {'Content-Disposition': _content_disposition_attachment(filename)}
+        warnings = list(restored.get("restore_warnings") or ())
+        if warnings:
+            headers['X-Kardenwort-Restore-Warnings'] = f"legacy_extra_warnings={len(warnings)}"
+        return headers
+
     def _route_session_tsv(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         session_tsv_match = match
         if method != 'GET':
@@ -9751,9 +9800,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         self._authenticate_token(require_configured=True)
         target_zid = session_tsv_match.group(1)
         adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
-        restored, not_found_err = _restore_session_strict(adapter, target_zid)
-        if restored is None:
-            raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{target_zid}' not found: {not_found_err}")
+        restored = self._read_session_for_download(adapter, target_zid)
 
         tsv_data = self._serialize_session_download_tsv(adapter, restored)
         filename = self._resolve_session_tsv_filename(adapter, target_zid, restored)
@@ -9761,9 +9808,29 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             200,
             tsv_data,
             'text/tab-separated-values; charset=utf-8',
-            extra_headers={'Content-Disposition': _content_disposition_attachment(filename)},
+            extra_headers=self._session_tsv_response_headers(filename, restored),
         )
         return
+
+    @staticmethod
+    def _persist_import_bundle_in_tx(db: Any, bundle: Dict[str, Any], *, req_zid: str) -> str:
+        """Persist imported session, sentences, words, and Overview selections in one transaction."""
+        overview_coords = list(bundle.get("overview_selections") or ())
+        with db.get_connection(zid=req_zid) as conn:
+            created_zid = db.save_session_bundle(
+                session=bundle["session"],
+                sentences=bundle["sentences"],
+                words=bundle["words"],
+                zid=req_zid,
+                connection=conn,
+                insert_only=True,
+                save_mode=bundle_contracts.SAVE_MODE_REPLACE,
+            )
+            if overview_coords:
+                db.insert_overview_selections_in_tx(
+                    conn, created_zid, overview_coords, require_table=True
+                )
+            return created_zid
 
     @staticmethod
     def _insert_imported_bundle(
@@ -9777,14 +9844,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         max_attempts = 1 if is_explicit_identity else 8
         for attempt in range(max_attempts):
             try:
-                return db.save_session_bundle(
-                    session=bundle["session"],
-                    sentences=bundle["sentences"],
-                    words=bundle["words"],
-                    zid=req_zid,
-                    insert_only=True,
-                    save_mode=bundle_contracts.SAVE_MODE_REPLACE,
-                )
+                return ControllerRequestHandler._persist_import_bundle_in_tx(db, bundle, req_zid=req_zid)
             except QuerySecurityError as err:
                 if err.error_code != "ROW_STALE":
                     raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
@@ -9798,6 +9858,11 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     s["session_zid"] = fresh_zid
                 for w in bundle["words"]:
                     w["session_zid"] = fresh_zid
+            except sqlite3.Error as err:
+                raise StructuredError(
+                    ErrorCode.QUERY_FAILED,
+                    f"Failed to persist imported session bundle atomically: {err}",
+                ) from err
         raise StructuredError(ErrorCode.ROW_STALE, "Import conflict: unable to allocate a fresh session ZID.")
 
     def _parse_import_tsv_request(
@@ -9857,6 +9922,24 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
         return tsv_content, filename, resolved_zid, is_explicit_identity, lang, slug
 
+    @staticmethod
+    def _build_import_tsv_response(bundle: Dict[str, Any], created_zid: str, req_zid: str) -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "session_zid": created_zid,
+            "slug": bundle["session"].get("slug", ""),
+            "source_language": bundle["session"].get("source_language", ""),
+            "sentences_count": len(bundle["sentences"]),
+            "words_count": len(bundle["words"]),
+            "identity_mode": bundle.get("identity_mode"),
+            "identity_inferred": bool(bundle.get("identity_inferred", False)),
+            "overview_selections_mode": bundle.get("overview_selections_mode"),
+            "overview_selections_available": bool(bundle.get("overview_selections_available", False)),
+            "overview_selections_count": len(bundle.get("overview_selections") or ()),
+            "warnings": list(bundle.get("warnings") or ()),
+            "zid": req_zid,
+        }
+
     def _route_import_tsv(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         if method != 'POST':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
@@ -9887,18 +9970,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             req_zid=req_zid,
         )
 
-        self._send_json(200, {
-            "ok": True,
-            "session_zid": created_zid,
-            "slug": bundle["session"].get("slug", ""),
-            "source_language": bundle["session"].get("source_language", ""),
-            "sentences_count": len(bundle["sentences"]),
-            "words_count": len(bundle["words"]),
-            "identity_mode": bundle.get("identity_mode"),
-            "identity_inferred": bool(bundle.get("identity_inferred", False)),
-            "warnings": list(bundle.get("warnings") or ()),
-            "zid": req_zid
-        })
+        self._send_json(200, self._build_import_tsv_response(bundle, created_zid, req_zid))
         return
 
     def _route_admin_trash(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):

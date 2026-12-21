@@ -2794,15 +2794,22 @@ class KardenwortDB:
         conn: KardenwortConnection,
         session_zid: str,
         coords: Sequence[Tuple[int, int]],
+        *,
+        require_table: bool = False,
     ) -> None:
         """Insert independent Overview-only selection coordinates inside the caller's transaction."""
         if not coords:
             return
         if "overview_selections" not in self._existing_tables(conn, ("overview_selections",)):
+            if require_table:
+                raise QuerySecurityError(
+                    "INVALID_STATE",
+                    "overview_selections table is missing during transactional import.",
+                )
             return
         unique_coords = sorted({(int(c[0]), int(c[1])) for c in coords})
         conn.executemany(
-            "INSERT OR IGNORE INTO overview_selections (session_zid, sentence_index, token_order, selected) "
+            "INSERT INTO overview_selections (session_zid, sentence_index, token_order, selected) "
             "VALUES (?, ?, ?, 1);",
             [(session_zid, s_idx, t_ord) for s_idx, t_ord in unique_coords],
         )

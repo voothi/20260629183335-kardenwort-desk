@@ -4649,3 +4649,410 @@ def test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_p
         assert db.delete_project(root_id) is True
         assert ro_db.get_session(synth_zid) is None
         assert ro_db.get_project_materialization_receipt(synth_zid) is None
+
+
+def test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls(tmp_path: Path):
+    """Phase 4 Task 4.5 (F2): 7264e27 stored aliases recover read-only; conflicts and bad inputs stay strict."""
+    import json
+    import sqlite3
+
+    import kardenwort_tsv_contracts as tc
+    from kardenwort_db import KardenwortDB
+    from kardenwort_desk import SqliteStorageAdapter
+
+    def _raw_db_digest(db_file: Path) -> str:
+        conn = sqlite3.connect(str(db_file))
+        conn.row_factory = sqlite3.Row
+        try:
+            dump = {
+                tbl: [dict(r) for r in conn.execute(f"SELECT * FROM {tbl} ORDER BY rowid;").fetchall()]
+                for tbl in ("sessions", "sentences", "words")
+            }
+            return json.dumps(dump, sort_keys=True, ensure_ascii=False)
+        finally:
+            conn.close()
+
+    real_mapping_text = (ROOT_DIR / "anki-mapping.ini").read_text(encoding="utf-8-sig")
+    with _AdminControllerFixture(tmp_path, token="p4-f2-tok", mapping_text=real_mapping_text) as fx:
+        db: KardenwortDB = fx.env["db"]
+        db_file: Path = fx.env["resolved_paths"]["sqlite_db_path"]
+        adapter = SqliteStorageAdapter(
+            config=fx.env["config"], resolved_paths=fx.env["resolved_paths"], read_only=True
+        )
+
+        # Seed all 5 exact 7264e27 stored layouts plus equal, conflict, unrepresentable, and bad-JSON cases
+        def _seed_word_raw(
+            zid: str,
+            *,
+            selected: int = 0,
+            word_destination: str | None = "dom",
+            extra_raw: str | None = None,
+            lemma: str = "Haus",
+        ) -> None:
+            with db.get_connection() as conn:
+                conn.execute(
+                    "INSERT INTO sessions "
+                    "(zid, slug, source_language, target_language, text_mode, source_raw_text, created_at, updated_at)"
+                    " VALUES (?, ?, 'de', 'ru', 'single', 'Das Haus.', "
+                    "'2026-12-21T00:00:00+00:00', '2026-12-21T00:00:00+00:00');",
+                    (zid, f"s-{zid[-2:]}"),
+                )
+                conn.execute(
+                    "INSERT INTO sentences (session_zid, sentence_index, sentence_source) VALUES (?, 1, 'Das Haus.');",
+                    (zid,),
+                )
+                conn.execute(
+                    "INSERT INTO words "
+                    "(session_zid, sentence_index, token_order, quotation, lemma, word_destination, "
+                    "selected, extra_fields) VALUES (?, 1, 0, ?, ?, ?, ?, ?);",
+                    (zid, lemma, lemma, word_destination, selected, extra_raw),
+                )
+
+        z_sel = "20261221450001"
+        z_pad = "20261221450002"
+        z_wt = "20261221450003"
+        z_ds = "20261221450004"
+        z_wd = "20261221450005"
+        z_eq = "20261221450006"
+        z_conf = "20261221450007"
+        z_nested = "20261221450008"
+        z_over = "20261221450009"
+        z_forb = "20261221450010"
+        z_badjson = "20261221450011"
+
+        _seed_word_raw(z_sel, selected=0, extra_raw=json.dumps({"selected": "1"}))
+        _seed_word_raw(z_pad, selected=0, extra_raw=json.dumps({" Note ": "legacy-memo"}))
+        _seed_word_raw(z_wt, selected=0, word_destination=None, extra_raw=json.dumps({"word_translation": "дом"}))
+        _seed_word_raw(z_ds, selected=1, extra_raw=None)
+        _seed_word_raw(z_wd, selected=0, word_destination="книга", extra_raw=None, lemma="Buch")
+        _seed_word_raw(z_eq, selected=0, extra_raw=json.dumps({"Note": "same", " Note ": "same"}))
+        _seed_word_raw(z_conf, selected=0, extra_raw=json.dumps({"Note": "canon", " Note ": "alt"}))
+        _seed_word_raw(z_nested, selected=0, extra_raw=json.dumps({" Note ": {"nested": 1}}))
+        _seed_word_raw(
+            z_over, selected=0, extra_raw=json.dumps({" Note ": "x" * (tc.MAX_LEGACY_EVIDENCE_VALUE_CHARS + 5)})
+        )
+        _seed_word_raw(z_forb, selected=0, extra_raw=json.dumps({"path": "C:/secret/db"}))
+        _seed_word_raw(z_badjson, selected=0, extra_raw="{malformed-json")
+
+        before_dump = _raw_db_digest(db_file)
+
+        # All 5 historical 7264e27 sessions return 200 on both download aliases with zero DB writes
+        dl_by_zid: dict[str, bytes] = {}
+        for z in (z_sel, z_pad, z_wt, z_ds, z_wd, z_eq, z_conf):
+            st1, b1 = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{z}/tsv")
+            st2, b2 = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/admin/sessions/{z}/tsv")
+            assert st1 == 200 and st2 == 200, (z, st1, st2, b1[:200])
+            assert b1 == b2
+            dl_by_zid[z] = b1
+
+        # Verify padded Note projected cleanly without duplicate header
+        _c, pad_h, pad_r = tc.parse_logical_tsv_stream(dl_by_zid[z_pad].decode("utf-8"))
+        assert all(h == h.strip() for h in pad_h)
+        assert pad_r[0][pad_h.index("Note")] == "legacy-memo"
+
+        # Verify legacy selected=1 beside child bit 0 stays unselected AND survives round-trip into fresh owner
+        sel_c, sel_h, sel_r = tc.parse_logical_tsv_stream(dl_by_zid[z_sel].decode("utf-8"))
+        assert all(h.lower() != "selected" for h in sel_h)
+        assert sel_r[0][sel_h.index("DeskSelected")] == ""
+        parsed_sel_meta = tc.parse_and_validate_desk_tsv_metadata(
+            sel_c, tc.build_tsv_header_plan(sel_h), sel_r
+        )
+        assert parsed_sel_meta is not None and parsed_sel_meta["version"] == 2
+        assert any(
+            ev["key"] == "selected" and ev["value"] == "1" and ev["kind"] == "role_alias"
+            for ev in parsed_sel_meta["legacy_evidence"]
+        )
+
+        # Equal aliases share value cleanly with zero conflict warning; distinct conflict keeps canon + evidence
+        eq_restored = adapter.restore_session(z_eq)
+        assert eq_restored["data_rows"][0][eq_restored["headers"].index("Note")] == "same"
+        assert eq_restored["legacy_extra_evidence"] == []
+        conf_restored = adapter.restore_session(z_conf)
+        assert conf_restored["data_rows"][0][conf_restored["headers"].index("Note")] == "canon"
+        assert any(
+            ev["key"] == " Note " and ev["value"] == "alt" and ev["kind"] == "conflict_alias"
+            for ev in conf_restored["legacy_extra_evidence"]
+        )
+
+        # Unrepresentable extras explicitly refuse download with 409 AMBIGUOUS_OCCURRENCE (not 500 SERVER_ERROR)
+        for z_blk in (z_nested, z_over, z_forb):
+            st_blk, body_blk = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{z_blk}/tsv")
+            assert st_blk == 409, (z_blk, st_blk, body_blk)
+            err_json = json.loads(body_blk.decode("utf-8"))
+            assert err_json["error_code"] == "AMBIGUOUS_OCCURRENCE"
+
+        # Malformed stored extra_fields JSON still fails fast with structured error (never empty record)
+        st_bj, body_bj = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{z_badjson}/tsv")
+        assert st_bj == 500
+        bj_json = json.loads(body_bj.decode("utf-8"))
+        assert bj_json["status"] == "error"
+
+        # Zero DB mutations occurred across every read and refused export
+        assert _raw_db_digest(db_file) == before_dump
+
+        # Re-importing the downloaded z_sel v2 TSV into a fresh owner keeps words.selected=0 and raw evidence
+        z_sel_re = "20261221450012"
+        st_re, _re_body = _admin_raw_request(
+            fx.base_url, fx.token, "POST", f"/api/v1/sessions/import-tsv?session_zid={z_sel_re}", dl_by_zid[z_sel]
+        )
+        assert st_re == 200
+        re_word = db.get_session_bundle(z_sel_re)["words"][0]
+        assert re_word["selected"] == 0
+        assert re_word["extra_fields"] == {"selected": "1"}
+
+        # Strict input remains strict: new TSV with duplicate synonymous headers rejects with 400 INVALID_PAYLOAD
+        bad_new_tsv = (
+            "SentenceSourceIndex\tTokenOrder\tSentenceSource\tQuotation\tWordSource\tDeskSelected\tselected\n"
+            "1\t0\tDas Haus.\tHaus\tHaus\t1\t1\n"
+        ).encode("utf-8")
+        st_dup, pay_dup = _admin_raw_request(
+            fx.base_url, fx.token, "POST", "/api/v1/sessions/import-tsv?session_zid=20261221450013", bad_new_tsv
+        )
+        assert st_dup == 400
+        assert json.loads(pay_dup.decode("utf-8"))["error_code"] == "INVALID_PAYLOAD"
+
+
+def test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback(tmp_path: Path):
+    """Phase 4 Task 4.5 (F5): v2 round-trips all selection combinations atomically and rolls back on SQL fault."""
+    import json
+
+    import kardenwort_tsv_contracts as tc
+    from kardenwort_db import KardenwortDB
+    from kardenwort_desk import SqliteStorageAdapter, migrate_tsvs_to_db
+
+    real_mapping_text = (ROOT_DIR / "anki-mapping.ini").read_text(encoding="utf-8-sig")
+    with _AdminControllerFixture(tmp_path, token="p4-f5-tok", mapping_text=real_mapping_text) as fx:
+        db: KardenwortDB = fx.env["db"]
+        db_file: Path = fx.env["resolved_paths"]["sqlite_db_path"]
+        adapter = SqliteStorageAdapter(
+            config=fx.env["config"], resolved_paths=fx.env["resolved_paths"], read_only=False
+        )
+
+        src_zid = "20261221450101"
+        db.save_session_bundle(
+            session={
+                "zid": src_zid,
+                "slug": "p4-selections",
+                "source_language": "de",
+                "target_language": "ru",
+                "text_mode": "multi",
+                "source_raw_text": "  Im Haus.  \n\nBuch über Café.",
+            },
+            sentences=[
+                {
+                    "session_zid": src_zid,
+                    "sentence_index": 1,
+                    "sentence_source": "  Im Haus.  ",
+                    "sentence_destination": "В доме.",
+                    "sentence_destination2": "Внутри.",
+                },
+                {
+                    "session_zid": src_zid,
+                    "sentence_index": 2,
+                    "sentence_source": "",
+                    "sentence_destination": None,
+                    "sentence_destination2": None,
+                },
+                {
+                    "session_zid": src_zid,
+                    "sentence_index": 3,
+                    "sentence_source": "Buch über Café.",
+                    "sentence_destination": "Книга о кафе.",
+                    "sentence_destination2": None,
+                },
+            ],
+            words=[
+                {
+                    "session_zid": src_zid,
+                    "sentence_index": 1,
+                    "token_order": 0,
+                    "quotation": "Haus",
+                    "inflected_form": "Haus",
+                    "lemma": "Haus",
+                    "word_destination": "дом",
+                    "selected": 0,
+                    "extra_fields": {"Note": "neither-row", "WordSource2": "Haus-2"},
+                },
+                {
+                    "session_zid": src_zid,
+                    "sentence_index": 1,
+                    "token_order": 2,
+                    "quotation": "das",
+                    "inflected_form": "das",
+                    "lemma": "der",
+                    "word_destination": "артикль",
+                    "selected": 1,
+                    "extra_fields": {"Note": ""},
+                },
+                {
+                    "session_zid": src_zid,
+                    "sentence_index": 1,
+                    "token_order": 5,
+                    "quotation": "im",
+                    "inflected_form": "im",
+                    "lemma": "in",
+                    "word_destination": "в",
+                    "selected": 0,
+                    "extra_fields": {"Note": "ov-contraction-a"},
+                },
+                {
+                    "session_zid": src_zid,
+                    "sentence_index": 1,
+                    "token_order": 5,
+                    "quotation": "im",
+                    "inflected_form": "im",
+                    "lemma": "dem",
+                    "word_destination": "артикль-датив",
+                    "selected": 1,
+                    "extra_fields": {"Note": "ov-contraction-b"},
+                },
+                {
+                    "session_zid": src_zid,
+                    "sentence_index": 3,
+                    "token_order": 12,
+                    "quotation": "Café",
+                    "inflected_form": "Café",
+                    "lemma": "Café",
+                    "word_destination": "кафе",
+                    "selected": 1,
+                    "extra_fields": {"Note": "both-row\nline2"},
+                },
+            ],
+        )
+        with db.get_connection() as conn:
+            db.insert_overview_selections_in_tx(conn, src_zid, [(1, 5), (3, 12)])
+
+        ro_src = KardenwortDB(db_path=db_file, read_only=True)
+        src_bundle_before = ro_src.get_session_bundle(src_zid)
+        src_ov_before = adapter.get_overview_selection_coords(src_zid)
+
+        # Both download aliases emit byte-for-byte identical v2 TSV without parent ZID in metadata
+        st1, b1 = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{src_zid}/tsv")
+        st2, b2 = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/admin/sessions/{src_zid}/tsv")
+        assert st1 == 200 and st2 == 200 and b1 == b2
+        dl_text = b1.decode("utf-8")
+        comments, dl_headers, dl_rows = tc.parse_logical_tsv_stream(dl_text)
+        meta_line = tc.extract_desk_tsv_metadata_line(comments)
+        assert meta_line is not None and src_zid not in meta_line
+        parsed_meta = tc.parse_and_validate_desk_tsv_metadata(
+            comments, tc.build_tsv_header_plan(dl_headers), dl_rows
+        )
+        assert parsed_meta is not None and parsed_meta["version"] == 2
+        assert parsed_meta["overview_selections"] == [(1, 5), (3, 12)]
+
+        # Import v2 via JSON POST, raw admin POST, and CLI migrate_tsvs_to_db
+        z_json = "20261221450102"
+        st_j, pay_j = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/sessions/import-tsv",
+            {"tsv_content": dl_text, "filename": f"{z_json}-json.de.tsv"},
+        )
+        assert st_j == 200
+        data_j = pay_j.get("data", pay_j)
+        assert data_j["overview_selections_mode"] == "exact_metadata"
+        assert data_j["overview_selections_available"] is True
+        assert data_j["overview_selections_count"] == 2
+
+        z_raw = "20261221450103"
+        st_r, raw_r = _admin_raw_request(
+            fx.base_url, fx.token, "POST", f"/api/v1/admin/sessions/import-tsv?filename={z_raw}-raw.de.tsv", b1
+        )
+        assert st_r == 200
+        pay_r = json.loads(raw_r.decode("utf-8"))
+        data_r = pay_r.get("data", pay_r)
+        assert data_r["overview_selections_mode"] == "exact_metadata"
+        assert data_r["overview_selections_count"] == 2
+
+        z_mig = "20261221450104"
+        mig_dir = tmp_path / "p4_mig"
+        mig_dir.mkdir()
+        (mig_dir / f"{z_mig}-mig.de.tsv").write_bytes(b1)
+        mig_res = migrate_tsvs_to_db(mig_dir, config=fx.env["config"], resolved_paths=fx.env["resolved_paths"])
+        assert mig_res["ok"] is True and mig_res["migrated_sessions"] == 1
+        assert mig_res["migrated_details"][0]["overview_selections_mode"] == "exact_metadata"
+        assert mig_res["migrated_details"][0]["overview_selections_count"] == 2
+
+        # Verify independent SQLite parity for all 3 imported owners
+        ro_db = KardenwortDB(db_path=db_file, read_only=True)
+        for target_zid in (z_json, z_raw, z_mig):
+            bundle = ro_db.get_session_bundle(target_zid)
+            assert bundle is not None
+            assert [s["sentence_index"] for s in bundle["sentences"]] == [1, 2, 3]
+            by_key = {(w["sentence_index"], w["token_order"], w["lemma"]): w for w in bundle["words"]}
+            assert by_key[(1, 0, "Haus")]["selected"] == 0
+            assert by_key[(1, 0, "Haus")]["extra_fields"]["WordSource2"] == "Haus-2"
+            assert by_key[(1, 2, "der")]["selected"] == 1
+            assert by_key[(1, 2, "der")]["extra_fields"]["Note"] == ""
+            assert by_key[(1, 5, "in")]["selected"] == 0
+            assert by_key[(1, 5, "dem")]["selected"] == 1
+            assert by_key[(3, 12, "Café")]["selected"] == 1
+            assert by_key[(3, 12, "Café")]["extra_fields"]["Note"] == "both-row\nline2"
+            assert adapter.get_overview_selection_coords(target_zid) == {(1, 5), (3, 12)}
+
+        # Re-downloading an imported fresh owner matches source v2 bytes identically
+        st_re_dl, b_re_dl = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{z_json}/tsv")
+        assert st_re_dl == 200 and b_re_dl == b1
+        # Original source session remains untouched in SQLite after all downloads, imports, and migrations
+        assert ro_db.get_session_bundle(src_zid) == src_bundle_before
+        assert adapter.get_overview_selection_coords(src_zid) == src_ov_before
+
+        # Legacy unversioned TSV import reports unavailable Overview history with explicit warning
+        z_leg = "20261221450105"
+        leg_tsv = (
+            "SentenceSourceIndex\tTokenOrder\tSentenceSource\tQuotation\tWordSource\tWordDestination\tDeskSelected\n"
+            "1\t0\tHaus.\tHaus\tHaus\tdom\t1\n"
+        )
+        st_l, pay_l = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/sessions/import-tsv",
+            {"tsv_content": leg_tsv, "filename": f"{z_leg}-leg.de.tsv"},
+        )
+        assert st_l == 200
+        data_l = pay_l.get("data", pay_l)
+        assert data_l["overview_selections_mode"] == "unavailable"
+        assert data_l["overview_selections_available"] is False
+        assert tc.LEGACY_OVERVIEW_UNAVAILABLE_WARNING in data_l["warnings"]
+
+        # Atomic rollback on late Overview selection SQL fault (real SQLite trigger, zero mocks)
+        z_fail_http = "20261221450106"
+        z_fail_mig = "20261221450107"
+        with db.get_connection() as conn:
+            conn.execute(
+                "CREATE TRIGGER trg_p4_fail_ov BEFORE INSERT ON overview_selections "
+                "BEGIN SELECT RAISE(ABORT, 'injected_overview_fault'); END;"
+            )
+        try:
+            st_fh, body_fh = _admin_raw_request(
+                fx.base_url, fx.token, "POST", f"/api/v1/sessions/import-tsv?session_zid={z_fail_http}", b1
+            )
+            assert st_fh == 500, (st_fh, body_fh)
+            assert ro_db.get_session_bundle(z_fail_http) is None
+            with ro_db.get_connection(read_only=True) as conn:
+                assert conn.execute(
+                    "SELECT COUNT(*) FROM overview_selections WHERE session_zid = ?;", (z_fail_http,)
+                ).fetchone()[0] == 0
+
+            mig_fail_dir = tmp_path / "p4_mig_fail"
+            mig_fail_dir.mkdir()
+            (mig_fail_dir / f"{z_fail_mig}-fail.de.tsv").write_bytes(b1)
+            mig_fail = migrate_tsvs_to_db(
+                mig_fail_dir, config=fx.env["config"], resolved_paths=fx.env["resolved_paths"]
+            )
+            assert mig_fail["ok"] is False and mig_fail["failed_files"] == 1
+            assert ro_db.get_session_bundle(z_fail_mig) is None
+        finally:
+            with db.get_connection() as conn:
+                conn.execute("DROP TRIGGER IF EXISTS trg_p4_fail_ov;")
+
+        # External study export remains clean 92-col Anki TSV with zero Desk metadata marker
+        exp = adapter.export_favorites(src_zid, language="German")
+        assert exp["delivery_state"] == "favorites_saved"
+        fav_files = list(fx.env["favorites_dir"].glob(f"{src_zid}-*.tsv"))
+        assert len(fav_files) == 1
+        fav_text = fav_files[0].read_text(encoding="utf-8")
+        assert "# kardenwort-desk-tsv-meta:" not in fav_text
+        assert "TokenOrder" not in fav_text.splitlines()[0].split("\t")

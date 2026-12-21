@@ -28,10 +28,53 @@ import kardenwort_bundle_contracts as bundle_contracts
 
 ZERO_ZID_SENTINEL = "00000000000000"
 DESK_TSV_META_PREFIX = "# kardenwort-desk-tsv-meta:"
-DESK_TSV_META_VERSION = 1
+DESK_TSV_META_VERSION_V1 = 1
+DESK_TSV_META_VERSION_V2 = 2
+DESK_TSV_META_VERSION = DESK_TSV_META_VERSION_V2
+OVERVIEW_SELECTIONS_MODE_EXACT = "exact_metadata"
+OVERVIEW_SELECTIONS_MODE_UNAVAILABLE = "unavailable"
+LEGACY_OVERVIEW_UNAVAILABLE_WARNING = (
+    "Legacy TSV import without version 2 Desk metadata: "
+    "Overview-only selection history is unavailable in this file."
+)
 MAX_DESK_TSV_META_BYTES = 2 * 1024 * 1024
 MAX_DESK_TSV_PAYLOAD_BYTES = 10 * 1024 * 1024
 MAX_DESK_TSV_ROWS = 200_000
+MAX_LEGACY_EVIDENCE_KEY_CHARS = 128
+MAX_LEGACY_EVIDENCE_VALUE_CHARS = 4096
+MAX_LEGACY_EVIDENCE_PER_ROW = 32
+MAX_LEGACY_EVIDENCE_TOTAL = 4096
+
+LEGACY_EVIDENCE_KINDS: FrozenSet[str] = frozenset({
+    "role_alias",
+    "padded_header",
+    "conflict_alias",
+})
+FORBIDDEN_LEGACY_EVIDENCE_KEYS: FrozenSet[str] = frozenset({
+    "session_zid",
+    "sessionzid",
+    "zid",
+    "word_id",
+    "wordid",
+    "id",
+    "path",
+    "db_path",
+    "tsv_path",
+    "command",
+    "cmd",
+    "exec",
+    "executable",
+})
+
+LEGACY_PADDED_HEADER_WARNING = (
+    "Projected legacy padded extra header into canonical column without modifying stored data."
+)
+LEGACY_ROLE_ALIAS_WARNING = (
+    "Preserved historical extra role alias as legacy evidence without modifying authoritative relational fields."
+)
+LEGACY_CONFLICT_ALIAS_WARNING = (
+    "Historical extra alias conflicted with canonical field; authoritative value kept and raw evidence preserved."
+)
 
 IDENTITY_MODE_EXACT_METADATA = "exact_metadata"
 IDENTITY_MODE_EXACT_EXPLICIT = "exact_explicit_columns"
@@ -131,6 +174,22 @@ _META_TOP_KEYS: FrozenSet[str] = frozenset({
     "session",
     "sentences",
     "rows",
+})
+_META_V1_TOP_KEYS: FrozenSet[str] = _META_TOP_KEYS
+_META_V2_REQUIRED_TOP_KEYS: FrozenSet[str] = _META_TOP_KEYS | frozenset({"overview_selections"})
+_META_V2_ALLOWED_TOP_KEYS: FrozenSet[str] = _META_V2_REQUIRED_TOP_KEYS | frozenset({"legacy_evidence"})
+_META_OVERVIEW_KEYS: FrozenSet[str] = frozenset({
+    "sentence_index",
+    "token_order",
+    "constituents_sha256",
+})
+_META_LEGACY_EVIDENCE_KEYS: FrozenSet[str] = frozenset({
+    "ordinal",
+    "key",
+    "value",
+    "target",
+    "kind",
+    "row_sha256",
 })
 _META_SESSION_KEYS: FrozenSet[str] = frozenset({
     "slug",
@@ -1352,6 +1411,208 @@ def _validate_meta_rows(
     return entries
 
 
+def compute_overview_slot_constituents_sha256(
+    sentence_index: int,
+    token_order: int,
+    sentence_source: str,
+    member_rows: Sequence[Mapping[str, Any]],
+) -> str:
+    """Compute a deterministic SHA-256 digest binding an Overview slot to its ordered members."""
+    ordered = sorted(member_rows, key=lambda rec: int(rec["ordinal"]))
+    payload = {
+        "s": int(sentence_index),
+        "t": int(token_order),
+        "src": str(sentence_source or ""),
+        "members": [
+            [int(r["ordinal"]), str(r["quotation"]), str(r["lemma"]), str(r["row_sha256"])]
+            for r in ordered
+        ],
+    }
+    raw = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _group_meta_rows_by_slot(
+    rows_meta: Sequence[Mapping[str, Any]],
+) -> Dict[Tuple[int, int], List[Mapping[str, Any]]]:
+    slots: Dict[Tuple[int, int], List[Mapping[str, Any]]] = {}
+    for row_meta in rows_meta:
+        coord = (int(row_meta["sentence_index"]), int(row_meta["token_order"]))
+        slots.setdefault(coord, []).append(row_meta)
+    return slots
+
+
+def _validate_meta_overview_item(
+    raw: Any,
+    pos: int,
+    prev_coord: Optional[Tuple[int, int]],
+    sents_by_idx: Mapping[int, Mapping[str, Any]],
+    slot_rows_map: Mapping[Tuple[int, int], Sequence[Mapping[str, Any]]],
+) -> Tuple[int, int]:
+    obj = _require_key_set(
+        raw,
+        allowed=_META_OVERVIEW_KEYS,
+        required=_META_OVERVIEW_KEYS,
+        label=f"overview_selections[{pos}]",
+    )
+    s_idx = _require_exact_int(
+        obj["sentence_index"], field_name="sentence_index", minimum=0, maximum=bundle_contracts.MAX_COORD_INT
+    )
+    t_ord = _require_exact_int(
+        obj["token_order"], field_name="token_order", minimum=0, maximum=bundle_contracts.MAX_COORD_INT
+    )
+    coord = (s_idx, t_ord)
+    if prev_coord is not None and coord <= prev_coord:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            "Desk TSV metadata overview_selections must be strictly ordered and unique.",
+        )
+    slot_rows = slot_rows_map.get(coord)
+    if s_idx not in sents_by_idx or not slot_rows:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"Desk TSV metadata overview_selections[{pos}] references missing occurrence {coord}.",
+        )
+    digest = _require_str(obj["constituents_sha256"], field_name="constituents_sha256")
+    expected = compute_overview_slot_constituents_sha256(
+        s_idx, t_ord, sents_by_idx[s_idx]["sentence_source"], slot_rows
+    )
+    if not _SHA256_HEX_RE.match(digest) or digest != expected:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"Desk TSV metadata overview_selections[{pos}] constituents checksum mismatch.",
+        )
+    return coord
+
+
+def _validate_meta_overview_selections(
+    raw: Any,
+    sents_by_idx: Mapping[int, Mapping[str, Any]],
+    rows_meta: Sequence[Mapping[str, Any]],
+) -> List[Tuple[int, int]]:
+    if not isinstance(raw, list) or len(raw) > MAX_DESK_TSV_ROWS:
+        raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata 'overview_selections' must be a bounded array.")
+    slot_rows_map = _group_meta_rows_by_slot(rows_meta)
+    coords: List[Tuple[int, int]] = []
+    prev_coord: Optional[Tuple[int, int]] = None
+    for pos, item in enumerate(raw):
+        coord = _validate_meta_overview_item(item, pos, prev_coord, sents_by_idx, slot_rows_map)
+        prev_coord = coord
+        coords.append(coord)
+    return coords
+
+
+def _validate_legacy_ev_key(obj: Mapping[str, Any], pos: int) -> str:
+    key_str = _require_str(obj["key"], field_name=f"legacy_evidence[{pos}].key")
+    norm_key = key_str.strip().lower()
+    if not norm_key or len(key_str) > MAX_LEGACY_EVIDENCE_KEY_CHARS:
+        raise TsvContractError("INVALID_PAYLOAD", f"Invalid legacy_evidence[{pos}].key length.")
+    if norm_key in FORBIDDEN_LEGACY_EVIDENCE_KEYS:
+        raise TsvContractError("INVALID_PAYLOAD", f"Forbidden key in legacy_evidence[{pos}].")
+    return key_str
+
+
+def _validate_legacy_ev_strings(obj: Mapping[str, Any], pos: int) -> Tuple[str, str, str, str]:
+    key_str = _validate_legacy_ev_key(obj, pos)
+    value_str = _require_str(obj["value"], field_name=f"legacy_evidence[{pos}].value")
+    if len(value_str) > MAX_LEGACY_EVIDENCE_VALUE_CHARS:
+        raise TsvContractError("INVALID_PAYLOAD", f"Oversized legacy_evidence[{pos}].value.")
+    target_str = _require_str(obj["target"], field_name=f"legacy_evidence[{pos}].target")
+    if not target_str.strip() or len(target_str) > MAX_LEGACY_EVIDENCE_KEY_CHARS:
+        raise TsvContractError("INVALID_PAYLOAD", f"Invalid legacy_evidence[{pos}].target.")
+    kind_str = _require_str(obj["kind"], field_name=f"legacy_evidence[{pos}].kind")
+    if kind_str not in LEGACY_EVIDENCE_KINDS:
+        raise TsvContractError("INVALID_PAYLOAD", f"Unsupported legacy_evidence[{pos}].kind.")
+    return key_str, value_str, target_str, kind_str
+
+
+def _validate_legacy_ev_item(
+    raw: Any,
+    pos: int,
+    prev_sort_key: Optional[Tuple[int, str]],
+    rows_meta: Sequence[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    obj = _require_key_set(
+        raw,
+        allowed=_META_LEGACY_EVIDENCE_KEYS,
+        required=_META_LEGACY_EVIDENCE_KEYS,
+        label=f"legacy_evidence[{pos}]",
+    )
+    if not rows_meta:
+        raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata legacy_evidence requires data rows.")
+    ordinal = _require_exact_int(obj["ordinal"], field_name="ordinal", minimum=0, maximum=len(rows_meta) - 1)
+    key_str, value_str, target_str, kind_str = _validate_legacy_ev_strings(obj, pos)
+    sort_key = (ordinal, key_str)
+    if prev_sort_key is not None and sort_key <= prev_sort_key:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            "Desk TSV metadata legacy_evidence must be strictly ordered and unique by (ordinal, key).",
+        )
+    digest = _require_str(obj["row_sha256"], field_name="row_sha256")
+    if not _SHA256_HEX_RE.match(digest) or digest != rows_meta[ordinal]["row_sha256"]:
+        raise TsvContractError("INVALID_PAYLOAD", f"Desk TSV metadata legacy_evidence[{pos}] row checksum mismatch.")
+    return {
+        "ordinal": ordinal,
+        "key": key_str,
+        "value": value_str,
+        "target": target_str,
+        "kind": kind_str,
+        "row_sha256": digest,
+    }
+
+
+def _validate_meta_legacy_evidence(
+    raw: Any,
+    rows_meta: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > MAX_LEGACY_EVIDENCE_TOTAL:
+        raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata 'legacy_evidence' must be a bounded array.")
+    items: List[Dict[str, Any]] = []
+    per_row_counts: Dict[int, int] = {}
+    prev_sort_key: Optional[Tuple[int, str]] = None
+    for pos, raw_item in enumerate(raw):
+        entry = _validate_legacy_ev_item(raw_item, pos, prev_sort_key, rows_meta)
+        prev_sort_key = (entry["ordinal"], entry["key"])
+        row_cnt = per_row_counts.get(entry["ordinal"], 0) + 1
+        if row_cnt > MAX_LEGACY_EVIDENCE_PER_ROW:
+            raise TsvContractError("INVALID_PAYLOAD", "Too many legacy_evidence entries for a single row.")
+        per_row_counts[entry["ordinal"]] = row_cnt
+        items.append(entry)
+    return items
+
+
+def _validate_meta_root_for_version(raw_obj: Any) -> Tuple[int, Mapping[str, Any]]:
+    if not isinstance(raw_obj, dict):
+        raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata 'root' must be an object.")
+    if "version" not in raw_obj:
+        raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata 'root' is missing required key(s): ['version'].")
+    version = _require_exact_int(raw_obj["version"], field_name="version", minimum=1, maximum=1000)
+    if version == DESK_TSV_META_VERSION_V1:
+        return version, _require_key_set(
+            raw_obj, allowed=_META_V1_TOP_KEYS, required=_META_V1_TOP_KEYS, label="root"
+        )
+    if version == DESK_TSV_META_VERSION_V2:
+        return version, _require_key_set(
+            raw_obj, allowed=_META_V2_ALLOWED_TOP_KEYS, required=_META_V2_REQUIRED_TOP_KEYS, label="root"
+        )
+    raise TsvContractError("INVALID_PAYLOAD", f"Unsupported Desk TSV metadata version {version}.")
+
+
+def _validate_meta_v2_extensions(
+    version: int,
+    obj: Mapping[str, Any],
+    sents_by_idx: Mapping[int, Mapping[str, Any]],
+    rows_meta: Sequence[Mapping[str, Any]],
+) -> Tuple[List[Tuple[int, int]], bool, List[Dict[str, Any]]]:
+    if version == DESK_TSV_META_VERSION_V1:
+        return [], False, []
+    overview_coords = _validate_meta_overview_selections(obj["overview_selections"], sents_by_idx, rows_meta)
+    legacy_evidence = _validate_meta_legacy_evidence(obj.get("legacy_evidence"), rows_meta)
+    return overview_coords, True, legacy_evidence
+
+
 def parse_and_validate_desk_tsv_metadata(
     comments: Sequence[str],
     plan: TsvHeaderPlan,
@@ -1359,17 +1620,14 @@ def parse_and_validate_desk_tsv_metadata(
     *,
     session_zid: str = "",
 ) -> Optional[Dict[str, Any]]:
-    """Parse and strictly validate a leading Desk metadata line, or return None if absent."""
+    """Parse and strictly validate a leading Desk metadata line (v1 or v2), or return None if absent."""
     meta_line = extract_desk_tsv_metadata_line(comments)
     if meta_line is None:
         return None
     raw_json = meta_line[len(DESK_TSV_META_PREFIX):].strip()
     if not raw_json:
         raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata payload is empty.")
-    obj = _require_key_set(_strict_json_loads(raw_json), allowed=_META_TOP_KEYS, required=_META_TOP_KEYS, label="root")
-    version = _require_exact_int(obj["version"], field_name="version", minimum=1, maximum=1000)
-    if version != DESK_TSV_META_VERSION:
-        raise TsvContractError("INVALID_PAYLOAD", f"Unsupported Desk TSV metadata version {version}.")
+    version, obj = _validate_meta_root_for_version(_strict_json_loads(raw_json))
     hdr_sha = _require_str(obj["headers_sha256"], field_name="headers_sha256")
     if not _SHA256_HEX_RE.match(hdr_sha) or hdr_sha != compute_tsv_headers_sha256(plan.clean_headers):
         raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata headers checksum mismatch.")
@@ -1377,6 +1635,9 @@ def parse_and_validate_desk_tsv_metadata(
     session_meta = _validate_meta_session(obj["session"])
     sentences_meta, sents_by_idx = _validate_meta_sentences(obj["sentences"], row_count)
     rows_meta = _validate_meta_rows(obj["rows"], row_count, data_rows, plan, sents_by_idx, session_zid)
+    overview_coords, overview_available, legacy_ev = _validate_meta_v2_extensions(
+        version, obj, sents_by_idx, rows_meta
+    )
     return {
         "version": version,
         "headers_sha256": hdr_sha,
@@ -1384,6 +1645,9 @@ def parse_and_validate_desk_tsv_metadata(
         "session": session_meta,
         "sentences": sentences_meta,
         "rows": rows_meta,
+        "overview_selections": overview_coords,
+        "overview_selections_available": overview_available,
+        "legacy_evidence": legacy_ev,
     }
 
 
@@ -1525,6 +1789,94 @@ def _build_meta_row_entry(
     return entry
 
 
+def _build_meta_overview_selections(
+    overview_selections: Sequence[Tuple[int, int]],
+    sentences_meta: Sequence[Mapping[str, Any]],
+    rows_meta: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    sents_by_idx = {int(s["sentence_index"]): s for s in sentences_meta}
+    slot_rows_map = _group_meta_rows_by_slot(rows_meta)
+    unique_coords = sorted({(int(c[0]), int(c[1])) for c in overview_selections})
+    result: List[Dict[str, Any]] = []
+    for s_idx, t_ord in unique_coords:
+        slot_rows = slot_rows_map.get((s_idx, t_ord))
+        if s_idx not in sents_by_idx or not slot_rows:
+            raise TsvContractError(
+                "INVALID_STATE",
+                f"Cannot export Overview selection ({s_idx}, {t_ord}) without matching occurrence rows.",
+            )
+        digest = compute_overview_slot_constituents_sha256(
+            s_idx, t_ord, sents_by_idx[s_idx]["sentence_source"], slot_rows
+        )
+        result.append({
+            "sentence_index": s_idx,
+            "token_order": t_ord,
+            "constituents_sha256": digest,
+        })
+    return result
+
+
+def _assert_safe_legacy_ev_fields(key_str: str, value_str: str, kind_str: str) -> None:
+    norm_key = key_str.strip().lower()
+    if not norm_key or norm_key in FORBIDDEN_LEGACY_EVIDENCE_KEYS:
+        raise TsvContractError("INVALID_STATE", "Refusing to serialize unsafe or oversized legacy_evidence.")
+    if len(key_str) > MAX_LEGACY_EVIDENCE_KEY_CHARS or len(value_str) > MAX_LEGACY_EVIDENCE_VALUE_CHARS:
+        raise TsvContractError("INVALID_STATE", "Refusing to serialize unsafe or oversized legacy_evidence.")
+    if kind_str not in LEGACY_EVIDENCE_KINDS:
+        raise TsvContractError("INVALID_STATE", "Refusing to serialize unsafe or oversized legacy_evidence.")
+
+
+def _build_meta_legacy_ev_entry(
+    raw_item: Mapping[str, Any],
+    rows_meta: Sequence[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    if not rows_meta:
+        raise TsvContractError("INVALID_STATE", "Cannot export legacy_evidence without data rows.")
+    ordinal = _require_exact_int(
+        int(raw_item["ordinal"]),
+        field_name="ordinal",
+        minimum=0,
+        maximum=len(rows_meta) - 1,
+    )
+    key_str = str(raw_item["key"])
+    value_str = str(raw_item["value"])
+    target_str = str(raw_item["target"])
+    kind_str = str(raw_item["kind"])
+    _assert_safe_legacy_ev_fields(key_str, value_str, kind_str)
+    return {
+        "ordinal": ordinal,
+        "key": key_str,
+        "value": value_str,
+        "target": target_str,
+        "kind": kind_str,
+        "row_sha256": rows_meta[ordinal]["row_sha256"],
+    }
+
+
+def _build_meta_legacy_evidence(
+    legacy_evidence: Sequence[Mapping[str, Any]],
+    rows_meta: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    if not legacy_evidence:
+        return []
+    entries = sorted(
+        (_build_meta_legacy_ev_entry(item, rows_meta) for item in legacy_evidence),
+        key=lambda e: (e["ordinal"], e["key"]),
+    )
+    if len(entries) > MAX_LEGACY_EVIDENCE_TOTAL:
+        raise TsvContractError("INVALID_STATE", "Legacy evidence exceeds bounded transport limit.")
+    seen: Set[Tuple[int, str]] = set()
+    per_row: Dict[int, int] = {}
+    for entry in entries:
+        sk = (entry["ordinal"], entry["key"])
+        row_cnt = per_row.get(entry["ordinal"], 0) + 1
+        if sk in seen or row_cnt > MAX_LEGACY_EVIDENCE_PER_ROW:
+            raise TsvContractError("INVALID_STATE", "Duplicate or excessive legacy_evidence entries.")
+        seen.add(sk)
+        per_row[entry["ordinal"]] = row_cnt
+    return entries
+
+
 def build_desk_tsv_metadata_comment(
     *,
     session: Mapping[str, Any],
@@ -1534,24 +1886,33 @@ def build_desk_tsv_metadata_comment(
     data_rows: Sequence[Sequence[str]],
     role_fields: Mapping[str, str] = (),
     sanitize_translation_fn: Any = None,
+    overview_selections: Sequence[Tuple[int, int]] = (),
+    legacy_evidence: Sequence[Mapping[str, Any]] = (),
 ) -> str:
-    """Build a bounded single-line versioned Desk metadata comment without parent IDs or secrets."""
+    """Build a bounded single-line version 2 Desk metadata comment without parent IDs or secrets."""
     plan = build_tsv_header_plan(headers, role_fields=role_fields)
     if len(words) != len(data_rows):
         raise TsvContractError("INVALID_STATE", "Word count and TSV row count disagree during download export.")
     if len(data_rows) > MAX_DESK_TSV_ROWS:
         raise TsvContractError("INVALID_STATE", f"Row count exceeds {MAX_DESK_TSV_ROWS} limit.")
-    envelope = {
+    sentences_meta = _build_meta_sentence_list(sentences, sanitize_translation_fn)
+    rows_meta = [
+        _build_meta_row_entry(pos, words[pos], data_rows[pos], plan)
+        for pos in range(len(data_rows))
+    ]
+    overview_meta = _build_meta_overview_selections(overview_selections, sentences_meta, rows_meta)
+    envelope: Dict[str, Any] = {
         "version": DESK_TSV_META_VERSION,
         "headers_sha256": compute_tsv_headers_sha256(plan.clean_headers),
         "row_count": len(data_rows),
         "session": _build_meta_session_obj(session),
-        "sentences": _build_meta_sentence_list(sentences, sanitize_translation_fn),
-        "rows": [
-            _build_meta_row_entry(pos, words[pos], data_rows[pos], plan)
-            for pos in range(len(data_rows))
-        ],
+        "sentences": sentences_meta,
+        "rows": rows_meta,
+        "overview_selections": overview_meta,
     }
+    legacy_meta = _build_meta_legacy_evidence(legacy_evidence, rows_meta)
+    if legacy_meta:
+        envelope["legacy_evidence"] = legacy_meta
     line = f"{DESK_TSV_META_PREFIX} {json.dumps(envelope, ensure_ascii=True, separators=(',', ':'))}"
     if len(line.encode("utf-8")) > MAX_DESK_TSV_META_BYTES:
         raise TsvContractError(
@@ -1608,6 +1969,12 @@ def _validate_legacy_restore_coords(
     return mode, inferred, warnings
 
 
+def _overview_mode_and_warnings(overview_available: bool) -> Tuple[str, List[str]]:
+    if overview_available:
+        return OVERVIEW_SELECTIONS_MODE_EXACT, []
+    return OVERVIEW_SELECTIONS_MODE_UNAVAILABLE, [LEGACY_OVERVIEW_UNAVAILABLE_WARNING]
+
+
 def validate_tsv_records_for_restore(
     comments: Sequence[str],
     headers: Sequence[str],
@@ -1622,10 +1989,14 @@ def validate_tsv_records_for_restore(
     validate_tsv_owner_column(plan, data_rows, session_zid)
     desk_meta = parse_and_validate_desk_tsv_metadata(comments, plan, data_rows, session_zid=session_zid)
     if desk_meta is not None:
+        overview_available = bool(desk_meta.get("overview_selections_available", False))
+        ov_mode, ov_warnings = _overview_mode_and_warnings(overview_available)
         return {
             "identity_mode": IDENTITY_MODE_EXACT_METADATA,
             "identity_inferred": False,
-            "warnings": [],
+            "warnings": ov_warnings,
+            "overview_selections_mode": ov_mode,
+            "overview_selections_available": overview_available,
             "desk_meta": desk_meta,
             "plan": plan,
         }
@@ -1633,15 +2004,20 @@ def validate_tsv_records_for_restore(
         return {
             "identity_mode": IDENTITY_MODE_LEGACY_INFERRED,
             "identity_inferred": False,
-            "warnings": [],
+            "warnings": [LEGACY_OVERVIEW_UNAVAILABLE_WARNING],
+            "overview_selections_mode": OVERVIEW_SELECTIONS_MODE_UNAVAILABLE,
+            "overview_selections_available": False,
             "desk_meta": None,
             "plan": plan,
         }
     mode, inferred, warnings = _validate_legacy_restore_coords(plan, data_rows, session_zid)
+    warnings.append(LEGACY_OVERVIEW_UNAVAILABLE_WARNING)
     return {
         "identity_mode": mode,
         "identity_inferred": inferred,
         "warnings": warnings,
+        "overview_selections_mode": OVERVIEW_SELECTIONS_MODE_UNAVAILABLE,
+        "overview_selections_available": False,
         "desk_meta": None,
         "plan": plan,
     }
@@ -1766,3 +2142,264 @@ def reconstruct_migration_source_text(
             )
         parts.append(src)
     return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Historical Stored Extra-Field Projection for Read-Only Restore (F2)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class StoredExtraProjection:
+    """Read-only projection of persisted words.extra_fields without DB mutation."""
+
+    extra_headers: Tuple[str, ...]
+    projected_row_extras: Tuple[Dict[str, Any], ...]
+    legacy_evidence: Tuple[Dict[str, Any], ...]
+    warnings: Tuple[str, ...]
+    export_blocked_reason: Optional[str]
+
+
+class _ExtraProjectionState:
+    __slots__ = ("extra_headers", "extra_by_norm", "legacy_evidence", "warnings", "seen_warnings", "blocked_reason")
+
+    def __init__(self) -> None:
+        self.extra_headers: List[str] = []
+        self.extra_by_norm: Dict[str, str] = {}
+        self.legacy_evidence: List[Dict[str, Any]] = []
+        self.warnings: List[str] = []
+        self.seen_warnings: Set[str] = set()
+        self.blocked_reason: Optional[str] = None
+
+    def add_warning(self, message: str) -> None:
+        if message not in self.seen_warnings:
+            self.seen_warnings.add(message)
+            self.warnings.append(message)
+
+    def block_export(self, reason: str) -> None:
+        if self.blocked_reason is None:
+            self.blocked_reason = reason
+
+
+def _is_internal_extra_key(raw_k: Any) -> bool:
+    return str(raw_k).strip().lower().replace("_", "") in ("extrafields", "occurrencedata")
+
+
+def _scalar_extra_text(raw_v: Any) -> Optional[str]:
+    if raw_v is None:
+        return ""
+    if isinstance(raw_v, (str, int, float, bool)):
+        return str(raw_v)
+    return None
+
+
+def _group_row_extra_entries(
+    extra: Mapping[str, Any],
+) -> Tuple[Dict[str, List[Tuple[str, Any]]], bool]:
+    grouped: Dict[str, List[Tuple[str, Any]]] = {}
+    has_blank = False
+    for raw_k, raw_v in extra.items():
+        if _is_internal_extra_key(raw_k):
+            continue
+        key_str = str(raw_k)
+        norm = key_str.strip().lower()
+        if not norm:
+            has_blank = True
+            continue
+        grouped.setdefault(norm, []).append((key_str, raw_v))
+    return grouped, has_blank
+
+
+def _pick_canonical_entry(canon_col: str, entries: Sequence[Tuple[str, Any]]) -> Tuple[str, Any]:
+    for key_str, raw_v in entries:
+        if key_str == canon_col:
+            return key_str, raw_v
+    return sorted(entries, key=lambda pair: pair[0])[0]
+
+
+def _check_evidence_representable(
+    key_str: str,
+    raw_v: Any,
+    *,
+    row_ev_count: int,
+    total_ev_count: int,
+) -> Tuple[Optional[str], Optional[str]]:
+    norm = key_str.strip().lower()
+    if norm in FORBIDDEN_LEGACY_EVIDENCE_KEYS:
+        return None, "Stored historical extra_fields contains a restricted owner/path/command key."
+    if len(key_str) > MAX_LEGACY_EVIDENCE_KEY_CHARS:
+        return None, "Stored historical extra_fields contains an oversized alias key."
+    val_str = _scalar_extra_text(raw_v)
+    if val_str is None:
+        return None, "Stored historical extra_fields contains a non-scalar alias value."
+    if len(val_str) > MAX_LEGACY_EVIDENCE_VALUE_CHARS:
+        return None, "Stored historical extra_fields contains an oversized alias value."
+    if row_ev_count >= MAX_LEGACY_EVIDENCE_PER_ROW or total_ev_count >= MAX_LEGACY_EVIDENCE_TOTAL:
+        return None, "Stored historical extra_fields exceeds bounded legacy evidence limits."
+    return val_str, None
+
+
+def _append_legacy_evidence(
+    state: _ExtraProjectionState,
+    ordinal: int,
+    key_str: str,
+    raw_v: Any,
+    target: str,
+    kind: str,
+    row_ev_count: int,
+) -> int:
+    val_str, block_msg = _check_evidence_representable(
+        key_str, raw_v, row_ev_count=row_ev_count, total_ev_count=len(state.legacy_evidence)
+    )
+    if block_msg is not None:
+        state.block_export(block_msg)
+        return row_ev_count
+    state.legacy_evidence.append({
+        "ordinal": ordinal,
+        "key": key_str,
+        "value": val_str,
+        "target": target,
+        "kind": kind,
+    })
+    return row_ev_count + 1
+
+
+def _classify_role_alias_group(
+    state: _ExtraProjectionState,
+    ordinal: int,
+    target: str,
+    entries: Sequence[Tuple[str, Any]],
+    row_ev_count: int,
+) -> int:
+    for key_str, raw_v in sorted(entries, key=lambda pair: pair[0]):
+        row_ev_count = _append_legacy_evidence(
+            state, ordinal, key_str, raw_v, target, "role_alias", row_ev_count
+        )
+    state.add_warning(LEGACY_ROLE_ALIAS_WARNING)
+    return row_ev_count
+
+
+def _classify_alias_siblings(
+    state: _ExtraProjectionState,
+    ordinal: int,
+    canon_col: str,
+    winner_key: str,
+    winner_text: Optional[str],
+    entries: Sequence[Tuple[str, Any]],
+    row_ev_count: int,
+) -> int:
+    for key_str, raw_v in sorted(entries, key=lambda pair: pair[0]):
+        if key_str == winner_key:
+            continue
+        sib_text = _scalar_extra_text(raw_v)
+        if winner_text is not None and sib_text == winner_text:
+            continue
+        row_ev_count = _append_legacy_evidence(
+            state, ordinal, key_str, raw_v, canon_col, "conflict_alias", row_ev_count
+        )
+        state.add_warning(LEGACY_CONFLICT_ALIAS_WARNING)
+    return row_ev_count
+
+
+def _classify_projected_group(
+    state: _ExtraProjectionState,
+    ordinal: int,
+    canon_col: str,
+    entries: Sequence[Tuple[str, Any]],
+    projected: Dict[str, Any],
+    row_ev_count: int,
+) -> int:
+    winner_key, winner_val = _pick_canonical_entry(canon_col, entries)
+    projected[canon_col] = winner_val
+    winner_text = _scalar_extra_text(winner_val)
+    if winner_text is None:
+        state.block_export("Stored historical extra_fields contains a non-scalar column value.")
+    if winner_key != canon_col:
+        row_ev_count = _append_legacy_evidence(
+            state, ordinal, winner_key, winner_val, canon_col, "padded_header", row_ev_count
+        )
+        state.add_warning(LEGACY_PADDED_HEADER_WARNING)
+    return _classify_alias_siblings(
+        state, ordinal, canon_col, winner_key, winner_text, entries, row_ev_count
+    )
+
+
+def _register_unmapped_extra_header(
+    state: _ExtraProjectionState,
+    norm: str,
+    entries: Sequence[Tuple[str, Any]],
+) -> str:
+    existing = state.extra_by_norm.get(norm)
+    if existing is not None:
+        return existing
+    clean_name = sorted(entries, key=lambda pair: pair[0])[0][0].strip()
+    if norm in FORBIDDEN_LEGACY_EVIDENCE_KEYS:
+        state.block_export("Stored historical extra_fields contains a restricted owner/path/command key.")
+    state.extra_by_norm[norm] = clean_name
+    state.extra_headers.append(clean_name)
+    return clean_name
+
+
+def _role_or_consumed_target(
+    base_plan: TsvHeaderPlan,
+    alias_to_role: Mapping[str, str],
+    norm: str,
+) -> Optional[str]:
+    if norm in alias_to_role:
+        return alias_to_role[norm]
+    base_idx = base_plan.index_by_norm.get(norm)
+    if base_idx is not None and base_idx in base_plan.consumed_indices:
+        return base_plan.clean_headers[base_idx]
+    return None
+
+
+def _classify_single_word_extras(
+    state: _ExtraProjectionState,
+    base_plan: TsvHeaderPlan,
+    alias_to_role: Mapping[str, str],
+    ordinal: int,
+    extra: Mapping[str, Any],
+) -> Dict[str, Any]:
+    grouped, has_blank = _group_row_extra_entries(extra)
+    if has_blank:
+        state.block_export("Stored historical extra_fields contains a blank header key.")
+    projected: Dict[str, Any] = {}
+    row_ev_count = 0
+    for norm in sorted(grouped):
+        entries = grouped[norm]
+        role_target = _role_or_consumed_target(base_plan, alias_to_role, norm)
+        if role_target is not None:
+            row_ev_count = _classify_role_alias_group(state, ordinal, role_target, entries, row_ev_count)
+            continue
+        base_idx = base_plan.index_by_norm.get(norm)
+        canon_col = (
+            base_plan.clean_headers[base_idx]
+            if base_idx is not None
+            else _register_unmapped_extra_header(state, norm, entries)
+        )
+        row_ev_count = _classify_projected_group(state, ordinal, canon_col, entries, projected, row_ev_count)
+    return projected
+
+
+def classify_stored_extra_fields_for_restore(
+    *,
+    base_plan: TsvHeaderPlan,
+    words: Sequence[Mapping[str, Any]],
+    parsed_extras: Sequence[Mapping[str, Any]],
+    role_fields: Mapping[str, str] = (),
+) -> StoredExtraProjection:
+    """Classify already-stored extra_fields into canonical headers, projected values, and legacy evidence."""
+    state = _ExtraProjectionState()
+    alias_to_role = _build_role_synonym_map(role_fields)
+    projected_rows: List[Dict[str, Any]] = []
+    for ordinal in range(len(words)):
+        raw_extra = parsed_extras[ordinal] if ordinal < len(parsed_extras) else {}
+        projected_rows.append(
+            _classify_single_word_extras(state, base_plan, alias_to_role, ordinal, raw_extra or {})
+        )
+    ordered_evidence = sorted(state.legacy_evidence, key=lambda item: (item["ordinal"], item["key"]))
+    return StoredExtraProjection(
+        extra_headers=tuple(state.extra_headers),
+        projected_row_extras=tuple(projected_rows),
+        legacy_evidence=tuple(ordered_evidence),
+        warnings=tuple(state.warnings),
+        export_blocked_reason=state.blocked_reason,
+    )

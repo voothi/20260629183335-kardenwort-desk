@@ -5498,22 +5498,15 @@ class SqliteStorageAdapter(StorageAdapter):
                     headers.append("SentenceSource")
                     existing_h.add("sentencesource")
 
-            # Preserve and append any unmapped custom columns found in extra_fields
-            extra_headers = []
-            seen_headers = {header.lower() for header in headers}
+            # Validate canonical base headers immediately and parse all stored extra_fields strictly
+            base_roles = self._role_fields(headers)
+            base_plan = tsv_contracts.build_tsv_header_plan(headers, role_fields=base_roles)
             from kardenwort_db import parse_extra_fields_strict
+            parsed_extras_by_word: Dict[int, Dict[str, Any]] = {}
             for word in db_words:
-                ef = parse_extra_fields_strict(word.get("extra_fields"), record_label=f"word_id={word.get('id', '?')}")
-                if ef:
-                    for k in ef.keys():
-                        k_norm = k.strip().lower().replace("_", "")
-                        if k_norm in ("extrafields", "occurrencedata"):
-                            continue
-                        if k.lower() not in seen_headers:
-                            extra_headers.append(k)
-                            seen_headers.add(k.lower())
-            headers.extend(extra_headers)
-            header_pairs = [(header, header.lower()) for header in headers]
+                parsed_extras_by_word[id(word)] = parse_extra_fields_strict(
+                    word.get("extra_fields"), record_label=f"word_id={word.get('id', '?')}"
+                )
 
             # Dynamic Context Reconstruction
             context_window_left = 1
@@ -5547,6 +5540,16 @@ class SqliteStorageAdapter(StorageAdapter):
                 seen_tokens.add(token_key)
                 unique_db_words.append(word)
 
+            # Read-only projection of persisted historical extra_fields (never writes to SQLite)
+            extra_projection = tsv_contracts.classify_stored_extra_fields_for_restore(
+                base_plan=base_plan,
+                words=unique_db_words,
+                parsed_extras=[parsed_extras_by_word[id(w)] for w in unique_db_words],
+                role_fields=base_roles,
+            )
+            headers.extend(extra_projection.extra_headers)
+            header_pairs = [(header, header.lower()) for header in headers]
+
             overview_selected_coords: Set[Tuple[int, int]] = set()
             if include_overview_selections:
                 overview_selected_coords = self.get_overview_selection_coords(zid, zid=zid, _connection=connection)
@@ -5578,7 +5581,7 @@ class SqliteStorageAdapter(StorageAdapter):
             sent_dst_role_field = restore_roles.get('sentence_destination', 'SentenceDestination').lower()
             sent_dst2_role_field = restore_roles.get('sentence_destination2', 'SentenceDestination2').lower()
             data_rows = []
-            for word in unique_db_words:
+            for word_idx, word in enumerate(unique_db_words):
                 s_idx = word.get("sentence_index", 1)
                 sent_record = sentences_by_idx.get(s_idx, {})
 
@@ -5633,9 +5636,7 @@ class SqliteStorageAdapter(StorageAdapter):
                 sent_ipa = sent_record.get("sentence_source_ipa") or ""
                 sent_audio = sent_record.get("sentence_source_audio") or ""
 
-                extra_fields = parse_extra_fields_strict(
-                    word.get("extra_fields"), record_label=f"word_id={word.get('id', '?')}"
-                )
+                extra_fields = extra_projection.projected_row_extras[word_idx]
                 indexed_extra_fields = case_insensitive_fields(extra_fields)
 
                 row_cells = []
@@ -5747,6 +5748,9 @@ class SqliteStorageAdapter(StorageAdapter):
                 "session": session,
                 "sentences": db_sentences,
                 "words": unique_db_words,
+                "legacy_extra_evidence": list(extra_projection.legacy_evidence),
+                "restore_warnings": list(extra_projection.warnings),
+                "legacy_export_blocked_reason": extra_projection.export_blocked_reason,
             }
             if include_overview_selections:
                 restored_payload["overview_selections"] = set(overview_selected_coords)
@@ -24113,6 +24117,37 @@ def _build_tsv_word_record(
     }
 
 
+def _merge_legacy_evidence_into_words(
+    word_list: List[Dict[str, Any]],
+    legacy_evidence: Sequence[Dict[str, Any]],
+) -> None:
+    """Restore raw role_alias and conflict_alias evidence into extra_fields without promoting child flags."""
+    for item in legacy_evidence:
+        if item.get("kind") not in ("role_alias", "conflict_alias"):
+            continue
+        ordinal = int(item["ordinal"])
+        target_word = word_list[ordinal]
+        extra = dict(target_word.get("extra_fields") or {})
+        extra[str(item["key"])] = str(item["value"])
+        target_word["extra_fields"] = extra
+
+
+def _overview_selection_meta_info(desk_meta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if desk_meta is not None and desk_meta.get("overview_selections_available"):
+        return {
+            "overview_selections": list(desk_meta.get("overview_selections") or ()),
+            "overview_selections_available": True,
+            "overview_selections_mode": tsv_contracts.OVERVIEW_SELECTIONS_MODE_EXACT,
+            "warnings": [],
+        }
+    return {
+        "overview_selections": [],
+        "overview_selections_available": False,
+        "overview_selections_mode": tsv_contracts.OVERVIEW_SELECTIONS_MODE_UNAVAILABLE,
+        "warnings": [tsv_contracts.LEGACY_OVERVIEW_UNAVAILABLE_WARNING],
+    }
+
+
 def _extract_tsv_rows_from_desk_meta(
     plan: Any,
     data_rows: List[List[str]],
@@ -24139,12 +24174,14 @@ def _extract_tsv_rows_from_desk_meta(
         for row_idx, row in enumerate(data_rows)
         for meta_row in (desk_meta["rows"][row_idx],)
     ]
+    _merge_legacy_evidence_into_words(word_list, desk_meta.get("legacy_evidence") or ())
     _validate_tsv_bundle_word_coords(word_list, file_zid)
+    ov_info = _overview_selection_meta_info(desk_meta)
     return sent_map, word_list, {
         "identity_mode": tsv_contracts.IDENTITY_MODE_EXACT_METADATA,
         "identity_inferred": False,
-        "warnings": [],
         "desk_meta": desk_meta,
+        **ov_info,
     }
 
 
@@ -24196,6 +24233,8 @@ def _extract_tsv_rows_from_legacy_plan(
         )
 
     _validate_tsv_bundle_word_coords(word_list, file_zid)
+    warnings = [tsv_contracts.LEGACY_INFERRED_WARNING] if inferred else []
+    warnings.append(tsv_contracts.LEGACY_OVERVIEW_UNAVAILABLE_WARNING)
     return _reconcile_tsv_sentence_groups(obs_groups, file_zid), word_list, {
         "identity_mode": (
             tsv_contracts.IDENTITY_MODE_LEGACY_INFERRED
@@ -24203,7 +24242,10 @@ def _extract_tsv_rows_from_legacy_plan(
             else tsv_contracts.IDENTITY_MODE_EXACT_EXPLICIT
         ),
         "identity_inferred": inferred,
-        "warnings": [tsv_contracts.LEGACY_INFERRED_WARNING] if inferred else [],
+        "warnings": warnings,
+        "overview_selections": [],
+        "overview_selections_available": False,
+        "overview_selections_mode": tsv_contracts.OVERVIEW_SELECTIONS_MODE_UNAVAILABLE,
         "desk_meta": None,
     }
 
@@ -24374,6 +24416,11 @@ def parse_tsv_to_bundle(
         "identity_mode": meta_info["identity_mode"],
         "identity_inferred": meta_info["identity_inferred"],
         "warnings": meta_info["warnings"],
+        "overview_selections": list(meta_info.get("overview_selections") or ()),
+        "overview_selections_available": bool(meta_info.get("overview_selections_available", False)),
+        "overview_selections_mode": meta_info.get(
+            "overview_selections_mode", tsv_contracts.OVERVIEW_SELECTIONS_MODE_UNAVAILABLE
+        ),
     }
 
 
@@ -24401,6 +24448,34 @@ def _resolve_migration_source_text(
     except tsv_contracts.TsvContractError as err:
         raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
     return reconstructed, "reconstructed_from_sentences"
+
+
+def _persist_migrated_bundle_atomic(
+    db: Any,
+    *,
+    session_record: Dict[str, Any],
+    sentences: List[Dict[str, Any]],
+    words: List[Dict[str, Any]],
+    overview_selections: Sequence[Tuple[int, int]],
+    zid: str,
+    allow_companion_source_text: bool,
+) -> None:
+    """Commit migrated parent, children, and Overview-only selections in one BEGIN IMMEDIATE transaction."""
+    with db.get_connection(zid=zid) as conn:
+        db.save_session_bundle(
+            session=session_record,
+            sentences=sentences,
+            words=words,
+            zid=zid,
+            connection=conn,
+            insert_only=True,
+            save_mode=bundle_contracts.SAVE_MODE_REPLACE,
+            allow_companion_source_text=allow_companion_source_text,
+        )
+        if overview_selections:
+            db.insert_overview_selections_in_tx(
+                conn, session_record["zid"], overview_selections, require_table=True
+            )
 
 
 def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid: Optional[str] = None) -> Dict[str, Any]:
@@ -24535,14 +24610,15 @@ def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid:
                 "source_raw_text": source_raw_text,
             }
 
+            overview_selections = list(meta_info.get("overview_selections") or ())
             try:
-                db.save_session_bundle(
-                    session=session_record,
+                _persist_migrated_bundle_atomic(
+                    db,
+                    session_record=session_record,
                     sentences=list(sent_map.values()),
                     words=word_list,
+                    overview_selections=overview_selections,
                     zid=zid or file_zid,
-                    insert_only=True,
-                    save_mode=bundle_contracts.SAVE_MODE_REPLACE,
                     allow_companion_source_text=(source_origin in ("companion_exact", "companion_unsuffixed")),
                 )
             except QuerySecurityError as conflict_err:
@@ -24566,6 +24642,11 @@ def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid:
                 "source_origin": source_origin,
                 "identity_mode": meta_info["identity_mode"],
                 "identity_inferred": meta_info["identity_inferred"],
+                "overview_selections_mode": meta_info.get(
+                    "overview_selections_mode", tsv_contracts.OVERVIEW_SELECTIONS_MODE_UNAVAILABLE
+                ),
+                "overview_selections_available": bool(meta_info.get("overview_selections_available", False)),
+                "overview_selections_count": len(overview_selections),
                 "warnings": meta_info["warnings"],
                 "sentences": len(sent_map),
                 "words": len(word_list),

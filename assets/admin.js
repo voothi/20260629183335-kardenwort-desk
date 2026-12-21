@@ -105,6 +105,7 @@ function populateSelectOptions(selectEl, items) {
 
 // Helper: Authenticated bounded download using X-API-Token header and Blob URL cleanup
 const MAX_ADMIN_DOWNLOAD_BYTES = 64 * 1024 * 1024;
+const MAX_ADMIN_IMPORT_TSV_BYTES = 10 * 1024 * 1024;
 
 function triggerBlobDownload(blob, filename) {
     if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
@@ -1660,6 +1661,25 @@ async function decodeUploadedTsvStrictUtf8(file) {
     }
 }
 
+async function uploadImportedTsvFile(text, fname) {
+    const jsonBody = JSON.stringify({
+        tsv_content: text,
+        filename: fname
+    });
+    const jsonBytes = new TextEncoder().encode(jsonBody).length;
+    if (jsonBytes <= MAX_ADMIN_IMPORT_TSV_BYTES) {
+        return apiFetch('/api/v1/sessions/import-tsv', {
+            method: 'POST',
+            body: jsonBody
+        });
+    }
+    return apiFetch(`/api/v1/sessions/import-tsv?filename=${encodeURIComponent(fname)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/tab-separated-values; charset=utf-8' },
+        body: text
+    });
+}
+
 function renderTsvImportBatchStatus(statusDiv, results, counts) {
     statusDiv.textContent = '';
     const { successCount, conflictCount, errorCount } = counts;
@@ -1686,6 +1706,9 @@ function renderTsvImportBatchStatus(statusDiv, results, counts) {
             li.setAttribute('data-testid', 'admin-import-result');
             li.setAttribute('data-outcome', item.outcome);
             li.setAttribute('data-filename', item.filename);
+            if (item.overviewMode) {
+                li.setAttribute('data-overview-mode', item.overviewMode);
+            }
             li.textContent = `${item.filename}: ${item.detail}`;
             list.appendChild(li);
         }
@@ -1709,18 +1732,20 @@ async function handleTsvFileUpload(files) {
         const fname = file && file.name ? file.name : 'unnamed.tsv';
         try {
             const text = await decodeUploadedTsvStrictUtf8(file);
-            const res = await apiFetch('/api/v1/sessions/import-tsv', {
-                method: 'POST',
-                body: JSON.stringify({
-                    tsv_content: text,
-                    filename: fname
-                })
-            });
+            const res = await uploadImportedTsvFile(text, fname);
             successCount++;
             const createdZid = res.session_zid || fname;
             const inferredSuffix = res.identity_inferred ? '; legacy inferred coordinates' : '';
-            const detail = `Imported ${createdZid} (${res.sentences_count} sent, ${res.words_count} words${inferredSuffix})`;
-            results.push({ filename: fname, outcome: 'imported', detail });
+            const overviewNotice = res.overview_selections_available === false
+                ? '; Overview selection history unavailable in legacy TSV'
+                : '';
+            const detail = `Imported ${createdZid} (${res.sentences_count} sent, ${res.words_count} words${inferredSuffix}${overviewNotice})`;
+            results.push({
+                filename: fname,
+                outcome: 'imported',
+                detail,
+                overviewMode: res.overview_selections_mode || ''
+            });
             showToast(`Ingested session ${createdZid} (${res.sentences_count} sent, ${res.words_count} words)`, 'success');
         } catch (err) {
             const isConflict = Boolean(err && err.status === 409);

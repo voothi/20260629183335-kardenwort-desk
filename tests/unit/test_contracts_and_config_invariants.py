@@ -4488,3 +4488,269 @@ def test_step716_phase3_project_synthesis_admission_and_receipt_contracts():
     assert ac.verify_project_materialization_receipt(
         None, session_zid="20261221190001", project_id=7, normalized_language="auto", enrich_headings=False
     ) is False
+
+
+def test_phase4_v2_envelope_reader_and_legacy_projection_contracts():
+    """Phase 4 Task 4.3: v2 reader accepts valid v2 envelopes, rejects tampering, and classifies legacy extras."""
+    import json
+
+    import kardenwort_tsv_contracts as tc
+
+    headers = [
+        "TokenOrder",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "Quotation",
+        "WordSource",
+        "WordDestination",
+        "DeskSelected",
+        "Note",
+    ]
+    plan = tc.build_tsv_header_plan(headers)
+    # 4 rows covering neither (1,0), child-only (1,2), Overview-only contraction (1,5), both (3,12)
+    rows = [
+        ["0", "1", "Im Haus.", "Haus", "Haus", "dom", "", ""],
+        ["2", "1", "Im Haus.", "das", "der", "art", "1", "child-only"],
+        ["5", "1", "Im Haus.", "im", "in", "v", "", "ov-member-a"],
+        ["5", "1", "Im Haus.", "im", "dem", "art", "", "ov-member-b"],
+        ["12", "3", "Buch.", "Buch", "Buch", "kniga", "1", "both"],
+    ]
+
+    def _row_meta(pos: int, s_idx: int, t_ord: int, q: str, lemma: str) -> dict:
+        return {
+            "ordinal": pos,
+            "sentence_index": s_idx,
+            "token_order": t_ord,
+            "quotation": q,
+            "lemma": lemma,
+            "row_sha256": tc.compute_tsv_row_sha256(rows[pos], header_count=len(headers)),
+            "word_provenance": None,
+        }
+
+    def _make_v2_envelope(include_legacy: bool = True) -> dict:
+        rm = [
+            _row_meta(0, 1, 0, "Haus", "Haus"),
+            _row_meta(1, 1, 2, "das", "der"),
+            _row_meta(2, 1, 5, "im", "in"),
+            _row_meta(3, 1, 5, "im", "dem"),
+            _row_meta(4, 3, 12, "Buch", "Buch"),
+        ]
+        env = {
+            "version": 2,
+            "headers_sha256": tc.compute_tsv_headers_sha256(plan.clean_headers),
+            "row_count": len(rows),
+            "session": {
+                "slug": "p4-v2",
+                "source_language": "de",
+                "target_language": "ru",
+                "text_mode": "multi",
+                "source_raw_text": "Im Haus.\n\nBuch.",
+            },
+            "sentences": [
+                {
+                    "sentence_index": 1,
+                    "sentence_source": "Im Haus.",
+                    "sentence_destination": None,
+                    "sentence_destination2": None,
+                    "sentence_source_ipa": None,
+                    "sentence_source_audio": None,
+                    "text_provenance": None,
+                },
+                {
+                    "sentence_index": 2,
+                    "sentence_source": "",
+                    "sentence_destination": None,
+                    "sentence_destination2": None,
+                    "sentence_source_ipa": None,
+                    "sentence_source_audio": None,
+                    "text_provenance": None,
+                },
+                {
+                    "sentence_index": 3,
+                    "sentence_source": "Buch.",
+                    "sentence_destination": None,
+                    "sentence_destination2": None,
+                    "sentence_source_ipa": None,
+                    "sentence_source_audio": None,
+                    "text_provenance": None,
+                },
+            ],
+            "rows": rm,
+            "overview_selections": [
+                {
+                    "sentence_index": 1,
+                    "token_order": 5,
+                    "constituents_sha256": tc.compute_overview_slot_constituents_sha256(
+                        1, 5, "Im Haus.", [rm[2], rm[3]]
+                    ),
+                },
+                {
+                    "sentence_index": 3,
+                    "token_order": 12,
+                    "constituents_sha256": tc.compute_overview_slot_constituents_sha256(
+                        3, 12, "Buch.", [rm[4]]
+                    ),
+                },
+            ],
+        }
+        if include_legacy:
+            env["legacy_evidence"] = [
+                {
+                    "ordinal": 0,
+                    "key": " Note ",
+                    "value": "alt-memo",
+                    "target": "Note",
+                    "kind": "conflict_alias",
+                    "row_sha256": rm[0]["row_sha256"],
+                },
+                {
+                    "ordinal": 0,
+                    "key": "selected",
+                    "value": "1",
+                    "target": "selected",
+                    "kind": "role_alias",
+                    "row_sha256": rm[0]["row_sha256"],
+                },
+            ]
+        return env
+
+    # 1. Valid v2 envelope with and without optional legacy_evidence
+    v2_line = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(_make_v2_envelope(True), ensure_ascii=True)}"
+    parsed_v2 = tc.parse_and_validate_desk_tsv_metadata([v2_line], plan, rows)
+    assert parsed_v2 is not None
+    assert parsed_v2["version"] == 2
+    assert parsed_v2["overview_selections_available"] is True
+    assert parsed_v2["overview_selections"] == [(1, 5), (3, 12)]
+    assert len(parsed_v2["legacy_evidence"]) == 2
+    assert parsed_v2["legacy_evidence"][1]["key"] == "selected"
+
+    v2_no_leg = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(_make_v2_envelope(False), ensure_ascii=True)}"
+    parsed_v2_nl = tc.parse_and_validate_desk_tsv_metadata([v2_no_leg], plan, rows)
+    assert parsed_v2_nl is not None and parsed_v2_nl["legacy_evidence"] == []
+    assert tc.validate_tsv_records_for_restore([v2_no_leg], headers, rows, session_zid="20261221430001")[
+        "overview_selections_mode"
+    ] == tc.OVERVIEW_SELECTIONS_MODE_EXACT
+
+    # 2. v1 envelope stays readable with overview_selections_available=False and warning
+    v1_env = _make_v2_envelope(False)
+    v1_env.pop("overview_selections")
+    v1_env["version"] = 1
+    v1_line = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(v1_env, ensure_ascii=True)}"
+    v1_res = tc.validate_tsv_records_for_restore([v1_line], headers, rows, session_zid="20261221430001")
+    assert v1_res["overview_selections_available"] is False
+    assert v1_res["overview_selections_mode"] == tc.OVERVIEW_SELECTIONS_MODE_UNAVAILABLE
+    assert tc.LEGACY_OVERVIEW_UNAVAILABLE_WARNING in v1_res["warnings"]
+
+    # 3. Negative controls for v2 envelope
+    def _mut(fn, include_legacy: bool = True) -> dict:
+        env = _make_v2_envelope(include_legacy)
+        fn(env)
+        return env
+
+    bad_cases: list[tuple[str, dict]] = [
+        ("missing-overview", _mut(lambda e: e.pop("overview_selections"))),
+        ("version-3", _mut(lambda e: e.__setitem__("version", 3))),
+        ("version-0", _mut(lambda e: e.__setitem__("version", 0))),
+        ("version-bool", _mut(lambda e: e.__setitem__("version", True))),
+        ("orphan-sent", _mut(lambda e: e["overview_selections"].append({
+            "sentence_index": 9, "token_order": 0, "constituents_sha256": "0" * 64
+        }))),
+        ("orphan-zero-word-sent", _mut(lambda e: e["overview_selections"].append({
+            "sentence_index": 2, "token_order": 0, "constituents_sha256": "0" * 64
+        }))),
+        ("orphan-tok", _mut(lambda e: e["overview_selections"].append({
+            "sentence_index": 1, "token_order": 7, "constituents_sha256": "0" * 64
+        }))),
+        ("dup-overview", _mut(lambda e: e["overview_selections"].append(dict(e["overview_selections"][0])))),
+        ("unsorted-overview", _mut(lambda e: e.__setitem__(
+            "overview_selections", list(reversed(e["overview_selections"]))
+        ))),
+        ("bad-digest", _mut(lambda e: e["overview_selections"][0].__setitem__("constituents_sha256", "a" * 64))),
+        ("bool-coord", _mut(lambda e: e["overview_selections"][0].__setitem__("sentence_index", True))),
+        ("neg-coord", _mut(lambda e: e["overview_selections"][0].__setitem__("token_order", -1))),
+        ("overflow-coord", _mut(lambda e: e["overview_selections"][0].__setitem__("token_order", 10**12))),
+        ("unknown-top-key", _mut(lambda e: e.__setitem__("session_zid", "20261221430001"))),
+        ("forbidden-path-key", _mut(lambda e: e.__setitem__("path", "C:/secret"))),
+        ("forbidden-cmd-key", _mut(lambda e: e.__setitem__("command", "whoami"))),
+        ("ev-bad-sha", _mut(lambda e: e["legacy_evidence"][0].__setitem__("row_sha256", "b" * 64))),
+        ("ev-bad-ordinal", _mut(lambda e: e["legacy_evidence"][0].__setitem__("ordinal", 99))),
+        ("ev-forbidden-key", _mut(lambda e: e["legacy_evidence"][0].__setitem__("key", "path"))),
+        ("ev-bad-kind", _mut(lambda e: e["legacy_evidence"][0].__setitem__("kind", "invented"))),
+        ("ev-oversize-val", _mut(lambda e: e["legacy_evidence"][0].__setitem__(
+            "value", "x" * (tc.MAX_LEGACY_EVIDENCE_VALUE_CHARS + 1)
+        ))),
+        ("ev-oversize-key", _mut(lambda e: e["legacy_evidence"][0].__setitem__(
+            "key", "k" * (tc.MAX_LEGACY_EVIDENCE_KEY_CHARS + 1)
+        ))),
+        ("ev-unsorted", _mut(lambda e: e.__setitem__("legacy_evidence", list(reversed(e["legacy_evidence"]))))),
+        ("ev-dup", _mut(lambda e: e["legacy_evidence"].append(dict(e["legacy_evidence"][0])))),
+    ]
+    for label, env in bad_cases:
+        line = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(env, ensure_ascii=True)}"
+        with pytest.raises(tc.TsvContractError) as exc:
+            tc.parse_and_validate_desk_tsv_metadata([line], plan, rows)
+        assert exc.value.error_code == "INVALID_PAYLOAD", label
+
+    # Swapped token content at selected Overview slot invalidates constituents_sha256
+    swapped_rows = list(rows)
+    swapped_rows[2] = ["5", "1", "Im Haus.", "im", "auf", "v", "", "ov-member-a"]
+    with pytest.raises(tc.TsvContractError) as swap_exc:
+        tc.parse_and_validate_desk_tsv_metadata([v2_line], plan, swapped_rows)
+    assert swap_exc.value.error_code == "INVALID_PAYLOAD"
+
+    # Deliberate metadata removal on v2 TSV degrades explicitly to unavailable Overview history
+    assert tc.parse_and_validate_desk_tsv_metadata([], plan, rows) is None
+    stripped_res = tc.validate_tsv_records_for_restore([], headers, rows, session_zid="20261221430001")
+    assert stripped_res["overview_selections_available"] is False
+    assert stripped_res["overview_selections_mode"] == tc.OVERVIEW_SELECTIONS_MODE_UNAVAILABLE
+    assert tc.LEGACY_OVERVIEW_UNAVAILABLE_WARNING in stripped_res["warnings"]
+
+    # Duplicate JSON keys and oversize metadata comment in v2 envelope reject with INVALID_PAYLOAD
+    dup_key_line = (
+        f"{tc.DESK_TSV_META_PREFIX} "
+        '{"version":2,"overview_selections":[],"overview_selections":[]}'
+    )
+    oversize_line = f"{tc.DESK_TSV_META_PREFIX} " + ("x" * (tc.MAX_DESK_TSV_META_BYTES + 16))
+    for bad_line in (dup_key_line, oversize_line):
+        with pytest.raises(tc.TsvContractError) as edge_exc:
+            tc.parse_and_validate_desk_tsv_metadata([bad_line], plan, rows)
+        assert edge_exc.value.error_code == "INVALID_PAYLOAD"
+
+    # 4. Direct classify_stored_extra_fields_for_restore checks
+    proj = tc.classify_stored_extra_fields_for_restore(
+        base_plan=plan,
+        words=[{"selected": 0}, {}, {}, {}],
+        parsed_extras=[
+            {"selected": "1"},
+            {" Note ": "legacy-memo"},
+            {"Note": "same", " Note ": "same"},
+            {"Note": "canon", " Note ": "alt"},
+        ],
+    )
+    assert proj.extra_headers == ()
+    assert proj.export_blocked_reason is None
+    assert "selected" not in proj.projected_row_extras[0]
+    assert proj.projected_row_extras[1]["Note"] == "legacy-memo"
+    assert proj.projected_row_extras[2]["Note"] == "same"
+    assert proj.projected_row_extras[3]["Note"] == "canon"
+    ev_pairs = [(e["ordinal"], e["key"], e["value"], e["kind"]) for e in proj.legacy_evidence]
+    assert ev_pairs == [
+        (0, "selected", "1", "role_alias"),
+        (1, " Note ", "legacy-memo", "padded_header"),
+        (3, " Note ", "alt", "conflict_alias"),
+    ]
+    assert tc.LEGACY_ROLE_ALIAS_WARNING in proj.warnings
+    assert tc.LEGACY_PADDED_HEADER_WARNING in proj.warnings
+    assert tc.LEGACY_CONFLICT_ALIAS_WARNING in proj.warnings
+
+    # Unrepresentable extras set export_blocked_reason instead of losing data or leaking values
+    for bad_extra in (
+        {" Note ": {"nested": 1}},
+        {" Note ": "v" * (tc.MAX_LEGACY_EVIDENCE_VALUE_CHARS + 1)},
+        {"path": "C:/secret/db"},
+        {"session_zid": "20261221430001"},
+    ):
+        blocked = tc.classify_stored_extra_fields_for_restore(
+            base_plan=plan, words=[{}], parsed_extras=[bad_extra]
+        )
+        assert blocked.export_blocked_reason is not None

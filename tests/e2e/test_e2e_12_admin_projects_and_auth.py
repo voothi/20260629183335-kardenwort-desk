@@ -1264,3 +1264,229 @@ def test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render
     s2_sel_rows = e2e_page.locator('[data-testid="kw-lemma-row"][data-selected="1"]')
     expect(s2_sel_rows).to_have_count(1)
     assert "Haus" in (s2_sel_rows.first.text_content() or "")
+
+
+def test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice(e2e_world, e2e_page):
+    """Phase 4 Task 4.5: Admin drop preserves v2 selections, falls back to raw upload, and flags legacy TSV."""
+    import json
+
+    from kardenwort_db import KardenwortDB
+
+    db = e2e_world.adapter.db
+    src_zid = "20261221459001"
+    fresh_zid = "20261221459002"
+    legacy_zid = "20261221459003"
+    raw_zid = "20261221459004"
+
+    db.save_session_bundle(
+        session={
+            "zid": src_zid,
+            "slug": "p4-e2e-v2",
+            "source_language": "de",
+            "target_language": "ru",
+            "text_mode": "multi",
+            "source_raw_text": "Haus das im Buch.\nEnde.",
+        },
+        sentences=[
+            {
+                "session_zid": src_zid,
+                "sentence_index": 1,
+                "sentence_source": "Haus das im Buch.",
+                "sentence_destination": "Дом это в книге.",
+            },
+            {
+                "session_zid": src_zid,
+                "sentence_index": 2,
+                "sentence_source": "Ende.",
+                "sentence_destination": "Конец.",
+            },
+        ],
+        words=[
+            {
+                "session_zid": src_zid,
+                "sentence_index": 1,
+                "token_order": 0,
+                "quotation": "Haus",
+                "inflected_form": "Haus",
+                "lemma": "Haus",
+                "word_destination": "dom",
+                "selected": 0,
+            },
+            {
+                "session_zid": src_zid,
+                "sentence_index": 1,
+                "token_order": 2,
+                "quotation": "das",
+                "inflected_form": "das",
+                "lemma": "der",
+                "word_destination": "art",
+                "selected": 1,
+            },
+            {
+                "session_zid": src_zid,
+                "sentence_index": 1,
+                "token_order": 5,
+                "quotation": "im",
+                "inflected_form": "im",
+                "lemma": "in",
+                "word_destination": "v",
+                "selected": 0,
+            },
+            {
+                "session_zid": src_zid,
+                "sentence_index": 1,
+                "token_order": 5,
+                "quotation": "im",
+                "inflected_form": "im",
+                "lemma": "dem",
+                "word_destination": "artikl",
+                "selected": 0,
+            },
+            {
+                "session_zid": src_zid,
+                "sentence_index": 1,
+                "token_order": 8,
+                "quotation": "Buch",
+                "inflected_form": "Buch",
+                "lemma": "Buch",
+                "word_destination": "kniga",
+                "selected": 1,
+            },
+        ],
+    )
+    with db.get_connection() as conn:
+        db.insert_overview_selections_in_tx(conn, src_zid, [(1, 5), (1, 8)])
+
+    legacy_tsv = (
+        "SentenceSourceIndex\tTokenOrder\tSentenceSource\tQuotation\tWordSource\tWordDestination\tDeskSelected\n"
+        "1\t0\tHaus.\tHaus\tHaus\tdom\t1\n"
+    )
+    # Build ~5.3 MiB backslash-heavy TSV: raw UTF-8 <= 10 MiB, JSON.stringify UTF-8 > 10 MiB
+    bs_cell = "\\" * 270_000
+    raw_fallback_lines = [
+        "SentenceSourceIndex\tTokenOrder\tSentenceSource\tQuotation\tWordSource\tWordDestination\tNote"
+    ]
+    for idx in range(20):
+        raw_fallback_lines.append(f"1\t{idx}\tHaus.\tHaus{idx}\tHaus{idx}\tdom\t{bs_cell}")
+    raw_fallback_tsv = "\n".join(raw_fallback_lines) + "\n"
+    assert len(raw_fallback_tsv.encode("utf-8")) < 10 * 1024 * 1024
+    assert len(json.dumps({"tsv_content": raw_fallback_tsv, "filename": f"{raw_zid}-raw.de.tsv"}).encode("utf-8")) > (
+        10 * 1024 * 1024
+    )
+
+    e2e_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+    e2e_page.get_by_test_id("admin-tab-sessions").click()
+    expect(e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{src_zid}"]')).to_be_visible()
+
+    dl_text = e2e_page.evaluate(
+        """async (args) => {
+            const resp = await fetch(`/api/v1/sessions/${args.zid}/tsv`, {
+                headers: { 'X-API-Token': args.token },
+            });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            return await resp.text();
+        }""",
+        {"zid": src_zid, "token": e2e_world.token},
+    )
+    assert "# kardenwort-desk-tsv-meta:" in dl_text and '"version":2' in dl_text
+
+    observed_posts: list[tuple[str, str, int]] = []
+
+    def _on_response(resp) -> None:
+        if "/api/v1/sessions/import-tsv" in resp.url and resp.request.method == "POST":
+            ctype = resp.request.headers.get("content-type", "")
+            observed_posts.append((resp.url, ctype, resp.status))
+
+    e2e_page.on("response", _on_response)
+    try:
+        # 1. Drop v2 + legacy TSV together
+        e2e_page.evaluate(
+            """(items) => {
+                const dt = new DataTransfer();
+                for (const item of items) {
+                    const file = new File([item.text], item.name, { type: 'text/tab-separated-values' });
+                    dt.items.add(file);
+                }
+                const zone = document.getElementById('sessions-drop-zone');
+                zone.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+            }""",
+            [
+                {"name": f"{fresh_zid}-v2.de.tsv", "text": dl_text},
+                {"name": f"{legacy_zid}-legacy.de.tsv", "text": legacy_tsv},
+            ],
+        )
+        v2_item = e2e_page.locator(f'[data-testid="admin-import-result"][data-filename="{fresh_zid}-v2.de.tsv"]')
+        leg_item = e2e_page.locator(f'[data-testid="admin-import-result"][data-filename="{legacy_zid}-legacy.de.tsv"]')
+        expect(v2_item).to_have_attribute("data-outcome", "imported")
+        expect(v2_item).to_have_attribute("data-overview-mode", "exact_metadata")
+        expect(leg_item).to_have_attribute("data-outcome", "imported")
+        expect(leg_item).to_have_attribute("data-overview-mode", "unavailable")
+        expect(leg_item).to_contain_text("Overview selection history unavailable in legacy TSV")
+
+        # 2. Construct and drop the backslash-heavy TSV in-browser so JSON exceeds 10 MiB -> raw upload fallback
+        e2e_page.evaluate(
+            """(name) => {
+                const bs = '\\\\'.repeat(270000);
+                const hdr = 'SentenceSourceIndex\\tTokenOrder\\tSentenceSource\\tQuotation'
+                    + '\\tWordSource\\tWordDestination\\tNote';
+                const lines = [hdr];
+                for (let i = 0; i < 20; i++) {
+                    lines.push(`1\\t${i}\\tHaus.\\tHaus${i}\\tHaus${i}\\tdom\\t${bs}`);
+                }
+                const text = lines.join('\\n') + '\\n';
+                const dt = new DataTransfer();
+                dt.items.add(new File([text], name, { type: 'text/tab-separated-values' }));
+                const zone = document.getElementById('sessions-drop-zone');
+                zone.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+            }""",
+            f"{raw_zid}-raw.de.tsv",
+        )
+        raw_item = e2e_page.locator(f'[data-testid="admin-import-result"][data-filename="{raw_zid}-raw.de.tsv"]')
+        expect(raw_item).to_have_attribute("data-outcome", "imported")
+    finally:
+        e2e_page.remove_listener("response", _on_response)
+
+    assert len(observed_posts) == 3
+    assert all(status == 200 for _u, _c, status in observed_posts)
+    raw_post = [p for p in observed_posts if f"filename={raw_zid}-raw.de.tsv" in p[0]]
+    assert len(raw_post) == 1
+    assert "text/tab-separated-values" in raw_post[0][1].lower()
+
+    # 3. Verify independent SQLite state and Desk UI across cold reload for the imported v2 owner
+    ro_db = KardenwortDB(db_path=e2e_world.db_path, read_only=True)
+    raw_bundle = ro_db.get_session_bundle(raw_zid)
+    assert raw_bundle is not None and len(raw_bundle["words"]) == 20
+    assert raw_bundle["words"][0]["extra_fields"]["Note"] == bs_cell
+
+    fresh_bundle = ro_db.get_session_bundle(fresh_zid)
+    assert fresh_bundle is not None
+    by_key = {(w["sentence_index"], w["token_order"], w["lemma"]): w for w in fresh_bundle["words"]}
+    assert by_key[(1, 0, "Haus")]["selected"] == 0
+    assert by_key[(1, 2, "der")]["selected"] == 1
+    assert by_key[(1, 5, "in")]["selected"] == 0
+    assert by_key[(1, 5, "dem")]["selected"] == 0
+    assert by_key[(1, 8, "Buch")]["selected"] == 1
+    assert e2e_world.adapter.get_overview_selection_coords(fresh_zid) == {(1, 5), (1, 8)}
+
+    e2e_world.open_desk(e2e_page, fresh_zid)
+    for _pass in range(2):
+        tab_overview = e2e_page.get_by_test_id("kw-tab-chip-1")
+        tab_overview.click()
+        expect(tab_overview).to_have_attribute("aria-selected", "true")
+        ov_sel = e2e_page.locator('[data-testid="kw-lemma-row"][data-selected="1"]')
+        expect(ov_sel).to_have_count(3)
+        ov_text = " ".join(ov_sel.all_text_contents())
+        assert "in" in ov_text and "dem" in ov_text and "Buch" in ov_text
+        assert "der" not in ov_text and "Haus" not in ov_text
+
+        tab_s1 = e2e_page.get_by_test_id("kw-tab-chip-2")
+        tab_s1.click()
+        expect(tab_s1).to_have_attribute("aria-selected", "true")
+        s1_sel = e2e_page.locator('[data-testid="kw-lemma-row"][data-selected="1"]')
+        expect(s1_sel).to_have_count(2)
+        s1_text = " ".join(s1_sel.all_text_contents())
+        assert "der" in s1_text and "Buch" in s1_text
+        assert "Haus" not in s1_text and "dem" not in s1_text
+        if _pass == 0:
+            e2e_page.reload(wait_until="domcontentloaded")
+            expect(e2e_page.get_by_test_id("kw-tab-chip-1")).to_be_visible()

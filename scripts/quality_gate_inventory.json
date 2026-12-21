@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "reviewed_revision": "1b425fa742b99c0b49fbcc3f5e3b87fb5caf0b51+step7.16-phase1",
-  "total_collected": 732,
+  "total_collected": 736,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -218,6 +218,9 @@
       "smoke"
     ],
     "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]": [
+      "e2e"
+    ],
+    "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]": [
       "e2e"
     ],
     "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls": [
@@ -791,6 +794,12 @@
       "integration"
     ],
     "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior": [
+      "integration"
+    ],
+    "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls": [
+      "integration"
+    ],
+    "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback": [
       "integration"
     ],
     "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability": [
@@ -1471,6 +1480,9 @@
       "unit"
     ],
     "tests/unit/test_contracts_and_config_invariants.py::test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords": [
+      "unit"
+    ],
+    "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts": [
       "unit"
     ],
     "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges": [
@@ -2717,6 +2729,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
       "tests/e2e/test_ui_pairwise_matrix.py::test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow[chromium]",
@@ -2874,6 +2887,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_rejections",
       "tests/integration/test_projects_trash_and_export.py::test_merged_overview_n_card_export_and_ankiconnect_twin_contract",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
+      "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
+      "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
       "tests/integration/test_projects_trash_and_export.py::test_project_hierarchy_linking_synthesis_and_aggregation",
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
@@ -3045,6 +3060,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
+      "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[ true -True]",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[0-False0]",
@@ -3455,6 +3471,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
       "tests/e2e/test_ui_pairwise_matrix.py::test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow[chromium]",
@@ -3614,6 +3631,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_rejections",
       "tests/integration/test_projects_trash_and_export.py::test_merged_overview_n_card_export_and_ankiconnect_twin_contract",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
+      "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
+      "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
       "tests/integration/test_projects_trash_and_export.py::test_project_hierarchy_linking_synthesis_and_aggregation",
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
@@ -3858,6 +3877,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
+      "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[ true -True]",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[0-False0]",
@@ -4231,6 +4251,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
       "tests/e2e/test_ui_pairwise_matrix.py::test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow[chromium]",
@@ -4389,6 +4410,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_rejections",
       "tests/integration/test_projects_trash_and_export.py::test_merged_overview_n_card_export_and_ankiconnect_twin_contract",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
+      "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
+      "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
       "tests/integration/test_projects_trash_and_export.py::test_project_hierarchy_linking_synthesis_and_aggregation",
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
@@ -4565,6 +4588,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_f7_active_assignment_badges_dropdown_filters_and_trash_restore_parity[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
       "tests/e2e/test_ui_pairwise_matrix.py::test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow[chromium]",
@@ -4723,6 +4747,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_rejections",
       "tests/integration/test_projects_trash_and_export.py::test_merged_overview_n_card_export_and_ankiconnect_twin_contract",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
+      "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
+      "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
       "tests/integration/test_projects_trash_and_export.py::test_project_hierarchy_linking_synthesis_and_aggregation",
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
@@ -4894,6 +4920,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
+      "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[ true -True]",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[0-False0]",
@@ -5265,6 +5292,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
       "tests/e2e/test_ui_pairwise_matrix.py::test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow[chromium]",
@@ -5417,6 +5445,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
+      "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[ true -True]",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[0-False0]",
@@ -5860,6 +5889,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_rejections",
       "tests/integration/test_projects_trash_and_export.py::test_merged_overview_n_card_export_and_ankiconnect_twin_contract",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
+      "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
+      "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
       "tests/integration/test_projects_trash_and_export.py::test_project_hierarchy_linking_synthesis_and_aggregation",
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
@@ -6065,6 +6096,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
+      "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[ true -True]",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[0-False0]",
@@ -6424,6 +6456,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
       "tests/e2e/test_ui_pairwise_matrix.py::test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow[chromium]",
@@ -6582,6 +6615,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_rejections",
       "tests/integration/test_projects_trash_and_export.py::test_merged_overview_n_card_export_and_ankiconnect_twin_contract",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
+      "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
+      "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
       "tests/integration/test_projects_trash_and_export.py::test_project_hierarchy_linking_synthesis_and_aggregation",
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
@@ -6787,6 +6822,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
+      "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[ true -True]",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[0-False0]",
@@ -7207,6 +7243,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
       "tests/e2e/test_ui_pairwise_matrix.py::test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow[chromium]",
@@ -7364,6 +7401,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_rejections",
       "tests/integration/test_projects_trash_and_export.py::test_merged_overview_n_card_export_and_ankiconnect_twin_contract",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
+      "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
+      "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
       "tests/integration/test_projects_trash_and_export.py::test_project_hierarchy_linking_synthesis_and_aggregation",
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
@@ -7569,6 +7608,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
+      "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[ true -True]",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[0-False0]",
@@ -7940,6 +7980,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
       "tests/e2e/test_ui_pairwise_matrix.py::test_ui_hover_pins_rmb_flip_and_alt_pointer_toggle_zero_reflow[chromium]",
@@ -8098,6 +8139,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_rejections",
       "tests/integration/test_projects_trash_and_export.py::test_merged_overview_n_card_export_and_ankiconnect_twin_contract",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
+      "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
+      "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
       "tests/integration/test_projects_trash_and_export.py::test_project_hierarchy_linking_synthesis_and_aggregation",
       "tests/integration/test_projects_trash_and_export.py::test_r1_real_92col_anki_mapping_http_roundtrip_and_cli_migration",
@@ -8270,6 +8313,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
+      "tests/unit/test_contracts_and_config_invariants.py::test_phase4_v2_envelope_reader_and_legacy_projection_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_port_allocators_reject_reserved_and_exhausted_ranges",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[ true -True]",
       "tests/unit/test_contracts_and_config_invariants.py::test_preference_boolean_vocabulary_normalization[0-False0]",
