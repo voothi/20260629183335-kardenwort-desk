@@ -2960,7 +2960,7 @@ def test_entropy_scanner_and_shared_gate_outcome_accounting_negative_controls(
             "collected_files": sorted({nid.split("::", 1)[0] for nid in selected + deselected}),
             "selected": selected,
             "deselected": deselected,
-            "item_markers": {},
+            "item_markers": {nid: inv.get("item_markers", {}).get(nid, []) for nid in selected},
             "phases": phases,
         }
         report_path.write_text(json.dumps(payload), encoding="utf-8")
@@ -3505,14 +3505,107 @@ def test_phase1_quality_gate_exact_population_and_terminal_report_controls(
     assert skip_opt.ok is True and skip_opt.skipped is True and skip_opt.certifying is False
     assert "non-certifying" in skip_opt.summary
 
-    # 3. Reviewed inventory comparison detects missing/swapped baseline IDs and allows recorded additions
+    # 3. Reviewed inventory comparison enforces exact equality (missing, extra, dupes, swaps, re-marked, private paths)
     assert rqg._verify_discovered_against_inventory(
         "E1", ["t::a", "t::b"], ["t::a", "t::c"]
     )[0] is False
-    ok_add, add_info = rqg._verify_discovered_against_inventory(
+    # Superseded Step 7.15 assertion (Step 7.16 echeloned-quality-gate): unreviewed additions must fail.
+    ok_add, add_err = rqg._verify_discovered_against_inventory(
         "E1", ["t::a", "t::b", "t::new"], ["t::a", "t::b"]
     )
-    assert ok_add is True and "t::new" in add_info
+    assert ok_add is False and "t::new" in add_err
+    assert rqg._verify_discovered_against_inventory(
+        "E1", ["t::a", "t::a"], ["t::a"]
+    )[0] is False
+    assert rqg._verify_discovered_against_inventory(
+        "E1", ["t::a"], ["t::a", "t::a"]
+    )[0] is False
+
+    # Missing setup/call, empty phases, selected/deselected overlap, nonzero exitstatus must fail
+    for label, payload in (
+        ("empty_phases", _base_report(phases={})),
+        (
+            "missing_setup",
+            _base_report(
+                phases={
+                    "tests/a.py::test_1": {"call": ["passed"], "teardown": ["passed"]},
+                    "tests/a.py::test_2": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                }
+            ),
+        ),
+        (
+            "missing_call",
+            _base_report(
+                phases={
+                    "tests/a.py::test_1": {"setup": ["passed"], "teardown": ["passed"]},
+                    "tests/a.py::test_2": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                }
+            ),
+        ),
+        (
+            "overlap_sel_des",
+            _base_report(deselected=["tests/b.py::test_clone", "tests/a.py::test_1"]),
+        ),
+        ("nonzero_exitstatus", _base_report(exitstatus=2)),
+    ):
+        assert rqg._verify_tier_execution_report(
+            "E3",
+            _write_report(f"extra_{label}.json", payload),
+            "run-ok",
+            exp_sel,
+            exp_desel,
+            allow_skip=False,
+            hint="fix",
+            elapsed=0.2,
+            proc_outcome=ok_proc,
+        ).ok is False, label
+
+    # Private paths / holdout keys rejected when loading reviewed inventory
+    for bad_label, bad_inv in (
+        (
+            "vault_path",
+            {
+                "schema_version": 1,
+                "total_collected": 1,
+                "item_markers": {"U:/voothi.vault/x.py::t": ["unit"]},
+                "populations": {"unit": []},
+                "deselected_by_tier": {},
+            },
+        ),
+        (
+            "acceptance_path",
+            {
+                "schema_version": 1,
+                "total_collected": 1,
+                "item_markers": {"acceptance/test_x.py::t": ["unit"]},
+                "populations": {"unit": []},
+                "deselected_by_tier": {},
+            },
+        ),
+        (
+            "holdout_key",
+            {
+                "schema_version": 1,
+                "total_collected": 0,
+                "item_markers": {},
+                "populations": {"holdout": []},
+                "deselected_by_tier": {},
+            },
+        ),
+        (
+            "holdout_marker",
+            {
+                "schema_version": 1,
+                "total_collected": 1,
+                "item_markers": {"tests/unit/a.py::t": ["holdout"]},
+                "populations": {"unit": []},
+                "deselected_by_tier": {},
+            },
+        ),
+    ):
+        bad_inv_path = _write_report(f"bad_inv_{bad_label}.json", bad_inv)
+        with pytest.raises(ValueError):
+            rqg._load_reviewed_inventory(bad_inv_path)
 
     # 4. Caller env narrowing via PYTEST_ADDOPTS is rejected
     assert rqg._validate_caller_pytest_env({"PYTEST_ADDOPTS": "-k test_one"}) is not None
@@ -3864,3 +3957,222 @@ def test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference(
             tc.build_tsv_header_plan(list(reversed(headers))),
             [list(reversed(r)) for r in rows],
         )
+
+
+def test_phase1_quality_gate_unpinned_groups_and_inventory_parity():
+    """Step 7.16 Task 1.7: Real inventory has zero private paths and rejects dropping any unpinned 1b425fa group."""
+    import copy
+
+    from scripts import run_quality_gate as rqg
+
+    inv = rqg._load_reviewed_inventory()
+    all_nodes = sorted(inv["item_markers"].keys())
+    all_markers = inv["item_markers"]
+    assert len(all_nodes) == inv["total_collected"]
+    assert inv["total_collected"] >= 722
+
+    # All canonical tier partitions are internally valid and exact
+    for tier_name, spec in rqg._TIER_SPECS.items():
+        if spec.inventory_key is None:
+            continue
+        rep = {"selected": all_nodes, "item_markers": all_markers}
+        sel, des, _, err = rqg._partition_discovered_nodes(spec, rep, inventory=inv)
+        assert err is None, f"{tier_name}: {err}"
+        assert set(sel) | set(des) == set(all_nodes)
+        assert set(sel).isdisjoint(set(des))
+
+    # The four formerly unpinned 1b425fa groups (2 static, 6 unit, 26 integration, 26 e2e) must all be pinned
+    unpinned_groups: dict[str, tuple[tuple[str, ...], list[str]]] = {
+        "static": (
+            ("pytest:static", "E2"),
+            [
+                "tests/static/test_architecture_and_contracts.py::"
+                "test_critical_paths_forbid_broad_default_or_sentinel_handlers",
+                "tests/static/test_architecture_and_contracts.py::"
+                "test_frontend_js_enforces_semantic_dom_targeting",
+            ],
+        ),
+        "unit": (
+            ("E1", "canonical:pytest"),
+            [
+                "tests/unit/test_alignment_and_reword_core.py::test_f6_unresolved_work_bounded_affirmative_coverage",
+                "tests/unit/test_alignment_and_reword_core.py::"
+                "test_f6_update_js_affirmative_evidence_matrix_and_cc_ceiling",
+                "tests/unit/test_contracts_and_config_invariants.py::"
+                "test_admin_membership_fingerprint_and_precondition_pure_contracts",
+                "tests/unit/test_contracts_and_config_invariants.py::"
+                "test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
+                "tests/unit/test_contracts_and_config_invariants.py::"
+                "test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
+                "tests/unit/test_contracts_and_config_invariants.py::"
+                "test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
+            ],
+        ),
+        "integration": (
+            ("E3", "canonical:pytest"),
+            [
+                "tests/integration/test_controller_reword_retext_and_races.py::"
+                "test_session_status_reports_affirmative_work_coverage_and_detects_vanished_target",
+                "tests/integration/test_controller_reword_retext_and_races.py::"
+                "test_task_5_5_http_retext_and_retry_real_92col_mapping_empty_unchanged_failed_late[sqlite]",
+                "tests/integration/test_controller_reword_retext_and_races.py::"
+                "test_task_5_5_http_retext_and_retry_real_92col_mapping_empty_unchanged_failed_late[tsv]",
+                "tests/integration/test_controller_reword_retext_and_races.py::"
+                "test_task_5_5_single_destination_mapping_never_clobbers_main_with_padded",
+                "tests/integration/test_controller_reword_retext_and_races.py::"
+                "test_task_5_6_failed_sqlite_sentence_read_emits_failure_without_provider_dispatch[cached-complete]",
+                "tests/integration/test_controller_reword_retext_and_races.py::"
+                "test_task_5_6_failed_sqlite_sentence_read_emits_failure_without_provider_dispatch[cached-empty]",
+                "tests/integration/test_controller_reword_retext_and_races.py::"
+                "test_task_5_6_zero_row_sqlite_and_tsv_progressive_retain_documented_behavior",
+                "tests/integration/test_projects_trash_and_export.py::"
+                "test_f1_membership_precondition_concurrent_writers_barrier",
+                "tests/integration/test_projects_trash_and_export.py::"
+                "test_f1_membership_precondition_equal_count_swap_eligibility_and_exclusions",
+                "tests/integration/test_projects_trash_and_export.py::"
+                "test_f1_membership_precondition_explicit_stale_project_headers_and_duplicates",
+                "tests/integration/test_projects_trash_and_export.py::"
+                "test_f4_real_92col_mapping_roundtrip_sparse_coords_contraction_zero_word_and_study_fields",
+                "tests/integration/test_projects_trash_and_export.py::"
+                "test_f5_unicode_separators_padded_headers_aliases_query_multiplicity_and_oversized_ints",
+                "tests/integration/test_projects_trash_and_export.py::"
+                "test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
+                "tests/integration/test_projects_trash_and_export.py::"
+                "test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_step715_phase3_f2_direct_source_validation_and_historical_parity",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_step715_phase3_f3_source_replacement_invalidates_dependents_and_metadata",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks"
+                "[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks"
+                "[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks"
+                "[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks"
+                "[dup_fields-[fields]\\nWordSource\\nwordsource\\n]",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_5_6_malformed_extra_fields_fails_fast_without_losing_bytes[invalid-nested-json]",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_5_6_malformed_extra_fields_fails_fast_without_losing_bytes[invalid-outer-json]",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_5_6_malformed_extra_fields_fails_fast_without_losing_bytes[non-dict-nested]",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_5_6_malformed_extra_fields_fails_fast_without_losing_bytes[non-dict-outer]",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_6_3_controller_occurrence_metadata_and_recovery_reject_malformed_extra_fields",
+            ],
+        ),
+        "e2e": (
+            ("E4", "canonical:pytest"),
+            [
+                "tests/e2e/test_e2e_06_retext_failover_and_retry.py::"
+                "test_e2e_06_task_5_5_real_92col_retext_and_retry_dual_destinations_and_late_edit[chromium]",
+                "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::"
+                "test_e2e_08_f6_post_toast_outcomes_failed_projection_contraction_and_late_remount[chromium]",
+                "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::"
+                "test_e2e_08_f6_update_and_f5_reject_incomplete_malformed_vanished_and_stale_evidence[chromium-button]",
+                "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::"
+                "test_e2e_08_f6_update_and_f5_reject_incomplete_malformed_vanished_and_stale_evidence[chromium-f5]",
+                "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::"
+                "test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
+                "tests/e2e/test_e2e_12_admin_projects_and_auth.py::"
+                "test_e2e_12_f1_debounce_modal_invalidation_same_filter_paging_and_stale_409[chromium]",
+                "tests/e2e/test_e2e_12_admin_projects_and_auth.py::"
+                "test_e2e_12_f1_failed_broadening_fences_banner_keyboard_and_batch_mutations[chromium]",
+                "tests/e2e/test_e2e_12_admin_projects_and_auth.py::"
+                "test_e2e_12_f4_f5_download_browser_drop_unicode_separators_and_metadata_roundtrip[chromium]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_matrix_concurrent_save_and_edge_cases[chromium]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-multi-argos-active_subtoken-white-browser_tts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-multi-google-same_lemma-light-anki_tts_cli]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix"
+                "[chromium-multi-intellifiller-hover_highlight-compact-stateless_gtts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-multi-offline-active_subtoken-dark-anki_tts_cli]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-overview-argos-same_lemma-dark-stateless_gtts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix"
+                "[chromium-overview-google-active_subtoken-compact-anki_tts_cli]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix"
+                "[chromium-overview-intellifiller-hover_highlight-light-browser_tts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-overview-offline-hover_highlight-white-stateless_gtts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix"
+                "[chromium-sentences-argos-hover_highlight-compact-anki_tts_cli]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-sentences-google-same_lemma-white-stateless_gtts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix"
+                "[chromium-sentences-intellifiller-active_subtoken-dark-browser_tts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-sentences-offline-hover_highlight-light-stateless_gtts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-single-argos-active_subtoken-light-stateless_gtts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-single-google-hover_highlight-dark-browser_tts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-single-intellifiller-same_lemma-white-anki_tts_cli]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-single-offline-same_lemma-compact-browser_tts]",
+            ],
+        ),
+    }
+
+    for group_name, (tiers, group_ids) in unpinned_groups.items():
+        group_set = set(group_ids)
+        assert group_set.issubset(set(all_nodes)), f"{group_name} IDs missing from inventory"
+        for drop_label, drop_set in (("whole", group_set), ("single", {group_ids[0]})):
+            reduced_nodes = [n for n in all_nodes if n not in drop_set]
+            reduced_markers = {k: v for k, v in all_markers.items() if k not in drop_set}
+            for tier_name in tiers:
+                _, _, _, err = rqg._partition_discovered_nodes(
+                    rqg._TIER_SPECS[tier_name],
+                    {"selected": reduced_nodes, "item_markers": reduced_markers},
+                    inventory=inv,
+                )
+                assert err is not None and "MISSING" in err, (group_name, drop_label, tier_name)
+
+    # Extra unreviewed ID, count-preserving swap, duplicate ID, and re-marked ID all fail
+    e1_spec = rqg._TIER_SPECS["E1"]
+    extra_id = "tests/unit/test_contracts_and_config_invariants.py::test_unreviewed_extra_control"
+    extra_markers = copy.deepcopy(all_markers)
+    extra_markers[extra_id] = ["unit"]
+    _, _, _, err_extra = rqg._partition_discovered_nodes(
+        e1_spec, {"selected": [*all_nodes, extra_id], "item_markers": extra_markers}, inventory=inv
+    )
+    assert err_extra is not None and "EXTRA" in err_extra
+
+    swap_victim = unpinned_groups["unit"][1][0]
+    swap_nodes = [extra_id if n == swap_victim else n for n in all_nodes]
+    swap_markers = {k: v for k, v in extra_markers.items() if k != swap_victim}
+    _, _, _, err_swap = rqg._partition_discovered_nodes(
+        e1_spec, {"selected": swap_nodes, "item_markers": swap_markers}, inventory=inv
+    )
+    assert err_swap is not None and "MISSING" in err_swap and "EXTRA" in err_swap
+
+    _, _, _, err_dup = rqg._partition_discovered_nodes(
+        e1_spec, {"selected": [*all_nodes, swap_victim], "item_markers": all_markers}, inventory=inv
+    )
+    assert err_dup is not None and "duplicate" in err_dup.lower()
+
+    remarked_markers = copy.deepcopy(all_markers)
+    remarked_markers[swap_victim] = ["integration"]
+    _, _, _, err_rem = rqg._partition_discovered_nodes(
+        e1_spec, {"selected": all_nodes, "item_markers": remarked_markers}, inventory=inv
+    )
+    assert err_rem is not None and "REMARKED" in err_rem

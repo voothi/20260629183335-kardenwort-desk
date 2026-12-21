@@ -219,9 +219,13 @@ def _prepend_pythonpath(merged: dict[str, str], repo_str: str) -> None:
 
 
 def _ensure_chrome_log_file(merged: dict[str, str], log_dir: Path | None) -> None:
+    if log_dir is not None:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        merged["CHROME_LOG_FILE"] = str((log_dir / f"chromium-gate-{os.getpid()}.log").resolve())
+        return
     if merged.get("CHROME_LOG_FILE"):
         return
-    target_dir = log_dir or (Path(tempfile.gettempdir()) / "kardenwort-quality-gate-logs")
+    target_dir = Path(tempfile.gettempdir()) / "kardenwort-quality-gate-logs"
     target_dir.mkdir(parents=True, exist_ok=True)
     merged["CHROME_LOG_FILE"] = str((target_dir / f"chromium-gate-{os.getpid()}.log").resolve())
 
@@ -617,10 +621,53 @@ def _run_e0(compact: bool, allow_skip: bool = False) -> int:
     return 0
 
 
+_STATIC_JS_SYNTAX_NODEID = (
+    "tests/static/test_architecture_and_contracts.py::test_all_javascript_files_pass_node_syntax_check"
+)
+_PRIVATE_PATH_MARKERS = ("voothi.vault", "acceptance/", "acceptance\\", "tests/holdout", "kardenwort_holdout_root")
+_ABS_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
+
+
+def _is_forbidden_inventory_string(value: str) -> bool:
+    low = value.lower()
+    if any(marker in low for marker in _PRIVATE_PATH_MARKERS):
+        return True
+    return bool(_ABS_DRIVE_RE.match(value) or value.startswith("/"))
+
+
+def _validate_inventory_no_private_paths(raw: Mapping[str, Any]) -> None:
+    for section in ("populations", "deselected_by_tier"):
+        mapping = raw.get(section)
+        if not isinstance(mapping, dict):
+            raise ValueError(f"quality-gate inventory missing object section '{section}'")
+        for tier_key, items in mapping.items():
+            if str(tier_key).lower() == "holdout" or _is_forbidden_inventory_string(str(tier_key)):
+                raise ValueError(f"quality-gate inventory contains forbidden private key {tier_key!r}")
+            if not isinstance(items, list):
+                raise ValueError(f"quality-gate inventory section '{section}.{tier_key}' must be a list")
+            for nid in items:
+                if _is_forbidden_inventory_string(str(nid)):
+                    raise ValueError(f"quality-gate inventory contains forbidden private path/holdout ID: {nid!r}")
+    item_markers = raw.get("item_markers")
+    if not isinstance(item_markers, dict):
+        raise ValueError("quality-gate inventory missing object section 'item_markers'")
+    for nid, markers in item_markers.items():
+        if _is_forbidden_inventory_string(str(nid)):
+            raise ValueError(f"quality-gate inventory item_markers contains forbidden path: {nid!r}")
+        if not isinstance(markers, list):
+            raise ValueError(f"quality-gate inventory markers for {nid!r} must be a list")
+        for marker in markers:
+            if str(marker).lower() == "holdout" or _is_forbidden_inventory_string(str(marker)):
+                raise ValueError(f"quality-gate inventory marker forbidden on {nid!r}: {marker!r}")
+
+
 def _load_reviewed_inventory(path: Path = _GATE_INVENTORY_PATH) -> dict[str, Any]:
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or raw.get("schema_version") != 1:
         raise ValueError(f"Invalid quality-gate inventory schema at {path}")
+    _validate_inventory_no_private_paths(raw)
+    if not isinstance(raw.get("total_collected"), int) or isinstance(raw.get("total_collected"), bool):
+        raise ValueError(f"Invalid quality-gate inventory total_collected at {path}")
     return raw
 
 
@@ -639,18 +686,94 @@ def _verify_discovered_against_inventory(
     discovered: list[str],
     baseline: list[str],
 ) -> tuple[bool, str]:
+    disc_dups = _find_duplicates(discovered)
+    base_dups = _find_duplicates(baseline)
     disc_set = set(discovered)
     base_set = set(baseline)
     missing = sorted(base_set - disc_set)
     added = sorted(disc_set - base_set)
-    if missing:
-        lines = [f"{tier_name} missing reviewed baseline test ID(s):"]
+    if disc_dups or base_dups or missing or added:
+        lines = [
+            f"{tier_name} inventory identity mismatch "
+            "(update scripts/quality_gate_inventory.json in a separately reviewed change):"
+        ]
+        lines.extend(_bounded_diff_lines("DUPLICATE discovered", disc_dups))
+        lines.extend(_bounded_diff_lines("DUPLICATE baseline", base_dups))
         lines.extend(_bounded_diff_lines("MISSING", missing))
-        lines.extend(_bounded_diff_lines("ADDED", added))
+        lines.extend(_bounded_diff_lines("EXTRA", added))
         return False, "\n".join(lines)
-    if added:
-        return True, f"[INFO] {tier_name} discovered {len(added)} new test ID(s): " + ", ".join(added[:10])
     return True, ""
+
+
+def _validate_inventory_partitions(spec: TierSpec, inventory: Mapping[str, Any]) -> list[str]:
+    errors: list[str] = []
+    inv_markers = inventory["item_markers"]
+    inv_all_keys = list(inv_markers.keys())
+    inv_all_set = set(inv_all_keys)
+    if len(inv_all_set) != int(inventory["total_collected"]):
+        errors.append(
+            f"{spec.name} inventory total_collected mismatch "
+            f"(item_markers={len(inv_all_set)}, total_collected={inventory['total_collected']})"
+        )
+    if spec.inventory_key is None:
+        return errors
+    base_sel = list(inventory["populations"].get(spec.inventory_key, ()))
+    base_des = list(inventory["deselected_by_tier"].get(spec.name, ()))
+    errors.extend(_bounded_diff_lines(f"{spec.name} inventory DUPLICATE selected", _find_duplicates(base_sel)))
+    errors.extend(_bounded_diff_lines(f"{spec.name} inventory DUPLICATE deselected", _find_duplicates(base_des)))
+    sel_set, des_set = set(base_sel), set(base_des)
+    errors.extend(_bounded_diff_lines(f"{spec.name} inventory OVERLAP", sorted(sel_set & des_set)))
+    if (sel_set | des_set) != inv_all_set:
+        missing_part = sorted(inv_all_set - (sel_set | des_set))
+        extra_part = sorted((sel_set | des_set) - inv_all_set)
+        errors.extend(_bounded_diff_lines(f"{spec.name} inventory MISSING from partition", missing_part))
+        errors.extend(_bounded_diff_lines(f"{spec.name} inventory EXTRA in partition", extra_part))
+    if spec.name == "pytest:static":
+        base_static_full = list(inventory["populations"].get("static", ()))
+        dup_static = _find_duplicates(base_static_full)
+        errors.extend(_bounded_diff_lines("pytest:static inventory DUPLICATE static", dup_static))
+        expected_full = sel_set | {_STATIC_JS_SYNTAX_NODEID}
+        if set(base_static_full) != expected_full:
+            miss_st = sorted(expected_full - set(base_static_full))
+            extra_st = sorted(set(base_static_full) - expected_full)
+            errors.extend(_bounded_diff_lines("pytest:static static-exclusion MISSING", miss_st))
+            errors.extend(_bounded_diff_lines("pytest:static static-exclusion EXTRA", extra_st))
+    return errors
+
+
+def _verify_full_inventory_contract(
+    spec: TierSpec,
+    collected: list[str],
+    item_markers: Mapping[str, Any],
+    expected_selected: list[str],
+    expected_deselected: list[str],
+    inventory: Mapping[str, Any],
+) -> tuple[bool, str]:
+    errors = _validate_inventory_partitions(spec, inventory)
+    if spec.inventory_key is None:
+        return (not errors), "\n".join(errors)
+    inv_markers = inventory["item_markers"]
+    ok_all, err_all = _verify_discovered_against_inventory(
+        f"{spec.name}:collected", collected, list(inv_markers.keys())
+    )
+    if not ok_all:
+        errors.append(err_all)
+    remarked: list[str] = []
+    for nid in sorted(set(collected) & set(inv_markers.keys())):
+        obs_m = sorted(set(item_markers.get(nid) or ()))
+        rev_m = sorted(set(inv_markers.get(nid) or ()))
+        if obs_m != rev_m:
+            remarked.append(f"{nid} (observed={obs_m}, reviewed={rev_m})")
+    errors.extend(_bounded_diff_lines(f"{spec.name} REMARKED", remarked))
+    base_sel = list(inventory["populations"].get(spec.inventory_key, ()))
+    ok_sel, err_sel = _verify_discovered_against_inventory(f"{spec.name}:selected", expected_selected, base_sel)
+    if not ok_sel:
+        errors.append(err_sel)
+    base_des = list(inventory["deselected_by_tier"].get(spec.name, ()))
+    ok_des, err_des = _verify_discovered_against_inventory(f"{spec.name}:deselected", expected_deselected, base_des)
+    if not ok_des:
+        errors.append(err_des)
+    return (not errors), "\n".join(errors)
 
 
 def _validate_gate_report_payload(
@@ -713,6 +836,7 @@ def _check_node_selection_sets(
             errors.extend(_bounded_diff_lines(f"DUPLICATE {label}", dups))
     exp_sel_set, obs_sel_set = set(expected_selected), set(obs_sel)
     exp_des_set, obs_des_set = set(expected_deselected), set(obs_des)
+    errors.extend(_bounded_diff_lines("OVERLAP selected/deselected", sorted(obs_sel_set & obs_des_set)))
     errors.extend(_bounded_diff_lines("MISSING selected", sorted(exp_sel_set - obs_sel_set)))
     errors.extend(_bounded_diff_lines("UNEXPECTED selected", sorted(obs_sel_set - exp_sel_set)))
     errors.extend(_bounded_diff_lines("MISSING deselected", sorted(exp_des_set - obs_des_set)))
@@ -857,6 +981,7 @@ def _verify_tier_execution_report(
     elapsed: float,
     proc_outcome: StepOutcome,
     allow_all_skipped_opt_in: bool = False,
+    expected_item_markers: Mapping[str, list[str]] | None = None,
 ) -> StepOutcome:
     if not proc_outcome.ok:
         return StepOutcome(
@@ -872,6 +997,20 @@ def _verify_tier_execution_report(
         msg = f"{tier_name} report verification failed: {load_err}"
         return StepOutcome(tier_name, False, elapsed, msg, details=proc_outcome.details or msg, certifying=False)
     sel_errors = _check_node_selection_sets(report, expected_selected, expected_deselected)
+    if report.get("exitstatus") != 0:
+        sel_errors.append(f"unexpected nonzero report exitstatus: {report.get('exitstatus')!r}")
+    if expected_item_markers is not None:
+        obs_markers = report.get("item_markers")
+        if not isinstance(obs_markers, dict):
+            sel_errors.append("gate report missing item_markers mapping")
+        else:
+            remarked = [
+                f"{nid} (observed={sorted(set(obs_markers.get(nid) or ()))}, "
+                f"reviewed={sorted(set(expected_item_markers.get(nid) or ()))})"
+                for nid in expected_selected
+                if sorted(set(obs_markers.get(nid) or ())) != sorted(set(expected_item_markers.get(nid) or ()))
+            ]
+            sel_errors.extend(_bounded_diff_lines("REMARKED execute", remarked))
     phase_errors, passed_count, skipped_count = _audit_report_phases(report.get("phases"), expected_selected)
     all_errors = sel_errors + phase_errors
     if all_errors:
@@ -995,19 +1134,27 @@ def _split_by_selector(
 def _partition_discovered_nodes(
     spec: TierSpec,
     report: Mapping[str, Any],
+    *,
+    inventory: Mapping[str, Any] | None = None,
 ) -> tuple[list[str], list[str], str, str | None]:
     collected = list(report.get("selected") or ())
     dups = _find_duplicates(collected)
     if dups:
         return [], [], "", "\n".join(_bounded_diff_lines(f"{spec.name} duplicate collected IDs", dups))
-    expected_selected, expected_deselected = _split_by_selector(spec, collected, report.get("item_markers") or {})
+    item_markers = report.get("item_markers") or {}
+    expected_selected, expected_deselected = _split_by_selector(spec, collected, item_markers)
     if not expected_selected:
         return [], [], "", f"{spec.name} discovery selected 0 tests"
     if spec.inventory_key is None:
         return expected_selected, expected_deselected, "", None
-    baseline = list(_load_reviewed_inventory()["populations"].get(spec.inventory_key, ()))
-    ok_inv, info_note = _verify_discovered_against_inventory(spec.name, expected_selected, baseline)
-    return ([], [], "", info_note) if not ok_inv else (expected_selected, expected_deselected, info_note, None)
+    try:
+        active_inv = _load_reviewed_inventory() if inventory is None else inventory
+    except (OSError, ValueError) as exc:
+        return [], [], "", f"{spec.name} invalid reviewed inventory: {exc}"
+    ok_inv, inv_err = _verify_full_inventory_contract(
+        spec, collected, item_markers, expected_selected, expected_deselected, active_inv
+    )
+    return ([], [], "", inv_err) if not ok_inv else (expected_selected, expected_deselected, "", None)
 
 
 def _safe_report_stem(name: str) -> str:
@@ -1108,6 +1255,9 @@ def _run_verified_pytest_tier(
             )
         exec_id = f"exec-{_safe_report_stem(spec.name)}-{uuid.uuid4().hex}"
         exec_path = tmp_dir / f"{exec_id}.json"
+        expected_item_markers = None
+        if spec.inventory_key is not None:
+            expected_item_markers = _load_reviewed_inventory().get("item_markers")
         cmd = _build_execute_command(spec, extra_targets, extra_exec_args, exec_path, exec_id)
         proc_outcome = _run_subprocess(
             spec.name, cmd, timeout=3600, env=step_env, log_dir=tmp_dir / "logs", strip_pytest_addopts=True
@@ -1123,6 +1273,7 @@ def _run_verified_pytest_tier(
             elapsed=time.perf_counter() - t0,
             proc_outcome=proc_outcome,
             allow_all_skipped_opt_in=spec.allow_all_skipped_opt_in,
+            expected_item_markers=expected_item_markers,
         )
     return _attach_info_note(verified, info_note)
 

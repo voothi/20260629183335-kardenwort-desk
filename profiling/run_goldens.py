@@ -513,6 +513,7 @@ def _run_isolated_goldens(
     prev_sec_file = os.environ.get("KARDENWORT_SECRETS_FILE")
     prev_ssl_log = os.environ.get("SSLKEYLOGFILE")
     prev_chrome_log = os.environ.get("CHROME_LOG_FILE")
+    prev_cwd = os.getcwd()
     summary_entries: list[dict[str, Any]] = []
     firewall_violations: list[str] = []
     firewall_violation_total: int = 0
@@ -520,10 +521,22 @@ def _run_isolated_goldens(
     error_message: str | None = None
     failed = False
 
+    owned_cwd = iso_root / "cwd"
+    owned_cwd.mkdir(parents=True, exist_ok=True)
+    resolved_runs = [
+        {
+            **run,
+            "dir": Path(run["dir"]).resolve(),
+            "file": Path(run["file"]).resolve(),
+            "config": Path(run["config"]).resolve(),
+        }
+        for run in runs
+    ]
     os.environ["KARDENWORT_HOME"] = str(secrets_home)
     os.environ.pop("KARDENWORT_SECRETS_FILE", None)
     os.environ.pop("SSLKEYLOGFILE", None)
     os.environ["CHROME_LOG_FILE"] = iso_env["CHROME_LOG_FILE"]
+    os.chdir(str(owned_cwd))
 
     explicit_twin_ports = frozenset(
         port
@@ -559,7 +572,7 @@ def _run_isolated_goldens(
                 if set(twin_ports.values()) & protected_ports:
                     raise RuntimeError(f"Isolated twin port collided with live protected ports: {twin_ports}")
 
-                for idx, run in enumerate(runs, start=1):
+                for idx, run in enumerate(resolved_runs, start=1):
                     run_dir = iso_root / f"{idx:02d}-{run['dir'].name}"
                     if run["config"].exists():
                         source_cfg = run["config"]
@@ -666,13 +679,18 @@ def _run_isolated_goldens(
         (iso_root / "failure.log").write_text(traceback.format_exc(), encoding="utf-8")
         print(f"[FAIL] isolated goldens aborted: {error_message} (log: {iso_root / 'failure.log'})")
     finally:
+        os.chdir(prev_cwd)
         if prev_home is None:
             os.environ.pop("KARDENWORT_HOME", None)
         else:
             os.environ["KARDENWORT_HOME"] = prev_home
-        if prev_sec_file is not None:
+        if prev_sec_file is None:
+            os.environ.pop("KARDENWORT_SECRETS_FILE", None)
+        else:
             os.environ["KARDENWORT_SECRETS_FILE"] = prev_sec_file
-        if prev_ssl_log is not None:
+        if prev_ssl_log is None:
+            os.environ.pop("SSLKEYLOGFILE", None)
+        else:
             os.environ["SSLKEYLOGFILE"] = prev_ssl_log
         if prev_chrome_log is None:
             os.environ.pop("CHROME_LOG_FILE", None)

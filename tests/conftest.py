@@ -12,6 +12,10 @@ import kardenwort_controller
 import kardenwort_desk
 from kardenwort_isolation import OFFLINE_MOCK_PORT, derive_protected_ports
 from tests.live_asset_firewall import (
+    OFFLINE_FIREWALL_ACTIVE_ENV,
+    OFFLINE_FIREWALL_LOG_ENV,
+    OFFLINE_FIREWALL_ROOT_ENV,
+    OFFLINE_FIREWALL_SECRETS_ENV,
     UnsafeTestStorageError,
     collect_active_policies,
     consume_firewall_violation_summary,
@@ -19,7 +23,10 @@ from tests.live_asset_firewall import (
     get_active_firewall_policy,
     install_live_asset_firewall,
     load_live_config,
+    prepare_child_firewall_bootstrap,
+    prepare_isolated_browser_launch,
     record_firewall_violation,
+    scoped_env_and_cwd,
     validate_test_storage_paths,
 )
 
@@ -73,24 +80,56 @@ def pytest_configure(config):
     except UnsafeTestStorageError as exc:
         raise pytest.UsageError(str(exc)) from exc
 
+    config._live_firewall_policies = policies
+    config._owned_default_directory = tempfile.TemporaryDirectory(prefix="desk-pytest-")
+    owned_root = Path(config._owned_default_directory.name)
+    owned_log_dir = owned_root / "logs"
+    owned_log_dir.mkdir(parents=True, exist_ok=True)
+    owned_browser_cwd = owned_root / "browser_cwd"
+    owned_browser_cwd.mkdir(parents=True, exist_ok=True)
+    config._owned_log_dir = owned_log_dir
+    config._owned_browser_cwd = owned_browser_cwd
+    config._owned_chrome_log = owned_log_dir / "chromium-debug.log"
+
+    saved_env_keys = (
+        "SSLKEYLOGFILE",
+        "CHROME_LOG_FILE",
+        "PYTHONPATH",
+        OFFLINE_FIREWALL_ACTIVE_ENV,
+        OFFLINE_FIREWALL_ROOT_ENV,
+        OFFLINE_FIREWALL_LOG_ENV,
+        OFFLINE_FIREWALL_SECRETS_ENV,
+    )
+    config._saved_env = {key: os.environ.get(key) for key in saved_env_keys}
+    os.environ.pop("SSLKEYLOGFILE", None)
+    os.environ["CHROME_LOG_FILE"] = str(config._owned_chrome_log)
+
     if not _is_explicit_live_e6_run(config):
+        fw_dir = owned_root / "offline_firewall"
+        violation_log = fw_dir / "child_violations.jsonl"
+        boot_dir = prepare_child_firewall_bootstrap(fw_dir / "bootstrap", REPO_ROOT, violation_log)
         config._live_firewall_policy = install_live_asset_firewall(
             REPO_ROOT,
             extra_policies=policies[1:],
+            violation_log_path=violation_log,
+            live_secrets_override=Path(policies[0].live_secrets_path),
         )
+        existing_pp = os.environ.get("PYTHONPATH", "")
+        pp_parts = [p for p in existing_pp.split(os.pathsep) if p] if existing_pp else []
+        for entry in (str(REPO_ROOT), str(boot_dir)):
+            if entry in pp_parts:
+                pp_parts.remove(entry)
+        os.environ["PYTHONPATH"] = os.pathsep.join([str(boot_dir), str(REPO_ROOT), *pp_parts])
+        os.environ[OFFLINE_FIREWALL_ACTIVE_ENV] = "1"
+        os.environ[OFFLINE_FIREWALL_ROOT_ENV] = str(REPO_ROOT)
+        os.environ[OFFLINE_FIREWALL_LOG_ENV] = str(violation_log)
+        os.environ[OFFLINE_FIREWALL_SECRETS_ENV] = policies[0].live_secrets_path
     else:
         config._live_firewall_policy = None
 
-    config._owned_default_directory = tempfile.TemporaryDirectory(prefix="desk-pytest-")
-    owned_log_dir = Path(config._owned_default_directory.name) / "logs"
-    owned_log_dir.mkdir(parents=True, exist_ok=True)
-    config._owned_chrome_log = owned_log_dir / "chromium-debug.log"
-    config._prev_sslkeylogfile = os.environ.pop("SSLKEYLOGFILE", None)
-    config._prev_chrome_log_file = os.environ.get("CHROME_LOG_FILE")
-    os.environ["CHROME_LOG_FILE"] = str(config._owned_chrome_log)
     config._owned_default_config = DefaultConfiguration(
         Path(kardenwort_desk.__file__).resolve().parent,
-        Path(config._owned_default_directory.name),
+        owned_root,
         kardenwort_desk.load_config,
     )
     config._owned_default_patch = pytest.MonkeyPatch()
@@ -117,27 +156,52 @@ def isolate_external_secrets_home(tmp_path, monkeypatch):
 
 
 @pytest.fixture(scope="session")
+def playwright(pytestconfig):
+    """Start Playwright Node driver from an owned cwd with isolated logging env, restoring cwd/env immediately."""
+    from playwright.sync_api import sync_playwright
+
+    browser_cwd = getattr(pytestconfig, "_owned_browser_cwd", None)
+    chrome_log = getattr(pytestconfig, "_owned_chrome_log", None)
+    env_updates = {"SSLKEYLOGFILE": None}
+    if chrome_log is not None:
+        env_updates["CHROME_LOG_FILE"] = str(chrome_log)
+    with scoped_env_and_cwd(env_updates, cwd=browser_cwd):
+        pw_cm = sync_playwright()
+        pw = pw_cm.start()
+    try:
+        yield pw
+    finally:
+        pw_cm.__exit__(None, None, None)
+
+
+@pytest.fixture(scope="session")
 def browser_type_launch_args(browser_type_launch_args, pytestconfig):
     """Redirect Chromium debug logging away from repo root debug.log into pytest-owned temp storage."""
     existing = list(browser_type_launch_args.get("args") or [])
-    chrome_log = getattr(pytestconfig, "_owned_chrome_log", None)
-    if chrome_log is not None and not any(str(a).startswith("--log-file=") for a in existing):
-        existing.append(f"--log-file={chrome_log}")
-    return {**browser_type_launch_args, "args": existing}
+    policies = getattr(pytestconfig, "_live_firewall_policies", ()) or collect_active_policies(REPO_ROOT)
+    log_dir = getattr(pytestconfig, "_owned_log_dir", None)
+    browser_cwd = getattr(pytestconfig, "_owned_browser_cwd", None)
+    if log_dir is None or browser_cwd is None:
+        return dict(browser_type_launch_args)
+    launch_args, iso_env, _, _ = prepare_isolated_browser_launch(
+        log_dir,
+        browser_cwd,
+        policies=policies,
+        existing_args=existing,
+        base_env=browser_type_launch_args.get("env"),
+    )
+    return {**browser_type_launch_args, "args": launch_args, "env": iso_env}
 
 
 def pytest_unconfigure(config):
     disable_live_asset_firewall()
-    if hasattr(config, "_prev_sslkeylogfile"):
-        prev_ssl = config._prev_sslkeylogfile
-        if prev_ssl is not None:
-            os.environ["SSLKEYLOGFILE"] = prev_ssl
-    if hasattr(config, "_prev_chrome_log_file"):
-        prev_chrome = config._prev_chrome_log_file
-        if prev_chrome is None:
-            os.environ.pop("CHROME_LOG_FILE", None)
-        else:
-            os.environ["CHROME_LOG_FILE"] = prev_chrome
+    saved_env = getattr(config, "_saved_env", None)
+    if saved_env is not None:
+        for key, prev_val in saved_env.items():
+            if prev_val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev_val
     patch = getattr(config, "_owned_default_patch", None)
     if patch is not None:
         patch.undo()
@@ -279,6 +343,11 @@ def isolate_microservice_sidecars(request, monkeypatch):
                 f"Live-Asset Firewall blocked canonical urlopen "
                 f"targeting live protected port {port} ({req_url!r})"
             )
+            record_firewall_violation(msg)
+            raise PermissionError(msg)
+        active_policy = get_active_firewall_policy()
+        if active_policy is not None and active_policy.block_external_network and host and not _is_loopback_host(host):
+            msg = f"Live-Asset Firewall blocked external urlopen egress ({req_url!r})"
             record_firewall_violation(msg)
             raise PermissionError(msg)
         return orig_urlopen(url, data, timeout, *args, **kwargs)

@@ -539,17 +539,10 @@ def test_html_escaping_sinks_and_lookup_token_isolation(tmp_path: Path):
     if not base_cfg_path.is_file():
         base_cfg_path = ROOT_DIR / "config.ini.template"
     config, paths, gd, _ = desk.load_config(base_cfg_path)
-    offline_url = f"http://127.0.0.1:{OFFLINE_MOCK_PORT}"
-    config.read_dict(
-        {
-            "services": {
-                "spacy_server_url": offline_url,
-                "translation_server_url": offline_url,
-                "intellifiller_server_url": offline_url,
-                "anki_connect_url": offline_url,
-            },
-        }
-    )
+    deepl_settings = tmp_path / "deepl-settings.ini"
+    deepl_settings.write_text("[Security]\n", encoding="utf-8")
+    config.set("environment", "deepl_settings_file", str(deepl_settings))
+    config.set("pipeline", "fast_connectivity_check_ips", "")
     config.set("storage", "backend", "tsv")
     config.set("rendering", "display_mode", "monolithic")
     config.set("sentences_mode", "enabled", "true")
@@ -588,71 +581,74 @@ def test_html_escaping_sinks_and_lookup_token_isolation(tmp_path: Path):
         ],
     ]
 
-    # 1. Lookup HTML with explicit api_token="" must not resurrect server_api_key or leak raw XSS
-    html_empty = desk.render_lookup_html(
-        text="Das Haus ist alt.",
-        language="de",
-        target_lang="ru",
-        config=config,
-        resolved_paths=paths,
-        zid=SESSION_ZID,
-        goldendict=gd,
-        comments=[],
-        headers=list(HEADERS),
-        data_rows=hostile_rows,
-        sentence_translation=HOSTILE_LITERAL,
-        session_zid=SESSION_ZID,
-        api_token="",
-        server_enabled=True,
-    )
-    assert leaked_key not in html_empty
-    assert '"server_api_key"' not in html_empty
-    assert "<img src=x onerror=" not in html_empty
-    assert "</script><script>" not in html_empty
+    with digital_twin_suite(translation_kwargs={"semicolon_split": True}) as twins:
+        twins.apply_to_config(config)
 
-    # 2. Disabled lookup HTML emits zero <script> tags, zero tokens, zero duplicate title attrs
-    admitted = "admitted-token-only"
-    html_disabled = desk.render_lookup_html(
-        text="Das Haus ist alt.",
-        language="de",
-        target_lang="ru",
-        config=config,
-        resolved_paths=paths,
-        zid=SESSION_ZID,
-        goldendict=gd,
-        comments=[],
-        headers=list(HEADERS),
-        data_rows=hostile_rows,
-        sentence_translation="Dom staryi.",
-        session_zid=SESSION_ZID,
-        api_token=admitted,
-        server_enabled=False,
-    )
-    assert admitted not in html_disabled
-    assert leaked_key not in html_disabled
-    assert "<script" not in html_disabled.lower()
-    assert "<img src=x onerror=" not in html_disabled
-    dup_titles = re.findall(r'<button\b[^>]*\btitle="[^"]*"[^>]*\btitle="[^"]*"[^>]*>', html_disabled)
-    assert dup_titles == []
+        # 1. Lookup HTML with explicit api_token="" must not resurrect server_api_key or leak raw XSS
+        html_empty = desk.render_lookup_html(
+            text="Das Haus ist alt.",
+            language="de",
+            target_lang="ru",
+            config=config,
+            resolved_paths=paths,
+            zid=SESSION_ZID,
+            goldendict=gd,
+            comments=[],
+            headers=list(HEADERS),
+            data_rows=hostile_rows,
+            sentence_translation=HOSTILE_LITERAL,
+            session_zid=SESSION_ZID,
+            api_token="",
+            server_enabled=True,
+        )
+        assert leaked_key not in html_empty
+        assert '"server_api_key"' not in html_empty
+        assert "<img src=x onerror=" not in html_empty
+        assert "</script><script>" not in html_empty
 
-    # 3. Full Desk HTML via run_render_flow escapes hostile payloads across cells & JSON islands
-    tsv_path = tmp_path / f"{SESSION_ZID}-hostile.de.tsv"
-    desk.save_tsv_rows_safely(tsv_path, [], list(HEADERS), hostile_rows)
-    desk_html = desk.run_render_flow(
-        text="Das Haus ist alt.\nDer Baum ist hoch.",
-        language="de",
-        zid=SESSION_ZID,
-        text_mode="multi",
-        config=config,
-        resolved_paths=paths,
-        tsv_path=tsv_path,
-        spawn_children=False,
-        api_token="",
-        server_enabled=False,
-    )
-    assert "<img src=x onerror=" not in desk_html
-    assert "</script><script>" not in desk_html
-    assert leaked_key not in desk_html
+        # 2. Disabled lookup HTML emits zero <script> tags, zero tokens, zero duplicate title attrs
+        admitted = "admitted-token-only"
+        html_disabled = desk.render_lookup_html(
+            text="Das Haus ist alt.",
+            language="de",
+            target_lang="ru",
+            config=config,
+            resolved_paths=paths,
+            zid=SESSION_ZID,
+            goldendict=gd,
+            comments=[],
+            headers=list(HEADERS),
+            data_rows=hostile_rows,
+            sentence_translation="Dom staryi.",
+            session_zid=SESSION_ZID,
+            api_token=admitted,
+            server_enabled=False,
+        )
+        assert admitted not in html_disabled
+        assert leaked_key not in html_disabled
+        assert "<script" not in html_disabled.lower()
+        assert "<img src=x onerror=" not in html_disabled
+        dup_titles = re.findall(r'<button\b[^>]*\btitle="[^"]*"[^>]*\btitle="[^"]*"[^>]*>', html_disabled)
+        assert dup_titles == []
+
+        # 3. Full Desk HTML via run_render_flow escapes hostile payloads across cells & JSON islands
+        tsv_path = tmp_path / f"{SESSION_ZID}-hostile.de.tsv"
+        desk.save_tsv_rows_safely(tsv_path, [], list(HEADERS), hostile_rows)
+        desk_html = desk.run_render_flow(
+            text="Das Haus ist alt.\nDer Baum ist hoch.",
+            language="de",
+            zid=SESSION_ZID,
+            text_mode="multi",
+            config=config,
+            resolved_paths=paths,
+            tsv_path=tsv_path,
+            spawn_children=False,
+            api_token="",
+            server_enabled=False,
+        )
+        assert "<img src=x onerror=" not in desk_html
+        assert "</script><script>" not in desk_html
+        assert leaked_key not in desk_html
 
 
 # =============================================================================
@@ -2034,7 +2030,12 @@ def _create_synthetic_protected_repo(base_dir: Path) -> Path:
 def _run_child_python(code: str, *, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env.pop("SSLKEYLOGFILE", None)
-    env["PYTHONPATH"] = str(ROOT_DIR)
+    existing_pp = env.get("PYTHONPATH", "")
+    parts = [p for p in existing_pp.split(os.pathsep) if p] if existing_pp else []
+    root_str = str(ROOT_DIR)
+    if root_str not in parts:
+        parts.append(root_str)
+    env["PYTHONPATH"] = os.pathsep.join(parts)
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
@@ -2367,3 +2368,314 @@ def test_phase1_quality_gate_subprocess_negative_controls(tmp_path: Path):
         timeout=1,
     )
     assert timed.ok is False and "timed out" in timed.summary.lower()
+
+    # Subprocess inventory mutation controls: missing, extra, swap, duplicate, and re-marked IDs fail
+    inv_proc = _run_child_python(
+        "import copy\n"
+        "from scripts import run_quality_gate as rqg\n"
+        "inv = rqg._load_reviewed_inventory()\n"
+        "nodes = sorted(inv['item_markers'].keys())\n"
+        "markers = inv['item_markers']\n"
+        "spec = rqg._TIER_SPECS['E1']\n"
+        "victim = inv['populations']['unit'][0]\n"
+        "ghost = victim + '_ghost'\n"
+        "cases = [\n"
+        "    ('missing', [n for n in nodes if n != victim], {k: v for k, v in markers.items() if k != victim}),\n"
+        "    ('extra', [*nodes, ghost], {**markers, ghost: ['unit']}),\n"
+        "    ('swap', [ghost if n == victim else n for n in nodes], "
+        "{**{k: v for k, v in markers.items() if k != victim}, ghost: ['unit']}),\n"
+        "    ('dup', [*nodes, victim], markers),\n"
+        "    ('remarked', nodes, {**copy.deepcopy(markers), victim: ['integration']}),\n"
+        "]\n"
+        "for label, sel, mk in cases:\n"
+        "    _, _, _, err = rqg._partition_discovered_nodes(\n"
+        "        spec, {'selected': sel, 'item_markers': mk}, inventory=inv\n"
+        "    )\n"
+        "    assert err is not None, f'expected failure for {label}'\n"
+        "print('SUBPROC_INV_CONTROLS_OK')\n"
+    )
+    assert inv_proc.returncode == 0, inv_proc.stdout + inv_proc.stderr
+    assert "SUBPROC_INV_CONTROLS_OK" in inv_proc.stdout
+
+
+def test_phase1_offline_provider_containment_twins_workers_and_scoped_controls(
+    tmp_path: Path,
+):
+    """Step 7.16 Task 1.4: Pre-dispatch provider/egress blocking, child workers, scoped controls, E6 separation."""
+    import inspect
+    import shutil
+    from types import SimpleNamespace
+
+    from scripts import run_quality_gate as rqg
+    from tests import conftest as tests_conftest
+    from tests.fixtures.sidecar_twins import FakeTtsCliAdapter
+    from tests.live_asset_firewall import (
+        OFFLINE_FIREWALL_ACTIVE_ENV,
+        consume_firewall_violation_summary,
+        expect_firewall_violation,
+    )
+
+    consume_firewall_violation_summary()
+
+    # 1. Healthy owned translation twin succeeds with zero violations
+    cfg_ok = configparser.ConfigParser(interpolation=None)
+    cfg_ok.read_dict(
+        {
+            "storage": {
+                "backend": "sqlite",
+                "sqlite_db_path": str(tmp_path / "oc.db"),
+            },
+            "pipeline": {
+                "failover_strategy": "strict",
+                "text_provider_chain": "google",
+                "lemma_provider_chain": "google",
+                "fast_connectivity_check_ips": "",
+            },
+            "services": {},
+        }
+    )
+    paths_base = {
+        "base_dir": tmp_path,
+        "results_dir": tmp_path,
+        "storage_backend": "sqlite",
+        "sqlite_db_path": tmp_path / "oc.db",
+        "deep_translator_python": Path(sys.executable),
+        "translate_google_script": tmp_path / "translate_google.py",
+    }
+    with digital_twin_suite(translation_kwargs={"semicolon_split": True}) as twins:
+        twins.apply_to_config(cfg_ok)
+        ok_res = desk.run_google_translation("Baum", "de", "ru", cfg_ok, paths_base)
+        assert str(ok_res)
+    assert consume_firewall_violation_summary().total == 0
+
+    # 2. Unavailable twin -> CLI fallback blocked pre-dispatch AND recorded even when fast path catches it
+    cfg_off = configparser.ConfigParser(interpolation=None)
+    cfg_off.read_dict(
+        {
+            "storage": {
+                "backend": "sqlite",
+                "sqlite_db_path": str(tmp_path / "oc.db"),
+            },
+            "pipeline": {
+                "failover_strategy": "strict",
+                "text_provider_chain": "google",
+                "lemma_provider_chain": "google",
+                "fast_connectivity_check_ips": "",
+            },
+            "services": {"translation_server_url": f"http://127.0.0.1:{OFFLINE_MOCK_PORT}"},
+        }
+    )
+    with pytest.raises(PermissionError, match="translate_google.py"):
+        desk.run_google_translation("Baum", "de", "ru", cfg_off, paths_base)
+    direct_summary = consume_firewall_violation_summary()
+    assert direct_summary.total >= 1
+    assert any("translate_google" in s for s in direct_summary.samples)
+
+    desk.translate_lemmas_fast_path(["Haus"], "de", "ru", cfg_off, paths_base, "google")
+    caught_summary = consume_firewall_violation_summary()
+    assert caught_summary.total >= 1
+    assert any("translate_google" in s for s in caught_summary.samples)
+
+    # 3. Direct external network egress blocked pre-dispatch even when caught
+    try:
+        sock = socket.socket()
+        try:
+            sock.connect(("8.8.8.8", 53))
+        finally:
+            sock.close()
+    except PermissionError:
+        pass
+    try:
+        urllib.request.urlopen("https://translate.googleapis.com/", timeout=2.0)
+    except PermissionError:
+        pass
+    net_summary = consume_firewall_violation_summary()
+    assert net_summary.total >= 2
+    assert any("8.8.8.8" in s for s in net_summary.samples)
+    assert any("translate.googleapis.com" in s for s in net_summary.samples)
+
+    # 4. Real child Python worker inherits bootstrap firewall and propagates caught violations to parent
+    assert os.environ.get(OFFLINE_FIREWALL_ACTIVE_ENV) == "1"
+    worker_proc = _run_child_python(
+        "import socket, subprocess, sys\n"
+        "caught = []\n"
+        "for label, fn in (\n"
+        "    ('cli', lambda: subprocess.run([sys.executable, 'translate_google.py'], capture_output=True)),\n"
+        "    ('net', lambda: socket.socket().connect(('8.8.8.8', 53))),\n"
+        "):\n"
+        "    try:\n"
+        "        fn()\n"
+        "    except PermissionError:\n"
+        "        caught.append(label)\n"
+        "assert caught == ['cli', 'net'], caught\n"
+        "print('CHILD_CONTAINMENT_OK')\n"
+    )
+    assert worker_proc.returncode == 0, worker_proc.stdout + worker_proc.stderr
+    assert "CHILD_CONTAINMENT_OK" in worker_proc.stdout
+    child_summary = consume_firewall_violation_summary()
+    assert child_summary.total >= 2, child_summary
+    assert any("translate_google" in s and "child pid=" in s for s in child_summary.samples)
+    assert any("8.8.8.8" in s and "child pid=" in s for s in child_summary.samples)
+
+    # 5. Scoped negative control suppresses ONLY matching violation on current thread
+    entered = threading.Event()
+    done = threading.Event()
+
+    def _other_thread_probe() -> None:
+        assert entered.wait(timeout=5.0)
+        try:
+            sock = socket.socket()
+            try:
+                sock.connect(("1.1.1.1", 53))
+            finally:
+                sock.close()
+        except PermissionError:
+            pass
+        finally:
+            done.set()
+
+    with expect_firewall_violation(match="translate_google"):
+        entered.set()
+        t = threading.Thread(target=_other_thread_probe)
+        t.start()
+        with pytest.raises(PermissionError, match="translate_google.py"):
+            subprocess.run([sys.executable, "translate_google.py"], capture_output=True)
+        try:
+            sock = socket.socket()
+            try:
+                sock.connect(("8.8.8.8", 53))
+            finally:
+                sock.close()
+        except PermissionError:
+            pass
+        assert done.wait(timeout=5.0)
+        t.join(timeout=5.0)
+    scoped_summary = consume_firewall_violation_summary()
+    assert not any("translate_google" in s for s in scoped_summary.samples)
+    assert any("8.8.8.8" in s for s in scoped_summary.samples)
+    assert any("1.1.1.1" in s for s in scoped_summary.samples)
+
+    # 6. Permitted owned tools succeed with zero violations
+    assert subprocess.run([sys.executable, "-c", "print('ok')"], capture_output=True, text=True).returncode == 0
+    if shutil.which("node"):
+        assert subprocess.run(["node", "--version"], capture_output=True, text=True).returncode == 0
+    assert subprocess.run(["git", "--version"], capture_output=True, text=True).returncode == 0
+    fake_tts = FakeTtsCliAdapter.create(tmp_path)
+    assert subprocess.run(
+        [sys.executable, str(fake_tts.script_path), "--help"], capture_output=True, text=True
+    ).returncode in (0, 2)
+    assert consume_firewall_violation_summary().total == 0
+
+    # 7. Production CLI fallback stays intact and E6 opt-in remains strictly separate
+    assert "subprocess.run" in inspect.getsource(desk.run_google_translation)
+    off_cfg = SimpleNamespace(option=SimpleNamespace(markexpr="integration"), args=["tests/integration"])
+    live_mark_cfg = SimpleNamespace(option=SimpleNamespace(markexpr="live"), args=["tests"])
+    live_path_cfg = SimpleNamespace(option=SimpleNamespace(markexpr=""), args=["verification/test_live.py"])
+    assert tests_conftest._is_explicit_live_e6_run(off_cfg) is False
+    assert tests_conftest._is_explicit_live_e6_run(live_mark_cfg) is True
+    assert tests_conftest._is_explicit_live_e6_run(live_path_cfg) is True
+    sanitized_env = rqg._build_subprocess_env({"KARDENWORT_ALLOW_LIVE_E6": "1"}, clear_live_e6=True)
+    assert "KARDENWORT_ALLOW_LIVE_E6" not in sanitized_env
+
+
+def test_phase1_browser_and_e7_launch_log_isolation_and_env_restoration(tmp_path: Path):
+    """Step 7.16 Task 1.5: Unsafe browser/env/junction targets rejected; env/cwd restored after failed launch."""
+    from playwright.sync_api import sync_playwright
+
+    from profiling import run_goldens
+    from scripts import benchmark_release_interactions as bench
+    from scripts import run_quality_gate as rqg
+    from tests.live_asset_firewall import (
+        LiveAssetPolicy,
+        UnsafeTestStorageError,
+        prepare_isolated_browser_launch,
+        scoped_env_and_cwd,
+        validate_test_storage_paths,
+    )
+
+    fake_repo = _create_synthetic_protected_repo(tmp_path)
+    policy = LiveAssetPolicy.from_repo(fake_repo)
+    standin_log = fake_repo / "debug.log"
+    owned_log_dir = tmp_path / "owned_logs"
+    owned_cwd = tmp_path / "owned_cwd"
+    orig_cwd = os.getcwd()
+    prev_chrome = os.environ.get("CHROME_LOG_FILE")
+    prev_ssl = os.environ.get("SSLKEYLOGFILE")
+
+    # 1. Protected CHROME_LOG_FILE, SSLKEYLOGFILE, and conflicting --log-file flag rejected pre-launch
+    for bad_env in (
+        {"CHROME_LOG_FILE": str(standin_log)},
+        {"SSLKEYLOGFILE": str(standin_log)},
+    ):
+        with pytest.raises(UnsafeTestStorageError):
+            validate_test_storage_paths(policy, env=bad_env)
+    with pytest.raises(UnsafeTestStorageError):
+        prepare_isolated_browser_launch(
+            owned_log_dir,
+            owned_cwd,
+            policies=policy,
+            existing_args=[f"--log-file={standin_log}"],
+            base_env={},
+        )
+
+    # 2. Owned launch overrides conflicting caller CHROME_LOG_FILE in gate subprocess env builder
+    gate_env = rqg._build_subprocess_env({"CHROME_LOG_FILE": str(standin_log)}, log_dir=owned_log_dir)
+    assert gate_env["CHROME_LOG_FILE"].startswith(str(owned_log_dir.resolve()))
+
+    # 3. Direct Playwright forced failed launch restores env & cwd cleanly with zero protected log writes
+    launch_args, iso_env, chrome_log, cwd_dir = prepare_isolated_browser_launch(
+        owned_log_dir,
+        owned_cwd,
+        policies=policy,
+        base_env={"CHROME_LOG_FILE": str(tmp_path / "safe-caller.log"), "SSLKEYLOGFILE": str(tmp_path / "k.log")},
+    )
+    assert "SSLKEYLOGFILE" not in iso_env
+    assert iso_env["CHROME_LOG_FILE"] == str(chrome_log)
+    with pytest.raises(Exception):
+        with scoped_env_and_cwd({"SSLKEYLOGFILE": None, "CHROME_LOG_FILE": str(chrome_log)}, cwd=cwd_dir):
+            with sync_playwright() as p:
+                p.chromium.launch(
+                    executable_path=str(tmp_path / "missing-browser.exe"),
+                    args=launch_args,
+                    env=iso_env,
+                )
+    assert os.getcwd() == orig_cwd
+    assert os.environ.get("CHROME_LOG_FILE") == prev_chrome
+    assert os.environ.get("SSLKEYLOGFILE") == prev_ssl
+
+    # 4. profiling/run_goldens and scripts/benchmark_release_interactions restore env/cwd on failed launch
+    golden_out = tmp_path / "golden_fail"
+    runs = run_goldens._discover_golden_runs(Path("tests/fixtures"), ["20260807190100"], [], 1)
+    sentinel_chr = str(tmp_path / "sentinel-chrome.log")
+    sentinel_ssl = str(tmp_path / "sentinel-ssl.log")
+    with scoped_env_and_cwd({"CHROME_LOG_FILE": sentinel_chr, "SSLKEYLOGFILE": sentinel_ssl}):
+        rc_g = run_goldens._run_isolated_goldens(
+            run_goldens.REPO_ROOT,
+            runs,
+            desk,
+            isolated_dir=str(golden_out),
+            dry_run=True,
+            protected_root=fake_repo,
+            workload_hook=lambda *_: (_ for _ in ()).throw(RuntimeError("forced golden failure")),
+        )
+        assert rc_g == 1
+        assert os.getcwd() == orig_cwd
+        assert os.environ.get("CHROME_LOG_FILE") == sentinel_chr
+        assert os.environ.get("SSLKEYLOGFILE") == sentinel_ssl
+
+    bench_out = tmp_path / "bench_fail"
+    bench_args = bench.build_arg_parser().parse_args(
+        ["--sizes", "100", "--samples", "1", "--output", str(bench_out), "--repo-root", str(fake_repo)]
+    )
+    with scoped_env_and_cwd({"CHROME_LOG_FILE": sentinel_chr, "SSLKEYLOGFILE": sentinel_ssl}):
+        rc_b = bench.run_benchmark(
+            bench_args,
+            repo_root=fake_repo,
+            workload_hook=lambda *_: (_ for _ in ()).throw(RuntimeError("forced bench failure")),
+        )
+        assert rc_b == 1
+        assert os.getcwd() == orig_cwd
+        assert os.environ.get("CHROME_LOG_FILE") == sentinel_chr
+        assert os.environ.get("SSLKEYLOGFILE") == sentinel_ssl
+
+    assert standin_log.read_text(encoding="utf-8") == "synthetic-baseline-log\n"

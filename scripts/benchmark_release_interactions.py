@@ -30,8 +30,9 @@ from tests.live_asset_firewall import (  # noqa: E402
     UnsafeTestStorageError,
     checked_firewall_lifetime,
     collect_active_policies,
-    isolate_logging_env,
     load_live_config,
+    prepare_isolated_browser_launch,
+    scoped_env_and_cwd,
     validate_test_storage_paths,
 )
 
@@ -678,9 +679,10 @@ def run_benchmark(
 
     enforce_budgets = not bool(getattr(args, "no_enforce_budgets", False))
     explicit_output = bool(args.output)
+    policies = collect_active_policies(effective_root)
     try:
         validate_test_storage_paths(
-            collect_active_policies(effective_root),
+            policies,
             extra_paths={"output": args.output},
         )
     except UnsafeTestStorageError as exc:
@@ -730,7 +732,11 @@ def run_benchmark(
         secrets_home = tmp_root / ".kardenwort-home"
         secrets_home.mkdir(parents=True, exist_ok=True)
         (secrets_home / "secrets.ini").write_text("", encoding="utf-8")
-        iso_env, chrome_log = isolate_logging_env(tmp_root / "logs")
+        launch_args, iso_env, _, browser_cwd = prepare_isolated_browser_launch(
+            tmp_root / "logs",
+            tmp_root / "browser_cwd",
+            policies=policies,
+        )
 
         os.environ["KARDENWORT_HOME"] = str(secrets_home)
         os.environ.pop("KARDENWORT_SECRETS_FILE", None)
@@ -738,8 +744,14 @@ def run_benchmark(
         os.environ["CHROME_LOG_FILE"] = iso_env["CHROME_LOG_FILE"]
         try:
             with checked_firewall_lifetime(effective_root, on_teardown=teardown_hook):
-                with sync_playwright() as p:
-                    browser = p.chromium.launch(args=[f"--log-file={chrome_log}"])
+                with scoped_env_and_cwd(
+                    {"SSLKEYLOGFILE": None, "CHROME_LOG_FILE": iso_env["CHROME_LOG_FILE"]},
+                    cwd=browser_cwd,
+                ):
+                    pw_cm = sync_playwright()
+                    p = pw_cm.start()
+                try:
+                    browser = p.chromium.launch(args=launch_args, env=iso_env)
                     try:
                         for size in sizes:
                             for mode in REQUIRED_BROWSER_MODES:
@@ -769,6 +781,8 @@ def run_benchmark(
                                 )
                     finally:
                         browser.close()
+                finally:
+                    pw_cm.__exit__(None, None, None)
                 result["storage"] = storage_cases(desk, tmp_root / "storage-performance", sizes, samples)
                 if workload_hook is not None:
                     workload_hook(tmp_root, result)
@@ -799,9 +813,13 @@ def run_benchmark(
                 os.environ.pop("KARDENWORT_HOME", None)
             else:
                 os.environ["KARDENWORT_HOME"] = prev_home
-            if prev_sec_file is not None:
+            if prev_sec_file is None:
+                os.environ.pop("KARDENWORT_SECRETS_FILE", None)
+            else:
                 os.environ["KARDENWORT_SECRETS_FILE"] = prev_sec_file
-            if prev_ssl_log is not None:
+            if prev_ssl_log is None:
+                os.environ.pop("SSLKEYLOGFILE", None)
+            else:
                 os.environ["SSLKEYLOGFILE"] = prev_ssl_log
             if prev_chrome_log is None:
                 os.environ.pop("CHROME_LOG_FILE", None)
