@@ -17,6 +17,7 @@ from tests.live_asset_firewall import (
     OFFLINE_FIREWALL_ROOT_ENV,
     OFFLINE_FIREWALL_SECRETS_ENV,
     UnsafeTestStorageError,
+    _is_loopback_or_wildcard,
     collect_active_policies,
     consume_firewall_violation_summary,
     disable_live_asset_firewall,
@@ -57,12 +58,8 @@ def _active_protected_ports() -> frozenset[int]:
     return policy.protected_ports if policy is not None else frozenset()
 
 
-_LOOPBACK_OR_WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::", "127.0.0.1", "localhost", "::1"})
-
-
 def _is_loopback_host(host: str) -> bool:
-    norm = (host or "").strip().lower().strip("[]")
-    return norm in _LOOPBACK_OR_WILDCARD_HOSTS or norm.startswith("127.")
+    return _is_loopback_or_wildcard(host)
 
 
 def pytest_configure(config):

@@ -110,6 +110,7 @@ from kardenwort_desk import (
     find_working_tsv,
     generate_slug,
     get_storage_adapter,
+    SqliteStorageAdapter,
     storage_backend_setting,
     parse_tsv_to_bundle,
     render_lookup_html,
@@ -3003,14 +3004,8 @@ class EnrichmentQueue:
                     updated = storage_adapter.batch_update_words(
                         session_zid=session_zid, updates_list=sqlite_updates, zid=req_zid
                     )
-                except StructuredError as exc:
-                    if exc.error_code == ErrorCode.ROW_STALE:
-                        raise StructuredError(
-                            ErrorCode.NOT_FOUND, f"Session {session_zid} was deleted during word batch commit"
-                        ) from exc
-                    raise
-                except QuerySecurityError as exc:
-                    if exc.error_code == "ROW_STALE":
+                except (StructuredError, QuerySecurityError) as exc:
+                    if getattr(exc, "error_code", None) in (ErrorCode.ROW_STALE, "ROW_STALE"):
                         raise StructuredError(
                             ErrorCode.NOT_FOUND, f"Session {session_zid} was deleted during word batch commit"
                         ) from exc
@@ -4849,6 +4844,7 @@ class SessionArbiter:
                             storage_adapter.batch_update_words(session_zid=sib_zid, updates_list=updates, zid=sib_zid)
                         except (StructuredError, QuerySecurityError) as exc:
                             if getattr(exc, "error_code", None) in (ErrorCode.ROW_STALE, "ROW_STALE"):
+                                self.evict_session_cache(sib_zid)
                                 logger.debug("Skipping trashed sibling %s during enrichment propagation", sib_zid)
                                 continue
                             raise
@@ -5556,6 +5552,7 @@ class SessionArbiter:
                             storage_adapter.batch_update_words(session_zid=sib_zid, updates_list=updates, zid=sib_zid)
                         except (StructuredError, QuerySecurityError) as exc:
                             if getattr(exc, "error_code", None) in (ErrorCode.ROW_STALE, "ROW_STALE"):
+                                self.evict_session_cache(sib_zid)
                                 logger.debug("Skipping trashed sibling %s during translation propagation", sib_zid)
                                 continue
                             raise
@@ -9415,30 +9412,73 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         )
 
     @staticmethod
+    def _build_materialized_session_rec(
+        res: Dict[str, Any],
+        target_zid: str,
+        req: admin_contracts.ProjectSynthesisRequest,
+        cfg: Any,
+    ) -> Dict[str, Any]:
+        sess_lang = res.get("source_language") or req.effective_language or "en"
+        target_lang = res.get("target_language") or cfg.get(SEC_SETTINGS, "default_target_language", fallback="ru")
+        raw_text = res.get("source_raw_text")
+        return {
+            "zid": target_zid,
+            "slug": res.get("slug") or f"project_{req.project_id}",
+            "source_language": sess_lang,
+            "target_language": target_lang,
+            "text_mode": "multi",
+            "source_raw_text": res.get("source_text", "") if raw_text is None else raw_text,
+            "synthesized_project_id": req.project_id,
+        }
+
+    @staticmethod
     def _build_materialized_bundle_records(
         res: Dict[str, Any],
         target_zid: str,
         req: admin_contracts.ProjectSynthesisRequest,
         cfg: Any,
     ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]]]:
-        sess_lang = res.get("source_language") or req.effective_language or "en"
-        target_lang = res.get("target_language") or cfg.get(SEC_SETTINGS, "default_target_language", fallback="ru")
-        slug = res.get("slug") or f"project_{req.project_id}"
-        raw_text = res.get("source_raw_text")
-        if raw_text is None:
-            raw_text = res.get("source_text", "")
-        session_rec = {
-            "zid": target_zid,
-            "slug": slug,
-            "source_language": sess_lang,
-            "target_language": target_lang,
-            "text_mode": "multi",
-            "source_raw_text": raw_text,
-            "synthesized_project_id": req.project_id,
-        }
+        session_rec = ControllerRequestHandler._build_materialized_session_rec(res, target_zid, req, cfg)
         rebound_sents = [{**s, "session_zid": target_zid} for s in (res.get("sentences") or ())]
         rebound_words = [{**w, "session_zid": target_zid} for w in (res.get("words") or ())]
         return session_rec, rebound_sents, rebound_words
+
+    @staticmethod
+    def _write_materialized_bundle_in_tx(
+        db: Any,
+        conn: Any,
+        session_rec: Dict[str, Any],
+        rebound_sents: List[Dict[str, Any]],
+        rebound_words: List[Dict[str, Any]],
+        target_zid: str,
+        req: admin_contracts.ProjectSynthesisRequest,
+        res: Dict[str, Any],
+        digest: str,
+    ) -> None:
+        try:
+            db.save_session_bundle(
+                session=session_rec,
+                sentences=rebound_sents,
+                words=rebound_words,
+                zid=target_zid,
+                connection=conn,
+                insert_only=True,
+                save_mode=bundle_contracts.SAVE_MODE_REPLACE,
+            )
+        except QuerySecurityError as err:
+            code = ErrorCode.ROW_STALE if err.error_code == "ROW_STALE" else ErrorCode.INVALID_STATE
+            raise StructuredError(code, err.message) from err
+        db.insert_overview_selections_in_tx(
+            conn, target_zid, res.get("member_overview_selections") or (), require_table=True
+        )
+        db.insert_project_materialization_receipt(
+            session_zid=target_zid,
+            project_id=req.project_id,
+            normalized_language=req.normalized_language,
+            enrich_headings=req.enrich_headings,
+            command_digest=digest,
+            connection=conn,
+        )
 
     @staticmethod
     def _commit_project_materialization_tx(
@@ -9450,7 +9490,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         cfg: Any,
         *,
         is_explicit_identity: bool,
-    ) -> Tuple[Dict[str, Any], bool]:
+    ) -> Dict[str, Any]:
         session_rec, rebound_sents, rebound_words = ControllerRequestHandler._build_materialized_bundle_records(
             res, target_zid, req, cfg
         )
@@ -9462,49 +9502,26 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 conn.execute("BEGIN IMMEDIATE")
             existing_row = conn.execute("SELECT * FROM sessions WHERE zid = ?;", (target_zid,)).fetchone()
             reused = ControllerRequestHandler._verify_or_reject_existing_project_target(
-                db,
-                adapter,
-                existing_row,
-                target_zid,
-                req,
-                is_explicit_identity=is_explicit_identity,
-                connection=conn,
+                db, adapter, existing_row, target_zid, req, is_explicit_identity=is_explicit_identity, connection=conn
             )
             if reused is not None:
-                return reused, True
+                return reused
             current_fp = db.compute_project_synthesis_inputs_fingerprint(req.project_id, connection=conn)
             if current_fp is None or current_fp != res.get("inputs_fingerprint"):
                 raise StructuredError(
                     ErrorCode.ROW_STALE,
                     f"Project '{req.project_id}' inputs changed during materialization; retry with a fresh command",
                 )
-            try:
-                db.save_session_bundle(
-                    session=session_rec,
-                    sentences=rebound_sents,
-                    words=rebound_words,
-                    zid=target_zid,
-                    connection=conn,
-                    insert_only=True,
-                    save_mode=bundle_contracts.SAVE_MODE_REPLACE,
-                )
-            except QuerySecurityError as err:
-                code = ErrorCode.ROW_STALE if err.error_code == "ROW_STALE" else ErrorCode.INVALID_STATE
-                raise StructuredError(code, err.message) from err
-            db.insert_overview_selections_in_tx(conn, target_zid, res.get("member_overview_selections") or ())
-            db.insert_project_materialization_receipt(
-                session_zid=target_zid,
-                project_id=req.project_id,
-                normalized_language=req.normalized_language,
-                enrich_headings=req.enrich_headings,
-                command_digest=digest,
-                connection=conn,
+            ControllerRequestHandler._write_materialized_bundle_in_tx(
+                db, conn, session_rec, rebound_sents, rebound_words, target_zid, req, res, digest
             )
         payload = dict(res)
         payload["session_zid"] = target_zid
+        payload["sentences"] = rebound_sents
+        payload["words"] = rebound_words
         payload["materialized"] = True
         payload["reused"] = False
-        return payload, False
+        return payload
 
     def _decode_project_synthesis_request(
         self, method: str, qs: Dict[str, List[str]]
@@ -9515,25 +9532,60 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 self._authenticate_token(body, require_configured=True)
                 return admin_contracts.decode_project_synthesis_post_request(body)
             self._authenticate_token(require_configured=True)
-            return admin_contracts.decode_project_synthesis_get_request(qs)
+            strict_qs = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query, keep_blank_values=True
+            )
+            return admin_contracts.decode_project_synthesis_get_request(strict_qs)
         except admin_contracts.AdminContractError as err:
             code = ErrorCode.MISSING_FIELD if err.error_code == "MISSING_FIELD" else ErrorCode.INVALID_PAYLOAD
             raise StructuredError(code, err.message) from err
 
+    @staticmethod
+    def _try_reuse_explicit_materialization(
+        db: Any,
+        adapter: Any,
+        initial_zid: str,
+        req: admin_contracts.ProjectSynthesisRequest,
+    ) -> Optional[Dict[str, Any]]:
+        with db.get_connection(read_only=True, zid=initial_zid) as ro_conn:
+            existing_row = ro_conn.execute("SELECT * FROM sessions WHERE zid = ?;", (initial_zid,)).fetchone()
+            return ControllerRequestHandler._verify_or_reject_existing_project_target(
+                db, adapter, existing_row, initial_zid, req, is_explicit_identity=True, connection=ro_conn
+            )
+
+    def _commit_materialized_with_retries(
+        self,
+        db: Any,
+        adapter: Any,
+        prepared: Dict[str, Any],
+        initial_zid: str,
+        req: admin_contracts.ProjectSynthesisRequest,
+        cfg: Any,
+        is_explicit: bool,
+    ) -> Dict[str, Any]:
+        max_attempts = 1 if is_explicit else 8
+        for attempt in range(max_attempts):
+            target_zid = initial_zid if attempt == 0 else self._allocate_project_materialize_zid(attempt)
+            try:
+                return _call_admin_db(
+                    lambda z=target_zid: self._commit_project_materialization_tx(
+                        db, adapter, prepared, z, req, cfg, is_explicit_identity=is_explicit
+                    )
+                )
+            except _ProjectZidCollisionRetry:
+                continue
+        raise StructuredError(ErrorCode.ROW_STALE, "Unable to allocate a fresh session ZID for materialization")
+
     def _materialize_project_snapshot(
         self, cfg: Any, req: admin_contracts.ProjectSynthesisRequest
     ) -> Dict[str, Any]:
-        adapter = get_storage_adapter(cfg, self.server.resolved_paths)
+        adapter = SqliteStorageAdapter(config=cfg, resolved_paths=self.server.resolved_paths)
         db = adapter.db
         is_explicit = req.requested_session_zid is not None
         initial_zid = req.requested_session_zid or self._allocate_project_materialize_zid(0)
-        db.run_migrations(zid=initial_zid)
+        _call_admin_db(lambda: db.run_migrations(zid=initial_zid))
         if is_explicit:
-            with db.get_connection(read_only=True, zid=initial_zid) as ro_conn:
-                existing_row = ro_conn.execute("SELECT * FROM sessions WHERE zid = ?;", (initial_zid,)).fetchone()
-                reused = self._verify_or_reject_existing_project_target(
-                    db, adapter, existing_row, initial_zid, req, is_explicit_identity=True, connection=ro_conn
-                )
+            reused = _call_admin_db(lambda: self._try_reuse_explicit_materialization(db, adapter, initial_zid, req))
             if reused is not None:
                 return reused
         prepared = _call_admin_db(
@@ -9547,17 +9599,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 enrich_headings=req.enrich_headings,
             )
         )
-        max_attempts = 1 if is_explicit else 8
-        for attempt in range(max_attempts):
-            target_zid = initial_zid if attempt == 0 else self._allocate_project_materialize_zid(attempt)
-            try:
-                payload, _ = self._commit_project_materialization_tx(
-                    db, adapter, prepared, target_zid, req, cfg, is_explicit_identity=is_explicit
-                )
-                return payload
-            except _ProjectZidCollisionRetry:
-                continue
-        raise StructuredError(ErrorCode.ROW_STALE, "Unable to allocate a fresh session ZID for materialization")
+        return self._commit_materialized_with_retries(db, adapter, prepared, initial_zid, req, cfg, is_explicit)
 
     def _route_admin_projects_synthesize(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         if method not in ('GET', 'POST'):
@@ -9760,6 +9802,16 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         return tsv_data
 
     @staticmethod
+    def _read_overview_coords_if_present(db: Any, adapter: Any, target_zid: str, conn: Any) -> Any:
+        if not hasattr(adapter, "get_overview_selection_coords"):
+            return set()
+        if hasattr(db, "_existing_tables") and "overview_selections" not in db._existing_tables(
+            conn, ("overview_selections",)
+        ):
+            return set()
+        return adapter.get_overview_selection_coords(target_zid, zid=target_zid, _connection=conn)
+
+    @staticmethod
     def _read_session_for_download(adapter: Any, target_zid: str) -> Dict[str, Any]:
         """Read restored session rows and independent Overview coordinates from one read-only snapshot."""
         db = getattr(adapter, "db", None)
@@ -9768,20 +9820,18 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             if restored is None:
                 raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{target_zid}' not found: {not_found_err}")
             return restored
-        with db.get_connection(read_only=True) as conn:
-            try:
+        try:
+            with db.get_connection(read_only=True) as conn:
                 restored = adapter.restore_session(
                     target_zid, include_overview_selections=False, connection=conn
                 )
-                overview_coords = (
-                    adapter.get_overview_selection_coords(target_zid, zid=target_zid, _connection=conn)
-                    if hasattr(adapter, "get_overview_selection_coords")
-                    else set()
+                overview_coords = ControllerRequestHandler._read_overview_coords_if_present(
+                    db, adapter, target_zid, conn
                 )
-            except Exception as exc:
-                if _is_not_found_fault(exc):
-                    raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{target_zid}' not found: {exc}") from exc
-                raise _translate_storage_fault(exc, f"session '{target_zid}'") from exc
+        except Exception as exc:
+            if _is_not_found_fault(exc):
+                raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{target_zid}' not found: {exc}") from exc
+            raise _translate_storage_fault(exc, f"session '{target_zid}'") from exc
         restored["overview_selection_coords"] = sorted(overview_coords)
         return restored
 
@@ -9833,6 +9883,32 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             return created_zid
 
     @staticmethod
+    def _rebind_import_bundle_zid(bundle: Dict[str, Any], attempt: int) -> None:
+        fresh_zid = generate_unique_zid()
+        if fresh_zid == bundle["session"]["zid"]:
+            fresh_zid = f"{fresh_zid}-{attempt + 1}"
+        bundle["session"]["zid"] = fresh_zid
+        for s in bundle["sentences"]:
+            s["session_zid"] = fresh_zid
+        for w in bundle["words"]:
+            w["session_zid"] = fresh_zid
+
+    @staticmethod
+    def _handle_import_security_error(
+        err: QuerySecurityError,
+        *,
+        is_explicit_identity: bool,
+        attempt: int,
+        max_attempts: int,
+    ) -> None:
+        if err.error_code == "INVALID_STATE":
+            raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
+        if err.error_code != "ROW_STALE":
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+        if is_explicit_identity or attempt + 1 >= max_attempts:
+            raise StructuredError(ErrorCode.ROW_STALE, err.message) from err
+
+    @staticmethod
     def _insert_imported_bundle(
         db: Any,
         bundle: Dict[str, Any],
@@ -9846,18 +9922,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             try:
                 return ControllerRequestHandler._persist_import_bundle_in_tx(db, bundle, req_zid=req_zid)
             except QuerySecurityError as err:
-                if err.error_code != "ROW_STALE":
-                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
-                if is_explicit_identity or attempt + 1 >= max_attempts:
-                    raise StructuredError(ErrorCode.ROW_STALE, err.message) from err
-                fresh_zid = generate_unique_zid()
-                if fresh_zid == bundle["session"]["zid"]:
-                    fresh_zid = f"{fresh_zid}-{attempt + 1}"
-                bundle["session"]["zid"] = fresh_zid
-                for s in bundle["sentences"]:
-                    s["session_zid"] = fresh_zid
-                for w in bundle["words"]:
-                    w["session_zid"] = fresh_zid
+                ControllerRequestHandler._handle_import_security_error(
+                    err, is_explicit_identity=is_explicit_identity, attempt=attempt, max_attempts=max_attempts
+                )
+                ControllerRequestHandler._rebind_import_bundle_zid(bundle, attempt)
             except sqlite3.Error as err:
                 raise StructuredError(
                     ErrorCode.QUERY_FAILED,

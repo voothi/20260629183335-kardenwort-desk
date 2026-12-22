@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import re
 from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -433,6 +434,36 @@ def _check_shared_constituent(
             f"Duplicate occurrence coordinate {pair} with incompatible constituent identity "
             f"for session '{session_zid}'",
         )
+
+
+def _parse_sparse_word_id_opt(word: Mapping[str, Any], session_zid: str) -> Optional[int]:
+    raw_wid = word.get("id") if word.get("id") is not None else word.get("word_id")
+    if raw_wid is None or str(raw_wid).strip() == "":
+        return None
+    return parse_strict_coord_int(raw_wid, minimum=1, label="word_id", session_zid=session_zid)
+
+
+def _validate_sparse_unique_coords(
+    words: Sequence[Mapping[str, Any]],
+    session_zid: str,
+) -> None:
+    """Reject duplicate targets in sparse patches before merge."""
+    seen_coords: Set[Tuple[int, int, str]] = set()
+    seen_ids: Set[int] = set()
+    for w in words:
+        wid = _parse_sparse_word_id_opt(w, session_zid)
+        if wid is not None:
+            if wid in seen_ids:
+                raise BundleContractError("INVALID_STATE", f"Duplicate word_id {wid} for session '{session_zid}'")
+            seen_ids.add(wid)
+            continue
+        key = (int(w["sentence_index"]), int(w["token_order"]), _norm_identity_text(w.get("lemma")))
+        if key in seen_coords:
+            raise BundleContractError(
+                "INVALID_STATE",
+                f"Duplicate occurrence coordinate ({key[0]}, {key[1]}) for session '{session_zid}'",
+            )
+        seen_coords.add(key)
 
 
 def validate_unique_occurrence_coords(
@@ -1213,7 +1244,8 @@ def _collect_auth_observations_by_idx(
     require_source: bool = True,
 ) -> Dict[int, SentenceObservation]:
     grouped: Dict[int, List[SentenceObservation]] = {}
-    for rec in auth_sentences:
+    for idx, rec in enumerate(auth_sentences):
+        validate_child_owner(rec, session_zid, kind="sentences", index=idx)
         s_idx = parse_strict_coord_int(
             rec.get("sentence_index"), minimum=0, label="sentence_index", session_zid=session_zid
         )
@@ -1345,6 +1377,20 @@ def _auth_source_map(
     return sources if sources else existing_by_idx
 
 
+def _validate_sparse_hybrid_new_sentences(
+    auth_obs_by_idx: Mapping[int, SentenceObservation],
+    existing_by_idx: Mapping[int, Mapping[str, Any]],
+    session_zid: str,
+) -> None:
+    for s_idx, obs in auth_obs_by_idx.items():
+        if s_idx not in existing_by_idx and obs.sentence_source.state != FIELD_VALUE:
+            raise BundleContractError(
+                "INVALID_STATE",
+                f"New sentence_index {s_idx} in sparse hybrid save for session '{session_zid}' "
+                "requires explicit sentence_source.",
+            )
+
+
 def reconcile_hybrid_sentences(
     auth_sentences: Sequence[Mapping[str, Any]],
     tabular_groups: Mapping[int, Sequence[SentenceObservation]],
@@ -1362,6 +1408,8 @@ def reconcile_hybrid_sentences(
     auth_obs_by_idx = _collect_auth_observations_by_idx(
         auth_sentences, session_zid, require_source=(save_mode == SAVE_MODE_REPLACE)
     )
+    if save_mode == SAVE_MODE_SPARSE:
+        _validate_sparse_hybrid_new_sentences(auth_obs_by_idx, existing_by_idx, session_zid)
     holistic = detect_holistic_overview_indices(
         tabular_groups,
         _auth_source_map(auth_obs_by_idx, existing_by_idx),
@@ -1407,23 +1455,6 @@ def _sentences_source_changed(
     return len(final_sentences) != len(existing_by_idx)
 
 
-def _validate_single_source_raw_consistency(
-    supplied: str,
-    final_sentences: Sequence[Mapping[str, Any]],
-    session_zid: str,
-) -> str:
-    if len(final_sentences) != 1:
-        return supplied
-    final_norm = normalize_sentence_text(str(final_sentences[0].get("sentence_source") or ""))
-    sup_norm = normalize_sentence_text(supplied)
-    if final_norm and sup_norm and final_norm not in sup_norm and sup_norm not in final_norm:
-        raise BundleContractError(
-            "INVALID_STATE",
-            f"Inconsistent source_raw_text and sentence_source for session '{session_zid}'.",
-        )
-    return supplied
-
-
 def _raw_text_or_empty(value: Optional[str]) -> str:
     return "" if value is None else str(value)
 
@@ -1449,6 +1480,19 @@ def _find_contiguous_slice(
     return None
 
 
+def _next_token_slice_pos(
+    raw_tokens: Tuple[str, ...],
+    sent_tokens: Tuple[str, ...],
+    cursor: int,
+    has_prev: bool,
+) -> Optional[int]:
+    if has_prev:
+        advanced = _find_contiguous_slice(raw_tokens, sent_tokens, cursor + 1)
+        if advanced is not None:
+            return advanced
+    return _find_contiguous_slice(raw_tokens, sent_tokens, cursor)
+
+
 def _multi_tokens_cover_raw(
     raw_tokens: Tuple[str, ...],
     ordered_sources: Sequence[str],
@@ -1457,15 +1501,17 @@ def _multi_tokens_cover_raw(
         return all(not _tokenize_source_words(src) for src in ordered_sources)
     covered: Set[int] = set()
     cursor = 0
+    has_prev = False
     for src in ordered_sources:
         sent_tokens = _tokenize_source_words(src)
         if not sent_tokens:
             continue
-        pos = _find_contiguous_slice(raw_tokens, sent_tokens, cursor)
+        pos = _next_token_slice_pos(raw_tokens, sent_tokens, cursor, has_prev)
         if pos is None:
             return False
         covered.update(range(pos, pos + len(sent_tokens)))
         cursor = pos
+        has_prev = True
     return len(covered) == len(raw_tokens)
 
 
@@ -1480,6 +1526,18 @@ def _is_multi_raw_coherent(
     return _multi_tokens_cover_raw(_tokenize_source_words(supplied), ordered_sources)
 
 
+def _tokens_match_single_raw(r_norm: str, s_norm: str) -> bool:
+    if r_norm == s_norm:
+        return True
+    r_toks = _tokenize_source_words(r_norm)
+    s_toks = _tokenize_source_words(s_norm)
+    if not r_toks or not s_toks:
+        return False
+    if len(r_toks) >= len(s_toks):
+        return _find_contiguous_slice(r_toks, s_toks, 0) is not None
+    return _find_contiguous_slice(s_toks, r_toks, 0) is not None
+
+
 def _validate_single_raw_coherent(supplied: str, sent_source: str, session_zid: str) -> None:
     s_norm = normalize_sentence_text(sent_source)
     r_norm = normalize_sentence_text(supplied)
@@ -1490,7 +1548,7 @@ def _validate_single_raw_coherent(supplied: str, sent_source: str, session_zid: 
                 f"Inconsistent non-empty source_raw_text with blank sentence_source for session '{session_zid}'.",
             )
         return
-    if not r_norm or (r_norm != s_norm and r_norm not in s_norm and s_norm not in r_norm):
+    if not r_norm or not _tokens_match_single_raw(r_norm, s_norm):
         raise BundleContractError(
             "INVALID_STATE",
             f"Inconsistent source_raw_text and sentence_source for session '{session_zid}'.",
@@ -1747,10 +1805,53 @@ def _apply_sparse_extra_fields(
     merged["extra_fields"] = out or None
 
 
+def _validate_word_extra_fields_value(raw_val: Any, label: str) -> None:
+    if raw_val is None:
+        return
+    if isinstance(raw_val, dict):
+        _validate_extra_mapping(raw_val, label)
+        return
+    if isinstance(raw_val, str):
+        if not raw_val.strip():
+            return
+        try:
+            parsed = json.loads(raw_val)
+        except ValueError as err:
+            raise BundleContractError("INVALID_STATE", f"Malformed extra_fields JSON for {label}.") from err
+        _validate_extra_mapping(parsed, label)
+        return
+    raise BundleContractError("INVALID_STATE", f"Invalid extra_fields for {label}: expected mapping or null.")
+
+
+def _validate_sparse_null_fields(incoming_w: Mapping[str, Any]) -> None:
+    for field in ("lemma", "quotation", "selected", "leitner_box"):
+        if field in incoming_w and incoming_w[field] is None:
+            raise BundleContractError("INVALID_STATE", f"Sparse word update cannot set required '{field}' to null.")
+
+
+def _validate_sparse_blank_identity(
+    existing_w: Mapping[str, Any],
+    incoming_w: Mapping[str, Any],
+) -> None:
+    for field in ("lemma", "quotation"):
+        if field in incoming_w and str(incoming_w[field]).strip() == "":
+            if str(existing_w.get(field) or "").strip() != "":
+                raise BundleContractError("INVALID_STATE", f"Sparse word update cannot clear existing '{field}'.")
+
+
+def _validate_sparse_nonnull_fields(
+    existing_w: Mapping[str, Any],
+    incoming_w: Mapping[str, Any],
+) -> None:
+    _validate_sparse_null_fields(incoming_w)
+    _validate_sparse_blank_identity(existing_w, incoming_w)
+
+
 def _merge_single_sparse_word(
     existing_w: Mapping[str, Any],
     incoming_w: Mapping[str, Any],
 ) -> Dict[str, Any]:
+    _validate_sparse_nonnull_fields(existing_w, incoming_w)
     merged = dict(existing_w)
     for key, val in incoming_w.items():
         if key not in ("id", "word_id", "extra_fields"):
@@ -1768,6 +1869,8 @@ def _build_new_sparse_word(
 ) -> Dict[str, Any]:
     validate_word_required_text(incoming_w, field_name="quotation", session_zid=session_zid, index=index)
     validate_word_required_text(incoming_w, field_name="lemma", session_zid=session_zid, index=index)
+    if "extra_fields" in incoming_w:
+        _validate_word_extra_fields_value(incoming_w.get("extra_fields"), f"word[{index}]")
     created = {k: v for k, v in incoming_w.items() if k not in ("id", "word_id")}
     created.setdefault("word_provenance", incoming_w.get("provenance"))
     return created
@@ -1959,7 +2062,7 @@ def _check_sparse_word_token_order(
 
 
 def _has_explicit_token_order(word: Mapping[str, Any]) -> bool:
-    return "token_order" in word and word["token_order"] not in (None, "")
+    return "token_order" in word
 
 
 def _normalize_single_word_for_plan(
@@ -1991,7 +2094,24 @@ def _normalize_single_word_for_plan(
     if require_full_text:
         validate_word_required_text(w, field_name="quotation", session_zid=session_zid, index=idx)
         validate_word_required_text(w, field_name="lemma", session_zid=session_zid, index=idx)
+        if "extra_fields" in w:
+            _validate_word_extra_fields_value(w.get("extra_fields"), f"word[{idx}]")
     return w
+
+
+def _validate_normalized_word_coords(
+    normalized: Sequence[Mapping[str, Any]],
+    *,
+    require_full_text: bool,
+    session_zid: str,
+) -> None:
+    if require_full_text:
+        validate_unique_occurrence_coords(
+            [(w["sentence_index"], w["token_order"], w.get("lemma"), w.get("quotation")) for w in normalized],
+            session_zid,
+        )
+        return
+    _validate_sparse_unique_coords(normalized, session_zid)
 
 
 def _normalize_word_coords_for_plan(
@@ -2020,10 +2140,7 @@ def _normalize_word_coords_for_plan(
         )
         for idx, raw_w in enumerate(words)
     ]
-    validate_unique_occurrence_coords(
-        [(w["sentence_index"], w["token_order"], w.get("lemma"), w.get("quotation")) for w in normalized],
-        session_zid,
-    )
+    _validate_normalized_word_coords(normalized, require_full_text=require_full_text, session_zid=session_zid)
     return normalized
 
 
@@ -2321,16 +2438,28 @@ def _should_treat_sents_present(
     return (not has_existing) or has_tabular
 
 
+def _uses_tabular_words(
+    intent: SaveIntent,
+    words: Optional[Sequence[Mapping[str, Any]]],
+) -> bool:
+    return intent.input_kind == "tabular" or (intent.input_kind == "hybrid" and words is None)
+
+
 def _select_incoming_raw_words(
     intent: SaveIntent,
     words: Optional[Sequence[Mapping[str, Any]]],
     tabular_word_rows: Optional[Sequence[Mapping[str, Any]]],
+    *,
+    has_tabular: bool = False,
+    session_zid: str = "",
 ) -> Sequence[Mapping[str, Any]]:
-    if intent.input_kind == "tabular":
-        return tabular_word_rows or ()
-    if intent.input_kind == "hybrid" and words is None:
-        return tabular_word_rows or ()
-    return words or ()
+    if has_tabular and words is None and tabular_word_rows is None:
+        raise BundleContractError(
+            "INVALID_STATE",
+            f"Tabular or hybrid save for session '{session_zid}' requires explicit tabular_word_rows.",
+        )
+    chosen = tabular_word_rows if _uses_tabular_words(intent, words) else words
+    return () if chosen is None else chosen
 
 
 def _check_unmarked_replace_if_needed(
@@ -2453,6 +2582,47 @@ def _resolve_non_empty_clear_sentences(
     return _resolve_plan_sentences(**kwargs)
 
 
+def _is_partial_empty_sentence_clear(
+    intent: SaveIntent,
+    sentences: Optional[Sequence[Mapping[str, Any]]],
+    words: Optional[Sequence[Mapping[str, Any]]],
+    existing_sentences_by_idx: Mapping[int, Mapping[str, Any]],
+) -> bool:
+    return (
+        intent.explicit_mode
+        and sentences is not None
+        and len(sentences) == 0
+        and words is None
+        and bool(existing_sentences_by_idx)
+    )
+
+
+def _validate_replace_sentence_word_alignment(
+    *,
+    intent: SaveIntent,
+    sentences: Optional[Sequence[Mapping[str, Any]]],
+    words: Optional[Sequence[Mapping[str, Any]]],
+    reconciled_sents: Sequence[Mapping[str, Any]],
+    has_words_input: bool,
+    existing_sentences_by_idx: Mapping[int, Mapping[str, Any]],
+    existing_words: Sequence[Mapping[str, Any]],
+    session_zid: str,
+) -> None:
+    if intent.mode != SAVE_MODE_REPLACE:
+        return
+    if _is_partial_empty_sentence_clear(intent, sentences, words, existing_sentences_by_idx):
+        raise BundleContractError(
+            "INVALID_STATE",
+            f"Explicit empty clear for session '{session_zid}' requires both sentences=[] and words=[].",
+        )
+    if reconciled_sents and not has_words_input and existing_words:
+        raise BundleContractError(
+            "INVALID_STATE",
+            f"Replacing sentences in session '{session_zid}' without replacement words "
+            "would cascade-delete existing words.",
+        )
+
+
 def _assemble_non_projection_plan(
     *,
     session_zid: str,
@@ -2488,6 +2658,16 @@ def _assemble_non_projection_plan(
         existing_raw_text=existing_raw,
         default_text_provenance=default_text_provenance,
         fallback_source_text=str(session.get("source_raw_text") or existing_raw),
+    )
+    _validate_replace_sentence_word_alignment(
+        intent=intent,
+        sentences=sentences,
+        words=words,
+        reconciled_sents=reconciled_sents,
+        has_words_input=has_words_input,
+        existing_sentences_by_idx=existing_sentences_by_idx,
+        existing_words=existing_words,
+        session_zid=session_zid,
     )
     eff_sent_map = _effective_sentence_map_for_plan(
         is_sparse=is_sparse,
@@ -2594,7 +2774,9 @@ def plan_session_bundle_persistence(
         has_existing_session=has_existing,
         has_existing_words=bool(existing_words),
     )
-    raw_words = _select_incoming_raw_words(intent, words, tabular_word_rows)
+    raw_words = _select_incoming_raw_words(
+        intent, words, tabular_word_rows, has_tabular=has_tabular, session_zid=session_zid
+    )
     norm_words = _normalize_word_coords_for_plan(
         raw_words,
         session_zid=session_zid,
@@ -2628,6 +2810,28 @@ def plan_session_bundle_persistence(
     )
 
 
+def _resolve_sparse_match(
+    inc: Mapping[str, Any],
+    *,
+    existing_by_id: Mapping[Any, Dict[str, Any]],
+    by_coord: Mapping[Tuple[int, int], Sequence[Dict[str, Any]]],
+    consumed_ids: Set[Any],
+    session_zid: str,
+    idx: int,
+) -> Dict[str, Any]:
+    anchor_id = _extract_incoming_word_id(inc, session_zid, idx)
+    if anchor_id is not None:
+        if anchor_id in consumed_ids:
+            raise BundleContractError(
+                "INVALID_STATE",
+                f"Duplicate sparse update targeting word id {anchor_id} in session '{session_zid}'.",
+            )
+        return existing_by_id.get(anchor_id, {})
+    s_idx, t_ord = int(inc["sentence_index"]), int(inc["token_order"])
+    avail = [c for c in by_coord.get((s_idx, t_ord), ()) if c["id"] not in consumed_ids]
+    return match_existing_word({(s_idx, t_ord): avail}, s_idx, t_ord, inc.get("lemma"), strict_contraction=True)
+
+
 def plan_sparse_word_merges(
     existing_words: Sequence[Mapping[str, Any]],
     incoming_words: Sequence[Mapping[str, Any]],
@@ -2642,15 +2846,22 @@ def plan_sparse_word_merges(
         by_coord.setdefault((int(w_dict["sentence_index"]), int(w_dict["token_order"])), []).append(w_dict)
         untouched_by_id[w_dict["id"]] = w_dict
 
+    existing_by_id = dict(untouched_by_id)
+    consumed_ids: Set[Any] = set()
     updates: List[Dict[str, Any]] = []
     inserts: List[Dict[str, Any]] = []
     for idx, inc in enumerate(incoming_words):
-        s_idx = int(inc["sentence_index"])
-        t_ord = int(inc["token_order"])
-        matched = match_existing_word(by_coord, s_idx, t_ord, inc.get("lemma"), strict_contraction=True)
+        matched = _resolve_sparse_match(
+            inc,
+            existing_by_id=existing_by_id,
+            by_coord=by_coord,
+            consumed_ids=consumed_ids,
+            session_zid=session_zid,
+            idx=idx,
+        )
         if matched:
-            merged = _merge_single_sparse_word(matched, inc)
-            updates.append(merged)
+            consumed_ids.add(matched["id"])
+            updates.append(_merge_single_sparse_word(matched, inc))
             untouched_by_id.pop(matched["id"], None)
         else:
             inserts.append(_build_new_sparse_word(inc, session_zid=session_zid, index=idx))

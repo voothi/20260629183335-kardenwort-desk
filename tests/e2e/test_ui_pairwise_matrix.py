@@ -767,16 +767,16 @@ def _read_effective_runtime_dom(page: Any) -> dict[str, Any]:
 
 
 def _classify_observed_display_mode(dom: dict[str, Any]) -> str:
-    if dom.get("tab_bar_present"):
-        if dom.get("ov_selected") and not dom.get("s1_selected"):
-            return "overview"
-        if dom.get("s1_selected") and not dom.get("ov_selected"):
-            return "sentences"
-        return "unknown"
-    text_mode = dom.get("text_mode")
     row_sents = dom.get("row_sentence_indices") or []
     src_lines = dom.get("source_line_indices") or []
     br_count = int(dom.get("source_br_count") or 0)
+    if dom.get("tab_bar_present"):
+        if dom.get("ov_selected") and not dom.get("s1_selected") and len(src_lines) >= 2 and br_count >= 1:
+            return "overview"
+        if dom.get("s1_selected") and not dom.get("ov_selected") and row_sents == [1] and len(src_lines) == 1:
+            return "sentences"
+        return "unknown"
+    text_mode = dom.get("text_mode")
     if text_mode == "single" and len(row_sents) == 1 and len(src_lines) == 1 and br_count == 0:
         return "single"
     if text_mode == "multi" and len(row_sents) >= 2 and len(src_lines) >= 2 and br_count >= 1:
@@ -786,12 +786,14 @@ def _classify_observed_display_mode(dom: dict[str, Any]) -> str:
 
 def _classify_observed_highlight(dom: dict[str, Any], probe: dict[str, Any]) -> str:
     if dom.get("hover_enabled") is True and bool(dom.get("same_lemma")) is True:
-        return "same_lemma" if probe.get("peer_highlighted") else "unknown"
+        return "same_lemma" if (probe.get("hovered_highlighted") and probe.get("peer_highlighted")) else "unknown"
     if dom.get("hover_enabled") is True and bool(dom.get("same_lemma")) is False:
-        return "hover_highlight" if probe.get("peer_highlighted") is False else "unknown"
+        ok = bool(probe.get("hovered_highlighted")) and probe.get("peer_highlighted") is False
+        return "hover_highlight" if ok else "unknown"
     if dom.get("hover_enabled") is False and bool(dom.get("same_lemma")) is False:
         ok = (
-            bool(probe.get("active_subtoken_marked"))
+            bool(probe.get("hover_suppressed"))
+            and bool(probe.get("active_subtoken_marked"))
             and bool(probe.get("camel_selected"))
             and bool(probe.get("case_unselected"))
         )
@@ -807,13 +809,44 @@ def _classify_observed_provider(evidence: dict[str, Any]) -> str:
     new_trans_reqs = evidence.get("new_trans_reqs") or []
     new_if_reqs = evidence.get("new_if_reqs") or []
     offline_false = int(evidence.get("offline_probe_false_count") or 0)
-    if new_if_reqs and not new_trans_reqs and db_dest == "trans_Tisch" and evidence.get("db_ipa") == "/ipa_Tisch/":
+    if (
+        new_if_reqs
+        and not new_trans_reqs
+        and offline_false == 0
+        and db_dest == "trans_Tisch"
+        and evidence.get("db_ipa") == "/ipa_Tisch/"
+    ):
         return "intellifiller"
     trans_providers = {r.get("provider") for r in new_trans_reqs}
     if not new_if_reqs and trans_providers == {"google"} and offline_false == 0 and db_dest == "google: Tisch":
         return "google"
     if not new_if_reqs and trans_providers == {"argos"} and db_dest == "argos: Tisch":
         return "offline" if offline_false >= 1 else "argos"
+    return "unknown"
+
+
+def _classify_observed_audio(evidence: dict[str, Any]) -> str:
+    speech_calls = evidence.get("speech_calls") or []
+    new_tts_calls = evidence.get("new_tts_calls") or []
+    audio_reqs = evidence.get("audio_reqs") or []
+    if speech_calls and not new_tts_calls and not audio_reqs:
+        first = speech_calls[0]
+        if first.get("text") == "Tisch" and first.get("lang") == "de":
+            return "browser_tts"
+        return "unknown"
+    if (
+        not speech_calls
+        and audio_reqs
+        and evidence.get("synth_status") == 200
+        and str(evidence.get("synth_content_type") or "").startswith("audio/wav")
+        and evidence.get("synth_text") == "Tisch"
+        and new_tts_calls
+    ):
+        stateless_flags = {bool(c.get("stateless")) for c in new_tts_calls}
+        if stateless_flags == {True}:
+            return "stateless_gtts"
+        if stateless_flags == {False}:
+            return "anki_tts_cli"
     return "unknown"
 
 
@@ -834,35 +867,41 @@ def _verify_german_edge_case_dom(page: Any) -> None:
     assert im_tokens.count() >= 1
 
 
-def _verify_audio_dispatch(
+def _observe_audio_dispatch(
     world: E2EWorld,
     page: Any,
     audio_mode: str,
     tisch_tok: Any,
     audio_reqs: list[str],
-) -> None:
+) -> dict[str, Any]:
     before_calls = len(world.tts.read_calls())
+    before_reqs = len(audio_reqs)
+    page.evaluate("() => { window.__kwSpeechCalls = []; }")
     if audio_mode == "browser_tts":
-        page.evaluate("() => { window.__kwSpeechCalls = []; }")
         tisch_tok.click()
         page.wait_for_function("() => Array.isArray(window.__kwSpeechCalls) && window.__kwSpeechCalls.length >= 1")
         speech_calls = page.evaluate("() => window.__kwSpeechCalls")
-        assert speech_calls[0]["text"] == "Tisch"
-        assert speech_calls[0]["lang"] == "de"
-        assert not audio_reqs, f"browser_tts must not call backend synthesize: {audio_reqs}"
-        assert len(world.tts.read_calls()) == before_calls
-        return
+        return {
+            "speech_calls": speech_calls,
+            "audio_reqs": list(audio_reqs[before_reqs:]),
+            "new_tts_calls": world.tts.read_calls()[before_calls:],
+            "synth_status": None,
+            "synth_content_type": "",
+            "synth_text": "",
+        }
 
     with page.expect_response(lambda r: "/api/v1/audio/synthesize" in r.url) as resp_info:
         tisch_tok.click()
     resp = resp_info.value
-    assert resp.status == 200
-    assert (resp.headers.get("content-type") or "").startswith("audio/wav")
-    assert resp.request.post_data_json["text"] == "Tisch"
-    new_calls = world.tts.read_calls()[before_calls:]
-    assert new_calls, f"Expected FakeTtsCliAdapter call for {audio_mode}"
-    expect_stateless = audio_mode == "stateless_gtts"
-    assert any(bool(c.get("stateless")) is expect_stateless for c in new_calls), new_calls
+    speech_calls = page.evaluate("() => window.__kwSpeechCalls || []")
+    return {
+        "speech_calls": speech_calls,
+        "audio_reqs": list(audio_reqs[before_reqs:]),
+        "new_tts_calls": world.tts.read_calls()[before_calls:],
+        "synth_status": resp.status,
+        "synth_content_type": resp.headers.get("content-type") or "",
+        "synth_text": (resp.request.post_data_json or {}).get("text", ""),
+    }
 
 
 def _observe_highlight_axis_behavior(
@@ -873,9 +912,18 @@ def _observe_highlight_axis_behavior(
     if dom_state.get("hover_enabled") is True:
         haus_tokens.first.hover()
         _settle_frames(page)
+        hovered_cls = haus_tokens.first.get_attribute("class") or ""
         peer_cls = haus_tokens.nth(1).get_attribute("class") or ""
         _assert_lines_and_rects_unchanged(before_geom, _full_line_geometry_snapshot(page))
-        return {"peer_highlighted": "lemma-peer-highlight" in peer_cls}
+        return {
+            "hovered_highlighted": "hl-mvp-hover" in hovered_cls,
+            "peer_highlighted": "lemma-peer-highlight" in peer_cls,
+        }
+    haus_tokens.first.hover()
+    _settle_frames(page)
+    hovered_cls = haus_tokens.first.get_attribute("class") or ""
+    peer_cls = haus_tokens.nth(1).get_attribute("class") or ""
+    hover_suppressed = ("hl-mvp-hover" not in hovered_cls) and ("lemma-peer-highlight" not in peer_cls)
     camel_tok = page.locator('[data-testid="kw-source-token"][data-lower-clean="camel"]:visible').first
     camel_tok.click()
     _settle_frames(page)
@@ -888,6 +936,7 @@ def _observe_highlight_axis_behavior(
     ).first
     _assert_lines_and_rects_unchanged(before_geom, _full_line_geometry_snapshot(page))
     return {
+        "hover_suppressed": hover_suppressed,
         "active_subtoken_marked": "active-subtoken" in camel_cls,
         "camel_selected": camel_row.get_attribute("data-selected") == "1",
         "case_unselected": case_row.get_attribute("data-selected") == "0",
@@ -969,7 +1018,7 @@ def _observe_interaction_case(
 
     before_geom = _full_line_geometry_snapshot(e2e_page)
     tisch_tok = e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="tisch"]:visible').first
-    _verify_audio_dispatch(e2e_world, e2e_page, case["audio"], tisch_tok, audio_reqs)
+    audio_evidence = _observe_audio_dispatch(e2e_world, e2e_page, case["audio"], tisch_tok, audio_reqs)
     _assert_lines_and_rects_unchanged(before_geom, _full_line_geometry_snapshot(e2e_page))
 
     tisch_tok.click(button="right")
@@ -986,7 +1035,7 @@ def _observe_interaction_case(
         "provider": _classify_observed_provider(provider_evidence),
         "highlight": _classify_observed_highlight(dom_state, hl_probe),
         "theme": dom_state["theme"],
-        "audio": dom_state["audio_engine"],
+        "audio": _classify_observed_audio(audio_evidence),
     }
 
 
@@ -1005,8 +1054,7 @@ def test_ui_interaction_pairwise_matrix(
     audio_reqs: list[str] = []
     e2e_page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
     e2e_page.on("request", lambda req: audio_reqs.append(req.url) if "/api/v1/audio/synthesize" in req.url else None)
-    if case["audio"] == "browser_tts":
-        e2e_page.add_init_script(_BROWSER_TTS_STUB_JS)
+    e2e_page.add_init_script(_BROWSER_TTS_STUB_JS)
 
     offline_probe_state = _apply_interaction_case_config(e2e_world, case, monkeypatch=monkeypatch)
     _seed_interaction_matrix_session(e2e_world, zid, single_sentence=(case["display_mode"] == "single"))

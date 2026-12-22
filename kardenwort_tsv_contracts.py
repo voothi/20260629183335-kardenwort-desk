@@ -2,7 +2,7 @@
 
 External editing behavior for versioned Desk TSV downloads:
 - Authenticated Desk downloads prepend a single leading comment line beginning with
-  ``# kardenwort-desk-tsv-meta:`` containing a bounded UTF-8 JSON envelope (version 1)
+  ``# kardenwort-desk-tsv-meta:`` containing a bounded UTF-8 JSON envelope (version 2)
   bound to the ordered headers, row count, sentence inventory, exact occurrence
   coordinates, and per-row SHA-256 checksums.
 - The 92 study columns and external study exports are left completely unchanged.
@@ -64,6 +64,10 @@ FORBIDDEN_LEGACY_EVIDENCE_KEYS: FrozenSet[str] = frozenset({
     "cmd",
     "exec",
     "executable",
+    "extra_fields",
+    "extrafields",
+    "occurrence_data",
+    "occurrencedata",
 })
 
 LEGACY_PADDED_HEADER_WARNING = (
@@ -97,9 +101,12 @@ _BASE_ROLE_SYNONYMS: Dict[str, Tuple[str, ...]] = {
     "session_zid": ("session_zid", "sessionzid"),
     "sentence_index": ("sentencesourceindex",),
     "sentence_source": ("sentencesource",),
+    "sentence_source_ipa": ("sentencesourceipa",),
+    "sentence_source_audio": ("sentencesourceaudio",),
     "sentence_destination": ("sentencedestination",),
     "sentence_destination2": ("sentencedestination2",),
     "text_provenance": ("text_provenance", "sentence_provenance"),
+    "quotation": ("quotation",),
     "lemma": ("wordsource", "lemma"),
     "inflected": ("wordsourceinflectedform", "inflected_form", "inflectedform"),
     "word_translation": ("worddestination", "word_destination", "word_translation"),
@@ -111,9 +118,15 @@ _BASE_ROLE_SYNONYMS: Dict[str, Tuple[str, ...]] = {
     "morphology": ("wordsourcemorphologyai", "morphology", "morphologyai"),
     "leitner_box": ("leitnerbox", "leitner_box"),
     "leitner_due": ("leitnerdue", "leitner_due"),
+    "deck": ("deck",),
     "classification_oxford": ("classificationoxford", "classification_oxford"),
     "classification_goethe": ("classificationgoethe", "classification_goethe"),
     "word_provenance": ("word_provenance", "provenance"),
+}
+_ROLE_KEY_ALIASES: Dict[str, str] = {
+    "oxford": "classification_oxford",
+    "goethe": "classification_goethe",
+    "sentence": "sentence_source",
 }
 _BASE_ALIAS_TO_ROLE: Dict[str, str] = {
     name: role_key
@@ -136,21 +149,26 @@ _ROLE_RESOLUTION_SPEC: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[
     ("token_order", ("tokenorder", "token_order"), ("token_order",), ()),
     ("sentence_index", ("sentencesourceindex",), ("sentence_index",), ()),
     ("sentence_source", ("sentencesource",), ("sentence_source", "sentence"), ()),
-    ("sentence_source_ipa", ("sentencesourceipa",), (), ()),
-    ("sentence_source_audio", ("sentencesourceaudio",), (), ()),
-    ("text_provenance", ("text_provenance", "sentence_provenance"), (), ()),
+    ("sentence_source_ipa", ("sentencesourceipa",), ("sentence_source_ipa",), ()),
+    ("sentence_source_audio", ("sentencesourceaudio",), ("sentence_source_audio",), ()),
+    ("text_provenance", ("text_provenance", "sentence_provenance"), ("text_provenance", "sentence_provenance"), ()),
     ("quotation", ("quotation",), ("quotation",), ()),
     ("lemma", ("wordsource",), ("lemma",), ("lemma",)),
     ("inflected", ("wordsourceinflectedform",), ("inflected",), ("inflected_form", "inflectedform")),
     ("word_translation", ("worddestination",), ("word_translation",), ("word_destination", "word_translation")),
-    ("word_destination_inflected", ("worddestinationinflectedform",), (), ("word_destination_inflected",)),
+    (
+        "word_destination_inflected",
+        ("worddestinationinflectedform",),
+        ("word_destination_inflected",),
+        ("word_destination_inflected",),
+    ),
     ("selected", ("deskselected",), ("selected",), ("selected",)),
     ("pos", ("wordsourcepos",), ("pos",), ("pos",)),
     ("gender", ("wordsourcegender",), ("gender",), ("gender",)),
     ("morphology", ("wordsourcemorphologyai",), ("morphology",), ("morphology", "morphologyai")),
     ("ipa", ("wordsourceipa",), ("ipa",), ("ipa",)),
-    ("leitner_box", ("leitnerbox",), (), ("leitner_box",)),
-    ("leitner_due", ("leitnerdue",), (), ("leitner_due",)),
+    ("leitner_box", ("leitnerbox",), ("leitner_box",), ("leitner_box",)),
+    ("leitner_due", ("leitnerdue",), ("leitner_due",), ("leitner_due",)),
     ("deck", ("deck",), ("deck",), ()),
     (
         "classification_oxford",
@@ -164,7 +182,7 @@ _ROLE_RESOLUTION_SPEC: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[
         ("goethe", "classification_goethe"),
         ("classification_goethe",),
     ),
-    ("word_provenance", ("word_provenance", "provenance"), (), ()),
+    ("word_provenance", ("word_provenance", "provenance"), ("word_provenance", "provenance"), ()),
 )
 
 _META_TOP_KEYS: FrozenSet[str] = frozenset({
@@ -691,11 +709,12 @@ def _register_custom_role_alias(
     role_key: str,
     col_name: Any,
 ) -> None:
-    if role_key not in _BASE_ROLE_SYNONYMS or not col_name:
+    canon_role = _ROLE_KEY_ALIASES.get(role_key, role_key)
+    if canon_role not in _BASE_ROLE_SYNONYMS or not col_name:
         return
     col_norm = str(col_name).strip().lower()
     if col_norm and col_norm not in alias_to_role:
-        alias_to_role[col_norm] = role_key
+        alias_to_role[col_norm] = canon_role
 
 
 def _build_role_synonym_map(role_fields: Mapping[str, str]) -> Dict[str, str]:
@@ -1526,11 +1545,65 @@ def _validate_legacy_ev_strings(obj: Mapping[str, Any], pos: int) -> Tuple[str, 
     return key_str, value_str, target_str, kind_str
 
 
+def _is_visible_extra_header(plan: TsvHeaderPlan, key_str: str) -> bool:
+    idx = plan.index_by_norm.get(key_str.strip().lower())
+    return idx is not None and idx not in plan.consumed_indices and plan.clean_headers[idx] == key_str
+
+
+def _is_known_role_alias_key(plan: TsvHeaderPlan, norm_key: str) -> bool:
+    if norm_key in _BASE_ALIAS_TO_ROLE or norm_key in _DERIVED_CONTEXT_COLS:
+        return True
+    idx = plan.index_by_norm.get(norm_key)
+    return idx is not None and idx in plan.consumed_indices
+
+
+def _is_valid_non_role_legacy_ev(
+    plan: TsvHeaderPlan,
+    key_str: str,
+    target_str: str,
+    norm_key: str,
+    norm_target: str,
+) -> bool:
+    if norm_key != norm_target or key_str == target_str:
+        return False
+    target_idx = plan.index_by_norm.get(norm_target)
+    return target_idx is not None and target_idx not in plan.consumed_indices
+
+
+def _validate_legacy_ev_semantics(
+    key_str: str,
+    target_str: str,
+    kind_str: str,
+    plan: TsvHeaderPlan,
+    pos: int,
+) -> None:
+    if _is_visible_extra_header(plan, key_str):
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"Desk TSV metadata legacy_evidence[{pos}] cannot collide with visible header column.",
+        )
+    norm_key = key_str.strip().lower()
+    norm_target = target_str.strip().lower()
+    if kind_str == "role_alias":
+        if not _is_known_role_alias_key(plan, norm_key):
+            raise TsvContractError(
+                "INVALID_PAYLOAD",
+                f"Desk TSV metadata legacy_evidence[{pos}] role_alias key is not a recognized relational role.",
+            )
+        return
+    if not _is_valid_non_role_legacy_ev(plan, key_str, target_str, norm_key, norm_target):
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"Desk TSV metadata legacy_evidence[{pos}] {kind_str} does not bind to a visible non-role header.",
+        )
+
+
 def _validate_legacy_ev_item(
     raw: Any,
     pos: int,
     prev_sort_key: Optional[Tuple[int, str]],
     rows_meta: Sequence[Mapping[str, Any]],
+    plan: TsvHeaderPlan,
 ) -> Dict[str, Any]:
     obj = _require_key_set(
         raw,
@@ -1542,6 +1615,7 @@ def _validate_legacy_ev_item(
         raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata legacy_evidence requires data rows.")
     ordinal = _require_exact_int(obj["ordinal"], field_name="ordinal", minimum=0, maximum=len(rows_meta) - 1)
     key_str, value_str, target_str, kind_str = _validate_legacy_ev_strings(obj, pos)
+    _validate_legacy_ev_semantics(key_str, target_str, kind_str, plan, pos)
     sort_key = (ordinal, key_str)
     if prev_sort_key is not None and sort_key <= prev_sort_key:
         raise TsvContractError(
@@ -1564,6 +1638,7 @@ def _validate_legacy_ev_item(
 def _validate_meta_legacy_evidence(
     raw: Any,
     rows_meta: Sequence[Mapping[str, Any]],
+    plan: TsvHeaderPlan,
 ) -> List[Dict[str, Any]]:
     if raw is None:
         return []
@@ -1573,7 +1648,7 @@ def _validate_meta_legacy_evidence(
     per_row_counts: Dict[int, int] = {}
     prev_sort_key: Optional[Tuple[int, str]] = None
     for pos, raw_item in enumerate(raw):
-        entry = _validate_legacy_ev_item(raw_item, pos, prev_sort_key, rows_meta)
+        entry = _validate_legacy_ev_item(raw_item, pos, prev_sort_key, rows_meta, plan)
         prev_sort_key = (entry["ordinal"], entry["key"])
         row_cnt = per_row_counts.get(entry["ordinal"], 0) + 1
         if row_cnt > MAX_LEGACY_EVIDENCE_PER_ROW:
@@ -1605,11 +1680,12 @@ def _validate_meta_v2_extensions(
     obj: Mapping[str, Any],
     sents_by_idx: Mapping[int, Mapping[str, Any]],
     rows_meta: Sequence[Mapping[str, Any]],
+    plan: TsvHeaderPlan,
 ) -> Tuple[List[Tuple[int, int]], bool, List[Dict[str, Any]]]:
     if version == DESK_TSV_META_VERSION_V1:
         return [], False, []
     overview_coords = _validate_meta_overview_selections(obj["overview_selections"], sents_by_idx, rows_meta)
-    legacy_evidence = _validate_meta_legacy_evidence(obj.get("legacy_evidence"), rows_meta)
+    legacy_evidence = _validate_meta_legacy_evidence(obj.get("legacy_evidence"), rows_meta, plan)
     return overview_coords, True, legacy_evidence
 
 
@@ -1636,7 +1712,7 @@ def parse_and_validate_desk_tsv_metadata(
     sentences_meta, sents_by_idx = _validate_meta_sentences(obj["sentences"], row_count)
     rows_meta = _validate_meta_rows(obj["rows"], row_count, data_rows, plan, sents_by_idx, session_zid)
     overview_coords, overview_available, legacy_ev = _validate_meta_v2_extensions(
-        version, obj, sents_by_idx, rows_meta
+        version, obj, sents_by_idx, rows_meta, plan
     )
     return {
         "version": version,
@@ -1816,13 +1892,24 @@ def _build_meta_overview_selections(
     return result
 
 
-def _assert_safe_legacy_ev_fields(key_str: str, value_str: str, kind_str: str) -> None:
+def _is_safe_legacy_ev_target_and_kind(target_str: str, kind_str: str) -> bool:
+    if not target_str.strip() or len(target_str) > MAX_LEGACY_EVIDENCE_KEY_CHARS:
+        return False
+    return kind_str in LEGACY_EVIDENCE_KINDS
+
+
+def _assert_safe_legacy_ev_fields(
+    key_str: str,
+    value_str: str,
+    target_str: str,
+    kind_str: str,
+) -> None:
     norm_key = key_str.strip().lower()
     if not norm_key or norm_key in FORBIDDEN_LEGACY_EVIDENCE_KEYS:
         raise TsvContractError("INVALID_STATE", "Refusing to serialize unsafe or oversized legacy_evidence.")
     if len(key_str) > MAX_LEGACY_EVIDENCE_KEY_CHARS or len(value_str) > MAX_LEGACY_EVIDENCE_VALUE_CHARS:
         raise TsvContractError("INVALID_STATE", "Refusing to serialize unsafe or oversized legacy_evidence.")
-    if kind_str not in LEGACY_EVIDENCE_KINDS:
+    if not _is_safe_legacy_ev_target_and_kind(target_str, kind_str):
         raise TsvContractError("INVALID_STATE", "Refusing to serialize unsafe or oversized legacy_evidence.")
 
 
@@ -1833,7 +1920,7 @@ def _build_meta_legacy_ev_entry(
     if not rows_meta:
         raise TsvContractError("INVALID_STATE", "Cannot export legacy_evidence without data rows.")
     ordinal = _require_exact_int(
-        int(raw_item["ordinal"]),
+        raw_item["ordinal"],
         field_name="ordinal",
         minimum=0,
         maximum=len(rows_meta) - 1,
@@ -1842,7 +1929,7 @@ def _build_meta_legacy_ev_entry(
     value_str = str(raw_item["value"])
     target_str = str(raw_item["target"])
     kind_str = str(raw_item["kind"])
-    _assert_safe_legacy_ev_fields(key_str, value_str, kind_str)
+    _assert_safe_legacy_ev_fields(key_str, value_str, target_str, kind_str)
     return {
         "ordinal": ordinal,
         "key": key_str,
@@ -2209,10 +2296,10 @@ def _group_row_extra_entries(
 
 
 def _pick_canonical_entry(canon_col: str, entries: Sequence[Tuple[str, Any]]) -> Tuple[str, Any]:
-    for key_str, raw_v in entries:
-        if key_str == canon_col:
-            return key_str, raw_v
-    return sorted(entries, key=lambda pair: pair[0])[0]
+    return min(
+        entries,
+        key=lambda pair: (0 if pair[0] == canon_col else (1 if pair[0] == pair[0].strip() else 2), pair[0]),
+    )
 
 
 def _check_evidence_representable(
@@ -2327,12 +2414,13 @@ def _register_unmapped_extra_header(
     norm: str,
     entries: Sequence[Tuple[str, Any]],
 ) -> str:
+    if norm in FORBIDDEN_LEGACY_EVIDENCE_KEYS:
+        state.block_export("Stored historical extra_fields contains a restricted owner/path/command key.")
+        return ""
     existing = state.extra_by_norm.get(norm)
     if existing is not None:
         return existing
     clean_name = sorted(entries, key=lambda pair: pair[0])[0][0].strip()
-    if norm in FORBIDDEN_LEGACY_EVIDENCE_KEYS:
-        state.block_export("Stored historical extra_fields contains a restricted owner/path/command key.")
     state.extra_by_norm[norm] = clean_name
     state.extra_headers.append(clean_name)
     return clean_name
@@ -2345,6 +2433,8 @@ def _role_or_consumed_target(
 ) -> Optional[str]:
     if norm in alias_to_role:
         return alias_to_role[norm]
+    if norm in _DERIVED_CONTEXT_COLS:
+        return norm
     base_idx = base_plan.index_by_norm.get(norm)
     if base_idx is not None and base_idx in base_plan.consumed_indices:
         return base_plan.clean_headers[base_idx]
@@ -2375,6 +2465,8 @@ def _classify_single_word_extras(
             if base_idx is not None
             else _register_unmapped_extra_header(state, norm, entries)
         )
+        if not canon_col:
+            continue
         row_ev_count = _classify_projected_group(state, ordinal, canon_col, entries, projected, row_ev_count)
     return projected
 

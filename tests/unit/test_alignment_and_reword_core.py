@@ -1274,3 +1274,157 @@ def test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_control
         {"req": req_no_rev, "payload": {"unresolved_work": valid_work, "work_coverage": pos_cov}, "origin": origin},
     )
     assert ok_res == {"phase": "succeeded", "message": "Session updated", "toastKind": "success"}
+
+
+def test_option_a_f6_strict_work_coverage_and_js_parity():
+    """Option A F6: bucket precedence, reverse checks, non-truncated completeness, DOM safety, refresh fence."""
+    origin = {"session": "20261222110010"}
+    base_cov = {
+        "version": 1,
+        "available": True,
+        "truncated": False,
+        "session_zid": origin["session"],
+        "revision": 2,
+        "sentences": [
+            {"sentence_index": 1, "state": "complete"},
+            {"sentence_index": 2, "state": "complete"},
+        ],
+        "lemmas": [],
+    }
+
+    # 1. Bucket precedence, reverse sentence contradiction, non-truncated completeness, and blank-lemma collision
+    bad_pairs = [
+        # Violates bucket precedence (failed > missing > unknown)
+        (
+            {
+                "text": {"state": "missing", "sentence_indices": [1, 2], "buckets": {"failed": [1], "missing": [2]}},
+                "lemmas": [],
+            },
+            dict(base_cov, sentences=[
+                {"sentence_index": 1, "state": "failed"}, {"sentence_index": 2, "state": "missing"}
+            ]),
+        ),
+        # Reverse sentence contradiction: sentence 2 is failed in coverage but absent from unresolved_work
+        (
+            {"text": {"state": "missing", "sentence_indices": [1]}, "lemmas": []},
+            dict(base_cov, sentences=[
+                {"sentence_index": 1, "state": "missing"}, {"sentence_index": 2, "state": "failed"}
+            ]),
+        ),
+        # Non-truncated coverage omits unknown sentence index
+        (
+            {"text": {"state": "unknown", "sentence_indices": [2]}, "lemmas": []},
+            dict(base_cov, sentences=[{"sentence_index": 1, "state": "complete"}]),
+        ),
+        # Unknown with empty sentence_indices contradicts non-empty coverage
+        (
+            {"text": {"state": "unknown", "sentence_indices": []}, "lemmas": []},
+            base_cov,
+        ),
+        # Initial non-actionable pending contradiction
+        (
+            {"text": {"state": "pending", "sentence_indices": [1]}, "lemmas": []},
+            base_cov,
+        ),
+    ]
+    for work, cov in bad_pairs:
+        with pytest.raises(ValueError):
+            unresolved.validate_work_envelope(work, cov, session_zid=origin["session"])
+        js_res = _run_update_js_probe(
+            """async (op, inp) => {
+                let applied = 0;
+                const mgr = op.create({
+                    origin: () => inp.origin,
+                    current: () => true,
+                    save: async () => {},
+                    read: async () => ({ok: true, data: {data: {
+                        session_zid: inp.origin.session, stage: 'finished', translatedText: 't',
+                        unresolved_work: inp.work, work_coverage: inp.cov,
+                    }}}),
+                    apply: () => { applied++; return true; },
+                    text: async () => ({status: 'succeeded'}),
+                    words: async () => ({status: 'succeeded'}),
+                    project: () => {},
+                    error: e => String(e && e.message || e),
+                    notify: () => {},
+                });
+                await mgr.submit();
+                return {phase: mgr.snapshot().phase, applied};
+            }""",
+            {"origin": origin, "work": work, "cov": cov},
+        )
+        assert js_res["phase"] == "failed", (work, cov, js_res)
+        assert js_res["applied"] == 0, f"Invalid envelope mutated DOM before rejection: {work}"
+
+    # 2. lemma_work detects blank-lemma collision against complete sibling at same (sentence_idx, token_order)
+    with pytest.raises(ValueError, match="Ambiguous blank"):
+        unresolved.lemma_work(
+            ["TokenOrder", "SentenceSourceIndex", "WordSource", "WordDestination"],
+            [["0", "1", "Haus", "dom"], ["0", "1", "", "[FAILED]"]],
+            {},
+            {0: "live:google"},
+        )
+
+    # 3. Settlement ignores unrelated unknown sentence index when requested sentence 1 is affirmatively complete
+    unrelated_unk = _run_update_js_probe(
+        """(op, inp) => op.evaluateRecoverySettlement(
+            [{kind: 'text', status: 'succeeded', message: ''}],
+            {text: true, textIndices: [1], lemmas: [], revision: 1},
+            {
+                payload: {
+                    unresolved_work: {
+                        text: {state: 'unknown', sentence_indices: [2], buckets: {unknown: [2]}},
+                        lemmas: [],
+                    },
+                    work_coverage: {
+                        version: 1, available: true, truncated: false,
+                        session_zid: inp.origin.session, revision: 2,
+                        sentences: [
+                            {sentence_index: 1, state: 'complete'},
+                            {sentence_index: 2, state: 'unknown'},
+                        ],
+                        lemmas: [],
+                    },
+                },
+                error: null, errorText: '', applyError: null, applyErrorText: ''
+            },
+            inp.origin
+        )""",
+        {"origin": origin},
+    )
+    assert unrelated_unk["phase"] == "succeeded", unrelated_unk
+
+    # 4. refresh() is fenced while submit() is busy
+    refresh_guard = _run_update_js_probe(
+        """async (op, origin) => {
+            let saveCalls = 0;
+            let releaseSave;
+            const saveGate = new Promise(r => { releaseSave = r; });
+            const mgr = op.create({
+                origin: () => origin,
+                current: () => true,
+                save: async () => { saveCalls++; if (saveCalls === 1) await saveGate; },
+                read: async () => ({ok: true, data: {data: {
+                    session_zid: origin.session, stage: 'finished', translatedText: 't',
+                    unresolved_work: {text: {state: 'complete', sentence_indices: []}, lemmas: []},
+                    work_coverage: {
+                        version: 1, available: true, truncated: false,
+                        session_zid: origin.session, revision: 1, sentences: [], lemmas: [],
+                    },
+                }}}),
+                apply: () => true,
+                text: async () => ({status: 'succeeded'}),
+                words: async () => ({status: 'succeeded'}),
+                project: () => {},
+                error: e => String(e && e.message || e),
+                notify: () => {},
+            });
+            const p1 = mgr.submit();
+            const p2 = mgr.refresh();
+            releaseSave();
+            await Promise.all([p1, p2]);
+            return {saveCalls, samePromise: p1 === p2};
+        }""",
+        origin,
+    )
+    assert refresh_guard == {"saveCalls": 1, "samePromise": True}

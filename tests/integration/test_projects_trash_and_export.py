@@ -5292,3 +5292,136 @@ def test_phase6_cascade_project_purge_reports_exact_total_purged_count(tmp_path:
         assert db.purge_deleted_projects(older_than_days=30) == 2
         assert db.purge_deleted_projects() == 0
         assert ro_db.get_project(p_keep) is not None
+
+
+def test_option_a_project_materialization_synthesis_cli_and_export_guards(tmp_path: Path, monkeypatch):
+    """Option A controller/export/CLI fixes: B-H1/H2/H3, B-M1/M5, C-H2, C-H3."""
+    import io
+    import json
+    import sys
+
+    import kardenwort_controller as controller
+    from kardenwort_desk import cmd_restore
+
+    with _AdminControllerFixture(tmp_path / "opt_a_proj", token="opt-a-tok") as fx:
+        db: KardenwortDB = fx.env["db"]
+        cfg = fx.env["config"]
+        paths = fx.env["resolved_paths"]
+
+        pid = db.create_project(title="Option A Book", slug="option-a-book")
+        m_zid = "20261222130001"
+        db.save_session_bundle(
+            session={
+                "zid": m_zid,
+                "slug": "member-1",
+                "source_language": "de",
+                "target_language": "ru",
+                "text_mode": "single",
+                "source_raw_text": "Das Haus.",
+            },
+            sentences=[{
+                "session_zid": m_zid, "sentence_index": 1,
+                "sentence_source": "Das Haus.", "sentence_destination": "Dom.",
+            }],
+            words=[{
+                "session_zid": m_zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Haus", "lemma": "Haus", "selected": 1,
+            }],
+        )
+        with db.get_connection() as conn:
+            db.insert_overview_selections_in_tx(conn, m_zid, [(1, 0), (1, 99)])
+        assert db.link_session_to_project(pid, m_zid) is True
+
+        # 1. B-M1: GET with blank language= returns 400 INVALID_PAYLOAD
+        st_blank, pay_blank = _admin_json_request(
+            fx.base_url, fx.token, "GET", f"/api/v1/admin/projects/synthesize?project_id={pid}&language="
+        )
+        assert st_blank == 400 and pay_blank.get("error_code") == "INVALID_PAYLOAD"
+
+        # 2. B-H3: Auto-allocated retry rebinds payload sentences/words session_zid to target ZID
+        from tests.fixtures.sidecar_twins import digital_twin_suite
+
+        with digital_twin_suite() as twins:
+            twins.apply_to_config(cfg)
+            prepared = synthesize_project_materials(
+                project_id=pid, config=cfg, resolved_paths=paths, language="de", zid="20261222130010",
+                read_only=False, enrich_headings=True,
+            )
+        # Orphaned member overview (1, 99) -> (2, 99) must not leak into synthesized overview coords
+        assert (2, 0) in prepared["overview_selections"]
+        assert (2, 99) not in prepared["overview_selections"]
+        assert prepared["sentences"][0]["sentence_destination2"] == prepared["sentences"][0]["sentence_destination"]
+        req = controller.admin_contracts.decode_project_synthesis_post_request(
+            {"project_id": pid, "materialize": True, "enrich_headings": True}
+        )
+        new_zid = "20261222130099"
+        mat_payload = controller.ControllerRequestHandler._commit_project_materialization_tx(
+            db, fx.env["adapter"], prepared, new_zid, req, cfg, is_explicit_identity=False
+        )
+        assert mat_payload["session_zid"] == new_zid
+        assert all(s["session_zid"] == new_zid for s in mat_payload["sentences"])
+        assert all(w["session_zid"] == new_zid for w in mat_payload["words"])
+
+        # 3. B-H2: Materialization works even when server config backend is set to 'tsv'
+        fx.server.config.set("storage", "backend", "tsv")
+        try:
+            st_tsv, pay_tsv = _admin_json_request(
+                fx.base_url,
+                fx.token,
+                "POST",
+                "/api/v1/admin/projects/synthesize",
+                {"project_id": pid, "materialize": True, "session_zid": "20261222130088"},
+            )
+            assert st_tsv == 200 and pay_tsv["data"]["session_zid"] == "20261222130088"
+        finally:
+            fx.server.config.set("storage", "backend", "sqlite")
+
+        # 4. C-H2: cmd_restore --project --no-gui emits overview_selections, member_overview_selections, warnings
+        from types import SimpleNamespace
+        from b64util import decode as b64_decode
+
+        cfg_path = fx.tmp_path / "cli_restore_config.ini"
+        with digital_twin_suite() as twins_cli:
+            twins_cli.apply_to_config(cfg)
+            if not cfg.has_section("settings"):
+                cfg.add_section("settings")
+            cfg.set("settings", "anki_mapping_file", str(paths["anki_mapping_file"]))
+            with cfg_path.open("w", encoding="utf-8") as fh:
+                cfg.write(fh)
+            buf = io.StringIO()
+            cli_args = SimpleNamespace(
+                config=cfg_path, project=pid, project_id=None, no_gui=True,
+                language="de", zid=None, json_output=False, json=False, file=None,
+            )
+            monkeypatch.setattr(sys, "__stdout__", buf)
+            cmd_restore(cli_args)
+        out_proj = json.loads(b64_decode(buf.getvalue().strip()))
+        assert "overview_selections" in out_proj
+        assert "member_overview_selections" in out_proj
+        assert "warnings" in out_proj
+
+        # 5. C-H3: export_favorites fails closed when legacy_export_blocked_reason is present
+        z_blocked = "20261222130055"
+        with db.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO sessions "
+                "(zid, slug, source_language, target_language, text_mode, source_raw_text, created_at, updated_at) "
+                "VALUES (?, 'blocked', 'de', 'ru', 'single', 'Haus.', "
+                "'2026-12-22T00:00:00+00:00', '2026-12-22T00:00:00+00:00');",
+                (z_blocked,),
+            )
+            conn.execute(
+                "INSERT INTO sentences (session_zid, sentence_index, sentence_source, sentence_destination) "
+                "VALUES (?, 1, 'Haus.', 'Dom.');",
+                (z_blocked,),
+            )
+            conn.execute(
+                "INSERT INTO words "
+                "(session_zid, sentence_index, token_order, quotation, lemma, "
+                "word_destination, selected, extra_fields) "
+                "VALUES (?, 1, 0, 'Haus', 'Haus', 'dom', 1, '{\"command\":\"forbidden\"}');",
+                (z_blocked,),
+            )
+        with pytest.raises(StructuredError) as exp_blk_exc:
+            fx.env["adapter"].export_favorites(z_blocked, language="de")
+        assert exp_blk_exc.value.error_code == ErrorCode.AMBIGUOUS_OCCURRENCE

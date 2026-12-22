@@ -10,7 +10,8 @@ MAX_COVERAGE_LEMMAS = 4096
 MAX_COORD_INT = 2_147_483_647
 MAX_REVISION_INT = (1 << 53) - 1
 WORK_STATES = frozenset({'complete', 'pending', 'missing', 'failed', 'unknown'})
-BUCKET_KEYS = frozenset({'failed', 'missing', 'unknown'})
+BUCKET_ORDER = ('failed', 'missing', 'unknown')
+BUCKET_KEYS = frozenset(BUCKET_ORDER)
 _CANONICAL_UINT_RE = re.compile(r'^(?:0|[1-9][0-9]*)$')
 
 
@@ -117,20 +118,18 @@ def _lemma_work_item(sentence, token, state, lemma):
 
 
 def lemma_work(headers, rows, roles, provenances):
-    output = []
+    all_items = []
     lemma_col = roles.get('lemma', 'WordSource')
     for index, row in enumerate(rows):
-        state = value_state(cell(row, headers, roles.get('word_translation', 'WordDestination')),
-                            provenances.get(index, provenances.get(str(index), '')))
-        if state == 'complete':
-            continue
         sentence = cell(row, headers, roles.get('sentence_index', 'SentenceSourceIndex'))
         token = cell(row, headers, 'TokenOrder')
         if sentence is None or token is None:
             continue  # Missing identity cannot authorize mutation.
-        output.append(_lemma_work_item(sentence, token, state, cell(row, headers, lemma_col)))
-    _assert_unique_lemma_items(output)
-    return output
+        prov = provenances.get(index, provenances.get(str(index), ''))
+        state = value_state(cell(row, headers, roles.get('word_translation', 'WordDestination')), prov)
+        all_items.append(_lemma_work_item(sentence, token, state, cell(row, headers, lemma_col)))
+    _assert_unique_lemma_items(all_items)
+    return [item for item in all_items if item['state'] != 'complete']
 
 
 def sentence_states(sentences):
@@ -298,11 +297,18 @@ def _validate_single_bucket(key, raw_values, seen_indices):
         seen_indices[idx] = key
 
 
+def _expected_primary_bucket(raw_buckets):
+    for key in BUCKET_ORDER:
+        if key in raw_buckets:
+            return key
+    return None
+
+
 def _check_bucket_union(text, sent_indices, raw_buckets, seen_indices):
     if sorted(seen_indices) != sorted(sent_indices):
         raise ValueError('Unresolved work buckets disagree with sentence_indices')
-    if text['state'] in BUCKET_KEYS and text['state'] not in raw_buckets:
-        raise ValueError('Unresolved work state missing from buckets')
+    if text['state'] in BUCKET_KEYS and text['state'] != _expected_primary_bucket(raw_buckets):
+        raise ValueError('Unresolved work state violates bucket precedence')
 
 
 def _validate_work_buckets(text, sent_indices):
@@ -405,23 +411,31 @@ def _expected_work_sent_state(s_idx, text_state, sent_indices, bucket_map):
         return bucket_map[s_idx]
     if s_idx in sent_indices:
         return text_state
-    return 'complete' if text_state == 'complete' else None
+    if not sent_indices and text_state == 'pending':
+        return 'pending'
+    return 'complete'
 
 
 def _check_single_sentence_agreement(text_info, s_idx, cov_state):
     text_state, sent_indices, bucket_map = text_info
-    if text_state == 'complete' and cov_state != 'complete':
-        raise ValueError('Coverage contradicts complete text state')
     expected = _expected_work_sent_state(s_idx, text_state, sent_indices, bucket_map)
-    if expected is not None and expected != cov_state:
+    if expected != cov_state:
         raise ValueError('Coverage disagrees with unresolved text buckets')
+
+
+def _has_missing_sent_coverage(sent_indices, cov_sents, truncated):
+    if truncated:
+        return False
+    return any(idx not in cov_sents for idx in sent_indices)
 
 
 def _assert_sentence_cross_consistency(text_info, cov_sents, truncated):
     text_state, sent_indices, _bucket_map = text_info
+    if text_state == 'unknown' and not sent_indices and cov_sents:
+        raise ValueError('Unknown text state without indices contradicts non-empty coverage')
     for s_idx, cov_state in cov_sents.items():
         _check_single_sentence_agreement(text_info, s_idx, cov_state)
-    if not truncated and text_state in ('missing', 'failed') and any(idx not in cov_sents for idx in sent_indices):
+    if _has_missing_sent_coverage(sent_indices, cov_sents, truncated):
         raise ValueError('Unresolved sentence missing from coverage')
 
 

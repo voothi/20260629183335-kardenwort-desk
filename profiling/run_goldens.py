@@ -30,11 +30,17 @@ from kardenwort_isolation import OFFLINE_MOCK_PORT, TestingIsolationConfig, deri
 from tests.fixtures.sidecar_twins import digital_twin_suite  # noqa: E402
 from tests.live_asset_firewall import (  # noqa: E402
     FirewallViolationError,
+    OFFLINE_FIREWALL_ACTIVE_ENV,
+    OFFLINE_FIREWALL_LOG_ENV,
+    OFFLINE_FIREWALL_ROOT_ENV,
+    OFFLINE_FIREWALL_SECRETS_ENV,
     UnsafeTestStorageError,
     checked_firewall_lifetime,
     collect_active_policies,
     isolate_logging_env,
     load_live_config,
+    prepare_child_firewall_bootstrap,
+    scoped_env_and_cwd,
     validate_test_storage_paths,
 )
 
@@ -489,9 +495,10 @@ def _run_isolated_goldens(
         return 1
 
     fw_root = Path(protected_root).resolve() if protected_root is not None else repo_root.resolve()
+    policies = collect_active_policies(fw_root)
     try:
         validate_test_storage_paths(
-            collect_active_policies(fw_root),
+            policies,
             extra_paths={"isolated_dir": isolated_dir},
         )
     except UnsafeTestStorageError as exc:
@@ -509,11 +516,6 @@ def _run_isolated_goldens(
     (secrets_home / "secrets.ini").write_text("", encoding="utf-8")
     iso_env, _ = isolate_logging_env(iso_root / "logs")
 
-    prev_home = os.environ.get("KARDENWORT_HOME")
-    prev_sec_file = os.environ.get("KARDENWORT_SECRETS_FILE")
-    prev_ssl_log = os.environ.get("SSLKEYLOGFILE")
-    prev_chrome_log = os.environ.get("CHROME_LOG_FILE")
-    prev_cwd = os.getcwd()
     summary_entries: list[dict[str, Any]] = []
     firewall_violations: list[str] = []
     firewall_violation_total: int = 0
@@ -523,6 +525,15 @@ def _run_isolated_goldens(
 
     owned_cwd = iso_root / "cwd"
     owned_cwd.mkdir(parents=True, exist_ok=True)
+    fw_dir = iso_root / "offline_firewall"
+    violation_log = fw_dir / "child_violations.jsonl"
+    boot_dir = prepare_child_firewall_bootstrap(fw_dir / "bootstrap", fw_root, violation_log)
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    pp_parts = [p for p in existing_pp.split(os.pathsep) if p] if existing_pp else []
+    for entry in (str(repo_root), str(boot_dir)):
+        if entry in pp_parts:
+            pp_parts.remove(entry)
+    child_pp = os.pathsep.join([str(boot_dir), str(repo_root), *pp_parts])
     resolved_runs = [
         {
             **run,
@@ -532,11 +543,17 @@ def _run_isolated_goldens(
         }
         for run in runs
     ]
-    os.environ["KARDENWORT_HOME"] = str(secrets_home)
-    os.environ.pop("KARDENWORT_SECRETS_FILE", None)
-    os.environ.pop("SSLKEYLOGFILE", None)
-    os.environ["CHROME_LOG_FILE"] = iso_env["CHROME_LOG_FILE"]
-    os.chdir(str(owned_cwd))
+    scoped_env = {
+        "KARDENWORT_HOME": str(secrets_home),
+        "KARDENWORT_SECRETS_FILE": None,
+        "SSLKEYLOGFILE": None,
+        "CHROME_LOG_FILE": iso_env["CHROME_LOG_FILE"],
+        "PYTHONPATH": child_pp,
+        OFFLINE_FIREWALL_ACTIVE_ENV: "1",
+        OFFLINE_FIREWALL_ROOT_ENV: str(fw_root),
+        OFFLINE_FIREWALL_LOG_ENV: str(violation_log),
+        OFFLINE_FIREWALL_SECRETS_ENV: policies[0].live_secrets_path,
+    }
 
     explicit_twin_ports = frozenset(
         port
@@ -551,116 +568,126 @@ def _run_isolated_goldens(
     controller_excluded_ports = protected_ports | explicit_twin_ports
 
     try:
-        with checked_firewall_lifetime(fw_root, on_teardown=teardown_hook):
-            with (
-                _isolated_controller_enqueue_server(
-                    testing_cfg.controller_port, controller_excluded_ports, ISOLATED_GOLDEN_TOKEN
-                ) as ctrl_port,
-                digital_twin_suite(
-                    translation_kwargs={"semicolon_split": True},
-                    testing_cfg=testing_cfg,
-                    protected_ports=protected_ports,
-                ) as twins,
-            ):
-                twin_ports = {
-                    "controller": ctrl_port,
-                    "spacy": twins.spacy.port,
-                    "translation": twins.translation.port,
-                    "intellifiller": twins.intellifiller.port,
-                    "anki_connect": twins.ankiconnect.port,
-                }
-                if set(twin_ports.values()) & protected_ports:
-                    raise RuntimeError(f"Isolated twin port collided with live protected ports: {twin_ports}")
+        with scoped_env_and_cwd(scoped_env, cwd=owned_cwd):
+            with checked_firewall_lifetime(fw_root, on_teardown=teardown_hook, violation_log_path=violation_log):
+                with (
+                    _isolated_controller_enqueue_server(
+                        testing_cfg.controller_port, controller_excluded_ports, ISOLATED_GOLDEN_TOKEN
+                    ) as ctrl_port,
+                    digital_twin_suite(
+                        translation_kwargs={"semicolon_split": True},
+                        testing_cfg=testing_cfg,
+                        protected_ports=protected_ports,
+                    ) as twins,
+                ):
+                    twin_ports = {
+                        "controller": ctrl_port,
+                        "spacy": twins.spacy.port,
+                        "translation": twins.translation.port,
+                        "intellifiller": twins.intellifiller.port,
+                        "anki_connect": twins.ankiconnect.port,
+                    }
+                    if set(twin_ports.values()) & protected_ports:
+                        raise RuntimeError(f"Isolated twin port collided with live protected ports: {twin_ports}")
 
-                for idx, run in enumerate(resolved_runs, start=1):
-                    run_dir = iso_root / f"{idx:02d}-{run['dir'].name}"
-                    if run["config"].exists():
-                        source_cfg = run["config"]
-                    elif live_cfg_path.exists():
-                        source_cfg = live_cfg_path
-                    else:
-                        source_cfg = template_cfg
+                    for idx, run in enumerate(resolved_runs, start=1):
+                        run_dir = iso_root / f"{idx:02d}-{run['dir'].name}"
+                        if run["config"].exists():
+                            source_cfg = run["config"]
+                        elif live_cfg_path.exists():
+                            source_cfg = live_cfg_path
+                        else:
+                            source_cfg = template_cfg
 
-                    iso_cfg, iso_db, iso_results, _ = _build_isolated_config(
-                        repo_root, source_cfg, run_dir, twin_ports, ISOLATED_GOLDEN_TOKEN
-                    )
-                    cfg, resolved_paths, _, _ = kardenwort_desk.load_config(iso_cfg)
-                    source_text = run["file"].read_text(encoding="utf-8")
-                    sentences, _, smc = kardenwort_desk.parse_source_sentences(source_text, "multi", cfg)
-                    expected_windows = smc.get_expected_window_count(len(sentences))
-                    is_progressive = (
-                        cfg.get("rendering", "display_mode", fallback="").strip().lower() == "progressive"
-                    )
-                    prog_text = (
-                        cfg.get("pipeline", "progressive_text_translation", fallback="true").strip().lower() == "true"
-                    )
-                    prog_lemma = (
-                        cfg.get("pipeline", "progressive_lemma_translation", fallback="true").strip().lower() == "true"
-                    )
-                    auto_text = cfg.get("triggers", "run_text_translation", fallback="").strip().lower() == "auto"
-                    auto_lemma = (
-                        cfg.get("triggers", "run_lemma_base_translation", fallback="").strip().lower() == "auto"
-                    )
-                    expect_text_trans = auto_text and (not is_progressive or not prog_text)
-                    expect_word_trans = auto_lemma and (not is_progressive or not prog_lemma)
-                    spacy_before = len(twins.spacy.requests)
-                    trans_before = len(twins.translation.requests)
-
-                    t0 = time.perf_counter()
-                    if not dry_run:
-                        html = kardenwort_desk.run_render_flow(
-                            text=source_text,
-                            language=run["lang"],
-                            zid=run["zid"],
-                            text_mode="multi",
-                            config=cfg,
-                            resolved_paths=resolved_paths,
-                            spawn_children=False,
+                        iso_cfg, iso_db, iso_results, _ = _build_isolated_config(
+                            repo_root, source_cfg, run_dir, twin_ports, ISOLATED_GOLDEN_TOKEN
                         )
-                        spacy_delta = len(twins.spacy.requests) - spacy_before
-                        trans_delta = len(twins.translation.requests) - trans_before
-                        html_bytes, db_sentence_count, db_word_count, checks_passed = _verify_isolated_golden_output(
-                            html,
-                            iso_db,
-                            run["zid"],
-                            source_text,
-                            sentences,
-                            expected_windows,
-                            smc,
-                            fixture_name=run["dir"].name,
-                            spacy_requests=spacy_delta,
-                            translation_requests=trans_delta,
-                            expect_text_translations=expect_text_trans,
-                            expect_word_translations=expect_word_trans,
+                        cfg, resolved_paths, _, _ = kardenwort_desk.load_config(iso_cfg)
+                        source_text = run["file"].read_text(encoding="utf-8")
+                        sentences, _, smc = kardenwort_desk.parse_source_sentences(source_text, "multi", cfg)
+                        expected_windows = smc.get_expected_window_count(len(sentences))
+                        is_progressive = (
+                            cfg.get("rendering", "display_mode", fallback="").strip().lower() == "progressive"
                         )
-                        (run_dir / f"{run['zid']}.html").write_text(html, encoding="utf-8")
-                    else:
-                        _verify_fixture_bounds(run["zid"], sentences, expected_windows, fixture_name=run["dir"].name)
-                        spacy_delta, trans_delta = 0, 0
-                        html_bytes, db_sentence_count, db_word_count, checks_passed = 0, 0, 0, True
-                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                    summary_entries.append(
-                        {
-                            "fixture": run["dir"].name,
-                            "zid": run["zid"],
-                            "language": run["lang"],
-                            "sentence_count": len(sentences),
-                            "expected_windows": expected_windows,
-                            "html_bytes": html_bytes,
-                            "db_sentence_count": db_sentence_count,
-                            "db_word_count": db_word_count,
-                            "spacy_requests": spacy_delta,
-                            "translation_requests": trans_delta,
-                            "checks_passed": checks_passed,
-                            "isolated_db": str(iso_db),
-                            "isolated_results": str(iso_results),
-                            "twin_ports": dict(twin_ports),
-                            "dry_run": dry_run,
-                            "elapsed_ms": elapsed_ms,
-                        }
-                    )
-                if workload_hook is not None:
-                    workload_hook(iso_root, summary_entries)
+                        prog_text = (
+                            cfg.get("pipeline", "progressive_text_translation", fallback="true").strip().lower()
+                            == "true"
+                        )
+                        prog_lemma = (
+                            cfg.get("pipeline", "progressive_lemma_translation", fallback="true").strip().lower()
+                            == "true"
+                        )
+                        auto_text = cfg.get("triggers", "run_text_translation", fallback="").strip().lower() == "auto"
+                        auto_lemma = (
+                            cfg.get("triggers", "run_lemma_base_translation", fallback="").strip().lower() == "auto"
+                        )
+                        expect_text_trans = auto_text and (not is_progressive or not prog_text)
+                        expect_word_trans = auto_lemma and (not is_progressive or not prog_lemma)
+                        spacy_before = len(twins.spacy.requests)
+                        trans_before = len(twins.translation.requests)
+
+                        t0 = time.perf_counter()
+                        if not dry_run:
+                            html = kardenwort_desk.run_render_flow(
+                                text=source_text,
+                                language=run["lang"],
+                                zid=run["zid"],
+                                text_mode="multi",
+                                config=cfg,
+                                resolved_paths=resolved_paths,
+                                spawn_children=False,
+                            )
+                            spacy_delta = len(twins.spacy.requests) - spacy_before
+                            trans_delta = len(twins.translation.requests) - trans_before
+                            (
+                                html_bytes,
+                                db_sentence_count,
+                                db_word_count,
+                                checks_passed,
+                            ) = _verify_isolated_golden_output(
+                                html,
+                                iso_db,
+                                run["zid"],
+                                source_text,
+                                sentences,
+                                expected_windows,
+                                smc,
+                                fixture_name=run["dir"].name,
+                                spacy_requests=spacy_delta,
+                                translation_requests=trans_delta,
+                                expect_text_translations=expect_text_trans,
+                                expect_word_translations=expect_word_trans,
+                            )
+                            (run_dir / f"{run['zid']}.html").write_text(html, encoding="utf-8")
+                        else:
+                            _verify_fixture_bounds(
+                                run["zid"], sentences, expected_windows, fixture_name=run["dir"].name
+                            )
+                            spacy_delta, trans_delta = 0, 0
+                            html_bytes, db_sentence_count, db_word_count, checks_passed = 0, 0, 0, True
+                        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                        summary_entries.append(
+                            {
+                                "fixture": run["dir"].name,
+                                "zid": run["zid"],
+                                "language": run["lang"],
+                                "sentence_count": len(sentences),
+                                "expected_windows": expected_windows,
+                                "html_bytes": html_bytes,
+                                "db_sentence_count": db_sentence_count,
+                                "db_word_count": db_word_count,
+                                "spacy_requests": spacy_delta,
+                                "translation_requests": trans_delta,
+                                "checks_passed": checks_passed,
+                                "isolated_db": str(iso_db),
+                                "isolated_results": str(iso_results),
+                                "twin_ports": dict(twin_ports),
+                                "dry_run": dry_run,
+                                "elapsed_ms": elapsed_ms,
+                            }
+                        )
+                    if workload_hook is not None:
+                        workload_hook(iso_root, summary_entries)
     except FirewallViolationError as fw_exc:
         failed = True
         firewall_violations = list(fw_exc.violations)
@@ -679,24 +706,6 @@ def _run_isolated_goldens(
         (iso_root / "failure.log").write_text(traceback.format_exc(), encoding="utf-8")
         print(f"[FAIL] isolated goldens aborted: {error_message} (log: {iso_root / 'failure.log'})")
     finally:
-        os.chdir(prev_cwd)
-        if prev_home is None:
-            os.environ.pop("KARDENWORT_HOME", None)
-        else:
-            os.environ["KARDENWORT_HOME"] = prev_home
-        if prev_sec_file is None:
-            os.environ.pop("KARDENWORT_SECRETS_FILE", None)
-        else:
-            os.environ["KARDENWORT_SECRETS_FILE"] = prev_sec_file
-        if prev_ssl_log is None:
-            os.environ.pop("SSLKEYLOGFILE", None)
-        else:
-            os.environ["SSLKEYLOGFILE"] = prev_ssl_log
-        if prev_chrome_log is None:
-            os.environ.pop("CHROME_LOG_FILE", None)
-        else:
-            os.environ["CHROME_LOG_FILE"] = prev_chrome_log
-
         if not failed:
             completeness_errors = _validate_golden_summary_entries(
                 runs,

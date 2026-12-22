@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "reviewed_revision": "1b425fa742b99c0b49fbcc3f5e3b87fb5caf0b51+step7.16-phase1",
-  "total_collected": 745,
+  "reviewed_revision": "02e6427+option-a-remediation",
+  "total_collected": 750,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -386,6 +386,9 @@
       "integration"
     ],
     "tests/integration/test_controller_auth_security_and_readonly.py::test_import_tsv_auth_bounded_content_only_no_path_probe_and_preference_capture": [
+      "integration"
+    ],
+    "tests/integration/test_controller_auth_security_and_readonly.py::test_option_a_firewall_shell_bypass_and_import_state_mapping": [
       "integration"
     ],
     "tests/integration/test_controller_auth_security_and_readonly.py::test_passive_get_missing_sqlite_db_fails_without_creating_file": [
@@ -804,6 +807,9 @@
     "tests/integration/test_projects_trash_and_export.py::test_merged_overview_n_card_export_and_ankiconnect_twin_contract": [
       "integration"
     ],
+    "tests/integration/test_projects_trash_and_export.py::test_option_a_project_materialization_synthesis_cli_and_export_guards": [
+      "integration"
+    ],
     "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior": [
       "integration"
     ],
@@ -889,6 +895,9 @@
       "integration"
     ],
     "tests/integration/test_sqlite_storage_and_cqrs.py::test_malformed_anki_mapping_fails_fast_in_export_and_selected_pipeline": [
+      "integration"
+    ],
+    "tests/integration/test_sqlite_storage_and_cqrs.py::test_option_a_sqlite_audit_fixes_persistence_deletion_and_unicode_search": [
       "integration"
     ],
     "tests/integration/test_sqlite_storage_and_cqrs.py::test_owner_checklist_runtime_defaults_provenance_and_tsv_deskselected_serialization": [
@@ -1280,6 +1289,9 @@
     "tests/unit/test_alignment_and_reword_core.py::test_inflected_aware_single_occurrence_wordfill_guard": [
       "unit"
     ],
+    "tests/unit/test_alignment_and_reword_core.py::test_option_a_f6_strict_work_coverage_and_js_parity": [
+      "unit"
+    ],
     "tests/unit/test_alignment_and_reword_core.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls": [
       "unit"
     ],
@@ -1485,6 +1497,9 @@
       "unit"
     ],
     "tests/unit/test_contracts_and_config_invariants.py::test_offline_probe_predicates_and_storage_backend_empty_override": [
+      "unit"
+    ],
+    "tests/unit/test_contracts_and_config_invariants.py::test_option_a_audit_remediation_contracts_and_gate_guards": [
       "unit"
     ],
     "tests/unit/test_contracts_and_config_invariants.py::test_owner_checklist_config_provenance_and_schema_alignments": [
@@ -2804,6 +2819,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_html_escaping_sinks_and_lookup_token_isolation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_http_500_redacts_secrets_and_paths_while_preserving_api_routes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_import_tsv_auth_bounded_content_only_no_path_probe_and_preference_capture",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_option_a_firewall_shell_bypass_and_import_state_mapping",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_passive_get_missing_sqlite_db_fails_without_creating_file",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_passive_gets_are_strictly_readonly_with_zero_db_or_provider_side_effects",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_phase1_browser_and_e7_launch_log_isolation_and_env_restoration",
@@ -2918,6 +2934,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_f7_active_assignment_parity_across_search_counts_and_filtered_writes",
       "tests/integration/test_projects_trash_and_export.py::test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_rejections",
       "tests/integration/test_projects_trash_and_export.py::test_merged_overview_n_card_export_and_ankiconnect_twin_contract",
+      "tests/integration/test_projects_trash_and_export.py::test_option_a_project_materialization_synthesis_cli_and_export_guards",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
@@ -2947,6 +2964,7 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_legacy_write_language_patches_both_sections_and_rejects_multiline",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_live_asset_and_port_firewall_blocks_live_mutations_secrets_and_ports",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_malformed_anki_mapping_fails_fast_in_export_and_selected_pipeline",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_option_a_sqlite_audit_fixes_persistence_deletion_and_unicode_search",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_owner_checklist_runtime_defaults_provenance_and_tsv_deskselected_serialization",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_phase1_checkout_local_migration_logging_and_interleaved_db_handles",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_phase1_unsafe_temp_root_junction_and_bounded_firewall_violations",
@@ -3032,6 +3050,7 @@
       "tests/unit/test_alignment_and_reword_core.py::test_f6_unresolved_work_bounded_affirmative_coverage",
       "tests/unit/test_alignment_and_reword_core.py::test_f6_update_js_affirmative_evidence_matrix_and_cc_ceiling",
       "tests/unit/test_alignment_and_reword_core.py::test_inflected_aware_single_occurrence_wordfill_guard",
+      "tests/unit/test_alignment_and_reword_core.py::test_option_a_f6_strict_work_coverage_and_js_parity",
       "tests/unit/test_alignment_and_reword_core.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls",
       "tests/unit/test_alignment_and_reword_core.py::test_progressive_completion_wordfill_patch_and_per_chunk_failover_provenance",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_coordinates_descriptors_and_3tuple_disambiguation",
@@ -3090,6 +3109,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_lookup_flow_pure_core_planning_and_row_helpers",
       "tests/unit/test_contracts_and_config_invariants.py::test_narrow_exception_cleanup_and_primary_error_preservation",
       "tests/unit/test_contracts_and_config_invariants.py::test_offline_probe_predicates_and_storage_backend_empty_override",
+      "tests/unit/test_contracts_and_config_invariants.py::test_option_a_audit_remediation_contracts_and_gate_guards",
       "tests/unit/test_contracts_and_config_invariants.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/unit/test_contracts_and_config_invariants.py::test_patch_ini_value_preserves_formatting_bom_and_orthogonal_keys",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase1_quality_gate_exact_population_and_terminal_report_controls",
@@ -3557,6 +3577,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_html_escaping_sinks_and_lookup_token_isolation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_http_500_redacts_secrets_and_paths_while_preserving_api_routes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_import_tsv_auth_bounded_content_only_no_path_probe_and_preference_capture",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_option_a_firewall_shell_bypass_and_import_state_mapping",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_passive_get_missing_sqlite_db_fails_without_creating_file",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_passive_gets_are_strictly_readonly_with_zero_db_or_provider_side_effects",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_phase1_browser_and_e7_launch_log_isolation_and_env_restoration",
@@ -3671,6 +3692,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_f7_active_assignment_parity_across_search_counts_and_filtered_writes",
       "tests/integration/test_projects_trash_and_export.py::test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_rejections",
       "tests/integration/test_projects_trash_and_export.py::test_merged_overview_n_card_export_and_ankiconnect_twin_contract",
+      "tests/integration/test_projects_trash_and_export.py::test_option_a_project_materialization_synthesis_cli_and_export_guards",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
@@ -3700,6 +3722,7 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_legacy_write_language_patches_both_sections_and_rejects_multiline",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_live_asset_and_port_firewall_blocks_live_mutations_secrets_and_ports",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_malformed_anki_mapping_fails_fast_in_export_and_selected_pipeline",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_option_a_sqlite_audit_fixes_persistence_deletion_and_unicode_search",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_owner_checklist_runtime_defaults_provenance_and_tsv_deskselected_serialization",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_phase1_checkout_local_migration_logging_and_interleaved_db_handles",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_phase1_unsafe_temp_root_junction_and_bounded_firewall_violations",
@@ -3858,6 +3881,7 @@
       "tests/unit/test_alignment_and_reword_core.py::test_f6_unresolved_work_bounded_affirmative_coverage",
       "tests/unit/test_alignment_and_reword_core.py::test_f6_update_js_affirmative_evidence_matrix_and_cc_ceiling",
       "tests/unit/test_alignment_and_reword_core.py::test_inflected_aware_single_occurrence_wordfill_guard",
+      "tests/unit/test_alignment_and_reword_core.py::test_option_a_f6_strict_work_coverage_and_js_parity",
       "tests/unit/test_alignment_and_reword_core.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls",
       "tests/unit/test_alignment_and_reword_core.py::test_progressive_completion_wordfill_patch_and_per_chunk_failover_provenance",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_coordinates_descriptors_and_3tuple_disambiguation",
@@ -3916,6 +3940,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_lookup_flow_pure_core_planning_and_row_helpers",
       "tests/unit/test_contracts_and_config_invariants.py::test_narrow_exception_cleanup_and_primary_error_preservation",
       "tests/unit/test_contracts_and_config_invariants.py::test_offline_probe_predicates_and_storage_backend_empty_override",
+      "tests/unit/test_contracts_and_config_invariants.py::test_option_a_audit_remediation_contracts_and_gate_guards",
       "tests/unit/test_contracts_and_config_invariants.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/unit/test_contracts_and_config_invariants.py::test_patch_ini_value_preserves_formatting_bom_and_orthogonal_keys",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase1_quality_gate_exact_population_and_terminal_report_controls",
@@ -4344,6 +4369,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_html_escaping_sinks_and_lookup_token_isolation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_http_500_redacts_secrets_and_paths_while_preserving_api_routes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_import_tsv_auth_bounded_content_only_no_path_probe_and_preference_capture",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_option_a_firewall_shell_bypass_and_import_state_mapping",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_passive_get_missing_sqlite_db_fails_without_creating_file",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_passive_gets_are_strictly_readonly_with_zero_db_or_provider_side_effects",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_phase1_browser_and_e7_launch_log_isolation_and_env_restoration",
@@ -4459,6 +4485,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_f7_active_assignment_parity_across_search_counts_and_filtered_writes",
       "tests/integration/test_projects_trash_and_export.py::test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_rejections",
       "tests/integration/test_projects_trash_and_export.py::test_merged_overview_n_card_export_and_ankiconnect_twin_contract",
+      "tests/integration/test_projects_trash_and_export.py::test_option_a_project_materialization_synthesis_cli_and_export_guards",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
@@ -4488,6 +4515,7 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_legacy_write_language_patches_both_sections_and_rejects_multiline",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_live_asset_and_port_firewall_blocks_live_mutations_secrets_and_ports",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_malformed_anki_mapping_fails_fast_in_export_and_selected_pipeline",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_option_a_sqlite_audit_fixes_persistence_deletion_and_unicode_search",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_owner_checklist_runtime_defaults_provenance_and_tsv_deskselected_serialization",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_phase1_checkout_local_migration_logging_and_interleaved_db_handles",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_phase1_unsafe_temp_root_junction_and_bounded_firewall_violations",
@@ -4687,6 +4715,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_html_escaping_sinks_and_lookup_token_isolation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_http_500_redacts_secrets_and_paths_while_preserving_api_routes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_import_tsv_auth_bounded_content_only_no_path_probe_and_preference_capture",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_option_a_firewall_shell_bypass_and_import_state_mapping",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_passive_get_missing_sqlite_db_fails_without_creating_file",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_passive_gets_are_strictly_readonly_with_zero_db_or_provider_side_effects",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_phase1_browser_and_e7_launch_log_isolation_and_env_restoration",
@@ -4802,6 +4831,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_f7_active_assignment_parity_across_search_counts_and_filtered_writes",
       "tests/integration/test_projects_trash_and_export.py::test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_rejections",
       "tests/integration/test_projects_trash_and_export.py::test_merged_overview_n_card_export_and_ankiconnect_twin_contract",
+      "tests/integration/test_projects_trash_and_export.py::test_option_a_project_materialization_synthesis_cli_and_export_guards",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
@@ -4831,6 +4861,7 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_legacy_write_language_patches_both_sections_and_rejects_multiline",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_live_asset_and_port_firewall_blocks_live_mutations_secrets_and_ports",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_malformed_anki_mapping_fails_fast_in_export_and_selected_pipeline",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_option_a_sqlite_audit_fixes_persistence_deletion_and_unicode_search",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_owner_checklist_runtime_defaults_provenance_and_tsv_deskselected_serialization",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_phase1_checkout_local_migration_logging_and_interleaved_db_handles",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_phase1_unsafe_temp_root_junction_and_bounded_firewall_violations",
@@ -4916,6 +4947,7 @@
       "tests/unit/test_alignment_and_reword_core.py::test_f6_unresolved_work_bounded_affirmative_coverage",
       "tests/unit/test_alignment_and_reword_core.py::test_f6_update_js_affirmative_evidence_matrix_and_cc_ceiling",
       "tests/unit/test_alignment_and_reword_core.py::test_inflected_aware_single_occurrence_wordfill_guard",
+      "tests/unit/test_alignment_and_reword_core.py::test_option_a_f6_strict_work_coverage_and_js_parity",
       "tests/unit/test_alignment_and_reword_core.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls",
       "tests/unit/test_alignment_and_reword_core.py::test_progressive_completion_wordfill_patch_and_per_chunk_failover_provenance",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_coordinates_descriptors_and_3tuple_disambiguation",
@@ -4974,6 +5006,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_lookup_flow_pure_core_planning_and_row_helpers",
       "tests/unit/test_contracts_and_config_invariants.py::test_narrow_exception_cleanup_and_primary_error_preservation",
       "tests/unit/test_contracts_and_config_invariants.py::test_offline_probe_predicates_and_storage_backend_empty_override",
+      "tests/unit/test_contracts_and_config_invariants.py::test_option_a_audit_remediation_contracts_and_gate_guards",
       "tests/unit/test_contracts_and_config_invariants.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/unit/test_contracts_and_config_invariants.py::test_patch_ini_value_preserves_formatting_bom_and_orthogonal_keys",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase1_quality_gate_exact_population_and_terminal_report_controls",
@@ -5447,6 +5480,7 @@
       "tests/unit/test_alignment_and_reword_core.py::test_f6_unresolved_work_bounded_affirmative_coverage",
       "tests/unit/test_alignment_and_reword_core.py::test_f6_update_js_affirmative_evidence_matrix_and_cc_ceiling",
       "tests/unit/test_alignment_and_reword_core.py::test_inflected_aware_single_occurrence_wordfill_guard",
+      "tests/unit/test_alignment_and_reword_core.py::test_option_a_f6_strict_work_coverage_and_js_parity",
       "tests/unit/test_alignment_and_reword_core.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls",
       "tests/unit/test_alignment_and_reword_core.py::test_progressive_completion_wordfill_patch_and_per_chunk_failover_provenance",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_coordinates_descriptors_and_3tuple_disambiguation",
@@ -5505,6 +5539,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_lookup_flow_pure_core_planning_and_row_helpers",
       "tests/unit/test_contracts_and_config_invariants.py::test_narrow_exception_cleanup_and_primary_error_preservation",
       "tests/unit/test_contracts_and_config_invariants.py::test_offline_probe_predicates_and_storage_backend_empty_override",
+      "tests/unit/test_contracts_and_config_invariants.py::test_option_a_audit_remediation_contracts_and_gate_guards",
       "tests/unit/test_contracts_and_config_invariants.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/unit/test_contracts_and_config_invariants.py::test_patch_ini_value_preserves_formatting_bom_and_orthogonal_keys",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase1_quality_gate_exact_population_and_terminal_report_controls",
@@ -5841,6 +5876,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_html_escaping_sinks_and_lookup_token_isolation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_http_500_redacts_secrets_and_paths_while_preserving_api_routes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_import_tsv_auth_bounded_content_only_no_path_probe_and_preference_capture",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_option_a_firewall_shell_bypass_and_import_state_mapping",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_passive_get_missing_sqlite_db_fails_without_creating_file",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_passive_gets_are_strictly_readonly_with_zero_db_or_provider_side_effects",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_phase1_browser_and_e7_launch_log_isolation_and_env_restoration",
@@ -5956,6 +5992,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_f7_active_assignment_parity_across_search_counts_and_filtered_writes",
       "tests/integration/test_projects_trash_and_export.py::test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_rejections",
       "tests/integration/test_projects_trash_and_export.py::test_merged_overview_n_card_export_and_ankiconnect_twin_contract",
+      "tests/integration/test_projects_trash_and_export.py::test_option_a_project_materialization_synthesis_cli_and_export_guards",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
@@ -5985,6 +6022,7 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_legacy_write_language_patches_both_sections_and_rejects_multiline",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_live_asset_and_port_firewall_blocks_live_mutations_secrets_and_ports",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_malformed_anki_mapping_fails_fast_in_export_and_selected_pipeline",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_option_a_sqlite_audit_fixes_persistence_deletion_and_unicode_search",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_owner_checklist_runtime_defaults_provenance_and_tsv_deskselected_serialization",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_phase1_checkout_local_migration_logging_and_interleaved_db_handles",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_phase1_unsafe_temp_root_junction_and_bounded_firewall_violations",
@@ -6104,6 +6142,7 @@
       "tests/unit/test_alignment_and_reword_core.py::test_f6_unresolved_work_bounded_affirmative_coverage",
       "tests/unit/test_alignment_and_reword_core.py::test_f6_update_js_affirmative_evidence_matrix_and_cc_ceiling",
       "tests/unit/test_alignment_and_reword_core.py::test_inflected_aware_single_occurrence_wordfill_guard",
+      "tests/unit/test_alignment_and_reword_core.py::test_option_a_f6_strict_work_coverage_and_js_parity",
       "tests/unit/test_alignment_and_reword_core.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls",
       "tests/unit/test_alignment_and_reword_core.py::test_progressive_completion_wordfill_patch_and_per_chunk_failover_provenance",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_coordinates_descriptors_and_3tuple_disambiguation",
@@ -6162,6 +6201,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_lookup_flow_pure_core_planning_and_row_helpers",
       "tests/unit/test_contracts_and_config_invariants.py::test_narrow_exception_cleanup_and_primary_error_preservation",
       "tests/unit/test_contracts_and_config_invariants.py::test_offline_probe_predicates_and_storage_backend_empty_override",
+      "tests/unit/test_contracts_and_config_invariants.py::test_option_a_audit_remediation_contracts_and_gate_guards",
       "tests/unit/test_contracts_and_config_invariants.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/unit/test_contracts_and_config_invariants.py::test_patch_ini_value_preserves_formatting_bom_and_orthogonal_keys",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase1_quality_gate_exact_population_and_terminal_report_controls",
@@ -6576,6 +6616,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_html_escaping_sinks_and_lookup_token_isolation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_http_500_redacts_secrets_and_paths_while_preserving_api_routes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_import_tsv_auth_bounded_content_only_no_path_probe_and_preference_capture",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_option_a_firewall_shell_bypass_and_import_state_mapping",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_passive_get_missing_sqlite_db_fails_without_creating_file",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_passive_gets_are_strictly_readonly_with_zero_db_or_provider_side_effects",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_phase1_browser_and_e7_launch_log_isolation_and_env_restoration",
@@ -6691,6 +6732,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_f7_active_assignment_parity_across_search_counts_and_filtered_writes",
       "tests/integration/test_projects_trash_and_export.py::test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_rejections",
       "tests/integration/test_projects_trash_and_export.py::test_merged_overview_n_card_export_and_ankiconnect_twin_contract",
+      "tests/integration/test_projects_trash_and_export.py::test_option_a_project_materialization_synthesis_cli_and_export_guards",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
@@ -6720,6 +6762,7 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_legacy_write_language_patches_both_sections_and_rejects_multiline",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_live_asset_and_port_firewall_blocks_live_mutations_secrets_and_ports",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_malformed_anki_mapping_fails_fast_in_export_and_selected_pipeline",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_option_a_sqlite_audit_fixes_persistence_deletion_and_unicode_search",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_owner_checklist_runtime_defaults_provenance_and_tsv_deskselected_serialization",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_phase1_checkout_local_migration_logging_and_interleaved_db_handles",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_phase1_unsafe_temp_root_junction_and_bounded_firewall_violations",
@@ -6839,6 +6882,7 @@
       "tests/unit/test_alignment_and_reword_core.py::test_f6_unresolved_work_bounded_affirmative_coverage",
       "tests/unit/test_alignment_and_reword_core.py::test_f6_update_js_affirmative_evidence_matrix_and_cc_ceiling",
       "tests/unit/test_alignment_and_reword_core.py::test_inflected_aware_single_occurrence_wordfill_guard",
+      "tests/unit/test_alignment_and_reword_core.py::test_option_a_f6_strict_work_coverage_and_js_parity",
       "tests/unit/test_alignment_and_reword_core.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls",
       "tests/unit/test_alignment_and_reword_core.py::test_progressive_completion_wordfill_patch_and_per_chunk_failover_provenance",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_coordinates_descriptors_and_3tuple_disambiguation",
@@ -6897,6 +6941,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_lookup_flow_pure_core_planning_and_row_helpers",
       "tests/unit/test_contracts_and_config_invariants.py::test_narrow_exception_cleanup_and_primary_error_preservation",
       "tests/unit/test_contracts_and_config_invariants.py::test_offline_probe_predicates_and_storage_backend_empty_override",
+      "tests/unit/test_contracts_and_config_invariants.py::test_option_a_audit_remediation_contracts_and_gate_guards",
       "tests/unit/test_contracts_and_config_invariants.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/unit/test_contracts_and_config_invariants.py::test_patch_ini_value_preserves_formatting_bom_and_orthogonal_keys",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase1_quality_gate_exact_population_and_terminal_report_controls",
@@ -7372,6 +7417,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_html_escaping_sinks_and_lookup_token_isolation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_http_500_redacts_secrets_and_paths_while_preserving_api_routes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_import_tsv_auth_bounded_content_only_no_path_probe_and_preference_capture",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_option_a_firewall_shell_bypass_and_import_state_mapping",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_passive_get_missing_sqlite_db_fails_without_creating_file",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_passive_gets_are_strictly_readonly_with_zero_db_or_provider_side_effects",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_phase1_browser_and_e7_launch_log_isolation_and_env_restoration",
@@ -7486,6 +7532,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_f7_active_assignment_parity_across_search_counts_and_filtered_writes",
       "tests/integration/test_projects_trash_and_export.py::test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_rejections",
       "tests/integration/test_projects_trash_and_export.py::test_merged_overview_n_card_export_and_ankiconnect_twin_contract",
+      "tests/integration/test_projects_trash_and_export.py::test_option_a_project_materialization_synthesis_cli_and_export_guards",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
@@ -7515,6 +7562,7 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_legacy_write_language_patches_both_sections_and_rejects_multiline",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_live_asset_and_port_firewall_blocks_live_mutations_secrets_and_ports",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_malformed_anki_mapping_fails_fast_in_export_and_selected_pipeline",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_option_a_sqlite_audit_fixes_persistence_deletion_and_unicode_search",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_owner_checklist_runtime_defaults_provenance_and_tsv_deskselected_serialization",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_phase1_checkout_local_migration_logging_and_interleaved_db_handles",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_phase1_unsafe_temp_root_junction_and_bounded_firewall_violations",
@@ -7634,6 +7682,7 @@
       "tests/unit/test_alignment_and_reword_core.py::test_f6_unresolved_work_bounded_affirmative_coverage",
       "tests/unit/test_alignment_and_reword_core.py::test_f6_update_js_affirmative_evidence_matrix_and_cc_ceiling",
       "tests/unit/test_alignment_and_reword_core.py::test_inflected_aware_single_occurrence_wordfill_guard",
+      "tests/unit/test_alignment_and_reword_core.py::test_option_a_f6_strict_work_coverage_and_js_parity",
       "tests/unit/test_alignment_and_reword_core.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls",
       "tests/unit/test_alignment_and_reword_core.py::test_progressive_completion_wordfill_patch_and_per_chunk_failover_provenance",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_coordinates_descriptors_and_3tuple_disambiguation",
@@ -7692,6 +7741,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_lookup_flow_pure_core_planning_and_row_helpers",
       "tests/unit/test_contracts_and_config_invariants.py::test_narrow_exception_cleanup_and_primary_error_preservation",
       "tests/unit/test_contracts_and_config_invariants.py::test_offline_probe_predicates_and_storage_backend_empty_override",
+      "tests/unit/test_contracts_and_config_invariants.py::test_option_a_audit_remediation_contracts_and_gate_guards",
       "tests/unit/test_contracts_and_config_invariants.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/unit/test_contracts_and_config_invariants.py::test_patch_ini_value_preserves_formatting_bom_and_orthogonal_keys",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase1_quality_gate_exact_population_and_terminal_report_controls",
@@ -8118,6 +8168,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_html_escaping_sinks_and_lookup_token_isolation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_http_500_redacts_secrets_and_paths_while_preserving_api_routes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_import_tsv_auth_bounded_content_only_no_path_probe_and_preference_capture",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_option_a_firewall_shell_bypass_and_import_state_mapping",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_passive_get_missing_sqlite_db_fails_without_creating_file",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_passive_gets_are_strictly_readonly_with_zero_db_or_provider_side_effects",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_phase1_browser_and_e7_launch_log_isolation_and_env_restoration",
@@ -8233,6 +8284,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_f7_active_assignment_parity_across_search_counts_and_filtered_writes",
       "tests/integration/test_projects_trash_and_export.py::test_f8_import_download_round_trip_multiline_quoted_tsv_and_malformed_rejections",
       "tests/integration/test_projects_trash_and_export.py::test_merged_overview_n_card_export_and_ankiconnect_twin_contract",
+      "tests/integration/test_projects_trash_and_export.py::test_option_a_project_materialization_synthesis_cli_and_export_guards",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls",
       "tests/integration/test_projects_trash_and_export.py::test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomic_rollback",
@@ -8262,6 +8314,7 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_legacy_write_language_patches_both_sections_and_rejects_multiline",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_live_asset_and_port_firewall_blocks_live_mutations_secrets_and_ports",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_malformed_anki_mapping_fails_fast_in_export_and_selected_pipeline",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_option_a_sqlite_audit_fixes_persistence_deletion_and_unicode_search",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_owner_checklist_runtime_defaults_provenance_and_tsv_deskselected_serialization",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_phase1_checkout_local_migration_logging_and_interleaved_db_handles",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_phase1_unsafe_temp_root_junction_and_bounded_firewall_violations",
@@ -8348,6 +8401,7 @@
       "tests/unit/test_alignment_and_reword_core.py::test_f6_unresolved_work_bounded_affirmative_coverage",
       "tests/unit/test_alignment_and_reword_core.py::test_f6_update_js_affirmative_evidence_matrix_and_cc_ceiling",
       "tests/unit/test_alignment_and_reword_core.py::test_inflected_aware_single_occurrence_wordfill_guard",
+      "tests/unit/test_alignment_and_reword_core.py::test_option_a_f6_strict_work_coverage_and_js_parity",
       "tests/unit/test_alignment_and_reword_core.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls",
       "tests/unit/test_alignment_and_reword_core.py::test_progressive_completion_wordfill_patch_and_per_chunk_failover_provenance",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_coordinates_descriptors_and_3tuple_disambiguation",
@@ -8406,6 +8460,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_lookup_flow_pure_core_planning_and_row_helpers",
       "tests/unit/test_contracts_and_config_invariants.py::test_narrow_exception_cleanup_and_primary_error_preservation",
       "tests/unit/test_contracts_and_config_invariants.py::test_offline_probe_predicates_and_storage_backend_empty_override",
+      "tests/unit/test_contracts_and_config_invariants.py::test_option_a_audit_remediation_contracts_and_gate_guards",
       "tests/unit/test_contracts_and_config_invariants.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/unit/test_contracts_and_config_invariants.py::test_patch_ini_value_preserves_formatting_bom_and_orthogonal_keys",
       "tests/unit/test_contracts_and_config_invariants.py::test_phase1_quality_gate_exact_population_and_terminal_report_controls",

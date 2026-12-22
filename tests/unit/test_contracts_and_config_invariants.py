@@ -4959,3 +4959,243 @@ def test_phase7_isolated_config_without_excluded_deepl_settings_and_override_pre
     )
     restored = adapter.restore_session("20261221730001")
     assert restored is not None and restored["source_text"] == "Haus."
+
+
+def test_option_a_audit_remediation_contracts_and_gate_guards(tmp_path: Path):
+    """Option A audit remediation: C1, C-H3/H4/H6/H7, C-M9, A-CRIT1/2, A-H1/H2/H3, F7, F8."""
+    import json
+
+    import kardenwort_bundle_contracts as bc
+    import kardenwort_tsv_contracts as tc
+    from scripts import run_quality_gate as rqg
+    from tests import conftest as tests_conftest
+    from tests.live_asset_firewall import (
+        LiveAssetPolicy,
+        UnsafeTestStorageError,
+        _check_command_for_provider_block,
+        _extract_command_tokens,
+        _is_loopback_or_wildcard,
+        expect_firewall_violation,
+        isolate_logging_env,
+        validate_browser_launch_args,
+    )
+
+    # 1. C1: legacy_evidence rejects unknown role_alias, visible-header collision, unbound alias, forbidden keys
+    headers = [
+        "Quotation", "WordSource", "WordDestination", "SentenceSourceIndex",
+        "SentenceSource", "Note", "TokenOrder",
+    ]
+    rows = [["Haus", "Haus", "dom", "1", "Das Haus.", "orig", "0"]]
+    plan = tc.build_tsv_header_plan(headers)
+    base_meta = {
+        "version": 2,
+        "session_zid": "20261222110001",
+        "sentences": [{"sentence_index": 1, "sentence_source": "Das Haus.", "sentence_destination": "Dom."}],
+        "rows": [{"ordinal": 0, "sentence_index": 1, "token_order": 0, "lemma": "Haus"}],
+        "overview_available": True,
+        "overview_selections": [],
+    }
+    bad_ev_items = [
+        {"ordinal": 0, "key": "InjectedKey", "value": "x", "target": "WordDestination", "kind": "role_alias"},
+        {"ordinal": 0, "key": "Note", "value": "spoof", "target": "Note", "kind": "conflict_alias"},
+        {"ordinal": 0, "key": "Note", "value": "spoof", "target": "WordDestination", "kind": "role_alias"},
+        {"ordinal": 0, "key": " Other ", "value": "x", "target": "MissingCol", "kind": "padded_header"},
+        {"ordinal": 0, "key": "extra_fields", "value": "{}", "target": "WordDestination", "kind": "role_alias"},
+    ]
+    for ev in bad_ev_items:
+        meta = dict(base_meta, legacy_evidence=[ev])
+        comment = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(meta, separators=(',', ':'))}"
+        with pytest.raises(tc.TsvContractError):
+            tc.parse_and_validate_desk_tsv_metadata([comment], plan, rows, session_zid="20261222110001")
+
+    # 2. C-H3/H4/H7: custom aliases, canonical header precedence, forbidden extra export block
+    custom_plan = tc.build_tsv_header_plan(
+        ["MyQuot", "WordSource", "MyDeck", "MyOx", "MyGoethe", "MySent", "MySipa", "MySaud"],
+        role_fields={
+            "quotation": "MyQuot",
+            "deck": "MyDeck",
+            "oxford": "MyOx",
+            "goethe": "MyGoethe",
+            "sentence": "MySent",
+            "sentence_source_ipa": "MySipa",
+            "sentence_source_audio": "MySaud",
+        },
+    )
+    assert custom_plan.col("quotation") == 0 and custom_plan.col("deck") == 2
+    assert custom_plan.col("classification_oxford") == 3 and custom_plan.col("classification_goethe") == 4
+    assert custom_plan.col("sentence_source") == 5
+    assert custom_plan.col("sentence_source_ipa") == 6 and custom_plan.col("sentence_source_audio") == 7
+
+    base_plan = tc.build_tsv_header_plan(
+        ["Quotation", "WordSource", "WordDestination", "SentenceSourceIndex", "SentenceSource", "TokenOrder"]
+    )
+    proj_pad = tc.classify_stored_extra_fields_for_restore(
+        base_plan=base_plan,
+        words=[{"lemma": "Haus"}],
+        parsed_extras=[{" Note ": "padded", "note": "clean"}],
+    )
+    assert proj_pad.extra_headers == ("Note",)
+    assert proj_pad.projected_row_extras[0]["Note"] == "clean"
+    assert proj_pad.export_blocked_reason is None
+
+    proj_forbid = tc.classify_stored_extra_fields_for_restore(
+        base_plan=base_plan,
+        words=[{"lemma": "Haus"}],
+        parsed_extras=[{"command": "blocked-val"}],
+    )
+    assert proj_forbid.extra_headers == () and proj_forbid.export_blocked_reason is not None
+
+    # 3. C-H6 / C-M9: header dedup and empty required [environment] fail-fast
+    ws = tmp_path / "cfg_ws"
+    ws.mkdir()
+    mapping = ws / "anki-mapping.ini"
+    mapping.write_text(
+        "[fields]\nQuotation = 1\nWordSource = 2\n[desk_columns]\nQuotation = quotation\nDeck = deck\n",
+        encoding="utf-8",
+    )
+    canon_headers = desk.resolve_canonical_anki_headers({"anki_mapping_file": mapping}, None)
+    assert canon_headers.count("Quotation") == 1 and "Deck" in canon_headers
+
+    empty_env_cfg = ws / "empty_env.ini"
+    empty_env_cfg.write_text(
+        "[environment]\nkardenwort_python =   \n[settings]\nanki_mapping_file = ./anki-mapping.ini\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(desk.ConfigError):
+        desk.load_config(empty_env_cfg)
+
+    # 4. A-CRIT1/2, A-H1/H2/H3: bundle contract hardening
+    zid = "20261222110002"
+    now_iso = "2026-12-22T00:00:00+00:00"
+    existing_s = {1: {"session_zid": zid, "sentence_index": 1, "sentence_source": "Im Haus."}}
+    existing_w = [
+        {
+            "id": 10, "session_zid": zid, "sentence_index": 1, "token_order": 0,
+            "quotation": "im", "lemma": "in", "word_destination": "v",
+        },
+        {
+            "id": 11, "session_zid": zid, "sentence_index": 1, "token_order": 0,
+            "quotation": "im", "lemma": "dem", "word_destination": "art",
+        },
+    ]
+    sparse_plan = bc.plan_session_bundle_persistence(
+        existing_session={"zid": zid, "source_raw_text": "Im Haus.", "text_mode": "single"},
+        existing_sentences_by_idx=existing_s,
+        existing_words=existing_w,
+        existing_overview_coords=set(),
+        session={"zid": zid},
+        sentences=None,
+        words=[
+            {"id": 10, "sentence_index": 1, "token_order": 0, "word_destination": "v2"},
+            {"id": 11, "sentence_index": 1, "token_order": 0, "word_destination": "art2"},
+        ],
+        save_mode=bc.SAVE_MODE_SPARSE,
+        insert_only=False,
+        now_iso=now_iso,
+    )
+    assert sorted(w["id"] for w in sparse_plan.words_to_update) == [10, 11]
+
+    # Reject NULL identity wipe, recursive extra_fields, partial clear, foreign owner, 1-char raw
+    with pytest.raises(bc.BundleContractError):
+        bc.plan_session_bundle_persistence(
+            existing_session={"zid": zid, "source_raw_text": "Im Haus.", "text_mode": "single"},
+            existing_sentences_by_idx=existing_s,
+            existing_words=existing_w,
+            existing_overview_coords=set(),
+            session={"zid": zid},
+            sentences=None,
+            words=[{"id": 10, "sentence_index": 1, "token_order": 0, "quotation": None}],
+            save_mode=bc.SAVE_MODE_SPARSE,
+            insert_only=False,
+            now_iso=now_iso,
+        )
+    with pytest.raises(bc.BundleContractError):
+        bc.plan_session_bundle_persistence(
+            existing_session={"zid": zid, "source_raw_text": "Im Haus.", "text_mode": "single"},
+            existing_sentences_by_idx=existing_s,
+            existing_words=existing_w,
+            existing_overview_coords=set(),
+            session={"zid": zid},
+            sentences=[],
+            words=None,
+            save_mode=bc.SAVE_MODE_REPLACE,
+            insert_only=False,
+            now_iso=now_iso,
+        )
+    with pytest.raises(bc.BundleContractError):
+        bc.plan_session_bundle_persistence(
+            existing_session=None,
+            existing_sentences_by_idx={},
+            existing_words=[],
+            existing_overview_coords=set(),
+            session={"zid": zid, "source_raw_text": "Im Haus."},
+            sentences=[{"session_zid": "99999999999999", "sentence_index": 1, "sentence_source": "Im Haus."}],
+            words=[],
+            save_mode=bc.SAVE_MODE_REPLACE,
+            insert_only=False,
+            now_iso=now_iso,
+        )
+    with pytest.raises(bc.BundleContractError):
+        bc._validate_source_raw_coherence("a", [{"sentence_source": "Das Haus."}], zid)
+    bc._validate_source_raw_coherence(
+        "Ja.\n---\nJa.",
+        [{"sentence_source": "Ja."}, {"sentence_source": "Ja."}],
+        zid,
+    )
+
+    # 5. F8: strict phase allowlist, forbidden inventory paths, strict int exitstatus
+    assert rqg._check_skipped_or_passed_phase("t::x", ["skipped"], [], ["skipped"])[0] is not None
+    assert rqg._check_skipped_or_passed_phase("t::x", ["skipped"], ["passed"], ["passed"])[0] is not None
+    assert rqg._first_disallowed_outcome(("passed", "error")) == "error"
+    for bad_inv_str in ("tests\\holdout\\x.py", "\\\\srv\\share\\x", "\\rooted\\x", "C:rel", "file:///x", "../x"):
+        assert rqg._is_forbidden_inventory_string(bad_inv_str) is True, bad_inv_str
+
+    rep_path = tmp_path / "bool_exit.json"
+    rep_path.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "run_id": "r1",
+            "mode": "execute",
+            "finalized": True,
+            "exitstatus": False,
+            "collection_errors": [],
+            "internal_errors": [],
+            "selected": ["t::a"],
+            "deselected": [],
+            "phases": {"t::a": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]}},
+        }),
+        encoding="utf-8",
+    )
+    ok_proc = rqg.StepOutcome("E1", True, 0.1, "1 passed in 0.10s", details="1 passed in 0.10s")
+    assert rqg._verify_tier_execution_report(
+        "E1", rep_path, "r1", ["t::a"], [], allow_skip=False, hint="h", elapsed=0.1, proc_outcome=ok_proc
+    ).ok is False
+
+    # 6. F7: loopback spoof, shell/attached -m bypasses, two-token browser args, case-insensitive SSLKEYLOGFILE
+    assert _is_loopback_or_wildcard("127.evil.com") is False
+    assert _is_loopback_or_wildcard("127.0.0.2") is True
+    assert tests_conftest._is_loopback_host("127.evil.com") is False
+
+    fake_policy = LiveAssetPolicy.from_repo(tmp_path)
+    with expect_firewall_violation():
+        for raw_exec, raw_args in (
+            ("cmd.exe", ["cmd.exe", "/c", "curl https://example.com"]),
+            ("sh", ["sh", "-c", "wget https://example.com"]),
+            ("python.exe", ["python.exe", "-mdeep_translator"]),
+            ("python.exe", ["python.exe", "-m", "kardenwort.server.spacy_server"]),
+            ("python.exe", ["python.exe", "spacy_server.py"]),
+        ):
+            toks = _extract_command_tokens(raw_exec, raw_args, stop_at_dash_c=True)
+            with pytest.raises(PermissionError):
+                _check_command_for_provider_block("subprocess.Popen", toks, fake_policy)
+
+    browser_flags = (
+        "--log-file", "--user-data-dir", "--ssl-key-log-file",
+        "--log-net-log", "--disk-cache-dir", "--crash-dumps-dir",
+    )
+    for flag in browser_flags:
+        with pytest.raises(UnsafeTestStorageError):
+            validate_browser_launch_args([flag, str(tmp_path / "debug.log")], fake_policy)
+
+    clean_env, _ = isolate_logging_env(tmp_path / "logs", base_env={"sslkeylogfile": "C:/bad.log"})
+    assert not any(k.upper() == "SSLKEYLOGFILE" for k in clean_env)

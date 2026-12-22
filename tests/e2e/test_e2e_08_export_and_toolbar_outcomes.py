@@ -325,6 +325,11 @@ def test_e2e_08_update_skipped_recovery_partial_refusal_lemmas_and_committed_rea
         resp = route.fetch()
         body = resp.json()
         body["data"]["unresolved_work"] = {"text": {"state": "unknown", "sentence_indices": [1]}, "lemmas": []}
+        cov = body["data"].get("work_coverage")
+        if isinstance(cov, dict) and isinstance(cov.get("sentences"), list):
+            for entry in cov["sentences"]:
+                if isinstance(entry, dict) and entry.get("sentence_index") == 1:
+                    entry["state"] = "unknown"
         route.fulfill(response=resp, json=body)
 
     e2e_page.route("**/session/status?*", _unknown_status)
@@ -457,6 +462,11 @@ def test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_s
         resp = route.fetch()
         body = resp.json()
         body["data"]["unresolved_work"] = {"text": {"state": "pending", "sentence_indices": [1]}, "lemmas": []}
+        cov = body["data"].get("work_coverage")
+        if isinstance(cov, dict) and isinstance(cov.get("sentences"), list):
+            for entry in cov["sentences"]:
+                if isinstance(entry, dict) and entry.get("sentence_index") == 1:
+                    entry["state"] = "pending"
         route.fulfill(response=resp, json=body)
 
     e2e_page.route("**/session/status?*", _pending_status)

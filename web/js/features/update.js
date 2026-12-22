@@ -98,14 +98,20 @@
     function sortedUniqueNumbers(list) {
         return list.map(Number).sort(function(a, b) { return a - b; });
     }
+    function expectedPrimaryBucket(buckets) {
+        for (var i = 0; i < BUCKET_KEYS.length; i++) {
+            if (Array.isArray(buckets[BUCKET_KEYS[i]])) return BUCKET_KEYS[i];
+        }
+        return null;
+    }
     function assertBucketUnionMatches(text, seen) {
         var union = Object.keys(seen).map(Number).sort(function(a, b) { return a - b; });
         var expected = sortedUniqueNumbers(text.sentence_indices);
         if (JSON.stringify(union) !== JSON.stringify(expected)) {
             throw new Error('Unresolved work buckets disagree with sentence_indices');
         }
-        if (BUCKET_KEYS.indexOf(text.state) !== -1 && !Array.isArray(text.buckets[text.state])) {
-            throw new Error('Unresolved work state missing from buckets');
+        if (BUCKET_KEYS.indexOf(text.state) !== -1 && text.state !== expectedPrimaryBucket(text.buckets)) {
+            throw new Error('Unresolved work state violates bucket precedence');
         }
     }
     function validateBuckets(text) {
@@ -284,7 +290,14 @@
         if (!Array.isArray(cov.lemmas)) return {valid: false, reason: 'Malformed committed lemma coverage'};
         var lemRes = indexCovLemmaFacts(cov.lemmas);
         if (!lemRes.valid) return {valid: false, reason: lemRes.reason};
-        return {valid: true, reason: '', sentMap: sentRes.byIdx, lemMap: lemRes.byKey, coordLemmas: lemRes.coordLemmas};
+        return {
+            valid: true,
+            reason: '',
+            truncated: Boolean(cov.truncated),
+            sentMap: sentRes.byIdx,
+            lemMap: lemRes.byKey,
+            coordLemmas: lemRes.coordLemmas
+        };
     }
     function validateCoverage(cov, origin, minRevision) {
         if (!isPlainObject(cov)) return {valid: false, reason: 'Committed coverage evidence is unavailable'};
@@ -313,49 +326,45 @@
         var bState = bucketStateForIndex(text.buckets, idxKey);
         if (bState !== null) return bState;
         if (text.sentence_indices.map(Number).indexOf(Number(idxKey)) !== -1) return text.state;
-        return text.state === 'complete' ? 'complete' : null;
+        if (!text.sentence_indices.length && text.state === 'pending') return 'pending';
+        return 'complete';
     }
-    function isActionableSentConflict(expected, covState) {
-        return (expected === 'failed' || expected === 'missing') && covState === 'complete';
+    function hasMissingSentenceCoverage(text, covSentMap, truncated) {
+        if (truncated) return false;
+        return text.sentence_indices.some(function(idx) {
+            return covSentMap[String(Number(idx))] === undefined;
+        });
     }
-    function isSentenceStateContradicted(text, idxKey, covState, strictAll) {
-        if (text.state === 'complete' && covState !== 'complete') return true;
-        var expected = expectedWorkSentenceState(text, idxKey);
-        if (expected === null) return false;
-        return strictAll ? expected !== covState : isActionableSentConflict(expected, covState);
-    }
-    function hasSentenceCoverageConflict(text, covSentMap, strictAll) {
+    function hasSentenceCoverageConflict(text, covSentMap, truncated) {
         var keys = Object.keys(covSentMap);
+        if (text.state === 'unknown' && !text.sentence_indices.length && keys.length) return true;
         for (var i = 0; i < keys.length; i++) {
-            if (isSentenceStateContradicted(text, keys[i], covSentMap[keys[i]], strictAll)) return true;
+            if (expectedWorkSentenceState(text, keys[i]) !== covSentMap[keys[i]]) return true;
         }
-        return false;
+        return hasMissingSentenceCoverage(text, covSentMap, truncated);
     }
-    function isLemmaStateContradicted(wState, covState, strictAll) {
-        if (strictAll) return wState !== covState;
-        if ((wState === 'failed' || wState === 'missing') && covState === 'complete') return true;
-        if (wState === 'complete' && covState !== 'complete') return true;
-        return false;
+    function blankCoordConflicts(item, covCoordLemmas) {
+        if (updateLemmaText(item)) return false;
+        var entry = covCoordLemmas[updateCoordPairKey(item)];
+        return Boolean(entry && entry.count > 1);
     }
-    function workLemmaConflictsWithCov(item, covLemMap, covCoordLemmas, strictAll) {
+    function workLemmaConflictsWithCov(item, covLemMap, covCoordLemmas, truncated) {
         var key = updateLemmaKey(item);
-        if (covLemMap[key] !== undefined && isLemmaStateContradicted(item.state, covLemMap[key], strictAll)) {
-            return true;
-        }
-        var coord = updateCoordPairKey(item);
-        return !updateLemmaText(item) && Boolean(covCoordLemmas[coord] && covCoordLemmas[coord].count > 1);
+        if (covLemMap[key] !== undefined && item.state !== covLemMap[key]) return true;
+        if (!truncated && covLemMap[key] === undefined) return true;
+        return blankCoordConflicts(item, covCoordLemmas);
     }
-    function hasLemmaCoverageConflict(workLemmas, covLemMap, covCoordLemmas, strictAll) {
+    function hasLemmaCoverageConflict(workLemmas, covLemMap, covCoordLemmas, truncated) {
         var workMap = Object.create(null);
         for (var i = 0; i < workLemmas.length; i++) {
             var item = workLemmas[i];
             workMap[updateLemmaKey(item)] = item.state;
-            if (workLemmaConflictsWithCov(item, covLemMap, covCoordLemmas, strictAll)) return true;
+            if (workLemmaConflictsWithCov(item, covLemMap, covCoordLemmas, truncated)) return true;
         }
         var covKeys = Object.keys(covLemMap);
         for (var j = 0; j < covKeys.length; j++) {
             var ck = covKeys[j];
-            if (covLemMap[ck] !== 'complete' && workMap[ck] === undefined) return true;
+            if (covLemMap[ck] !== 'complete' && workMap[ck] !== covLemMap[ck]) return true;
         }
         return false;
     }
@@ -367,10 +376,10 @@
         if (!coverageRevisionValid(cov, undefined)) throw new Error('Invalid initial coverage revision');
     }
     function assertInitialCovAgreement(work, arrCheck) {
-        if (hasSentenceCoverageConflict(work.text, arrCheck.sentMap, false)) {
+        if (hasSentenceCoverageConflict(work.text, arrCheck.sentMap, arrCheck.truncated)) {
             throw new Error('Initial coverage disagrees with unresolved text evidence');
         }
-        if (hasLemmaCoverageConflict(work.lemmas, arrCheck.lemMap, arrCheck.coordLemmas, false)) {
+        if (hasLemmaCoverageConflict(work.lemmas, arrCheck.lemMap, arrCheck.coordLemmas, arrCheck.truncated)) {
             throw new Error('Initial coverage disagrees with unresolved lemma evidence');
         }
     }
@@ -445,7 +454,7 @@
         if (!requested.textIndices.length) return false;
         var state = afterWork.text.state;
         if (state === 'complete') return false;
-        if (state === 'unknown' || state === 'pending') return true;
+        if (state === 'pending' || (state === 'unknown' && !afterWork.text.sentence_indices.length)) return true;
         var still = afterWork.text.sentence_indices.map(Number);
         return requested.textIndices.some(function(idx) { return still.indexOf(idx) !== -1; });
     }
@@ -501,10 +510,18 @@
         }
         return validateCoverage(afterPayload.work_coverage, origin, minRevision);
     }
+    function requestedIndexIsUnknown(requested, text) {
+        var unk = isPlainObject(text.buckets) && Array.isArray(text.buckets.unknown)
+            ? text.buckets.unknown.map(Number)
+            : (text.state === 'unknown' ? text.sentence_indices.map(Number) : []);
+        return requested.textIndices.some(function(idx) { return unk.indexOf(Number(idx)) !== -1; });
+    }
     function textResolutionUncertain(requested, afterWork) {
         if (!requested.textIndices.length) return false;
         var state = afterWork.text.state;
-        return state === 'unknown' || state === 'pending' || hasUnknownTextBucket(afterWork.text);
+        if (state === 'pending') return true;
+        if (state === 'unknown' && !afterWork.text.sentence_indices.length) return true;
+        return requestedIndexIsUnknown(requested, afterWork.text);
     }
     function lemmaResolutionUncertain(requested, afterWork) {
         return requested.lemmas.some(function(reqItem) {
@@ -515,8 +532,8 @@
         });
     }
     function hasSettlementConflict(afterWork, check) {
-        return hasSentenceCoverageConflict(afterWork.text, check.sentMap, true) ||
-            hasLemmaCoverageConflict(afterWork.lemmas, check.lemMap, check.coordLemmas, true);
+        return hasSentenceCoverageConflict(afterWork.text, check.sentMap, check.truncated) ||
+            hasLemmaCoverageConflict(afterWork.lemmas, check.lemMap, check.coordLemmas, check.truncated);
     }
     function hasAnyUnresolvedTarget(requested, afterWork) {
         return unresolvedTextRemains(requested, afterWork) || unresolvedLemmasRemain(requested, afterWork);
@@ -622,8 +639,9 @@
             return options.read(item.origin, readOpts || {committed: true, fresh: true}).then(function(response) {
                 if (!active(item)) throw new Error('Inactive Update origin');
                 var data = view(response, item.origin.session);
+                var work = recoveryPlan(data, item.origin);
                 applyView(data);
-                return data;
+                return work;
             });
         }
         function dispatchCommands(item, work) {
@@ -653,8 +671,7 @@
                 return {payload: null, error: err, errorText: options.error(err), applyError: null, applyErrorText: ''};
             });
         }
-        function recover(item, initialPayload) {
-            var work = recoveryPlan(initialPayload, item.origin);
+        function recover(item, work) {
             if (!work.text && !work.lemmas.length) return Promise.resolve(noMutationOutcome(work));
             publish(item, 'recovering', 'View refreshed; recovery pending.');
             return dispatchCommands(item, work).then(function(outcomes) {
@@ -710,7 +727,11 @@
             }
             options.notify('View refreshed; recovery status is unchanged.', 'info');
         }
+        function isRefreshBlocked() {
+            return Boolean(request && active(request) && busy(request.state));
+        }
         function refresh() {
+            if (isRefreshBlocked()) return request.promise;
             var origin = options.origin();
             return Promise.resolve().then(options.save).then(function() {
                 if (!options.current(origin)) return null;

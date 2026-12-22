@@ -20,7 +20,7 @@ from contextlib import closing, contextmanager, nullcontext
 from operator import itemgetter
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Dict, Any, List, Optional, Sequence, Set, Tuple, Union, Generator
+from typing import Dict, Any, List, Mapping, Optional, Sequence, Set, Tuple, Union, Generator
 from kardenwort_admin_contracts import (
     AdminContractError,
     AdminMembershipPrecondition,
@@ -71,6 +71,12 @@ def _wal_size(path: Path) -> int:
         return path.stat().st_size
     except FileNotFoundError:
         return 0
+
+
+def _kw_contains_ci(haystack: Optional[str], needle: Optional[str]) -> int:
+    if haystack is None or needle is None:
+        return 0
+    return 1 if str(needle).casefold() in str(haystack).casefold() else 0
 
 
 def _normalize_sentence_text(text: str) -> str:
@@ -535,6 +541,7 @@ class KardenwortDB:
             raise
 
     def _configure_connection(self, conn: KardenwortConnection, read_only: bool) -> None:
+        conn.create_function("kw_contains_ci", 2, _kw_contains_ci, deterministic=True)
         conn.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout_ms)};")
         conn.execute("PRAGMA foreign_keys = ON;")
         if read_only:
@@ -1332,9 +1339,10 @@ class KardenwortDB:
         if not include_synthesized:
             conditions.append("s.synthesized_project_id IS NULL")
         if filt.query is not None:
-            clean_q = f"%{filt.query}%"
-            conditions.append("(s.zid LIKE ? OR s.slug LIKE ? OR s.source_raw_text LIKE ?)")
-            params.extend([clean_q, clean_q, clean_q])
+            conditions.append(
+                "(kw_contains_ci(s.zid, ?) OR kw_contains_ci(s.slug, ?) OR kw_contains_ci(s.source_raw_text, ?))"
+            )
+            params.extend([filt.query, filt.query, filt.query])
         if filt.language is not None:
             conditions.append("s.source_language = ?")
             params.append(filt.language)
@@ -1539,14 +1547,6 @@ class KardenwortDB:
         if not explicit_targets or not tracked:
             return []
         return [z for z in explicit_targets if z in tracked]
-
-    def _fetch_eligible_session_zids(
-        self,
-        cursor: sqlite3.Cursor,
-        batch_filter: BatchFilter,
-    ) -> List[str]:
-        where_clause, params = self._build_session_filter_where_for_filter(batch_filter)
-        return self._fetch_ordered_session_zids_list(cursor, where_clause, params)
 
     def _verify_membership_stream_in_tx(
         self,
@@ -2899,6 +2899,8 @@ class KardenwortDB:
         connection,
     ) -> None:
         """Insert durable versioned project materialization receipt inside the caller's transaction."""
+        if not isinstance(enrich_headings, bool):
+            raise QuerySecurityError("INVALID_PAYLOAD", "enrich_headings must be a boolean.")
         connection.execute(
             "INSERT INTO project_materialization_receipts "
             "(session_zid, schema_version, project_id, normalized_language, enrich_headings, command_digest) "
@@ -2930,7 +2932,16 @@ class KardenwortDB:
                     "overview_selections table is missing during transactional import.",
                 )
             return
-        unique_coords = sorted({(int(c[0]), int(c[1])) for c in coords})
+        try:
+            unique_coords = sorted({
+                (
+                    parse_strict_coord_int(c[0], minimum=0, label="sentence_index", session_zid=session_zid),
+                    parse_strict_coord_int(c[1], minimum=0, label="token_order", session_zid=session_zid),
+                )
+                for c in coords
+            })
+        except BundleContractError as err:
+            raise QuerySecurityError(err.error_code, err.message) from err
         conn.executemany(
             "INSERT INTO overview_selections (session_zid, sentence_index, token_order, selected) "
             "VALUES (?, ?, ?, 1);",
@@ -3022,6 +3033,63 @@ class KardenwortDB:
             "overview_selections": ov_rows,
         }
 
+    def _load_active_project_subtree(
+        self,
+        connection,
+        project_id: int,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        rows = connection.execute(
+            "SELECT id, parent_id, title, slug, description, order_index, created_at, updated_at, deleted_at "
+            "FROM projects WHERE deleted_at IS NULL ORDER BY order_index ASC, id ASC;"
+        ).fetchall()
+        all_projects = [dict(r) for r in rows]
+        by_id = {int(p["id"]): p for p in all_projects}
+        if int(project_id) not in by_id:
+            return [], []
+        try:
+            ancestors = resolve_project_ancestor_path(by_id, project_id, max_depth=MAX_PROJECT_HIERARCHY_DEPTH)
+            trees = build_validated_project_tree(
+                all_projects,
+                {},
+                project_id=project_id,
+                max_depth=MAX_PROJECT_HIERARCHY_DEPTH,
+                supported_depth=MAX_PROJECT_HIERARCHY_DEPTH,
+            )
+        except AdminContractError as err:
+            raise QueryExecutionError(err.error_code, err.message, details=err.details) from err
+        return ancestors, trees
+
+    def _collect_project_node_snapshot(
+        self,
+        connection,
+        node: Dict[str, Any],
+        has_overview: bool,
+        nodes_payload: List[Dict[str, Any]],
+        sessions_payload: Dict[str, Dict[str, Any]],
+    ) -> None:
+        nid = int(node["id"])
+        links = self.get_project_sessions(nid, include_deleted_sessions=False, connection=connection)
+        link_items: List[List[Any]] = []
+        for lk in links:
+            sz = str(lk["session_zid"])
+            link_items.append([sz, int(lk["order_index"])])
+            if sz not in sessions_payload:
+                snap = self._collect_project_synthesis_session_snapshot(connection, sz, has_overview)
+                if snap is not None:
+                    sessions_payload[sz] = snap
+        nodes_payload.append(
+            {
+                "id": nid,
+                "parent_id": node.get("parent_id"),
+                "title": node.get("title"),
+                "slug": node.get("slug"),
+                "order_index": node.get("order_index"),
+                "links": link_items,
+            }
+        )
+        for child in node.get("children", []):
+            self._collect_project_node_snapshot(connection, child, has_overview, nodes_payload, sessions_payload)
+
     def compute_project_synthesis_inputs_fingerprint(
         self,
         project_id: int,
@@ -3029,43 +3097,14 @@ class KardenwortDB:
         connection,
     ) -> Optional[str]:
         """Compute canonical SHA-256 fingerprint of active project hierarchy, links, and member content."""
-        proj = self.get_project(project_id, include_deleted=False, connection=connection)
-        if proj is None:
-            return None
-        ancestors = self.get_project_path(project_id, include_deleted=False, connection=connection)
-        trees = self.get_project_tree(project_id=project_id, include_deleted=False, connection=connection)
+        ancestors, trees = self._load_active_project_subtree(connection, project_id)
         if not trees:
             return None
         has_overview = "overview_selections" in self._existing_tables(connection, ("overview_selections",))
         nodes_payload: List[Dict[str, Any]] = []
         sessions_payload: Dict[str, Dict[str, Any]] = {}
-
-        def _walk(node: Dict[str, Any]) -> None:
-            nid = int(node["id"])
-            links = self.get_project_sessions(nid, include_deleted_sessions=False, connection=connection)
-            link_items = []
-            for lk in links:
-                sz = str(lk["session_zid"])
-                link_items.append([sz, int(lk["order_index"])])
-                if sz not in sessions_payload:
-                    snap = self._collect_project_synthesis_session_snapshot(connection, sz, has_overview)
-                    if snap is not None:
-                        sessions_payload[sz] = snap
-            nodes_payload.append(
-                {
-                    "id": nid,
-                    "parent_id": node.get("parent_id"),
-                    "title": node.get("title"),
-                    "slug": node.get("slug"),
-                    "order_index": node.get("order_index"),
-                    "links": link_items,
-                }
-            )
-            for child in node.get("children", []):
-                _walk(child)
-
         for root in trees:
-            _walk(root)
+            self._collect_project_node_snapshot(connection, root, has_overview, nodes_payload, sessions_payload)
         payload = {
             "v": 1,
             "project_id": int(project_id),
@@ -4128,8 +4167,8 @@ class KardenwortDB:
             w.get("ipa"),
             w.get("word_destination"),
             w.get("word_destination_inflected"),
-            w.get("selected", 0),
-            w.get("leitner_box", 1),
+            self._cast_selected(w.get("selected", 0)),
+            self._cast_leitner_box(w.get("leitner_box", 1)),
             w.get("leitner_due"),
             w.get("deck"),
             w.get("classification_oxford"),
@@ -4151,8 +4190,8 @@ class KardenwortDB:
             w.get("ipa"),
             w.get("word_destination"),
             w.get("word_destination_inflected"),
-            w.get("selected", 0),
-            w.get("leitner_box", 1),
+            self._cast_selected(w.get("selected", 0)),
+            self._cast_leitner_box(w.get("leitner_box", 1)),
             w.get("leitner_due"),
             w.get("deck"),
             w.get("classification_oxford"),
@@ -4163,50 +4202,18 @@ class KardenwortDB:
             session_zid,
         )
 
-    def _apply_persistence_plan_sql(self, conn: KardenwortConnection, plan, insert_only: bool) -> None:
-        session_zid = plan.session_zid
-        rec = plan.session_record
-        if insert_only:
-            try:
-                conn.execute(
-                    """
-                    INSERT INTO sessions (
-                        zid, slug, source_language, target_language, text_mode,
-                        source_raw_text, synthesized_project_id, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
-                    """,
-                    (
-                        session_zid, rec["slug"], rec["source_language"], rec["target_language"], rec["text_mode"],
-                        rec["source_raw_text"], rec["synthesized_project_id"], rec["created_at"], rec["updated_at"],
-                    ),
-                )
-            except sqlite3.IntegrityError as err:
-                if "sessions.zid" in str(err):
-                    raise QuerySecurityError("ROW_STALE", format_import_conflict_message(session_zid)) from err
-                raise
-        else:
-            conn.execute(
-                """
-                INSERT INTO sessions (
-                    zid, slug, source_language, target_language, text_mode,
-                    source_raw_text, synthesized_project_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(zid) DO UPDATE SET
-                    slug = excluded.slug,
-                    source_language = excluded.source_language,
-                    target_language = excluded.target_language,
-                    text_mode = excluded.text_mode,
-                    source_raw_text = excluded.source_raw_text,
-                    synthesized_project_id = COALESCE(excluded.synthesized_project_id, sessions.synthesized_project_id),
-                    updated_at = excluded.updated_at;
-                """,
-                (
-                    session_zid, rec["slug"], rec["source_language"], rec["target_language"], rec["text_mode"],
-                    rec["source_raw_text"], rec["synthesized_project_id"], rec["created_at"], rec["updated_at"],
-                ),
-            )
+    _WORD_INSERT_SQL = """
+        INSERT INTO words (
+            session_zid, sentence_index, token_order, quotation, inflected_form,
+            lemma, pos, gender, morphology, ipa, word_destination, word_destination_inflected,
+            selected, leitner_box, leitner_due, deck, classification_oxford,
+            classification_goethe, word_provenance, extra_fields
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    """
 
-        sent_records = [
+    @staticmethod
+    def _sentence_upsert_tuples(session_zid: str, sentences: Sequence[Mapping[str, Any]]) -> List[Tuple[Any, ...]]:
+        return [
             (
                 session_zid,
                 s["sentence_index"],
@@ -4217,93 +4224,128 @@ class KardenwortDB:
                 s.get("sentence_source_audio"),
                 s.get("text_provenance"),
             )
-            for s in plan.sentences_to_upsert
+            for s in sentences
         ]
-        word_insert_sql = """
-            INSERT INTO words (
-                session_zid, sentence_index, token_order, quotation, inflected_form,
-                lemma, pos, gender, morphology, ipa, word_destination, word_destination_inflected,
-                selected, leitner_box, leitner_due, deck, classification_oxford,
-                classification_goethe, word_provenance, extra_fields
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-        """
-        if plan.intent.mode == SAVE_MODE_SPARSE:
-            for s_idx in plan.changed_sentence_word_clears:
-                conn.execute("DELETE FROM words WHERE session_zid = ? AND sentence_index = ?;", (session_zid, s_idx))
-            if sent_records:
-                conn.executemany(
-                    """
-                    INSERT INTO sentences (
-                        session_zid, sentence_index, sentence_source, sentence_destination,
-                        sentence_destination2, sentence_source_ipa, sentence_source_audio,
-                        text_provenance
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(session_zid, sentence_index) DO UPDATE SET
-                        sentence_source = excluded.sentence_source,
-                        sentence_destination = excluded.sentence_destination,
-                        sentence_destination2 = excluded.sentence_destination2,
-                        sentence_source_ipa = excluded.sentence_source_ipa,
-                        sentence_source_audio = excluded.sentence_source_audio,
-                        text_provenance = excluded.text_provenance;
-                    """,
-                    sent_records,
-                )
-            if plan.words_to_update:
-                conn.executemany(
-                    """
-                    UPDATE words SET
-                        sentence_index = ?, token_order = ?, quotation = ?, inflected_form = ?,
-                        lemma = ?, pos = ?, gender = ?, morphology = ?, ipa = ?,
-                        word_destination = ?, word_destination_inflected = ?, selected = ?,
-                        leitner_box = ?, leitner_due = ?, deck = ?, classification_oxford = ?,
-                        classification_goethe = ?, word_provenance = ?, extra_fields = ?
-                    WHERE id = ? AND session_zid = ?;
-                    """,
-                    [self._word_update_tuple(session_zid, w) for w in plan.words_to_update],
-                )
-            if plan.words_to_insert:
-                conn.executemany(
-                    word_insert_sql,
-                    [
-                        self._word_insert_tuple(session_zid, int(w["sentence_index"]), int(w["token_order"]), w)
-                        for w in plan.words_to_insert
-                    ],
-                )
-        else:
-            if not insert_only:
-                if plan.clear_all_words:
-                    conn.execute("DELETE FROM words WHERE session_zid = ?;", (session_zid,))
-                if plan.clear_all_sentences:
-                    conn.execute("DELETE FROM sentences WHERE session_zid = ?;", (session_zid,))
-            if sent_records:
-                conn.executemany(
-                    """
-                    INSERT INTO sentences (
-                        session_zid, sentence_index, sentence_source, sentence_destination,
-                        sentence_destination2, sentence_source_ipa, sentence_source_audio,
-                        text_provenance
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
-                    """,
-                    sent_records,
-                )
-            if plan.words_to_insert:
-                conn.executemany(
-                    word_insert_sql,
-                    [
-                        self._word_insert_tuple(session_zid, int(w["sentence_index"]), int(w["token_order"]), w)
-                        for w in plan.words_to_insert
-                    ],
-                )
 
-        if "overview_selections" in self._existing_tables(conn, ("overview_selections",)):
-            if plan.clear_all_overview:
-                conn.execute("DELETE FROM overview_selections WHERE session_zid = ?;", (session_zid,))
-            elif plan.overview_coords_to_delete:
-                conn.executemany(
-                    "DELETE FROM overview_selections "
-                    "WHERE session_zid = ? AND sentence_index = ? AND token_order = ?;",
-                    [(session_zid, s_idx, t_ord) for s_idx, t_ord in plan.overview_coords_to_delete],
+    @staticmethod
+    def _apply_plan_session_sql(
+        conn: KardenwortConnection,
+        session_zid: str,
+        rec: Mapping[str, Any],
+        insert_only: bool,
+    ) -> None:
+        params = (
+            session_zid, rec["slug"], rec["source_language"], rec["target_language"], rec["text_mode"],
+            rec["source_raw_text"], rec["synthesized_project_id"], rec["created_at"], rec["updated_at"],
+        )
+        if insert_only:
+            try:
+                conn.execute(
+                    "INSERT INTO sessions (zid, slug, source_language, target_language, text_mode, "
+                    "source_raw_text, synthesized_project_id, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                    params,
                 )
+            except sqlite3.IntegrityError as err:
+                if "sessions.zid" in str(err):
+                    raise QuerySecurityError("ROW_STALE", format_import_conflict_message(session_zid)) from err
+                raise
+            return
+        conn.execute(
+            "INSERT INTO sessions (zid, slug, source_language, target_language, text_mode, "
+            "source_raw_text, synthesized_project_id, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(zid) DO UPDATE SET slug = excluded.slug, source_language = excluded.source_language, "
+            "target_language = excluded.target_language, text_mode = excluded.text_mode, "
+            "source_raw_text = excluded.source_raw_text, "
+            "synthesized_project_id = COALESCE(excluded.synthesized_project_id, sessions.synthesized_project_id), "
+            "updated_at = excluded.updated_at;",
+            params,
+        )
+
+    def _apply_plan_sparse_children_sql(
+        self,
+        conn: KardenwortConnection,
+        plan,
+        sent_records: List[Tuple[Any, ...]],
+    ) -> None:
+        session_zid = plan.session_zid
+        for s_idx in plan.changed_sentence_word_clears:
+            conn.execute("DELETE FROM words WHERE session_zid = ? AND sentence_index = ?;", (session_zid, s_idx))
+        if sent_records:
+            conn.executemany(
+                "INSERT INTO sentences (session_zid, sentence_index, sentence_source, sentence_destination, "
+                "sentence_destination2, sentence_source_ipa, sentence_source_audio, text_provenance) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(session_zid, sentence_index) DO UPDATE SET "
+                "sentence_source = excluded.sentence_source, sentence_destination = excluded.sentence_destination, "
+                "sentence_destination2 = excluded.sentence_destination2, "
+                "sentence_source_ipa = excluded.sentence_source_ipa, "
+                "sentence_source_audio = excluded.sentence_source_audio, "
+                "text_provenance = excluded.text_provenance;",
+                sent_records,
+            )
+        if plan.words_to_update:
+            conn.executemany(
+                "UPDATE words SET sentence_index = ?, token_order = ?, quotation = ?, inflected_form = ?, "
+                "lemma = ?, pos = ?, gender = ?, morphology = ?, ipa = ?, word_destination = ?, "
+                "word_destination_inflected = ?, selected = ?, leitner_box = ?, leitner_due = ?, deck = ?, "
+                "classification_oxford = ?, classification_goethe = ?, word_provenance = ?, extra_fields = ? "
+                "WHERE id = ? AND session_zid = ?;",
+                [self._word_update_tuple(session_zid, w) for w in plan.words_to_update],
+            )
+        if plan.words_to_insert:
+            conn.executemany(
+                self._WORD_INSERT_SQL,
+                [self._word_insert_tuple(session_zid, int(w["sentence_index"]), int(w["token_order"]), w) for w in plan.words_to_insert],
+            )
+
+    def _apply_plan_replace_children_sql(
+        self,
+        conn: KardenwortConnection,
+        plan,
+        sent_records: List[Tuple[Any, ...]],
+        insert_only: bool,
+    ) -> None:
+        session_zid = plan.session_zid
+        if not insert_only:
+            if plan.clear_all_words:
+                conn.execute("DELETE FROM words WHERE session_zid = ?;", (session_zid,))
+            if plan.clear_all_sentences:
+                conn.execute("DELETE FROM sentences WHERE session_zid = ?;", (session_zid,))
+        if sent_records:
+            conn.executemany(
+                "INSERT INTO sentences (session_zid, sentence_index, sentence_source, sentence_destination, "
+                "sentence_destination2, sentence_source_ipa, sentence_source_audio, text_provenance) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
+                sent_records,
+            )
+        if plan.words_to_insert:
+            conn.executemany(
+                self._WORD_INSERT_SQL,
+                [self._word_insert_tuple(session_zid, int(w["sentence_index"]), int(w["token_order"]), w) for w in plan.words_to_insert],
+            )
+
+    def _apply_plan_overview_sql(self, conn: KardenwortConnection, plan) -> None:
+        if "overview_selections" not in self._existing_tables(conn, ("overview_selections",)):
+            return
+        if plan.clear_all_overview:
+            conn.execute("DELETE FROM overview_selections WHERE session_zid = ?;", (plan.session_zid,))
+        elif plan.overview_coords_to_delete:
+            conn.executemany(
+                "DELETE FROM overview_selections "
+                "WHERE session_zid = ? AND sentence_index = ? AND token_order = ?;",
+                [(plan.session_zid, s_idx, t_ord) for s_idx, t_ord in plan.overview_coords_to_delete],
+            )
+
+    def _apply_persistence_plan_sql(self, conn: KardenwortConnection, plan, insert_only: bool) -> None:
+        self._apply_plan_session_sql(conn, plan.session_zid, plan.session_record, insert_only)
+        sent_records = self._sentence_upsert_tuples(plan.session_zid, plan.sentences_to_upsert)
+        if plan.intent.mode == SAVE_MODE_SPARSE:
+            self._apply_plan_sparse_children_sql(conn, plan, sent_records)
+        else:
+            self._apply_plan_replace_children_sql(conn, plan, sent_records, insert_only)
+        self._apply_plan_overview_sql(conn, plan)
 
     def save_session_bundle(
         self,

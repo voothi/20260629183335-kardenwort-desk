@@ -858,6 +858,7 @@ def _make_full_pipeline_env(
     tmp_path: Path,
     *,
     translation_url: str,
+    spacy_url: str = "",
 ) -> tuple[configparser.ConfigParser, dict[str, Any], SqliteStorageAdapter]:
     db_path = tmp_path / "ported_50f4d9a.db"
     results_dir = tmp_path / "results"
@@ -865,6 +866,9 @@ def _make_full_pipeline_env(
     cfg, paths, _, _ = desk.load_config(ROOT_DIR / "config.ini")
     if cfg.has_section("services") and cfg.has_option("services", "spacy_server_url"):
         cfg.remove_option("services", "spacy_server_url")
+    services_dict = {"translation_server_url": translation_url}
+    if spacy_url:
+        services_dict["spacy_server_url"] = spacy_url
     cfg.read_dict(
         {
             "storage": {
@@ -873,7 +877,7 @@ def _make_full_pipeline_env(
                 "cache_ttl_seconds": "0",
             },
             "project_structure": {"generated_results_dir": str(results_dir)},
-            "services": {"translation_server_url": translation_url},
+            "services": services_dict,
             "pipeline": {
                 "text_provider_chain": "google",
                 "lemma_provider_chain": "google",
@@ -915,8 +919,10 @@ def test_numbered_headings_stay_single_sentence_in_progressive_and_monolithic_mo
     """Ported 50f4d9a Bug 1A: Numbered headings stay sentence_index=1 and translate cleanly in both modes."""
     from kardenwort_controller import SessionArbiter
 
-    with translation_twin() as twin:
-        cfg, paths, adapter = _make_full_pipeline_env(tmp_path, translation_url=twin.url)
+    with digital_twin_suite() as twins:
+        cfg, paths, adapter = _make_full_pipeline_env(
+            tmp_path, translation_url=twins.translation_url, spacy_url=twins.spacy_url
+        )
         cfg.set("rendering", "display_mode", "progressive")
         cfg.set("triggers", "run_text_translation", "auto")
         cfg.set("triggers", "run_lemma_base_translation", "auto")
@@ -974,8 +980,10 @@ def test_zero_word_sentence_persists_and_translates_in_progressive_and_monolithi
     """Ported 50f4d9a Bug 1B: Zero-word sentences persist and translate in both progressive and monolithic modes."""
     from kardenwort_controller import SessionArbiter
 
-    with translation_twin() as twin:
-        cfg, paths, adapter = _make_full_pipeline_env(tmp_path, translation_url=twin.url)
+    with digital_twin_suite() as twins:
+        cfg, paths, adapter = _make_full_pipeline_env(
+            tmp_path, translation_url=twins.translation_url, spacy_url=twins.spacy_url
+        )
         cfg.set("sentences_mode", "enabled", "false")
         cfg.set("settings", "anki_context_words_before", "0")
         cfg.set("settings", "anki_context_words_after", "0")

@@ -3270,6 +3270,7 @@ def test_phase1_unsafe_temp_root_junction_and_bounded_firewall_violations(tmp_pa
         child_env.update(
             {
                 "KARDENWORT_PROTECTED_STANDIN_ROOT": str(fake_repo),
+                fw.OFFLINE_FIREWALL_LOG_ENV: str(tmp_path / "standin_child_violations.jsonl"),
                 "TEMP": str(alias_results),
                 "TMP": str(alias_results),
             }
@@ -5288,3 +5289,126 @@ def test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences(
         save_mode=SAVE_MODE_SPARSE,
     )
     assert db.get_sentences_by_session(zid_blank)[0]["sentence_destination"] == "Restored."
+
+
+def test_option_a_sqlite_audit_fixes_persistence_deletion_and_unicode_search(tmp_path: Path):
+    """Option A SQLite fixes: C2 tabular sparse, C-H1 delete/undo overview prune, C-H5/H8, C-M7, A-H4 Unicode/LIKE."""
+    from kardenwort_bundle_contracts import SAVE_MODE_REPLACE, SAVE_MODE_SPARSE
+    from kardenwort_save_receipts import SaveReceipt
+
+    cfg, resolved_paths, adapter = _make_sqlite_env(tmp_path)
+    db = adapter.db
+    zid = "20261222120001"
+    adapter.save_session(
+        session_zid=zid,
+        slug="ubung-100%_test",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Im Haus Übung 100%.",
+        sentences=[{"sentence_index": 1, "sentence_source": "Im Haus Übung 100%.", "sentence_destination": "Orig."}],
+        words=[
+            {"sentence_index": 1, "token_order": 0, "quotation": "im", "lemma": "in", "word_destination": "v"},
+            {"sentence_index": 1, "token_order": 0, "quotation": "im", "lemma": "dem", "word_destination": "art"},
+            {"sentence_index": 1, "token_order": 1, "quotation": "Haus", "lemma": "Haus", "word_destination": "dom"},
+        ],
+        save_mode=SAVE_MODE_REPLACE,
+    )
+    contraction_rows = [w for w in db.get_words_by_session(zid) if w["token_order"] == 0]
+    wid0, wid1 = contraction_rows[0]["id"], contraction_rows[1]["id"]
+
+    # 1. C2: Tabular sparse save by word_id (omitting Quotation/WordSource) preserves quotation/lemma cleanly
+    adapter.save_session(
+        session_zid=zid,
+        headers=["WordId", "TokenOrder", "SentenceSourceIndex", "WordDestination"],
+        data_rows=[
+            [str(wid0), "0", "1", "v-updated"],
+            [str(wid1), "0", "1", "art-updated"],
+        ],
+        save_mode=SAVE_MODE_SPARSE,
+    )
+    after_sparse = {w["id"]: w for w in db.get_words_by_session(zid)}
+    assert after_sparse[wid0]["quotation"] == "im" and after_sparse[wid0]["lemma"] == "in"
+    assert after_sparse[wid0]["word_destination"] == "v-updated"
+    assert after_sparse[wid1]["quotation"] == "im" and after_sparse[wid1]["lemma"] == "dem"
+    assert after_sparse[wid1]["word_destination"] == "art-updated"
+
+    with pytest.raises(StructuredError) as bad_sel_exc:
+        adapter.save_session(
+            session_zid=zid,
+            headers=["TokenOrder", "SentenceSourceIndex", "WordSource", "DeskSelected"],
+            data_rows=[["1", "1", "Haus", "invalid-flag"]],
+            save_mode=SAVE_MODE_SPARSE,
+        )
+    assert bad_sel_exc.value.error_code == ErrorCode.INVALID_STATE
+
+    with pytest.raises(StructuredError) as bad_box_exc:
+        adapter.save_session(
+            session_zid=zid,
+            headers=["TokenOrder", "SentenceSourceIndex", "WordSource", "LeitnerBox"],
+            data_rows=[["1", "1", "Haus", "not-a-box"]],
+            save_mode=SAVE_MODE_SPARSE,
+        )
+    assert bad_box_exc.value.error_code == ErrorCode.INVALID_STATE
+
+    # 2. C-M7: update_word rejects blank, padded, recursive extra_fields, and forbidden keys
+    for bad_key in ("", "   ", " Note ", "extra_fields", "ExtraFields", "occurrence_data"):
+        with pytest.raises(StructuredError) as bad_k_exc:
+            adapter.update_word(zid, 1, 1, bad_key, "val")
+        assert bad_k_exc.value.error_code == ErrorCode.INVALID_PAYLOAD, bad_key
+
+    # 3. C-H1: Deleting last word prunes orphaned overview_selections; Undo restores both word & overview slot
+    assert adapter.update_word_selection(zid, 1, 1, True, overview=True) is True
+    assert adapter.get_overview_selection_coords(zid) == {(1, 1)}
+    rng = random.Random(20261222)
+    epoch_now = int(time.time())
+    del_req_id = _next_receipt_id(rng, epoch_now)
+    del_delta = [{"row_id": 1, "sentence_idx": 1, "token_order": 1, "column": "_delete", "value": True}]
+    desk.core_edit_save(
+        zid, del_delta, cfg, resolved_paths, language="de",
+        receipt=SaveReceipt.from_snapshot(del_req_id, zid, del_delta, None, "de"),
+    )
+    assert adapter.get_overview_selection_coords(zid) == set()
+    undo_delta = [{
+        "row_id": 1, "sentence_idx": 1, "token_order": 1,
+        "column": "_delete", "value": False, "restore_receipt": del_req_id,
+    }]
+    desk.core_edit_save(
+        zid, undo_delta, cfg, resolved_paths, language="de",
+        receipt=SaveReceipt.from_snapshot(_next_receipt_id(rng, epoch_now), zid, undo_delta, None, "de"),
+    )
+    assert adapter.get_overview_selection_coords(zid) == {(1, 1)}
+
+    # 4. C-H8: persist_retext on caller-owned autocommit connection opens BEGIN IMMEDIATE transaction
+    raw_conn = sqlite3.connect(str(resolved_paths["sqlite_db_path"]), isolation_level=None)
+    raw_conn.row_factory = sqlite3.Row
+    try:
+        assert not raw_conn.in_transaction
+        adapter.persist_retext(
+            zid, {1: "Updated main."}, {1: "Updated pad."}, provenance="live:google", connection=raw_conn
+        )
+        assert raw_conn.in_transaction
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+    assert db.get_sentences_by_session(zid)[0]["sentence_destination"] == "Updated main."
+
+    # 5. A-H4: Unicode casefold search + literal '%'/'_' matching (no wildcard widening)
+    zid_other = "20261222120002"
+    adapter.save_session(
+        session_zid=zid_other,
+        slug="plain-session",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Der Baum.",
+        sentences=[{"sentence_index": 1, "sentence_source": "Der Baum.", "sentence_destination": "Derevo."}],
+        words=[{"sentence_index": 1, "token_order": 0, "quotation": "Baum", "lemma": "Baum"}],
+        save_mode=SAVE_MODE_REPLACE,
+    )
+    uni_hits, _ = db.search_sessions(query="übung")
+    assert [s["zid"] for s in uni_hits] == [zid]
+    pct_hits, _ = db.search_sessions(query="%")
+    assert [s["zid"] for s in pct_hits] == [zid]
+    under_hits, _ = db.search_sessions(query="_test")
+    assert [s["zid"] for s in under_hits] == [zid]

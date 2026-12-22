@@ -52,13 +52,38 @@ _BLOCKED_PROVIDER_BASENAMES = frozenset({
     "headless_entrypoint.py",
     "anki-tts-cli.py",
     "kardenwort_runner.py",
+    "spacy_server.py",
+    "translate_server.py",
 })
 _BLOCKED_PROVIDER_MODULES = frozenset({
     "deep_translator",
     "argostranslate",
     "kardenwort.core.kardenwort_runner",
+    "kardenwort.server.spacy_server",
 })
 _BLOCKED_EGRESS_TOOLS = frozenset({"curl", "curl.exe", "wget", "wget.exe"})
+_SHELL_BINARIES = frozenset({
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+    "sh",
+    "bash",
+    "bash.exe",
+    "zsh",
+    "dash",
+})
+_SHELL_CMD_FLAGS = frozenset({"/c", "/k", "-c", "-command", "-encodedcommand"})
+_BROWSER_PATH_FLAGS = (
+    "--log-file",
+    "--user-data-dir",
+    "--ssl-key-log-file",
+    "--log-net-log",
+    "--disk-cache-dir",
+    "--crash-dumps-dir",
+)
 _NETWORK_URL_SCHEMES = frozenset({"http", "https", "ftp", "ws", "wss"})
 
 
@@ -339,7 +364,7 @@ def _append_violation_log(log_path: Path, message: str) -> None:
 
 def _drain_child_violation_log_locked() -> None:
     log_path = _STATE.violation_log_path
-    if log_path is None or _STATE.in_isolated_scope or not log_path.is_file():
+    if log_path is None or not log_path.is_file():
         return
     prev_hook = getattr(_THREAD_LOCAL, "in_audit_hook", False)
     _THREAD_LOCAL.in_audit_hook = True
@@ -493,7 +518,7 @@ def _check_mutation_target(raw_path: Any, policy: LiveAssetPolicy, event: str) -
     if _matches_any(cands, policy.live_db_paths) or _matches_any(cands, policy.real_protected_files):
         _raise_blocked(f"Live-Asset Firewall blocked {event} on live SQLite asset: {raw_path}")
     if _matches_dir_prefix(cands, policy):
-        _raise_blocked(f"Live-Asset Firewall blocked {event} inside live directory: {raw_path}")
+        _raise_blocked(f"Live-Asset Firewall blocked {event} inside protected live directory: {raw_path}")
 
 
 def _parse_sqlite_target(raw: str) -> tuple[str, bool, bool]:
@@ -519,7 +544,7 @@ def _is_loopback_or_wildcard(host: Any) -> bool:
     if not isinstance(host, str):
         return False
     norm = host.strip().lower().strip("[]")
-    if norm in _LOOPBACK_OR_WILDCARD_HOSTS or norm.startswith("127."):
+    if norm in _LOOPBACK_OR_WILDCARD_HOSTS:
         return True
     try:
         addr = ipaddress.ip_address(norm)
@@ -559,6 +584,39 @@ def _split_windows_cmdline(cmdline: str) -> list[str]:
     return tokens
 
 
+def _split_shell_segments(text: str) -> list[str]:
+    normalized = text
+    for op in ("&&", "||", ";", "|", "&", ">", "<"):
+        normalized = normalized.replace(op, " ")
+    return _split_windows_cmdline(normalized)
+
+
+def _is_python_executable(tok: str) -> bool:
+    base = os.path.basename(tok.strip().replace("/", os.sep)).lower()
+    return base.startswith("python") or base in ("py", "py.exe")
+
+
+def _expand_shell_command_tokens(tokens: list[str]) -> list[str]:
+    if not tokens:
+        return tokens
+    first_base = os.path.basename(tokens[0].strip().replace("/", os.sep)).lower()
+    if first_base not in _SHELL_BINARIES:
+        return tokens
+    expanded: list[str] = [tokens[0]]
+    expand_rest = False
+    for tok in tokens[1:]:
+        low = tok.strip().lower()
+        if low in _SHELL_CMD_FLAGS:
+            expanded.append(tok)
+            expand_rest = True
+            continue
+        if expand_rest:
+            expanded.extend(_split_shell_segments(tok))
+        else:
+            expanded.append(tok)
+    return expanded
+
+
 def _extract_command_tokens(raw_exec: Any, raw_args: Any, *, stop_at_dash_c: bool) -> list[str]:
     tokens: list[str] = []
     if raw_exec is not None and raw_exec != "":
@@ -578,8 +636,9 @@ def _extract_command_tokens(raw_exec: Any, raw_args: Any, *, stop_at_dash_c: boo
             tokens.append(item_text)
     elif isinstance(raw_args, (str, bytes)):
         text = raw_args.decode("utf-8", errors="replace") if isinstance(raw_args, bytes) else raw_args
-        tokens.extend(_split_windows_cmdline(text))
-    if not stop_at_dash_c:
+        tokens.extend(_split_shell_segments(text))
+    tokens = _expand_shell_command_tokens(tokens)
+    if not stop_at_dash_c or not tokens or not _is_python_executable(tokens[0]):
         return tokens
     trimmed: list[str] = []
     for tok in tokens:
@@ -615,16 +674,20 @@ def _token_matches_blocked_provider(tok: str, policy: LiveAssetPolicy) -> Option
     return None
 
 
+def _is_blocked_module_name(mod_name: str) -> bool:
+    clean = mod_name.strip().lower()
+    return clean in _BLOCKED_PROVIDER_MODULES or any(
+        clean.startswith(f"{b}.") for b in _BLOCKED_PROVIDER_MODULES
+    )
+
+
 def _check_command_for_provider_block(event: str, tokens: list[str], policy: LiveAssetPolicy) -> None:
     if not policy.block_provider_subprocesses:
         return
     expect_module = False
     for tok in tokens:
         if expect_module:
-            mod_name = tok.strip().lower()
-            if mod_name in _BLOCKED_PROVIDER_MODULES or any(
-                mod_name.startswith(f"{b}.") for b in _BLOCKED_PROVIDER_MODULES
-            ):
+            if _is_blocked_module_name(tok):
                 _raise_blocked(
                     f"Live-Asset Firewall blocked {event} invoking offline-disallowed module {tok!r}"
                 )
@@ -632,6 +695,13 @@ def _check_command_for_provider_block(event: str, tokens: list[str], policy: Liv
             continue
         if tok == "-m":
             expect_module = True
+            continue
+        if tok.startswith("-m") and len(tok) > 2:
+            attached_mod = tok[2:]
+            if _is_blocked_module_name(attached_mod):
+                _raise_blocked(
+                    f"Live-Asset Firewall blocked {event} invoking offline-disallowed module {attached_mod!r}"
+                )
             continue
         reason = _token_matches_blocked_provider(tok, policy)
         if reason is not None:
@@ -708,17 +778,17 @@ def _handle_socket_event(event: str, args: tuple[Any, ...], policy: LiveAssetPol
         )
 
 
-def _handle_getaddrinfo_event(args: tuple[Any, ...], policy: LiveAssetPolicy) -> None:
+def _handle_host_lookup_event(event: str, args: tuple[Any, ...], policy: LiveAssetPolicy) -> None:
     if not policy.block_external_network or not args:
         return
-    raw_host = args[0]
+    raw_host = args[0][0] if (event == "socket.getnameinfo" and isinstance(args[0], tuple) and args[0]) else args[0]
     if raw_host is None or raw_host == "":
         return
     host = raw_host.decode("ascii", errors="ignore") if isinstance(raw_host, bytes) else str(raw_host)
     norm = host.strip().lower().strip("[]")
     if not norm or _is_loopback_or_wildcard(norm) or norm == _LOCAL_HOSTNAME:
         return
-    _raise_blocked(f"Live-Asset Firewall blocked external DNS lookup via socket.getaddrinfo({host!r})")
+    _raise_blocked(f"Live-Asset Firewall blocked external DNS lookup via {event}({host!r})")
 
 
 def _handle_urllib_event(args: tuple[Any, ...], policy: LiveAssetPolicy) -> None:
@@ -746,6 +816,11 @@ def _handle_subprocess_event(event: str, args: tuple[Any, ...], policy: LiveAsse
         raw_args = args[1] if len(args) > 1 else None
         tokens = _extract_command_tokens(raw_exec, raw_args, stop_at_dash_c=True)
         _check_command_for_provider_block(event, tokens, policy)
+    elif event == "os.spawn":
+        raw_exec = args[1] if len(args) > 1 else None
+        raw_args = args[2] if len(args) > 2 else None
+        tokens = _extract_command_tokens(raw_exec, raw_args, stop_at_dash_c=True)
+        _check_command_for_provider_block(event, tokens, policy)
     elif event == "os.system" and args:
         tokens = _extract_command_tokens(None, args[0], stop_at_dash_c=False)
         _check_command_for_provider_block(event, tokens, policy)
@@ -756,6 +831,12 @@ def _handle_subprocess_event(event: str, args: tuple[Any, ...], policy: LiveAsse
 
 _SINGLE_TARGET_EVENTS = frozenset({"os.remove", "os.unlink", "os.mkdir", "os.rmdir", "os.truncate", "os.chmod"})
 _DUAL_TARGET_EVENTS = frozenset({"os.rename", "os.replace", "os.link", "os.symlink"})
+_HOST_LOOKUP_EVENTS = frozenset({
+    "socket.getaddrinfo",
+    "socket.gethostbyname",
+    "socket.gethostbyaddr",
+    "socket.getnameinfo",
+})
 
 
 def _check_mutation_event(event: str, args: tuple[Any, ...], policy: LiveAssetPolicy) -> None:
@@ -775,11 +856,11 @@ def _check_event_against_policy(event: str, args: tuple[Any, ...], policy: LiveA
         _handle_sqlite_event(args, policy)
     elif event in ("socket.connect", "socket.bind", "socket.sendto"):
         _handle_socket_event(event, args, policy)
-    elif event == "socket.getaddrinfo":
-        _handle_getaddrinfo_event(args, policy)
+    elif event in _HOST_LOOKUP_EVENTS:
+        _handle_host_lookup_event(event, args, policy)
     elif event == "urllib.Request":
         _handle_urllib_event(args, policy)
-    elif event in ("subprocess.Popen", "os.system", "os.startfile"):
+    elif event in ("subprocess.Popen", "os.spawn", "os.system", "os.startfile"):
         _handle_subprocess_event(event, args, policy)
 
 
@@ -923,10 +1004,12 @@ def disable_live_asset_firewall() -> None:
     """Disable firewall enforcement cleanly (used at process teardown or explicit E6 live runs)."""
     with _STATE.lock:
         _STATE.enabled = False
+        _STATE.extra_policies = ()
         _STATE.ro_backup_depth = 0
         _STATE.violation_log_path = None
         _STATE.violation_log_offset = 0
         _STATE.in_isolated_scope = False
+        _STATE._is_child_bootstrap = False
     _get_expect_violation_filters().clear()
 
 
@@ -943,6 +1026,7 @@ def checked_firewall_lifetime(
     *,
     policy: Optional[LiveAssetPolicy] = None,
     on_teardown: Optional[Callable[[], None]] = None,
+    violation_log_path: Optional[Path] = None,
 ) -> Iterator[LiveAssetPolicy]:
     """Single-owner checked firewall lifetime: runs teardown under enforcement and checks violations before exit."""
     with _STATE.lock:
@@ -951,6 +1035,9 @@ def checked_firewall_lifetime(
         prev_enabled = _STATE.enabled
         prev_depth = _STATE.ro_backup_depth
         prev_isolated = _STATE.in_isolated_scope
+        prev_log_path = _STATE.violation_log_path
+        prev_log_offset = _STATE.violation_log_offset
+        prev_child_boot = _STATE._is_child_bootstrap
         _STATE.enabled = False
     try:
         active_policy = LiveAssetPolicy.from_repo(repo_root) if policy is None else policy
@@ -961,8 +1048,12 @@ def checked_firewall_lifetime(
             _STATE.enabled = prev_enabled
             _STATE.ro_backup_depth = prev_depth
             _STATE.in_isolated_scope = prev_isolated
+            _STATE.violation_log_path = prev_log_path
+            _STATE.violation_log_offset = prev_log_offset
+            _STATE._is_child_bootstrap = prev_child_boot
         raise
 
+    resolved_log = Path(violation_log_path).resolve() if violation_log_path is not None else None
     with _STATE.lock:
         _STATE.policy = active_policy
         _STATE.extra_policies = ()
@@ -970,7 +1061,12 @@ def checked_firewall_lifetime(
             sys.addaudithook(_audit_hook)
             _STATE.hook_installed = True
         _STATE.ro_backup_depth = 0
-        _STATE.in_isolated_scope = True
+        _STATE.in_isolated_scope = resolved_log is None
+        _STATE.violation_log_path = resolved_log
+        _STATE.violation_log_offset = (
+            resolved_log.stat().st_size if (resolved_log is not None and resolved_log.is_file()) else 0
+        )
+        _STATE._is_child_bootstrap = False
         _STATE.violations.clear()
         _STATE.violation_total = 0
         _STATE.enabled = True
@@ -996,6 +1092,9 @@ def checked_firewall_lifetime(
             _STATE.enabled = prev_enabled
             _STATE.ro_backup_depth = prev_depth
             _STATE.in_isolated_scope = prev_isolated
+            _STATE.violation_log_path = prev_log_path
+            _STATE.violation_log_offset = prev_log_offset
+            _STATE._is_child_bootstrap = prev_child_boot
 
     if summary.total > 0:
         cause = workload_error if workload_error is not None else teardown_error
@@ -1024,7 +1123,8 @@ def isolate_logging_env(
     log_dir.mkdir(parents=True, exist_ok=True)
     chrome_log = (log_dir / "chromium-debug.log").resolve()
     env = dict(os.environ if base_env is None else base_env)
-    env.pop("SSLKEYLOGFILE", None)
+    for key in [k for k in env if k.upper() == "SSLKEYLOGFILE"]:
+        env.pop(key, None)
     env["CHROME_LOG_FILE"] = str(chrome_log)
     return env, chrome_log
 
@@ -1033,18 +1133,52 @@ def validate_browser_launch_args(
     args: Sequence[str],
     policies: Sequence[LiveAssetPolicy] | LiveAssetPolicy,
 ) -> None:
-    """Reject browser launch flags directing logs or user profiles into protected locations."""
+    """Reject browser launch flags directing logs, keys, caches, or profiles into protected locations."""
     policy_tuple = (policies,) if isinstance(policies, LiveAssetPolicy) else tuple(policies)
     extra: dict[str, str] = {}
-    for idx, raw in enumerate(args):
-        text = str(raw or "")
-        for prefix in ("--log-file=", "--user-data-dir="):
-            if text.startswith(prefix):
+    arg_list = [str(raw or "") for raw in args]
+    idx = 0
+    while idx < len(arg_list):
+        text = arg_list[idx]
+        low = text.lower()
+        matched_flag = False
+        for flag in _BROWSER_PATH_FLAGS:
+            prefix = f"{flag}="
+            if low.startswith(prefix):
                 val = text[len(prefix) :].strip()
                 if val:
-                    extra[f"browser_arg[{idx}]:{prefix[:-1]}"] = val
+                    extra[f"browser_arg[{idx}]:{flag}"] = val
+                matched_flag = True
+                break
+            if low == flag and idx + 1 < len(arg_list):
+                val = arg_list[idx + 1].strip()
+                if val:
+                    extra[f"browser_arg[{idx + 1}]:{flag}"] = val
+                idx += 1
+                matched_flag = True
+                break
+        idx += 1
+        if matched_flag:
+            continue
     if extra:
         validate_test_storage_paths(policy_tuple, env={}, extra_paths=extra)
+
+
+def _strip_browser_log_file_args(existing_args: Sequence[str]) -> list[str]:
+    cleaned: list[str] = []
+    arg_list = [str(a) for a in existing_args]
+    idx = 0
+    while idx < len(arg_list):
+        low = arg_list[idx].lower()
+        if low.startswith("--log-file="):
+            idx += 1
+            continue
+        if low == "--log-file":
+            idx += 2
+            continue
+        cleaned.append(arg_list[idx])
+        idx += 1
+    return cleaned
 
 
 def prepare_isolated_browser_launch(
@@ -1067,7 +1201,7 @@ def prepare_isolated_browser_launch(
     iso_env, chrome_log = isolate_logging_env(log_dir, source_env)
     cwd_resolved = Path(cwd_dir).resolve()
     cwd_resolved.mkdir(parents=True, exist_ok=True)
-    cleaned_args = [str(a) for a in existing_args if not str(a).startswith("--log-file=")]
+    cleaned_args = _strip_browser_log_file_args(existing_args)
     cleaned_args.append(f"--log-file={chrome_log}")
     return cleaned_args, iso_env, chrome_log, cwd_resolved
 
@@ -1131,9 +1265,11 @@ if (
     _sec_raw = os.environ.get({OFFLINE_FIREWALL_SECRETS_ENV!r}) or ""
     if str(_root) not in sys.path:
         sys.path.insert(0, str(_root))
-    from tests.live_asset_firewall import install_live_asset_firewall
+    from tests.live_asset_firewall import collect_active_policies, install_live_asset_firewall
+    _child_extras = collect_active_policies(_root)[1:]
     install_live_asset_firewall(
         _root,
+        extra_policies=_child_extras,
         violation_log_path=Path(_log_raw) if _log_raw else None,
         is_child_bootstrap=True,
         live_secrets_override=Path(_sec_raw) if _sec_raw else None,

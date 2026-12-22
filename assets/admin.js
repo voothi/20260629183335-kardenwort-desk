@@ -285,7 +285,7 @@ document.addEventListener('DOMContentLoaded', () => {
             clearAuthErrorToastState();
         }
     }, true);
-    
+
     // Initial Load
     checkServerHealth();
     loadProjectTree();
@@ -536,6 +536,7 @@ async function moveSessionOrder(projectId, currentIndex, delta) {
             })
         });
         showToast('Session order updated', 'success');
+        _clearAdminMaterializeUncertain();
         loadProjectTree();
     } catch (e) {
         handleAdminActionError('Failed to reorder sessions', e);
@@ -557,6 +558,7 @@ async function unlinkSession(projectId, sessionZid) {
             })
         });
         showToast('Session unlinked', 'success');
+        _clearAdminMaterializeUncertain();
         loadProjectTree();
     } catch (e) {
         handleAdminActionError('Failed to unlink session', e);
@@ -575,6 +577,7 @@ async function deleteProject(projectId, title) {
             body: JSON.stringify({ project_id: projectId })
         });
         showToast(`Project moved to Recycle Bin`, 'success');
+        _clearAdminMaterializeUncertain();
         loadProjectTree();
         loadTrash();
         loadSessionsExplorer();
@@ -801,6 +804,7 @@ async function saveProjectModal() {
             showToast('Project created', 'success');
         }
         document.getElementById('project-modal').classList.add('hidden');
+        _clearAdminMaterializeUncertain();
         loadProjectTree();
     } catch (e) {
         handleAdminActionError('Failed to save project', e);
@@ -851,6 +855,7 @@ async function saveLinkSessionModal() {
         });
         showToast('Session linked', 'success');
         document.getElementById('link-session-modal').classList.add('hidden');
+        _clearAdminMaterializeUncertain();
         loadProjectTree();
         loadSessionsExplorer();
     } catch (e) {
@@ -881,7 +886,7 @@ async function openAssignProjectModal(session) {
     if (labelEl) labelEl.textContent = 'Session';
 
     document.getElementById('assign-modal-session-zid').value = session.zid;
-    
+
     const infoBox = document.getElementById('assign-modal-session-info');
     infoBox.innerHTML = `<strong>${escapeHtml(session.zid)}</strong> &bull; <span>${escapeHtml(session.slug || 'untitled')}</span> <span class="text-muted">(${escapeHtml(session.source_language || '')})</span>`;
 
@@ -1233,6 +1238,7 @@ async function saveAssignProjectModal() {
             if (saveBtn) saveBtn.disabled = false;
         }
         if (shouldReload) {
+            _clearAdminMaterializeUncertain();
             await loadSessionsExplorer(true);
             loadProjectTree();
         } else {
@@ -1985,7 +1991,7 @@ function renderSessionsExplorerTable(sessions) {
         // Projects badge
         let projectsHtml = '<span class="text-dim">—</span>';
         if (s.projects && s.projects.length > 0) {
-            projectsHtml = s.projects.map(p => 
+            projectsHtml = s.projects.map(p =>
                 `<span class="project-tag" title="Project ID: ${p.id}">${escapeHtml(p.title)}</span>`
             ).join(' ');
         }
@@ -2098,11 +2104,31 @@ function _getProjectMaterializeEntry(projectId) {
     return state.projectMaterialize[key];
 }
 
+function _clearAdminMaterializeUncertain() {
+    if (!state.projectMaterialize) return;
+    Object.keys(state.projectMaterialize).forEach((key) => {
+        const item = state.projectMaterialize[key];
+        if (item) {
+            item.uncertainZid = null;
+            item.uncertainKey = null;
+        }
+    });
+}
+
 function _isUncertainMaterializeError(err) {
     if (!err || typeof err.status !== 'number') {
         return true;
     }
     return err.status >= 500;
+}
+
+function _navigateMaterializedPopup(popup, persistedZid) {
+    const targetUrl = `/?session_zid=${encodeURIComponent(persistedZid)}&theme=${encodeURIComponent(getActiveAdminTheme())}`;
+    if (popup) {
+        popup.location.href = targetUrl;
+    } else {
+        window.open(targetUrl, '_blank');
+    }
 }
 
 async function openProjectInDesk(projectId) {
@@ -2114,10 +2140,12 @@ async function openProjectInDesk(projectId) {
     const cmdZid = (entry.uncertainZid && entry.uncertainKey === intentKey)
         ? entry.uncertainZid
         : _generateMaterializeZid();
-    entry.inFlight = true;
-    // Obtain popup synchronously within the original user gesture to prevent popup blocking
-    const popup = window.open('about:blank', '_blank');
+    let popup = null;
+    let persistedZid = '';
     try {
+        entry.inFlight = true;
+        // Obtain popup synchronously within the original user gesture to prevent popup blocking
+        popup = window.open('about:blank', '_blank');
         const res = await apiFetch('/api/v1/admin/projects/synthesize', {
             method: 'POST',
             body: JSON.stringify({
@@ -2126,23 +2154,18 @@ async function openProjectInDesk(projectId) {
                 session_zid: cmdZid,
             }),
         });
-        const persistedZid = res && res.session_zid ? String(res.session_zid) : '';
+        persistedZid = res && res.session_zid ? String(res.session_zid) : '';
         if (!persistedZid) {
             throw new Error('Project materialization did not return a persisted session identity');
         }
         entry.uncertainZid = null;
         entry.uncertainKey = null;
-        const targetUrl = `/?session_zid=${encodeURIComponent(persistedZid)}&theme=${encodeURIComponent(getActiveAdminTheme())}`;
-        if (popup) {
-            popup.location.href = targetUrl;
-        } else {
-            window.open(targetUrl, '_blank');
-        }
+        _navigateMaterializedPopup(popup, persistedZid);
     } catch (e) {
         if (popup && typeof popup.close === 'function') {
             popup.close();
         }
-        if (_isUncertainMaterializeError(e)) {
+        if (!persistedZid && _isUncertainMaterializeError(e)) {
             entry.uncertainZid = cmdZid;
             entry.uncertainKey = intentKey;
         } else {
@@ -2327,7 +2350,7 @@ async function loadTrash() {
     }
 }
 
-window.restoreTrash = async function(type, id) {
+window.restoreTrash = async function (type, id) {
     try {
         const payload = type === 'session' ? { zid: id } : { project_id: id };
         await apiFetch('/api/v1/admin/trash/restore', {

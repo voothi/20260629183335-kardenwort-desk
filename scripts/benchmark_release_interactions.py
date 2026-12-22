@@ -27,10 +27,15 @@ if str(ROOT) not in sys.path:
 from kardenwort_isolation import OFFLINE_MOCK_PORT, derive_protected_ports, resolve_testing_port  # noqa: E402
 from tests.live_asset_firewall import (  # noqa: E402
     FirewallViolationError,
+    OFFLINE_FIREWALL_ACTIVE_ENV,
+    OFFLINE_FIREWALL_LOG_ENV,
+    OFFLINE_FIREWALL_ROOT_ENV,
+    OFFLINE_FIREWALL_SECRETS_ENV,
     UnsafeTestStorageError,
     checked_firewall_lifetime,
     collect_active_policies,
     load_live_config,
+    prepare_child_firewall_bootstrap,
     prepare_isolated_browser_launch,
     scoped_env_and_cwd,
     validate_test_storage_paths,
@@ -696,10 +701,6 @@ def run_benchmark(
     output.mkdir(parents=True, exist_ok=True)
     measurements_path = output / "measurements.json"
 
-    prev_home = os.environ.get("KARDENWORT_HOME")
-    prev_sec_file = os.environ.get("KARDENWORT_SECRETS_FILE")
-    prev_ssl_log = os.environ.get("SSLKEYLOGFILE")
-    prev_chrome_log = os.environ.get("CHROME_LOG_FILE")
     head_proc = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=ROOT,
@@ -738,69 +739,88 @@ def run_benchmark(
             tmp_root / "browser_cwd",
             policies=policies,
         )
+        fw_dir = tmp_root / "offline_firewall"
+        violation_log = fw_dir / "child_violations.jsonl"
+        boot_dir = prepare_child_firewall_bootstrap(fw_dir / "bootstrap", effective_root, violation_log)
+        existing_pp = os.environ.get("PYTHONPATH", "")
+        pp_parts = [p for p in existing_pp.split(os.pathsep) if p] if existing_pp else []
+        for entry in (str(ROOT), str(boot_dir)):
+            if entry in pp_parts:
+                pp_parts.remove(entry)
+        child_pp = os.pathsep.join([str(boot_dir), str(ROOT), *pp_parts])
+        scoped_env = {
+            "KARDENWORT_HOME": str(secrets_home),
+            "KARDENWORT_SECRETS_FILE": None,
+            "SSLKEYLOGFILE": None,
+            "CHROME_LOG_FILE": iso_env["CHROME_LOG_FILE"],
+            "PYTHONPATH": child_pp,
+            OFFLINE_FIREWALL_ACTIVE_ENV: "1",
+            OFFLINE_FIREWALL_ROOT_ENV: str(effective_root),
+            OFFLINE_FIREWALL_LOG_ENV: str(violation_log),
+            OFFLINE_FIREWALL_SECRETS_ENV: policies[0].live_secrets_path,
+        }
 
-        os.environ["KARDENWORT_HOME"] = str(secrets_home)
-        os.environ.pop("KARDENWORT_SECRETS_FILE", None)
-        os.environ.pop("SSLKEYLOGFILE", None)
-        os.environ["CHROME_LOG_FILE"] = iso_env["CHROME_LOG_FILE"]
         try:
-            with checked_firewall_lifetime(effective_root, on_teardown=teardown_hook):
-                with scoped_env_and_cwd(
-                    {"SSLKEYLOGFILE": None, "CHROME_LOG_FILE": iso_env["CHROME_LOG_FILE"]},
-                    cwd=browser_cwd,
+            with scoped_env_and_cwd(scoped_env):
+                with checked_firewall_lifetime(
+                    effective_root, on_teardown=teardown_hook, violation_log_path=violation_log
                 ):
-                    pw_cm = sync_playwright()
-                    p = pw_cm.start()
-                try:
-                    browser = p.chromium.launch(args=launch_args, env=iso_env)
+                    with scoped_env_and_cwd(
+                        {"SSLKEYLOGFILE": None, "CHROME_LOG_FILE": iso_env["CHROME_LOG_FILE"]},
+                        cwd=browser_cwd,
+                    ):
+                        pw_cm = sync_playwright()
+                        p = pw_cm.start()
                     try:
-                        for size in sizes:
-                            for mode in REQUIRED_BROWSER_MODES:
-                                profile = (
-                                    output / f"current-{size}-{mode}-init.cpuprofile"
-                                    if args.profile_init
-                                    else None
-                                )
-                                case = browser_case(
-                                    browser,
-                                    desk,
-                                    tmp_root / f"browser-{size}-{mode}",
-                                    size,
-                                    mode,
-                                    samples,
-                                    profile,
-                                )
-                                case["version"] = "current"
-                                result["browser"].append(case)
-                                measurements_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
-                                print(
-                                    "current",
-                                    size,
-                                    mode,
-                                    json.dumps({k: round(v["p95_ms"], 1) for k, v in case["operations"].items()}),
-                                    flush=True,
-                                )
+                        browser = p.chromium.launch(args=launch_args, env=iso_env)
+                        try:
+                            for size in sizes:
+                                for mode in REQUIRED_BROWSER_MODES:
+                                    profile = (
+                                        output / f"current-{size}-{mode}-init.cpuprofile"
+                                        if args.profile_init
+                                        else None
+                                    )
+                                    case = browser_case(
+                                        browser,
+                                        desk,
+                                        tmp_root / f"browser-{size}-{mode}",
+                                        size,
+                                        mode,
+                                        samples,
+                                        profile,
+                                    )
+                                    case["version"] = "current"
+                                    result["browser"].append(case)
+                                    measurements_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+                                    print(
+                                        "current",
+                                        size,
+                                        mode,
+                                        json.dumps({k: round(v["p95_ms"], 1) for k, v in case["operations"].items()}),
+                                        flush=True,
+                                    )
+                        finally:
+                            browser.close()
                     finally:
-                        browser.close()
-                finally:
-                    pw_cm.__exit__(None, None, None)
-                result["storage"] = storage_cases(desk, tmp_root / "storage-performance", sizes, samples)
-                if workload_hook is not None:
-                    workload_hook(tmp_root, result)
-                completeness_and_budget = evaluate_latency_budgets(
-                    result,
-                    budget_scale=budget_scale,
-                    require_complete=True,
-                    expected_sizes=sizes,
-                )
-                if enforce_budgets:
-                    violations = completeness_and_budget
-                else:
-                    # Completeness/validity checks still run even under --no-enforce-budgets diagnostic mode.
-                    violations = [
-                        v for v in completeness_and_budget if " > " not in v
-                    ]
-                result["budget_violations"] = violations
+                        pw_cm.__exit__(None, None, None)
+                    result["storage"] = storage_cases(desk, tmp_root / "storage-performance", sizes, samples)
+                    if workload_hook is not None:
+                        workload_hook(tmp_root, result)
+                    completeness_and_budget = evaluate_latency_budgets(
+                        result,
+                        budget_scale=budget_scale,
+                        require_complete=True,
+                        expected_sizes=sizes,
+                    )
+                    if enforce_budgets:
+                        violations = completeness_and_budget
+                    else:
+                        # Completeness/validity checks still run even under --no-enforce-budgets diagnostic mode.
+                        violations = [
+                            v for v in completeness_and_budget if " > " not in v
+                        ]
+                    result["budget_violations"] = violations
         except FirewallViolationError as fw_exc:
             firewall_error = fw_exc
             result["firewall_violations"] = list(fw_exc.violations)
@@ -810,22 +830,6 @@ def run_benchmark(
             runtime_error = exc
             result["error"] = f"{type(exc).__name__}: {exc}"
         finally:
-            if prev_home is None:
-                os.environ.pop("KARDENWORT_HOME", None)
-            else:
-                os.environ["KARDENWORT_HOME"] = prev_home
-            if prev_sec_file is None:
-                os.environ.pop("KARDENWORT_SECRETS_FILE", None)
-            else:
-                os.environ["KARDENWORT_SECRETS_FILE"] = prev_sec_file
-            if prev_ssl_log is None:
-                os.environ.pop("SSLKEYLOGFILE", None)
-            else:
-                os.environ["SSLKEYLOGFILE"] = prev_ssl_log
-            if prev_chrome_log is None:
-                os.environ.pop("CHROME_LOG_FILE", None)
-            else:
-                os.environ["CHROME_LOG_FILE"] = prev_chrome_log
             measurements_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
 
     if firewall_error is not None:

@@ -2679,3 +2679,42 @@ def test_phase1_browser_and_e7_launch_log_isolation_and_env_restoration(tmp_path
         assert os.environ.get("SSLKEYLOGFILE") == sentinel_ssl
 
     assert standin_log.read_text(encoding="utf-8") == "synthetic-baseline-log\n"
+
+
+def test_option_a_firewall_shell_bypass_and_import_state_mapping(tmp_path: Path):
+    """Option A F7/B-M3: Active audit hook blocks shell/attached -m/gethostbyname bypasses; corrupt import maps 500."""
+    import subprocess
+    from tests.live_asset_firewall import expect_firewall_violation
+
+    # 1. Live audit-hook enforcement for shell wrapper, attached -m, and host lookup spoof
+    with expect_firewall_violation("blocked external egress tool"):
+        with pytest.raises(PermissionError):
+            subprocess.Popen(["cmd", "/c", "curl https://example.com"])
+    with expect_firewall_violation("offline-disallowed module"):
+        with pytest.raises(PermissionError):
+            subprocess.Popen([sys.executable, "-mdeep_translator"])
+    with expect_firewall_violation("external dns lookup"):
+        with pytest.raises(PermissionError):
+            socket.gethostbyname("127.evil.com")
+
+    # 2. B-M3: QuerySecurityError(INVALID_STATE) during session import maps to StructuredError(INVALID_STATE)
+    import kardenwort_controller as controller
+    from kardenwort_db import QuerySecurityError
+
+    with pytest.raises(desk.StructuredError) as state_exc:
+        controller.ControllerRequestHandler._handle_import_security_error(
+            QuerySecurityError("INVALID_STATE", "corrupt db state"),
+            is_explicit_identity=True,
+            attempt=0,
+            max_attempts=1,
+        )
+    assert state_exc.value.error_code == desk.ErrorCode.INVALID_STATE
+
+    with pytest.raises(desk.StructuredError) as payload_exc:
+        controller.ControllerRequestHandler._handle_import_security_error(
+            QuerySecurityError("INVALID_PAYLOAD", "bad client payload"),
+            is_explicit_identity=True,
+            attempt=0,
+            max_attempts=1,
+        )
+    assert payload_exc.value.error_code == desk.ErrorCode.INVALID_PAYLOAD
