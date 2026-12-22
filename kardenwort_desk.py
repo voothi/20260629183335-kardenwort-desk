@@ -2381,17 +2381,21 @@ def load_config(config_path=None):
     resolved_paths = {'base_dir': base_dir}
 
     # 1. Resolve environment paths
+    optional_env_keys = ('deepl_settings_file',)
     if SEC_ENVIRONMENT in config:
         for key, value in config[SEC_ENVIRONMENT].items():
-            if not Path(value).is_absolute():
-                resolved_path = (base_dir / value).resolve()
+            raw_val = (value or '').strip()
+            if key in optional_env_keys and not raw_val:
+                continue
+            if not Path(raw_val).is_absolute():
+                resolved_path = (base_dir / raw_val).resolve()
             else:
-                resolved_path = Path(value).resolve()
+                resolved_path = Path(raw_val).resolve()
             resolved_paths[key] = resolved_path
 
     # Check each resolved path exists
     for key, path in resolved_paths.items():
-        if key == 'base_dir':
+        if key == 'base_dir' or key in optional_env_keys:
             continue
         if not path.exists():
             raise ConfigError(f"Path configured for '{key}' does not exist: {path}")
@@ -3632,12 +3636,12 @@ def get_deepl_key(config, base_dir):
     if direct_key:
         return direct_key
 
-    deepl_settings_file_val = config.get(SEC_ENVIRONMENT, 'deepl_settings_file', fallback=None)
+    deepl_settings_file_val = (config.get(SEC_ENVIRONMENT, 'deepl_settings_file', fallback=None) or '').strip()
     if not deepl_settings_file_val:
         return None
 
     settings_path = (base_path / deepl_settings_file_val).resolve()
-    if not settings_path.exists():
+    if not settings_path.is_file():
         logger.warning(f"DeepL settings file not found: {settings_path}")
         return None
 

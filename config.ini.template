@@ -12,8 +12,9 @@ translate_deepl_script = ../20241122093311-deep-translator/translate_deepl.py
 argotranslate_python = ../20241121100211-argotranslate/venv/Scripts/python.exe
 argotranslate_script = ../20241121100211-argotranslate/venv/Scripts/argos-translate
 
-; Path to the settings file containing DeepL API keys and salt
-deepl_settings_file = ../20240411110510-autohotkey/translate-selection/settings.ini
+; Optional legacy fallback path to an external AHK settings.ini containing DeepL API key metadata.
+; Excluded from public monorepo imports; store DeepL keys in ~/.kardenwort/secrets.ini under [deepl] api_key (see [secrets]).
+; deepl_settings_file = ../20240411110510-autohotkey/translate-selection/settings.ini
 
 ; Path to the IntelliFiller headless entrypoint script
 intellifiller_headless = ../20251206123938-intellifiller-ai-addon-for-anki/IntelliFiller/headless_entrypoint.py

@@ -4830,3 +4830,132 @@ def test_phase6_streaming_membership_fingerprint_reference_byte_parity():
     assert in_err.value.error_code == "ROW_STALE"
     assert in_err.value.details["reason"] == "explicit_target_ineligible"
     assert in_err.value.details["ineligible_zids"] == ["s9"]
+
+
+def test_phase7_isolated_config_without_excluded_deepl_settings_and_override_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Phase 7 Task 7.3: Excluded translate-selection/settings.ini is optional; private overrides win."""
+    import base64
+    import configparser
+    from kardenwort_db import KardenwortDB
+
+    repo_root = Path(desk.__file__).resolve().parent
+    tpl = configparser.ConfigParser(allow_no_value=True, interpolation=None)
+    tpl.read(repo_root / "config.ini.template", encoding="utf-8-sig")
+    assert not tpl.has_option("environment", "deepl_settings_file")
+
+    # Isolate home and env so real user credentials are never read or touched
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.delenv("KARDENWORT_SECRETS_FILE", raising=False)
+    monkeypatch.delenv("KARDENWORT_HOME", raising=False)
+
+    ws = tmp_path / "isolated_desk"
+    ws.mkdir()
+    py_stub = tmp_path / "stub_python.exe"
+    py_stub.write_text("", encoding="utf-8")
+    mapping = ws / "anki-mapping.ini"
+    mapping.write_text("[fields]\nQuotation\n[desk_columns]\nQuotation=quotation\n", encoding="utf-8")
+
+    # 1. Omitted, blank, and missing excluded deepl_settings_file all load cleanly
+    for label, extra_line in (
+        ("omitted", ""),
+        ("blank", "deepl_settings_file =   \n"),
+        ("missing_excluded", "deepl_settings_file = ../20240411110510-autohotkey/translate-selection/settings.ini\n"),
+    ):
+        cfg_file = ws / f"cfg_{label}.ini"
+        cfg_file.write_text(
+            f"[environment]\nkardenwort_python = {py_stub}\n{extra_line}"
+            "[settings]\nanki_mapping_file = ./anki-mapping.ini\n"
+            "[storage]\nbackend = sqlite\nsqlite_db_path = data/isolated.db\n",
+            encoding="utf-8",
+        )
+        loaded_cfg, loaded_paths, _, _ = desk.load_config(cfg_file)
+        assert desk.get_deepl_key(loaded_cfg, loaded_paths["base_dir"]) is None, label
+        assert isinstance(desk.resolve_ui_config(loaded_cfg), dict)
+
+    # 2. Missing required [environment] path still fails fast with ConfigError
+    bad_cfg_file = ws / "cfg_bad_req.ini"
+    bad_cfg_file.write_text(
+        f"[environment]\nkardenwort_python = {tmp_path / 'does_not_exist.exe'}\n"
+        "[settings]\nanki_mapping_file = ./anki-mapping.ini\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(desk.ConfigError):
+        desk.load_config(bad_cfg_file)
+
+    # 3. Legacy excluded settings.ini fallback works only if explicitly provided (synthetic obfuscated dummy)
+    legacy_dir = tmp_path / "legacy_ahk"
+    legacy_dir.mkdir()
+    salt = "synth-salt"
+    plain_legacy = "%%SEC%%synthetic-legacy-key"
+    raw_xor = bytes(b ^ salt.encode("utf-8")[i % len(salt)] for i, b in enumerate(plain_legacy.encode("utf-8")))
+    (legacy_dir / "secrets_legacy.ini").write_text(
+        f"[DeepL]\nKey = {base64.b64encode(raw_xor).decode('ascii')}\n",
+        encoding="utf-8",
+    )
+    legacy_settings = legacy_dir / "settings.ini"
+    legacy_settings.write_text(f"[Security]\nSalt = {salt}\nSecretsPath = secrets_legacy.ini\n", encoding="utf-8")
+
+    # 4. Private override precedence: KARDENWORT_SECRETS_FILE > KARDENWORT_HOME > [secrets] > legacy > None
+    cfg_sec = ws / "cfg_secrets.ini"
+    cfg_sec.write_text("[deepl]\napi_key = synthetic-cfg-secrets-key\n", encoding="utf-8")
+    home_override = tmp_path / "env_home"
+    home_override.mkdir()
+    (home_override / "secrets.ini").write_text("[deepl]\napi_key = synthetic-env-home-key\n", encoding="utf-8")
+    env_file = tmp_path / "env_override_secrets.ini"
+    env_file.write_text("[deepl]\napi_key = synthetic-env-file-key\n", encoding="utf-8")
+
+    base_cfg = configparser.ConfigParser(interpolation=None)
+    base_cfg.read_dict({
+        "environment": {"deepl_settings_file": str(legacy_settings)},
+        "secrets": {"secrets_file": str(cfg_sec)},
+    })
+    assert desk.get_deepl_key(base_cfg, ws) == "synthetic-cfg-secrets-key"
+
+    monkeypatch.setenv("KARDENWORT_HOME", str(home_override))
+    assert desk.get_deepl_key(base_cfg, ws) == "synthetic-env-home-key"
+
+    monkeypatch.setenv("KARDENWORT_SECRETS_FILE", str(env_file))
+    assert desk.get_deepl_key(base_cfg, ws) == "synthetic-env-file-key"
+
+    monkeypatch.delenv("KARDENWORT_SECRETS_FILE")
+    monkeypatch.delenv("KARDENWORT_HOME")
+    legacy_only_cfg = configparser.ConfigParser(interpolation=None)
+    legacy_only_cfg.read_dict({"environment": {"deepl_settings_file": str(legacy_settings)}})
+    assert desk.get_deepl_key(legacy_only_cfg, ws) == "synthetic-legacy-key"
+
+    # 5. Absent key fails closed with ERR_DEEPL_AUTH before any network/subprocess call
+    absent_cfg = configparser.ConfigParser(interpolation=None)
+    absent_cfg.read_dict({"services": {"translation_server_url": "http://127.0.0.1:1"}})
+    with pytest.raises(desk.TranslationException) as auth_exc:
+        desk.run_deepl_translation(
+            "Hallo", "de", "en", absent_cfg, {"base_dir": ws, "results_dir": ws / "results"}
+        )
+    assert auth_exc.value.envelope["code"] == "ERR_DEEPL_AUTH"
+
+    # 6. Offline SQLite save/restore works cleanly in the isolated layout
+    db_path = ws / "data" / "isolated.db"
+    db = KardenwortDB(db_path=db_path)
+    db.run_migrations()
+    adapter = desk.SqliteStorageAdapter(
+        config=absent_cfg,
+        resolved_paths={"base_dir": ws, "sqlite_db_path": db_path, "anki_mapping_file": mapping},
+        db_path=db_path,
+    )
+    adapter.save_session(
+        session_zid="20261221730001",
+        slug="offline-ctrl",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Haus.",
+        sentences=[{"sentence_index": 1, "sentence_source": "Haus.", "sentence_destination": "dom."}],
+        words=[{"sentence_index": 1, "token_order": 0, "quotation": "Haus", "lemma": "Haus", "selected": 1}],
+    )
+    restored = adapter.restore_session("20261221730001")
+    assert restored is not None and restored["source_text"] == "Haus."
