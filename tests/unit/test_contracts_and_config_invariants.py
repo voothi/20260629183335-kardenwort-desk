@@ -5964,13 +5964,17 @@ def test_step718_v2_legacy_evidence_role_aliases_and_inventory_delimiters(tmp_pa
     )
     assert plan_wd.col("word_translation") == 5
 
-    # 5. Colon, slash, and underscore embedded-drive delimiters in quality-gate inventory sanitizer
+    # 5. Colon, slash, and underscore embedded-drive, UNC, and POSIX-abs delimiters in quality-gate inventory sanitizer
     for disguised in (
         "tests/unit/test_a.py::test_x[foo:C:\\Users\\foo]",
         "tests/unit/test_a.py::test_x[foo/C:/Users/foo]",
         "tests/unit/test_a.py::test_x[foo:d:/secret]",
         "tests/unit/test_a.py::test_x[foo/Z:\\bar]",
         "tests/unit/test_a.py::test_x[foo_C:\\Users\\foo]",
+        "tests/unit/test_a.py::test_x[foo:\\\\server\\share]",
+        "tests/unit/test_a.py::test_x[foo/\\\\server\\share\\file]",
+        "tests/unit/test_a.py::test_x[foo:/etc/passwd]",
+        "tests/unit/test_a.py::test_x[foo:/var/log]",
     ):
         assert rqg._is_forbidden_inventory_string(disguised) is True, disguised
         with pytest.raises(ValueError):
@@ -5982,6 +5986,13 @@ def test_step718_v2_legacy_evidence_role_aliases_and_inventory_delimiters(tmp_pa
                 "deselected_by_tier": {"E1": []},
                 "item_markers": {disguised: ["unit"]},
             })
+
+    for safe_id in (
+        "tests/unit/test_a.py::test_x[foo:bar]",
+        "tests/unit/test_a.py::test_x[a1:b/c]",
+        "tests/unit/test_a.py::test_x[http://127.0.0.1:8080/api]",
+    ):
+        assert rqg._is_forbidden_inventory_string(safe_id) is False, safe_id
 
     # Zero false positives across live reviewed inventory entries
     repo_root = Path(__file__).resolve().parents[2]
@@ -6205,6 +6216,58 @@ def test_step718_live_audit_hook_windows_subprocess_containment(tmp_path: Path):
         ("r3f2-popen-list-sh-unquoted-backtick-curl", lambda: subprocess.Popen(
             ["sh", "-c", "echo `curl http://example.com`"]
         )),
+        # Pre-snapshot audit 20261223175053 remediation: unparenthesized cmd/POSIX wrapper prefixes
+        ("y1-popen-str-cmd-if-noparen-ps-iwr", lambda: subprocess.Popen(
+            "cmd.exe /c if 1==1 powershell -c iwr http://example.com"
+        )),
+        ("y1-os-system-if-noparen-ps-iwr", lambda: os.system(
+            "if 1==1 powershell -c iwr http://example.com"
+        )),
+        ("y1-popen-str-cmd-call-ps-iwr", lambda: subprocess.Popen(
+            "cmd.exe /c call powershell -c iwr http://example.com"
+        )),
+        ("y1-os-system-call-ps-iwr", lambda: os.system(
+            "call powershell -c iwr http://example.com"
+        )),
+        ("y1-popen-str-cmd-start-b-ps-iwr", lambda: subprocess.Popen(
+            "cmd.exe /c start /b powershell -c iwr http://example.com"
+        )),
+        ("y1-popen-str-cmd-start-title-ps-iwr", lambda: subprocess.Popen(
+            'cmd.exe /c start "bg" /b powershell -c iwr http://example.com'
+        )),
+        ("y1-popen-str-cmd-for-noparen-ps-iwr", lambda: subprocess.Popen(
+            "cmd.exe /c for /l %i in (1,1,1) do powershell -c iwr http://example.com"
+        )),
+        ("y1-popen-str-cmd-if-else-noparen-ps-iwr", lambda: subprocess.Popen(
+            "cmd.exe /c if 1==2 (echo no) else powershell -c iwr http://example.com"
+        )),
+        ("y1-popen-str-cmd-if-noparen-ps-paren-webclient", lambda: subprocess.Popen(
+            "cmd.exe /c if 1==1 powershell -c (New-Object Net.WebClient).DownloadString('http://example.com')"
+        )),
+        ("y1-popen-str-cmd-at-call-at-ps-iwr", lambda: subprocess.Popen(
+            "cmd.exe /c @call @powershell -c iwr http://example.com"
+        )),
+        ("y1-popen-str-cmd-call-ps-enc", lambda: subprocess.Popen(
+            "cmd.exe /c call powershell -EncodedCommand aQ=="
+        )),
+        ("y1-popen-str-cmd-call-python-I", lambda: subprocess.Popen(
+            'cmd.exe /c call python -I -c "print(1)"'
+        )),
+        ("y1-popen-str-cmd-if-noparen-python-I", lambda: subprocess.Popen(
+            'cmd.exe /c if 1==1 python -I -c "print(1)"'
+        )),
+        ("y1-popen-list-cmd-call-ps-iwr", lambda: subprocess.Popen(
+            ["cmd.exe", "/c", "call", "powershell", "-c", "iwr", "http://example.com"]
+        )),
+        ("y1-popen-str-cmd-call-glued-cmd-ps", lambda: subprocess.Popen(
+            "cmd.exe /c call cmd/c powershell -c iwr http://example.com"
+        )),
+        ("y1-popen-list-sh-env-python-I", lambda: subprocess.Popen(
+            ["sh", "-c", "env FOO=1 python -I -c 'print(1)'"]
+        )),
+        ("y1-popen-list-sh-exec-ps-iwr", lambda: subprocess.Popen(
+            ["sh", "-c", "exec powershell -c iwr http://example.com"]
+        )),
     ]
 
     with temporary_firewall_policy(fake_policy):
@@ -6222,6 +6285,7 @@ def test_step718_live_audit_hook_windows_subprocess_containment(tmp_path: Path):
         for code_str, expected_out in (
             ("print('offline-ok')", "offline-ok"),
             ("print('curl')", "curl"),
+            ("print('call powershell')", "call powershell"),
         ):
             proc = subprocess.run(
                 [sys.executable, "-c", code_str],
@@ -6231,6 +6295,41 @@ def test_step718_live_audit_hook_windows_subprocess_containment(tmp_path: Path):
                 timeout=15,
             )
             assert proc.stdout.strip() == expected_out
+
+        # Benign cmd wrapper invocations remain allowed under live firewall
+        if os.name == "nt":
+            for benign_cmd in (
+                "cmd.exe /c if 1==1 echo benign-ok",
+                "cmd.exe /c call echo benign-ok",
+            ):
+                proc = subprocess.run(
+                    benign_cmd,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=15,
+                )
+                assert proc.stdout.strip() == "benign-ok"
+
+        # Structural CC <= 7 ceiling across every function in tests/live_asset_firewall.py
+        import ast
+        fw_path = Path(__file__).resolve().parents[1] / "live_asset_firewall.py"
+        fw_tree = ast.parse(fw_path.read_text(encoding="utf-8"))
+        cc_over: list[tuple[str, int, int]] = []
+        for node in ast.walk(fw_tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                score = 1
+                for child in ast.walk(node):
+                    score += isinstance(
+                        child, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.IfExp)
+                    )
+                    if isinstance(child, ast.BoolOp):
+                        score += len(child.values) - 1
+                    if isinstance(child, ast.comprehension):
+                        score += 1 + len(child.ifs)
+                if score > 7:
+                    cc_over.append((node.name, node.lineno, score))
+        assert not cc_over, f"tests/live_asset_firewall.py functions exceeding CC <= 7: {cc_over}"
 
         # Allowed isolated kardenwort.core.kardenwort loopback invocation passes firewall hook
         sentinel_state.active = True
