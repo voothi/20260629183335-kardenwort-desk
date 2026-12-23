@@ -650,7 +650,8 @@ _PRIVATE_PATH_MARKERS = (
 _ABS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _EMBEDDED_DRIVE_RE = re.compile(r"(?:^|[\s\[\(\"'=,;-])[A-Za-z]:[/\\]")
 _EMBEDDED_UNC_RE = re.compile(r"(?:^|[\s\[\(\"'=,;-])\\\\[A-Za-z0-9._-]+\\")
-_TRAVERSAL_RE = re.compile(r"(?:^|[/\\])\.\.(?:$|[/\\\]\)\s\"'=,;])")
+_EMBEDDED_POSIX_ABS_RE = re.compile(r"(?:[\s\[\(\"'=,;])/(?:[^/\s\]\)\"'=,;])")
+_TRAVERSAL_RE = re.compile(r"(?:^|[/\\\[\(\s\"'=,;])\.\.(?:$|[/\\\]\)\s\"'=,;])")
 
 
 def _is_forbidden_inventory_string(value: str) -> bool:
@@ -662,7 +663,11 @@ def _is_forbidden_inventory_string(value: str) -> bool:
         return True
     if _ABS_DRIVE_RE.match(stripped) or _EMBEDDED_DRIVE_RE.search(stripped):
         return True
-    if _EMBEDDED_UNC_RE.search(stripped) or _TRAVERSAL_RE.search(stripped):
+    if (
+        _EMBEDDED_UNC_RE.search(stripped)
+        or _EMBEDDED_POSIX_ABS_RE.search(stripped)
+        or _TRAVERSAL_RE.search(stripped)
+    ):
         return True
     return False
 

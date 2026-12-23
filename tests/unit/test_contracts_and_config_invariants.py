@@ -5597,6 +5597,81 @@ def test_step717_phase3_firewall_containment_gate_sanitization_and_manifests(tmp
         ("powershell.exe", ["powershell.exe", "-Command", "[System.Net.Http.HttpClient]::new()"]),
         ("powershell.exe", ["powershell.exe", "-NoProfile", "In`voke-WebRequest https://example.com"]),
         ("cmd.exe", ["cmd.exe", "/c", 'powershell -Command "Invoke-WebRequest https://example.com"']),
+        # Task 4.4 audit regression controls: H1, H2, M1
+        (
+            "powershell.exe",
+            ["powershell.exe", "-NoProfile", "-Command", "Invoke-WebRequest https://example.com", "-UseBasicParsing"],
+        ),
+        (
+            "powershell.exe",
+            ["powershell.exe", "-NoProfile", "Invoke-WebRequest https://example.com", "-UseBasicParsing"],
+        ),
+        (
+            "powershell.exe",
+            ["powershell.exe", "-Version", "5.1", "-Command", "Invoke-WebRequest https://example.com"],
+        ),
+        (
+            "powershell.exe",
+            ["powershell.exe", "-NoProfile", "-Command", "curl.exe https://example.com", "-s"],
+        ),
+        (
+            "powershell.exe",
+            [
+                "powershell.exe", "-NoProfile", "-Command",
+                "python.exe -m kardenwort.server.spacy_server --url http://127.0.0.1:8081", ";", "exit 0",
+            ],
+        ),
+        (
+            "cmd.exe",
+            ["cmd.exe", "/c", "powershell", "-Command", "Invoke-WebRequest https://example.com", "-UseBasicParsing"],
+        ),
+        ("cmd.exe", ["cmd.exe", "/c", '""curl" "https://example.com""']),
+        ("cmd.exe", ["cmd.exe", "/c", '"curl"', "https://example.com"]),
+        ("cmd.exe", ["cmd.exe", "/c", "curl.exe,https://example.com"]),
+        ("cmd.exe", ["cmd.exe", "/c", "curl.exe=https://example.com"]),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999", "--serve",
+            ],
+        ),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999", "--output-fil", "evil.tsv",
+            ],
+        ),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999",
+                "--spacy-server-ur", "http://127.0.0.1:5001",
+            ],
+        ),
+        # Task 4.4 Round 2 regression controls: R2-1, R2-2, R2-3
+        ("powershell.exe", ["powershell.exe", "-NoProfile", "-Command", "&{iwr https://example.com}"]),
+        ("powershell.exe", ["powershell.exe", "-NoProfile", "-Command", "&{curl.exe https://example.com}"]),
+        ("powershell.exe", ["powershell.exe", "-NoProfile", "-Command", ".{iwr https://example.com}"]),
+        ("powershell.exe", ["powershell.exe", "-NoProfile", "-Command", "1|%{iwr https://example.com}"]),
+        ("powershell.exe", ["powershell.exe", "-NoProfile", "-Command", "&{I`wr https://example.com}"]),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999", "--o", "evil.tsv",
+            ],
+        ),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999",
+                "--sp", "http://127.0.0.1:5001",
+            ],
+        ),
     )
     with expect_firewall_violation():
         for raw_exec, raw_args in blocked_invocations:
@@ -5611,11 +5686,19 @@ def test_step717_phase3_firewall_containment_gate_sanitization_and_manifests(tmp
                 ("curl.exe", ["curl.exe", "https://example.com"], {}),
                 fake_policy,
             )
-        # os.system cmd caret/chaining on Windows
-        with pytest.raises(PermissionError):
-            _check_event_against_policy("os.system", ("cu^rl https://example.com",), fake_policy)
-        with pytest.raises(PermissionError):
-            _check_event_against_policy("os.system", ("python -c 'pass' && curl https://example.com",), fake_policy)
+        # os.system cmd caret/chaining/outer-quote/delimiter forms on Windows
+        for bad_os_cmd in (
+            "cu^rl https://example.com",
+            "python -c 'pass' && curl https://example.com",
+            '""curl.exe" "https://example.com""',
+            "curl.exe,https://example.com",
+            "curl.exe=https://example.com",
+            'powershell -Command "Invoke-WebRequest https://example.com" -UseBasicParsing',
+            '" "curl.exe" "https://example.com" "',
+            '"echo 1 & "curl.exe" https://example.com "',
+        ):
+            with pytest.raises(PermissionError):
+                _check_event_against_policy("os.system", (bad_os_cmd,), fake_policy)
 
     # Zero false positives on legitimate offline commands
     allowed_invocations = (
@@ -5673,6 +5756,8 @@ def test_step717_phase3_firewall_containment_gate_sanitization_and_manifests(tmp
         "tests\\unit\\..",
         "..",
         "tests/unit/test_a.py::test_x[foo/..]",
+        "tests/unit/test_a.py::test_x[..]",
+        "tests/unit/test_a.py::test_x[/etc/passwd]",
     ):
         assert rqg._is_forbidden_inventory_string(disguised) is True, disguised
 

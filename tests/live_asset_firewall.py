@@ -91,11 +91,12 @@ _PS_VALUE_OPTION_PREFIXES = (
     ("custompipename", 3),
     ("settingsfile", 3),
     ("verbosity", 2),
+    ("version", 1),
 )
 _PS_VALUE_OPTION_ALIASES = frozenset({"ep", "if", "of", "wd"})
 _PYTHON_ISOLATION_FLAGS = frozenset({"I", "E", "S"})
 _PYTHON_VALUE_FLAGS = frozenset({"W", "X"})
-_SHELL_OP_CHARS = frozenset({";", "|", "&", ">", "<", "(", ")", "\n", "\r"})
+_SHELL_OP_CHARS = frozenset({";", "|", "&", ">", "<", "(", ")", "{", "}", "\n", "\r"})
 _MAX_SHELL_EXPAND_DEPTH = 6
 _CMD_SEG_SEP = "\x00"
 _PS_SEG_MARKER = "\x01__FIREWALL_PS_SEG__"
@@ -657,22 +658,7 @@ def _unescape_ps_backticks(text: str) -> str:
     return "".join(out)
 
 
-def _split_shell_segments_aware(
-    text: str,
-    *,
-    is_cmd: bool = False,
-    is_powershell: bool = False,
-) -> list[list[str]]:
-    """Quote-aware shell splitter yielding per-command segments across operators and grouping."""
-    src = text
-    if is_cmd:
-        stripped = src.strip()
-        if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"' and '"' not in stripped[1:-1]:
-            src = stripped[1:-1]
-        src = _unescape_cmd_carets(src)
-    elif is_powershell:
-        src = _unescape_ps_backticks(src)
-
+def _scan_shell_segments_single(src: str, *, is_cmd: bool) -> list[list[str]]:
     segments: list[list[str]] = []
     cur_seg: list[str] = []
     buf: list[str] = []
@@ -732,6 +718,10 @@ def _split_shell_segments_aware(
             _flush_seg()
             i += 1
             continue
+        if is_cmd and ch in (",", "="):
+            _flush_token()
+            i += 1
+            continue
         if ch.isspace():
             _flush_token()
             i += 1
@@ -742,6 +732,41 @@ def _split_shell_segments_aware(
     return segments
 
 
+def _split_shell_segments_aware(
+    text: str,
+    *,
+    is_cmd: bool = False,
+    is_powershell: bool = False,
+) -> list[list[str]]:
+    """Quote-aware shell splitter yielding per-command segments across operators and grouping."""
+    if is_cmd:
+        stripped = text.strip()
+        if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+            inner = stripped[1:-1]
+            if '"' not in inner:
+                return _scan_shell_segments_single(_unescape_cmd_carets(inner), is_cmd=True)
+            # cmd.exe /c strips outer quotes when inner quotes exist; evaluate both interpretations.
+            combined = _scan_shell_segments_single(_unescape_cmd_carets(stripped), is_cmd=True)
+            inner_s = inner.strip()
+            combined.extend(_scan_shell_segments_single(_unescape_cmd_carets(inner_s), is_cmd=True))
+            if len(inner_s) >= 2 and inner_s[0] == '"' and inner_s[-1] == '"':
+                combined.extend(_scan_shell_segments_single(_unescape_cmd_carets(inner_s[1:-1]), is_cmd=True))
+            return combined
+        return _scan_shell_segments_single(_unescape_cmd_carets(stripped), is_cmd=True)
+    src = _unescape_ps_backticks(text) if is_powershell else text
+    return _scan_shell_segments_single(src, is_cmd=False)
+
+
+def _looks_like_single_spaced_path(part: str) -> bool:
+    """Return True when a spaced token is a single filesystem path rather than a command with args."""
+    if "://" in part or " -" in part or " /" in part:
+        return False
+    stripped = part.strip()
+    if len(stripped) >= 3 and stripped[0].isalpha() and stripped[1] == ":" and stripped[2] in ("\\", "/"):
+        return True
+    return stripped.startswith("\\\\")
+
+
 def _parse_shell_body_parts(
     parts: list[str],
     *,
@@ -750,25 +775,29 @@ def _parse_shell_body_parts(
 ) -> list[list[str]]:
     if not parts:
         return []
+    if is_powershell:
+        return _split_shell_segments_aware(" ".join(parts), is_cmd=False, is_powershell=True)
     if len(parts) == 1:
-        return _split_shell_segments_aware(parts[0], is_cmd=is_cmd, is_powershell=is_powershell)
+        return _split_shell_segments_aware(parts[0], is_cmd=is_cmd, is_powershell=False)
     segments: list[list[str]] = []
     cur: list[str] = []
     for part in parts:
-        if part in ("&&", "||", ";", "|", "&", "(", ")", ">", "<"):
+        if part in ("&&", "||", ";", "|", "&", "(", ")", "{", "}", ">", "<"):
             if cur:
                 segments.append(cur)
                 cur = []
             continue
-        has_op = any(op in part for op in ("&&", "||", ";", "|", "&", "(", ")", ">", "<", "\n", "\r"))
+        has_op = any(op in part for op in ("&&", "||", ";", "|", "&", "(", ")", "{", "}", ">", "<", "\n", "\r"))
+        has_quote = '"' in part or "'" in part
+        has_cmd_meta = is_cmd and any(ch in part for ch in ("^", "@", ",", "="))
         has_shell_meta = (
             has_op
-            or (is_cmd and ("^" in part or part.startswith("@")))
-            or (is_powershell and ("`" in part or "::" in part))
-            or (" " in part and not (os.sep in part or "/" in part or ":" in part))
+            or has_quote
+            or has_cmd_meta
+            or (" " in part and not _looks_like_single_spaced_path(part))
         )
         if has_shell_meta:
-            sub_segs = _split_shell_segments_aware(part, is_cmd=is_cmd, is_powershell=is_powershell)
+            sub_segs = _split_shell_segments_aware(part, is_cmd=is_cmd, is_powershell=False)
             if sub_segs:
                 cur.extend(sub_segs[0])
                 for extra_seg in sub_segs[1:]:
@@ -1229,17 +1258,21 @@ def _is_allowed_isolated_core_extraction(
         tok = mod_args[arg_i]
         if _token_matches_blocked_provider(tok, policy) is not None:
             return False
+        flag_head = tok.split("=", 1)[0].lower()
+        if flag_head.startswith("--ser") or flag_head.startswith("--o"):
+            return False
         if tok in ("--structured-output", "--json-ipc"):
             has_structured = True
-        elif tok == "--output-file" or tok.startswith("--output-file="):
+        elif flag_head == "--spacy-server-url":
+            if "=" in tok:
+                spacy_urls.append(tok.split("=", 1)[1])
+            else:
+                if arg_i + 1 >= len(mod_args):
+                    return False
+                spacy_urls.append(mod_args[arg_i + 1])
+                arg_i += 1
+        elif flag_head.startswith("--sp"):
             return False
-        elif tok == "--spacy-server-url":
-            if arg_i + 1 >= len(mod_args):
-                return False
-            spacy_urls.append(mod_args[arg_i + 1])
-            arg_i += 1
-        elif tok.startswith("--spacy-server-url="):
-            spacy_urls.append(tok.split("=", 1)[1])
         arg_i += 1
 
     if not has_structured or len(spacy_urls) != 1:
