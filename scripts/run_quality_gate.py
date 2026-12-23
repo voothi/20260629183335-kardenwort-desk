@@ -648,7 +648,7 @@ _PRIVATE_PATH_MARKERS = (
     "..\\",
 )
 _ABS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
-_EMBEDDED_DRIVE_RE = re.compile(r"(?:^|[^A-Za-z0-9_])[A-Za-z]:[/\\]")
+_EMBEDDED_DRIVE_RE = re.compile(r"(?:^|[^A-Za-z0-9])[A-Za-z]:[/\\]")
 _EMBEDDED_UNC_RE = re.compile(r"(?:^|[\s\[\(\"'=,;-])\\\\[A-Za-z0-9._-]+\\")
 _EMBEDDED_POSIX_ABS_RE = re.compile(r"(?:[\s\[\(\"'=,;])/(?:[^/\s\]\)\"'=,;])")
 _TRAVERSAL_RE = re.compile(r"(?:^|[/\\\[\(\s\"'=,;])\.\.(?:$|[/\\\]\)\s\"'=,;])")
