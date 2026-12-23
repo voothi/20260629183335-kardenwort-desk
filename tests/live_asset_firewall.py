@@ -23,11 +23,37 @@ from kardenwort_secrets import resolve_secrets_path
 
 
 MAX_VIOLATION_SAMPLES = 25
+MAX_CHILD_LOG_READ_BYTES = 4 * 1024 * 1024
+MAX_ASSET_DIFF_SAMPLES = 25
+_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+_UNHEALTHY_ASSET_STATUSES = frozenset({"unreadable", "incomplete", "unstable"})
+_MANDATORY_PRESENT_KEYS = frozenset({"config.ini", "anki-mapping.ini", "db_main"})
+_CORE_PROTECTED_ASSET_KEYS = frozenset({
+    "config.ini",
+    "anki-mapping.ini",
+    "debug.log",
+    "db_main",
+    "db_wal",
+    "db_shm",
+    "db_backups",
+    "db_log",
+    "donor_assets",
+    "favorites_dir",
+    "credential_boundary",
+})
+_REQUIRED_PROTECTED_ASSET_KEYS = _CORE_PROTECTED_ASSET_KEYS | frozenset({"results_dir"})
+_DONOR_CONFIG_OPTIONS = (
+    ("settings", "oxford_3000_5000_path"),
+    ("settings", "german_5000_path"),
+    ("donor", "path"),
+    ("donor", "db_path"),
+)
 STANDIN_PROTECTED_ROOT_ENV = "KARDENWORT_PROTECTED_STANDIN_ROOT"
 OFFLINE_FIREWALL_ACTIVE_ENV = "KARDENWORT_OFFLINE_FIREWALL_ACTIVE"
 OFFLINE_FIREWALL_ROOT_ENV = "KARDENWORT_OFFLINE_FIREWALL_ROOT"
 OFFLINE_FIREWALL_LOG_ENV = "KARDENWORT_OFFLINE_FIREWALL_LOG"
 OFFLINE_FIREWALL_SECRETS_ENV = "KARDENWORT_OFFLINE_FIREWALL_SECRETS"
+OFFLINE_FIREWALL_CHILD_TOKEN_ENV = "KARDENWORT_OFFLINE_FIREWALL_CHILD_TOKEN"
 _STORAGE_ENV_KEYS = ("TEMP", "TMP", "TMPDIR", "CHROME_LOG_FILE", "SSLKEYLOGFILE")
 _ACCESSIBILITY_DIR_ENV_KEYS = ("TEMP", "TMP", "TMPDIR")
 _ACCESSIBILITY_FILE_ENV_KEYS = ("CHROME_LOG_FILE",)
@@ -415,8 +441,17 @@ class _FirewallState:
         self._is_child_bootstrap: bool = False
         self.violation_log_path: Optional[Path] = None
         self.violation_log_offset: int = 0
+        self.violation_log_initialized: bool = False
+        self.max_log_read_bytes: int = MAX_CHILD_LOG_READ_BYTES
+        self.current_scope: str = "session"
         self.violations: list[str] = []
         self.violation_total: int = 0
+        self.session_samples: list[str] = []
+        self.session_total: int = 0
+        self.channel_errors: list[str] = []
+        self.channel_error_total: int = 0
+        self.expected_child_acks: set[str] = set()
+        self.received_child_acks: set[str] = set()
 
 
 _STATE = _FirewallState()
@@ -453,43 +488,234 @@ def _append_violation_log(log_path: Path, message: str) -> None:
         _THREAD_LOCAL.in_audit_hook = prev_hook
 
 
-def _read_violation_log_chunk_locked(log_path: Path) -> bytes:
+def emit_child_firewall_ack(log_path: Path, token: str) -> None:
+    """Write a structured child completion acknowledgement line to the firewall log channel."""
     prev_hook = getattr(_THREAD_LOCAL, "in_audit_hook", False)
     _THREAD_LOCAL.in_audit_hook = True
     try:
-        with log_path.open("rb") as handle:
-            handle.seek(_STATE.violation_log_offset)
-            chunk = handle.read()
-            _STATE.violation_log_offset = handle.tell()
-            return chunk
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        entry = json.dumps({"kind": "ack", "pid": os.getpid(), "token": str(token)}, ensure_ascii=False) + "\n"
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(entry)
     except OSError:
-        return b""
+        return
     finally:
         _THREAD_LOCAL.in_audit_hook = prev_hook
 
 
-def _format_child_violation_line(line: str) -> str:
+def set_firewall_scope(scope: str) -> None:
+    """Tag subsequent recorded firewall events with the active lifecycle scope."""
+    with _STATE.lock:
+        _STATE.current_scope = str(scope or "session")
+
+
+def register_expected_child_ack(token: str) -> None:
+    """Register an expected child-process completion token verified at channel close."""
+    cleaned = str(token or "").strip()
+    if not cleaned:
+        raise ValueError("Expected child ack token must be non-empty.")
+    with _STATE.lock:
+        _STATE.expected_child_acks.add(cleaned)
+
+
+def _record_event_locked(formatted: str) -> None:
+    _STATE.violation_total += 1
+    _STATE.session_total += 1
+    if len(_STATE.violations) < MAX_VIOLATION_SAMPLES:
+        _STATE.violations.append(formatted)
+    if len(_STATE.session_samples) < MAX_VIOLATION_SAMPLES:
+        _STATE.session_samples.append(formatted)
+
+
+def _record_channel_error_locked(message: str) -> None:
+    _STATE.channel_error_total += 1
+    if len(_STATE.channel_errors) < MAX_VIOLATION_SAMPLES:
+        _STATE.channel_errors.append(message)
+    _record_event_locked(f"[channel] {message}")
+
+
+def _initialize_violation_log_locked(
+    log_path: Optional[Path],
+    *,
+    is_child_bootstrap: bool,
+    max_log_read_bytes: int = MAX_CHILD_LOG_READ_BYTES,
+) -> None:
+    if log_path is None:
+        _STATE.violation_log_path = None
+        _STATE.violation_log_offset = 0
+        _STATE.violation_log_initialized = False
+        _STATE.max_log_read_bytes = max_log_read_bytes
+        return
+    resolved = Path(log_path).resolve()
+    _STATE.violation_log_path = resolved
+    _STATE.max_log_read_bytes = max(1, int(max_log_read_bytes))
+    if is_child_bootstrap:
+        _STATE.violation_log_initialized = False
+        return
+    prev_hook = getattr(_THREAD_LOCAL, "in_audit_hook", False)
+    _THREAD_LOCAL.in_audit_hook = True
+    try:
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        if not resolved.exists():
+            resolved.write_text("", encoding="utf-8")
+        _STATE.violation_log_offset = resolved.stat().st_size
+        _STATE.violation_log_initialized = True
+    finally:
+        _THREAD_LOCAL.in_audit_hook = prev_hook
+
+
+def _stat_violation_log_locked(log_path: Path) -> tuple[Optional[os.stat_result], Optional[str]]:
+    prev_hook = getattr(_THREAD_LOCAL, "in_audit_hook", False)
+    _THREAD_LOCAL.in_audit_hook = True
+    try:
+        return os.stat(log_path), None
+    except FileNotFoundError:
+        return None, "Firewall violation channel missing after initialization"
+    except OSError as exc:
+        return None, f"Firewall violation channel unreadable: {type(exc).__name__}"
+    finally:
+        _THREAD_LOCAL.in_audit_hook = prev_hook
+
+
+def _open_read_log_bytes_locked(log_path: Path, offset: int, to_read: int) -> tuple[bytes, Optional[str]]:
+    prev_hook = getattr(_THREAD_LOCAL, "in_audit_hook", False)
+    _THREAD_LOCAL.in_audit_hook = True
+    try:
+        with log_path.open("rb") as handle:
+            if to_read <= 0:
+                return b"", None
+            handle.seek(offset)
+            return handle.read(to_read), None
+    except OSError as exc:
+        return b"", f"Firewall violation channel unreadable: {type(exc).__name__}"
+    finally:
+        _THREAD_LOCAL.in_audit_hook = prev_hook
+
+
+def _prepare_unread_window_locked(st_size: int, max_bytes: int) -> tuple[int, bool]:
+    if st_size < _STATE.violation_log_offset:
+        _record_channel_error_locked("Firewall violation channel truncated below last offset")
+        _STATE.violation_log_offset = 0
+    unread = st_size - _STATE.violation_log_offset
+    return unread, unread > max_bytes
+
+
+def _read_bounded_log_chunk_locked(
+    log_path: Path,
+    max_bytes: int,
+    *,
+    verify_readable: bool = False,
+) -> tuple[bytes, Optional[str]]:
+    st, stat_err = _stat_violation_log_locked(log_path)
+    if st is None:
+        return b"", stat_err
+    unread, overflowed = _prepare_unread_window_locked(st.st_size, max_bytes)
+    if unread <= 0 and not verify_readable:
+        return b"", None
+    chunk, read_err = _open_read_log_bytes_locked(log_path, _STATE.violation_log_offset, min(unread, max_bytes))
+    if read_err is not None:
+        return b"", read_err
+    if overflowed:
+        _record_channel_error_locked(
+            f"Firewall violation channel exceeded safe processing budget ({unread} > {max_bytes} bytes)"
+        )
+        _STATE.violation_log_offset = st.st_size
+    return chunk, None
+
+
+def _handle_child_ack_payload_locked(payload: Mapping[str, Any]) -> None:
+    token = payload.get("token")
+    if isinstance(token, str) and token.strip():
+        _STATE.received_child_acks.add(token.strip())
+    else:
+        _record_channel_error_locked("Firewall violation channel malformed ack record")
+
+
+def _parse_child_violation_line_locked(line: str) -> None:
     try:
         payload = json.loads(line)
     except ValueError:
-        return f"[child] {line}"
-    msg = str(payload.get("message") or line)
-    pid = payload.get("pid")
-    return f"[child pid={pid}] {msg}" if pid is not None else msg
-
-
-def _drain_child_violation_log_locked() -> None:
-    log_path = _STATE.violation_log_path
-    if log_path is None or not log_path.is_file():
+        _record_channel_error_locked("Firewall violation channel malformed JSON record")
         return
-    chunk = _read_violation_log_chunk_locked(log_path)
-    for raw_line in chunk.decode("utf-8", errors="replace").splitlines():
+    if not isinstance(payload, dict):
+        _record_channel_error_locked("Firewall violation channel malformed non-object record")
+        return
+    if payload.get("kind") == "ack":
+        _handle_child_ack_payload_locked(payload)
+        return
+    msg = payload.get("message")
+    if not isinstance(msg, str) or not msg.strip():
+        _record_channel_error_locked("Firewall violation channel malformed violation record")
+        return
+    pid = payload.get("pid")
+    _record_event_locked(f"[child pid={pid}] {msg}" if pid is not None else msg)
+
+
+def _advance_chunk_offset_locked(
+    chunk_len: int,
+    complete_len: int,
+    *,
+    has_trailing: bool,
+    finalize: bool,
+    overflowed: bool,
+) -> None:
+    if overflowed:
+        return
+    step = complete_len if (has_trailing and not finalize) else chunk_len
+    _STATE.violation_log_offset += step
+    if has_trailing and finalize:
+        _record_channel_error_locked("Firewall violation channel truncated/incomplete trailing record")
+
+
+def _decode_and_parse_lines_locked(complete_bytes: bytes) -> None:
+    if not complete_bytes:
+        return
+    try:
+        text = complete_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        _record_channel_error_locked("Firewall violation channel malformed UTF-8 record")
+        return
+    for raw_line in text.splitlines():
         line = raw_line.strip()
-        if not line:
-            continue
-        _STATE.violation_total += 1
-        if len(_STATE.violations) < MAX_VIOLATION_SAMPLES:
-            _STATE.violations.append(_format_child_violation_line(line))
+        if line:
+            _parse_child_violation_line_locked(line)
+
+
+def _process_chunk_lines_locked(chunk: bytes, *, finalize: bool, overflowed: bool) -> None:
+    if not chunk:
+        return
+    last_nl = chunk.rfind(b"\n")
+    has_trailing = last_nl < len(chunk) - 1
+    complete_bytes = chunk[: last_nl + 1] if last_nl >= 0 else b""
+    _advance_chunk_offset_locked(
+        len(chunk),
+        len(complete_bytes),
+        has_trailing=has_trailing,
+        finalize=finalize,
+        overflowed=overflowed,
+    )
+    _decode_and_parse_lines_locked(complete_bytes)
+
+
+def _drain_child_violation_log_locked(*, finalize: bool = False) -> None:
+    log_path = _STATE.violation_log_path
+    if log_path is None or not _STATE.violation_log_initialized:
+        return
+    prev_offset = _STATE.violation_log_offset
+    chunk, read_err = _read_bounded_log_chunk_locked(
+        log_path, _STATE.max_log_read_bytes, verify_readable=finalize
+    )
+    if read_err is not None:
+        _record_channel_error_locked(read_err)
+    else:
+        overflowed = _STATE.violation_log_offset > prev_offset
+        _process_chunk_lines_locked(chunk, finalize=finalize, overflowed=overflowed)
+    if finalize and _STATE.expected_child_acks:
+        missing = sorted(_STATE.expected_child_acks - _STATE.received_child_acks)
+        if missing:
+            _record_channel_error_locked(
+                f"Firewall violation channel missing child completion acknowledgement(s): {missing[:5]}"
+            )
 
 
 class FirewallViolationError(RuntimeError):
@@ -531,26 +757,33 @@ def _active_child_violation_log_locked() -> Optional[Path]:
 
 
 def record_firewall_violation(message: str) -> None:
-    """Record a blocked firewall event out-of-band with bounded samples and exact count."""
+    """Record a blocked firewall event out-of-band with monotonic session totals and scope attribution."""
     if _is_violation_expected_on_thread(message):
         return
     with _STATE.lock:
         log_to_write = _active_child_violation_log_locked()
-        _STATE.violation_total += 1
-        if len(_STATE.violations) < MAX_VIOLATION_SAMPLES:
-            _STATE.violations.append(message)
+        scope = _STATE.current_scope
+        attributed = f"[scope={scope}] {message}" if scope and scope != "session" else message
+        _record_event_locked(attributed)
     if (
         log_to_write is not None
         and os.environ.get(OFFLINE_FIREWALL_ROOT_ENV)
         and getattr(_STATE, "_is_child_bootstrap", False)
     ):
-        _append_violation_log(log_to_write, message)
+        _append_violation_log(log_to_write, attributed)
 
 
-def consume_firewall_violation_summary() -> ViolationSummary:
-    """Return bounded samples and exact count of recorded violations, then reset state."""
+def get_firewall_session_total() -> int:
+    """Return the monotonic count of unhandled firewall events recorded during this session."""
     with _STATE.lock:
-        _drain_child_violation_log_locked()
+        _drain_child_violation_log_locked(finalize=False)
+        return _STATE.session_total
+
+
+def consume_firewall_violation_summary(*, finalize: bool = False) -> ViolationSummary:
+    """Return bounded samples and exact count of unclaimed violations, preserving monotonic session totals."""
+    with _STATE.lock:
+        _drain_child_violation_log_locked(finalize=finalize)
         total = _STATE.violation_total
         samples = tuple(_STATE.violations)
         _STATE.violation_total = 0
@@ -2192,26 +2425,31 @@ def _probe_dir_accessible(directory: Path, label: str, raw_path: str) -> None:
                 ) from exc
 
 
+def _env_accessibility_targets(
+    env: Mapping[str, str],
+    keys: Sequence[str],
+    *,
+    is_file_target: bool,
+) -> list[tuple[str, str, bool]]:
+    out: list[tuple[str, str, bool]] = []
+    for key in keys:
+        raw = str(env.get(key, "") or "").strip()
+        if raw:
+            out.append((key, raw, is_file_target))
+    return out
+
+
 def _iter_accessibility_targets(
     env: Mapping[str, str],
     extra_paths: Optional[Mapping[str, Any]],
     *,
     include_process_tempdir: bool,
 ) -> list[tuple[str, str, bool]]:
-    targets: list[tuple[str, str, bool]] = []
-    for key in _ACCESSIBILITY_DIR_ENV_KEYS:
-        raw = str(env.get(key, "") or "").strip()
-        if raw:
-            targets.append((key, raw, False))
-    for key in _ACCESSIBILITY_FILE_ENV_KEYS:
-        raw = str(env.get(key, "") or "").strip()
-        if raw:
-            targets.append((key, raw, True))
+    targets = _env_accessibility_targets(env, _ACCESSIBILITY_DIR_ENV_KEYS, is_file_target=False)
+    targets.extend(_env_accessibility_targets(env, _ACCESSIBILITY_FILE_ENV_KEYS, is_file_target=True))
     if include_process_tempdir:
-        for label, raw in _tempdir_storage_candidates():
-            targets.append((label, raw, False))
-    for label, raw in _extra_storage_candidates(extra_paths):
-        targets.append((label, raw, False))
+        targets.extend((label, raw, False) for label, raw in _tempdir_storage_candidates())
+    targets.extend((label, raw, False) for label, raw in _extra_storage_candidates(extra_paths))
     return targets
 
 
@@ -2259,6 +2497,7 @@ def install_live_asset_firewall(
     violation_log_path: Optional[Path] = None,
     is_child_bootstrap: bool = False,
     live_secrets_override: Optional[Path] = None,
+    max_log_read_bytes: int = MAX_CHILD_LOG_READ_BYTES,
 ) -> LiveAssetPolicy:
     """Compute live-asset policy from repo config and enable the process-wide audit firewall."""
     with _STATE.lock:
@@ -2269,12 +2508,20 @@ def install_live_asset_firewall(
             _STATE.policy = policy
             _STATE.extra_policies = tuple(extra_policies)
             if violation_log_path is not None:
-                _STATE.violation_log_path = Path(violation_log_path).resolve()
-                if not is_child_bootstrap:
-                    _STATE.violation_log_offset = (
-                        _STATE.violation_log_path.stat().st_size if _STATE.violation_log_path.is_file() else 0
-                    )
+                _initialize_violation_log_locked(
+                    violation_log_path,
+                    is_child_bootstrap=is_child_bootstrap,
+                    max_log_read_bytes=max_log_read_bytes,
+                )
             _STATE._is_child_bootstrap = is_child_bootstrap
+            if not is_child_bootstrap:
+                _STATE.session_total = 0
+                _STATE.session_samples.clear()
+                _STATE.channel_errors.clear()
+                _STATE.channel_error_total = 0
+                _STATE.expected_child_acks.clear()
+                _STATE.received_child_acks.clear()
+                _STATE.current_scope = "session"
             if not _STATE.hook_installed:
                 sys.addaudithook(_audit_hook)
                 _STATE.hook_installed = True
@@ -2293,8 +2540,13 @@ def disable_live_asset_firewall() -> None:
         _STATE.ro_backup_depth = 0
         _STATE.violation_log_path = None
         _STATE.violation_log_offset = 0
+        _STATE.violation_log_initialized = False
+        _STATE.max_log_read_bytes = MAX_CHILD_LOG_READ_BYTES
         _STATE.in_isolated_scope = False
         _STATE._is_child_bootstrap = False
+        _STATE.expected_child_acks.clear()
+        _STATE.received_child_acks.clear()
+        _STATE.current_scope = "session"
     _get_expect_violation_filters().clear()
 
 
@@ -2314,7 +2566,18 @@ def _snapshot_firewall_state_locked() -> tuple[Any, ...]:
         _STATE.in_isolated_scope,
         _STATE.violation_log_path,
         _STATE.violation_log_offset,
+        _STATE.violation_log_initialized,
+        _STATE.max_log_read_bytes,
         _STATE._is_child_bootstrap,
+        _STATE.current_scope,
+        list(_STATE.violations),
+        _STATE.violation_total,
+        list(_STATE.session_samples),
+        _STATE.session_total,
+        list(_STATE.channel_errors),
+        _STATE.channel_error_total,
+        set(_STATE.expected_child_acks),
+        set(_STATE.received_child_acks),
     )
 
 
@@ -2327,14 +2590,31 @@ def _restore_firewall_state_locked(snap: tuple[Any, ...]) -> None:
         _STATE.in_isolated_scope,
         _STATE.violation_log_path,
         _STATE.violation_log_offset,
+        _STATE.violation_log_initialized,
+        _STATE.max_log_read_bytes,
         _STATE._is_child_bootstrap,
+        _STATE.current_scope,
+        prev_violations,
+        _STATE.violation_total,
+        prev_session_samples,
+        _STATE.session_total,
+        prev_channel_errors,
+        _STATE.channel_error_total,
+        prev_exp_acks,
+        prev_rec_acks,
     ) = snap
+    _STATE.violations = list(prev_violations)
+    _STATE.session_samples = list(prev_session_samples)
+    _STATE.channel_errors = list(prev_channel_errors)
+    _STATE.expected_child_acks = set(prev_exp_acks)
+    _STATE.received_child_acks = set(prev_rec_acks)
 
 
 def _activate_checked_policy_locked(
     active_policy: LiveAssetPolicy,
     extra_policies: Sequence[LiveAssetPolicy],
     resolved_log: Optional[Path],
+    max_log_read_bytes: int = MAX_CHILD_LOG_READ_BYTES,
 ) -> None:
     _STATE.policy = active_policy
     _STATE.extra_policies = tuple(extra_policies)
@@ -2343,13 +2623,21 @@ def _activate_checked_policy_locked(
         _STATE.hook_installed = True
     _STATE.ro_backup_depth = 0
     _STATE.in_isolated_scope = resolved_log is None
-    _STATE.violation_log_path = resolved_log
-    _STATE.violation_log_offset = (
-        resolved_log.stat().st_size if (resolved_log is not None and resolved_log.is_file()) else 0
+    _initialize_violation_log_locked(
+        resolved_log,
+        is_child_bootstrap=False,
+        max_log_read_bytes=max_log_read_bytes,
     )
     _STATE._is_child_bootstrap = False
+    _STATE.current_scope = "checked_lifetime"
     _STATE.violations.clear()
     _STATE.violation_total = 0
+    _STATE.session_samples.clear()
+    _STATE.session_total = 0
+    _STATE.channel_errors.clear()
+    _STATE.channel_error_total = 0
+    _STATE.expected_child_acks.clear()
+    _STATE.received_child_acks.clear()
     _STATE.enabled = True
 
 
@@ -2392,6 +2680,7 @@ def _enter_checked_firewall(
     policy: Optional[LiveAssetPolicy],
     extra_policies: Sequence[LiveAssetPolicy],
     violation_log_path: Optional[Path],
+    max_log_read_bytes: int = MAX_CHILD_LOG_READ_BYTES,
 ) -> tuple[tuple[Any, ...], LiveAssetPolicy]:
     with _STATE.lock:
         prev_snap = _snapshot_firewall_state_locked()
@@ -2404,7 +2693,9 @@ def _enter_checked_firewall(
         raise
     resolved_log = Path(violation_log_path).resolve() if violation_log_path is not None else None
     with _STATE.lock:
-        _activate_checked_policy_locked(active_policy, extra_policies, resolved_log)
+        _activate_checked_policy_locked(
+            active_policy, extra_policies, resolved_log, max_log_read_bytes=max_log_read_bytes
+        )
     return prev_snap, active_policy
 
 
@@ -2416,9 +2707,12 @@ def checked_firewall_lifetime(
     extra_policies: Sequence[LiveAssetPolicy] = (),
     on_teardown: Optional[Callable[[], None]] = None,
     violation_log_path: Optional[Path] = None,
+    max_log_read_bytes: int = MAX_CHILD_LOG_READ_BYTES,
 ) -> Iterator[LiveAssetPolicy]:
     """Single-owner checked firewall lifetime: runs teardown under enforcement and checks violations before exit."""
-    prev_snap, active_policy = _enter_checked_firewall(repo_root, policy, extra_policies, violation_log_path)
+    prev_snap, active_policy = _enter_checked_firewall(
+        repo_root, policy, extra_policies, violation_log_path, max_log_read_bytes=max_log_read_bytes
+    )
     workload_error: Optional[BaseException] = None
     teardown_error: Optional[BaseException] = None
     summary = ViolationSummary(total=0, samples=(), omitted=0)
@@ -2428,7 +2722,7 @@ def checked_firewall_lifetime(
         except BaseException as exc:
             workload_error = exc
         teardown_error = _run_checked_teardown(on_teardown)
-        summary = consume_firewall_violation_summary()
+        summary = consume_firewall_violation_summary(finalize=True)
     finally:
         with _STATE.lock:
             _restore_firewall_state_locked(prev_snap)
@@ -2593,7 +2887,11 @@ if (
     _sec_raw = os.environ.get({OFFLINE_FIREWALL_SECRETS_ENV!r}) or ""
     if str(_root) not in sys.path:
         sys.path.insert(0, str(_root))
-    from tests.live_asset_firewall import collect_active_policies, install_live_asset_firewall
+    from tests.live_asset_firewall import (
+        collect_active_policies,
+        emit_child_firewall_ack,
+        install_live_asset_firewall,
+    )
     _child_extras = collect_active_policies(_root)[1:]
     install_live_asset_firewall(
         _root,
@@ -2602,50 +2900,372 @@ if (
         is_child_bootstrap=True,
         live_secrets_override=Path(_sec_raw) if _sec_raw else None,
     )
+    _child_tok = os.environ.get({OFFLINE_FIREWALL_CHILD_TOKEN_ENV!r}, "").strip()
+    if _child_tok and _log_raw:
+        import atexit
+        atexit.register(emit_child_firewall_ack, Path(_log_raw), _child_tok)
 """
     (resolved_boot / "sitecustomize.py").write_text(code, encoding="utf-8")
     return resolved_boot
 
 
-def _hash_non_secret_file(path: Path, asset_class: str) -> dict[str, Any]:
-    record: dict[str, Any] = {"class": asset_class, "path": str(path)}
+def _is_reparse_or_symlink(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _REPARSE_ATTR)
+
+
+def _reparse_target_digest(path: Path) -> str:
+    return hashlib.sha256(_real_norm_path(path).encode("utf-8")).hexdigest().upper()
+
+
+def _is_file_read_stable(total: int, st_before: os.stat_result, st_after: os.stat_result) -> bool:
+    return (
+        total == st_before.st_size
+        and total == st_after.st_size
+        and st_before.st_mtime_ns == st_after.st_mtime_ns
+    )
+
+
+def _stream_file_sha256(
+    path: Path,
+    st_before: os.stat_result,
+    *,
+    _on_first_chunk: Optional[Callable[[], None]] = None,
+) -> tuple[str, int, str]:
+    digest = hashlib.sha256()
+    total = 0
+    hook = _on_first_chunk
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+            total += len(chunk)
+            if hook is not None:
+                hook()
+                hook = None
+    if not _is_file_read_stable(total, st_before, os.lstat(path)):
+        return "unstable", total, ""
+    return "present", total, digest.hexdigest().upper()
+
+
+def _hash_non_secret_file(
+    path: Path,
+    asset_class: str,
+    *,
+    role: str = "optional",
+    _on_first_chunk: Optional[Callable[[], None]] = None,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {"class": asset_class, "role": role}
     try:
-        if not path.exists():
-            record["status"] = "missing"
-            return record
-        digest = hashlib.sha256()
-        total = 0
-        with path.open("rb") as handle:
-            while True:
-                chunk = handle.read(65536)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                total += len(chunk)
-        record.update(status="present", size=total, sha256=digest.hexdigest().upper())
+        st_before = os.lstat(path)
+    except FileNotFoundError:
+        record["status"] = "missing"
         return record
     except OSError as exc:
-        record.update(status="unreadable", error=f"{type(exc).__name__}: {exc}")
+        record.update(status="unreadable", error=type(exc).__name__)
         return record
-
-
-def _snapshot_live_dir(path: Path, asset_class: str) -> dict[str, Any]:
-    record: dict[str, Any] = {"class": asset_class, "path": str(path)}
+    if _is_reparse_or_symlink(st_before):
+        record.update(status="reparse_point", target_digest=_reparse_target_digest(path))
+        return record
+    if not stat.S_ISREG(st_before.st_mode):
+        record["status"] = "non_file"
+        return record
     try:
-        if not path.exists():
-            record["status"] = "missing"
-            return record
-        entries = sorted(p.name for p in path.iterdir())
-        listing_digest = hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
-        record.update(status="present", count=len(entries), digest=listing_digest)
+        status, total, hex_digest = _stream_file_sha256(
+            path, st_before, _on_first_chunk=_on_first_chunk
+        )
+    except OSError as exc:
+        record.update(status="unreadable", error=type(exc).__name__)
+        return record
+    if status == "unstable":
+        record.update(status="unstable", size=total)
+        return record
+    record.update(status="present", size=total, sha256=hex_digest)
+    return record
+
+
+def _append_bounded(samples: list[str], item: str, limit: int = MAX_ASSET_DIFF_SAMPLES) -> None:
+    if len(samples) < limit:
+        samples.append(item)
+
+
+def _scan_dir_entry(
+    ent: os.DirEntry[str],
+    root: Path,
+    stack: list[Path],
+    entries: dict[str, dict[str, Any]],
+    issues: dict[str, Any],
+) -> None:
+    ent_path = Path(ent.path)
+    rel = ent_path.relative_to(root).as_posix()
+    try:
+        st = os.lstat(ent.path)
+    except OSError as exc:
+        issues["unreadable_count"] += 1
+        _append_bounded(issues["unreadable_samples"], f"{rel}:{type(exc).__name__}")
+        return
+    if _is_reparse_or_symlink(st):
+        entries[rel] = {"type": "reparse_point", "target_digest": _reparse_target_digest(ent_path)}
+        return
+    if stat.S_ISDIR(st.st_mode):
+        entries[rel] = {"type": "dir"}
+        stack.append(ent_path)
+        return
+    if not stat.S_ISREG(st.st_mode):
+        entries[rel] = {"type": "other"}
+        return
+    try:
+        status, total, hex_digest = _stream_file_sha256(ent_path, st)
+    except OSError as exc:
+        issues["unreadable_count"] += 1
+        _append_bounded(issues["unreadable_samples"], f"{rel}:{type(exc).__name__}")
+        return
+    if status == "unstable":
+        issues["unstable_count"] += 1
+        _append_bounded(issues["unstable_samples"], rel)
+        return
+    entries[rel] = {"type": "file", "size": total, "sha256": hex_digest}
+
+
+def _check_dir_root_stat(path: Path, asset_class: str, role: str) -> Optional[dict[str, Any]]:
+    record: dict[str, Any] = {"class": asset_class, "role": role}
+    try:
+        root_st = os.lstat(path)
+    except FileNotFoundError:
+        record["status"] = "missing"
         return record
     except OSError as exc:
-        record.update(status="unreadable", error=f"{type(exc).__name__}: {exc}")
+        record.update(status="unreadable", complete=False, error=type(exc).__name__)
         return record
+    if _is_reparse_or_symlink(root_st):
+        record.update(status="reparse_point", complete=True, target_digest=_reparse_target_digest(path))
+        return record
+    if not stat.S_ISDIR(root_st.st_mode):
+        record.update(status="not_dir", complete=False)
+        return record
+    return None
 
 
-def snapshot_protected_assets(repo_root: Path) -> dict[str, dict[str, Any]]:
-    """Capture hashes/inventories of non-secret protected assets and SQLite sidecars without touching secrets."""
+def _walk_dir_contents(path: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    entries: dict[str, dict[str, Any]] = {}
+    issues: dict[str, Any] = {
+        "unreadable_count": 0,
+        "unreadable_samples": [],
+        "unstable_count": 0,
+        "unstable_samples": [],
+    }
+    stack: list[Path] = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                dir_items = sorted(it, key=lambda e: e.name)
+        except OSError as exc:
+            rel_dir = "." if cur == path else cur.relative_to(path).as_posix()
+            issues["unreadable_count"] += 1
+            _append_bounded(issues["unreadable_samples"], f"{rel_dir}:{type(exc).__name__}")
+            continue
+        for ent in dir_items:
+            _scan_dir_entry(ent, path, stack, entries, issues)
+    return entries, issues
+
+
+def _compute_entries_digest(entries: Mapping[str, Any]) -> str:
+    canonical = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest().upper()
+
+
+def _resolve_tree_status(issues: Mapping[str, Any]) -> str:
+    if issues["unstable_count"] > 0:
+        return "unstable"
+    if issues["unreadable_count"] > 0:
+        return "incomplete"
+    return "present"
+
+
+def _snapshot_live_dir(
+    path: Path,
+    asset_class: str,
+    *,
+    role: str = "optional",
+) -> dict[str, Any]:
+    early = _check_dir_root_stat(path, asset_class, role)
+    if early is not None:
+        return early
+    entries, issues = _walk_dir_contents(path)
+    status = _resolve_tree_status(issues)
+    return {
+        "class": asset_class,
+        "role": role,
+        "status": status,
+        "complete": status == "present",
+        "count": len(entries),
+        "digest": _compute_entries_digest(entries),
+        "entries": entries,
+        "unreadable_count": issues["unreadable_count"],
+        "unreadable_samples": issues["unreadable_samples"],
+        "unstable_count": issues["unstable_count"],
+        "unstable_samples": issues["unstable_samples"],
+    }
+
+
+def _merge_item_status(current: str, item_status: Any) -> str:
+    if item_status in _UNHEALTHY_ASSET_STATUSES:
+        return str(item_status)
+    if current == "missing" and item_status != "missing":
+        return "present"
+    return current
+
+
+def _list_db_log_matches(results_dir: Path) -> tuple[list[Path], Optional[dict[str, Any]]]:
+    early = _check_dir_root_stat(results_dir, "db_log", "optional")
+    if early is not None:
+        return [], early
+    try:
+        with os.scandir(results_dir) as it:
+            matches = sorted(
+                (Path(e.path) for e in it if e.name.lower().startswith("db.log")),
+                key=lambda p: p.name,
+            )
+    except OSError as exc:
+        err_rec = {
+            "class": "db_log",
+            "role": "optional",
+            "status": "unreadable",
+            "complete": False,
+            "error": type(exc).__name__,
+        }
+        return [], err_rec
+    return matches, None
+
+
+def _snapshot_db_log_family(results_dir: Path) -> dict[str, Any]:
+    matches, early = _list_db_log_matches(results_dir)
+    if early is not None:
+        return early
+    if not matches:
+        return {"class": "db_log", "role": "optional", "status": "missing"}
+    entries: dict[str, dict[str, Any]] = {}
+    status = "present"
+    for item in matches:
+        rec = _hash_non_secret_file(item, "db_log", role="optional")
+        entries[item.name] = rec
+        status = _merge_item_status(status, rec.get("status"))
+    return {
+        "class": "db_log",
+        "role": "optional",
+        "status": status,
+        "complete": status == "present",
+        "count": len(entries),
+        "digest": _compute_entries_digest(entries),
+        "entries": entries,
+    }
+
+
+def _is_db_backup_sibling(name: str, live_db_name: str) -> bool:
+    low = name.lower()
+    if low == live_db_name.lower() or low in (f"{live_db_name.lower()}-wal", f"{live_db_name.lower()}-shm"):
+        return False
+    return low.endswith((".bak", ".backup")) or ".before-" in low
+
+
+def _collect_backup_dir_entries(
+    backup_dir: Path,
+    entries: dict[str, dict[str, Any]],
+    issues: dict[str, Any],
+) -> str:
+    dir_snap = _snapshot_live_dir(backup_dir, "db_backup", role="optional")
+    if dir_snap.get("status") == "missing":
+        return "missing"
+    issues["unreadable_count"] += int(dir_snap.get("unreadable_count", 0))
+    issues["unreadable_samples"].extend(dir_snap.get("unreadable_samples") or [])
+    issues["unstable_count"] += int(dir_snap.get("unstable_count", 0))
+    issues["unstable_samples"].extend(dir_snap.get("unstable_samples") or [])
+    for rel, val in (dir_snap.get("entries") or {}).items():
+        entries[f"backup/{rel}"] = val
+    return str(dir_snap.get("status", "present"))
+
+
+def _collect_backup_sibling_entries(
+    live_db: Path,
+    entries: dict[str, dict[str, Any]],
+    issues: dict[str, Any],
+    status: str,
+) -> str:
+    if not live_db.parent.is_dir():
+        return status
+    try:
+        with os.scandir(live_db.parent) as it:
+            siblings = sorted(
+                (Path(e.path) for e in it if _is_db_backup_sibling(e.name, live_db.name)),
+                key=lambda p: p.name,
+            )
+    except OSError as exc:
+        issues["unreadable_count"] += 1
+        _append_bounded(issues["unreadable_samples"], f"db_dir:{type(exc).__name__}")
+        return "incomplete"
+    for sib in siblings:
+        rec = _hash_non_secret_file(sib, "db_backup", role="optional")
+        entries[sib.name] = rec
+        status = _merge_item_status(status, rec.get("status"))
+    return status
+
+
+def _snapshot_db_backups(live_db: Path) -> dict[str, Any]:
+    entries: dict[str, dict[str, Any]] = {}
+    issues: dict[str, Any] = {
+        "unreadable_count": 0,
+        "unreadable_samples": [],
+        "unstable_count": 0,
+        "unstable_samples": [],
+    }
+    status = _collect_backup_dir_entries(live_db.parent / "backup", entries, issues)
+    status = _collect_backup_sibling_entries(live_db, entries, issues, status)
+    if not entries and status == "missing":
+        return {"class": "db_backup", "role": "optional", "status": "missing"}
+    return {
+        "class": "db_backup",
+        "role": "optional",
+        "status": status,
+        "complete": status == "present",
+        "count": len(entries),
+        "digest": _compute_entries_digest(entries),
+        "entries": entries,
+        "unreadable_count": issues["unreadable_count"],
+        "unreadable_samples": issues["unreadable_samples"][:MAX_ASSET_DIFF_SAMPLES],
+        "unstable_count": issues["unstable_count"],
+        "unstable_samples": issues["unstable_samples"][:MAX_ASSET_DIFF_SAMPLES],
+    }
+
+
+def _snapshot_donor_assets(root: Path, cfg: configparser.ConfigParser) -> dict[str, Any]:
+    entries: dict[str, dict[str, Any]] = {}
+    status = "missing"
+    for section, option in _DONOR_CONFIG_OPTIONS:
+        raw = cfg.get(section, option, fallback="").strip()
+        if not raw:
+            continue
+        rec = _hash_non_secret_file(_resolve_repo_path(root, raw, raw), "donor", role="optional")
+        entries[f"{section}.{option}"] = rec
+        status = _merge_item_status(status, rec.get("status"))
+    if not entries:
+        return {"class": "donor", "role": "optional", "status": "missing"}
+    final_status = "present" if status == "missing" else status
+    return {
+        "class": "donor",
+        "role": "optional",
+        "status": final_status,
+        "complete": final_status not in _UNHEALTHY_ASSET_STATUSES,
+        "count": len(entries),
+        "digest": _compute_entries_digest(entries),
+        "entries": entries,
+    }
+
+
+def snapshot_protected_assets(
+    repo_root: Path,
+    *,
+    include_results_tree: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Capture bounded content inventories of non-secret protected assets without touching secrets."""
     root = Path(repo_root).resolve()
     cfg = load_live_config(root)
     live_db = resolve_live_db_path(root, cfg)
@@ -2664,37 +3284,174 @@ def snapshot_protected_assets(repo_root: Path) -> dict[str, dict[str, Any]]:
         cfg.get("settings", "favorites_output_dir", fallback="./favorites"),
         "./favorites",
     )
-    return {
-        "config.ini": _hash_non_secret_file(root / "config.ini", "config"),
-        "anki-mapping.ini": _hash_non_secret_file(mapping_path, "mapping"),
-        "debug.log": _hash_non_secret_file(root / "debug.log", "log"),
-        "db_main": _hash_non_secret_file(live_db, "db_main"),
-        "db_wal": _hash_non_secret_file(Path(str(live_db) + "-wal"), "db_sidecar"),
-        "db_shm": _hash_non_secret_file(Path(str(live_db) + "-shm"), "db_sidecar"),
-        "results_dir": _snapshot_live_dir(results_dir, "live_dir"),
-        "favorites_dir": _snapshot_live_dir(favorites_dir, "live_dir"),
+    snapshot: dict[str, dict[str, Any]] = {
+        "config.ini": _hash_non_secret_file(root / "config.ini", "config", role="mandatory"),
+        "anki-mapping.ini": _hash_non_secret_file(mapping_path, "mapping", role="mandatory"),
+        "debug.log": _hash_non_secret_file(root / "debug.log", "log", role="optional"),
+        "db_main": _hash_non_secret_file(live_db, "db_main", role="mandatory"),
+        "db_wal": _hash_non_secret_file(Path(str(live_db) + "-wal"), "db_sidecar", role="optional"),
+        "db_shm": _hash_non_secret_file(Path(str(live_db) + "-shm"), "db_sidecar", role="optional"),
+        "db_backups": _snapshot_db_backups(live_db),
+        "db_log": _snapshot_db_log_family(results_dir),
+        "donor_assets": _snapshot_donor_assets(root, cfg),
+        "favorites_dir": _snapshot_live_dir(favorites_dir, "live_dir", role="optional"),
+        "credential_boundary": {
+            "class": "credential_boundary",
+            "role": "policy",
+            "status": "excluded_from_test_access",
+        },
     }
+    if include_results_tree:
+        snapshot["results_dir"] = _snapshot_live_dir(results_dir, "live_dir", role="optional")
+    return snapshot
+
+
+def _summarize_entry_diff(
+    before_entries: Mapping[str, Any],
+    after_entries: Mapping[str, Any],
+) -> dict[str, Any]:
+    before_keys = set(before_entries)
+    after_keys = set(after_entries)
+    added = sorted(after_keys - before_keys)
+    removed = sorted(before_keys - after_keys)
+    modified = sorted(k for k in (before_keys & after_keys) if before_entries[k] != after_entries[k])
+    return {
+        "added_count": len(added),
+        "added_samples": added[:MAX_ASSET_DIFF_SAMPLES],
+        "removed_count": len(removed),
+        "removed_samples": removed[:MAX_ASSET_DIFF_SAMPLES],
+        "modified_count": len(modified),
+        "modified_samples": modified[:MAX_ASSET_DIFF_SAMPLES],
+    }
+
+
+def _strip_record_for_delta(rec: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in rec.items() if k not in ("path", "entries")}
+
+
+def _is_asset_record_faulty(key: str, rec: Mapping[str, Any]) -> bool:
+    status = rec.get("status")
+    if status in _UNHEALTHY_ASSET_STATUSES:
+        return True
+    return key in _MANDATORY_PRESENT_KEYS and status == "missing"
+
+
+def _has_asset_delta(key: str, b_val: Mapping[str, Any], a_val: Mapping[str, Any]) -> bool:
+    return b_val != a_val or _is_asset_record_faulty(key, b_val) or _is_asset_record_faulty(key, a_val)
+
+
+def _attach_entry_diff(delta: dict[str, Any], b_val: Mapping[str, Any], a_val: Mapping[str, Any]) -> None:
+    b_entries = b_val.get("entries")
+    a_entries = a_val.get("entries")
+    if isinstance(b_entries, Mapping) or isinstance(a_entries, Mapping):
+        delta["entry_diff"] = _summarize_entry_diff(
+            b_entries if isinstance(b_entries, Mapping) else {},
+            a_entries if isinstance(a_entries, Mapping) else {},
+        )
+
+
+def _build_asset_key_delta(
+    key: str,
+    b_val: Mapping[str, Any],
+    a_val: Mapping[str, Any],
+) -> Optional[dict[str, Any]]:
+    if not _has_asset_delta(key, b_val, a_val):
+        return None
+    delta: dict[str, Any] = {
+        "key": key,
+        "class": a_val.get("class") or b_val.get("class") or "unknown",
+        "before": _strip_record_for_delta(b_val),
+        "after": _strip_record_for_delta(a_val),
+    }
+    _attach_entry_diff(delta, b_val, a_val)
+    return delta
 
 
 def diff_protected_assets(
     before: Mapping[str, Mapping[str, Any]],
     after: Mapping[str, Mapping[str, Any]],
+    *,
+    required_keys: frozenset[str] = _REQUIRED_PROTECTED_ASSET_KEYS,
 ) -> list[dict[str, Any]]:
-    """Return structured deltas for any changed or unreadable protected asset or sidecar."""
+    """Return bounded structured deltas for changed, incomplete, unstable, or missing protected assets."""
+    if not before or not after:
+        return [
+            {
+                "key": "__inventory__",
+                "class": "inventory",
+                "reason": "empty_inventory",
+                "before_count": len(before),
+                "after_count": len(after),
+            }
+        ]
     deltas: list[dict[str, Any]] = []
+    missing_req = sorted((set(required_keys) - set(before)) | (set(required_keys) - set(after)))
+    if missing_req:
+        deltas.append(
+            {
+                "key": "__inventory__",
+                "class": "inventory",
+                "reason": "missing_required_classes",
+                "missing": missing_req[:MAX_ASSET_DIFF_SAMPLES],
+            }
+        )
     for key in sorted(set(before) | set(after)):
-        b_val = dict(before.get(key, {}))
-        a_val = dict(after.get(key, {}))
-        if b_val.get("status") == "unreadable" or a_val.get("status") == "unreadable" or b_val != a_val:
-            deltas.append(
-                {
-                    "key": key,
-                    "class": a_val.get("class") or b_val.get("class") or "unknown",
-                    "before": b_val,
-                    "after": a_val,
-                }
-            )
+        item = _build_asset_key_delta(key, before.get(key, {}), after.get(key, {}))
+        if item is not None:
+            deltas.append(item)
     return deltas
+
+
+def _format_entry_diff_parts(ed: Mapping[str, Any]) -> list[str]:
+    added = int(ed.get("added_count", 0))
+    removed = int(ed.get("removed_count", 0))
+    modified = int(ed.get("modified_count", 0))
+    parts = [f"added={added},removed={removed},modified={modified}"]
+    samples = (
+        list(ed.get("added_samples") or [])
+        + list(ed.get("removed_samples") or [])
+        + list(ed.get("modified_samples") or [])
+    )
+    if samples:
+        shown = samples[:5]
+        omitted = max(0, (added + removed + modified) - len(shown))
+        suffix = f" (+{omitted} omitted)" if omitted > 0 else ""
+        parts.append(f"samples={shown}{suffix}")
+    return parts
+
+
+def _format_single_asset_delta(delta: Mapping[str, Any]) -> str:
+    key = delta.get("key", "unknown")
+    cls = delta.get("class", "unknown")
+    if "reason" in delta:
+        detail = delta.get("missing") or f"before={delta.get('before_count')},after={delta.get('after_count')}"
+        return f"  - [{cls}] {key}: {delta['reason']} ({detail})"
+    before_rec = delta.get("before") or {}
+    after_rec = delta.get("after") or {}
+    parts = [f"status {before_rec.get('status', 'absent')}->{after_rec.get('status', 'absent')}"]
+    unreadable = max(int(before_rec.get("unreadable_count", 0)), int(after_rec.get("unreadable_count", 0)))
+    if unreadable > 0:
+        parts.append(f"unreadable={unreadable}")
+    ed = delta.get("entry_diff")
+    if isinstance(ed, Mapping):
+        parts.extend(_format_entry_diff_parts(ed))
+    return f"  - [{cls}] {key}: {'; '.join(parts)}"
+
+
+def format_protected_asset_deltas(
+    deltas: Sequence[Mapping[str, Any]],
+    *,
+    max_samples: int = MAX_ASSET_DIFF_SAMPLES,
+) -> str:
+    """Render bounded, host-path-redacted diagnostics for protected-asset inventory deltas."""
+    if not deltas:
+        return "0 protected-asset deltas"
+    shown = list(deltas[:max_samples])
+    lines = [f"Protected-asset inventory delta(s) detected (total={len(deltas)}):"]
+    lines.extend(_format_single_asset_delta(d) for d in shown)
+    if len(deltas) > len(shown):
+        lines.append(f"  - ... ({len(deltas) - len(shown)} more omitted)")
+    return "\n".join(lines)
 
 
 @contextmanager

@@ -2864,3 +2864,480 @@ def test_step717_phase2_admin_db_status_parity_pre_overview_guard_and_producer_w
             headers=hdrs,
         )
         assert st_tsv == 200 and "Das Haus." in raw_tsv, (st_tsv, raw_tsv[:200])
+
+
+def test_step719_g2_whole_session_firewall_lifecycle_and_child_channels(tmp_path: Path):
+    """Step 7.19 Tasks 2.3-2.4 (G2): whole-session firewall accounting, child sentinels, and channel health."""
+    import json
+    import subprocess
+
+    from tests import live_asset_firewall as fw
+
+    repo_root = Path(__file__).resolve().parents[2]
+    empty_ini = tmp_path / "empty.ini"
+    empty_ini.write_text("[pytest]\n", encoding="utf-8")
+
+    def _run_child_pytest(name: str, test_source: str, extra_args: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+        case_dir = tmp_path / f"g2_{name}"
+        case_dir.mkdir(parents=True, exist_ok=True)
+        temp_dir = case_dir / "t"
+        temp_dir.mkdir(exist_ok=True)
+        bt_dir = case_dir / "bt"
+        test_file = case_dir / f"test_{name}.py"
+        test_file.write_text(test_source, encoding="utf-8")
+
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper() not in (
+                "SSLKEYLOGFILE",
+                "KARDENWORT_ALLOW_LIVE_E6",
+                "KARDENWORT_RUN_LIVE_E6",
+                "PYTEST_ADDOPTS",
+                fw.OFFLINE_FIREWALL_ACTIVE_ENV,
+                fw.OFFLINE_FIREWALL_LOG_ENV,
+                fw.OFFLINE_FIREWALL_ROOT_ENV,
+                fw.OFFLINE_FIREWALL_SECRETS_ENV,
+            )
+        }
+        env["TEMP"] = str(temp_dir)
+        env["TMP"] = str(temp_dir)
+        env["PYTHONPATH"] = str(repo_root)
+        cmd = [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "tests.conftest",
+            "-c",
+            str(empty_ini),
+            f"--basetemp={bt_dir}",
+            "-q",
+            *extra_args,
+            str(test_file),
+        ]
+        return subprocess.run(cmd, cwd=str(repo_root), env=env, capture_output=True, text=True, timeout=90)
+
+    # 1. Clean positive control passes with exit 0
+    clean_proc = _run_child_pytest("clean", "def test_ok():\n    assert 1 + 1 == 2\n")
+    assert clean_proc.returncode == 0, clean_proc.stdout + clean_proc.stderr
+
+    # 2. Collection, collection-only, session setup, setup, body, inter-test, teardown, worker, late finalizer
+    lifecycle_cases: list[tuple[str, str, tuple[str, ...]]] = [
+        (
+            "collection",
+            "from tests.live_asset_firewall import record_firewall_violation\n"
+            "record_firewall_violation('sentinel:collection')\n"
+            "def test_after_collection():\n"
+            "    assert True\n",
+            (),
+        ),
+        (
+            "collection_only",
+            "from tests.live_asset_firewall import record_firewall_violation\n"
+            "record_firewall_violation('sentinel:collection_only')\n"
+            "def test_collect_only():\n"
+            "    assert True\n",
+            ("--collect-only",),
+        ),
+        (
+            "session_setup",
+            "import pytest\n"
+            "from tests.live_asset_firewall import record_firewall_violation\n"
+            "@pytest.fixture(scope='session', autouse=True)\n"
+            "def _sess():\n"
+            "    record_firewall_violation('sentinel:session_setup')\n"
+            "    yield\n"
+            "def test_after_sess_setup():\n"
+            "    assert True\n",
+            (),
+        ),
+        (
+            "setup",
+            "import pytest\n"
+            "from tests.live_asset_firewall import record_firewall_violation\n"
+            "@pytest.fixture\n"
+            "def _fn():\n"
+            "    record_firewall_violation('sentinel:setup')\n"
+            "def test_with_setup(_fn):\n"
+            "    assert True\n",
+            (),
+        ),
+        (
+            "body",
+            "from tests.live_asset_firewall import record_firewall_violation\n"
+            "def test_body():\n"
+            "    record_firewall_violation('sentinel:body')\n",
+            (),
+        ),
+        (
+            "inter_test",
+            "import pytest\n"
+            "from tests.live_asset_firewall import record_firewall_violation\n"
+            "@pytest.fixture(scope='module')\n"
+            "def _mod_trigger():\n"
+            "    yield\n"
+            "    record_firewall_violation('sentinel:inter_test')\n"
+            "def test_first(_mod_trigger):\n"
+            "    assert True\n"
+            "def test_second():\n"
+            "    assert True\n",
+            (),
+        ),
+        (
+            "teardown",
+            "import pytest\n"
+            "from tests.live_asset_firewall import record_firewall_violation\n"
+            "@pytest.fixture\n"
+            "def _td():\n"
+            "    yield\n"
+            "    record_firewall_violation('sentinel:teardown')\n"
+            "def test_with_td(_td):\n"
+            "    assert True\n",
+            (),
+        ),
+        (
+            "worker",
+            "import socket, subprocess, sys\n"
+            "def test_worker():\n"
+            "    snippet = (\n"
+            "        'import socket\\n'\n"
+            "        'try:\\n'\n"
+            "        ' s=socket.socket(); s.connect((\"8.8.8.8\", 53))\\n'\n"
+            "        'except PermissionError: pass'\n"
+            "    )\n"
+            "    r = subprocess.run([sys.executable, '-c', snippet], capture_output=True, text=True, check=True)\n"
+            "    assert r.returncode == 0\n",
+            (),
+        ),
+        (
+            "late_finalizer",
+            "import pytest\n"
+            "from tests.live_asset_firewall import record_firewall_violation\n"
+            "@pytest.fixture(scope='session', autouse=True)\n"
+            "def _late():\n"
+            "    yield\n"
+            "    record_firewall_violation('sentinel:late_finalizer')\n"
+            "def test_before_late():\n"
+            "    assert True\n",
+            (),
+        ),
+    ]
+    for label, src, extra in lifecycle_cases:
+        proc = _run_child_pytest(label, src, extra)
+        combined = proc.stdout + "\n" + proc.stderr
+        assert proc.returncode != 0, f"G2 sentinel {label!r} unexpectedly exited 0:\n{combined}"
+
+    # 3. Primary test failure + cleanup error + firewall violation preserves primary and firewall diagnostics
+    combo_src = (
+        "import pytest\n"
+        "from tests.live_asset_firewall import record_firewall_violation\n"
+        "@pytest.fixture\n"
+        "def _bad_cleanup():\n"
+        "    yield\n"
+        "    record_firewall_violation('sentinel:cleanup_breach')\n"
+        "    raise RuntimeError('CLEANUP_ERROR_SENTINEL')\n"
+        "def test_primary_and_cleanup(_bad_cleanup):\n"
+        "    raise ValueError('PRIMARY_ERROR_SENTINEL')\n"
+    )
+    combo_proc = _run_child_pytest("primary_and_cleanup", combo_src)
+    combo_out = combo_proc.stdout + "\n" + combo_proc.stderr
+    assert combo_proc.returncode != 0
+    assert "PRIMARY_ERROR_SENTINEL" in combo_out
+    assert "CLEANUP_ERROR_SENTINEL" in combo_out
+    assert "sentinel:cleanup_breach" in combo_out
+
+    # 4. Scoped expected control + concurrent unexpected event MUST fail
+    conc_src = (
+        "import threading\n"
+        "from tests.live_asset_firewall import expect_firewall_violation, record_firewall_violation\n"
+        "def test_expected_plus_concurrent_unexpected():\n"
+        "    done = threading.Event()\n"
+        "    def _bg():\n"
+        "        try:\n"
+        "            record_firewall_violation('sentinel:concurrent_other_thread')\n"
+        "        finally:\n"
+        "            done.set()\n"
+        "    with expect_firewall_violation(match='allowed_probe'):\n"
+        "        record_firewall_violation('allowed_probe:suppressed')\n"
+        "        record_firewall_violation('sentinel:non_matching_same_thread')\n"
+        "        t = threading.Thread(target=_bg)\n"
+        "        t.start()\n"
+        "        assert done.wait(timeout=5.0)\n"
+        "        t.join(timeout=5.0)\n"
+    )
+    conc_proc = _run_child_pytest("expected_concurrent", conc_src)
+    conc_out = conc_proc.stdout + "\n" + conc_proc.stderr
+    assert conc_proc.returncode != 0, conc_out
+    assert "sentinel:non_matching_same_thread" in conc_out
+    assert "sentinel:concurrent_other_thread" in conc_out
+    assert "allowed_probe:suppressed" not in conc_out
+
+    # 5. Child channel health: malformed, truncated, unreadable, missing, overflow, missing ack vs valid ack
+    fake_repo = _create_synthetic_protected_repo(tmp_path / "g2_chan_repo")
+    fake_policy = fw.LiveAssetPolicy.from_repo(fake_repo)
+
+    # 5a. Malformed JSONL record
+    malformed_log = tmp_path / "malformed.jsonl"
+    with pytest.raises(fw.FirewallViolationError) as exc_mal:
+        with fw.checked_firewall_lifetime(fake_repo, policy=fake_policy, violation_log_path=malformed_log):
+            malformed_log.write_text("{not-valid-json\n", encoding="utf-8")
+    assert "malformed" in str(exc_mal.value).lower()
+
+    # 5b. Truncated / incomplete trailing record (missing newline)
+    trunc_log = tmp_path / "truncated.jsonl"
+    with pytest.raises(fw.FirewallViolationError) as exc_tr:
+        with fw.checked_firewall_lifetime(fake_repo, policy=fake_policy, violation_log_path=trunc_log):
+            trunc_log.write_text('{"pid": 123, "message": "partial"', encoding="utf-8")
+    assert "truncated" in str(exc_tr.value).lower() or "incomplete" in str(exc_tr.value).lower()
+
+    # 5c. Missing / deleted initialized log channel
+    missing_log = tmp_path / "deleted.jsonl"
+    with pytest.raises(fw.FirewallViolationError) as exc_miss:
+        with fw.checked_firewall_lifetime(fake_repo, policy=fake_policy, violation_log_path=missing_log):
+            missing_log.unlink()
+    assert "missing" in str(exc_miss.value).lower()
+
+    # 5d. Unreadable log channel (ACL deny RD, restored in finally)
+    unreadable_log = tmp_path / "unreadable.jsonl"
+    user = os.environ.get("USERNAME", "")
+    with pytest.raises(fw.FirewallViolationError) as exc_unr:
+        with fw.checked_firewall_lifetime(fake_repo, policy=fake_policy, violation_log_path=unreadable_log):
+            ic = subprocess.run(
+                ["icacls", str(unreadable_log), "/deny", f"{user}:(RD)"],
+                capture_output=True,
+                text=True,
+            )
+            assert ic.returncode == 0, ic.stderr
+    subprocess.run(["icacls", str(unreadable_log), "/remove:d", user], capture_output=True, text=True)
+    assert "unreadable" in str(exc_unr.value).lower()
+
+    # 5e. Overflow exceeding safe processing budget
+    overflow_log = tmp_path / "overflow.jsonl"
+    with pytest.raises(fw.FirewallViolationError) as exc_ovf:
+        with fw.checked_firewall_lifetime(
+            fake_repo, policy=fake_policy, violation_log_path=overflow_log, max_log_read_bytes=128
+        ):
+            overflow_log.write_text(
+                (json.dumps({"pid": 1, "message": "x" * 64}) + "\n") * 5,
+                encoding="utf-8",
+            )
+    assert "budget" in str(exc_ovf.value).lower() or "overflow" in str(exc_ovf.value).lower()
+
+    # 5f. Missing expected child completion acknowledgement vs valid acknowledgement
+    ack_log = tmp_path / "ack_missing.jsonl"
+    with pytest.raises(fw.FirewallViolationError) as exc_ack:
+        with fw.checked_firewall_lifetime(fake_repo, policy=fake_policy, violation_log_path=ack_log):
+            fw.register_expected_child_ack("child-token-missing")
+    assert "acknowledgement" in str(exc_ack.value).lower() or "ack" in str(exc_ack.value).lower()
+
+    ack_ok_log = tmp_path / "ack_ok.jsonl"
+    with fw.checked_firewall_lifetime(fake_repo, policy=fake_policy, violation_log_path=ack_ok_log):
+        fw.register_expected_child_ack("child-token-ok")
+        ack_ok_log.write_text(
+            json.dumps({"kind": "ack", "pid": os.getpid(), "token": "child-token-ok"}) + "\n",
+            encoding="utf-8",
+        )
+
+
+def test_step719_parent_protected_inventory_and_quiet_window(tmp_path: Path):
+    """Step 7.19 Task 2.6: parent before/after on success/failure/timeout/interrupt, temp roots, clone accounting."""
+    import json
+    import shutil
+    import sqlite3
+    import subprocess
+
+    from scripts import run_quality_gate as rqg
+
+    fake_repo = _create_synthetic_protected_repo(tmp_path / "p26_repo")
+    (fake_repo / "results" / "sub").mkdir(parents=True, exist_ok=True)
+    (fake_repo / "results" / "db.log").write_text("alpha", encoding="utf-8")
+    (fake_repo / "results" / "sub" / "existing.txt").write_text("alpha", encoding="utf-8")
+    (fake_repo / "favorites" / "existing.txt").write_text("alpha", encoding="utf-8")
+    fake_db = fake_repo / "data" / "kardenwort.db"
+    c = sqlite3.connect(str(fake_db))
+    c.execute("PRAGMA journal_mode=WAL;")
+    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+    c.commit()
+    c.close()
+
+    # 1. Clean quiet window on fake_repo succeeds and writes private manifest with separate timings
+    man_ok = tmp_path / "manifests" / "ok.json"
+    rc_ok, rep_ok = rqg._execute_with_protected_state_guard(
+        "canonical",
+        lambda: 0,
+        compact=True,
+        repo_root=fake_repo,
+        protected_mode="full",
+        manifest_path=man_ok,
+    )
+    assert rc_ok == 0 and rep_ok["deltas_count"] == 0 and rep_ok["certifying"] is True
+    assert rep_ok["outcome_kind"] == "success" and man_ok.is_file()
+    persisted_ok = json.loads(man_ok.read_text(encoding="utf-8"))
+    assert persisted_ok["final_exit"] == 0 and persisted_ok["pre_snapshot_s"] >= 0.0
+
+    # 2. Induced delta fails across ALL 4 outcomes: success, failure, timeout, interrupted (zero live mutation!)
+    def _mutate_nested() -> None:
+        (fake_repo / "results" / "sub" / "existing.txt").write_text("bravo", encoding="utf-8")
+
+    def _restore_nested() -> None:
+        (fake_repo / "results" / "sub" / "existing.txt").write_text("alpha", encoding="utf-8")
+
+    def _outcome_success() -> int:
+        _mutate_nested()
+        return 0
+
+    def _outcome_failure() -> int:
+        _mutate_nested()
+        return 1
+
+    def _outcome_timeout() -> int:
+        _mutate_nested()
+        raise subprocess.TimeoutExpired(cmd=["pytest"], timeout=5)
+
+    def _outcome_interrupt() -> int:
+        _mutate_nested()
+        raise KeyboardInterrupt()
+
+    outcome_matrix = [
+        ("success", _outcome_success, 1),
+        ("failure", _outcome_failure, 1),
+        ("timeout", _outcome_timeout, 124),
+        ("interrupted", _outcome_interrupt, 130),
+    ]
+    for expected_kind, fn, expected_rc in outcome_matrix:
+        man_path = tmp_path / "manifests" / f"{expected_kind}.json"
+        rc, rep = rqg._execute_with_protected_state_guard(
+            "E3",
+            fn,
+            compact=True,
+            repo_root=fake_repo,
+            protected_mode="full",
+            manifest_path=man_path,
+        )
+        _restore_nested()
+        assert rc == expected_rc, (expected_kind, rc, rep)
+        assert rep["outcome_kind"] == expected_kind
+        assert rep["deltas_count"] >= 1 and rep["certifying"] is False
+        assert any(d["key"] == "results_dir" for d in rep["deltas"])
+        assert json.loads(man_path.read_text(encoding="utf-8"))["deltas_count"] >= 1
+
+    # 3. Same-size db.log and favorites edits also fail parent guard
+    for label, target, expected_key in (
+        ("db_log", fake_repo / "results" / "db.log", "db_log"),
+        ("favorites", fake_repo / "favorites" / "existing.txt", "favorites_dir"),
+    ):
+        def _mut_target(p: Path = target) -> int:
+            p.write_text("bravo", encoding="utf-8")
+            return 0
+
+        rc_m, rep_m = rqg._execute_with_protected_state_guard(
+            "E1", _mut_target, compact=True, repo_root=fake_repo, protected_mode="full"
+        )
+        target.write_text("alpha", encoding="utf-8")
+        assert rc_m == 1 and any(d["key"] == expected_key for d in rep_m["deltas"]), (label, rep_m)
+
+    # 4. Track B clone accounting: WAL/SHM observation allowed on mode=ro; db_main edit or replica fails cert
+    def _ro_clone_touch_sidecars() -> int:
+        ro = sqlite3.connect(f"{fake_db.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            ro.execute("SELECT COUNT(*) FROM t;").fetchone()
+        finally:
+            ro.close()
+        return 0
+
+    rc_cl, rep_cl = rqg._execute_with_protected_state_guard(
+        "clone",
+        _ro_clone_touch_sidecars,
+        compact=True,
+        repo_root=fake_repo,
+        protected_mode="full",
+        is_clone=True,
+        clone_uses_owned_replica=False,
+    )
+    assert rc_cl == 0 and rep_cl["clone_accounting"]["db_main_unchanged"] is True
+    assert rep_cl["clone_accounting"]["certifies_live_invariance"] is True
+
+    # Owned replica alone NEVER proves live invariance
+    rc_rep, rep_rep = rqg._execute_with_protected_state_guard(
+        "clone",
+        lambda: 0,
+        compact=True,
+        repo_root=fake_repo,
+        protected_mode="full",
+        is_clone=True,
+        clone_uses_owned_replica=True,
+    )
+    assert rc_rep == 0 and rep_rep["certifying"] is False
+    assert rep_rep["clone_accounting"]["certifies_live_invariance"] is False
+
+    # Non-sidecar edit during clone still fails clone gate
+    rc_cl_bad, rep_cl_bad = rqg._execute_with_protected_state_guard(
+        "clone",
+        _outcome_success,
+        compact=True,
+        repo_root=fake_repo,
+        protected_mode="full",
+        is_clone=True,
+    )
+    _restore_nested()
+    assert rc_cl_bad == 1 and rep_cl_bad["deltas_count"] >= 1
+
+    # 5. Checkout tmp/ and external temp roots pass admission + child collection readiness; locked root fails
+    repo_root = Path(__file__).resolve().parents[2]
+    checkout_tmp = repo_root / "tmp" / f"p26_chk_{os.getpid()}"
+    external_tmp = tmp_path / "p26_ext"
+    checkout_tmp.mkdir(parents=True, exist_ok=True)
+    external_tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        for label, root_dir in (("checkout_tmp", checkout_tmp), ("external_tmp", external_tmp)):
+            test_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k.upper() not in ("SSLKEYLOGFILE", "KARDENWORT_ALLOW_LIVE_E6", "PYTEST_ADDOPTS")
+            }
+            test_env["TEMP"] = str(root_dir)
+            test_env["TMP"] = str(root_dir)
+            assert rqg._validate_gate_admission(f"adm:{label}", env=test_env) is None
+            col = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-p",
+                    "no:cacheprovider",
+                    "-c",
+                    "pytest-canonical.ini",
+                    f"--basetemp={root_dir / 'bt'}",
+                    "--collect-only",
+                    "-q",
+                    "tests/unit/test_grammar_and_validation.py",
+                ],
+                cwd=str(repo_root),
+                env=test_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            assert col.returncode == 0, (label, col.stdout, col.stderr)
+
+        # Inaccessible child root rejected pre-launch by admission
+        locked_root = external_tmp / "locked_temp"
+        locked_root.mkdir(exist_ok=True)
+        user = os.environ.get("USERNAME", "")
+        ic = subprocess.run(["icacls", str(locked_root), "/deny", f"{user}:(RD)"], capture_output=True, text=True)
+        assert ic.returncode == 0, ic.stderr
+        try:
+            adm_bad = rqg._validate_gate_admission(
+                "adm:locked", env={"TEMP": str(locked_root), "TMP": str(locked_root)}
+            )
+            assert adm_bad is not None and not adm_bad.ok
+        finally:
+            subprocess.run(["icacls", str(locked_root), "/remove:d", user], capture_output=True, text=True)
+            if locked_root.exists():
+                locked_root.rmdir()
+    finally:
+        if checkout_tmp.exists():
+            shutil.rmtree(checkout_tmp, ignore_errors=True)

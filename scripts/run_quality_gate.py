@@ -26,9 +26,16 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tests.live_asset_firewall import (  # noqa: E402
+    STANDIN_PROTECTED_ROOT_ENV,
     UnsafeTestStorageError,
+    _CORE_PROTECTED_ASSET_KEYS,
+    _REQUIRED_PROTECTED_ASSET_KEYS,
+    _UNHEALTHY_ASSET_STATUSES,
     collect_active_policies,
+    diff_protected_assets,
+    format_protected_asset_deltas,
     resolve_live_db_path,
+    snapshot_protected_assets,
     validate_test_storage_paths,
 )
 from tests.static import CANONICAL_TEST_MANIFEST, FROZEN_LEGACY_TEST_FILES  # noqa: E402
@@ -110,6 +117,9 @@ _ENTROPY_DISPOSITIONS_PATH = REPO_ROOT / "scripts" / "entropy_dispositions.json"
 _GATE_INVENTORY_PATH = REPO_ROOT / "scripts" / "quality_gate_inventory.json"
 _GATE_PLUGIN_MODULE = "scripts.quality_gate_report_plugin"
 _WILDCARD_CHARS = frozenset({"*", "?"})
+_CERTIFYING_FULL_TIERS = frozenset({"canonical", "clone", "E7"})
+_PROTECTED_STATE_MODES = ("auto", "core", "full")
+_CLONE_SIDECAR_KEYS = frozenset({"db_wal", "db_shm"})
 
 
 @dataclass(frozen=True)
@@ -1121,10 +1131,13 @@ def _build_discovery_command(
     extra_targets: tuple[str, ...],
     disc_path: Path,
     disc_id: str,
+    basetemp: Path | None = None,
 ) -> list[str]:
     cmd = [sys.executable, "-m", "pytest"]
     if spec.config_file:
         cmd.extend(["-c", spec.config_file])
+    if basetemp is not None:
+        cmd.append(f"--basetemp={basetemp}")
     cmd.extend([
         *extra_targets,
         "--collect-only",
@@ -1263,7 +1276,7 @@ def _discover_tier_population(
     safe_name = _safe_report_stem(spec.name)
     disc_id = f"collect-{safe_name}-{uuid.uuid4().hex}"
     disc_path = temp_dir / f"{disc_id}.json"
-    cmd = _build_discovery_command(spec, extra_targets, disc_path, disc_id)
+    cmd = _build_discovery_command(spec, extra_targets, disc_path, disc_id, basetemp=temp_dir / "bt_collect")
     outcome = _run_subprocess(
         f"{spec.name}:discover",
         cmd,
@@ -1289,10 +1302,13 @@ def _build_execute_command(
     extra_exec_args: tuple[str, ...],
     exec_path: Path,
     exec_id: str,
+    basetemp: Path | None = None,
 ) -> list[str]:
     cmd = [sys.executable, "-m", "pytest"]
     if spec.config_file:
         cmd.extend(["-c", spec.config_file])
+    if basetemp is not None:
+        cmd.append(f"--basetemp={basetemp}")
     cmd.extend([
         *extra_targets,
         *spec.pytest_args,
@@ -1356,7 +1372,9 @@ def _run_verified_pytest_tier(
                     details=inv_load_err or "invalid inventory", certifying=False,
                 )
             expected_item_markers = active_inv.get("item_markers")
-        cmd = _build_execute_command(spec, extra_targets, extra_exec_args, exec_path, exec_id)
+        cmd = _build_execute_command(
+            spec, extra_targets, extra_exec_args, exec_path, exec_id, basetemp=tmp_dir / "bt_exec"
+        )
         proc_outcome = _run_subprocess(
             spec.name, cmd, timeout=3600, env=step_env, log_dir=tmp_dir / "logs", strip_pytest_addopts=True
         )
@@ -2078,6 +2096,217 @@ def _dispatch_tier(tier: str, compact: bool, allow_skip: bool = False) -> int:
     return handlers[tier](compact)
 
 
+def _resolve_protected_state_include_results(tier: str, mode: str) -> bool:
+    if mode == "full":
+        return True
+    if mode == "core":
+        return False
+    return tier in _CERTIFYING_FULL_TIERS
+
+
+def _resolve_standin_root(repo_root: Path, env: Mapping[str, str] | None) -> Path | None:
+    source_env = os.environ if env is None else env
+    raw = str(source_env.get(STANDIN_PROTECTED_ROOT_ENV, "") or "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw).resolve()
+    if candidate == repo_root.resolve():
+        return None
+    return candidate
+
+
+def _capture_protected_window_snapshot(
+    repo_root: Path,
+    *,
+    include_results_tree: bool,
+    standin_root: Path | None = None,
+) -> tuple[dict[str, dict[str, dict[str, Any]]], float]:
+    t0 = time.perf_counter()
+    snaps: dict[str, dict[str, dict[str, Any]]] = {
+        "primary": snapshot_protected_assets(repo_root, include_results_tree=include_results_tree)
+    }
+    if standin_root is not None:
+        snaps["standin"] = snapshot_protected_assets(standin_root, include_results_tree=True)
+    return snaps, time.perf_counter() - t0
+
+
+def _is_healthy_clone_sidecar_delta(delta: Mapping[str, Any]) -> bool:
+    if delta.get("key") not in _CLONE_SIDECAR_KEYS:
+        return False
+    b_st = (delta.get("before") or {}).get("status")
+    a_st = (delta.get("after") or {}).get("status")
+    return b_st not in _UNHEALTHY_ASSET_STATUSES and a_st not in _UNHEALTHY_ASSET_STATUSES
+
+
+def _evaluate_clone_protected_accounting(
+    before: Mapping[str, Mapping[str, Any]],
+    after: Mapping[str, Mapping[str, Any]],
+    *,
+    required_keys: frozenset[str],
+    uses_owned_replica: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    all_deltas = diff_protected_assets(before, after, required_keys=required_keys)
+    blocking = [d for d in all_deltas if not _is_healthy_clone_sidecar_delta(d)]
+    sidecar_deltas = [d for d in all_deltas if _is_healthy_clone_sidecar_delta(d)]
+    db_main_unchanged = not any(d.get("key") == "db_main" for d in all_deltas)
+    accounting = {
+        "track": "B_clone",
+        "db_main_unchanged": db_main_unchanged,
+        "db_wal_before": (before.get("db_wal") or {}).get("status"),
+        "db_wal_after": (after.get("db_wal") or {}).get("status"),
+        "db_shm_before": (before.get("db_shm") or {}).get("status"),
+        "db_shm_after": (after.get("db_shm") or {}).get("status"),
+        "sidecar_delta_keys": [d.get("key") for d in sidecar_deltas],
+        "uses_owned_replica": uses_owned_replica,
+        "certifies_live_invariance": (not uses_owned_replica) and (len(blocking) == 0),
+    }
+    return blocking, accounting
+
+
+def _evaluate_window_deltas(
+    before_maps: Mapping[str, Mapping[str, Mapping[str, Any]]],
+    after_maps: Mapping[str, Mapping[str, Mapping[str, Any]]],
+    *,
+    include_results: bool,
+    is_clone: bool,
+    clone_uses_owned_replica: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    primary_req = _REQUIRED_PROTECTED_ASSET_KEYS if include_results else _CORE_PROTECTED_ASSET_KEYS
+    clone_report: dict[str, Any] | None = None
+    if is_clone:
+        blocking, clone_report = _evaluate_clone_protected_accounting(
+            before_maps.get("primary", {}),
+            after_maps.get("primary", {}),
+            required_keys=primary_req,
+            uses_owned_replica=clone_uses_owned_replica,
+        )
+    else:
+        blocking = diff_protected_assets(
+            before_maps.get("primary", {}),
+            after_maps.get("primary", {}),
+            required_keys=primary_req,
+        )
+    if "standin" in before_maps or "standin" in after_maps:
+        standin_deltas = diff_protected_assets(
+            before_maps.get("standin", {}),
+            after_maps.get("standin", {}),
+            required_keys=_REQUIRED_PROTECTED_ASSET_KEYS,
+        )
+        for item in standin_deltas:
+            tagged = dict(item)
+            tagged["key"] = f"standin:{tagged.get('key', 'unknown')}"
+            blocking.append(tagged)
+    return blocking, clone_report
+
+
+def _write_private_protected_manifest(manifest_path: Path | None, payload: Mapping[str, Any]) -> None:
+    if manifest_path is None:
+        return
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def _execute_with_protected_state_guard(
+    tier: str,
+    workload_fn: Callable[[], int],
+    *,
+    compact: bool,
+    repo_root: Path = REPO_ROOT,
+    env: Mapping[str, str] | None = None,
+    protected_mode: str = "auto",
+    manifest_path: Path | None = None,
+    is_clone: bool = False,
+    clone_uses_owned_replica: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    """Run workload_fn inside a before/after protected-asset boundary covering success, failure, timeout, interrupt."""
+    run_id = f"gate-{_safe_report_stem(tier)}-{uuid.uuid4().hex[:12]}"
+    include_results = _resolve_protected_state_include_results(tier, protected_mode)
+    standin_root = _resolve_standin_root(repo_root, env)
+    before_maps, pre_s = _capture_protected_window_snapshot(
+        repo_root, include_results_tree=include_results, standin_root=standin_root
+    )
+    workload_rc = 1
+    outcome_kind = "failure"
+    t_work = time.perf_counter()
+    try:
+        workload_rc = int(workload_fn())
+        outcome_kind = "success" if workload_rc == 0 else "failure"
+    except subprocess.TimeoutExpired:
+        workload_rc = 124
+        outcome_kind = "timeout"
+    except KeyboardInterrupt:
+        workload_rc = 130
+        outcome_kind = "interrupted"
+    finally:
+        workload_s = time.perf_counter() - t_work
+        after_maps, post_s = _capture_protected_window_snapshot(
+            repo_root, include_results_tree=include_results, standin_root=standin_root
+        )
+        blocking_deltas, clone_report = _evaluate_window_deltas(
+            before_maps,
+            after_maps,
+            include_results=include_results,
+            is_clone=is_clone,
+            clone_uses_owned_replica=clone_uses_owned_replica,
+        )
+        scope_label = "full" if include_results else "core"
+        certifying = include_results and len(blocking_deltas) == 0 and not clone_uses_owned_replica
+        if clone_report is not None:
+            certifying = certifying and bool(clone_report.get("certifies_live_invariance"))
+        report: dict[str, Any] = {
+            "run_id": run_id,
+            "tier": tier,
+            "outcome_kind": outcome_kind,
+            "workload_exit": workload_rc,
+            "protected_state_scope": scope_label,
+            "pre_snapshot_s": round(pre_s, 4),
+            "workload_s": round(workload_s, 4),
+            "post_snapshot_s": round(post_s, 4),
+            "deltas_count": len(blocking_deltas),
+            "certifying": certifying,
+            "clone_accounting": clone_report,
+            "deltas": blocking_deltas,
+        }
+        _write_private_protected_manifest(manifest_path, report)
+        if blocking_deltas:
+            details = format_protected_asset_deltas(blocking_deltas)
+            summary = (
+                f"{len(blocking_deltas)} blocking delta(s) on {outcome_kind} "
+                f"(scope={scope_label}, pre={pre_s:.2f}s, post={post_s:.2f}s)"
+            )
+            _print_outcome(
+                StepOutcome(
+                    f"protected-state:{tier}",
+                    False,
+                    pre_s + post_s,
+                    summary,
+                    details=details,
+                    certifying=False,
+                ),
+                compact,
+            )
+        else:
+            note = "full recursive tree" if include_results else "core classes (full results_dir deferred)"
+            if clone_uses_owned_replica:
+                note = "owned replica only (does not prove live invariance)"
+            summary = f"0 deltas on {outcome_kind} (scope={scope_label}: {note}, pre={pre_s:.2f}s, post={post_s:.2f}s)"
+            _print_outcome(
+                StepOutcome(
+                    f"protected-state:{tier}",
+                    True,
+                    pre_s + post_s,
+                    summary,
+                    certifying=certifying,
+                ),
+                compact,
+            )
+
+    final_rc = workload_rc if workload_rc != 0 else (1 if blocking_deltas else 0)
+    report["final_exit"] = final_rc
+    _write_private_protected_manifest(manifest_path, report)
+    return final_rc, report
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Echeloned quality gate runner for Kardenwort Desk.")
     parser.add_argument("--tier", required=True, choices=TIER_CHOICES, help="Quality gate echelon to run.")
@@ -2095,12 +2324,49 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "(missing KARDENWORT_HOLDOUT_ROOT, all-skipped E5, missing openspec, missing live DB for clone)."
         ),
     )
+    parser.add_argument(
+        "--protected-state-mode",
+        choices=_PROTECTED_STATE_MODES,
+        default="auto",
+        help="Outer parent before/after protected-asset inventory scope (auto, core, or full).",
+    )
+    parser.add_argument(
+        "--protected-manifest",
+        default=None,
+        help="Optional owned file path for writing private before/after protected-state manifest JSON.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    return _dispatch_tier(args.tier, args.compact, allow_skip=args.allow_skip)
+    admission_err = _validate_gate_admission(f"admission:{args.tier}")
+    if admission_err is not None:
+        _print_outcome(admission_err, args.compact)
+        return 1
+    manifest_path = Path(args.protected_manifest).resolve() if args.protected_manifest else None
+    if manifest_path is not None:
+        try:
+            validate_test_storage_paths(
+                collect_active_policies(REPO_ROOT),
+                extra_paths={"protected_manifest": str(manifest_path.parent)},
+                verify_accessible=True,
+            )
+        except UnsafeTestStorageError as exc:
+            _print_outcome(
+                StepOutcome(f"admission:{args.tier}", False, 0.0, str(exc), details=str(exc), certifying=False),
+                args.compact,
+            )
+            return 1
+    final_rc, _ = _execute_with_protected_state_guard(
+        args.tier,
+        lambda: _dispatch_tier(args.tier, args.compact, allow_skip=args.allow_skip),
+        compact=args.compact,
+        protected_mode=args.protected_state_mode,
+        manifest_path=manifest_path,
+        is_clone=(args.tier == "clone"),
+    )
+    return final_rc
 
 
 if __name__ == "__main__":

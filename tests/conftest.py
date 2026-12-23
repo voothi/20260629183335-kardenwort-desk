@@ -28,6 +28,7 @@ from tests.live_asset_firewall import (
     prepare_isolated_browser_launch,
     record_firewall_violation,
     scoped_env_and_cwd,
+    set_firewall_scope,
     validate_test_storage_paths,
 )
 
@@ -101,6 +102,7 @@ def pytest_configure(config):
     os.environ.pop("SSLKEYLOGFILE", None)
     os.environ["CHROME_LOG_FILE"] = str(config._owned_chrome_log)
 
+    config._firewall_session_failures = []
     if not _is_explicit_live_e6_run(config):
         fw_dir = owned_root / "offline_firewall"
         violation_log = fw_dir / "child_violations.jsonl"
@@ -111,6 +113,7 @@ def pytest_configure(config):
             violation_log_path=violation_log,
             live_secrets_override=Path(policies[0].live_secrets_path),
         )
+        set_firewall_scope("collection")
         existing_pp = os.environ.get("PYTHONPATH", "")
         pp_parts = [p for p in existing_pp.split(os.pathsep) if p] if existing_pp else []
         for entry in (str(REPO_ROOT), str(boot_dir)):
@@ -190,7 +193,50 @@ def browser_type_launch_args(browser_type_launch_args, pytestconfig):
     return {**browser_type_launch_args, "args": launch_args, "env": iso_env}
 
 
+def _format_firewall_summary(stage: str, summary) -> str:
+    lines = [f"Unhandled Live-Asset Firewall violation(s) at {stage} (total={summary.total}):"]
+    lines.extend(f"  - {item}" for item in summary.samples)
+    if summary.omitted > 0:
+        lines.append(f"  - ... ({summary.omitted} more omitted)")
+    return "\n".join(lines)
+
+
+def pytest_collection_finish(session):
+    if getattr(session.config, "_live_firewall_policy", None) is not None:
+        set_firewall_scope("session_setup")
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session, exitstatus):
+    if getattr(session.config, "_live_firewall_policy", None) is None:
+        return
+    set_firewall_scope("session_finalize")
+    summary = consume_firewall_violation_summary(finalize=True)
+    if summary.total > 0:
+        report = _format_firewall_summary("session_finalize", summary)
+        failures = getattr(session.config, "_firewall_session_failures", None)
+        if failures is not None:
+            failures.append(report)
+        print(report, file=sys.stderr)
+        if int(getattr(session, "exitstatus", exitstatus)) == 0:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_terminal_summary(terminalreporter, exitstatus, config):
+    failures = getattr(config, "_firewall_session_failures", None) or []
+    if not failures:
+        return
+    terminalreporter.write_sep("=", "Live-Asset Firewall Session Accounting", red=True)
+    for msg in failures:
+        terminalreporter.write_line(msg)
+
+
 def pytest_unconfigure(config):
+    if getattr(config, "_live_firewall_policy", None) is not None:
+        set_firewall_scope("unconfigure")
+        late = consume_firewall_violation_summary(finalize=True)
+        if late.total > 0:
+            print(_format_firewall_summary("unconfigure", late), file=sys.stderr)
     disable_live_asset_firewall()
     saved_env = getattr(config, "_saved_env", None)
     if saved_env is not None:
@@ -249,17 +295,27 @@ def capture_raw_stdout_in_tests(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def assert_no_unhandled_firewall_violations():
-    """Fail teardown if any unhandled Live-Asset Firewall breach occurred (even if swallowed by except Exception)."""
-    consume_firewall_violation_summary()
-    yield
-    summary = consume_firewall_violation_summary()
-    if summary.total > 0:
-        lines = [f"Unhandled Live-Asset Firewall violation(s) recorded (total={summary.total}):"]
-        lines.extend(f"  - {item}" for item in summary.samples)
-        if summary.omitted > 0:
-            lines.append(f"  - ... ({summary.omitted} more omitted)")
-        pytest.fail("\n".join(lines))
+def assert_no_unhandled_firewall_violations(request):
+    """Fail if any unhandled Live-Asset Firewall breach occurred before, during, or after this test."""
+    pre_summary = consume_firewall_violation_summary(finalize=False)
+    if pre_summary.total > 0:
+        pre_report = _format_firewall_summary(f"pre-case:{request.node.nodeid}", pre_summary)
+        failures = getattr(request.config, "_firewall_session_failures", None)
+        if failures is not None:
+            failures.append(pre_report)
+        pytest.fail(pre_report)
+    set_firewall_scope(f"case:{request.node.nodeid}")
+    try:
+        yield
+    finally:
+        post_summary = consume_firewall_violation_summary(finalize=False)
+        set_firewall_scope("inter-test")
+        if post_summary.total > 0:
+            post_report = _format_firewall_summary(f"case:{request.node.nodeid}", post_summary)
+            failures = getattr(request.config, "_firewall_session_failures", None)
+            if failures is not None:
+                failures.append(post_report)
+            pytest.fail(post_report)
 
 
 @pytest.fixture(autouse=True)

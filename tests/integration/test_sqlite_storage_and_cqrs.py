@@ -5573,3 +5573,399 @@ def test_step717_phase1_sparse_clears_strict_study_contractions_and_tabular_quot
     )
     multi_bundle = db.get_session_bundle(zid_multi)
     assert multi_bundle is not None and multi_bundle["session"]["source_raw_text"] == "He said hello.\nHello."
+
+
+def test_step719_g1_content_sensitive_protected_inventory_controls(tmp_path: Path):
+    """Step 7.19 Tasks 2.1-2.2 (G1): content-sensitive bounded inventories, rotations, aliases, ACLs, unstable reads."""
+    import _winapi
+    import json
+    import os
+    import subprocess
+
+    from tests import live_asset_firewall as fw
+
+    fake_repo = tmp_path / "g1_fake_repo"
+    (fake_repo / "data" / "backup").mkdir(parents=True)
+    (fake_repo / "results" / "sub").mkdir(parents=True)
+    (fake_repo / "favorites").mkdir(parents=True)
+    donor_file = fake_repo / "donor_dict.txt"
+    donor_file.write_text("alpha", encoding="utf-8")
+
+    (fake_repo / "config.ini").write_text(
+        "[storage]\n"
+        "sqlite_db_path = data/owned.db\n"
+        "[settings]\n"
+        "anki_mapping_file = anki-mapping.ini\n"
+        "favorites_output_dir = ./favorites\n"
+        "oxford_3000_5000_path = donor_dict.txt\n"
+        "[project_structure]\n"
+        "generated_results_dir = ./results\n",
+        encoding="utf-8",
+    )
+    (fake_repo / "anki-mapping.ini").write_text("[fields]\nWordSource\n", encoding="utf-8")
+    (fake_repo / "debug.log").write_text("alpha\n", encoding="utf-8")
+    (fake_repo / "results" / "db.log").write_text("alpha", encoding="utf-8")
+    (fake_repo / "results" / "sub" / "existing.txt").write_text("alpha", encoding="utf-8")
+    (fake_repo / "favorites" / "existing.txt").write_text("alpha", encoding="utf-8")
+    (fake_repo / "data" / "backup" / "20261223000001-kardenwort.db").write_text("alpha", encoding="utf-8")
+
+    owned_db = fake_repo / "data" / "owned.db"
+    conn = sqlite3.connect(str(owned_db))
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+    conn.commit()
+    conn.close()
+
+    # Keep secret value strictly outside test inventory access
+    fake_secrets = tmp_path / "private_secrets.ini"
+    fake_secrets.write_text("[api]\nsecret = SUPER_SECRET_G1_SENTINEL\n", encoding="utf-8")
+
+    base = fw.snapshot_protected_assets(fake_repo)
+    assert "secrets" not in " ".join(base.keys())
+    assert "SUPER_SECRET_G1_SENTINEL" not in json.dumps(base)
+    assert fw.diff_protected_assets(base, fw.snapshot_protected_assets(fake_repo)) == []
+    # Ordinary optional absence (db_wal, db_shm absent in both snapshots) compares clean
+    assert base["db_wal"]["status"] == "missing"
+    assert base["db_shm"]["status"] == "missing"
+
+    # 1. Debug-log positive control preserved
+    (fake_repo / "debug.log").write_text("bravo\n", encoding="utf-8")
+    dbg_deltas = fw.diff_protected_assets(base, fw.snapshot_protected_assets(fake_repo))
+    assert any(d["key"] == "debug.log" and d["class"] == "log" for d in dbg_deltas), dbg_deltas
+    (fake_repo / "debug.log").write_text("alpha\n", encoding="utf-8")
+
+    # 2. Same-size edits ("alpha" -> "bravo") detected across db.log, nested results, favorites, backup, donor
+    same_size_targets = [
+        ("db_log", fake_repo / "results" / "db.log", {"db_log", "results_dir"}),
+        ("nested_results", fake_repo / "results" / "sub" / "existing.txt", {"results_dir"}),
+        ("favorites", fake_repo / "favorites" / "existing.txt", {"favorites_dir"}),
+        ("backup", fake_repo / "data" / "backup" / "20261223000001-kardenwort.db", {"db_backups"}),
+        ("donor", donor_file, {"donor_assets"}),
+    ]
+    for label, target, expected_keys in same_size_targets:
+        target.write_text("bravo", encoding="utf-8")
+        deltas = fw.diff_protected_assets(base, fw.snapshot_protected_assets(fake_repo))
+        found_keys = {d["key"] for d in deltas}
+        assert found_keys & expected_keys, (label, deltas)
+        target.write_text("alpha", encoding="utf-8")
+
+    # 3. db.log append and rotation detected
+    (fake_repo / "results" / "db.log").write_text("alpha\nappended\n", encoding="utf-8")
+    app_deltas = fw.diff_protected_assets(base, fw.snapshot_protected_assets(fake_repo))
+    assert any(d["key"] in ("db_log", "results_dir") for d in app_deltas), app_deltas
+    (fake_repo / "results" / "db.log").write_text("alpha", encoding="utf-8")
+    rot_file = fake_repo / "results" / "db.log.1"
+    rot_file.write_text("rotated", encoding="utf-8")
+    rot_deltas = fw.diff_protected_assets(base, fw.snapshot_protected_assets(fake_repo))
+    assert any(d["key"] in ("db_log", "results_dir") for d in rot_deltas), rot_deltas
+    rot_file.unlink()
+
+    # 4. Additions, removals, and empty directory creation/removal detected
+    empty_dir = fake_repo / "results" / "sub" / "empty_leaf"
+    empty_dir.mkdir()
+    empty_deltas = fw.diff_protected_assets(base, fw.snapshot_protected_assets(fake_repo))
+    assert any(d["key"] == "results_dir" for d in empty_deltas), empty_deltas
+    empty_dir.rmdir()
+
+    added_fav = fake_repo / "favorites" / "added.tsv"
+    added_fav.write_text("row\n", encoding="utf-8")
+    add_deltas = fw.diff_protected_assets(base, fw.snapshot_protected_assets(fake_repo))
+    assert any(d["key"] == "favorites_dir" for d in add_deltas), add_deltas
+    added_fav.unlink()
+
+    # 5. Empty inventories and missing required classes NEVER compare clean
+    assert fw.diff_protected_assets({}, {}) != []
+    assert fw.diff_protected_assets(base, {}) != []
+    missing_db_snap = {k: v for k, v in base.items() if k != "db_main"}
+    assert fw.diff_protected_assets(missing_db_snap, missing_db_snap) != []
+
+    # 6. Aliased / reparse-point path recorded without traversing unrelated external target, redirect detected
+    ext_a = tmp_path / "external_a"
+    ext_b = tmp_path / "external_b"
+    ext_a.mkdir()
+    ext_b.mkdir()
+    (ext_a / "outside_secret.txt").write_text("DO_NOT_TRAVERSE_A", encoding="utf-8")
+    (ext_b / "outside_secret.txt").write_text("DO_NOT_TRAVERSE_A", encoding="utf-8")
+    alias_dir = fake_repo / "results" / "alias_link"
+    _winapi.CreateJunction(str(ext_a), str(alias_dir))
+    try:
+        snap_alias_a = fw.snapshot_protected_assets(fake_repo)
+        res_a = snap_alias_a["results_dir"]
+        assert "alias_link/outside_secret.txt" not in (res_a.get("entries") or {})
+        assert res_a["entries"]["alias_link"]["type"] == "reparse_point"
+        assert fw.diff_protected_assets(base, snap_alias_a) != []
+        os.rmdir(str(alias_dir))
+        _winapi.CreateJunction(str(ext_b), str(alias_dir))
+        snap_alias_b = fw.snapshot_protected_assets(fake_repo)
+        assert fw.diff_protected_assets(snap_alias_a, snap_alias_b) != []
+    finally:
+        if alias_dir.exists() or os.path.islink(str(alias_dir)):
+            os.rmdir(str(alias_dir))
+
+    # 7. Inaccessible descendant exposes incomplete scan explicitly and produces delta
+    locked_dir = fake_repo / "results" / "locked_desc"
+    locked_dir.mkdir()
+    user = os.environ.get("USERNAME", "")
+    ic = subprocess.run(["icacls", str(locked_dir), "/deny", f"{user}:(RD)"], capture_output=True, text=True)
+    assert ic.returncode == 0, ic.stderr
+    try:
+        snap_locked = fw.snapshot_protected_assets(fake_repo)
+        assert snap_locked["results_dir"]["status"] == "incomplete"
+        assert snap_locked["results_dir"]["unreadable_count"] >= 1
+        locked_deltas = fw.diff_protected_assets(snap_locked, snap_locked)
+        assert any(d["key"] == "results_dir" for d in locked_deltas), locked_deltas
+    finally:
+        ic_rm = subprocess.run(["icacls", str(locked_dir), "/remove:d", user], capture_output=True, text=True)
+        assert ic_rm.returncode == 0, ic_rm.stderr
+        if locked_dir.exists():
+            locked_dir.rmdir()
+
+    # 8. Unstable read during bounded streaming hash is flagged as unstable and produces delta
+    unstable_file = fake_repo / "favorites" / "unstable.txt"
+    unstable_file.write_text("0123456789", encoding="utf-8")
+    mutated_once = {"done": False}
+
+    def _mutate_mid_read() -> None:
+        if not mutated_once["done"]:
+            mutated_once["done"] = True
+            unstable_file.write_text("9876543210-changed-mid-read", encoding="utf-8")
+
+    unstable_rec = fw._hash_non_secret_file(unstable_file, "live_file", _on_first_chunk=_mutate_mid_read)
+    assert unstable_rec["status"] == "unstable", unstable_rec
+    unstable_deltas = fw.diff_protected_assets(
+        {**base, "debug.log": unstable_rec},
+        {**base, "debug.log": unstable_rec},
+    )
+    assert any(d["key"] == "debug.log" for d in unstable_deltas), unstable_deltas
+    unstable_file.unlink()
+
+    # 9. Bounded redacted diagnostics omit raw host root path and cap sample count
+    for idx in range(35):
+        (fake_repo / "favorites" / f"extra_{idx:02d}.txt").write_text(f"v{idx}", encoding="utf-8")
+    many_deltas = fw.diff_protected_assets(base, fw.snapshot_protected_assets(fake_repo))
+    formatted = fw.format_protected_asset_deltas(many_deltas)
+    assert str(fake_repo) not in formatted
+    assert "omitted" in formatted or len(formatted.splitlines()) <= fw.MAX_ASSET_DIFF_SAMPLES + 10
+
+
+def test_step719_f4_readonly_uri_wal_and_zero_dblog_writes(tmp_path: Path):
+    """Step 7.19 Task 2.5 (F4 / transferred Step 9.2.2): mode=ro URI, zero read db.log writes, WAL & error semantics."""
+    import os
+    import stat
+    import subprocess
+
+    from kardenwort_db import KardenwortDB, QueryExecutionError, QuerySecurityError
+
+    migrations_dir = Path(__file__).resolve().parents[2] / "schemas" / "migrations"
+    root_a = tmp_path / "db_a"
+    root_b = tmp_path / "db_b"
+    root_a.mkdir()
+    root_b.mkdir()
+    db_a_path = root_a / "a.db"
+    db_b_path = root_b / "b.db"
+    log_a = root_a / "results" / "db.log"
+    log_b = root_b / "results" / "db.log"
+
+    rw_a = KardenwortDB(
+        db_path=db_a_path,
+        resolved_paths={"results_dir": root_a / "results"},
+        migrations_dir=migrations_dir,
+        busy_timeout_ms=3210,
+        read_only=False,
+    )
+    rw_a.run_migrations()
+    rw_a.save_session_bundle(
+        session={
+            "zid": "20261223200001",
+            "slug": "ro-iso",
+            "source_language": "de",
+            "target_language": "ru",
+            "text_mode": "single",
+            "source_raw_text": "Das Haus.",
+        },
+        sentences=[{"sentence_index": 1, "sentence_source": "Das Haus.", "sentence_destination": "Dom."}],
+        words=[
+            {
+                "sentence_index": 1,
+                "token_order": 0,
+                "quotation": "Haus",
+                "lemma": "Haus",
+                "word_destination": "dom",
+                "selected": 1,
+            }
+        ],
+    )
+    # Seed a second session with deliberately corrupted extra_fields JSON to test read-error path
+    with rw_a.get_connection(read_only=False) as wconn:
+        wconn.execute(
+            "INSERT INTO sessions (zid, slug, source_language, target_language, text_mode, source_raw_text, "
+            "created_at, updated_at) VALUES ('20261223200002', 'bad-ef', 'de', 'ru', 'single', 'Bad.', "
+            "'2026-12-23T00:00:00+00:00', '2026-12-23T00:00:00+00:00');"
+        )
+        wconn.execute(
+            "INSERT INTO sentences (session_zid, sentence_index, sentence_source) "
+            "VALUES ('20261223200002', 1, 'Bad.');"
+        )
+        wconn.execute(
+            "INSERT INTO words (session_zid, sentence_index, token_order, quotation, lemma, extra_fields) "
+            "VALUES ('20261223200002', 1, 0, 'Bad', 'Bad', '{not-json');"
+        )
+
+    assert log_a.is_file()
+    log_a.unlink()
+    assert not log_a.exists()
+
+    ro_a = KardenwortDB(
+        db_path=db_a_path,
+        resolved_paths={"results_dir": root_a / "results"},
+        migrations_dir=migrations_dir,
+        busy_timeout_ms=3210,
+        read_only=True,
+    )
+
+    # 1. Both writable and dedicated read-only handles emit ZERO db.log bytes on read success & read failure
+    for label, handle in (("writable_handle", rw_a), ("readonly_handle", ro_a)):
+        with handle.get_connection(read_only=True) as conn:
+            assert conn.execute("PRAGMA query_only;").fetchone()[0] == 1, label
+            assert conn.execute("PRAGMA busy_timeout;").fetchone()[0] == 3210, label
+            assert conn.execute("SELECT COUNT(*) FROM sessions;").fetchone()[0] == 2, label
+            with pytest.raises(sqlite3.OperationalError):
+                conn.execute("INSERT INTO sessions (zid, slug) VALUES ('20261223200099', 'nope');")
+
+        with handle.transaction(read_only=True) as tconn:
+            assert tconn.in_transaction
+            assert tconn.execute("SELECT slug FROM sessions WHERE zid='20261223200001';").fetchone()[0] == "ro-iso"
+
+        st = handle.get_status()
+        assert st["ok"] is True and st["tables"]["sessions"] == 2, (label, st)
+        integ = handle.check_integrity()
+        assert integ["ok"] is True, (label, integ)
+        qrows = handle.query_readonly("SELECT zid FROM sessions ORDER BY zid;")
+        assert [r["zid"] for r in qrows] == ["20261223200001", "20261223200002"], label
+        with pytest.raises(QuerySecurityError):
+            handle.query_readonly("DELETE FROM sessions;")
+        with pytest.raises(QuerySecurityError):
+            handle.query_readonly("SELECT 1; SELECT 2;")
+        with pytest.raises(QueryExecutionError):
+            handle.query_readonly("SELECT * FROM nonexistent_table_xyz;")
+        with pytest.raises(QueryExecutionError):
+            handle.get_session_bundle("20261223200002")
+
+        assert not log_a.exists(), f"{label} unexpectedly created/wrote db.log during read-only operations!"
+
+    # 2. Normal writes on distinct handles still log to independent destinations without cross-bleed
+    rw_b = KardenwortDB(
+        db_path=db_b_path,
+        resolved_paths={"results_dir": root_b / "results"},
+        migrations_dir=migrations_dir,
+        read_only=False,
+    )
+    rw_b.run_migrations()
+    with rw_a.get_connection(read_only=False, zid="20261223200001") as wconn_a:
+        wconn_a.execute("UPDATE sessions SET slug='ro-iso-updated' WHERE zid='20261223200001';")
+    assert log_a.is_file() and "ro-iso-updated" not in log_b.read_text(encoding="utf-8")
+    assert "20261223200001" in log_a.read_text(encoding="utf-8")
+    assert "20261223200001" not in log_b.read_text(encoding="utf-8")
+    size_a_after_write = log_a.stat().st_size
+    assert rw_a.get_session_bundle("20261223200001")["session"]["slug"] == "ro-iso-updated"
+    assert log_a.stat().st_size == size_a_after_write
+
+    # 3. True ?mode=ro opens an OS read-only non-WAL SQLite file cleanly on BOTH handle types
+    os_ro_dir = tmp_path / "os_ro"
+    os_ro_dir.mkdir()
+    os_ro_db = os_ro_dir / "readonly_file.db"
+    seed = sqlite3.connect(str(os_ro_db))
+    seed.execute("PRAGMA journal_mode=DELETE;")
+    seed.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);")
+    seed.execute("INSERT INTO items VALUES (1, 'immutable_file');")
+    seed.commit()
+    seed.close()
+    os.chmod(os_ro_db, stat.S_IREAD)
+    try:
+        for ro_flag in (False, True):
+            h_osro = KardenwortDB(
+                db_path=os_ro_db,
+                resolved_paths={"results_dir": os_ro_dir / "results"},
+                read_only=ro_flag,
+            )
+            with h_osro.get_connection(read_only=True) as conn:
+                assert conn.execute("SELECT label FROM items WHERE id=1;").fetchone()[0] == "immutable_file"
+            assert not (os_ro_dir / "results" / "db.log").exists()
+    finally:
+        os.chmod(os_ro_db, stat.S_IREAD | stat.S_IWRITE)
+
+    # 4. Missing DB fails explicitly without creating DB file or db.log
+    missing_dir = tmp_path / "missing_case"
+    missing_dir.mkdir()
+    missing_db_path = missing_dir / "absent.db"
+    for ro_flag in (False, True):
+        h_miss = KardenwortDB(
+            db_path=missing_db_path,
+            resolved_paths={"results_dir": missing_dir / "results"},
+            read_only=ro_flag,
+        )
+        with pytest.raises(sqlite3.OperationalError):
+            h_miss.get_connection(read_only=True)
+        assert not missing_db_path.exists()
+        assert not (missing_dir / "results" / "db.log").exists()
+
+    # 5. Concurrent WAL writer + mode=ro snapshot reader observes exact committed snapshot
+    wal_dir = tmp_path / "wal_conc"
+    wal_dir.mkdir()
+    wal_db_path = wal_dir / "wal.db"
+    wal_rw = KardenwortDB(
+        db_path=wal_db_path,
+        resolved_paths={"results_dir": wal_dir / "results"},
+        migrations_dir=migrations_dir,
+        read_only=False,
+    )
+    with wal_rw.get_connection(read_only=False) as w0:
+        w0.execute("CREATE TABLE snap_t (id INTEGER PRIMARY KEY, val TEXT);")
+        w0.execute("INSERT INTO snap_t VALUES (1, 'v1');")
+    wal_log = wal_dir / "results" / "db.log"
+    if wal_log.exists():
+        wal_log.unlink()
+
+    writer = sqlite3.connect(str(wal_db_path))
+    try:
+        writer.execute("BEGIN IMMEDIATE;")
+        writer.execute("INSERT INTO snap_t VALUES (2, 'v2_uncommitted');")
+        with wal_rw.transaction(read_only=True) as snap_conn:
+            seen_before_commit = snap_conn.execute("SELECT id, val FROM snap_t ORDER BY id;").fetchall()
+            writer.commit()
+            seen_same_tx = snap_conn.execute("SELECT id, val FROM snap_t ORDER BY id;").fetchall()
+        assert [(r[0], r[1]) for r in seen_before_commit] == [(1, "v1")]
+        assert [(r[0], r[1]) for r in seen_same_tx] == [(1, "v1")]
+        with wal_rw.transaction(read_only=True) as next_conn:
+            seen_after = next_conn.execute("SELECT id, val FROM snap_t ORDER BY id;").fetchall()
+        assert [(r[0], r[1]) for r in seen_after] == [(1, "v1"), (2, "v2_uncommitted")]
+        assert not wal_log.exists()
+    finally:
+        writer.close()
+
+    # 6. Inaccessible WAL file fails explicitly without stale immutable fallback or writable retry
+    inacc_dir = tmp_path / "wal_inacc"
+    inacc_dir.mkdir()
+    inacc_db = inacc_dir / "inacc.db"
+    w_hold = sqlite3.connect(str(inacc_db))
+    w_hold.execute("PRAGMA journal_mode=WAL;")
+    w_hold.execute("CREATE TABLE k (id INTEGER PRIMARY KEY);")
+    w_hold.execute("INSERT INTO k VALUES (1);")
+    w_hold.commit()
+    wal_sidecar = Path(f"{inacc_db}-wal")
+    assert wal_sidecar.exists()
+    user = os.environ.get("USERNAME", "")
+    ic = subprocess.run(["icacls", str(wal_sidecar), "/deny", f"{user}:(RD)"], capture_output=True, text=True)
+    assert ic.returncode == 0, ic.stderr
+    try:
+        h_inacc = KardenwortDB(
+            db_path=inacc_db,
+            resolved_paths={"results_dir": inacc_dir / "results"},
+            read_only=False,
+        )
+        with pytest.raises(sqlite3.OperationalError):
+            with h_inacc.get_connection(read_only=True) as c_bad:
+                c_bad.execute("SELECT COUNT(*) FROM k;").fetchall()
+        assert not (inacc_dir / "results" / "db.log").exists()
+    finally:
+        subprocess.run(["icacls", str(wal_sidecar), "/remove:d", user], capture_output=True, text=True)
+        w_hold.close()

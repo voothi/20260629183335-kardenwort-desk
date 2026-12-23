@@ -492,6 +492,34 @@ class KardenwortDB:
     def shm_path(self) -> Path:
         return Path(f"{self.db_path}-shm")
 
+    def _log_connection_event(
+        self,
+        read_only: bool,
+        zid: Optional[str],
+        duration_ms: float,
+        error: Optional[Exception] = None,
+    ) -> None:
+        if read_only:
+            if error is not None:
+                logger.warning("Failed opening read-only connection to %s: %s", self.db_path.name, error)
+            return
+        if error is not None:
+            self.logger.log(
+                "ERROR",
+                f"Failed opening connection to {self.db_path.name}: {error}",
+                zid=zid,
+                duration_ms=duration_ms,
+                details={"db_path": str(self.db_path), "error": str(error)},
+            )
+            return
+        self.logger.log(
+            "INFO",
+            f"Opened connection to {self.db_path.name} (read_only={read_only})",
+            zid=zid,
+            duration_ms=duration_ms,
+            details={"db_path": str(self.db_path), "read_only": read_only},
+        )
+
     def get_connection(
         self, read_only: bool = False, zid: Optional[str] = None
     ) -> KardenwortConnection:
@@ -502,13 +530,12 @@ class KardenwortDB:
         start_t = time.perf_counter()
         if self.read_only and not read_only:
             raise ValueError('Read-only database does not permit write connections')
-        connect_mode = 'rw' if read_only else 'rwc'
+        connect_mode = 'ro' if read_only else 'rwc'
         conn = None
         try:
             conn = sqlite3.connect(
-                # Require an existing database. SQLite needs its ordinary WAL
-                # housekeeping access to remove empty sidecars on close; SQL
-                # writes remain prohibited by query_only below.
+                # Read-only connections use strict URI mode=ro + query_only=ON
+                # without creating databases, escalating access, or writing db.log.
                 self.db_path.as_uri() + '?mode=' + connect_mode,
                 uri=True,
                 timeout=self.busy_timeout_ms / 1000.0,
@@ -519,27 +546,12 @@ class KardenwortDB:
             conn.read_only = read_only
 
             self._configure_connection(conn, read_only)
-
-            duration_ms = (time.perf_counter() - start_t) * 1000.0
-            self.logger.log(
-                "INFO",
-                f"Opened connection to {self.db_path.name} (read_only={read_only})",
-                zid=zid,
-                duration_ms=duration_ms,
-                details={"db_path": str(self.db_path), "read_only": read_only},
-            )
+            self._log_connection_event(read_only, zid, (time.perf_counter() - start_t) * 1000.0)
             return conn
         except Exception as e:
             if conn is not None:
                 conn.close()
-            duration_ms = (time.perf_counter() - start_t) * 1000.0
-            self.logger.log(
-                "ERROR",
-                f"Failed opening connection to {self.db_path.name}: {e}",
-                zid=zid,
-                duration_ms=duration_ms,
-                details={"db_path": str(self.db_path), "error": str(e)},
-            )
+            self._log_connection_event(read_only, zid, (time.perf_counter() - start_t) * 1000.0, error=e)
             raise
 
     def _configure_connection(self, conn: KardenwortConnection, read_only: bool) -> None:
@@ -815,11 +827,11 @@ class KardenwortDB:
                     status["ok"] = False
                     status["error"] = "; ".join(table_errors)
 
-            self.logger.log("INFO", "Retrieved database status", zid=zid, details=status)
+            logger.debug("Retrieved database status (zid=%s, ok=%s)", zid, status.get("ok"))
         except Exception as e:
             status["ok"] = False
             status["error"] = str(e)
-            self.logger.log("ERROR", f"Failed retrieving status: {e}", zid=zid)
+            logger.warning("Failed retrieving status (zid=%s): %s", zid, e)
 
         return status
 
@@ -864,13 +876,7 @@ class KardenwortDB:
                 "foreign_key_violations": fk_rows,
             }
 
-            self.logger.log(
-                "INFO" if is_ok else "WARN",
-                f"Integrity check completed (ok={is_ok})",
-                zid=zid,
-                duration_ms=duration_ms,
-                details=result,
-            )
+            logger.debug("Integrity check completed (zid=%s, ok=%s, duration_ms=%.2f)", zid, is_ok, duration_ms)
             return result
         except Exception as e:
             duration_ms = (time.perf_counter() - start_t) * 1000.0
@@ -881,7 +887,7 @@ class KardenwortDB:
                 "integrity": [],
                 "foreign_key_violations": [],
             }
-            self.logger.log("ERROR", f"Integrity check failed: {e}", zid=zid, duration_ms=duration_ms)
+            logger.warning("Integrity check failed (zid=%s, duration_ms=%.2f): %s", zid, duration_ms, e)
             return err_result
 
     def query_readonly(
@@ -903,7 +909,7 @@ class KardenwortDB:
         code_only = _strip_sql_literals_and_comments(clean_sql)
         sql_without_trailing = code_only.rstrip(";\t\r\n ")
         if ";" in sql_without_trailing:
-            self.logger.log("WARN", f"Multiple SQL statements rejected in query_readonly: {sql}", zid=zid)
+            logger.warning("Multiple SQL statements rejected in query_readonly (zid=%s)", zid)
             raise QuerySecurityError("MUTATION_NOT_ALLOWED", "Chained multiple SQL statements are not permitted.")
 
         # Upfront rejection of non-read-only SQL statements
@@ -915,7 +921,7 @@ class KardenwortDB:
             "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE",
         }
         if first_token in disallowed_tokens:
-            self.logger.log("WARN", f"Mutating SQL statement rejected in query_readonly: {clean_sql[:100]}", zid=zid)
+            logger.warning("Mutating SQL statement rejected in query_readonly (zid=%s, op=%s)", zid, first_token)
             raise QuerySecurityError("MUTATION_NOT_ALLOWED", f"Statement type '{first_token}' is not permitted in read-only runner.")
 
         def authorizer(action: int, arg1: Optional[str], arg2: Optional[str], db_name: Optional[str], trigger_name: Optional[str]) -> int:
@@ -946,6 +952,7 @@ class KardenwortDB:
             conn.row_factory = sqlite3.Row
 
             cursor = conn.cursor()
+            cursor.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout_ms)};")
             cursor.execute("PRAGMA query_only = ON;")
             conn.set_authorizer(authorizer)
 
@@ -955,32 +962,20 @@ class KardenwortDB:
             cursor.close()
 
             duration_ms = (time.perf_counter() - start_t) * 1000.0
-            self.logger.log(
-                "INFO",
-                f"Executed read-only query: {clean_sql[:100]}",
-                zid=zid,
-                duration_ms=duration_ms,
-                details={"rows_count": len(result)},
-            )
+            logger.debug("Executed read-only query (zid=%s, rows=%d, duration_ms=%.2f)", zid, len(result), duration_ms)
             return result
 
         except (sqlite3.DatabaseError, sqlite3.OperationalError) as e:
             duration_ms = (time.perf_counter() - start_t) * 1000.0
             err_msg = str(e)
-            self.logger.log(
-                "ERROR",
-                f"Read-only query failed/denied: {clean_sql[:100]} ({err_msg})",
-                zid=zid,
-                duration_ms=duration_ms,
-                details={"sql": clean_sql, "error": err_msg},
-            )
+            logger.warning("Read-only query failed/denied (zid=%s, duration_ms=%.2f): %s", zid, duration_ms, err_msg)
             if "not authorized" in err_msg.lower() or "attempt to write a readonly database" in err_msg.lower() or "readonly" in err_msg.lower():
                 raise QuerySecurityError("MUTATION_NOT_ALLOWED", f"SQL operation not permitted in read-only runner: {err_msg}")
             raise QueryExecutionError("QUERY_FAILED", f"Query execution failed: {err_msg}")
 
         except Exception as e:
             duration_ms = (time.perf_counter() - start_t) * 1000.0
-            self.logger.log("ERROR", f"Unexpected error during query: {e}", zid=zid, duration_ms=duration_ms)
+            logger.warning("Unexpected error during read-only query (zid=%s, duration_ms=%.2f): %s", zid, duration_ms, e)
             raise
         finally:
             if conn is not None:
@@ -3481,7 +3476,7 @@ class KardenwortDB:
             try:
                 record["extra_fields"] = parse_extra_fields_strict(raw, record_label=label)
             except QueryExecutionError as exc:
-                self.logger.log("ERROR", str(exc))
+                logger.warning("Failed deserializing extra_fields (%s): %s", label, exc)
                 raise
         return record
 
@@ -3814,7 +3809,7 @@ class KardenwortDB:
                 try:
                     cleaned = parse_extra_fields_strict(raw_ef, record_label=label)
                 except QueryExecutionError as exc:
-                    self.logger.log("ERROR", str(exc))
+                    logger.warning("Failed parsing extra_fields during sanitize scan (%s): %s", label, exc)
                     raise
                 new_serialized = self._serialize_extra_fields(cleaned)
                 if new_serialized != raw_ef:
