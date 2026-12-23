@@ -312,9 +312,9 @@ def _check_bucket_union(text, sent_indices, raw_buckets, seen_indices):
 
 
 def _validate_work_buckets(text, sent_indices):
-    raw_buckets = text.get('buckets')
-    if raw_buckets is None:
+    if 'buckets' not in text:
         return {}
+    raw_buckets = text['buckets']
     if text['state'] in ('complete', 'pending') or not isinstance(raw_buckets, dict) or not raw_buckets:
         raise ValueError('Malformed unresolved work buckets')
     seen_indices = {}
@@ -365,8 +365,7 @@ def _validate_unique_lemma_list(raw_lemmas):
 
 
 def _validate_coverage_revision(cov, min_revision):
-    has_rev = 'revision' in cov and cov['revision'] is not None
-    if not has_rev:
+    if 'revision' not in cov:
         if min_revision is not None:
             raise ValueError('Missing required coverage revision')
         return None
@@ -429,10 +428,20 @@ def _has_missing_sent_coverage(sent_indices, cov_sents, truncated):
     return any(idx not in cov_sents for idx in sent_indices)
 
 
+def _has_unknown_nonempty_cov(text_state, sent_indices, cov_sents):
+    return text_state == 'unknown' and not sent_indices and bool(cov_sents)
+
+
+def _has_complete_empty_cov(text_state, cov_sents, truncated):
+    return text_state == 'complete' and not truncated and not cov_sents
+
+
 def _assert_sentence_cross_consistency(text_info, cov_sents, truncated):
     text_state, sent_indices, _bucket_map = text_info
-    if text_state == 'unknown' and not sent_indices and cov_sents:
+    if _has_unknown_nonempty_cov(text_state, sent_indices, cov_sents):
         raise ValueError('Unknown text state without indices contradicts non-empty coverage')
+    if _has_complete_empty_cov(text_state, cov_sents, truncated):
+        raise ValueError('Complete text state contradicts empty non-truncated coverage')
     for s_idx, cov_state in cov_sents.items():
         _check_single_sentence_agreement(text_info, s_idx, cov_state)
     if _has_missing_sent_coverage(sent_indices, cov_sents, truncated):
@@ -446,11 +455,29 @@ def _check_work_lemma_in_coverage(key, w_state, cov_lemmas, truncated):
         raise ValueError('Unresolved lemma missing from coverage')
 
 
-def _assert_lemma_cross_consistency(work_lemmas, cov_lemmas, truncated):
+def _assert_cross_blank_lemma_collision(work_lemmas, cov_lemmas):
+    coord_lemmas = {}
+    for s_idx, t_ord, norm in work_lemmas:
+        coord_lemmas.setdefault((s_idx, t_ord), set()).add(norm)
+    for s_idx, t_ord, norm in cov_lemmas:
+        coord_lemmas.setdefault((s_idx, t_ord), set()).add(norm)
+    _assert_no_blank_lemma_collision(coord_lemmas)
+
+
+def _cov_lemma_matches_work(key, c_state, work_lemmas, session_pending):
+    if c_state == 'complete':
+        return True
+    if session_pending and c_state == 'pending' and key not in work_lemmas:
+        return True
+    return work_lemmas.get(key) == c_state
+
+
+def _assert_lemma_cross_consistency(work_lemmas, cov_lemmas, truncated, *, session_pending=False):
+    _assert_cross_blank_lemma_collision(work_lemmas, cov_lemmas)
     for key, w_state in work_lemmas.items():
         _check_work_lemma_in_coverage(key, w_state, cov_lemmas, truncated)
     for key, c_state in cov_lemmas.items():
-        if c_state != 'complete' and work_lemmas.get(key) != c_state:
+        if not _cov_lemma_matches_work(key, c_state, work_lemmas, session_pending):
             raise ValueError('Non-complete coverage lemma contradicts unresolved_work')
 
 
@@ -468,5 +495,8 @@ def validate_work_envelope(unresolved_work, work_coverage=None, *, session_zid=N
     cov_sents = _validate_coverage_sentences(work_coverage.get('sentences'))
     cov_lemmas = _validate_unique_lemma_list(work_coverage.get('lemmas'))
     _assert_sentence_cross_consistency(text_info, cov_sents, work_coverage['truncated'])
-    _assert_lemma_cross_consistency(work_lemmas, cov_lemmas, work_coverage['truncated'])
+    session_pending = text_info[0] == 'pending' and not text_info[1]
+    _assert_lemma_cross_consistency(
+        work_lemmas, cov_lemmas, work_coverage['truncated'], session_pending=session_pending
+    )
     return dict(sentences_by_idx=cov_sents, lemmas_by_key=cov_lemmas, revision=rev)

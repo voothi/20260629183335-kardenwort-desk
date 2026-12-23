@@ -2594,6 +2594,13 @@ class KardenwortDB:
             all_projects = [dict(r) for r in cursor.fetchall()]
 
             sess_del_join = "" if include_deleted else "AND s.deleted_at IS NULL"
+            has_overview = "overview_selections" in self._existing_tables(conn, ("overview_selections",))
+            ov_union = (
+                "UNION SELECT sentence_index, token_order FROM overview_selections "
+                "WHERE session_zid = ps.session_zid AND selected = 1"
+                if has_overview
+                else ""
+            )
             ps_sql = f"""
                 SELECT ps.project_id, ps.session_zid, ps.order_index, ps.added_at,
                        s.slug, s.source_language, s.target_language, s.text_mode, s.created_at,
@@ -2601,8 +2608,7 @@ class KardenwortDB:
                            SELECT COUNT(*)
                            FROM (
                                SELECT sentence_index, token_order FROM words WHERE session_zid = ps.session_zid AND selected = 1
-                               UNION
-                               SELECT sentence_index, token_order FROM overview_selections WHERE session_zid = ps.session_zid AND selected = 1
+                               {ov_union}
                            ) w
                        ) AS selected_count
                 FROM project_sessions ps
@@ -2903,6 +2909,13 @@ class KardenwortDB:
         """Insert durable versioned project materialization receipt inside the caller's transaction."""
         if not isinstance(enrich_headings, bool):
             raise QuerySecurityError("INVALID_PAYLOAD", "enrich_headings must be a boolean.")
+        if "project_materialization_receipts" not in self._existing_tables(
+            connection, ("project_materialization_receipts",)
+        ):
+            raise QuerySecurityError(
+                "INVALID_STATE",
+                "project_materialization_receipts table is missing during project materialization.",
+            )
         connection.execute(
             "INSERT INTO project_materialization_receipts "
             "(session_zid, schema_version, project_id, normalized_language, enrich_headings, command_digest) "

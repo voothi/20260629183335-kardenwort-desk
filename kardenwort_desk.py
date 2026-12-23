@@ -6803,6 +6803,10 @@ class SqliteStorageAdapter(StorageAdapter):
         Retrieves composite (sentence_index, token_order) coordinates selected in overview_selections.
         """
         with (contextlib.nullcontext(_connection) if _connection is not None else self.db.get_connection(read_only=True, zid=zid)) as conn:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='overview_selections';"
+            ).fetchone():
+                return set()
             cursor = conn.cursor()
             raw_coords = [
                 (int(row[0]), int(row[1]))

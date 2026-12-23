@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "reviewed_revision": "e22e1d0+step717-phase1",
-  "total_collected": 753,
+  "reviewed_revision": "9150be2+step717-phase2",
+  "total_collected": 757,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -161,6 +161,9 @@
       "e2e",
       "smoke"
     ],
+    "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step717_phase2_work_coverage_parity_and_refresh_vs_submit_race[chromium]": [
+      "e2e"
+    ],
     "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]": [
       "e2e"
     ],
@@ -226,6 +229,9 @@
       "smoke"
     ],
     "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]": [
+      "e2e"
+    ],
+    "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]": [
       "e2e"
     ],
     "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]": [
@@ -428,6 +434,9 @@
       "integration"
     ],
     "tests/integration/test_controller_auth_security_and_readonly.py::test_sibling_routes_propagate_storage_faults_500_and_warm_tsv_unresolved_work": [
+      "integration"
+    ],
+    "tests/integration/test_controller_auth_security_and_readonly.py::test_step717_phase2_admin_db_status_parity_pre_overview_guard_and_producer_work_validation": [
       "integration"
     ],
     "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags": [
@@ -1308,6 +1317,9 @@
       "unit"
     ],
     "tests/unit/test_alignment_and_reword_core.py::test_reword_visual_manifest_provider_merge_projection_and_export_selection": [
+      "unit"
+    ],
+    "tests/unit/test_alignment_and_reword_core.py::test_step717_phase2_work_envelope_python_js_parity_and_refresh_race": [
       "unit"
     ],
     "tests/unit/test_alignment_and_reword_core.py::test_unresolved_work_projection_priorities_and_legacy_zero_guard": [
@@ -2763,6 +2775,7 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_and_retext_dual_dest[chromium-button]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_and_retext_dual_dest[chromium-f5]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_smoke_contextual_favorites_export_and_invariant_toolbar[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step717_phase2_work_coverage_parity_and_refresh_vs_submit_race[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -2784,6 +2797,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
@@ -2842,6 +2856,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_session_status_propagates_storage_faults_as_500_instead_of_404",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_session_status_warm_cache_and_tsv_io_faults_return_500",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_sibling_routes_propagate_storage_faults_500_and_warm_tsv_unresolved_work",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step717_phase2_admin_db_status_parity_pre_overview_guard_and_producer_work_validation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_restore_3_and_5_char_languages_txt_io_propagation_and_api_render_parity",
@@ -3066,6 +3081,7 @@
       "tests/unit/test_alignment_and_reword_core.py::test_progressive_completion_wordfill_patch_and_per_chunk_failover_provenance",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_coordinates_descriptors_and_3tuple_disambiguation",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_visual_manifest_provider_merge_projection_and_export_selection",
+      "tests/unit/test_alignment_and_reword_core.py::test_step717_phase2_work_envelope_python_js_parity_and_refresh_race",
       "tests/unit/test_alignment_and_reword_core.py::test_unresolved_work_projection_priorities_and_legacy_zero_guard",
       "tests/unit/test_contracts_and_config_invariants.py::test_admin_contracts_pure_scope_decoder_and_hierarchy_validators",
       "tests/unit/test_contracts_and_config_invariants.py::test_admin_membership_fingerprint_and_precondition_pure_contracts",
@@ -3522,6 +3538,7 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_and_retext_dual_dest[chromium-button]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_and_retext_dual_dest[chromium-f5]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_smoke_contextual_favorites_export_and_invariant_toolbar[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step717_phase2_work_coverage_parity_and_refresh_vs_submit_race[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -3543,6 +3560,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
@@ -3603,6 +3621,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_session_status_propagates_storage_faults_as_500_instead_of_404",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_session_status_warm_cache_and_tsv_io_faults_return_500",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_sibling_routes_propagate_storage_faults_500_and_warm_tsv_unresolved_work",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step717_phase2_admin_db_status_parity_pre_overview_guard_and_producer_work_validation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_restore_3_and_5_char_languages_txt_io_propagation_and_api_render_parity",
@@ -3900,6 +3919,7 @@
       "tests/unit/test_alignment_and_reword_core.py::test_progressive_completion_wordfill_patch_and_per_chunk_failover_provenance",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_coordinates_descriptors_and_3tuple_disambiguation",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_visual_manifest_provider_merge_projection_and_export_selection",
+      "tests/unit/test_alignment_and_reword_core.py::test_step717_phase2_work_envelope_python_js_parity_and_refresh_race",
       "tests/unit/test_alignment_and_reword_core.py::test_unresolved_work_projection_priorities_and_legacy_zero_guard",
       "tests/unit/test_contracts_and_config_invariants.py::test_admin_contracts_pure_scope_decoder_and_hierarchy_validators",
       "tests/unit/test_contracts_and_config_invariants.py::test_admin_membership_fingerprint_and_precondition_pure_contracts",
@@ -4319,6 +4339,7 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_and_retext_dual_dest[chromium-button]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_and_retext_dual_dest[chromium-f5]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_smoke_contextual_favorites_export_and_invariant_toolbar[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step717_phase2_work_coverage_parity_and_refresh_vs_submit_race[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -4340,6 +4361,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
@@ -4398,6 +4420,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_session_status_propagates_storage_faults_as_500_instead_of_404",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_session_status_warm_cache_and_tsv_io_faults_return_500",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_sibling_routes_propagate_storage_faults_500_and_warm_tsv_unresolved_work",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step717_phase2_admin_db_status_parity_pre_overview_guard_and_producer_work_validation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_restore_3_and_5_char_languages_txt_io_propagation_and_api_render_parity",
@@ -4671,6 +4694,7 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_f6_update_and_f5_reject_incomplete_malformed_vanished_and_stale_evidence[chromium-f5]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_and_retext_dual_dest[chromium-button]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_and_retext_dual_dest[chromium-f5]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step717_phase2_work_coverage_parity_and_refresh_vs_submit_race[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -4688,6 +4712,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_f7_active_assignment_badges_dropdown_filters_and_trash_restore_parity[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
@@ -4746,6 +4771,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_session_status_propagates_storage_faults_as_500_instead_of_404",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_session_status_warm_cache_and_tsv_io_faults_return_500",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_sibling_routes_propagate_storage_faults_500_and_warm_tsv_unresolved_work",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step717_phase2_admin_db_status_parity_pre_overview_guard_and_producer_work_validation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_restore_3_and_5_char_languages_txt_io_propagation_and_api_render_parity",
@@ -4971,6 +4997,7 @@
       "tests/unit/test_alignment_and_reword_core.py::test_progressive_completion_wordfill_patch_and_per_chunk_failover_provenance",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_coordinates_descriptors_and_3tuple_disambiguation",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_visual_manifest_provider_merge_projection_and_export_selection",
+      "tests/unit/test_alignment_and_reword_core.py::test_step717_phase2_work_envelope_python_js_parity_and_refresh_race",
       "tests/unit/test_alignment_and_reword_core.py::test_unresolved_work_projection_priorities_and_legacy_zero_guard",
       "tests/unit/test_contracts_and_config_invariants.py::test_admin_contracts_pure_scope_decoder_and_hierarchy_validators",
       "tests/unit/test_contracts_and_config_invariants.py::test_admin_membership_fingerprint_and_precondition_pure_contracts",
@@ -5388,6 +5415,7 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_and_retext_dual_dest[chromium-button]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_and_retext_dual_dest[chromium-f5]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_smoke_contextual_favorites_export_and_invariant_toolbar[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step717_phase2_work_coverage_parity_and_refresh_vs_submit_race[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -5409,6 +5437,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
@@ -5505,6 +5534,7 @@
       "tests/unit/test_alignment_and_reword_core.py::test_progressive_completion_wordfill_patch_and_per_chunk_failover_provenance",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_coordinates_descriptors_and_3tuple_disambiguation",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_visual_manifest_provider_merge_projection_and_export_selection",
+      "tests/unit/test_alignment_and_reword_core.py::test_step717_phase2_work_envelope_python_js_parity_and_refresh_race",
       "tests/unit/test_alignment_and_reword_core.py::test_unresolved_work_projection_priorities_and_legacy_zero_guard",
       "tests/unit/test_contracts_and_config_invariants.py::test_admin_contracts_pure_scope_decoder_and_hierarchy_validators",
       "tests/unit/test_contracts_and_config_invariants.py::test_admin_membership_fingerprint_and_precondition_pure_contracts",
@@ -5911,6 +5941,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_session_status_propagates_storage_faults_as_500_instead_of_404",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_session_status_warm_cache_and_tsv_io_faults_return_500",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_sibling_routes_propagate_storage_faults_500_and_warm_tsv_unresolved_work",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step717_phase2_admin_db_status_parity_pre_overview_guard_and_producer_work_validation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_restore_3_and_5_char_languages_txt_io_propagation_and_api_render_parity",
@@ -6170,6 +6201,7 @@
       "tests/unit/test_alignment_and_reword_core.py::test_progressive_completion_wordfill_patch_and_per_chunk_failover_provenance",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_coordinates_descriptors_and_3tuple_disambiguation",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_visual_manifest_provider_merge_projection_and_export_selection",
+      "tests/unit/test_alignment_and_reword_core.py::test_step717_phase2_work_envelope_python_js_parity_and_refresh_race",
       "tests/unit/test_alignment_and_reword_core.py::test_unresolved_work_projection_priorities_and_legacy_zero_guard",
       "tests/unit/test_contracts_and_config_invariants.py::test_admin_contracts_pure_scope_decoder_and_hierarchy_validators",
       "tests/unit/test_contracts_and_config_invariants.py::test_admin_membership_fingerprint_and_precondition_pure_contracts",
@@ -6575,6 +6607,7 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_and_retext_dual_dest[chromium-button]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_and_retext_dual_dest[chromium-f5]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_smoke_contextual_favorites_export_and_invariant_toolbar[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step717_phase2_work_coverage_parity_and_refresh_vs_submit_race[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -6596,6 +6629,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
@@ -6654,6 +6688,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_session_status_propagates_storage_faults_as_500_instead_of_404",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_session_status_warm_cache_and_tsv_io_faults_return_500",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_sibling_routes_propagate_storage_faults_500_and_warm_tsv_unresolved_work",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step717_phase2_admin_db_status_parity_pre_overview_guard_and_producer_work_validation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_restore_3_and_5_char_languages_txt_io_propagation_and_api_render_parity",
@@ -6913,6 +6948,7 @@
       "tests/unit/test_alignment_and_reword_core.py::test_progressive_completion_wordfill_patch_and_per_chunk_failover_provenance",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_coordinates_descriptors_and_3tuple_disambiguation",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_visual_manifest_provider_merge_projection_and_export_selection",
+      "tests/unit/test_alignment_and_reword_core.py::test_step717_phase2_work_envelope_python_js_parity_and_refresh_race",
       "tests/unit/test_alignment_and_reword_core.py::test_unresolved_work_projection_priorities_and_legacy_zero_guard",
       "tests/unit/test_contracts_and_config_invariants.py::test_admin_contracts_pure_scope_decoder_and_hierarchy_validators",
       "tests/unit/test_contracts_and_config_invariants.py::test_admin_membership_fingerprint_and_precondition_pure_contracts",
@@ -7379,6 +7415,7 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_and_retext_dual_dest[chromium-button]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_and_retext_dual_dest[chromium-f5]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_smoke_contextual_favorites_export_and_invariant_toolbar[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step717_phase2_work_coverage_parity_and_refresh_vs_submit_race[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -7400,6 +7437,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
@@ -7458,6 +7496,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_session_status_propagates_storage_faults_as_500_instead_of_404",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_session_status_warm_cache_and_tsv_io_faults_return_500",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_sibling_routes_propagate_storage_faults_500_and_warm_tsv_unresolved_work",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step717_phase2_admin_db_status_parity_pre_overview_guard_and_producer_work_validation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_restore_3_and_5_char_languages_txt_io_propagation_and_api_render_parity",
@@ -7716,6 +7755,7 @@
       "tests/unit/test_alignment_and_reword_core.py::test_progressive_completion_wordfill_patch_and_per_chunk_failover_provenance",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_coordinates_descriptors_and_3tuple_disambiguation",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_visual_manifest_provider_merge_projection_and_export_selection",
+      "tests/unit/test_alignment_and_reword_core.py::test_step717_phase2_work_envelope_python_js_parity_and_refresh_race",
       "tests/unit/test_alignment_and_reword_core.py::test_unresolved_work_projection_priorities_and_legacy_zero_guard",
       "tests/unit/test_contracts_and_config_invariants.py::test_admin_contracts_pure_scope_decoder_and_hierarchy_validators",
       "tests/unit/test_contracts_and_config_invariants.py::test_admin_membership_fingerprint_and_precondition_pure_contracts",
@@ -8133,6 +8173,7 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_and_retext_dual_dest[chromium-button]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_and_retext_dual_dest[chromium-f5]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_smoke_contextual_favorites_export_and_invariant_toolbar[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step717_phase2_work_coverage_parity_and_refresh_vs_submit_race[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -8154,6 +8195,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
@@ -8212,6 +8254,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_session_status_propagates_storage_faults_as_500_instead_of_404",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_session_status_warm_cache_and_tsv_io_faults_return_500",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_sibling_routes_propagate_storage_faults_500_and_warm_tsv_unresolved_work",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step717_phase2_admin_db_status_parity_pre_overview_guard_and_producer_work_validation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_restore_3_and_5_char_languages_txt_io_propagation_and_api_render_parity",
@@ -8438,6 +8481,7 @@
       "tests/unit/test_alignment_and_reword_core.py::test_progressive_completion_wordfill_patch_and_per_chunk_failover_provenance",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_coordinates_descriptors_and_3tuple_disambiguation",
       "tests/unit/test_alignment_and_reword_core.py::test_reword_visual_manifest_provider_merge_projection_and_export_selection",
+      "tests/unit/test_alignment_and_reword_core.py::test_step717_phase2_work_envelope_python_js_parity_and_refresh_race",
       "tests/unit/test_alignment_and_reword_core.py::test_unresolved_work_projection_priorities_and_legacy_zero_guard",
       "tests/unit/test_contracts_and_config_invariants.py::test_admin_contracts_pure_scope_decoder_and_hierarchy_validators",
       "tests/unit/test_contracts_and_config_invariants.py::test_admin_membership_fingerprint_and_precondition_pure_contracts",

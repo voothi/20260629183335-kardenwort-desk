@@ -554,6 +554,7 @@ def _attach_work_evidence(target, arbiter, zid, restored=None):
         project_work_coverage,
         unavailable_coverage,
         unavailable_work,
+        validate_work_envelope,
     )
     backend, source, roles = _read_work_source(arbiter, zid, restored)
     if backend == 'sqlite':
@@ -566,6 +567,10 @@ def _attach_work_evidence(target, arbiter, zid, restored=None):
         work = project_work(source, roles)
         coverage = project_work_coverage(source, roles)
     coverage = dict(coverage, session_zid=zid, revision=arbiter._current_session_revision(zid))
+    try:
+        validate_work_envelope(work, coverage, session_zid=zid)
+    except ValueError as err:
+        raise StructuredError(ErrorCode.INVALID_STATE, f"Invalid work evidence envelope: {err}") from err
     target['unresolved_work'] = work
     target['work_coverage'] = coverage
 
@@ -6377,11 +6382,19 @@ def _parse_batch_scope(body: Dict[str, Any]) -> BatchScope:
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
 
 
+_ADMIN_DB_SECURITY_ERROR_CODES: Dict[str, ErrorCode] = {
+    "NOT_FOUND": ErrorCode.NOT_FOUND,
+    "ROW_STALE": ErrorCode.ROW_STALE,
+    "INVALID_STATE": ErrorCode.INVALID_STATE,
+    "INVALID_PAYLOAD": ErrorCode.INVALID_PAYLOAD,
+}
+
+
 def _call_admin_db(fn: Callable[[], Any]) -> Any:
     try:
         return fn()
     except QuerySecurityError as sec_err:
-        code = ErrorCode.NOT_FOUND if sec_err.error_code == "NOT_FOUND" else ErrorCode.INVALID_PAYLOAD
+        code = _ADMIN_DB_SECURITY_ERROR_CODES.get(sec_err.error_code, ErrorCode.INVALID_PAYLOAD)
         raise StructuredError(code, str(sec_err)) from sec_err
     except QueryExecutionError as exec_err:
         code = getattr(ErrorCode, exec_err.error_code, ErrorCode.INVALID_STATE)
@@ -9465,20 +9478,20 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 insert_only=True,
                 save_mode=bundle_contracts.SAVE_MODE_REPLACE,
             )
+            db.insert_overview_selections_in_tx(
+                conn, target_zid, res.get("member_overview_selections") or (), require_table=True
+            )
+            db.insert_project_materialization_receipt(
+                session_zid=target_zid,
+                project_id=req.project_id,
+                normalized_language=req.normalized_language,
+                enrich_headings=req.enrich_headings,
+                command_digest=digest,
+                connection=conn,
+            )
         except QuerySecurityError as err:
             code = ErrorCode.ROW_STALE if err.error_code == "ROW_STALE" else ErrorCode.INVALID_STATE
             raise StructuredError(code, err.message) from err
-        db.insert_overview_selections_in_tx(
-            conn, target_zid, res.get("member_overview_selections") or (), require_table=True
-        )
-        db.insert_project_materialization_receipt(
-            session_zid=target_zid,
-            project_id=req.project_id,
-            normalized_language=req.normalized_language,
-            enrich_headings=req.enrich_headings,
-            command_digest=digest,
-            connection=conn,
-        )
 
     @staticmethod
     def _commit_project_materialization_tx(
@@ -9804,10 +9817,6 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
     @staticmethod
     def _read_overview_coords_if_present(db: Any, adapter: Any, target_zid: str, conn: Any) -> Any:
         if not hasattr(adapter, "get_overview_selection_coords"):
-            return set()
-        if hasattr(db, "_existing_tables") and "overview_selections" not in db._existing_tables(
-            conn, ("overview_selections",)
-        ):
             return set()
         return adapter.get_overview_selection_coords(target_zid, zid=target_zid, _connection=conn)
 

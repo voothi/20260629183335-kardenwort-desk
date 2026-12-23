@@ -167,9 +167,10 @@
         if (seen[key] !== undefined) throw new Error('Duplicate ' + label + ' lemma identity');
         seen[key] = item.state;
         var coord = updateCoordPairKey(item);
-        if (!coordLemmas[coord]) coordLemmas[coord] = {count: 0, hasBlank: false};
+        if (!coordLemmas[coord]) coordLemmas[coord] = {count: 0, hasBlank: false, hasNonBlank: false};
         coordLemmas[coord].count += 1;
-        if (!updateLemmaText(item)) coordLemmas[coord].hasBlank = true;
+        if (updateLemmaText(item)) coordLemmas[coord].hasNonBlank = true;
+        else coordLemmas[coord].hasBlank = true;
     }
     function assertUniqueWorkLemmas(lemmas) {
         var seen = Object.create(null);
@@ -281,7 +282,7 @@
         return {valid: true, reason: '', byKey: byKey, coordLemmas: coordLemmas};
     }
     function validateCoverageArrays(cov) {
-        if (cov.truncated !== undefined && typeof cov.truncated !== 'boolean') {
+        if (typeof cov.truncated !== 'boolean') {
             return {valid: false, reason: 'Malformed committed coverage truncation flag'};
         }
         if (!Array.isArray(cov.sentences)) return {valid: false, reason: 'Malformed committed sentence coverage'};
@@ -335,18 +336,25 @@
             return covSentMap[String(Number(idx))] === undefined;
         });
     }
+    function hasUnknownNonEmptyCoverage(text, keys) {
+        return text.state === 'unknown' && !text.sentence_indices.length && Boolean(keys.length);
+    }
+    function hasCompleteEmptyCoverage(text, keys, truncated) {
+        return text.state === 'complete' && !truncated && !keys.length;
+    }
     function hasSentenceCoverageConflict(text, covSentMap, truncated) {
         var keys = Object.keys(covSentMap);
-        if (text.state === 'unknown' && !text.sentence_indices.length && keys.length) return true;
+        if (hasUnknownNonEmptyCoverage(text, keys)) return true;
+        if (hasCompleteEmptyCoverage(text, keys, truncated)) return true;
         for (var i = 0; i < keys.length; i++) {
             if (expectedWorkSentenceState(text, keys[i]) !== covSentMap[keys[i]]) return true;
         }
         return hasMissingSentenceCoverage(text, covSentMap, truncated);
     }
     function blankCoordConflicts(item, covCoordLemmas) {
-        if (updateLemmaText(item)) return false;
         var entry = covCoordLemmas[updateCoordPairKey(item)];
-        return Boolean(entry && entry.count > 1);
+        if (!entry) return false;
+        return updateLemmaText(item) ? entry.hasBlank : (entry.count > 1 || entry.hasNonBlank);
     }
     function workLemmaConflictsWithCov(item, covLemMap, covCoordLemmas, truncated) {
         var key = updateLemmaKey(item);
@@ -354,7 +362,15 @@
         if (!truncated && covLemMap[key] === undefined) return true;
         return blankCoordConflicts(item, covCoordLemmas);
     }
-    function hasLemmaCoverageConflict(workLemmas, covLemMap, covCoordLemmas, truncated) {
+    function isSessionPending(text) {
+        return text.state === 'pending' && !text.sentence_indices.length;
+    }
+    function covLemmaMatchesWork(ck, covState, workMap, sessionPending) {
+        if (covState === 'complete') return true;
+        if (sessionPending && covState === 'pending' && workMap[ck] === undefined) return true;
+        return workMap[ck] === covState;
+    }
+    function hasLemmaCoverageConflict(workLemmas, covLemMap, covCoordLemmas, truncated, sessionPending) {
         var workMap = Object.create(null);
         for (var i = 0; i < workLemmas.length; i++) {
             var item = workLemmas[i];
@@ -364,12 +380,16 @@
         var covKeys = Object.keys(covLemMap);
         for (var j = 0; j < covKeys.length; j++) {
             var ck = covKeys[j];
-            if (covLemMap[ck] !== 'complete' && workMap[ck] !== covLemMap[ck]) return true;
+            if (!covLemmaMatchesWork(ck, covLemMap[ck], workMap, sessionPending)) return true;
         }
         return false;
     }
+    function hasValidCovFlags(cov) {
+        return isPlainObject(cov) && cov.version === COVERAGE_VERSION
+            && typeof cov.available === 'boolean' && typeof cov.truncated === 'boolean';
+    }
     function assertInitialCovHeader(cov, origin) {
-        if (!isPlainObject(cov) || cov.version !== COVERAGE_VERSION || typeof cov.available !== 'boolean') {
+        if (!hasValidCovFlags(cov)) {
             throw new Error('Incompatible work_coverage envelope');
         }
         if (!coverageOriginValid(cov, origin)) throw new Error('Initial coverage session origin mismatch');
@@ -379,7 +399,9 @@
         if (hasSentenceCoverageConflict(work.text, arrCheck.sentMap, arrCheck.truncated)) {
             throw new Error('Initial coverage disagrees with unresolved text evidence');
         }
-        if (hasLemmaCoverageConflict(work.lemmas, arrCheck.lemMap, arrCheck.coordLemmas, arrCheck.truncated)) {
+        if (hasLemmaCoverageConflict(
+            work.lemmas, arrCheck.lemMap, arrCheck.coordLemmas, arrCheck.truncated, isSessionPending(work.text)
+        )) {
             throw new Error('Initial coverage disagrees with unresolved lemma evidence');
         }
     }
@@ -533,7 +555,9 @@
     }
     function hasSettlementConflict(afterWork, check) {
         return hasSentenceCoverageConflict(afterWork.text, check.sentMap, check.truncated) ||
-            hasLemmaCoverageConflict(afterWork.lemmas, check.lemMap, check.coordLemmas, check.truncated);
+            hasLemmaCoverageConflict(
+                afterWork.lemmas, check.lemMap, check.coordLemmas, check.truncated, isSessionPending(afterWork.text)
+            );
     }
     function hasAnyUnresolvedTarget(requested, afterWork) {
         return unresolvedTextRemains(requested, afterWork) || unresolvedLemmasRemain(requested, afterWork);
@@ -730,17 +754,24 @@
         function isRefreshBlocked() {
             return Boolean(request && active(request) && busy(request.state));
         }
+        function isRefreshStale(origin, startSeq) {
+            return !options.current(origin) || isRefreshBlocked() || sequence !== startSeq;
+        }
         function refresh() {
             if (isRefreshBlocked()) return request.promise;
             var origin = options.origin();
+            var startSeq = sequence;
             return Promise.resolve().then(options.save).then(function() {
-                if (!options.current(origin)) return null;
+                if (isRefreshStale(origin, startSeq)) return null;
                 return options.read(origin, {committed: true, fresh: true});
             }).then(function(response) {
-                if (!response || !options.current(origin)) return;
+                if (!response || isRefreshStale(origin, startSeq)) return;
                 applyView(view(response, origin.session));
                 finishRefresh(origin);
-            }).catch(function(error) { options.notify('View refresh failed: ' + options.error(error), 'error'); });
+            }).catch(function(error) {
+                if (isRefreshStale(origin, startSeq)) return;
+                options.notify('View refresh failed: ' + options.error(error), 'error');
+            });
         }
         return {submit: submit, refresh: refresh, snapshot: function() { return request && request.state; }};
     }

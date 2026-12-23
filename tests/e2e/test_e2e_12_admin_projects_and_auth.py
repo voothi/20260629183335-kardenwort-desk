@@ -1490,3 +1490,181 @@ def test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice(e2e
         if _pass == 0:
             e2e_page.reload(wait_until="domcontentloaded")
             expect(e2e_page.get_by_test_id("kw-tab-chip-1")).to_be_visible()
+
+
+def test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.17 Phase 2 Task 2.1: all 4 missed admin mutations clear uncertainZid and guard in-flight race."""
+    import json
+
+    db = e2e_world.adapter.db
+    proj_id = db.create_project(title="Epoch Guard Book", slug="epoch-guard-book")
+    s1 = "20261223103001"
+    s2 = "20261223103002"
+    s3 = "20261223103003"
+    s4 = "20261223103004"
+    s5 = "20261223103005"
+    for idx, z in enumerate((s1, s2, s3, s4, s5), start=1):
+        db.save_session_bundle(
+            session={
+                "zid": z, "slug": f"epoch-s{idx}",
+                "source_language": "de", "target_language": "ru",
+                "text_mode": "single", "source_raw_text": f"Satz {idx}.",
+            },
+            sentences=[{
+                "sentence_index": 1, "sentence_source": f"Satz {idx}.",
+                "sentence_destination": f"Predlozhenie {idx}.",
+            }],
+            words=[{
+                "sentence_index": 1, "token_order": 0, "quotation": f"Wort{idx}",
+                "lemma": f"Wort{idx}", "word_destination": f"slovo{idx}",
+            }],
+        )
+    assert db.link_session_to_project(proj_id, s1) is True
+    assert db.soft_delete_session(s5) is True
+
+    e2e_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+    open_btn = e2e_page.locator(f'[data-testid="admin-project-open-desk"][data-id="{proj_id}"]')
+    expect(open_btn).to_be_visible()
+
+    e2e_page.evaluate(
+        """() => {
+            window.__popups = [];
+            window.open = (url) => {
+                const p = { initialUrl: url, href: null, closed: false, close() { this.closed = true; } };
+                Object.defineProperty(p, 'location', {
+                    get() { return { get href() { return p.href; }, set href(v) { p.href = v; } }; }
+                });
+                window.__popups.push(p);
+                return p;
+            };
+        }"""
+    )
+
+    sent_zids: list[str] = []
+    held_routes: list = []
+    mode = {"action": "abort"}
+
+    def _intercept_synth(route) -> None:
+        body = json.loads(route.request.post_data or "{}")
+        sent_zids.append(str(body.get("session_zid") or ""))
+        if mode["action"] == "abort":
+            route.abort("failed")
+            return
+        if mode["action"] == "hold":
+            held_routes.append(route)
+            return
+        route.continue_()
+
+    e2e_page.route("**/api/v1/admin/projects/synthesize", _intercept_synth)
+
+    def _arm_uncertain() -> tuple[str, int]:
+        mode["action"] = "abort"
+        e2e_page.get_by_test_id("admin-tab-tree").click()
+        expect(open_btn).to_be_visible()
+        prev_len = len(sent_zids)
+        open_btn.click()
+        e2e_page.wait_for_function(
+            f"() => Boolean(window.state.projectMaterialize['{proj_id}'] "
+            f"&& !window.state.projectMaterialize['{proj_id}'].inFlight "
+            f"&& window.state.projectMaterialize['{proj_id}'].uncertainZid)"
+        )
+        assert len(sent_zids) == prev_len + 1
+        armed = e2e_page.evaluate(f"() => window.state.projectMaterialize['{proj_id}'].uncertainZid")
+        epoch = e2e_page.evaluate("() => window.state.adminMutationEpoch")
+        assert armed == sent_zids[-1]
+        return armed, int(epoch)
+
+    try:
+        # 1. Single-session saveAssignProjectModal clears uncertainZid and bumps epoch
+        z1, ep1 = _arm_uncertain()
+        e2e_page.get_by_test_id("admin-tab-sessions").click()
+        row_s2 = e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{s2}"]')
+        expect(row_s2).to_be_visible()
+        row_s2.get_by_test_id("admin-session-assign").click()
+        expect(e2e_page.get_by_test_id("admin-assign-modal")).to_be_visible()
+        e2e_page.get_by_test_id("admin-assign-select").select_option(str(proj_id))
+        with e2e_page.expect_response(lambda r: "/api/v1/admin/projects/link" in r.url and r.status == 200):
+            e2e_page.get_by_test_id("admin-assign-save").click()
+        assert e2e_page.evaluate(f"() => window.state.projectMaterialize['{proj_id}'].uncertainZid") is None
+        assert e2e_page.evaluate("() => window.state.adminMutationEpoch") > ep1
+
+        # Next open allocates a fresh ZID rather than replaying z1
+        mode["action"] = "pass"
+        e2e_page.get_by_test_id("admin-tab-tree").click()
+        with e2e_page.expect_response(
+            lambda r: "/api/v1/admin/projects/synthesize" in r.url and r.status == 200
+        ) as fresh_resp:
+            open_btn.click()
+        assert sent_zids[-1] != z1 and fresh_resp.value.json()["data"]["reused"] is False
+
+        # 2. deleteSessionFromLibrary clears uncertainZid and bumps epoch
+        _z2, ep2 = _arm_uncertain()
+        e2e_page.get_by_test_id("admin-tab-sessions").click()
+        row_s3 = e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{s3}"]')
+        expect(row_s3).to_be_visible()
+        row_s3.get_by_test_id("admin-session-delete").click()
+        expect(e2e_page.get_by_test_id("admin-confirm-modal")).to_be_visible()
+        with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions/delete" in r.url and r.status == 200):
+            e2e_page.get_by_test_id("admin-confirm-ok").click()
+        assert e2e_page.evaluate(f"() => window.state.projectMaterialize['{proj_id}'].uncertainZid") is None
+        assert e2e_page.evaluate("() => window.state.adminMutationEpoch") > ep2
+
+        # 3. deleteBatchSelectedSessions clears uncertainZid and bumps epoch
+        _z3, ep3 = _arm_uncertain()
+        e2e_page.get_by_test_id("admin-tab-sessions").click()
+        cb_s4 = e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{s4}"] .session-row-checkbox')
+        expect(cb_s4).to_be_visible()
+        cb_s4.click()
+        e2e_page.get_by_test_id("admin-batch-delete").click()
+        expect(e2e_page.get_by_test_id("admin-confirm-modal")).to_be_visible()
+        with e2e_page.expect_response(lambda r: "/api/v1/admin/sessions/batch-delete" in r.url and r.status == 200):
+            e2e_page.get_by_test_id("admin-confirm-ok").click()
+        assert e2e_page.evaluate(f"() => window.state.projectMaterialize['{proj_id}'].uncertainZid") is None
+        assert e2e_page.evaluate("() => window.state.adminMutationEpoch") > ep3
+
+        # 4. window.restoreTrash clears uncertainZid and bumps epoch
+        _z4, ep4 = _arm_uncertain()
+        e2e_page.get_by_test_id("admin-tab-trash").click()
+        trash_s5 = e2e_page.locator(f'[data-testid="admin-trash-item"][data-trash-id="{s5}"]')
+        expect(trash_s5).to_be_visible()
+        with e2e_page.expect_response(lambda r: "/api/v1/admin/trash/restore" in r.url and r.status == 200):
+            trash_s5.get_by_test_id("admin-trash-restore").click()
+        assert e2e_page.evaluate(f"() => window.state.projectMaterialize['{proj_id}'].uncertainZid") is None
+        assert e2e_page.evaluate("() => window.state.adminMutationEpoch") > ep4
+
+        # 5. In-flight openProjectInDesk failure after concurrent mutation cannot arm stale uncertainZid
+        mode["action"] = "hold"
+        e2e_page.get_by_test_id("admin-tab-tree").click()
+        expect(open_btn).to_be_visible()
+        open_btn.click()
+        e2e_page.wait_for_function(
+            f"() => Boolean(window.state.projectMaterialize['{proj_id}'] "
+            f"&& window.state.projectMaterialize['{proj_id}'].inFlight)"
+        )
+        assert len(held_routes) == 1
+        stale_zid = sent_zids[-1]
+
+        # Run a real Trash restore while openProjectInDesk is still in-flight
+        with e2e_page.expect_response(lambda r: "/api/v1/admin/trash/restore" in r.url and r.status == 200):
+            e2e_page.evaluate("(zid) => { void window.restoreTrash('session', zid); }", s3)
+
+        # Now fail the held in-flight synthesize request -> epoch guard refuses to arm stale_zid
+        held_routes.pop(0).abort("failed")
+        e2e_page.wait_for_function(
+            f"() => Boolean(window.state.projectMaterialize['{proj_id}'] "
+            f"&& !window.state.projectMaterialize['{proj_id}'].inFlight)"
+        )
+        assert e2e_page.evaluate(f"() => window.state.projectMaterialize['{proj_id}'].uncertainZid") is None
+
+        # Next click allocates a brand-new session_zid != stale_zid
+        mode["action"] = "pass"
+        with e2e_page.expect_response(
+            lambda r: "/api/v1/admin/projects/synthesize" in r.url and r.status == 200
+        ) as post_race_resp:
+            open_btn.click()
+        assert sent_zids[-1] != stale_zid and post_race_resp.value.json()["data"]["reused"] is False
+    finally:
+        e2e_page.unroute("**/api/v1/admin/projects/synthesize", _intercept_synth)

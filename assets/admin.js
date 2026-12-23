@@ -30,6 +30,7 @@ const state = {
     deletedProjects: [],
     telemetry: null,
     projectMaterialize: {},
+    adminMutationEpoch: 0,
     sessionsExplorer: {
         sessions: [],
         totalCount: 0,
@@ -1256,6 +1257,7 @@ async function saveAssignProjectModal() {
                 session_zid: sessionZid
             })
         });
+        _clearAdminMaterializeUncertain();
         showToast('Session assigned to project', 'success');
         document.getElementById('assign-project-modal').classList.add('hidden');
         if (state.sessionsExplorer.acceptedFilter && state.sessionsExplorer.acceptedFilter.assigned === 'unassigned') {
@@ -1645,6 +1647,7 @@ async function deleteBatchSelectedSessions() {
         state.sessionsExplorer.batchMutationInFlight = false;
     }
     if (shouldReload) {
+        _clearAdminMaterializeUncertain();
         loadSessionsExplorer(true);
         if (deletedOk) {
             loadTrash();
@@ -2105,6 +2108,7 @@ function _getProjectMaterializeEntry(projectId) {
 }
 
 function _clearAdminMaterializeUncertain() {
+    state.adminMutationEpoch = (Number(state.adminMutationEpoch) || 0) + 1;
     if (!state.projectMaterialize) return;
     Object.keys(state.projectMaterialize).forEach((key) => {
         const item = state.projectMaterialize[key];
@@ -2136,6 +2140,7 @@ async function openProjectInDesk(projectId) {
     if (entry.inFlight) {
         return;
     }
+    const startEpoch = Number(state.adminMutationEpoch) || 0;
     const intentKey = JSON.stringify([Number(projectId), 'auto', false]);
     const cmdZid = (entry.uncertainZid && entry.uncertainKey === intentKey)
         ? entry.uncertainZid
@@ -2165,7 +2170,8 @@ async function openProjectInDesk(projectId) {
         if (popup && typeof popup.close === 'function') {
             popup.close();
         }
-        if (!persistedZid && _isUncertainMaterializeError(e)) {
+        const currentEpoch = Number(state.adminMutationEpoch) || 0;
+        if (!persistedZid && currentEpoch === startEpoch && _isUncertainMaterializeError(e)) {
             entry.uncertainZid = cmdZid;
             entry.uncertainKey = intentKey;
         } else {
@@ -2198,6 +2204,7 @@ async function deleteSessionFromLibrary(zid) {
             method: 'POST',
             body: JSON.stringify({ session_zid: zid })
         });
+        _clearAdminMaterializeUncertain();
         showToast('Session moved to Recycle Bin', 'success');
         state.sessionsExplorer.selectedZids.delete(zid);
         state.sessionsExplorer.excludedZids.delete(zid);
@@ -2357,6 +2364,7 @@ window.restoreTrash = async function (type, id) {
             method: 'POST',
             body: JSON.stringify(payload)
         });
+        _clearAdminMaterializeUncertain();
         showToast(`Restored ${type}`, 'success');
         loadTrash();
         loadProjectTree();

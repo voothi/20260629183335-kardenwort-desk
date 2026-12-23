@@ -1071,3 +1071,142 @@ def test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_an
     # Complete recovery once word provider responds cleanly yields exactly one 'Session updated'.
     _trigger_update(e2e_page, trigger_mode)
     expect(e2e_page.locator(".kw-toast-success", has_text="Session updated")).to_have_count(1)
+
+
+def test_e2e_08_step717_phase2_work_coverage_parity_and_refresh_vs_submit_race(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.17 Phase 2 Task 2.4: Browser parity rejects contradictory coverage and fences refresh vs submit."""
+    zid = "20261223102001"
+    e2e_world.adapter.db.save_session_bundle(
+        session={
+            "zid": zid, "slug": "p2-work-parity",
+            "source_language": "de", "target_language": "ru",
+            "text_mode": "single", "source_raw_text": "Das Haus.",
+        },
+        sentences=[{"sentence_index": 1, "sentence_source": "Das Haus.", "sentence_destination": "Dom."}],
+        words=[{
+            "sentence_index": 1, "token_order": 0, "quotation": "Haus",
+            "lemma": "Haus", "word_destination": "dom", "word_provenance": "google",
+        }],
+    )
+    e2e_world.open_desk(e2e_page, zid)
+    status_region = e2e_page.get_by_test_id("kw-update-status")
+
+    # 1. Intercepted /session/status returning contradictory coverage fails closed with zero mutations
+    bad_mutations = [
+        ("complete_empty_sents", lambda d: (
+            d["unresolved_work"].__setitem__("text", {"state": "complete", "sentence_indices": []}),
+            d["work_coverage"].update(available=True, truncated=False, sentences=[]),
+        )),
+        ("avail_false_bad_truncated", lambda d: d["work_coverage"].update(available=False, truncated="no")),
+        ("truncated_blank_contraction", lambda d: (
+            d["unresolved_work"].__setitem__(
+                "lemmas", [{"sentence_idx": 1, "token_order": 0, "state": "missing"}]
+            ),
+            d["work_coverage"].update(
+                available=True,
+                truncated=True,
+                lemmas=[
+                    {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+                    {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "dem"},
+                ],
+            ),
+        )),
+    ]
+    for label, mut_fn in bad_mutations:
+        dispatches: list[str] = []
+
+        def _make_intercept(fn):
+            def _handler(route) -> None:
+                if "committed=1" not in route.request.url:
+                    route.continue_()
+                    return
+                resp = route.fetch()
+                body = resp.json()
+                fn(body["data"])
+                route.fulfill(response=resp, json=body)
+            return _handler
+
+        intercept_handler = _make_intercept(mut_fn)
+        e2e_page.route("**/session/retext", lambda r: (dispatches.append("retext"), r.continue_()))
+        e2e_page.route("**/session/reword", lambda r: (dispatches.append("reword"), r.continue_()))
+        e2e_page.route("**/session/status?*", intercept_handler)
+        try:
+            _trigger_update(e2e_page, "button")
+            expect(status_region).to_have_attribute("data-update-phase", "failed")
+            assert dispatches == [], (label, dispatches)
+            assert e2e_page.locator(".kw-toast-success", has_text="Session updated").count() == 0, label
+        finally:
+            e2e_page.unroute("**/session/status?*", intercept_handler)
+            e2e_page.unroute("**/session/retext")
+            e2e_page.unroute("**/session/reword")
+
+    # 2. In-browser live UpdateOperation: in-flight refresh() cannot overwrite an active submit() recovery
+    race_outcome = e2e_page.evaluate(
+        """async (zid) => {
+            let releaseRefresh;
+            const refreshGate = new Promise(r => { releaseRefresh = r; });
+            let releaseText;
+            const textGate = new Promise(r => { releaseText = r; });
+            let reads = 0;
+            const applied = [];
+            const mgr = window.UpdateOperation.create({
+                origin: () => ({session: zid}),
+                current: () => true,
+                save: async () => {},
+                read: async () => {
+                    reads++;
+                    if (reads === 1) {
+                        await refreshGate;
+                        return {ok: true, data: {data: {
+                            session_zid: zid, stage: 'finished', translatedText: 'STALE-REFRESH',
+                        }}};
+                    }
+                    if (reads === 2) {
+                        return {ok: true, data: {data: {
+                            session_zid: zid, stage: 'finished', translatedText: 'LIVE-BEFORE',
+                            unresolved_work: {text: {state: 'failed', sentence_indices: [1]}, lemmas: []},
+                            work_coverage: {
+                                version: 1, available: true, truncated: false,
+                                session_zid: zid, revision: 1,
+                                sentences: [{sentence_index: 1, state: 'failed'}], lemmas: [],
+                            },
+                        }}};
+                    }
+                    return {ok: true, data: {data: {
+                        session_zid: zid, stage: 'finished', translatedText: 'LIVE-AFTER',
+                        unresolved_work: {text: {state: 'complete', sentence_indices: []}, lemmas: []},
+                        work_coverage: {
+                            version: 1, available: true, truncated: false,
+                            session_zid: zid, revision: 2,
+                            sentences: [{sentence_index: 1, state: 'complete'}], lemmas: [],
+                        },
+                    }}};
+                },
+                apply: (d) => { applied.push(d.translatedText); return true; },
+                text: async () => { await textGate; return {status: 'succeeded'}; },
+                words: async () => ({status: 'succeeded'}),
+                project: () => {},
+                error: e => String(e && e.message || e),
+                notify: () => {},
+            });
+            const pRef = mgr.refresh();
+            while (reads < 1) await Promise.resolve();
+            const pSub = mgr.submit();
+            while (mgr.snapshot().phase !== 'recovering') await Promise.resolve();
+            releaseRefresh();
+            await pRef;
+            const midPhase = mgr.snapshot().phase;
+            releaseText();
+            await pSub;
+            return {midPhase, endPhase: mgr.snapshot().phase, applied};
+        }""",
+        zid,
+    )
+    assert race_outcome == {
+        "midPhase": "recovering",
+        "endPhase": "succeeded",
+        "applied": ["LIVE-BEFORE", "LIVE-AFTER"],
+    }

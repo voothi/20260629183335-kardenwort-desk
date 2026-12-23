@@ -2718,3 +2718,149 @@ def test_option_a_firewall_shell_bypass_and_import_state_mapping(tmp_path: Path)
             max_attempts=1,
         )
     assert payload_exc.value.error_code == desk.ErrorCode.INVALID_PAYLOAD
+
+
+def test_step717_phase2_admin_db_status_parity_pre_overview_guard_and_producer_work_validation(
+    tmp_path: Path, monkeypatch
+):
+    """Step 7.17 Phase 2 Tasks 2.2-2.4: HTTP 500/409 admin DB parity, pre-overview DB guard, producer validation."""
+    from kardenwort_db import KardenwortDB, QuerySecurityError
+    import kardenwort_unresolved_work as unresolved
+
+    # 1. Task 2.2: _call_admin_db preserves NOT_FOUND (404), ROW_STALE (409), INVALID_STATE (500), INVALID_PAYLOAD (400)
+    for err_key, expected_code in (
+        ("NOT_FOUND", desk.ErrorCode.NOT_FOUND),
+        ("ROW_STALE", desk.ErrorCode.ROW_STALE),
+        ("INVALID_STATE", desk.ErrorCode.INVALID_STATE),
+        ("INVALID_PAYLOAD", desk.ErrorCode.INVALID_PAYLOAD),
+    ):
+        with pytest.raises(desk.StructuredError) as exc_info:
+            controller._call_admin_db(
+                lambda k=err_key: (_ for _ in ()).throw(QuerySecurityError(k, f"forced {k}"))
+            )
+        assert exc_info.value.error_code == expected_code, err_key
+
+    # 2. Tasks 2.2 + 2.3 + 2.4 over real loopback HTTP controller & real SQLite DB
+    with _controller_world(tmp_path / "p2_ctrl") as (base_url, server, adapter, _twins):
+        db: KardenwortDB = adapter.db
+        hdrs = {"X-API-Token": TOKEN}
+        zid = "20261223101001"
+        _seed_session(adapter, zid=zid, slug="p2-check", sentence="Das Haus.", word="Haus", trans="dom")
+        pid = db.create_project(title="Phase2 Book", slug="phase2-book")
+        assert db.link_session_to_project(pid, zid) is True
+
+        # Task 2.4a: _attach_work_evidence validates produced envelopes fail-fast
+        ok_target: dict[str, Any] = {}
+        controller._attach_work_evidence(ok_target, server.arbiter, zid)
+        assert ok_target["unresolved_work"]["text"]["state"] == "complete"
+        assert ok_target["work_coverage"]["available"] is True
+
+        monkeypatch.setattr(
+            unresolved,
+            "project_sqlite_work_coverage",
+            lambda _bundle: {
+                "version": 1, "available": True, "truncated": False, "sentences": [], "lemmas": [],
+            },
+        )
+        with pytest.raises(desk.StructuredError) as work_exc:
+            controller._attach_work_evidence({}, server.arbiter, zid)
+        assert work_exc.value.error_code == desk.ErrorCode.INVALID_STATE
+        monkeypatch.undo()
+
+        # Task 2.2: Real-SQLite (zero DB mocks) verification of _write_materialized_bundle_in_tx & _call_admin_db
+        # 2a. Live HTTP POST /api/v1/admin/projects with whitespace title raises INVALID_STATE -> HTTP 500
+        st_ws, _, body_ws = _http_json(
+            f"{base_url}/api/v1/admin/projects",
+            method="POST",
+            headers=hdrs,
+            body={"title": "   "},
+        )
+        assert st_ws == 500 and body_ws["error_code"] == "INVALID_STATE", (st_ws, body_ws)
+
+        # 2b. Live HTTP POST /api/v1/admin/projects/synthesize reusing existing ZID for non-synthesized session -> 409
+        st_stale, _, body_stale = _http_json(
+            f"{base_url}/api/v1/admin/projects/synthesize",
+            method="POST",
+            headers=hdrs,
+            body={"project_id": pid, "materialize": True, "session_zid": zid},
+        )
+        assert st_stale == 409 and body_stale["error_code"] == "ROW_STALE", (st_stale, body_stale)
+
+        # 2c. _write_materialized_bundle_in_tx preserves INVALID_STATE (HTTP 500) when overview_selections OR
+        # project_materialization_receipts table is missing on a real SQLite DB (zero DB mocks!)
+        import kardenwort_admin_contracts as admin_contracts
+
+        synth_req = admin_contracts.ProjectSynthesisRequest(
+            project_id=pid,
+            materialize=True,
+            requested_session_zid="20261223101091",
+            effective_language="de",
+            normalized_language="auto",
+            enrich_headings=False,
+        )
+        synth_res = {
+            "project_id": pid,
+            "project_title": "Phase2 Book",
+            "source_text": "Das Haus.",
+            "sentences": [{"sentence_index": 1, "sentence_source": "Das Haus.", "sentence_destination": "Dom."}],
+            "words": [{
+                "sentence_index": 1, "token_order": 0, "quotation": "Haus",
+                "lemma": "Haus", "word_destination": "dom",
+            }],
+            "member_overview_selections": [(1, 0)],
+        }
+        for missing_tbl, target_z in (
+            ("overview_selections", "20261223101091"),
+            ("project_materialization_receipts", "20261223101092"),
+        ):
+            fault_db = KardenwortDB(db_path=tmp_path / f"fault_{missing_tbl}.db")
+            fault_db.run_migrations()
+            fault_pid = fault_db.create_project(title="Fault Book", slug="fault-book")
+            req_i = admin_contracts.ProjectSynthesisRequest(
+                project_id=fault_pid,
+                materialize=True,
+                requested_session_zid=target_z,
+                effective_language="de",
+                normalized_language="auto",
+                enrich_headings=False,
+            )
+            sess_rec, reb_s, reb_w = controller.ControllerRequestHandler._build_materialized_bundle_records(
+                synth_res, target_z, req_i, server.config
+            )
+            digest = admin_contracts.compute_project_materialization_digest(target_z, fault_pid, "auto", False)
+            with fault_db.get_connection() as conn:
+                conn.execute(f"DROP TABLE IF EXISTS {missing_tbl};")
+            with pytest.raises(desk.StructuredError) as mat_exc:
+                with fault_db.get_connection() as conn:
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                    controller.ControllerRequestHandler._write_materialized_bundle_in_tx(
+                        fault_db, conn, sess_rec, reb_s, reb_w, target_z, req_i, synth_res, digest
+                    )
+            assert mat_exc.value.error_code == desk.ErrorCode.INVALID_STATE, (missing_tbl, mat_exc.value)
+        assert synth_req.project_id == pid
+
+        # Task 2.3: Legacy pre-overview_selections read-only DB succeeds across adapter, download, and synthesis
+        with db.get_connection() as conn:
+            conn.execute("DROP TABLE IF EXISTS overview_selections;")
+
+        ro_adapter = desk.SqliteStorageAdapter(
+            config=server.config, resolved_paths=server.resolved_paths, db_path=db.db_path, read_only=True
+        )
+        assert ro_adapter.get_overview_selection_coords(zid) == set()
+        restored = ro_adapter.restore_session(zid, include_overview_selections=True)
+        assert restored["overview_selections"] == set() and len(restored["data_rows"]) == 1
+
+        st_syn, _, body_syn = _http_json(
+            f"{base_url}/api/v1/admin/projects/synthesize?project_id={pid}",
+            method="GET",
+            headers=hdrs,
+        )
+        assert st_syn == 200 and body_syn["status"] == "success" and body_syn["data"]["ok"] is True, (st_syn, body_syn)
+
+        st_tsv, _, raw_tsv = _http_raw(
+            f"{base_url}/api/v1/sessions/{zid}/tsv",
+            method="GET",
+            headers=hdrs,
+        )
+        assert st_tsv == 200 and "Das Haus." in raw_tsv, (st_tsv, raw_tsv[:200])

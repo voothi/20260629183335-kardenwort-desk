@@ -1428,3 +1428,248 @@ def test_option_a_f6_strict_work_coverage_and_js_parity():
         origin,
     )
     assert refresh_guard == {"saveCalls": 1, "samePromise": True}
+
+
+def test_step717_phase2_work_envelope_python_js_parity_and_refresh_race():
+    """Step 7.17 Phase 2 Task 2.4: Python/JS work_coverage parity and refresh()-vs-submit() overwrite race."""
+    origin = {"session": "20261223100001"}
+    base_cov = {
+        "version": 1,
+        "available": True,
+        "truncated": False,
+        "session_zid": origin["session"],
+        "revision": 2,
+        "sentences": [{"sentence_index": 1, "state": "complete"}],
+        "lemmas": [],
+    }
+    valid_work = {"text": {"state": "complete", "sentence_indices": []}, "lemmas": []}
+
+    # 1. Parity negative controls: BOTH Python validate_work_envelope and JS UpdateOperation reject identically
+    parity_bad_cases = [
+        # Cross-list blank-lemma collision under truncated=True against multi-constituent contraction
+        (
+            "blank-lemma-vs-contraction-truncated",
+            {
+                "text": {"state": "complete", "sentence_indices": []},
+                "lemmas": [{"sentence_idx": 1, "token_order": 0, "state": "missing"}],
+            },
+            dict(
+                base_cov,
+                truncated=True,
+                lemmas=[
+                    {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+                    {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "dem"},
+                ],
+            ),
+        ),
+        # Cross-list blank-lemma collision under truncated=True against single named constituent
+        (
+            "blank-lemma-vs-named-truncated",
+            {
+                "text": {"state": "complete", "sentence_indices": []},
+                "lemmas": [{"sentence_idx": 1, "token_order": 0, "state": "missing"}],
+            },
+            dict(
+                base_cov,
+                truncated=True,
+                lemmas=[{"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"}],
+            ),
+        ),
+        # Complete text with available=True, truncated=False, sentences=[]
+        (
+            "complete-text-empty-sentences",
+            valid_work,
+            dict(base_cov, truncated=False, sentences=[]),
+        ),
+        # Required boolean truncated even when available=False (non-bool and missing)
+        (
+            "avail-false-bad-truncated-str",
+            valid_work,
+            {
+                "version": 1, "available": False, "truncated": "false",
+                "session_zid": origin["session"], "revision": 1, "sentences": [], "lemmas": [],
+            },
+        ),
+        (
+            "avail-false-missing-truncated",
+            valid_work,
+            {
+                "version": 1, "available": False,
+                "session_zid": origin["session"], "revision": 1, "sentences": [], "lemmas": [],
+            },
+        ),
+        # Explicit null handling for buckets and revision
+        (
+            "null-buckets",
+            {"text": {"state": "failed", "sentence_indices": [1], "buckets": None}, "lemmas": []},
+            dict(base_cov, sentences=[{"sentence_index": 1, "state": "failed"}]),
+        ),
+        (
+            "null-revision",
+            valid_work,
+            dict(base_cov, revision=None),
+        ),
+    ]
+    for label, work, cov in parity_bad_cases:
+        with pytest.raises(ValueError):
+            unresolved.validate_work_envelope(work, cov, session_zid=origin["session"])
+        js_res = _run_update_js_probe(
+            """async (op, inp) => {
+                let applied = 0;
+                const mgr = op.create({
+                    origin: () => inp.origin,
+                    current: () => true,
+                    save: async () => {},
+                    read: async () => ({ok: true, data: {data: {
+                        session_zid: inp.origin.session, stage: 'finished', translatedText: 't',
+                        unresolved_work: inp.work, work_coverage: inp.cov,
+                    }}}),
+                    apply: () => { applied++; return true; },
+                    text: async () => ({status: 'succeeded'}),
+                    words: async () => ({status: 'succeeded'}),
+                    project: () => {},
+                    error: e => String(e && e.message || e),
+                    notify: () => {},
+                });
+                await mgr.submit();
+                return {phase: mgr.snapshot().phase, applied};
+            }""",
+            {"origin": origin, "work": work, "cov": cov},
+        )
+        assert js_res["phase"] == "failed" and js_res["applied"] == 0, (label, js_res)
+
+    # Positive parity control: available=False with explicit boolean truncated=False is accepted by both
+    unavail_cov = {
+        "version": 1, "available": False, "truncated": False,
+        "session_zid": origin["session"], "revision": 1, "sentences": [], "lemmas": [],
+    }
+    parsed_unavail = unresolved.validate_work_envelope(valid_work, unavail_cov, session_zid=origin["session"])
+    assert parsed_unavail["revision"] == 1
+    js_unavail = _run_update_js_probe(
+        """async (op, inp) => {
+            let applied = 0;
+            const mgr = op.create({
+                origin: () => inp.origin,
+                current: () => true,
+                save: async () => {},
+                read: async () => ({ok: true, data: {data: {
+                    session_zid: inp.origin.session, stage: 'finished', translatedText: 't',
+                    unresolved_work: inp.work, work_coverage: inp.cov,
+                }}}),
+                apply: () => { applied++; return true; },
+                text: async () => ({status: 'succeeded'}),
+                words: async () => ({status: 'succeeded'}),
+                project: () => {},
+                error: e => String(e && e.message || e),
+                notify: () => {},
+            });
+            await mgr.submit();
+            return {phase: mgr.snapshot().phase, applied};
+        }""",
+        {"origin": origin, "work": valid_work, "cov": unavail_cov},
+    )
+    assert js_unavail == {"phase": "succeeded", "applied": 1}
+
+    # Positive parity control: running worker projects all coverage rows pending even when work.lemmas is empty
+    pending_work = {"text": {"state": "pending", "sentence_indices": []}, "lemmas": []}
+    pending_cov = {
+        "version": 1, "available": True, "truncated": False,
+        "session_zid": origin["session"], "revision": 2,
+        "sentences": [{"sentence_index": 1, "state": "pending"}],
+        "lemmas": [{"sentence_idx": 1, "token_order": 0, "state": "pending", "target_lemma": "der"}],
+    }
+    parsed_pending = unresolved.validate_work_envelope(pending_work, pending_cov, session_zid=origin["session"])
+    assert parsed_pending["sentences_by_idx"] == {1: "pending"}
+    js_pending = _run_update_js_probe(
+        """async (op, inp) => {
+            let applied = 0;
+            const mgr = op.create({
+                origin: () => inp.origin,
+                current: () => true,
+                save: async () => {},
+                read: async () => ({ok: true, data: {data: {
+                    session_zid: inp.origin.session, stage: 'translating', translatedText: 't',
+                    unresolved_work: inp.work, work_coverage: inp.cov,
+                }}}),
+                apply: () => { applied++; return true; },
+                text: async () => ({status: 'succeeded'}),
+                words: async () => ({status: 'succeeded'}),
+                project: () => {},
+                error: e => String(e && e.message || e),
+                notify: () => {},
+            });
+            await mgr.submit();
+            return {phase: mgr.snapshot().phase, applied};
+        }""",
+        {"origin": origin, "work": pending_work, "cov": pending_cov},
+    )
+    assert js_pending == {"phase": "refreshed", "applied": 1}
+
+    # 2. In-flight refresh() re-checks isRefreshBlocked() / sequence and never overwrites active submit()
+    race_res = _run_update_js_probe(
+        """async (op, origin) => {
+            let releaseRefreshRead;
+            const refreshReadGate = new Promise(r => { releaseRefreshRead = r; });
+            let releaseTextCmd;
+            const textCmdGate = new Promise(r => { releaseTextCmd = r; });
+            let readCall = 0;
+            const appliedTexts = [];
+            const notices = [];
+            const mgr = op.create({
+                origin: () => origin,
+                current: () => true,
+                save: async () => {},
+                read: async () => {
+                    readCall++;
+                    if (readCall === 1) {
+                        await refreshReadGate;
+                        return {ok: true, data: {data: {
+                            session_zid: origin.session, stage: 'finished', translatedText: 'STALE-REFRESH',
+                        }}};
+                    }
+                    if (readCall === 2) {
+                        return {ok: true, data: {data: {
+                            session_zid: origin.session, stage: 'finished', translatedText: 'SUBMIT-BEFORE',
+                            unresolved_work: {text: {state: 'failed', sentence_indices: [1]}, lemmas: []},
+                            work_coverage: {
+                                version: 1, available: true, truncated: false,
+                                session_zid: origin.session, revision: 1,
+                                sentences: [{sentence_index: 1, state: 'failed'}], lemmas: [],
+                            },
+                        }}};
+                    }
+                    return {ok: true, data: {data: {
+                        session_zid: origin.session, stage: 'finished', translatedText: 'SUBMIT-AFTER',
+                        unresolved_work: {text: {state: 'complete', sentence_indices: []}, lemmas: []},
+                        work_coverage: {
+                            version: 1, available: true, truncated: false,
+                            session_zid: origin.session, revision: 2,
+                            sentences: [{sentence_index: 1, state: 'complete'}], lemmas: [],
+                        },
+                    }}};
+                },
+                apply: (d) => { appliedTexts.push(d.translatedText); return true; },
+                text: async () => { await textCmdGate; return {status: 'succeeded'}; },
+                words: async () => ({status: 'succeeded'}),
+                project: () => {},
+                error: e => String(e && e.message || e),
+                notify: (msg, kind) => { notices.push([kind, msg]); },
+            });
+            const pRefresh = mgr.refresh();
+            while (readCall < 1) await Promise.resolve();
+            const pSubmit = mgr.submit();
+            while (mgr.snapshot().phase !== 'recovering') await Promise.resolve();
+            releaseRefreshRead();
+            await pRefresh;
+            const phaseDuringRecovery = mgr.snapshot().phase;
+            releaseTextCmd();
+            await pSubmit;
+            return {phaseDuringRecovery, finalPhase: mgr.snapshot().phase, appliedTexts, notices};
+        }""",
+        origin,
+    )
+    assert race_res["phaseDuringRecovery"] == "recovering"
+    assert race_res["finalPhase"] == "succeeded"
+    assert "STALE-REFRESH" not in race_res["appliedTexts"]
+    assert race_res["appliedTexts"] == ["SUBMIT-BEFORE", "SUBMIT-AFTER"]
+    assert all("View refreshed" not in msg for _k, msg in race_res["notices"])
