@@ -45,7 +45,7 @@ import http.client
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from dataclasses import dataclass
-from typing import Callable, Optional, Any, Union, List, FrozenSet, Sequence, TypedDict, Tuple, Dict, Set, Literal
+from typing import Callable, Optional, Any, Union, List, FrozenSet, Mapping, Sequence, TypedDict, Tuple, Dict, Set, Literal
 from enum import Enum, auto
 
 from kardenwort_secrets import resolve_secret
@@ -4230,6 +4230,13 @@ class TsvStorageAdapter(StorageAdapter):
             "identity_mode": validation["identity_mode"],
             "identity_inferred": validation["identity_inferred"],
             "warnings": validation["warnings"],
+            "transport_version": validation.get("transport_version"),
+            "transfer_quality": validation.get("transfer_quality"),
+            "authoritative_word_facts_available": bool(
+                validation.get("authoritative_word_facts_available", False)
+            ),
+            "header_bindings_available": bool(validation.get("header_bindings_available", False)),
+            "ambiguous_legacy_headers": list(validation.get("ambiguous_legacy_headers") or ()),
         }
 
     def get_cached_session(
@@ -24926,6 +24933,107 @@ def _extract_tsv_rows_from_legacy_plan(
     }
 
 
+def _resolve_verified_legacy_mapping_paths(
+    resolved_paths: Optional[Dict[str, Any]],
+    legacy_mapping_path: Optional[Union[str, Path]],
+    *,
+    allow_path: bool,
+) -> Optional[Dict[str, Any]]:
+    if legacy_mapping_path is None:
+        return resolved_paths
+    if not allow_path:
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            "HTTP TSV import does not accept legacy_mapping_path; use a local owner-controlled legacy workflow.",
+        )
+    target = Path(legacy_mapping_path)
+    if not target.is_file():
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            f"Verified legacy mapping file not found: {target.name}.",
+        )
+    merged = dict(resolved_paths) if resolved_paths else {}
+    merged["anki_mapping_file"] = target
+    return merged
+
+
+def _build_v3_word_record_from_facts(
+    plan: tsv_contracts.TsvHeaderPlan,
+    row: List[str],
+    file_zid: str,
+    meta_row: Mapping[str, Any],
+    facts: Mapping[str, Any],
+) -> Dict[str, Any]:
+    extra = tsv_contracts.extract_row_extra_fields(
+        plan,
+        row,
+        lemma=meta_row["lemma"],
+        inflected_form=facts["inflected_form"],
+        explicit_extra_keys=meta_row.get("explicit_extra_keys") or (),
+    )
+    return {
+        "session_zid": file_zid,
+        "sentence_index": meta_row["sentence_index"],
+        "token_order": meta_row["token_order"],
+        "quotation": meta_row["quotation"],
+        "lemma": meta_row["lemma"],
+        "word_provenance": meta_row.get("word_provenance"),
+        **facts,
+        "extra_fields": extra,
+    }
+
+
+def _extract_tsv_rows_from_v3_meta(
+    v3_plan: tsv_contracts.TsvHeaderPlan,
+    data_rows: List[List[str]],
+    desk_meta: Dict[str, Any],
+    file_zid: str,
+) -> Tuple[Dict[int, Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+    sent_map: Dict[int, Dict[str, Any]] = {
+        int(s["sentence_index"]): {"session_zid": file_zid, **s}
+        for s in desk_meta["sentences"]
+    }
+    word_facts = desk_meta["word_facts"]
+    word_list = [
+        _build_v3_word_record_from_facts(
+            v3_plan, row, file_zid, desk_meta["rows"][row_idx], word_facts[row_idx]
+        )
+        for row_idx, row in enumerate(data_rows)
+    ]
+    _merge_legacy_evidence_into_words(word_list, desk_meta.get("legacy_evidence") or ())
+    _validate_tsv_bundle_word_coords(word_list, file_zid)
+    return sent_map, word_list, {
+        "identity_mode": tsv_contracts.IDENTITY_MODE_EXACT_METADATA,
+        "identity_inferred": False,
+        "desk_meta": desk_meta,
+        "overview_selections": list(desk_meta.get("overview_selections") or ()),
+        "overview_selections_available": True,
+        "overview_selections_mode": tsv_contracts.OVERVIEW_SELECTIONS_MODE_EXACT,
+        "transport_version": tsv_contracts.DESK_TSV_META_VERSION_V3,
+        "transfer_quality": tsv_contracts.TRANSFER_QUALITY_EXACT_V3,
+        "authoritative_word_facts_available": True,
+        "header_bindings_available": True,
+        "ambiguous_legacy_headers": [],
+        "warnings": [],
+    }
+
+
+def _attach_transfer_quality_meta(
+    meta_info: Dict[str, Any],
+    validation: Mapping[str, Any],
+) -> Dict[str, Any]:
+    merged = dict(meta_info)
+    merged["transport_version"] = validation.get("transport_version")
+    merged["transfer_quality"] = validation.get("transfer_quality")
+    merged["authoritative_word_facts_available"] = bool(
+        validation.get("authoritative_word_facts_available", False)
+    )
+    merged["header_bindings_available"] = bool(validation.get("header_bindings_available", False))
+    merged["ambiguous_legacy_headers"] = list(validation.get("ambiguous_legacy_headers") or ())
+    merged["warnings"] = list(validation.get("warnings") or ())
+    return merged
+
+
 def _extract_tsv_rows_bundle_parts_with_meta(
     comments: List[str],
     headers: List[str],
@@ -24935,22 +25043,32 @@ def _extract_tsv_rows_bundle_parts_with_meta(
     *,
     strict_lemma: bool,
 ) -> Tuple[Dict[int, Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
-    role_fields = _resolve_tsv_role_fields(headers, resolved_paths)
     try:
-        plan = tsv_contracts.build_tsv_header_plan(headers, role_fields=role_fields)
-        tsv_contracts.validate_tsv_required_row_cells(plan, data_rows, require_coords=False)
-        tsv_contracts.validate_tsv_owner_column(plan, data_rows, file_zid)
-        desk_meta = tsv_contracts.parse_and_validate_desk_tsv_metadata(
-            comments, plan, data_rows, session_zid=file_zid
+        meta_ver = tsv_contracts.detect_desk_tsv_meta_version(comments)
+        role_fields = (
+            {}
+            if meta_ver == tsv_contracts.DESK_TSV_META_VERSION_V3
+            else _resolve_tsv_role_fields(headers, resolved_paths)
+        )
+        validation = tsv_contracts.validate_tsv_records_for_restore(
+            comments, headers, data_rows, session_zid=file_zid, role_fields=role_fields
         )
     except (tsv_contracts.TsvContractError, bundle_contracts.BundleContractError) as err:
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
 
+    plan = validation["plan"]
+    desk_meta = validation["desk_meta"]
+    if validation["transport_version"] == tsv_contracts.DESK_TSV_META_VERSION_V3:
+        return _extract_tsv_rows_from_v3_meta(plan, data_rows, desk_meta, file_zid)
     if desk_meta is not None:
-        return _extract_tsv_rows_from_desk_meta(
+        sent_map, word_list, meta_info = _extract_tsv_rows_from_desk_meta(
             plan, data_rows, desk_meta, file_zid, strict_lemma=strict_lemma
         )
-    return _extract_tsv_rows_from_legacy_plan(plan, data_rows, file_zid, strict_lemma=strict_lemma)
+        return sent_map, word_list, _attach_transfer_quality_meta(meta_info, validation)
+    sent_map, word_list, meta_info = _extract_tsv_rows_from_legacy_plan(
+        plan, data_rows, file_zid, strict_lemma=strict_lemma
+    )
+    return sent_map, word_list, _attach_transfer_quality_meta(meta_info, validation)
 
 
 def _extract_tsv_rows_bundle_parts(
@@ -24979,6 +25097,7 @@ def parse_tsv_to_bundle(
     resolved_paths: Optional[Dict[str, Any]] = None,
     zid: Optional[str] = None,
     allow_path: bool = True,
+    legacy_mapping_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """
     Parses raw TSV content (or lines, or an explicitly allowed Path) into an atomic session
@@ -25030,8 +25149,11 @@ def parse_tsv_to_bundle(
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
     file_zid = resolved_zid or generate_unique_zid()
 
+    effective_paths = _resolve_verified_legacy_mapping_paths(
+        resolved_paths, legacy_mapping_path, allow_path=allow_path
+    )
     sent_map, word_list, meta_info = _extract_tsv_rows_bundle_parts_with_meta(
-        comments, headers, data_rows, file_zid, resolved_paths, strict_lemma=True
+        comments, headers, data_rows, file_zid, effective_paths, strict_lemma=True
     )
     desk_meta = meta_info["desk_meta"]
     if not data_rows and (desk_meta is None or not sent_map):
@@ -25097,6 +25219,13 @@ def parse_tsv_to_bundle(
         "overview_selections_mode": meta_info.get(
             "overview_selections_mode", tsv_contracts.OVERVIEW_SELECTIONS_MODE_UNAVAILABLE
         ),
+        "transport_version": meta_info.get("transport_version"),
+        "transfer_quality": meta_info.get("transfer_quality"),
+        "authoritative_word_facts_available": bool(
+            meta_info.get("authoritative_word_facts_available", False)
+        ),
+        "header_bindings_available": bool(meta_info.get("header_bindings_available", False)),
+        "ambiguous_legacy_headers": list(meta_info.get("ambiguous_legacy_headers") or ()),
     }
 
 
@@ -25108,6 +25237,8 @@ def _resolve_migration_source_text(
     sent_map: Dict[int, Dict[str, Any]],
     desk_meta: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
+    if desk_meta is not None and desk_meta.get("version") == tsv_contracts.DESK_TSV_META_VERSION_V3:
+        return desk_meta["session"]["source_raw_text"], "desk_metadata_v3"
     txt_path, origin = _resolve_companion_source_txt_with_origin(
         tsv_path, file_zid, slug, tsv_path.parent, target_lang=target_lang
     )
@@ -25154,13 +25285,22 @@ def _persist_migrated_bundle_atomic(
             )
 
 
-def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid: Optional[str] = None) -> Dict[str, Any]:
+def migrate_tsvs_to_db(
+    results_dir: Path,
+    config=None,
+    resolved_paths=None,
+    zid: Optional[str] = None,
+    legacy_mapping_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
     """
     Parses historical TSV files in results_dir with strict identity grouping, logical quoted TSV
     streaming, identity-bound companion source matching, and race-safe insert-only persistence.
     """
     from kardenwort_db import KardenwortDB, QuerySecurityError
-    db = KardenwortDB(config=config, resolved_paths=resolved_paths)
+    effective_paths = _resolve_verified_legacy_mapping_paths(
+        resolved_paths, legacy_mapping_path, allow_path=True
+    )
+    db = KardenwortDB(config=config, resolved_paths=effective_paths)
     db.run_migrations(zid=zid)
 
     results_dir = Path(results_dir).resolve()
@@ -25260,7 +25400,7 @@ def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid:
 
             slug, parsed_lang = _parse_tsv_filename_slug_and_language(tsv_path)
             sent_map, word_list, meta_info = _extract_tsv_rows_bundle_parts_with_meta(
-                file_comments, headers, data_rows, file_zid, resolved_paths, strict_lemma=False
+                file_comments, headers, data_rows, file_zid, effective_paths, strict_lemma=False
             )
             desk_meta = meta_info["desk_meta"]
             if not data_rows and (desk_meta is None or not sent_map):
@@ -25269,9 +25409,10 @@ def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid:
                 continue
 
             meta_sess = desk_meta["session"] if desk_meta is not None else {}
+            is_v3_meta = desk_meta is not None and desk_meta.get("version") == tsv_contracts.DESK_TSV_META_VERSION_V3
             lang = meta_sess.get("source_language") or parsed_lang or default_lang
             eff_target_lang = meta_sess.get("target_language") or default_target_lang
-            eff_slug = slug or meta_sess.get("slug") or ""
+            eff_slug = (meta_sess["slug"] if is_v3_meta else (slug or meta_sess.get("slug") or ""))
 
             source_raw_text, source_origin = _resolve_migration_source_text(
                 tsv_path, file_zid, slug, eff_target_lang, sent_map, desk_meta=desk_meta
@@ -25323,6 +25464,13 @@ def migrate_tsvs_to_db(results_dir: Path, config=None, resolved_paths=None, zid:
                 ),
                 "overview_selections_available": bool(meta_info.get("overview_selections_available", False)),
                 "overview_selections_count": len(overview_selections),
+                "transport_version": meta_info.get("transport_version"),
+                "transfer_quality": meta_info.get("transfer_quality"),
+                "authoritative_word_facts_available": bool(
+                    meta_info.get("authoritative_word_facts_available", False)
+                ),
+                "header_bindings_available": bool(meta_info.get("header_bindings_available", False)),
+                "ambiguous_legacy_headers": list(meta_info.get("ambiguous_legacy_headers") or ()),
                 "warnings": meta_info["warnings"],
                 "sentences": len(sent_map),
                 "words": len(word_list),

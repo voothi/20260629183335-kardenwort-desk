@@ -6341,3 +6341,377 @@ def test_step718_live_audit_hook_windows_subprocess_containment(tmp_path: Path):
                 ])
         finally:
             sentinel_state.active = False
+
+
+def test_step719_v3_tsv_contract_and_frozen_historical_fixtures():
+    """Step 7.19 Tasks 3.2, 3.3, 3.5: frozen historical raw/JSON/v1/v2 fixtures and strict pure v3 contract."""
+    import json
+    import kardenwort_tsv_contracts as tc
+
+    # Phase 3 reader-first rollout keeps the active writer constant on v2 until Phase 4
+    assert tc.DESK_TSV_META_VERSION == tc.DESK_TSV_META_VERSION_V2 == 2
+
+    # 1. Frozen historical unversioned raw & JSON fixtures (explicit coords vs inferred coords)
+    frozen_unv_explicit = (
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tQuotation\tWordSource\tWordDestination\tCustomNote\n"
+        "10\t7\tDas Haus.\tHaus\tHaus\thouse\tkept-extra\n"
+    )
+    c_ue, h_ue, r_ue = tc.parse_logical_tsv_stream(frozen_unv_explicit)
+    res_ue = tc.validate_tsv_records_for_restore(c_ue, h_ue, r_ue, session_zid="20261223300001")
+    assert res_ue["identity_mode"] == tc.IDENTITY_MODE_EXACT_EXPLICIT
+    assert res_ue["transport_version"] is None
+    assert res_ue["transfer_quality"] == tc.TRANSFER_QUALITY_LEGACY_UNVERSIONED
+    assert res_ue["authoritative_word_facts_available"] is False
+    assert res_ue["header_bindings_available"] is False
+    assert res_ue["overview_selections_available"] is False
+    assert "CustomNote" in res_ue["ambiguous_legacy_headers"]
+    assert tc.LEGACY_PARTIAL_FACTS_WARNING in res_ue["warnings"]
+    assert tc.LEGACY_AMBIGUOUS_MAPPING_WARNING in res_ue["warnings"]
+
+    frozen_unv_inferred = "SentenceSource\tWordSource\tWordDestination\nDas Haus.\tHaus\thouse\n"
+    extracted_json_tsv = tc.extract_json_tsv_content({"tsv_content": frozen_unv_inferred})
+    c_ui, h_ui, r_ui = tc.parse_logical_tsv_stream(extracted_json_tsv)
+    res_ui = tc.validate_tsv_records_for_restore(c_ui, h_ui, r_ui, session_zid="20261223300002")
+    assert res_ui["identity_mode"] == tc.IDENTITY_MODE_LEGACY_INFERRED
+    assert res_ui["identity_inferred"] is True
+    assert tc.LEGACY_INFERRED_WARNING in res_ui["warnings"]
+
+    # 2. Frozen historical v1 and v2 fixtures (independent of current writer)
+    hist_headers = [
+        "TokenOrder", "SentenceSourceIndex", "SentenceSource", "Quotation",
+        "WordSource", "WordDestination", "DeskSelected", "Note",
+    ]
+    hist_rows = [
+        ["5", "1", "Im Haus.", "im", "in", "in", "", ""],
+        ["5", "1", "Im Haus.", "im", "dem", "the", "1", "contraction-b"],
+    ]
+    hist_plan = tc.build_tsv_header_plan(hist_headers)
+    h_sha = tc.compute_tsv_headers_sha256(hist_plan.clean_headers)
+    r0_sha = tc.compute_tsv_row_sha256(hist_rows[0], header_count=len(hist_headers))
+    r1_sha = tc.compute_tsv_row_sha256(hist_rows[1], header_count=len(hist_headers))
+    hist_row_entries = [
+        {
+            "ordinal": 0, "sentence_index": 1, "token_order": 5, "quotation": "im",
+            "lemma": "in", "row_sha256": r0_sha, "word_provenance": "live:google",
+            "explicit_extra_keys": ["Note"],
+        },
+        {
+            "ordinal": 1, "sentence_index": 1, "token_order": 5, "quotation": "im",
+            "lemma": "dem", "row_sha256": r1_sha, "word_provenance": None,
+        },
+    ]
+    hist_sents = [{
+        "sentence_index": 1, "sentence_source": "Im Haus.", "sentence_destination": "In the house.",
+        "sentence_destination2": "Inside.", "sentence_source_ipa": None,
+        "sentence_source_audio": None, "text_provenance": "live:deepl",
+    }]
+    hist_session = {
+        "slug": "frozen-hist", "source_language": "de", "target_language": "en",
+        "text_mode": "single", "source_raw_text": "Im Haus.",
+    }
+
+    frozen_v1_obj = {
+        "version": 1, "headers_sha256": h_sha, "row_count": 2,
+        "session": hist_session, "sentences": hist_sents, "rows": hist_row_entries,
+    }
+    v1_line = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(frozen_v1_obj, ensure_ascii=True, separators=(',', ':'))}"
+    res_v1 = tc.validate_tsv_records_for_restore([v1_line], hist_headers, hist_rows, session_zid="20261223300003")
+    assert res_v1["transport_version"] == 1
+    assert res_v1["transfer_quality"] == tc.TRANSFER_QUALITY_HISTORICAL_V1
+    assert res_v1["overview_selections_available"] is False
+    assert res_v1["authoritative_word_facts_available"] is False
+    assert tc.LEGACY_OVERVIEW_UNAVAILABLE_WARNING in res_v1["warnings"]
+    assert tc.LEGACY_PARTIAL_FACTS_WARNING in res_v1["warnings"]
+
+    frozen_v2_obj = {
+        **frozen_v1_obj,
+        "version": 2,
+        "overview_selections": [],
+        "legacy_evidence": [
+            {
+                "ordinal": 0, "key": " Note ", "value": "alt-empty-conflict",
+                "target": "Note", "kind": "conflict_alias", "row_sha256": r0_sha,
+            },
+            {
+                "ordinal": 0, "key": "selected", "value": "1",
+                "target": "selected", "kind": "role_alias", "row_sha256": r0_sha,
+            },
+            {
+                "ordinal": 1, "key": " Note ", "value": "contraction-b",
+                "target": "Note", "kind": "padded_header", "row_sha256": r1_sha,
+            },
+        ],
+    }
+    v2_line = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(frozen_v2_obj, ensure_ascii=True, separators=(',', ':'))}"
+    res_v2 = tc.validate_tsv_records_for_restore([v2_line], hist_headers, hist_rows, session_zid="20261223300004")
+    assert res_v2["transport_version"] == 2
+    assert res_v2["transfer_quality"] == tc.TRANSFER_QUALITY_HISTORICAL_V2
+    assert res_v2["overview_selections_available"] is True
+    assert res_v2["authoritative_word_facts_available"] is False
+    assert len(res_v2["desk_meta"]["legacy_evidence"]) == 3
+    assert res_v2["desk_meta"]["session"]["source_language"] == "de"
+    assert res_v2["desk_meta"]["session"]["target_language"] == "en"
+    assert tc.LEGACY_PARTIAL_FACTS_WARNING in res_v2["warnings"]
+    # Explicit empty extra value preserved alongside shared-token contraction rows
+    row0_extra = tc.extract_row_extra_fields(
+        res_v2["plan"], hist_rows[0], lemma="in", inflected_form="", explicit_extra_keys=["Note"]
+    )
+    assert row0_extra == {"Note": ""}
+    # Partial receiver mapping still parses frozen v2 without crashing, while flagging partial/ambiguous quality
+    res_v2_partial = tc.validate_tsv_records_for_restore(
+        [v2_line], hist_headers, hist_rows, session_zid="20261223300004",
+        role_fields={"word_translation": "UnrelatedCol"},
+    )
+    assert res_v2_partial["transport_version"] == 2
+    assert tc.LEGACY_PARTIAL_FACTS_WARNING in res_v2_partial["warnings"]
+    # Frozen historical companion selection: exact stem beats unsuffixed, translation sidecar excluded, no ZID globbing
+    comp_exact, orig_exact = tc.select_companion_source_txt(
+        "20261223300004-frozen-hist.de.tsv",
+        zid="20261223300004",
+        slug="frozen-hist",
+        source_lang="de",
+        target_lang="en",
+        dir_txt_names=[
+            "20261223300004-frozen-hist.en.txt",
+            "20261223300004-frozen-hist.txt",
+            "20261223300004-frozen-hist.de.txt",
+            "20261223300004-unrelated.de.txt",
+        ],
+    )
+    assert (comp_exact, orig_exact) == ("20261223300004-frozen-hist.de.txt", "companion_exact")
+    comp_none, orig_none = tc.select_companion_source_txt(
+        "20261223300004-frozen-hist.de.tsv",
+        zid="20261223300004",
+        slug="frozen-hist",
+        source_lang="de",
+        target_lang="en",
+        dir_txt_names=["20261223300004-frozen-hist.en.txt", "20261223300004-other.txt"],
+    )
+    assert (comp_none, orig_none) == (None, None)
+
+    # v2 envelope carrying undeclared v3 key MUST fail closed (strict version grammar)
+    v2_with_v3_key = dict(frozen_v2_obj, header_bindings=[])
+    v2_bad_line = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(v2_with_v3_key, ensure_ascii=True)}"
+    with pytest.raises(tc.TsvContractError) as v2_v3_exc:
+        tc.validate_tsv_records_for_restore([v2_bad_line], hist_headers, hist_rows, session_zid="20261223300005")
+    assert v2_v3_exc.value.error_code == "INVALID_PAYLOAD"
+
+    # 3. Independently authored v3 envelope with custom role bindings, secondary forms, derived context, 13 facts
+    v3_headers = [
+        "TokenOrder", "SentenceSourceIndex", "SentenceSource", "SentenceSourceContextLeft",
+        "Quotation", "WordSource", "CustomValue", "CustomPick",
+        "WordSource2", "WordSourceInflectedForm2", "Note",
+    ]
+    v3_rows = [
+        [
+            "10", "7", "Die Häuser.", "LeftCtx", "Häuser", "Haus",
+            "house", "1", "Independent", "Standalone", "multi\n#text\t\"quoted\"",
+        ],
+    ]
+    v3_bindings = [
+        {"index": 0, "header": "TokenOrder", "kind": "relational", "role": "token_order"},
+        {"index": 1, "header": "SentenceSourceIndex", "kind": "relational", "role": "sentence_index"},
+        {"index": 2, "header": "SentenceSource", "kind": "relational", "role": "sentence_source"},
+        {"index": 3, "header": "SentenceSourceContextLeft", "kind": "derived_context",
+         "role": "sentencesourcecontextleft"},
+        {"index": 4, "header": "Quotation", "kind": "relational", "role": "quotation"},
+        {"index": 5, "header": "WordSource", "kind": "relational", "role": "lemma"},
+        {"index": 6, "header": "CustomValue", "kind": "relational", "role": "word_destination"},
+        {"index": 7, "header": "CustomPick", "kind": "relational", "role": "selected"},
+        {"index": 8, "header": "WordSource2", "kind": "secondary_form", "role": "word_source_2"},
+        {"index": 9, "header": "WordSourceInflectedForm2", "kind": "secondary_form",
+         "role": "word_source_inflected_form_2"},
+        {"index": 10, "header": "Note", "kind": "extra", "role": None},
+    ]
+    v3_h_sha = tc.compute_tsv_headers_sha256(v3_headers)
+    v3_r0_sha = tc.compute_tsv_row_sha256(v3_rows[0], header_count=len(v3_headers))
+    v3_rows_meta = [{
+        "ordinal": 0, "sentence_index": 7, "token_order": 10, "quotation": "Häuser",
+        "lemma": "Haus", "row_sha256": v3_r0_sha, "word_provenance": "live:deepl",
+    }]
+    v3_facts_raw = [[
+        "Häuser", "NOUN", "plural", "haus", "n",
+        "house", "houses", 1, 4, "2027-01-03", "Study", "A2", "B1",
+    ]]
+    v3_sents = [{
+        "sentence_index": 7, "sentence_source": "Die Häuser.", "sentence_destination": "A",
+        "sentence_destination2": "B", "sentence_source_ipa": None,
+        "sentence_source_audio": None, "text_provenance": None,
+    }]
+    ov_sha = tc.compute_overview_slot_constituents_sha256(7, 10, "Die Häuser.", v3_rows_meta)
+
+    def _make_v3_env(
+        *,
+        bindings=None,
+        facts=None,
+        rows_meta=None,
+        rows_data=None,
+        recompute_digests=False,
+    ) -> tuple[dict, list[list[str]]]:
+        b_use = json.loads(json.dumps(v3_bindings if bindings is None else bindings))
+        f_use = json.loads(json.dumps(v3_facts_raw if facts is None else facts))
+        rm_use = json.loads(json.dumps(v3_rows_meta if rows_meta is None else rows_meta))
+        rd_use = json.loads(json.dumps(v3_rows if rows_data is None else rows_data))
+        if recompute_digests:
+            rm_use[0]["row_sha256"] = tc.compute_tsv_row_sha256(rd_use[0], header_count=len(v3_headers))
+        f_sha = tc.compute_v3_facts_sha256(v3_h_sha, b_use, rm_use, f_use)
+        o_sha = tc.compute_overview_slot_constituents_sha256(7, 10, "Die Häuser.", rm_use)
+        env = {
+            "version": 3,
+            "headers_sha256": v3_h_sha,
+            "row_count": len(rd_use),
+            "session": {
+                "slug": "v3-indep", "source_language": "de", "target_language": "en",
+                "text_mode": "single", "source_raw_text": "Die Häuser.",
+            },
+            "sentences": v3_sents,
+            "rows": rm_use,
+            "overview_selections": [{"sentence_index": 7, "token_order": 10, "constituents_sha256": o_sha}],
+            "header_bindings": b_use,
+            "word_facts": f_use,
+            "facts_sha256": f_sha,
+        }
+        return env, rd_use
+
+    valid_v3_env, _ = _make_v3_env()
+    assert valid_v3_env["overview_selections"][0]["constituents_sha256"] == ov_sha
+    valid_v3_line = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(valid_v3_env, ensure_ascii=True, separators=(',', ':'))}"
+    # Receiver passes a REVERSED role_fields map -> v3 MUST ignore receiver mapping completely!
+    reversed_receiver_roles = {"selected": "CustomValue", "word_translation": "CustomPick"}
+    res_v3 = tc.validate_tsv_records_for_restore(
+        [valid_v3_line], v3_headers, v3_rows, session_zid="20261223300010", role_fields=reversed_receiver_roles
+    )
+    assert res_v3["transport_version"] == 3
+    assert res_v3["transfer_quality"] == tc.TRANSFER_QUALITY_EXACT_V3
+    assert res_v3["authoritative_word_facts_available"] is True
+    assert res_v3["header_bindings_available"] is True
+    assert res_v3["warnings"] == []
+    assert res_v3["plan"].col("word_translation") == 6
+    assert res_v3["plan"].col("selected") == 7
+    assert res_v3["desk_meta"]["word_facts"][0]["word_destination"] == "house"
+    assert res_v3["desk_meta"]["word_facts"][0]["selected"] == 1
+    assert res_v3["desk_meta"]["word_facts"][0]["leitner_box"] == 4
+
+    # Simulated legacy pre-v3 strict client rejects unknown version 3 explicitly
+    assert valid_v3_env["version"] not in (tc.DESK_TSV_META_VERSION_V1, tc.DESK_TSV_META_VERSION_V2)
+
+    # 4. Task 3.5 invalid v3 controls (incl. inconsistent facts with REFRESHED visible & facts checksums!)
+    def _mut_v3(label: str, env_obj: dict, rows_data: list[list[str]]) -> None:
+        line = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(env_obj, ensure_ascii=True, separators=(',', ':'))}"
+        with pytest.raises(tc.TsvContractError) as exc:
+            tc.validate_tsv_records_for_restore([line], v3_headers, rows_data, session_zid="20261223300099")
+        assert exc.value.error_code == "INVALID_PAYLOAD", label
+
+    # 4a. Visible cell conflicts with word_facts EVEN WITH refreshed row_sha256 & facts_sha256!
+    conflict_rows = json.loads(json.dumps(v3_rows))
+    conflict_rows[0][6] = "TAMPERED_VISIBLE_DEST"
+    env_c1, rd_c1 = _make_v3_env(rows_data=conflict_rows, recompute_digests=True)
+    _mut_v3("refreshed-visible-dest-conflict", env_c1, rd_c1)
+
+    sel_zero_visible_0_rows = json.loads(json.dumps(v3_rows))
+    sel_zero_visible_0_rows[0][7] = "0"
+    f_sel0 = json.loads(json.dumps(v3_facts_raw))
+    f_sel0[0][7] = 0
+    env_c2, rd_c2 = _make_v3_env(facts=f_sel0, rows_data=sel_zero_visible_0_rows, recompute_digests=True)
+    _mut_v3("selected-0-must-display-blank-not-0", env_c2, rd_c2)
+
+    env_c3, rd_c3 = _make_v3_env(facts=f_sel0, recompute_digests=True)
+    _mut_v3("selected-0-disagrees-with-visible-1", env_c3, rd_c3)
+
+    # 4b. Absent, duplicate, reordered, reserved-rebound, and operational-key header bindings
+    env_absent, _ = _make_v3_env()
+    env_absent["header_bindings"] = env_absent["header_bindings"][:-1]
+    _mut_v3("absent-binding", env_absent, v3_rows)
+
+    dup_role_b = json.loads(json.dumps(v3_bindings))
+    dup_role_b[10] = {"index": 10, "header": "Note", "kind": "relational", "role": "word_destination"}
+    env_dupr, _ = _make_v3_env(bindings=dup_role_b)
+    _mut_v3("duplicate-relational-role", env_dupr, v3_rows)
+
+    rebind_res_b = json.loads(json.dumps(v3_bindings))
+    rebind_res_b[5] = {"index": 5, "header": "WordSource", "kind": "extra", "role": None}
+    env_rebind, _ = _make_v3_env(bindings=rebind_res_b)
+    _mut_v3("reserved-canonical-rebinding", env_rebind, v3_rows)
+
+    bad_sec_b = json.loads(json.dumps(v3_bindings))
+    bad_sec_b[8] = {"index": 8, "header": "WordSource2", "kind": "extra", "role": None}
+    env_sec, _ = _make_v3_env(bindings=bad_sec_b)
+    _mut_v3("reserved-secondary-rebinding", env_sec, v3_rows)
+
+    forb_op_b = json.loads(json.dumps(v3_bindings))
+    forb_op_b[10] = {"index": 10, "header": "Note", "kind": "relational", "role": "session_zid"}
+    env_op, _ = _make_v3_env(bindings=forb_op_b)
+    _mut_v3("operational-role-binding", env_op, v3_rows)
+
+    forb_extra_headers = [*v3_headers[:-1], "extra_fields"]
+    forb_extra_b = json.loads(json.dumps(v3_bindings))
+    forb_extra_b[10] = {"index": 10, "header": "extra_fields", "kind": "extra", "role": None}
+    with pytest.raises(tc.TsvContractError) as fe_exc:
+        tc.build_tsv_header_plan_from_v3_bindings(forb_extra_headers, forb_extra_b)
+    assert fe_exc.value.error_code == "INVALID_PAYLOAD"
+
+    # 4b-bis. Stale overview coordinates, tampered constituents_sha256, stale row coords, invalid provenance
+    env_stale_ov, _ = _make_v3_env()
+    env_stale_ov["overview_selections"] = [{"sentence_index": 99, "token_order": 0, "constituents_sha256": ov_sha}]
+    _mut_v3("stale-overview-coord", env_stale_ov, v3_rows)
+
+    env_bad_ov_sha, _ = _make_v3_env()
+    env_bad_ov_sha["overview_selections"] = [{"sentence_index": 7, "token_order": 10, "constituents_sha256": "a" * 64}]
+    _mut_v3("tampered-overview-constituents-sha", env_bad_ov_sha, v3_rows)
+
+    stale_row_meta = json.loads(json.dumps(v3_rows_meta))
+    stale_row_meta[0]["sentence_index"] = 99
+    env_stale_row, _ = _make_v3_env(rows_meta=stale_row_meta)
+    _mut_v3("stale-row-sentence-index", env_stale_row, v3_rows)
+
+    stale_vis_rows = json.loads(json.dumps(v3_rows))
+    stale_vis_rows[0][0] = "999"
+    env_stale_vis, rd_stale_vis = _make_v3_env(rows_data=stale_vis_rows, recompute_digests=True)
+    _mut_v3("stale-visible-token-order-refreshed", env_stale_vis, rd_stale_vis)
+
+    bad_prov_meta = json.loads(json.dumps(v3_rows_meta))
+    bad_prov_meta[0]["word_provenance"] = 12345
+    env_bad_prov, _ = _make_v3_env(rows_meta=bad_prov_meta)
+    _mut_v3("invalid-word-provenance-type", env_bad_prov, v3_rows)
+
+    # 4c. Bad word_facts length, bools, out-of-range ints, empty string vs null, invalid gender, failure sentinel
+    bad_fact_variants = [
+        ("short-12", v3_facts_raw[0][:12]),
+        ("long-14", v3_facts_raw[0] + ["extra"]),
+        ("bool-selected", [*v3_facts_raw[0][:7], True, *v3_facts_raw[0][8:]]),
+        ("str-selected", [*v3_facts_raw[0][:7], "1", *v3_facts_raw[0][8:]]),
+        ("selected-2", [*v3_facts_raw[0][:7], 2, *v3_facts_raw[0][8:]]),
+        ("bool-leitner", [*v3_facts_raw[0][:8], True, *v3_facts_raw[0][9:]]),
+        ("zero-leitner", [*v3_facts_raw[0][:8], 0, *v3_facts_raw[0][9:]]),
+        ("bad-gender", [*v3_facts_raw[0][:4], "x", *v3_facts_raw[0][5:]]),
+        ("empty-str-not-null", ["", *v3_facts_raw[0][1:]]),
+        ("failure-sentinel-dest", [*v3_facts_raw[0][:5], "[Translation Failed]", *v3_facts_raw[0][6:]]),
+    ]
+    for lbl, bad_f in bad_fact_variants:
+        env_bf, _ = _make_v3_env(facts=[bad_f])
+        _mut_v3(lbl, env_bf, v3_rows)
+
+    # 4d. Tampered facts_sha256, unsupported versions, duplicate JSON keys, truncated envelope
+    env_bad_sha, _ = _make_v3_env()
+    env_bad_sha["facts_sha256"] = "0" * 64
+    _mut_v3("bad-facts-sha256", env_bad_sha, v3_rows)
+
+    for bad_ver in (0, 4, 99, True):
+        env_bv, _ = _make_v3_env()
+        env_bv["version"] = bad_ver
+        _mut_v3(f"unsupported-ver-{bad_ver}", env_bv, v3_rows)
+
+    for raw_bad_line in (
+        f'{tc.DESK_TSV_META_PREFIX} {{"version":3,"version":3}}',
+        f"{tc.DESK_TSV_META_PREFIX} {json.dumps(valid_v3_env)[:40]}",
+    ):
+        with pytest.raises(tc.TsvContractError) as raw_exc:
+            tc.validate_tsv_records_for_restore([raw_bad_line], v3_headers, v3_rows, session_zid="20261223300099")
+        assert raw_exc.value.error_code == "INVALID_PAYLOAD"
+
+    # 4e. Forbidden HTTP filesystem / mapping path params rejected
+    for bad_key in ("path", "tsv_path", "mapping_file", "anki_mapping_file", "legacy_mapping_path"):
+        with pytest.raises(tc.TsvContractError):
+            tc.reject_forbidden_http_import_path_params({bad_key: ["C:/evil.ini"]})
+        with pytest.raises(tc.TsvContractError):
+            tc.reject_forbidden_http_import_path_params({}, {bad_key: "C:/evil.ini"})

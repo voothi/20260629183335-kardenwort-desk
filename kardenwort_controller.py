@@ -9960,6 +9960,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             body = self._read_json_body(max_bytes=MAX_IMPORT_TSV_BYTES)
             self._authenticate_token(body, require_configured=True)
             try:
+                tsv_contracts.reject_forbidden_http_import_path_params(full_qs, body)
                 tsv_content = tsv_contracts.extract_json_tsv_content(body)
             except tsv_contracts.TsvContractError as err:
                 err_code = ErrorCode.MISSING_FIELD if err.error_code == "MISSING_FIELD" else ErrorCode.INVALID_PAYLOAD
@@ -9976,6 +9977,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             body_slug = body.get('slug')
         else:
             self._authenticate_token(require_configured=True)
+            try:
+                tsv_contracts.reject_forbidden_http_import_path_params(full_qs)
+            except tsv_contracts.TsvContractError as err:
+                raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
             tsv_bytes = self._read_bounded_body(MAX_IMPORT_TSV_BYTES)
             if not tsv_bytes:
                 raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'tsv_content' in payload")
@@ -10013,6 +10018,13 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             "overview_selections_mode": bundle.get("overview_selections_mode"),
             "overview_selections_available": bool(bundle.get("overview_selections_available", False)),
             "overview_selections_count": len(bundle.get("overview_selections") or ()),
+            "transport_version": bundle.get("transport_version"),
+            "transfer_quality": bundle.get("transfer_quality"),
+            "authoritative_word_facts_available": bool(
+                bundle.get("authoritative_word_facts_available", False)
+            ),
+            "header_bindings_available": bool(bundle.get("header_bindings_available", False)),
+            "ambiguous_legacy_headers": list(bundle.get("ambiguous_legacy_headers") or ()),
             "warnings": list(bundle.get("warnings") or ()),
             "zid": req_zid,
         }

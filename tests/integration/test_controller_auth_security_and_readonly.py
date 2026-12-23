@@ -2719,6 +2719,34 @@ def test_option_a_firewall_shell_bypass_and_import_state_mapping(tmp_path: Path)
         )
     assert payload_exc.value.error_code == desk.ErrorCode.INVALID_PAYLOAD
 
+    # 3. Step 7.19 Decision 3 (transferred Step 9 Task 3.2): real HTTP boundary across BOTH registered import routes
+    token = "opt-a-http-import-tok"
+    with _controller_world(tmp_path / "opt_a_http", token=token) as (base_url, _server, adapter, _twins):
+        db = adapter.db
+        hdrs = {"X-API-Token": token}
+        good_tsv = (
+            "TokenOrder\tSentenceSourceIndex\tSentenceSource\tQuotation\tWordSource\tWordDestination\n"
+            "0\t1\tDas Haus.\tHaus\tHaus\thouse\n"
+        )
+        # Drop words table to induce genuine storage failure -> real HTTP 500 across BOTH aliases
+        with db.get_connection() as conn:
+            conn.execute("DROP TABLE words;")
+        for idx, route in enumerate(("/api/v1/sessions/import-tsv", "/api/v1/admin/sessions/import-tsv"), start=1):
+            st_500, _, body_500 = _http_json(
+                f"{base_url}{route}",
+                method="POST",
+                headers=hdrs,
+                body={"session_zid": f"2026122339900{idx}", "tsv_content": good_tsv},
+            )
+            assert st_500 == 500 and body_500["status"] == "error", (route, st_500, body_500)
+            st_400, _, body_400 = _http_json(
+                f"{base_url}{route}",
+                method="POST",
+                headers=hdrs,
+                body={"session_zid": f"2026122339901{idx}", "tsv_content": good_tsv, "tsv_path": "C:/bad.tsv"},
+            )
+            assert st_400 == 400 and body_400["error_code"] == "INVALID_PAYLOAD", (route, st_400, body_400)
+
 
 def test_step717_phase2_admin_db_status_parity_pre_overview_guard_and_producer_work_validation(
     tmp_path: Path, monkeypatch

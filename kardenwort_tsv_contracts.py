@@ -24,18 +24,34 @@ import re
 from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import kardenwort_bundle_contracts as bundle_contracts
+from kardenwort_grammar import GENDER_CODE_MAP
+from kardenwort_translation_validation import is_stored_translation_failure
 
 
 ZERO_ZID_SENTINEL = "00000000000000"
 DESK_TSV_META_PREFIX = "# kardenwort-desk-tsv-meta:"
 DESK_TSV_META_VERSION_V1 = 1
 DESK_TSV_META_VERSION_V2 = 2
+DESK_TSV_META_VERSION_V3 = 3
 DESK_TSV_META_VERSION = DESK_TSV_META_VERSION_V2
 OVERVIEW_SELECTIONS_MODE_EXACT = "exact_metadata"
 OVERVIEW_SELECTIONS_MODE_UNAVAILABLE = "unavailable"
+TRANSFER_QUALITY_EXACT_V3 = "exact_v3"
+TRANSFER_QUALITY_HISTORICAL_V2 = "historical_v2_partial"
+TRANSFER_QUALITY_HISTORICAL_V1 = "historical_v1_partial"
+TRANSFER_QUALITY_LEGACY_UNVERSIONED = "legacy_unversioned_partial"
 LEGACY_OVERVIEW_UNAVAILABLE_WARNING = (
     "Legacy TSV import without version 2 Desk metadata: "
     "Overview-only selection history is unavailable in this file."
+)
+LEGACY_PARTIAL_FACTS_WARNING = (
+    "Historical TSV import without version 3 Desk metadata: "
+    "omitted relational word facts and original header role bindings are not self-described in this file."
+)
+LEGACY_AMBIGUOUS_MAPPING_WARNING = (
+    "Historical TSV contains custom non-canonical headers preserved as extras; "
+    "supply a verified original mapping through an owner-controlled local legacy workflow "
+    "to reinterpret historical custom roles."
 )
 MAX_DESK_TSV_META_BYTES = 2 * 1024 * 1024
 MAX_DESK_TSV_PAYLOAD_BYTES = 10 * 1024 * 1024
@@ -44,6 +60,88 @@ MAX_LEGACY_EVIDENCE_KEY_CHARS = 128
 MAX_LEGACY_EVIDENCE_VALUE_CHARS = 4096
 MAX_LEGACY_EVIDENCE_PER_ROW = 32
 MAX_LEGACY_EVIDENCE_TOTAL = 4096
+MAX_V3_FACT_TEXT_CHARS = 65536
+
+FORBIDDEN_HTTP_IMPORT_PATH_KEYS: FrozenSet[str] = frozenset({
+    "path",
+    "file_path",
+    "filepath",
+    "tsv_path",
+    "mapping_file",
+    "anki_mapping_file",
+    "legacy_mapping_file",
+    "legacy_mapping_path",
+})
+
+V3_WORD_FACT_FIELDS: Tuple[str, ...] = (
+    "inflected_form",
+    "pos",
+    "morphology",
+    "ipa",
+    "gender",
+    "word_destination",
+    "word_destination_inflected",
+    "selected",
+    "leitner_box",
+    "leitner_due",
+    "deck",
+    "classification_oxford",
+    "classification_goethe",
+)
+V3_BINDING_KINDS: FrozenSet[str] = frozenset({
+    "relational",
+    "derived_context",
+    "secondary_form",
+    "extra",
+})
+_V3_ROLE_TO_PLAN_ROLE: Dict[str, str] = {
+    "token_order": "token_order",
+    "sentence_index": "sentence_index",
+    "sentence_source": "sentence_source",
+    "sentence_source_ipa": "sentence_source_ipa",
+    "sentence_source_audio": "sentence_source_audio",
+    "sentence_destination": "sentence_destination",
+    "sentence_destination2": "sentence_destination2",
+    "text_provenance": "text_provenance",
+    "quotation": "quotation",
+    "lemma": "lemma",
+    "inflected_form": "inflected",
+    "pos": "pos",
+    "morphology": "morphology",
+    "ipa": "ipa",
+    "gender": "gender",
+    "word_destination": "word_translation",
+    "word_destination_inflected": "word_destination_inflected",
+    "selected": "selected",
+    "leitner_box": "leitner_box",
+    "leitner_due": "leitner_due",
+    "deck": "deck",
+    "classification_oxford": "classification_oxford",
+    "classification_goethe": "classification_goethe",
+    "word_provenance": "word_provenance",
+}
+_PLAN_ROLE_TO_V3_ROLE: Dict[str, str] = {v: k for k, v in _V3_ROLE_TO_PLAN_ROLE.items()}
+V3_RELATIONAL_ROLES: FrozenSet[str] = frozenset(_V3_ROLE_TO_PLAN_ROLE.keys())
+V3_SECONDARY_FORM_ROLES: FrozenSet[str] = frozenset({
+    "word_source_2",
+    "word_source_inflected_form_2",
+})
+_V3_SECONDARY_CANONICAL_HEADERS: Dict[str, str] = {
+    "wordsource2": "word_source_2",
+    "wordsourceinflectedform2": "word_source_inflected_form_2",
+}
+V3_VALID_GENDER_CODES: FrozenSet[str] = frozenset(GENDER_CODE_MAP.values())
+_V3_SENTENCE_DEST_ROLES: FrozenSet[str] = frozenset({"sentence_destination", "sentence_destination2"})
+_V3_NULLABLE_TEXT_INDICES: FrozenSet[int] = frozenset({0, 1, 2, 3, 9, 10, 11, 12})
+_V3_TRANSLATION_INDICES: FrozenSet[int] = frozenset({5, 6})
+_V3_SENTENCE_ROLES: FrozenSet[str] = frozenset({
+    "sentence_source",
+    "sentence_destination",
+    "sentence_destination2",
+    "sentence_source_ipa",
+    "sentence_source_audio",
+    "text_provenance",
+})
 
 LEGACY_EVIDENCE_KINDS: FrozenSet[str] = frozenset({
     "role_alias",
@@ -204,6 +302,13 @@ _META_TOP_KEYS: FrozenSet[str] = frozenset({
 _META_V1_TOP_KEYS: FrozenSet[str] = _META_TOP_KEYS
 _META_V2_REQUIRED_TOP_KEYS: FrozenSet[str] = _META_TOP_KEYS | frozenset({"overview_selections"})
 _META_V2_ALLOWED_TOP_KEYS: FrozenSet[str] = _META_V2_REQUIRED_TOP_KEYS | frozenset({"legacy_evidence"})
+_META_V3_REQUIRED_TOP_KEYS: FrozenSet[str] = _META_V2_REQUIRED_TOP_KEYS | frozenset({
+    "header_bindings",
+    "word_facts",
+    "facts_sha256",
+})
+_META_V3_ALLOWED_TOP_KEYS: FrozenSet[str] = _META_V3_REQUIRED_TOP_KEYS | frozenset({"legacy_evidence"})
+_META_V3_BINDING_KEYS: FrozenSet[str] = frozenset({"index", "header", "kind", "role"})
 _META_OVERVIEW_KEYS: FrozenSet[str] = frozenset({
     "sentence_index",
     "token_order",
@@ -1711,6 +1816,29 @@ def _validate_meta_legacy_evidence(
     return items
 
 
+def reject_forbidden_http_import_path_params(
+    qs: Mapping[str, Sequence[str]],
+    body: Optional[Mapping[str, Any]] = None,
+) -> None:
+    """Reject any caller-supplied filesystem or mapping path parameter on HTTP TSV import routes."""
+    for raw_k in qs.keys():
+        if str(raw_k).strip().lower() in FORBIDDEN_HTTP_IMPORT_PATH_KEYS:
+            raise TsvContractError(
+                "INVALID_PAYLOAD",
+                f"HTTP TSV import does not accept filesystem or mapping path parameter {bounded_diag(raw_k)}. "
+                "Use an owner-controlled local legacy workflow for verified mapping files.",
+            )
+    if not isinstance(body, Mapping):
+        return
+    for raw_k in body.keys():
+        if str(raw_k).strip().lower() in FORBIDDEN_HTTP_IMPORT_PATH_KEYS:
+            raise TsvContractError(
+                "INVALID_PAYLOAD",
+                f"HTTP TSV import does not accept filesystem or mapping path parameter {bounded_diag(raw_k)}. "
+                "Use an owner-controlled local legacy workflow for verified mapping files.",
+            )
+
+
 def _validate_meta_root_for_version(raw_obj: Any) -> Tuple[int, Mapping[str, Any]]:
     if not isinstance(raw_obj, dict):
         raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata 'root' must be an object.")
@@ -1725,7 +1853,304 @@ def _validate_meta_root_for_version(raw_obj: Any) -> Tuple[int, Mapping[str, Any
         return version, _require_key_set(
             raw_obj, allowed=_META_V2_ALLOWED_TOP_KEYS, required=_META_V2_REQUIRED_TOP_KEYS, label="root"
         )
+    if version == DESK_TSV_META_VERSION_V3:
+        return version, _require_key_set(
+            raw_obj, allowed=_META_V3_ALLOWED_TOP_KEYS, required=_META_V3_REQUIRED_TOP_KEYS, label="root"
+        )
     raise TsvContractError("INVALID_PAYLOAD", f"Unsupported Desk TSV metadata version {version}.")
+
+
+def _canonical_reserved_v3_expectation(norm_header: str) -> Optional[Tuple[str, FrozenSet[str]]]:
+    if norm_header in FORBIDDEN_LEGACY_EVIDENCE_KEYS:
+        return ("forbidden", frozenset())
+    if norm_header in _DERIVED_CONTEXT_COLS:
+        return ("derived_context", frozenset({norm_header}))
+    sec_role = _V3_SECONDARY_CANONICAL_HEADERS.get(norm_header)
+    if sec_role is not None:
+        return ("secondary_form", frozenset({sec_role}))
+    base_role = _BASE_ALIAS_TO_ROLE.get(norm_header)
+    if base_role is None:
+        return None
+    v3_role = _PLAN_ROLE_TO_V3_ROLE.get(base_role)
+    if v3_role is None:
+        return ("forbidden", frozenset())
+    if v3_role in _V3_SENTENCE_DEST_ROLES:
+        return ("relational", _V3_SENTENCE_DEST_ROLES)
+    return ("relational", frozenset({v3_role}))
+
+
+def _assert_v3_binding_respects_reserved(header: str, kind: str, role: Optional[str], pos: int) -> None:
+    norm_header = header.strip().lower()
+    reserved = _canonical_reserved_v3_expectation(norm_header)
+    if reserved is None:
+        return
+    exp_kind, allowed_roles = reserved
+    if exp_kind == "forbidden" or kind != exp_kind or role not in allowed_roles:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"v3 header_bindings[{pos}] illegally rebinds reserved header {bounded_diag(header)}.",
+        )
+
+
+def _validate_v3_binding_role(kind: str, raw_role: Any, pos: int) -> Optional[str]:
+    if kind == "extra":
+        if raw_role is not None:
+            raise TsvContractError("INVALID_PAYLOAD", f"v3 extra header_bindings[{pos}].role must be null.")
+        return None
+    role = _require_str(raw_role, field_name=f"header_bindings[{pos}].role")
+    allow_map = {
+        "relational": V3_RELATIONAL_ROLES,
+        "derived_context": _DERIVED_CONTEXT_COLS,
+        "secondary_form": V3_SECONDARY_FORM_ROLES,
+    }
+    if role not in allow_map[kind]:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"v3 header_bindings[{pos}] has unsupported {kind} role {bounded_diag(role)}.",
+        )
+    return role
+
+
+def _record_unique_v3_role(
+    seen_roles: Dict[str, Set[str]],
+    kind: str,
+    role: Optional[str],
+    pos: int,
+) -> None:
+    if role is None:
+        return
+    bucket = seen_roles.setdefault(kind, set())
+    if role in bucket:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"v3 header_bindings[{pos}] assigns duplicate {kind} role {bounded_diag(role)}.",
+        )
+    bucket.add(role)
+
+
+def _validate_v3_binding_header(raw_header: Any, expected_header: str, pos: int) -> str:
+    header = _require_str(raw_header, field_name=f"header_bindings[{pos}].header")
+    if header != expected_header or not header or len(header) > MAX_LEGACY_EVIDENCE_KEY_CHARS:
+        raise TsvContractError("INVALID_PAYLOAD", f"v3 header_bindings[{pos}] header mismatch.")
+    return header
+
+
+def _validate_v3_single_binding(
+    raw: Any,
+    pos: int,
+    expected_header: str,
+    seen_roles: Dict[str, Set[str]],
+) -> Dict[str, Any]:
+    obj = _require_key_set(
+        raw, allowed=_META_V3_BINDING_KEYS, required=_META_V3_BINDING_KEYS, label=f"header_bindings[{pos}]"
+    )
+    idx = _require_exact_int(obj["index"], field_name=f"header_bindings[{pos}].index", minimum=0, maximum=10000)
+    if idx != pos:
+        raise TsvContractError("INVALID_PAYLOAD", f"v3 header_bindings[{pos}] index mismatch ({idx}).")
+    header = _validate_v3_binding_header(obj["header"], expected_header, pos)
+    kind = _require_str(obj["kind"], field_name=f"header_bindings[{pos}].kind")
+    if kind not in V3_BINDING_KINDS:
+        raise TsvContractError("INVALID_PAYLOAD", f"v3 header_bindings[{pos}] has invalid kind.")
+    role = _validate_v3_binding_role(kind, obj["role"], pos)
+    _assert_v3_binding_respects_reserved(header, kind, role, pos)
+    _record_unique_v3_role(seen_roles, kind, role, pos)
+    return {"index": idx, "header": header, "kind": kind, "role": role}
+
+
+def _validate_v3_header_bindings(
+    raw: Any,
+    clean_headers: Sequence[str],
+) -> List[Dict[str, Any]]:
+    if not isinstance(raw, list) or len(raw) != len(clean_headers):
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            "v3 header_bindings must declare exactly one binding per ordered header column.",
+        )
+    seen_roles: Dict[str, Set[str]] = {}
+    return [
+        _validate_v3_single_binding(raw[pos], pos, clean_headers[pos], seen_roles)
+        for pos in range(len(clean_headers))
+    ]
+
+
+def _collect_v3_plan_indices(
+    bindings: Sequence[Mapping[str, Any]],
+) -> Tuple[Dict[str, int], Set[int], Optional[int], Optional[int]]:
+    role_indices: Dict[str, int] = {}
+    consumed: Set[int] = set()
+    secondary: Dict[str, int] = {}
+    for b in bindings:
+        col_idx = int(b["index"])
+        kind = b["kind"]
+        role = b["role"]
+        if kind == "relational":
+            role_indices[_V3_ROLE_TO_PLAN_ROLE[role]] = col_idx
+            consumed.add(col_idx)
+        elif kind == "derived_context":
+            consumed.add(col_idx)
+        elif kind == "secondary_form":
+            secondary[role] = col_idx
+    return role_indices, consumed, secondary.get("word_source_2"), secondary.get("word_source_inflected_form_2")
+
+
+def build_tsv_header_plan_from_v3_bindings(
+    headers: Sequence[str],
+    header_bindings: Any,
+) -> Tuple[TsvHeaderPlan, List[Dict[str, Any]]]:
+    """Validate v3 ordered header_bindings and build the authoritative TsvHeaderPlan."""
+    if not headers:
+        raise TsvContractError("INVALID_PAYLOAD", "TSV input is missing a header row.")
+    clean_headers, norm_headers, index_by_norm = _normalize_headers(headers)
+    bindings = _validate_v3_header_bindings(header_bindings, clean_headers)
+    role_indices, consumed, ws2_idx, inf2_idx = _collect_v3_plan_indices(bindings)
+    plan = TsvHeaderPlan(
+        raw_headers=tuple(str(h) for h in headers),
+        clean_headers=clean_headers,
+        norm_headers=norm_headers,
+        index_by_norm=index_by_norm,
+        role_indices=role_indices,
+        consumed_indices=frozenset(consumed),
+        wordsource2_index=ws2_idx,
+        inflected2_index=inf2_idx,
+    )
+    return plan, bindings
+
+
+def _validate_v3_nullable_text(value: Any, field_name: str) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str) or value == "" or len(value) > MAX_V3_FACT_TEXT_CHARS:
+        raise TsvContractError("INVALID_PAYLOAD", f"Invalid v3 word_facts '{field_name}'.")
+    return value
+
+
+def _validate_v3_translation_text(value: Any, field_name: str) -> Optional[str]:
+    text = _validate_v3_nullable_text(value, field_name)
+    if text is None:
+        return None
+    cleaned = text.strip()
+    if not cleaned or is_stored_translation_failure(cleaned):
+        raise TsvContractError("INVALID_PAYLOAD", f"Invalid v3 translation fact '{field_name}'.")
+    return text
+
+
+def _validate_v3_gender(value: Any, field_name: str) -> Optional[str]:
+    text = _validate_v3_nullable_text(value, field_name)
+    if text is not None and text not in V3_VALID_GENDER_CODES:
+        raise TsvContractError("INVALID_PAYLOAD", f"Invalid v3 gender fact '{field_name}'.")
+    return text
+
+
+def _validate_v3_fact_element(pos: int, idx: int, value: Any) -> Any:
+    field_name = f"word_facts[{pos}].{V3_WORD_FACT_FIELDS[idx]}"
+    if idx in _V3_NULLABLE_TEXT_INDICES:
+        return _validate_v3_nullable_text(value, field_name)
+    if idx == 4:
+        return _validate_v3_gender(value, field_name)
+    if idx in _V3_TRANSLATION_INDICES:
+        return _validate_v3_translation_text(value, field_name)
+    if idx == 7:
+        return _require_exact_int(value, field_name=field_name, minimum=0, maximum=1)
+    return _require_exact_int(value, field_name=field_name, minimum=1, maximum=bundle_contracts.MAX_COORD_INT)
+
+
+def _validate_v3_word_fact_row(raw_row: Any, pos: int) -> Tuple[Dict[str, Any], List[Any]]:
+    if not isinstance(raw_row, list) or len(raw_row) != len(V3_WORD_FACT_FIELDS):
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"v3 word_facts[{pos}] must be a {len(V3_WORD_FACT_FIELDS)}-element array.",
+        )
+    typed_list = [_validate_v3_fact_element(pos, idx, raw_row[idx]) for idx in range(len(V3_WORD_FACT_FIELDS))]
+    return dict(zip(V3_WORD_FACT_FIELDS, typed_list)), typed_list
+
+
+def _validate_v3_word_facts(
+    raw: Any,
+    row_count: int,
+) -> Tuple[List[Dict[str, Any]], List[List[Any]]]:
+    if not isinstance(raw, list) or len(raw) != row_count:
+        raise TsvContractError("INVALID_PAYLOAD", "v3 word_facts length does not match row_count.")
+    dicts: List[Dict[str, Any]] = []
+    arrays: List[List[Any]] = []
+    for pos in range(row_count):
+        f_dict, f_arr = _validate_v3_word_fact_row(raw[pos], pos)
+        dicts.append(f_dict)
+        arrays.append(f_arr)
+    return dicts, arrays
+
+
+def compute_v3_facts_sha256(
+    headers_sha256: str,
+    header_bindings: Sequence[Mapping[str, Any]],
+    rows_meta: Sequence[Mapping[str, Any]],
+    word_facts_arrays: Sequence[Sequence[Any]],
+) -> str:
+    """Compute canonical UTF-8 SHA-256 binding v3 header_bindings, rows, and typed word_facts."""
+    payload = {
+        "v": DESK_TSV_META_VERSION_V3,
+        "headers_sha256": str(headers_sha256),
+        "header_bindings": [
+            [int(b["index"]), str(b["header"]), str(b["kind"]), b["role"]]
+            for b in header_bindings
+        ],
+        "rows": [
+            [
+                int(r["ordinal"]),
+                int(r["sentence_index"]),
+                int(r["token_order"]),
+                str(r["quotation"]),
+                str(r["lemma"]),
+                str(r["row_sha256"]),
+                r.get("word_provenance"),
+                list(r.get("explicit_extra_keys") or ()),
+            ]
+            for r in rows_meta
+        ],
+        "word_facts": [list(arr) for arr in word_facts_arrays],
+    }
+    raw = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _str_or_empty(val: Any) -> str:
+    return "" if val is None else str(val)
+
+
+def _v3_expected_visible_cell(
+    v3_role: str,
+    entry: Mapping[str, Any],
+    sent: Mapping[str, Any],
+    facts: Mapping[str, Any],
+) -> str:
+    if v3_role in ("token_order", "sentence_index", "quotation", "lemma", "word_provenance"):
+        return _str_or_empty(entry.get(v3_role))
+    if v3_role in _V3_SENTENCE_ROLES:
+        return _str_or_empty(sent.get(v3_role))
+    if v3_role == "selected":
+        return "1" if facts["selected"] == 1 else ""
+    return _str_or_empty(facts[v3_role])
+
+
+def _check_v3_visible_agreement(
+    bindings: Sequence[Mapping[str, Any]],
+    rows_meta: Sequence[Mapping[str, Any]],
+    sents_by_idx: Mapping[int, Mapping[str, Any]],
+    word_facts: Sequence[Mapping[str, Any]],
+    data_rows: Sequence[Sequence[str]],
+) -> None:
+    rel_bindings = [(b["index"], b["role"]) for b in bindings if b["kind"] == "relational"]
+    for pos, row in enumerate(data_rows):
+        entry = rows_meta[pos]
+        sent = sents_by_idx[entry["sentence_index"]]
+        facts = word_facts[pos]
+        for col_idx, v3_role in rel_bindings:
+            expected = _v3_expected_visible_cell(v3_role, entry, sent, facts)
+            actual = _raw_cell_text(row, col_idx)
+            if actual != expected:
+                raise TsvContractError(
+                    "INVALID_PAYLOAD",
+                    f"v3 visible cell disagrees with authoritative '{v3_role}' at row {pos + 1}.",
+                )
 
 
 def _validate_meta_v2_extensions(
@@ -1743,33 +2168,93 @@ def _validate_meta_v2_extensions(
     return overview_coords, True, legacy_evidence
 
 
-def parse_and_validate_desk_tsv_metadata(
-    comments: Sequence[str],
-    plan: TsvHeaderPlan,
+def _transfer_quality_for_version(version: int) -> str:
+    if version == DESK_TSV_META_VERSION_V3:
+        return TRANSFER_QUALITY_EXACT_V3
+    if version == DESK_TSV_META_VERSION_V2:
+        return TRANSFER_QUALITY_HISTORICAL_V2
+    return TRANSFER_QUALITY_HISTORICAL_V1
+
+
+def _validate_v3_facts_and_agreement(
+    obj: Mapping[str, Any],
+    hdr_sha: str,
+    bindings: Sequence[Mapping[str, Any]],
+    rows_meta: Sequence[Mapping[str, Any]],
+    sents_by_idx: Mapping[int, Mapping[str, Any]],
     data_rows: Sequence[Sequence[str]],
-    *,
-    session_zid: str = "",
-) -> Optional[Dict[str, Any]]:
-    """Parse and strictly validate a leading Desk metadata line (v1 or v2), or return None if absent."""
+) -> Tuple[List[Dict[str, Any]], str]:
+    word_facts, word_facts_arrays = _validate_v3_word_facts(obj["word_facts"], len(rows_meta))
+    facts_sha = _require_str(obj["facts_sha256"], field_name="facts_sha256")
+    expected_sha = compute_v3_facts_sha256(hdr_sha, bindings, rows_meta, word_facts_arrays)
+    if not _SHA256_HEX_RE.match(facts_sha) or facts_sha != expected_sha:
+        raise TsvContractError("INVALID_PAYLOAD", "Desk TSV v3 facts_sha256 checksum mismatch.")
+    _check_v3_visible_agreement(bindings, rows_meta, sents_by_idx, word_facts, data_rows)
+    return word_facts, facts_sha
+
+
+def _parse_raw_meta_envelope(comments: Sequence[str]) -> Optional[Tuple[int, Mapping[str, Any]]]:
     meta_line = extract_desk_tsv_metadata_line(comments)
     if meta_line is None:
         return None
     raw_json = meta_line[len(DESK_TSV_META_PREFIX):].strip()
     if not raw_json:
         raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata payload is empty.")
-    version, obj = _validate_meta_root_for_version(_strict_json_loads(raw_json))
-    hdr_sha = _require_str(obj["headers_sha256"], field_name="headers_sha256")
-    if not _SHA256_HEX_RE.match(hdr_sha) or hdr_sha != compute_tsv_headers_sha256(plan.clean_headers):
+    return _validate_meta_root_for_version(_strict_json_loads(raw_json))
+
+
+def detect_desk_tsv_meta_version(comments: Sequence[str]) -> Optional[int]:
+    """Return the validated Desk metadata version (1, 2, or 3), or None when unversioned."""
+    parsed = _parse_raw_meta_envelope(comments)
+    return None if parsed is None else parsed[0]
+
+
+def _resolve_plan_for_meta_version(
+    version: int,
+    obj: Mapping[str, Any],
+    plan: Optional[TsvHeaderPlan],
+    raw_headers: Optional[Sequence[str]],
+) -> Tuple[TsvHeaderPlan, List[Dict[str, Any]]]:
+    if version == DESK_TSV_META_VERSION_V3:
+        hdr_source = raw_headers if raw_headers is not None else (plan.raw_headers if plan is not None else ())
+        return build_tsv_header_plan_from_v3_bindings(hdr_source, obj["header_bindings"])
+    if plan is None:
+        raise TsvContractError("INVALID_PAYLOAD", "Missing TSV header plan for metadata validation.")
+    return plan, []
+
+
+def _require_matching_headers_sha256(raw_sha: Any, clean_headers: Sequence[str]) -> str:
+    hdr_sha = _require_str(raw_sha, field_name="headers_sha256")
+    if not _SHA256_HEX_RE.match(hdr_sha) or hdr_sha != compute_tsv_headers_sha256(clean_headers):
         raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata headers checksum mismatch.")
+    return hdr_sha
+
+
+def parse_and_validate_desk_tsv_metadata(
+    comments: Sequence[str],
+    plan: Optional[TsvHeaderPlan],
+    data_rows: Sequence[Sequence[str]],
+    *,
+    session_zid: str = "",
+    raw_headers: Optional[Sequence[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Parse and strictly validate a leading Desk metadata line (v1, v2, or v3), or None if absent."""
+    parsed_root = _parse_raw_meta_envelope(comments)
+    if parsed_root is None:
+        return None
+    version, obj = parsed_root
+    active_plan, bindings = _resolve_plan_for_meta_version(version, obj, plan, raw_headers)
+    hdr_sha = _require_matching_headers_sha256(obj["headers_sha256"], active_plan.clean_headers)
     row_count = _require_exact_int(obj["row_count"], field_name="row_count", minimum=0, maximum=MAX_DESK_TSV_ROWS)
     session_meta = _validate_meta_session(obj["session"])
     sentences_meta, sents_by_idx = _validate_meta_sentences(obj["sentences"], row_count)
-    rows_meta = _validate_meta_rows(obj["rows"], row_count, data_rows, plan, sents_by_idx, session_zid)
+    rows_meta = _validate_meta_rows(obj["rows"], row_count, data_rows, active_plan, sents_by_idx, session_zid)
     overview_coords, overview_available, legacy_ev = _validate_meta_v2_extensions(
-        version, obj, sents_by_idx, rows_meta, data_rows, plan
+        version, obj, sents_by_idx, rows_meta, data_rows, active_plan
     )
-    return {
+    result: Dict[str, Any] = {
         "version": version,
+        "transfer_quality": _transfer_quality_for_version(version),
         "headers_sha256": hdr_sha,
         "row_count": row_count,
         "session": session_meta,
@@ -1778,7 +2263,16 @@ def parse_and_validate_desk_tsv_metadata(
         "overview_selections": overview_coords,
         "overview_selections_available": overview_available,
         "legacy_evidence": legacy_ev,
+        "authoritative_plan": active_plan,
     }
+    if version == DESK_TSV_META_VERSION_V3:
+        word_facts, facts_sha = _validate_v3_facts_and_agreement(
+            obj, hdr_sha, bindings, rows_meta, sents_by_idx, data_rows
+        )
+        result["header_bindings"] = bindings
+        result["word_facts"] = word_facts
+        result["facts_sha256"] = facts_sha
+    return result
 
 
 def _sanitize_meta_dest(value: Any, sanitize_fn: Any) -> Optional[str]:
@@ -2116,6 +2610,224 @@ def _overview_mode_and_warnings(overview_available: bool) -> Tuple[str, List[str
     return OVERVIEW_SELECTIONS_MODE_UNAVAILABLE, [LEGACY_OVERVIEW_UNAVAILABLE_WARNING]
 
 
+def _classify_v3_single_header_binding(
+    plan: TsvHeaderPlan,
+    col_idx: int,
+    role_by_col: Mapping[int, str],
+) -> Dict[str, Any]:
+    header = plan.clean_headers[col_idx]
+    norm = plan.norm_headers[col_idx]
+    plan_role = role_by_col.get(col_idx)
+    if plan_role is not None:
+        v3_role = _PLAN_ROLE_TO_V3_ROLE.get(plan_role)
+        if v3_role is None:
+            raise TsvContractError("INVALID_STATE", f"Non-portable header role {bounded_diag(plan_role)} in v3 export.")
+        return {"index": col_idx, "header": header, "kind": "relational", "role": v3_role}
+    if norm in _DERIVED_CONTEXT_COLS:
+        return {"index": col_idx, "header": header, "kind": "derived_context", "role": norm}
+    if col_idx == plan.wordsource2_index:
+        return {"index": col_idx, "header": header, "kind": "secondary_form", "role": "word_source_2"}
+    if col_idx == plan.inflected2_index:
+        return {"index": col_idx, "header": header, "kind": "secondary_form", "role": "word_source_inflected_form_2"}
+    return {"index": col_idx, "header": header, "kind": "extra", "role": None}
+
+
+def build_v3_header_bindings(
+    headers: Sequence[str],
+    *,
+    role_fields: Mapping[str, str] = (),
+) -> Tuple[TsvHeaderPlan, List[Dict[str, Any]]]:
+    """Build ordered v3 header_bindings from one pinned header list and role plan."""
+    plan = build_tsv_header_plan(headers, role_fields=role_fields)
+    role_by_col = {col_idx: role for role, col_idx in plan.role_indices.items()}
+    bindings = [
+        _classify_v3_single_header_binding(plan, col_idx, role_by_col)
+        for col_idx in range(len(plan.clean_headers))
+    ]
+    _validate_v3_header_bindings(bindings, plan.clean_headers)
+    return plan, bindings
+
+
+def _serialize_v3_opt_str(value: Any, field_name: str) -> Optional[str]:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or len(value) > MAX_V3_FACT_TEXT_CHARS:
+        raise TsvContractError("INVALID_STATE", f"Unrepresentable v3 value for '{field_name}'.")
+    return value
+
+
+def _serialize_v3_gender(value: Any) -> Optional[str]:
+    if value is None or value == "":
+        return None
+    cleaned = str(value).strip().rstrip(".").lower()
+    mapped = GENDER_CODE_MAP.get(cleaned)
+    if mapped is None:
+        raise TsvContractError("INVALID_STATE", f"Unrepresentable v3 gender value {bounded_diag(value)}.")
+    return mapped
+
+
+def _serialize_v3_translation(value: Any, field_name: str) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TsvContractError("INVALID_STATE", f"Unrepresentable v3 translation for '{field_name}'.")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if is_stored_translation_failure(cleaned) or len(value) > MAX_V3_FACT_TEXT_CHARS:
+        raise TsvContractError("INVALID_STATE", f"Unrepresentable v3 translation for '{field_name}'.")
+    return value
+
+
+def _serialize_v3_int_fact(value: Any, *, field_name: str, minimum: int, maximum: int) -> int:
+    if type(value) is not int or value < minimum or value > maximum:
+        raise TsvContractError("INVALID_STATE", f"Unrepresentable v3 integer for '{field_name}'.")
+    return value
+
+
+def build_v3_word_facts_array(word: Mapping[str, Any]) -> List[Any]:
+    """Serialize one occurrence's 13 authoritative typed word facts in exact V3_WORD_FACT_FIELDS order."""
+    return [
+        _serialize_v3_opt_str(word.get("inflected_form"), "inflected_form"),
+        _serialize_v3_opt_str(word.get("pos"), "pos"),
+        _serialize_v3_opt_str(word.get("morphology"), "morphology"),
+        _serialize_v3_opt_str(word.get("ipa"), "ipa"),
+        _serialize_v3_gender(word.get("gender")),
+        _serialize_v3_translation(word.get("word_destination"), "word_destination"),
+        _serialize_v3_translation(word.get("word_destination_inflected"), "word_destination_inflected"),
+        _serialize_v3_int_fact(word.get("selected"), field_name="selected", minimum=0, maximum=1),
+        _serialize_v3_int_fact(
+            word.get("leitner_box"), field_name="leitner_box", minimum=1, maximum=bundle_contracts.MAX_COORD_INT
+        ),
+        _serialize_v3_opt_str(word.get("leitner_due"), "leitner_due"),
+        _serialize_v3_opt_str(word.get("deck"), "deck"),
+        _serialize_v3_opt_str(word.get("classification_oxford"), "classification_oxford"),
+        _serialize_v3_opt_str(word.get("classification_goethe"), "classification_goethe"),
+    ]
+
+
+def _detect_ambiguous_legacy_headers(plan: TsvHeaderPlan) -> List[str]:
+    ambiguous: List[str] = []
+    for col_idx, clean_hdr in enumerate(plan.clean_headers):
+        if col_idx in plan.consumed_indices:
+            continue
+        if col_idx in (plan.wordsource2_index, plan.inflected2_index):
+            continue
+        if plan.norm_headers[col_idx] != "note":
+            ambiguous.append(clean_hdr)
+    return ambiguous
+
+
+def _legacy_transfer_warnings(
+    plan: TsvHeaderPlan,
+    base_warnings: Sequence[str],
+    *,
+    is_v3: bool,
+) -> Tuple[List[str], List[str]]:
+    if is_v3:
+        return list(base_warnings), []
+    warnings = list(base_warnings)
+    if LEGACY_PARTIAL_FACTS_WARNING not in warnings:
+        warnings.append(LEGACY_PARTIAL_FACTS_WARNING)
+    ambiguous = _detect_ambiguous_legacy_headers(plan)
+    if ambiguous and LEGACY_AMBIGUOUS_MAPPING_WARNING not in warnings:
+        warnings.append(LEGACY_AMBIGUOUS_MAPPING_WARNING)
+    return warnings, ambiguous
+
+
+def _validate_v3_restore_path(
+    comments: Sequence[str],
+    headers: Sequence[str],
+    data_rows: Sequence[Sequence[str]],
+    session_zid: str,
+) -> Dict[str, Any]:
+    desk_meta = parse_and_validate_desk_tsv_metadata(
+        comments, None, data_rows, session_zid=session_zid, raw_headers=headers
+    )
+    assert desk_meta is not None
+    v3_plan = desk_meta["authoritative_plan"]
+    validate_tsv_required_row_cells(v3_plan, data_rows, require_coords=False)
+    validate_tsv_owner_column(v3_plan, data_rows, session_zid)
+    return {
+        "identity_mode": IDENTITY_MODE_EXACT_METADATA,
+        "identity_inferred": False,
+        "warnings": [],
+        "overview_selections_mode": OVERVIEW_SELECTIONS_MODE_EXACT,
+        "overview_selections_available": True,
+        "transport_version": DESK_TSV_META_VERSION_V3,
+        "transfer_quality": TRANSFER_QUALITY_EXACT_V3,
+        "authoritative_word_facts_available": True,
+        "header_bindings_available": True,
+        "ambiguous_legacy_headers": [],
+        "desk_meta": desk_meta,
+        "plan": v3_plan,
+    }
+
+
+def _validate_legacy_or_v12_restore_path(
+    comments: Sequence[str],
+    headers: Sequence[str],
+    data_rows: Sequence[Sequence[str]],
+    session_zid: str,
+    role_fields: Mapping[str, str],
+) -> Dict[str, Any]:
+    plan = build_tsv_header_plan(headers, role_fields=role_fields)
+    validate_tsv_required_row_cells(plan, data_rows, require_coords=False)
+    validate_tsv_owner_column(plan, data_rows, session_zid)
+    desk_meta = parse_and_validate_desk_tsv_metadata(comments, plan, data_rows, session_zid=session_zid)
+    if desk_meta is not None:
+        overview_available = bool(desk_meta.get("overview_selections_available", False))
+        ov_mode, ov_warnings = _overview_mode_and_warnings(overview_available)
+        warnings, ambiguous = _legacy_transfer_warnings(plan, ov_warnings, is_v3=False)
+        return {
+            "identity_mode": IDENTITY_MODE_EXACT_METADATA,
+            "identity_inferred": False,
+            "warnings": warnings,
+            "overview_selections_mode": ov_mode,
+            "overview_selections_available": overview_available,
+            "transport_version": desk_meta["version"],
+            "transfer_quality": desk_meta["transfer_quality"],
+            "authoritative_word_facts_available": False,
+            "header_bindings_available": False,
+            "ambiguous_legacy_headers": ambiguous,
+            "desk_meta": desk_meta,
+            "plan": plan,
+        }
+    if not data_rows:
+        warnings, ambiguous = _legacy_transfer_warnings(plan, [LEGACY_OVERVIEW_UNAVAILABLE_WARNING], is_v3=False)
+        return {
+            "identity_mode": IDENTITY_MODE_LEGACY_INFERRED,
+            "identity_inferred": False,
+            "warnings": warnings,
+            "overview_selections_mode": OVERVIEW_SELECTIONS_MODE_UNAVAILABLE,
+            "overview_selections_available": False,
+            "transport_version": None,
+            "transfer_quality": TRANSFER_QUALITY_LEGACY_UNVERSIONED,
+            "authoritative_word_facts_available": False,
+            "header_bindings_available": False,
+            "ambiguous_legacy_headers": ambiguous,
+            "desk_meta": None,
+            "plan": plan,
+        }
+    mode, inferred, base_warnings = _validate_legacy_restore_coords(plan, data_rows, session_zid)
+    base_warnings.append(LEGACY_OVERVIEW_UNAVAILABLE_WARNING)
+    warnings, ambiguous = _legacy_transfer_warnings(plan, base_warnings, is_v3=False)
+    return {
+        "identity_mode": mode,
+        "identity_inferred": inferred,
+        "warnings": warnings,
+        "overview_selections_mode": OVERVIEW_SELECTIONS_MODE_UNAVAILABLE,
+        "overview_selections_available": False,
+        "transport_version": None,
+        "transfer_quality": TRANSFER_QUALITY_LEGACY_UNVERSIONED,
+        "authoritative_word_facts_available": False,
+        "header_bindings_available": False,
+        "ambiguous_legacy_headers": ambiguous,
+        "desk_meta": None,
+        "plan": plan,
+    }
+
+
 def validate_tsv_records_for_restore(
     comments: Sequence[str],
     headers: Sequence[str],
@@ -2124,44 +2836,11 @@ def validate_tsv_records_for_restore(
     session_zid: str,
     role_fields: Mapping[str, str] = (),
 ) -> Dict[str, Any]:
-    """Validate headers, row widths, owner column, metadata, and coordinates for TSV restore."""
-    plan = build_tsv_header_plan(headers, role_fields=role_fields)
-    validate_tsv_required_row_cells(plan, data_rows, require_coords=False)
-    validate_tsv_owner_column(plan, data_rows, session_zid)
-    desk_meta = parse_and_validate_desk_tsv_metadata(comments, plan, data_rows, session_zid=session_zid)
-    if desk_meta is not None:
-        overview_available = bool(desk_meta.get("overview_selections_available", False))
-        ov_mode, ov_warnings = _overview_mode_and_warnings(overview_available)
-        return {
-            "identity_mode": IDENTITY_MODE_EXACT_METADATA,
-            "identity_inferred": False,
-            "warnings": ov_warnings,
-            "overview_selections_mode": ov_mode,
-            "overview_selections_available": overview_available,
-            "desk_meta": desk_meta,
-            "plan": plan,
-        }
-    if not data_rows:
-        return {
-            "identity_mode": IDENTITY_MODE_LEGACY_INFERRED,
-            "identity_inferred": False,
-            "warnings": [LEGACY_OVERVIEW_UNAVAILABLE_WARNING],
-            "overview_selections_mode": OVERVIEW_SELECTIONS_MODE_UNAVAILABLE,
-            "overview_selections_available": False,
-            "desk_meta": None,
-            "plan": plan,
-        }
-    mode, inferred, warnings = _validate_legacy_restore_coords(plan, data_rows, session_zid)
-    warnings.append(LEGACY_OVERVIEW_UNAVAILABLE_WARNING)
-    return {
-        "identity_mode": mode,
-        "identity_inferred": inferred,
-        "warnings": warnings,
-        "overview_selections_mode": OVERVIEW_SELECTIONS_MODE_UNAVAILABLE,
-        "overview_selections_available": False,
-        "desk_meta": None,
-        "plan": plan,
-    }
+    """Validate headers, row widths, owner column, metadata version, and coordinates for TSV restore."""
+    parsed_root = _parse_raw_meta_envelope(comments)
+    if parsed_root is not None and parsed_root[0] == DESK_TSV_META_VERSION_V3:
+        return _validate_v3_restore_path(comments, headers, data_rows, session_zid)
+    return _validate_legacy_or_v12_restore_path(comments, headers, data_rows, session_zid, role_fields)
 
 
 # ---------------------------------------------------------------------------
