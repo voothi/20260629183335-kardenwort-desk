@@ -4509,7 +4509,7 @@ def test_phase4_v2_envelope_reader_and_legacy_projection_contracts():
     plan = tc.build_tsv_header_plan(headers)
     # 4 rows covering neither (1,0), child-only (1,2), Overview-only contraction (1,5), both (3,12)
     rows = [
-        ["0", "1", "Im Haus.", "Haus", "Haus", "dom", "", ""],
+        ["0", "1", "Im Haus.", "Haus", "Haus", "dom", "", "canon-note"],
         ["2", "1", "Im Haus.", "das", "der", "art", "1", "child-only"],
         ["5", "1", "Im Haus.", "im", "in", "v", "", "ov-member-a"],
         ["5", "1", "Im Haus.", "im", "dem", "art", "", "ov-member-b"],
@@ -5034,8 +5034,8 @@ def test_option_a_audit_remediation_contracts_and_gate_guards(tmp_path: Path):
         words=[{"lemma": "Haus"}],
         parsed_extras=[{" Note ": "padded", "note": "clean"}],
     )
-    assert proj_pad.extra_headers == ("Note",)
-    assert proj_pad.projected_row_extras[0]["Note"] == "clean"
+    assert proj_pad.extra_headers == ("note",)
+    assert proj_pad.projected_row_extras[0]["note"] == "clean"
     assert proj_pad.export_blocked_reason is None
 
     proj_forbid = tc.classify_stored_extra_fields_for_restore(
@@ -5199,3 +5199,267 @@ def test_option_a_audit_remediation_contracts_and_gate_guards(tmp_path: Path):
 
     clean_env, _ = isolate_logging_env(tmp_path / "logs", base_env={"sslkeylogfile": "C:/bad.log"})
     assert not any(k.upper() == "SSLKEYLOGFILE" for k in clean_env)
+
+
+def test_step717_phase1_bundle_contracts_v2_evidence_and_desk_columns(tmp_path: Path):
+    """Step 7.17 Phase 1: sparse clears, strict study fields, contraction avail, raw coherence, v2 evidence, aliases."""
+    import json
+
+    import kardenwort_bundle_contracts as bc
+    import kardenwort_tsv_contracts as tc
+
+    zid = "20261223091001"
+    now_iso = "2026-12-23T09:00:00+00:00"
+    ex_sents = {1: {"session_zid": zid, "sentence_index": 1, "sentence_source": "Im Haus."}}
+    ex_words = [
+        {
+            "id": 10, "session_zid": zid, "sentence_index": 1, "token_order": 0,
+            "quotation": "im", "lemma": "in", "word_destination": "v",
+            "selected": 1, "leitner_box": 4,
+        },
+        {
+            "id": 11, "session_zid": zid, "sentence_index": 1, "token_order": 0,
+            "quotation": "im", "lemma": "dem", "word_destination": "art",
+            "selected": 0, "leitner_box": 2,
+        },
+    ]
+
+    # 1. Task 1.1a: sparse changed-sentence words enforce uniqueness & shared-quotation consistency
+    with pytest.raises(bc.BundleContractError) as dup_exc:
+        bc.plan_session_bundle_persistence(
+            existing_session={"zid": zid, "source_raw_text": "Im Haus.", "text_mode": "single"},
+            existing_sentences_by_idx=ex_sents,
+            existing_words=ex_words,
+            existing_overview_coords=set(),
+            session={"zid": zid, "source_raw_text": "Am Haus."},
+            sentences=[{"sentence_index": 1, "sentence_source": "Am Haus."}],
+            words=[
+                {"id": 10, "sentence_index": 1, "token_order": 0, "quotation": "am", "lemma": "in"},
+                {"sentence_index": 1, "token_order": 0, "quotation": "am", "lemma": "in"},
+            ],
+            save_mode=bc.SAVE_MODE_SPARSE,
+            insert_only=False,
+            now_iso=now_iso,
+        )
+    assert dup_exc.value.error_code == "INVALID_STATE"
+
+    with pytest.raises(bc.BundleContractError) as quot_exc:
+        bc.plan_session_bundle_persistence(
+            existing_session={"zid": zid, "source_raw_text": "Im Haus.", "text_mode": "single"},
+            existing_sentences_by_idx=ex_sents,
+            existing_words=ex_words,
+            existing_overview_coords=set(),
+            session={"zid": zid, "source_raw_text": "Am Haus."},
+            sentences=[{"sentence_index": 1, "sentence_source": "Am Haus."}],
+            words=[
+                {"sentence_index": 1, "token_order": 0, "quotation": "q1", "lemma": "an"},
+                {"sentence_index": 1, "token_order": 0, "quotation": "q2", "lemma": "dem"},
+            ],
+            save_mode=bc.SAVE_MODE_SPARSE,
+            insert_only=False,
+            now_iso=now_iso,
+        )
+    assert quot_exc.value.error_code == "INVALID_STATE"
+
+    # 2. Task 1.1b: strict selected and leitner_box parsers reject malformed non-null values
+    for valid_sel, expected_sel in (
+        (0, 0), (1, 1), (False, 0), (True, 1), ("0", 0), ("1", 1), ("false", 0), ("TRUE", 1),
+    ):
+        assert bc.parse_strict_selected(valid_sel, session_zid=zid) == expected_sel
+    for bad_sel in ("maybe", "", "2", 2, -1, 1.5, [], {}):
+        with pytest.raises(bc.BundleContractError) as sel_exc:
+            bc.parse_strict_selected(bad_sel, session_zid=zid)
+        assert sel_exc.value.error_code == "INVALID_STATE", bad_sel
+
+    for valid_box, expected_box in ((1, 1), (5, 5), ("3", 3), (" 7 ", 7)):
+        assert bc.parse_strict_leitner_box(valid_box, session_zid=zid) == expected_box
+    for bad_box in ("bad", "", 0, -5, "-5", True, False, 1.5, "9" * 30):
+        with pytest.raises(bc.BundleContractError) as box_exc:
+            bc.parse_strict_leitner_box(bad_box, session_zid=zid)
+        assert box_exc.value.error_code == "INVALID_STATE", bad_box
+
+    # Sparse new-word insert rejects explicit None for selected/leitner_box
+    with pytest.raises(bc.BundleContractError):
+        bc.plan_session_bundle_persistence(
+            existing_session={"zid": zid, "source_raw_text": "Im Haus.", "text_mode": "single"},
+            existing_sentences_by_idx=ex_sents,
+            existing_words=ex_words,
+            existing_overview_coords=set(),
+            session={"zid": zid},
+            sentences=None,
+            words=[{"sentence_index": 1, "token_order": 1, "quotation": "Haus", "lemma": "Haus", "selected": None}],
+            save_mode=bc.SAVE_MODE_SPARSE,
+            insert_only=False,
+            now_iso=now_iso,
+        )
+
+    # 3. Task 1.2a: contraction blank-lemma ambiguity evaluated before consumed_ids shrinking
+    with pytest.raises(bc.BundleContractError) as shrink_exc:
+        bc.plan_sparse_word_merges(
+            ex_words,
+            [
+                {"word_id": 10, "sentence_index": 1, "token_order": 0, "word_destination": "v2"},
+                {"sentence_index": 1, "token_order": 0, "word_destination": "hijack"},
+            ],
+            session_zid=zid,
+        )
+    assert shrink_exc.value.error_code == "INVALID_STATE"
+
+    ok_updates, ok_inserts = bc.plan_sparse_word_merges(
+        ex_words,
+        [
+            {"word_id": 10, "sentence_index": 1, "token_order": 0, "word_destination": "v2"},
+            {"sentence_index": 1, "token_order": 0, "lemma": "dem", "word_destination": "art2"},
+        ],
+        session_zid=zid,
+    )
+    assert sorted(u["id"] for u in ok_updates) == [10, 11] and ok_inserts == []
+
+    # 4. Task 1.2d: suffix-repeated multi-sentence source_raw_text passes coherence
+    assert bc._is_multi_raw_coherent(
+        "He said hello.\nHello.",
+        [{"sentence_index": 1, "sentence_source": "He said hello"}, {"sentence_index": 2, "sentence_source": "Hello"}],
+    ) is True
+    assert bc._is_multi_raw_coherent(
+        "Alpha beta.\nGamma delta.",
+        [
+            {"sentence_index": 0, "sentence_source": "Alpha beta. Gamma delta."},
+            {"sentence_index": 1, "sentence_source": "Alpha beta."},
+            {"sentence_index": 2, "sentence_source": "Gamma delta."},
+        ],
+    ) is True
+    assert bc._is_multi_raw_coherent(
+        "Totally unrelated.",
+        [{"sentence_index": 1, "sentence_source": "He said hello"}, {"sentence_index": 2, "sentence_source": "Hello"}],
+    ) is False
+
+    # 5. Task 1.3a-c: strict v2 legacy_evidence rejects empty-cell conflict_alias, bad case, unbound role_alias
+    headers = [
+        "TokenOrder", "SentenceSourceIndex", "SentenceSource",
+        "Quotation", "WordSource", "WordDestination", "Note",
+    ]
+    rows = [
+        ["0", "1", "Das Haus.", "Haus", "Haus", "dom", ""],
+        ["1", "1", "Das Haus.", "das", "der", "art", "orig"],
+    ]
+    plan = tc.build_tsv_header_plan(headers)
+    rm = [
+        {
+            "ordinal": 0, "sentence_index": 1, "token_order": 0,
+            "quotation": "Haus", "lemma": "Haus",
+            "row_sha256": tc.compute_tsv_row_sha256(rows[0], header_count=len(headers)),
+            "word_provenance": None,
+        },
+        {
+            "ordinal": 1, "sentence_index": 1, "token_order": 1,
+            "quotation": "das", "lemma": "der",
+            "row_sha256": tc.compute_tsv_row_sha256(rows[1], header_count=len(headers)),
+            "word_provenance": None,
+        },
+    ]
+
+    def _v2_with_ev(ev_list: list[dict]) -> str:
+        env = {
+            "version": 2,
+            "headers_sha256": tc.compute_tsv_headers_sha256(plan.clean_headers),
+            "row_count": len(rows),
+            "session": {
+                "slug": "ev-check", "source_language": "de", "target_language": "ru",
+                "text_mode": "single", "source_raw_text": "Das Haus.",
+            },
+            "sentences": [{
+                "sentence_index": 1, "sentence_source": "Das Haus.",
+                "sentence_destination": None, "sentence_destination2": None,
+                "sentence_source_ipa": None, "sentence_source_audio": None,
+                "text_provenance": None,
+            }],
+            "rows": rm,
+            "overview_selections": [],
+            "legacy_evidence": ev_list,
+        }
+        return f"{tc.DESK_TSV_META_PREFIX} {json.dumps(env, ensure_ascii=True, separators=(',', ':'))}"
+
+    invalid_evs = [
+        ("conflict-padded-target", {
+            "ordinal": 0, "key": "NOTE", "value": "INJECTED",
+            "target": "  note  ", "kind": "conflict_alias", "row_sha256": rm[0]["row_sha256"],
+        }),
+        ("conflict-empty-visible-cell", {
+            "ordinal": 0, "key": "NOTE", "value": "INJECTED",
+            "target": "Note", "kind": "conflict_alias", "row_sha256": rm[0]["row_sha256"],
+        }),
+        ("conflict-wrong-header-case", {
+            "ordinal": 1, "key": "NOTE", "value": "alt",
+            "target": "note", "kind": "conflict_alias", "row_sha256": rm[1]["row_sha256"],
+        }),
+        ("padded-wrong-header-case", {
+            "ordinal": 1, "key": " note ", "value": "orig",
+            "target": "note", "kind": "padded_header", "row_sha256": rm[1]["row_sha256"],
+        }),
+        ("role-alias-bogus-target", {
+            "ordinal": 0, "key": "lemma", "value": "x",
+            "target": "ARBITRARY_BOGUS_TARGET", "kind": "role_alias", "row_sha256": rm[0]["row_sha256"],
+        }),
+        ("role-alias-wrong-role-target", {
+            "ordinal": 0, "key": "lemma", "value": "x",
+            "target": "WordDestination", "kind": "role_alias", "row_sha256": rm[0]["row_sha256"],
+        }),
+    ]
+    for label, ev in invalid_evs:
+        with pytest.raises(tc.TsvContractError) as ev_exc:
+            tc.parse_and_validate_desk_tsv_metadata([_v2_with_ev([ev])], plan, rows, session_zid=zid)
+        assert ev_exc.value.error_code == "INVALID_PAYLOAD", label
+
+    valid_parsed = tc.parse_and_validate_desk_tsv_metadata(
+        [_v2_with_ev([
+            {
+                "ordinal": 0, "key": "lemma", "value": "old",
+                "target": "lemma", "kind": "role_alias", "row_sha256": rm[0]["row_sha256"],
+            },
+            {
+                "ordinal": 1, "key": "NOTE", "value": "alt",
+                "target": "Note", "kind": "conflict_alias", "row_sha256": rm[1]["row_sha256"],
+            },
+        ])],
+        plan,
+        rows,
+        session_zid=zid,
+    )
+    assert valid_parsed is not None and len(valid_parsed["legacy_evidence"]) == 2
+
+    # 6. Task 1.3d: _register_unmapped_extra_header prioritizes unpadded keys without bogus padded_header
+    base_plan = tc.build_tsv_header_plan(
+        ["TokenOrder", "SentenceSourceIndex", "SentenceSource", "Quotation", "WordSource", "WordDestination"]
+    )
+    proj = tc.classify_stored_extra_fields_for_restore(
+        base_plan=base_plan,
+        words=[{"lemma": "Haus"}],
+        parsed_extras=[{" Note ": "", "note": "important"}],
+    )
+    assert proj.extra_headers == ("note",)
+    assert proj.projected_row_extras[0]["note"] == "important"
+    assert all(ev["kind"] != "padded_header" for ev in proj.legacy_evidence)
+    assert [(ev["key"], ev["target"], ev["kind"]) for ev in proj.legacy_evidence] == [
+        (" Note ", "note", "conflict_alias")
+    ]
+
+    # 7. Task 1.3e-f: _ROLE_KEY_ALIASES, _validate_mapping_desk_columns, LHS synonym collision in desk_columns
+    assert tc._ROLE_KEY_ALIASES["provenance"] == "word_provenance"
+    assert tc._ROLE_KEY_ALIASES["sentence_provenance"] == "text_provenance"
+    for dup_map in (
+        {"ColA": "provenance", "ColB": "word_provenance"},
+        {"ColA": "sentence_provenance", "ColB": "text_provenance"},
+        {"ColA": "oxford", "ColB": "classification_oxford"},
+    ):
+        with pytest.raises(tc.TsvContractError) as map_exc:
+            tc._validate_mapping_desk_columns(dup_map)
+        assert map_exc.value.error_code == "INVALID_STATE", dup_map
+
+    mapping_path = tmp_path / "alias_collision.ini"
+    mapping_path.write_text(
+        "[fields]\nQuotation = 1\nWordSource = 2\n[desk_columns]\nLemma = custom_role\nDeck = deck\n",
+        encoding="utf-8",
+    )
+    resolved_headers = desk.resolve_canonical_anki_headers({"anki_mapping_file": mapping_path}, None)
+    assert "WordSource" in resolved_headers and "Lemma" not in resolved_headers and "Deck" in resolved_headers
+    tc.build_tsv_header_plan(resolved_headers)

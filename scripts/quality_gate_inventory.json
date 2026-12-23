@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "reviewed_revision": "02e6427+option-a-remediation",
-  "total_collected": 750,
+  "reviewed_revision": "e22e1d0+step717-phase1",
+  "total_collected": 753,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -849,6 +849,9 @@
     "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity": [
       "integration"
     ],
+    "tests/integration/test_projects_trash_and_export.py::test_step717_phase1_v2_tsv_evidence_unpadded_roundtrip_and_custom_desk_columns": [
+      "integration"
+    ],
     "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity": [
       "integration"
     ],
@@ -955,6 +958,9 @@
       "integration"
     ],
     "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences": [
+      "integration"
+    ],
+    "tests/integration/test_sqlite_storage_and_cqrs.py::test_step717_phase1_sparse_clears_strict_study_contractions_and_tabular_quotation": [
       "integration"
     ],
     "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]": [
@@ -1882,6 +1888,9 @@
       "unit"
     ],
     "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts": [
+      "unit"
+    ],
+    "tests/unit/test_contracts_and_config_invariants.py::test_step717_phase1_bundle_contracts_v2_evidence_and_desk_columns": [
       "unit"
     ],
     "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene": [
@@ -2948,6 +2957,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames",
       "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f1_project_materialization_collisions_admission_and_races",
       "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity",
+      "tests/integration/test_projects_trash_and_export.py::test_step717_phase1_v2_tsv_evidence_unpadded_roundtrip_and_custom_desk_columns",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -2984,6 +2994,7 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_f3_f5_mutation_policy_controls",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step717_phase1_sparse_clears_strict_study_contractions_and_tabular_quotation",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -3212,6 +3223,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step717_phase1_bundle_contracts_v2_evidence_and_desk_columns",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -3706,6 +3718,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames",
       "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f1_project_materialization_collisions_admission_and_races",
       "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity",
+      "tests/integration/test_projects_trash_and_export.py::test_step717_phase1_v2_tsv_evidence_unpadded_roundtrip_and_custom_desk_columns",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -3742,6 +3755,7 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_f3_f5_mutation_policy_controls",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step717_phase1_sparse_clears_strict_study_contractions_and_tabular_quotation",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -4043,6 +4057,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step717_phase1_bundle_contracts_v2_evidence_and_desk_columns",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -4499,6 +4514,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames",
       "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f1_project_materialization_collisions_admission_and_races",
       "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity",
+      "tests/integration/test_projects_trash_and_export.py::test_step717_phase1_v2_tsv_evidence_unpadded_roundtrip_and_custom_desk_columns",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -4535,6 +4551,7 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_f3_f5_mutation_policy_controls",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step717_phase1_sparse_clears_strict_study_contractions_and_tabular_quotation",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -4845,6 +4862,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames",
       "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f1_project_materialization_collisions_admission_and_races",
       "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity",
+      "tests/integration/test_projects_trash_and_export.py::test_step717_phase1_v2_tsv_evidence_unpadded_roundtrip_and_custom_desk_columns",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -4881,6 +4899,7 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_f3_f5_mutation_policy_controls",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step717_phase1_sparse_clears_strict_study_contractions_and_tabular_quotation",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -5109,6 +5128,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step717_phase1_bundle_contracts_v2_evidence_and_desk_columns",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -5642,6 +5662,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step717_phase1_bundle_contracts_v2_evidence_and_desk_columns",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -6006,6 +6027,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames",
       "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f1_project_materialization_collisions_admission_and_races",
       "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity",
+      "tests/integration/test_projects_trash_and_export.py::test_step717_phase1_v2_tsv_evidence_unpadded_roundtrip_and_custom_desk_columns",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -6042,6 +6064,7 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_f3_f5_mutation_policy_controls",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step717_phase1_sparse_clears_strict_study_contractions_and_tabular_quotation",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -6304,6 +6327,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step717_phase1_bundle_contracts_v2_evidence_and_desk_columns",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -6746,6 +6770,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames",
       "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f1_project_materialization_collisions_admission_and_races",
       "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity",
+      "tests/integration/test_projects_trash_and_export.py::test_step717_phase1_v2_tsv_evidence_unpadded_roundtrip_and_custom_desk_columns",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -6782,6 +6807,7 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_f3_f5_mutation_policy_controls",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step717_phase1_sparse_clears_strict_study_contractions_and_tabular_quotation",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -7044,6 +7070,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step717_phase1_bundle_contracts_v2_evidence_and_desk_columns",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -7546,6 +7573,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames",
       "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f1_project_materialization_collisions_admission_and_races",
       "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity",
+      "tests/integration/test_projects_trash_and_export.py::test_step717_phase1_v2_tsv_evidence_unpadded_roundtrip_and_custom_desk_columns",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -7582,6 +7610,7 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_f3_f5_mutation_policy_controls",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step717_phase1_sparse_clears_strict_study_contractions_and_tabular_quotation",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -7844,6 +7873,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step717_phase1_bundle_contracts_v2_evidence_and_desk_columns",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
@@ -8298,6 +8328,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_r4_import_tsv_rejects_non_string_params_and_conflicting_query_body_filenames",
       "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f1_project_materialization_collisions_admission_and_races",
       "tests/integration/test_projects_trash_and_export.py::test_step716_phase3_f4_project_synthesis_occurrence_identity_and_selection_parity",
+      "tests/integration/test_projects_trash_and_export.py::test_step717_phase1_v2_tsv_evidence_unpadded_roundtrip_and_custom_desk_columns",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -8334,6 +8365,7 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_f3_f5_mutation_policy_controls",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step716_phase2_late_sql_rollback_concurrency_and_arbiter_fences",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step717_phase1_sparse_clears_strict_study_contractions_and_tabular_quotation",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -8563,6 +8595,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step717_phase1_bundle_contracts_v2_evidence_and_desk_columns",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",

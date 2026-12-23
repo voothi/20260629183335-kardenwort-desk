@@ -5425,3 +5425,165 @@ def test_option_a_project_materialization_synthesis_cli_and_export_guards(tmp_pa
         with pytest.raises(StructuredError) as exp_blk_exc:
             fx.env["adapter"].export_favorites(z_blocked, language="de")
         assert exp_blk_exc.value.error_code == ErrorCode.AMBIGUOUS_OCCURRENCE
+
+
+def test_step717_phase1_v2_tsv_evidence_unpadded_roundtrip_and_custom_desk_columns(tmp_path: Path):
+    """Step 7.17 Phase 1 Task 1.3: v2 evidence tamper rejection, unpadded roundtrip, and 5 custom desk_columns."""
+    import json
+    import kardenwort_tsv_contracts as tc
+
+    with _AdminControllerFixture(tmp_path / "step717_p1", token="step717-p1-token") as fx:
+        db = fx.env["db"]
+        adapter = fx.env["adapter"]
+
+        # 1. Seed session with empty visible Note on row 0 and filled Note on row 1
+        z_src = "20261223093001"
+        db.save_session_bundle(
+            session={
+                "zid": z_src, "slug": "v2-ev-tamper",
+                "source_language": "de", "target_language": "ru",
+                "text_mode": "single", "source_raw_text": "Das Haus.",
+            },
+            sentences=[{"sentence_index": 1, "sentence_source": "Das Haus.", "sentence_destination": "Dom."}],
+            words=[
+                {
+                    "sentence_index": 1, "token_order": 0, "quotation": "Haus", "lemma": "Haus",
+                    "word_destination": "dom", "extra_fields": None,
+                },
+                {
+                    "sentence_index": 1, "token_order": 1, "quotation": "das", "lemma": "der",
+                    "word_destination": "art", "extra_fields": {"Note": "filled"},
+                },
+            ],
+        )
+        st_dl, raw_dl = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{z_src}/tsv")
+        assert st_dl == 200
+        comments, headers, data_rows = tc.parse_logical_tsv_stream(raw_dl.decode("utf-8"))
+        assert data_rows[0][headers.index("Note")] == ""
+        meta_line = tc.extract_desk_tsv_metadata_line(comments)
+        assert meta_line is not None
+        meta_obj = json.loads(meta_line[len(tc.DESK_TSV_META_PREFIX):].strip())
+        row0_sha = meta_obj["rows"][0]["row_sha256"]
+
+        crafted_cases = [
+            ("20261223093011", {
+                "ordinal": 0, "key": "NOTE", "value": "INJECTED",
+                "target": "  note  ", "kind": "conflict_alias", "row_sha256": row0_sha,
+            }),
+            ("20261223093012", {
+                "ordinal": 0, "key": "NOTE", "value": "INJECTED",
+                "target": "Note", "kind": "conflict_alias", "row_sha256": row0_sha,
+            }),
+            ("20261223093013", {
+                "ordinal": 0, "key": "lemma", "value": "spoof",
+                "target": "ARBITRARY_BOGUS_TARGET", "kind": "role_alias", "row_sha256": row0_sha,
+            }),
+        ]
+        for target_zid, ev in crafted_cases:
+            tampered = dict(meta_obj, legacy_evidence=[ev])
+            tampered_json = json.dumps(tampered, ensure_ascii=True, separators=(",", ":"))
+            tampered_comment = f"{tc.DESK_TSV_META_PREFIX} {tampered_json}"
+            tampered_tsv = tc.serialize_logical_tsv([tampered_comment], headers, data_rows).encode("utf-8")
+            st_imp, body_imp = _admin_raw_request(
+                fx.base_url, fx.token, "POST", f"/api/v1/sessions/import-tsv?session_zid={target_zid}", tampered_tsv
+            )
+            assert st_imp == 400, (target_zid, st_imp, body_imp)
+            assert json.loads(body_imp.decode("utf-8"))["error_code"] == "INVALID_PAYLOAD"
+            assert db.get_session_bundle(target_zid) is None
+
+        # 2. Unpadded extra key ("note") wins over padded (" Note ") and preserves clean key across v2 roundtrip
+        z_unpad = "20261223093002"
+        with db.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO sessions "
+                "(zid, slug, source_language, target_language, text_mode, source_raw_text, created_at, updated_at) "
+                "VALUES (?, 'unpad', 'de', 'ru', 'single', 'Das Haus.', "
+                "'2026-12-23T09:00:00+00:00', '2026-12-23T09:00:00+00:00');",
+                (z_unpad,),
+            )
+            conn.execute(
+                "INSERT INTO sentences (session_zid, sentence_index, sentence_source, sentence_destination) "
+                "VALUES (?, 1, 'Das Haus.', 'Dom.');",
+                (z_unpad,),
+            )
+            conn.execute(
+                "INSERT INTO words "
+                "(session_zid, sentence_index, token_order, quotation, lemma, "
+                "word_destination, selected, extra_fields) "
+                "VALUES (?, 1, 0, 'Haus', 'Haus', 'dom', 0, ?);",
+                (z_unpad, json.dumps({" Note ": "", "note": "important"})),
+            )
+        st_u, raw_u = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{z_unpad}/tsv")
+        assert st_u == 200
+        u_comments, u_headers, u_rows = tc.parse_logical_tsv_stream(raw_u.decode("utf-8"))
+        assert "note" in u_headers and "Note" not in u_headers
+        assert u_rows[0][u_headers.index("note")] == "important"
+        u_meta = tc.parse_and_validate_desk_tsv_metadata(u_comments, tc.build_tsv_header_plan(u_headers), u_rows)
+        assert u_meta is not None and all(ev["kind"] != "padded_header" for ev in u_meta["legacy_evidence"])
+
+        z_unpad_re = "20261223093003"
+        st_re, _ = _admin_raw_request(
+            fx.base_url, fx.token, "POST", f"/api/v1/sessions/import-tsv?session_zid={z_unpad_re}", raw_u
+        )
+        assert st_re == 200
+        re_restored = adapter.restore_session(z_unpad_re)
+        assert "note" in re_restored["headers"] and "Note" not in re_restored["headers"]
+        assert re_restored["data_rows"][0][re_restored["headers"].index("note")] == "important"
+
+    # 3. All 5 custom [desk_columns] relational roles restore populated values + alias LHS collision safety
+    custom_root = tmp_path / "custom_desk_cols"
+    custom_root.mkdir()
+    custom_mapping = custom_root / "anki-mapping.ini"
+    custom_mapping.write_text(
+        "[fields]\n"
+        "TokenOrder = 1\n"
+        "SentenceSourceIndex = 2\n"
+        "SentenceSource = 3\n"
+        "Quotation = 4\n"
+        "WordSource = 5\n"
+        "WordDestination = 6\n"
+        "[desk_columns]\n"
+        "Lemma = custom_role\n"
+        "CustomDestInf = word_destination_inflected\n"
+        "CustomBox = leitner_box\n"
+        "CustomDue = leitner_due\n"
+        "CustomSentIpa = sentence_source_ipa\n"
+        "CustomSentAudio = sentence_source_audio\n",
+        encoding="utf-8",
+    )
+    custom_db_path = custom_root / "desk.db"
+    custom_paths = {
+        "base_dir": custom_root,
+        "kardenwort_workspace": custom_root,
+        "anki_mapping_file": custom_mapping,
+        "sqlite_db_path": custom_db_path,
+        "results_dir": custom_root / "results",
+    }
+    (custom_root / "results").mkdir()
+    custom_adapter = desk.SqliteStorageAdapter(config=None, resolved_paths=custom_paths, db_path=custom_db_path)
+    z_custom = "20261223093004"
+    custom_adapter.db.save_session_bundle(
+        session={
+            "zid": z_custom, "slug": "custom-cols",
+            "source_language": "de", "target_language": "ru",
+            "text_mode": "single", "source_raw_text": "Das Haus.",
+        },
+        sentences=[{
+            "sentence_index": 1, "sentence_source": "Das Haus.", "sentence_destination": "Dom.",
+            "sentence_source_ipa": "/das haʊs/", "sentence_source_audio": "[sound:s1.mp3]",
+        }],
+        words=[{
+            "sentence_index": 1, "token_order": 0, "quotation": "Haus", "lemma": "Haus",
+            "word_destination": "dom", "word_destination_inflected": "doma",
+            "leitner_box": 4, "leitner_due": "2027-01-15",
+        }],
+    )
+    restored_custom = custom_adapter.restore_session(z_custom)
+    ch = restored_custom["headers"]
+    cr = restored_custom["data_rows"][0]
+    assert "Lemma" not in ch
+    assert cr[ch.index("CustomDestInf")] == "doma"
+    assert cr[ch.index("CustomBox")] == "4"
+    assert cr[ch.index("CustomDue")] == "2027-01-15"
+    assert cr[ch.index("CustomSentIpa")] == "/das haʊs/"
+    assert cr[ch.index("CustomSentAudio")] == "[sound:s1.mp3]"

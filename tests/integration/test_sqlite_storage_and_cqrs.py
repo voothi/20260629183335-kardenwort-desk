@@ -5412,3 +5412,164 @@ def test_option_a_sqlite_audit_fixes_persistence_deletion_and_unicode_search(tmp
     assert [s["zid"] for s in pct_hits] == [zid]
     under_hits, _ = db.search_sessions(query="_test")
     assert [s["zid"] for s in under_hits] == [zid]
+
+
+def test_step717_phase1_sparse_clears_strict_study_contractions_and_tabular_quotation(tmp_path: Path):
+    """Step 7.17 Phase 1: real-SQLite checks for Tasks 1.1 and 1.2 across KardenwortDB and SqliteStorageAdapter."""
+    from kardenwort_bundle_contracts import SAVE_MODE_REPLACE, SAVE_MODE_SPARSE
+    from kardenwort_db import QuerySecurityError
+
+    _, _, adapter = _make_sqlite_env(tmp_path)
+    db = adapter.db
+    zid = "20261223092001"
+    adapter.save_session(
+        session_zid=zid,
+        slug="step717-p1",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Im Haus ging.",
+        sentences=[{"sentence_index": 1, "sentence_source": "Im Haus ging.", "sentence_destination": "Orig."}],
+        words=[
+            {
+                "sentence_index": 1, "token_order": 0, "quotation": "im", "lemma": "in",
+                "word_destination": "v", "selected": 1, "leitner_box": 4,
+            },
+            {
+                "sentence_index": 1, "token_order": 0, "quotation": "im", "lemma": "dem",
+                "word_destination": "art", "selected": 0, "leitner_box": 2,
+            },
+            {
+                "sentence_index": 1, "token_order": 1, "quotation": "ging", "inflected_form": "ging",
+                "lemma": "gehen", "word_destination": "idti", "selected": 1, "leitner_box": 3,
+            },
+        ],
+        save_mode=SAVE_MODE_REPLACE,
+    )
+    by_lemma = {w["lemma"]: w for w in db.get_words_by_session(zid)}
+    wid_in = by_lemma["in"]["id"]
+    wid_dem = by_lemma["dem"]["id"]
+    wid_gehen = by_lemma["gehen"]["id"]
+
+    # 1. Task 1.1a: sparse changed-sentence uniqueness & shared-quotation fail fast before SQL
+    with pytest.raises(QuerySecurityError) as dup_exc:
+        db.save_session_bundle(
+            session={"zid": zid, "source_raw_text": "Am Haus ging."},
+            sentences=[{"sentence_index": 1, "sentence_source": "Am Haus ging."}],
+            words=[
+                {"id": wid_in, "sentence_index": 1, "token_order": 0, "quotation": "am", "lemma": "in"},
+                {"sentence_index": 1, "token_order": 0, "quotation": "am", "lemma": "in"},
+            ],
+            save_mode=SAVE_MODE_SPARSE,
+        )
+    assert dup_exc.value.error_code == "INVALID_STATE"
+
+    with pytest.raises(QuerySecurityError) as quot_exc:
+        db.save_session_bundle(
+            session={"zid": zid, "source_raw_text": "Am Haus ging."},
+            sentences=[{"sentence_index": 1, "sentence_source": "Am Haus ging."}],
+            words=[
+                {"sentence_index": 1, "token_order": 0, "quotation": "q1", "lemma": "an"},
+                {"sentence_index": 1, "token_order": 0, "quotation": "q2", "lemma": "dem"},
+            ],
+            save_mode=SAVE_MODE_SPARSE,
+        )
+    assert quot_exc.value.error_code == "INVALID_STATE"
+    assert db.get_sentences_by_session(zid)[0]["sentence_source"] == "Im Haus ging."
+
+    # 2. Task 1.1b: malformed non-null selected/leitner_box fail fast in sparse, replace, and tuple helpers
+    for bad_patch in ({"selected": "maybe"}, {"leitner_box": "bad"}, {"leitner_box": -5}):
+        with pytest.raises(QuerySecurityError) as sp_exc:
+            db.save_session_bundle(
+                session={"zid": zid},
+                words=[{"id": wid_in, "sentence_index": 1, "token_order": 0, **bad_patch}],
+                save_mode=SAVE_MODE_SPARSE,
+            )
+        assert sp_exc.value.error_code == "INVALID_STATE", bad_patch
+
+        with pytest.raises(QuerySecurityError) as rep_exc:
+            db.save_session_bundle(
+                session={"zid": zid, "source_raw_text": "Im Haus ging."},
+                sentences=[{"sentence_index": 1, "sentence_source": "Im Haus ging."}],
+                words=[{
+                    "sentence_index": 1, "token_order": 0, "quotation": "im", "lemma": "in", **bad_patch,
+                }],
+                save_mode=SAVE_MODE_REPLACE,
+            )
+        assert rep_exc.value.error_code == "INVALID_STATE", bad_patch
+
+    with pytest.raises(QuerySecurityError):
+        db._word_insert_tuple(zid, 1, 0, {"quotation": "im", "lemma": "in", "selected": "maybe"})
+    with pytest.raises(QuerySecurityError):
+        db._word_update_tuple(
+            zid,
+            {"id": wid_in, "sentence_index": 1, "token_order": 0, "quotation": "im", "lemma": "in", "leitner_box": -5},
+        )
+    after_study_err = {w["id"]: w for w in db.get_words_by_session(zid)}
+    assert after_study_err[wid_in]["selected"] == 1 and after_study_err[wid_in]["leitner_box"] == 4
+
+    # 3. Task 1.2a & 1.2b: direct-word contraction id anchor succeeds in adapter; blank-lemma after avail shrink fails
+    adapter.save_session(
+        session_zid=zid,
+        words=[{"id": wid_dem, "sentence_index": 1, "token_order": 0, "word_destination": "art-direct"}],
+        save_mode=SAVE_MODE_SPARSE,
+    )
+    after_direct = {w["id"]: w for w in db.get_words_by_session(zid)}
+    assert after_direct[wid_dem]["word_destination"] == "art-direct"
+    assert after_direct[wid_in]["word_destination"] == "v"
+
+    with pytest.raises(StructuredError) as shrink_exc:
+        adapter.save_session(
+            session_zid=zid,
+            words=[
+                {"word_id": wid_in, "sentence_index": 1, "token_order": 0, "word_destination": "v-new"},
+                {"sentence_index": 1, "token_order": 0, "word_destination": "hijack"},
+            ],
+            save_mode=SAVE_MODE_SPARSE,
+        )
+    assert shrink_exc.value.error_code == ErrorCode.INVALID_STATE
+    after_shrink = {w["id"]: w for w in db.get_words_by_session(zid)}
+    assert after_shrink[wid_in]["word_destination"] == "v"
+    assert after_shrink[wid_dem]["word_destination"] == "art-direct"
+
+    # 4. Task 1.2c: tabular replace without Quotation column prefers incoming inflected over stale quotation
+    adapter.save_session(
+        session_zid=zid,
+        source_raw_text="Im Haus gehe.",
+        headers=[
+            "TokenOrder", "SentenceSourceIndex", "SentenceSource",
+            "WordSource", "WordSourceInflectedForm", "WordDestination",
+        ],
+        data_rows=[
+            ["0", "1", "Im Haus gehe.", "in", "im", "v"],
+            ["0", "1", "Im Haus gehe.", "dem", "im", "art-direct"],
+            ["1", "1", "Im Haus gehe.", "gehen", "gehe", "idti"],
+        ],
+        save_mode=SAVE_MODE_REPLACE,
+    )
+    gehen_after = next(w for w in db.get_words_by_session(zid) if w["lemma"] == "gehen")
+    assert gehen_after["inflected_form"] == "gehe"
+    assert gehen_after["quotation"] == "gehe"
+    assert wid_gehen is not None
+
+    # 5. Task 1.2d: suffix-repeated multi-sentence source_raw_text persists cleanly
+    zid_multi = "20261223092002"
+    adapter.save_session(
+        session_zid=zid_multi,
+        slug="suffix-repeat",
+        source_language="en",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="He said hello.\nHello.",
+        sentences=[
+            {"sentence_index": 1, "sentence_source": "He said hello", "sentence_destination": "On skazal privet."},
+            {"sentence_index": 2, "sentence_source": "Hello", "sentence_destination": "Privet."},
+        ],
+        words=[
+            {"sentence_index": 1, "token_order": 0, "quotation": "hello", "lemma": "hello"},
+            {"sentence_index": 2, "token_order": 0, "quotation": "Hello", "lemma": "hello"},
+        ],
+        save_mode=SAVE_MODE_REPLACE,
+    )
+    multi_bundle = db.get_session_bundle(zid_multi)
+    assert multi_bundle is not None and multi_bundle["session"]["source_raw_text"] == "He said hello.\nHello."
