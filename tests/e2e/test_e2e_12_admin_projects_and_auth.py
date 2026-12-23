@@ -1388,7 +1388,7 @@ def test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice(e2e
         }""",
         {"zid": src_zid, "token": e2e_world.token},
     )
-    assert "# kardenwort-desk-tsv-meta:" in dl_text and '"version":2' in dl_text
+    assert "# kardenwort-desk-tsv-meta:" in dl_text and '"version":3' in dl_text
 
     observed_posts: list[tuple[str, str, int]] = []
 
@@ -1668,3 +1668,187 @@ def test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard(
         assert sent_zids[-1] != stale_zid and post_race_resp.value.json()["data"]["reused"] is False
     finally:
         e2e_page.unroute("**/api/v1/admin/projects/synthesize", _intercept_synth)
+
+
+def test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.19 Phase 4 Task 4.4 (F2): logical row count header, downloaded byte parity, cancellation & geometry."""
+    import csv as _csv
+    import io as _io
+    import threading
+    import kardenwort_tsv_contracts as tc
+
+    db = e2e_world.adapter.db
+    multi_zid = "20261223440001"
+    empty_zid = "20261223440002"
+    other_zid = "20261223440003"
+    page_errors: list[str] = []
+    e2e_page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    # 2 logical records with a 3-line Note containing #hash continuation, embedded CRLF, and quoted tabs
+    multiline_note = 'alpha line\r\n#hash-continuation\t"quoted"\nomega line'
+    db.save_session_bundle(
+        session={
+            "zid": multi_zid, "slug": "f2-multiline", "source_language": "de", "target_language": "en",
+            "text_mode": "single", "source_raw_text": "Das Haus.",
+        },
+        sentences=[{"session_zid": multi_zid, "sentence_index": 1, "sentence_source": "Das Haus."}],
+        words=[
+            {
+                "session_zid": multi_zid, "sentence_index": 1, "token_order": 0, "quotation": "Das",
+                "lemma": "der", "word_destination": "the", "selected": 0,
+                "extra_fields": {"Note": multiline_note},
+            },
+            {
+                "session_zid": multi_zid, "sentence_index": 1, "token_order": 1, "quotation": "Haus",
+                "lemma": "Haus", "word_destination": "house", "selected": 1,
+                "extra_fields": {"Note": "second-row"},
+            },
+        ],
+    )
+    db.save_session_bundle(
+        session={
+            "zid": empty_zid, "slug": "f2-empty", "source_language": "de", "target_language": "en",
+            "text_mode": "single", "source_raw_text": "Zero words.",
+        },
+        sentences=[{"session_zid": empty_zid, "sentence_index": 1, "sentence_source": "Zero words."}],
+        words=[],
+    )
+    db.save_session_bundle(
+        session={
+            "zid": other_zid, "slug": "f2-other", "source_language": "de", "target_language": "en",
+            "text_mode": "single", "source_raw_text": "Buch.",
+        },
+        sentences=[{"session_zid": other_zid, "sentence_index": 1, "sentence_source": "Buch."}],
+        words=[{
+            "session_zid": other_zid, "sentence_index": 1, "token_order": 0, "quotation": "Buch",
+            "lemma": "Buch", "word_destination": "book", "selected": 1,
+        }],
+    )
+
+    e2e_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+    e2e_page.get_by_test_id("admin-tab-sessions").click()
+    multi_row = e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{multi_zid}"]')
+    empty_row = e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{empty_zid}"]')
+    other_row = e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{other_zid}"]')
+    expect(multi_row).to_be_visible()
+    expect(empty_row).to_be_visible()
+    expect(other_row).to_be_visible()
+
+    modal = e2e_page.get_by_test_id("admin-tsv-modal")
+    stats = e2e_page.locator("#tsv-modal-stats")
+    viewer = e2e_page.get_by_test_id("admin-tsv-viewer")
+    dl_btn = e2e_page.locator("#btn-tsv-download")
+    close_btn = e2e_page.locator("#btn-tsv-modal-close")
+
+    # 1. Two-record multiline Note -> inspector reports exact 2 rows and downloaded bytes match inspected response!
+    with e2e_page.expect_response(lambda r: f"/api/v1/sessions/{multi_zid}/tsv" in r.url and r.status == 200) as r_m:
+        multi_row.locator(".btn-view-tsv").click()
+    resp_bytes = r_m.value.body()
+    assert r_m.value.headers.get("x-desk-tsv-row-count") == "2"
+    expect(modal).to_be_visible()
+    expect(stats).to_have_attribute("data-row-count-state", "verified")
+    expect(stats).to_have_attribute("data-row-count", "2")
+    expect(stats).to_contain_text("2 rows |")
+    box_verified = stats.bounding_box()
+    assert box_verified is not None and box_verified["height"] > 0
+
+    with e2e_page.expect_download() as dl_info:
+        dl_btn.click()
+    dl_path = dl_info.value.path()
+    assert dl_path is not None
+    with open(dl_path, "rb") as fh:
+        downloaded_bytes = fh.read()
+    assert downloaded_bytes == resp_bytes
+    dl_text = downloaded_bytes.decode("utf-8")
+    assert '"version":3' in dl_text.splitlines()[0]
+    _c, _h, logical_rows = tc.parse_logical_tsv_stream(dl_text)
+    assert len(logical_rows) == 2
+    # Independent stdlib csv.reader confirmation (strip ONLY leading # comment lines, preserve CRLF & quoted #hash!)
+    non_comment = dl_text
+    while non_comment.startswith("#"):
+        non_comment = non_comment.split("\n", 1)[1]
+    csv_rows = list(_csv.reader(_io.StringIO(non_comment, newline=""), delimiter="\t"))
+    assert len(csv_rows) == 3  # 1 header + 2 logical rows
+    assert multiline_note in csv_rows[1]
+    close_btn.click()
+    expect(modal).to_be_hidden()
+
+    # 2. Empty zero-word session -> exact 0 rows
+    with e2e_page.expect_response(lambda r: f"/api/v1/sessions/{empty_zid}/tsv" in r.url and r.status == 200):
+        empty_row.locator(".btn-view-tsv").click()
+    expect(stats).to_have_attribute("data-row-count-state", "verified")
+    expect(stats).to_have_attribute("data-row-count", "0")
+    expect(stats).to_contain_text("0 rows |")
+    close_btn.click()
+
+    # 3. Missing and invalid X-Desk-TSV-Row-Count headers -> Row count unavailable (box height unchanged!)
+    bad_header_cases = [None, "-1", "abc", "2.5", "01", "1, 2", "999999999"]
+    for bad_hdr in bad_header_cases:
+        def _rewrite_hdr(route, hdr_val=bad_hdr):
+            resp = route.fetch()
+            hdrs = dict(resp.headers)
+            hdrs.pop("x-desk-tsv-row-count", None)
+            if hdr_val is not None:
+                hdrs["x-desk-tsv-row-count"] = hdr_val
+            route.fulfill(status=resp.status, headers=hdrs, body=resp.body())
+
+        e2e_page.route(f"**/api/v1/sessions/{multi_zid}/tsv", _rewrite_hdr)
+        try:
+            multi_row.locator(".btn-view-tsv").click()
+            expect(stats).to_have_attribute("data-row-count-state", "unavailable")
+            expect(stats).to_contain_text("Row count unavailable |")
+            box_unavail = stats.bounding_box()
+            assert box_unavail is not None and abs(box_unavail["height"] - box_verified["height"]) <= 1.0
+            close_btn.click()
+        finally:
+            e2e_page.unroute(f"**/api/v1/sessions/{multi_zid}/tsv", _rewrite_hdr)
+
+    # 4. Late superseded response + close/reopen cannot overwrite active viewer, filename, or count!
+    held_stale: list = []
+    stale_hit = threading.Event()
+
+    def _hold_multi(route):
+        held_stale.append(route)
+        stale_hit.set()
+
+    e2e_page.route(f"**/api/v1/sessions/{multi_zid}/tsv", _hold_multi)
+    try:
+        multi_row.locator(".btn-view-tsv").click()
+        assert stale_hit.wait(timeout=5.0)
+        close_btn.click()
+        expect(modal).to_be_hidden()
+
+        # Reopen a DIFFERENT session (other_zid, 1 row) while multi_zid is still pending
+        with e2e_page.expect_response(lambda r: f"/api/v1/sessions/{other_zid}/tsv" in r.url and r.status == 200):
+            other_row.locator(".btn-view-tsv").click()
+        expect(stats).to_have_attribute("data-row-count", "1")
+        active_viewer_before = viewer.input_value()
+        active_dl_name = dl_btn.get_attribute("download")
+        assert other_zid in active_viewer_before or "Buch" in active_viewer_before
+
+        # Fulfill the stale multi_zid route late (may already be aborted by browser AbortController)
+        from playwright.sync_api import Error as PlaywrightError
+
+        stale_route = held_stale.pop(0)
+        try:
+            stale_route.fulfill(
+                status=200,
+                headers={"Content-Type": "text/tab-separated-values; charset=utf-8", "X-Desk-TSV-Row-Count": "99"},
+                body=b"WordSource\nSTALE_OVERWRITE\n",
+            )
+        except PlaywrightError:
+            pass
+
+        # Active modal MUST remain untouched by the late stale response
+        expect(stats).to_have_attribute("data-row-count", "1")
+        expect(stats).to_contain_text("1 rows |")
+        assert viewer.input_value() == active_viewer_before
+        assert dl_btn.get_attribute("download") == active_dl_name
+        assert "STALE_OVERWRITE" not in viewer.input_value()
+    finally:
+        e2e_page.unroute(f"**/api/v1/sessions/{multi_zid}/tsv", _hold_multi)
+
+    assert page_errors == [], page_errors

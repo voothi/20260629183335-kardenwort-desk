@@ -591,6 +591,50 @@ The application will automatically prioritize loading packages from the local `v
 
 [Return to Top](#table-of-contents)
 
+## Historical TSV Comparison and Owner-Driven Recovery
+
+Historical Desk TSV files exported before v3 (unversioned, v1, or v2) may omit relational word facts or carry custom column headers whose original `anki-mapping.ini` roles were not self-described in the file. Desk never guesses historical ownership from slug or text equality, never rewrites existing sessions in place, and never accepts filesystem mapping paths over HTTP.
+
+### 1. Read-Only Comparison Against an Explicitly Selected Original
+
+Use `compare_historical_sessions_readonly` on a read-only SQLite handle (`?mode=ro`, zero `db.log` writes) to compare an owner-selected original session ZID against a distinct imported session ZID:
+
+```python
+from pathlib import Path
+import kardenwort_desk as desk
+
+report = desk.compare_historical_sessions_readonly(
+    db_path=Path("data/kardenwort.db"),
+    original_zid="20261201000001",
+    imported_zid="20261201000002",
+    original_mapping_known=True,  # Set False if original writer anki-mapping.ini is unknown
+)
+```
+
+The report distinguishes:
+- `session_diffs`, `sentence_diffs`, `occurrence_diffs` (matched strictly by `(sentence_index, token_order, quotation, lemma)` across all 13 word facts, provenance, and `extra_fields`), and `overview_selection_diffs`.
+- `unknown_evidence` when the original source session is absent (`missing_original_source`) or when the original writer mapping is unknown (`unknown_original_mapping`). Neither session is modified or linked.
+
+### 2. Recovery into a Separate Fresh Identity
+
+When an owner decides to recover from a verified source (either a verified original session in SQLite or a verified local TSV plus its owner-verified original `anki-mapping.ini`), use `recover_session_from_verified_source` with a fresh, distinct `target_zid`:
+
+```python
+from pathlib import Path
+import kardenwort_desk as desk
+
+result = desk.recover_session_from_verified_source(
+    db_path=Path("data/kardenwort.db"),
+    source_tsv_path=Path("results/20261201000001-verified.de.tsv"),
+    legacy_mapping_path=Path("backups/original-anki-mapping.ini"),
+    target_zid="20261223220001",
+)
+```
+
+Recovery enforces insert-only creation (`ROW_STALE` if `target_zid` is already active or in Trash), requires an explicit verified source (refusing missing sources or unverified custom mappings), and preserves both the original session and the prior incomplete import intact.
+
+[Return to Top](#table-of-contents)
+
 ## Kardenwort Ecosystem
 
 This project is part of the **[Kardenwort](https://github.com/kardenwort)** environment, designed to create a focused and efficient learning ecosystem.

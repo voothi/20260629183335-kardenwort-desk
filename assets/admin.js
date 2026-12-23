@@ -1784,6 +1784,25 @@ async function handleTsvFileUpload(files) {
     }
 }
 
+const MAX_DESK_TSV_ROW_COUNT = 200000;
+const DESK_TSV_ROW_COUNT_RE = /^(?:0|[1-9]\d*)$/;
+
+function parseDeskTsvRowCountHeader(rawValue) {
+    if (typeof rawValue !== 'string') return null;
+    if (!DESK_TSV_ROW_COUNT_RE.test(rawValue)) return null;
+    const parsed = Number(rawValue);
+    if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_DESK_TSV_ROW_COUNT) {
+        return null;
+    }
+    return parsed;
+}
+
+function setTsvInspectorStats(statsEl, stateKind, text, rowCountValue = '') {
+    statsEl.textContent = text;
+    statsEl.dataset.rowCountState = stateKind;
+    statsEl.dataset.rowCount = rowCountValue;
+}
+
 let tsvInspectorSeq = 0;
 let tsvInspectorAbort = null;
 let sessionsExplorerSeq = 0;
@@ -1817,7 +1836,7 @@ async function openTsvInspectorModal(session) {
     const downloadBtn = document.getElementById('btn-tsv-download');
 
     titleEl.textContent = `Session TSV: ${session.zid} - ${session.slug || 'untitled'}`;
-    statsEl.textContent = 'Streaming dynamic TSV from SQLite...';
+    setTsvInspectorStats(statsEl, 'loading', 'Streaming dynamic TSV from SQLite...');
     viewer.value = 'Loading TSV...';
     modal.classList.remove('hidden');
 
@@ -1828,20 +1847,22 @@ async function openTsvInspectorModal(session) {
     const tsvFilename = rawFilename.replace(/[\\/:*?"<>|\r\n]+/g, '_');
     downloadBtn.setAttribute('href', '#download-tsv');
     downloadBtn.setAttribute('download', tsvFilename);
-    let loadedTsvText = null;
+    let loadedTsvBytes = null;
     downloadBtn.onclick = async (e) => {
         e.preventDefault();
+        if (reqSeq !== tsvInspectorSeq) return;
         try {
-            if (loadedTsvText !== null) {
-                const blob = new Blob([loadedTsvText], { type: 'text/tab-separated-values;charset=utf-8' });
-                if (blob.size > MAX_ADMIN_DOWNLOAD_BYTES) {
+            if (loadedTsvBytes !== null) {
+                if (loadedTsvBytes.byteLength > MAX_ADMIN_DOWNLOAD_BYTES) {
                     throw new Error('TSV download exceeds maximum allowed size');
                 }
+                const blob = new Blob([loadedTsvBytes], { type: 'text/tab-separated-values;charset=utf-8' });
                 triggerBlobDownload(blob, tsvFilename);
             } else {
                 await downloadAuthenticatedBlob(tsvEndpoint, tsvFilename);
             }
         } catch (dlErr) {
+            if (reqSeq !== tsvInspectorSeq) return;
             showToast(`Failed to download TSV: ${dlErr.message}`, 'error');
         }
     };
@@ -1858,19 +1879,42 @@ async function openTsvInspectorModal(session) {
             const errMsg = await parseResponseErrorMessage(resp);
             throw new Error(`Failed to fetch TSV: ${errMsg}`);
         }
-        const text = await resp.text();
+        const contentLenHeader = resp.headers.get('Content-Length');
+        if (contentLenHeader !== null && Number(contentLenHeader) > MAX_ADMIN_DOWNLOAD_BYTES) {
+            throw new Error(`TSV exceeds maximum allowed size (${Math.round(MAX_ADMIN_DOWNLOAD_BYTES / (1024 * 1024))} MB)`);
+        }
+        const rawBuf = await resp.arrayBuffer();
         if (isStaleOrAborted(reqSeq, tsvInspectorSeq, controller, null)) return;
-        loadedTsvText = text;
-        viewer.value = text;
+        const rawBytes = new Uint8Array(rawBuf);
+        if (rawBytes.byteLength > MAX_ADMIN_DOWNLOAD_BYTES) {
+            throw new Error(`TSV exceeds maximum allowed size (${Math.round(MAX_ADMIN_DOWNLOAD_BYTES / (1024 * 1024))} MB)`);
+        }
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes);
+        if (isStaleOrAborted(reqSeq, tsvInspectorSeq, controller, null)) return;
 
-        const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
-        const dataRowsCount = lines.filter(l => !l.startsWith('#')).length - 1;
-        const sizeKb = (new Blob([text]).size / 1024).toFixed(1);
-        statsEl.textContent = `${Math.max(0, dataRowsCount)} rows | ${sizeKb} KB | UTF-8`;
+        const logicalRowCount = parseDeskTsvRowCountHeader(resp.headers.get('X-Desk-TSV-Row-Count'));
+        const sizeKb = (rawBytes.byteLength / 1024).toFixed(1);
+        loadedTsvBytes = rawBytes;
+        viewer.value = text;
+        if (logicalRowCount !== null) {
+            setTsvInspectorStats(
+                statsEl,
+                'verified',
+                `${logicalRowCount} rows | ${sizeKb} KB | UTF-8`,
+                String(logicalRowCount),
+            );
+        } else {
+            setTsvInspectorStats(
+                statsEl,
+                'unavailable',
+                `Row count unavailable | ${sizeKb} KB | UTF-8`,
+                '',
+            );
+        }
     } catch (err) {
         if (isStaleOrAborted(reqSeq, tsvInspectorSeq, controller, err)) return;
         viewer.value = `Error loading TSV: ${err.message}`;
-        statsEl.textContent = 'Error loading TSV';
+        setTsvInspectorStats(statsEl, 'error', 'Error loading TSV');
         showToast(err.message, 'error');
     } finally {
         if (tsvInspectorAbort === controller) tsvInspectorAbort = null;

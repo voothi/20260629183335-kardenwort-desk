@@ -6348,8 +6348,8 @@ def test_step719_v3_tsv_contract_and_frozen_historical_fixtures():
     import json
     import kardenwort_tsv_contracts as tc
 
-    # Phase 3 reader-first rollout keeps the active writer constant on v2 until Phase 4
-    assert tc.DESK_TSV_META_VERSION == tc.DESK_TSV_META_VERSION_V2 == 2
+    # Phase 4 writer switch: active writer emits v3 while strict historical v1/v2 readers stay intact
+    assert tc.DESK_TSV_META_VERSION == tc.DESK_TSV_META_VERSION_V3 == 3
 
     # 1. Frozen historical unversioned raw & JSON fixtures (explicit coords vs inferred coords)
     frozen_unv_explicit = (
@@ -6685,11 +6685,18 @@ def test_step719_v3_tsv_contract_and_frozen_historical_fixtures():
         ("zero-leitner", [*v3_facts_raw[0][:8], 0, *v3_facts_raw[0][9:]]),
         ("bad-gender", [*v3_facts_raw[0][:4], "x", *v3_facts_raw[0][5:]]),
         ("empty-str-not-null", ["", *v3_facts_raw[0][1:]]),
-        ("failure-sentinel-dest", [*v3_facts_raw[0][:5], "[Translation Failed]", *v3_facts_raw[0][6:]]),
+        ("failure-sentinel-dest", [*v3_facts_raw[0][:5], "[Translation Error: timeout]", *v3_facts_raw[0][6:]]),
     ]
     for lbl, bad_f in bad_fact_variants:
         env_bf, _ = _make_v3_env(facts=[bad_f])
         _mut_v3(lbl, env_bf, v3_rows)
+
+    # Refresh visible cell & digests for failure-sentinel check so sentinel rejection itself triggers
+    fail_rows = json.loads(json.dumps(v3_rows))
+    fail_rows[0][6] = "[Translation Error: timeout]"
+    fail_f = [[*v3_facts_raw[0][:5], "[Translation Error: timeout]", *v3_facts_raw[0][6:]]]
+    env_fail_ref, rd_fail_ref = _make_v3_env(facts=fail_f, rows_data=fail_rows, recompute_digests=True)
+    _mut_v3("failure-sentinel-refreshed", env_fail_ref, rd_fail_ref)
 
     # 4d. Tampered facts_sha256, unsupported versions, duplicate JSON keys, truncated envelope
     env_bad_sha, _ = _make_v3_env()
@@ -6715,3 +6722,152 @@ def test_step719_v3_tsv_contract_and_frozen_historical_fixtures():
             tc.reject_forbidden_http_import_path_params({bad_key: ["C:/evil.ini"]})
         with pytest.raises(tc.TsvContractError):
             tc.reject_forbidden_http_import_path_params({}, {bad_key: "C:/evil.ini"})
+
+
+def test_step719_phase4_v3_writer_limits_and_readonly_comparison():
+    """Step 7.19 Phase 4 Tasks 4.1, 4.2, 4.6: pure v3 writer validation, 2 MiB boundary, read-only comparison."""
+    import kardenwort_tsv_contracts as tc
+
+    base_sess = {
+        "slug": "p4-unit", "source_language": "de", "target_language": "en",
+        "text_mode": "multi", "source_raw_text": "Das Haus.\n\nDie Häuser.",
+    }
+    base_sents = [
+        {
+            "sentence_index": 1, "sentence_source": "Das Haus.",
+            "sentence_destination": "The house.", "sentence_destination2": "Home.",
+            "sentence_source_ipa": None, "sentence_source_audio": None, "text_provenance": "live:google",
+        },
+        {
+            "sentence_index": 2, "sentence_source": "Zero-word sentence.",
+            "sentence_destination": None, "sentence_destination2": None,
+            "sentence_source_ipa": None, "sentence_source_audio": None, "text_provenance": None,
+        },
+    ]
+    base_words = [
+        {
+            "sentence_index": 1, "token_order": 0, "quotation": "Haus", "inflected_form": None,
+            "lemma": "Haus", "pos": "NOUN", "morphology": None, "ipa": "haus", "gender": "n",
+            "word_destination": "house", "word_destination_inflected": None,
+            "selected": 0, "leitner_box": 1, "leitner_due": None, "deck": None,
+            "classification_oxford": "A1", "classification_goethe": None,
+            "word_provenance": "live:google",
+            "extra_fields": {"Note": "", "WordSource2": "Haus-Alt", "WordSourceInflectedForm2": ""},
+        },
+    ]
+
+    # 1. Task 4.1: pure validate_transfer_snapshot_bundle rejects missing sentence, duplicates, invalid facts
+    with pytest.raises(tc.TsvContractError) as miss_exc:
+        tc.validate_transfer_snapshot_bundle(
+            base_sess, base_sents, [dict(base_words[0], sentence_index=99)], ()
+        )
+    assert miss_exc.value.error_code == "INVALID_STATE"
+
+    with pytest.raises(tc.TsvContractError) as dup_exc:
+        tc.validate_transfer_snapshot_bundle(
+            base_sess, base_sents, [base_words[0], dict(base_words[0], lemma=" haus ")], ()
+        )
+    assert dup_exc.value.error_code == "AMBIGUOUS_OCCURRENCE"
+
+    with pytest.raises(tc.TsvContractError) as orph_exc:
+        tc.validate_transfer_snapshot_bundle(base_sess, base_sents, base_words, [(2, 0)])
+    assert orph_exc.value.error_code == "INVALID_STATE"
+
+    for bad_patch in (
+        {"gender": "n."},
+        {"word_destination": "[FAILED]"},
+        {"word_destination": "   "},
+        {"selected": True},
+        {"leitner_box": 0},
+    ):
+        with pytest.raises(tc.TsvContractError) as unrep_exc:
+            tc.validate_transfer_snapshot_bundle(
+                base_sess, base_sents, [dict(base_words[0], **bad_patch)], ()
+            )
+        assert unrep_exc.value.error_code == "INVALID_STATE", bad_patch
+
+    # 2. Task 4.2: pure build_desk_tsv_metadata_comment emits strict v3, zero-word sessions, rejects visible drift
+    headers = [
+        "TokenOrder", "SentenceSourceIndex", "SentenceSource", "Quotation",
+        "WordSource", "WordSource2", "WordSourceInflectedForm2", "Note",
+    ]
+    rows = [["0", "1", "Das Haus.", "Haus", "Haus", "Haus-Alt", "", ""]]
+    meta_line = tc.build_desk_tsv_metadata_comment(
+        session=base_sess, sentences=base_sents, words=base_words,
+        headers=headers, data_rows=rows, overview_selections=[(1, 0)],
+    )
+    res = tc.validate_tsv_records_for_restore([meta_line], headers, rows, session_zid="20261223400001")
+    assert res["transport_version"] == 3 and res["transfer_quality"] == tc.TRANSFER_QUALITY_EXACT_V3
+    assert res["desk_meta"]["word_facts"][0]["gender"] == "n"
+    assert res["desk_meta"]["word_facts"][0]["inflected_form"] is None
+    assert "Note" in res["desk_meta"]["rows"][0]["explicit_extra_keys"]
+    assert "WordSourceInflectedForm2" in res["desk_meta"]["rows"][0]["explicit_extra_keys"]
+
+    # Zero-word session with zero data rows round-trips cleanly through v3 metadata
+    zw_line = tc.build_desk_tsv_metadata_comment(
+        session=base_sess, sentences=[base_sents[1]], words=[],
+        headers=headers, data_rows=[], overview_selections=[],
+    )
+    zw_res = tc.validate_tsv_records_for_restore([zw_line], headers, [], session_zid="20261223400002")
+    assert zw_res["transport_version"] == 3 and len(zw_res["desk_meta"]["sentences"]) == 1
+
+    # Visible disagreement rejected on write side with INVALID_STATE
+    with pytest.raises(tc.TsvContractError) as vis_exc:
+        tc.build_desk_tsv_metadata_comment(
+            session=base_sess, sentences=base_sents, words=base_words,
+            headers=headers, data_rows=[["999", "1", "Das Haus.", "Haus", "Haus", "Haus-Alt", "", ""]],
+        )
+    assert vis_exc.value.error_code == "INVALID_STATE"
+
+    # 3. Task 4.2: exact MAX_DESK_TSV_META_BYTES (2 MiB) measurement: under, exact at, and +1 byte over
+    small_sess = {
+        "slug": "lim", "source_language": "de", "target_language": "en",
+        "text_mode": "single", "source_raw_text": "",
+    }
+    probe_line = tc.build_desk_tsv_metadata_comment(
+        session=small_sess, sentences=[], words=[], headers=["WordSource"], data_rows=[],
+    )
+    overhead = len(probe_line.encode("utf-8"))
+    exact_pad = tc.MAX_DESK_TSV_META_BYTES - overhead
+    assert exact_pad > 0
+    for delta, should_pass in ((-1, True), (0, True), (1, False)):
+        sized_sess = dict(small_sess, source_raw_text="a" * (exact_pad + delta))
+        if should_pass:
+            out_line = tc.build_desk_tsv_metadata_comment(
+                session=sized_sess, sentences=[], words=[], headers=["WordSource"], data_rows=[],
+            )
+            assert len(out_line.encode("utf-8")) == tc.MAX_DESK_TSV_META_BYTES + delta
+        else:
+            with pytest.raises(tc.TsvContractError) as cap_exc:
+                tc.build_desk_tsv_metadata_comment(
+                    session=sized_sess, sentences=[], words=[], headers=["WordSource"], data_rows=[],
+                )
+            assert cap_exc.value.error_code == "INVALID_STATE"
+
+    # 4. Task 4.6: pure compare_session_bundles_readonly distinguishes diffs, missing original, unknown mapping
+    orig_b = {"session": base_sess, "sentences": base_sents, "words": base_words}
+    imp_w_loss = [dict(base_words[0], leitner_box=1, classification_oxford=None, selected=1)]
+    imp_b = {"session": base_sess, "sentences": base_sents[:1], "words": imp_w_loss}
+    cmp_diff = tc.compare_session_bundles_readonly(
+        orig_b, [(1, 0)], imp_b, [],
+        original_zid="20261223400010", imported_zid="20261223400011", original_mapping_known=False,
+    )
+    assert cmp_diff["comparable"] is True and cmp_diff["identical"] is False
+    assert cmp_diff["sentence_diffs"]["missing_in_imported"] == [2]
+    assert cmp_diff["overview_selection_diffs"]["missing_in_imported"] == [[1, 0]]
+    assert cmp_diff["occurrence_diffs"]["changed"][0]["fields"]["classification_oxford"] == {
+        "original": "A1", "imported": None,
+    }
+    assert any(u["kind"] == "unknown_original_mapping" for u in cmp_diff["unknown_evidence"])
+
+    cmp_miss = tc.compare_session_bundles_readonly(
+        None, [], imp_b, [],
+        original_zid="20261223400010", imported_zid="20261223400011",
+    )
+    assert cmp_miss["comparable"] is False
+    assert any(u["kind"] == "missing_original_source" for u in cmp_miss["unknown_evidence"])
+
+    with pytest.raises(tc.TsvContractError):
+        tc.compare_session_bundles_readonly(
+            orig_b, [], orig_b, [], original_zid="20261223400010", imported_zid="20261223400010"
+        )

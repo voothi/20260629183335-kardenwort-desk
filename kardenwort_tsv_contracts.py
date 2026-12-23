@@ -33,7 +33,7 @@ DESK_TSV_META_PREFIX = "# kardenwort-desk-tsv-meta:"
 DESK_TSV_META_VERSION_V1 = 1
 DESK_TSV_META_VERSION_V2 = 2
 DESK_TSV_META_VERSION_V3 = 3
-DESK_TSV_META_VERSION = DESK_TSV_META_VERSION_V2
+DESK_TSV_META_VERSION = DESK_TSV_META_VERSION_V3
 OVERVIEW_SELECTIONS_MODE_EXACT = "exact_metadata"
 OVERVIEW_SELECTIONS_MODE_UNAVAILABLE = "unavailable"
 TRANSFER_QUALITY_EXACT_V3 = "exact_v3"
@@ -1324,10 +1324,17 @@ def extract_desk_tsv_metadata_line(comments: Sequence[str]) -> Optional[str]:
     return _validate_meta_line_shape(str(matches[0]))
 
 
-def _require_exact_int(value: Any, *, field_name: str, minimum: int, maximum: int) -> int:
+def _require_exact_int(
+    value: Any,
+    *,
+    field_name: str,
+    minimum: int,
+    maximum: int,
+    error_code: str = "INVALID_PAYLOAD",
+) -> int:
     if type(value) is not int or value < minimum or value > maximum:
         raise TsvContractError(
-            "INVALID_PAYLOAD",
+            error_code,
             f"Invalid integer '{field_name}' {bounded_diag(value)} in Desk TSV metadata.",
         )
     return value
@@ -2512,6 +2519,112 @@ def _build_meta_legacy_evidence(
     return entries
 
 
+def _validate_transfer_sentences(sentences: Sequence[Mapping[str, Any]]) -> Set[int]:
+    if not isinstance(sentences, Sequence):
+        raise TsvContractError("INVALID_STATE", "Session sentences collection is invalid for exact transfer.")
+    seen_s: Set[int] = set()
+    for pos, rec in enumerate(sentences):
+        if not isinstance(rec, Mapping):
+            raise TsvContractError("INVALID_STATE", f"Sentence record {pos} is not a mapping.")
+        s_idx = _require_exact_int(
+            rec.get("sentence_index"),
+            field_name=f"sentences[{pos}].sentence_index",
+            minimum=0,
+            maximum=bundle_contracts.MAX_COORD_INT,
+            error_code="INVALID_STATE",
+        )
+        if s_idx in seen_s:
+            raise TsvContractError("AMBIGUOUS_OCCURRENCE", f"Duplicate sentence_index {s_idx} in stored session.")
+        seen_s.add(s_idx)
+    return seen_s
+
+
+def _validate_transfer_single_word(
+    pos: int,
+    word: Mapping[str, Any],
+    sent_indices: Set[int],
+    seen_identities: Set[Tuple[int, int, str, str]],
+) -> Tuple[int, int]:
+    if not isinstance(word, Mapping):
+        raise TsvContractError("INVALID_STATE", f"Word record {pos} is not a mapping.")
+    s_idx = _require_exact_int(
+        word.get("sentence_index"),
+        field_name=f"words[{pos}].sentence_index",
+        minimum=0,
+        maximum=bundle_contracts.MAX_COORD_INT,
+        error_code="INVALID_STATE",
+    )
+    if s_idx not in sent_indices:
+        raise TsvContractError("INVALID_STATE", f"Word record {pos} references missing sentence_index {s_idx}.")
+    t_ord = _require_exact_int(
+        word.get("token_order"),
+        field_name=f"words[{pos}].token_order",
+        minimum=0,
+        maximum=bundle_contracts.MAX_COORD_INT,
+        error_code="INVALID_STATE",
+    )
+    quot = str(word.get("quotation") or "")
+    lemma = str(word.get("lemma") or "")
+    ident = (s_idx, t_ord, quot.strip().lower(), lemma.strip().lower())
+    if ident in seen_identities:
+        raise TsvContractError(
+            "AMBIGUOUS_OCCURRENCE",
+            f"Duplicate or ambiguous occurrence identity at ({s_idx}, {t_ord}, {bounded_diag(lemma)}).",
+        )
+    seen_identities.add(ident)
+    build_v3_word_facts_array(word)
+    return s_idx, t_ord
+
+
+def _validate_transfer_overview_slots(
+    overview_selections: Sequence[Tuple[int, int]],
+    valid_slots: Set[Tuple[int, int]],
+) -> None:
+    for pos, coord in enumerate(overview_selections):
+        if not isinstance(coord, (tuple, list)) or len(coord) != 2:
+            raise TsvContractError("INVALID_STATE", f"Overview selection[{pos}] coordinate is malformed.")
+        pair = (int(coord[0]), int(coord[1]))
+        if pair not in valid_slots:
+            raise TsvContractError(
+                "INVALID_STATE",
+                f"Overview selection {pair} references missing occurrence slot.",
+            )
+
+
+def validate_transfer_snapshot_bundle(
+    session: Any,
+    sentences: Sequence[Mapping[str, Any]],
+    words: Sequence[Mapping[str, Any]],
+    overview_selections: Sequence[Tuple[int, int]] = (),
+) -> None:
+    """Validate raw transaction bundle facts before display projection or v3 serialization."""
+    if not isinstance(session, Mapping):
+        raise TsvContractError("INVALID_STATE", "Missing session record for exact transfer.")
+    if len(words) > MAX_DESK_TSV_ROWS:
+        raise TsvContractError("INVALID_STATE", f"Row count exceeds {MAX_DESK_TSV_ROWS} limit.")
+    sent_indices = _validate_transfer_sentences(sentences)
+    seen_identities: Set[Tuple[int, int, str, str]] = set()
+    valid_slots: Set[Tuple[int, int]] = set()
+    for pos, word in enumerate(words):
+        valid_slots.add(_validate_transfer_single_word(pos, word, sent_indices, seen_identities))
+    _validate_transfer_overview_slots(overview_selections, valid_slots)
+
+
+def _verify_v3_writer_agreement(
+    header_bindings: Sequence[Mapping[str, Any]],
+    rows_meta: Sequence[Mapping[str, Any]],
+    sentences_meta: Sequence[Mapping[str, Any]],
+    word_facts_arrays: Sequence[Sequence[Any]],
+    data_rows: Sequence[Sequence[str]],
+) -> None:
+    sents_by_idx = {int(s["sentence_index"]): s for s in sentences_meta}
+    word_facts_dicts = [dict(zip(V3_WORD_FACT_FIELDS, arr)) for arr in word_facts_arrays]
+    try:
+        _check_v3_visible_agreement(header_bindings, rows_meta, sents_by_idx, word_facts_dicts, data_rows)
+    except TsvContractError as err:
+        raise TsvContractError("INVALID_STATE", err.message) from err
+
+
 def build_desk_tsv_metadata_comment(
     *,
     session: Mapping[str, Any],
@@ -2524,26 +2637,32 @@ def build_desk_tsv_metadata_comment(
     overview_selections: Sequence[Tuple[int, int]] = (),
     legacy_evidence: Sequence[Mapping[str, Any]] = (),
 ) -> str:
-    """Build a bounded single-line version 2 Desk metadata comment without parent IDs or secrets."""
-    plan = build_tsv_header_plan(headers, role_fields=role_fields)
+    """Build a bounded single-line version 3 Desk metadata comment without parent IDs or secrets."""
     if len(words) != len(data_rows):
         raise TsvContractError("INVALID_STATE", "Word count and TSV row count disagree during download export.")
-    if len(data_rows) > MAX_DESK_TSV_ROWS:
-        raise TsvContractError("INVALID_STATE", f"Row count exceeds {MAX_DESK_TSV_ROWS} limit.")
+    validate_transfer_snapshot_bundle(session, sentences, words, overview_selections)
+    plan, header_bindings = build_v3_header_bindings(headers, role_fields=role_fields)
+    hdr_sha = compute_tsv_headers_sha256(plan.clean_headers)
     sentences_meta = _build_meta_sentence_list(sentences, sanitize_translation_fn)
     rows_meta = [
         _build_meta_row_entry(pos, words[pos], data_rows[pos], plan)
         for pos in range(len(data_rows))
     ]
     overview_meta = _build_meta_overview_selections(overview_selections, sentences_meta, rows_meta)
+    word_facts_arrays = [build_v3_word_facts_array(words[pos]) for pos in range(len(data_rows))]
+    _verify_v3_writer_agreement(header_bindings, rows_meta, sentences_meta, word_facts_arrays, data_rows)
+    facts_sha = compute_v3_facts_sha256(hdr_sha, header_bindings, rows_meta, word_facts_arrays)
     envelope: Dict[str, Any] = {
         "version": DESK_TSV_META_VERSION,
-        "headers_sha256": compute_tsv_headers_sha256(plan.clean_headers),
+        "headers_sha256": hdr_sha,
         "row_count": len(data_rows),
         "session": _build_meta_session_obj(session),
         "sentences": sentences_meta,
         "rows": rows_meta,
         "overview_selections": overview_meta,
+        "header_bindings": header_bindings,
+        "word_facts": word_facts_arrays,
+        "facts_sha256": facts_sha,
     }
     legacy_meta = _build_meta_legacy_evidence(legacy_evidence, rows_meta)
     if legacy_meta:
@@ -2659,22 +2778,18 @@ def _serialize_v3_opt_str(value: Any, field_name: str) -> Optional[str]:
 def _serialize_v3_gender(value: Any) -> Optional[str]:
     if value is None or value == "":
         return None
-    cleaned = str(value).strip().rstrip(".").lower()
-    mapped = GENDER_CODE_MAP.get(cleaned)
-    if mapped is None:
+    if not isinstance(value, str) or value not in V3_VALID_GENDER_CODES:
         raise TsvContractError("INVALID_STATE", f"Unrepresentable v3 gender value {bounded_diag(value)}.")
-    return mapped
+    return value
 
 
 def _serialize_v3_translation(value: Any, field_name: str) -> Optional[str]:
-    if value is None:
+    if value is None or value == "":
         return None
     if not isinstance(value, str):
         raise TsvContractError("INVALID_STATE", f"Unrepresentable v3 translation for '{field_name}'.")
     cleaned = value.strip()
-    if not cleaned:
-        return None
-    if is_stored_translation_failure(cleaned) or len(value) > MAX_V3_FACT_TEXT_CHARS:
+    if not cleaned or is_stored_translation_failure(cleaned) or len(value) > MAX_V3_FACT_TEXT_CHARS:
         raise TsvContractError("INVALID_STATE", f"Unrepresentable v3 translation for '{field_name}'.")
     return value
 
@@ -3231,3 +3346,198 @@ def classify_stored_extra_fields_for_restore(
         warnings=tuple(state.warnings),
         export_blocked_reason=state.blocked_reason,
     )
+
+
+# ---------------------------------------------------------------------------
+# Pure Read-Only Historical Import Comparison (Task 4.6)
+# ---------------------------------------------------------------------------
+_COMPARE_SESSION_FIELDS: Tuple[str, ...] = (
+    "slug",
+    "source_language",
+    "target_language",
+    "text_mode",
+    "source_raw_text",
+)
+_COMPARE_SENTENCE_FIELDS: Tuple[str, ...] = (
+    "sentence_source",
+    "sentence_destination",
+    "sentence_destination2",
+    "sentence_source_ipa",
+    "sentence_source_audio",
+    "text_provenance",
+)
+_COMPARE_WORD_FIELDS: Tuple[str, ...] = V3_WORD_FACT_FIELDS + ("word_provenance", "extra_fields")
+
+
+def _diff_named_fields(
+    orig: Mapping[str, Any],
+    imp: Mapping[str, Any],
+    fields: Sequence[str],
+) -> Dict[str, Dict[str, Any]]:
+    diffs: Dict[str, Dict[str, Any]] = {}
+    for field in fields:
+        ov = orig.get(field)
+        iv = imp.get(field)
+        if ov != iv:
+            diffs[field] = {"original": ov, "imported": iv}
+    return diffs
+
+
+def _diff_sentence_collections(
+    orig_sents: Sequence[Mapping[str, Any]],
+    imp_sents: Sequence[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    o_map = {int(s["sentence_index"]): s for s in orig_sents}
+    i_map = {int(s["sentence_index"]): s for s in imp_sents}
+    missing = sorted(set(o_map) - set(i_map))
+    additional = sorted(set(i_map) - set(o_map))
+    changed: Dict[int, Dict[str, Dict[str, Any]]] = {}
+    for s_idx in sorted(set(o_map) & set(i_map)):
+        fd = _diff_named_fields(o_map[s_idx], i_map[s_idx], _COMPARE_SENTENCE_FIELDS)
+        if fd:
+            changed[s_idx] = fd
+    return {"missing_in_imported": missing, "additional_in_imported": additional, "changed": changed}
+
+
+def _word_identity_key(word: Mapping[str, Any]) -> Tuple[int, int, str, str]:
+    return (
+        int(word["sentence_index"]),
+        int(word["token_order"]),
+        str(word.get("quotation") or ""),
+        str(word.get("lemma") or ""),
+    )
+
+
+def _diff_word_collections(
+    orig_words: Sequence[Mapping[str, Any]],
+    imp_words: Sequence[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    o_map = {_word_identity_key(w): w for w in orig_words}
+    i_map = {_word_identity_key(w): w for w in imp_words}
+    missing = [list(k) for k in sorted(set(o_map) - set(i_map))]
+    additional = [list(k) for k in sorted(set(i_map) - set(o_map))]
+    changed: List[Dict[str, Any]] = []
+    for key in sorted(set(o_map) & set(i_map)):
+        fd = _diff_named_fields(o_map[key], i_map[key], _COMPARE_WORD_FIELDS)
+        if fd:
+            changed.append({"identity": list(key), "fields": fd})
+    return {"missing_in_imported": missing, "additional_in_imported": additional, "changed": changed}
+
+
+def _collect_comparison_unknowns(
+    orig_bundle: Optional[Mapping[str, Any]],
+    imp_bundle: Optional[Mapping[str, Any]],
+    *,
+    original_mapping_known: bool,
+) -> List[Dict[str, Any]]:
+    unknowns: List[Dict[str, Any]] = []
+    if orig_bundle is None:
+        unknowns.append({
+            "kind": "missing_original_source",
+            "message": "Original source session is absent; omitted facts and historical provenance cannot be verified.",
+        })
+    if imp_bundle is None:
+        unknowns.append({
+            "kind": "missing_imported_session",
+            "message": "Imported session is absent from the inspected database.",
+        })
+    if not original_mapping_known:
+        unknowns.append({
+            "kind": "unknown_original_mapping",
+            "message": "Original writer anki-mapping.ini is unknown; custom non-canonical extras cannot be "
+            "reinterpreted as relational roles without owner-verified mapping evidence.",
+        })
+    return unknowns
+
+
+def _empty_comparison_report(
+    original_zid: str,
+    imported_zid: str,
+    unknowns: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    return {
+        "comparable": False,
+        "original_zid": original_zid,
+        "imported_zid": imported_zid,
+        "identical": False,
+        "session_diffs": {},
+        "sentence_diffs": {"missing_in_imported": [], "additional_in_imported": [], "changed": {}},
+        "occurrence_diffs": {"missing_in_imported": [], "additional_in_imported": [], "changed": []},
+        "overview_selection_diffs": {"missing_in_imported": [], "additional_in_imported": []},
+        "unknown_evidence": unknowns,
+    }
+
+
+def _has_comparison_diffs(
+    sess_diffs: Mapping[str, Any],
+    sent_diffs: Mapping[str, Any],
+    word_diffs: Mapping[str, Any],
+    ov_diffs: Mapping[str, Any],
+) -> bool:
+    collections = (
+        sess_diffs,
+        sent_diffs["missing_in_imported"],
+        sent_diffs["additional_in_imported"],
+        sent_diffs["changed"],
+        word_diffs["missing_in_imported"],
+        word_diffs["additional_in_imported"],
+        word_diffs["changed"],
+        ov_diffs["missing_in_imported"],
+        ov_diffs["additional_in_imported"],
+    )
+    return any(bool(item) for item in collections)
+
+
+def _diff_overview_coords(
+    orig_overview: Sequence[Tuple[int, int]],
+    imp_overview: Sequence[Tuple[int, int]],
+) -> Dict[str, List[List[int]]]:
+    o_ov = {(int(c[0]), int(c[1])) for c in orig_overview}
+    i_ov = {(int(c[0]), int(c[1])) for c in imp_overview}
+    return {
+        "missing_in_imported": [list(c) for c in sorted(o_ov - i_ov)],
+        "additional_in_imported": [list(c) for c in sorted(i_ov - o_ov)],
+    }
+
+
+def _require_distinct_comparison_zids(original_zid: str, imported_zid: str) -> None:
+    if not original_zid or not imported_zid or original_zid == imported_zid:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            "Historical comparison requires two distinct owner-supplied session ZIDs.",
+        )
+
+
+def compare_session_bundles_readonly(
+    orig_bundle: Optional[Mapping[str, Any]],
+    orig_overview: Sequence[Tuple[int, int]],
+    imp_bundle: Optional[Mapping[str, Any]],
+    imp_overview: Sequence[Tuple[int, int]],
+    *,
+    original_zid: str,
+    imported_zid: str,
+    original_mapping_known: bool = True,
+) -> Dict[str, Any]:
+    """Compare an explicitly owner-selected original and imported session without mutating or inferring ownership."""
+    _require_distinct_comparison_zids(original_zid, imported_zid)
+    unknowns = _collect_comparison_unknowns(
+        orig_bundle, imp_bundle, original_mapping_known=original_mapping_known
+    )
+    if orig_bundle is None or imp_bundle is None:
+        return _empty_comparison_report(original_zid, imported_zid, unknowns)
+    sess_diffs = _diff_named_fields(orig_bundle["session"], imp_bundle["session"], _COMPARE_SESSION_FIELDS)
+    sent_diffs = _diff_sentence_collections(orig_bundle.get("sentences", ()), imp_bundle.get("sentences", ()))
+    word_diffs = _diff_word_collections(orig_bundle.get("words", ()), imp_bundle.get("words", ()))
+    ov_diffs = _diff_overview_coords(orig_overview, imp_overview)
+    identical = not (_has_comparison_diffs(sess_diffs, sent_diffs, word_diffs, ov_diffs) or unknowns)
+    return {
+        "comparable": True,
+        "original_zid": original_zid,
+        "imported_zid": imported_zid,
+        "identical": identical,
+        "session_diffs": sess_diffs,
+        "sentence_diffs": sent_diffs,
+        "occurrence_diffs": word_diffs,
+        "overview_selection_diffs": ov_diffs,
+        "unknown_evidence": unknowns,
+    }

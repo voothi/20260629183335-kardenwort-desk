@@ -9767,7 +9767,12 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         headers: List[str],
         data_rows: List[List[str]],
     ) -> str:
-        role_fields = adapter._role_fields(headers) if hasattr(adapter, "_role_fields") else {}
+        pinned_roles = restored.get("pinned_role_fields")
+        role_fields = (
+            pinned_roles
+            if isinstance(pinned_roles, dict)
+            else (adapter._role_fields(headers) if hasattr(adapter, "_role_fields") else {})
+        )
         ov_coords = restored.get("overview_selection_coords")
         leg_ev = restored.get("legacy_extra_evidence")
         try:
@@ -9783,7 +9788,12 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 legacy_evidence=() if leg_ev is None else leg_ev,
             )
         except tsv_contracts.TsvContractError as err:
-            raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
+            err_code = (
+                ErrorCode.AMBIGUOUS_OCCURRENCE
+                if err.error_code == "AMBIGUOUS_OCCURRENCE"
+                else ErrorCode.INVALID_STATE
+            )
+            raise StructuredError(err_code, err.message) from err
 
     @staticmethod
     def _build_download_tsv_comments(
@@ -9802,7 +9812,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         return [meta_line, *ControllerRequestHandler._strip_legacy_restore_comments(comments)]
 
     @staticmethod
-    def _serialize_session_download_tsv(adapter: Any, restored: Dict[str, Any]) -> bytes:
+    def _serialize_session_download_tsv(adapter: Any, restored: Dict[str, Any]) -> Tuple[bytes, int]:
         headers = list(restored.get("headers") or ())
         data_rows = list(restored.get("data_rows") or ())
         comments = ControllerRequestHandler._build_download_tsv_comments(adapter, restored, headers, data_rows)
@@ -9812,7 +9822,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 ErrorCode.INVALID_STATE,
                 f"Serialized session TSV exceeds {MAX_IMPORT_TSV_BYTES} byte limit.",
             )
-        return tsv_data
+        return tsv_data, len(data_rows)
 
     @staticmethod
     def _read_overview_coords_if_present(db: Any, adapter: Any, target_zid: str, conn: Any) -> Any:
@@ -9821,8 +9831,21 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         return adapter.get_overview_selection_coords(target_zid, zid=target_zid, _connection=conn)
 
     @staticmethod
+    def _read_sqlite_download_snapshot(db: Any, adapter: Any, target_zid: str, conn: Any) -> Dict[str, Any]:
+        if hasattr(adapter, "build_download_transfer_snapshot"):
+            return adapter.build_download_transfer_snapshot(target_zid, connection=conn)
+        restored = adapter.restore_session(
+            target_zid, include_overview_selections=False, connection=conn
+        )
+        overview_coords = ControllerRequestHandler._read_overview_coords_if_present(
+            db, adapter, target_zid, conn
+        )
+        restored["overview_selection_coords"] = sorted(overview_coords)
+        return restored
+
+    @staticmethod
     def _read_session_for_download(adapter: Any, target_zid: str) -> Dict[str, Any]:
-        """Read restored session rows and independent Overview coordinates from one read-only snapshot."""
+        """Read authoritative transfer snapshot and Overview coords from one read-only SQLite transaction."""
         db = getattr(adapter, "db", None)
         if db is None or not hasattr(db, "get_connection"):
             restored, not_found_err = _restore_session_strict(adapter, target_zid)
@@ -9831,22 +9854,24 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             return restored
         try:
             with db.get_connection(read_only=True) as conn:
-                restored = adapter.restore_session(
-                    target_zid, include_overview_selections=False, connection=conn
-                )
-                overview_coords = ControllerRequestHandler._read_overview_coords_if_present(
-                    db, adapter, target_zid, conn
-                )
+                return ControllerRequestHandler._read_sqlite_download_snapshot(db, adapter, target_zid, conn)
+        except StructuredError:
+            raise
         except Exception as exc:
             if _is_not_found_fault(exc):
                 raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{target_zid}' not found: {exc}") from exc
             raise _translate_storage_fault(exc, f"session '{target_zid}'") from exc
-        restored["overview_selection_coords"] = sorted(overview_coords)
-        return restored
 
     @staticmethod
-    def _session_tsv_response_headers(filename: str, restored: Dict[str, Any]) -> Dict[str, str]:
-        headers = {'Content-Disposition': _content_disposition_attachment(filename)}
+    def _session_tsv_response_headers(
+        filename: str,
+        restored: Dict[str, Any],
+        logical_row_count: int,
+    ) -> Dict[str, str]:
+        headers = {
+            'Content-Disposition': _content_disposition_attachment(filename),
+            'X-Desk-TSV-Row-Count': str(int(logical_row_count)),
+        }
         warnings = list(restored.get("restore_warnings") or ())
         if warnings:
             headers['X-Kardenwort-Restore-Warnings'] = f"legacy_extra_warnings={len(warnings)}"
@@ -9861,13 +9886,13 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         adapter = get_storage_adapter(operation_configuration(self.server.config), self.server.resolved_paths, read_only=True)
         restored = self._read_session_for_download(adapter, target_zid)
 
-        tsv_data = self._serialize_session_download_tsv(adapter, restored)
+        tsv_data, logical_row_count = self._serialize_session_download_tsv(adapter, restored)
         filename = self._resolve_session_tsv_filename(adapter, target_zid, restored)
         self._send_bytes(
             200,
             tsv_data,
             'text/tab-separated-values; charset=utf-8',
-            extra_headers=self._session_tsv_response_headers(filename, restored),
+            extra_headers=self._session_tsv_response_headers(filename, restored, logical_row_count),
         )
         return
 

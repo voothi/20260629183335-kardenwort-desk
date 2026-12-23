@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "reviewed_revision": "e8f9cd3+step719-phase3",
-  "total_collected": 769,
+  "reviewed_revision": "3805d77+step719-phase4",
+  "total_collected": 772,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -232,6 +232,9 @@
       "e2e"
     ],
     "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]": [
+      "e2e"
+    ],
+    "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]": [
       "e2e"
     ],
     "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]": [
@@ -877,6 +880,9 @@
       "integration"
     ],
     "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers": [
+      "integration"
+    ],
+    "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery": [
       "integration"
     ],
     "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity": [
@@ -1938,6 +1944,9 @@
     "tests/unit/test_contracts_and_config_invariants.py::test_step718_v2_legacy_evidence_role_aliases_and_inventory_delimiters": [
       "unit"
     ],
+    "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison": [
+      "unit"
+    ],
     "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures": [
       "unit"
     ],
@@ -2834,6 +2843,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
@@ -3015,6 +3025,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step718_role_key_aliases_completeness_and_restore_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_f1_pre_switch_reproduction_and_v3_reader_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers",
+      "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -3287,6 +3298,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step717_phase3_firewall_containment_gate_sanitization_and_manifests",
       "tests/unit/test_contracts_and_config_invariants.py::test_step718_live_audit_hook_windows_subprocess_containment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step718_v2_legacy_evidence_role_aliases_and_inventory_delimiters",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
@@ -3609,6 +3621,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
@@ -3792,6 +3805,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step718_role_key_aliases_completeness_and_restore_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_f1_pre_switch_reproduction_and_v3_reader_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers",
+      "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -4137,6 +4151,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step717_phase3_firewall_containment_gate_sanitization_and_manifests",
       "tests/unit/test_contracts_and_config_invariants.py::test_step718_live_audit_hook_windows_subprocess_containment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step718_v2_legacy_evidence_role_aliases_and_inventory_delimiters",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
@@ -4422,6 +4437,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
@@ -4604,6 +4620,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step718_role_key_aliases_completeness_and_restore_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_f1_pre_switch_reproduction_and_v3_reader_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers",
+      "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -4781,6 +4798,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_fail_closed_auth_and_dismissible_toast_recovery[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
@@ -4963,6 +4981,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step718_role_key_aliases_completeness_and_restore_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_f1_pre_switch_reproduction_and_v3_reader_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers",
+      "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -5235,6 +5254,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step717_phase3_firewall_containment_gate_sanitization_and_manifests",
       "tests/unit/test_contracts_and_config_invariants.py::test_step718_live_audit_hook_windows_subprocess_containment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step718_v2_legacy_evidence_role_aliases_and_inventory_delimiters",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
@@ -5518,6 +5538,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
@@ -5776,6 +5797,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step717_phase3_firewall_containment_gate_sanitization_and_manifests",
       "tests/unit/test_contracts_and_config_invariants.py::test_step718_live_audit_hook_windows_subprocess_containment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step718_v2_legacy_evidence_role_aliases_and_inventory_delimiters",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
@@ -6149,6 +6171,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step718_role_key_aliases_completeness_and_restore_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_f1_pre_switch_reproduction_and_v3_reader_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers",
+      "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -6455,6 +6478,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step717_phase3_firewall_containment_gate_sanitization_and_manifests",
       "tests/unit/test_contracts_and_config_invariants.py::test_step718_live_audit_hook_windows_subprocess_containment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step718_v2_legacy_evidence_role_aliases_and_inventory_delimiters",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
@@ -6726,6 +6750,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
@@ -6908,6 +6933,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step718_role_key_aliases_completeness_and_restore_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_f1_pre_switch_reproduction_and_v3_reader_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers",
+      "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -7214,6 +7240,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step717_phase3_firewall_containment_gate_sanitization_and_manifests",
       "tests/unit/test_contracts_and_config_invariants.py::test_step718_live_audit_hook_windows_subprocess_containment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step718_v2_legacy_evidence_role_aliases_and_inventory_delimiters",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
@@ -7546,6 +7573,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
@@ -7727,6 +7755,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step718_role_key_aliases_completeness_and_restore_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_f1_pre_switch_reproduction_and_v3_reader_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers",
+      "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -8033,6 +8062,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step717_phase3_firewall_containment_gate_sanitization_and_manifests",
       "tests/unit/test_contracts_and_config_invariants.py::test_step718_live_audit_hook_windows_subprocess_containment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step718_v2_legacy_evidence_role_aliases_and_inventory_delimiters",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",
@@ -8316,6 +8346,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_smoke_admin_sessions_project_link_reorder_and_trash[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step717_phase2_admin_materialize_invalidation_and_epoch_guard[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
       "tests/e2e/test_ui_pairwise_matrix.py::test_pairwise_ui_covering_array_covers_all_pairs",
@@ -8498,6 +8529,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step718_role_key_aliases_completeness_and_restore_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_f1_pre_switch_reproduction_and_v3_reader_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers",
+      "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -8771,6 +8803,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step717_phase3_firewall_containment_gate_sanitization_and_manifests",
       "tests/unit/test_contracts_and_config_invariants.py::test_step718_live_audit_hook_windows_subprocess_containment",
       "tests/unit/test_contracts_and_config_invariants.py::test_step718_v2_legacy_evidence_role_aliases_and_inventory_delimiters",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
       "tests/unit/test_contracts_and_config_invariants.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/unit/test_contracts_and_config_invariants.py::test_testing_isolation_config_schema_parity_and_validation",

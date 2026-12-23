@@ -3390,15 +3390,27 @@ def _append_non_conflicting_desk_columns(
         existing_roles.update(cand_roles)
 
 
+def _load_pinned_anki_mapping(
+    resolved_paths: Optional[Dict[str, Any]] = None,
+    config: Optional[Any] = None,
+) -> Optional[Any]:
+    """Load anki-mapping.ini once per operation so headers and role plans cannot drift mid-request."""
+    mapping_path = _resolve_anki_mapping_path(resolved_paths, config)
+    if mapping_path and mapping_path.exists():
+        return load_anki_mapping(mapping_path)
+    return None
+
+
 def resolve_canonical_anki_headers(
     resolved_paths: Optional[Dict[str, Any]] = None,
     config: Optional[Any] = None,
+    *,
+    pinned_mapping: Optional[Any] = None,
 ) -> List[str]:
     """Resolve authoritative TSV/Anki headers from anki-mapping.ini or the canonical 92-column schema."""
     headers: List[str] = []
-    mapping_path = _resolve_anki_mapping_path(resolved_paths, config)
-    if mapping_path and mapping_path.exists():
-        mapping = load_anki_mapping(mapping_path)
+    mapping = pinned_mapping if pinned_mapping is not None else _load_pinned_anki_mapping(resolved_paths, config)
+    if mapping is not None:
         if "fields" in mapping:
             headers = [str(k).strip() for k in mapping["fields"].keys() if str(k).strip()]
         if "desk_columns" in mapping:
@@ -5883,6 +5895,8 @@ class SqliteStorageAdapter(StorageAdapter):
         results_dir: Optional[Path] = None,
         include_overview_selections: bool = False,
         connection=None,
+        _pinned_mapping: Optional[Any] = None,
+        _preloaded_bundle: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> Dict[str, Any]:
         if not zid or str(zid).strip() in ("", "00000000000000"):
@@ -5892,7 +5906,11 @@ class SqliteStorageAdapter(StorageAdapter):
             )
 
         with TraceTimer("sqlite_restore", zid, self.config, self.resolved_paths):
-            bundle = self.db.get_session_bundle(zid, parse_json=True, zid=zid, connection=connection)
+            bundle = (
+                _preloaded_bundle
+                if _preloaded_bundle is not None
+                else self.db.get_session_bundle(zid, parse_json=True, zid=zid, connection=connection)
+            )
 
             if not bundle or not bundle.get('session'):
                 raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{zid}' not found in SQLite database")
@@ -5915,9 +5933,16 @@ class SqliteStorageAdapter(StorageAdapter):
             if restored_src_lang:
                 comments.append(f"# language={restored_src_lang}")
 
-            # Load authoritative headers from anki-mapping.ini [fields] or 92-col canonical schema
-            headers = resolve_canonical_anki_headers(self.resolved_paths, self.config)
-            restore_roles_pre = self._role_fields(headers)
+            # Pin mapping once for this restore so headers and role plans remain consistent
+            pinned_mapping = (
+                _pinned_mapping
+                if _pinned_mapping is not None
+                else _load_pinned_anki_mapping(self.resolved_paths, self.config)
+            )
+            headers = resolve_canonical_anki_headers(
+                self.resolved_paths, self.config, pinned_mapping=pinned_mapping
+            )
+            restore_roles_pre = get_role_fields(pinned_mapping, headers)
             existing_h = {h.lower() for h in headers}
             if db_sentences or any(w.get("sentence_index") for w in db_words):
                 if "sentencesourceindex" not in existing_h and restore_roles_pre.get("sentence_index", "").lower() not in existing_h:
@@ -5929,7 +5954,7 @@ class SqliteStorageAdapter(StorageAdapter):
                     existing_h.add("sentencesource")
 
             # Validate canonical base headers immediately and parse all stored extra_fields strictly
-            base_roles = self._role_fields(headers)
+            base_roles = get_role_fields(pinned_mapping, headers)
             try:
                 base_plan = tsv_contracts.build_tsv_header_plan(headers, role_fields=base_roles)
             except tsv_contracts.TsvContractError as err:
@@ -5995,7 +6020,7 @@ class SqliteStorageAdapter(StorageAdapter):
                     if t_ord_int is not None and (s_idx_int, t_ord_int) in overview_selected_coords:
                         word["selected"] = 1
 
-            restore_roles = self._role_fields(headers)
+            restore_roles = get_role_fields(pinned_mapping, headers)
             try:
                 restore_plan = tsv_contracts.build_tsv_header_plan(headers, role_fields=restore_roles)
             except tsv_contracts.TsvContractError as err:
@@ -6188,10 +6213,60 @@ class SqliteStorageAdapter(StorageAdapter):
                 "legacy_extra_evidence": list(extra_projection.legacy_evidence),
                 "restore_warnings": list(extra_projection.warnings),
                 "legacy_export_blocked_reason": extra_projection.export_blocked_reason,
+                "pinned_role_fields": dict(restore_roles),
             }
             if include_overview_selections:
                 restored_payload["overview_selections"] = set(overview_selected_coords)
             return restored_payload
+
+    @staticmethod
+    def _validate_transfer_snapshot_or_raise(
+        bundle: Dict[str, Any],
+        overview_coords: List[Tuple[int, int]],
+    ) -> None:
+        try:
+            tsv_contracts.validate_transfer_snapshot_bundle(
+                bundle["session"],
+                bundle.get("sentences") or (),
+                bundle.get("words") or (),
+                overview_coords,
+            )
+        except tsv_contracts.TsvContractError as err:
+            err_code = (
+                ErrorCode.AMBIGUOUS_OCCURRENCE
+                if err.error_code == "AMBIGUOUS_OCCURRENCE"
+                else ErrorCode.INVALID_STATE
+            )
+            raise StructuredError(err_code, err.message) from err
+
+    def build_download_transfer_snapshot(
+        self,
+        zid: str,
+        *,
+        connection=None,
+    ) -> Dict[str, Any]:
+        """Build pure v3 transfer input from one read transaction and one pinned role plan before display projection."""
+        bundle = self.db.get_session_bundle(zid, parse_json=True, zid=zid, connection=connection)
+        if not bundle or not bundle.get("session"):
+            raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{zid}' not found in SQLite database")
+        sorted_ov = sorted(self.get_overview_selection_coords(zid, zid=zid, _connection=connection))
+        self._validate_transfer_snapshot_or_raise(bundle, sorted_ov)
+        pinned_mapping = _load_pinned_anki_mapping(self.resolved_paths, self.config)
+        restored = self.restore_session(
+            zid,
+            include_overview_selections=False,
+            connection=connection,
+            _pinned_mapping=pinned_mapping,
+            _preloaded_bundle=bundle,
+        )
+        if len(restored["data_rows"]) != len(bundle.get("words") or ()):
+            raise StructuredError(
+                ErrorCode.AMBIGUOUS_OCCURRENCE,
+                f"Projected row count disagrees with stored occurrences for session '{zid}'.",
+            )
+        restored["overview_selection_coords"] = sorted_ov
+        restored["logical_row_count"] = len(restored["data_rows"])
+        return restored
 
     def _load_valid_cached_bundle(
         self, session_zid: str, zid: Optional[str] = None
@@ -25238,7 +25313,7 @@ def _resolve_migration_source_text(
     desk_meta: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
     if desk_meta is not None and desk_meta.get("version") == tsv_contracts.DESK_TSV_META_VERSION_V3:
-        return desk_meta["session"]["source_raw_text"], "desk_metadata_v3"
+        return desk_meta["session"]["source_raw_text"], "desk_metadata"
     txt_path, origin = _resolve_companion_source_txt_with_origin(
         tsv_path, file_zid, slug, tsv_path.parent, target_lang=target_lang
     )
@@ -25499,6 +25574,168 @@ def migrate_tsvs_to_db(
         "unidentifiable_files": unidentifiable_files,
         "migrated_details": migrated_details,
         "errors": errors,
+    }
+
+
+def _read_session_for_comparison(
+    db: Any,
+    conn: Any,
+    target_zid: str,
+) -> Tuple[Optional[Dict[str, Any]], List[Tuple[int, int]]]:
+    bundle = db.get_session_bundle(target_zid, parse_json=True, zid=target_zid, connection=conn)
+    if not bundle or not bundle.get("session"):
+        return None, []
+    rows = conn.execute(
+        "SELECT sentence_index, token_order FROM overview_selections "
+        "WHERE session_zid = ? ORDER BY sentence_index ASC, token_order ASC;",
+        (target_zid,),
+    ).fetchall()
+    return bundle, [(int(r[0]), int(r[1])) for r in rows]
+
+
+def compare_historical_sessions_readonly(
+    db_path: Union[str, Path],
+    original_zid: str,
+    imported_zid: str,
+    *,
+    original_mapping_known: bool = True,
+) -> Dict[str, Any]:
+    """Read-only owner comparison of an explicitly selected original session and an imported counterpart."""
+    from kardenwort_db import KardenwortDB
+
+    ro_db = KardenwortDB(db_path=Path(db_path), read_only=True)
+    with ro_db.get_connection(read_only=True) as conn:
+        orig_bundle, orig_ov = _read_session_for_comparison(ro_db, conn, original_zid)
+        imp_bundle, imp_ov = _read_session_for_comparison(ro_db, conn, imported_zid)
+    try:
+        return tsv_contracts.compare_session_bundles_readonly(
+            orig_bundle,
+            orig_ov,
+            imp_bundle,
+            imp_ov,
+            original_zid=original_zid,
+            imported_zid=imported_zid,
+            original_mapping_known=original_mapping_known,
+        )
+    except tsv_contracts.TsvContractError as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+
+
+_LOCAL_DB_ROW_STRIP_KEYS: FrozenSet[str] = frozenset({"id", "created_at", "updated_at", "deleted_at"})
+
+
+def _strip_local_db_keys(record: Mapping[str, Any], **overrides: Any) -> Dict[str, Any]:
+    cleaned = {k: v for k, v in record.items() if k not in _LOCAL_DB_ROW_STRIP_KEYS}
+    cleaned.update(overrides)
+    return cleaned
+
+
+def _rebind_recovered_bundle_zid(bundle: Dict[str, Any], target_zid: str) -> None:
+    bundle["session"] = _strip_local_db_keys(bundle["session"], zid=target_zid)
+    bundle["sentences"] = [
+        _strip_local_db_keys(s, session_zid=target_zid) for s in bundle.get("sentences", ())
+    ]
+    bundle["words"] = [
+        _strip_local_db_keys(w, session_zid=target_zid) for w in bundle.get("words", ())
+    ]
+
+
+def _load_verified_recovery_source_bundle(
+    db: Any,
+    *,
+    source_tsv_path: Optional[Union[str, Path]],
+    source_zid: Optional[str],
+    target_zid: str,
+    legacy_mapping_path: Optional[Union[str, Path]],
+    resolved_paths: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    if bool(source_tsv_path) == bool(source_zid):
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            "Recovery requires exactly one verified source: either source_tsv_path or source_zid.",
+        )
+    if source_tsv_path is not None:
+        src_path = Path(source_tsv_path)
+        if not src_path.is_file():
+            raise StructuredError(ErrorCode.NOT_FOUND, f"Verified source TSV not found: {src_path.name}.")
+        return parse_tsv_to_bundle(
+            src_path,
+            session_zid=target_zid,
+            resolved_paths=resolved_paths,
+            allow_path=True,
+            legacy_mapping_path=legacy_mapping_path,
+        )
+    if source_zid == target_zid:
+        raise StructuredError(ErrorCode.ROW_STALE, "Recovery target_zid must be distinct from source_zid.")
+    with db.get_connection(read_only=True) as ro_conn:
+        src_bundle, src_ov = _read_session_for_comparison(db, ro_conn, str(source_zid))
+    if src_bundle is None:
+        raise StructuredError(ErrorCode.NOT_FOUND, f"Verified original session '{source_zid}' not found.")
+    _rebind_recovered_bundle_zid(src_bundle, target_zid)
+    src_bundle["overview_selections"] = src_ov
+    return src_bundle
+
+
+def _persist_recovered_bundle_atomic(
+    db: Any,
+    bundle: Dict[str, Any],
+    overview_coords: List[Tuple[int, int]],
+    target_zid: str,
+) -> str:
+    from kardenwort_db import QuerySecurityError
+
+    try:
+        with db.get_connection(zid=target_zid) as conn:
+            created_zid = db.save_session_bundle(
+                session=bundle["session"],
+                sentences=bundle["sentences"],
+                words=bundle["words"],
+                zid=target_zid,
+                connection=conn,
+                insert_only=True,
+                save_mode=bundle_contracts.SAVE_MODE_REPLACE,
+            )
+            if overview_coords:
+                db.insert_overview_selections_in_tx(conn, created_zid, overview_coords, require_table=True)
+            return created_zid
+    except QuerySecurityError as err:
+        code = ErrorCode.ROW_STALE if err.error_code == "ROW_STALE" else ErrorCode.INVALID_PAYLOAD
+        raise StructuredError(code, err.message) from err
+
+
+def recover_session_from_verified_source(
+    db_path: Union[str, Path],
+    *,
+    target_zid: str,
+    source_tsv_path: Optional[Union[str, Path]] = None,
+    source_zid: Optional[str] = None,
+    legacy_mapping_path: Optional[Union[str, Path]] = None,
+    resolved_paths: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Owner-driven recovery into a fresh separate session ZID, preserving all existing sessions untouched."""
+    from kardenwort_db import KardenwortDB
+
+    clean_target = str(target_zid or "").strip()
+    if not clean_target or clean_target == tsv_contracts.ZERO_ZID_SENTINEL:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Recovery requires a valid fresh target_zid.")
+    db = KardenwortDB(db_path=Path(db_path), read_only=False)
+    bundle = _load_verified_recovery_source_bundle(
+        db,
+        source_tsv_path=source_tsv_path,
+        source_zid=source_zid,
+        target_zid=clean_target,
+        legacy_mapping_path=legacy_mapping_path,
+        resolved_paths=resolved_paths,
+    )
+    overview_coords = list(bundle.get("overview_selections") or ())
+    created_zid = _persist_recovered_bundle_atomic(db, bundle, overview_coords, clean_target)
+    return {
+        "recovered_zid": created_zid,
+        "sentences": len(bundle["sentences"]),
+        "words": len(bundle["words"]),
+        "overview_selections": len(overview_coords),
+        "transfer_quality": bundle.get("transfer_quality"),
+        "warnings": list(bundle.get("warnings") or ()),
     }
 
 

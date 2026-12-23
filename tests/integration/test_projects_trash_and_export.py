@@ -3718,10 +3718,21 @@ def test_phase4_mixed_directory_migration_companion_precedence_collisions_and_re
         "Haus\tHaus\t\u0434\u043e\u043c\tDas Haus.\t\u0414\u043e\u043c.\n",
         encoding="utf-8",
     )
-    # 2) Versioned download with NO companion
+    # 2) Live v3 versioned download with NO companion
     (res_dir / f"{z_ver_nocomp}-ver-nocomp.de.tsv").write_bytes(dl_nocomp)
-    # 3) Versioned download WITH both exact and lower-ranked unsuffixed companion
-    (res_dir / f"{z_ver_comp}-ver-comp.de.tsv").write_bytes(dl_comp)
+    # 3) Frozen historical v2 download WITH both exact and lower-ranked unsuffixed companion
+    #    (Step 7.19 Task 4.3: v3 ignores companion discovery; historical v2 retains companion_exact precedence)
+    comp_lines = dl_comp.decode("utf-8").split("\n", 1)
+    comp_meta = json.loads(comp_lines[0][len("# kardenwort-desk-tsv-meta:"):].strip())
+    assert comp_meta["version"] == 3
+    for v3_key in ("header_bindings", "word_facts", "facts_sha256"):
+        comp_meta.pop(v3_key, None)
+    comp_meta["version"] = 2
+    dl_comp_v2 = (
+        f"# kardenwort-desk-tsv-meta: {json.dumps(comp_meta, ensure_ascii=True, separators=(',', ':'))}\n"
+        + comp_lines[1]
+    ).encode("utf-8")
+    (res_dir / f"{z_ver_comp}-ver-comp.de.tsv").write_bytes(dl_comp_v2)
     (res_dir / f"{z_ver_comp}-ver-comp.txt").write_text("Lower unsuffixed companion.", encoding="utf-8")
     (res_dir / f"{z_ver_comp}-ver-comp.de.txt").write_text("Exact stem companion wins.", encoding="utf-8")
     # 4) Damaged files: tampered metadata + mixed blank/explicit TokenOrder
@@ -4756,9 +4767,9 @@ def test_phase4_f2_historical_7264e27_stored_aliases_and_conflict_controls(tmp_p
         assert all(h.lower() != "selected" for h in sel_h)
         assert sel_r[0][sel_h.index("DeskSelected")] == ""
         parsed_sel_meta = tc.parse_and_validate_desk_tsv_metadata(
-            sel_c, tc.build_tsv_header_plan(sel_h), sel_r
+            sel_c, None, sel_r, raw_headers=sel_h
         )
-        assert parsed_sel_meta is not None and parsed_sel_meta["version"] == 2
+        assert parsed_sel_meta is not None and parsed_sel_meta["version"] == 3
         assert any(
             ev["key"] == "selected" and ev["value"] == "1" and ev["kind"] == "role_alias"
             for ev in parsed_sel_meta["legacy_evidence"]
@@ -4936,9 +4947,9 @@ def test_phase4_f5_v2_download_import_preserves_independent_selections_and_atomi
         meta_line = tc.extract_desk_tsv_metadata_line(comments)
         assert meta_line is not None and src_zid not in meta_line
         parsed_meta = tc.parse_and_validate_desk_tsv_metadata(
-            comments, tc.build_tsv_header_plan(dl_headers), dl_rows
+            comments, None, dl_rows, raw_headers=dl_headers
         )
-        assert parsed_meta is not None and parsed_meta["version"] == 2
+        assert parsed_meta is not None and parsed_meta["version"] == 3
         assert parsed_meta["overview_selections"] == [(1, 5), (3, 12)]
 
         # Import v2 via JSON POST, raw admin POST, and CLI migrate_tsvs_to_db
@@ -6112,8 +6123,10 @@ def test_step719_f1_pre_switch_reproduction_and_v3_reader_parity(tmp_path: Path)
                     assert snap1["words"][0] == expected_primary_word, (layout_name, snap1["words"][0])
                     st_dl, dl_bytes = _admin_raw_request(fx.base_url, fx.token, "GET", f"{dl_prefix}/{z1}/tsv")
                     assert st_dl == 200
+                    dl_text = dl_bytes.decode("utf-8")
+                    assert '"version":3' in dl_text
                     st2, _ = _post_tsv(
-                        fx.base_url, fx.token, imp_route, body_mode, z2, dl_bytes.decode("utf-8")
+                        fx.base_url, fx.token, imp_route, body_mode, z2, dl_text
                     )
                     assert st2 == 200
                     snap2 = _cold_sql_read_session_snapshot(db_file, z2)
@@ -6121,11 +6134,10 @@ def test_step719_f1_pre_switch_reproduction_and_v3_reader_parity(tmp_path: Path)
                     key = f"{layout_name}:{dl_prefix}:{body_mode}"
                     case_results[key] = (snap2["words"][0] == snap1["words"][0])
 
-    # Pre-switch v2 writer MUST still show exact 4/4 full pass and 8/8 reduced failures (Phase 3 retained proof)
-    assert sum(1 for k, ok in case_results.items() if k.startswith("full92:") and ok) == 4
-    assert sum(1 for k, ok in case_results.items() if not k.startswith("full92:") and not ok) == 8
+    # Post-switch v3 writer MUST pass ALL 12/12 mapping/route/body cases (4 full + 8 reduced)!
+    assert sum(1 for ok in case_results.values() if ok) == 12, case_results
 
-    # 2. Task 3.1: All 23 single-column omissions + first-five layout on pre-switch v2 writer vs v3 reader
+    # 2. Task 3.1 / 4.2: All 23 single-column omissions + first-five layout now pass 100% on live v3 writer
     ext_tsv = _serialize_csv_tsv(ext_cols, [ext_vals])
     expected_ext_word = {
         "sentence_index": 7, "token_order": 10, "quotation": "Häuser", "inflected_form": "Häuser",
@@ -6164,9 +6176,9 @@ def test_step719_f1_pre_switch_reproduction_and_v3_reader_parity(tmp_path: Path)
             snap2 = _cold_sql_read_session_snapshot(db_file, z2)
             if snap2["words"][0] != snap1["words"][0]:
                 omission_diffs += 1
-    assert omission_diffs == 13, f"Expected exact 13/23 pre-switch v2 omission mutations, got {omission_diffs}"
+    assert omission_diffs == 0, f"Expected 0/23 v3 omission mutations, got {omission_diffs}"
 
-    # First-five layout pre-switch loses all 13 word facts; independently authored v3 preserves all 13!
+    # First-five layout with live v3 writer preserves ALL 13 word facts + extras + sentence destinations!
     v3_ext_facts = [[
         "Häuser", "NOUN", "plural", "haus", "n",
         "house", "houses", 1, 4, "2027-01-03", "Study", "A2", "B1",
@@ -6201,19 +6213,21 @@ def test_step719_f1_pre_switch_reproduction_and_v3_reader_parity(tmp_path: Path)
     )
     with _AdminControllerFixture(tmp_path / "first5_v3", token="f5-tok", mapping_text=first_5_mapping) as fx:
         db_file = fx.env["resolved_paths"]["sqlite_db_path"]
-        # First-five v2 pre-switch loses all 13 facts
+        # First-five live v3 download preserves ALL 13 facts + sentence destinations + extras!
         st_p, _ = _post_tsv(fx.base_url, fx.token, "/api/v1/sessions/import-tsv", "raw", "20261223350001", ext_tsv)
         assert st_p == 200
         s_before = _cold_sql_read_session_snapshot(db_file, "20261223350001")
+        assert s_before["words"][0] == expected_ext_word
         _, dl_f5 = _admin_raw_request(fx.base_url, fx.token, "GET", "/api/v1/sessions/20261223350001/tsv")
-        _post_tsv(
+        assert '"version":3' in dl_f5.decode("utf-8")
+        st_f5_in, _ = _post_tsv(
             fx.base_url, fx.token, "/api/v1/sessions/import-tsv", "raw", "20261223350002", dl_f5.decode("utf-8")
         )
-        s_after_v2 = _cold_sql_read_session_snapshot(db_file, "20261223350002")
-        changed_fields = [
-            f for f in tc.V3_WORD_FACT_FIELDS if s_after_v2["words"][0][f] != s_before["words"][0][f]
-        ]
-        assert len(changed_fields) == 13, changed_fields
+        assert st_f5_in == 200
+        s_after_v3 = _cold_sql_read_session_snapshot(db_file, "20261223350002")
+        assert s_after_v3["words"][0] == s_before["words"][0]
+        assert s_after_v3["sentences"][0]["sentence_destination"] == "A"
+        assert s_after_v3["sentences"][0]["sentence_destination2"] == "B"
 
         # Independently authored v3 file preserves ALL 13 facts + overview_selections on BOTH routes & body formats!
         for idx_r, (imp_route, body_mode) in enumerate((
@@ -6236,7 +6250,7 @@ def test_step719_f1_pre_switch_reproduction_and_v3_reader_parity(tmp_path: Path)
             assert sv["sentences"][0]["sentence_destination2"] == "B"
             assert sv["overview"] == [(7, 10)]
 
-    # 3. Task 3.1 & 3.4 (F1b): CustomValue=word_destination, CustomPick=selected -> standard & swapped receivers
+    # 3. Task 3.1, 3.4, 4.2, 4.3 (F1b): live v3 download + frozen historical v2 control
     custom_writer_map = (
         "[fields]\nTokenOrder\nSentenceSourceIndex\nSentenceSource\nQuotation\n"
         "WordSource\nCustomValue\nCustomPick\nNote\n"
@@ -6247,29 +6261,71 @@ def test_step719_f1_pre_switch_reproduction_and_v3_reader_parity(tmp_path: Path)
         "WordSource\nCustomValue\nCustomPick\nNote\n"
         "[desk_columns]\nCustomValue=selected\nCustomPick=word_destination\n"
     )
-    # 3a. Pre-switch v2 F1b reproduction: swapped receiver turns translation 'house' into '1'!
+    # 3a. Live v3 download under custom_writer_map preserves 'house' & selected=1 on standard AND swapped receivers!
     with _AdminControllerFixture(tmp_path / "f1b_src", token="w-tok", mapping_text=custom_writer_map) as fx_w:
         st_in, _ = _post_tsv(
             fx_w.base_url, fx_w.token, "/api/v1/sessions/import-tsv", "raw", "20261223360001", primary_tsv
         )
         assert st_in == 200
-        _, dl_v2_custom = _admin_raw_request(fx_w.base_url, fx_w.token, "GET", "/api/v1/sessions/20261223360001/tsv")
+        st_dl_c, dl_v3_custom = _admin_raw_request(
+            fx_w.base_url, fx_w.token, "GET", "/api/v1/sessions/20261223360001/tsv"
+        )
+        assert st_dl_c == 200 and '"version":3' in dl_v3_custom.decode("utf-8")
     with _AdminControllerFixture(tmp_path / "f1b_std", token="s-tok", mapping_text=full_92_mapping) as fx_s:
-        st_s, _ = _post_tsv(
+        st_s, pay_s = _post_tsv(
             fx_s.base_url, fx_s.token, "/api/v1/sessions/import-tsv", "raw",
-            "20261223360002", dl_v2_custom.decode("utf-8"),
+            "20261223360002", dl_v3_custom.decode("utf-8"),
         )
-        assert st_s == 200
+        assert st_s == 200 and (pay_s.get("data") or pay_s)["transport_version"] == 3
         snap_std = _cold_sql_read_session_snapshot(fx_s.env["resolved_paths"]["sqlite_db_path"], "20261223360002")
-        assert snap_std["words"][0]["word_destination"] is None and snap_std["words"][0]["selected"] == 0
+        assert snap_std["words"][0]["word_destination"] == "house" and snap_std["words"][0]["selected"] == 1
+        assert "CustomValue" not in (snap_std["words"][0]["extra_fields"] or {})
+        assert "CustomPick" not in (snap_std["words"][0]["extra_fields"] or {})
     with _AdminControllerFixture(tmp_path / "f1b_swap", token="sw-tok", mapping_text=swapped_receiver_map) as fx_sw:
-        st_sw, _ = _post_tsv(
+        st_sw, pay_sw = _post_tsv(
             fx_sw.base_url, fx_sw.token, "/api/v1/sessions/import-tsv", "raw",
-            "20261223360003", dl_v2_custom.decode("utf-8"),
+            "20261223360003", dl_v3_custom.decode("utf-8"),
         )
-        assert st_sw == 200
+        assert st_sw == 200 and (pay_sw.get("data") or pay_sw)["transport_version"] == 3
         snap_sw = _cold_sql_read_session_snapshot(fx_sw.env["resolved_paths"]["sqlite_db_path"], "20261223360003")
-        assert snap_sw["words"][0]["word_destination"] == "1" and snap_sw["words"][0]["selected"] == 0
+        assert snap_sw["words"][0]["word_destination"] == "house" and snap_sw["words"][0]["selected"] == 1
+        assert "CustomValue" not in (snap_sw["words"][0]["extra_fields"] or {})
+        assert "CustomPick" not in (snap_sw["words"][0]["extra_fields"] or {})
+
+        # Frozen historical v2 control: strict v2 reader still parses frozen v2 and reports partial quality
+        fv2_headers = ["TokenOrder", "SentenceSourceIndex", "SentenceSource", "Quotation", "WordSource", "Note"]
+        fv2_rows = [["10", "7", "Das Haus.", "Haus", "Haus", "v2-note"]]
+        fv2_meta = {
+            "version": 2,
+            "headers_sha256": tc.compute_tsv_headers_sha256(fv2_headers),
+            "row_count": 1,
+            "session": {
+                "slug": "frozen-v2-ctrl", "source_language": "de", "target_language": "en",
+                "text_mode": "single", "source_raw_text": "Das Haus.",
+            },
+            "sentences": [{
+                "sentence_index": 7, "sentence_source": "Das Haus.", "sentence_destination": None,
+                "sentence_destination2": None, "sentence_source_ipa": None,
+                "sentence_source_audio": None, "text_provenance": None,
+            }],
+            "rows": [{
+                "ordinal": 0, "sentence_index": 7, "token_order": 10, "quotation": "Haus",
+                "lemma": "Haus", "row_sha256": tc.compute_tsv_row_sha256(fv2_rows[0], header_count=len(fv2_headers)),
+                "word_provenance": None,
+            }],
+            "overview_selections": [],
+        }
+        fv2_tsv = _serialize_csv_tsv(
+            fv2_headers,
+            fv2_rows,
+            comment=f"{tc.DESK_TSV_META_PREFIX} {json.dumps(fv2_meta, ensure_ascii=True, separators=(',', ':'))}",
+        )
+        st_fv2, pay_fv2 = _post_tsv(
+            fx_sw.base_url, fx_sw.token, "/api/v1/sessions/import-tsv", "json", "20261223360004", fv2_tsv
+        )
+        assert st_fv2 == 200
+        dfv2 = pay_fv2.get("data", pay_fv2)
+        assert dfv2["transport_version"] == 2 and dfv2["transfer_quality"] == tc.TRANSFER_QUALITY_HISTORICAL_V2
 
     # 3b. Independently authored v3 with CustomValue/CustomPick preserves 'house' & selected=1 on BOTH receivers!
     v3_custom_headers = [
@@ -6345,7 +6401,7 @@ def test_step719_f1_pre_switch_reproduction_and_v3_reader_parity(tmp_path: Path)
     mig_res = migrate_tsvs_to_db(mig_results, resolved_paths=mig_paths)
     assert mig_res["ok"] is True and mig_res["migrated_sessions"] == 1
     assert mig_res["migrated_details"][0]["transport_version"] == 3
-    assert mig_res["migrated_details"][0]["source_origin"] == "desk_metadata_v3"
+    assert mig_res["migrated_details"][0]["source_origin"] == "desk_metadata"
     mig_snap = _cold_sql_read_session_snapshot(mig_db_path, mig_zid)
     assert mig_snap["session"]["source_raw_text"] == "Das Haus."
     assert mig_snap["session"]["slug"] == "v3-custom-f1b"
@@ -6574,3 +6630,365 @@ def test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers(tmp_pat
     assert bad_file.read_bytes() == bad_bytes_before
     assert _cold_sql_read_session_snapshot(cli_dir / "cli.db", "20261223395001") == {}
     assert len(_cold_sql_read_session_snapshot(cli_dir / "cli.db", "20261223395002")["words"]) == 1
+
+
+def test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery(tmp_path: Path):
+    """Step 7.19 Phase 4 Tasks 4.1, 4.2, 4.5, 4.6: v3 downloads, 10 MiB caps, WAL snapshot, fresh restart, recovery."""
+    import csv as _csv
+    import io as _io
+    import json
+    import subprocess
+    import sys
+    import threading
+    import urllib.error
+    import urllib.request
+    import kardenwort_tsv_contracts as tc
+    from kardenwort_desk import SqliteStorageAdapter
+
+    def _raw_get_with_headers(base_url: str, token: str, path: str) -> tuple[int, dict[str, str], bytes]:
+        req = urllib.request.Request(f"{base_url}{path}", headers={"X-API-Token": token}, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+        except urllib.error.HTTPError as err:
+            return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
+
+    reduced_map = (
+        "[fields]\nTokenOrder\nSentenceSourceIndex\nSentenceSource\nQuotation\n"
+        "WordSource\nCustomTrans\nCustomPick\nNote\n"
+        "[desk_columns]\nCustomTrans=word_destination\nCustomPick=selected\n"
+    )
+    swapped_map = (
+        "[fields]\nTokenOrder\nSentenceSourceIndex\nSentenceSource\nQuotation\n"
+        "WordSource\nCustomTrans\nCustomPick\nNote\n"
+        "[desk_columns]\nCustomTrans=selected\nCustomPick=word_destination\n"
+    )
+
+    with _AdminControllerFixture(tmp_path / "p4_main", token="p4-tok", mapping_text=reduced_map) as fx:
+        db = fx.env["db"]
+        db_file = fx.env["resolved_paths"]["sqlite_db_path"]
+
+        # 1. Task 4.2: rich session covering typed nulls, explicit empty values, quoted Unicode, all 4 selection
+        #    combos, zero-word sentence, 2 destinations, independently stored secondary forms
+        rich_zid = "20261223410001"
+        db.save_session_bundle(
+            session={
+                "zid": rich_zid, "slug": "p4-rich", "source_language": "de", "target_language": "en",
+                "text_mode": "multi", "source_raw_text": "Das Haus.\n\nZero-word.\n\nDie Häuser.",
+            },
+            sentences=[
+                {
+                    "session_zid": rich_zid, "sentence_index": 1, "sentence_source": "Das Haus.",
+                    "sentence_destination": "The house.", "sentence_destination2": "Home.",
+                    "text_provenance": "live:google",
+                },
+                {
+                    "session_zid": rich_zid, "sentence_index": 2, "sentence_source": "Zero-word.",
+                    "sentence_destination": None, "sentence_destination2": None,
+                },
+                {
+                    "session_zid": rich_zid, "sentence_index": 3, "sentence_source": "Die Häuser.",
+                    "sentence_destination": "Houses.", "sentence_destination2": "Homes.",
+                },
+            ],
+            words=[
+                {
+                    "session_zid": rich_zid, "sentence_index": 1, "token_order": 0, "quotation": "Das",
+                    "inflected_form": None, "lemma": "der", "pos": "DET", "gender": None, "morphology": None,
+                    "ipa": None, "word_destination": None, "word_destination_inflected": None,
+                    "selected": 0, "leitner_box": 1, "leitner_due": None, "deck": None,
+                    "classification_oxford": None, "classification_goethe": None,
+                    "extra_fields": {"Note": ""},
+                },
+                {
+                    "session_zid": rich_zid, "sentence_index": 1, "token_order": 1, "quotation": "Haus",
+                    "inflected_form": "Haus", "lemma": "Haus", "pos": "NOUN", "gender": "n",
+                    "morphology": "sg", "ipa": "haʊs", "word_destination": "house",
+                    "word_destination_inflected": "houses", "selected": 1, "leitner_box": 3,
+                    "leitner_due": "2027-02-02", "deck": "Core", "classification_oxford": "A1",
+                    "classification_goethe": "A1", "word_provenance": "live:deepl",
+                    "extra_fields": {
+                        "Note": 'line1\r\n#hash\t"quote"\nline3',
+                        "WordSource2": "AltHaus",
+                        "WordSourceInflectedForm2": "AltHäuser",
+                    },
+                },
+                {
+                    "session_zid": rich_zid, "sentence_index": 3, "token_order": 0, "quotation": "Die",
+                    "inflected_form": "Die", "lemma": "der", "pos": "DET", "gender": "f",
+                    "word_destination": "the", "selected": 0, "leitner_box": 2,
+                    "extra_fields": {"WordSource2": "der"},
+                },
+                {
+                    "session_zid": rich_zid, "sentence_index": 3, "token_order": 1, "quotation": "Häuser",
+                    "inflected_form": "Häuser", "lemma": "Haus", "pos": "NOUN", "gender": "n",
+                    "word_destination": "houses", "selected": 1, "leitner_box": 5,
+                    "extra_fields": {"ExtraTag": "not-a-role"},
+                },
+            ],
+        )
+        with db.get_connection() as conn:
+            # 4 selection combos: (1,0)=neither, (1,1)=child-only, (3,0)=overview-only, (3,1)=both
+            db.insert_overview_selections_in_tx(conn, rich_zid, [(3, 0), (3, 1)])
+
+        # Same-state repeated exports + both routes byte-for-byte identical + X-Desk-TSV-Row-Count == "4"
+        st1, h1, b1 = _raw_get_with_headers(fx.base_url, fx.token, f"/api/v1/sessions/{rich_zid}/tsv")
+        st2, h2, b2 = _raw_get_with_headers(fx.base_url, fx.token, f"/api/v1/admin/sessions/{rich_zid}/tsv")
+        st3, h3, b3 = _raw_get_with_headers(fx.base_url, fx.token, f"/api/v1/sessions/{rich_zid}/tsv")
+        assert st1 == 200 and st2 == 200 and st3 == 200
+        assert b1 == b2 == b3
+        assert h1.get("x-desk-tsv-row-count") == "4" and h2.get("x-desk-tsv-row-count") == "4"
+        assert h3.get("x-desk-tsv-row-count") == "4"
+
+        # Independently decode artifact via stdlib csv.reader (strip ONLY leading # comment lines, preserve CRLF!)
+        dl_text = b1.decode("utf-8")
+        first_nl = dl_text.index("\n")
+        assert dl_text[:first_nl].startswith(tc.DESK_TSV_META_PREFIX)
+        meta_obj = json.loads(dl_text[:first_nl][len(tc.DESK_TSV_META_PREFIX):].strip())
+        assert meta_obj["version"] == 3 and meta_obj["row_count"] == 4
+        csv_body = dl_text
+        while csv_body.startswith("#"):
+            csv_body = csv_body.split("\n", 1)[1]
+        parsed_csv = list(_csv.reader(_io.StringIO(csv_body, newline=""), delimiter="\t"))
+        assert len(parsed_csv) == 5  # 1 header + 4 logical rows despite 3-line Note!
+
+        # 2. Task 4.5: Fresh subprocess restart with swapped mapping imports v3 artifact and verifies cold SQL parity
+        fresh_root = tmp_path / "p4_fresh_proc"
+        fresh_root.mkdir(parents=True)
+        artifact_path = fresh_root / "exported_v3.tsv"
+        artifact_path.write_bytes(b1)
+        swap_map_path = fresh_root / "swapped.ini"
+        swap_map_path.write_text(swapped_map, encoding="utf-8")
+        fresh_db_path = fresh_root / "fresh_restart.db"
+        fresh_zid = "20261223410099"
+        child_code = (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "import kardenwort_desk as desk\n"
+            "from kardenwort_db import KardenwortDB\n"
+            "art, mpath, dbp, zid = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]\n"
+            "db = KardenwortDB(db_path=dbp, read_only=False)\n"
+            "db.run_migrations()\n"
+            "bundle = desk.parse_tsv_to_bundle(art.read_bytes().decode('utf-8'), session_zid=zid, "
+            "resolved_paths={'anki_mapping_file': mpath}, allow_path=False)\n"
+            "with db.get_connection(zid=zid) as conn:\n"
+            "    db.save_session_bundle(session=bundle['session'], sentences=bundle['sentences'], "
+            "words=bundle['words'], zid=zid, connection=conn, insert_only=True)\n"
+            "    if bundle.get('overview_selections'):\n"
+            "        db.insert_overview_selections_in_tx(conn, zid, bundle['overview_selections'], "
+            "require_table=True)\n"
+            "print(json.dumps({'ok': True, 'transport_version': bundle.get('transport_version')}))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", child_code, str(artifact_path), str(swap_map_path), str(fresh_db_path), fresh_zid],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == 0, (proc.stdout, proc.stderr)
+        assert json.loads(proc.stdout.strip()) == {"ok": True, "transport_version": 3}
+
+        orig_snap = _cold_sql_read_session_snapshot(db_file, rich_zid)
+        fresh_snap = _cold_sql_read_session_snapshot(fresh_db_path, fresh_zid)
+        assert fresh_snap == orig_snap
+        assert fresh_snap["overview"] == [(3, 0), (3, 1)]
+        assert fresh_snap["words"][3]["extra_fields"] == {"ExtraTag": "not-a-role"}
+
+        # 3. Task 4.5: Single-revision snapshot read under a held concurrent update (WAL snapshot barrier!)
+        conc_zid = "20261223410002"
+        db.save_session_bundle(
+            session={
+                "zid": conc_zid, "slug": "conc-snap", "source_language": "de", "target_language": "en",
+                "text_mode": "single", "source_raw_text": "Das Haus.",
+            },
+            sentences=[{
+                "session_zid": conc_zid, "sentence_index": 1, "sentence_source": "Das Haus.",
+                "sentence_destination": "Rev1.",
+            }],
+            words=[{
+                "session_zid": conc_zid, "sentence_index": 1, "token_order": 0, "quotation": "Haus",
+                "lemma": "Haus", "word_destination": "rev1_house", "selected": 0, "leitner_box": 1,
+            }],
+        )
+        entered_ov = threading.Event()
+        release_ov = threading.Event()
+        orig_get_ov = SqliteStorageAdapter.get_overview_selection_coords
+
+        def _gated_get_ov(self, session_zid, *args, **kwargs):
+            if session_zid == conc_zid:
+                entered_ov.set()
+                release_ov.wait(timeout=10.0)
+            return orig_get_ov(self, session_zid, *args, **kwargs)
+
+        dl_holder: dict[str, Any] = {}
+        SqliteStorageAdapter.get_overview_selection_coords = _gated_get_ov
+        try:
+            def _downloader() -> None:
+                dl_holder["res"] = _raw_get_with_headers(
+                    fx.base_url, fx.token, f"/api/v1/sessions/{conc_zid}/tsv"
+                )
+
+            t_dl = threading.Thread(target=_downloader)
+            t_dl.start()
+            assert entered_ov.wait(timeout=10.0)
+            # Commit revision 2 on a second connection while downloader holds its read snapshot!
+            with db.get_connection() as wconn:
+                wconn.execute(
+                    "UPDATE words SET word_destination = 'rev2_house', selected = 1 "
+                    "WHERE session_zid = ?;", (conc_zid,)
+                )
+                db.insert_overview_selections_in_tx(wconn, conc_zid, [(1, 0)], require_table=True)
+            release_ov.set()
+            t_dl.join(timeout=15.0)
+        finally:
+            SqliteStorageAdapter.get_overview_selection_coords = orig_get_ov
+
+        st_c, _hc, bc = dl_holder["res"]
+        assert st_c == 200
+        c_meta = json.loads(bc.decode("utf-8").splitlines()[0][len(tc.DESK_TSV_META_PREFIX):].strip())
+        # Snapshot MUST be pure revision 1: rev1_house, selected=0, overview_selections=[] (NOT mixed with rev2!)
+        assert c_meta["word_facts"][0][5] == "rev1_house"
+        assert c_meta["word_facts"][0][7] == 0
+        assert c_meta["overview_selections"] == []
+
+        # 4. Task 4.1: Ambiguous duplicate identity (409) & unrepresentable stored gender/failure (500) refuse download
+        amb_zid = "20261223410003"
+        bad_g_zid = "20261223410004"
+        for z_init in (amb_zid, bad_g_zid):
+            db.save_session_bundle(
+                session={
+                    "zid": z_init, "slug": "err-case", "source_language": "de", "target_language": "en",
+                    "text_mode": "single", "source_raw_text": "Das Haus.",
+                },
+                sentences=[{"session_zid": z_init, "sentence_index": 1, "sentence_source": "Das Haus."}],
+                words=[{
+                    "session_zid": z_init, "sentence_index": 1, "token_order": 0,
+                    "quotation": "Haus", "lemma": "Haus", "word_destination": "house",
+                }],
+            )
+        with db.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO words (session_zid, sentence_index, token_order, quotation, lemma, selected, leitner_box) "
+                "VALUES (?, 1, 0, ' Haus ', ' Haus ', 0, 1);", (amb_zid,)
+            )
+            conn.execute("UPDATE words SET gender = 'm.' WHERE session_zid = ?;", (bad_g_zid,))
+        st_amb, _, body_amb = _raw_get_with_headers(fx.base_url, fx.token, f"/api/v1/sessions/{amb_zid}/tsv")
+        assert st_amb == 409 and json.loads(body_amb.decode("utf-8"))["error_code"] == "AMBIGUOUS_OCCURRENCE"
+        st_bg, _, body_bg = _raw_get_with_headers(fx.base_url, fx.token, f"/api/v1/sessions/{bad_g_zid}/tsv")
+        assert st_bg == 500 and json.loads(body_bg.decode("utf-8"))["error_code"] == "INVALID_STATE"
+
+        # 5. Task 4.2: Exact 10 MiB payload boundary (under, exact at, +1 byte over) + expanded JSON raw fallback
+        probe_zid = "20261223410005"
+        db.save_session_bundle(
+            session={
+                "zid": probe_zid, "slug": "cap10m", "source_language": "de", "target_language": "en",
+                "text_mode": "single", "source_raw_text": "Das Haus.",
+            },
+            sentences=[{"session_zid": probe_zid, "sentence_index": 1, "sentence_source": "Das Haus."}],
+            words=[{
+                "session_zid": probe_zid, "sentence_index": 1, "token_order": 0, "quotation": "Haus",
+                "lemma": "Haus", "word_destination": "house", "extra_fields": {"Note": "x"},
+            }],
+        )
+        st_pr, _, b_pr = _raw_get_with_headers(fx.base_url, fx.token, f"/api/v1/sessions/{probe_zid}/tsv")
+        assert st_pr == 200
+        # Add exact Note padding to hit MAX_DESK_TSV_PAYLOAD_BYTES - 1, exact, and +1
+        base_overhead = len(b_pr) - 1
+        target_len = tc.MAX_DESK_TSV_PAYLOAD_BYTES - base_overhead
+        for delta, exp_status in ((-1, 200), (0, 200), (1, 500)):
+            with db.get_connection() as conn:
+                conn.execute(
+                    "UPDATE words SET extra_fields = ? WHERE session_zid = ?;",
+                    (json.dumps({"Note": "x" * (target_len + delta)}), probe_zid),
+                )
+            st_cap, h_cap, b_cap = _raw_get_with_headers(fx.base_url, fx.token, f"/api/v1/sessions/{probe_zid}/tsv")
+            assert st_cap == exp_status, (delta, st_cap)
+            if exp_status == 200:
+                assert len(b_cap) == tc.MAX_DESK_TSV_PAYLOAD_BYTES + delta
+                assert h_cap.get("x-desk-tsv-row-count") == "1"
+            else:
+                assert json.loads(b_cap.decode("utf-8"))["error_code"] == "INVALID_STATE"
+
+        # Backslash-heavy v3 payload: raw <= 10 MiB succeeds via raw fallback while JSON-escaped > 10 MiB rejects!
+        bs_val = "\\" * (5_400_000)
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE words SET extra_fields = ? WHERE session_zid = ?;",
+                (json.dumps({"Note": bs_val}), probe_zid),
+            )
+        st_bs, _, b_bs = _raw_get_with_headers(fx.base_url, fx.token, f"/api/v1/sessions/{probe_zid}/tsv")
+        assert st_bs == 200 and len(b_bs) < tc.MAX_DESK_TSV_PAYLOAD_BYTES
+        bs_text = b_bs.decode("utf-8")
+        json_wire = json.dumps({"session_zid": "20261223410088", "tsv_content": bs_text}).encode("utf-8")
+        assert len(json_wire) > tc.MAX_DESK_TSV_PAYLOAD_BYTES
+        st_raw_fb, raw_fb_pay = _admin_raw_request(
+            fx.base_url, fx.token, "POST", "/api/v1/sessions/import-tsv?session_zid=20261223410089", b_bs
+        )
+        assert st_raw_fb == 200, (st_raw_fb, raw_fb_pay[:200])
+        fb_snap = _cold_sql_read_session_snapshot(db_file, "20261223410089")
+        assert fb_snap["words"][0]["extra_fields"] == {"Note": bs_val}
+
+        # 6. Task 4.6: Owner-driven read-only historical comparison & recovery into a separate fresh ZID
+        imp_loss_zid = "20261223410050"
+        db.save_session_bundle(
+            session={
+                "zid": imp_loss_zid, "slug": "p4-rich", "source_language": "de", "target_language": "en",
+                "text_mode": "multi", "source_raw_text": "Das Haus.\n\nZero-word.\n\nDie Häuser.",
+            },
+            sentences=[{"session_zid": imp_loss_zid, "sentence_index": 1, "sentence_source": "Das Haus."}],
+            words=[{
+                "session_zid": imp_loss_zid, "sentence_index": 1, "token_order": 1,
+                "quotation": "Haus", "lemma": "Haus", "word_destination": "house", "selected": 0, "leitner_box": 1,
+            }],
+        )
+        db_log_path = db_file.parent / "db.log"
+        log_before = db_log_path.read_bytes() if db_log_path.exists() else None
+        rich_before = _cold_sql_read_session_snapshot(db_file, rich_zid)
+        loss_before = _cold_sql_read_session_snapshot(db_file, imp_loss_zid)
+
+        cmp_rep = desk.compare_historical_sessions_readonly(
+            db_file, rich_zid, imp_loss_zid, original_mapping_known=False
+        )
+        assert cmp_rep["comparable"] is True and cmp_rep["identical"] is False
+        assert cmp_rep["sentence_diffs"]["missing_in_imported"] == [2, 3]
+        assert cmp_rep["overview_selection_diffs"]["missing_in_imported"] == [[3, 0], [3, 1]]
+        assert any(u["kind"] == "unknown_original_mapping" for u in cmp_rep["unknown_evidence"])
+        assert (db_log_path.read_bytes() if db_log_path.exists() else None) == log_before
+
+        miss_rep = desk.compare_historical_sessions_readonly(db_file, "20261223499999", imp_loss_zid)
+        assert miss_rep["comparable"] is False
+        assert any(u["kind"] == "missing_original_source" for u in miss_rep["unknown_evidence"])
+
+        # Recover from verified DB source into a fresh distinct ZID -> preserves both originals!
+        rec_zid_db = "20261223410051"
+        rec_res = desk.recover_session_from_verified_source(db_file, source_zid=rich_zid, target_zid=rec_zid_db)
+        assert rec_res["recovered_zid"] == rec_zid_db and rec_res["words"] == 4
+        assert _cold_sql_read_session_snapshot(db_file, rec_zid_db) == rich_before
+        assert _cold_sql_read_session_snapshot(db_file, rich_zid) == rich_before
+        assert _cold_sql_read_session_snapshot(db_file, imp_loss_zid) == loss_before
+
+        # Recover from verified local legacy TSV + verified original mapping into another fresh ZID
+        leg_src_tsv = tmp_path / "verified_legacy.tsv"
+        leg_src_tsv.write_text(
+            "TokenOrder\tSentenceSourceIndex\tSentenceSource\tQuotation\tWordSource\tCustomTrans\tCustomPick\n"
+            "0\t1\tDas Haus.\tHaus\tHaus\thouse\t1\n",
+            encoding="utf-8",
+        )
+        orig_map_file = tmp_path / "verified_orig_map.ini"
+        orig_map_file.write_text(reduced_map, encoding="utf-8")
+        rec_zid_tsv = "20261223410052"
+        rec_tsv_res = desk.recover_session_from_verified_source(
+            db_file, source_tsv_path=leg_src_tsv, legacy_mapping_path=orig_map_file, target_zid=rec_zid_tsv
+        )
+        assert rec_tsv_res["recovered_zid"] == rec_zid_tsv
+        rec_tsv_snap = _cold_sql_read_session_snapshot(db_file, rec_zid_tsv)
+        assert rec_tsv_snap["words"][0]["word_destination"] == "house"
+        assert rec_tsv_snap["words"][0]["selected"] == 1
+
+        # Recovery refuses collision with existing owner or missing verified source
+        with pytest.raises(desk.StructuredError) as col_exc:
+            desk.recover_session_from_verified_source(db_file, source_zid=rich_zid, target_zid=imp_loss_zid)
+        assert col_exc.value.error_code == desk.ErrorCode.ROW_STALE
+        with pytest.raises(desk.StructuredError) as nf_exc:
+            desk.recover_session_from_verified_source(
+                db_file, source_tsv_path=tmp_path / "does_not_exist.tsv", target_zid="20261223410053"
+            )
+        assert nf_exc.value.error_code == desk.ErrorCode.NOT_FOUND
