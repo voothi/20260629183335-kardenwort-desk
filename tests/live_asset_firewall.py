@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -28,6 +29,8 @@ OFFLINE_FIREWALL_ROOT_ENV = "KARDENWORT_OFFLINE_FIREWALL_ROOT"
 OFFLINE_FIREWALL_LOG_ENV = "KARDENWORT_OFFLINE_FIREWALL_LOG"
 OFFLINE_FIREWALL_SECRETS_ENV = "KARDENWORT_OFFLINE_FIREWALL_SECRETS"
 _STORAGE_ENV_KEYS = ("TEMP", "TMP", "TMPDIR", "CHROME_LOG_FILE", "SSLKEYLOGFILE")
+_ACCESSIBILITY_DIR_ENV_KEYS = ("TEMP", "TMP", "TMPDIR")
+_ACCESSIBILITY_FILE_ENV_KEYS = ("CHROME_LOG_FILE",)
 _WRITE_OPEN_FLAGS = (
     getattr(os, "O_WRONLY", 1)
     | getattr(os, "O_RDWR", 2)
@@ -2141,11 +2144,102 @@ def _check_single_storage_candidate(label: str, raw_path: str, policy: LiveAsset
         )
 
 
+def _find_existing_ancestor(target: Path, label: str, raw_path: str) -> Path:
+    cur = target
+    while True:
+        try:
+            st = os.stat(cur)
+        except FileNotFoundError:
+            if cur.parent == cur:
+                raise UnsafeTestStorageError(
+                    f"Refusing inaccessible test storage path {label}={raw_path!r}: "
+                    f"no existing ancestor directory found."
+                )
+            cur = cur.parent
+            continue
+        except OSError as exc:
+            raise UnsafeTestStorageError(
+                f"Refusing inaccessible test storage path {label}={raw_path!r}: "
+                f"{type(exc).__name__} inspecting {cur!r}."
+            ) from exc
+        if not stat.S_ISDIR(st.st_mode):
+            raise UnsafeTestStorageError(
+                f"Refusing inaccessible test storage path {label}={raw_path!r}: "
+                f"resolved path {cur!r} is not a directory."
+            )
+        return cur
+
+
+def _probe_dir_accessible(directory: Path, label: str, raw_path: str) -> None:
+    probe_dir: Optional[str] = None
+    try:
+        with os.scandir(directory) as entries:
+            next(entries, None)
+        probe_dir = tempfile.mkdtemp(prefix="kw-preflight-", dir=str(directory))
+    except OSError as exc:
+        raise UnsafeTestStorageError(
+            f"Refusing inaccessible test storage path {label}={raw_path!r}: "
+            f"{type(exc).__name__} probing {directory!r}."
+        ) from exc
+    finally:
+        if probe_dir is not None:
+            try:
+                os.rmdir(probe_dir)
+            except OSError as exc:
+                raise UnsafeTestStorageError(
+                    f"Refusing test storage path {label}={raw_path!r}: "
+                    f"probe cleanup failed in {directory!r}: {type(exc).__name__}."
+                ) from exc
+
+
+def _iter_accessibility_targets(
+    env: Mapping[str, str],
+    extra_paths: Optional[Mapping[str, Any]],
+    *,
+    include_process_tempdir: bool,
+) -> list[tuple[str, str, bool]]:
+    targets: list[tuple[str, str, bool]] = []
+    for key in _ACCESSIBILITY_DIR_ENV_KEYS:
+        raw = str(env.get(key, "") or "").strip()
+        if raw:
+            targets.append((key, raw, False))
+    for key in _ACCESSIBILITY_FILE_ENV_KEYS:
+        raw = str(env.get(key, "") or "").strip()
+        if raw:
+            targets.append((key, raw, True))
+    if include_process_tempdir:
+        for label, raw in _tempdir_storage_candidates():
+            targets.append((label, raw, False))
+    for label, raw in _extra_storage_candidates(extra_paths):
+        targets.append((label, raw, False))
+    return targets
+
+
+def _check_storage_accessibility(
+    env: Mapping[str, str],
+    extra_paths: Optional[Mapping[str, Any]],
+    *,
+    include_process_tempdir: bool,
+) -> None:
+    checked: set[str] = set()
+    for label, raw_path, is_file_target in _iter_accessibility_targets(
+        env, extra_paths, include_process_tempdir=include_process_tempdir
+    ):
+        target = Path(raw_path).parent if is_file_target else Path(raw_path)
+        ancestor = _find_existing_ancestor(target, label, raw_path)
+        norm_key = _real_norm_path(ancestor)
+        if norm_key in checked:
+            continue
+        _probe_dir_accessible(ancestor, label, raw_path)
+        checked.add(norm_key)
+
+
 def validate_test_storage_paths(
     policies: Sequence[LiveAssetPolicy] | LiveAssetPolicy,
     *,
     env: Optional[Mapping[str, str]] = None,
     extra_paths: Optional[Mapping[str, Any]] = None,
+    verify_accessible: bool = False,
 ) -> None:
     """Validate resolved temporary and diagnostic destinations before fixture allocation."""
     policy_tuple = (policies,) if isinstance(policies, LiveAssetPolicy) else tuple(policies)
@@ -2154,6 +2248,8 @@ def validate_test_storage_paths(
     for label, raw_path in candidates:
         for policy in policy_tuple:
             _check_single_storage_candidate(label, raw_path, policy)
+    if verify_accessible:
+        _check_storage_accessibility(source_env, extra_paths, include_process_tempdir=(env is None))
 
 
 def install_live_asset_firewall(

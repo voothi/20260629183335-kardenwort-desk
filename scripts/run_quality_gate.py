@@ -207,7 +207,7 @@ def _validate_caller_pytest_env(env: Mapping[str, str] | None = None) -> str | N
 
 def _validate_gate_admission(name: str, env: Mapping[str, str] | None = None) -> StepOutcome | None:
     try:
-        validate_test_storage_paths(collect_active_policies(REPO_ROOT, env=env), env=env)
+        validate_test_storage_paths(collect_active_policies(REPO_ROOT, env=env), env=env, verify_accessible=True)
     except UnsafeTestStorageError as exc:
         return StepOutcome(name, False, 0.0, str(exc), details=str(exc), certifying=False)
     env_err = _validate_caller_pytest_env(env)
