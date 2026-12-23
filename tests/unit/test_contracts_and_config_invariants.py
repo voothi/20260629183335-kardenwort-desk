@@ -5463,3 +5463,274 @@ def test_step717_phase1_bundle_contracts_v2_evidence_and_desk_columns(tmp_path: 
     resolved_headers = desk.resolve_canonical_anki_headers({"anki_mapping_file": mapping_path}, None)
     assert "WordSource" in resolved_headers and "Lemma" not in resolved_headers and "Deck" in resolved_headers
     tc.build_tsv_header_plan(resolved_headers)
+
+
+def test_step717_phase3_firewall_containment_gate_sanitization_and_manifests(tmp_path: Path):
+    """Step 7.17 Phase 3: firewall containment, extra_policies, audio signature, gate sanitization, E0 pins."""
+    import inspect
+    import os
+
+    from scripts import run_quality_gate as rqg
+    from tests.e2e import test_ui_pairwise_matrix as pairwise_mod
+    from tests.live_asset_firewall import (
+        FirewallViolationError,
+        LiveAssetPolicy,
+        _check_command_for_provider_block,
+        _check_event_against_policy,
+        _extract_command_tokens,
+        checked_firewall_lifetime,
+        expect_firewall_violation,
+    )
+
+    # 1. Task 3.1a: provider containment covers kardenwort_python, deep_translator_python, and kardenwort.py
+    ext_root = tmp_path / "external_providers"
+    kw_py = ext_root / "venv" / "Scripts" / "python.exe"
+    dt_py = ext_root / "dt-venv" / "Scripts" / "python.exe"
+    kw_ws = ext_root / "kardenwort-ws"
+    kw_py.parent.mkdir(parents=True, exist_ok=True)
+    kw_py.write_text("", encoding="utf-8")
+    dt_py.parent.mkdir(parents=True, exist_ok=True)
+    dt_py.write_text("", encoding="utf-8")
+    kw_core_py = kw_ws / "src" / "kardenwort" / "core" / "kardenwort.py"
+    kw_core_py.parent.mkdir(parents=True, exist_ok=True)
+    kw_core_py.write_text("", encoding="utf-8")
+
+    fake_repo = tmp_path / "fake_repo"
+    fake_repo.mkdir()
+    (fake_repo / "config.ini").write_text(
+        f"[environment]\nkardenwort_python = {kw_py}\n"
+        f"deep_translator_python = {dt_py}\n"
+        f"kardenwort_workspace = {kw_ws}\n"
+        "[services]\nspacy_server_url = http://127.0.0.1:5001\n",
+        encoding="utf-8",
+    )
+    fake_policy = LiveAssetPolicy.from_repo(fake_repo)
+    assert os.path.normcase(os.path.realpath(kw_py)) in fake_policy.blocked_provider_paths
+    assert os.path.normcase(os.path.realpath(dt_py)) in fake_policy.blocked_provider_paths
+    assert os.path.normcase(os.path.realpath(kw_core_py)) in fake_policy.blocked_provider_paths
+
+    # 2. Task 3.1b-c: blocked modules, combined/isolation flags, shell variants, PowerShell, python -c chains
+    blocked_invocations = (
+        ("python.exe", ["python.exe", "-m", "kardenwort.core.kardenwort"]),
+        ("python.exe", ["python.exe", "-m", "kardenwort.core.kardenwort.cli"]),
+        (str(kw_py), [str(kw_py), "harmless.py"]),
+        (str(kw_py), [str(kw_py), "-m", "kardenwort.core.kardenwort"]),
+        (str(kw_py), [str(kw_py), "-m", "kardenwort.core.kardenwort", "--structured-output"]),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:5001",
+            ],
+        ),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "https://example.com",
+            ],
+        ),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--output-file", "leak.tsv",
+                "--spacy-server-url", "http://127.0.0.1:59999",
+            ],
+        ),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-I", "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999",
+            ],
+        ),
+        (
+            str(dt_py),
+            [
+                str(dt_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999",
+            ],
+        ),
+        (
+            "cmd.exe",
+            [
+                "cmd.exe", "/c",
+                "python -m kardenwort.core.kardenwort --structured-output --spacy-server-url http://127.0.0.1:59999",
+            ],
+        ),
+        ("python.exe", ["python.exe", "kardenwort.py"]),
+        ("python.exe", ["python.exe", str(kw_core_py)]),
+        ("python.exe", ["python.exe", "-um", "kardenwort.server.spacy_server"]),
+        ("python.exe", ["python.exe", "-Bm", "deep_translator"]),
+        ("python.exe", ["python.exe", "-umdeep_translator"]),
+        ("python.exe", ["python.exe", "-Im", "anything"]),
+        ("python.exe", ["python.exe", "-I", "script.py"]),
+        ("python.exe", ["python.exe", "-E", "script.py"]),
+        ("python.exe", ["python.exe", "-S", "script.py"]),
+        ("python.exe", ["python.exe", "-uI", "-c", "pass"]),
+        ("python.exe", ["python.exe", "-BS", "script.py"]),
+        ("py.exe", ["py.exe", "-3", "-um", "kardenwort.core.kardenwort"]),
+        ("python.exe", ["python.exe", "-W", "ignore", "-m", "kardenwort.core.kardenwort"]),
+        ("python.exe", ["spoofed_argv0", "-um", "deep_translator"]),
+        ("cmd.exe", ["cmd.exe", "/ccurl", "https://example.com"]),
+        ("cmd.exe", ["cmd.exe", "/kcurl https://example.com"]),
+        ("cmd.exe", ["cmd.exe", "/c", "(curl https://example.com)"]),
+        ("cmd.exe", ["cmd.exe", "/c", "@curl https://example.com"]),
+        ("cmd.exe", ["cmd.exe", "/c", "cu^rl https://example.com"]),
+        ("cmd.exe", ["cmd.exe", "/c", 'cmd /c "cu^rl https://example.com"']),
+        ("cmd.exe", ["cmd.exe", "/c", "cmd /c cmd /c cmd /c cmd /c cmd /c cmd /c echo hi"]),
+        ("sh", ["sh", "-c", "'curl' https://example.com"]),
+        ("sh", ["sh", "-ccurl https://example.com"]),
+        ("bash", ["bash", "-lc", "wget https://example.com"]),
+        ("cmd.exe", ["cmd.exe", "/c", 'python -c "pass" && curl https://example.com']),
+        ("sh", ["sh", "-c", "python -c 'pass' && curl https://example.com"]),
+        ("powershell.exe", ["powershell.exe", "-EncodedCommand", "ZQBjAGgAbwAgADEA"]),
+        ("powershell.exe", ["powershell.exe", "-e", "ZQBjAGgAbwAgADEA"]),
+        ("pwsh", ["pwsh", "-enc", "ZQBjAGgAbwAgADEA"]),
+        ("powershell.exe", ["powershell.exe", "-ec", "ZQBjAGgAbwAgADEA"]),
+        ("powershell.exe", ["powershell.exe", "-Command", "Invoke-WebRequest https://example.com"]),
+        ("powershell.exe", ["powershell.exe", "-Command", "iwr https://example.com"]),
+        ("powershell.exe", ["powershell.exe", "-Command", "Invoke-RestMethod https://example.com"]),
+        ("powershell.exe", ["powershell.exe", "-Command", "irm https://example.com"]),
+        ("powershell.exe", ["powershell.exe", "-Command", "(New-Object System.Net.WebClient).DownloadString('x')"]),
+        ("powershell.exe", ["powershell.exe", "-Command", "[System.Net.Http.HttpClient]::new()"]),
+        ("powershell.exe", ["powershell.exe", "-NoProfile", "In`voke-WebRequest https://example.com"]),
+        ("cmd.exe", ["cmd.exe", "/c", 'powershell -Command "Invoke-WebRequest https://example.com"']),
+    )
+    with expect_firewall_violation():
+        for raw_exec, raw_args in blocked_invocations:
+            toks = _extract_command_tokens(raw_exec, raw_args, stop_at_dash_c=True)
+            with pytest.raises(PermissionError), expect_firewall_violation():
+                _check_command_for_provider_block("subprocess.Popen", toks, fake_policy)
+
+        # os.exec audit event hook
+        with pytest.raises(PermissionError):
+            _check_event_against_policy(
+                "os.exec",
+                ("curl.exe", ["curl.exe", "https://example.com"], {}),
+                fake_policy,
+            )
+        # os.system cmd caret/chaining on Windows
+        with pytest.raises(PermissionError):
+            _check_event_against_policy("os.system", ("cu^rl https://example.com",), fake_policy)
+        with pytest.raises(PermissionError):
+            _check_event_against_policy("os.system", ("python -c 'pass' && curl https://example.com",), fake_policy)
+
+    # Zero false positives on legitimate offline commands
+    allowed_invocations = (
+        ("python.exe", ["python.exe", "-u", "-c", "print('curl spacy_server.py')"]),
+        ("python.exe", ["python.exe", "-B", "-m", "pytest", "-k", "irm"]),
+        ("python.exe", ["python.exe", "-u", "helper.py", "-I", "-E", "-S"]),
+        ("node", ["node", "-e", "console.log('ok')"]),
+        (
+            "powershell",
+            ["powershell", "-NoProfile", "-InputFormat", "None", "-ExecutionPolicy", "Bypass", "-File", "a.ps1"],
+        ),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999",
+            ],
+        ),
+    )
+    for raw_exec, raw_args in allowed_invocations:
+        toks = _extract_command_tokens(raw_exec, raw_args, stop_at_dash_c=True)
+        _check_command_for_provider_block("subprocess.Popen", toks, fake_policy)
+
+    # 3. Task 3.1d: checked_firewall_lifetime enforces extra_policies (stand-in root) in parent process
+    standin_repo = tmp_path / "standin_repo"
+    standin_repo.mkdir()
+    (standin_repo / "debug.log").write_text("standin\n", encoding="utf-8")
+    standin_policy = LiveAssetPolicy.from_repo(standin_repo)
+    with pytest.raises(FirewallViolationError) as fw_exc:
+        with checked_firewall_lifetime(fake_repo, policy=fake_policy, extra_policies=(standin_policy,)):
+            with pytest.raises(PermissionError):
+                (standin_repo / "debug.log").open("a", encoding="utf-8")
+    assert fw_exc.value.total_count == 1
+    assert "debug.log" in fw_exc.value.violations[0]
+
+    repo_root = Path(__file__).resolve().parents[2]
+    assert "extra_policies=policies[1:]" in (repo_root / "profiling" / "run_goldens.py").read_text(encoding="utf-8")
+    assert "extra_policies=policies[1:]" in (
+        repo_root / "scripts" / "benchmark_release_interactions.py"
+    ).read_text(encoding="utf-8")
+
+    # 4. Task 3.2: pairwise audio observer does not accept expected audio_mode / case
+    assert "audio_mode" not in inspect.signature(pairwise_mod._observe_audio_dispatch).parameters
+    assert "case" not in inspect.signature(pairwise_mod._observe_interaction_case).parameters
+
+    # 5. Task 3.3: hardened inventory sanitization & case-insensitive subprocess env scrubbing
+    for disguised in (
+        " C:/secret/test.py",
+        "  /etc/passwd",
+        " \\\\srv\\share\\x",
+        "tests/unit/test_a.py::test_x[C:\\Users\\foo]",
+        "tests/unit/test_a.py::test_x[D:/secret]",
+        "tests/unit/test_a.py::test_x[\\\\srv\\share\\x]",
+        "tests/unit/..",
+        "tests\\unit\\..",
+        "..",
+        "tests/unit/test_a.py::test_x[foo/..]",
+    ):
+        assert rqg._is_forbidden_inventory_string(disguised) is True, disguised
+
+    for safe_id in (
+        "tests/unit/test_grammar_and_validation.py::test_x[Wait...-False-False]",
+        'tests/unit/test_grammar_and_validation.py::test_x[{"text":"Line 1\\\\nLine 2","ok":true}]',
+        "tests/unit/test_grammar_and_validation.py::test_x[[Error: provider timeout]-False-True]",
+    ):
+        assert rqg._is_forbidden_inventory_string(safe_id) is False, safe_id
+
+    base_inv = {
+        "schema_version": 1,
+        "reviewed_revision": "bc0d048",
+        "total_collected": 1,
+        "populations": {"E1": ["tests/unit/test_a.py::test_ok"]},
+        "deselected_by_tier": {"E1": []},
+        "item_markers": {"tests/unit/test_a.py::test_ok": ["unit"]},
+    }
+    rqg._validate_inventory_no_private_paths(base_inv)
+    for bad_rev in ("", "   ", None, "holdout-rev", " C:/secret/rev", "../vault", "tests/unit/.."):
+        with pytest.raises(ValueError):
+            rqg._validate_inventory_no_private_paths({**base_inv, "reviewed_revision": bad_rev})
+    with pytest.raises(ValueError):
+        rqg._validate_inventory_no_private_paths({**base_inv, "extra_note": "C:/private/path"})
+
+    scrubbed = rqg._build_subprocess_env(
+        {
+            "sslkeylogfile": "C:/leak.log",
+            "kardenwort_allow_live_e6": "1",
+            "kardenwort_run_live_e6": "1",
+            "pytest_addopts": "-k only_one",
+            "PATH": os.environ.get("PATH", ""),
+        },
+        log_dir=tmp_path / "gate_logs",
+        strip_pytest_addopts=True,
+        clear_live_e6=True,
+    )
+    upper_keys = {k.upper() for k in scrubbed}
+    assert "SSLKEYLOGFILE" not in upper_keys
+    assert "KARDENWORT_ALLOW_LIVE_E6" not in upper_keys
+    assert "KARDENWORT_RUN_LIVE_E6" not in upper_keys
+    assert "PYTEST_ADDOPTS" not in upper_keys
+    assert rqg._validate_caller_pytest_env({"pytest_addopts": "-k x"}) is not None
+
+    # 6. Task 3.4: requirements.in & requirements.txt pin E0 dependencies for Python 3.13
+    req_in = (repo_root / "requirements.in").read_text(encoding="utf-8")
+    req_txt = (repo_root / "requirements.txt").read_text(encoding="utf-8")
+    assert "jsonschema==" in req_in and "flake8==" in req_in
+    assert "Python 3.13" in req_txt
+    for pkg in (
+        "jsonschema==",
+        "flake8==",
+        "attrs==",
+        "jsonschema-specifications==",
+        "referencing==",
+        "rpds-py==",
+        "mccabe==",
+        "pycodestyle==",
+        "pyflakes==",
+    ):
+        assert pkg in req_txt, pkg

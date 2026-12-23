@@ -43,7 +43,7 @@ _PROVIDER_SCRIPT_KEYS = (
     "intellifiller_headless",
     "anki_tts_cli",
 )
-_PROVIDER_PYTHON_KEYS = ("argotranslate_python",)
+_PROVIDER_PYTHON_KEYS = ("argotranslate_python", "deep_translator_python", "kardenwort_python")
 _BLOCKED_PROVIDER_BASENAMES = frozenset({
     "translate_google.py",
     "translate_deepl.py",
@@ -51,6 +51,7 @@ _BLOCKED_PROVIDER_BASENAMES = frozenset({
     "argos-translate.exe",
     "headless_entrypoint.py",
     "anki-tts-cli.py",
+    "kardenwort.py",
     "kardenwort_runner.py",
     "spacy_server.py",
     "translate_server.py",
@@ -58,24 +59,48 @@ _BLOCKED_PROVIDER_BASENAMES = frozenset({
 _BLOCKED_PROVIDER_MODULES = frozenset({
     "deep_translator",
     "argostranslate",
+    "kardenwort.core.kardenwort",
     "kardenwort.core.kardenwort_runner",
     "kardenwort.server.spacy_server",
 })
 _BLOCKED_EGRESS_TOOLS = frozenset({"curl", "curl.exe", "wget", "wget.exe"})
-_SHELL_BINARIES = frozenset({
-    "cmd",
-    "cmd.exe",
-    "powershell",
-    "powershell.exe",
-    "pwsh",
-    "pwsh.exe",
-    "sh",
-    "bash",
-    "bash.exe",
-    "zsh",
-    "dash",
+_CMD_BINARIES = frozenset({"cmd", "cmd.exe"})
+_POWERSHELL_BINARIES = frozenset({"powershell", "powershell.exe", "pwsh", "pwsh.exe"})
+_POSIX_SHELL_BINARIES = frozenset({"sh", "bash", "bash.exe", "zsh", "dash"})
+_SHELL_BINARIES = _CMD_BINARIES | _POWERSHELL_BINARIES | _POSIX_SHELL_BINARIES
+_BLOCKED_PS_HTTP_CMDLETS = frozenset({
+    "invoke-webrequest",
+    "iwr",
+    "invoke-restmethod",
+    "irm",
+    "start-bitstransfer",
 })
-_SHELL_CMD_FLAGS = frozenset({"/c", "/k", "-c", "-command", "-encodedcommand"})
+_BLOCKED_PS_HTTP_TYPES = (
+    "net.webclient",
+    "net.http.httpclient",
+    "net.webrequest",
+    "net.httpwebrequest",
+)
+_PS_VALUE_OPTION_PREFIXES = (
+    ("executionpolicy", 2),
+    ("windowstyle", 1),
+    ("inputformat", 2),
+    ("outputformat", 1),
+    ("workingdirectory", 2),
+    ("configurationname", 3),
+    ("custompipename", 3),
+    ("settingsfile", 3),
+    ("verbosity", 2),
+)
+_PS_VALUE_OPTION_ALIASES = frozenset({"ep", "if", "of", "wd"})
+_PYTHON_ISOLATION_FLAGS = frozenset({"I", "E", "S"})
+_PYTHON_VALUE_FLAGS = frozenset({"W", "X"})
+_SHELL_OP_CHARS = frozenset({";", "|", "&", ">", "<", "(", ")", "\n", "\r"})
+_MAX_SHELL_EXPAND_DEPTH = 6
+_CMD_SEG_SEP = "\x00"
+_PS_SEG_MARKER = "\x01__FIREWALL_PS_SEG__"
+_DEPTH_EXCEEDED_SENTINEL = "\x01__FIREWALL_SHELL_DEPTH_EXCEEDED__"
+_PS_ENCODED_SENTINEL = "\x01__FIREWALL_PS_ENCODED_COMMAND__"
 _BROWSER_PATH_FLAGS = (
     "--log-file",
     "--user-data-dir",
@@ -143,14 +168,15 @@ def _is_under_dir(norm_path: str, prefix: str) -> bool:
 def _resolve_provider_containment(
     root: Path,
     live_cfg: configparser.ConfigParser,
-) -> tuple[frozenset[str], tuple[str, ...]]:
-    """Derive blocked external provider script/binary paths and roots from config."""
+) -> tuple[frozenset[str], tuple[str, ...], frozenset[str]]:
+    """Derive blocked external provider script/binary paths, roots, and kardenwort_python paths."""
     real_root = _real_norm_path(root)
     root_prefix = _real_dir_prefix(root)
     real_temp = _real_norm_path(tempfile.gettempdir())
     real_sys_exe = _real_norm_path(sys.executable)
     sys_exe_dir = _real_norm_path(Path(sys.executable).parent)
     blocked_paths: set[str] = set()
+    kardenwort_py_paths: set[str] = set()
     candidate_roots: list[Path] = []
 
     def _add_path(raw: str) -> Optional[Path]:
@@ -170,10 +196,11 @@ def _resolve_provider_containment(
     ws_raw = live_cfg.get("environment", "kardenwort_workspace", fallback="")
     if ws_raw and ws_raw.strip():
         ws_path = _resolve_repo_path(root, ws_raw, "")
-        runner = ws_path / "src" / "kardenwort" / "core" / "kardenwort_runner.py"
-        for cand in _candidate_norms(runner):
-            if not _is_under_dir(cand, root_prefix):
-                blocked_paths.add(cand)
+        for entry_name in ("kardenwort_runner.py", "kardenwort.py"):
+            entry_path = ws_path / "src" / "kardenwort" / "core" / entry_name
+            for cand in _candidate_norms(entry_path):
+                if not _is_under_dir(cand, root_prefix):
+                    blocked_paths.add(cand)
 
     for key in _PROVIDER_PYTHON_KEYS:
         raw_py = live_cfg.get("environment", key, fallback="")
@@ -182,7 +209,10 @@ def _resolve_provider_containment(
         py_path = _resolve_repo_path(root, raw_py, "")
         py_real = _real_norm_path(py_path)
         if py_real != real_sys_exe and not _is_under_dir(py_real, root_prefix):
-            blocked_paths.update(_candidate_norms(py_path))
+            cands = _candidate_norms(py_path)
+            blocked_paths.update(cands)
+            if key == "kardenwort_python":
+                kardenwort_py_paths.update(cands)
 
     safe_roots: list[str] = []
     for cand_dir in candidate_roots:
@@ -197,7 +227,7 @@ def _resolve_provider_containment(
         if norm_dir == sys_exe_dir or _is_under_dir(sys_exe_dir, prefix):
             continue
         safe_roots.append(prefix)
-    return frozenset(blocked_paths), tuple(dict.fromkeys(safe_roots))
+    return frozenset(blocked_paths), tuple(dict.fromkeys(safe_roots)), frozenset(kardenwort_py_paths)
 
 
 @dataclass(frozen=True)
@@ -224,6 +254,7 @@ class LiveAssetPolicy:
     real_protected_files: frozenset[str] = frozenset()
     blocked_provider_paths: frozenset[str] = frozenset()
     blocked_provider_roots: tuple[str, ...] = ()
+    kardenwort_python_paths: frozenset[str] = frozenset()
     block_external_network: bool = True
     block_provider_subprocesses: bool = True
 
@@ -274,7 +305,7 @@ class LiveAssetPolicy:
         admission_dirs = (results_dir, favorites_dir, live_db.parent, secrets_path.parent)
         real_admission = tuple(dict.fromkeys(_real_dir_prefix(d) for d in admission_dirs))
         real_hook_dirs = tuple(dict.fromkeys((_real_dir_prefix(results_dir), _real_dir_prefix(favorites_dir))))
-        blocked_paths, blocked_roots = _resolve_provider_containment(root, live_cfg)
+        blocked_paths, blocked_roots, kw_py_paths = _resolve_provider_containment(root, live_cfg)
         return cls(
             repo_root=_norm_path(root),
             live_config_path=_norm_path(config_path),
@@ -296,6 +327,7 @@ class LiveAssetPolicy:
             real_protected_files=real_files,
             blocked_provider_paths=blocked_paths,
             blocked_provider_roots=blocked_roots,
+            kardenwort_python_paths=kw_py_paths,
         )
 
 
@@ -554,98 +586,407 @@ def _is_loopback_or_wildcard(host: Any) -> bool:
     return bool(addr.is_loopback or addr.is_unspecified or (mapped is not None and mapped.is_loopback))
 
 
-def _split_windows_cmdline(cmdline: str) -> list[str]:
-    """Quote-aware Windows command splitter preserving backslashes verbatim."""
-    tokens: list[str] = []
-    buf: list[str] = []
-    in_quotes = False
+def _to_cmd_text(raw: Any) -> str:
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    if isinstance(raw, (str, os.PathLike)):
+        return os.fsdecode(os.fspath(raw))
+    return str(raw)
+
+
+def _cmd_basename(tok: str) -> str:
+    return os.path.basename(tok.strip().replace("/", os.sep)).lower()
+
+
+def _is_same_executable_token(exec_tok: str, arg0_tok: str) -> bool:
+    if exec_tok == arg0_tok:
+        return True
+    b1 = _cmd_basename(exec_tok)
+    b2 = _cmd_basename(arg0_tok)
+    s1 = b1[:-4] if b1.endswith(".exe") else b1
+    s2 = b2[:-4] if b2.endswith(".exe") else b2
+    if s1 != s2:
+        return False
+    if os.sep in arg0_tok or "/" in arg0_tok:
+        try:
+            return _norm_path(exec_tok) == _norm_path(arg0_tok)
+        except (OSError, ValueError):
+            return False
+    return True
+
+
+def _unescape_cmd_carets(text: str) -> str:
+    out: list[str] = []
+    in_double = False
     i = 0
-    n = len(cmdline)
+    n = len(text)
     while i < n:
-        ch = cmdline[i]
-        if ch == "\\" and i + 1 < n and cmdline[i + 1] == '"':
+        ch = text[i]
+        if ch == '"':
+            in_double = not in_double
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "^" and not in_double and i + 1 < n:
+            out.append(text[i + 1])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _unescape_ps_backticks(text: str) -> str:
+    out: list[str] = []
+    in_single = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "'":
+            in_single = not in_single
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "`" and not in_single and i + 1 < n:
+            out.append(text[i + 1])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_shell_segments_aware(
+    text: str,
+    *,
+    is_cmd: bool = False,
+    is_powershell: bool = False,
+) -> list[list[str]]:
+    """Quote-aware shell splitter yielding per-command segments across operators and grouping."""
+    src = text
+    if is_cmd:
+        stripped = src.strip()
+        if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"' and '"' not in stripped[1:-1]:
+            src = stripped[1:-1]
+        src = _unescape_cmd_carets(src)
+    elif is_powershell:
+        src = _unescape_ps_backticks(src)
+
+    segments: list[list[str]] = []
+    cur_seg: list[str] = []
+    buf: list[str] = []
+    in_double = False
+    in_single = False
+    i = 0
+    n = len(src)
+
+    def _flush_token() -> None:
+        if buf:
+            cur_seg.append("".join(buf))
+            buf.clear()
+
+    def _flush_seg() -> None:
+        _flush_token()
+        if cur_seg:
+            segments.append(list(cur_seg))
+            cur_seg.clear()
+
+    while i < n:
+        ch = src[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n and src[i + 1] == '"':
+                buf.append('"')
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n and src[i + 1] == '"':
             buf.append('"')
             i += 2
             continue
         if ch == '"':
-            in_quotes = not in_quotes
+            in_double = True
             i += 1
             continue
-        if ch.isspace() and not in_quotes:
-            if buf:
-                tokens.append("".join(buf))
-                buf = []
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if i + 1 < n and src[i : i + 2] in ("&&", "||"):
+            _flush_seg()
+            i += 2
+            continue
+        if ch in _SHELL_OP_CHARS:
+            _flush_seg()
+            i += 1
+            continue
+        if ch.isspace():
+            _flush_token()
             i += 1
             continue
         buf.append(ch)
         i += 1
-    if buf:
-        tokens.append("".join(buf))
-    return tokens
+    _flush_seg()
+    return segments
 
 
-def _split_shell_segments(text: str) -> list[str]:
-    normalized = text
-    for op in ("&&", "||", ";", "|", "&", ">", "<"):
-        normalized = normalized.replace(op, " ")
-    return _split_windows_cmdline(normalized)
+def _parse_shell_body_parts(
+    parts: list[str],
+    *,
+    is_cmd: bool,
+    is_powershell: bool,
+) -> list[list[str]]:
+    if not parts:
+        return []
+    if len(parts) == 1:
+        return _split_shell_segments_aware(parts[0], is_cmd=is_cmd, is_powershell=is_powershell)
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for part in parts:
+        if part in ("&&", "||", ";", "|", "&", "(", ")", ">", "<"):
+            if cur:
+                segments.append(cur)
+                cur = []
+            continue
+        has_op = any(op in part for op in ("&&", "||", ";", "|", "&", "(", ")", ">", "<", "\n", "\r"))
+        has_shell_meta = (
+            has_op
+            or (is_cmd and ("^" in part or part.startswith("@")))
+            or (is_powershell and ("`" in part or "::" in part))
+            or (" " in part and not (os.sep in part or "/" in part or ":" in part))
+        )
+        if has_shell_meta:
+            sub_segs = _split_shell_segments_aware(part, is_cmd=is_cmd, is_powershell=is_powershell)
+            if sub_segs:
+                cur.extend(sub_segs[0])
+                for extra_seg in sub_segs[1:]:
+                    if cur:
+                        segments.append(cur)
+                    cur = list(extra_seg)
+        else:
+            cur.append(part)
+    if cur:
+        segments.append(cur)
+    return segments
 
 
 def _is_python_executable(tok: str) -> bool:
-    base = os.path.basename(tok.strip().replace("/", os.sep)).lower()
+    base = _cmd_basename(tok)
     return base.startswith("python") or base in ("py", "py.exe")
 
 
-def _expand_shell_command_tokens(tokens: list[str]) -> list[str]:
-    if not tokens:
-        return tokens
-    first_base = os.path.basename(tokens[0].strip().replace("/", os.sep)).lower()
-    if first_base not in _SHELL_BINARIES:
-        return tokens
-    expanded: list[str] = [tokens[0]]
-    expand_rest = False
-    for tok in tokens[1:]:
+def _is_ps_encoded_flag_name(flag_name: str) -> bool:
+    return flag_name == "ec" or (bool(flag_name) and "encodedcommand".startswith(flag_name))
+
+
+def _is_ps_command_flag_name(flag_name: str) -> bool:
+    return flag_name == "c" or (len(flag_name) >= 3 and "command".startswith(flag_name))
+
+
+def _is_ps_value_option_name(flag_name: str) -> bool:
+    if flag_name in _PS_VALUE_OPTION_ALIASES:
+        return True
+    return any(len(flag_name) >= min_len and full.startswith(flag_name) for full, min_len in _PS_VALUE_OPTION_PREFIXES)
+
+
+def _expand_cmd_segment(seg: list[str], *, depth: int, ps_context: bool) -> list[list[str]]:
+    for idx, tok in enumerate(seg[1:], start=1):
         low = tok.strip().lower()
-        if low in _SHELL_CMD_FLAGS:
-            expanded.append(tok)
-            expand_rest = True
+        if low.startswith(("/c", "/k")):
+            attached = tok.strip()[2:]
+            body_parts = ([attached] if attached else []) + seg[idx + 1 :]
+            sub_segs = _parse_shell_body_parts(body_parts, is_cmd=True, is_powershell=False)
+            expanded: list[list[str]] = [seg[: idx + 1]]
+            for sub in sub_segs:
+                expanded.extend(_expand_segment_recursive(sub, depth=depth + 1, ps_context=ps_context, strip_at=True))
+            return expanded
+    return [[_PS_SEG_MARKER, *seg]] if ps_context else [seg]
+
+
+def _expand_posix_segment(seg: list[str], *, depth: int, ps_context: bool) -> list[list[str]]:
+    for idx, tok in enumerate(seg[1:], start=1):
+        stripped = tok.strip()
+        if stripped.startswith("-") and not stripped.startswith("--") and "c" in stripped[1:]:
+            c_pos = stripped.find("c", 1)
+            attached = stripped[c_pos + 1 :]
+            tail = seg[idx + 1 :]
+            body_parts = [attached] if attached else (tail[:1] if tail else [])
+            sub_segs = _parse_shell_body_parts(body_parts, is_cmd=False, is_powershell=False)
+            expanded: list[list[str]] = [seg[: idx + 1]]
+            for sub in sub_segs:
+                expanded.extend(_expand_segment_recursive(sub, depth=depth + 1, ps_context=ps_context, strip_at=False))
+            return expanded
+    return [[_PS_SEG_MARKER, *seg]] if ps_context else [seg]
+
+
+def _expand_ps_segment(seg: list[str], *, depth: int) -> list[list[str]]:
+    expect_val = False
+    for idx, tok in enumerate(seg[1:], start=1):
+        if expect_val:
+            expect_val = False
             continue
-        if expand_rest:
-            expanded.extend(_split_shell_segments(tok))
+        stripped = tok.strip()
+        low = stripped.lower()
+        if low.startswith(("-", "/")) and len(low) > 1:
+            flag_name, has_colon, attached_val = low[1:].partition(":")
+            if _is_ps_encoded_flag_name(flag_name):
+                return [[_PS_ENCODED_SENTINEL]]
+            if flag_name in ("file", "f"):
+                return [seg]
+            if _is_ps_command_flag_name(flag_name):
+                raw_attached = stripped[1:].partition(":")[2] if has_colon else ""
+                body_parts = ([raw_attached] if raw_attached else []) + seg[idx + 1 :]
+                sub_segs = _parse_shell_body_parts(body_parts, is_cmd=False, is_powershell=True)
+                expanded: list[list[str]] = [seg[: idx + 1]]
+                for sub in sub_segs:
+                    expanded.extend(_expand_segment_recursive(sub, depth=depth + 1, ps_context=True, strip_at=False))
+                return expanded
+            if not has_colon and _is_ps_value_option_name(flag_name):
+                expect_val = True
+            continue
+        sub_segs = _parse_shell_body_parts(seg[idx:], is_cmd=False, is_powershell=True)
+        expanded = [seg[:idx]]
+        for sub in sub_segs:
+            expanded.extend(_expand_segment_recursive(sub, depth=depth + 1, ps_context=True, strip_at=False))
+        return expanded
+    return [seg]
+
+
+def _expand_segment_recursive(
+    seg: list[str],
+    *,
+    depth: int,
+    ps_context: bool,
+    strip_at: bool,
+) -> list[list[str]]:
+    if not seg:
+        return []
+    work = list(seg)
+    if strip_at and work[0].startswith("@"):
+        stripped_head = work[0].lstrip("@")
+        if not stripped_head:
+            work = work[1:]
+            if not work:
+                return []
         else:
-            expanded.append(tok)
-    return expanded
+            work[0] = stripped_head
+    first_base = _cmd_basename(work[0])
+    if first_base not in _SHELL_BINARIES:
+        return [[_PS_SEG_MARKER, *work]] if ps_context else [work]
+    if depth >= _MAX_SHELL_EXPAND_DEPTH:
+        return [[_DEPTH_EXCEEDED_SENTINEL]]
+    if first_base in _CMD_BINARIES:
+        return _expand_cmd_segment(work, depth=depth, ps_context=ps_context)
+    if first_base in _POWERSHELL_BINARIES:
+        return _expand_ps_segment(work, depth=depth)
+    return _expand_posix_segment(work, depth=depth, ps_context=ps_context)
+
+
+def _trim_python_segment_at_dash_c(seg: list[str]) -> list[str]:
+    if not seg or not _is_python_executable(seg[0]):
+        return seg
+    trimmed: list[str] = [seg[0]]
+    expect_opt_value = False
+    for tok in seg[1:]:
+        if expect_opt_value:
+            trimmed.append(tok)
+            expect_opt_value = False
+            continue
+        if tok in ("-", "--"):
+            trimmed.extend(seg[len(trimmed) :])
+            return trimmed
+        if tok.startswith("--"):
+            trimmed.append(tok)
+            if tok == "--check-hash-based-pycs":
+                expect_opt_value = True
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            if tok[1].isdigit():
+                trimmed.append(tok)
+                continue
+            trimmed.append(tok)
+            chars = tok[1:]
+            for idx, ch in enumerate(chars):
+                if ch == "c":
+                    return trimmed
+                if ch == "m":
+                    trimmed.extend(seg[len(trimmed) :])
+                    return trimmed
+                if ch in _PYTHON_VALUE_FLAGS:
+                    if idx + 1 >= len(chars):
+                        expect_opt_value = True
+                    break
+            continue
+        trimmed.extend(seg[len(trimmed) :])
+        return trimmed
+    return trimmed
+
+
+def _build_initial_command_segments(raw_exec: Any, raw_args: Any) -> list[list[str]]:
+    exec_text = _to_cmd_text(raw_exec) if (raw_exec is not None and raw_exec != "") else ""
+    if isinstance(raw_args, (list, tuple)):
+        arg_list = [_to_cmd_text(item) for item in raw_args]
+        if not exec_text:
+            return [arg_list] if arg_list else []
+        if not arg_list:
+            return [[exec_text]]
+        if _is_same_executable_token(exec_text, arg_list[0]):
+            return [[exec_text, *arg_list[1:]]]
+        if arg_list[0].startswith(("-", "/")):
+            return [[exec_text, *arg_list]]
+        return [[exec_text, *arg_list[1:]], [arg_list[0]]]
+    if isinstance(raw_args, (str, bytes)):
+        text = _to_cmd_text(raw_args)
+        arg_segs = _split_shell_segments_aware(text)
+        if not exec_text:
+            return arg_segs
+        if not arg_segs:
+            return [[exec_text]]
+        if _is_same_executable_token(exec_text, arg_segs[0][0]):
+            arg_segs[0][0] = exec_text
+            return arg_segs
+        if arg_segs[0][0].startswith(("-", "/")):
+            arg_segs[0] = [exec_text, *arg_segs[0]]
+            return arg_segs
+        return [[exec_text], *arg_segs]
+    return [[exec_text]] if exec_text else []
 
 
 def _extract_command_tokens(raw_exec: Any, raw_args: Any, *, stop_at_dash_c: bool) -> list[str]:
-    tokens: list[str] = []
-    if raw_exec is not None and raw_exec != "":
-        raw_text = (
-            os.fsdecode(os.fspath(raw_exec))
-            if isinstance(raw_exec, (str, bytes, os.PathLike))
-            else str(raw_exec)
-        )
-        tokens.append(raw_text)
-    if isinstance(raw_args, (list, tuple)):
-        for item in raw_args:
-            item_text = (
-                os.fsdecode(os.fspath(item))
-                if isinstance(item, (str, bytes, os.PathLike))
-                else str(item)
-            )
-            tokens.append(item_text)
-    elif isinstance(raw_args, (str, bytes)):
-        text = raw_args.decode("utf-8", errors="replace") if isinstance(raw_args, bytes) else raw_args
-        tokens.extend(_split_shell_segments(text))
-    tokens = _expand_shell_command_tokens(tokens)
-    if not stop_at_dash_c or not tokens or not _is_python_executable(tokens[0]):
-        return tokens
-    trimmed: list[str] = []
-    for tok in tokens:
-        if tok == "-c":
-            break
-        trimmed.append(tok)
-    return trimmed
+    initial_segments = _build_initial_command_segments(raw_exec, raw_args)
+    strip_top_at = raw_exec is None and isinstance(raw_args, (str, bytes))
+    expanded: list[list[str]] = []
+    for seg in initial_segments:
+        expanded.extend(_expand_segment_recursive(seg, depth=0, ps_context=False, strip_at=strip_top_at))
+    final_segments: list[list[str]] = []
+    for seg in expanded:
+        if not seg:
+            continue
+        if stop_at_dash_c:
+            if seg[0] == _PS_SEG_MARKER and len(seg) > 1:
+                final_segments.append([_PS_SEG_MARKER, *_trim_python_segment_at_dash_c(seg[1:])])
+            else:
+                final_segments.append(_trim_python_segment_at_dash_c(seg))
+        else:
+            final_segments.append(seg)
+    flattened: list[str] = []
+    for idx, seg in enumerate(final_segments):
+        if idx > 0:
+            flattened.append(_CMD_SEG_SEP)
+        flattened.extend(seg)
+    return flattened
 
 
 def _token_matches_blocked_provider(tok: str, policy: LiveAssetPolicy) -> Optional[str]:
@@ -654,7 +995,7 @@ def _token_matches_blocked_provider(tok: str, policy: LiveAssetPolicy) -> Option
     stripped = tok.strip()
     if not stripped or (stripped.startswith("-") and not stripped.startswith("--")):
         return None
-    base = os.path.basename(stripped.replace("/", os.sep)).lower()
+    base = _cmd_basename(stripped)
     if base in _BLOCKED_PROVIDER_BASENAMES:
         return f"blocked provider executable/script {base!r}"
     if base in _BLOCKED_EGRESS_TOOLS:
@@ -681,31 +1022,252 @@ def _is_blocked_module_name(mod_name: str) -> bool:
     )
 
 
-def _check_command_for_provider_block(event: str, tokens: list[str], policy: LiveAssetPolicy) -> None:
-    if not policy.block_provider_subprocesses:
-        return
-    expect_module = False
+def _split_flattened_segments(tokens: list[str]) -> list[list[str]]:
+    segments: list[list[str]] = []
+    cur: list[str] = []
     for tok in tokens:
+        if tok == _CMD_SEG_SEP:
+            if cur:
+                segments.append(cur)
+                cur = []
+            continue
+        cur.append(tok)
+    if cur:
+        segments.append(cur)
+    return segments
+
+
+def _check_ps_segment_for_http(event: str, seg: list[str]) -> None:
+    for tok in seg:
+        clean = tok.strip().strip("\"'").lstrip("@&.").lower()
+        if not clean:
+            continue
+        cmd_tail = clean.rsplit("\\", 1)[-1]
+        if cmd_tail in _BLOCKED_PS_HTTP_CMDLETS:
+            _raise_blocked(
+                f"Live-Asset Firewall blocked {event}: blocked PowerShell HTTP cmdlet {tok!r}"
+            )
+        type_norm = clean.replace("[", "").replace("]", "")
+        if any(http_type in type_norm for http_type in _BLOCKED_PS_HTTP_TYPES):
+            _raise_blocked(
+                f"Live-Asset Firewall blocked {event}: blocked PowerShell HTTP type {tok!r}"
+            )
+
+
+def _check_python_short_cluster(event: str, cluster: str) -> tuple[bool, bool, bool, bool]:
+    """Validate a Python short-flag cluster; return (in_opts, expect_module, expect_value, stop_seg)."""
+    for idx, ch in enumerate(cluster):
+        if ch in _PYTHON_ISOLATION_FLAGS:
+            _raise_blocked(
+                f"Live-Asset Firewall blocked {event}: Python isolation flag -{ch} bypasses offline firewall"
+            )
+        if ch == "m":
+            attached_mod = cluster[idx + 1 :]
+            if attached_mod:
+                if _is_blocked_module_name(attached_mod):
+                    _raise_blocked(
+                        f"Live-Asset Firewall blocked {event} invoking offline-disallowed module {attached_mod!r}"
+                    )
+                return False, False, False, False
+            return True, True, False, False
+        if ch == "c":
+            return False, False, False, True
+        if ch in _PYTHON_VALUE_FLAGS:
+            return True, False, (idx + 1 >= len(cluster)), False
+    return True, False, False, False
+
+
+def _check_python_segment(event: str, seg: list[str], policy: LiveAssetPolicy) -> None:
+    head_reason = _token_matches_blocked_provider(seg[0], policy)
+    if head_reason is not None:
+        _raise_blocked(f"Live-Asset Firewall blocked {event}: {head_reason}")
+    in_opts = True
+    expect_module = False
+    expect_value = False
+    for tok in seg[1:]:
         if expect_module:
             if _is_blocked_module_name(tok):
                 _raise_blocked(
                     f"Live-Asset Firewall blocked {event} invoking offline-disallowed module {tok!r}"
                 )
             expect_module = False
+            in_opts = False
             continue
-        if tok == "-m":
-            expect_module = True
+        if expect_value:
+            expect_value = False
+            reason = _token_matches_blocked_provider(tok, policy)
+            if reason is not None:
+                _raise_blocked(f"Live-Asset Firewall blocked {event}: {reason}")
             continue
-        if tok.startswith("-m") and len(tok) > 2:
-            attached_mod = tok[2:]
-            if _is_blocked_module_name(attached_mod):
-                _raise_blocked(
-                    f"Live-Asset Firewall blocked {event} invoking offline-disallowed module {attached_mod!r}"
-                )
-            continue
+        if in_opts:
+            if tok in ("-", "--"):
+                in_opts = False
+                continue
+            if tok.startswith("--"):
+                if tok == "--check-hash-based-pycs":
+                    expect_value = True
+                continue
+            if tok.startswith("-") and len(tok) > 1:
+                if tok[1].isdigit():
+                    continue
+                in_opts, expect_module, expect_value, stop_seg = _check_python_short_cluster(event, tok[1:])
+                if stop_seg:
+                    return
+                continue
+            in_opts = False
         reason = _token_matches_blocked_provider(tok, policy)
         if reason is not None:
             _raise_blocked(f"Live-Asset Firewall blocked {event}: {reason}")
+
+
+def _check_single_segment(event: str, seg: list[str], policy: LiveAssetPolicy) -> None:
+    if not seg:
+        return
+    if _is_python_executable(seg[0]):
+        _check_python_segment(event, seg, policy)
+        return
+    for tok in seg:
+        reason = _token_matches_blocked_provider(tok, policy)
+        if reason is not None:
+            _raise_blocked(f"Live-Asset Firewall blocked {event}: {reason}")
+
+
+def _is_isolated_loopback_spacy_url(raw_url: str, policy: LiveAssetPolicy) -> bool:
+    try:
+        parts = urllib.parse.urlsplit(raw_url.strip())
+    except ValueError:
+        return False
+    if parts.scheme.lower() != "http":
+        return False
+    host = (parts.hostname or "").strip().lower()
+    if not host or host in ("0.0.0.0", "::") or not _is_loopback_or_wildcard(host):
+        return False
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    if port is None or port < 1 or port > 65535:
+        return False
+    return port not in policy.protected_ports
+
+
+def _is_allowed_isolated_core_extraction(
+    event: str,
+    segments: list[list[str]],
+    policy: LiveAssetPolicy,
+) -> bool:
+    """Permit direct local kardenwort.core.kardenwort strictly with --structured-output and isolated loopback twin."""
+    if event != "subprocess.Popen" or len(segments) != 1:
+        return False
+    seg = segments[0]
+    if len(seg) < 4 or seg[0] == _PS_SEG_MARKER or not _is_python_executable(seg[0]):
+        return False
+    head_reason = _token_matches_blocked_provider(seg[0], policy)
+    if head_reason is not None:
+        try:
+            head_cands = _candidate_norms(seg[0].strip())
+        except (OSError, ValueError):
+            return False
+        if not any(c in policy.kardenwort_python_paths for c in head_cands):
+            return False
+
+    # Parse Python options before -m: reject any isolation flag (-I/-E/-S) and require exact kardenwort.core.kardenwort.
+    mod_idx: Optional[int] = None
+    mod_name: Optional[str] = None
+    expect_value = False
+    idx = 1
+    while idx < len(seg):
+        tok = seg[idx]
+        if expect_value:
+            expect_value = False
+            idx += 1
+            continue
+        if tok in ("-", "--"):
+            return False
+        if tok.startswith("--"):
+            if tok == "--check-hash-based-pycs":
+                expect_value = True
+            idx += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            if tok[1].isdigit():
+                idx += 1
+                continue
+            chars = tok[1:]
+            for c_pos, ch in enumerate(chars):
+                if ch in _PYTHON_ISOLATION_FLAGS or ch == "c":
+                    return False
+                if ch == "m":
+                    attached = chars[c_pos + 1 :]
+                    if attached:
+                        mod_name = attached
+                        mod_idx = idx + 1
+                    elif idx + 1 < len(seg):
+                        mod_name = seg[idx + 1]
+                        mod_idx = idx + 2
+                    else:
+                        return False
+                    break
+                if ch in _PYTHON_VALUE_FLAGS:
+                    if c_pos + 1 >= len(chars):
+                        expect_value = True
+                    break
+            if mod_idx is not None:
+                break
+            idx += 1
+            continue
+        return False
+
+    if mod_idx is None or (mod_name or "").strip().lower() != "kardenwort.core.kardenwort":
+        return False
+
+    mod_args = seg[mod_idx:]
+    has_structured = False
+    spacy_urls: list[str] = []
+    arg_i = 0
+    while arg_i < len(mod_args):
+        tok = mod_args[arg_i]
+        if _token_matches_blocked_provider(tok, policy) is not None:
+            return False
+        if tok in ("--structured-output", "--json-ipc"):
+            has_structured = True
+        elif tok == "--output-file" or tok.startswith("--output-file="):
+            return False
+        elif tok == "--spacy-server-url":
+            if arg_i + 1 >= len(mod_args):
+                return False
+            spacy_urls.append(mod_args[arg_i + 1])
+            arg_i += 1
+        elif tok.startswith("--spacy-server-url="):
+            spacy_urls.append(tok.split("=", 1)[1])
+        arg_i += 1
+
+    if not has_structured or len(spacy_urls) != 1:
+        return False
+    return _is_isolated_loopback_spacy_url(spacy_urls[0], policy)
+
+
+def _check_command_for_provider_block(event: str, tokens: list[str], policy: LiveAssetPolicy) -> None:
+    if not policy.block_provider_subprocesses:
+        return
+    segments = _split_flattened_segments(tokens)
+    if _is_allowed_isolated_core_extraction(event, segments, policy):
+        return
+    for seg in segments:
+        if seg[0] == _DEPTH_EXCEEDED_SENTINEL:
+            _raise_blocked(
+                f"Live-Asset Firewall blocked {event}: nested shell expansion exceeded depth {_MAX_SHELL_EXPAND_DEPTH}"
+            )
+        if seg[0] == _PS_ENCODED_SENTINEL:
+            _raise_blocked(
+                f"Live-Asset Firewall blocked {event}: PowerShell -EncodedCommand is disallowed offline"
+            )
+        if seg[0] == _PS_SEG_MARKER:
+            actual = seg[1:]
+            _check_ps_segment_for_http(event, actual)
+            _check_single_segment(event, actual, policy)
+            continue
+        _check_single_segment(event, seg, policy)
 
 
 def _handle_open_event(args: tuple[Any, ...], policy: LiveAssetPolicy) -> None:
@@ -811,7 +1373,7 @@ def _handle_urllib_event(args: tuple[Any, ...], policy: LiveAssetPolicy) -> None
 
 
 def _handle_subprocess_event(event: str, args: tuple[Any, ...], policy: LiveAssetPolicy) -> None:
-    if event == "subprocess.Popen":
+    if event in ("subprocess.Popen", "os.exec"):
         raw_exec = args[0] if len(args) > 0 else None
         raw_args = args[1] if len(args) > 1 else None
         tokens = _extract_command_tokens(raw_exec, raw_args, stop_at_dash_c=True)
@@ -822,7 +1384,10 @@ def _handle_subprocess_event(event: str, args: tuple[Any, ...], policy: LiveAsse
         tokens = _extract_command_tokens(raw_exec, raw_args, stop_at_dash_c=True)
         _check_command_for_provider_block(event, tokens, policy)
     elif event == "os.system" and args:
-        tokens = _extract_command_tokens(None, args[0], stop_at_dash_c=False)
+        if os.name == "nt":
+            tokens = _extract_command_tokens("cmd.exe", ["cmd.exe", "/c", _to_cmd_text(args[0])], stop_at_dash_c=False)
+        else:
+            tokens = _extract_command_tokens(None, args[0], stop_at_dash_c=False)
         _check_command_for_provider_block(event, tokens, policy)
     elif event == "os.startfile" and args:
         tokens = _extract_command_tokens(args[0], None, stop_at_dash_c=False)
@@ -860,7 +1425,7 @@ def _check_event_against_policy(event: str, args: tuple[Any, ...], policy: LiveA
         _handle_host_lookup_event(event, args, policy)
     elif event == "urllib.Request":
         _handle_urllib_event(args, policy)
-    elif event in ("subprocess.Popen", "os.spawn", "os.system", "os.startfile"):
+    elif event in ("subprocess.Popen", "os.spawn", "os.exec", "os.system", "os.startfile"):
         _handle_subprocess_event(event, args, policy)
 
 
@@ -1025,6 +1590,7 @@ def checked_firewall_lifetime(
     repo_root: Path,
     *,
     policy: Optional[LiveAssetPolicy] = None,
+    extra_policies: Sequence[LiveAssetPolicy] = (),
     on_teardown: Optional[Callable[[], None]] = None,
     violation_log_path: Optional[Path] = None,
 ) -> Iterator[LiveAssetPolicy]:
@@ -1056,7 +1622,7 @@ def checked_firewall_lifetime(
     resolved_log = Path(violation_log_path).resolve() if violation_log_path is not None else None
     with _STATE.lock:
         _STATE.policy = active_policy
-        _STATE.extra_policies = ()
+        _STATE.extra_policies = tuple(extra_policies)
         if not _STATE.hook_installed:
             sys.addaudithook(_audit_hook)
             _STATE.hook_installed = True

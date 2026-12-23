@@ -763,7 +763,11 @@ def run_benchmark(
         try:
             with scoped_env_and_cwd(scoped_env):
                 with checked_firewall_lifetime(
-                    effective_root, on_teardown=teardown_hook, violation_log_path=violation_log
+                    effective_root,
+                    policy=policies[0],
+                    extra_policies=policies[1:],
+                    on_teardown=teardown_hook,
+                    violation_log_path=violation_log,
                 ):
                     with scoped_env_and_cwd(
                         {"SSLKEYLOGFILE": None, "CHROME_LOG_FILE": iso_env["CHROME_LOG_FILE"]},

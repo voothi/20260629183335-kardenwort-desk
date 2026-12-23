@@ -199,9 +199,9 @@ def _select_subprocess_summary(stdout: str, stderr: str, ok: bool, returncode: i
 
 def _validate_caller_pytest_env(env: Mapping[str, str] | None = None) -> str | None:
     source_env = os.environ if env is None else env
-    addopts = str(source_env.get("PYTEST_ADDOPTS", "") or "").strip()
-    if addopts:
-        return f"unauthorized PYTEST_ADDOPTS environment override detected: {addopts!r}"
+    for key, val in source_env.items():
+        if key.upper() == "PYTEST_ADDOPTS" and str(val or "").strip():
+            return f"unauthorized PYTEST_ADDOPTS environment override detected: {str(val).strip()!r}"
     return None
 
 
@@ -235,6 +235,12 @@ def _ensure_chrome_log_file(merged: dict[str, str], log_dir: Path | None) -> Non
     merged["CHROME_LOG_FILE"] = str((target_dir / f"chromium-gate-{os.getpid()}.log").resolve())
 
 
+def _pop_env_ci(env_map: dict[str, str], target_name: str) -> None:
+    upper = target_name.upper()
+    for key in [k for k in env_map if k.upper() == upper]:
+        env_map.pop(key, None)
+
+
 def _build_subprocess_env(
     env: Mapping[str, str] | None,
     *,
@@ -243,11 +249,12 @@ def _build_subprocess_env(
     clear_live_e6: bool = True,
 ) -> dict[str, str]:
     merged = dict(os.environ if env is None else env)
-    merged.pop("SSLKEYLOGFILE", None)
+    _pop_env_ci(merged, "SSLKEYLOGFILE")
     if clear_live_e6:
-        merged.pop("KARDENWORT_ALLOW_LIVE_E6", None)
+        _pop_env_ci(merged, "KARDENWORT_ALLOW_LIVE_E6")
+        _pop_env_ci(merged, "KARDENWORT_RUN_LIVE_E6")
     if strip_pytest_addopts:
-        merged.pop("PYTEST_ADDOPTS", None)
+        _pop_env_ci(merged, "PYTEST_ADDOPTS")
     _prepend_pythonpath(merged, str(REPO_ROOT))
     _ensure_chrome_log_file(merged, log_dir)
     return merged
@@ -641,13 +648,23 @@ _PRIVATE_PATH_MARKERS = (
     "..\\",
 )
 _ABS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_EMBEDDED_DRIVE_RE = re.compile(r"(?:^|[\s\[\(\"'=,;-])[A-Za-z]:[/\\]")
+_EMBEDDED_UNC_RE = re.compile(r"(?:^|[\s\[\(\"'=,;-])\\\\[A-Za-z0-9._-]+\\")
+_TRAVERSAL_RE = re.compile(r"(?:^|[/\\])\.\.(?:$|[/\\\]\)\s\"'=,;])")
 
 
 def _is_forbidden_inventory_string(value: str) -> bool:
-    low = value.lower()
+    stripped = value.strip()
+    low = stripped.lower()
     if any(marker in low for marker in _PRIVATE_PATH_MARKERS):
         return True
-    return bool(_ABS_DRIVE_RE.match(value) or value.startswith("/") or value.startswith("\\"))
+    if stripped == ".." or stripped.startswith("/") or stripped.startswith("\\"):
+        return True
+    if _ABS_DRIVE_RE.match(stripped) or _EMBEDDED_DRIVE_RE.search(stripped):
+        return True
+    if _EMBEDDED_UNC_RE.search(stripped) or _TRAVERSAL_RE.search(stripped):
+        return True
+    return False
 
 
 def _validate_inventory_tier_list(section: str, tier_key: Any, items: Any) -> None:
@@ -678,6 +695,23 @@ def _validate_inventory_node_markers(nid: Any, markers: Any) -> None:
 
 
 def _validate_inventory_no_private_paths(raw: Mapping[str, Any]) -> None:
+    reviewed_rev = raw.get("reviewed_revision")
+    if (
+        not isinstance(reviewed_rev, str)
+        or not reviewed_rev.strip()
+        or "holdout" in reviewed_rev.lower()
+        or _is_forbidden_inventory_string(reviewed_rev)
+    ):
+        raise ValueError(f"quality-gate inventory has invalid or forbidden reviewed_revision: {reviewed_rev!r}")
+    for top_key, top_val in raw.items():
+        if str(top_key).strip().lower() == "holdout" or _is_forbidden_inventory_string(str(top_key)):
+            raise ValueError(f"quality-gate inventory contains forbidden top-level key: {top_key!r}")
+        if isinstance(top_val, str) and (
+            "holdout" in top_val.lower() or _is_forbidden_inventory_string(top_val)
+        ):
+            raise ValueError(
+                f"quality-gate inventory contains forbidden top-level value for {top_key!r}: {top_val!r}"
+            )
     for section in ("populations", "deselected_by_tier"):
         _validate_inventory_section_entries(section, raw.get(section))
     item_markers = raw.get("item_markers")

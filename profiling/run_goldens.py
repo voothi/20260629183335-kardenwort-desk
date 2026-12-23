@@ -569,7 +569,13 @@ def _run_isolated_goldens(
 
     try:
         with scoped_env_and_cwd(scoped_env, cwd=owned_cwd):
-            with checked_firewall_lifetime(fw_root, on_teardown=teardown_hook, violation_log_path=violation_log):
+            with checked_firewall_lifetime(
+                fw_root,
+                policy=policies[0],
+                extra_policies=policies[1:],
+                on_teardown=teardown_hook,
+                violation_log_path=violation_log,
+            ):
                 with (
                     _isolated_controller_enqueue_server(
                         testing_cfg.controller_port, controller_excluded_ports, ISOLATED_GOLDEN_TOKEN

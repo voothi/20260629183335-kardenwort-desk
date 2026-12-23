@@ -870,37 +870,55 @@ def _verify_german_edge_case_dom(page: Any) -> None:
 def _observe_audio_dispatch(
     world: E2EWorld,
     page: Any,
-    audio_mode: str,
     tisch_tok: Any,
     audio_reqs: list[str],
 ) -> dict[str, Any]:
     before_calls = len(world.tts.read_calls())
     before_reqs = len(audio_reqs)
-    page.evaluate("() => { window.__kwSpeechCalls = []; }")
-    if audio_mode == "browser_tts":
-        tisch_tok.click()
-        page.wait_for_function("() => Array.isArray(window.__kwSpeechCalls) && window.__kwSpeechCalls.length >= 1")
-        speech_calls = page.evaluate("() => window.__kwSpeechCalls")
-        return {
-            "speech_calls": speech_calls,
-            "audio_reqs": list(audio_reqs[before_reqs:]),
-            "new_tts_calls": world.tts.read_calls()[before_calls:],
-            "synth_status": None,
-            "synth_content_type": "",
-            "synth_text": "",
-        }
+    before_perf = int(
+        page.evaluate(
+            "() => performance.getEntriesByType('resource')"
+            ".filter(e => e.name.includes('/api/v1/audio/synthesize')).length"
+        )
+    )
+    synth_responses: list[dict[str, Any]] = []
 
-    with page.expect_response(lambda r: "/api/v1/audio/synthesize" in r.url) as resp_info:
+    def _on_response(resp: Any) -> None:
+        if "/api/v1/audio/synthesize" in resp.url:
+            synth_responses.append(
+                {
+                    "status": resp.status,
+                    "content_type": resp.headers.get("content-type") or "",
+                    "text": (resp.request.post_data_json or {}).get("text", ""),
+                }
+            )
+
+    page.evaluate("() => { window.__kwSpeechCalls = []; }")
+    page.on("response", _on_response)
+    try:
         tisch_tok.click()
-    resp = resp_info.value
+        page.wait_for_function(
+            """(prevPerf) => {
+                const speech = Array.isArray(window.__kwSpeechCalls) && window.__kwSpeechCalls.length >= 1;
+                const synth = performance.getEntriesByType('resource')
+                    .filter(e => e.name.includes('/api/v1/audio/synthesize')).length > prevPerf;
+                return speech || synth;
+            }""",
+            arg=before_perf,
+        )
+        _settle_frames(page)
+    finally:
+        page.remove_listener("response", _on_response)
+
     speech_calls = page.evaluate("() => window.__kwSpeechCalls || []")
+    last_synth = synth_responses[-1] if synth_responses else None
     return {
         "speech_calls": speech_calls,
         "audio_reqs": list(audio_reqs[before_reqs:]),
         "new_tts_calls": world.tts.read_calls()[before_calls:],
-        "synth_status": resp.status,
-        "synth_content_type": resp.headers.get("content-type") or "",
-        "synth_text": (resp.request.post_data_json or {}).get("text", ""),
+        "synth_status": last_synth["status"] if last_synth else None,
+        "synth_content_type": last_synth["content_type"] if last_synth else "",
+        "synth_text": last_synth["text"] if last_synth else "",
     }
 
 
@@ -1000,7 +1018,6 @@ def _observe_interaction_case(
     e2e_world: E2EWorld,
     e2e_page: Any,
     zid: str,
-    case: dict[str, str],
     offline_probe_state: dict[str, int],
     audio_reqs: list[str],
     *,
@@ -1018,7 +1035,7 @@ def _observe_interaction_case(
 
     before_geom = _full_line_geometry_snapshot(e2e_page)
     tisch_tok = e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="tisch"]:visible').first
-    audio_evidence = _observe_audio_dispatch(e2e_world, e2e_page, case["audio"], tisch_tok, audio_reqs)
+    audio_evidence = _observe_audio_dispatch(e2e_world, e2e_page, tisch_tok, audio_reqs)
     _assert_lines_and_rects_unchanged(before_geom, _full_line_geometry_snapshot(e2e_page))
 
     tisch_tok.click(button="right")
@@ -1063,7 +1080,6 @@ def test_ui_interaction_pairwise_matrix(
         e2e_world,
         e2e_page,
         zid,
-        case,
         offline_probe_state,
         audio_reqs,
         click_overview=(case["display_mode"] == "overview"),
@@ -1078,7 +1094,7 @@ def test_ui_interaction_matrix_forced_ignored_settings_detected_live(
     e2e_page: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Phase 5 Task 5.5: Live ignored provider and swapped display_mode fail observed verification."""
+    """Phase 5 Task 5.5 / Step 7.17 Task 3.2: Live ignored provider, display_mode, and audio fail immediately."""
     # 1. Expected provider='google', forced runtime provider='argos' -> AssertionError mentions 'provider'
     fake_google_case = {
         "display_mode": "single",
@@ -1088,17 +1104,19 @@ def test_ui_interaction_matrix_forced_ignored_settings_detected_live(
         "audio": "browser_tts",
     }
     e2e_page.add_init_script(_BROWSER_TTS_STUB_JS)
+    audio_reqs: list[str] = []
+    e2e_page.on("request", lambda req: audio_reqs.append(req.url) if "/api/v1/audio/synthesize" in req.url else None)
     offline_state = _apply_interaction_case_config(e2e_world, fake_google_case, monkeypatch=monkeypatch)
     e2e_world.config.set("pipeline", "lemma_reprocess_provider", "argos")
     zid_p = "20261221550001"
     _seed_interaction_matrix_session(e2e_world, zid_p, single_sentence=True)
     e2e_page.set_viewport_size({"width": 1024, "height": 768})
-    audio_reqs: list[str] = []
     obs_p = _observe_interaction_case(
-        e2e_world, e2e_page, zid_p, fake_google_case, offline_state, audio_reqs, click_overview=False
+        e2e_world, e2e_page, zid_p, offline_state, audio_reqs, click_overview=False
     )
     assert obs_p["display_mode"] == "single"
     assert obs_p["provider"] == "argos"
+    assert obs_p["audio"] == "browser_tts"
     with pytest.raises(AssertionError, match="provider"):
         _assert_effective_runtime_settings(fake_google_case, obs_p)
 
@@ -1106,6 +1124,22 @@ def test_ui_interaction_matrix_forced_ignored_settings_detected_live(
     fake_multi_case = dict(fake_google_case, display_mode="multi", provider="argos")
     with pytest.raises(AssertionError, match="display_mode"):
         _assert_effective_runtime_settings(fake_multi_case, obs_p)
+
+    # 3. Expected audio='stateless_gtts' while runtime actually used 'browser_tts' -> fails immediately with 'audio'
+    fake_stateless_case = dict(fake_google_case, provider="argos", audio="stateless_gtts")
+    with pytest.raises(AssertionError, match="audio"):
+        _assert_effective_runtime_settings(fake_stateless_case, obs_p)
+
+    # 4. Expected audio='browser_tts', forced runtime audio='stateless_gtts' -> observed immediately without timeout
+    e2e_world.config.set("audio", "playback_engine", "stateless_gtts")
+    zid_a = "20261223550002"
+    _seed_interaction_matrix_session(e2e_world, zid_a, single_sentence=True)
+    obs_a = _observe_interaction_case(
+        e2e_world, e2e_page, zid_a, offline_state, audio_reqs, click_overview=False
+    )
+    assert obs_a["audio"] == "stateless_gtts"
+    with pytest.raises(AssertionError, match="audio"):
+        _assert_effective_runtime_settings(dict(fake_google_case, provider="argos", audio="browser_tts"), obs_a)
 
 
 def test_ui_interaction_matrix_concurrent_save_and_edge_cases(
