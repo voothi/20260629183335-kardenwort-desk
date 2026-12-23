@@ -915,7 +915,7 @@ def _parse_shell_body_parts(
     if len(parts) == 1:
         return _split_shell_segments_aware(parts[0], is_cmd=is_cmd, is_powershell=False)
     op_tokens = _CMD_OP_TOKENS if is_cmd else _SHELL_OP_TOKENS
-    op_chars = _CMD_OP_CHARS if is_cmd else _SHELL_OP_CHARS
+    op_chars = _CMD_OP_CHARS if is_cmd else _POSIX_OP_CHARS
     segments: list[list[str]] = []
     cur: list[str] = []
     for part in parts:
@@ -1242,7 +1242,8 @@ def _try_shell_str_with_exec(exec_text: str, lead_tok: str, tail: str, full_text
         return [_build_shell_string_segment(exec_text, tail), [lead_tok]]
     lead_shell = _resolve_lead_shell_and_tail(lead_tok, tail)
     if not _is_same_executable_token(exec_text, lead_tok) and lead_shell is not None:
-        return [[exec_text], _build_shell_string_segment(lead_shell[0], lead_shell[1])]
+        exec_args = _tokenize_cmdline_no_ops(tail, allow_single_quote=False)
+        return [[exec_text, *exec_args], _build_shell_string_segment(lead_shell[0], lead_shell[1])]
     return None
 
 
@@ -1255,14 +1256,15 @@ def _attach_exec_to_arg_segs(exec_text: str, arg_segs: list[list[str]]) -> list[
     if arg_segs[0][0].startswith(("-", "/")):
         arg_segs[0] = [exec_text, *arg_segs[0]]
         return arg_segs
-    return [[exec_text], *arg_segs]
+    return [[exec_text, *arg_segs[0][1:]], [arg_segs[0][0]], *arg_segs[1:]]
 
 
 def _build_str_with_exec(exec_text: str, lead_tok: str, tail: str, full_text: str) -> list[list[str]]:
     shell_segs = _try_shell_str_with_exec(exec_text, lead_tok, tail, full_text)
     if shell_segs is not None:
         return shell_segs
-    return _attach_exec_to_arg_segs(exec_text, _split_shell_segments_aware(full_text))
+    tokens = _tokenize_cmdline_no_ops(full_text, allow_single_quote=False)
+    return _attach_exec_to_arg_segs(exec_text, [tokens] if tokens else [])
 
 
 def _build_str_command_segments(exec_text: str, text: str) -> list[list[str]]:
@@ -1274,7 +1276,8 @@ def _build_str_command_segments(exec_text: str, text: str) -> list[list[str]]:
     lead_shell = _resolve_lead_shell_and_tail(lead_tok, tail)
     if lead_shell is not None:
         return [_build_shell_string_segment(lead_shell[0], lead_shell[1])]
-    return _split_shell_segments_aware(text)
+    tokens = _tokenize_cmdline_no_ops(text, allow_single_quote=False)
+    return [tokens] if tokens else []
 
 
 def _build_initial_command_segments(raw_exec: Any, raw_args: Any) -> list[list[str]]:

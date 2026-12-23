@@ -6009,8 +6009,37 @@ def test_step718_live_audit_hook_windows_subprocess_containment(tmp_path: Path):
     )
     fake_policy = LiveAssetPolicy.from_repo(fake_repo)
     comspec = os.environ.get("COMSPEC", "cmd.exe")
+    spaced_dir = tmp_path / "dir with spaces"
+    spaced_dir.mkdir()
+    win_provider_path = str(tmp_path / "translate_google.py")
+    win_spaced_provider_path = str(spaced_dir / "translate_google.py")
 
     blocked_calls = [
+        # Windows non-shell CreateProcessW list2cmdline backslash/quote/UNC/spoofed-argv0 controls
+        ("win-nonshell-backslash-provider-path", lambda: subprocess.Popen(
+            [sys.executable, win_provider_path, "--source", "de"]
+        )),
+        ("win-nonshell-spaced-backslash-provider-path", lambda: subprocess.Popen(
+            [sys.executable, win_spaced_provider_path]
+        )),
+        ("win-nonshell-apostrophe-before-provider-path", lambda: subprocess.Popen(
+            [sys.executable, "script.py", "--text", "don't", win_provider_path]
+        )),
+        ("win-nonshell-unc-provider-path", lambda: subprocess.Popen(
+            [sys.executable, r"\\server\share\translate_google.py"]
+        )),
+        ("win-nonshell-trailing-backslash-quote-provider", lambda: subprocess.Popen(
+            [sys.executable, r"C:\dir\\", win_provider_path]
+        )),
+        ("win-nonshell-spoofed-argv0-module", lambda: subprocess.Popen(
+            ["spoofed_argv0", "-um", "deep_translator"], executable=sys.executable
+        )),
+        ("win-nonshell-spoofed-argv0-isolation-flag", lambda: subprocess.Popen(
+            ["spoofed_argv0", "-I", "-c", "pass"], executable=sys.executable
+        )),
+        ("win-nonshell-spoofed-shell-argv0-module", lambda: subprocess.Popen(
+            ["cmd.exe", "-um", "deep_translator"], executable=sys.executable
+        )),
         ("popen-shell-true-ps-semicolon", lambda: subprocess.Popen(
             "powershell -c echo ok; iwr http://example.com", shell=True
         )),
@@ -6190,14 +6219,18 @@ def test_step718_live_audit_hook_windows_subprocess_containment(tmp_path: Path):
                 sentinel_state.active = False
 
         # Positive offline controls: legitimate Python subprocess runs cleanly under live firewall
-        proc = subprocess.run(
-            [sys.executable, "-c", "print('offline-ok')"],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=15,
-        )
-        assert proc.stdout.strip() == "offline-ok"
+        for code_str, expected_out in (
+            ("print('offline-ok')", "offline-ok"),
+            ("print('curl')", "curl"),
+        ):
+            proc = subprocess.run(
+                [sys.executable, "-c", code_str],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+            assert proc.stdout.strip() == expected_out
 
         # Allowed isolated kardenwort.core.kardenwort loopback invocation passes firewall hook
         sentinel_state.active = True
