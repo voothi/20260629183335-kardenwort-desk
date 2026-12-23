@@ -5998,6 +5998,7 @@ class SqliteStorageAdapter(StorageAdapter):
             restore_sent_ipa_idx = restore_plan.col("sentence_source_ipa")
             restore_sent_audio_idx = restore_plan.col("sentence_source_audio")
             restore_tok_ord_idx = restore_plan.col("token_order")
+            restore_word_dest_idx = restore_plan.col("word_translation")
             restore_word_dst_inf_idx = restore_plan.col("word_destination_inflected")
             restore_leitner_box_idx = restore_plan.col("leitner_box")
             restore_leitner_due_idx = restore_plan.col("leitner_due")
@@ -6090,7 +6091,7 @@ class SqliteStorageAdapter(StorageAdapter):
                     elif h_lower in ("wordsourceinflectedform2", inflected2_role_field):
                         val = extra_fields[h] if h in extra_fields else (word.get("inflected_form") or "")
                         row_cells.append(str(val if val is not None else ""))
-                    elif h_lower in ("worddestination", "word_destination", "word_translation", word_dest_role_field):
+                    elif (restore_word_dest_idx is not None and h_idx == restore_word_dest_idx) or h_lower in ("worddestination", "word_destination", "word_translation", word_dest_role_field):
                         row_cells.append(sanitize_translation_value(word.get("word_destination") or ""))
                     elif (restore_word_dst_inf_idx is not None and h_idx == restore_word_dst_inf_idx) or h_lower in ("worddestinationinflectedform", "word_destination_inflected"):
                         row_cells.append(sanitize_translation_value(word.get("word_destination_inflected") or ""))

@@ -5587,3 +5587,317 @@ def test_step717_phase1_v2_tsv_evidence_unpadded_roundtrip_and_custom_desk_colum
     assert cr[ch.index("CustomDue")] == "2027-01-15"
     assert cr[ch.index("CustomSentIpa")] == "/das haʊs/"
     assert cr[ch.index("CustomSentAudio")] == "[sound:s1.mp3]"
+
+
+def test_step718_combinatorial_v2_tsv_extra_fields_roundtrip_property(tmp_path: Path):
+    """Step 7.18 Task 1.1: Combinatorial extra_fields export->validate->SQLite import->restore->re-export property."""
+    import itertools
+    import json
+
+    import kardenwort_tsv_contracts as tc
+
+    def _seed_raw_extra_session(
+        db: KardenwortDB,
+        zid: str,
+        extra_rows: list[tuple[int, str, dict[str, Any]]],
+    ) -> None:
+        with db.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO sessions "
+                "(zid, slug, source_language, target_language, text_mode, source_raw_text, created_at, updated_at) "
+                "VALUES (?, 'combo-extra', 'de', 'ru', 'single', 'Das Haus.', "
+                "'2026-12-23T15:00:00+00:00', '2026-12-23T15:00:00+00:00');",
+                (zid,),
+            )
+            conn.execute(
+                "INSERT INTO sentences (session_zid, sentence_index, sentence_source, sentence_destination) "
+                "VALUES (?, 1, 'Das Haus.', 'Dom.');",
+                (zid,),
+            )
+            for idx, (tok_ord, lemma, extra_obj) in enumerate(extra_rows):
+                conn.execute(
+                    "INSERT INTO words "
+                    "(session_zid, sentence_index, token_order, quotation, lemma, "
+                    "word_destination, selected, extra_fields) "
+                    "VALUES (?, 1, ?, ?, ?, 'dom', 0, ?);",
+                    (zid, tok_ord, lemma, f"{lemma}_{idx}", json.dumps(extra_obj)),
+                )
+
+    def _assert_lossless_roundtrip(
+        fx: _AdminControllerFixture,
+        src_zid: str,
+        re1_zid: str,
+        re2_zid: str,
+        expected_empty_cols_by_row: dict[int, set[str]],
+    ) -> None:
+        adapter = fx.env["adapter"]
+        rest0 = adapter.restore_session(src_zid)
+        assert rest0.get("legacy_export_blocked_reason") is None, src_zid
+
+        st_dl1, raw_dl1 = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{src_zid}/tsv")
+        assert st_dl1 == 200, (src_zid, st_dl1, raw_dl1)
+        c1, h1, r1 = tc.parse_logical_tsv_stream(raw_dl1.decode("utf-8"))
+        plan1 = tc.build_tsv_header_plan(h1, role_fields=adapter._role_fields(h1))
+        meta1 = tc.parse_and_validate_desk_tsv_metadata(c1, plan1, r1, session_zid=src_zid)
+        assert meta1 is not None
+
+        for row_idx, empty_cols in expected_empty_cols_by_row.items():
+            for col in empty_cols:
+                assert r1[row_idx][h1.index(col)] == "", (src_zid, row_idx, col, r1[row_idx][h1.index(col)])
+
+        st_imp1, body_imp1 = _admin_raw_request(
+            fx.base_url, fx.token, "POST", f"/api/v1/sessions/import-tsv?session_zid={re1_zid}", raw_dl1
+        )
+        assert st_imp1 == 200, (src_zid, re1_zid, st_imp1, body_imp1)
+        rest1 = adapter.restore_session(re1_zid)
+        assert rest1["headers"] == h1
+        assert rest1["data_rows"] == r1
+
+        st_dl2, raw_dl2 = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{re1_zid}/tsv")
+        assert st_dl2 == 200, (re1_zid, st_dl2, raw_dl2)
+        c2, h2, r2 = tc.parse_logical_tsv_stream(raw_dl2.decode("utf-8"))
+        assert h2 == h1 and r2 == r1
+
+        st_imp2, body_imp2 = _admin_raw_request(
+            fx.base_url, fx.token, "POST", f"/api/v1/sessions/import-tsv?session_zid={re2_zid}", raw_dl2
+        )
+        assert st_imp2 == 200, (re1_zid, re2_zid, st_imp2, body_imp2)
+        rest2 = adapter.restore_session(re2_zid)
+        assert rest2["headers"] == rest1["headers"]
+        assert rest2["data_rows"] == rest1["data_rows"]
+        assert rest2["legacy_extra_evidence"] == rest1["legacy_extra_evidence"]
+
+    # Build Cartesian combinations of empty/non-empty across unpadded, padded, case-variant, and role-alias keys
+    combo_rows: list[tuple[int, str, dict[str, Any]]] = []
+    expected_empty_unmapped: dict[int, set[str]] = {}
+    val_states = (None, "", "val")
+    row_ord = 0
+    for unpad_v, pad_v, case_v, role_v in itertools.product(val_states, val_states, val_states, (None, "", "old")):
+        stem = f"fld{row_ord}"
+        extra: dict[str, Any] = {}
+        if unpad_v is not None:
+            extra[stem] = unpad_v
+        if pad_v is not None:
+            extra[f" {stem.capitalize()} "] = pad_v
+        if case_v is not None:
+            extra[stem.upper()] = case_v
+        if role_v is not None:
+            extra["lemma"] = role_v
+        if not extra:
+            continue
+        combo_rows.append((row_ord, "Haus", extra))
+        # Determine canonical winning value for this independent column group
+        if case_v is not None and unpad_v is not None:
+            # Uppercase ASCII sorts before lowercase among unpadded keys
+            if case_v == "":
+                expected_empty_unmapped[row_ord] = {stem.upper()}
+        elif case_v is not None:
+            if case_v == "":
+                expected_empty_unmapped[row_ord] = {stem.upper()}
+        elif unpad_v is not None:
+            if unpad_v == "":
+                expected_empty_unmapped[row_ord] = {stem}
+        elif pad_v == "":
+            expected_empty_unmapped[row_ord] = {stem.capitalize()}
+        row_ord += 1
+
+    with _AdminControllerFixture(tmp_path / "step718_combo", token="step718-combo-tok") as fx:
+        db = fx.env["db"]
+
+        # 1. Full Cartesian unmapped matrix in one session
+        _seed_raw_extra_session(db, "20261223151001", combo_rows)
+        _assert_lossless_roundtrip(
+            fx, "20261223151001", "20261223151002", "20261223151003", expected_empty_unmapped
+        )
+
+        # 2. Exact audit 20261223142818 regression cases on unmapped extra columns
+        unmapped_audit_cases = [
+            ("20261223151011", "20261223151012", "20261223151013",
+             {"note": "", " Note ": "important"}, {0: {"note"}}),
+            ("20261223151021", "20261223151022", "20261223151023",
+             {"NOTE": "", "Note": "legacy conflict"}, {0: {"NOTE"}}),
+            ("20261223151031", "20261223151032", "20261223151033",
+             {"Note": "", "NOTE": "legacy conflict"}, {}),
+            ("20261223151041", "20261223151042", "20261223151043",
+             {"  note  ": "", " Note ": "padded conflict"}, {0: {"note"}}),
+        ]
+        for z0, z1, z2, raw_extra, exp_empty in unmapped_audit_cases:
+            _seed_raw_extra_session(db, z0, [(0, "Haus", raw_extra)])
+            _assert_lossless_roundtrip(fx, z0, z1, z2, exp_empty)
+
+    # 3. Same audit cases when 'Note' IS a mapped [fields] column + HTTP forgery negative controls
+    mapped_note_ini = (
+        "[fields]\n"
+        "TokenOrder = 1\n"
+        "SentenceSourceIndex = 2\n"
+        "SentenceSource = 3\n"
+        "Quotation = 4\n"
+        "WordSource = 5\n"
+        "WordDestination = 6\n"
+        "Note = 7\n"
+    )
+    with _AdminControllerFixture(
+        tmp_path / "step718_mapped_note", token="step718-mapped-tok", mapping_text=mapped_note_ini
+    ) as fx_mapped:
+        db_m = fx_mapped.env["db"]
+        mapped_audit_cases = [
+            ("20261223151051", "20261223151052", "20261223151053",
+             {"note": "", " Note ": "important"}, {0: {"Note"}}),
+            ("20261223151061", "20261223151062", "20261223151063",
+             {"NOTE": "", "Note": "legacy conflict"}, {}),
+            ("20261223151071", "20261223151072", "20261223151073",
+             {"Note": "", "NOTE": "legacy conflict"}, {0: {"Note"}}),
+            ("20261223151081", "20261223151082", "20261223151083",
+             {"  note  ": "", " Note ": "padded conflict"}, {0: {"Note"}}),
+        ]
+        for z0, z1, z2, raw_extra, exp_empty in mapped_audit_cases:
+            _seed_raw_extra_session(db_m, z0, [(0, "Haus", raw_extra)])
+            _assert_lossless_roundtrip(fx_mapped, z0, z1, z2, exp_empty)
+
+        # Negative HTTP import controls: forged conflict_alias (missing explicit_extra_keys) & forged padded_header
+        st_src, raw_src = _admin_raw_request(
+            fx_mapped.base_url, fx_mapped.token, "GET", "/api/v1/sessions/20261223151071/tsv"
+        )
+        assert st_src == 200
+        src_c, src_h, src_r = tc.parse_logical_tsv_stream(raw_src.decode("utf-8"))
+        src_meta_line = tc.extract_desk_tsv_metadata_line(src_c)
+        assert src_meta_line is not None
+        src_meta = json.loads(src_meta_line[len(tc.DESK_TSV_META_PREFIX):].strip())
+
+        # Strip explicit_extra_keys from row 0 while keeping conflict_alias on empty Note -> MUST 400 INVALID_PAYLOAD
+        meta_no_exp = json.loads(json.dumps(src_meta))
+        meta_no_exp["rows"][0].pop("explicit_extra_keys", None)
+        bad_tsv_1 = tc.serialize_logical_tsv(
+            [f"{tc.DESK_TSV_META_PREFIX} {json.dumps(meta_no_exp, ensure_ascii=True, separators=(',', ':'))}"],
+            src_h,
+            src_r,
+        ).encode("utf-8")
+        st_b1, body_b1 = _admin_raw_request(
+            fx_mapped.base_url, fx_mapped.token, "POST",
+            "/api/v1/sessions/import-tsv?session_zid=20261223151091", bad_tsv_1
+        )
+        assert st_b1 == 400 and json.loads(body_b1.decode("utf-8"))["error_code"] == "INVALID_PAYLOAD"
+        assert db_m.get_session_bundle("20261223151091") is None
+
+        # Forged padded_header disagreeing with visible cell -> MUST 400 INVALID_PAYLOAD
+        meta_bad_ph = json.loads(json.dumps(src_meta))
+        meta_bad_ph["legacy_evidence"] = [{
+            "ordinal": 0, "key": " Note ", "value": "FORGED_VALUE",
+            "target": "Note", "kind": "padded_header", "row_sha256": src_meta["rows"][0]["row_sha256"],
+        }]
+        bad_tsv_2 = tc.serialize_logical_tsv(
+            [f"{tc.DESK_TSV_META_PREFIX} {json.dumps(meta_bad_ph, ensure_ascii=True, separators=(',', ':'))}"],
+            src_h,
+            src_r,
+        ).encode("utf-8")
+        st_b2, body_b2 = _admin_raw_request(
+            fx_mapped.base_url, fx_mapped.token, "POST",
+            "/api/v1/sessions/import-tsv?session_zid=20261223151092", bad_tsv_2
+        )
+        assert st_b2 == 400 and json.loads(body_b2.decode("utf-8"))["error_code"] == "INVALID_PAYLOAD"
+        assert db_m.get_session_bundle("20261223151092") is None
+
+
+def test_step718_role_key_aliases_completeness_and_restore_parity(tmp_path: Path):
+    """Step 7.18 Task 1.1: Every alias in _ROLE_KEY_ALIASES deduplicates and restores non-blank from SQLite."""
+    import kardenwort_tsv_contracts as tc
+
+    assert "word_destination" in tc._ROLE_KEY_ALIASES
+    assert tc._ROLE_KEY_ALIASES["word_destination"] == "word_translation"
+
+    expected_restored_values = {
+        "classification_oxford": ("A2", "ClassificationOxford"),
+        "classification_goethe": ("B1", "ClassificationGoethe"),
+        "sentence_source": ("Das Haus.", "SentenceSource"),
+        "word_provenance": ("live:deepl", "Word_Provenance"),
+        "text_provenance": ("live:google", "Text_Provenance"),
+        "word_translation": ("dom", "WordDestination"),
+    }
+
+    for idx, (alias_key, canonical_role) in enumerate(sorted(tc._ROLE_KEY_ALIASES.items())):
+        assert canonical_role in expected_restored_values, (
+            f"Alias {alias_key!r} -> {canonical_role!r} missing from completeness invariant expectations."
+        )
+        expected_val, canon_header = expected_restored_values[canonical_role]
+
+        # 1. Duplicate declaration of alias + canonical role fails fast
+        with pytest.raises(tc.TsvContractError) as dup_exc:
+            tc._validate_mapping_desk_columns({"ColA": alias_key, "ColB": canonical_role})
+        assert dup_exc.value.error_code == "INVALID_STATE", (alias_key, canonical_role)
+
+        # 2. Custom [desk_columns] header mapped to alias restores exact non-blank persisted SQLite value
+        case_dir = tmp_path / f"alias_{alias_key}"
+        case_dir.mkdir()
+        (case_dir / "results").mkdir()
+        base_fields = [
+            "TokenOrder",
+            "SentenceSourceIndex",
+            "SentenceSource",
+            "Quotation",
+            "WordSource",
+            "WordDestination",
+        ]
+        filtered_fields = [f for f in base_fields if f.lower() != canon_header.lower()]
+        custom_col = f"Custom_{alias_key}"
+        mapping_lines = ["[fields]"]
+        mapping_lines.extend(f"{f} = {i + 1}" for i, f in enumerate(filtered_fields))
+        mapping_lines.append("[desk_columns]")
+        mapping_lines.append(f"{custom_col} = {alias_key}")
+        mapping_file = case_dir / "anki-mapping.ini"
+        mapping_file.write_text("\n".join(mapping_lines) + "\n", encoding="utf-8")
+
+        db_file = case_dir / "desk.db"
+        paths = {
+            "base_dir": case_dir,
+            "kardenwort_workspace": case_dir,
+            "anki_mapping_file": mapping_file,
+            "sqlite_db_path": db_file,
+            "results_dir": case_dir / "results",
+        }
+        adapter = desk.SqliteStorageAdapter(config=None, resolved_paths=paths, db_path=db_file)
+        zid = f"202612231520{idx:02d}"
+        adapter.db.save_session_bundle(
+            session={
+                "zid": zid,
+                "slug": f"alias-{alias_key}",
+                "source_language": "de",
+                "target_language": "ru",
+                "text_mode": "single",
+                "source_raw_text": "Das Haus.",
+            },
+            sentences=[{
+                "sentence_index": 1,
+                "sentence_source": "Das Haus.",
+                "sentence_destination": "Dom.",
+                "text_provenance": "live:google",
+            }],
+            words=[{
+                "sentence_index": 1,
+                "token_order": 0,
+                "quotation": "Haus",
+                "lemma": "Haus",
+                "word_destination": "dom",
+                "classification_oxford": "A2",
+                "classification_goethe": "B1",
+                "word_provenance": "live:deepl",
+            }],
+        )
+        restored = adapter.restore_session(zid)
+        r_headers = restored["headers"]
+        r_row = restored["data_rows"][0]
+        assert custom_col in r_headers, (alias_key, r_headers)
+        assert r_row[r_headers.index(custom_col)] == expected_val, (
+            alias_key, canonical_role, r_row[r_headers.index(custom_col)], expected_val
+        )
+
+        # 3. When canonical header is already in [fields], alias in [desk_columns] does not duplicate it
+        dup_file = case_dir / "dup-mapping.ini"
+        dup_lines = ["[fields]"]
+        dup_lines.extend(f"{f} = {i + 1}" for i, f in enumerate(base_fields))
+        if canon_header not in base_fields:
+            dup_lines.append(f"{canon_header} = {len(base_fields) + 1}")
+        dup_lines.append("[desk_columns]")
+        dup_lines.append(f"{custom_col} = {alias_key}")
+        dup_file.write_text("\n".join(dup_lines) + "\n", encoding="utf-8")
+        dedup_headers = desk.resolve_canonical_anki_headers({"anki_mapping_file": dup_file}, None)
+        assert custom_col not in dedup_headers, (alias_key, dedup_headers)

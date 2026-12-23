@@ -96,7 +96,10 @@ _PS_VALUE_OPTION_PREFIXES = (
 _PS_VALUE_OPTION_ALIASES = frozenset({"ep", "if", "of", "wd"})
 _PYTHON_ISOLATION_FLAGS = frozenset({"I", "E", "S"})
 _PYTHON_VALUE_FLAGS = frozenset({"W", "X"})
-_SHELL_OP_CHARS = frozenset({";", "|", "&", ">", "<", "(", ")", "{", "}", "\n", "\r"})
+_CMD_OP_CHARS = frozenset({"|", "&", ">", "<", "(", ")", "\n", "\r"})
+_SHELL_OP_CHARS = _CMD_OP_CHARS | frozenset({";", "{", "}"})
+_CMD_OP_TOKENS = frozenset({"&&", "||", "|", "&", "(", ")", ">", "<"})
+_SHELL_OP_TOKENS = _CMD_OP_TOKENS | frozenset({";", "{", "}"})
 _MAX_SHELL_EXPAND_DEPTH = 6
 _CMD_SEG_SEP = "\x00"
 _PS_SEG_MARKER = "\x01__FIREWALL_PS_SEG__"
@@ -678,6 +681,7 @@ def _scan_shell_segments_single(src: str, *, is_cmd: bool) -> list[list[str]]:
             segments.append(list(cur_seg))
             cur_seg.clear()
 
+    op_chars = _CMD_OP_CHARS if is_cmd else _SHELL_OP_CHARS
     while i < n:
         ch = src[i]
         if in_single:
@@ -714,8 +718,13 @@ def _scan_shell_segments_single(src: str, *, is_cmd: bool) -> list[list[str]]:
             _flush_seg()
             i += 2
             continue
-        if ch in _SHELL_OP_CHARS:
+        if ch in op_chars:
             _flush_seg()
+            i += 1
+            continue
+        if is_cmd and ch == ";":
+            _flush_token()
+            cur_seg.append(";")
             i += 1
             continue
         if is_cmd and ch in (",", "="):
@@ -754,7 +763,12 @@ def _split_shell_segments_aware(
             return combined
         return _scan_shell_segments_single(_unescape_cmd_carets(stripped), is_cmd=True)
     src = _unescape_ps_backticks(text) if is_powershell else text
-    return _scan_shell_segments_single(src, is_cmd=False)
+    segments = _scan_shell_segments_single(src, is_cmd=False)
+    if is_powershell:
+        stripped_ps = src.strip()
+        if len(stripped_ps) >= 2 and stripped_ps[0] in ('"', "'") and stripped_ps[-1] == stripped_ps[0]:
+            segments.extend(_scan_shell_segments_single(stripped_ps[1:-1], is_cmd=False))
+    return segments
 
 
 def _looks_like_single_spaced_path(part: str) -> bool:
@@ -779,17 +793,19 @@ def _parse_shell_body_parts(
         return _split_shell_segments_aware(" ".join(parts), is_cmd=False, is_powershell=True)
     if len(parts) == 1:
         return _split_shell_segments_aware(parts[0], is_cmd=is_cmd, is_powershell=False)
+    op_tokens = _CMD_OP_TOKENS if is_cmd else _SHELL_OP_TOKENS
+    op_chars = _CMD_OP_CHARS if is_cmd else _SHELL_OP_CHARS
     segments: list[list[str]] = []
     cur: list[str] = []
     for part in parts:
-        if part in ("&&", "||", ";", "|", "&", "(", ")", "{", "}", ">", "<"):
+        if part in op_tokens:
             if cur:
                 segments.append(cur)
                 cur = []
             continue
-        has_op = any(op in part for op in ("&&", "||", ";", "|", "&", "(", ")", "{", "}", ">", "<", "\n", "\r"))
+        has_op = any(ch in op_chars for ch in part)
         has_quote = '"' in part or "'" in part
-        has_cmd_meta = is_cmd and any(ch in part for ch in ("^", "@", ",", "="))
+        has_cmd_meta = is_cmd and any(ch in part for ch in ("^", "@", ",", "=", ";"))
         has_shell_meta = (
             has_op
             or has_quote
@@ -963,6 +979,137 @@ def _trim_python_segment_at_dash_c(seg: list[str]) -> list[str]:
     return trimmed
 
 
+def _is_escaped_dquote(text: str, pos: int) -> bool:
+    return text[pos] == "\\" and pos + 1 < len(text) and text[pos + 1] == '"'
+
+
+def _skip_ws(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n and text[pos].isspace():
+        pos += 1
+    return pos
+
+
+def _consume_quoted_token_part(text: str, pos: int, quote: str, buf: list[str]) -> int:
+    n = len(text)
+    pos += 1
+    while pos < n:
+        ch = text[pos]
+        if quote == '"' and _is_escaped_dquote(text, pos):
+            buf.append('"')
+            pos += 2
+            continue
+        if ch == quote:
+            return pos + 1
+        buf.append(ch)
+        pos += 1
+    return pos
+
+
+def _read_next_cmdline_token(text: str, pos: int) -> tuple[str, int]:
+    """Read one quote-aware whitespace-delimited command-line token without splitting shell operators."""
+    pos = _skip_ws(text, pos)
+    n = len(text)
+    buf: list[str] = []
+    while pos < n and not text[pos].isspace():
+        ch = text[pos]
+        if ch in ('"', "'"):
+            pos = _consume_quoted_token_part(text, pos, ch, buf)
+        elif _is_escaped_dquote(text, pos):
+            buf.append('"')
+            pos += 2
+        else:
+            buf.append(ch)
+            pos += 1
+    return "".join(buf), pos
+
+
+def _split_leading_exec_and_tail(text: str) -> tuple[str, str]:
+    lead_tok, next_pos = _read_next_cmdline_token(text, 0)
+    return lead_tok, text[next_pos:]
+
+
+def _tokenize_cmdline_no_ops(text: str) -> list[str]:
+    tokens: list[str] = []
+    pos = _skip_ws(text, 0)
+    n = len(text)
+    while pos < n:
+        tok, pos = _read_next_cmdline_token(text, pos)
+        tokens.append(tok)
+        pos = _skip_ws(text, pos)
+    return tokens
+
+
+def _cmd_body_from_flag(tok: str, rest: str) -> list[str]:
+    stripped = tok.strip()
+    attached = stripped[2:]
+    body = f"{attached} {rest}" if (attached and rest) else (attached or rest)
+    return [stripped[:2], body] if body else [stripped[:2]]
+
+
+def _build_cmd_string_segment(shell_tok: str, tail: str) -> list[str]:
+    opts: list[str] = []
+    pos = _skip_ws(tail, 0)
+    n = len(tail)
+    while pos < n:
+        tok, pos = _read_next_cmdline_token(tail, pos)
+        if tok.strip().lower().startswith(("/c", "/k")):
+            return [shell_tok, *opts, *_cmd_body_from_flag(tok, tail[pos:].lstrip())]
+        opts.append(tok)
+        pos = _skip_ws(tail, pos)
+    return [shell_tok, *opts]
+
+
+def _build_shell_string_segment(shell_tok: str, tail: str) -> list[str]:
+    if _cmd_basename(shell_tok) in _CMD_BINARIES:
+        return _build_cmd_string_segment(shell_tok, tail)
+    return [shell_tok, *_tokenize_cmdline_no_ops(tail)]
+
+
+def _try_shell_str_with_exec(exec_text: str, lead_tok: str, tail: str, full_text: str) -> Optional[list[list[str]]]:
+    if _cmd_basename(exec_text) in _SHELL_BINARIES:
+        if _is_same_executable_token(exec_text, lead_tok):
+            return [_build_shell_string_segment(exec_text, tail)]
+        if lead_tok.startswith(("-", "/")):
+            return [_build_shell_string_segment(exec_text, full_text)]
+        return [_build_shell_string_segment(exec_text, tail), [lead_tok]]
+    lead_clean = lead_tok.lstrip("@")
+    if not _is_same_executable_token(exec_text, lead_tok) and _cmd_basename(lead_clean) in _SHELL_BINARIES:
+        return [[exec_text], _build_shell_string_segment(lead_clean, tail)]
+    return None
+
+
+def _attach_exec_to_arg_segs(exec_text: str, arg_segs: list[list[str]]) -> list[list[str]]:
+    if not arg_segs:
+        return [[exec_text]]
+    if _is_same_executable_token(exec_text, arg_segs[0][0]):
+        arg_segs[0][0] = exec_text
+        return arg_segs
+    if arg_segs[0][0].startswith(("-", "/")):
+        arg_segs[0] = [exec_text, *arg_segs[0]]
+        return arg_segs
+    return [[exec_text], *arg_segs]
+
+
+def _build_str_with_exec(exec_text: str, lead_tok: str, tail: str, full_text: str) -> list[list[str]]:
+    shell_segs = _try_shell_str_with_exec(exec_text, lead_tok, tail, full_text)
+    if shell_segs is not None:
+        return shell_segs
+    return _attach_exec_to_arg_segs(exec_text, _split_shell_segments_aware(full_text))
+
+
+def _build_str_command_segments(exec_text: str, text: str) -> list[list[str]]:
+    if not text.strip():
+        return [[exec_text]] if exec_text else []
+    lead_tok, tail = _split_leading_exec_and_tail(text)
+    if exec_text:
+        return _build_str_with_exec(exec_text, lead_tok, tail, text)
+    lead_clean = lead_tok.lstrip("@")
+    if _cmd_basename(lead_clean) in _SHELL_BINARIES:
+        return [_build_shell_string_segment(lead_clean, tail)]
+    return _split_shell_segments_aware(text)
+
+
 def _build_initial_command_segments(raw_exec: Any, raw_args: Any) -> list[list[str]]:
     exec_text = _to_cmd_text(raw_exec) if (raw_exec is not None and raw_exec != "") else ""
     if isinstance(raw_args, (list, tuple)):
@@ -977,19 +1124,7 @@ def _build_initial_command_segments(raw_exec: Any, raw_args: Any) -> list[list[s
             return [[exec_text, *arg_list]]
         return [[exec_text, *arg_list[1:]], [arg_list[0]]]
     if isinstance(raw_args, (str, bytes)):
-        text = _to_cmd_text(raw_args)
-        arg_segs = _split_shell_segments_aware(text)
-        if not exec_text:
-            return arg_segs
-        if not arg_segs:
-            return [[exec_text]]
-        if _is_same_executable_token(exec_text, arg_segs[0][0]):
-            arg_segs[0][0] = exec_text
-            return arg_segs
-        if arg_segs[0][0].startswith(("-", "/")):
-            arg_segs[0] = [exec_text, *arg_segs[0]]
-            return arg_segs
-        return [[exec_text], *arg_segs]
+        return _build_str_command_segments(exec_text, _to_cmd_text(raw_args))
     return [[exec_text]] if exec_text else []
 
 
@@ -1420,7 +1555,7 @@ def _handle_subprocess_event(event: str, args: tuple[Any, ...], policy: LiveAsse
         if os.name == "nt":
             tokens = _extract_command_tokens("cmd.exe", ["cmd.exe", "/c", _to_cmd_text(args[0])], stop_at_dash_c=False)
         else:
-            tokens = _extract_command_tokens(None, args[0], stop_at_dash_c=False)
+            tokens = _extract_command_tokens("sh", ["sh", "-c", _to_cmd_text(args[0])], stop_at_dash_c=False)
         _check_command_for_provider_block(event, tokens, policy)
     elif event == "os.startfile" and args:
         tokens = _extract_command_tokens(args[0], None, stop_at_dash_c=False)

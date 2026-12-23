@@ -129,6 +129,7 @@ _ROLE_KEY_ALIASES: Dict[str, str] = {
     "sentence": "sentence_source",
     "provenance": "word_provenance",
     "sentence_provenance": "text_provenance",
+    "word_destination": "word_translation",
 }
 _BASE_ALIAS_TO_ROLE: Dict[str, str] = {
     name: role_key
@@ -157,7 +158,12 @@ _ROLE_RESOLUTION_SPEC: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[
     ("quotation", ("quotation",), ("quotation",), ()),
     ("lemma", ("wordsource",), ("lemma",), ("lemma",)),
     ("inflected", ("wordsourceinflectedform",), ("inflected",), ("inflected_form", "inflectedform")),
-    ("word_translation", ("worddestination",), ("word_translation",), ("word_destination", "word_translation")),
+    (
+        "word_translation",
+        ("worddestination",),
+        ("word_translation", "word_destination"),
+        ("word_destination", "word_translation"),
+    ),
     (
         "word_destination_inflected",
         ("worddestinationinflectedform",),
@@ -1584,28 +1590,33 @@ def _resolve_non_role_target_idx(plan: TsvHeaderPlan, target_str: str, norm_targ
 def _is_valid_non_role_legacy_ev(
     plan: TsvHeaderPlan,
     key_str: str,
+    value_str: str,
     target_str: str,
     kind_str: str,
-    norm_key: str,
-    norm_target: str,
     row_cells: Sequence[str],
+    explicit_extra_keys: Sequence[str],
 ) -> bool:
+    norm_key = key_str.strip().lower()
+    norm_target = target_str.strip().lower()
     if norm_key != norm_target or key_str == target_str:
         return False
     target_idx = _resolve_non_role_target_idx(plan, target_str, norm_target)
     if target_idx is None:
         return False
-    if kind_str == "conflict_alias" and _raw_cell_text(row_cells, target_idx) == "":
-        return False
-    return True
+    visible = _raw_cell_text(row_cells, target_idx)
+    if kind_str == "padded_header":
+        return value_str == visible
+    return visible != "" or target_str in explicit_extra_keys
 
 
 def _validate_legacy_ev_semantics(
     key_str: str,
+    value_str: str,
     target_str: str,
     kind_str: str,
     plan: TsvHeaderPlan,
     row_cells: Sequence[str],
+    explicit_extra_keys: Sequence[str],
     pos: int,
 ) -> None:
     if _is_visible_extra_header(plan, key_str):
@@ -1613,16 +1624,16 @@ def _validate_legacy_ev_semantics(
             "INVALID_PAYLOAD",
             f"Desk TSV metadata legacy_evidence[{pos}] cannot collide with visible header column.",
         )
-    norm_key = key_str.strip().lower()
-    norm_target = target_str.strip().lower()
     if kind_str == "role_alias":
-        if target_str not in _allowed_role_alias_targets(plan, norm_key):
+        if target_str not in _allowed_role_alias_targets(plan, key_str.strip().lower()):
             raise TsvContractError(
                 "INVALID_PAYLOAD",
                 f"Desk TSV metadata legacy_evidence[{pos}] role_alias does not bind to a recognized relational role.",
             )
         return
-    if not _is_valid_non_role_legacy_ev(plan, key_str, target_str, kind_str, norm_key, norm_target, row_cells):
+    if not _is_valid_non_role_legacy_ev(
+        plan, key_str, value_str, target_str, kind_str, row_cells, explicit_extra_keys
+    ):
         raise TsvContractError(
             "INVALID_PAYLOAD",
             f"Desk TSV metadata legacy_evidence[{pos}] {kind_str} does not bind to a visible non-role header.",
@@ -1647,7 +1658,16 @@ def _validate_legacy_ev_item(
         raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata legacy_evidence requires data rows.")
     ordinal = _require_exact_int(obj["ordinal"], field_name="ordinal", minimum=0, maximum=len(rows_meta) - 1)
     key_str, value_str, target_str, kind_str = _validate_legacy_ev_strings(obj, pos)
-    _validate_legacy_ev_semantics(key_str, target_str, kind_str, plan, data_rows[ordinal], pos)
+    _validate_legacy_ev_semantics(
+        key_str,
+        value_str,
+        target_str,
+        kind_str,
+        plan,
+        data_rows[ordinal],
+        rows_meta[ordinal]["explicit_extra_keys"],
+        pos,
+    )
     sort_key = (ordinal, key_str)
     if prev_sort_key is not None and sort_key <= prev_sort_key:
         raise TsvContractError(

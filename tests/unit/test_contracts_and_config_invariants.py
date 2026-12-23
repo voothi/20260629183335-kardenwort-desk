@@ -5819,3 +5819,260 @@ def test_step717_phase3_firewall_containment_gate_sanitization_and_manifests(tmp
         "pyflakes==",
     ):
         assert pkg in req_txt, pkg
+
+
+class _FirewallBypassSentinelError(RuntimeError):
+    """Raised by the post-firewall audit sentinel if a blocked subprocess/os.system call was allowed."""
+
+
+_LIVE_HOOK_SENTINEL_INSTALLED = False
+_LIVE_HOOK_SENTINEL_LOCAL = None
+
+
+def _ensure_live_hook_sentinel() -> object:
+    import sys
+    import threading
+
+    global _LIVE_HOOK_SENTINEL_INSTALLED, _LIVE_HOOK_SENTINEL_LOCAL
+    if _LIVE_HOOK_SENTINEL_LOCAL is None:
+        _LIVE_HOOK_SENTINEL_LOCAL = threading.local()
+    if not _LIVE_HOOK_SENTINEL_INSTALLED:
+        def _sentinel_hook(event: str, args: tuple) -> None:
+            if getattr(_LIVE_HOOK_SENTINEL_LOCAL, "active", False) and event in (
+                "subprocess.Popen",
+                "os.system",
+                "os.spawn",
+                "os.exec",
+            ):
+                raise _FirewallBypassSentinelError(f"FIREWALL_ALLOWED: {event} {args[:2]!r}")
+
+        sys.addaudithook(_sentinel_hook)
+        _LIVE_HOOK_SENTINEL_INSTALLED = True
+    return _LIVE_HOOK_SENTINEL_LOCAL
+
+
+def test_step718_v2_legacy_evidence_role_aliases_and_inventory_delimiters(tmp_path: Path):
+    """Step 7.18 Task 1.1: v2 conflict_alias explicit_extra_keys, padded_header parity, word_destination, drive RE."""
+    import json
+
+    import kardenwort_tsv_contracts as tc
+    from scripts import run_quality_gate as rqg
+
+    zid = "20261223150001"
+    headers = [
+        "TokenOrder", "SentenceSourceIndex", "SentenceSource",
+        "Quotation", "WordSource", "WordDestination", "Note",
+    ]
+    rows = [
+        ["0", "1", "Das Haus.", "Haus", "Haus", "dom", ""],
+        ["1", "1", "Das Haus.", "das", "der", "art", "orig"],
+    ]
+    plan = tc.build_tsv_header_plan(headers)
+
+    def _build_env(explicit_row0: list[str] | None, ev_list: list[dict]) -> str:
+        r0: dict = {
+            "ordinal": 0, "sentence_index": 1, "token_order": 0,
+            "quotation": "Haus", "lemma": "Haus",
+            "row_sha256": tc.compute_tsv_row_sha256(rows[0], header_count=len(headers)),
+            "word_provenance": None,
+        }
+        if explicit_row0 is not None:
+            r0["explicit_extra_keys"] = explicit_row0
+        r1 = {
+            "ordinal": 1, "sentence_index": 1, "token_order": 1,
+            "quotation": "das", "lemma": "der",
+            "row_sha256": tc.compute_tsv_row_sha256(rows[1], header_count=len(headers)),
+            "word_provenance": None,
+        }
+        env = {
+            "version": 2,
+            "headers_sha256": tc.compute_tsv_headers_sha256(plan.clean_headers),
+            "row_count": len(rows),
+            "session": {
+                "slug": "step718-ev", "source_language": "de", "target_language": "ru",
+                "text_mode": "single", "source_raw_text": "Das Haus.",
+            },
+            "sentences": [{
+                "sentence_index": 1, "sentence_source": "Das Haus.",
+                "sentence_destination": None, "sentence_destination2": None,
+                "sentence_source_ipa": None, "sentence_source_audio": None,
+                "text_provenance": None,
+            }],
+            "rows": [r0, r1],
+            "overview_selections": [],
+            "legacy_evidence": ev_list,
+        }
+        return f"{tc.DESK_TSV_META_PREFIX} {json.dumps(env, ensure_ascii=True, separators=(',', ':'))}"
+
+    row0_sha = tc.compute_tsv_row_sha256(rows[0], header_count=len(headers))
+    row1_sha = tc.compute_tsv_row_sha256(rows[1], header_count=len(headers))
+
+    # 1. Legitimate empty canonical cell with explicit_extra_keys accepts conflict_alias
+    ok_ev = [{
+        "ordinal": 0, "key": " Note ", "value": "important",
+        "target": "Note", "kind": "conflict_alias", "row_sha256": row0_sha,
+    }]
+    parsed_ok = tc.parse_and_validate_desk_tsv_metadata([_build_env(["Note"], ok_ev)], plan, rows, session_zid=zid)
+    assert parsed_ok is not None and len(parsed_ok["legacy_evidence"]) == 1
+
+    # 2. Forged conflict_alias on empty cell WITHOUT explicit_extra_keys is rejected
+    with pytest.raises(tc.TsvContractError) as forged_ca_exc:
+        tc.parse_and_validate_desk_tsv_metadata([_build_env(None, ok_ev)], plan, rows, session_zid=zid)
+    assert forged_ca_exc.value.error_code == "INVALID_PAYLOAD"
+
+    # 3. Forged padded_header whose value disagrees with visible cell is rejected (both non-empty and empty cells)
+    for label, ev in (
+        ("padded-tampered-nonempty", {
+            "ordinal": 1, "key": " Note ", "value": "TAMPERED",
+            "target": "Note", "kind": "padded_header", "row_sha256": row1_sha,
+        }),
+        ("padded-tampered-empty", {
+            "ordinal": 0, "key": " Note ", "value": "TAMPERED",
+            "target": "Note", "kind": "padded_header", "row_sha256": row0_sha,
+        }),
+    ):
+        with pytest.raises(tc.TsvContractError) as forged_ph_exc:
+            tc.parse_and_validate_desk_tsv_metadata([_build_env(["Note"], [ev])], plan, rows, session_zid=zid)
+        assert forged_ph_exc.value.error_code == "INVALID_PAYLOAD", label
+
+    # Matching padded_header value passes
+    ok_ph = [{
+        "ordinal": 1, "key": " Note ", "value": "orig",
+        "target": "Note", "kind": "padded_header", "row_sha256": row1_sha,
+    }]
+    parsed_ph = tc.parse_and_validate_desk_tsv_metadata([_build_env(None, ok_ph)], plan, rows, session_zid=zid)
+    assert parsed_ph is not None and len(parsed_ph["legacy_evidence"]) == 1
+
+    # 4. word_destination role-alias canonicalization and deduplication
+    assert tc._ROLE_KEY_ALIASES.get("word_destination") == "word_translation"
+    with pytest.raises(tc.TsvContractError) as dup_wd_exc:
+        tc._validate_mapping_desk_columns({"ColA": "word_translation", "ColB": "word_destination"})
+    assert dup_wd_exc.value.error_code == "INVALID_STATE"
+
+    mp_dup = tmp_path / "wd_dup.ini"
+    mp_dup.write_text(
+        "[fields]\nQuotation = 1\nWordSource = 2\nWordDestination = 3\n"
+        "[desk_columns]\nCustomTrans = word_destination\n",
+        encoding="utf-8",
+    )
+    resolved_dup = desk.resolve_canonical_anki_headers({"anki_mapping_file": mp_dup}, None)
+    assert "WordDestination" in resolved_dup and "CustomTrans" not in resolved_dup
+
+    plan_wd = tc.build_tsv_header_plan(
+        ["TokenOrder", "SentenceSourceIndex", "SentenceSource", "Quotation", "WordSource", "CustomTrans"],
+        role_fields={"word_destination": "CustomTrans"},
+    )
+    assert plan_wd.col("word_translation") == 5
+
+    # 5. Colon and slash embedded-drive delimiters in quality-gate inventory sanitizer
+    for disguised in (
+        "tests/unit/test_a.py::test_x[foo:C:\\Users\\foo]",
+        "tests/unit/test_a.py::test_x[foo/C:/Users/foo]",
+        "tests/unit/test_a.py::test_x[foo:d:/secret]",
+        "tests/unit/test_a.py::test_x[foo/Z:\\bar]",
+    ):
+        assert rqg._is_forbidden_inventory_string(disguised) is True, disguised
+        with pytest.raises(ValueError):
+            rqg._validate_inventory_no_private_paths({
+                "schema_version": 1,
+                "reviewed_revision": "22c6a12",
+                "total_collected": 1,
+                "populations": {"E1": [disguised]},
+                "deselected_by_tier": {"E1": []},
+                "item_markers": {disguised: ["unit"]},
+            })
+
+    # Zero false positives across live reviewed inventory entries
+    repo_root = Path(__file__).resolve().parents[2]
+    live_inv = json.loads((repo_root / "scripts" / "quality_gate_inventory.json").read_text(encoding="utf-8"))
+    rqg._validate_inventory_no_private_paths(live_inv)
+
+
+def test_step718_live_audit_hook_windows_subprocess_containment(tmp_path: Path):
+    """Step 7.18 Task 1.1: Real subprocess.Popen and os.system calls intercepted at live sys.addaudithook."""
+    import os
+    import subprocess
+    import sys
+
+    from tests.live_asset_firewall import (
+        LiveAssetPolicy,
+        expect_firewall_violation,
+        temporary_firewall_policy,
+    )
+
+    fake_repo = tmp_path / "live_hook_repo"
+    fake_repo.mkdir()
+    (fake_repo / "config.ini").write_text(
+        "[services]\nspacy_server_url = http://127.0.0.1:5001\n",
+        encoding="utf-8",
+    )
+    fake_policy = LiveAssetPolicy.from_repo(fake_repo)
+    comspec = os.environ.get("COMSPEC", "cmd.exe")
+
+    blocked_calls = [
+        ("popen-shell-true-ps-semicolon", lambda: subprocess.Popen(
+            "powershell -c echo ok; iwr http://example.com", shell=True
+        )),
+        ("os-system-ps-semicolon", lambda: os.system(
+            "powershell -c echo ok; iwr http://example.com"
+        )),
+        ("popen-list-cmd-ps-semicolon", lambda: subprocess.Popen(
+            ["cmd.exe", "/c", "powershell -c echo ok; Invoke-WebRequest http://example.com"]
+        )),
+        ("popen-str-ps-command-semicolon", lambda: subprocess.Popen(
+            "powershell -Command echo ok; Invoke-WebRequest http://example.com"
+        )),
+        ("popen-str-cmd-caret-chain", lambda: subprocess.Popen(
+            "cmd.exe /c echo ok && cu^rl http://example.com"
+        )),
+        ("popen-str-cmd-executable-at-chain", lambda: subprocess.Popen(
+            "cmd.exe /c echo ok && @curl http://example.com", executable=comspec
+        )),
+        ("popen-list-ps-command-quoted-semicolon", lambda: subprocess.Popen(
+            ["powershell.exe", "-Command", "echo ok; iwr http://example.com"]
+        )),
+        ("popen-str-cmd-flag-only-executable", lambda: subprocess.Popen(
+            "/c echo ok && cu^rl http://example.com", executable=comspec
+        )),
+        ("popen-str-cmd-opts-ps-irm", lambda: subprocess.Popen(
+            'cmd.exe /d /s /c "powershell -c echo ok; irm http://example.com"'
+        )),
+        ("os-system-chained-ps-iwr", lambda: os.system(
+            'echo ok && powershell -c "echo hi; iwr http://example.com"'
+        )),
+        ("popen-str-sh-semicolon-curl", lambda: subprocess.Popen(
+            'sh -c "echo ok; curl http://example.com"'
+        )),
+    ]
+
+    with temporary_firewall_policy(fake_policy):
+        sentinel_state = _ensure_live_hook_sentinel()
+        with expect_firewall_violation():
+            sentinel_state.active = True
+            try:
+                for label, call_fn in blocked_calls:
+                    with pytest.raises(PermissionError), expect_firewall_violation():
+                        call_fn()
+            finally:
+                sentinel_state.active = False
+
+        # Positive offline controls: legitimate Python subprocess runs cleanly under live firewall
+        proc = subprocess.run(
+            [sys.executable, "-c", "print('offline-ok')"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        assert proc.stdout.strip() == "offline-ok"
+
+        # Allowed isolated kardenwort.core.kardenwort loopback invocation passes firewall hook
+        sentinel_state.active = True
+        try:
+            with pytest.raises(_FirewallBypassSentinelError):
+                subprocess.Popen([
+                    sys.executable, "-m", "kardenwort.core.kardenwort",
+                    "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999",
+                ])
+        finally:
+            sentinel_state.active = False
