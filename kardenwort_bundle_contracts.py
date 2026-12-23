@@ -390,6 +390,51 @@ def parse_strict_coord_int(
     return number
 
 
+_STRICT_SELECTED_STR_MAP: Mapping[str, int] = {
+    "0": 0,
+    "false": 0,
+    "1": 1,
+    "true": 1,
+}
+
+
+def parse_strict_selected(value: Any, *, session_zid: str) -> int:
+    """Parse strict study selection flag; reject malformed non-null values fail-fast."""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int) and value in (0, 1):
+        return value
+    if isinstance(value, str):
+        mapped = _STRICT_SELECTED_STR_MAP.get(value.strip().lower())
+        if mapped is not None:
+            return mapped
+    raise BundleContractError(
+        "INVALID_STATE",
+        f"Invalid selected value {_bounded_value_repr(value)} for session '{session_zid}'.",
+    )
+
+
+def parse_strict_leitner_box(value: Any, *, session_zid: str) -> int:
+    """Parse strict positive integer leitner_box within [1, MAX_COORD_INT]; reject malformed values."""
+    return parse_strict_coord_int(
+        value,
+        minimum=1,
+        maximum=MAX_COORD_INT,
+        label="leitner_box",
+        session_zid=session_zid,
+    )
+
+
+def validate_word_study_fields(word: Mapping[str, Any], *, session_zid: str) -> None:
+    """Validate non-null selected and leitner_box values fail-fast before SQL execution."""
+    raw_sel = word.get("selected")
+    if raw_sel is not None:
+        parse_strict_selected(raw_sel, session_zid=session_zid)
+    raw_box = word.get("leitner_box")
+    if raw_box is not None:
+        parse_strict_leitner_box(raw_box, session_zid=session_zid)
+
+
 def validate_word_required_text(
     word: Mapping[str, Any],
     *,
@@ -1484,13 +1529,14 @@ def _next_token_slice_pos(
     raw_tokens: Tuple[str, ...],
     sent_tokens: Tuple[str, ...],
     cursor: int,
-    has_prev: bool,
+    prev_len: int,
 ) -> Optional[int]:
-    if has_prev:
-        advanced = _find_contiguous_slice(raw_tokens, sent_tokens, cursor + 1)
-        if advanced is not None:
-            return advanced
-    return _find_contiguous_slice(raw_tokens, sent_tokens, cursor)
+    starts = (cursor + prev_len, cursor + 1, cursor) if prev_len > 0 else (cursor,)
+    for min_start in starts:
+        hit = _find_contiguous_slice(raw_tokens, sent_tokens, min_start)
+        if hit is not None:
+            return hit
+    return None
 
 
 def _multi_tokens_cover_raw(
@@ -1501,17 +1547,17 @@ def _multi_tokens_cover_raw(
         return all(not _tokenize_source_words(src) for src in ordered_sources)
     covered: Set[int] = set()
     cursor = 0
-    has_prev = False
+    prev_len = 0
     for src in ordered_sources:
         sent_tokens = _tokenize_source_words(src)
         if not sent_tokens:
             continue
-        pos = _next_token_slice_pos(raw_tokens, sent_tokens, cursor, has_prev)
+        pos = _next_token_slice_pos(raw_tokens, sent_tokens, cursor, prev_len)
         if pos is None:
             return False
         covered.update(range(pos, pos + len(sent_tokens)))
         cursor = pos
-        has_prev = True
+        prev_len = len(sent_tokens)
     return len(covered) == len(raw_tokens)
 
 
@@ -1867,6 +1913,7 @@ def _build_new_sparse_word(
     session_zid: str,
     index: int,
 ) -> Dict[str, Any]:
+    _validate_sparse_null_fields(incoming_w)
     validate_word_required_text(incoming_w, field_name="quotation", session_zid=session_zid, index=index)
     validate_word_required_text(incoming_w, field_name="lemma", session_zid=session_zid, index=index)
     if "extra_fields" in incoming_w:
@@ -2091,6 +2138,7 @@ def _normalize_single_word_for_plan(
     validate_word_id_anchor(
         w, existing_words_by_id, session_zid=session_zid, index=idx, has_existing_session=has_existing_session
     )
+    validate_word_study_fields(w, session_zid=session_zid)
     if require_full_text:
         validate_word_required_text(w, field_name="quotation", session_zid=session_zid, index=idx)
         validate_word_required_text(w, field_name="lemma", session_zid=session_zid, index=idx)
@@ -2213,6 +2261,16 @@ def _partition_words_by_sentence(
     return kept, cleared
 
 
+def _validate_word_entries_unique(
+    words: Sequence[Mapping[str, Any]],
+    session_zid: str,
+) -> None:
+    validate_unique_occurrence_coords(
+        [(int(w["sentence_index"]), int(w["token_order"]), w.get("lemma"), w.get("quotation")) for w in words],
+        session_zid,
+    )
+
+
 def _split_sparse_words_for_clears(
     existing_words: Sequence[Mapping[str, Any]],
     incoming_words: Sequence[Mapping[str, Any]],
@@ -2226,6 +2284,7 @@ def _split_sparse_words_for_clears(
         _build_new_sparse_word(w, session_zid=session_zid, index=i)
         for i, w in enumerate(cleared_incoming)
     ]
+    _validate_word_entries_unique(fresh_incoming, session_zid)
     updates, inserts = plan_sparse_word_merges(kept_existing, normal_incoming, session_zid=session_zid)
     updated_ids = {u["id"] for u in updates}
     untouched = [dict(w) for w in kept_existing if w["id"] not in updated_ids]
@@ -2810,6 +2869,19 @@ def plan_session_bundle_persistence(
     )
 
 
+def _check_contraction_blank_lemma(
+    orig_cands: Sequence[Dict[str, Any]],
+    inc: Mapping[str, Any],
+    s_idx: int,
+    t_ord: int,
+) -> None:
+    if len(orig_cands) > 1 and not _norm_identity_text(inc.get("lemma")):
+        raise BundleContractError(
+            "INVALID_STATE",
+            f"Ambiguous omitted lemma for shared contraction coordinate ({s_idx}, {t_ord}).",
+        )
+
+
 def _resolve_sparse_match(
     inc: Mapping[str, Any],
     *,
@@ -2828,7 +2900,9 @@ def _resolve_sparse_match(
             )
         return existing_by_id.get(anchor_id, {})
     s_idx, t_ord = int(inc["sentence_index"]), int(inc["token_order"])
-    avail = [c for c in by_coord.get((s_idx, t_ord), ()) if c["id"] not in consumed_ids]
+    orig_cands = by_coord.get((s_idx, t_ord), ())
+    _check_contraction_blank_lemma(orig_cands, inc, s_idx, t_ord)
+    avail = [c for c in orig_cands if c["id"] not in consumed_ids]
     return match_existing_word({(s_idx, t_ord): avail}, s_idx, t_ord, inc.get("lemma"), strict_contraction=True)
 
 
@@ -2867,8 +2941,5 @@ def plan_sparse_word_merges(
             inserts.append(_build_new_sparse_word(inc, session_zid=session_zid, index=idx))
 
     combined = list(untouched_by_id.values()) + updates + inserts
-    validate_unique_occurrence_coords(
-        [(int(w["sentence_index"]), int(w["token_order"]), w.get("lemma"), w.get("quotation")) for w in combined],
-        session_zid,
-    )
+    _validate_word_entries_unique(combined, session_zid)
     return updates, inserts

@@ -3346,27 +3346,48 @@ def _resolve_anki_mapping_path(resolved_paths: Optional[Dict[str, Any]] = None, 
     return None
 
 
+def _collect_existing_header_roles(
+    headers: Sequence[str],
+    alias_map: Dict[str, str],
+) -> Set[str]:
+    roles: Set[str] = set()
+    for h in headers:
+        role = alias_map.get(h.strip().lower())
+        if role:
+            roles.add(role)
+    return roles
+
+
+def _canonical_desk_column_roles(
+    dc_norm: str,
+    raw_role: Any,
+    alias_map: Dict[str, str],
+) -> Set[str]:
+    role_norm = str(raw_role or "").strip().lower()
+    rhs_role = tsv_contracts._ROLE_KEY_ALIASES.get(role_norm, role_norm)
+    lhs_role = alias_map.get(dc_norm)
+    return {r for r in (rhs_role, lhs_role) if r}
+
+
 def _append_non_conflicting_desk_columns(
     headers: List[str],
     desk_columns: Dict[str, Any],
 ) -> None:
     existing_h = {h.strip().lower() for h in headers}
-    existing_roles: Set[str] = set()
     alias_map = tsv_contracts._build_role_synonym_map({})
-    for h in headers:
-        role = alias_map.get(h.strip().lower())
-        if role:
-            existing_roles.add(role)
+    existing_roles = _collect_existing_header_roles(headers, alias_map)
     for raw_dc, raw_role in desk_columns.items():
         dc = str(raw_dc).strip()
         dc_norm = dc.lower()
-        role_canon = tsv_contracts._ROLE_KEY_ALIASES.get(str(raw_role or "").strip().lower(), str(raw_role or "").strip().lower())
-        if not dc or dc_norm in existing_h or (role_canon and role_canon in existing_roles):
+        cand_roles = _canonical_desk_column_roles(dc_norm, raw_role, alias_map)
+        if dc_norm in existing_h:
+            existing_roles.update(cand_roles)
+            continue
+        if not dc or (cand_roles & existing_roles):
             continue
         headers.append(dc)
         existing_h.add(dc_norm)
-        if role_canon:
-            existing_roles.add(role_canon)
+        existing_roles.update(cand_roles)
 
 
 def resolve_canonical_anki_headers(
@@ -5271,8 +5292,20 @@ class SqliteStorageAdapter(StorageAdapter):
         return val if val else None
 
     @staticmethod
-    def _resolve_tabular_quotation(quot_cell: str, existing_w: Dict[str, Any], inflected: str, lemma: str) -> str:
-        for cand in (quot_cell, existing_w.get("quotation"), inflected, lemma):
+    def _resolve_tabular_quotation(
+        quot_cell: str,
+        existing_w: Dict[str, Any],
+        inflected: str,
+        lemma: str,
+        *,
+        is_sparse_tab: bool = False,
+    ) -> str:
+        cands = (
+            (quot_cell, existing_w.get("quotation"), inflected, lemma)
+            if is_sparse_tab
+            else (quot_cell, inflected, existing_w.get("quotation"), lemma)
+        )
+        for cand in cands:
             if cand:
                 return str(cand)
         return ""
@@ -5297,7 +5330,11 @@ class SqliteStorageAdapter(StorageAdapter):
         lemma = self._tabular_opt_field(row, header_plan, "lemma", existing_w, "lemma") or ""
         inflected = self._tabular_cell(row, header_plan.col("inflected"))
         quotation = self._resolve_tabular_quotation(
-            self._tabular_cell(row, header_plan.col("quotation")), existing_w, inflected, lemma
+            self._tabular_cell(row, header_plan.col("quotation")),
+            existing_w,
+            inflected,
+            lemma,
+            is_sparse_tab=is_sparse_tab,
         )
         col_sel = header_plan.col("selected")
         col_box = header_plan.col("leitner_box")
@@ -5552,7 +5589,7 @@ class SqliteStorageAdapter(StorageAdapter):
     ) -> None:
         prov_arg = self._resolve_save_row_provenance(
             row_provenances, coord[0], coord[1], w_idx,
-            unique_tokens=unique_direct_tokens, lemma=w_dict.get("lemma"),
+            unique_tokens=unique_direct_tokens, lemma=w_dict.get("lemma") or existing_w.get("lemma"),
         )
         if is_sparse_mode:
             if prov_arg and not w_dict.get("word_provenance"):
@@ -5567,6 +5604,28 @@ class SqliteStorageAdapter(StorageAdapter):
             if key in w_dict and is_stored_translation_failure(w_dict.get(key)):
                 w_dict[key] = None
 
+    def _lookup_existing_direct_word(
+        self,
+        w_dict: Dict[str, Any],
+        *,
+        w_idx: int,
+        coord: Tuple[int, int],
+        changed_sent_indices: Set[int],
+        existing_words_by_id: Dict[int, Dict[str, Any]],
+        existing_words_by_coord: Dict[Tuple[Any, Any], List[Dict[str, Any]]],
+        is_sparse_mode: bool,
+        session_zid: str,
+    ) -> Dict[str, Any]:
+        if coord[0] in changed_sent_indices:
+            return {}
+        anchor_id = bundle_contracts._extract_incoming_word_id(w_dict, session_zid, w_idx)
+        if anchor_id is not None:
+            return existing_words_by_id.get(anchor_id, {})
+        return self._matching_existing_word(
+            existing_words_by_coord, coord[0], coord[1], w_dict.get("lemma"),
+            strict_contraction=is_sparse_mode,
+        )
+
     def _prepare_single_direct_word(
         self,
         w: Dict[str, Any],
@@ -5577,6 +5636,8 @@ class SqliteStorageAdapter(StorageAdapter):
         unique_direct_tokens: bool,
         is_sparse_mode: bool,
         changed_sent_indices: Set[int],
+        existing_words_by_id: Optional[Dict[int, Dict[str, Any]]] = None,
+        session_zid: str = "",
     ) -> Dict[str, Any]:
         w_dict = dict(w)
         if not is_sparse_mode or "gender" in w_dict:
@@ -5584,13 +5645,15 @@ class SqliteStorageAdapter(StorageAdapter):
         self._scrub_failed_word_dests(w_dict)
         coord = self._direct_word_coord_pair(w_dict, w_idx, is_sparse_mode=is_sparse_mode)
         if coord is not None:
-            existing_w = (
-                {}
-                if coord[0] in changed_sent_indices
-                else self._matching_existing_word(
-                    existing_words_by_coord, coord[0], coord[1], w_dict.get("lemma"),
-                    strict_contraction=is_sparse_mode,
-                )
+            existing_w = self._lookup_existing_direct_word(
+                w_dict,
+                w_idx=w_idx,
+                coord=coord,
+                changed_sent_indices=changed_sent_indices,
+                existing_words_by_id=(existing_words_by_id or {}),
+                existing_words_by_coord=existing_words_by_coord,
+                is_sparse_mode=is_sparse_mode,
+                session_zid=session_zid,
             )
             self._apply_direct_word_inheritance(
                 w_dict, w_idx=w_idx, coord=coord, existing_w=existing_w,
@@ -5608,6 +5671,7 @@ class SqliteStorageAdapter(StorageAdapter):
         row_provenances: Optional[Dict[Any, str]],
         is_sparse_mode: bool,
         changed_sent_indices: Set[int] = (),
+        existing_words_by_id: Optional[Dict[int, Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         valid_pairs = [
             pair
@@ -5616,11 +5680,13 @@ class SqliteStorageAdapter(StorageAdapter):
             if pair is not None
         ]
         unique_direct = progressive._token_aliases_safe(valid_pairs) if valid_pairs else False
+        words_by_id = existing_words_by_id or {}
         return [
             self._prepare_single_direct_word(
                 w, w_idx=w_idx, existing_words_by_coord=existing_words_by_coord,
                 row_provenances=row_provenances, unique_direct_tokens=unique_direct,
                 is_sparse_mode=is_sparse_mode, changed_sent_indices=set(changed_sent_indices),
+                existing_words_by_id=words_by_id, session_zid=session_zid,
             )
             for w_idx, w in enumerate(words)
         ]
@@ -5770,6 +5836,7 @@ class SqliteStorageAdapter(StorageAdapter):
                             row_provenances=row_provenances,
                             is_sparse_mode=is_sparse_mode,
                             changed_sent_indices=changed_direct,
+                            existing_words_by_id=existing_words_by_id,
                         )
                 except bundle_contracts.BundleContractError as err:
                     raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
@@ -5928,7 +5995,12 @@ class SqliteStorageAdapter(StorageAdapter):
                 raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
             restore_sent_dst_idx = restore_plan.col("sentence_destination")
             restore_sent_dst2_idx = restore_plan.col("sentence_destination2")
+            restore_sent_ipa_idx = restore_plan.col("sentence_source_ipa")
+            restore_sent_audio_idx = restore_plan.col("sentence_source_audio")
             restore_tok_ord_idx = restore_plan.col("token_order")
+            restore_word_dst_inf_idx = restore_plan.col("word_destination_inflected")
+            restore_leitner_box_idx = restore_plan.col("leitner_box")
+            restore_leitner_due_idx = restore_plan.col("leitner_due")
             restore_deck_idx = restore_plan.col("deck")
             restore_ox_idx = restore_plan.col("classification_oxford")
             restore_go_idx = restore_plan.col("classification_goethe")
@@ -5946,8 +6018,6 @@ class SqliteStorageAdapter(StorageAdapter):
             gender_role_field = restore_roles.get('gender', 'WordSourceGender').lower()
             sent_idx_role_field = restore_roles.get('sentence_index', 'SentenceSourceIndex').lower()
             sent_src_role_field = (restore_roles.get('sentence_source') or restore_roles.get('sentence') or 'SentenceSource').lower()
-            sent_dst_role_field = restore_roles.get('sentence_destination', 'SentenceDestination').lower()
-            sent_dst2_role_field = restore_roles.get('sentence_destination2', 'SentenceDestination2').lower()
             data_rows = []
             for word_idx, word in enumerate(unique_db_words):
                 s_idx = word.get("sentence_index", 1)
@@ -6022,7 +6092,7 @@ class SqliteStorageAdapter(StorageAdapter):
                         row_cells.append(str(val if val is not None else ""))
                     elif h_lower in ("worddestination", "word_destination", "word_translation", word_dest_role_field):
                         row_cells.append(sanitize_translation_value(word.get("word_destination") or ""))
-                    elif h_lower in ("worddestinationinflectedform", "word_destination_inflected"):
+                    elif (restore_word_dst_inf_idx is not None and h_idx == restore_word_dst_inf_idx) or h_lower in ("worddestinationinflectedform", "word_destination_inflected"):
                         row_cells.append(sanitize_translation_value(word.get("word_destination_inflected") or ""))
                     elif (restore_tok_ord_idx is not None and h_idx == restore_tok_ord_idx) or h_lower in ("tokenorder", "token_order"):
                         row_cells.append(str(word.get("token_order", 0)))
@@ -6036,9 +6106,9 @@ class SqliteStorageAdapter(StorageAdapter):
                         s_idx_int = int(s_idx) if (s_idx is not None and str(s_idx).strip().isdigit()) else 1
                         is_sel = 1 if (word.get("selected", 0) or (include_overview_selections and t_ord_int is not None and (s_idx_int, t_ord_int) in overview_selected_coords)) else 0
                         row_cells.append("1" if is_sel else "")
-                    elif h_lower in ("leitnerbox", "leitner_box"):
+                    elif (restore_leitner_box_idx is not None and h_idx == restore_leitner_box_idx) or h_lower in ("leitnerbox", "leitner_box"):
                         row_cells.append(str(word.get("leitner_box", 1)))
-                    elif h_lower in ("leitnerdue", "leitner_due"):
+                    elif (restore_leitner_due_idx is not None and h_idx == restore_leitner_due_idx) or h_lower in ("leitnerdue", "leitner_due"):
                         row_cells.append(str(word.get("leitner_due") or ""))
                     elif (restore_deck_idx is not None and h_idx == restore_deck_idx) or h_lower == "deck":
                         row_cells.append(str(word.get("deck") or ""))
@@ -6074,9 +6144,9 @@ class SqliteStorageAdapter(StorageAdapter):
                         row_cells.append(dst2_left)
                     elif h_lower == "sentencedestination2contextright":
                         row_cells.append(dst2_right)
-                    elif h_lower == "sentencesourceipa":
+                    elif (restore_sent_ipa_idx is not None and h_idx == restore_sent_ipa_idx) or h_lower == "sentencesourceipa":
                         row_cells.append(sent_ipa)
-                    elif h_lower == "sentencesourceaudio":
+                    elif (restore_sent_audio_idx is not None and h_idx == restore_sent_audio_idx) or h_lower == "sentencesourceaudio":
                         row_cells.append(sent_audio)
                     else:
                         val = extra_fields.get(h)

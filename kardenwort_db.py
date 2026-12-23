@@ -49,6 +49,8 @@ from kardenwort_bundle_contracts import (
     classify_direct_sentence,
     normalize_sentence_text,
     parse_strict_coord_int,
+    parse_strict_leitner_box,
+    parse_strict_selected,
     plan_session_bundle_persistence,
     reconcile_direct_sentences,
     validate_parent_session_zid,
@@ -4153,6 +4155,26 @@ class KardenwortDB:
     # ---------------------------------------------------------------------------
     # Atomic Session Bundle Operations
     # ---------------------------------------------------------------------------
+    @staticmethod
+    def _strict_bundle_selected(w: Mapping[str, Any], session_zid: str) -> int:
+        raw = w.get("selected")
+        if raw is None:
+            return 0
+        try:
+            return parse_strict_selected(raw, session_zid=session_zid)
+        except BundleContractError as err:
+            raise QuerySecurityError(err.error_code, err.message) from err
+
+    @staticmethod
+    def _strict_bundle_leitner_box(w: Mapping[str, Any], session_zid: str) -> int:
+        raw = w.get("leitner_box")
+        if raw is None:
+            return 1
+        try:
+            return parse_strict_leitner_box(raw, session_zid=session_zid)
+        except BundleContractError as err:
+            raise QuerySecurityError(err.error_code, err.message) from err
+
     def _word_insert_tuple(self, session_zid: str, s_idx: int, t_ord: int, w: Dict[str, Any]) -> Tuple[Any, ...]:
         return (
             session_zid,
@@ -4167,8 +4189,8 @@ class KardenwortDB:
             w.get("ipa"),
             w.get("word_destination"),
             w.get("word_destination_inflected"),
-            self._cast_selected(w.get("selected", 0)),
-            self._cast_leitner_box(w.get("leitner_box", 1)),
+            self._strict_bundle_selected(w, session_zid),
+            self._strict_bundle_leitner_box(w, session_zid),
             w.get("leitner_due"),
             w.get("deck"),
             w.get("classification_oxford"),
@@ -4190,8 +4212,8 @@ class KardenwortDB:
             w.get("ipa"),
             w.get("word_destination"),
             w.get("word_destination_inflected"),
-            self._cast_selected(w.get("selected", 0)),
-            self._cast_leitner_box(w.get("leitner_box", 1)),
+            self._strict_bundle_selected(w, session_zid),
+            self._strict_bundle_leitner_box(w, session_zid),
             w.get("leitner_due"),
             w.get("deck"),
             w.get("classification_oxford"),

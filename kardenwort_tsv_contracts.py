@@ -127,6 +127,8 @@ _ROLE_KEY_ALIASES: Dict[str, str] = {
     "oxford": "classification_oxford",
     "goethe": "classification_goethe",
     "sentence": "sentence_source",
+    "provenance": "word_provenance",
+    "sentence_provenance": "text_provenance",
 }
 _BASE_ALIAS_TO_ROLE: Dict[str, str] = {
     name: role_key
@@ -685,13 +687,14 @@ def _validate_mapping_desk_columns(desk_columns: Mapping[str, Any]) -> None:
                 f"Mapping [desk_columns] contains duplicate column {bounded_diag(raw_col)}.",
             )
         seen_cols.add(col_norm)
-        prev_col = seen_roles.get(role_norm)
+        role_canon = _ROLE_KEY_ALIASES.get(role_norm, role_norm)
+        prev_col = seen_roles.get(role_canon)
         if prev_col is not None:
             raise TsvContractError(
                 "INVALID_STATE",
-                f"Ambiguous mapping [desk_columns]: '{prev_col}' and '{raw_col}' both map to role '{role_norm}'.",
+                f"Ambiguous mapping [desk_columns]: '{prev_col}' and '{raw_col}' both map to role '{role_canon}'.",
             )
-        seen_roles[role_norm] = str(raw_col)
+        seen_roles[role_canon] = str(raw_col)
 
 
 def validate_anki_mapping_sections(mapping: Any) -> None:
@@ -1550,24 +1553,51 @@ def _is_visible_extra_header(plan: TsvHeaderPlan, key_str: str) -> bool:
     return idx is not None and idx not in plan.consumed_indices and plan.clean_headers[idx] == key_str
 
 
-def _is_known_role_alias_key(plan: TsvHeaderPlan, norm_key: str) -> bool:
-    if norm_key in _BASE_ALIAS_TO_ROLE or norm_key in _DERIVED_CONTEXT_COLS:
-        return True
+def _role_names_for_index(plan: TsvHeaderPlan, idx: int) -> Set[str]:
+    return {role for role, r_idx in plan.role_indices.items() if r_idx == idx}
+
+
+def _allowed_role_alias_targets(plan: TsvHeaderPlan, norm_key: str) -> Set[str]:
+    targets: Set[str] = set()
+    base_role = _BASE_ALIAS_TO_ROLE.get(norm_key)
+    if base_role is not None:
+        targets.add(base_role)
+        role_col = plan.col(base_role)
+        if role_col is not None:
+            targets.add(plan.clean_headers[role_col])
+    if norm_key in _DERIVED_CONTEXT_COLS:
+        targets.add(norm_key)
     idx = plan.index_by_norm.get(norm_key)
-    return idx is not None and idx in plan.consumed_indices
+    if idx is not None and idx in plan.consumed_indices:
+        targets.add(plan.clean_headers[idx])
+        targets.update(_role_names_for_index(plan, idx))
+    return targets
+
+
+def _resolve_non_role_target_idx(plan: TsvHeaderPlan, target_str: str, norm_target: str) -> Optional[int]:
+    target_idx = plan.index_by_norm.get(norm_target)
+    if target_idx is None or target_idx in plan.consumed_indices:
+        return None
+    return target_idx if plan.clean_headers[target_idx] == target_str else None
 
 
 def _is_valid_non_role_legacy_ev(
     plan: TsvHeaderPlan,
     key_str: str,
     target_str: str,
+    kind_str: str,
     norm_key: str,
     norm_target: str,
+    row_cells: Sequence[str],
 ) -> bool:
     if norm_key != norm_target or key_str == target_str:
         return False
-    target_idx = plan.index_by_norm.get(norm_target)
-    return target_idx is not None and target_idx not in plan.consumed_indices
+    target_idx = _resolve_non_role_target_idx(plan, target_str, norm_target)
+    if target_idx is None:
+        return False
+    if kind_str == "conflict_alias" and _raw_cell_text(row_cells, target_idx) == "":
+        return False
+    return True
 
 
 def _validate_legacy_ev_semantics(
@@ -1575,6 +1605,7 @@ def _validate_legacy_ev_semantics(
     target_str: str,
     kind_str: str,
     plan: TsvHeaderPlan,
+    row_cells: Sequence[str],
     pos: int,
 ) -> None:
     if _is_visible_extra_header(plan, key_str):
@@ -1585,13 +1616,13 @@ def _validate_legacy_ev_semantics(
     norm_key = key_str.strip().lower()
     norm_target = target_str.strip().lower()
     if kind_str == "role_alias":
-        if not _is_known_role_alias_key(plan, norm_key):
+        if target_str not in _allowed_role_alias_targets(plan, norm_key):
             raise TsvContractError(
                 "INVALID_PAYLOAD",
-                f"Desk TSV metadata legacy_evidence[{pos}] role_alias key is not a recognized relational role.",
+                f"Desk TSV metadata legacy_evidence[{pos}] role_alias does not bind to a recognized relational role.",
             )
         return
-    if not _is_valid_non_role_legacy_ev(plan, key_str, target_str, norm_key, norm_target):
+    if not _is_valid_non_role_legacy_ev(plan, key_str, target_str, kind_str, norm_key, norm_target, row_cells):
         raise TsvContractError(
             "INVALID_PAYLOAD",
             f"Desk TSV metadata legacy_evidence[{pos}] {kind_str} does not bind to a visible non-role header.",
@@ -1603,6 +1634,7 @@ def _validate_legacy_ev_item(
     pos: int,
     prev_sort_key: Optional[Tuple[int, str]],
     rows_meta: Sequence[Mapping[str, Any]],
+    data_rows: Sequence[Sequence[str]],
     plan: TsvHeaderPlan,
 ) -> Dict[str, Any]:
     obj = _require_key_set(
@@ -1615,7 +1647,7 @@ def _validate_legacy_ev_item(
         raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata legacy_evidence requires data rows.")
     ordinal = _require_exact_int(obj["ordinal"], field_name="ordinal", minimum=0, maximum=len(rows_meta) - 1)
     key_str, value_str, target_str, kind_str = _validate_legacy_ev_strings(obj, pos)
-    _validate_legacy_ev_semantics(key_str, target_str, kind_str, plan, pos)
+    _validate_legacy_ev_semantics(key_str, target_str, kind_str, plan, data_rows[ordinal], pos)
     sort_key = (ordinal, key_str)
     if prev_sort_key is not None and sort_key <= prev_sort_key:
         raise TsvContractError(
@@ -1638,6 +1670,7 @@ def _validate_legacy_ev_item(
 def _validate_meta_legacy_evidence(
     raw: Any,
     rows_meta: Sequence[Mapping[str, Any]],
+    data_rows: Sequence[Sequence[str]],
     plan: TsvHeaderPlan,
 ) -> List[Dict[str, Any]]:
     if raw is None:
@@ -1648,7 +1681,7 @@ def _validate_meta_legacy_evidence(
     per_row_counts: Dict[int, int] = {}
     prev_sort_key: Optional[Tuple[int, str]] = None
     for pos, raw_item in enumerate(raw):
-        entry = _validate_legacy_ev_item(raw_item, pos, prev_sort_key, rows_meta, plan)
+        entry = _validate_legacy_ev_item(raw_item, pos, prev_sort_key, rows_meta, data_rows, plan)
         prev_sort_key = (entry["ordinal"], entry["key"])
         row_cnt = per_row_counts.get(entry["ordinal"], 0) + 1
         if row_cnt > MAX_LEGACY_EVIDENCE_PER_ROW:
@@ -1680,12 +1713,13 @@ def _validate_meta_v2_extensions(
     obj: Mapping[str, Any],
     sents_by_idx: Mapping[int, Mapping[str, Any]],
     rows_meta: Sequence[Mapping[str, Any]],
+    data_rows: Sequence[Sequence[str]],
     plan: TsvHeaderPlan,
 ) -> Tuple[List[Tuple[int, int]], bool, List[Dict[str, Any]]]:
     if version == DESK_TSV_META_VERSION_V1:
         return [], False, []
     overview_coords = _validate_meta_overview_selections(obj["overview_selections"], sents_by_idx, rows_meta)
-    legacy_evidence = _validate_meta_legacy_evidence(obj.get("legacy_evidence"), rows_meta, plan)
+    legacy_evidence = _validate_meta_legacy_evidence(obj.get("legacy_evidence"), rows_meta, data_rows, plan)
     return overview_coords, True, legacy_evidence
 
 
@@ -1712,7 +1746,7 @@ def parse_and_validate_desk_tsv_metadata(
     sentences_meta, sents_by_idx = _validate_meta_sentences(obj["sentences"], row_count)
     rows_meta = _validate_meta_rows(obj["rows"], row_count, data_rows, plan, sents_by_idx, session_zid)
     overview_coords, overview_available, legacy_ev = _validate_meta_v2_extensions(
-        version, obj, sents_by_idx, rows_meta, plan
+        version, obj, sents_by_idx, rows_meta, data_rows, plan
     )
     return {
         "version": version,
@@ -2420,7 +2454,10 @@ def _register_unmapped_extra_header(
     existing = state.extra_by_norm.get(norm)
     if existing is not None:
         return existing
-    clean_name = sorted(entries, key=lambda pair: pair[0])[0][0].strip()
+    clean_name = min(
+        entries,
+        key=lambda pair: (0 if pair[0] == pair[0].strip() else 1, pair[0]),
+    )[0].strip()
     state.extra_by_norm[norm] = clean_name
     state.extra_headers.append(clean_name)
     return clean_name
