@@ -6790,8 +6790,10 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
     assert rqg.main(["--tier", "snapshot-check", "--allow-skip"]) == 1
 
     def _stub_stage(name: str, _log_dir: Path) -> dict[str, Any]:
+        is_full = name in sc._FULL_SCOPE_CERTIFYING_STAGES
         return {
-            "name": name, "ok": True, "certifying": True,
+            "name": name, "ok": True, "certifying": is_full,
+            "measured_scope": "full" if is_full else "core",
             "parent_exit": 0, "child_exit": 0, "protected_deltas": 0, "elapsed_s": 0.01,
         }
 
@@ -6879,6 +6881,8 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
         ("post_run_drift", lambda d: d.__setitem__("after_candidate_unchanged", False)),
         ("stage_failed", lambda d: d["stages"][3].__setitem__("ok", False)),
         ("stage_deltas", lambda d: d["stages"][0].__setitem__("protected_deltas", 1)),
+        ("full_stage_not_certifying", lambda d: d["stages"][7].__setitem__("certifying", False)),
+        ("full_stage_core_scope", lambda d: d["stages"][7].__setitem__("measured_scope", "core")),
         ("partial_bundle", lambda d: d["bundle_restore_proof"]["results"].pop("argo")),
         (
             "wrong_tree",

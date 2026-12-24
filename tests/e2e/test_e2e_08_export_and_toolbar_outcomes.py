@@ -355,7 +355,7 @@ def test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_s
             "text_provenance = NULL WHERE session_zid = ? AND sentence_index = 1;",
             (zid,),
         )
-    e2e_world.open_desk(e2e_page, zid)
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
     status_region = e2e_page.get_by_role("status", name="Update status", exact=True)
 
     # 1. Failed prerequisite Save blocks status read & recovery while preserving user dirty intent.
@@ -537,7 +537,7 @@ def test_e2e_08_f6_update_and_f5_reject_incomplete_malformed_vanished_and_stale_
             "text_provenance = NULL WHERE session_zid = ? AND sentence_index = 1;",
             (zid,),
         )
-    e2e_world.open_desk(e2e_page, zid)
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
     status_region = e2e_page.get_by_role("status", name="Update status", exact=True)
     toolbar = e2e_page.get_by_test_id("kw-action-toolbar")
     box_before = toolbar.bounding_box()
@@ -685,7 +685,7 @@ def test_e2e_08_f6_post_toast_outcomes_failed_projection_contraction_and_late_re
     """Task 5.3: Distinct post-toast outcomes, ignored/thrown projections, contraction siblings, and remount."""
     zid = "20261220190821"
     _seed_contraction_session(e2e_world, zid)
-    e2e_world.open_desk(e2e_page, zid)
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
     status_region = e2e_page.get_by_role("status", name="Update status", exact=True)
 
     # 1. Contraction sibling 'der' alone in coverage MUST NOT certify failed 'in' at (1, 0).
@@ -908,7 +908,7 @@ def test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_an
             "text_provenance = NULL WHERE session_zid = ? AND sentence_index = 1;",
             (zid,),
         )
-    e2e_world.open_desk(e2e_page, zid)
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
     status_region = e2e_page.get_by_role("status", name="Update status", exact=True)
 
     # 1. Pending save commits BEFORE recovery read; Re-text preserves distinct main & padded destinations.
@@ -951,7 +951,7 @@ def test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_an
                 "WHERE session_zid = ? AND sentence_index = 1;",
                 (zid,),
             )
-        e2e_world.reload_desk(e2e_page)
+        e2e_world.reload_desk(e2e_page, wait_sse=True, zid=zid)
         mut_calls: list[str] = []
         e2e_page.route("**/session/retext", lambda r: (mut_calls.append("retext"), r.abort("failed")))
         e2e_page.route("**/session/reword", lambda r: (mut_calls.append("reword"), r.abort("failed")))
@@ -1005,7 +1005,7 @@ def test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_an
                 "WHERE session_zid = ? AND sentence_index = 1;",
                 (zid,),
             )
-        e2e_world.reload_desk(e2e_page)
+        e2e_world.reload_desk(e2e_page, wait_sse=True, zid=zid)
         seen = [0]
         retext_cnt: list[int] = []
 
@@ -1050,7 +1050,7 @@ def test_e2e_08_phase5_f6_update_and_f5_contradictions_coercion_pending_saves_an
             "WHERE session_zid = ? AND sentence_index = 1;",
             (zid_c,),
         )
-    e2e_world.open_desk(e2e_page, zid_c)
+    e2e_world.open_desk(e2e_page, zid_c, wait_sse=True)
     e2e_page.route(
         "**/session/reword",
         lambda r: r.fulfill(
@@ -1091,7 +1091,7 @@ def test_e2e_08_step717_phase2_work_coverage_parity_and_refresh_vs_submit_race(
             "lemma": "Haus", "word_destination": "dom", "word_provenance": "google",
         }],
     )
-    e2e_world.open_desk(e2e_page, zid)
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
     status_region = e2e_page.get_by_test_id("kw-update-status")
 
     # 1. Intercepted /session/status returning contradictory coverage fails closed with zero mutations

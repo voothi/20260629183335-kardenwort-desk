@@ -607,9 +607,10 @@ def check_release_log_predecessor(
         if obs_sha.startswith(pref):
             continue
         if name == "vault" and vault_repo_path is not None and vault_repo_path.is_dir():
-            rc_anc, _, _ = _run_readonly_git(vault_repo_path, ["rev-parse", "--verify", f"{pref}^{{commit}}"])
-            rc_log, out_log, _ = _run_readonly_git(vault_repo_path, ["log", "--format=%H", f"{pref}..HEAD"])
-            if rc_anc == 0 and rc_log == 0 and out_log.strip():
+            rc_anc, _, _ = _run_readonly_git(
+                vault_repo_path, ["merge-base", "--is-ancestor", f"{pref}^{{commit}}", "HEAD"]
+            )
+            if rc_anc == 0:
                 continue
         errors.append(f"history-log predecessor drift for {name}: log={pref} vs HEAD={obs_sha[:9]}")
     return errors
@@ -816,6 +817,9 @@ def _has_pending_value(value: Any) -> bool:
     return False
 
 
+_FULL_SCOPE_CERTIFYING_STAGES: frozenset[str] = frozenset({"canonical", "combined", "clone", "E7"})
+
+
 def _verify_detached_stages(receipt: Mapping[str, Any]) -> list[str]:
     errors: list[str] = []
     stages = receipt.get("stages")
@@ -834,6 +838,9 @@ def _verify_detached_stages(receipt: Mapping[str, Any]) -> list[str]:
             errors.append(f"stage {name!r} recorded non-zero exit code")
         if type(st.get("protected_deltas")) is not int or st.get("protected_deltas") != 0:
             errors.append(f"stage {name!r} recorded non-zero or missing protected_deltas")
+        if name in _FULL_SCOPE_CERTIFYING_STAGES:
+            if st.get("measured_scope") != "full" or st.get("certifying") is not True:
+                errors.append(f"full-scope stage {name!r} must record measured_scope='full' and certifying=True")
     if len(seen) != len(set(seen)) or set(seen) != set(REQUIRED_CERTIFYING_STAGES):
         errors.append("stages list does not match exact REQUIRED_CERTIFYING_STAGES set")
     return errors
