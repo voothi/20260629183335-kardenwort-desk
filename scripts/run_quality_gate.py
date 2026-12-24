@@ -272,6 +272,7 @@ class StepOutcome:
     details: str = ""
     skipped: bool = False
     certifying: bool = True
+    returncode: int | None = None
 
 
 @dataclass(frozen=True)
@@ -442,16 +443,22 @@ def _run_subprocess(
         elapsed = time.perf_counter() - t0
         partial = _format_timeout_partial(exc)
         msg = f"{name} timed out after {timeout}s"
-        return StepOutcome(name=name, ok=False, elapsed=elapsed, summary=msg, details=partial or msg, certifying=False)
+        return StepOutcome(
+            name=name, ok=False, elapsed=elapsed, summary=msg, details=partial or msg, certifying=False, returncode=124
+        )
     except OSError as exc:
         elapsed = time.perf_counter() - t0
         msg = f"{name} failed to start: {type(exc).__name__}: {exc}"
-        return StepOutcome(name=name, ok=False, elapsed=elapsed, summary=msg, details=msg, certifying=False)
+        return StepOutcome(
+            name=name, ok=False, elapsed=elapsed, summary=msg, details=msg, certifying=False, returncode=1
+        )
     elapsed = time.perf_counter() - t0
     combined = "\n".join(part.strip() for part in (proc.stdout, proc.stderr) if part.strip())
     ok = proc.returncode in ok_codes
     summary = _select_subprocess_summary(proc.stdout, proc.stderr, ok, proc.returncode)
-    return StepOutcome(name=name, ok=ok, elapsed=elapsed, summary=summary, details=combined)
+    return StepOutcome(
+        name=name, ok=ok, elapsed=elapsed, summary=summary, details=combined, returncode=proc.returncode
+    )
 
 
 def _desk_python_files() -> list[Path]:
@@ -1088,13 +1095,7 @@ def _validate_report_purity_fields(data: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _validate_gate_report_payload(
-    data: Any,
-    expected_run_id: str,
-    expected_mode: str,
-    *,
-    expected_repo_root: Path | None = None,
-) -> str | None:
+def _validate_report_keys_and_version(data: Any) -> str | None:
     if not isinstance(data, dict):
         return "gate report root must be a JSON object"
     extra_keys = sorted(set(data.keys()) - _REPORT_ALLOWED_KEYS)
@@ -1103,33 +1104,70 @@ def _validate_gate_report_payload(
         return f"gate report schema key mismatch (extra={extra_keys}, missing={missing_keys})"
     if not _is_exact_int(data.get("schema_version")) or data.get("schema_version") != 1:
         return "invalid gate report schema_version"
+    return None
+
+
+def _validate_report_identity_and_status(
+    data: Mapping[str, Any],
+    expected_run_id: str,
+    expected_mode: str,
+) -> str | None:
     if not isinstance(data.get("run_id"), str) or data.get("run_id") != expected_run_id:
         return f"stale/mismatched run_id (expected {expected_run_id!r}, got {data.get('run_id')!r})"
     if data.get("mode") not in ("collect", "execute") or data.get("mode") != expected_mode:
         return f"unexpected report mode (expected {expected_mode!r}, got {data.get('mode')!r})"
     if data.get("finalized") is not True:
         return "gate report was not finalized (abnormal termination)"
-    if not _is_valid_iso_timestamp(data.get("started_at")) or not _is_valid_iso_timestamp(data.get("finished_at")):
-        return "gate report missing valid ISO started_at/finished_at timestamps"
-    dur = data.get("session_duration_s")
-    if isinstance(dur, bool) or not isinstance(dur, (int, float)) or not math.isfinite(dur) or dur < 0.0:
-        return f"gate report invalid session_duration_s: {dur!r}"
     if not _is_exact_int(data.get("exitstatus")):
         return f"gate report non-integer exitstatus: {data.get('exitstatus')!r}"
+    return None
+
+
+def _is_valid_nonneg_duration(dur: Any) -> bool:
+    return not isinstance(dur, bool) and isinstance(dur, (int, float)) and math.isfinite(dur) and dur >= 0.0
+
+
+def _validate_report_timing_and_lists(data: Mapping[str, Any]) -> str | None:
+    if not _is_valid_iso_timestamp(data.get("started_at")) or not _is_valid_iso_timestamp(data.get("finished_at")):
+        return "gate report missing valid ISO started_at/finished_at timestamps"
+    if not _is_valid_nonneg_duration(data.get("session_duration_s")):
+        return f"gate report invalid session_duration_s: {data.get('session_duration_s')!r}"
     for list_field in ("collection_errors", "internal_errors", "collected_files", "selected", "deselected"):
         if not _is_str_list(data.get(list_field)):
             return f"gate report field {list_field!r} must be a list of strings"
+    return None
+
+
+def _validate_report_collected_files(data: Mapping[str, Any]) -> str | None:
     if data["selected"] and not data["collected_files"]:
         return "gate report has selected nodes with empty collected_files"
     if _find_duplicates(data["collected_files"]):
         return "gate report collected_files contains duplicate paths"
-    for check_err in (
-        _validate_report_runtime_origin(data.get("runtime_origin"), expected_repo_root),
-        _validate_report_summary_block(data.get("summary")),
-        _validate_report_item_markers_map(data.get("item_markers"), data["selected"]),
-        _validate_report_purity_fields(data),
-        _check_report_errors(data),
-    ):
+    return None
+
+
+def _validate_gate_report_payload(
+    data: Any,
+    expected_run_id: str,
+    expected_mode: str,
+    *,
+    expected_repo_root: Path | None = None,
+) -> str | None:
+    key_err = _validate_report_keys_and_version(data)
+    if key_err is not None:
+        return key_err
+    checks = (
+        lambda: _validate_report_identity_and_status(data, expected_run_id, expected_mode),
+        lambda: _validate_report_timing_and_lists(data),
+        lambda: _validate_report_collected_files(data),
+        lambda: _validate_report_runtime_origin(data.get("runtime_origin"), expected_repo_root),
+        lambda: _validate_report_summary_block(data.get("summary")),
+        lambda: _validate_report_item_markers_map(data.get("item_markers"), data["selected"]),
+        lambda: _validate_report_purity_fields(data),
+        lambda: _check_report_errors(data),
+    )
+    for check in checks:
+        check_err = check()
         if check_err is not None:
             return check_err
     return None
@@ -2155,18 +2193,16 @@ def _validate_holdout_file_digest_section(
     return errors
 
 
-def _load_and_verify_holdout_baseline(
-    holdout_dir: Path,
-    *,
-    inventory_path: Path | None = None,
-    synthetic_fixture_mode: bool = False,
-) -> tuple[dict[str, Any] | None, str | None]:
+def _check_holdout_root_location(holdout_dir: Path, synthetic_fixture_mode: bool) -> str | None:
+    if synthetic_fixture_mode:
+        return None
     temp_root = Path(tempfile.gettempdir()).resolve()
-    if not synthetic_fixture_mode and (
-        _is_inside_repo_root(holdout_dir, REPO_ROOT) or _is_inside_repo_root(holdout_dir, temp_root)
-    ):
-        return None, "certifying holdout root must reside outside public repository and temporary directories"
-    inv_file = inventory_path if inventory_path is not None else (holdout_dir / _HOLDOUT_INVENTORY_NAME)
+    if _is_inside_repo_root(holdout_dir, REPO_ROOT) or _is_inside_repo_root(holdout_dir, temp_root):
+        return "certifying holdout root must reside outside public repository and temporary directories"
+    return None
+
+
+def _load_holdout_baseline_json(inv_file: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not inv_file.is_file():
         return None, "missing separately reviewed private holdout baseline inventory"
     try:
@@ -2177,19 +2213,31 @@ def _load_and_verify_holdout_baseline(
         return None, "invalid private holdout baseline schema keys"
     if not _is_exact_int(raw.get("schema_version")) or raw["schema_version"] != 1:
         return None, "invalid private holdout baseline schema_version"
+    return raw, None
+
+
+def _validate_holdout_baseline_sections(raw: Mapping[str, Any]) -> str | None:
     test_files = raw.get("test_files")
     support_files = raw.get("support_files")
-    node_ids = raw.get("node_ids")
-    item_markers = raw.get("item_markers")
     if not isinstance(test_files, dict) or not test_files or not isinstance(support_files, dict):
-        return None, "private holdout baseline must declare non-empty test_files and object support_files"
+        return "private holdout baseline must declare non-empty test_files and object support_files"
+    node_ids = raw.get("node_ids")
     if not _is_str_list(node_ids) or not node_ids or not _is_exact_int(raw.get("total_collected")):
-        return None, "private holdout baseline missing valid node_ids/total_collected"
-    if len(set(node_ids)) != len(node_ids) or len(node_ids) != raw["total_collected"]:
-        return None, "private holdout baseline node_ids/total_collected mismatch"
-    if not isinstance(item_markers, dict) or set(item_markers.keys()) != set(node_ids):
-        return None, "private holdout baseline item_markers key mismatch"
+        return "private holdout baseline missing valid node_ids/total_collected"
+    return None
 
+
+def _validate_holdout_baseline_nodes(raw: Mapping[str, Any]) -> str | None:
+    node_ids = raw["node_ids"]
+    if len(set(node_ids)) != len(node_ids) or len(node_ids) != raw["total_collected"]:
+        return "private holdout baseline node_ids/total_collected mismatch"
+    item_markers = raw.get("item_markers")
+    if not isinstance(item_markers, dict) or set(item_markers.keys()) != set(node_ids):
+        return "private holdout baseline item_markers key mismatch"
+    return None
+
+
+def _discover_holdout_disk_files(holdout_dir: Path) -> tuple[set[str], set[str]]:
     disk_tests = {
         p.relative_to(holdout_dir).as_posix()
         for p in holdout_dir.rglob("test_*.py")
@@ -2200,20 +2248,53 @@ def _load_and_verify_holdout_baseline(
         for p in holdout_dir.rglob("*.py")
         if "__pycache__" not in p.parts and not p.name.startswith("test_")
     }
+    return disk_tests, disk_support
+
+
+def _verify_holdout_disk_and_digests(
+    holdout_dir: Path,
+    test_files: Mapping[str, Any],
+    support_files: Mapping[str, Any],
+) -> str | None:
+    disk_tests, disk_support = _discover_holdout_disk_files(holdout_dir)
     if disk_tests != set(test_files.keys()):
-        return None, (
-            f"private holdout test file population drift "
-            f"(disk={len(disk_tests)}, baseline={len(test_files)})"
-        )
+        return f"private holdout test file population drift (disk={len(disk_tests)}, baseline={len(test_files)})"
     if disk_support != set(support_files.keys()):
-        return None, (
+        return (
             f"private holdout support file population drift "
             f"(disk={len(disk_support)}, baseline={len(support_files)})"
         )
     errors = _validate_holdout_file_digest_section(holdout_dir, test_files, "test_files")
     errors.extend(_validate_holdout_file_digest_section(holdout_dir, support_files, "support_files"))
-    if errors:
-        return None, "; ".join(errors[:5])
+    return "; ".join(errors[:5]) if errors else None
+
+
+def _validate_loaded_holdout_baseline(holdout_dir: Path, raw: Mapping[str, Any]) -> str | None:
+    err = _validate_holdout_baseline_sections(raw)
+    if err is not None:
+        return err
+    err = _validate_holdout_baseline_nodes(raw)
+    if err is not None:
+        return err
+    return _verify_holdout_disk_and_digests(holdout_dir, raw["test_files"], raw["support_files"])
+
+
+def _load_and_verify_holdout_baseline(
+    holdout_dir: Path,
+    *,
+    inventory_path: Path | None = None,
+    synthetic_fixture_mode: bool = False,
+) -> tuple[dict[str, Any] | None, str | None]:
+    loc_err = _check_holdout_root_location(holdout_dir, synthetic_fixture_mode)
+    if loc_err is not None:
+        return None, loc_err
+    inv_file = inventory_path if inventory_path is not None else (holdout_dir / _HOLDOUT_INVENTORY_NAME)
+    raw, load_err = _load_holdout_baseline_json(inv_file)
+    if raw is None:
+        return None, load_err
+    val_err = _validate_loaded_holdout_baseline(holdout_dir, raw)
+    if val_err is not None:
+        return None, val_err
     return raw, None
 
 
@@ -2265,6 +2346,164 @@ def _verify_holdout_discovery_against_baseline(
     return None
 
 
+def _resolve_holdout_dir_or_outcome(
+    source_env: Mapping[str, str],
+    allow_skip: bool,
+    t0: float,
+) -> tuple[Path | None, StepOutcome | None]:
+    raw = source_env.get(HOLDOUT_ENV_VAR, "").strip()
+    if not raw:
+        if allow_skip:
+            msg = f"{HOLDOUT_ENV_VAR} not set; skipping external black-box acceptance (--allow-skip)"
+            return None, StepOutcome("holdout", True, time.monotonic() - t0, msg, skipped=True, certifying=False)
+        msg = f"{HOLDOUT_ENV_VAR} not set (set {HOLDOUT_ENV_VAR} or pass --allow-skip)"
+        return None, StepOutcome("holdout", False, time.monotonic() - t0, msg, certifying=False)
+    holdout_dir = Path(raw).resolve()
+    if not holdout_dir.is_dir():
+        return None, StepOutcome(
+            "holdout", False, time.monotonic() - t0, "private holdout directory not found", certifying=False
+        )
+    return holdout_dir, None
+
+
+def _discover_holdout_in_tempdir(
+    spec: TierSpec,
+    holdout_dir: Path,
+    baseline: Mapping[str, Any],
+    source_env: Mapping[str, str],
+    tmp_dir: Path,
+    t0: float,
+) -> tuple[dict[str, Any] | None, StepOutcome | None]:
+    disc_id = f"collect-holdout-{uuid.uuid4().hex}"
+    disc_path = tmp_dir / f"{disc_id}.json"
+    disc_cmd = _build_discovery_command(spec, (str(holdout_dir),), disc_path, disc_id, basetemp=tmp_dir / "bt_c")
+    disc_proc = _run_subprocess(
+        "holdout:discover", disc_cmd, timeout=300, env=source_env, log_dir=tmp_dir / "logs",
+        strip_pytest_addopts=True,
+    )
+    if not disc_proc.ok:
+        return None, StepOutcome(
+            "holdout", False, time.monotonic() - t0, "private holdout discovery failed", certifying=False
+        )
+    disc_report, disc_load_err = _load_valid_gate_report(
+        disc_path, disc_id, "collect", expected_repo_root=REPO_ROOT
+    )
+    if disc_load_err or disc_report is None:
+        return None, StepOutcome(
+            "holdout", False, time.monotonic() - t0, "private holdout discovery report invalid", certifying=False
+        )
+    drift_err = _verify_holdout_discovery_against_baseline(
+        holdout_dir, disc_report["selected"], disc_report["item_markers"], baseline
+    )
+    if drift_err is not None:
+        return None, StepOutcome("holdout", False, time.monotonic() - t0, drift_err, certifying=False)
+    return disc_report, None
+
+
+def _execute_holdout_with_discovery(
+    spec: TierSpec,
+    holdout_dir: Path,
+    disc_report: Mapping[str, Any],
+    source_env: Mapping[str, str],
+    tmp_dir: Path,
+    allow_skip: bool,
+    t0: float,
+) -> StepOutcome:
+    exec_id = f"exec-holdout-{uuid.uuid4().hex}"
+    exec_path = tmp_dir / f"{exec_id}.json"
+    exec_cmd = _build_execute_command(
+        spec,
+        (str(holdout_dir),),
+        ("-W", "error::pytest.PytestUnhandledThreadExceptionWarning"),
+        exec_path,
+        exec_id,
+        basetemp=tmp_dir / "bt_e",
+    )
+    exec_proc = _run_subprocess(
+        "holdout", exec_cmd, timeout=3600, env=source_env, log_dir=tmp_dir / "logs", strip_pytest_addopts=True
+    )
+    return _verify_tier_execution_report(
+        "holdout",
+        exec_path,
+        exec_id,
+        disc_report["selected"],
+        disc_report["deselected"],
+        allow_skip=allow_skip,
+        hint=spec.hint,
+        elapsed=time.monotonic() - t0,
+        proc_outcome=exec_proc,
+        allow_all_skipped_opt_in=spec.allow_all_skipped_opt_in,
+        expected_item_markers=disc_report["item_markers"],
+        expected_repo_root=REPO_ROOT,
+    )
+
+
+def _format_redacted_holdout_outcome(
+    verified: StepOutcome,
+    n_total: int,
+    synthetic_fixture_mode: bool,
+) -> StepOutcome:
+    is_cert = verified.ok and verified.certifying and (not synthetic_fixture_mode)
+    if verified.ok:
+        mode_note = "synthetic fixture mode (non-certifying)" if synthetic_fixture_mode else "baseline digest verified"
+        summary = (
+            f"private holdout passed with skips (--allow-skip; {mode_note})"
+            if verified.skipped
+            else f"{n_total}/{n_total} private holdout test(s) passed ({mode_note})"
+        )
+        return StepOutcome("holdout", True, verified.elapsed, summary, skipped=verified.skipped, certifying=is_cert)
+    reason_tag = "skipped tests disallowed" if "skipped" in verified.summary.lower() else "verification failed"
+    return StepOutcome(
+        "holdout",
+        False,
+        verified.elapsed,
+        f"private holdout {reason_tag} (baseline_nodes={n_total}; private details redacted)",
+        certifying=False,
+    )
+
+
+def _prepare_holdout_context(
+    source_env: Mapping[str, str],
+    allow_skip: bool,
+    inventory_path: Path | None,
+    synthetic_fixture_mode: bool,
+    t0: float,
+) -> tuple[Path | None, dict[str, Any] | None, StepOutcome | None]:
+    admission_err = _validate_gate_admission("holdout", env=source_env)
+    if admission_err is not None:
+        return None, None, admission_err
+    holdout_dir, early = _resolve_holdout_dir_or_outcome(source_env, allow_skip, t0)
+    if holdout_dir is None:
+        return None, None, early
+    baseline, base_err = _load_and_verify_holdout_baseline(
+        holdout_dir, inventory_path=inventory_path, synthetic_fixture_mode=synthetic_fixture_mode
+    )
+    if baseline is None:
+        msg = base_err if base_err is not None else "holdout baseline error"
+        return None, None, StepOutcome("holdout", False, time.monotonic() - t0, msg, certifying=False)
+    return holdout_dir, baseline, None
+
+
+def _run_holdout_temp_session(
+    holdout_dir: Path,
+    baseline: Mapping[str, Any],
+    source_env: Mapping[str, str],
+    allow_skip: bool,
+    t0: float,
+) -> StepOutcome:
+    spec = _TIER_SPECS["holdout"]
+    with tempfile.TemporaryDirectory(prefix="kw-holdout-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        disc_report, disc_fail = _discover_holdout_in_tempdir(spec, holdout_dir, baseline, source_env, tmp_dir, t0)
+        if disc_report is None:
+            return (
+                disc_fail
+                if disc_fail is not None
+                else StepOutcome("holdout", False, 0.0, "discovery error", certifying=False)
+            )
+        return _execute_holdout_with_discovery(spec, holdout_dir, disc_report, source_env, tmp_dir, allow_skip, t0)
+
+
 def _run_holdout(
     compact: bool,
     allow_skip: bool = False,
@@ -2275,148 +2514,103 @@ def _run_holdout(
 ) -> int:
     t0 = time.monotonic()
     source_env = os.environ if env is None else env
-    admission_err = _validate_gate_admission("holdout", env=source_env)
-    if admission_err is not None:
-        _print_outcome(admission_err, compact)
-        return 1
-    raw = source_env.get(HOLDOUT_ENV_VAR, "").strip()
-    if not raw:
-        if allow_skip:
-            _print_outcome(
-                StepOutcome(
-                    "holdout",
-                    True,
-                    time.monotonic() - t0,
-                    f"{HOLDOUT_ENV_VAR} not set; skipping external black-box acceptance (--allow-skip)",
-                    skipped=True,
-                    certifying=False,
-                ),
-                compact,
-            )
-            return 0
-        _print_outcome(
-            StepOutcome(
-                "holdout",
-                False,
-                time.monotonic() - t0,
-                f"{HOLDOUT_ENV_VAR} not set (set {HOLDOUT_ENV_VAR} or pass --allow-skip)",
-                certifying=False,
-            ),
-            compact,
-        )
-        return 1
-    holdout_dir = Path(raw).resolve()
-    if not holdout_dir.is_dir():
-        _print_outcome(
-            StepOutcome(
-                "holdout", False, time.monotonic() - t0, "private holdout directory not found", certifying=False
-            ),
-            compact,
-        )
-        return 1
-    baseline, base_err = _load_and_verify_holdout_baseline(
-        holdout_dir, inventory_path=inventory_path, synthetic_fixture_mode=synthetic_fixture_mode
+    holdout_dir, baseline, early = _prepare_holdout_context(
+        source_env, allow_skip, inventory_path, synthetic_fixture_mode, t0
     )
-    if base_err is not None or baseline is None:
-        _print_outcome(
-            StepOutcome(
-                "holdout", False, time.monotonic() - t0, base_err or "holdout baseline error", certifying=False
-            ),
-            compact,
-        )
-        return 1
-
-    spec = _TIER_SPECS["holdout"]
-    with tempfile.TemporaryDirectory(prefix="kw-holdout-") as tmp_str:
-        tmp_dir = Path(tmp_str)
-        disc_id = f"collect-holdout-{uuid.uuid4().hex}"
-        disc_path = tmp_dir / f"{disc_id}.json"
-        disc_cmd = _build_discovery_command(spec, (str(holdout_dir),), disc_path, disc_id, basetemp=tmp_dir / "bt_c")
-        disc_proc = _run_subprocess(
-            "holdout:discover", disc_cmd, timeout=300, env=source_env, log_dir=tmp_dir / "logs",
-            strip_pytest_addopts=True,
-        )
-        if not disc_proc.ok:
-            _print_outcome(
-                StepOutcome(
-                    "holdout", False, time.monotonic() - t0, "private holdout discovery failed", certifying=False
-                ),
-                compact,
-            )
-            return 1
-        disc_report, disc_load_err = _load_valid_gate_report(
-            disc_path, disc_id, "collect", expected_repo_root=REPO_ROOT
-        )
-        if disc_load_err or disc_report is None:
-            _print_outcome(
-                StepOutcome(
-                    "holdout",
-                    False,
-                    time.monotonic() - t0,
-                    "private holdout discovery report invalid",
-                    certifying=False,
-                ),
-                compact,
-            )
-            return 1
-        drift_err = _verify_holdout_discovery_against_baseline(
-            holdout_dir, disc_report["selected"], disc_report["item_markers"], baseline
-        )
-        if drift_err is not None:
-            _print_outcome(StepOutcome("holdout", False, time.monotonic() - t0, drift_err, certifying=False), compact)
-            return 1
-
-        exec_id = f"exec-holdout-{uuid.uuid4().hex}"
-        exec_path = tmp_dir / f"{exec_id}.json"
-        exec_cmd = _build_execute_command(
-            spec,
-            (str(holdout_dir),),
-            ("-W", "error::pytest.PytestUnhandledThreadExceptionWarning"),
-            exec_path,
-            exec_id,
-            basetemp=tmp_dir / "bt_e",
-        )
-        exec_proc = _run_subprocess(
-            "holdout", exec_cmd, timeout=3600, env=source_env, log_dir=tmp_dir / "logs", strip_pytest_addopts=True
-        )
-        verified = _verify_tier_execution_report(
-            "holdout",
-            exec_path,
-            exec_id,
-            disc_report["selected"],
-            disc_report["deselected"],
-            allow_skip=allow_skip,
-            hint=spec.hint,
-            elapsed=time.monotonic() - t0,
-            proc_outcome=exec_proc,
-            allow_all_skipped_opt_in=spec.allow_all_skipped_opt_in,
-            expected_item_markers=disc_report["item_markers"],
-            expected_repo_root=REPO_ROOT,
-        )
-
-    # Redact all private paths/node IDs from public output
-    n_total = len(baseline["node_ids"])
-    is_cert = verified.ok and verified.certifying and (not synthetic_fixture_mode)
-    if verified.ok:
-        mode_note = "synthetic fixture mode (non-certifying)" if synthetic_fixture_mode else "baseline digest verified"
-        if verified.skipped:
-            summary = f"private holdout passed with skips (--allow-skip; {mode_note})"
-        else:
-            summary = f"{n_total}/{n_total} private holdout test(s) passed ({mode_note})"
-        redacted = StepOutcome(
-            "holdout", True, verified.elapsed, summary, skipped=verified.skipped, certifying=is_cert
-        )
-    else:
-        reason_tag = "skipped tests disallowed" if "skipped" in verified.summary.lower() else "verification failed"
-        redacted = StepOutcome(
-            "holdout",
-            False,
-            verified.elapsed,
-            f"private holdout {reason_tag} (baseline_nodes={n_total}; private details redacted)",
-            certifying=False,
-        )
+    if holdout_dir is None or baseline is None:
+        outcome = early if early is not None else StepOutcome("holdout", False, 0.0, "holdout error", certifying=False)
+        _print_outcome(outcome, compact)
+        return 0 if outcome.ok else 1
+    verified = _run_holdout_temp_session(holdout_dir, baseline, source_env, allow_skip, t0)
+    redacted = _format_redacted_holdout_outcome(verified, len(baseline["node_ids"]), synthetic_fixture_mode)
     _print_outcome(redacted, compact)
     return 0 if redacted.ok else 1
+
+
+def _load_e7_json_artifact(
+    artifact_path: Path,
+    label: str,
+    missing_label: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    if not artifact_path.is_file():
+        return None, f"missing {missing_label}: {artifact_path.name}"
+    try:
+        data = _strict_json_loads(artifact_path.read_text(encoding="utf-8"), label=label)
+    except (OSError, ValueError) as exc:
+        return None, f"malformed {label}: {exc}"
+    if not isinstance(data, dict) or data.get("finalized") is not True:
+        return None, f"{missing_label} was not finalized"
+    return data, None
+
+
+def _check_e7_artifact_identity(
+    data: Mapping[str, Any],
+    *,
+    expected_run_id: str | None,
+    expected_head: str | None,
+    kind: str,
+) -> str | None:
+    if expected_run_id is not None and data.get("run_id") != expected_run_id:
+        return f"stale {kind} run_id (expected {expected_run_id!r}, got {data.get('run_id')!r})"
+    if expected_head is not None and data.get("head") != expected_head:
+        return f"{kind} head mismatches current repository revision"
+    return None
+
+
+def _check_e7_benchmark_status(data: Mapping[str, Any]) -> str | None:
+    if data.get("exit_code") != 0 or data.get("error") is not None:
+        return f"benchmark recorded failure (exit_code={data.get('exit_code')!r}, error={data.get('error')!r})"
+    if data.get("enforce_budgets") is not True or data.get("release_certifying") is not True:
+        return "benchmark artifact is not release-certifying"
+    if data.get("firewall_violations") or data.get("firewall_violation_total", 0) != 0:
+        return "benchmark recorded firewall violation(s)"
+    return None
+
+
+def _is_matching_budget_scale(scale: Any, expected_scale: float) -> bool:
+    return not isinstance(scale, bool) and isinstance(scale, (int, float)) and float(scale) == expected_scale
+
+
+def _check_e7_benchmark_profile(
+    data: Mapping[str, Any],
+    *,
+    release_sizes: tuple[int, ...],
+    release_samples: int,
+    release_scale: float,
+) -> str | None:
+    if tuple(data.get("sizes") or ()) != release_sizes:
+        return f"benchmark sizes {data.get('sizes')!r} != release profile {list(release_sizes)}"
+    samples = data.get("samples")
+    if not _is_exact_int(samples) or samples < release_samples:
+        return f"benchmark samples {samples!r} < release minimum {release_samples}"
+    scale = data.get("budget_scale")
+    if not _is_matching_budget_scale(scale, release_scale):
+        return f"benchmark budget_scale {scale!r} != {release_scale}"
+    if data.get("budget_violations"):
+        return f"benchmark recorded {len(data['budget_violations'])} budget violation(s)"
+    return None
+
+
+def _check_e7_benchmark_preconditions(
+    data: Mapping[str, Any],
+    *,
+    expected_run_id: str | None,
+    expected_head: str | None,
+    release_sizes: tuple[int, ...],
+    release_samples: int,
+    release_scale: float,
+) -> str | None:
+    err = _check_e7_artifact_identity(
+        data, expected_run_id=expected_run_id, expected_head=expected_head, kind="benchmark"
+    )
+    if err is not None:
+        return err
+    err = _check_e7_benchmark_status(data)
+    if err is not None:
+        return err
+    return _check_e7_benchmark_profile(
+        data, release_sizes=release_sizes, release_samples=release_samples, release_scale=release_scale
+    )
 
 
 def _verify_e7_benchmark_artifact(
@@ -2432,34 +2626,19 @@ def _verify_e7_benchmark_artifact(
         evaluate_latency_budgets,
     )
 
-    if not measurements_path.is_file():
-        return False, f"missing benchmark measurements artifact: {measurements_path.name}"
-    try:
-        data = _strict_json_loads(measurements_path.read_text(encoding="utf-8"), label="measurements.json")
-    except (OSError, ValueError) as exc:
-        return False, f"malformed measurements.json: {exc}"
-    if not isinstance(data, dict) or data.get("finalized") is not True:
-        return False, "benchmark measurements.json was not finalized"
-    if expected_run_id is not None and data.get("run_id") != expected_run_id:
-        return False, f"stale benchmark run_id (expected {expected_run_id!r}, got {data.get('run_id')!r})"
-    if expected_head is not None and data.get("head") != expected_head:
-        return False, "benchmark measurements head mismatches current repository revision"
-    if data.get("exit_code") != 0 or data.get("error") is not None:
-        return False, f"benchmark recorded failure (exit_code={data.get('exit_code')!r}, error={data.get('error')!r})"
-    if data.get("enforce_budgets") is not True or data.get("release_certifying") is not True:
-        return False, "benchmark artifact is not release-certifying"
-    if tuple(data.get("sizes") or ()) != RELEASE_BENCH_SIZES:
-        return False, f"benchmark sizes {data.get('sizes')!r} != release profile {list(RELEASE_BENCH_SIZES)}"
-    samples = data.get("samples")
-    if not _is_exact_int(samples) or samples < RELEASE_BENCH_SAMPLES:
-        return False, f"benchmark samples {samples!r} < release minimum {RELEASE_BENCH_SAMPLES}"
-    scale = data.get("budget_scale")
-    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or float(scale) != RELEASE_BUDGET_SCALE:
-        return False, f"benchmark budget_scale {scale!r} != {RELEASE_BUDGET_SCALE}"
-    if data.get("firewall_violations") or data.get("firewall_violation_total", 0) != 0:
-        return False, "benchmark recorded firewall violation(s)"
-    if data.get("budget_violations"):
-        return False, f"benchmark recorded {len(data['budget_violations'])} budget violation(s)"
+    data, load_err = _load_e7_json_artifact(measurements_path, "measurements.json", "benchmark measurements.json")
+    if data is None:
+        return False, load_err or "malformed measurements.json"
+    pre_err = _check_e7_benchmark_preconditions(
+        data,
+        expected_run_id=expected_run_id,
+        expected_head=expected_head,
+        release_sizes=RELEASE_BENCH_SIZES,
+        release_samples=RELEASE_BENCH_SAMPLES,
+        release_scale=RELEASE_BUDGET_SCALE,
+    )
+    if pre_err is not None:
+        return False, pre_err
     indep_violations = evaluate_latency_budgets(
         data,
         budget_scale=RELEASE_BUDGET_SCALE,
@@ -2473,44 +2652,77 @@ def _verify_e7_benchmark_artifact(
         )
     return True, (
         f"verified release benchmark artifact (sizes={list(RELEASE_BENCH_SIZES)}, "
-        f"samples={samples}, scale={RELEASE_BUDGET_SCALE}, 0 violations)"
+        f"samples={data['samples']}, scale={RELEASE_BUDGET_SCALE}, 0 violations)"
     )
+
+
+def _check_e7_golden_status(data: Mapping[str, Any]) -> str | None:
+    if data.get("status") != "pass" or data.get("checks_passed") is not True:
+        return f"golden summary status={data.get('status')!r}, checks_passed={data.get('checks_passed')!r}"
+    if data.get("dry_run") is not False or data.get("release_certifying") is not True:
+        return "golden summary is dry-run or not release-certifying"
+    return None
+
+
+def _check_e7_golden_errors(data: Mapping[str, Any]) -> str | None:
+    if data.get("firewall_violations") or data.get("firewall_violation_total", 0) != 0:
+        return "golden summary recorded firewall violation(s)"
+    if data.get("completeness_errors") or data.get("error") is not None:
+        return f"golden summary recorded error: {data.get('error') or data.get('completeness_errors')}"
+    return None
+
+
+def _check_e7_golden_preconditions(
+    data: Mapping[str, Any],
+    *,
+    expected_run_id: str | None,
+    expected_head: str | None,
+) -> str | None:
+    err = _check_e7_artifact_identity(
+        data, expected_run_id=expected_run_id, expected_head=expected_head, kind="golden"
+    )
+    if err is not None:
+        return err
+    err = _check_e7_golden_status(data)
+    if err is not None:
+        return err
+    return _check_e7_golden_errors(data)
+
+
+def _check_e7_golden_runs(data: Mapping[str, Any]) -> tuple[int, str | None]:
+    from profiling.run_goldens import GOLDEN_FIXTURE_BOUNDS, _validate_golden_summary_entries
+
+    runs = data.get("runs")
+    if not isinstance(runs, list) or len(runs) != len(GOLDEN_FIXTURE_BOUNDS):
+        got = len(runs) if isinstance(runs, list) else 0
+        return 0, f"expected {len(GOLDEN_FIXTURE_BOUNDS)} golden runs, found {got}"
+    dummy_runs = [{"dir": Path(name)} for name in GOLDEN_FIXTURE_BOUNDS]
+    entry_errors = _validate_golden_summary_entries(dummy_runs, runs, require_all_fixtures=True, dry_run=False)
+    if entry_errors:
+        return 0, f"independent golden audit failed: {entry_errors[0]}"
+    return len(runs), None
 
 
 def _verify_e7_golden_artifact(
     summary_path: Path,
     *,
     expected_run_id: str | None = None,
+    expected_head: str | None = None,
 ) -> tuple[bool, str]:
-    from profiling.run_goldens import GOLDEN_FIXTURE_BOUNDS, _validate_golden_summary_entries
+    from profiling.run_goldens import GOLDEN_FIXTURE_BOUNDS
 
-    if not summary_path.is_file():
-        return False, f"missing golden summary artifact: {summary_path.name}"
-    try:
-        data = _strict_json_loads(summary_path.read_text(encoding="utf-8"), label="isolated_golden_summary.json")
-    except (OSError, ValueError) as exc:
-        return False, f"malformed isolated_golden_summary.json: {exc}"
-    if not isinstance(data, dict) or data.get("finalized") is not True:
-        return False, "golden summary was not finalized"
-    if expected_run_id is not None and data.get("run_id") != expected_run_id:
-        return False, f"stale golden run_id (expected {expected_run_id!r}, got {data.get('run_id')!r})"
-    if data.get("status") != "pass" or data.get("checks_passed") is not True:
-        return False, f"golden summary status={data.get('status')!r}, checks_passed={data.get('checks_passed')!r}"
-    if data.get("dry_run") is not False or data.get("release_certifying") is not True:
-        return False, "golden summary is dry-run or not release-certifying"
-    if data.get("firewall_violations") or data.get("firewall_violation_total", 0) != 0:
-        return False, "golden summary recorded firewall violation(s)"
-    if data.get("completeness_errors") or data.get("error") is not None:
-        return False, f"golden summary recorded error: {data.get('error') or data.get('completeness_errors')}"
-    runs = data.get("runs")
-    if not isinstance(runs, list) or len(runs) != len(GOLDEN_FIXTURE_BOUNDS):
-        got = len(runs) if isinstance(runs, list) else 0
-        return False, f"expected {len(GOLDEN_FIXTURE_BOUNDS)} golden runs, found {got}"
-    dummy_runs = [{"dir": Path(name)} for name in GOLDEN_FIXTURE_BOUNDS]
-    entry_errors = _validate_golden_summary_entries(dummy_runs, runs, require_all_fixtures=True, dry_run=False)
-    if entry_errors:
-        return False, f"independent golden audit failed: {entry_errors[0]}"
-    return True, f"verified {len(runs)}/{len(GOLDEN_FIXTURE_BOUNDS)} isolated non-dry golden fixtures"
+    data, load_err = _load_e7_json_artifact(summary_path, "isolated_golden_summary.json", "golden summary")
+    if data is None:
+        return False, load_err or "malformed isolated_golden_summary.json"
+    pre_err = _check_e7_golden_preconditions(
+        data, expected_run_id=expected_run_id, expected_head=expected_head
+    )
+    if pre_err is not None:
+        return False, pre_err
+    run_count, run_err = _check_e7_golden_runs(data)
+    if run_err is not None:
+        return False, run_err
+    return True, f"verified {run_count}/{len(GOLDEN_FIXTURE_BOUNDS)} isolated non-dry golden fixtures"
 
 
 def _evaluate_e7_step_outcome(
@@ -2538,7 +2750,9 @@ def _evaluate_e7_step_outcome(
             artifact_path, expected_run_id=expected_run_id, expected_head=expected_head
         )
     else:
-        ok_art, msg_art = _verify_e7_golden_artifact(artifact_path, expected_run_id=expected_run_id)
+        ok_art, msg_art = _verify_e7_golden_artifact(
+            artifact_path, expected_run_id=expected_run_id, expected_head=expected_head
+        )
     if not ok_art:
         return StepOutcome(
             outcome.name,
@@ -3172,6 +3386,55 @@ def _execute_with_protected_state_guard(
     return final_rc, report
 
 
+def _load_stage_protected_manifest(pm_path: Path) -> dict[str, Any]:
+    if not pm_path.is_file():
+        return {}
+    try:
+        loaded_pm = _strict_json_loads(pm_path.read_text(encoding="utf-8"), label=pm_path.name)
+    except (OSError, ValueError):
+        return {}
+    return loaded_pm if isinstance(loaded_pm, dict) else {}
+
+
+def _resolve_stage_parent_exit(outcome: StepOutcome) -> int:
+    if outcome.returncode is not None:
+        return int(outcome.returncode)
+    return 0 if outcome.ok else 1
+
+
+def _build_snapshot_stage_record(
+    tier_name: str,
+    cmd: list[str],
+    started: str,
+    elapsed: float,
+    outcome: StepOutcome,
+    pm_path: Path,
+    stage_log: Path,
+    pm_data: Mapping[str, Any],
+) -> dict[str, Any]:
+    deltas_raw = pm_data.get("deltas_count")
+    deltas_int = deltas_raw if type(deltas_raw) is int else None
+    pm_ok = bool(pm_data) and deltas_int == 0
+    parent_exit = _resolve_stage_parent_exit(outcome)
+    return {
+        "name": tier_name,
+        "command": cmd,
+        "started_at": started,
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+        "elapsed_s": elapsed,
+        "parent_exit": parent_exit,
+        "child_exit": pm_data.get("workload_exit", parent_exit),
+        "attempt": 1,
+        "measured_scope": pm_data.get("protected_state_scope", "unknown"),
+        "protected_deltas": deltas_int,
+        "protected_state_manifest": pm_path.name if pm_path.is_file() else None,
+        "stage_log": stage_log.name,
+        "summary": outcome.summary,
+        "ok": bool(outcome.ok and pm_ok),
+        "certifying": bool(outcome.ok and pm_ok and pm_data.get("certifying") is True),
+    }
+
+
 def _run_snapshot_check_stage(tier_name: str, log_dir: Path, *, compact: bool = True) -> dict[str, Any]:
     log_dir.mkdir(parents=True, exist_ok=True)
     pm_path = log_dir / f"pm_{_safe_report_stem(tier_name)}.json"
@@ -3191,33 +3454,35 @@ def _run_snapshot_check_stage(tier_name: str, log_dir: Path, *, compact: bool = 
     elapsed = round(max(0.0, time.monotonic() - t0), 4)
     stage_log = log_dir / f"{_safe_report_stem(tier_name)}.log"
     stage_log.write_text(outcome.details or outcome.summary or "", encoding="utf-8", errors="replace")
-    pm_data: dict[str, Any] = {}
-    if pm_path.is_file():
-        try:
-            loaded_pm = json.loads(pm_path.read_text(encoding="utf-8"))
-            if isinstance(loaded_pm, dict):
-                pm_data = loaded_pm
-        except (OSError, ValueError):
-            pm_data = {}
-    deltas_raw = pm_data.get("deltas_count")
-    pm_ok = bool(pm_data) and type(deltas_raw) is int and deltas_raw == 0
-    return {
-        "name": tier_name,
-        "command": cmd,
-        "started_at": started,
-        "finished_at": datetime.now(timezone.utc).isoformat(),
-        "elapsed_s": elapsed,
-        "parent_exit": 0 if outcome.ok else 1,
-        "child_exit": pm_data.get("workload_exit", 0 if outcome.ok else 1),
-        "attempt": 1,
-        "measured_scope": pm_data.get("protected_state_scope", "unknown"),
-        "protected_deltas": deltas_raw if type(deltas_raw) is int else None,
-        "protected_state_manifest": pm_path.name if pm_path.is_file() else None,
-        "stage_log": stage_log.name,
-        "summary": outcome.summary,
-        "ok": bool(outcome.ok and pm_ok),
-        "certifying": bool(outcome.ok and pm_ok and pm_data.get("certifying") is True),
-    }
+    pm_data = _load_stage_protected_manifest(pm_path)
+    return _build_snapshot_stage_record(tier_name, cmd, started, elapsed, outcome, pm_path, stage_log, pm_data)
+
+
+def _resolve_snapshot_expected_python(args: argparse.Namespace) -> Path:
+    if args.expected_python:
+        return Path(args.expected_python).resolve()
+    default_venv_py = REPO_ROOT / "venv" / "Scripts" / "python.exe"
+    return default_venv_py if default_venv_py.is_file() else Path(sys.executable).resolve()
+
+
+def _resolve_snapshot_release_log_text(args: argparse.Namespace) -> str | None:
+    if not args.release_log:
+        return None
+    rel_p = Path(args.release_log).resolve()
+    return rel_p.read_text(encoding="utf-8") if rel_p.is_file() else ""
+
+
+def _resolve_snapshot_stages(args: argparse.Namespace, default_stages: tuple[str, ...]) -> tuple[str, ...]:
+    if not args.snapshot_stages:
+        return default_stages
+    return tuple(s.strip() for s in args.snapshot_stages.split(",") if s.strip())
+
+
+def _format_snapshot_check_summary(mode: str, rc: int, receipt: Mapping[str, Any]) -> str:
+    if rc == 0:
+        return f"snapshot-check ({mode}) passed (run_id={receipt.get('run_id')})"
+    err_detail = "; ".join(receipt.get("blocking_errors") or [str(receipt.get("error") or "error")])[:240]
+    return f"snapshot-check ({mode}) failed: {err_detail}"
 
 
 def _run_snapshot_check(args: argparse.Namespace) -> int:
@@ -3225,40 +3490,16 @@ def _run_snapshot_check(args: argparse.Namespace) -> int:
 
     t0 = time.monotonic()
     if not args.snapshot_output_dir or not args.sync_registry:
-        _print_outcome(
-            StepOutcome(
-                "snapshot-check",
-                False,
-                time.monotonic() - t0,
-                "snapshot-check requires --snapshot-output-dir (external) and --sync-registry",
-                certifying=False,
-            ),
-            args.compact,
-        )
+        msg = "snapshot-check requires --snapshot-output-dir (external) and --sync-registry"
+        _print_outcome(StepOutcome("snapshot-check", False, time.monotonic() - t0, msg, certifying=False), args.compact)
         return 1
     try:
         registry = sc.load_sync_registry_readonly(Path(args.sync_registry).resolve())
     except (OSError, ValueError) as exc:
         _print_outcome(
-            StepOutcome("snapshot-check", False, time.monotonic() - t0, str(exc), certifying=False),
-            args.compact,
+            StepOutcome("snapshot-check", False, time.monotonic() - t0, str(exc), certifying=False), args.compact
         )
         return 1
-    rel_log_text = None
-    if args.release_log:
-        rel_p = Path(args.release_log).resolve()
-        rel_log_text = rel_p.read_text(encoding="utf-8") if rel_p.is_file() else ""
-    stages = (
-        tuple(s.strip() for s in args.snapshot_stages.split(",") if s.strip())
-        if args.snapshot_stages
-        else sc.REQUIRED_CERTIFYING_STAGES
-    )
-    default_venv_py = REPO_ROOT / "venv" / "Scripts" / "python.exe"
-    exp_py = (
-        Path(args.expected_python).resolve()
-        if args.expected_python
-        else (default_venv_py if default_venv_py.is_file() else Path(sys.executable).resolve())
-    )
     holdout_raw = os.environ.get(HOLDOUT_ENV_VAR, "").strip()
     holdout_inv = (Path(holdout_raw).resolve() / _HOLDOUT_INVENTORY_NAME) if holdout_raw else None
     rc, receipt = sc.run_snapshot_check_orchestration(
@@ -3267,24 +3508,18 @@ def _run_snapshot_check(args: argparse.Namespace) -> int:
         output_dir=Path(args.snapshot_output_dir).resolve(),
         registry=registry,
         stage_runner=lambda name, ldir: _run_snapshot_check_stage(name, ldir, compact=args.compact),
-        stages=stages,
-        expected_python=exp_py,
-        release_log_text=rel_log_text,
+        stages=_resolve_snapshot_stages(args, sc.REQUIRED_CERTIFYING_STAGES),
+        expected_python=_resolve_snapshot_expected_python(args),
+        release_log_text=_resolve_snapshot_release_log_text(args),
         retry_reason=args.retry_reason,
         allow_dirty_vault_log_only=(args.snapshot_mode == "rehearsal"),
         run_bundle_drill=not args.skip_bundle_drill,
         run_remote_proof=not args.skip_remote,
         holdout_inventory_path=holdout_inv,
     )
-    if rc == 0:
-        summary = f"snapshot-check ({args.snapshot_mode}) passed (run_id={receipt.get('run_id')})"
-    else:
-        err_detail = "; ".join(receipt.get("blocking_errors") or [str(receipt.get("error") or "error")])[:240]
-        summary = f"snapshot-check ({args.snapshot_mode}) failed: {err_detail}"
-    _print_outcome(
-        StepOutcome("snapshot-check", rc == 0, time.monotonic() - t0, summary, certifying=False),
-        args.compact,
-    )
+    summary = _format_snapshot_check_summary(args.snapshot_mode, rc, receipt)
+    outcome = StepOutcome("snapshot-check", rc == 0, time.monotonic() - t0, summary, certifying=False)
+    _print_outcome(outcome, args.compact)
     return rc
 
 
@@ -3357,18 +3592,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _handle_snapshot_check_cli(args: argparse.Namespace) -> int:
+    if args.allow_skip:
+        _print_outcome(
+            StepOutcome(
+                "snapshot-check", False, 0.0, "--allow-skip is prohibited for snapshot-check", certifying=False
+            ),
+            args.compact,
+        )
+        return 1
+    admission_err = _validate_gate_admission("admission:snapshot-check")
+    if admission_err is not None:
+        _print_outcome(admission_err, args.compact)
+        return 1
+    return _run_snapshot_check(args)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.tier == "snapshot-check":
-        if args.allow_skip:
-            _print_outcome(
-                StepOutcome(
-                    "snapshot-check", False, 0.0, "--allow-skip is prohibited for snapshot-check", certifying=False
-                ),
-                args.compact,
-            )
-            return 1
-        return _run_snapshot_check(args)
+        return _handle_snapshot_check_cli(args)
     admission_err = _validate_gate_admission(f"admission:{args.tier}")
     if admission_err is not None:
         _print_outcome(admission_err, args.compact)

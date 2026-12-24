@@ -188,6 +188,8 @@ LEGACY_INFERRED_WARNING = (
 )
 
 _LEADING_ZID_RE = re.compile(r"^(\d{14})")
+_STRICT_ZID_RE = re.compile(r"^\d{14}\Z")
+_META_UNSET = object()
 _BCP47_LANG_RE = re.compile(r"^[A-Za-z]{2,3}(?:[-_](?:[A-Za-z]{2,4}|\d{3}))*$")
 _ASCII_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
 _DESK_META_MARKER_RE = re.compile(r"^#\s*kardenwort-desk-tsv-meta(?:\b|:)")
@@ -444,6 +446,18 @@ def extract_filename_zid(filename: Any, *, reject_sentinel: bool = True) -> Opti
             )
         return None
     return candidate
+
+
+def validate_strict_14digit_zid(raw: Any, *, field_name: str = "zid") -> str:
+    """Validate an exact 14-digit non-sentinel session ZID string."""
+    if not isinstance(raw, str):
+        raise TsvContractError("INVALID_PAYLOAD", f"Field '{field_name}' must be a 14-digit session ZID string.")
+    if not _STRICT_ZID_RE.match(raw) or raw == ZERO_ZID_SENTINEL:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"Invalid 14-digit session ZID '{field_name}' value {bounded_diag(raw)}.",
+        )
+    return raw
 
 
 def validate_explicit_import_zid(raw: Any, *, field_name: str) -> Optional[str]:
@@ -2210,6 +2224,11 @@ def _parse_raw_meta_envelope(comments: Sequence[str]) -> Optional[Tuple[int, Map
     return _validate_meta_root_for_version(_strict_json_loads(raw_json))
 
 
+def parse_raw_desk_tsv_meta_envelope(comments: Sequence[str]) -> Optional[Tuple[int, Mapping[str, Any]]]:
+    """Parse and validate the root Desk metadata envelope once; return (version, obj) or None."""
+    return _parse_raw_meta_envelope(comments)
+
+
 def detect_desk_tsv_meta_version(comments: Sequence[str]) -> Optional[int]:
     """Return the validated Desk metadata version (1, 2, or 3), or None when unversioned."""
     parsed = _parse_raw_meta_envelope(comments)
@@ -2244,9 +2263,10 @@ def parse_and_validate_desk_tsv_metadata(
     *,
     session_zid: str = "",
     raw_headers: Optional[Sequence[str]] = None,
+    _parsed_root: Any = _META_UNSET,
 ) -> Optional[Dict[str, Any]]:
     """Parse and strictly validate a leading Desk metadata line (v1, v2, or v3), or None if absent."""
-    parsed_root = _parse_raw_meta_envelope(comments)
+    parsed_root = _parse_raw_meta_envelope(comments) if _parsed_root is _META_UNSET else _parsed_root
     if parsed_root is None:
         return None
     version, obj = parsed_root
@@ -2855,9 +2875,11 @@ def _validate_v3_restore_path(
     headers: Sequence[str],
     data_rows: Sequence[Sequence[str]],
     session_zid: str,
+    *,
+    parsed_root: Any = _META_UNSET,
 ) -> Dict[str, Any]:
     desk_meta = parse_and_validate_desk_tsv_metadata(
-        comments, None, data_rows, session_zid=session_zid, raw_headers=headers
+        comments, None, data_rows, session_zid=session_zid, raw_headers=headers, _parsed_root=parsed_root
     )
     assert desk_meta is not None
     v3_plan = desk_meta["authoritative_plan"]
@@ -2885,11 +2907,15 @@ def _validate_legacy_or_v12_restore_path(
     data_rows: Sequence[Sequence[str]],
     session_zid: str,
     role_fields: Mapping[str, str],
+    *,
+    parsed_root: Any = _META_UNSET,
 ) -> Dict[str, Any]:
     plan = build_tsv_header_plan(headers, role_fields=role_fields)
     validate_tsv_required_row_cells(plan, data_rows, require_coords=False)
     validate_tsv_owner_column(plan, data_rows, session_zid)
-    desk_meta = parse_and_validate_desk_tsv_metadata(comments, plan, data_rows, session_zid=session_zid)
+    desk_meta = parse_and_validate_desk_tsv_metadata(
+        comments, plan, data_rows, session_zid=session_zid, _parsed_root=parsed_root
+    )
     if desk_meta is not None:
         overview_available = bool(desk_meta.get("overview_selections_available", False))
         ov_mode, ov_warnings = _overview_mode_and_warnings(overview_available)
@@ -2943,6 +2969,23 @@ def _validate_legacy_or_v12_restore_path(
     }
 
 
+def _is_http_safe_receiver_binding(role: str, col_norm: str) -> bool:
+    base_role = _BASE_ALIAS_TO_ROLE.get(col_norm)
+    return base_role == role or (col_norm == "sentencedestination2" and role == "sentence_destination")
+
+
+def filter_http_safe_receiver_role_fields(role_fields: Mapping[str, str]) -> Dict[str, str]:
+    """Retain only canonical built-in role bindings (never custom or swapped receiver roles) on non-v3 HTTP uploads."""
+    filtered: Dict[str, str] = {}
+    for raw_role, raw_col in role_fields.items():
+        role_key = str(raw_role or "").strip().lower()
+        role = _ROLE_KEY_ALIASES.get(role_key, role_key)
+        col = str(raw_col or "").strip()
+        if col and _is_http_safe_receiver_binding(role, col.lower()):
+            filtered[role] = col
+    return filtered
+
+
 def validate_tsv_records_for_restore(
     comments: Sequence[str],
     headers: Sequence[str],
@@ -2950,12 +2993,15 @@ def validate_tsv_records_for_restore(
     *,
     session_zid: str,
     role_fields: Mapping[str, str] = (),
+    _parsed_root: Any = _META_UNSET,
 ) -> Dict[str, Any]:
     """Validate headers, row widths, owner column, metadata version, and coordinates for TSV restore."""
-    parsed_root = _parse_raw_meta_envelope(comments)
+    parsed_root = _parse_raw_meta_envelope(comments) if _parsed_root is _META_UNSET else _parsed_root
     if parsed_root is not None and parsed_root[0] == DESK_TSV_META_VERSION_V3:
-        return _validate_v3_restore_path(comments, headers, data_rows, session_zid)
-    return _validate_legacy_or_v12_restore_path(comments, headers, data_rows, session_zid, role_fields)
+        return _validate_v3_restore_path(comments, headers, data_rows, session_zid, parsed_root=parsed_root)
+    return _validate_legacy_or_v12_restore_path(
+        comments, headers, data_rows, session_zid, role_fields, parsed_root=parsed_root
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3383,12 +3429,27 @@ def _diff_named_fields(
     return diffs
 
 
+def _index_unique_records(
+    records: Sequence[Mapping[str, Any]],
+    key_fn: Any,
+) -> Tuple[Dict[Any, Mapping[str, Any]], List[Any]]:
+    indexed: Dict[Any, Mapping[str, Any]] = {}
+    duplicates: List[Any] = []
+    for rec in records:
+        key = key_fn(rec)
+        if key in indexed:
+            duplicates.append(key)
+        else:
+            indexed[key] = rec
+    return indexed, duplicates
+
+
 def _diff_sentence_collections(
     orig_sents: Sequence[Mapping[str, Any]],
     imp_sents: Sequence[Mapping[str, Any]],
-) -> Dict[str, Any]:
-    o_map = {int(s["sentence_index"]): s for s in orig_sents}
-    i_map = {int(s["sentence_index"]): s for s in imp_sents}
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    o_map, o_dups = _index_unique_records(orig_sents, lambda s: int(s["sentence_index"]))
+    i_map, i_dups = _index_unique_records(imp_sents, lambda s: int(s["sentence_index"]))
     missing = sorted(set(o_map) - set(i_map))
     additional = sorted(set(i_map) - set(o_map))
     changed: Dict[int, Dict[str, Dict[str, Any]]] = {}
@@ -3396,7 +3457,8 @@ def _diff_sentence_collections(
         fd = _diff_named_fields(o_map[s_idx], i_map[s_idx], _COMPARE_SENTENCE_FIELDS)
         if fd:
             changed[s_idx] = fd
-    return {"missing_in_imported": missing, "additional_in_imported": additional, "changed": changed}
+    dup_unknowns = _build_duplicate_unknowns("sentence", o_dups, i_dups)
+    return {"missing_in_imported": missing, "additional_in_imported": additional, "changed": changed}, dup_unknowns
 
 
 def _word_identity_key(word: Mapping[str, Any]) -> Tuple[int, int, str, str]:
@@ -3408,12 +3470,33 @@ def _word_identity_key(word: Mapping[str, Any]) -> Tuple[int, int, str, str]:
     )
 
 
+def _build_duplicate_unknowns(
+    entity: str,
+    orig_dups: Sequence[Any],
+    imp_dups: Sequence[Any],
+) -> List[Dict[str, Any]]:
+    unknowns: List[Dict[str, Any]] = []
+    if orig_dups:
+        unknowns.append({
+            "kind": f"duplicate_original_{entity}_identities",
+            "count": len(orig_dups),
+            "message": f"Original session contains {len(orig_dups)} duplicate {entity} identity row(s).",
+        })
+    if imp_dups:
+        unknowns.append({
+            "kind": f"duplicate_imported_{entity}_identities",
+            "count": len(imp_dups),
+            "message": f"Imported session contains {len(imp_dups)} duplicate {entity} identity row(s).",
+        })
+    return unknowns
+
+
 def _diff_word_collections(
     orig_words: Sequence[Mapping[str, Any]],
     imp_words: Sequence[Mapping[str, Any]],
-) -> Dict[str, Any]:
-    o_map = {_word_identity_key(w): w for w in orig_words}
-    i_map = {_word_identity_key(w): w for w in imp_words}
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    o_map, o_dups = _index_unique_records(orig_words, _word_identity_key)
+    i_map, i_dups = _index_unique_records(imp_words, _word_identity_key)
     missing = [list(k) for k in sorted(set(o_map) - set(i_map))]
     additional = [list(k) for k in sorted(set(i_map) - set(o_map))]
     changed: List[Dict[str, Any]] = []
@@ -3421,7 +3504,8 @@ def _diff_word_collections(
         fd = _diff_named_fields(o_map[key], i_map[key], _COMPARE_WORD_FIELDS)
         if fd:
             changed.append({"identity": list(key), "fields": fd})
-    return {"missing_in_imported": missing, "additional_in_imported": additional, "changed": changed}
+    dup_unknowns = _build_duplicate_unknowns("occurrence", o_dups, i_dups)
+    return {"missing_in_imported": missing, "additional_in_imported": additional, "changed": changed}, dup_unknowns
 
 
 def _collect_comparison_unknowns(
@@ -3526,8 +3610,12 @@ def compare_session_bundles_readonly(
     if orig_bundle is None or imp_bundle is None:
         return _empty_comparison_report(original_zid, imported_zid, unknowns)
     sess_diffs = _diff_named_fields(orig_bundle["session"], imp_bundle["session"], _COMPARE_SESSION_FIELDS)
-    sent_diffs = _diff_sentence_collections(orig_bundle.get("sentences", ()), imp_bundle.get("sentences", ()))
-    word_diffs = _diff_word_collections(orig_bundle.get("words", ()), imp_bundle.get("words", ()))
+    sent_diffs, sent_dups = _diff_sentence_collections(
+        orig_bundle.get("sentences", ()), imp_bundle.get("sentences", ())
+    )
+    word_diffs, word_dups = _diff_word_collections(orig_bundle.get("words", ()), imp_bundle.get("words", ()))
+    unknowns.extend(sent_dups)
+    unknowns.extend(word_dups)
     ov_diffs = _diff_overview_coords(orig_overview, imp_overview)
     identical = not (_has_comparison_diffs(sess_diffs, sent_diffs, word_diffs, ov_diffs) or unknowns)
     return {

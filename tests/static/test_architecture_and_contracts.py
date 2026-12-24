@@ -136,6 +136,11 @@ BOUNDED_EXTRACTED_MODULES = (
     "kardenwort_unresolved_work",
     "text_tokenizer",
 )
+GOVERNED_TOOLING_MODULES = (
+    "scripts/snapshot_check.py",
+    "scripts/quality_gate_report_plugin.py",
+    "tests/live_asset_firewall.py",
+)
 _LEGACY_MONOLITH_NAMES = frozenset({"kardenwort_desk.py", "kardenwort_controller.py", "kardenwort_db.py"})
 GOVERNED_SHELL_SLICES: dict[str, frozenset[str]] = {
     "kardenwort_db.py": frozenset({
@@ -195,6 +200,9 @@ GOVERNED_SHELL_SLICES: dict[str, frozenset[str]] = {
         "compare_historical_sessions_readonly",
         "_strip_local_db_keys",
         "_rebind_recovered_bundle_zid",
+        "_strip_receiver_mapping_for_recovery",
+        "_require_verified_recovery_mapping",
+        "_load_verified_recovery_tsv_bundle",
         "_load_verified_recovery_source_bundle",
         "_persist_recovered_bundle_atomic",
         "recover_session_from_verified_source",
@@ -241,6 +249,7 @@ GOVERNED_SHELL_SLICES: dict[str, frozenset[str]] = {
         "_extract_tsv_rows_from_desk_meta",
         "_resolve_legacy_tsv_coords",
         "_extract_tsv_rows_from_legacy_plan",
+        "_resolve_import_role_fields",
         "_extract_tsv_rows_bundle_parts_with_meta",
         "_extract_tsv_rows_bundle_parts",
         "_coalesce_session_str",
@@ -360,6 +369,53 @@ GOVERNED_SHELL_SLICES: dict[str, frozenset[str]] = {
         "_handle_import_security_error",
         "_rebind_import_bundle_zid",
         "_insert_imported_bundle",
+    }),
+    "scripts/run_quality_gate.py": frozenset({
+        "_validate_report_keys_and_version",
+        "_validate_report_identity_and_status",
+        "_is_valid_nonneg_duration",
+        "_validate_report_timing_and_lists",
+        "_validate_report_collected_files",
+        "_validate_gate_report_payload",
+        "_check_holdout_root_location",
+        "_load_holdout_baseline_json",
+        "_validate_holdout_baseline_sections",
+        "_validate_holdout_baseline_nodes",
+        "_discover_holdout_disk_files",
+        "_verify_holdout_disk_and_digests",
+        "_validate_loaded_holdout_baseline",
+        "_load_and_verify_holdout_baseline",
+        "_resolve_holdout_dir_or_outcome",
+        "_discover_holdout_in_tempdir",
+        "_execute_holdout_with_discovery",
+        "_format_redacted_holdout_outcome",
+        "_prepare_holdout_context",
+        "_run_holdout_temp_session",
+        "_run_holdout",
+        "_load_e7_json_artifact",
+        "_check_e7_artifact_identity",
+        "_check_e7_benchmark_status",
+        "_is_matching_budget_scale",
+        "_check_e7_benchmark_profile",
+        "_check_e7_benchmark_preconditions",
+        "_verify_e7_benchmark_artifact",
+        "_check_e7_golden_status",
+        "_check_e7_golden_errors",
+        "_check_e7_golden_preconditions",
+        "_check_e7_golden_runs",
+        "_verify_e7_golden_artifact",
+        "_evaluate_e7_step_outcome",
+        "_load_stage_protected_manifest",
+        "_resolve_stage_parent_exit",
+        "_build_snapshot_stage_record",
+        "_run_snapshot_check_stage",
+        "_resolve_snapshot_expected_python",
+        "_resolve_snapshot_release_log_text",
+        "_resolve_snapshot_stages",
+        "_format_snapshot_check_summary",
+        "_run_snapshot_check",
+        "_handle_snapshot_check_cli",
+        "main",
     }),
 }
 
@@ -997,8 +1053,14 @@ def test_extracted_modules_meet_cyclomatic_complexity_ceiling(ast_cache: AstPars
             score = _cyclomatic_complexity(func)
             if score > 7:
                 violations.append(f"{name}.py:{func.name}={score}")
+    for rel_mod in GOVERNED_TOOLING_MODULES:
+        tree = ast_cache.parse(repo_root / rel_mod)
+        for func in _module_functions(tree):
+            score = _cyclomatic_complexity(func)
+            if score > 7:
+                violations.append(f"{rel_mod}:{func.name}={score}")
     assert not violations, format_violation(
-        rule="All extracted Desk modules MUST keep every function at cyclomatic complexity CC <= 7.",
+        rule="All extracted Desk and governed tooling modules MUST keep every function at CC <= 7.",
         because=f"Complexity ceiling exceeded: {violations}.",
         fix="Extract cohesive pure helper functions or use table-driven dispatch to reduce CC to <= 7.",
     )

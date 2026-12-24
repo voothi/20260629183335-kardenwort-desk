@@ -491,6 +491,22 @@ def _resolve_isolated_output_root(isolated_dir: str | None) -> Path:
     return root
 
 
+def _resolve_repo_head(repo_root: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def _run_isolated_goldens(
     repo_root: Path,
     runs: list[dict[str, Any]],
@@ -509,6 +525,7 @@ def _run_isolated_goldens(
         return 1
     effective_run_id = str(run_id or f"goldens-{uuid.uuid4().hex[:12]}")
     started_at = datetime.now(timezone.utc).isoformat()
+    repo_head = _resolve_repo_head(repo_root)
 
     fw_root = Path(protected_root).resolve() if protected_root is not None else repo_root.resolve()
     policies = collect_active_policies(fw_root)
@@ -753,6 +770,7 @@ def _run_isolated_goldens(
                 {
                     "schema_version": 1,
                     "run_id": effective_run_id,
+                    "head": repo_head,
                     "started_at": started_at,
                     "finished_at": datetime.now(timezone.utc).isoformat(),
                     "finalized": True,

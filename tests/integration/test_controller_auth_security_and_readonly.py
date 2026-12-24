@@ -3217,6 +3217,23 @@ def test_step719_g2_whole_session_firewall_lifecycle_and_child_channels(tmp_path
             )
     assert "budget" in str(exc_ovf.value).lower() or "overflow" in str(exc_ovf.value).lower()
 
+    # 5e-2. Truncated line + overflow budget MUST NOT overshoot file offset or emit a spurious 2nd truncation error
+    ovf_tr_log = tmp_path / "overflow_trunc.jsonl"
+    ovf_tr_payload = b'{"pid": 1, "message": "' + (b"a" * 100) + b'"}\n'
+    with pytest.raises(fw.FirewallViolationError) as exc_ovf_tr:
+        with fw.checked_firewall_lifetime(
+            fake_repo, policy=fake_policy, violation_log_path=ovf_tr_log, max_log_read_bytes=64
+        ):
+            ovf_tr_log.write_bytes(ovf_tr_payload)
+            with fw._STATE.lock:
+                fw._drain_child_violation_log_locked()
+                assert fw._STATE.violation_log_offset == len(ovf_tr_payload)
+                errs_after_first = list(fw._STATE.channel_errors)
+                fw._drain_child_violation_log_locked()
+                assert list(fw._STATE.channel_errors) == errs_after_first
+    ovf_tr_msg = str(exc_ovf_tr.value).lower()
+    assert "budget" in ovf_tr_msg and "truncated" not in ovf_tr_msg
+
     # 5f. Missing expected child completion acknowledgement vs valid acknowledgement
     ack_log = tmp_path / "ack_missing.jsonl"
     with pytest.raises(fw.FirewallViolationError) as exc_ack:
@@ -6551,6 +6568,19 @@ def test_step719_phase5_g4_private_holdout_baseline_and_e7_certification_control
         gp.write_text(json.dumps(g_obj), encoding="utf-8")
         assert rqg._verify_e7_golden_artifact(gp, expected_run_id="e7-g-ok")[0] is False, g_label
 
+    gold_head = "a" * 40
+    vg_head_path = tmp_path / "valid_gold_head.json"
+    vg_head_path.write_text(json.dumps(dict(valid_gold, head=gold_head)), encoding="utf-8")
+    assert rqg._verify_e7_golden_artifact(
+        vg_head_path, expected_run_id="e7-g-ok", expected_head=gold_head
+    )[0] is True
+    assert rqg._verify_e7_golden_artifact(
+        vg_head_path, expected_run_id="e7-g-ok", expected_head="b" * 40
+    )[0] is False
+    assert rqg._verify_e7_golden_artifact(
+        vg_path, expected_run_id="e7-g-ok", expected_head=gold_head
+    )[0] is False
+
 
 def test_step719_phase5_e2_budget_e0_parallel_and_g7_e1_purity_enforcement(tmp_path: Path, capsys):
     """Step 7.19 Phase 5 Tasks 5.7 & 5.9: E2 <45s + 12 UCs, E0 all-worker reporting, E1 purity & <15s budget."""
@@ -6841,6 +6871,29 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
     assert rc_bad == 1
     assert any("wrong Python interpreter" in e for e in rec_bad["blocking_errors"])
     assert any("unexplained retry" in e for e in rec_bad["blocking_errors"])
+    assert not (attempt_2 / "owner_15_target_handoff.md").exists()
+
+    # Gate admission MUST reject unauthorized PYTEST_ADDOPTS before entering --tier snapshot-check
+    prev_addopts = os.environ.get("PYTEST_ADDOPTS")
+    os.environ["PYTEST_ADDOPTS"] = "-k bypass"
+    try:
+        assert rqg.main(["--tier", "snapshot-check"]) == 1
+    finally:
+        if prev_addopts is None:
+            os.environ.pop("PYTEST_ADDOPTS", None)
+        else:
+            os.environ["PYTEST_ADDOPTS"] = prev_addopts
+
+    # Snapshot stage accounting preserves exact non-zero returncode and rejects duplicate JSON keys in pm_*.json
+    dup_pm = tmp_path / "pm_dup.json"
+    dup_pm.write_text('{"deltas_count": 1, "deltas_count": 0}', encoding="utf-8")
+    assert rqg._load_stage_protected_manifest(dup_pm) == {}
+    to_rec = rqg._build_snapshot_stage_record(
+        "E1", ["py"], "2026-12-24T00:00:00+00:00", 1.0,
+        rqg.StepOutcome("snapshot:E1", False, 1.0, "timeout", returncode=124),
+        dup_pm, tmp_path / "e1.log", {},
+    )
+    assert to_rec["parent_exit"] == 124 and to_rec["child_exit"] == 124 and to_rec["ok"] is False
 
     # Explained retry succeeds on attempt-3
     attempt_3 = ext_root / "attempt-3"
@@ -6868,6 +6921,14 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
         m_path, r_green, current_candidate_heads=rec_heads_15, source_roots=src_roots, expected_mode="final"
     )
     assert ok_det is True and errs_det == [], errs_det
+
+    # Duplicate JSON keys in detached manifest/receipt MUST be rejected fail-fast
+    dup_rec_p = ext_root / "receipt_dup_keys.json"
+    dup_rec_p.write_text('{"ok": false, "ok": true}', encoding="utf-8")
+    ok_dup_r, errs_dup_r = sc.verify_detached_release_evidence(
+        m_path, dup_rec_p, current_candidate_heads=rec_heads_15, source_roots=src_roots, expected_mode="final"
+    )
+    assert ok_dup_r is False and any("duplicate JSON key" in e for e in errs_dup_r)
 
     # Negative controls: pending slot, interrupted run, partial bundle recovery (14/15), wrong tree, failed stage,
     # receipt ok=False, incomplete ladder, blocking_errors, provisional on final, post-run drift, run_id mismatch

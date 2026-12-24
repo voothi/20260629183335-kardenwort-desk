@@ -5738,13 +5738,18 @@ def test_step719_g1_content_sensitive_protected_inventory_controls(tmp_path: Pat
     assert any(d["key"] == "debug.log" for d in unstable_deltas), unstable_deltas
     unstable_file.unlink()
 
-    # 9. Bounded redacted diagnostics omit raw host root path and cap sample count
+    # 9. Bounded redacted diagnostics omit raw host root path, raw user filenames/slugs, and cap sample count
+    private_slug_file = fake_repo / "results" / "20261224010101-my-private-diary-slug.de.tsv"
+    private_slug_file.write_text("WordSource\nHaus\n", encoding="utf-8")
     for idx in range(35):
         (fake_repo / "favorites" / f"extra_{idx:02d}.txt").write_text(f"v{idx}", encoding="utf-8")
     many_deltas = fw.diff_protected_assets(base, fw.snapshot_protected_assets(fake_repo))
     formatted = fw.format_protected_asset_deltas(many_deltas)
     assert str(fake_repo) not in formatted
+    assert "my-private-diary-slug" not in formatted
+    assert "entry#" in formatted
     assert "omitted" in formatted or len(formatted.splitlines()) <= fw.MAX_ASSET_DIFF_SAMPLES + 10
+    private_slug_file.unlink()
 
 
 def test_step719_f4_readonly_uri_wal_and_zero_dblog_writes(tmp_path: Path):

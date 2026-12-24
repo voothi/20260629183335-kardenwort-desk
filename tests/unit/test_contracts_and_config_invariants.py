@@ -3143,6 +3143,45 @@ def test_step719_phase4_v3_writer_limits_and_readonly_comparison():
             orig_b, [], orig_b, [], original_zid="20261223400010", imported_zid="20261223400010"
         )
 
+    # 5. Audit hardening: strict 14-digit ZID, duplicate comparison identities, single-parse envelope contract
+    assert tc.validate_strict_14digit_zid("20261223400099") == "20261223400099"
+    for bad_zid in ("", "abc", "2026122340009", "20261223400099\n", "20261223400099x", None, 20261223400099):
+        with pytest.raises(tc.TsvContractError) as zid_exc:
+            tc.validate_strict_14digit_zid(bad_zid, field_name="target_zid")
+        assert zid_exc.value.error_code == "INVALID_PAYLOAD", bad_zid
+
+    dup_sent_b = {"session": base_sess, "sentences": [base_sents[0], dict(base_sents[0])], "words": base_words}
+    cmp_dup_s = tc.compare_session_bundles_readonly(
+        dup_sent_b, [], dup_sent_b, [],
+        original_zid="20261223400010", imported_zid="20261223400011",
+    )
+    assert cmp_dup_s["identical"] is False
+    sent_unk_kinds = {u["kind"] for u in cmp_dup_s["unknown_evidence"]}
+    assert {"duplicate_original_sentence_identities", "duplicate_imported_sentence_identities"} <= sent_unk_kinds
+
+    dup_word_b = {"session": base_sess, "sentences": base_sents, "words": [base_words[0], dict(base_words[0])]}
+    cmp_dup_w = tc.compare_session_bundles_readonly(
+        dup_word_b, [], dup_word_b, [],
+        original_zid="20261223400010", imported_zid="20261223400011",
+    )
+    assert cmp_dup_w["identical"] is False
+    word_unk_kinds = {u["kind"] for u in cmp_dup_w["unknown_evidence"]}
+    assert {"duplicate_original_occurrence_identities", "duplicate_imported_occurrence_identities"} <= word_unk_kinds
+
+    parsed_env = tc.parse_raw_desk_tsv_meta_envelope([meta_line])
+    assert parsed_env is not None and parsed_env[0] == 3 and isinstance(parsed_env[1], dict)
+    res_preparsed = tc.validate_tsv_records_for_restore(
+        [meta_line], headers, rows, session_zid="20261223400001", _parsed_root=parsed_env
+    )
+    assert res_preparsed == res
+    assert tc.filter_http_safe_receiver_role_fields({
+        "word_destination": "CustomPick",
+        "selected": "CustomTrans",
+        "word_translation": "Quotation",
+        "sentence_destination": "SentenceDestination2",
+        "lemma": "WordSource",
+    }) == {"sentence_destination": "SentenceDestination2", "lemma": "WordSource"}
+
 
 def test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts():
     """Step 7.19 Phase 7 Tasks 7.1-7.3: Pure 20/15/13 catalog, collisions, log parser, read-only guard, and handoff."""

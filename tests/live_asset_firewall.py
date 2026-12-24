@@ -605,22 +605,22 @@ def _read_bounded_log_chunk_locked(
     max_bytes: int,
     *,
     verify_readable: bool = False,
-) -> tuple[bytes, Optional[str]]:
+) -> tuple[bytes, bool, Optional[str]]:
     st, stat_err = _stat_violation_log_locked(log_path)
     if st is None:
-        return b"", stat_err
+        return b"", False, stat_err
     unread, overflowed = _prepare_unread_window_locked(st.st_size, max_bytes)
     if unread <= 0 and not verify_readable:
-        return b"", None
+        return b"", False, None
     chunk, read_err = _open_read_log_bytes_locked(log_path, _STATE.violation_log_offset, min(unread, max_bytes))
     if read_err is not None:
-        return b"", read_err
+        return b"", False, read_err
     if overflowed:
         _record_channel_error_locked(
             f"Firewall violation channel exceeded safe processing budget ({unread} > {max_bytes} bytes)"
         )
         _STATE.violation_log_offset = st.st_size
-    return chunk, None
+    return chunk, overflowed, None
 
 
 def _handle_child_ack_payload_locked(payload: Mapping[str, Any]) -> None:
@@ -701,14 +701,12 @@ def _drain_child_violation_log_locked(*, finalize: bool = False) -> None:
     log_path = _STATE.violation_log_path
     if log_path is None or not _STATE.violation_log_initialized:
         return
-    prev_offset = _STATE.violation_log_offset
-    chunk, read_err = _read_bounded_log_chunk_locked(
+    chunk, overflowed, read_err = _read_bounded_log_chunk_locked(
         log_path, _STATE.max_log_read_bytes, verify_readable=finalize
     )
     if read_err is not None:
         _record_channel_error_locked(read_err)
     else:
-        overflowed = _STATE.violation_log_offset > prev_offset
         _process_chunk_lines_locked(chunk, finalize=finalize, overflowed=overflowed)
     if finalize and _STATE.expected_child_acks:
         missing = sorted(_STATE.expected_child_acks - _STATE.received_child_acks)
@@ -756,6 +754,14 @@ def _active_child_violation_log_locked() -> Optional[Path]:
     return None
 
 
+def _should_emit_child_violation_log(log_to_write: Optional[Path]) -> bool:
+    return (
+        log_to_write is not None
+        and bool(os.environ.get(OFFLINE_FIREWALL_ROOT_ENV))
+        and bool(getattr(_STATE, "_is_child_bootstrap", False))
+    )
+
+
 def record_firewall_violation(message: str) -> None:
     """Record a blocked firewall event out-of-band with monotonic session totals and scope attribution."""
     if _is_violation_expected_on_thread(message):
@@ -765,11 +771,8 @@ def record_firewall_violation(message: str) -> None:
         scope = _STATE.current_scope
         attributed = f"[scope={scope}] {message}" if scope and scope != "session" else message
         _record_event_locked(attributed)
-    if (
-        log_to_write is not None
-        and os.environ.get(OFFLINE_FIREWALL_ROOT_ENV)
-        and getattr(_STATE, "_is_child_bootstrap", False)
-    ):
+    if _should_emit_child_violation_log(log_to_write):
+        assert log_to_write is not None
         _append_violation_log(log_to_write, attributed)
 
 
@@ -3402,6 +3405,11 @@ def diff_protected_assets(
     return deltas
 
 
+def _opaque_entry_token(rel_name: str) -> str:
+    digest = hashlib.sha256(str(rel_name).encode("utf-8", errors="replace")).hexdigest()[:10]
+    return f"entry#{digest}"
+
+
 def _format_entry_diff_parts(ed: Mapping[str, Any]) -> list[str]:
     added = int(ed.get("added_count", 0))
     removed = int(ed.get("removed_count", 0))
@@ -3413,10 +3421,10 @@ def _format_entry_diff_parts(ed: Mapping[str, Any]) -> list[str]:
         + list(ed.get("modified_samples") or [])
     )
     if samples:
-        shown = samples[:5]
+        shown = [_opaque_entry_token(item) for item in samples[:5]]
         omitted = max(0, (added + removed + modified) - len(shown))
         suffix = f" (+{omitted} omitted)" if omitted > 0 else ""
-        parts.append(f"samples={shown}{suffix}")
+        parts.append(f"entries={shown}{suffix}")
     return parts
 
 

@@ -25109,6 +25109,21 @@ def _attach_transfer_quality_meta(
     return merged
 
 
+def _resolve_import_role_fields(
+    headers: List[str],
+    resolved_paths: Optional[Dict[str, Any]],
+    *,
+    meta_ver: Optional[int],
+    allow_receiver_mapping: bool,
+) -> Dict[str, str]:
+    if meta_ver == tsv_contracts.DESK_TSV_META_VERSION_V3:
+        return {}
+    role_fields = _resolve_tsv_role_fields(headers, resolved_paths)
+    if allow_receiver_mapping:
+        return role_fields
+    return tsv_contracts.filter_http_safe_receiver_role_fields(role_fields)
+
+
 def _extract_tsv_rows_bundle_parts_with_meta(
     comments: List[str],
     headers: List[str],
@@ -25117,16 +25132,24 @@ def _extract_tsv_rows_bundle_parts_with_meta(
     resolved_paths: Optional[Dict[str, Any]],
     *,
     strict_lemma: bool,
+    allow_receiver_mapping: bool = True,
 ) -> Tuple[Dict[int, Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
     try:
-        meta_ver = tsv_contracts.detect_desk_tsv_meta_version(comments)
-        role_fields = (
-            {}
-            if meta_ver == tsv_contracts.DESK_TSV_META_VERSION_V3
-            else _resolve_tsv_role_fields(headers, resolved_paths)
+        parsed_root = tsv_contracts.parse_raw_desk_tsv_meta_envelope(comments)
+        meta_ver = None if parsed_root is None else parsed_root[0]
+        role_fields = _resolve_import_role_fields(
+            headers,
+            resolved_paths,
+            meta_ver=meta_ver,
+            allow_receiver_mapping=allow_receiver_mapping,
         )
         validation = tsv_contracts.validate_tsv_records_for_restore(
-            comments, headers, data_rows, session_zid=file_zid, role_fields=role_fields
+            comments,
+            headers,
+            data_rows,
+            session_zid=file_zid,
+            role_fields=role_fields,
+            _parsed_root=parsed_root,
         )
     except (tsv_contracts.TsvContractError, bundle_contracts.BundleContractError) as err:
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
@@ -25228,7 +25251,13 @@ def parse_tsv_to_bundle(
         resolved_paths, legacy_mapping_path, allow_path=allow_path
     )
     sent_map, word_list, meta_info = _extract_tsv_rows_bundle_parts_with_meta(
-        comments, headers, data_rows, file_zid, effective_paths, strict_lemma=True
+        comments,
+        headers,
+        data_rows,
+        file_zid,
+        effective_paths,
+        strict_lemma=True,
+        allow_receiver_mapping=allow_path,
     )
     desk_meta = meta_info["desk_meta"]
     if not data_rows and (desk_meta is None or not sent_map):
@@ -25640,6 +25669,30 @@ def _rebind_recovered_bundle_zid(bundle: Dict[str, Any], target_zid: str) -> Non
     ]
 
 
+def _strip_receiver_mapping_for_recovery(
+    resolved_paths: Optional[Dict[str, Any]],
+    legacy_mapping_path: Optional[Union[str, Path]],
+) -> Optional[Dict[str, Any]]:
+    if legacy_mapping_path is not None or not resolved_paths:
+        return resolved_paths
+    return {k: v for k, v in resolved_paths.items() if k != "anki_mapping_file"}
+
+
+def _require_verified_recovery_mapping(
+    bundle: Mapping[str, Any],
+    legacy_mapping_path: Optional[Union[str, Path]],
+) -> None:
+    if bundle.get("transport_version") == tsv_contracts.DESK_TSV_META_VERSION_V3:
+        return
+    ambiguous = list(bundle.get("ambiguous_legacy_headers") or ())
+    if ambiguous and legacy_mapping_path is None:
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            "Recovery refused: historical source TSV contains unverified custom header(s) "
+            f"{ambiguous[:10]}; supply an explicit owner-verified legacy_mapping_path.",
+        )
+
+
 def _load_verified_recovery_tsv_bundle(
     src_path: Path,
     *,
@@ -25655,13 +25708,15 @@ def _load_verified_recovery_tsv_bundle(
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
     if filename_zid and filename_zid == target_zid:
         raise StructuredError(ErrorCode.ROW_STALE, "Recovery target_zid must be distinct from source TSV filename ZID.")
+    safe_paths = _strip_receiver_mapping_for_recovery(resolved_paths, legacy_mapping_path)
     bundle = parse_tsv_to_bundle(
         src_path,
         session_zid=filename_zid or target_zid,
-        resolved_paths=resolved_paths,
+        resolved_paths=safe_paths,
         allow_path=True,
         legacy_mapping_path=legacy_mapping_path,
     )
+    _require_verified_recovery_mapping(bundle, legacy_mapping_path)
     if bundle["session"].get("zid") != target_zid:
         _rebind_recovered_bundle_zid(bundle, target_zid)
     return bundle
@@ -25738,9 +25793,10 @@ def recover_session_from_verified_source(
     """Owner-driven recovery into a fresh separate session ZID, preserving all existing sessions untouched."""
     from kardenwort_db import KardenwortDB
 
-    clean_target = str(target_zid or "").strip()
-    if not clean_target or clean_target == tsv_contracts.ZERO_ZID_SENTINEL:
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Recovery requires a valid fresh target_zid.")
+    try:
+        clean_target = tsv_contracts.validate_strict_14digit_zid(target_zid, field_name="target_zid")
+    except tsv_contracts.TsvContractError as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
     db = KardenwortDB(db_path=Path(db_path), read_only=False)
     bundle = _load_verified_recovery_source_bundle(
         db,

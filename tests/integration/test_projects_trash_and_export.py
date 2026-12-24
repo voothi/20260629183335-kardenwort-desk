@@ -6998,7 +6998,7 @@ def test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery(tm
             )
         assert same_zid_exc.value.error_code == desk.ErrorCode.ROW_STALE
 
-        # Recovery refuses collision with existing owner or missing verified source
+        # Recovery refuses collision with existing owner, missing verified source, unverified legacy headers, bad ZID
         with pytest.raises(desk.StructuredError) as col_exc:
             desk.recover_session_from_verified_source(db_file, source_zid=rich_zid, target_zid=imp_loss_zid)
         assert col_exc.value.error_code == desk.ErrorCode.ROW_STALE
@@ -7007,6 +7007,109 @@ def test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery(tm
                 db_file, source_tsv_path=tmp_path / "does_not_exist.tsv", target_zid="20261223410053"
             )
         assert nf_exc.value.error_code == desk.ErrorCode.NOT_FOUND
+        for rec_rp in (None, {"anki_mapping_file": orig_map_file}):
+            with pytest.raises(desk.StructuredError) as unv_exc:
+                desk.recover_session_from_verified_source(
+                    db_file,
+                    source_tsv_path=leg_src_tsv,
+                    legacy_mapping_path=None,
+                    target_zid="20261223410054",
+                    resolved_paths=rec_rp,
+                )
+            assert unv_exc.value.error_code == desk.ErrorCode.INVALID_PAYLOAD, rec_rp
+        for bad_target in ("not-a-zid", "20261223410055\n", "2026122341005"):
+            with pytest.raises(desk.StructuredError) as bzid_exc:
+                desk.recover_session_from_verified_source(db_file, source_zid=rich_zid, target_zid=bad_target)
+            assert bzid_exc.value.error_code == desk.ErrorCode.INVALID_PAYLOAD, bad_target
+
+        # Single metadata JSON parse per v3 import (1x instead of repeated 3x parsing)
+        orig_tc_loads = tc.json.loads
+        parse_counter = {"n": 0}
+
+        def _counting_loads(*args, **kwargs):
+            parse_counter["n"] += 1
+            return orig_tc_loads(*args, **kwargs)
+
+        tc.json.loads = _counting_loads
+        try:
+            desk.parse_tsv_to_bundle(dl_text, session_zid="20261223410095", allow_path=False)
+        finally:
+            tc.json.loads = orig_tc_loads
+        assert parse_counter["n"] == 1
+
+    # 7. Audit hardening: HTTP non-v3 (historical v2 + unversioned) uploads NEVER apply receiver anki-mapping.ini
+    with _AdminControllerFixture(tmp_path / "p4_swapped_rx", token="p4-sw", mapping_text=swapped_map) as sw_fx:
+        sw_db_file = sw_fx.env["resolved_paths"]["sqlite_db_path"]
+        hist_headers = [
+            "TokenOrder", "SentenceSourceIndex", "SentenceSource", "Quotation",
+            "WordSource", "CustomTrans", "CustomPick",
+        ]
+        hist_row = ["0", "1", "Das Haus.", "Haus", "Haus", "house", "1"]
+        v2_sha = tc.compute_tsv_row_sha256(hist_row, header_count=len(hist_headers))
+        v2_meta = {
+            "version": 2,
+            "headers_sha256": tc.compute_tsv_headers_sha256(hist_headers),
+            "row_count": 1,
+            "session": {
+                "slug": "hist-v2", "source_language": "de", "target_language": "en",
+                "text_mode": "single", "source_raw_text": "Das Haus.",
+            },
+            "sentences": [{
+                "sentence_index": 1, "sentence_source": "Das Haus.",
+                "sentence_destination": None, "sentence_destination2": None,
+                "sentence_source_ipa": None, "sentence_source_audio": None, "text_provenance": None,
+            }],
+            "overview_selections": [],
+            "rows": [{
+                "ordinal": 0, "sentence_index": 1, "token_order": 0,
+                "quotation": "Haus", "lemma": "Haus", "row_sha256": v2_sha,
+                "word_provenance": None, "explicit_extra_keys": [],
+            }],
+        }
+        hist_body = "\t".join(hist_headers) + "\n" + "\t".join(hist_row) + "\n"
+        hist_v2_tsv = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(v2_meta, separators=(',', ':'))}\n{hist_body}"
+
+        # 7a. Raw POST /api/v1/sessions/import-tsv (historical v2)
+        st_v2_raw, raw_v2_bytes = _admin_raw_request(
+            sw_fx.base_url, sw_fx.token, "POST",
+            "/api/v1/sessions/import-tsv?session_zid=20261223420001",
+            hist_v2_tsv.encode("utf-8"),
+        )
+        assert st_v2_raw == 200, (st_v2_raw, raw_v2_bytes[:200])
+        v2_raw_data = json.loads(raw_v2_bytes.decode("utf-8"))["data"]
+        assert v2_raw_data["transport_version"] == 2
+        assert set(v2_raw_data["ambiguous_legacy_headers"]) >= {"CustomTrans", "CustomPick"}
+        assert v2_raw_data["warnings"]
+
+        # 7b. JSON POST /api/v1/admin/sessions/import-tsv (historical v2)
+        st_v2_js, v2_js_pay = _admin_json_request(
+            sw_fx.base_url, sw_fx.token, "POST", "/api/v1/admin/sessions/import-tsv",
+            {"session_zid": "20261223420002", "tsv_content": hist_v2_tsv},
+        )
+        assert st_v2_js == 200, (st_v2_js, v2_js_pay)
+        v2_js_data = v2_js_pay["data"]
+        assert v2_js_data["transport_version"] == 2
+        assert set(v2_js_data["ambiguous_legacy_headers"]) >= {"CustomTrans", "CustomPick"}
+
+        # 7c. Raw POST /api/v1/sessions/import-tsv (unversioned historical TSV)
+        st_unv, raw_unv_bytes = _admin_raw_request(
+            sw_fx.base_url, sw_fx.token, "POST",
+            "/api/v1/sessions/import-tsv?session_zid=20261223420003",
+            hist_body.encode("utf-8"),
+        )
+        assert st_unv == 200, (st_unv, raw_unv_bytes[:200])
+        unv_data = json.loads(raw_unv_bytes.decode("utf-8"))["data"]
+        assert unv_data["transport_version"] is None
+        assert set(unv_data["ambiguous_legacy_headers"]) >= {"CustomTrans", "CustomPick"}
+
+        # Cold SQL verification across all three: receiver's swapped mapping was NEVER silently applied!
+        for check_zid in ("20261223420001", "20261223420002", "20261223420003"):
+            snap = _cold_sql_read_session_snapshot(sw_db_file, check_zid)
+            word0 = snap["words"][0]
+            assert word0["word_destination"] is None, (check_zid, word0)
+            assert word0["selected"] == 0, (check_zid, word0)
+            assert word0["extra_fields"].get("CustomTrans") == "house", (check_zid, word0)
+            assert word0["extra_fields"].get("CustomPick") == "1", (check_zid, word0)
 
 
 # =============================================================================

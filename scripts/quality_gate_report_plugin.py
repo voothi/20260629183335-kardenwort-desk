@@ -42,9 +42,16 @@ _E1_FORBIDDEN_AUDIT_EVENTS = frozenset({
     "os.rmdir",
     "sqlite3.connect",
 })
-_STDLIB_DIR_NORM = os.path.normcase(os.path.dirname(os.__file__))
-_STDLIB_PREFIXES = tuple(
-    os.path.normcase(p)
+
+
+def _norm_dir_prefix(path_str: str) -> tuple[str, str]:
+    cleaned = os.path.normcase(os.path.abspath(path_str)).rstrip("\\/")
+    return cleaned, cleaned + os.sep
+
+
+_STDLIB_DIR_NORM, _STDLIB_DIR_PREFIX = _norm_dir_prefix(os.path.dirname(os.__file__))
+_STDLIB_PREFIXES: tuple[tuple[str, str], ...] = tuple(
+    _norm_dir_prefix(p)
     for p in (os.path.dirname(os.__file__), sys.prefix, sys.base_prefix)
     if p
 )
@@ -101,7 +108,23 @@ def _is_pytest_or_import_frame(fn: str, fn_norm: str) -> bool:
 def _is_stdlib_wrapper_frame(fn: str, fn_norm: str) -> bool:
     if fn.startswith("<"):
         return True
-    return "site-packages" not in fn_norm and fn_norm.startswith(_STDLIB_DIR_NORM)
+    in_stdlib = fn_norm == _STDLIB_DIR_NORM or fn_norm.startswith(_STDLIB_DIR_PREFIX)
+    return "site-packages" not in fn_norm and in_stdlib
+
+
+def _classify_caller_frame(
+    fn: str,
+    phase: str | None,
+    harness_files_norm: frozenset[str],
+) -> str:
+    fn_norm = os.path.normcase(os.path.abspath(fn)) if not fn.startswith("<") else fn
+    if _is_pytest_or_import_frame(fn, fn_norm):
+        return "framework"
+    if phase in ("setup", "teardown") and fn_norm in harness_files_norm:
+        return "framework"
+    if _is_stdlib_wrapper_frame(fn, fn_norm):
+        return "stdlib"
+    return "user"
 
 
 def _frame_in_framework_or_import(
@@ -112,36 +135,34 @@ def _frame_in_framework_or_import(
     frame = sys._getframe(2)
     for _ in range(32):
         if frame is None:
-            break
-        fn = frame.f_code.co_filename
-        fn_norm = os.path.normcase(os.path.abspath(fn)) if not fn.startswith("<") else fn
-        if _is_pytest_or_import_frame(fn, fn_norm):
-            return True
-        if phase in ("setup", "teardown") and fn_norm in harness_files_norm:
-            return True
-        if _is_stdlib_wrapper_frame(fn, fn_norm):
-            frame = frame.f_back
-            continue
-        return False
+            return False
+        kind = _classify_caller_frame(frame.f_code.co_filename, phase, harness_files_norm)
+        if kind != "stdlib":
+            return kind == "framework"
+        frame = frame.f_back
     return False
 
 
-def _collect_user_requested_fixtures(item: Any, conftest_norm: str) -> set[str]:
-    """Return fixtures directly requested by the test or non-conftest fixtures, excluding conftest autouse setup."""
-    fi = getattr(item, "_fixtureinfo", None)
-    if fi is None:
-        return set(getattr(item, "fixturenames", ()))
+def _is_user_autouse_fixture(defs: Any, conftest_norm: str) -> bool:
+    if not defs or not getattr(defs[-1], "autouse", False):
+        return False
+    code = getattr(getattr(defs[-1], "func", None), "__code__", None)
+    fn_norm = os.path.normcase(os.path.abspath(code.co_filename)) if code else ""
+    return fn_norm != conftest_norm and not _is_pytest_or_import_frame(fn_norm, fn_norm)
+
+
+def _seed_user_fixture_roots(item: Any, fi: Any, conftest_norm: str) -> set[str]:
     roots: set[str] = set(getattr(fi, "argnames", ()))
     for marker in item.iter_markers(name="usefixtures"):
         roots.update(str(a) for a in marker.args)
     name2defs = getattr(fi, "name2fixturedefs", None) or {}
     for fname, defs in name2defs.items():
-        if not defs or not getattr(defs[-1], "autouse", False):
-            continue
-        code = getattr(getattr(defs[-1], "func", None), "__code__", None)
-        fn_norm = os.path.normcase(os.path.abspath(code.co_filename)) if code else ""
-        if fn_norm != conftest_norm and not _is_pytest_or_import_frame(fn_norm, fn_norm):
+        if _is_user_autouse_fixture(defs, conftest_norm):
             roots.add(fname)
+    return roots
+
+
+def _expand_fixture_dependencies(roots: set[str], name2defs: dict[str, Any]) -> set[str]:
     visited: set[str] = set()
     queue = list(roots)
     while queue:
@@ -150,28 +171,31 @@ def _collect_user_requested_fixtures(item: Any, conftest_norm: str) -> set[str]:
             continue
         visited.add(fname)
         defs = name2defs.get(fname) or ()
-        if not defs:
-            continue
-        for dep in getattr(defs[-1], "argnames", ()):
-            if dep not in visited:
-                queue.append(dep)
+        if defs:
+            queue.extend(dep for dep in getattr(defs[-1], "argnames", ()) if dep not in visited)
     return visited
 
 
+def _collect_user_requested_fixtures(item: Any, conftest_norm: str) -> set[str]:
+    """Return fixtures directly requested by the test or non-conftest fixtures, excluding conftest autouse setup."""
+    fi = getattr(item, "_fixtureinfo", None)
+    if fi is None:
+        return set(getattr(item, "fixturenames", ()))
+    name2defs = getattr(fi, "name2fixturedefs", None) or {}
+    return _expand_fixture_dependencies(_seed_user_fixture_roots(item, fi, conftest_norm), name2defs)
+
+
+def _path_in_stdlib_prefixes(norm_path: str) -> bool:
+    return any(norm_path == exact or norm_path.startswith(pref) for exact, pref in _STDLIB_PREFIXES)
+
+
 def _is_ignored_open_target(args: tuple[Any, ...]) -> bool:
-    if not args:
+    if not args or not isinstance(args[0], (str, bytes, os.PathLike)):
         return True
-    path_arg = args[0]
-    if not isinstance(path_arg, (str, bytes, os.PathLike)):
-        return True
-    raw = os.fspath(path_arg)
+    raw = os.fspath(args[0])
     text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
     norm = os.path.normcase(os.path.abspath(text))
-    if norm.endswith((".pyc", ".pyd", ".dll", ".so")):
-        return True
-    if any(norm.startswith(prefix) for prefix in _STDLIB_PREFIXES):
-        return True
-    return False
+    return norm.endswith((".pyc", ".pyd", ".dll", ".so")) or _path_in_stdlib_prefixes(norm)
 
 
 def _describe_open_operation(args: tuple[Any, ...]) -> str:
@@ -259,41 +283,52 @@ class _E1PuritySentinel:
     def node_violations(self, nodeid: str) -> list[dict[str, str]]:
         return [v for v in self.violations if v["nodeid"] == nodeid]
 
+    @staticmethod
+    def _audit_operation_label(event: str, args: tuple[Any, ...]) -> str | None:
+        if event in _E1_FORBIDDEN_AUDIT_EVENTS:
+            return f"boundary:{event}"
+        if event == "open" and not _is_ignored_open_target(args):
+            return _describe_open_operation(args)
+        return None
+
     @classmethod
     def _dispatch_audit(cls, event: str, args: tuple[Any, ...]) -> None:
         inst = cls._active_instance
         if inst is None or not inst.active_nodeid:
             return
-        if event in _E1_FORBIDDEN_AUDIT_EVENTS:
-            if not _frame_in_framework_or_import(inst.active_phase, inst.harness_files_norm):
-                inst.record(f"boundary:{event}")
-            return
-        if event == "open":
-            if not _is_ignored_open_target(args) and not _frame_in_framework_or_import(
-                inst.active_phase, inst.harness_files_norm
-            ):
-                inst.record(_describe_open_operation(args))
+        op_label = cls._audit_operation_label(event, args)
+        if op_label is not None and not _frame_in_framework_or_import(inst.active_phase, inst.harness_files_norm):
+            inst.record(op_label)
+
+
+def _classify_node_terminal_bucket(node_phases: dict[str, list[str]]) -> str | None:
+    setup = node_phases.get("setup") or []
+    call = node_phases.get("call") or []
+    teardown = node_phases.get("teardown") or []
+    if "failed" in setup or "failed" in teardown:
+        return "errors"
+    if "failed" in call:
+        return "failed"
+    return _classify_non_failure_bucket(setup, call, teardown)
+
+
+def _classify_non_failure_bucket(setup: list[str], call: list[str], teardown: list[str]) -> str | None:
+    all_o = (*setup, *call, *teardown)
+    if "xpass" in all_o:
+        return "xpassed"
+    if "xfail" in all_o:
+        return "xfailed"
+    if "skipped" in (*setup, *call):
+        return "skipped"
+    return "passed" if (setup, call, teardown) == (["passed"], ["passed"], ["passed"]) else None
 
 
 def _summarize_phase_outcomes(phases: dict[str, dict[str, list[str]]]) -> dict[str, int]:
     counts = {"passed": 0, "skipped": 0, "failed": 0, "errors": 0, "xfailed": 0, "xpassed": 0}
     for node_phases in phases.values():
-        setup = node_phases.get("setup") or []
-        call = node_phases.get("call") or []
-        teardown = node_phases.get("teardown") or []
-        all_o = (*setup, *call, *teardown)
-        if "failed" in setup or "failed" in teardown:
-            counts["errors"] += 1
-        elif "failed" in call:
-            counts["failed"] += 1
-        elif "xpass" in all_o:
-            counts["xpassed"] += 1
-        elif "xfail" in all_o:
-            counts["xfailed"] += 1
-        elif "skipped" in setup or "skipped" in call:
-            counts["skipped"] += 1
-        elif setup == ["passed"] and call == ["passed"] and teardown == ["passed"]:
-            counts["passed"] += 1
+        bucket = _classify_node_terminal_bucket(node_phases)
+        if bucket is not None:
+            counts[bucket] += 1
     return counts
 
 

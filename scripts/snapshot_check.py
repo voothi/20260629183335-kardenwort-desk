@@ -312,6 +312,40 @@ _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA_PREFIX_RE = re.compile(r"^[0-9a-f]{7,40}$")
 
 
+_MAX_JSON_BYTES = 32 * 1024 * 1024
+_ALLOWED_GIT_SUBCOMMANDS = frozenset({
+    "status",
+    "rev-parse",
+    "ls-files",
+    "ls-remote",
+    "merge-base",
+    "bundle",
+    "clone",
+    "fsck",
+    "diff",
+    "log",
+    "remote",
+    "show",
+})
+_ALLOWED_GIT_CONFIG_FLAGS = frozenset({"core.quotepath=false", "core.longpaths=true"})
+
+
+def _strict_json_loads(raw_text: str, *, label: str, max_bytes: int = _MAX_JSON_BYTES) -> Any:
+    raw_bytes = raw_text.encode("utf-8")
+    if len(raw_bytes) > max_bytes:
+        raise ValueError(f"{label} exceeds maximum JSON size ({len(raw_bytes)} > {max_bytes} bytes)")
+
+    def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for key, val in pairs:
+            if key in obj:
+                raise ValueError(f"{label} contains duplicate JSON key {key!r}")
+            obj[key] = val
+        return obj
+
+    return json.loads(raw_text, object_pairs_hook=_no_dup_pairs)
+
+
 def _atomic_write_json(target: Path, payload: Mapping[str, Any]) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
@@ -332,26 +366,27 @@ def _is_inside_dir(candidate: Path, root: Path) -> bool:
         return False
 
 
+def _consume_readonly_git_config_flags(args: Sequence[str]) -> int:
+    idx = 0
+    while idx + 1 < len(args) and args[idx] == "-c":
+        if args[idx + 1] not in _ALLOWED_GIT_CONFIG_FLAGS:
+            raise ValueError(f"Refused unsupported git -c config flag: {args[idx + 1]!r}")
+        idx += 2
+    return idx
+
+
+def _validate_readonly_git_args(args: Sequence[str]) -> None:
+    idx = _consume_readonly_git_config_flags(args)
+    sub = args[idx] if idx < len(args) else ""
+    if sub not in _ALLOWED_GIT_SUBCOMMANDS:
+        raise ValueError(f"Refused non-read-only git subcommand: {args!r}")
+    if sub == "bundle" and (idx + 1 >= len(args) or args[idx + 1] not in ("create", "verify")):
+        raise ValueError(f"Refused unsupported git bundle action: {args!r}")
+
+
 def _run_readonly_git(repo_path: Path, args: Sequence[str], *, timeout: int = 120) -> tuple[int, str, str]:
     """Execute strictly read-only git inspection commands; mutating subcommands are rejected fail-fast."""
-    allowed_subcommands = frozenset({
-        "status",
-        "rev-parse",
-        "ls-files",
-        "ls-remote",
-        "merge-base",
-        "bundle",
-        "clone",
-        "fsck",
-        "diff",
-        "log",
-        "remote",
-        "show",
-    })
-    if not args or args[0] not in allowed_subcommands:
-        raise ValueError(f"Refused non-read-only git subcommand: {args!r}")
-    if args[0] == "bundle" and (len(args) < 2 or args[1] not in ("create", "verify")):
-        raise ValueError(f"Refused unsupported git bundle action: {args!r}")
+    _validate_readonly_git_args(args)
     proc = subprocess.run(
         ["git", *args],
         cwd=repo_path,
@@ -365,26 +400,39 @@ def _run_readonly_git(repo_path: Path, args: Sequence[str], *, timeout: int = 12
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def _parse_json_sync_registry(raw: str, label: str) -> dict[str, Path]:
+    parsed = _strict_json_loads(raw, label=label)
+    if not isinstance(parsed, dict):
+        raise ValueError("JSON sync registry must be an object mapping repo names to paths")
+    return {str(k): Path(str(v)) for k, v in parsed.items()}
+
+
+def _assign_targets_repos(node: ast.stmt) -> bool:
+    if not isinstance(node, ast.Assign):
+        return False
+    return any(isinstance(tgt, ast.Name) and tgt.id == "REPOS" for tgt in node.targets)
+
+
+def _parse_python_sync_registry(raw: str, registry_path: Path) -> dict[str, Path]:
+    tree = ast.parse(raw, filename=str(registry_path))
+    for node in tree.body:
+        if _assign_targets_repos(node):
+            assert isinstance(node, ast.Assign)
+            val = ast.literal_eval(node.value)
+            if not isinstance(val, dict):
+                raise ValueError("REPOS assignment in sync registry is not a dict")
+            return {str(k): Path(str(v)) for k, v in val.items()}
+    raise ValueError(f"REPOS dictionary not found in {registry_path}")
+
+
 def load_sync_registry_readonly(registry_path: Path) -> dict[str, Path]:
     """Parse REPOS mapping from multi-repo-sync.py via AST (never imports or executes it) or JSON."""
     if not registry_path.is_file():
         raise ValueError(f"sync registry file not found: {registry_path}")
     raw = registry_path.read_text(encoding="utf-8")
     if registry_path.suffix.lower() == ".json":
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            raise ValueError("JSON sync registry must be an object mapping repo names to paths")
-        return {str(k): Path(str(v)) for k, v in parsed.items()}
-    tree = ast.parse(raw, filename=str(registry_path))
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Name) and tgt.id == "REPOS":
-                    val = ast.literal_eval(node.value)
-                    if not isinstance(val, dict):
-                        raise ValueError("REPOS assignment in sync registry is not a dict")
-                    return {str(k): Path(str(v)) for k, v in val.items()}
-    raise ValueError(f"REPOS dictionary not found in {registry_path}")
+        return _parse_json_sync_registry(raw, registry_path.name)
+    return _parse_python_sync_registry(raw, registry_path)
 
 
 def validate_external_attempt_dir(
@@ -418,35 +466,49 @@ def validate_interpreter_identity(
     return True, None
 
 
-def parse_latest_release_log_entry(log_text: str) -> dict[str, Any] | None:
-    """Parse the final Release section from multi-repo-sync.md into structured repo rows."""
-    lines = log_text.splitlines()
+def _find_last_release_header(lines: Sequence[str]) -> tuple[int | None, str, str]:
     last_idx: int | None = None
     last_id = ""
     last_ts = ""
     for idx, line in enumerate(lines):
         m = _RELEASE_HEADER_RE.match(line.strip())
         if m:
-            last_idx = idx
-            last_id = m.group(1)
-            last_ts = m.group(2)
-    if last_idx is None:
+            last_idx, last_id, last_ts = idx, m.group(1), m.group(2)
+    return last_idx, last_id, last_ts
+
+
+def _parse_release_table_row(s: str) -> tuple[str, dict[str, str]] | None:
+    if not s or s.startswith("REPOSITORY"):
         return None
+    parts = s.split()
+    if len(parts) < 4:
+        return None
+    return parts[0], {"status": parts[1], "branch": parts[2], "commit_prefix": parts[3]}
+
+
+def _parse_release_fence_rows(lines: Sequence[str]) -> dict[str, dict[str, str]]:
     repos: dict[str, dict[str, str]] = {}
     in_fence = False
-    for line in lines[last_idx + 1:]:
+    for line in lines:
         s = line.strip()
         if s.startswith("```"):
             if in_fence:
                 break
             in_fence = True
             continue
-        if not in_fence or not s or s.startswith("REPOSITORY"):
-            continue
-        parts = s.split()
-        if len(parts) >= 4:
-            repos[parts[0]] = {"status": parts[1], "branch": parts[2], "commit_prefix": parts[3]}
-    return {"release_id": last_id, "timestamp": last_ts, "repos": repos}
+        parsed = _parse_release_table_row(s) if in_fence else None
+        if parsed is not None:
+            repos[parsed[0]] = parsed[1]
+    return repos
+
+
+def parse_latest_release_log_entry(log_text: str) -> dict[str, Any] | None:
+    """Parse the final Release section from multi-repo-sync.md into structured repo rows."""
+    lines = log_text.splitlines()
+    last_idx, last_id, last_ts = _find_last_release_header(lines)
+    if last_idx is None:
+        return None
+    return {"release_id": last_id, "timestamp": last_ts, "repos": _parse_release_fence_rows(lines[last_idx + 1:])}
 
 
 def _reconcile_registry_membership(registry: Mapping[str, Path]) -> list[str]:
@@ -461,16 +523,9 @@ def _reconcile_registry_membership(registry: Mapping[str, Path]) -> list[str]:
     ]
 
 
-def _inspect_single_repo_readonly(
-    name: str,
-    repo_path: Path,
-    *,
-    expected_branch: str | None = None,
-    allow_dirty_vault_log_only: bool = False,
-) -> tuple[dict[str, Any], list[str]]:
+def _base_repo_record(name: str, repo_path: Path) -> dict[str, Any]:
     entry = CATALOG_BY_NAME[name]
-    issues: list[str] = []
-    record: dict[str, Any] = {
+    return {
         "name": name,
         "role": entry.role,
         "in_recovery_15": entry.in_recovery_15,
@@ -489,78 +544,138 @@ def _inspect_single_repo_readonly(
         "dirty_files": [],
         "tracked_count": 0,
     }
-    if not repo_path.is_dir():
-        return record, [f"{name}: missing repository path"]
-    if not (repo_path / ".git").exists():
-        return record, [f"{name}: unreadable git status (missing .git at repository root)"]
-    rc_top, out_top, err_top = _run_readonly_git(repo_path, ["rev-parse", "--show-toplevel"])
-    if rc_top != 0 or os.path.normcase(str(Path(out_top.strip()).resolve())) != os.path.normcase(
-        str(repo_path.resolve())
-    ):
-        return record, [f"{name}: unreadable git status ({err_top.strip() or 'toplevel mismatch'})"]
-    rc_st, out_st, err_st = _run_readonly_git(repo_path, ["status", "--porcelain=v1"])
-    if rc_st != 0:
-        return record, [f"{name}: unreadable git status ({err_st.strip() or f'rc={rc_st}'})"]
-    record["status_readable"] = True
-    dirty = [ln for ln in out_st.splitlines() if ln.strip()]
-    record["dirty_files"] = dirty
-    if dirty:
-        vault_log_only = (
-            allow_dirty_vault_log_only
-            and name == "vault"
-            and all(d.endswith("multi-repo-sync.md") for d in dirty)
-        )
-        if not vault_log_only:
-            issues.append(f"{name}: dirty working tree ({len(dirty)} entry/entries)")
 
+
+def _check_repo_git_root(name: str, repo_path: Path) -> str | None:
+    if not repo_path.is_dir():
+        return f"{name}: missing repository path"
+    if not (repo_path / ".git").exists():
+        return f"{name}: unreadable git status (missing .git at repository root)"
+    rc_top, out_top, err_top = _run_readonly_git(repo_path, ["rev-parse", "--show-toplevel"])
+    if rc_top != 0:
+        return f"{name}: unreadable git status ({err_top.strip() or 'toplevel mismatch'})"
+    if os.path.normcase(str(Path(out_top.strip()).resolve())) != os.path.normcase(str(repo_path.resolve())):
+        return f"{name}: unreadable git status (toplevel mismatch)"
+    return None
+
+
+def _is_allowed_dirty_vault_log(name: str, dirty: Sequence[str], allow_dirty_vault_log_only: bool) -> bool:
+    return (
+        allow_dirty_vault_log_only
+        and name == "vault"
+        and all(d.endswith("multi-repo-sync.md") for d in dirty)
+    )
+
+
+def _check_branch_policy(name: str, branch: str, expected_branch: str | None) -> list[str]:
+    issues: list[str] = []
+    if branch == "HEAD":
+        issues.append(f"{name}: detached HEAD not allowed for coordinated candidate")
+    if expected_branch is not None and branch != expected_branch:
+        issues.append(f"{name}: wrong branch (observed={branch!r}, expected={expected_branch!r})")
+    return issues
+
+
+def _populate_repo_head_identity(
+    name: str,
+    repo_path: Path,
+    record: dict[str, Any],
+    expected_branch: str | None,
+) -> list[str]:
     rc_h, out_h, err_h = _run_readonly_git(repo_path, ["rev-parse", "HEAD"])
     rc_t, out_t, err_t = _run_readonly_git(repo_path, ["rev-parse", "HEAD^{tree}"])
     rc_b, out_b, err_b = _run_readonly_git(repo_path, ["rev-parse", "--abbrev-ref", "HEAD"])
-    if rc_h != 0 or rc_t != 0 or rc_b != 0:
-        return record, [*issues, f"{name}: failed rev-parse ({err_h or err_t or err_b})"]
+    if (rc_h, rc_t, rc_b) != (0, 0, 0):
+        return [f"{name}: failed rev-parse ({err_h or err_t or err_b})"]
     record["commit_sha"] = out_h.strip()
     record["tree_sha"] = out_t.strip()
     record["branch"] = out_b.strip()
-    if record["branch"] == "HEAD":
-        issues.append(f"{name}: detached HEAD not allowed for coordinated candidate")
-    if expected_branch is not None and record["branch"] != expected_branch:
-        issues.append(f"{name}: wrong branch (observed={record['branch']!r}, expected={expected_branch!r})")
+    return _check_branch_policy(name, record["branch"], expected_branch)
+
+
+def _populate_repo_status_readonly(
+    name: str,
+    repo_path: Path,
+    record: dict[str, Any],
+    allow_dirty_vault_log_only: bool,
+) -> tuple[bool, list[str]]:
+    rc_st, out_st, err_st = _run_readonly_git(repo_path, ["status", "--porcelain=v1"])
+    if rc_st != 0:
+        reason = err_st.strip() or f"rc={rc_st}"
+        return False, [f"{name}: unreadable git status ({reason})"]
+    record["status_readable"] = True
+    dirty = [ln for ln in out_st.splitlines() if ln.strip()]
+    record["dirty_files"] = dirty
+    if dirty and not _is_allowed_dirty_vault_log(name, dirty, allow_dirty_vault_log_only):
+        return True, [f"{name}: dirty working tree ({len(dirty)} entry/entries)"]
+    return True, []
+
+
+def _inspect_single_repo_readonly(
+    name: str,
+    repo_path: Path,
+    *,
+    expected_branch: str | None = None,
+    allow_dirty_vault_log_only: bool = False,
+) -> tuple[dict[str, Any], list[str]]:
+    record = _base_repo_record(name, repo_path)
+    root_err = _check_repo_git_root(name, repo_path)
+    if root_err is not None:
+        return record, [root_err]
+    ok_status, issues = _populate_repo_status_readonly(name, repo_path, record, allow_dirty_vault_log_only)
+    if not ok_status:
+        return record, issues
+    issues.extend(_populate_repo_head_identity(name, repo_path, record, expected_branch))
     return record, issues
+
+
+def _is_excluded_by_repo_subtree(name: str, rel_posix: str) -> bool:
+    if name == "kardenwort-desk" and rel_posix.startswith(".codex/skills/"):
+        return True
+    if name != "autohotkey":
+        return False
+    allowed = (
+        rel_posix.startswith("kardenwort-window/")
+        or rel_posix in _AHK_ALLOWED_LIB
+        or rel_posix.startswith("assets/numbers/")
+    )
+    return not allowed
+
+
+def _is_forbidden_public_rel_path(rel_posix: str) -> bool:
+    parts_low = [p.lower() for p in rel_posix.split("/")]
+    return any(p in _FORBIDDEN_PUBLIC_PATH_PARTS for p in parts_low) or parts_low[-1] in _FORBIDDEN_PUBLIC_FILENAMES
+
+
+def _classify_ls_files_line(name: str, destination: str, line: str) -> tuple[str | None, str | None]:
+    if "\t" not in line:
+        return None, None
+    meta, rel = line.split("\t", 1)
+    rel_posix = rel.strip().strip('"').replace("\\", "/")
+    if meta.split()[0] in ("120000", "160000"):
+        return None, f"{name}: tracked symlink/submodule forbidden ({rel_posix})"
+    if _is_excluded_by_repo_subtree(name, rel_posix):
+        return None, None
+    if _is_forbidden_public_rel_path(rel_posix):
+        return None, f"{name}: forbidden private/brain path in projected import ({rel_posix})"
+    return f"{destination}{rel_posix}", None
 
 
 def _project_import_paths(name: str, repo_path: Path) -> tuple[list[str], list[str]]:
     """Return projected relative destination paths and any symlink/submodule/privacy violations."""
     entry = CATALOG_BY_NAME[name]
     assert entry.destination is not None
-    rc, out, err = _run_readonly_git(repo_path, ["ls-files", "-s"])
+    rc, out, err = _run_readonly_git(repo_path, ["-c", "core.quotepath=false", "ls-files", "-s"])
     if rc != 0:
         return [], [f"{name}: git ls-files -s failed ({err.strip()})"]
     projected: list[str] = []
     violations: list[str] = []
     for line in out.splitlines():
-        if "\t" not in line:
-            continue
-        meta, rel = line.split("\t", 1)
-        rel_posix = rel.strip().strip('"').replace("\\", "/")
-        mode = meta.split()[0]
-        if mode in ("120000", "160000"):
-            violations.append(f"{name}: tracked symlink/submodule forbidden ({rel_posix})")
-            continue
-        if name == "kardenwort-desk" and rel_posix.startswith(".codex/skills/"):
-            continue
-        if name == "autohotkey":
-            allowed = (
-                rel_posix.startswith("kardenwort-window/")
-                or rel_posix in _AHK_ALLOWED_LIB
-                or rel_posix.startswith("assets/numbers/")
-            )
-            if not allowed:
-                continue
-        parts_low = [p.lower() for p in rel_posix.split("/")]
-        if any(p in _FORBIDDEN_PUBLIC_PATH_PARTS for p in parts_low) or parts_low[-1] in _FORBIDDEN_PUBLIC_FILENAMES:
-            violations.append(f"{name}: forbidden private/brain path in projected import ({rel_posix})")
-            continue
-        projected.append(f"{entry.destination}{rel_posix}")
+        proj, viol = _classify_ls_files_line(name, entry.destination, line)
+        if proj is not None:
+            projected.append(proj)
+        if viol is not None:
+            violations.append(viol)
     return projected, violations
 
 
@@ -581,6 +696,48 @@ def check_projected_destination_collisions(
     return collisions
 
 
+def _is_vault_predecessor_ancestor(vault_repo_path: Path | None, pref: str) -> bool:
+    if vault_repo_path is None or not vault_repo_path.is_dir():
+        return False
+    rc_anc, _, _ = _run_readonly_git(
+        vault_repo_path, ["merge-base", "--is-ancestor", f"{pref}^{{commit}}", "HEAD"]
+    )
+    return rc_anc == 0
+
+
+def _str_field(mapping: Mapping[str, Any], key: str) -> str:
+    val = mapping.get(key)
+    return "" if val is None else str(val)
+
+
+def _is_matching_release_sha(
+    name: str,
+    obs_sha: str,
+    pref: str,
+    vault_repo_path: Path | None,
+) -> bool:
+    if obs_sha.startswith(pref):
+        return True
+    return name == "vault" and _is_vault_predecessor_ancestor(vault_repo_path, pref)
+
+
+def _check_single_release_log_member(
+    name: str,
+    obs: Mapping[str, Any] | None,
+    logged: Mapping[str, Any] | None,
+    vault_repo_path: Path | None,
+) -> str | None:
+    if not obs or not logged:
+        return f"release log missing recovery member {name}"
+    obs_sha = _str_field(obs, "commit_sha")
+    pref = _str_field(logged, "commit_prefix")
+    if not _SHA_PREFIX_RE.match(pref):
+        return f"release log invalid commit prefix for {name}: {pref!r}"
+    if _is_matching_release_sha(name, obs_sha, pref, vault_repo_path):
+        return None
+    return f"history-log predecessor drift for {name}: log={pref} vs HEAD={obs_sha[:9]}"
+
+
 def check_release_log_predecessor(
     log_entry: Mapping[str, Any] | None,
     observed_records: Mapping[str, Mapping[str, Any]],
@@ -595,26 +752,48 @@ def check_release_log_predecessor(
         return [f"release log repo set mismatch (found {len(log_repos)} vs 20)"]
     errors: list[str] = []
     for name in sorted(EXPECTED_RECOVERY_15_NAMES):
-        obs = observed_records.get(name)
-        logged = log_repos.get(name)
-        if not obs or not logged:
-            errors.append(f"release log missing recovery member {name}")
-            continue
-        obs_sha = str(obs.get("commit_sha") or "")
-        pref = str(logged.get("commit_prefix") or "")
-        if not _SHA_PREFIX_RE.match(pref):
-            errors.append(f"release log invalid commit prefix for {name}: {pref!r}")
-            continue
-        if obs_sha.startswith(pref):
-            continue
-        if name == "vault" and vault_repo_path is not None and vault_repo_path.is_dir():
-            rc_anc, _, _ = _run_readonly_git(
-                vault_repo_path, ["merge-base", "--is-ancestor", f"{pref}^{{commit}}", "HEAD"]
-            )
-            if rc_anc == 0:
-                continue
-        errors.append(f"history-log predecessor drift for {name}: log={pref} vs HEAD={obs_sha[:9]}")
+        err = _check_single_release_log_member(name, observed_records.get(name), log_repos.get(name), vault_repo_path)
+        if err is not None:
+            errors.append(err)
     return errors
+
+
+def _validate_recovery_member_selection(recovery_members: Sequence[str] | None) -> list[str]:
+    if recovery_members is None:
+        return []
+    errors: list[str] = []
+    rec_set = set(recovery_members)
+    leaked_excluded = sorted(rec_set & EXCLUDED_5_UTILITY_NAMES)
+    if leaked_excluded:
+        errors.append(f"excluded personal utility leaked into recovery set: {leaked_excluded}")
+    if rec_set != EXPECTED_RECOVERY_15_NAMES:
+        errors.append(
+            f"recovery member set mismatch (missing={sorted(EXPECTED_RECOVERY_15_NAMES - rec_set)}, "
+            f"extra={sorted(rec_set - EXPECTED_RECOVERY_15_NAMES)})"
+        )
+    return errors
+
+
+def _inspect_and_project_registry_member(
+    name: str,
+    repo_path: Path,
+    *,
+    expected_branch: str | None,
+    allow_dirty_vault_log_only: bool,
+) -> tuple[dict[str, Any], list[str] | None, list[str]]:
+    rec, repo_errs = _inspect_single_repo_readonly(
+        name,
+        repo_path,
+        expected_branch=expected_branch,
+        allow_dirty_vault_log_only=allow_dirty_vault_log_only,
+    )
+    errors = list(repo_errs) if CATALOG_BY_NAME[name].in_recovery_15 else []
+    projected: list[str] | None = None
+    if CATALOG_BY_NAME[name].in_import_13 and rec["exists"] and rec["status_readable"]:
+        projected, p_errs = _project_import_paths(name, repo_path)
+        rec["tracked_count"] = len(projected)
+        errors.extend(p_errs)
+    return rec, projected, errors
 
 
 def verify_candidate_repositories(
@@ -626,44 +805,26 @@ def verify_candidate_repositories(
     allow_dirty_vault_log_only: bool = False,
 ) -> dict[str, Any]:
     """Run strictly read-only verification across the 20-name registry, 15 recovery set, and 13 import plans."""
-    errors = _reconcile_registry_membership(registry)
-    if recovery_members is not None:
-        rec_set = set(recovery_members)
-        leaked_excluded = sorted(rec_set & EXCLUDED_5_UTILITY_NAMES)
-        if leaked_excluded:
-            errors.append(f"excluded personal utility leaked into recovery set: {leaked_excluded}")
-        if rec_set != EXPECTED_RECOVERY_15_NAMES:
-            errors.append(
-                f"recovery member set mismatch (missing={sorted(EXPECTED_RECOVERY_15_NAMES - rec_set)}, "
-                f"extra={sorted(rec_set - EXPECTED_RECOVERY_15_NAMES)})"
-            )
-
+    errors = _reconcile_registry_membership(registry) + _validate_recovery_member_selection(recovery_members)
     records: dict[str, dict[str, Any]] = {}
     projected_by_repo: dict[str, list[str]] = {}
     exp_br = expected_branches or {}
     for name in sorted(EXPECTED_REGISTRY_20_NAMES & set(registry.keys())):
-        rec, repo_errs = _inspect_single_repo_readonly(
+        rec, proj, m_errs = _inspect_and_project_registry_member(
             name,
             registry[name],
             expected_branch=exp_br.get(name),
             allow_dirty_vault_log_only=allow_dirty_vault_log_only,
         )
         records[name] = rec
-        if CATALOG_BY_NAME[name].in_recovery_15:
-            errors.extend(repo_errs)
-        if CATALOG_BY_NAME[name].in_import_13 and rec["exists"] and rec["status_readable"]:
-            proj, p_errs = _project_import_paths(name, registry[name])
-            rec["tracked_count"] = len(proj)
+        errors.extend(m_errs)
+        if proj is not None:
             projected_by_repo[name] = proj
-            errors.extend(p_errs)
 
     errors.extend(check_projected_destination_collisions(projected_by_repo))
-    parsed_log = None
+    parsed_log = parse_latest_release_log_entry(release_log_text) if release_log_text is not None else None
     if release_log_text is not None:
-        parsed_log = parse_latest_release_log_entry(release_log_text)
-        errors.extend(
-            check_release_log_predecessor(parsed_log, records, vault_repo_path=registry.get("vault"))
-        )
+        errors.extend(check_release_log_predecessor(parsed_log, records, vault_repo_path=registry.get("vault")))
 
     return {
         "ok": len(errors) == 0,
@@ -687,6 +848,13 @@ def _win_extended_path(path: Path) -> str:
     return "\\\\?\\" + raw
 
 
+def _make_writable_best_effort(path_str: str) -> None:
+    try:
+        os.chmod(path_str, stat.S_IWRITE)
+    except OSError:
+        pass
+
+
 def _rmtree_longpath_safe(path: Path) -> None:
     if not path.exists():
         return
@@ -697,32 +865,83 @@ def _rmtree_longpath_safe(path: Path) -> None:
     for dirpath, dirnames, filenames in os.walk(root_str, topdown=False):
         for fname in filenames:
             fp = os.path.join(dirpath, fname)
-            try:
-                os.chmod(fp, stat.S_IWRITE)
-            except OSError:
-                pass
+            _make_writable_best_effort(fp)
             os.unlink(fp)
         for dname in dirnames:
             dp = os.path.join(dirpath, dname)
-            try:
-                os.chmod(dp, stat.S_IWRITE)
-            except OSError:
-                pass
+            _make_writable_best_effort(dp)
             os.rmdir(dp)
-    try:
-        os.chmod(root_str, stat.S_IWRITE)
-    except OSError:
-        pass
+    _make_writable_best_effort(root_str)
     os.rmdir(root_str)
+
+
+def _restore_single_bundle_member(
+    name: str,
+    src: Path,
+    exp_commit: str,
+    exp_tree: str,
+    tmp_dir: Path,
+) -> tuple[dict[str, Any], str | None]:
+    bundle_file = tmp_dir / f"{name}.bundle"
+    clone_dir = tmp_dir / f"clone-{name}"
+    try:
+        rc_b, _, err_b = _run_readonly_git(src, ["bundle", "create", str(bundle_file), "--all"], timeout=300)
+        if rc_b != 0 or not bundle_file.is_file():
+            return {"ok": False, "stage": "bundle_create"}, f"{name}: bundle create failed ({err_b.strip()})"
+        b_sha, b_bytes = _sha256_file(bundle_file)
+        rc_c, _, err_c = _run_readonly_git(
+            tmp_dir, ["clone", "-c", "core.longpaths=true", str(bundle_file), str(clone_dir)], timeout=300
+        )
+        if rc_c != 0:
+            return (
+                {"ok": False, "stage": "clone", "bundle_sha256": b_sha, "bundle_bytes": b_bytes},
+                f"{name}: offline bundle clone failed ({err_c.strip()})",
+            )
+        return _verify_cloned_bundle_integrity(name, clone_dir, exp_commit, exp_tree, b_sha, b_bytes)
+    finally:
+        _rmtree_longpath_safe(clone_dir)
+        if bundle_file.exists():
+            bundle_file.unlink()
+
+
+def _verify_cloned_bundle_integrity(
+    name: str,
+    clone_dir: Path,
+    exp_commit: str,
+    exp_tree: str,
+    b_sha: str,
+    b_bytes: int,
+) -> tuple[dict[str, Any], str | None]:
+    rc_f, _, _ = _run_readonly_git(clone_dir, ["fsck", "--full"], timeout=300)
+    rc_ch, out_ch, _ = _run_readonly_git(clone_dir, ["rev-parse", "HEAD"])
+    rc_ct, out_ct, _ = _run_readonly_git(clone_dir, ["rev-parse", "HEAD^{tree}"])
+    obs_c, obs_t = out_ch.strip(), out_ct.strip()
+    ok_repo = (rc_f, rc_ch, rc_ct) == (0, 0, 0) and obs_c == exp_commit and obs_t == exp_tree
+    err = None
+    if not ok_repo:
+        err = (
+            f"{name}: bundle restore mismatch (fsck={rc_f}, commit_match={obs_c == exp_commit}, "
+            f"tree_match={obs_t == exp_tree})"
+        )
+    return {
+        "ok": ok_repo,
+        "bundle_sha256": b_sha,
+        "bundle_bytes": b_bytes,
+        "fsck_rc": rc_f,
+        "verified_commit_sha": obs_c,
+        "verified_tree_sha": obs_t,
+        "commit_sha_match": obs_c == exp_commit,
+        "tree_sha_match": obs_t == exp_tree,
+    }, err
 
 
 def run_disconnected_bundle_restore_drill(
     recovery_paths: Mapping[str, Path],
     expected_commits: Mapping[str, tuple[str, str]],
+    *,
+    scratch_root: Path | None = None,
 ) -> dict[str, Any]:
     """Create temporary offline git bundles, clone with core.longpaths=true, fsck --full, and compare commit/tree."""
-    results: dict[str, dict[str, Any]] = {}
-    errors: list[str] = []
     if set(recovery_paths.keys()) != EXPECTED_RECOVERY_15_NAMES:
         return {
             "ok": False,
@@ -730,55 +949,40 @@ def run_disconnected_bundle_restore_drill(
             "results": {},
             "errors": ["bundle drill requires exact 15 recovery members"],
         }
-    tmp_dir = Path(tempfile.mkdtemp(prefix="kw-bd-"))
+    parent_dir = str(scratch_root.resolve()) if scratch_root is not None else None
+    tmp_dir = Path(tempfile.mkdtemp(prefix="kw-bd-", dir=parent_dir))
+    results: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
     try:
         for name in sorted(EXPECTED_RECOVERY_15_NAMES):
-            src = recovery_paths[name]
-            exp_commit, exp_tree = expected_commits[name]
-            bundle_file = tmp_dir / f"{name}.bundle"
-            clone_dir = tmp_dir / f"clone-{name}"
-            try:
-                rc_b, _, err_b = _run_readonly_git(src, ["bundle", "create", str(bundle_file), "--all"], timeout=300)
-                if rc_b != 0 or not bundle_file.is_file():
-                    errors.append(f"{name}: bundle create failed ({err_b.strip()})")
-                    results[name] = {"ok": False, "stage": "bundle_create"}
-                    continue
-                b_sha, b_bytes = _sha256_file(bundle_file)
-                rc_c, _, err_c = _run_readonly_git(
-                    tmp_dir, ["clone", "-c", "core.longpaths=true", str(bundle_file), str(clone_dir)], timeout=300
-                )
-                if rc_c != 0:
-                    errors.append(f"{name}: offline bundle clone failed ({err_c.strip()})")
-                    results[name] = {"ok": False, "stage": "clone", "bundle_sha256": b_sha, "bundle_bytes": b_bytes}
-                    continue
-                rc_f, _, err_f = _run_readonly_git(clone_dir, ["fsck", "--full"], timeout=300)
-                rc_ch, out_ch, _ = _run_readonly_git(clone_dir, ["rev-parse", "HEAD"])
-                rc_ct, out_ct, _ = _run_readonly_git(clone_dir, ["rev-parse", "HEAD^{tree}"])
-                obs_c = out_ch.strip()
-                obs_t = out_ct.strip()
-                ok_repo = rc_f == 0 and rc_ch == 0 and rc_ct == 0 and obs_c == exp_commit and obs_t == exp_tree
-                if not ok_repo:
-                    errors.append(
-                        f"{name}: bundle restore mismatch (fsck={rc_f}, commit_match={obs_c == exp_commit}, "
-                        f"tree_match={obs_t == exp_tree})"
-                    )
-                results[name] = {
-                    "ok": ok_repo,
-                    "bundle_sha256": b_sha,
-                    "bundle_bytes": b_bytes,
-                    "fsck_rc": rc_f,
-                    "verified_commit_sha": obs_c,
-                    "verified_tree_sha": obs_t,
-                    "commit_sha_match": obs_c == exp_commit,
-                    "tree_sha_match": obs_t == exp_tree,
-                }
-            finally:
-                _rmtree_longpath_safe(clone_dir)
-                if bundle_file.exists():
-                    bundle_file.unlink()
+            exp_c, exp_t = expected_commits[name]
+            rec, err = _restore_single_bundle_member(name, recovery_paths[name], exp_c, exp_t, tmp_dir)
+            results[name] = rec
+            if err is not None:
+                errors.append(err)
     finally:
         _rmtree_longpath_safe(tmp_dir)
     return {"ok": len(errors) == 0, "repos_tested": len(results), "results": results, "errors": errors}
+
+
+def _check_single_remote_head(name: str, src: Path, branch: str, exp_sha: str) -> tuple[dict[str, Any], str | None]:
+    ref = f"refs/heads/{branch}"
+    rc, out, err = _run_readonly_git(src, ["ls-remote", "origin", ref], timeout=60)
+    remote_sha = out.split()[0] if (rc == 0 and out.strip()) else None
+    matched = rc == 0 and remote_sha == exp_sha
+    err_msg = (
+        None
+        if matched
+        else f"{name}: remote head mismatch for {ref} (remote={remote_sha!r}, expected={exp_sha!r})"
+    )
+    return {
+        "ok": matched,
+        "ref": ref,
+        "remote_sha": remote_sha,
+        "expected_sha": exp_sha,
+        "rc": rc,
+        "error": err.strip() if rc != 0 else None,
+    }, err_msg
 
 
 def run_readonly_remote_head_proof(
@@ -786,27 +990,16 @@ def run_readonly_remote_head_proof(
     expected_heads: Mapping[str, tuple[str, str]],
 ) -> dict[str, Any]:
     """Verify remote origin branch heads via read-only git ls-remote across all 15 recovery members."""
-    results: dict[str, dict[str, Any]] = {}
-    errors: list[str] = []
     if set(recovery_paths.keys()) != EXPECTED_RECOVERY_15_NAMES:
         return {"ok": False, "repos_tested": len(recovery_paths), "results": {}, "errors": ["requires 15 members"]}
+    results: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
     for name in sorted(EXPECTED_RECOVERY_15_NAMES):
-        src = recovery_paths[name]
         branch, exp_sha = expected_heads[name]
-        ref = f"refs/heads/{branch}"
-        rc, out, err = _run_readonly_git(src, ["ls-remote", "origin", ref], timeout=60)
-        remote_sha = out.split()[0] if (rc == 0 and out.strip()) else None
-        matched = rc == 0 and remote_sha == exp_sha
-        if not matched:
-            errors.append(f"{name}: remote head mismatch for {ref} (remote={remote_sha!r}, expected={exp_sha!r})")
-        results[name] = {
-            "ok": matched,
-            "ref": ref,
-            "remote_sha": remote_sha,
-            "expected_sha": exp_sha,
-            "rc": rc,
-            "error": err.strip() if rc != 0 else None,
-        }
+        rec, err = _check_single_remote_head(name, recovery_paths[name], branch, exp_sha)
+        results[name] = rec
+        if err is not None:
+            errors.append(err)
     return {"ok": len(errors) == 0, "repos_tested": len(results), "results": results, "errors": errors}
 
 
@@ -821,32 +1014,93 @@ def _has_pending_value(value: Any) -> bool:
 _FULL_SCOPE_CERTIFYING_STAGES: frozenset[str] = frozenset({"canonical", "combined", "clone", "E7"})
 
 
+def _is_zero_int(val: Any) -> bool:
+    return type(val) is int and val == 0
+
+
+def _check_full_scope_stage_attestation(name: str, st: Mapping[str, Any]) -> str | None:
+    if name not in _FULL_SCOPE_CERTIFYING_STAGES:
+        return None
+    if st.get("measured_scope") != "full" or st.get("certifying") is not True:
+        return f"full-scope stage {name!r} must record measured_scope='full' and certifying=True"
+    return None
+
+
+def _verify_single_detached_stage(st: Any) -> tuple[str | None, list[str]]:
+    if not isinstance(st, dict) or not isinstance(st.get("name"), str):
+        return None, ["malformed stage record in detached receipt"]
+    name = st["name"]
+    checks = (
+        (st.get("ok") is not True, f"stage {name!r} did not pass in detached receipt"),
+        (
+            not (_is_zero_int(st.get("parent_exit")) and _is_zero_int(st.get("child_exit"))),
+            f"stage {name!r} recorded non-zero or non-int exit code",
+        ),
+        (
+            not _is_zero_int(st.get("protected_deltas")),
+            f"stage {name!r} recorded non-zero or missing protected_deltas",
+        ),
+    )
+    errors = [msg for failed, msg in checks if failed]
+    scope_err = _check_full_scope_stage_attestation(name, st)
+    if scope_err is not None:
+        errors.append(scope_err)
+    return name, errors
+
+
 def _verify_detached_stages(receipt: Mapping[str, Any]) -> list[str]:
-    errors: list[str] = []
     stages = receipt.get("stages")
     if not isinstance(stages, list) or not stages:
         return ["missing or empty stages list in detached receipt"]
     seen: list[str] = []
+    errors: list[str] = []
     for st in stages:
-        if not isinstance(st, dict) or not isinstance(st.get("name"), str):
-            errors.append("malformed stage record in detached receipt")
-            continue
-        name = st["name"]
-        seen.append(name)
-        if st.get("ok") is not True:
-            errors.append(f"stage {name!r} did not pass in detached receipt")
-        p_rc = st.get("parent_exit")
-        c_rc = st.get("child_exit")
-        if type(p_rc) is not int or p_rc != 0 or type(c_rc) is not int or c_rc != 0:
-            errors.append(f"stage {name!r} recorded non-zero or non-int exit code")
-        if type(st.get("protected_deltas")) is not int or st.get("protected_deltas") != 0:
-            errors.append(f"stage {name!r} recorded non-zero or missing protected_deltas")
-        if name in _FULL_SCOPE_CERTIFYING_STAGES:
-            if st.get("measured_scope") != "full" or st.get("certifying") is not True:
-                errors.append(f"full-scope stage {name!r} must record measured_scope='full' and certifying=True")
+        name, st_errs = _verify_single_detached_stage(st)
+        errors.extend(st_errs)
+        if name is not None:
+            seen.append(name)
     if len(seen) != len(set(seen)) or set(seen) != set(REQUIRED_CERTIFYING_STAGES):
         errors.append("stages list does not match exact REQUIRED_CERTIFYING_STAGES set")
     return errors
+
+
+def _verify_detached_mode_and_finalization(
+    manifest: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+    expected_mode: str,
+) -> list[str]:
+    mode_mismatch = (receipt.get("mode"), manifest.get("mode")) != (expected_mode, expected_mode)
+    provisional_in_final = expected_mode == "final" and (
+        receipt.get("provisional"), manifest.get("provisional")
+    ) != (False, False)
+    checks = (
+        (
+            (receipt.get("finalized"), manifest.get("finalized")) != (True, True),
+            "interrupted or unfinalized detached release evidence",
+        ),
+        (
+            mode_mismatch,
+            f"evidence mode mismatch (receipt={receipt.get('mode')!r}, "
+            f"manifest={manifest.get('mode')!r}, expected={expected_mode!r})",
+        ),
+        (provisional_in_final, "provisional evidence cannot satisfy final certification"),
+        (manifest.get("run_id") != receipt.get("run_id"), "manifest run_id mismatches receipt run_id"),
+    )
+    return [msg for failed, msg in checks if failed]
+
+
+def _verify_detached_boolean_gates(manifest: Mapping[str, Any], receipt: Mapping[str, Any]) -> list[str]:
+    cand = manifest.get("candidate") or {}
+    checks = (
+        (receipt.get("ok") is not True, "detached receipt recorded ok != True"),
+        (bool(receipt.get("blocking_errors")), "detached receipt contains non-empty blocking_errors"),
+        (receipt.get("complete_ladder") is not True, "detached receipt did not execute complete certifying ladder"),
+        (receipt.get("after_candidate_unchanged") is not True, "post-run candidate verification failed or missing"),
+        (cand.get("ok") is not True or bool(cand.get("errors")), "manifest candidate verification failed or dirty"),
+        (receipt.get("retry_unexplained") is True, "unexplained retry recorded in receipt"),
+        (receipt.get("interpreter_matches") is not True, "interpreter verification failed or missing"),
+    )
+    return [msg for failed, msg in checks if failed]
 
 
 def _verify_detached_identities(
@@ -855,41 +1109,87 @@ def _verify_detached_identities(
     *,
     expected_mode: str,
 ) -> list[str]:
-    errors: list[str] = []
-    if receipt.get("finalized") is not True or manifest.get("finalized") is not True:
-        errors.append("interrupted or unfinalized detached release evidence")
-    if receipt.get("mode") != expected_mode or manifest.get("mode") != expected_mode:
-        errors.append(
-            f"evidence mode mismatch (receipt={receipt.get('mode')!r}, "
-            f"manifest={manifest.get('mode')!r}, expected={expected_mode!r})"
-        )
-    if expected_mode == "final" and (
-        receipt.get("provisional") is not False or manifest.get("provisional") is not False
-    ):
-        errors.append("provisional evidence cannot satisfy final certification")
-    if manifest.get("run_id") != receipt.get("run_id"):
-        errors.append("manifest run_id mismatches receipt run_id")
+    errors = _verify_detached_mode_and_finalization(manifest, receipt, expected_mode)
     for req_field in ("run_id", "independent_verdict", "desk_commit_sha", "vault_commit_sha"):
         if _has_pending_value(receipt.get(req_field)):
             errors.append(f"pending or missing required receipt slot: {req_field}")
     if receipt.get("independent_verdict") != "GREEN":
         errors.append(f"independent_verdict must be 'GREEN', got {receipt.get('independent_verdict')!r}")
-    if receipt.get("ok") is not True:
-        errors.append("detached receipt recorded ok != True")
-    if receipt.get("blocking_errors"):
-        errors.append("detached receipt contains non-empty blocking_errors")
-    if receipt.get("complete_ladder") is not True:
-        errors.append("detached receipt did not execute complete certifying ladder")
-    if receipt.get("after_candidate_unchanged") is not True:
-        errors.append("post-run candidate verification failed or missing")
-    cand = manifest.get("candidate") or {}
-    if cand.get("ok") is not True or cand.get("errors"):
-        errors.append("manifest candidate verification failed or dirty")
-    if receipt.get("retry_unexplained") is True:
-        errors.append("unexplained retry recorded in receipt")
-    if receipt.get("interpreter_matches") is not True:
-        errors.append("interpreter verification failed or missing")
+    errors.extend(_verify_detached_boolean_gates(manifest, receipt))
     return errors
+
+
+def _check_detached_file_locations(
+    manifest_path: Path,
+    receipt_path: Path,
+    source_roots: Sequence[Path],
+) -> tuple[bool, list[str]]:
+    errors: list[str] = []
+    for label, path in (("manifest", manifest_path), ("receipt", receipt_path)):
+        if not path.is_file():
+            return False, [f"missing detached {label} file"]
+        if any(_is_inside_dir(path, src) for src in source_roots):
+            errors.append(f"detached {label} resides inside participating source repository tree")
+    return True, errors
+
+
+def _verify_detached_manifest_revisions(
+    manifest: Mapping[str, Any],
+    current_candidate_heads: Mapping[str, tuple[str, str]],
+) -> list[str]:
+    errors: list[str] = []
+    m_repos = manifest.get("repositories") or {}
+    if set(current_candidate_heads.keys()) != EXPECTED_RECOVERY_15_NAMES:
+        errors.append("current_candidate_heads must supply exact 15 recovery members")
+    for name in sorted(EXPECTED_RECOVERY_15_NAMES):
+        cur_c, cur_t = current_candidate_heads.get(name, ("", ""))
+        rec_r = m_repos.get(name) or {}
+        if rec_r.get("commit_sha") != cur_c or rec_r.get("tree_sha") != cur_t:
+            errors.append(f"stale revision/tree for {name}: manifest != current candidate")
+    return errors
+
+
+def _bundle_entry_matches(br: Mapping[str, Any], cur_c: str, cur_t: str) -> bool:
+    return (
+        br.get("ok"),
+        br.get("fsck_rc"),
+        br.get("verified_commit_sha"),
+        br.get("verified_tree_sha"),
+    ) == (True, 0, cur_c, cur_t)
+
+
+def _verify_detached_bundle_proof(
+    receipt: Mapping[str, Any],
+    current_candidate_heads: Mapping[str, tuple[str, str]],
+) -> list[str]:
+    bundle = receipt.get("bundle_restore_proof") or {}
+    b_res = bundle.get("results") or {}
+    if bundle.get("ok") is not True or set(b_res.keys()) != EXPECTED_RECOVERY_15_NAMES:
+        return ["incomplete or failed 15-member bundle restoration proof"]
+    return [
+        f"bundle restore verification failed for {name}"
+        for name in sorted(EXPECTED_RECOVERY_15_NAMES)
+        if not _bundle_entry_matches(b_res[name], *current_candidate_heads.get(name, ("", "")))
+    ]
+
+
+def _remote_entry_matches(rr: Mapping[str, Any], cur_c: str) -> bool:
+    return (rr.get("ok"), rr.get("remote_sha")) == (True, cur_c)
+
+
+def _verify_detached_remote_proof(
+    receipt: Mapping[str, Any],
+    current_candidate_heads: Mapping[str, tuple[str, str]],
+) -> list[str]:
+    remote = receipt.get("remote_head_proof") or {}
+    r_res = remote.get("results") or {}
+    if remote.get("ok") is not True or set(r_res.keys()) != EXPECTED_RECOVERY_15_NAMES:
+        return ["incomplete or failed 15-member read-only remote head proof"]
+    return [
+        f"remote head proof mismatch for {name}"
+        for name in sorted(EXPECTED_RECOVERY_15_NAMES)
+        if not _remote_entry_matches(r_res[name], current_candidate_heads.get(name, ("", ""))[0])
+    ]
 
 
 def verify_detached_release_evidence(
@@ -901,62 +1201,80 @@ def verify_detached_release_evidence(
     expected_mode: str = "final",
 ) -> tuple[bool, list[str]]:
     """Verify detached manifest + receipt binding, 15/15 recovery, remote proof, and zero stale/pending state."""
-    errors: list[str] = []
-    for label, path in (("manifest", manifest_path), ("receipt", receipt_path)):
-        if not path.is_file():
-            return False, [f"missing detached {label} file"]
-        for src in source_roots:
-            if _is_inside_dir(path, src):
-                errors.append(f"detached {label} resides inside participating source repository tree")
+    files_present, errors = _check_detached_file_locations(manifest_path, receipt_path, source_roots)
+    if not files_present:
+        return False, errors
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        manifest = _strict_json_loads(manifest_path.read_text(encoding="utf-8"), label=manifest_path.name)
+        receipt = _strict_json_loads(receipt_path.read_text(encoding="utf-8"), label=receipt_path.name)
     except (OSError, ValueError) as exc:
-        return False, [f"malformed detached JSON: {type(exc).__name__}"]
+        return False, [f"malformed detached JSON: {type(exc).__name__}: {exc}"]
 
+    if not isinstance(manifest, dict) or not isinstance(receipt, dict):
+        return False, ["malformed detached JSON: manifest and receipt must be JSON objects"]
     m_sha, _ = _sha256_file(manifest_path)
     if receipt.get("manifest_sha256") != m_sha:
         errors.append("receipt manifest_sha256 mismatch (manifest altered after receipt binding)")
     errors.extend(_verify_detached_identities(manifest, receipt, expected_mode=expected_mode))
     errors.extend(_verify_detached_stages(receipt))
-
-    m_repos = manifest.get("repositories") or {}
-    if set(current_candidate_heads.keys()) != EXPECTED_RECOVERY_15_NAMES:
-        errors.append("current_candidate_heads must supply exact 15 recovery members")
-    for name in sorted(EXPECTED_RECOVERY_15_NAMES):
-        cur_c, cur_t = current_candidate_heads.get(name, ("", ""))
-        rec_r = m_repos.get(name) or {}
-        if rec_r.get("commit_sha") != cur_c or rec_r.get("tree_sha") != cur_t:
-            errors.append(f"stale revision/tree for {name}: manifest != current candidate")
-
-    bundle = receipt.get("bundle_restore_proof") or {}
-    b_res = bundle.get("results") or {}
-    if bundle.get("ok") is not True or set(b_res.keys()) != EXPECTED_RECOVERY_15_NAMES:
-        errors.append("incomplete or failed 15-member bundle restoration proof")
-    else:
-        for name in sorted(EXPECTED_RECOVERY_15_NAMES):
-            cur_c, cur_t = current_candidate_heads.get(name, ("", ""))
-            br = b_res[name]
-            if (
-                br.get("ok") is not True
-                or br.get("fsck_rc") != 0
-                or br.get("verified_commit_sha") != cur_c
-                or br.get("verified_tree_sha") != cur_t
-            ):
-                errors.append(f"bundle restore verification failed for {name}")
-
-    remote = receipt.get("remote_head_proof") or {}
-    r_res = remote.get("results") or {}
-    if remote.get("ok") is not True or set(r_res.keys()) != EXPECTED_RECOVERY_15_NAMES:
-        errors.append("incomplete or failed 15-member read-only remote head proof")
-    else:
-        for name in sorted(EXPECTED_RECOVERY_15_NAMES):
-            cur_c, _ = current_candidate_heads.get(name, ("", ""))
-            rr = r_res[name]
-            if rr.get("ok") is not True or rr.get("remote_sha") != cur_c:
-                errors.append(f"remote head proof mismatch for {name}")
-
+    errors.extend(_verify_detached_manifest_revisions(manifest, current_candidate_heads))
+    errors.extend(_verify_detached_bundle_proof(receipt, current_candidate_heads))
+    errors.extend(_verify_detached_remote_proof(receipt, current_candidate_heads))
     return len(errors) == 0, errors
+
+
+def _query_remote_peeled_tag(src: Path, tag_name: str) -> str | None:
+    rc_r, out_r, _ = _run_readonly_git(
+        src, ["ls-remote", "--tags", "origin", f"refs/tags/{tag_name}", f"refs/tags/{tag_name}^{{}}"]
+    )
+    if rc_r != 0 or not out_r.strip():
+        return None
+    by_ref = {parts[1]: parts[0] for ln in out_r.splitlines() if len(parts := ln.split()) >= 2}
+    return by_ref.get(f"refs/tags/{tag_name}^{{}}") or by_ref.get(f"refs/tags/{tag_name}")
+
+
+def _verify_single_tag_member(
+    name: str,
+    src: Path,
+    tag_name: str,
+    exp_sha: str,
+    check_remote_publication: bool,
+) -> tuple[dict[str, Any], str | None]:
+    rc_l, out_l, _ = _run_readonly_git(src, ["rev-parse", f"refs/tags/{tag_name}^{{commit}}"])
+    local_peeled = out_l.strip() if (rc_l == 0 and _SHA40_RE.match(out_l.strip())) else None
+    local_ok = local_peeled == exp_sha
+    remote_peeled = _query_remote_peeled_tag(src, tag_name) if check_remote_publication else None
+    remote_ok = (remote_peeled == exp_sha) if check_remote_publication else True
+    ok_m = local_ok and remote_ok
+    rec_line = None
+    if not ok_m:
+        rec_line = (
+            f"{name}: expected={exp_sha[:12]}, local_peeled={str(local_peeled)[:12]}, "
+            f"remote_peeled={str(remote_peeled)[:12]}"
+        )
+    return {
+        "ok": ok_m,
+        "expected_commit_sha": exp_sha,
+        "local_peeled_sha": local_peeled,
+        "local_ok": local_ok,
+        "remote_peeled_sha": remote_peeled,
+        "remote_ok": remote_ok,
+    }, rec_line
+
+
+def _tag_verify_input_error(
+    tag_name: str,
+    recovery_paths: Mapping[str, Path],
+    approved_commits: Mapping[str, str],
+) -> str | None:
+    if not tag_name or not tag_name.strip():
+        return "blank tag name"
+    if (set(recovery_paths.keys()), set(approved_commits.keys())) != (
+        EXPECTED_RECOVERY_15_NAMES,
+        EXPECTED_RECOVERY_15_NAMES,
+    ):
+        return "tag verification requires exact 15 recovery members"
+    return None
 
 
 def verify_coordinated_snapshot_tag(
@@ -967,67 +1285,31 @@ def verify_coordinated_snapshot_tag(
     check_remote_publication: bool = True,
 ) -> dict[str, Any]:
     """Read-only verification of peeled local and remote tag targets across all 15 approved members."""
-    if not tag_name or not tag_name.strip():
-        return {"ok": False, "tag_name": tag_name, "step8_unlocked": False, "errors": ["blank tag name"], "members": {}}
-    if (
-        set(recovery_paths.keys()) != EXPECTED_RECOVERY_15_NAMES
-        or set(approved_commits.keys()) != EXPECTED_RECOVERY_15_NAMES
-    ):
-        return {
-            "ok": False,
-            "tag_name": tag_name,
-            "step8_unlocked": False,
-            "errors": ["tag verification requires exact 15 recovery members"],
-            "members": {},
-        }
+    in_err = _tag_verify_input_error(tag_name, recovery_paths, approved_commits)
+    if in_err is not None:
+        return {"ok": False, "tag_name": tag_name, "step8_unlocked": False, "errors": [in_err], "members": {}}
     members: dict[str, dict[str, Any]] = {}
     reconciliation: list[str] = []
     for name in sorted(EXPECTED_RECOVERY_15_NAMES):
-        src = recovery_paths[name]
-        exp_sha = approved_commits[name]
-        rc_l, out_l, _ = _run_readonly_git(src, ["rev-parse", f"refs/tags/{tag_name}^{{commit}}"])
-        local_peeled = out_l.strip() if (rc_l == 0 and _SHA40_RE.match(out_l.strip())) else None
-        local_ok = local_peeled == exp_sha
-        remote_peeled: str | None = None
-        remote_ok = True
-        if check_remote_publication:
-            rc_r, out_r, _ = _run_readonly_git(
-                src, ["ls-remote", "--tags", "origin", f"refs/tags/{tag_name}", f"refs/tags/{tag_name}^{{}}"]
-            )
-            if rc_r == 0 and out_r.strip():
-                by_ref = {
-                    parts[1]: parts[0]
-                    for ln in out_r.splitlines()
-                    if len(parts := ln.split()) >= 2
-                }
-                remote_peeled = by_ref.get(f"refs/tags/{tag_name}^{{}}") or by_ref.get(f"refs/tags/{tag_name}")
-            remote_ok = remote_peeled == exp_sha
-        ok_m = local_ok and remote_ok
-        if not ok_m:
-            reconciliation.append(
-                f"{name}: expected={exp_sha[:12]}, local_peeled={str(local_peeled)[:12]}, "
-                f"remote_peeled={str(remote_peeled)[:12]}"
-            )
-        members[name] = {
-            "ok": ok_m,
-            "expected_commit_sha": exp_sha,
-            "local_peeled_sha": local_peeled,
-            "local_ok": local_ok,
-            "remote_peeled_sha": remote_peeled,
-            "remote_ok": remote_ok,
-        }
-    all_ok = len(reconciliation) == 0
+        entry, rec_line = _verify_single_tag_member(
+            name, recovery_paths[name], tag_name, approved_commits[name], check_remote_publication
+        )
+        members[name] = entry
+        if rec_line is not None:
+            reconciliation.append(rec_line)
+    all_ok = not reconciliation
+    note = (
+        "All 15 peeled targets verified; separate explicit owner authorization is still required to enter Step 8."
+        if all_ok
+        else "BLOCKED: partial, stale, or unpublished tag targets; do not auto-retag or retry blindly."
+    )
     return {
         "ok": all_ok,
         "tag_name": tag_name,
         "members_verified": len(members),
         "members_matched": sum(1 for m in members.values() if m["ok"]),
         "step8_unlocked": False,
-        "note": (
-            "All 15 peeled targets verified; separate explicit owner authorization is still required to enter Step 8."
-            if all_ok
-            else "BLOCKED: partial, stale, or unpublished tag targets; do not auto-retag or retry blindly."
-        ),
+        "note": note,
         "members": members,
         "reconciliation_list": reconciliation,
     }
@@ -1103,6 +1385,217 @@ def _collect_config_and_baseline_digests(repo_root: Path, holdout_inv_path: Path
     return out
 
 
+def _list_prior_attempts(output_dir: Path) -> list[str]:
+    if not output_dir.parent.is_dir():
+        return []
+    return sorted(p.name for p in output_dir.parent.iterdir() if p.is_dir() and p.name != output_dir.name)
+
+
+def _stage_record_passed(st_name: str, st_res: Mapping[str, Any]) -> bool:
+    if not st_res.get("ok"):
+        return False
+    if st_name in _FULL_SCOPE_CERTIFYING_STAGES:
+        return st_res.get("measured_scope") == "full" and st_res.get("certifying") is True
+    return True
+
+
+def _run_orchestrated_stages(
+    stages: Sequence[str],
+    stage_runner: Callable[[str, Path], dict[str, Any]],
+    log_dir: Path,
+) -> tuple[list[dict[str, Any]], bool]:
+    records: list[dict[str, Any]] = []
+    all_ok = True
+    for st_name in stages:
+        st_res = stage_runner(st_name, log_dir)
+        records.append(st_res)
+        if not _stage_record_passed(st_name, st_res):
+            all_ok = False
+    return records, all_ok
+
+
+def _recovery_members_ready(registry: Mapping[str, Path], repos: Mapping[str, Any]) -> bool:
+    if not EXPECTED_RECOVERY_15_NAMES.issubset(registry.keys()):
+        return False
+    return all(bool(repos.get(n, {}).get("commit_sha")) for n in EXPECTED_RECOVERY_15_NAMES)
+
+
+def _run_recovery_proofs(
+    registry: Mapping[str, Path],
+    cand: Mapping[str, Any],
+    output_dir: Path,
+    *,
+    run_bundle_drill: bool,
+    run_remote_proof: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    default_skip = {"ok": False, "skipped": True, "results": {}, "errors": ["not executed"]}
+    repos = cand["repositories"]
+    if not _recovery_members_ready(registry, repos):
+        return dict(default_skip), dict(default_skip)
+    rec_paths = {n: registry[n] for n in EXPECTED_RECOVERY_15_NAMES}
+    exp_ct = {n: (repos[n]["commit_sha"], repos[n]["tree_sha"]) for n in EXPECTED_RECOVERY_15_NAMES}
+    exp_bh = {n: (repos[n]["branch"], repos[n]["commit_sha"]) for n in EXPECTED_RECOVERY_15_NAMES}
+    bundle_proof = (
+        run_disconnected_bundle_restore_drill(rec_paths, exp_ct, scratch_root=output_dir)
+        if run_bundle_drill
+        else dict(default_skip)
+    )
+    remote_proof = run_readonly_remote_head_proof(rec_paths, exp_bh) if run_remote_proof else dict(default_skip)
+    return bundle_proof, remote_proof
+
+
+def _detect_post_run_candidate_drift(before_cand: Mapping[str, Any], after_cand: Mapping[str, Any]) -> list[str]:
+    drift: list[str] = []
+    for name in sorted(EXPECTED_RECOVERY_15_NAMES):
+        b_rec = before_cand["repositories"].get(name) or {}
+        a_rec = after_cand["repositories"].get(name) or {}
+        if b_rec.get("commit_sha") != a_rec.get("commit_sha") or b_rec.get("tree_sha") != a_rec.get("tree_sha"):
+            drift.append(f"{name}: commit/tree drifted during snapshot-check execution")
+    return drift
+
+
+def _collect_proof_errors(
+    run_bundle_drill: bool,
+    bundle_proof: Mapping[str, Any],
+    run_remote_proof: bool,
+    remote_proof: Mapping[str, Any],
+) -> list[str]:
+    errors: list[str] = []
+    if run_bundle_drill and not bundle_proof.get("ok"):
+        errors.extend(bundle_proof.get("errors") or ["bundle drill failed"])
+    if run_remote_proof and not remote_proof.get("ok"):
+        errors.extend(remote_proof.get("errors") or ["remote proof failed"])
+    return errors
+
+
+def _collect_orchestration_blocking_errors(
+    *,
+    interp_ok: bool,
+    interp_err: str | None,
+    retry_unexplained: bool,
+    cand: Mapping[str, Any],
+    after_cand: Mapping[str, Any],
+    after_drift_errors: Sequence[str],
+    all_stages_ok: bool,
+    complete_ladder: bool,
+    run_bundle_drill: bool,
+    bundle_proof: Mapping[str, Any],
+    run_remote_proof: bool,
+    remote_proof: Mapping[str, Any],
+) -> list[str]:
+    flag_checks = (
+        (not interp_ok and bool(interp_err), str(interp_err or "")),
+        (retry_unexplained, "unexplained retry: prior attempt exists without --retry-reason"),
+        (not all_stages_ok, "one or more orchestrated stages failed"),
+        (not complete_ladder, "incomplete certifying stage ladder"),
+    )
+    errors = [msg for failed, msg in flag_checks if failed]
+    errors.extend(cand["errors"])
+    existing = set(errors)
+    errors.extend(f"post-run: {err}" for err in after_cand["errors"] if err not in existing)
+    errors.extend(after_drift_errors)
+    errors.extend(_collect_proof_errors(run_bundle_drill, bundle_proof, run_remote_proof, remote_proof))
+    return errors
+
+
+def _build_snapshot_receipt_payload(
+    *,
+    run_id: str,
+    mode: str,
+    started_at: str,
+    duration_s: float,
+    manifest_path: Path,
+    manifest_sha: str,
+    manifest_bytes: int,
+    cand: Mapping[str, Any],
+    actual_py: Path,
+    expected_python: Path | None,
+    interp_ok: bool,
+    prior_attempts: Sequence[str],
+    retry_reason: str | None,
+    retry_unexplained: bool,
+    complete_ladder: bool,
+    after_unchanged: bool,
+    stage_records: Sequence[Mapping[str, Any]],
+    bundle_proof: Mapping[str, Any],
+    remote_proof: Mapping[str, Any],
+    blocking_errors: Sequence[str],
+) -> dict[str, Any]:
+    desk_rec = cand["repositories"].get("kardenwort-desk") or {}
+    vault_rec = cand["repositories"].get("vault") or {}
+    return {
+        "schema_version": 1,
+        "run_id": run_id,
+        "mode": mode,
+        "provisional": mode != "final",
+        "finalized": True,
+        "started_at": started_at,
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+        "duration_s": round(max(0.0, duration_s), 4),
+        "manifest_file": manifest_path.name,
+        "manifest_sha256": manifest_sha,
+        "manifest_bytes": manifest_bytes,
+        "desk_commit_sha": desk_rec.get("commit_sha"),
+        "desk_tree_sha": desk_rec.get("tree_sha"),
+        "vault_commit_sha": vault_rec.get("commit_sha"),
+        "vault_tree_sha": vault_rec.get("tree_sha"),
+        "runtime": {
+            "python_executable": str(actual_py),
+            "expected_python": str(expected_python.resolve()) if expected_python else None,
+            "python_version": platform.python_version(),
+            "imported_module_origins": _collect_imported_module_origins(),
+        },
+        "interpreter_matches": interp_ok,
+        "retry_accounting": {
+            "attempt_index": len(prior_attempts) + 1,
+            "prior_attempts": list(prior_attempts),
+            "retry_reason": retry_reason,
+            "retry_unexplained": retry_unexplained,
+        },
+        "retry_unexplained": retry_unexplained,
+        "complete_ladder": complete_ladder,
+        "after_candidate_unchanged": after_unchanged,
+        "stages": list(stage_records),
+        "bundle_restore_proof": dict(bundle_proof),
+        "remote_head_proof": dict(remote_proof),
+        "independent_verdict": "PENDING_FRESH_CONTEXT_REVIEW",
+        "eligible_for_final_snapshot": False,
+        "blocking_errors": list(blocking_errors),
+        "ok": len(blocking_errors) == 0,
+    }
+
+
+def _write_handoff_if_clean(output_dir: Path, blocking_errors: Sequence[str], cand: Mapping[str, Any]) -> None:
+    if not blocking_errors and cand["ok"]:
+        handoff_text = format_owner_15_target_handoff("<OWNER_SNAPSHOT_TAG>", cand["repositories"])
+        (output_dir / "owner_15_target_handoff.md").write_text(handoff_text, encoding="utf-8", newline="\n")
+
+
+def _build_snapshot_manifest_payload(
+    *,
+    run_id: str,
+    mode: str,
+    started_at: str,
+    cand: Mapping[str, Any],
+    after_cand: Mapping[str, Any],
+    repo_root: Path,
+    holdout_inventory_path: Path | None,
+) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "run_id": run_id,
+        "mode": mode,
+        "provisional": mode != "final",
+        "finalized": True,
+        "started_at": started_at,
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+        "candidate": cand,
+        "after_candidate_ok": after_cand["ok"],
+        "repositories": cand["repositories"],
+        "config_and_baselines": _collect_config_and_baseline_digests(repo_root, holdout_inventory_path),
+    }
+
+
 def run_snapshot_check_orchestration(
     *,
     repo_root: Path,
@@ -1130,21 +1623,14 @@ def run_snapshot_check_orchestration(
     if not ok_dir:
         return 1, {"ok": False, "error": dir_err, "finalized": False, "mode": mode}
 
-    prior_attempts = (
-        sorted(p.name for p in output_dir.parent.iterdir() if p.is_dir() and p.name != output_dir.name)
-        if output_dir.parent.is_dir()
-        else []
-    )
-    retry_unexplained = bool(prior_attempts) and not (retry_reason and retry_reason.strip())
-
+    prior_attempts = _list_prior_attempts(output_dir)
+    retry_unexplained = bool(prior_attempts) and not (retry_reason or "").strip()
     actual_py = Path(sys.executable).resolve()
     interp_ok, interp_err = validate_interpreter_identity(actual_py, expected_python)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = output_dir / "snapshot_manifest.json"
     receipt_path = output_dir / "snapshot_receipt.json"
-
-    # Write initial unfinalized marker so interrupted runs are explicitly detectable
     _atomic_write_json(receipt_path, {"schema_version": 1, "run_id": run_id, "mode": mode, "finalized": False})
 
     cand = verify_candidate_repositories(
@@ -1153,134 +1639,67 @@ def run_snapshot_check_orchestration(
         release_log_text=release_log_text,
         allow_dirty_vault_log_only=allow_dirty_vault_log_only,
     )
-    stage_records: list[dict[str, Any]] = []
-    all_stages_ok = True
-    for st_name in stages:
-        st_res = stage_runner(st_name, output_dir / "stage_logs")
-        stage_records.append(st_res)
-        if not st_res.get("ok"):
-            all_stages_ok = False
-        elif st_name in _FULL_SCOPE_CERTIFYING_STAGES and (
-            st_res.get("measured_scope") != "full" or st_res.get("certifying") is not True
-        ):
-            all_stages_ok = False
-
-    bundle_proof: dict[str, Any] = {"ok": False, "skipped": True, "results": {}, "errors": ["not executed"]}
-    remote_proof: dict[str, Any] = {"ok": False, "skipped": True, "results": {}, "errors": ["not executed"]}
-    rec_paths = {n: registry[n] for n in EXPECTED_RECOVERY_15_NAMES if n in registry}
-    if len(rec_paths) == len(EXPECTED_RECOVERY_15_NAMES) and all(
-        cand["repositories"].get(n, {}).get("commit_sha") for n in EXPECTED_RECOVERY_15_NAMES
-    ):
-        exp_ct = {
-            n: (cand["repositories"][n]["commit_sha"], cand["repositories"][n]["tree_sha"])
-            for n in EXPECTED_RECOVERY_15_NAMES
-        }
-        exp_bh = {
-            n: (cand["repositories"][n]["branch"], cand["repositories"][n]["commit_sha"])
-            for n in EXPECTED_RECOVERY_15_NAMES
-        }
-        if run_bundle_drill:
-            bundle_proof = run_disconnected_bundle_restore_drill(rec_paths, exp_ct)
-        if run_remote_proof:
-            remote_proof = run_readonly_remote_head_proof(rec_paths, exp_bh)
-
+    stage_records, all_stages_ok = _run_orchestrated_stages(stages, stage_runner, output_dir / "stage_logs")
+    bundle_proof, remote_proof = _run_recovery_proofs(
+        registry, cand, output_dir, run_bundle_drill=run_bundle_drill, run_remote_proof=run_remote_proof
+    )
     after_cand = verify_candidate_repositories(
         registry,
         recovery_members=list(EXPECTED_RECOVERY_15_NAMES),
         release_log_text=release_log_text,
         allow_dirty_vault_log_only=allow_dirty_vault_log_only,
     )
-    after_drift_errors: list[str] = []
-    for name in sorted(EXPECTED_RECOVERY_15_NAMES):
-        b_rec = cand["repositories"].get(name) or {}
-        a_rec = after_cand["repositories"].get(name) or {}
-        if (
-            b_rec.get("commit_sha") != a_rec.get("commit_sha")
-            or b_rec.get("tree_sha") != a_rec.get("tree_sha")
-        ):
-            after_drift_errors.append(f"{name}: commit/tree drifted during snapshot-check execution")
-    after_unchanged = after_cand["ok"] and not after_drift_errors
-
+    after_drift_errors = _detect_post_run_candidate_drift(cand, after_cand)
     complete_ladder = tuple(stages) == REQUIRED_CERTIFYING_STAGES
-    manifest_payload: dict[str, Any] = {
-        "schema_version": 1,
-        "run_id": run_id,
-        "mode": mode,
-        "provisional": mode != "final",
-        "finalized": True,
-        "started_at": started_at,
-        "finished_at": datetime.now(timezone.utc).isoformat(),
-        "candidate": cand,
-        "after_candidate_ok": after_cand["ok"],
-        "repositories": cand["repositories"],
-        "config_and_baselines": _collect_config_and_baseline_digests(repo_root, holdout_inventory_path),
-    }
+
+    manifest_payload = _build_snapshot_manifest_payload(
+        run_id=run_id,
+        mode=mode,
+        started_at=started_at,
+        cand=cand,
+        after_cand=after_cand,
+        repo_root=repo_root,
+        holdout_inventory_path=holdout_inventory_path,
+    )
     _atomic_write_json(manifest_path, manifest_payload)
     manifest_sha, manifest_bytes = _sha256_file(manifest_path)
 
-    blocking_errors: list[str] = []
-    if not interp_ok and interp_err:
-        blocking_errors.append(interp_err)
-    if retry_unexplained:
-        blocking_errors.append("unexplained retry: prior attempt exists without --retry-reason")
-    blocking_errors.extend(cand["errors"])
-    for err in after_cand["errors"]:
-        if err not in blocking_errors:
-            blocking_errors.append(f"post-run: {err}")
-    blocking_errors.extend(after_drift_errors)
-    if not all_stages_ok:
-        blocking_errors.append("one or more orchestrated stages failed")
-    if not complete_ladder:
-        blocking_errors.append("incomplete certifying stage ladder")
-    if run_bundle_drill and not bundle_proof.get("ok"):
-        blocking_errors.extend(bundle_proof.get("errors") or ["bundle drill failed"])
-    if run_remote_proof and not remote_proof.get("ok"):
-        blocking_errors.extend(remote_proof.get("errors") or ["remote proof failed"])
-
-    desk_rec = cand["repositories"].get("kardenwort-desk") or {}
-    vault_rec = cand["repositories"].get("vault") or {}
-    receipt_payload: dict[str, Any] = {
-        "schema_version": 1,
-        "run_id": run_id,
-        "mode": mode,
-        "provisional": mode != "final",
-        "finalized": True,
-        "started_at": started_at,
-        "finished_at": datetime.now(timezone.utc).isoformat(),
-        "duration_s": round(max(0.0, time.monotonic() - t0), 4),
-        "manifest_file": manifest_path.name,
-        "manifest_sha256": manifest_sha,
-        "manifest_bytes": manifest_bytes,
-        "desk_commit_sha": desk_rec.get("commit_sha"),
-        "desk_tree_sha": desk_rec.get("tree_sha"),
-        "vault_commit_sha": vault_rec.get("commit_sha"),
-        "vault_tree_sha": vault_rec.get("tree_sha"),
-        "runtime": {
-            "python_executable": str(actual_py),
-            "expected_python": str(expected_python.resolve()) if expected_python else None,
-            "python_version": platform.python_version(),
-            "imported_module_origins": _collect_imported_module_origins(),
-        },
-        "interpreter_matches": interp_ok,
-        "retry_accounting": {
-            "attempt_index": len(prior_attempts) + 1,
-            "prior_attempts": prior_attempts,
-            "retry_reason": retry_reason,
-            "retry_unexplained": retry_unexplained,
-        },
-        "retry_unexplained": retry_unexplained,
-        "complete_ladder": complete_ladder,
-        "after_candidate_unchanged": after_unchanged,
-        "stages": stage_records,
-        "bundle_restore_proof": bundle_proof,
-        "remote_head_proof": remote_proof,
-        "independent_verdict": "PENDING_FRESH_CONTEXT_REVIEW",
-        "eligible_for_final_snapshot": False,
-        "blocking_errors": blocking_errors,
-        "ok": len(blocking_errors) == 0,
-    }
+    blocking_errors = _collect_orchestration_blocking_errors(
+        interp_ok=interp_ok,
+        interp_err=interp_err,
+        retry_unexplained=retry_unexplained,
+        cand=cand,
+        after_cand=after_cand,
+        after_drift_errors=after_drift_errors,
+        all_stages_ok=all_stages_ok,
+        complete_ladder=complete_ladder,
+        run_bundle_drill=run_bundle_drill,
+        bundle_proof=bundle_proof,
+        run_remote_proof=run_remote_proof,
+        remote_proof=remote_proof,
+    )
+    receipt_payload = _build_snapshot_receipt_payload(
+        run_id=run_id,
+        mode=mode,
+        started_at=started_at,
+        duration_s=time.monotonic() - t0,
+        manifest_path=manifest_path,
+        manifest_sha=manifest_sha,
+        manifest_bytes=manifest_bytes,
+        cand=cand,
+        actual_py=actual_py,
+        expected_python=expected_python,
+        interp_ok=interp_ok,
+        prior_attempts=prior_attempts,
+        retry_reason=retry_reason,
+        retry_unexplained=retry_unexplained,
+        complete_ladder=complete_ladder,
+        after_unchanged=bool(after_cand["ok"]) and not after_drift_errors,
+        stage_records=stage_records,
+        bundle_proof=bundle_proof,
+        remote_proof=remote_proof,
+        blocking_errors=blocking_errors,
+    )
     _atomic_write_json(receipt_path, receipt_payload)
-    if cand["ok"]:
-        handoff_text = format_owner_15_target_handoff("<OWNER_SNAPSHOT_TAG>", cand["repositories"])
-        (output_dir / "owner_15_target_handoff.md").write_text(handoff_text, encoding="utf-8", newline="\n")
-    return (0 if len(blocking_errors) == 0 else 1), receipt_payload
+    _write_handoff_if_clean(output_dir, blocking_errors, cand)
+    return int(bool(blocking_errors)), receipt_payload
