@@ -2,7 +2,7 @@
 
 External editing behavior for versioned Desk TSV downloads:
 - Authenticated Desk downloads prepend a single leading comment line beginning with
-  ``# kardenwort-desk-tsv-meta:`` containing a bounded UTF-8 JSON envelope (version 2)
+  ``# kardenwort-desk-tsv-meta:`` containing a bounded UTF-8 JSON envelope (version 3)
   bound to the ordered headers, row count, sentence inventory, exact occurrence
   coordinates, and per-row SHA-256 checksums.
 - The 92 study columns and external study exports are left completely unchanged.

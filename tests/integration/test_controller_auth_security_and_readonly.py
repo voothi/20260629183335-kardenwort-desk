@@ -6880,6 +6880,7 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
         ("provisional_final", lambda d: d.__setitem__("provisional", True)),
         ("post_run_drift", lambda d: d.__setitem__("after_candidate_unchanged", False)),
         ("stage_failed", lambda d: d["stages"][3].__setitem__("ok", False)),
+        ("stage_bool_exit", lambda d: d["stages"][0].__setitem__("parent_exit", False)),
         ("stage_deltas", lambda d: d["stages"][0].__setitem__("protected_deltas", 1)),
         ("full_stage_not_certifying", lambda d: d["stages"][7].__setitem__("certifying", False)),
         ("full_stage_core_scope", lambda d: d["stages"][7].__setitem__("measured_scope", "core")),
@@ -6923,6 +6924,25 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
         m_path, r_green, current_candidate_heads=later_heads, source_roots=src_roots, expected_mode="final"
     )
     assert ok_later is False and any("stale revision/tree for vault" in e for e in errs_later)
+
+    # Strict Vault merge-base --is-ancestor: real ancestor passes; divergent side-branch commit is rejected cleanly!
+    cand_anc = sc.verify_candidate_repositories(
+        loaded_reg, recovery_members=list(sc.EXPECTED_RECOVERY_15_NAMES), release_log_text=rel_log_txt
+    )
+    assert cand_anc["ok"] is True and cand_anc["errors"] == [], cand_anc["errors"]
+    _git(registry["vault"], "checkout", "-b", "side-divergent", commits_map["vault"][0])
+    (registry["vault"] / "side.md").write_text("divergent\n", encoding="utf-8")
+    _git(registry["vault"], "add", "side.md")
+    _git(registry["vault"], "commit", "-m", "divergent side commit")
+    side_c = _git(registry["vault"], "rev-parse", "HEAD")
+    _git(registry["vault"], "checkout", "main")
+    div_log = rel_log_txt.replace(
+        f"vault clean main {commits_map['vault'][0][:9]}", f"vault clean main {side_c[:9]}", 1
+    )
+    cand_div = sc.verify_candidate_repositories(
+        loaded_reg, recovery_members=list(sc.EXPECTED_RECOVERY_15_NAMES), release_log_text=div_log
+    )
+    assert cand_div["ok"] is False and any("history-log predecessor drift for vault" in e for e in cand_div["errors"])
 
     # 4. Task 7.3 & 7.6: Independent peeled tag & publication verification (partial tag set cannot unlock Step 8!)
     rec_paths_15 = {n: registry[n] for n in sc.EXPECTED_RECOVERY_15_NAMES}

@@ -339,6 +339,7 @@ def _run_readonly_git(repo_path: Path, args: Sequence[str], *, timeout: int = 12
         "rev-parse",
         "ls-files",
         "ls-remote",
+        "merge-base",
         "bundle",
         "clone",
         "fsck",
@@ -834,8 +835,10 @@ def _verify_detached_stages(receipt: Mapping[str, Any]) -> list[str]:
         seen.append(name)
         if st.get("ok") is not True:
             errors.append(f"stage {name!r} did not pass in detached receipt")
-        if st.get("parent_exit") != 0 or st.get("child_exit") != 0:
-            errors.append(f"stage {name!r} recorded non-zero exit code")
+        p_rc = st.get("parent_exit")
+        c_rc = st.get("child_exit")
+        if type(p_rc) is not int or p_rc != 0 or type(c_rc) is not int or c_rc != 0:
+            errors.append(f"stage {name!r} recorded non-zero or non-int exit code")
         if type(st.get("protected_deltas")) is not int or st.get("protected_deltas") != 0:
             errors.append(f"stage {name!r} recorded non-zero or missing protected_deltas")
         if name in _FULL_SCOPE_CERTIFYING_STAGES:
@@ -1156,6 +1159,10 @@ def run_snapshot_check_orchestration(
         st_res = stage_runner(st_name, output_dir / "stage_logs")
         stage_records.append(st_res)
         if not st_res.get("ok"):
+            all_stages_ok = False
+        elif st_name in _FULL_SCOPE_CERTIFYING_STAGES and (
+            st_res.get("measured_scope") != "full" or st_res.get("certifying") is not True
+        ):
             all_stages_ok = False
 
     bundle_proof: dict[str, Any] = {"ok": False, "skipped": True, "results": {}, "errors": ["not executed"]}
