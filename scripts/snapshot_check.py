@@ -816,6 +816,72 @@ def _has_pending_value(value: Any) -> bool:
     return False
 
 
+def _verify_detached_stages(receipt: Mapping[str, Any]) -> list[str]:
+    errors: list[str] = []
+    stages = receipt.get("stages")
+    if not isinstance(stages, list) or not stages:
+        return ["missing or empty stages list in detached receipt"]
+    seen: list[str] = []
+    for st in stages:
+        if not isinstance(st, dict) or not isinstance(st.get("name"), str):
+            errors.append("malformed stage record in detached receipt")
+            continue
+        name = st["name"]
+        seen.append(name)
+        if st.get("ok") is not True:
+            errors.append(f"stage {name!r} did not pass in detached receipt")
+        if st.get("parent_exit") != 0 or st.get("child_exit") != 0:
+            errors.append(f"stage {name!r} recorded non-zero exit code")
+        if type(st.get("protected_deltas")) is not int or st.get("protected_deltas") != 0:
+            errors.append(f"stage {name!r} recorded non-zero or missing protected_deltas")
+    if len(seen) != len(set(seen)) or set(seen) != set(REQUIRED_CERTIFYING_STAGES):
+        errors.append("stages list does not match exact REQUIRED_CERTIFYING_STAGES set")
+    return errors
+
+
+def _verify_detached_identities(
+    manifest: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+    *,
+    expected_mode: str,
+) -> list[str]:
+    errors: list[str] = []
+    if receipt.get("finalized") is not True or manifest.get("finalized") is not True:
+        errors.append("interrupted or unfinalized detached release evidence")
+    if receipt.get("mode") != expected_mode or manifest.get("mode") != expected_mode:
+        errors.append(
+            f"evidence mode mismatch (receipt={receipt.get('mode')!r}, "
+            f"manifest={manifest.get('mode')!r}, expected={expected_mode!r})"
+        )
+    if expected_mode == "final" and (
+        receipt.get("provisional") is not False or manifest.get("provisional") is not False
+    ):
+        errors.append("provisional evidence cannot satisfy final certification")
+    if manifest.get("run_id") != receipt.get("run_id"):
+        errors.append("manifest run_id mismatches receipt run_id")
+    for req_field in ("run_id", "independent_verdict", "desk_commit_sha", "vault_commit_sha"):
+        if _has_pending_value(receipt.get(req_field)):
+            errors.append(f"pending or missing required receipt slot: {req_field}")
+    if receipt.get("independent_verdict") != "GREEN":
+        errors.append(f"independent_verdict must be 'GREEN', got {receipt.get('independent_verdict')!r}")
+    if receipt.get("ok") is not True:
+        errors.append("detached receipt recorded ok != True")
+    if receipt.get("blocking_errors"):
+        errors.append("detached receipt contains non-empty blocking_errors")
+    if receipt.get("complete_ladder") is not True:
+        errors.append("detached receipt did not execute complete certifying ladder")
+    if receipt.get("after_candidate_unchanged") is not True:
+        errors.append("post-run candidate verification failed or missing")
+    cand = manifest.get("candidate") or {}
+    if cand.get("ok") is not True or cand.get("errors"):
+        errors.append("manifest candidate verification failed or dirty")
+    if receipt.get("retry_unexplained") is True:
+        errors.append("unexplained retry recorded in receipt")
+    if receipt.get("interpreter_matches") is not True:
+        errors.append("interpreter verification failed or missing")
+    return errors
+
+
 def verify_detached_release_evidence(
     manifest_path: Path,
     receipt_path: Path,
@@ -841,19 +907,8 @@ def verify_detached_release_evidence(
     m_sha, _ = _sha256_file(manifest_path)
     if receipt.get("manifest_sha256") != m_sha:
         errors.append("receipt manifest_sha256 mismatch (manifest altered after receipt binding)")
-    if receipt.get("finalized") is not True or manifest.get("finalized") is not True:
-        errors.append("interrupted or unfinalized detached release evidence")
-    if receipt.get("mode") != expected_mode:
-        errors.append(f"evidence mode mismatch (observed={receipt.get('mode')!r}, expected={expected_mode!r})")
-    for req_field in ("run_id", "independent_verdict", "desk_commit_sha", "vault_commit_sha"):
-        if _has_pending_value(receipt.get(req_field)):
-            errors.append(f"pending or missing required receipt slot: {req_field}")
-    if receipt.get("independent_verdict") != "GREEN":
-        errors.append(f"independent_verdict must be 'GREEN', got {receipt.get('independent_verdict')!r}")
-    if receipt.get("retry_unexplained") is True:
-        errors.append("unexplained retry recorded in receipt")
-    if receipt.get("interpreter_matches") is not True:
-        errors.append("interpreter verification failed or missing")
+    errors.extend(_verify_detached_identities(manifest, receipt, expected_mode=expected_mode))
+    errors.extend(_verify_detached_stages(receipt))
 
     m_repos = manifest.get("repositories") or {}
     if set(current_candidate_heads.keys()) != EXPECTED_RECOVERY_15_NAMES:
@@ -1115,6 +1170,23 @@ def run_snapshot_check_orchestration(
         if run_remote_proof:
             remote_proof = run_readonly_remote_head_proof(rec_paths, exp_bh)
 
+    after_cand = verify_candidate_repositories(
+        registry,
+        recovery_members=list(EXPECTED_RECOVERY_15_NAMES),
+        release_log_text=release_log_text,
+        allow_dirty_vault_log_only=allow_dirty_vault_log_only,
+    )
+    after_drift_errors: list[str] = []
+    for name in sorted(EXPECTED_RECOVERY_15_NAMES):
+        b_rec = cand["repositories"].get(name) or {}
+        a_rec = after_cand["repositories"].get(name) or {}
+        if (
+            b_rec.get("commit_sha") != a_rec.get("commit_sha")
+            or b_rec.get("tree_sha") != a_rec.get("tree_sha")
+        ):
+            after_drift_errors.append(f"{name}: commit/tree drifted during snapshot-check execution")
+    after_unchanged = after_cand["ok"] and not after_drift_errors
+
     complete_ladder = tuple(stages) == REQUIRED_CERTIFYING_STAGES
     manifest_payload: dict[str, Any] = {
         "schema_version": 1,
@@ -1125,6 +1197,7 @@ def run_snapshot_check_orchestration(
         "started_at": started_at,
         "finished_at": datetime.now(timezone.utc).isoformat(),
         "candidate": cand,
+        "after_candidate_ok": after_cand["ok"],
         "repositories": cand["repositories"],
         "config_and_baselines": _collect_config_and_baseline_digests(repo_root, holdout_inventory_path),
     }
@@ -1137,6 +1210,10 @@ def run_snapshot_check_orchestration(
     if retry_unexplained:
         blocking_errors.append("unexplained retry: prior attempt exists without --retry-reason")
     blocking_errors.extend(cand["errors"])
+    for err in after_cand["errors"]:
+        if err not in blocking_errors:
+            blocking_errors.append(f"post-run: {err}")
+    blocking_errors.extend(after_drift_errors)
     if not all_stages_ok:
         blocking_errors.append("one or more orchestrated stages failed")
     if not complete_ladder:
@@ -1179,6 +1256,7 @@ def run_snapshot_check_orchestration(
         },
         "retry_unexplained": retry_unexplained,
         "complete_ladder": complete_ladder,
+        "after_candidate_unchanged": after_unchanged,
         "stages": stage_records,
         "bundle_restore_proof": bundle_proof,
         "remote_head_proof": remote_proof,

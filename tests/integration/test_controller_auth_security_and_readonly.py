@@ -6790,7 +6790,10 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
     assert rqg.main(["--tier", "snapshot-check", "--allow-skip"]) == 1
 
     def _stub_stage(name: str, _log_dir: Path) -> dict[str, Any]:
-        return {"name": name, "ok": True, "certifying": True, "parent_exit": 0, "child_exit": 0, "elapsed_s": 0.01}
+        return {
+            "name": name, "ok": True, "certifying": True,
+            "parent_exit": 0, "child_exit": 0, "protected_deltas": 0, "elapsed_s": 0.01,
+        }
 
     # Attempt dir inside a participating source repo MUST fail
     rc_in, res_in = sc.run_snapshot_check_orchestration(
@@ -6864,11 +6867,18 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
     )
     assert ok_det is True and errs_det == [], errs_det
 
-    # Negative controls: pending slot, interrupted run, partial bundle recovery (14/15), wrong tree, in-repo file,
-    # manifest tamper, and Task 7.6 dry rehearsal: later Vault commit invalidates provisional/final eligibility!
+    # Negative controls: pending slot, interrupted run, partial bundle recovery (14/15), wrong tree, failed stage,
+    # receipt ok=False, incomplete ladder, blocking_errors, provisional on final, post-run drift, run_id mismatch
     for label, mut_fn in (
         ("pending_slot", lambda d: d.__setitem__("independent_verdict", "pending")),
         ("interrupted", lambda d: d.__setitem__("finalized", False)),
+        ("receipt_not_ok", lambda d: d.__setitem__("ok", False)),
+        ("incomplete_ladder", lambda d: d.__setitem__("complete_ladder", False)),
+        ("blocking_errors", lambda d: d.__setitem__("blocking_errors", ["vault dirty"])),
+        ("provisional_final", lambda d: d.__setitem__("provisional", True)),
+        ("post_run_drift", lambda d: d.__setitem__("after_candidate_unchanged", False)),
+        ("stage_failed", lambda d: d["stages"][3].__setitem__("ok", False)),
+        ("stage_deltas", lambda d: d["stages"][0].__setitem__("protected_deltas", 1)),
         ("partial_bundle", lambda d: d["bundle_restore_proof"]["results"].pop("argo")),
         (
             "wrong_tree",

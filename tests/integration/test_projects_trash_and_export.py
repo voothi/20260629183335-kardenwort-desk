@@ -6983,6 +6983,21 @@ def test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery(tm
         assert rec_tsv_snap["words"][0]["word_destination"] == "house"
         assert rec_tsv_snap["words"][0]["selected"] == 1
 
+        # ZID-prefixed Desk TSV filename recovery into a fresh distinct ZID succeeds and rejects same ZID
+        zid_src_tsv = tmp_path / "20261223410080-verified-hist.de.tsv"
+        zid_src_tsv.write_text(leg_src_tsv.read_text(encoding="utf-8"), encoding="utf-8")
+        rec_zid_prefixed = "20261223410081"
+        rec_pref_res = desk.recover_session_from_verified_source(
+            db_file, source_tsv_path=zid_src_tsv, legacy_mapping_path=orig_map_file, target_zid=rec_zid_prefixed
+        )
+        assert rec_pref_res["recovered_zid"] == rec_zid_prefixed
+        assert _cold_sql_read_session_snapshot(db_file, rec_zid_prefixed)["words"][0]["word_destination"] == "house"
+        with pytest.raises(desk.StructuredError) as same_zid_exc:
+            desk.recover_session_from_verified_source(
+                db_file, source_tsv_path=zid_src_tsv, legacy_mapping_path=orig_map_file, target_zid="20261223410080"
+            )
+        assert same_zid_exc.value.error_code == desk.ErrorCode.ROW_STALE
+
         # Recovery refuses collision with existing owner or missing verified source
         with pytest.raises(desk.StructuredError) as col_exc:
             desk.recover_session_from_verified_source(db_file, source_zid=rich_zid, target_zid=imp_loss_zid)

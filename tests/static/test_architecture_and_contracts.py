@@ -3747,6 +3747,7 @@ def _validate_frozen_legacy_baseline(
     expected_names: frozenset[str],
     *,
     approved_exception_names: frozenset[str] = frozenset({"test_config.py"}),
+    verify_ast_on_hash_match: bool = True,
 ) -> list[str]:
     errors: list[str] = []
     if set(baseline.keys()) != _FROZEN_BASELINE_TOP_KEYS:
@@ -3797,6 +3798,8 @@ def _validate_frozen_legacy_baseline(
             f"disk test_*.py mismatch (missing={sorted(expected_names - disk_names)[:5]}, "
             f"extra={sorted(disk_names - expected_names)[:5]})"
         )
+    import hashlib
+
     for name in sorted(expected_names & set(files_map.keys())):
         meta = files_map[name]
         if not isinstance(meta, Mapping) or set(meta.keys()) != _FROZEN_FILE_META_KEYS:
@@ -3806,6 +3809,17 @@ def _validate_frozen_legacy_baseline(
         if not fp.is_file():
             errors.append(f"{name}: missing on disk")
             continue
+        raw = fp.read_bytes()
+        obs_sha = hashlib.sha256(raw).hexdigest()
+        obs_bytes = len(raw)
+        if not verify_ast_on_hash_match and obs_sha == meta["sha256"] and obs_bytes == meta["bytes"]:
+            if (
+                type(meta["ast_asserts"]) is int
+                and meta["ast_asserts"] >= 0
+                and type(meta["test_defs"]) is int
+                and meta["test_defs"] >= 0
+            ):
+                continue
         obs = _measure_python_test_file_identity(fp)
         for field in ("sha256", "bytes", "ast_asserts", "test_defs"):
             if obs[field] != meta[field]:
@@ -3830,7 +3844,9 @@ def test_step719_frozen_legacy_content_baseline_and_supersession_governance(
         fix="Generate and review scripts/frozen_legacy_baseline.json.",
     )
     baseline = rqg._strict_json_loads(baseline_path.read_text(encoding="utf-8"), label=baseline_path.name)
-    live_errors = _validate_frozen_legacy_baseline(baseline, repo_root / "tests", FROZEN_LEGACY_TEST_FILES)
+    live_errors = _validate_frozen_legacy_baseline(
+        baseline, repo_root / "tests", FROZEN_LEGACY_TEST_FILES, verify_ast_on_hash_match=False
+    )
     assert not live_errors, format_violation(
         rule="All 299 frozen legacy tests/test_*.py files MUST match approved content identities and exception rules.",
         because=f"Frozen baseline drift ({len(live_errors)} issue(s)): {live_errors[:10]}",

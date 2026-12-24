@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import compileall
 import concurrent.futures
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -3185,29 +3185,38 @@ def _run_snapshot_check_stage(tier_name: str, log_dir: Path, *, compact: bool = 
     ]
     if compact:
         cmd.append("--compact")
-    started = datetime.now().isoformat()
+    started = datetime.now(timezone.utc).isoformat()
     t0 = time.monotonic()
     outcome = _run_subprocess(f"snapshot:{tier_name}", cmd, timeout=3600, log_dir=log_dir, strip_pytest_addopts=True)
     elapsed = round(max(0.0, time.monotonic() - t0), 4)
     stage_log = log_dir / f"{_safe_report_stem(tier_name)}.log"
     stage_log.write_text(outcome.details or outcome.summary or "", encoding="utf-8", errors="replace")
-    pm_data = json.loads(pm_path.read_text(encoding="utf-8")) if pm_path.is_file() else {}
+    pm_data: dict[str, Any] = {}
+    if pm_path.is_file():
+        try:
+            loaded_pm = json.loads(pm_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_pm, dict):
+                pm_data = loaded_pm
+        except (OSError, ValueError):
+            pm_data = {}
+    deltas_raw = pm_data.get("deltas_count")
+    pm_ok = bool(pm_data) and type(deltas_raw) is int and deltas_raw == 0
     return {
         "name": tier_name,
         "command": cmd,
         "started_at": started,
-        "finished_at": datetime.now().isoformat(),
+        "finished_at": datetime.now(timezone.utc).isoformat(),
         "elapsed_s": elapsed,
         "parent_exit": 0 if outcome.ok else 1,
         "child_exit": pm_data.get("workload_exit", 0 if outcome.ok else 1),
         "attempt": 1,
         "measured_scope": pm_data.get("protected_state_scope", "unknown"),
-        "protected_deltas": pm_data.get("deltas_count"),
+        "protected_deltas": deltas_raw if type(deltas_raw) is int else None,
         "protected_state_manifest": pm_path.name if pm_path.is_file() else None,
         "stage_log": stage_log.name,
         "summary": outcome.summary,
-        "ok": outcome.ok and pm_data.get("deltas_count", 0) == 0,
-        "certifying": bool(outcome.ok and pm_data.get("deltas_count", 0) == 0),
+        "ok": bool(outcome.ok and pm_ok),
+        "certifying": bool(outcome.ok and pm_ok and pm_data.get("certifying") is True),
     }
 
 

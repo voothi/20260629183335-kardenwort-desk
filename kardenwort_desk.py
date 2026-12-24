@@ -25640,6 +25640,33 @@ def _rebind_recovered_bundle_zid(bundle: Dict[str, Any], target_zid: str) -> Non
     ]
 
 
+def _load_verified_recovery_tsv_bundle(
+    src_path: Path,
+    *,
+    target_zid: str,
+    legacy_mapping_path: Optional[Union[str, Path]],
+    resolved_paths: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    if not src_path.is_file():
+        raise StructuredError(ErrorCode.NOT_FOUND, f"Verified source TSV not found: {src_path.name}.")
+    try:
+        filename_zid, _ = tsv_contracts.resolve_import_identity(body_session_zid=None, filename=src_path.name)
+    except tsv_contracts.TsvContractError as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+    if filename_zid and filename_zid == target_zid:
+        raise StructuredError(ErrorCode.ROW_STALE, "Recovery target_zid must be distinct from source TSV filename ZID.")
+    bundle = parse_tsv_to_bundle(
+        src_path,
+        session_zid=filename_zid or target_zid,
+        resolved_paths=resolved_paths,
+        allow_path=True,
+        legacy_mapping_path=legacy_mapping_path,
+    )
+    if bundle["session"].get("zid") != target_zid:
+        _rebind_recovered_bundle_zid(bundle, target_zid)
+    return bundle
+
+
 def _load_verified_recovery_source_bundle(
     db: Any,
     *,
@@ -25655,15 +25682,11 @@ def _load_verified_recovery_source_bundle(
             "Recovery requires exactly one verified source: either source_tsv_path or source_zid.",
         )
     if source_tsv_path is not None:
-        src_path = Path(source_tsv_path)
-        if not src_path.is_file():
-            raise StructuredError(ErrorCode.NOT_FOUND, f"Verified source TSV not found: {src_path.name}.")
-        return parse_tsv_to_bundle(
-            src_path,
-            session_zid=target_zid,
-            resolved_paths=resolved_paths,
-            allow_path=True,
+        return _load_verified_recovery_tsv_bundle(
+            Path(source_tsv_path),
+            target_zid=target_zid,
             legacy_mapping_path=legacy_mapping_path,
+            resolved_paths=resolved_paths,
         )
     if source_zid == target_zid:
         raise StructuredError(ErrorCode.ROW_STALE, "Recovery target_zid must be distinct from source_zid.")
