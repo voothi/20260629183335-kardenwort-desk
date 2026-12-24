@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 import json
 import math
@@ -18,6 +19,7 @@ import time
 from typing import Any, Iterator
 import urllib.error
 import urllib.request
+import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,6 +64,9 @@ DEFAULT_DOM_OP_P95_BUDGETS_MS: dict[int, float] = {
 DEFAULT_STORAGE_P95_BUDGET_MS: float = 1000.0
 DEFAULT_PYTHON_RENDER_BUDGET_MS: float = 2000.0
 DEFAULT_PAGE_INIT_BUDGET_MS: float = 10000.0
+RELEASE_BENCH_SIZES: tuple[int, ...] = (100, 1000, 5000)
+RELEASE_BENCH_SAMPLES: int = 7
+RELEASE_BUDGET_SCALE: float = 1.0
 REQUIRED_BROWSER_OPERATIONS: tuple[str, ...] = (
     "membership",
     "idle",
@@ -524,7 +529,26 @@ def _extract_nonneg_finite_metric(container: Any, key: str, label: str) -> tuple
     return value, None
 
 
-def _check_browser_case_budgets(case: dict[str, Any], scale: float, *, require_complete: bool = False) -> list[str]:
+def _check_samples_array(container: Any, min_samples: int, label: str) -> str | None:
+    if not isinstance(container, dict):
+        return f"{label}: missing measurement mapping"
+    arr = container.get("samples_ms")
+    if not isinstance(arr, list) or len(arr) < min_samples:
+        got = len(arr) if isinstance(arr, list) else type(arr).__name__
+        return f"{label}: shortened or missing samples_ms (expected >= {min_samples}, got {got})"
+    for idx, val in enumerate(arr):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
+            return f"{label}: invalid sample[{idx}]={val!r}"
+    return None
+
+
+def _check_browser_case_budgets(
+    case: dict[str, Any],
+    scale: float,
+    *,
+    require_complete: bool = False,
+    expected_samples: int | None = None,
+) -> list[str]:
     violations: list[str] = []
     if not isinstance(case, dict):
         return ["browser case entry must be a mapping"]
@@ -549,6 +573,11 @@ def _check_browser_case_budgets(case: dict[str, Any], scale: float, *, require_c
     elif init_ms is not None and init_ms > init_limit:
         violations.append(f"browser[{rows}/{mode}].page_initialize_ms={init_ms:.1f}ms > {init_limit:.1f}ms")
 
+    if require_complete:
+        inv = case.get("invariants")
+        if not isinstance(inv, dict) or inv.get("no_page_errors") is not True or inv.get("rows") != rows:
+            violations.append(f"browser[{rows}/{mode}]: missing or failed browser invariants")
+
     ops = case.get("operations")
     if not isinstance(ops, dict) or not ops:
         violations.append(f"browser[{rows}/{mode}]: missing or empty operations map")
@@ -559,6 +588,10 @@ def _check_browser_case_budgets(case: dict[str, Any], scale: float, *, require_c
             violations.append(f"browser[{rows}/{mode}]: missing required operation(s): {', '.join(missing_ops)}")
     op_limit = _dom_op_budget_for_rows(rows) * scale
     for op_name, stats in ops.items():
+        if require_complete and expected_samples is not None:
+            s_err = _check_samples_array(stats, expected_samples, f"browser[{rows}/{mode}].{op_name}")
+            if s_err:
+                violations.append(s_err)
         p95, op_err = _extract_nonneg_finite_metric(stats, "p95_ms", f"browser[{rows}/{mode}].{op_name}")
         if op_err:
             violations.append(op_err)
@@ -567,7 +600,13 @@ def _check_browser_case_budgets(case: dict[str, Any], scale: float, *, require_c
     return violations
 
 
-def _check_storage_case_budgets(case: dict[str, Any], scale: float, *, require_complete: bool = False) -> list[str]:
+def _check_storage_case_budgets(
+    case: dict[str, Any],
+    scale: float,
+    *,
+    require_complete: bool = False,
+    expected_samples: int | None = None,
+) -> list[str]:
     violations: list[str] = []
     if not isinstance(case, dict):
         return ["storage case entry must be a mapping"]
@@ -581,6 +620,11 @@ def _check_storage_case_budgets(case: dict[str, Any], scale: float, *, require_c
     rows = rows_raw
     limit = DEFAULT_STORAGE_P95_BUDGET_MS * scale
     for metric in ("cold", "warm"):
+        if require_complete and expected_samples is not None:
+            min_n = 1 if metric == "cold" else expected_samples
+            s_err = _check_samples_array(case.get(metric), min_n, f"storage[{backend}/{rows}].{metric}")
+            if s_err:
+                violations.append(s_err)
         p95, err = _extract_nonneg_finite_metric(case.get(metric), "p95_ms", f"storage[{backend}/{rows}].{metric}")
         if err:
             violations.append(err)
@@ -588,6 +632,10 @@ def _check_storage_case_budgets(case: dict[str, Any], scale: float, *, require_c
             violations.append(f"storage[{backend}/{rows}].{metric}.p95_ms={p95:.1f}ms > {limit:.1f}ms")
     if require_complete:
         for metric in ("two_clients", "eight_clients"):
+            if expected_samples is not None:
+                s_err = _check_samples_array(case.get(metric), expected_samples, f"storage[{backend}/{rows}].{metric}")
+                if s_err:
+                    violations.append(s_err)
             _, err = _extract_nonneg_finite_metric(case.get(metric), "p95_ms", f"storage[{backend}/{rows}].{metric}")
             if err:
                 violations.append(err)
@@ -602,16 +650,22 @@ def _check_case_completeness(
     if not expected_sizes:
         return []
     violations: list[str] = []
-    seen_browser = {
+    seen_browser_list = [
         (c.get("rows"), c.get("mode")) for c in browser_cases if isinstance(c, dict)
-    }
+    ]
+    if len(seen_browser_list) != len(set(seen_browser_list)):
+        violations.append("duplicate browser benchmark case entries detected")
+    seen_browser = set(seen_browser_list)
     for size in expected_sizes:
         for mode in REQUIRED_BROWSER_MODES:
             if (size, mode) not in seen_browser:
                 violations.append(f"missing required browser benchmark case: rows={size}, mode={mode}")
-    seen_storage = {
+    seen_storage_list = [
         (c.get("backend"), c.get("rows")) for c in storage_cases_list if isinstance(c, dict)
-    }
+    ]
+    if len(seen_storage_list) != len(set(seen_storage_list)):
+        violations.append("duplicate storage benchmark case entries detected")
+    seen_storage = set(seen_storage_list)
     for backend in REQUIRED_STORAGE_BACKENDS:
         for size in expected_sizes:
             if (backend, size) not in seen_storage:
@@ -625,6 +679,7 @@ def evaluate_latency_budgets(
     budget_scale: float = 1.0,
     require_complete: bool = False,
     expected_sizes: list[int] | tuple[int, ...] | None = None,
+    expected_samples: int | None = None,
 ) -> list[str]:
     """Return human-readable violations for missing/invalid metrics or latencies exceeding p95 ceilings."""
     scale = _validate_budget_scale(budget_scale)
@@ -640,12 +695,31 @@ def evaluate_latency_budgets(
         violations.append("missing required storage benchmark cases")
         storage_list = []
     for case in browser_cases:
-        violations.extend(_check_browser_case_budgets(case, scale, require_complete=require_complete))
+        violations.extend(
+            _check_browser_case_budgets(
+                case, scale, require_complete=require_complete, expected_samples=expected_samples
+            )
+        )
     for case in storage_list:
-        violations.extend(_check_storage_case_budgets(case, scale, require_complete=require_complete))
+        violations.extend(
+            _check_storage_case_budgets(
+                case, scale, require_complete=require_complete, expected_samples=expected_samples
+            )
+        )
     if require_complete:
         violations.extend(_check_case_completeness(browser_cases, storage_list, expected_sizes))
     return violations
+
+
+def is_release_benchmark_profile(sizes: list[int] | tuple[int, ...], samples: int, budget_scale: float) -> bool:
+    """Return True only when benchmark parameters match the approved release certification profile."""
+    return (
+        tuple(sizes) == RELEASE_BENCH_SIZES
+        and isinstance(samples, int)
+        and not isinstance(samples, bool)
+        and samples >= RELEASE_BENCH_SAMPLES
+        and float(budget_scale) == RELEASE_BUDGET_SCALE
+    )
 
 
 def _cleanup_default_temp_dir(path: Path) -> tuple[bool, str | None]:
@@ -710,14 +784,24 @@ def run_benchmark(
     )
     head = head_proc.stdout.strip()
 
+    run_id = str(getattr(args, "run_id", None) or f"bench-{uuid.uuid4().hex[:12]}")
+    release_profile_match = is_release_benchmark_profile(sizes, samples, budget_scale)
+    started_at = datetime.now(timezone.utc).isoformat()
     result: dict[str, Any] = dict(
+        schema_version=1,
+        run_id=run_id,
         head=head,
+        started_at=started_at,
+        finished_at=None,
+        finalized=False,
+        exit_code=1,
         firewall_active=True,
         samples=samples,
         sizes=sizes,
         budget_scale=budget_scale,
         enforce_budgets=enforce_budgets,
-        release_certifying=enforce_budgets,
+        release_profile=release_profile_match,
+        release_certifying=False,
         browser=[],
         storage=[],
         budget_violations=[],
@@ -816,6 +900,7 @@ def run_benchmark(
                         budget_scale=budget_scale,
                         require_complete=True,
                         expected_sizes=sizes,
+                        expected_samples=samples,
                     )
                     if enforce_budgets:
                         violations = completeness_and_budget
@@ -834,6 +919,13 @@ def run_benchmark(
             runtime_error = exc
             result["error"] = f"{type(exc).__name__}: {exc}"
         finally:
+            succeeded = (firewall_error is None) and (runtime_error is None) and (not violations)
+            result["finalized"] = True
+            result["finished_at"] = datetime.now(timezone.utc).isoformat()
+            result["exit_code"] = 0 if succeeded else 1
+            result["release_certifying"] = bool(
+                succeeded and enforce_budgets and release_profile_match
+            )
             measurements_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
 
     if firewall_error is not None:
@@ -898,6 +990,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Diagnostic opt-out (non-certifying): report measurements without failing p95_ms ceilings",
+    )
+    parser.add_argument(
+        "--run-id",
+        default=None,
+        help="Optional run identifier bound into finalized measurements.json",
     )
     return parser
 

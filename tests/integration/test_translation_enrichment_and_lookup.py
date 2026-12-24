@@ -19,6 +19,8 @@ import pytest
 from kardenwort_db import KardenwortDB
 import kardenwort_desk as desk
 from kardenwort_desk import SqliteStorageAdapter, TranslationException
+import kardenwort_enrichment as enrichment
+import kardenwort_reword as reword
 from tests.fixtures.sidecar_twins import (
     digital_twin_suite,
     intellifiller_twin,
@@ -1356,3 +1358,91 @@ def test_run_render_flow_readonly_and_tsv_override_offline_probe_and_sqlite_puri
     assert len(probe_calls) == 1
     assert len(sqlite_provider_calls) >= 1
     assert desk.is_provider_cooled_down("google", config=cfg, resolved_paths=paths) is True
+
+
+# =============================================================================
+# Step 7.19 Phase 5 Task 5.8 (G7): Reclassified Boundary/Static Controls
+# =============================================================================
+
+
+def test_enrichment_batch_clamping_chunk_splitting_and_eligibility(caplog):
+    """UC-05: Batch size clamps to 1..25, truncated tails split/retry cleanly, and Stage-3 checks IPA/morph."""
+    high_cfg = configparser.ConfigParser()
+    high_cfg.read_dict({"settings": {"intellifiller_batch_size": "120"}})
+    with caplog.at_level(logging.WARNING, logger="kardenwort_enrichment"):
+        caplog.clear()
+        assert enrichment.resolve_intellifiller_batch_size(high_cfg) == 25
+    assert any(rec.levelno == logging.WARNING for rec in caplog.records)
+
+    zero_cfg = configparser.ConfigParser()
+    zero_cfg.read_dict({"settings": {"intellifiller_batch_size": "0"}})
+    assert enrichment.resolve_intellifiller_batch_size(zero_cfg) == 1
+
+    bad_cfg = configparser.ConfigParser()
+    bad_cfg.read_dict({"settings": {"intellifiller_batch_size": "not-an-int"}})
+    with pytest.raises(ValueError):
+        enrichment.resolve_intellifiller_batch_size(bad_cfg)
+
+    # Chunk splitting + recursive trailing truncation retry
+    batch_rows = [{"row_id": idx, "WordSource": f"w{idx}"} for idx in range(4)]
+    call_sizes: list[int] = []
+
+    def send_chunk(chunk):
+        call_sizes.append(len(chunk))
+        # Simulate truncation when chunk has >= 4 rows (returns first 2)
+        returned = chunk[:2] if len(chunk) >= 4 else chunk
+        return [{"row_id": r["row_id"], "WordDestination": f"t_{r['WordSource']}"} for r in returned]
+
+    patches = enrichment.execute_chunked_batch(batch_rows, batch_size=4, send_chunk=send_chunk)
+    assert set(patches) == {0, 1, 2, 3}
+    assert call_sizes == [4, 1, 1]
+
+    # Out-of-order / single-row truncation must fail fast
+    with pytest.raises(reword.InvalidRewordTarget):
+        enrichment.execute_chunked_batch([{"row_id": 0, "WordSource": "w0"}], 1, lambda _c: [])
+
+    headers = [
+        "TokenOrder",
+        "SentenceSourceIndex",
+        "WordSource",
+        "WordDestination",
+        "WordSourceIPA",
+        "WordSourceMorphologyAI",
+    ]
+    rows = [
+        ["0", "1", "Haus", "дом", "", ""],
+        ["1", "1", "Baum", "дерево", "/baʊm/", "n."],
+    ]
+    roles = {
+        "lemma": "WordSource",
+        "word_translation": "WordDestination",
+        "ipa": "WordSourceIPA",
+        "morphology": "WordSourceMorphologyAI",
+        "sentence_index": "SentenceSourceIndex",
+    }
+    selection = reword.RewordSelection(((1, 0), (1, 1)), (0, 1), (1, 3), (((1, 0), 1), ((1, 1), 3)))
+    filtered = enrichment.eligible_selection(rows, headers, selection, roles, prompt="de_default", reprocess=False)
+    assert filtered.rows == (0,) and filtered.visuals == (1,)
+    assert (
+        enrichment.eligible_selection(rows, headers, selection, roles, prompt="de_default", reprocess=True)
+        == selection
+    )
+    assert enrichment.target_columns(roles, prompt="ipa_extraction", headers=headers) == ("WordSourceIPA",)
+
+    # Progressive request equivalence ignores identity columns and maps subscriber patches cleanly
+    cfg_a = configparser.ConfigParser()
+    cfg_a.read_dict({"services": {"intellifiller_server_url": "http://127.0.0.1:9999"}})
+    batch_a = enrichment.canonical_batch(rows, headers, filtered)
+    rows_reindexed = [["9", "2", "Haus", "дом", "", ""]]
+    batch_b = enrichment.canonical_batch(rows_reindexed, headers, reword.RewordSelection(((2, 9),), (0,), (), ()))
+    assert enrichment.progressive_request_key(batch_a, "de_default", "de", "ru", cfg_a, roles=roles) == (
+        enrichment.progressive_request_key(batch_b, "de_default", "de", "ru", cfg_a, roles=roles)
+    )
+    sub_changes = enrichment.subscriber_changes(
+        filtered,
+        roles,
+        {0: {"WordDestination": "[дом]", "WordSourceIPA": "/haʊs/"}},
+        sanitize=desk.sanitize_bracketed_field,
+    )
+    assert sub_changes[(1, 0)]["WordDestination"] == "дом"
+    assert sub_changes[(1, 0)]["word_provenance"] == "live:intellifiller"

@@ -132,25 +132,35 @@ def pytest_configure(config):
         owned_root,
         kardenwort_desk.load_config,
     )
+    unit_secrets_home = owned_root / "unit-secrets-home"
+    unit_secrets_home.mkdir(parents=True, exist_ok=True)
+    (unit_secrets_home / "secrets.ini").write_text("", encoding="utf-8")
+    config._owned_unit_secrets_home = unit_secrets_home
+    config._owned_unit_default_owner = owned_root / "unit-default-config"
     config._owned_default_patch = pytest.MonkeyPatch()
     config._owned_default_patch.setattr(kardenwort_desk, "load_config", config._owned_default_config)
 
 
 @pytest.fixture(autouse=True)
-def owned_default_configuration(tmp_path, monkeypatch, pytestconfig):
-    monkeypatch.setattr(
-        pytestconfig._owned_default_config,
-        "owner",
-        tmp_path.with_name(tmp_path.name + "-default-config"),
-    )
+def owned_default_configuration(request, monkeypatch, pytestconfig):
+    if request.node.get_closest_marker("unit") is not None:
+        owner = pytestconfig._owned_unit_default_owner
+    else:
+        tmp_path = request.getfixturevalue("tmp_path")
+        owner = tmp_path.with_name(tmp_path.name + "-default-config")
+    monkeypatch.setattr(pytestconfig._owned_default_config, "owner", owner)
 
 
 @pytest.fixture(autouse=True)
-def isolate_external_secrets_home(tmp_path, monkeypatch):
+def isolate_external_secrets_home(request, monkeypatch, pytestconfig):
     """Redirect external secrets lookup per test so tests never read ~/.kardenwort/secrets.ini."""
-    secrets_home = tmp_path.with_name(tmp_path.name + "-secrets-home")
-    secrets_home.mkdir(parents=True, exist_ok=True)
-    (secrets_home / "secrets.ini").write_text("", encoding="utf-8")
+    if request.node.get_closest_marker("unit") is not None:
+        secrets_home = pytestconfig._owned_unit_secrets_home
+    else:
+        tmp_path = request.getfixturevalue("tmp_path")
+        secrets_home = tmp_path.with_name(tmp_path.name + "-secrets-home")
+        secrets_home.mkdir(parents=True, exist_ok=True)
+        (secrets_home / "secrets.ini").write_text("", encoding="utf-8")
     monkeypatch.delenv("KARDENWORT_SECRETS_FILE", raising=False)
     monkeypatch.setenv("KARDENWORT_HOME", str(secrets_home))
 

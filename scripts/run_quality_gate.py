@@ -4,7 +4,10 @@ from __future__ import annotations
 import argparse
 import compileall
 import concurrent.futures
+from datetime import datetime
+import hashlib
 import json
+import math
 import os
 import py_compile
 import re
@@ -54,6 +57,7 @@ TIER_CHOICES = (
     "holdout",
     "entropy",
     "canonical",
+    "combined",
     "legacy",
 )
 CANONICAL_TARGETS = (
@@ -117,9 +121,129 @@ _ENTROPY_DISPOSITIONS_PATH = REPO_ROOT / "scripts" / "entropy_dispositions.json"
 _GATE_INVENTORY_PATH = REPO_ROOT / "scripts" / "quality_gate_inventory.json"
 _GATE_PLUGIN_MODULE = "scripts.quality_gate_report_plugin"
 _WILDCARD_CHARS = frozenset({"*", "?"})
-_CERTIFYING_FULL_TIERS = frozenset({"canonical", "clone", "E7"})
+_CERTIFYING_FULL_TIERS = frozenset({"canonical", "combined", "clone", "E7"})
 _PROTECTED_STATE_MODES = ("auto", "core", "full")
 _CLONE_SIDECAR_KEYS = frozenset({"db_wal", "db_shm"})
+_MAX_GATE_JSON_BYTES = 32 * 1024 * 1024
+E1_MAX_SESSION_SECONDS = 15.0
+E2_MAX_WALL_SECONDS = 45.0
+REQUIRED_SMOKE_UC_PREFIXES: tuple[str, ...] = tuple(
+    f"tests/e2e/test_e2e_{idx:02d}_" for idx in range(1, 13)
+)
+_INVENTORY_TOP_KEYS = frozenset({
+    "schema_version",
+    "reviewed_revision",
+    "total_collected",
+    "item_markers",
+    "populations",
+    "deselected_by_tier",
+})
+_INVENTORY_POPULATION_KEYS = frozenset({
+    "ahk",
+    "canonical",
+    "clone",
+    "combined",
+    "e2",
+    "e2e",
+    "integration",
+    "pytest:static",
+    "static",
+    "unit",
+})
+_INVENTORY_DESELECTED_KEYS = frozenset({
+    "E1",
+    "E2",
+    "E3",
+    "E4",
+    "E5",
+    "canonical:pytest",
+    "clone",
+    "combined",
+    "pytest:static",
+})
+_REPORT_REQUIRED_KEYS = frozenset({
+    "schema_version",
+    "run_id",
+    "mode",
+    "finalized",
+    "started_at",
+    "finished_at",
+    "session_duration_s",
+    "exitstatus",
+    "runtime_origin",
+    "collection_errors",
+    "internal_errors",
+    "collected_files",
+    "selected",
+    "deselected",
+    "item_markers",
+    "phases",
+    "summary",
+})
+_REPORT_ALLOWED_KEYS = _REPORT_REQUIRED_KEYS | frozenset({
+    "e1_purity_enforced",
+    "e1_purity_violations",
+})
+_REPORT_SUMMARY_KEYS = frozenset({
+    "selected",
+    "deselected",
+    "passed",
+    "skipped",
+    "failed",
+    "errors",
+    "xfailed",
+    "xpassed",
+})
+_REPORT_ORIGIN_KEYS = frozenset({"python_executable", "python_version", "cwd", "repo_root"})
+_ALLOWED_PHASE_KEYS = frozenset({"setup", "call", "teardown"})
+_HOLDOUT_INVENTORY_NAME = "holdout_inventory.json"
+_HOLDOUT_INV_TOP_KEYS = frozenset({
+    "schema_version",
+    "reviewed_revision",
+    "test_files",
+    "support_files",
+    "total_collected",
+    "node_ids",
+    "item_markers",
+})
+
+
+def _strict_json_loads(raw_text: str, *, label: str, max_bytes: int = _MAX_GATE_JSON_BYTES) -> Any:
+    raw_bytes = raw_text.encode("utf-8")
+    if len(raw_bytes) > max_bytes:
+        raise ValueError(f"{label} exceeds maximum JSON size ({len(raw_bytes)} > {max_bytes} bytes)")
+
+    def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for key, val in pairs:
+            if key in obj:
+                raise ValueError(f"{label} contains duplicate JSON key {key!r}")
+            obj[key] = val
+        return obj
+
+    return json.loads(raw_text, object_pairs_hook=_no_dup_pairs)
+
+
+def _is_exact_int(val: Any) -> bool:
+    return type(val) is int
+
+
+def _is_valid_iso_timestamp(val: Any) -> bool:
+    if not isinstance(val, str) or not val.strip():
+        return False
+    try:
+        datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+def _redact_public_text(text: str, *, extra_redactions: tuple[str, ...] = ()) -> str:
+    cleaned = str(text or "")
+    for secret_str in extra_redactions:
+        if secret_str and secret_str in cleaned:
+            cleaned = cleaned.replace(secret_str, "<private>")
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -160,6 +284,11 @@ class TierSpec:
     config_file: str | None = "pytest-canonical.ini"
     use_static_env: bool = False
     allow_all_skipped_opt_in: bool = False
+    mandatory_accounting: bool = True
+    enforce_e1_purity: bool = False
+    max_session_seconds: float | None = None
+    max_wall_seconds: float | None = None
+    require_smoke_ucs: bool = False
 
 
 def _last_non_empty_line(text: str, fallback: str) -> str:
@@ -607,16 +736,24 @@ def _step_pytest_static(allow_skip: bool = False) -> StepOutcome:
     )
 
 
-def _run_e0_parallel_checks(allow_skip: bool = False) -> list[StepOutcome]:
+def _run_e0_parallel_checks(
+    allow_skip: bool = False,
+    *,
+    steps: tuple[tuple[str, Callable[[], StepOutcome]], ...] | None = None,
+) -> list[StepOutcome]:
     named_steps: tuple[tuple[str, Callable[[], StepOutcome]], ...] = (
-        ("flake8:canonical", _step_flake8_canonical),
-        ("flake8:fatal", _step_flake8_fatal),
-        ("node --check", _step_node_check),
-        ("pytest:static", lambda: _step_pytest_static(allow_skip=allow_skip)),
-        ("openspec:validate", lambda: _step_openspec_validate(allow_skip=allow_skip)),
+        steps
+        if steps is not None
+        else (
+            ("flake8:canonical", _step_flake8_canonical),
+            ("flake8:fatal", _step_flake8_fatal),
+            ("node --check", _step_node_check),
+            ("pytest:static", lambda: _step_pytest_static(allow_skip=allow_skip)),
+            ("openspec:validate", lambda: _step_openspec_validate(allow_skip=allow_skip)),
+        )
     )
     outcomes: list[StepOutcome] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(named_steps)) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(named_steps))) as pool:
         futures = [(name, pool.submit(fn)) for name, fn in named_steps]
         for name, fut in futures:
             try:
@@ -627,20 +764,33 @@ def _run_e0_parallel_checks(allow_skip: bool = False) -> list[StepOutcome]:
     return outcomes
 
 
-def _run_e0(compact: bool, allow_skip: bool = False) -> int:
+def _run_e0(
+    compact: bool,
+    allow_skip: bool = False,
+    *,
+    compile_fn: Callable[[], StepOutcome] | None = None,
+    parallel_fn: Callable[[bool], list[StepOutcome]] | None = None,
+    optional_fn: Callable[[], list[StepOutcome]] | None = None,
+) -> int:
     admission_err = _validate_gate_admission("admission:E0")
     if admission_err is not None:
         _print_outcome(admission_err, compact)
         return 1
-    compile_outcome = _step_py_compile()
+    compile_outcome = _step_py_compile() if compile_fn is None else compile_fn()
     _print_outcome(compile_outcome, compact)
     if not compile_outcome.ok:
         return 1
-    for outcome in _run_e0_parallel_checks(allow_skip=allow_skip) + _step_optional_modern_linters():
+    par_outcomes = (
+        _run_e0_parallel_checks(allow_skip=allow_skip) if parallel_fn is None else parallel_fn(allow_skip)
+    )
+    opt_outcomes = _step_optional_modern_linters() if optional_fn is None else optional_fn()
+    all_outcomes = par_outcomes + opt_outcomes
+    first_failure: StepOutcome | None = None
+    for outcome in all_outcomes:
         _print_outcome(outcome, compact)
-        if not outcome.ok:
-            return 1
-    return 0
+        if not outcome.ok and first_failure is None:
+            first_failure = outcome
+    return 1 if first_failure is not None else 0
 
 
 _STATIC_JS_SYNTAX_NODEID = (
@@ -692,24 +842,33 @@ def _validate_inventory_tier_list(section: str, tier_key: Any, items: Any) -> No
             raise ValueError(f"quality-gate inventory contains forbidden private path/holdout ID: {nid!r}")
 
 
-def _validate_inventory_section_entries(section: str, mapping: Any) -> None:
+def _validate_inventory_section_entries(section: str, mapping: Any, allowed_keys: frozenset[str]) -> None:
     if not isinstance(mapping, dict):
         raise ValueError(f"quality-gate inventory missing object section '{section}'")
+    unknown_keys = sorted(set(mapping.keys()) - allowed_keys)
+    if unknown_keys:
+        raise ValueError(f"quality-gate inventory section '{section}' has undeclared key(s): {unknown_keys}")
     for tier_key, items in mapping.items():
         _validate_inventory_tier_list(section, tier_key, items)
 
 
 def _validate_inventory_node_markers(nid: Any, markers: Any) -> None:
-    if _is_forbidden_inventory_string(str(nid)):
-        raise ValueError(f"quality-gate inventory item_markers contains forbidden path: {nid!r}")
+    if not isinstance(nid, str) or not nid.strip() or _is_forbidden_inventory_string(nid):
+        raise ValueError(f"quality-gate inventory item_markers contains invalid/forbidden path: {nid!r}")
     if not isinstance(markers, list):
         raise ValueError(f"quality-gate inventory markers for {nid!r} must be a list")
     for marker in markers:
-        if str(marker).lower() == "holdout" or _is_forbidden_inventory_string(str(marker)):
+        if not isinstance(marker, str) or not marker.strip():
+            raise ValueError(f"quality-gate inventory marker must be a non-empty string on {nid!r}: {marker!r}")
+        if marker.lower() == "holdout" or _is_forbidden_inventory_string(marker):
             raise ValueError(f"quality-gate inventory marker forbidden on {nid!r}: {marker!r}")
 
 
 def _validate_inventory_no_private_paths(raw: Mapping[str, Any]) -> None:
+    extra_top = sorted(set(raw.keys()) - _INVENTORY_TOP_KEYS)
+    missing_top = sorted(_INVENTORY_TOP_KEYS - set(raw.keys()))
+    if extra_top or missing_top:
+        raise ValueError(f"quality-gate inventory key mismatch (extra={extra_top}, missing={missing_top})")
     reviewed_rev = raw.get("reviewed_revision")
     if (
         not isinstance(reviewed_rev, str)
@@ -727,8 +886,8 @@ def _validate_inventory_no_private_paths(raw: Mapping[str, Any]) -> None:
             raise ValueError(
                 f"quality-gate inventory contains forbidden top-level value for {top_key!r}: {top_val!r}"
             )
-    for section in ("populations", "deselected_by_tier"):
-        _validate_inventory_section_entries(section, raw.get(section))
+    _validate_inventory_section_entries("populations", raw.get("populations"), _INVENTORY_POPULATION_KEYS)
+    _validate_inventory_section_entries("deselected_by_tier", raw.get("deselected_by_tier"), _INVENTORY_DESELECTED_KEYS)
     item_markers = raw.get("item_markers")
     if not isinstance(item_markers, dict):
         raise ValueError("quality-gate inventory missing object section 'item_markers'")
@@ -736,14 +895,20 @@ def _validate_inventory_no_private_paths(raw: Mapping[str, Any]) -> None:
         _validate_inventory_node_markers(nid, markers)
 
 
-def _load_reviewed_inventory(path: Path = _GATE_INVENTORY_PATH) -> dict[str, Any]:
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or raw.get("schema_version") != 1:
-        raise ValueError(f"Invalid quality-gate inventory schema at {path}")
+def _load_reviewed_inventory_bytes(
+    raw_bytes: bytes, *, source_label: str = "quality_gate_inventory.json"
+) -> dict[str, Any]:
+    raw = _strict_json_loads(raw_bytes.decode("utf-8"), label=source_label)
+    if not isinstance(raw, dict) or not _is_exact_int(raw.get("schema_version")) or raw.get("schema_version") != 1:
+        raise ValueError(f"Invalid quality-gate inventory schema_version at {source_label}")
     _validate_inventory_no_private_paths(raw)
-    if not isinstance(raw.get("total_collected"), int) or isinstance(raw.get("total_collected"), bool):
-        raise ValueError(f"Invalid quality-gate inventory total_collected at {path}")
+    if not _is_exact_int(raw.get("total_collected")) or raw["total_collected"] < 0:
+        raise ValueError(f"Invalid quality-gate inventory total_collected at {source_label}")
     return raw
+
+
+def _load_reviewed_inventory(path: Path = _GATE_INVENTORY_PATH) -> dict[str, Any]:
+    return _load_reviewed_inventory_bytes(path.read_bytes(), source_label=str(path))
 
 
 def _bounded_diff_lines(label: str, items: list[str], limit: int = 15) -> list[str]:
@@ -858,20 +1023,114 @@ def _verify_full_inventory_contract(
     return (not errors), "\n".join(errors)
 
 
+def _is_str_list(val: Any) -> bool:
+    return isinstance(val, list) and all(isinstance(item, str) for item in val)
+
+
+def _validate_report_runtime_origin(origin: Any, expected_repo_root: Path | None) -> str | None:
+    if not isinstance(origin, dict) or set(origin.keys()) != _REPORT_ORIGIN_KEYS:
+        return "gate report runtime_origin missing required keys or has undeclared keys"
+    for key in _REPORT_ORIGIN_KEYS:
+        if not isinstance(origin.get(key), str) or not origin[key].strip():
+            return f"gate report runtime_origin.{key} must be a non-empty string"
+    if expected_repo_root is not None:
+        if _norm_file_key(origin["repo_root"]) != _norm_file_key(expected_repo_root):
+            return "gate report runtime_origin.repo_root mismatches expected checkout root"
+        if _norm_file_key(origin["python_executable"]) != _norm_file_key(sys.executable):
+            return "gate report runtime_origin.python_executable mismatches parent interpreter"
+    return None
+
+
+def _validate_report_summary_block(summary: Any) -> str | None:
+    if not isinstance(summary, dict) or set(summary.keys()) != _REPORT_SUMMARY_KEYS:
+        return "gate report summary missing required keys or has undeclared keys"
+    for key in _REPORT_SUMMARY_KEYS:
+        val = summary.get(key)
+        if not _is_exact_int(val) or val < 0:
+            return f"gate report summary.{key} must be a non-negative integer, got {val!r}"
+    return None
+
+
+def _validate_report_item_markers_map(item_markers: Any, selected: list[str]) -> str | None:
+    if not isinstance(item_markers, dict):
+        return "gate report item_markers must be an object"
+    sel_set = set(selected)
+    marker_keys = set(item_markers.keys())
+    if marker_keys != sel_set:
+        extra = sorted(marker_keys - sel_set)[:5]
+        missing = sorted(sel_set - marker_keys)[:5]
+        return f"gate report item_markers key mismatch (extra={extra}, missing={missing})"
+    for nid, markers in item_markers.items():
+        if not isinstance(nid, str) or not _is_str_list(markers):
+            return f"gate report item_markers[{nid!r}] must be a list of strings"
+        if any(not m.strip() for m in markers):
+            return f"gate report item_markers[{nid!r}] contains empty marker string"
+    return None
+
+
+def _validate_report_purity_fields(data: Mapping[str, Any]) -> str | None:
+    enforced = data.get("e1_purity_enforced")
+    if enforced is not None and type(enforced) is not bool:
+        return f"gate report e1_purity_enforced must be bool, got {enforced!r}"
+    violations = data.get("e1_purity_violations")
+    if violations is None:
+        return None
+    if not isinstance(violations, list):
+        return "gate report e1_purity_violations must be a list"
+    for item in violations:
+        if not isinstance(item, dict):
+            return "gate report e1_purity_violations entry must be an object"
+        for field in ("nodeid", "phase", "operation"):
+            if not isinstance(item.get(field), str) or not item[field].strip():
+                return f"gate report e1_purity_violations entry missing string field {field!r}"
+    return None
+
+
 def _validate_gate_report_payload(
     data: Any,
     expected_run_id: str,
     expected_mode: str,
+    *,
+    expected_repo_root: Path | None = None,
 ) -> str | None:
-    if not isinstance(data, dict) or data.get("schema_version") != 1:
+    if not isinstance(data, dict):
+        return "gate report root must be a JSON object"
+    extra_keys = sorted(set(data.keys()) - _REPORT_ALLOWED_KEYS)
+    missing_keys = sorted(_REPORT_REQUIRED_KEYS - set(data.keys()))
+    if extra_keys or missing_keys:
+        return f"gate report schema key mismatch (extra={extra_keys}, missing={missing_keys})"
+    if not _is_exact_int(data.get("schema_version")) or data.get("schema_version") != 1:
         return "invalid gate report schema_version"
-    if data.get("run_id") != expected_run_id:
+    if not isinstance(data.get("run_id"), str) or data.get("run_id") != expected_run_id:
         return f"stale/mismatched run_id (expected {expected_run_id!r}, got {data.get('run_id')!r})"
-    if data.get("mode") != expected_mode:
+    if data.get("mode") not in ("collect", "execute") or data.get("mode") != expected_mode:
         return f"unexpected report mode (expected {expected_mode!r}, got {data.get('mode')!r})"
     if data.get("finalized") is not True:
         return "gate report was not finalized (abnormal termination)"
-    return _check_report_errors(data)
+    if not _is_valid_iso_timestamp(data.get("started_at")) or not _is_valid_iso_timestamp(data.get("finished_at")):
+        return "gate report missing valid ISO started_at/finished_at timestamps"
+    dur = data.get("session_duration_s")
+    if isinstance(dur, bool) or not isinstance(dur, (int, float)) or not math.isfinite(dur) or dur < 0.0:
+        return f"gate report invalid session_duration_s: {dur!r}"
+    if not _is_exact_int(data.get("exitstatus")):
+        return f"gate report non-integer exitstatus: {data.get('exitstatus')!r}"
+    for list_field in ("collection_errors", "internal_errors", "collected_files", "selected", "deselected"):
+        if not _is_str_list(data.get(list_field)):
+            return f"gate report field {list_field!r} must be a list of strings"
+    if data["selected"] and not data["collected_files"]:
+        return "gate report has selected nodes with empty collected_files"
+    if _find_duplicates(data["collected_files"]):
+        return "gate report collected_files contains duplicate paths"
+    for check_err in (
+        _validate_report_runtime_origin(data.get("runtime_origin"), expected_repo_root),
+        _validate_report_summary_block(data.get("summary")),
+        _validate_report_item_markers_map(data.get("item_markers"), data["selected"]),
+        _validate_report_purity_fields(data),
+        _check_report_errors(data),
+    ):
+        if check_err is not None:
+            return check_err
+    return None
 
 
 def _check_report_errors(data: Mapping[str, Any]) -> str | None:
@@ -886,14 +1145,18 @@ def _load_valid_gate_report(
     report_path: Path,
     expected_run_id: str,
     expected_mode: str,
+    *,
+    expected_repo_root: Path | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     if not report_path.is_file():
         return None, f"missing finalized gate report: {report_path}"
     try:
-        data = json.loads(report_path.read_text(encoding="utf-8"))
+        data = _strict_json_loads(report_path.read_text(encoding="utf-8"), label=str(report_path.name))
     except (OSError, ValueError) as exc:
         return None, f"malformed gate report {report_path}: {type(exc).__name__}: {exc}"
-    err = _validate_gate_report_payload(data, expected_run_id, expected_mode)
+    err = _validate_gate_report_payload(
+        data, expected_run_id, expected_mode, expected_repo_root=expected_repo_root
+    )
     return (None, err) if err else (data, None)
 
 
@@ -980,6 +1243,12 @@ def _check_skipped_or_passed_phase(
 def _classify_node_phase_record(nodeid: str, node_phases: Any) -> tuple[str | None, bool]:
     if not isinstance(node_phases, dict):
         return f"{nodeid}: missing phase record", False
+    unknown_phases = sorted(set(node_phases.keys()) - _ALLOWED_PHASE_KEYS)
+    if unknown_phases:
+        return f"{nodeid}: unexpected extra phase key(s) {unknown_phases}", False
+    for ph_key, ph_vals in node_phases.items():
+        if not _is_str_list(ph_vals):
+            return f"{nodeid}: phase {ph_key!r} must be a list of strings", False
     setup, call, teardown = _phase_lists(node_phases)
     err = _find_phase_record_error(nodeid, setup, call, teardown)
     if err is not None:
@@ -1078,6 +1347,98 @@ def _check_report_exitstatus_and_markers(
     return errors
 
 
+def _reconcile_report_summary_totals(
+    report: Mapping[str, Any],
+    passed_count: int,
+    skipped_count: int,
+    expected_selected: list[str],
+    expected_deselected: list[str],
+    proc_outcome: StepOutcome,
+) -> list[str]:
+    errors: list[str] = []
+    summary = report.get("summary") or {}
+    expected_summary = {
+        "selected": len(expected_selected),
+        "deselected": len(expected_deselected),
+        "passed": passed_count,
+        "skipped": skipped_count,
+        "failed": 0,
+        "errors": 0,
+        "xfailed": 0,
+        "xpassed": 0,
+    }
+    for key, exp_val in expected_summary.items():
+        obs_val = summary.get(key)
+        if obs_val != exp_val:
+            errors.append(f"summary.{key} mismatch (report={obs_val!r}, computed={exp_val!r})")
+    parsed_stdout = _parse_pytest_summary(proc_outcome)
+    if parsed_stdout is None:
+        errors.append("missing or malformed pytest stdout summary line")
+    else:
+        if parsed_stdout.passed != passed_count:
+            errors.append(f"stdout passed mismatch (stdout={parsed_stdout.passed}, report={passed_count})")
+        if parsed_stdout.skipped != skipped_count:
+            errors.append(f"stdout skipped mismatch (stdout={parsed_stdout.skipped}, report={skipped_count})")
+        if parsed_stdout.deselected != len(expected_deselected):
+            errors.append(
+                f"stdout deselected mismatch (stdout={parsed_stdout.deselected}, expected={len(expected_deselected)})"
+            )
+        if parsed_stdout.failed or parsed_stdout.errors or parsed_stdout.xfailed or parsed_stdout.xpassed:
+            errors.append("stdout summary reported failed/error/xfail/xpass outcomes")
+    return errors
+
+
+def _check_e1_purity_and_session_budget(
+    tier_name: str,
+    report: Mapping[str, Any],
+    *,
+    enforce_e1_purity: bool,
+    max_session_seconds: float | None,
+    parent_elapsed: float,
+) -> tuple[list[str], str]:
+    errors: list[str] = []
+    if enforce_e1_purity:
+        if report.get("e1_purity_enforced") is not True:
+            errors.append(f"{tier_name} missing required e1_purity_enforced=True attestation")
+        violations = list(report.get("e1_purity_violations") or ())
+        if violations:
+            errors.append(f"{tier_name} purity sentinel detected {len(violations)} boundary violation(s):")
+            for item in violations[:20]:
+                errors.append(f"  - {item['nodeid']} [{item['phase']}]: {item['operation']}")
+    session_s = float(report["session_duration_s"])
+    overhead_s = max(0.0, parent_elapsed - session_s)
+    timing_note = f"session={session_s:.2f}s, parent_overhead={overhead_s:.2f}s"
+    if max_session_seconds is not None and session_s >= max_session_seconds:
+        errors.append(
+            f"{tier_name} session budget exceeded: {session_s:.2f}s >= {max_session_seconds:.2f}s "
+            f"(parent_overhead={overhead_s:.2f}s)"
+        )
+    return errors, timing_note
+
+
+def _check_e2_wall_budget_and_smoke_ucs(
+    tier_name: str,
+    selected: list[str],
+    *,
+    wall_elapsed: float,
+    max_wall_seconds: float | None,
+    require_smoke_ucs: bool,
+) -> list[str]:
+    errors: list[str] = []
+    if require_smoke_ucs:
+        missing_ucs = [
+            prefix for prefix in REQUIRED_SMOKE_UC_PREFIXES
+            if not any(nid.startswith(prefix) for nid in selected)
+        ]
+        if missing_ucs:
+            errors.append(f"{tier_name} missing required smoke UC coverage: {', '.join(missing_ucs)}")
+    if max_wall_seconds is not None and wall_elapsed >= max_wall_seconds:
+        errors.append(
+            f"{tier_name} wall-time budget exceeded: {wall_elapsed:.2f}s >= {max_wall_seconds:.2f}s"
+        )
+    return errors
+
+
 def _verify_tier_execution_report(
     tier_name: str,
     report_path: Path,
@@ -1091,19 +1452,54 @@ def _verify_tier_execution_report(
     proc_outcome: StepOutcome,
     allow_all_skipped_opt_in: bool = False,
     expected_item_markers: Mapping[str, list[str]] | None = None,
+    expected_repo_root: Path | None = None,
+    enforce_e1_purity: bool = False,
+    max_session_seconds: float | None = None,
+    max_wall_seconds: float | None = None,
+    require_smoke_ucs: bool = False,
 ) -> StepOutcome:
+    report, load_err = _load_valid_gate_report(
+        report_path, expected_run_id, "execute", expected_repo_root=expected_repo_root
+    )
     if not proc_outcome.ok:
+        extra = ""
+        if report is not None and report.get("e1_purity_violations"):
+            p_errs, _ = _check_e1_purity_and_session_budget(
+                tier_name, report, enforce_e1_purity=True, max_session_seconds=None, parent_elapsed=elapsed
+            )
+            extra = "\n" + "\n".join(p_errs)
         return StepOutcome(
-            tier_name, False, elapsed, proc_outcome.summary, details=proc_outcome.details, certifying=False
+            tier_name,
+            False,
+            elapsed,
+            proc_outcome.summary,
+            details=(proc_outcome.details or proc_outcome.summary) + extra,
+            certifying=False,
         )
-    report, load_err = _load_valid_gate_report(report_path, expected_run_id, "execute")
     if load_err or report is None:
         msg = f"{tier_name} report verification failed: {load_err}"
         return StepOutcome(tier_name, False, elapsed, msg, details=proc_outcome.details or msg, certifying=False)
     sel_errors = _check_node_selection_sets(report, expected_selected, expected_deselected)
     sel_errors.extend(_check_report_exitstatus_and_markers(report, expected_selected, expected_item_markers))
     phase_errors, passed_count, skipped_count = _audit_report_phases(report.get("phases"), expected_selected)
-    all_errors = sel_errors + phase_errors
+    sum_errors = _reconcile_report_summary_totals(
+        report, passed_count, skipped_count, expected_selected, expected_deselected, proc_outcome
+    )
+    e1_errors, timing_note = _check_e1_purity_and_session_budget(
+        tier_name,
+        report,
+        enforce_e1_purity=enforce_e1_purity,
+        max_session_seconds=max_session_seconds,
+        parent_elapsed=elapsed,
+    )
+    e2_errors = _check_e2_wall_budget_and_smoke_ucs(
+        tier_name,
+        expected_selected,
+        wall_elapsed=elapsed,
+        max_wall_seconds=max_wall_seconds,
+        require_smoke_ucs=require_smoke_ucs,
+    )
+    all_errors = sel_errors + phase_errors + sum_errors + e1_errors + e2_errors
     if all_errors:
         return _format_verification_failures(tier_name, elapsed, all_errors)
     if skipped_count > 0:
@@ -1117,13 +1513,24 @@ def _verify_tier_execution_report(
             hint=hint,
             details=proc_outcome.details,
         )
-    return _evaluate_mandatory_pytest_outcome(
+    evaluated = _evaluate_mandatory_pytest_outcome(
         proc_outcome,
         allow_skip=allow_skip,
         hint=hint,
         expected_deselected=len(expected_deselected),
         allow_all_skipped_opt_in=allow_all_skipped_opt_in,
     )
+    if evaluated.ok and (max_session_seconds is not None or max_wall_seconds is not None):
+        return StepOutcome(
+            evaluated.name,
+            evaluated.ok,
+            elapsed,
+            f"{evaluated.summary} ({timing_note})",
+            details=evaluated.details,
+            skipped=evaluated.skipped,
+            certifying=evaluated.certifying,
+        )
+    return evaluated
 
 
 def _build_discovery_command(
@@ -1151,6 +1558,8 @@ def _build_discovery_command(
         disc_id,
         "--kw-gate-mode",
         "collect",
+        "--kw-gate-repo-root",
+        str(REPO_ROOT),
         "-q",
     ])
     return cmd
@@ -1272,6 +1681,7 @@ def _discover_tier_population(
     temp_dir: Path,
     extra_targets: tuple[str, ...] = (),
     env: Mapping[str, str] | None = None,
+    inventory: Mapping[str, Any] | None = None,
 ) -> tuple[list[str], list[str], str, str | None]:
     safe_name = _safe_report_stem(spec.name)
     disc_id = f"collect-{safe_name}-{uuid.uuid4().hex}"
@@ -1287,13 +1697,13 @@ def _discover_tier_population(
     )
     if not outcome.ok:
         return [], [], "", f"{spec.name} discovery failed: {outcome.summary}\n{outcome.details}"
-    report, load_err = _load_valid_gate_report(disc_path, disc_id, "collect")
+    report, load_err = _load_valid_gate_report(disc_path, disc_id, "collect", expected_repo_root=REPO_ROOT)
     if load_err or report is None:
         return [], [], "", f"{spec.name} discovery report invalid: {load_err}"
     file_err = _check_discovered_files(spec, extra_targets, report)
     if file_err is not None:
         return [], [], "", file_err
-    return _partition_discovered_nodes(spec, report)
+    return _partition_discovered_nodes(spec, report, inventory=inventory)
 
 
 def _build_execute_command(
@@ -1321,7 +1731,11 @@ def _build_execute_command(
         exec_id,
         "--kw-gate-mode",
         "execute",
+        "--kw-gate-repo-root",
+        str(REPO_ROOT),
     ])
+    if spec.enforce_e1_purity:
+        cmd.append("--kw-gate-enforce-e1-purity")
     return cmd
 
 
@@ -1346,32 +1760,33 @@ def _run_verified_pytest_tier(
     extra_targets: tuple[str, ...] = (),
     extra_exec_args: tuple[str, ...] = (),
     env: Mapping[str, str] | None = None,
+    inventory: Mapping[str, Any] | None = None,
 ) -> StepOutcome:
     admission_err = _validate_gate_admission(spec.name, env=env)
     if admission_err is not None:
         return admission_err
     step_env = _static_step_env() if (env is None and spec.use_static_env) else env
-    t0 = time.perf_counter()
+    t0 = time.monotonic()
+    immutable_inv: Mapping[str, Any] | None = inventory
+    if spec.inventory_key is not None and immutable_inv is None:
+        immutable_inv, inv_err = _load_inventory_for_partition(spec, None)
+        if inv_err is not None or immutable_inv is None:
+            return StepOutcome(
+                spec.name, False, time.monotonic() - t0, inv_err or "invalid inventory",
+                details=inv_err or "invalid inventory", certifying=False,
+            )
     with tempfile.TemporaryDirectory(prefix="kw-gate-") as tmp_str:
         tmp_dir = Path(tmp_str)
         expected_selected, expected_deselected, info_note, disc_err = _discover_tier_population(
-            spec, temp_dir=tmp_dir, extra_targets=extra_targets, env=step_env
+            spec, temp_dir=tmp_dir, extra_targets=extra_targets, env=step_env, inventory=immutable_inv
         )
         if disc_err is not None:
             return StepOutcome(
-                spec.name, False, time.perf_counter() - t0, disc_err.splitlines()[0], details=disc_err, certifying=False
+                spec.name, False, time.monotonic() - t0, disc_err.splitlines()[0], details=disc_err, certifying=False
             )
         exec_id = f"exec-{_safe_report_stem(spec.name)}-{uuid.uuid4().hex}"
         exec_path = tmp_dir / f"{exec_id}.json"
-        expected_item_markers = None
-        if spec.inventory_key is not None:
-            active_inv, inv_load_err = _load_inventory_for_partition(spec, None)
-            if inv_load_err is not None or active_inv is None:
-                return StepOutcome(
-                    spec.name, False, time.perf_counter() - t0, inv_load_err or "invalid inventory",
-                    details=inv_load_err or "invalid inventory", certifying=False,
-                )
-            expected_item_markers = active_inv.get("item_markers")
+        expected_item_markers = immutable_inv.get("item_markers") if immutable_inv is not None else None
         cmd = _build_execute_command(
             spec, extra_targets, extra_exec_args, exec_path, exec_id, basetemp=tmp_dir / "bt_exec"
         )
@@ -1386,10 +1801,15 @@ def _run_verified_pytest_tier(
             expected_deselected,
             allow_skip=allow_skip,
             hint=spec.hint,
-            elapsed=time.perf_counter() - t0,
+            elapsed=time.monotonic() - t0,
             proc_outcome=proc_outcome,
             allow_all_skipped_opt_in=spec.allow_all_skipped_opt_in,
             expected_item_markers=expected_item_markers,
+            expected_repo_root=REPO_ROOT,
+            enforce_e1_purity=spec.enforce_e1_purity,
+            max_session_seconds=spec.max_session_seconds,
+            max_wall_seconds=spec.max_wall_seconds,
+            require_smoke_ucs=spec.require_smoke_ucs,
         )
     return _attach_info_note(verified, info_note)
 
@@ -1409,6 +1829,8 @@ _TIER_SPECS: dict[str, TierSpec] = {
         pytest_args=("-m", "unit", "-q", "--tb=short"),
         hint="resolve skipped or unexecuted tests in E1 or pass --allow-skip",
         selector=lambda _nid, m: "unit" in m,
+        enforce_e1_purity=True,
+        max_session_seconds=E1_MAX_SESSION_SECONDS,
     ),
     "E2": TierSpec(
         name="E2",
@@ -1417,6 +1839,8 @@ _TIER_SPECS: dict[str, TierSpec] = {
         hint="resolve skipped or unexecuted tests in E2 or pass --allow-skip",
         selector=lambda _nid, m: "static" in m or "smoke" in m,
         use_static_env=True,
+        max_wall_seconds=E2_MAX_WALL_SECONDS,
+        require_smoke_ucs=True,
     ),
     "E3": TierSpec(
         name="E3",
@@ -1439,6 +1863,20 @@ _TIER_SPECS: dict[str, TierSpec] = {
         hint="expose AHK host or pass --allow-skip",
         selector=lambda _nid, m: "ahk" in m,
         allow_all_skipped_opt_in=True,
+    ),
+    "E6": TierSpec(
+        name="E6",
+        inventory_key=None,
+        pytest_args=(
+            "verification/test_live_reliability.py",
+            "verification/test_live_translation_provider.py",
+            "-q",
+            "--tb=short",
+        ),
+        hint="enable live E6 provider verification explicitly",
+        selector=lambda _nid, _m: True,
+        config_file=None,
+        mandatory_accounting=False,
     ),
     "clone": TierSpec(
         name="clone",
@@ -1463,6 +1901,23 @@ _TIER_SPECS: dict[str, TierSpec] = {
         pytest_args=("-m", "not static and not ahk and not clone", "-q", "--tb=short"),
         hint="resolve skipped or unexecuted tests in canonical:pytest or pass --allow-skip",
         selector=lambda _nid, m: "static" not in m and "ahk" not in m and "clone" not in m,
+    ),
+    "combined": TierSpec(
+        name="combined",
+        inventory_key="combined",
+        pytest_args=("-m", "not ahk and not clone", "-q", "--tb=short"),
+        hint="resolve skipped or unexecuted tests in combined or pass --allow-skip",
+        selector=lambda _nid, m: "ahk" not in m and "clone" not in m,
+        use_static_env=True,
+    ),
+    "legacy": TierSpec(
+        name="legacy",
+        inventory_key=None,
+        pytest_args=("-m", "legacy", "-q", "--tb=short"),
+        hint="legacy frozen baseline execution",
+        selector=lambda _nid, _m: True,
+        config_file=None,
+        mandatory_accounting=False,
     ),
 }
 
@@ -1652,13 +2107,168 @@ def _run_e5(compact: bool, allow_skip: bool = False) -> int:
     return 0 if final.ok else 1
 
 
+def _is_inside_repo_root(target: Path, repo_root: Path = REPO_ROOT) -> bool:
+    try:
+        target.resolve().relative_to(repo_root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _sha256_file(path: Path) -> tuple[str, int]:
+    raw = path.read_bytes()
+    return hashlib.sha256(raw).hexdigest(), len(raw)
+
+
+def _validate_holdout_file_digest_section(
+    holdout_dir: Path,
+    section: Mapping[str, Any],
+    label: str,
+) -> list[str]:
+    errors: list[str] = []
+    for rel_name, meta in section.items():
+        if (
+            not isinstance(rel_name, str)
+            or not rel_name.strip()
+            or rel_name.startswith(("/", "\\"))
+            or ".." in rel_name
+        ):
+            errors.append(f"invalid relative path in holdout {label}")
+            continue
+        if not isinstance(meta, dict):
+            errors.append(f"malformed digest metadata in holdout {label}")
+            continue
+        exp_sha = meta.get("sha256")
+        exp_bytes = meta.get("bytes")
+        if not isinstance(exp_sha, str) or len(exp_sha) != 64 or not _is_exact_int(exp_bytes) or exp_bytes <= 0:
+            errors.append(f"invalid sha256/byte spec in holdout {label}")
+            continue
+        file_path = (holdout_dir / rel_name).resolve()
+        if not _is_inside_repo_root(file_path, holdout_dir) or not file_path.is_file():
+            errors.append(f"missing holdout file listed in {label}")
+            continue
+        actual_sha, actual_bytes = _sha256_file(file_path)
+        if actual_bytes <= 0 or actual_bytes != exp_bytes or actual_sha != exp_sha:
+            errors.append(f"holdout file content digest mismatch in {label}")
+    return errors
+
+
+def _load_and_verify_holdout_baseline(
+    holdout_dir: Path,
+    *,
+    inventory_path: Path | None = None,
+    synthetic_fixture_mode: bool = False,
+) -> tuple[dict[str, Any] | None, str | None]:
+    if not synthetic_fixture_mode and _is_inside_repo_root(holdout_dir, REPO_ROOT):
+        return None, "certifying holdout root must reside outside public repository sources"
+    inv_file = inventory_path if inventory_path is not None else (holdout_dir / _HOLDOUT_INVENTORY_NAME)
+    if not inv_file.is_file():
+        return None, "missing separately reviewed private holdout baseline inventory"
+    try:
+        raw = _strict_json_loads(inv_file.read_text(encoding="utf-8"), label=_HOLDOUT_INVENTORY_NAME)
+    except (OSError, ValueError) as exc:
+        return None, f"malformed private holdout baseline: {type(exc).__name__}"
+    if not isinstance(raw, dict) or set(raw.keys()) != _HOLDOUT_INV_TOP_KEYS:
+        return None, "invalid private holdout baseline schema keys"
+    if not _is_exact_int(raw.get("schema_version")) or raw["schema_version"] != 1:
+        return None, "invalid private holdout baseline schema_version"
+    test_files = raw.get("test_files")
+    support_files = raw.get("support_files")
+    node_ids = raw.get("node_ids")
+    item_markers = raw.get("item_markers")
+    if not isinstance(test_files, dict) or not test_files or not isinstance(support_files, dict):
+        return None, "private holdout baseline must declare non-empty test_files and object support_files"
+    if not _is_str_list(node_ids) or not node_ids or not _is_exact_int(raw.get("total_collected")):
+        return None, "private holdout baseline missing valid node_ids/total_collected"
+    if len(set(node_ids)) != len(node_ids) or len(node_ids) != raw["total_collected"]:
+        return None, "private holdout baseline node_ids/total_collected mismatch"
+    if not isinstance(item_markers, dict) or set(item_markers.keys()) != set(node_ids):
+        return None, "private holdout baseline item_markers key mismatch"
+
+    disk_tests = {
+        p.relative_to(holdout_dir).as_posix()
+        for p in holdout_dir.rglob("test_*.py")
+        if "__pycache__" not in p.parts
+    }
+    disk_support = {
+        p.relative_to(holdout_dir).as_posix()
+        for p in holdout_dir.rglob("*.py")
+        if "__pycache__" not in p.parts and not p.name.startswith("test_")
+    }
+    if disk_tests != set(test_files.keys()):
+        return None, (
+            f"private holdout test file population drift "
+            f"(disk={len(disk_tests)}, baseline={len(test_files)})"
+        )
+    if disk_support != set(support_files.keys()):
+        return None, (
+            f"private holdout support file population drift "
+            f"(disk={len(disk_support)}, baseline={len(support_files)})"
+        )
+    errors = _validate_holdout_file_digest_section(holdout_dir, test_files, "test_files")
+    errors.extend(_validate_holdout_file_digest_section(holdout_dir, support_files, "support_files"))
+    if errors:
+        return None, "; ".join(errors[:5])
+    return raw, None
+
+
+def _normalize_holdout_nodeid(nodeid: str, holdout_dir: Path) -> str:
+    file_part, sep, suffix = nodeid.partition("::")
+    cand = Path(file_part)
+    if cand.is_absolute():
+        abs_f = cand.resolve()
+    else:
+        under_holdout = (holdout_dir / file_part).resolve()
+        under_repo = (REPO_ROOT / file_part).resolve()
+        if under_holdout.is_file():
+            abs_f = under_holdout
+        elif under_repo.is_file() and _is_inside_repo_root(under_repo, holdout_dir):
+            abs_f = under_repo
+        else:
+            abs_f = under_holdout
+    rel_f = abs_f.relative_to(holdout_dir).as_posix()
+    return f"{rel_f}{sep}{suffix}"
+
+
+def _verify_holdout_discovery_against_baseline(
+    holdout_dir: Path,
+    selected: list[str],
+    obs_markers: Mapping[str, Any],
+    baseline: Mapping[str, Any],
+) -> str | None:
+    try:
+        rel_selected = [_normalize_holdout_nodeid(nid, holdout_dir) for nid in selected]
+    except ValueError:
+        return "private holdout discovery returned node outside holdout root"
+    if _find_duplicates(rel_selected):
+        return "private holdout discovery returned duplicate node identities"
+    exp_set = set(baseline["node_ids"])
+    obs_set = set(rel_selected)
+    if obs_set != exp_set:
+        return (
+            f"private holdout node identity mismatch "
+            f"(missing={len(exp_set - obs_set)}, extra={len(obs_set - exp_set)}, "
+            f"observed={len(obs_set)}, baseline={len(exp_set)})"
+        )
+    exp_markers = baseline["item_markers"]
+    remarked_count = 0
+    for raw_nid, rel_nid in zip(selected, rel_selected):
+        if sorted(set(obs_markers.get(raw_nid) or ())) != sorted(set(exp_markers.get(rel_nid) or ())):
+            remarked_count += 1
+    if remarked_count:
+        return f"private holdout marker drift detected on {remarked_count} node(s)"
+    return None
+
+
 def _run_holdout(
     compact: bool,
     allow_skip: bool = False,
     *,
     env: Mapping[str, str] | None = None,
+    inventory_path: Path | None = None,
+    synthetic_fixture_mode: bool = False,
 ) -> int:
-    t0 = time.perf_counter()
+    t0 = time.monotonic()
     source_env = os.environ if env is None else env
     admission_err = _validate_gate_admission("holdout", env=source_env)
     if admission_err is not None:
@@ -1671,7 +2281,7 @@ def _run_holdout(
                 StepOutcome(
                     "holdout",
                     True,
-                    time.perf_counter() - t0,
+                    time.monotonic() - t0,
                     f"{HOLDOUT_ENV_VAR} not set; skipping external black-box acceptance (--allow-skip)",
                     skipped=True,
                     certifying=False,
@@ -1683,7 +2293,7 @@ def _run_holdout(
             StepOutcome(
                 "holdout",
                 False,
-                time.perf_counter() - t0,
+                time.monotonic() - t0,
                 f"{HOLDOUT_ENV_VAR} not set (set {HOLDOUT_ENV_VAR} or pass --allow-skip)",
                 certifying=False,
             ),
@@ -1694,52 +2304,315 @@ def _run_holdout(
     if not holdout_dir.is_dir():
         _print_outcome(
             StepOutcome(
-                "holdout",
-                False,
-                time.perf_counter() - t0,
-                f"directory not found: {holdout_dir}",
-                certifying=False,
+                "holdout", False, time.monotonic() - t0, "private holdout directory not found", certifying=False
             ),
             compact,
         )
         return 1
-    final = _run_verified_pytest_tier(
-        _TIER_SPECS["holdout"],
-        allow_skip=allow_skip,
-        extra_targets=(str(holdout_dir),),
-        extra_exec_args=("-W", "error::pytest.PytestUnhandledThreadExceptionWarning"),
-        env=source_env,
+    baseline, base_err = _load_and_verify_holdout_baseline(
+        holdout_dir, inventory_path=inventory_path, synthetic_fixture_mode=synthetic_fixture_mode
     )
-    _print_outcome(final, compact)
-    return 0 if final.ok else 1
+    if base_err is not None or baseline is None:
+        _print_outcome(
+            StepOutcome(
+                "holdout", False, time.monotonic() - t0, base_err or "holdout baseline error", certifying=False
+            ),
+            compact,
+        )
+        return 1
+
+    spec = _TIER_SPECS["holdout"]
+    with tempfile.TemporaryDirectory(prefix="kw-holdout-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        disc_id = f"collect-holdout-{uuid.uuid4().hex}"
+        disc_path = tmp_dir / f"{disc_id}.json"
+        disc_cmd = _build_discovery_command(spec, (str(holdout_dir),), disc_path, disc_id, basetemp=tmp_dir / "bt_c")
+        disc_proc = _run_subprocess(
+            "holdout:discover", disc_cmd, timeout=300, env=source_env, log_dir=tmp_dir / "logs",
+            strip_pytest_addopts=True,
+        )
+        if not disc_proc.ok:
+            _print_outcome(
+                StepOutcome(
+                    "holdout", False, time.monotonic() - t0, "private holdout discovery failed", certifying=False
+                ),
+                compact,
+            )
+            return 1
+        disc_report, disc_load_err = _load_valid_gate_report(
+            disc_path, disc_id, "collect", expected_repo_root=REPO_ROOT
+        )
+        if disc_load_err or disc_report is None:
+            _print_outcome(
+                StepOutcome(
+                    "holdout",
+                    False,
+                    time.monotonic() - t0,
+                    "private holdout discovery report invalid",
+                    certifying=False,
+                ),
+                compact,
+            )
+            return 1
+        drift_err = _verify_holdout_discovery_against_baseline(
+            holdout_dir, disc_report["selected"], disc_report["item_markers"], baseline
+        )
+        if drift_err is not None:
+            _print_outcome(StepOutcome("holdout", False, time.monotonic() - t0, drift_err, certifying=False), compact)
+            return 1
+
+        exec_id = f"exec-holdout-{uuid.uuid4().hex}"
+        exec_path = tmp_dir / f"{exec_id}.json"
+        exec_cmd = _build_execute_command(
+            spec,
+            (str(holdout_dir),),
+            ("-W", "error::pytest.PytestUnhandledThreadExceptionWarning"),
+            exec_path,
+            exec_id,
+            basetemp=tmp_dir / "bt_e",
+        )
+        exec_proc = _run_subprocess(
+            "holdout", exec_cmd, timeout=3600, env=source_env, log_dir=tmp_dir / "logs", strip_pytest_addopts=True
+        )
+        verified = _verify_tier_execution_report(
+            "holdout",
+            exec_path,
+            exec_id,
+            disc_report["selected"],
+            disc_report["deselected"],
+            allow_skip=allow_skip,
+            hint=spec.hint,
+            elapsed=time.monotonic() - t0,
+            proc_outcome=exec_proc,
+            allow_all_skipped_opt_in=spec.allow_all_skipped_opt_in,
+            expected_item_markers=disc_report["item_markers"],
+            expected_repo_root=REPO_ROOT,
+        )
+
+    # Redact all private paths/node IDs from public output
+    n_total = len(baseline["node_ids"])
+    is_cert = verified.ok and verified.certifying and (not synthetic_fixture_mode)
+    if verified.ok:
+        mode_note = "synthetic fixture mode (non-certifying)" if synthetic_fixture_mode else "baseline digest verified"
+        if verified.skipped:
+            summary = f"private holdout passed with skips (--allow-skip; {mode_note})"
+        else:
+            summary = f"{n_total}/{n_total} private holdout test(s) passed ({mode_note})"
+        redacted = StepOutcome(
+            "holdout", True, verified.elapsed, summary, skipped=verified.skipped, certifying=is_cert
+        )
+    else:
+        reason_tag = "skipped tests disallowed" if "skipped" in verified.summary.lower() else "verification failed"
+        redacted = StepOutcome(
+            "holdout",
+            False,
+            verified.elapsed,
+            f"private holdout {reason_tag} (baseline_nodes={n_total}; private details redacted)",
+            certifying=False,
+        )
+    _print_outcome(redacted, compact)
+    return 0 if redacted.ok else 1
 
 
-def _evaluate_e7_step_outcome(outcome: StepOutcome) -> StepOutcome:
+def _verify_e7_benchmark_artifact(
+    measurements_path: Path,
+    *,
+    expected_run_id: str | None = None,
+    expected_head: str | None = None,
+) -> tuple[bool, str]:
+    from scripts.benchmark_release_interactions import (
+        RELEASE_BENCH_SAMPLES,
+        RELEASE_BENCH_SIZES,
+        RELEASE_BUDGET_SCALE,
+        evaluate_latency_budgets,
+    )
+
+    if not measurements_path.is_file():
+        return False, f"missing benchmark measurements artifact: {measurements_path.name}"
+    try:
+        data = _strict_json_loads(measurements_path.read_text(encoding="utf-8"), label="measurements.json")
+    except (OSError, ValueError) as exc:
+        return False, f"malformed measurements.json: {exc}"
+    if not isinstance(data, dict) or data.get("finalized") is not True:
+        return False, "benchmark measurements.json was not finalized"
+    if expected_run_id is not None and data.get("run_id") != expected_run_id:
+        return False, f"stale benchmark run_id (expected {expected_run_id!r}, got {data.get('run_id')!r})"
+    if expected_head is not None and data.get("head") != expected_head:
+        return False, "benchmark measurements head mismatches current repository revision"
+    if data.get("exit_code") != 0 or data.get("error") is not None:
+        return False, f"benchmark recorded failure (exit_code={data.get('exit_code')!r}, error={data.get('error')!r})"
+    if data.get("enforce_budgets") is not True or data.get("release_certifying") is not True:
+        return False, "benchmark artifact is not release-certifying"
+    if tuple(data.get("sizes") or ()) != RELEASE_BENCH_SIZES:
+        return False, f"benchmark sizes {data.get('sizes')!r} != release profile {list(RELEASE_BENCH_SIZES)}"
+    samples = data.get("samples")
+    if not _is_exact_int(samples) or samples < RELEASE_BENCH_SAMPLES:
+        return False, f"benchmark samples {samples!r} < release minimum {RELEASE_BENCH_SAMPLES}"
+    scale = data.get("budget_scale")
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or float(scale) != RELEASE_BUDGET_SCALE:
+        return False, f"benchmark budget_scale {scale!r} != {RELEASE_BUDGET_SCALE}"
+    if data.get("firewall_violations") or data.get("firewall_violation_total", 0) != 0:
+        return False, "benchmark recorded firewall violation(s)"
+    if data.get("budget_violations"):
+        return False, f"benchmark recorded {len(data['budget_violations'])} budget violation(s)"
+    indep_violations = evaluate_latency_budgets(
+        data,
+        budget_scale=RELEASE_BUDGET_SCALE,
+        require_complete=True,
+        expected_sizes=RELEASE_BENCH_SIZES,
+        expected_samples=RELEASE_BENCH_SAMPLES,
+    )
+    if indep_violations:
+        return False, (
+            f"independent benchmark audit failed ({len(indep_violations)} violation(s)): {indep_violations[0]}"
+        )
+    return True, (
+        f"verified release benchmark artifact (sizes={list(RELEASE_BENCH_SIZES)}, "
+        f"samples={samples}, scale={RELEASE_BUDGET_SCALE}, 0 violations)"
+    )
+
+
+def _verify_e7_golden_artifact(
+    summary_path: Path,
+    *,
+    expected_run_id: str | None = None,
+) -> tuple[bool, str]:
+    from profiling.run_goldens import GOLDEN_FIXTURE_BOUNDS, _validate_golden_summary_entries
+
+    if not summary_path.is_file():
+        return False, f"missing golden summary artifact: {summary_path.name}"
+    try:
+        data = _strict_json_loads(summary_path.read_text(encoding="utf-8"), label="isolated_golden_summary.json")
+    except (OSError, ValueError) as exc:
+        return False, f"malformed isolated_golden_summary.json: {exc}"
+    if not isinstance(data, dict) or data.get("finalized") is not True:
+        return False, "golden summary was not finalized"
+    if expected_run_id is not None and data.get("run_id") != expected_run_id:
+        return False, f"stale golden run_id (expected {expected_run_id!r}, got {data.get('run_id')!r})"
+    if data.get("status") != "pass" or data.get("checks_passed") is not True:
+        return False, f"golden summary status={data.get('status')!r}, checks_passed={data.get('checks_passed')!r}"
+    if data.get("dry_run") is not False or data.get("release_certifying") is not True:
+        return False, "golden summary is dry-run or not release-certifying"
+    if data.get("firewall_violations") or data.get("firewall_violation_total", 0) != 0:
+        return False, "golden summary recorded firewall violation(s)"
+    if data.get("completeness_errors") or data.get("error") is not None:
+        return False, f"golden summary recorded error: {data.get('error') or data.get('completeness_errors')}"
+    runs = data.get("runs")
+    if not isinstance(runs, list) or len(runs) != len(GOLDEN_FIXTURE_BOUNDS):
+        got = len(runs) if isinstance(runs, list) else 0
+        return False, f"expected {len(GOLDEN_FIXTURE_BOUNDS)} golden runs, found {got}"
+    dummy_runs = [{"dir": Path(name)} for name in GOLDEN_FIXTURE_BOUNDS]
+    entry_errors = _validate_golden_summary_entries(dummy_runs, runs, require_all_fixtures=True, dry_run=False)
+    if entry_errors:
+        return False, f"independent golden audit failed: {entry_errors[0]}"
+    return True, f"verified {len(runs)}/{len(GOLDEN_FIXTURE_BOUNDS)} isolated non-dry golden fixtures"
+
+
+def _evaluate_e7_step_outcome(
+    outcome: StepOutcome,
+    *,
+    artifact_path: Path | None = None,
+    expected_run_id: str | None = None,
+    expected_head: str | None = None,
+) -> StepOutcome:
     if not outcome.ok:
-        return outcome
-    text = outcome.details or outcome.summary
-    if "[FAIL]" in text or "non-certifying:" in text or "[PASS]" not in text:
+        return StepOutcome(
+            outcome.name, False, outcome.elapsed, outcome.summary, details=outcome.details, certifying=False
+        )
+    if artifact_path is None:
         return StepOutcome(
             outcome.name,
             False,
             outcome.elapsed,
-            f"{outcome.name} did not produce a certifying [PASS] outcome ({outcome.summary})",
+            f"{outcome.name} missing required structured artifact (stdout text alone is insufficient)",
             details=outcome.details,
+            certifying=False,
         )
-    return outcome
+    if outcome.name == "E7:benchmarks":
+        ok_art, msg_art = _verify_e7_benchmark_artifact(
+            artifact_path, expected_run_id=expected_run_id, expected_head=expected_head
+        )
+    else:
+        ok_art, msg_art = _verify_e7_golden_artifact(artifact_path, expected_run_id=expected_run_id)
+    if not ok_art:
+        return StepOutcome(
+            outcome.name,
+            False,
+            outcome.elapsed,
+            f"{outcome.name} artifact reconciliation failed: {msg_art}",
+            details=outcome.details or msg_art,
+            certifying=False,
+        )
+    return StepOutcome(outcome.name, True, outcome.elapsed, msg_art, details=outcome.details, certifying=True)
 
 
-def _run_e7(compact: bool) -> int:
-    commands = (
-        ("E7:benchmarks", [sys.executable, "scripts/benchmark_release_interactions.py"]),
-        ("E7:goldens", [sys.executable, "profiling/run_goldens.py", "--isolated"]),
+def _current_repo_head() -> str | None:
+    proc = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True
     )
-    for name, cmd in commands:
-        outcome = _evaluate_e7_step_outcome(_run_subprocess(name, cmd, timeout=1800))
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
+
+
+def _run_e7(compact: bool, *, output_root: Path | None = None) -> int:
+    run_stamp = uuid.uuid4().hex[:12]
+    base_dir = (
+        output_root.resolve()
+        if output_root is not None
+        else (Path(tempfile.gettempdir()) / "kardenwort-e7-gate" / f"attempt-{run_stamp}").resolve()
+    )
+    bench_dir = base_dir / "benchmarks"
+    goldens_dir = base_dir / "goldens"
+    bench_dir.mkdir(parents=True, exist_ok=True)
+    goldens_dir.mkdir(parents=True, exist_ok=True)
+    bench_run_id = f"e7-bench-{run_stamp}"
+    golden_run_id = f"e7-goldens-{run_stamp}"
+    head = _current_repo_head()
+
+    steps = (
+        (
+            "E7:benchmarks",
+            [
+                sys.executable,
+                "scripts/benchmark_release_interactions.py",
+                "--output",
+                str(bench_dir),
+                "--run-id",
+                bench_run_id,
+            ],
+            bench_dir / "measurements.json",
+            bench_run_id,
+        ),
+        (
+            "E7:goldens",
+            [
+                sys.executable,
+                "profiling/run_goldens.py",
+                "--isolated",
+                "--isolated-dir",
+                str(goldens_dir),
+                "--run-id",
+                golden_run_id,
+            ],
+            goldens_dir / "isolated_golden_summary.json",
+            golden_run_id,
+        ),
+    )
+    any_failed = False
+    for name, cmd, artifact_path, run_id in steps:
+        raw_outcome = _run_subprocess(name, cmd, timeout=1800)
+        outcome = _evaluate_e7_step_outcome(
+            raw_outcome,
+            artifact_path=artifact_path,
+            expected_run_id=run_id,
+            expected_head=head,
+        )
         _print_outcome(outcome, compact)
         if not outcome.ok:
-            return 1
-    return 0
+            any_failed = True
+            break
+    if not any_failed and output_root is None:
+        shutil.rmtree(base_dir, ignore_errors=True)
+    return 1 if any_failed else 0
 
 
 def _entropy_untracked_clutter(repo_root: Path = REPO_ROOT) -> tuple[int, list[str], str | None]:
@@ -1859,7 +2732,7 @@ def _load_entropy_dispositions(
     path: Path = _ENTROPY_DISPOSITIONS_PATH,
 ) -> tuple[dict[str, dict[str, Any]] | None, str | None]:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = _strict_json_loads(path.read_text(encoding="utf-8"), label=str(path.name))
     except (OSError, ValueError) as exc:
         return None, f"SCAN_ERROR: cannot load entropy dispositions {path}: {type(exc).__name__}: {exc}"
     if not isinstance(raw, dict):
@@ -2056,29 +2929,7 @@ def _dispatch_tier(tier: str, compact: bool, allow_skip: bool = False) -> int:
     if admission_err is not None:
         _print_outcome(admission_err, compact)
         return 1
-    pytest_tiers: dict[str, list[str]] = {
-        "E1": ["-c", "pytest-canonical.ini", "-m", "unit", "-q", "--tb=short"],
-        "E2": ["-c", "pytest-canonical.ini", "-m", "static or smoke", "-q", "--tb=short"],
-        "E3": ["-c", "pytest-canonical.ini", "-m", "integration and not clone", "-q", "--tb=short"],
-        "E4": ["-c", "pytest-canonical.ini", "-m", "e2e", "-q", "--tb=short"],
-        "E6": [
-            "verification/test_live_reliability.py",
-            "verification/test_live_translation_provider.py",
-            "-q",
-            "--tb=short",
-        ],
-        "legacy": ["-m", "legacy", "-q", "--tb=short"],
-    }
-    if tier in pytest_tiers:
-        mandatory = tier not in {"E6", "legacy"}
-        return _run_pytest_tier(
-            tier,
-            pytest_tiers[tier],
-            compact,
-            allow_skip=allow_skip,
-            mandatory_accounting=mandatory,
-        )
-    handlers: dict[str, Callable[[bool], int]] = {
+    special_handlers: dict[str, Callable[[bool], int]] = {
         "E0": lambda c: _run_e0(c, allow_skip=allow_skip),
         "E5": lambda c: _run_e5(c, allow_skip=allow_skip),
         "E7": _run_e7,
@@ -2087,13 +2938,22 @@ def _dispatch_tier(tier: str, compact: bool, allow_skip: bool = False) -> int:
         "entropy": _run_entropy,
         "canonical": lambda c: _run_e0(c, allow_skip=allow_skip) or _run_pytest_tier(
             "canonical:pytest",
-            ["-c", "pytest-canonical.ini", "-m", "not static and not ahk and not clone", "-q", "--tb=short"],
+            list(_TIER_SPECS["canonical:pytest"].pytest_args),
             c,
             allow_skip=allow_skip,
             mandatory_accounting=True,
         ),
     }
-    return handlers[tier](compact)
+    if tier in special_handlers:
+        return special_handlers[tier](compact)
+    spec = _TIER_SPECS[tier]
+    return _run_pytest_tier(
+        spec.name,
+        list(spec.pytest_args),
+        compact,
+        allow_skip=allow_skip,
+        mandatory_accounting=spec.mandatory_accounting,
+    )
 
 
 def _resolve_protected_state_include_results(tier: str, mode: str) -> bool:

@@ -16,6 +16,10 @@ import jsonschema
 import pytest
 
 import kardenwort_desk as desk
+import kardenwort_isolation as isolation_cfg
+from kardenwort_preference_contract import configured_preferences
+import kardenwort_secrets as secrets_store
+from tests.schema_validator import assert_dataclass_schema_parity, validate_dataclass
 from tests.static import CANONICAL_TEST_MANIFEST, FROZEN_LEGACY_TEST_FILES
 from tests.static.conftest import AstParseCache, format_violation
 from tests.static.test_docs_and_intent_hygiene import resolve_wiki_root
@@ -3314,4 +3318,382 @@ def test_frontend_js_enforces_semantic_dom_targeting(repo_root: Path) -> None:
         ),
         because=f"Found positional DOM cell indexing: {violations}.",
         fix="Replace positional cell indexing with explicit semantic selectors.",
+    )
+
+
+# =============================================================================
+# Step 7.19 Phase 5 Task 5.8 (G7): Reclassified Boundary/Static Controls
+# =============================================================================
+
+
+def test_owner_checklist_config_provenance_and_schema_alignments():
+    """Task 3.3 (Owner Items 5A, 10A, 11A, 12A, 13A): template, provenance, defaults, and HoverHighlightConfig."""
+    repo_root = Path(__file__).resolve().parents[2]
+    tpl_text = (repo_root / "config.ini.template").read_text(encoding="utf-8-sig")
+
+    # Item 5A: stale monolithic-incompatibility comment updated for container progressive streaming
+    assert "fundamentally incompatible with progressive" not in tpl_text
+
+    # Item 10A: no fabricated cached:sqlite provenance when text_provenance is absent
+    sent_map, prov = desk._validated_lookup_sentence_match(
+        [{"sentence_destination": "Dom.", "text_provenance": None}]
+    )
+    assert sent_map == {0: "Dom.", "FULL_TEXT": "Dom."}
+    assert prov is None
+
+    # Item 11A: empty-config preference and storage defaults match config.ini.template
+    empty_cp = configparser.ConfigParser(interpolation=None)
+    assert configured_preferences(empty_cp)["default_language"] == "en"
+    assert desk.storage_backend_setting(empty_cp, {}) == "sqlite"
+
+    # Item 12A: dead fallback_to_tsv removed from [storage] in config.ini.template
+    tpl_cp = configparser.ConfigParser(allow_no_value=True, interpolation=None)
+    tpl_cp.read_string(tpl_text)
+    assert not tpl_cp.has_option("storage", "fallback_to_tsv")
+
+    # Item 13A: hover_highlight* documented in [rendering] and validated by HoverHighlightConfig + JSON Schema
+    assert tpl_cp.get("rendering", "hover_highlight") == "true"
+    assert tpl_cp.get("rendering", "hover_highlight_bookmarks") == "3"
+    assert tpl_cp.get("rendering", "hover_highlight_rainbow") == "true"
+
+    parsed = desk.HoverHighlightConfig.from_config(tpl_cp)
+    assert parsed == desk.HoverHighlightConfig(enabled=True, bookmarks=3, rainbow=True)
+    assert_dataclass_schema_parity(desk.HoverHighlightConfig)
+    validate_dataclass(parsed)
+
+    bad_cp = configparser.ConfigParser(interpolation=None)
+    bad_cp.read_dict({"rendering": {"hover_highlight_bookmarks": "0"}})
+    with pytest.raises(ValueError, match="hover_highlight_bookmarks"):
+        desk.HoverHighlightConfig.from_config(bad_cp)
+
+
+def test_secrets_config_schema_parity_and_validation():
+    """Step 7.5 Task 1.1: SecretsConfig matches schemas/config/secrets_config.json and rejects invalid paths."""
+    assert_dataclass_schema_parity(secrets_store.SecretsConfig)
+    default_cfg = secrets_store.SecretsConfig()
+    assert default_cfg.secrets_file == "~/.kardenwort/secrets.ini"
+    validate_dataclass(default_cfg)
+
+    cp = configparser.ConfigParser(interpolation=None)
+    assert secrets_store.SecretsConfig.from_config(cp) == default_cfg
+    cp.read_dict({"secrets": {"secrets_file": "~/custom/keys.ini"}})
+    custom = secrets_store.SecretsConfig.from_config(cp)
+    assert custom.secrets_file == "~/custom/keys.ini"
+    assert secrets_store.SecretsConfig.from_config(custom) is custom
+    validate_dataclass(custom)
+
+    for bad in ("", "   ", "a\nb", "a\rb"):
+        with pytest.raises(ValueError):
+            secrets_store.SecretsConfig(secrets_file=bad)
+
+
+def test_testing_isolation_config_schema_parity_and_validation():
+    """Step 7.5 Task 4.1: TestingIsolationConfig matches JSON Schema and validates port invariants."""
+    assert_dataclass_schema_parity(isolation_cfg.TestingIsolationConfig)
+    default_cfg = isolation_cfg.TestingIsolationConfig()
+    validate_dataclass(default_cfg)
+    assert isolation_cfg.TestingIsolationConfig.from_config(default_cfg) is default_cfg
+
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read_dict(
+        {
+            "server": {"port": "18335"},
+            "testing": {
+                "controller_port": "28335",
+                "spacy_twin_port": "28081",
+                "translation_twin_port": "28082",
+                "intellifiller_twin_port": "28083",
+                "anki_connect_twin_port": "28765",
+                "extra_protected_ports": "9100, 9200",
+            },
+        }
+    )
+    parsed = isolation_cfg.TestingIsolationConfig.from_config(cp)
+    assert parsed == isolation_cfg.TestingIsolationConfig(
+        controller_port=28335,
+        spacy_twin_port=28081,
+        translation_twin_port=28082,
+        intellifiller_twin_port=28083,
+        anki_connect_twin_port=28765,
+        extra_protected_ports=(9100, 9200),
+    )
+    validate_dataclass(parsed)
+
+    with pytest.raises(ValueError):
+        isolation_cfg.TestingIsolationConfig(controller_port=80)
+    with pytest.raises(ValueError):
+        isolation_cfg.TestingIsolationConfig(controller_port=70000)
+    with pytest.raises(ValueError):
+        isolation_cfg.TestingIsolationConfig(controller_port=True)
+    with pytest.raises(ValueError, match="collides"):
+        isolation_cfg.TestingIsolationConfig(controller_port=9100, extra_protected_ports=(9100,))
+
+
+def test_phase1_quality_gate_unpinned_groups_and_inventory_parity():
+    """Step 7.16 Task 1.7: Real inventory has zero private paths and rejects dropping any unpinned 1b425fa group."""
+    import copy
+
+    from scripts import run_quality_gate as rqg
+
+    inv = rqg._load_reviewed_inventory()
+    all_nodes = sorted(inv["item_markers"].keys())
+    all_markers = inv["item_markers"]
+    assert len(all_nodes) == inv["total_collected"]
+    assert inv["total_collected"] >= 722
+
+    # All canonical tier partitions are internally valid and exact
+    for tier_name, spec in rqg._TIER_SPECS.items():
+        if spec.inventory_key is None:
+            continue
+        rep = {"selected": all_nodes, "item_markers": all_markers}
+        sel, des, _, err = rqg._partition_discovered_nodes(spec, rep, inventory=inv)
+        assert err is None, f"{tier_name}: {err}"
+        assert set(sel) | set(des) == set(all_nodes)
+        assert set(sel).isdisjoint(set(des))
+
+    # The four formerly unpinned 1b425fa groups (2 static, 5 unit + 1 moved to integration in Step 7.19 G7,
+    # 27 integration, 26 e2e -- all 60 cases preserved) must all remain pinned
+    unpinned_groups: dict[str, tuple[tuple[str, ...], list[str]]] = {
+        "static": (
+            ("pytest:static", "E2"),
+            [
+                "tests/static/test_architecture_and_contracts.py::"
+                "test_critical_paths_forbid_broad_default_or_sentinel_handlers",
+                "tests/static/test_architecture_and_contracts.py::"
+                "test_frontend_js_enforces_semantic_dom_targeting",
+            ],
+        ),
+        "unit": (
+            ("E1", "canonical:pytest"),
+            [
+                "tests/unit/test_alignment_and_reword_core.py::test_f6_unresolved_work_bounded_affirmative_coverage",
+                "tests/unit/test_contracts_and_config_invariants.py::"
+                "test_admin_membership_fingerprint_and_precondition_pure_contracts",
+                "tests/unit/test_contracts_and_config_invariants.py::"
+                "test_phase4_desk_tsv_metadata_reader_validation_limits_and_legacy_inference",
+                "tests/unit/test_contracts_and_config_invariants.py::"
+                "test_phase4_tsv_contracts_continuous_reader_header_plan_mapping_and_coords",
+                "tests/unit/test_contracts_and_config_invariants.py::"
+                "test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
+            ],
+        ),
+        "integration": (
+            ("E3", "canonical:pytest"),
+            [
+                "tests/integration/test_controller_reword_retext_and_races.py::"
+                "test_f6_update_js_affirmative_evidence_matrix_and_cc_ceiling",
+                "tests/integration/test_controller_reword_retext_and_races.py::"
+                "test_session_status_reports_affirmative_work_coverage_and_detects_vanished_target",
+                "tests/integration/test_controller_reword_retext_and_races.py::"
+                "test_task_5_5_http_retext_and_retry_real_92col_mapping_empty_unchanged_failed_late[sqlite]",
+                "tests/integration/test_controller_reword_retext_and_races.py::"
+                "test_task_5_5_http_retext_and_retry_real_92col_mapping_empty_unchanged_failed_late[tsv]",
+                "tests/integration/test_controller_reword_retext_and_races.py::"
+                "test_task_5_5_single_destination_mapping_never_clobbers_main_with_padded",
+                "tests/integration/test_controller_reword_retext_and_races.py::"
+                "test_task_5_6_failed_sqlite_sentence_read_emits_failure_without_provider_dispatch[cached-complete]",
+                "tests/integration/test_controller_reword_retext_and_races.py::"
+                "test_task_5_6_failed_sqlite_sentence_read_emits_failure_without_provider_dispatch[cached-empty]",
+                "tests/integration/test_controller_reword_retext_and_races.py::"
+                "test_task_5_6_zero_row_sqlite_and_tsv_progressive_retain_documented_behavior",
+                "tests/integration/test_projects_trash_and_export.py::"
+                "test_f1_membership_precondition_concurrent_writers_barrier",
+                "tests/integration/test_projects_trash_and_export.py::"
+                "test_f1_membership_precondition_equal_count_swap_eligibility_and_exclusions",
+                "tests/integration/test_projects_trash_and_export.py::"
+                "test_f1_membership_precondition_explicit_stale_project_headers_and_duplicates",
+                "tests/integration/test_projects_trash_and_export.py::"
+                "test_f4_real_92col_mapping_roundtrip_sparse_coords_contraction_zero_word_and_study_fields",
+                "tests/integration/test_projects_trash_and_export.py::"
+                "test_f5_unicode_separators_padded_headers_aliases_query_multiplicity_and_oversized_ints",
+                "tests/integration/test_projects_trash_and_export.py::"
+                "test_phase4_external_study_export_unchanged_and_bounded_large_file_behavior",
+                "tests/integration/test_projects_trash_and_export.py::"
+                "test_phase4_mixed_directory_migration_companion_precedence_collisions_and_repeatability",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_step715_phase3_f2_direct_source_validation_and_historical_parity",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_step715_phase3_f3_source_replacement_invalidates_dependents_and_metadata",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks"
+                "[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks"
+                "[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks"
+                "[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks"
+                "[dup_fields-[fields]\\nWordSource\\nwordsource\\n]",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_5_6_malformed_extra_fields_fails_fast_without_losing_bytes[invalid-nested-json]",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_5_6_malformed_extra_fields_fails_fast_without_losing_bytes[invalid-outer-json]",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_5_6_malformed_extra_fields_fails_fast_without_losing_bytes[non-dict-nested]",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_5_6_malformed_extra_fields_fails_fast_without_losing_bytes[non-dict-outer]",
+                "tests/integration/test_sqlite_storage_and_cqrs.py::"
+                "test_task_6_3_controller_occurrence_metadata_and_recovery_reject_malformed_extra_fields",
+            ],
+        ),
+        "e2e": (
+            ("E4", "canonical:pytest"),
+            [
+                "tests/e2e/test_e2e_06_retext_failover_and_retry.py::"
+                "test_e2e_06_task_5_5_real_92col_retext_and_retry_dual_destinations_and_late_edit[chromium]",
+                "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::"
+                "test_e2e_08_f6_post_toast_outcomes_failed_projection_contraction_and_late_remount[chromium]",
+                "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::"
+                "test_e2e_08_f6_update_and_f5_reject_incomplete_malformed_vanished_and_stale_evidence[chromium-button]",
+                "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::"
+                "test_e2e_08_f6_update_and_f5_reject_incomplete_malformed_vanished_and_stale_evidence[chromium-f5]",
+                "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::"
+                "test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
+                "tests/e2e/test_e2e_12_admin_projects_and_auth.py::"
+                "test_e2e_12_f1_debounce_modal_invalidation_same_filter_paging_and_stale_409[chromium]",
+                "tests/e2e/test_e2e_12_admin_projects_and_auth.py::"
+                "test_e2e_12_f1_failed_broadening_fences_banner_keyboard_and_batch_mutations[chromium]",
+                "tests/e2e/test_e2e_12_admin_projects_and_auth.py::"
+                "test_e2e_12_f4_f5_download_browser_drop_unicode_separators_and_metadata_roundtrip[chromium]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_matrix_concurrent_save_and_edge_cases[chromium]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-multi-argos-active_subtoken-white-browser_tts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-multi-google-same_lemma-light-anki_tts_cli]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix"
+                "[chromium-multi-intellifiller-hover_highlight-compact-stateless_gtts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-multi-offline-active_subtoken-dark-anki_tts_cli]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-overview-argos-same_lemma-dark-stateless_gtts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix"
+                "[chromium-overview-google-active_subtoken-compact-anki_tts_cli]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix"
+                "[chromium-overview-intellifiller-hover_highlight-light-browser_tts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-overview-offline-hover_highlight-white-stateless_gtts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix"
+                "[chromium-sentences-argos-hover_highlight-compact-anki_tts_cli]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-sentences-google-same_lemma-white-stateless_gtts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix"
+                "[chromium-sentences-intellifiller-active_subtoken-dark-browser_tts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-sentences-offline-hover_highlight-light-stateless_gtts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-single-argos-active_subtoken-light-stateless_gtts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-single-google-hover_highlight-dark-browser_tts]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-single-intellifiller-same_lemma-white-anki_tts_cli]",
+                "tests/e2e/test_ui_pairwise_matrix.py::"
+                "test_ui_interaction_pairwise_matrix[chromium-single-offline-same_lemma-compact-browser_tts]",
+            ],
+        ),
+    }
+
+    for group_name, (tiers, group_ids) in unpinned_groups.items():
+        group_set = set(group_ids)
+        assert group_set.issubset(set(all_nodes)), f"{group_name} IDs missing from inventory"
+        for drop_label, drop_set in (("whole", group_set), ("single", {group_ids[0]})):
+            reduced_nodes = [n for n in all_nodes if n not in drop_set]
+            reduced_markers = {k: v for k, v in all_markers.items() if k not in drop_set}
+            for tier_name in tiers:
+                _, _, _, err = rqg._partition_discovered_nodes(
+                    rqg._TIER_SPECS[tier_name],
+                    {"selected": reduced_nodes, "item_markers": reduced_markers},
+                    inventory=inv,
+                )
+                assert err is not None and "MISSING" in err, (group_name, drop_label, tier_name)
+
+    # Extra unreviewed ID, count-preserving swap, duplicate ID, and re-marked ID all fail
+    e1_spec = rqg._TIER_SPECS["E1"]
+    extra_id = "tests/unit/test_contracts_and_config_invariants.py::test_unreviewed_extra_control"
+    extra_markers = copy.deepcopy(all_markers)
+    extra_markers[extra_id] = ["unit"]
+    _, _, _, err_extra = rqg._partition_discovered_nodes(
+        e1_spec, {"selected": [*all_nodes, extra_id], "item_markers": extra_markers}, inventory=inv
+    )
+    assert err_extra is not None and "EXTRA" in err_extra
+
+    swap_victim = unpinned_groups["unit"][1][0]
+    swap_nodes = [extra_id if n == swap_victim else n for n in all_nodes]
+    swap_markers = {k: v for k, v in extra_markers.items() if k != swap_victim}
+    _, _, _, err_swap = rqg._partition_discovered_nodes(
+        e1_spec, {"selected": swap_nodes, "item_markers": swap_markers}, inventory=inv
+    )
+    assert err_swap is not None and "MISSING" in err_swap and "EXTRA" in err_swap
+
+    _, _, _, err_dup = rqg._partition_discovered_nodes(
+        e1_spec, {"selected": [*all_nodes, swap_victim], "item_markers": all_markers}, inventory=inv
+    )
+    assert err_dup is not None and "duplicate" in err_dup.lower()
+
+    remarked_markers = copy.deepcopy(all_markers)
+    remarked_markers[swap_victim] = ["integration"]
+    _, _, _, err_rem = rqg._partition_discovered_nodes(
+        e1_spec, {"selected": all_nodes, "item_markers": remarked_markers}, inventory=inv
+    )
+    assert err_rem is not None and "REMARKED" in err_rem
+
+
+def test_step719_e1_unit_suite_static_purity_guard(ast_cache: AstParseCache, repo_root: Path) -> None:
+    """Step 7.19 Phase 5 Task 5.9 (G7): E1 unit modules must be 100% pure (zero I/O, subprocess, DB, socket, mocks)."""
+    unit_dir = repo_root / "tests" / "unit"
+    forbidden_fixtures = frozenset({
+        "tmp_path", "tmpdir", "tmp_path_factory", "tmpdir_factory",
+        "monkeypatch", "capfd", "capsys", "capfdbinary", "capsysbinary", "mocker",
+    })
+    forbidden_imports = frozenset({"subprocess", "sqlite3", "socket", "tempfile", "unittest.mock"})
+    forbidden_calls = frozenset({
+        "open", "Popen", "chdir", "mkdtemp", "TemporaryDirectory",
+        "write_text", "write_bytes", "read_text", "read_bytes",
+        "mkdir", "unlink", "rmdir", "rmtree", "KardenwortDB", "load_config",
+        "Mock", "MagicMock", "patch",
+    })
+    violations: list[str] = []
+    for path in sorted(unit_dir.glob("test_*.py")):
+        rel = path.relative_to(repo_root).as_posix()
+        tree = ast_cache.parse(path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in forbidden_imports:
+                        violations.append(f"{rel}:{node.lineno}: forbidden import '{alias.name}'")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mod = node.module
+                if mod in forbidden_imports or mod.split(".")[0] in forbidden_imports:
+                    violations.append(f"{rel}:{node.lineno}: forbidden from-import '{mod}'")
+        for fn in tree.body:
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for arg in fn.args.args:
+                if arg.arg in forbidden_fixtures:
+                    violations.append(f"{rel}:{fn.lineno} ({fn.name}): forbidden fixture '{arg.arg}'")
+            for child in ast.walk(fn):
+                if isinstance(child, ast.Call):
+                    if isinstance(child.func, ast.Name) and child.func.id in forbidden_calls:
+                        violations.append(f"{rel}:{child.lineno} ({fn.name}): forbidden call '{child.func.id}()'")
+                    elif isinstance(child.func, ast.Attribute) and child.func.attr in forbidden_calls:
+                        # Allow in-memory wave.open(io.BytesIO(), ...)
+                        if child.func.attr == "open" and isinstance(child.func.value, ast.Name):
+                            if child.func.value.id == "wave":
+                                continue
+                        violations.append(f"{rel}:{child.lineno} ({fn.name}): forbidden call '.{child.func.attr}()'")
+    assert not violations, format_violation(
+        rule="E1 unit modules under tests/unit/ MUST remain strictly pure (zero I/O, subprocess, SQLite, mocks).",
+        because=f"Found {len(violations)} E1 purity violation(s): {violations[:15]}",
+        fix="Move boundary/subprocess/filesystem/SQLite/mock controls to tests/integration/ or tests/static/.",
     )

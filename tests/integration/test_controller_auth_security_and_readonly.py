@@ -11,7 +11,7 @@ import hashlib
 import json
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import socket
 import sqlite3
@@ -31,7 +31,9 @@ import kardenwort_delivery as delivery
 import kardenwort_desk as desk
 import kardenwort_enrichment as enrichment
 from kardenwort_events import EventDispatcher
+import kardenwort_isolation as isolation_cfg
 from kardenwort_isolation import OFFLINE_MOCK_PORT
+import kardenwort_reword as reword
 import kardenwort_secrets as secrets_store
 from kardenwort_state_runtime import refresh_preferences
 from tests.browser_test_server import create_browser_test_server
@@ -2225,8 +2227,32 @@ raise SystemExit(rc)
     assert rqg._run_e7(compact=True) == 1
 
 
+def _write_synthetic_holdout_inventory(
+    holdout_dir: Path,
+    filename: str,
+    node_ids: list[str],
+    item_markers: dict[str, list[str]] | None = None,
+) -> Path:
+    import hashlib
+
+    raw = (holdout_dir / filename).read_bytes()
+    markers = item_markers if item_markers is not None else {nid: [] for nid in node_ids}
+    inv = {
+        "schema_version": 1,
+        "reviewed_revision": "synthetic-fixture-baseline",
+        "test_files": {filename: {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}},
+        "support_files": {},
+        "total_collected": len(node_ids),
+        "node_ids": list(node_ids),
+        "item_markers": markers,
+    }
+    inv_path = holdout_dir / "holdout_inventory.json"
+    inv_path.write_text(json.dumps(inv, indent=2), encoding="utf-8")
+    return inv_path
+
+
 def test_quality_gate_subprocess_holdout_partial_skip_deselection_and_compact_failure(tmp_path: Path):
-    """Step 7.14 Task 5.5: Real subprocess negative controls for holdout skips, deselection, failures, and compact."""
+    """Step 7.14 Task 5.5 + Step 7.19 Task 5.4: Explicit synthetic holdout fixture controls & output redaction."""
     holdout_dir = tmp_path / "synthetic-holdout"
     holdout_dir.mkdir()
     (holdout_dir / "test_synthetic_holdout.py").write_text(
@@ -2237,24 +2263,40 @@ def test_quality_gate_subprocess_holdout_partial_skip_deselection_and_compact_fa
         "    pytest.skip('forced skip')\n",
         encoding="utf-8",
     )
-    # 1. Partial skip in real holdout subprocess fails by default and passes as non-certifying only with --allow-skip.
-    proc_fail = _run_child_python(
+    _write_synthetic_holdout_inventory(
+        holdout_dir,
+        "test_synthetic_holdout.py",
+        ["test_synthetic_holdout.py::test_ok", "test_synthetic_holdout.py::test_skipped"],
+    )
+    # 0. Implicit certifying CLI run against in-tree synthetic fixture MUST fail explicitly (Task 5.4 G4).
+    proc_cert_reject = _run_child_python(
         "from scripts import run_quality_gate as rqg\n"
         "raise SystemExit(rqg.main(['--tier', 'holdout', '--compact']))\n",
         extra_env={"KARDENWORT_HOLDOUT_ROOT": str(holdout_dir)},
     )
+    assert proc_cert_reject.returncode == 1
+    assert "outside public repository" in proc_cert_reject.stdout
+
+    # 1. Partial skip with explicit fixture baseline fails strictly and passes non-certifying only with allow_skip.
+    proc_fail = _run_child_python(
+        "from scripts import run_quality_gate as rqg\n"
+        "raise SystemExit(rqg._run_holdout(compact=True, allow_skip=False, synthetic_fixture_mode=True))\n",
+        extra_env={"KARDENWORT_HOLDOUT_ROOT": str(holdout_dir)},
+    )
     assert proc_fail.returncode == 1, proc_fail.stdout + proc_fail.stderr
     assert "[FAIL] holdout" in proc_fail.stdout and "skipped tests" in proc_fail.stdout
+    assert "test_synthetic_holdout" not in proc_fail.stdout and "test_skipped" not in proc_fail.stdout
 
     proc_opt = _run_child_python(
         "from scripts import run_quality_gate as rqg\n"
-        "raise SystemExit(rqg.main(['--tier', 'holdout', '--compact', '--allow-skip']))\n",
+        "raise SystemExit(rqg._run_holdout(compact=True, allow_skip=True, synthetic_fixture_mode=True))\n",
         extra_env={"KARDENWORT_HOLDOUT_ROOT": str(holdout_dir)},
     )
     assert proc_opt.returncode == 0, proc_opt.stdout + proc_opt.stderr
     assert "[SKIP] holdout" in proc_opt.stdout and "non-certifying" in proc_opt.stdout
+    assert "test_synthetic_holdout" not in proc_opt.stdout
 
-    # 2. Failing holdout test MUST STILL FAIL even with --allow-skip, emitting compact failure line.
+    # 2. Failing holdout test MUST STILL FAIL even with allow_skip=True and redact private IDs from public output.
     (holdout_dir / "test_synthetic_holdout.py").write_text(
         "import pytest\n"
         "def test_boom():\n"
@@ -2263,21 +2305,26 @@ def test_quality_gate_subprocess_holdout_partial_skip_deselection_and_compact_fa
         "    pytest.skip('forced skip')\n",
         encoding="utf-8",
     )
+    _write_synthetic_holdout_inventory(
+        holdout_dir,
+        "test_synthetic_holdout.py",
+        ["test_synthetic_holdout.py::test_boom", "test_synthetic_holdout.py::test_skipped"],
+    )
     proc_boom = _run_child_python(
         "from scripts import run_quality_gate as rqg\n"
-        "raise SystemExit(rqg.main(['--tier', 'holdout', '--compact', '--allow-skip']))\n",
+        "raise SystemExit(rqg._run_holdout(compact=True, allow_skip=True, synthetic_fixture_mode=True))\n",
         extra_env={"KARDENWORT_HOLDOUT_ROOT": str(holdout_dir)},
     )
     assert proc_boom.returncode == 1, proc_boom.stdout + proc_boom.stderr
-    assert "[FAIL] holdout" in proc_boom.stdout
-    assert "FAILED " in proc_boom.stdout
+    assert "[FAIL] holdout" in proc_boom.stdout and "private details redacted" in proc_boom.stdout
+    assert "test_boom" not in proc_boom.stdout and "test_synthetic_holdout" not in proc_boom.stdout
 
-    # 3. Empty holdout dir (0 tests executed) fails even with --allow-skip.
+    # 3. Empty holdout dir (0 tests executed) fails even with allow_skip=True.
     empty_holdout = tmp_path / "empty-holdout"
     empty_holdout.mkdir()
     proc_empty = _run_child_python(
         "from scripts import run_quality_gate as rqg\n"
-        "raise SystemExit(rqg.main(['--tier', 'holdout', '--compact', '--allow-skip']))\n",
+        "raise SystemExit(rqg._run_holdout(compact=True, allow_skip=True, synthetic_fixture_mode=True))\n",
         extra_env={"KARDENWORT_HOLDOUT_ROOT": str(empty_holdout)},
     )
     assert proc_empty.returncode == 1, proc_empty.stdout + proc_empty.stderr
@@ -2285,7 +2332,7 @@ def test_quality_gate_subprocess_holdout_partial_skip_deselection_and_compact_fa
 
 
 def test_phase1_quality_gate_subprocess_negative_controls(tmp_path: Path):
-    """Step 7.15 Task 1.5: Real holdout subprocess rejects xfail, xpass, env narrowing, teardown & collect errors."""
+    """Step 7.15 Task 1.5 + Step 7.19 Task 5.4: Explicit holdout subprocess controls reject xfail/xpass/narrowing."""
     import sys
     from scripts import run_quality_gate as rqg
 
@@ -2296,6 +2343,8 @@ def test_phase1_quality_gate_subprocess_negative_controls(tmp_path: Path):
             "def test_ok():\n    assert True\n"
             "@pytest.mark.xfail(reason='hide fail')\n"
             "def test_xf():\n    assert False\n",
+            ["test_case.py::test_ok", "test_case.py::test_xf"],
+            {"test_case.py::test_ok": [], "test_case.py::test_xf": ["xfail"]},
             {},
         ),
         (
@@ -2304,12 +2353,16 @@ def test_phase1_quality_gate_subprocess_negative_controls(tmp_path: Path):
             "def test_ok():\n    assert True\n"
             "@pytest.mark.xfail(strict=False, reason='unexpected pass')\n"
             "def test_xp():\n    assert True\n",
+            ["test_case.py::test_ok", "test_case.py::test_xp"],
+            {"test_case.py::test_ok": [], "test_case.py::test_xp": ["xfail"]},
             {},
         ),
         (
             "env_narrow",
             "def test_ok():\n    assert True\n"
             "def test_other():\n    assert True\n",
+            ["test_case.py::test_ok", "test_case.py::test_other"],
+            None,
             {"PYTEST_ADDOPTS": "-k test_ok"},
         ),
         (
@@ -2318,38 +2371,47 @@ def test_phase1_quality_gate_subprocess_negative_controls(tmp_path: Path):
             "@pytest.fixture\n"
             "def bad_td():\n    yield\n    raise RuntimeError('boom teardown')\n"
             "def test_td(bad_td):\n    assert True\n",
+            ["test_case.py::test_td"],
+            None,
             {},
         ),
         (
             "collect_err",
             "def test_broken(:\n    pass\n",
+            ["test_case.py::test_broken"],
+            None,
             {},
         ),
     ]
-    for label, source, extra_env in cases:
+    for label, source, node_ids, markers, extra_env in cases:
         case_dir = tmp_path / f"holdout-{label}"
         case_dir.mkdir()
         (case_dir / "test_case.py").write_text(source, encoding="utf-8")
+        _write_synthetic_holdout_inventory(case_dir, "test_case.py", node_ids, markers)
         env = {"KARDENWORT_HOLDOUT_ROOT": str(case_dir), **extra_env}
         proc = _run_child_python(
             "from scripts import run_quality_gate as rqg\n"
-            "raise SystemExit(rqg.main(['--tier', 'holdout', '--compact', '--allow-skip']))\n",
+            "raise SystemExit(rqg._run_holdout(compact=True, allow_skip=True, synthetic_fixture_mode=True))\n",
             extra_env=env,
         )
         assert proc.returncode == 1, f"{label} should fail: {proc.stdout}\n{proc.stderr}"
         assert "[PASS] holdout" not in proc.stdout, f"{label} emitted certifying PASS: {proc.stdout}"
+        assert "test_case.py" not in proc.stdout, f"{label} leaked private filename: {proc.stdout}"
 
-    # Clean passing holdout certifies without modifying external files or leaving temp report dirs
+    # Clean passing synthetic fixture with explicit baseline succeeds without mutating files or leaving temp dirs
     clean_dir = tmp_path / "holdout-clean"
     clean_dir.mkdir()
     test_file = clean_dir / "test_clean.py"
     test_src = "def test_a():\n    assert 1 == 1\ndef test_b():\n    assert 2 == 2\n"
     test_file.write_text(test_src, encoding="utf-8")
+    _write_synthetic_holdout_inventory(
+        clean_dir, "test_clean.py", ["test_clean.py::test_a", "test_clean.py::test_b"]
+    )
     owned_tmp = tmp_path / "owned-gate-tmp"
     owned_tmp.mkdir()
     proc_ok = _run_child_python(
         "from scripts import run_quality_gate as rqg\n"
-        "raise SystemExit(rqg.main(['--tier', 'holdout', '--compact']))\n",
+        "raise SystemExit(rqg._run_holdout(compact=True, synthetic_fixture_mode=True))\n",
         extra_env={
             "KARDENWORT_HOLDOUT_ROOT": str(clean_dir),
             "TEMP": str(owned_tmp),
@@ -2357,9 +2419,10 @@ def test_phase1_quality_gate_subprocess_negative_controls(tmp_path: Path):
         },
     )
     assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
-    assert "[PASS] holdout" in proc_ok.stdout
+    assert "[PASS] holdout" in proc_ok.stdout and "non-certifying" in proc_ok.stdout
+    assert "test_clean" not in proc_ok.stdout and "test_a" not in proc_ok.stdout
     assert test_file.read_text(encoding="utf-8") == test_src
-    assert list(owned_tmp.glob("kw-gate-*")) == []
+    assert list(owned_tmp.glob("kw-gate-*")) == [] and list(owned_tmp.glob("kw-holdout-*")) == []
 
     # Timeout control via real short child process
     timed = rqg._run_subprocess(
@@ -3369,3 +3432,3241 @@ def test_step719_parent_protected_inventory_and_quiet_window(tmp_path: Path):
     finally:
         if checkout_tmp.exists():
             shutil.rmtree(checkout_tmp, ignore_errors=True)
+
+
+# =============================================================================
+# Step 7.19 Phase 5 Task 5.8 (G7): Reclassified Boundary/Static Controls
+# =============================================================================
+
+
+def test_secrets_lookup_inline_precedence_fail_fast_and_redaction(tmp_path: Path):
+    """Step 7.5 Task 1.1: Inline fixtures win, missing default is empty, explicit missing/malformed fail fast."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    # Missing default store returns empty cleanly
+    empty_cp = configparser.ConfigParser(interpolation=None)
+    assert secrets_store.resolve_secret(empty_cp, "server", "api_key", env={}, home_dir=fake_home) == ""
+
+    # Inline ConfigParser value takes precedence over external secrets.ini
+    store_path = secrets_store.ensure_secrets_store(fake_home / ".kardenwort" / "secrets.ini")
+    store_path.write_text(
+        "[server]\napi_key = ext-server-secret\n[intellifiller]\napi_key = ext-llm-secret\n",
+        encoding="utf-8",
+    )
+    inline_cp = configparser.ConfigParser(interpolation=None)
+    inline_cp.read_dict({"server": {"api_key": "inline-fixture-token"}})
+    assert (
+        secrets_store.resolve_secret(inline_cp, "server", "api_key", env={}, home_dir=fake_home)
+        == "inline-fixture-token"
+    )
+    assert (
+        secrets_store.resolve_secret(empty_cp, "server", "api_key", env={}, home_dir=fake_home)
+        == "ext-server-secret"
+    )
+
+    # Redaction collects inline + external + extra without duplicates
+    redacted = secrets_store.collect_redaction_secrets(
+        inline_cp,
+        extra=("ext-server-secret", "extra-token"),
+        env={},
+        home_dir=fake_home,
+    )
+    assert redacted == ("ext-server-secret", "extra-token", "inline-fixture-token", "ext-llm-secret")
+
+    # Missing explicit overrides fail fast
+    missing_file = tmp_path / "does-not-exist.ini"
+    with pytest.raises(ValueError, match="not found"):
+        secrets_store.resolve_secret(
+            empty_cp,
+            "server",
+            "api_key",
+            env={"KARDENWORT_SECRETS_FILE": str(missing_file)},
+            home_dir=fake_home,
+        )
+    with pytest.raises(ValueError, match="not found"):
+        secrets_store.resolve_secret(
+            empty_cp,
+            "server",
+            "api_key",
+            env={"KARDENWORT_HOME": str(tmp_path / "missing-home")},
+            home_dir=fake_home,
+        )
+    bad_cfg_cp = configparser.ConfigParser(interpolation=None)
+    bad_cfg_cp.read_dict({"secrets": {"secrets_file": str(missing_file)}})
+    with pytest.raises(ValueError, match="not found"):
+        secrets_store.resolve_secret(bad_cfg_cp, "server", "api_key", env={}, home_dir=fake_home)
+
+    # Malformed secrets.ini fails fast without leaking secret text in the error message
+    raw_secret_marker = "SUPER_SECRET_RAW_TOKEN_9988"
+    malformed_path = tmp_path / "malformed.ini"
+    malformed_path.write_text(f"not_a_section = {raw_secret_marker}\n", encoding="utf-8")
+    with pytest.raises(ValueError) as exc_info:
+        secrets_store.load_secrets_config(
+            empty_cp,
+            env={"KARDENWORT_SECRETS_FILE": str(malformed_path)},
+            home_dir=fake_home,
+        )
+    assert raw_secret_marker not in str(exc_info.value)
+
+
+def test_secrets_posix_mode_bitmask_audit(tmp_path: Path, caplog):
+    """Step 7.5 Task 1.1: POSIX mode checks flag group/world bits (mode & 0o077) and allow 0o600."""
+    target = tmp_path / "secrets.ini"
+    target.write_text("[server]\napi_key =\n", encoding="utf-8")
+
+    assert secrets_store.is_unsafe_posix_mode(0o100600) is False
+    assert secrets_store.is_unsafe_posix_mode(0o600) is False
+    for unsafe_mode in (0o100644, 0o100660, 0o100604, 0o100640, 0o100777):
+        assert secrets_store.is_unsafe_posix_mode(unsafe_mode) is True
+
+    assert secrets_store.check_posix_permissions(target, os_name="nt", st_mode=0o100644) is None
+    assert secrets_store.check_posix_permissions(target, os_name="posix", st_mode=0o100600) is None
+
+    with caplog.at_level(logging.WARNING, logger=secrets_store.logger.name):
+        warn_msg = secrets_store.check_posix_permissions(target, os_name="posix", st_mode=0o100644)
+    assert warn_msg is not None and "0o644" in warn_msg
+    assert any("0o644" in rec.getMessage() for rec in caplog.records)
+
+
+def test_secrets_tilde_escape_guard_and_delivery_enrichment_base_dir_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Step 7.6 Task 1.4: Repeated separators after ~ cannot escape home_dir; delivery/enrichment honor base_dir."""
+    posix_home = PurePosixPath("/home/alice")
+    win_home = PureWindowsPath(r"C:\Users\alice")
+
+    assert secrets_store.resolve_secrets_path(
+        env={"KARDENWORT_SECRETS_FILE": "~//etc/secrets.ini"}, home_dir=posix_home
+    ) == PurePosixPath("/home/alice/etc/secrets.ini")
+    assert secrets_store.resolve_secrets_path(
+        env={"KARDENWORT_SECRETS_FILE": "~///etc/secrets.ini"}, home_dir=posix_home
+    ) == PurePosixPath("/home/alice/etc/secrets.ini")
+    assert secrets_store.resolve_secrets_path(
+        env={"KARDENWORT_SECRETS_FILE": r"~\\Windows\secrets.ini"}, home_dir=win_home
+    ) == PureWindowsPath(r"C:\Users\alice\Windows\secrets.ini")
+    assert secrets_store.resolve_secrets_path(
+        env={"KARDENWORT_SECRETS_FILE": "~/\\nested/secrets.ini"}, home_dir=posix_home
+    ) == PurePosixPath("/home/alice/nested/secrets.ini")
+    assert secrets_store.resolve_secrets_path(
+        env={"KARDENWORT_SECRETS_FILE": "~/"}, home_dir=posix_home
+    ) == posix_home
+    assert secrets_store.resolve_secrets_path(
+        env={"KARDENWORT_SECRETS_FILE": "~//"}, home_dir=win_home
+    ) == win_home
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    empty_cp = configparser.ConfigParser(interpolation=None)
+    for bare_tilde in ("~", "~/", "~//"):
+        with pytest.raises(ValueError, match="not a regular file"):
+            secrets_store.load_secrets_config(
+                empty_cp,
+                env={"KARDENWORT_SECRETS_FILE": bare_tilde},
+                home_dir=fake_home,
+            )
+
+    cfg_dir = tmp_path / "cfg_root"
+    cfg_dir.mkdir()
+    (cfg_dir / "rel-secrets.ini").write_text(
+        "[server]\n"
+        "api_key = rel-srv-token\n"
+        "[intellifiller]\n"
+        "api_key = rel-llm-token\n",
+        encoding="utf-8",
+    )
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+    monkeypatch.delenv("KARDENWORT_SECRETS_FILE", raising=False)
+    monkeypatch.delenv("KARDENWORT_HOME", raising=False)
+    monkeypatch.chdir(other_cwd)
+
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict(
+        {
+            "secrets": {"secrets_file": "./rel-secrets.ini"},
+            "server": {"host": "127.0.0.1", "port": "18335", "api_key": ""},
+            "services": {"intellifiller_server_url": "http://127.0.0.1:8083"},
+            "intellifiller": {"model": "demo-model", "api_key": ""},
+        }
+    )
+
+    stage_req = delivery._build_stage_request(cfg, "20261216204612", {"stage": "done"}, base_dir=cfg_dir)
+    assert stage_req.get_header("X-api-token") == "rel-srv-token"
+    assert enrichment.provider_options(cfg, base_dir=cfg_dir)["api_key"] == "rel-llm-token"
+
+    seen_api_keys: list[str | None] = []
+
+    def _stub_query(*, rows, api_key=None, **_kwargs):
+        seen_api_keys.append(api_key)
+        return {
+            "status": "success",
+            "enriched_rows": [
+                {"row_id": row["row_id"], "WordDestination": "дом"} for row in rows
+            ],
+        }
+
+    batch_patches = enrichment.request_batch(
+        [{"row_id": 0, "WordSource": "Haus"}],
+        "de_default",
+        "de",
+        cfg,
+        _stub_query,
+        base_dir=cfg_dir,
+    )
+    assert batch_patches == {0: {"WordDestination": "дом"}}
+
+    headers = ["WordSource", "WordDestination", "SentenceSourceIndex", "TokenOrder"]
+    rows = [["Haus", "", "1", "0"]]
+    selection = reword.RewordSelection(keys=((1, 0),), rows=(0,), visuals=(0,), visual_keys=(((1, 0), 0),))
+    _, enriched_rows, _ = enrichment.enrich_rows(
+        rows, headers, selection, "de", "de_default", cfg, _stub_query, base_dir=cfg_dir,
+    )
+    assert enriched_rows[0][1] == "дом"
+    assert seen_api_keys == ["rel-llm-token", "rel-llm-token"]
+
+    req_key = enrichment.progressive_request_key(
+        [{"row_id": 0, "WordSource": "Haus"}],
+        "de_default",
+        "de",
+        "ru",
+        cfg,
+        base_dir=cfg_dir,
+    )
+    assert req_key[0][3] == "rel-llm-token"
+
+
+def test_split_gap_limit_fail_fast_owner_decision_1a(tmp_path: Path):
+    """Step 7.5 Task 1.4 (Decision 1A): Invalid split_gap_limit fails fast; absent/empty defaults to 60."""
+    assert desk._coerce_split_gap_limit(None) == 60
+    assert desk._coerce_split_gap_limit("") == 60
+    assert desk._coerce_split_gap_limit("   ") == 60
+    assert desk._coerce_split_gap_limit("0") == 0
+    assert desk._coerce_split_gap_limit("15") == 15
+    assert desk._coerce_split_gap_limit(42) == 42
+
+    for bad_val in ("abc", "-1", "1.5", -5, True, False, 3.14):
+        with pytest.raises(ValueError, match="split_gap_limit"):
+            desk._coerce_split_gap_limit(bad_val)
+
+    cp_absent = configparser.ConfigParser(interpolation=None)
+    desk._migrate_config(cp_absent)
+    assert cp_absent.getint(desk.SEC_SETTINGS, "split_gap_limit") == 60
+
+    cp_empty = configparser.ConfigParser(interpolation=None)
+    cp_empty.read_dict({desk.SEC_SETTINGS: {"split_gap_limit": ""}})
+    desk._migrate_config(cp_empty)
+    assert cp_empty.getint(desk.SEC_SETTINGS, "split_gap_limit") == 60
+
+    for bad_ini in ("abc", "-2", "1.5"):
+        cp_bad = configparser.ConfigParser(interpolation=None)
+        cp_bad.read_dict({desk.SEC_SETTINGS: {"split_gap_limit": bad_ini}})
+        with pytest.raises(ValueError, match="split_gap_limit"):
+            desk._migrate_config(cp_bad)
+
+    mapping = tmp_path / "anki-mapping.ini"
+    mapping.write_text("", encoding="utf-8")
+    ini_file = tmp_path / "bad_gap.ini"
+    ini_file.write_text(
+        "[settings]\nanki_mapping_file = ./anki-mapping.ini\nsplit_gap_limit = abc\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="split_gap_limit"):
+        desk.load_config(ini_file)
+
+
+def test_run_goldens_cli_mutual_exclusion_and_output_verification(tmp_path: Path):
+    """Step 7.8 Task 1.4: Mutually exclusive --isolated/--live-unsafe flags and strict HTML/SQLite golden verifier."""
+    import sqlite3
+    from profiling import run_goldens
+
+    parser = run_goldens.build_arg_parser()
+    assert parser.parse_args([]).live_unsafe is False
+    iso_args = parser.parse_args(["--isolated"])
+    assert iso_args.isolated is True and iso_args.live_unsafe is False
+    live_args = parser.parse_args(["--live-unsafe"])
+    assert live_args.live_unsafe is True and live_args.isolated is False
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["--isolated", "--live-unsafe"])
+    assert exc_info.value.code == 2
+
+    class _SmcStub:
+        def get_expected_window_count(self, n: int) -> int:
+            return n + 1
+
+    zid = "20261217120001"
+    db_path = tmp_path / "golden_check.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("CREATE TABLE sessions (zid TEXT PRIMARY KEY)")
+        conn.execute(
+            "CREATE TABLE sentences (session_zid TEXT, sentence_index INTEGER, sentence_destination TEXT)"
+        )
+        conn.execute("CREATE TABLE words (session_zid TEXT, lemma TEXT, word_destination TEXT)")
+        conn.execute("INSERT INTO sessions (zid) VALUES (?)", (zid,))
+        conn.execute(
+            "INSERT INTO sentences (session_zid, sentence_index, sentence_destination) VALUES (?, 1, 'tr1')",
+            (zid,),
+        )
+        conn.execute(
+            "INSERT INTO sentences (session_zid, sentence_index, sentence_destination) VALUES (?, 2, 'tr2')",
+            (zid,),
+        )
+        conn.execute(
+            "INSERT INTO words (session_zid, lemma, word_destination) VALUES (?, 'house', 'дом')",
+            (zid,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    bootstrap_tag = f'<script id="kardenwort-bootstrap" type="application/json">{{"zid": "{zid}"}}</script>'
+    valid_html = f"<!DOCTYPE html><html><body>{bootstrap_tag}<div>{zid}</div></body></html>"
+    html_bytes, db_sents, db_words, passed = run_goldens._verify_isolated_golden_output(
+        valid_html,
+        db_path,
+        zid,
+        "First sentence.\nSecond sentence.",
+        ["s1", "s2"],
+        3,
+        _SmcStub(),
+        spacy_requests=1,
+        translation_requests=1,
+        expect_text_translations=True,
+        expect_word_translations=True,
+    )
+    assert html_bytes == len(valid_html.encode("utf-8"))
+    assert db_sents == 2 and db_words == 1 and passed is True
+
+    # Rejects empty HTML, missing <html>, missing ZID, missing/invalid bootstrap JSON, ZID mismatch
+    bad_htmls = (
+        "",
+        "   ",
+        f"<div>{zid}</div>",
+        "<html><body>no-id</body></html>",
+        f"<html><body><div>{zid}</div></body></html>",
+        f'<html><body><script id="kardenwort-bootstrap">{{bad json</script><div>{zid}</div></body></html>',
+        (
+            '<html><body><script id="kardenwort-bootstrap">'
+            f'{{"zid":"99999999999999"}}</script><div>{zid}</div></body></html>'
+        ),
+    )
+    for bad_html in bad_htmls:
+        with pytest.raises(AssertionError):
+            run_goldens._verify_isolated_golden_output(
+                bad_html, db_path, zid, "Hello world.", ["s1", "s2"], 3, _SmcStub()
+            )
+    # Rejects per-fixture bounds violation, zero twin traffic, window mismatch, missing DB, sentence mismatch
+    with pytest.raises(AssertionError, match="outside"):
+        run_goldens._verify_isolated_golden_output(
+            valid_html,
+            db_path,
+            zid,
+            "Hello world.",
+            ["s1", "s2"],
+            3,
+            _SmcStub(),
+            fixture_name="20260807190100-golden.en",
+        )
+    with pytest.raises(AssertionError, match="SpaCy"):
+        run_goldens._verify_isolated_golden_output(
+            valid_html, db_path, zid, "Hello world.", ["s1", "s2"], 3, _SmcStub(), spacy_requests=0
+        )
+    with pytest.raises(AssertionError, match="Translation"):
+        run_goldens._verify_isolated_golden_output(
+            valid_html,
+            db_path,
+            zid,
+            "Hello world.",
+            ["s1", "s2"],
+            3,
+            _SmcStub(),
+            translation_requests=0,
+            expect_text_translations=True,
+        )
+    with pytest.raises(AssertionError):
+        run_goldens._verify_isolated_golden_output(
+            valid_html, db_path, zid, "Hello world.", ["s1", "s2"], 2, _SmcStub()
+        )
+    with pytest.raises(AssertionError):
+        run_goldens._verify_isolated_golden_output(
+            valid_html, tmp_path / "missing.db", zid, "Hello world.", ["s1", "s2"], 3, _SmcStub()
+        )
+    with pytest.raises(AssertionError):
+        run_goldens._verify_isolated_golden_output(
+            valid_html, db_path, zid, "Hello world.", ["s1"], 2, _SmcStub()
+        )
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("UPDATE sentences SET sentence_destination = ''")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(AssertionError, match="sentence translations"):
+        run_goldens._verify_isolated_golden_output(
+            valid_html,
+            db_path,
+            zid,
+            "Hello world.",
+            ["s1", "s2"],
+            3,
+            _SmcStub(),
+            expect_text_translations=True,
+        )
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DELETE FROM words")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(AssertionError):
+        run_goldens._verify_isolated_golden_output(
+            valid_html, db_path, zid, "Hello world.", ["s1", "s2"], 3, _SmcStub()
+        )
+
+
+def test_quality_gate_non_silent_skip_failures_and_allow_skip_opt_in(tmp_path: Path):
+    """Step 7.8 Task 1.5: Unconfigured holdout, all-skipped E5, missing openspec, and missing clone DB fail."""
+    from scripts import run_quality_gate as rqg
+
+    assert rqg.parse_args(["--tier", "holdout"]).allow_skip is False
+    assert rqg.parse_args(["--tier", "holdout", "--allow-skip"]).allow_skip is True
+
+    assert rqg._run_holdout(compact=True, allow_skip=False, env={}) == 1
+    assert rqg._run_holdout(compact=True, allow_skip=True, env={}) == 0
+
+    missing_db = tmp_path / "missing_live.db"
+    assert rqg._run_clone(compact=True, allow_skip=False, live_db_path=missing_db) == 1
+    assert rqg._run_clone(compact=True, allow_skip=True, live_db_path=missing_db) == 0
+
+    all_skipped = rqg.StepOutcome("E5", True, 0.5, "10 skipped in 0.50s", details="10 skipped in 0.50s")
+    e5_fail = rqg._evaluate_e5_outcome(all_skipped, allow_skip=False)
+    assert e5_fail.ok is False and e5_fail.skipped is False
+    e5_opt = rqg._evaluate_e5_outcome(all_skipped, allow_skip=True)
+    assert e5_opt.ok is True and e5_opt.skipped is True
+
+    # Step 7.13 Task 4.1: partial skips ALSO fail under allow_skip=False across E5, clone, holdout, and E0
+    partial_skip = rqg.StepOutcome(
+        "clone", True, 0.7, "1 passed, 2 skipped in 0.70s", details="1 passed, 2 skipped in 0.70s"
+    )
+    partial_fail = rqg._evaluate_skip_sensitive_outcome(partial_skip, allow_skip=False, hint="fix skips")
+    assert partial_fail.ok is False and partial_fail.skipped is False
+    partial_opt = rqg._evaluate_skip_sensitive_outcome(partial_skip, allow_skip=True, hint="fix skips")
+    assert partial_opt.ok is True and partial_opt.skipped is True
+
+    e5_passed = rqg.StepOutcome("E5", True, 1.0, "11 passed in 1.00s", details="11 passed in 1.00s")
+    assert rqg._evaluate_e5_outcome(e5_passed, allow_skip=False) == e5_passed
+
+    # Passing _run_subprocess prefers stdout summary over trailing stderr warnings
+    assert rqg._select_subprocess_summary(
+        "[PASS] isolated goldens (10 fixture(s))",
+        "DeprecationWarning: trailing stderr noise",
+        ok=True,
+        returncode=0,
+    ) == "[PASS] isolated goldens (10 fixture(s))"
+    assert "fatal stderr" in rqg._select_subprocess_summary("partial stdout", "fatal stderr", ok=False, returncode=1)
+
+    # Auto-discovery of sibling wiki/ when openspec/ exists
+    from tests.static import test_docs_and_intent_hygiene as wiki_mod
+
+    vault_like = tmp_path / "vault"
+    (vault_like / "openspec").mkdir(parents=True)
+    (vault_like / "wiki").mkdir(parents=True)
+    (vault_like / "wiki" / "index.md").write_text("---\nokf_version: '0.3'\n---\n", encoding="utf-8")
+    assert rqg._discover_wiki_root(vault_like, env={}) == (vault_like / "wiki").resolve()
+    assert wiki_mod.resolve_wiki_root(vault_like, env={}) == (vault_like / "wiki").resolve()
+    assert wiki_mod.resolve_wiki_root(tmp_path / "no-openspec", env={}) is None
+
+    os_fail = rqg._step_openspec_validate(allow_skip=False, openspec_dir_exists=True, openspec_cmd=None)
+    assert os_fail.ok is False and os_fail.skipped is False
+    os_opt = rqg._step_openspec_validate(allow_skip=True, openspec_dir_exists=True, openspec_cmd=None)
+    assert os_opt.ok is True and os_opt.skipped is True
+
+    assert rqg._resolve_openspec_validate_inputs(
+        True, rqg._UNSET, resolve_cmd=lambda: ["openspec"]
+    ) == (True, ["openspec"])
+    assert rqg._resolve_openspec_validate_inputs(
+        True, None, resolve_cmd=lambda: ["openspec"]
+    ) == (True, None)
+
+
+def test_port_allocators_reject_reserved_and_exhausted_ranges(tmp_path: Path):
+    """Step 7.9/7.10/7.12: Zero-socket checks for reserved, firewall-protected, exhausted, and mixed twin ports."""
+    from http.server import BaseHTTPRequestHandler
+    from kardenwort_isolation import OFFLINE_MOCK_PORT
+    from profiling import run_goldens
+    from tests.browser_test_server import create_browser_test_server
+    from tests.fixtures.sidecar_twins import _plan_suite_twin_kwargs
+    from tests.live_asset_firewall import LiveAssetPolicy, temporary_firewall_policy
+
+    with pytest.raises(ValueError, match="reserved or protected"):
+        create_browser_test_server(BaseHTTPRequestHandler, port=OFFLINE_MOCK_PORT)
+    with pytest.raises(ValueError, match="reserved or protected"):
+        create_browser_test_server(BaseHTTPRequestHandler, port=28081, excluded_ports={28081})
+    with pytest.raises(RuntimeError, match="unblocked ephemeral"):
+        create_browser_test_server(BaseHTTPRequestHandler, excluded_ports=range(49152, 65536))
+    with pytest.raises(ValueError, match="OFFLINE_MOCK_PORT"):
+        run_goldens._bind_isolated_enqueue_server(OFFLINE_MOCK_PORT, frozenset(), "tok")
+    with pytest.raises(ValueError, match="live protected port"):
+        run_goldens._bind_isolated_enqueue_server(28081, frozenset({28081}), "tok")
+
+    # Step 7.10: create_browser_test_server enforces active firewall protected_ports automatically
+    fake_root = tmp_path / "fake-fw-repo"
+    fake_root.mkdir()
+    (fake_root / "config.ini").write_text(
+        "[server]\nport = 18335\n[testing]\nextra_protected_ports = 54321\n",
+        encoding="utf-8",
+    )
+    fake_policy = LiveAssetPolicy.from_repo(fake_root)
+    with temporary_firewall_policy(fake_policy):
+        with pytest.raises(ValueError, match="reserved or protected"):
+            create_browser_test_server(BaseHTTPRequestHandler, port=54321)
+
+    # Step 7.12: mixed ephemeral + explicit twin port planning excludes sibling explicit ports & rejects duplicates
+    mixed_plan = _plan_suite_twin_kwargs(
+        (
+            ("spacy", None, 0),
+            ("translation", None, 52101),
+            ("intellifiller", None, 0),
+            ("ankiconnect", {"port": 52102}, 0),
+        ),
+        protected_ports=(18335, 8081),
+    )
+    assert set(mixed_plan["spacy"]["excluded_ports"]) == {18335, 8081, 52101, 52102}
+    assert set(mixed_plan["intellifiller"]["excluded_ports"]) == {18335, 8081, 52101, 52102}
+    assert mixed_plan["translation"]["port"] == 52101
+    assert set(mixed_plan["translation"]["excluded_ports"]) == {18335, 8081, 52102}
+    assert mixed_plan["ankiconnect"]["port"] == 52102
+    assert set(mixed_plan["ankiconnect"]["excluded_ports"]) == {18335, 8081, 52101}
+    with pytest.raises(ValueError, match="collides with twin spacy"):
+        _plan_suite_twin_kwargs(
+            (
+                ("spacy", {"port": 52101}, 0),
+                ("translation", None, 52101),
+                ("intellifiller", None, 0),
+                ("ankiconnect", None, 0),
+            ),
+            protected_ports=(18335,),
+        )
+
+
+def test_task_1_4_backend_secrets_isolation_and_config_hygiene(tmp_path: Path, monkeypatch):
+    """Step 7.13 Task 1.4: blank-line alignment, secrets ~user/explicit, isolation ipaddress/union, backend hygiene."""
+    import ast
+    import kardenwort_db
+
+    # 1. parse_source_sentences drops blank lines in multi mode even with multi_mode_remove_empty_lines = false
+    for decompose in ("false", "true"):
+        cp_multi = configparser.ConfigParser(interpolation=None)
+        cp_multi.read_dict(
+            {
+                "settings": {"multi_mode_remove_empty_lines": "false"},
+                "sentences_mode": {"multi_mode_decompose": decompose},
+            }
+        )
+        sents, synced_text, _ = desk.parse_source_sentences("A.\n\nB.", "multi", cp_multi)
+        assert sents == ["A.", "B."]
+        assert synced_text == "A.\nB."
+
+    # 2. kardenwort_secrets rejects ~user/... and marks explicit non-default syntax matching default_path as explicit
+    lin_home = PurePosixPath("/home/alice")
+    for bad_tilde in ("~bob/secrets.ini", "~alice"):
+        cp_tilde = configparser.ConfigParser(interpolation=None)
+        cp_tilde.read_dict({"secrets": {"secrets_file": bad_tilde}})
+        with pytest.raises(ValueError, match="named-user tilde"):
+            secrets_store.resolve_secrets_location(cp_tilde, env={}, home_dir=lin_home)
+
+    cp_abs_default = configparser.ConfigParser(interpolation=None)
+    cp_abs_default.read_dict({"secrets": {"secrets_file": "/home/alice/.kardenwort/secrets.ini"}})
+    abs_path, abs_explicit = secrets_store.resolve_secrets_location(cp_abs_default, env={}, home_dir=lin_home)
+    assert abs_path == PurePosixPath("/home/alice/.kardenwort/secrets.ini")
+    assert abs_explicit is True
+
+    missing_explicit_cfg = configparser.ConfigParser(interpolation=None)
+    missing_explicit_cfg.read_dict(
+        {"secrets": {"secrets_file": str(tmp_path / ".kardenwort" / "secrets.ini")}}
+    )
+    with pytest.raises(ValueError, match="not found"):
+        secrets_store.load_secrets_config(missing_explicit_cfg, env={}, home_dir=tmp_path)
+
+    # 3. kardenwort_isolation ipaddress loopback, schemeless/empty-host rejection, and protected port union
+    valid_loopbacks = (
+        "localhost",
+        "localhost.",
+        "127.0.0.1",
+        "127.4.5.6",
+        "::1",
+        "[0:0:0:0:0:0:0:1]",
+        "[::ffff:127.0.0.1]",
+    )
+    for valid_lb in valid_loopbacks:
+        assert isolation_cfg._is_loopback_host(valid_lb) is True, valid_lb
+    for invalid_lb in ("127.example.com", "[::ffff:192.168.1.1]", "example.com", ""):
+        assert isolation_cfg._is_loopback_host(invalid_lb) is False, invalid_lb
+
+    for bad_url in ("127.0.0.1:8081", "localhost:8081", "http://:8081", "http://[]:8081"):
+        bad_url_cp = configparser.ConfigParser(interpolation=None)
+        bad_url_cp.read_dict({"services": {"spacy_server_url": bad_url}})
+        with pytest.raises(ValueError):
+            isolation_cfg.derive_protected_ports(bad_url_cp)
+
+    union_cp = configparser.ConfigParser(interpolation=None)
+    union_cp.read_dict(
+        {
+            "server": {"port": "18335"},
+            "testing": {"controller_port": "18335"},
+        }
+    )
+    with pytest.raises(ValueError, match="collides"):
+        isolation_cfg.TestingIsolationConfig.from_config(union_cp, protected_ports={29999})
+
+    # 4. get_deepl_key normalizes str base_dir; run_google_translation does not resolve deepl_key
+    dl_cfg = configparser.ConfigParser(interpolation=None)
+    dl_cfg.read_dict({"environment": {"deepl_settings_file": "missing-deepl.ini"}})
+    assert desk.get_deepl_key(dl_cfg, str(tmp_path)) is None
+
+    deepl_lookups: list[object] = []
+    seen_google_kwargs: list[dict[str, object]] = []
+    monkeypatch.setattr(desk, "get_deepl_key", lambda *a, **kw: deepl_lookups.append(a) or "SHOULD_NOT_BE_READ")
+    ok_google = {"status": "success", "translated_text": "ok", "provider": "google"}
+    monkeypatch.setattr(
+        desk,
+        "query_translation_server",
+        lambda *a, **kw: seen_google_kwargs.append(kw) or ok_google,
+    )
+    g_cfg = configparser.ConfigParser(interpolation=None)
+    g_cfg.read_dict({"services": {"translation_server_url": "http://127.0.0.1:18082"}})
+    assert str(desk.run_google_translation("Hi", "en", "ru", g_cfg, {"base_dir": str(tmp_path)})) == "ok"
+    assert deepl_lookups == []
+    assert seen_google_kwargs[0]["deepl_api_key"] is None
+
+    # 5. _fast_path_run_tier3_concurrent collects thread errors via future.result()
+    err_exc = desk.TranslationException("rate limited", envelope={"code": "ERR_GOOGLE_RATE_LIMIT"})
+    t3_cfg = configparser.ConfigParser(interpolation=None)
+    t3_cfg.read_dict({"pipeline": {"failover_strategy": "strict", "lemma_provider_chain": "google"}})
+    ctx = desk._LemmaFastPathCtx(
+        source="de",
+        target="ru",
+        config=t3_cfg,
+        resolved_paths={},
+        zid="20261218201401",
+        on_failover=None,
+        strategy="strict",
+        candidates=["google"],
+        active_provider="google",
+        prov_tag="live:google",
+        visited=set(),
+        check_ips=[],
+        provider_order=["google"],
+        extra_kwargs={},
+    )
+    monkeypatch.setattr(desk, "_fast_path_try_single_candidate", lambda _c, _l, _p: (False, "", "live:google", err_exc))
+    t3_res = desk._fast_path_run_tier3_concurrent(ctx, ["Haus", "Baum"], [])
+    assert t3_res.error is err_exc
+
+    # 6. _parse_row_nonneg_int delegates (CC == 1), get_db_logger removed, [secrets] comments cover all 3 sections
+    assert desk._parse_row_nonneg_int(["\u00b2"], 0, 7) == 7
+    assert desk._parse_row_nonneg_int(["42"], -1, 7) == 7
+    assert desk._parse_row_nonneg_int(["42"], 0, 7) == 42
+    assert not hasattr(kardenwort_db, "get_db_logger")
+
+    desk_src = Path(desk.__file__).read_text(encoding="utf-8-sig")
+    tree = ast.parse(desk_src)
+    fn_node = next(
+        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_parse_row_nonneg_int"
+    )
+    assert len(fn_node.body) == 1 and isinstance(fn_node.body[0], ast.Return)
+
+    repo_root = Path(desk.__file__).resolve().parent
+    for cfg_name in ("config.ini", "config.ini.template"):
+        cfg_text = (repo_root / cfg_name).read_text(encoding="utf-8-sig")
+        secrets_block = cfg_text.split("[secrets]", 1)[1].split("[services]", 1)[0]
+        assert "[server]" in secrets_block and "[deepl]" in secrets_block and "[intellifiller]" in secrets_block
+
+
+def test_e7_benchmark_and_golden_completeness_scale_cleanup_and_asset_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Step 7.14 Tasks 5.1-5.2: Reject missing/invalid metrics, bad scales, incomplete runs and failed cleanup."""
+    import math
+    import shutil
+    import sqlite3
+
+    from profiling import run_goldens
+    from scripts import benchmark_release_interactions as bench
+    from tests.live_asset_firewall import (
+        diff_protected_assets,
+        isolate_logging_env,
+        snapshot_protected_assets,
+    )
+
+    # 1. Non-positive, non-finite, or boolean budget scales fail explicitly.
+    valid_min = {
+        "browser": [
+            {
+                "rows": 100,
+                "mode": "lookup",
+                "python_render_ms": 10.0,
+                "page_initialize_ms": 100.0,
+                "invariants": {"rows": 100, "no_page_errors": True},
+                "operations": {op: {"p95_ms": 5.0} for op in bench.REQUIRED_BROWSER_OPERATIONS},
+            },
+            {
+                "rows": 100,
+                "mode": "container",
+                "python_render_ms": 12.0,
+                "page_initialize_ms": 110.0,
+                "invariants": {"rows": 100, "no_page_errors": True},
+                "operations": {op: {"p95_ms": 6.0} for op in bench.REQUIRED_BROWSER_OPERATIONS},
+            },
+        ],
+        "storage": [
+            {
+                "backend": "sqlite",
+                "rows": 100,
+                "cold": {"p95_ms": 20.0},
+                "warm": {"p95_ms": 5.0},
+                "two_clients": {"p95_ms": 10.0},
+                "eight_clients": {"p95_ms": 15.0},
+            },
+            {
+                "backend": "tsv",
+                "rows": 100,
+                "cold": {"p95_ms": 25.0},
+                "warm": {"p95_ms": 8.0},
+                "two_clients": {"p95_ms": 12.0},
+                "eight_clients": {"p95_ms": 18.0},
+            },
+        ],
+    }
+    assert bench.evaluate_latency_budgets(valid_min, require_complete=True, expected_sizes=[100]) == []
+    for bad_scale in (0.0, -1.5, math.nan, math.inf, -math.inf, True):
+        with pytest.raises(ValueError, match="budget_scale"):
+            bench.evaluate_latency_budgets(valid_min, budget_scale=bad_scale)
+
+    # 2. Missing cases, missing metrics, negative or non-finite durations never default to 0.0.
+    empty_violations = bench.evaluate_latency_budgets({"browser": [], "storage": []})
+    assert any("missing required browser" in v for v in empty_violations)
+    assert any("missing required storage" in v for v in empty_violations)
+
+    missing_metric = {
+        "browser": [
+            {
+                "rows": 100,
+                "mode": "lookup",
+                "page_initialize_ms": -1.0,
+                "operations": {"membership": {"p95_ms": math.nan}},
+            }
+        ],
+        "storage": [{"backend": "sqlite", "rows": 100, "cold": {}, "warm": {"p95_ms": math.inf}}],
+    }
+    metric_violations = bench.evaluate_latency_budgets(
+        missing_metric, require_complete=True, expected_sizes=[100]
+    )
+    assert any("missing required metric 'python_render_ms'" in v for v in metric_violations)
+    assert any("invalid metric 'page_initialize_ms'" in v for v in metric_violations)
+    assert any("missing required operation(s)" in v for v in metric_violations)
+    assert any("invalid metric 'p95_ms'" in v for v in metric_violations)
+    assert any("missing required browser benchmark case: rows=100, mode=container" in v for v in metric_violations)
+    assert any("missing required storage benchmark case: backend=tsv, rows=100" in v for v in metric_violations)
+
+    # 3. Golden summary completeness requires all 10 fixtures when unfiltered & rejects invalid elapsed_ms.
+    fake_runs = [{"dir": Path("20260807190100-golden.en")}]
+    partial_entries = [
+        {"fixture": "20260807190100-golden.en", "elapsed_ms": -2.0, "checks_passed": True, "html_bytes": 0}
+    ]
+    golden_errs = run_goldens._validate_golden_summary_entries(
+        fake_runs, partial_entries, require_all_fixtures=True, dry_run=False
+    )
+    assert any("missing required golden fixture(s)" in e for e in golden_errs)
+    assert any("invalid elapsed_ms" in e for e in golden_errs)
+    assert any("invalid html_bytes" in e for e in golden_errs)
+
+    # 4. Cleanup verification fails honestly when removal fails instead of ignoring errors.
+    victim = tmp_path / "temp-out" / "run-1"
+    victim.mkdir(parents=True)
+    (victim / "measurements.json").write_text("{}", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(shutil, "rmtree", lambda p: (_ for _ in ()).throw(PermissionError("locked")))
+        ok_b, err_b = bench._cleanup_default_temp_dir(victim)
+        ok_g, err_g = run_goldens._cleanup_default_temp_dir(victim)
+    assert ok_b is False and "PermissionError" in (err_b or "")
+    assert ok_g is False and "PermissionError" in (err_g or "")
+    assert bench._cleanup_default_temp_dir(victim) == (True, None)
+    assert not victim.exists()
+
+    # 5. Logging env isolation clears SSLKEYLOGFILE and redirects CHROME_LOG_FILE to owned directory.
+    iso_env, chrome_log = isolate_logging_env(
+        tmp_path / "owned-logs", base_env={"SSLKEYLOGFILE": "C:/leaked/tls.log", "OTHER": "1"}
+    )
+    assert "SSLKEYLOGFILE" not in iso_env
+    assert iso_env["CHROME_LOG_FILE"] == str(chrome_log)
+    assert chrome_log.parent == (tmp_path / "owned-logs").resolve()
+
+    # 6. Owned reproduction of log-append and SQLite WAL/SHM sidecar observation without touching secrets.
+    fake_repo = tmp_path / "owned-repo"
+    (fake_repo / "data").mkdir(parents=True)
+    (fake_repo / "results").mkdir()
+    (fake_repo / "favorites").mkdir()
+    (fake_repo / "config.ini").write_text(
+        "[storage]\nsqlite_db_path = data/owned.db\n[settings]\nanki_mapping_file = anki-mapping.ini\n",
+        encoding="utf-8",
+    )
+    (fake_repo / "anki-mapping.ini").write_text("[fields]\nWordSource\n", encoding="utf-8")
+    (fake_repo / "debug.log").write_text("line1\n", encoding="utf-8")
+    owned_db = fake_repo / "data" / "owned.db"
+    c = sqlite3.connect(str(owned_db))
+    c.execute("PRAGMA journal_mode=WAL;")
+    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+    c.commit()
+    c.close()
+
+    snap_before = snapshot_protected_assets(fake_repo)
+    assert "secrets" not in " ".join(snap_before.keys())
+    # Reproducing 153-byte log append + WAL-mode mode=ro reader sidecar observation on owned copy.
+    (fake_repo / "debug.log").write_text("line1\n[owned-repro] appended line\n", encoding="utf-8")
+    ro_conn = sqlite3.connect(f"{owned_db.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        ro_conn.execute("SELECT COUNT(*) FROM t;").fetchone()
+        snap_during = snapshot_protected_assets(fake_repo)
+    finally:
+        ro_conn.close()
+    deltas = diff_protected_assets(snap_before, snap_during)
+    delta_classes = {d["key"]: d["class"] for d in deltas}
+    assert delta_classes.get("debug.log") == "log"
+    assert snap_during["db_main"]["sha256"] == snap_before["db_main"]["sha256"]
+    assert "db_shm" in delta_classes or "db_wal" in delta_classes
+
+
+def test_entropy_scanner_and_shared_gate_outcome_accounting_negative_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """Step 7.14 Tasks 5.3 & 5.5: Exact entropy identities (>50 items, swaps, stale, scan errors) & mandatory tiers."""
+    from scripts import run_quality_gate as rqg
+
+    # 1. Entropy: swapped identity at constant count MUST fail naming BOTH unexpected and stale.
+    reviewed = {
+        "dupA: a.js, b.js": {"evidence": "caller A", "reason": "distinct contracts"},
+        "dupB: a.js, b.js": {"evidence": "caller B", "reason": "distinct contracts"},
+    }
+    swapped_out = rqg._evaluate_entropy_category(
+        "entropy:js_duplicates",
+        ["dupA: a.js, b.js", "dupC: a.js, b.js"],
+        reviewed,
+        elapsed=0.01,
+        evidence_ref="scripts/entropy_dispositions.json",
+    )
+    assert swapped_out.ok is False
+    assert "UNEXPECTED: dupC: a.js, b.js" in swapped_out.details
+    assert "STALE: dupB: a.js, b.js" in swapped_out.details
+
+    # 2. Entropy: >50 unexpected items MUST ALL appear in compact output (zero 50-item truncation).
+    many_items = [f"dup_{i:03d}: a.js, b.js" for i in range(65)]
+    many_out = rqg._evaluate_entropy_category(
+        "entropy:js_duplicates",
+        many_items,
+        {},
+        elapsed=0.01,
+        evidence_ref="scripts/entropy_dispositions.json",
+    )
+    assert many_out.ok is False
+    rqg._print_outcome(many_out, compact=True)
+    printed_many = capsys.readouterr().out
+    assert "UNEXPECTED: dup_000: a.js, b.js" in printed_many
+    assert "UNEXPECTED: dup_064: a.js, b.js" in printed_many
+
+    # 3. Entropy: wildcard or blank evidence/reason dispositions MUST fail explicitly.
+    bad_disp = {
+        "dup*: a.js, b.js": {"evidence": "x", "reason": "y"},
+        "dupEmpty: a.js, b.js": {"evidence": "", "reason": "missing evidence"},
+    }
+    invalid_out = rqg._evaluate_entropy_category(
+        "entropy:js_duplicates",
+        [],
+        bad_disp,
+        elapsed=0.01,
+        evidence_ref="scripts/entropy_dispositions.json",
+    )
+    assert invalid_out.ok is False
+    assert "INVALID: wildcard forbidden" in invalid_out.details
+    assert "INVALID: disposition 'dupEmpty: a.js, b.js' missing non-empty evidence or reason" in invalid_out.details
+
+    # 4. Entropy: missing JS roots or missing dispositions file produces explicit SCAN_ERROR failure.
+    empty_repo = tmp_path / "empty-entropy-repo"
+    empty_repo.mkdir()
+    assert rqg._run_entropy(compact=True, repo_root=empty_repo, dispositions_path=tmp_path / "nope.json") == 1
+    scan_out = capsys.readouterr().out
+    assert "SCAN_ERROR:" in scan_out
+
+    # 5. Shared mandatory outcome accounting across E0 static, E1-E5, canonical, clone, holdout.
+    for tier in ("pytest:static", "E1", "E2", "E3", "E4", "E5", "canonical:pytest", "clone", "holdout"):
+        # Partial skip fails by default; diagnostic --allow-skip marks skipped & non-certifying.
+        part = rqg.StepOutcome(tier, True, 0.2, "3 passed, 1 skipped in 0.20s", details="3 passed, 1 skipped in 0.20s")
+        assert rqg._evaluate_mandatory_pytest_outcome(part, allow_skip=False, hint="fix").ok is False
+        opt = rqg._evaluate_mandatory_pytest_outcome(part, allow_skip=True, hint="fix")
+        assert opt.ok is True and opt.skipped is True and "non-certifying" in opt.summary
+
+        # Full skip fails by default.
+        full = rqg.StepOutcome(tier, True, 0.2, "4 skipped in 0.20s", details="4 skipped in 0.20s")
+        assert rqg._evaluate_mandatory_pytest_outcome(full, allow_skip=False, hint="fix").ok is False
+
+        # Missing/malformed summary ALWAYS fails, even with allow_skip=True.
+        malformed = rqg.StepOutcome(tier, True, 0.2, "all good", details="no pytest summary here")
+        assert rqg._evaluate_mandatory_pytest_outcome(malformed, allow_skip=False, hint="fix").ok is False
+        assert rqg._evaluate_mandatory_pytest_outcome(malformed, allow_skip=True, hint="fix").ok is False
+
+        # Deselected-only (0 passed) ALWAYS fails, even with allow_skip=True.
+        desel_zero = rqg.StepOutcome(tier, True, 0.1, "12 deselected in 0.10s", details="12 deselected in 0.10s")
+        assert rqg._evaluate_mandatory_pytest_outcome(desel_zero, allow_skip=False, hint="fix").ok is False
+        assert rqg._evaluate_mandatory_pytest_outcome(desel_zero, allow_skip=True, hint="fix").ok is False
+
+        # Intentional marker deselection WITH executed passing cases passes cleanly.
+        desel_ok = rqg.StepOutcome(
+            tier, True, 0.5, "10 passed, 50 deselected in 0.50s", details="10 passed, 50 deselected in 0.50s"
+        )
+        assert rqg._evaluate_mandatory_pytest_outcome(
+            desel_ok, allow_skip=False, hint="fix", expected_deselected=50
+        ).ok is True
+
+        # Failing subprocess NEVER erased by allow_skip=True.
+        failed_proc = rqg.StepOutcome(
+            tier, False, 0.4, "1 failed, 2 skipped in 0.40s", details="FAILED test_x\n1 failed, 2 skipped in 0.40s"
+        )
+        assert rqg._evaluate_mandatory_pytest_outcome(failed_proc, allow_skip=True, hint="fix").ok is False
+
+    # 6. _dispatch_tier enforces mandatory accounting on E1-E4 and canonical:pytest too.
+    import json
+
+    def _fake_tier_subprocess(name, cmd, **kwargs):
+        if "--kw-gate-report" not in cmd:
+            return rqg.StepOutcome(
+                name, True, 0.1, "5 passed, 1 skipped in 0.10s", details="5 passed, 1 skipped in 0.10s"
+            )
+        report_path = Path(cmd[cmd.index("--kw-gate-report") + 1])
+        run_id = cmd[cmd.index("--kw-gate-run-id") + 1]
+        mode = cmd[cmd.index("--kw-gate-mode") + 1]
+        inv = rqg._load_reviewed_inventory()
+        base_name = name.removesuffix(":discover")
+        tier_key = {"E1": "unit", "E2": "e2", "E3": "integration", "E4": "e2e"}.get(base_name, "unit")
+        selected = list(inv["populations"].get(tier_key, []))
+        deselected = list(inv["deselected_by_tier"].get(base_name, []))
+        runtime_origin = {
+            "python_executable": str(Path(sys.executable).resolve()),
+            "python_version": "3.13.0",
+            "cwd": str(rqg.REPO_ROOT),
+            "repo_root": str(rqg.REPO_ROOT),
+        }
+        if mode == "collect":
+            all_ids = selected + deselected
+            payload = {
+                "schema_version": 1,
+                "run_id": run_id,
+                "mode": "collect",
+                "finalized": True,
+                "started_at": "2026-12-24T00:00:00+00:00",
+                "finished_at": "2026-12-24T00:00:00+00:00",
+                "session_duration_s": 0.05,
+                "exitstatus": 0,
+                "runtime_origin": runtime_origin,
+                "collection_errors": [],
+                "internal_errors": [],
+                "collected_files": sorted({nid.split("::", 1)[0] for nid in all_ids}),
+                "selected": all_ids,
+                "deselected": [],
+                "item_markers": inv.get("item_markers", {}),
+                "phases": {},
+                "summary": {
+                    "selected": len(all_ids),
+                    "deselected": 0,
+                    "passed": 0,
+                    "skipped": 0,
+                    "failed": 0,
+                    "errors": 0,
+                    "xfailed": 0,
+                    "xpassed": 0,
+                },
+                "e1_purity_enforced": False,
+                "e1_purity_violations": [],
+            }
+            report_path.write_text(json.dumps(payload), encoding="utf-8")
+            return rqg.StepOutcome(name, True, 0.05, f"{len(all_ids)} tests collected", details="")
+        phases = {
+            nid: {
+                "setup": ["passed"],
+                "call": ["skipped" if idx == len(selected) - 1 else "passed"],
+                "teardown": ["passed"],
+            }
+            for idx, nid in enumerate(selected)
+        }
+        n_pass = max(0, len(selected) - 1)
+        payload = {
+            "schema_version": 1,
+            "run_id": run_id,
+            "mode": "execute",
+            "finalized": True,
+            "started_at": "2026-12-24T00:00:00+00:00",
+            "finished_at": "2026-12-24T00:00:01+00:00",
+            "session_duration_s": 0.1,
+            "exitstatus": 0,
+            "runtime_origin": runtime_origin,
+            "collection_errors": [],
+            "internal_errors": [],
+            "collected_files": sorted({nid.split("::", 1)[0] for nid in selected + deselected}),
+            "selected": selected,
+            "deselected": deselected,
+            "item_markers": {nid: inv.get("item_markers", {}).get(nid, []) for nid in selected},
+            "phases": phases,
+            "summary": {
+                "selected": len(selected),
+                "deselected": len(deselected),
+                "passed": n_pass,
+                "skipped": 1 if selected else 0,
+                "failed": 0,
+                "errors": 0,
+                "xfailed": 0,
+                "xpassed": 0,
+            },
+            "e1_purity_enforced": base_name == "E1",
+            "e1_purity_violations": [],
+        }
+        report_path.write_text(json.dumps(payload), encoding="utf-8")
+        desel_part = f", {len(deselected)} deselected" if deselected else ""
+        summary = f"{n_pass} passed, 1 skipped{desel_part} in 0.10s"
+        return rqg.StepOutcome(name, True, 0.1, summary, details=summary)
+
+    monkeypatch.setattr(rqg, "_run_subprocess", _fake_tier_subprocess)
+    for mandatory_tier in ("E1", "E2", "E3", "E4"):
+        assert rqg._dispatch_tier(mandatory_tier, compact=True, allow_skip=False) == 1
+        assert rqg._dispatch_tier(mandatory_tier, compact=True, allow_skip=True) == 0
+
+    # 7. E7 rejects diagnostic non-certifying opt-outs even if exit code was 0.
+    non_cert_e7 = rqg.StepOutcome(
+        "E7:benchmarks",
+        True,
+        1.0,
+        "[PASS] benchmark diagnostic run (non-certifying: --no-enforce-budgets)",
+        details="[PASS] benchmark diagnostic run (non-certifying: --no-enforce-budgets)",
+    )
+    assert rqg._evaluate_e7_step_outcome(non_cert_e7).ok is False
+
+    # 8. Optional linters remain reported separately as skipped without failing E0.
+    monkeypatch.setattr(rqg.shutil, "which", lambda tool: None)
+    opt_outcomes = rqg._step_optional_modern_linters()
+    assert len(opt_outcomes) == 1
+    assert opt_outcomes[0].name == "optional:linters" and opt_outcomes[0].ok is True and opt_outcomes[0].skipped is True
+
+
+def test_narrow_exception_cleanup_and_primary_error_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """Step 7.14 Task 5.4: Narrow cleanup preserves primary errors, re-raises PermissionError & logs bad cfg."""
+    import configparser
+    import logging
+    import os
+
+    import kardenwort_controller as ctrl
+    import kardenwort_desk as desk
+
+    # 1. file_lock preserves primary exception even if lock-file removal raises OSError during cleanup.
+    target = tmp_path / "locked.tsv"
+    target.write_text("x\n", encoding="utf-8")
+    real_remove = os.remove
+
+    def _fail_lock_remove(path):
+        if str(path).endswith(".lock"):
+            raise OSError("simulated locked unlink failure")
+        return real_remove(path)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "remove", _fail_lock_remove)
+        with pytest.raises(RuntimeError, match="primary body error"):
+            with desk.file_lock(target):
+                raise RuntimeError("primary body error")
+
+    # 2. get_deepl_key propagates PermissionError instead of swallowing it across encoding retries.
+    settings_file = tmp_path / "deepl-settings.ini"
+    settings_file.write_text("[Security]\nSecretsPath = sec.ini\n", encoding="utf-8")
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict({"environment": {"deepl_settings_file": str(settings_file)}})
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            configparser.ConfigParser,
+            "read",
+            lambda self, filenames, encoding=None: (_ for _ in ()).throw(PermissionError("firewall blocked secrets")),
+        )
+        with pytest.raises(PermissionError, match="firewall blocked secrets"):
+            desk.get_deepl_key(cfg, tmp_path)
+
+    # 3. ProcessSupervisor.probe_health propagates PermissionError instead of silently returning False.
+    sup_cfg = configparser.ConfigParser(interpolation=None)
+    sup_cfg.read_dict({"services": {"translation_server_url": "http://127.0.0.1:59123"}})
+    sup = ctrl.ProcessSupervisor(sup_cfg, {}, enabled=False)
+    try:
+        svc = sup.services["translation"]
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                ctrl.urllib.request,
+                "urlopen",
+                lambda *a, **kw: (_ for _ in ()).throw(PermissionError("firewall blocked port")),
+            )
+            with pytest.raises(PermissionError, match="firewall blocked port"):
+                sup.probe_health(svc, timeout=0.1)
+    finally:
+        sup.job.close()
+
+    # 4. SentencesModeConfig.from_config logs a warning on malformed config instead of silent pass.
+    bad_cfg = configparser.ConfigParser(interpolation=None)
+    bad_cfg.read_dict({"sentences_mode": {"enabled": "not-a-boolean"}})
+    with caplog.at_level(logging.WARNING, logger="kardenwort_desk"):
+        smc = desk.SentencesModeConfig.from_config(bad_cfg)
+    assert smc.enabled is False
+    assert any("sentences_mode" in rec.getMessage() for rec in caplog.records)
+
+    # 5. TeeLogger.__del__ cleanly handles OSError during finalizer without bare except.
+    from profiling import analyze_traces
+
+    class _BadStream:
+        closed = False
+
+        def close(self):
+            raise OSError("already closed handle")
+
+    tee = analyze_traces.TeeLogger.__new__(analyze_traces.TeeLogger)
+    tee.file = _BadStream()
+    tee.__del__()
+
+
+def test_audit_20261220000416_r1_r2_r3_r4_pure_contracts():
+    """Audit 20261220000416 (R1-R4): Pure regression controls for 92-col mapping, targets, soft-delete, and typing."""
+    import json
+    import subprocess
+    import kardenwort_admin_contracts as ac
+    import kardenwort_tsv_contracts as tc
+
+    # R1: Real tracked 92-column anki-mapping.ini keeps SentenceDestination and SentenceDestination2 distinct
+    mapping_path = Path(__file__).resolve().parents[2] / "anki-mapping.ini"
+    mapping = desk.load_anki_mapping(mapping_path)
+    headers = list(mapping["fields"])
+    assert len(headers) == 92
+    assert "SentenceDestination" in headers and "SentenceDestination2" in headers
+    assert mapping["desk_columns"]["SentenceDestination2"] == "sentence_destination"
+    role_fields = desk.get_role_fields(mapping, headers)
+    assert role_fields["sentence_destination"] == "SentenceDestination2"
+    tc.validate_tsv_headers_and_rows(headers, [[""] * len(headers)], role_fields=role_fields)
+
+    for bad_headers, bad_roles in (
+        (["SentenceDestination", "sentencedestination"], {}),
+        (["WordSource", "lemma"], {}),
+        (["SentenceDestination", "CustomSentDest"], {"sentence_destination": "CustomSentDest"}),
+        (["WordSource", "CustomLemma"], {"lemma": "CustomLemma"}),
+    ):
+        with pytest.raises(tc.TsvContractError) as col_err:
+            tc.validate_tsv_headers_and_rows(bad_headers, [[""] * len(bad_headers)], role_fields=bad_roles)
+        assert col_err.value.error_code == "INVALID_PAYLOAD"
+
+    # R2: UpdateOperation.targets(work) returns strictly {text, lemmas} with no extra keys
+    node_script = (
+        "const fs=require('fs'),vm=require('vm'),ctx={window:{},console:console};"
+        "vm.runInNewContext(fs.readFileSync('web/js/features/update.js','utf8'),ctx);"
+        "const res=ctx.window.UpdateOperation.targets(JSON.parse(process.argv[1]));"
+        "process.stdout.write(JSON.stringify({keys:Object.keys(res),value:res}));"
+    )
+    target_cases = [
+        (None, {"text": False, "lemmas": []}),
+        (
+            {
+                "text": {"state": "unknown", "sentence_indices": [1], "buckets": {"unknown": [1]}},
+                "lemmas": [{"sentence_idx": 1, "token_order": 0, "state": "unknown"}],
+            },
+            {"text": False, "lemmas": []},
+        ),
+        (
+            {
+                "text": {"state": "failed", "sentence_indices": [1]},
+                "lemmas": [{"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "Haus"}],
+            },
+            {
+                "text": True,
+                "lemmas": [{"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "Haus"}],
+            },
+        ),
+    ]
+    for work_input, expected_val in target_cases:
+        proc = subprocess.run(
+            ["node", "-e", node_script, json.dumps(work_input)],
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        parsed = json.loads(proc.stdout)
+        assert parsed["keys"] == ["text", "lemmas"], parsed
+        assert parsed["value"] == expected_val, parsed
+
+    # R3: Pure transactional soft-delete planner validates ancestors, cycles, dangling refs, and depth
+    healthy = {1: None, 2: 1, 3: 2, 4: None}
+    assert ac.plan_and_validate_project_soft_delete(healthy, 1) == (1, 2, 3)
+    assert ac.plan_and_validate_project_soft_delete(healthy, 999) == ()
+
+    chain_100 = {i: (None if i == 1 else i - 1) for i in range(1, 102)}
+    assert ac.plan_and_validate_project_soft_delete(chain_100, 1) == tuple(range(1, 102))
+
+    chain_101 = {i: (None if i == 1 else i - 1) for i in range(1, 103)}
+    for bad_graph, target_id in (
+        ({6: 7, 7: 6}, 6),
+        ({5: 5}, 5),
+        ({6: 7, 7: 6, 8: 7}, 8),
+        ({10: 99}, 10),
+        (chain_101, 1),
+        (chain_101, 102),
+    ):
+        with pytest.raises(ac.AdminContractError) as sd_err:
+            ac.plan_and_validate_project_soft_delete(bad_graph, target_id)
+        assert sd_err.value.error_code == "INVALID_STATE"
+
+    # R4: Strict optional string validation and dual query/body filename reconciliation
+    assert tc.validate_optional_string_param(None, field_name="x") is None
+    assert tc.validate_optional_string_param("  de  ", field_name="x") == "de"
+    assert tc.validate_optional_string_param("   ", field_name="x") is None
+    for bad_str in (123, True, False, 0, [], {}):
+        with pytest.raises(tc.TsvContractError) as str_err:
+            tc.validate_optional_string_param(bad_str, field_name="filename")
+        assert str_err.value.error_code == "INVALID_PAYLOAD"
+
+    with pytest.raises(tc.TsvContractError) as conflict_err:
+        tc.resolve_import_identity(
+            query_filename="20261219199901-a.de.tsv",
+            body_filename="20261219199902-b.de.tsv",
+        )
+    assert conflict_err.value.error_code == "INVALID_PAYLOAD"
+    assert tc.resolve_import_identity(
+        query_filename="20261219199901-a.de.tsv",
+        body_filename="20261219199901-b.de.tsv",
+    ) == ("20261219199901", True)
+    assert tc.resolve_import_identity(
+        query_filename="20261219199901-a.de.tsv",
+        body_filename="unnumbered.de.tsv",
+    ) == ("20261219199901", True)
+    for bad_kw in ({"body_filename": 123}, {"filename": True}):
+        with pytest.raises(tc.TsvContractError) as kw_err:
+            tc.resolve_import_identity(**bad_kw)
+        assert kw_err.value.error_code == "INVALID_PAYLOAD"
+
+
+def test_audit_20261220000416_r5_dead_code_and_strict_utf8_delegation(tmp_path: Path):
+    """Audit 20261220000416 R5: Dead TSV helpers removed and strict UTF-8 delegated to tsv_contracts."""
+    import ast
+
+    desk_path = Path(__file__).resolve().parents[2] / "kardenwort_desk.py"
+    desk_tree = ast.parse(desk_path.read_text(encoding="utf-8-sig"))
+    func_names = {
+        node.name
+        for node in ast.walk(desk_tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    for dead_name in (
+        "_is_translation_sidecar_txt",
+        "_resolve_tsv_sentence_index",
+        "_build_tsv_sentence_record",
+    ):
+        assert dead_name not in func_names
+        assert not hasattr(desk, dead_name)
+
+    called_attrs = {
+        node.func.attr
+        for node in ast.walk(desk_tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+    assert "validate_companion_source_text" in called_attrs
+    assert "decode_strict_utf8" in called_attrs
+
+    bad_txt = tmp_path / "bad.txt"
+    bad_txt.write_bytes(b"prefix \xff\xfe")
+    with pytest.raises(desk.StructuredError) as txt_err:
+        desk._read_validated_companion_source(bad_txt, has_nonempty_sentences=True)
+    assert txt_err.value.error_code == desk.ErrorCode.INVALID_STATE
+    assert "byte offset" in str(txt_err.value)
+
+    empty_txt = tmp_path / "empty.txt"
+    empty_txt.write_bytes(b"   \n")
+    with pytest.raises(desk.StructuredError) as empty_err:
+        desk._read_validated_companion_source(empty_txt, has_nonempty_sentences=True)
+    assert empty_err.value.error_code == desk.ErrorCode.INVALID_STATE
+
+    bad_tsv = tmp_path / "bad.tsv"
+    bad_tsv.write_bytes(b"WordSource\n\xff\xfe\n")
+    with pytest.raises(desk.StructuredError) as tsv_err:
+        desk.TsvStorageAdapter().load_tsv_rows(bad_tsv)
+    assert tsv_err.value.error_code == desk.ErrorCode.INVALID_STATE
+    assert "byte offset" in str(tsv_err.value)
+
+
+def test_audit_20261220000416_r6_network_probe_and_script_hygiene(monkeypatch: pytest.MonkeyPatch):
+    """Audit 20261220000416 R6: Context-managed sockets, PermissionError propagation, and script hygiene."""
+    import ast
+
+    repo_root = Path(__file__).resolve().parents[2]
+    events: dict[str, int] = {"entered": 0, "exited": 0}
+    behavior: dict[str, BaseException | None] = {"error": None}
+
+    class _FakeSocket:
+        def __init__(self, *_args, **_kwargs):
+            self.timeout = None
+
+        def __enter__(self):
+            events["entered"] += 1
+            return self
+
+        def __exit__(self, _exc_type, _exc, _tb):
+            events["exited"] += 1
+            return False
+
+        def settimeout(self, val):
+            self.timeout = val
+
+        def connect(self, _addr):
+            err = behavior["error"]
+            if err is not None:
+                raise err
+
+    monkeypatch.setattr(desk.socket, "socket", _FakeSocket)
+
+    for err, expected in (
+        (None, True),
+        (OSError("unreachable"), False),
+        (ValueError("bad port"), False),
+    ):
+        events["entered"] = 0
+        events["exited"] = 0
+        behavior["error"] = err
+        assert desk.is_network_online_multi(["127.0.0.1"], port=53, timeout=0.1) is expected
+        assert events == {"entered": 1, "exited": 1}
+
+    events["entered"] = 0
+    events["exited"] = 0
+    behavior["error"] = PermissionError("firewall blocked")
+    with pytest.raises(PermissionError, match="firewall blocked"):
+        desk.is_network_online_multi(["127.0.0.1"], port=53, timeout=0.1)
+    assert events == {"entered": 1, "exited": 1}
+
+    boundary_src = (repo_root / "scripts" / "run_release_boundary_contracts.py").read_text(encoding="utf-8")
+    assert "U:/voothi/20240411110510-autohotkey" not in boundary_src
+    assert (
+        "os.environ.get('KARDENWORT_NATIVE_REPO', str(ROOT.parent / '20240411110510-autohotkey'))"
+        in boundary_src
+    )
+
+    cleanup_tree = ast.parse(
+        (repo_root / "scripts" / "cleanup_blended_translations.py").read_text(encoding="utf-8")
+    )
+    broad_handlers = [
+        node.lineno
+        for node in ast.walk(cleanup_tree)
+        if isinstance(node, ast.ExceptHandler)
+        and (
+            node.type is None
+            or (isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException"))
+        )
+    ]
+    assert broad_handlers == []
+
+
+def test_phase1_quality_gate_exact_population_and_terminal_report_controls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Step 7.15 Task 1.5: Reject deselection, xfail, xpass, swaps, dupes, stale reports, env narrowing, timeout."""
+    import json
+    import sys
+
+    from scripts import run_quality_gate as rqg
+
+    assert hasattr(rqg, "_verify_tier_execution_report")
+    assert hasattr(rqg, "_verify_discovered_against_inventory")
+    assert hasattr(rqg, "_validate_caller_pytest_env")
+
+    # 1. Direct summary evaluator rejects xfail, xpass, and unexpected deselection even with allow_skip=True
+    for bad_summary in (
+        "1 passed, 637 xfailed in 0.50s",
+        "1 passed, 637 xpassed in 0.50s",
+        "1 passed, 637 deselected in 0.50s",
+        "10 passed, 49 deselected in 0.50s",
+    ):
+        outcome = rqg.StepOutcome("E1", True, 0.5, bad_summary, details=bad_summary)
+        expected_desel = 50 if "49 deselected" in bad_summary else 0
+        assert rqg._evaluate_mandatory_pytest_outcome(
+            outcome, allow_skip=False, hint="fix", expected_deselected=expected_desel
+        ).ok is False
+        assert rqg._evaluate_mandatory_pytest_outcome(
+            outcome, allow_skip=True, hint="fix", expected_deselected=expected_desel
+        ).ok is False
+
+    ok_desel = rqg.StepOutcome("E1", True, 0.5, "10 passed, 50 deselected in 0.50s", details="10 passed, 50 deselected")
+    assert rqg._evaluate_mandatory_pytest_outcome(
+        ok_desel, allow_skip=False, hint="fix", expected_deselected=50
+    ).ok is True
+
+    # 2. Machine-readable report verifier negative controls
+    def _write_report(name: str, payload: dict) -> Path:
+        path = tmp_path / name
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def _base_report(run_id: str = "run-ok", selected=None, deselected=None, phases=None, **overrides) -> dict:
+        sel = list(selected if selected is not None else ["tests/a.py::test_1", "tests/a.py::test_2"])
+        des = list(deselected if deselected is not None else ["tests/b.py::test_clone"])
+        ph = (
+            phases
+            if phases is not None
+            else {nid: {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]} for nid in sel}
+        )
+        n_pass = sum(
+            1
+            for node_ph in ph.values()
+            if node_ph.get("setup") == ["passed"]
+            and node_ph.get("call") == ["passed"]
+            and node_ph.get("teardown") == ["passed"]
+        )
+        n_skip = sum(
+            1
+            for node_ph in ph.values()
+            if "skipped" in (node_ph.get("setup") or []) or "skipped" in (node_ph.get("call") or [])
+        )
+        data = {
+            "schema_version": 1,
+            "run_id": run_id,
+            "mode": "execute",
+            "finalized": True,
+            "started_at": "2026-12-24T00:00:00+00:00",
+            "finished_at": "2026-12-24T00:00:01+00:00",
+            "session_duration_s": 0.2,
+            "exitstatus": 0,
+            "runtime_origin": {
+                "python_executable": str(Path(sys.executable).resolve()),
+                "python_version": "3.13.0",
+                "cwd": str(rqg.REPO_ROOT),
+                "repo_root": str(rqg.REPO_ROOT),
+            },
+            "collection_errors": [],
+            "internal_errors": [],
+            "collected_files": sorted({nid.split("::", 1)[0] for nid in sel + des}),
+            "selected": sel,
+            "deselected": des,
+            "item_markers": {nid: ["integration"] for nid in sel},
+            "phases": ph,
+            "summary": {
+                "selected": len(sel),
+                "deselected": len(des),
+                "passed": n_pass,
+                "skipped": n_skip,
+                "failed": 0,
+                "errors": 0,
+                "xfailed": 0,
+                "xpassed": 0,
+            },
+            "e1_purity_enforced": False,
+            "e1_purity_violations": [],
+        }
+        data.update(overrides)
+        return data
+
+    exp_sel = ["tests/a.py::test_1", "tests/a.py::test_2"]
+    exp_desel = ["tests/b.py::test_clone"]
+    ok_proc = rqg.StepOutcome(
+        "E3", True, 0.2, "2 passed, 1 deselected in 0.20s", details="2 passed, 1 deselected in 0.20s"
+    )
+    good = rqg._verify_tier_execution_report(
+        "E3",
+        _write_report("good.json", _base_report()),
+        "run-ok",
+        exp_sel,
+        exp_desel,
+        allow_skip=False,
+        hint="fix",
+        elapsed=0.2,
+        proc_outcome=ok_proc,
+    )
+    assert good.ok is True and good.certifying is True and good.skipped is False
+
+    bad_reports = [
+        ("stale_id", _base_report(run_id="old-run"), "run-ok"),
+        ("unfinalized", _base_report(finalized=False), "run-ok"),
+        ("wrong_mode", _base_report(mode="collect"), "run-ok"),
+        ("collection_err", _base_report(collection_errors=["tests/a.py: SyntaxError"]), "run-ok"),
+        (
+            "unexpected_desel",
+            _base_report(
+                selected=["tests/a.py::test_1"],
+                deselected=["tests/b.py::test_clone", "tests/a.py::test_2"],
+                phases={"tests/a.py::test_1": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]}},
+            ),
+            "run-ok",
+        ),
+        (
+            "dup_selected",
+            _base_report(selected=["tests/a.py::test_1", "tests/a.py::test_1", "tests/a.py::test_2"]),
+            "run-ok",
+        ),
+        (
+            "swapped_id",
+            _base_report(
+                selected=["tests/a.py::test_1", "tests/a.py::test_other"],
+                phases={
+                    "tests/a.py::test_1": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                    "tests/a.py::test_other": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                },
+            ),
+            "run-ok",
+        ),
+        (
+            "xfail_report",
+            _base_report(
+                phases={
+                    "tests/a.py::test_1": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                    "tests/a.py::test_2": {"setup": ["passed"], "call": ["xfail"], "teardown": ["passed"]},
+                }
+            ),
+            "run-ok",
+        ),
+        (
+            "xpass_report",
+            _base_report(
+                phases={
+                    "tests/a.py::test_1": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                    "tests/a.py::test_2": {"setup": ["passed"], "call": ["xpass"], "teardown": ["passed"]},
+                }
+            ),
+            "run-ok",
+        ),
+        (
+            "missing_teardown",
+            _base_report(
+                phases={
+                    "tests/a.py::test_1": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                    "tests/a.py::test_2": {"setup": ["passed"], "call": ["passed"]},
+                }
+            ),
+            "run-ok",
+        ),
+        (
+            "teardown_failed",
+            _base_report(
+                phases={
+                    "tests/a.py::test_1": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                    "tests/a.py::test_2": {"setup": ["passed"], "call": ["passed"], "teardown": ["failed"]},
+                }
+            ),
+            "run-ok",
+        ),
+    ]
+    for label, payload, expected_id in bad_reports:
+        res_strict = rqg._verify_tier_execution_report(
+            "E3",
+            _write_report(f"{label}.json", payload),
+            expected_id,
+            exp_sel,
+            exp_desel,
+            allow_skip=False,
+            hint="fix",
+            elapsed=0.2,
+            proc_outcome=ok_proc,
+        )
+        res_opt = rqg._verify_tier_execution_report(
+            "E3",
+            tmp_path / f"{label}.json",
+            expected_id,
+            exp_sel,
+            exp_desel,
+            allow_skip=True,
+            hint="fix",
+            elapsed=0.2,
+            proc_outcome=ok_proc,
+        )
+        assert res_strict.ok is False, f"{label} unexpectedly passed strict"
+        assert res_opt.ok is False, f"{label} unexpectedly passed with allow_skip=True"
+
+    # Skip report fails strictly and passes ONLY as non-certifying with allow_skip=True
+    skip_proc = rqg.StepOutcome(
+        "E3", True, 0.2, "1 passed, 1 skipped, 1 deselected in 0.20s", details="1 passed, 1 skipped, 1 deselected"
+    )
+    skip_path = _write_report(
+        "skip.json",
+        _base_report(
+            phases={
+                "tests/a.py::test_1": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                "tests/a.py::test_2": {"setup": ["passed"], "call": ["skipped"], "teardown": ["passed"]},
+            }
+        ),
+    )
+    assert rqg._verify_tier_execution_report(
+        "E3", skip_path, "run-ok", exp_sel, exp_desel, allow_skip=False, hint="fix", elapsed=0.2, proc_outcome=skip_proc
+    ).ok is False
+    skip_opt = rqg._verify_tier_execution_report(
+        "E3", skip_path, "run-ok", exp_sel, exp_desel, allow_skip=True, hint="fix", elapsed=0.2, proc_outcome=skip_proc
+    )
+    assert skip_opt.ok is True and skip_opt.skipped is True and skip_opt.certifying is False
+    assert "non-certifying" in skip_opt.summary
+
+    # 3. Reviewed inventory comparison enforces exact equality (missing, extra, dupes, swaps, re-marked, private paths)
+    assert rqg._verify_discovered_against_inventory(
+        "E1", ["t::a", "t::b"], ["t::a", "t::c"]
+    )[0] is False
+    # Superseded Step 7.15 assertion (Step 7.16 echeloned-quality-gate): unreviewed additions must fail.
+    ok_add, add_err = rqg._verify_discovered_against_inventory(
+        "E1", ["t::a", "t::b", "t::new"], ["t::a", "t::b"]
+    )
+    assert ok_add is False and "t::new" in add_err
+    assert rqg._verify_discovered_against_inventory(
+        "E1", ["t::a", "t::a"], ["t::a"]
+    )[0] is False
+    assert rqg._verify_discovered_against_inventory(
+        "E1", ["t::a"], ["t::a", "t::a"]
+    )[0] is False
+
+    # Missing setup/call, empty phases, selected/deselected overlap, nonzero exitstatus must fail
+    for label, payload in (
+        ("empty_phases", _base_report(phases={})),
+        (
+            "missing_setup",
+            _base_report(
+                phases={
+                    "tests/a.py::test_1": {"call": ["passed"], "teardown": ["passed"]},
+                    "tests/a.py::test_2": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                }
+            ),
+        ),
+        (
+            "missing_call",
+            _base_report(
+                phases={
+                    "tests/a.py::test_1": {"setup": ["passed"], "teardown": ["passed"]},
+                    "tests/a.py::test_2": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]},
+                }
+            ),
+        ),
+        (
+            "overlap_sel_des",
+            _base_report(deselected=["tests/b.py::test_clone", "tests/a.py::test_1"]),
+        ),
+        ("nonzero_exitstatus", _base_report(exitstatus=2)),
+    ):
+        assert rqg._verify_tier_execution_report(
+            "E3",
+            _write_report(f"extra_{label}.json", payload),
+            "run-ok",
+            exp_sel,
+            exp_desel,
+            allow_skip=False,
+            hint="fix",
+            elapsed=0.2,
+            proc_outcome=ok_proc,
+        ).ok is False, label
+
+    # Private paths / holdout keys rejected when loading reviewed inventory
+    for bad_label, bad_inv in (
+        (
+            "vault_path",
+            {
+                "schema_version": 1,
+                "total_collected": 1,
+                "item_markers": {"U:/voothi.vault/x.py::t": ["unit"]},
+                "populations": {"unit": []},
+                "deselected_by_tier": {},
+            },
+        ),
+        (
+            "acceptance_path",
+            {
+                "schema_version": 1,
+                "total_collected": 1,
+                "item_markers": {"acceptance/test_x.py::t": ["unit"]},
+                "populations": {"unit": []},
+                "deselected_by_tier": {},
+            },
+        ),
+        (
+            "holdout_key",
+            {
+                "schema_version": 1,
+                "total_collected": 0,
+                "item_markers": {},
+                "populations": {"holdout": []},
+                "deselected_by_tier": {},
+            },
+        ),
+        (
+            "holdout_marker",
+            {
+                "schema_version": 1,
+                "total_collected": 1,
+                "item_markers": {"tests/unit/a.py::t": ["holdout"]},
+                "populations": {"unit": []},
+                "deselected_by_tier": {},
+            },
+        ),
+    ):
+        bad_inv_path = _write_report(f"bad_inv_{bad_label}.json", bad_inv)
+        with pytest.raises(ValueError):
+            rqg._load_reviewed_inventory(bad_inv_path)
+
+    # 4. Caller env narrowing via PYTEST_ADDOPTS is rejected
+    assert rqg._validate_caller_pytest_env({"PYTEST_ADDOPTS": "-k test_one"}) is not None
+    assert rqg._validate_caller_pytest_env({}) is None
+
+    # 5. Subprocess timeout returns structured failing StepOutcome without crashing caller
+    timed = rqg._run_subprocess(
+        "timeout-probe",
+        [sys.executable, "-c", "import threading; threading.Event().wait(10)"],
+        timeout=1,
+    )
+    assert timed.ok is False and "timed out" in timed.summary.lower()
+    assert timed.name == "timeout-probe"
+
+
+def test_phase7_isolated_config_without_excluded_deepl_settings_and_override_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Phase 7 Task 7.3: Excluded translate-selection/settings.ini is optional; private overrides win."""
+    import base64
+    import configparser
+    from kardenwort_db import KardenwortDB
+
+    repo_root = Path(desk.__file__).resolve().parent
+    tpl = configparser.ConfigParser(allow_no_value=True, interpolation=None)
+    tpl.read(repo_root / "config.ini.template", encoding="utf-8-sig")
+    assert not tpl.has_option("environment", "deepl_settings_file")
+
+    # Isolate home and env so real user credentials are never read or touched
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.delenv("KARDENWORT_SECRETS_FILE", raising=False)
+    monkeypatch.delenv("KARDENWORT_HOME", raising=False)
+
+    ws = tmp_path / "isolated_desk"
+    ws.mkdir()
+    py_stub = tmp_path / "stub_python.exe"
+    py_stub.write_text("", encoding="utf-8")
+    mapping = ws / "anki-mapping.ini"
+    mapping.write_text("[fields]\nQuotation\n[desk_columns]\nQuotation=quotation\n", encoding="utf-8")
+
+    # 1. Omitted, blank, and missing excluded deepl_settings_file all load cleanly
+    for label, extra_line in (
+        ("omitted", ""),
+        ("blank", "deepl_settings_file =   \n"),
+        ("missing_excluded", "deepl_settings_file = ../20240411110510-autohotkey/translate-selection/settings.ini\n"),
+    ):
+        cfg_file = ws / f"cfg_{label}.ini"
+        cfg_file.write_text(
+            f"[environment]\nkardenwort_python = {py_stub}\n{extra_line}"
+            "[settings]\nanki_mapping_file = ./anki-mapping.ini\n"
+            "[storage]\nbackend = sqlite\nsqlite_db_path = data/isolated.db\n",
+            encoding="utf-8",
+        )
+        loaded_cfg, loaded_paths, _, _ = desk.load_config(cfg_file)
+        assert desk.get_deepl_key(loaded_cfg, loaded_paths["base_dir"]) is None, label
+        assert isinstance(desk.resolve_ui_config(loaded_cfg), dict)
+
+    # 2. Missing required [environment] path still fails fast with ConfigError
+    bad_cfg_file = ws / "cfg_bad_req.ini"
+    bad_cfg_file.write_text(
+        f"[environment]\nkardenwort_python = {tmp_path / 'does_not_exist.exe'}\n"
+        "[settings]\nanki_mapping_file = ./anki-mapping.ini\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(desk.ConfigError):
+        desk.load_config(bad_cfg_file)
+
+    # 3. Legacy excluded settings.ini fallback works only if explicitly provided (synthetic obfuscated dummy)
+    legacy_dir = tmp_path / "legacy_ahk"
+    legacy_dir.mkdir()
+    salt = "synth-salt"
+    plain_legacy = "%%SEC%%synthetic-legacy-key"
+    raw_xor = bytes(b ^ salt.encode("utf-8")[i % len(salt)] for i, b in enumerate(plain_legacy.encode("utf-8")))
+    (legacy_dir / "secrets_legacy.ini").write_text(
+        f"[DeepL]\nKey = {base64.b64encode(raw_xor).decode('ascii')}\n",
+        encoding="utf-8",
+    )
+    legacy_settings = legacy_dir / "settings.ini"
+    legacy_settings.write_text(f"[Security]\nSalt = {salt}\nSecretsPath = secrets_legacy.ini\n", encoding="utf-8")
+
+    # 4. Private override precedence: KARDENWORT_SECRETS_FILE > KARDENWORT_HOME > [secrets] > legacy > None
+    cfg_sec = ws / "cfg_secrets.ini"
+    cfg_sec.write_text("[deepl]\napi_key = synthetic-cfg-secrets-key\n", encoding="utf-8")
+    home_override = tmp_path / "env_home"
+    home_override.mkdir()
+    (home_override / "secrets.ini").write_text("[deepl]\napi_key = synthetic-env-home-key\n", encoding="utf-8")
+    env_file = tmp_path / "env_override_secrets.ini"
+    env_file.write_text("[deepl]\napi_key = synthetic-env-file-key\n", encoding="utf-8")
+
+    base_cfg = configparser.ConfigParser(interpolation=None)
+    base_cfg.read_dict({
+        "environment": {"deepl_settings_file": str(legacy_settings)},
+        "secrets": {"secrets_file": str(cfg_sec)},
+    })
+    assert desk.get_deepl_key(base_cfg, ws) == "synthetic-cfg-secrets-key"
+
+    monkeypatch.setenv("KARDENWORT_HOME", str(home_override))
+    assert desk.get_deepl_key(base_cfg, ws) == "synthetic-env-home-key"
+
+    monkeypatch.setenv("KARDENWORT_SECRETS_FILE", str(env_file))
+    assert desk.get_deepl_key(base_cfg, ws) == "synthetic-env-file-key"
+
+    monkeypatch.delenv("KARDENWORT_SECRETS_FILE")
+    monkeypatch.delenv("KARDENWORT_HOME")
+    legacy_only_cfg = configparser.ConfigParser(interpolation=None)
+    legacy_only_cfg.read_dict({"environment": {"deepl_settings_file": str(legacy_settings)}})
+    assert desk.get_deepl_key(legacy_only_cfg, ws) == "synthetic-legacy-key"
+
+    # 5. Absent key fails closed with ERR_DEEPL_AUTH before any network/subprocess call
+    absent_cfg = configparser.ConfigParser(interpolation=None)
+    absent_cfg.read_dict({"services": {"translation_server_url": "http://127.0.0.1:1"}})
+    with pytest.raises(desk.TranslationException) as auth_exc:
+        desk.run_deepl_translation(
+            "Hallo", "de", "en", absent_cfg, {"base_dir": ws, "results_dir": ws / "results"}
+        )
+    assert auth_exc.value.envelope["code"] == "ERR_DEEPL_AUTH"
+
+    # 6. Offline SQLite save/restore works cleanly in the isolated layout
+    db_path = ws / "data" / "isolated.db"
+    db = KardenwortDB(db_path=db_path)
+    db.run_migrations()
+    adapter = desk.SqliteStorageAdapter(
+        config=absent_cfg,
+        resolved_paths={"base_dir": ws, "sqlite_db_path": db_path, "anki_mapping_file": mapping},
+        db_path=db_path,
+    )
+    adapter.save_session(
+        session_zid="20261221730001",
+        slug="offline-ctrl",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Haus.",
+        sentences=[{"sentence_index": 1, "sentence_source": "Haus.", "sentence_destination": "dom."}],
+        words=[{"sentence_index": 1, "token_order": 0, "quotation": "Haus", "lemma": "Haus", "selected": 1}],
+    )
+    restored = adapter.restore_session("20261221730001")
+    assert restored is not None and restored["source_text"] == "Haus."
+
+
+def test_option_a_audit_remediation_contracts_and_gate_guards(tmp_path: Path):
+    """Option A audit remediation: C1, C-H3/H4/H6/H7, C-M9, A-CRIT1/2, A-H1/H2/H3, F7, F8."""
+    import json
+
+    import kardenwort_bundle_contracts as bc
+    import kardenwort_tsv_contracts as tc
+    from scripts import run_quality_gate as rqg
+    from tests import conftest as tests_conftest
+    from tests.live_asset_firewall import (
+        LiveAssetPolicy,
+        UnsafeTestStorageError,
+        _check_command_for_provider_block,
+        _extract_command_tokens,
+        _is_loopback_or_wildcard,
+        expect_firewall_violation,
+        isolate_logging_env,
+        validate_browser_launch_args,
+    )
+
+    # 1. C1: legacy_evidence rejects unknown role_alias, visible-header collision, unbound alias, forbidden keys
+    headers = [
+        "Quotation", "WordSource", "WordDestination", "SentenceSourceIndex",
+        "SentenceSource", "Note", "TokenOrder",
+    ]
+    rows = [["Haus", "Haus", "dom", "1", "Das Haus.", "orig", "0"]]
+    plan = tc.build_tsv_header_plan(headers)
+    base_meta = {
+        "version": 2,
+        "session_zid": "20261222110001",
+        "sentences": [{"sentence_index": 1, "sentence_source": "Das Haus.", "sentence_destination": "Dom."}],
+        "rows": [{"ordinal": 0, "sentence_index": 1, "token_order": 0, "lemma": "Haus"}],
+        "overview_available": True,
+        "overview_selections": [],
+    }
+    bad_ev_items = [
+        {"ordinal": 0, "key": "InjectedKey", "value": "x", "target": "WordDestination", "kind": "role_alias"},
+        {"ordinal": 0, "key": "Note", "value": "spoof", "target": "Note", "kind": "conflict_alias"},
+        {"ordinal": 0, "key": "Note", "value": "spoof", "target": "WordDestination", "kind": "role_alias"},
+        {"ordinal": 0, "key": " Other ", "value": "x", "target": "MissingCol", "kind": "padded_header"},
+        {"ordinal": 0, "key": "extra_fields", "value": "{}", "target": "WordDestination", "kind": "role_alias"},
+    ]
+    for ev in bad_ev_items:
+        meta = dict(base_meta, legacy_evidence=[ev])
+        comment = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(meta, separators=(',', ':'))}"
+        with pytest.raises(tc.TsvContractError):
+            tc.parse_and_validate_desk_tsv_metadata([comment], plan, rows, session_zid="20261222110001")
+
+    # 2. C-H3/H4/H7: custom aliases, canonical header precedence, forbidden extra export block
+    custom_plan = tc.build_tsv_header_plan(
+        ["MyQuot", "WordSource", "MyDeck", "MyOx", "MyGoethe", "MySent", "MySipa", "MySaud"],
+        role_fields={
+            "quotation": "MyQuot",
+            "deck": "MyDeck",
+            "oxford": "MyOx",
+            "goethe": "MyGoethe",
+            "sentence": "MySent",
+            "sentence_source_ipa": "MySipa",
+            "sentence_source_audio": "MySaud",
+        },
+    )
+    assert custom_plan.col("quotation") == 0 and custom_plan.col("deck") == 2
+    assert custom_plan.col("classification_oxford") == 3 and custom_plan.col("classification_goethe") == 4
+    assert custom_plan.col("sentence_source") == 5
+    assert custom_plan.col("sentence_source_ipa") == 6 and custom_plan.col("sentence_source_audio") == 7
+
+    base_plan = tc.build_tsv_header_plan(
+        ["Quotation", "WordSource", "WordDestination", "SentenceSourceIndex", "SentenceSource", "TokenOrder"]
+    )
+    proj_pad = tc.classify_stored_extra_fields_for_restore(
+        base_plan=base_plan,
+        words=[{"lemma": "Haus"}],
+        parsed_extras=[{" Note ": "padded", "note": "clean"}],
+    )
+    assert proj_pad.extra_headers == ("note",)
+    assert proj_pad.projected_row_extras[0]["note"] == "clean"
+    assert proj_pad.export_blocked_reason is None
+
+    proj_forbid = tc.classify_stored_extra_fields_for_restore(
+        base_plan=base_plan,
+        words=[{"lemma": "Haus"}],
+        parsed_extras=[{"command": "blocked-val"}],
+    )
+    assert proj_forbid.extra_headers == () and proj_forbid.export_blocked_reason is not None
+
+    # 3. C-H6 / C-M9: header dedup and empty required [environment] fail-fast
+    ws = tmp_path / "cfg_ws"
+    ws.mkdir()
+    mapping = ws / "anki-mapping.ini"
+    mapping.write_text(
+        "[fields]\nQuotation = 1\nWordSource = 2\n[desk_columns]\nQuotation = quotation\nDeck = deck\n",
+        encoding="utf-8",
+    )
+    canon_headers = desk.resolve_canonical_anki_headers({"anki_mapping_file": mapping}, None)
+    assert canon_headers.count("Quotation") == 1 and "Deck" in canon_headers
+
+    empty_env_cfg = ws / "empty_env.ini"
+    empty_env_cfg.write_text(
+        "[environment]\nkardenwort_python =   \n[settings]\nanki_mapping_file = ./anki-mapping.ini\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(desk.ConfigError):
+        desk.load_config(empty_env_cfg)
+
+    # 4. A-CRIT1/2, A-H1/H2/H3: bundle contract hardening
+    zid = "20261222110002"
+    now_iso = "2026-12-22T00:00:00+00:00"
+    existing_s = {1: {"session_zid": zid, "sentence_index": 1, "sentence_source": "Im Haus."}}
+    existing_w = [
+        {
+            "id": 10, "session_zid": zid, "sentence_index": 1, "token_order": 0,
+            "quotation": "im", "lemma": "in", "word_destination": "v",
+        },
+        {
+            "id": 11, "session_zid": zid, "sentence_index": 1, "token_order": 0,
+            "quotation": "im", "lemma": "dem", "word_destination": "art",
+        },
+    ]
+    sparse_plan = bc.plan_session_bundle_persistence(
+        existing_session={"zid": zid, "source_raw_text": "Im Haus.", "text_mode": "single"},
+        existing_sentences_by_idx=existing_s,
+        existing_words=existing_w,
+        existing_overview_coords=set(),
+        session={"zid": zid},
+        sentences=None,
+        words=[
+            {"id": 10, "sentence_index": 1, "token_order": 0, "word_destination": "v2"},
+            {"id": 11, "sentence_index": 1, "token_order": 0, "word_destination": "art2"},
+        ],
+        save_mode=bc.SAVE_MODE_SPARSE,
+        insert_only=False,
+        now_iso=now_iso,
+    )
+    assert sorted(w["id"] for w in sparse_plan.words_to_update) == [10, 11]
+
+    # Reject NULL identity wipe, recursive extra_fields, partial clear, foreign owner, 1-char raw
+    with pytest.raises(bc.BundleContractError):
+        bc.plan_session_bundle_persistence(
+            existing_session={"zid": zid, "source_raw_text": "Im Haus.", "text_mode": "single"},
+            existing_sentences_by_idx=existing_s,
+            existing_words=existing_w,
+            existing_overview_coords=set(),
+            session={"zid": zid},
+            sentences=None,
+            words=[{"id": 10, "sentence_index": 1, "token_order": 0, "quotation": None}],
+            save_mode=bc.SAVE_MODE_SPARSE,
+            insert_only=False,
+            now_iso=now_iso,
+        )
+    with pytest.raises(bc.BundleContractError):
+        bc.plan_session_bundle_persistence(
+            existing_session={"zid": zid, "source_raw_text": "Im Haus.", "text_mode": "single"},
+            existing_sentences_by_idx=existing_s,
+            existing_words=existing_w,
+            existing_overview_coords=set(),
+            session={"zid": zid},
+            sentences=[],
+            words=None,
+            save_mode=bc.SAVE_MODE_REPLACE,
+            insert_only=False,
+            now_iso=now_iso,
+        )
+    with pytest.raises(bc.BundleContractError):
+        bc.plan_session_bundle_persistence(
+            existing_session=None,
+            existing_sentences_by_idx={},
+            existing_words=[],
+            existing_overview_coords=set(),
+            session={"zid": zid, "source_raw_text": "Im Haus."},
+            sentences=[{"session_zid": "99999999999999", "sentence_index": 1, "sentence_source": "Im Haus."}],
+            words=[],
+            save_mode=bc.SAVE_MODE_REPLACE,
+            insert_only=False,
+            now_iso=now_iso,
+        )
+    with pytest.raises(bc.BundleContractError):
+        bc._validate_source_raw_coherence("a", [{"sentence_source": "Das Haus."}], zid)
+    bc._validate_source_raw_coherence(
+        "Ja.\n---\nJa.",
+        [{"sentence_source": "Ja."}, {"sentence_source": "Ja."}],
+        zid,
+    )
+
+    # 5. F8: strict phase allowlist, forbidden inventory paths, strict int exitstatus
+    assert rqg._check_skipped_or_passed_phase("t::x", ["skipped"], [], ["skipped"])[0] is not None
+    assert rqg._check_skipped_or_passed_phase("t::x", ["skipped"], ["passed"], ["passed"])[0] is not None
+    assert rqg._first_disallowed_outcome(("passed", "error")) == "error"
+    for bad_inv_str in ("tests\\holdout\\x.py", "\\\\srv\\share\\x", "\\rooted\\x", "C:rel", "file:///x", "../x"):
+        assert rqg._is_forbidden_inventory_string(bad_inv_str) is True, bad_inv_str
+
+    rep_path = tmp_path / "bool_exit.json"
+    rep_path.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "run_id": "r1",
+            "mode": "execute",
+            "finalized": True,
+            "exitstatus": False,
+            "collection_errors": [],
+            "internal_errors": [],
+            "selected": ["t::a"],
+            "deselected": [],
+            "phases": {"t::a": {"setup": ["passed"], "call": ["passed"], "teardown": ["passed"]}},
+        }),
+        encoding="utf-8",
+    )
+    ok_proc = rqg.StepOutcome("E1", True, 0.1, "1 passed in 0.10s", details="1 passed in 0.10s")
+    assert rqg._verify_tier_execution_report(
+        "E1", rep_path, "r1", ["t::a"], [], allow_skip=False, hint="h", elapsed=0.1, proc_outcome=ok_proc
+    ).ok is False
+
+    # 6. F7: loopback spoof, shell/attached -m bypasses, two-token browser args, case-insensitive SSLKEYLOGFILE
+    assert _is_loopback_or_wildcard("127.evil.com") is False
+    assert _is_loopback_or_wildcard("127.0.0.2") is True
+    assert tests_conftest._is_loopback_host("127.evil.com") is False
+
+    fake_policy = LiveAssetPolicy.from_repo(tmp_path)
+    with expect_firewall_violation():
+        for raw_exec, raw_args in (
+            ("cmd.exe", ["cmd.exe", "/c", "curl https://example.com"]),
+            ("sh", ["sh", "-c", "wget https://example.com"]),
+            ("python.exe", ["python.exe", "-mdeep_translator"]),
+            ("python.exe", ["python.exe", "-m", "kardenwort.server.spacy_server"]),
+            ("python.exe", ["python.exe", "spacy_server.py"]),
+        ):
+            toks = _extract_command_tokens(raw_exec, raw_args, stop_at_dash_c=True)
+            with pytest.raises(PermissionError):
+                _check_command_for_provider_block("subprocess.Popen", toks, fake_policy)
+
+    browser_flags = (
+        "--log-file", "--user-data-dir", "--ssl-key-log-file",
+        "--log-net-log", "--disk-cache-dir", "--crash-dumps-dir",
+    )
+    for flag in browser_flags:
+        with pytest.raises(UnsafeTestStorageError):
+            validate_browser_launch_args([flag, str(tmp_path / "debug.log")], fake_policy)
+
+    clean_env, _ = isolate_logging_env(tmp_path / "logs", base_env={"sslkeylogfile": "C:/bad.log"})
+    assert not any(k.upper() == "SSLKEYLOGFILE" for k in clean_env)
+
+
+def test_step717_phase3_firewall_containment_gate_sanitization_and_manifests(tmp_path: Path):
+    """Step 7.17 Phase 3: firewall containment, extra_policies, audio signature, gate sanitization, E0 pins."""
+    import inspect
+    import os
+
+    from scripts import run_quality_gate as rqg
+    from tests.e2e import test_ui_pairwise_matrix as pairwise_mod
+    from tests.live_asset_firewall import (
+        FirewallViolationError,
+        LiveAssetPolicy,
+        _check_command_for_provider_block,
+        _check_event_against_policy,
+        _extract_command_tokens,
+        checked_firewall_lifetime,
+        expect_firewall_violation,
+    )
+
+    # 1. Task 3.1a: provider containment covers kardenwort_python, deep_translator_python, and kardenwort.py
+    ext_root = tmp_path / "external_providers"
+    kw_py = ext_root / "venv" / "Scripts" / "python.exe"
+    dt_py = ext_root / "dt-venv" / "Scripts" / "python.exe"
+    kw_ws = ext_root / "kardenwort-ws"
+    kw_py.parent.mkdir(parents=True, exist_ok=True)
+    kw_py.write_text("", encoding="utf-8")
+    dt_py.parent.mkdir(parents=True, exist_ok=True)
+    dt_py.write_text("", encoding="utf-8")
+    kw_core_py = kw_ws / "src" / "kardenwort" / "core" / "kardenwort.py"
+    kw_core_py.parent.mkdir(parents=True, exist_ok=True)
+    kw_core_py.write_text("", encoding="utf-8")
+
+    fake_repo = tmp_path / "fake_repo"
+    fake_repo.mkdir()
+    (fake_repo / "config.ini").write_text(
+        f"[environment]\nkardenwort_python = {kw_py}\n"
+        f"deep_translator_python = {dt_py}\n"
+        f"kardenwort_workspace = {kw_ws}\n"
+        "[services]\nspacy_server_url = http://127.0.0.1:5001\n",
+        encoding="utf-8",
+    )
+    fake_policy = LiveAssetPolicy.from_repo(fake_repo)
+    assert os.path.normcase(os.path.realpath(kw_py)) in fake_policy.blocked_provider_paths
+    assert os.path.normcase(os.path.realpath(dt_py)) in fake_policy.blocked_provider_paths
+    assert os.path.normcase(os.path.realpath(kw_core_py)) in fake_policy.blocked_provider_paths
+
+    # 2. Task 3.1b-c: blocked modules, combined/isolation flags, shell variants, PowerShell, python -c chains
+    blocked_invocations = (
+        ("python.exe", ["python.exe", "-m", "kardenwort.core.kardenwort"]),
+        ("python.exe", ["python.exe", "-m", "kardenwort.core.kardenwort.cli"]),
+        (str(kw_py), [str(kw_py), "harmless.py"]),
+        (str(kw_py), [str(kw_py), "-m", "kardenwort.core.kardenwort"]),
+        (str(kw_py), [str(kw_py), "-m", "kardenwort.core.kardenwort", "--structured-output"]),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:5001",
+            ],
+        ),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "https://example.com",
+            ],
+        ),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--output-file", "leak.tsv",
+                "--spacy-server-url", "http://127.0.0.1:59999",
+            ],
+        ),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-I", "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999",
+            ],
+        ),
+        (
+            str(dt_py),
+            [
+                str(dt_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999",
+            ],
+        ),
+        (
+            "cmd.exe",
+            [
+                "cmd.exe", "/c",
+                "python -m kardenwort.core.kardenwort --structured-output --spacy-server-url http://127.0.0.1:59999",
+            ],
+        ),
+        ("python.exe", ["python.exe", "kardenwort.py"]),
+        ("python.exe", ["python.exe", str(kw_core_py)]),
+        ("python.exe", ["python.exe", "-um", "kardenwort.server.spacy_server"]),
+        ("python.exe", ["python.exe", "-Bm", "deep_translator"]),
+        ("python.exe", ["python.exe", "-umdeep_translator"]),
+        ("python.exe", ["python.exe", "-Im", "anything"]),
+        ("python.exe", ["python.exe", "-I", "script.py"]),
+        ("python.exe", ["python.exe", "-E", "script.py"]),
+        ("python.exe", ["python.exe", "-S", "script.py"]),
+        ("python.exe", ["python.exe", "-uI", "-c", "pass"]),
+        ("python.exe", ["python.exe", "-BS", "script.py"]),
+        ("py.exe", ["py.exe", "-3", "-um", "kardenwort.core.kardenwort"]),
+        ("python.exe", ["python.exe", "-W", "ignore", "-m", "kardenwort.core.kardenwort"]),
+        ("python.exe", ["spoofed_argv0", "-um", "deep_translator"]),
+        ("cmd.exe", ["cmd.exe", "/ccurl", "https://example.com"]),
+        ("cmd.exe", ["cmd.exe", "/kcurl https://example.com"]),
+        ("cmd.exe", ["cmd.exe", "/c", "(curl https://example.com)"]),
+        ("cmd.exe", ["cmd.exe", "/c", "@curl https://example.com"]),
+        ("cmd.exe", ["cmd.exe", "/c", "cu^rl https://example.com"]),
+        ("cmd.exe", ["cmd.exe", "/c", 'cmd /c "cu^rl https://example.com"']),
+        ("cmd.exe", ["cmd.exe", "/c", "cmd /c cmd /c cmd /c cmd /c cmd /c cmd /c echo hi"]),
+        ("sh", ["sh", "-c", "'curl' https://example.com"]),
+        ("sh", ["sh", "-ccurl https://example.com"]),
+        ("bash", ["bash", "-lc", "wget https://example.com"]),
+        ("cmd.exe", ["cmd.exe", "/c", 'python -c "pass" && curl https://example.com']),
+        ("sh", ["sh", "-c", "python -c 'pass' && curl https://example.com"]),
+        ("powershell.exe", ["powershell.exe", "-EncodedCommand", "ZQBjAGgAbwAgADEA"]),
+        ("powershell.exe", ["powershell.exe", "-e", "ZQBjAGgAbwAgADEA"]),
+        ("pwsh", ["pwsh", "-enc", "ZQBjAGgAbwAgADEA"]),
+        ("powershell.exe", ["powershell.exe", "-ec", "ZQBjAGgAbwAgADEA"]),
+        ("powershell.exe", ["powershell.exe", "-Command", "Invoke-WebRequest https://example.com"]),
+        ("powershell.exe", ["powershell.exe", "-Command", "iwr https://example.com"]),
+        ("powershell.exe", ["powershell.exe", "-Command", "Invoke-RestMethod https://example.com"]),
+        ("powershell.exe", ["powershell.exe", "-Command", "irm https://example.com"]),
+        ("powershell.exe", ["powershell.exe", "-Command", "(New-Object System.Net.WebClient).DownloadString('x')"]),
+        ("powershell.exe", ["powershell.exe", "-Command", "[System.Net.Http.HttpClient]::new()"]),
+        ("powershell.exe", ["powershell.exe", "-NoProfile", "In`voke-WebRequest https://example.com"]),
+        ("cmd.exe", ["cmd.exe", "/c", 'powershell -Command "Invoke-WebRequest https://example.com"']),
+        # Task 4.4 audit regression controls: H1, H2, M1
+        (
+            "powershell.exe",
+            ["powershell.exe", "-NoProfile", "-Command", "Invoke-WebRequest https://example.com", "-UseBasicParsing"],
+        ),
+        (
+            "powershell.exe",
+            ["powershell.exe", "-NoProfile", "Invoke-WebRequest https://example.com", "-UseBasicParsing"],
+        ),
+        (
+            "powershell.exe",
+            ["powershell.exe", "-Version", "5.1", "-Command", "Invoke-WebRequest https://example.com"],
+        ),
+        (
+            "powershell.exe",
+            ["powershell.exe", "-NoProfile", "-Command", "curl.exe https://example.com", "-s"],
+        ),
+        (
+            "powershell.exe",
+            [
+                "powershell.exe", "-NoProfile", "-Command",
+                "python.exe -m kardenwort.server.spacy_server --url http://127.0.0.1:8081", ";", "exit 0",
+            ],
+        ),
+        (
+            "cmd.exe",
+            ["cmd.exe", "/c", "powershell", "-Command", "Invoke-WebRequest https://example.com", "-UseBasicParsing"],
+        ),
+        ("cmd.exe", ["cmd.exe", "/c", '""curl" "https://example.com""']),
+        ("cmd.exe", ["cmd.exe", "/c", '"curl"', "https://example.com"]),
+        ("cmd.exe", ["cmd.exe", "/c", "curl.exe,https://example.com"]),
+        ("cmd.exe", ["cmd.exe", "/c", "curl.exe=https://example.com"]),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999", "--serve",
+            ],
+        ),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999", "--output-fil", "evil.tsv",
+            ],
+        ),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999",
+                "--spacy-server-ur", "http://127.0.0.1:5001",
+            ],
+        ),
+        # Task 4.4 Round 2 regression controls: R2-1, R2-2, R2-3
+        ("powershell.exe", ["powershell.exe", "-NoProfile", "-Command", "&{iwr https://example.com}"]),
+        ("powershell.exe", ["powershell.exe", "-NoProfile", "-Command", "&{curl.exe https://example.com}"]),
+        ("powershell.exe", ["powershell.exe", "-NoProfile", "-Command", ".{iwr https://example.com}"]),
+        ("powershell.exe", ["powershell.exe", "-NoProfile", "-Command", "1|%{iwr https://example.com}"]),
+        ("powershell.exe", ["powershell.exe", "-NoProfile", "-Command", "&{I`wr https://example.com}"]),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999", "--o", "evil.tsv",
+            ],
+        ),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999",
+                "--sp", "http://127.0.0.1:5001",
+            ],
+        ),
+    )
+    with expect_firewall_violation():
+        for raw_exec, raw_args in blocked_invocations:
+            toks = _extract_command_tokens(raw_exec, raw_args, stop_at_dash_c=True)
+            with pytest.raises(PermissionError), expect_firewall_violation():
+                _check_command_for_provider_block("subprocess.Popen", toks, fake_policy)
+
+        # os.exec audit event hook
+        with pytest.raises(PermissionError):
+            _check_event_against_policy(
+                "os.exec",
+                ("curl.exe", ["curl.exe", "https://example.com"], {}),
+                fake_policy,
+            )
+        # os.system cmd caret/chaining/outer-quote/delimiter forms on Windows
+        for bad_os_cmd in (
+            "cu^rl https://example.com",
+            "python -c 'pass' && curl https://example.com",
+            '""curl.exe" "https://example.com""',
+            "curl.exe,https://example.com",
+            "curl.exe=https://example.com",
+            'powershell -Command "Invoke-WebRequest https://example.com" -UseBasicParsing',
+            '" "curl.exe" "https://example.com" "',
+            '"echo 1 & "curl.exe" https://example.com "',
+        ):
+            with pytest.raises(PermissionError):
+                _check_event_against_policy("os.system", (bad_os_cmd,), fake_policy)
+
+    # Zero false positives on legitimate offline commands
+    allowed_invocations = (
+        ("python.exe", ["python.exe", "-u", "-c", "print('curl spacy_server.py')"]),
+        ("python.exe", ["python.exe", "-B", "-m", "pytest", "-k", "irm"]),
+        ("python.exe", ["python.exe", "-u", "helper.py", "-I", "-E", "-S"]),
+        ("node", ["node", "-e", "console.log('ok')"]),
+        (
+            "powershell",
+            ["powershell", "-NoProfile", "-InputFormat", "None", "-ExecutionPolicy", "Bypass", "-File", "a.ps1"],
+        ),
+        (
+            str(kw_py),
+            [
+                str(kw_py), "-m", "kardenwort.core.kardenwort",
+                "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999",
+            ],
+        ),
+    )
+    for raw_exec, raw_args in allowed_invocations:
+        toks = _extract_command_tokens(raw_exec, raw_args, stop_at_dash_c=True)
+        _check_command_for_provider_block("subprocess.Popen", toks, fake_policy)
+
+    # 3. Task 3.1d: checked_firewall_lifetime enforces extra_policies (stand-in root) in parent process
+    standin_repo = tmp_path / "standin_repo"
+    standin_repo.mkdir()
+    (standin_repo / "debug.log").write_text("standin\n", encoding="utf-8")
+    standin_policy = LiveAssetPolicy.from_repo(standin_repo)
+    with pytest.raises(FirewallViolationError) as fw_exc:
+        with checked_firewall_lifetime(fake_repo, policy=fake_policy, extra_policies=(standin_policy,)):
+            with pytest.raises(PermissionError):
+                (standin_repo / "debug.log").open("a", encoding="utf-8")
+    assert fw_exc.value.total_count == 1
+    assert "debug.log" in fw_exc.value.violations[0]
+
+    repo_root = Path(__file__).resolve().parents[2]
+    assert "extra_policies=policies[1:]" in (repo_root / "profiling" / "run_goldens.py").read_text(encoding="utf-8")
+    assert "extra_policies=policies[1:]" in (
+        repo_root / "scripts" / "benchmark_release_interactions.py"
+    ).read_text(encoding="utf-8")
+
+    # 4. Task 3.2: pairwise audio observer does not accept expected audio_mode / case
+    assert "audio_mode" not in inspect.signature(pairwise_mod._observe_audio_dispatch).parameters
+    assert "case" not in inspect.signature(pairwise_mod._observe_interaction_case).parameters
+
+    # 5. Task 3.3: hardened inventory sanitization & case-insensitive subprocess env scrubbing
+    for disguised in (
+        " C:/secret/test.py",
+        "  /etc/passwd",
+        " \\\\srv\\share\\x",
+        "tests/unit/test_a.py::test_x[C:\\Users\\foo]",
+        "tests/unit/test_a.py::test_x[D:/secret]",
+        "tests/unit/test_a.py::test_x[\\\\srv\\share\\x]",
+        "tests/unit/..",
+        "tests\\unit\\..",
+        "..",
+        "tests/unit/test_a.py::test_x[foo/..]",
+        "tests/unit/test_a.py::test_x[..]",
+        "tests/unit/test_a.py::test_x[/etc/passwd]",
+    ):
+        assert rqg._is_forbidden_inventory_string(disguised) is True, disguised
+
+    for safe_id in (
+        "tests/unit/test_grammar_and_validation.py::test_x[Wait...-False-False]",
+        'tests/unit/test_grammar_and_validation.py::test_x[{"text":"Line 1\\\\nLine 2","ok":true}]',
+        "tests/unit/test_grammar_and_validation.py::test_x[[Error: provider timeout]-False-True]",
+    ):
+        assert rqg._is_forbidden_inventory_string(safe_id) is False, safe_id
+
+    base_inv = {
+        "schema_version": 1,
+        "reviewed_revision": "bc0d048",
+        "total_collected": 1,
+        "populations": {"unit": ["tests/unit/test_a.py::test_ok"]},
+        "deselected_by_tier": {"E1": []},
+        "item_markers": {"tests/unit/test_a.py::test_ok": ["unit"]},
+    }
+    rqg._validate_inventory_no_private_paths(base_inv)
+    for bad_rev in ("", "   ", None, "holdout-rev", " C:/secret/rev", "../vault", "tests/unit/.."):
+        with pytest.raises(ValueError):
+            rqg._validate_inventory_no_private_paths({**base_inv, "reviewed_revision": bad_rev})
+    with pytest.raises(ValueError):
+        rqg._validate_inventory_no_private_paths({**base_inv, "extra_note": "C:/private/path"})
+
+    scrubbed = rqg._build_subprocess_env(
+        {
+            "sslkeylogfile": "C:/leak.log",
+            "kardenwort_allow_live_e6": "1",
+            "kardenwort_run_live_e6": "1",
+            "pytest_addopts": "-k only_one",
+            "PATH": os.environ.get("PATH", ""),
+        },
+        log_dir=tmp_path / "gate_logs",
+        strip_pytest_addopts=True,
+        clear_live_e6=True,
+    )
+    upper_keys = {k.upper() for k in scrubbed}
+    assert "SSLKEYLOGFILE" not in upper_keys
+    assert "KARDENWORT_ALLOW_LIVE_E6" not in upper_keys
+    assert "KARDENWORT_RUN_LIVE_E6" not in upper_keys
+    assert "PYTEST_ADDOPTS" not in upper_keys
+    assert rqg._validate_caller_pytest_env({"pytest_addopts": "-k x"}) is not None
+
+    # 6. Task 3.4: requirements.in & requirements.txt pin E0 dependencies for Python 3.13
+    req_in = (repo_root / "requirements.in").read_text(encoding="utf-8")
+    req_txt = (repo_root / "requirements.txt").read_text(encoding="utf-8")
+    assert "jsonschema==" in req_in and "flake8==" in req_in
+    assert "Python 3.13" in req_txt
+    for pkg in (
+        "jsonschema==",
+        "flake8==",
+        "attrs==",
+        "jsonschema-specifications==",
+        "referencing==",
+        "rpds-py==",
+        "mccabe==",
+        "pycodestyle==",
+        "pyflakes==",
+    ):
+        assert pkg in req_txt, pkg
+
+
+class _FirewallBypassSentinelError(RuntimeError):
+    """Raised by the post-firewall audit sentinel if a blocked subprocess/os.system call was allowed."""
+
+
+_LIVE_HOOK_SENTINEL_INSTALLED = False
+_LIVE_HOOK_SENTINEL_LOCAL = None
+
+
+def _ensure_live_hook_sentinel() -> object:
+    import sys
+    import threading
+
+    global _LIVE_HOOK_SENTINEL_INSTALLED, _LIVE_HOOK_SENTINEL_LOCAL
+    if _LIVE_HOOK_SENTINEL_LOCAL is None:
+        _LIVE_HOOK_SENTINEL_LOCAL = threading.local()
+    if not _LIVE_HOOK_SENTINEL_INSTALLED:
+        def _sentinel_hook(event: str, args: tuple) -> None:
+            if getattr(_LIVE_HOOK_SENTINEL_LOCAL, "active", False) and event in (
+                "subprocess.Popen",
+                "os.system",
+                "os.spawn",
+                "os.exec",
+            ):
+                raise _FirewallBypassSentinelError(f"FIREWALL_ALLOWED: {event} {args[:2]!r}")
+
+        sys.addaudithook(_sentinel_hook)
+        _LIVE_HOOK_SENTINEL_INSTALLED = True
+    return _LIVE_HOOK_SENTINEL_LOCAL
+
+
+def test_step718_live_audit_hook_windows_subprocess_containment(tmp_path: Path):
+    """Step 7.18 Task 1.1: Real subprocess.Popen and os.system calls intercepted at live sys.addaudithook."""
+    import os
+    import subprocess
+    import sys
+
+    from tests.live_asset_firewall import (
+        LiveAssetPolicy,
+        expect_firewall_violation,
+        temporary_firewall_policy,
+    )
+
+    fake_repo = tmp_path / "live_hook_repo"
+    fake_repo.mkdir()
+    (fake_repo / "config.ini").write_text(
+        "[services]\nspacy_server_url = http://127.0.0.1:5001\n",
+        encoding="utf-8",
+    )
+    fake_policy = LiveAssetPolicy.from_repo(fake_repo)
+    comspec = os.environ.get("COMSPEC", "cmd.exe")
+    spaced_dir = tmp_path / "dir with spaces"
+    spaced_dir.mkdir()
+    win_provider_path = str(tmp_path / "translate_google.py")
+    win_spaced_provider_path = str(spaced_dir / "translate_google.py")
+
+    blocked_calls = [
+        # Windows non-shell CreateProcessW list2cmdline backslash/quote/UNC/spoofed-argv0 controls
+        ("win-nonshell-backslash-provider-path", lambda: subprocess.Popen(
+            [sys.executable, win_provider_path, "--source", "de"]
+        )),
+        ("win-nonshell-spaced-backslash-provider-path", lambda: subprocess.Popen(
+            [sys.executable, win_spaced_provider_path]
+        )),
+        ("win-nonshell-apostrophe-before-provider-path", lambda: subprocess.Popen(
+            [sys.executable, "script.py", "--text", "don't", win_provider_path]
+        )),
+        ("win-nonshell-unc-provider-path", lambda: subprocess.Popen(
+            [sys.executable, r"\\server\share\translate_google.py"]
+        )),
+        ("win-nonshell-trailing-backslash-quote-provider", lambda: subprocess.Popen(
+            [sys.executable, r"C:\dir\\", win_provider_path]
+        )),
+        ("win-nonshell-spoofed-argv0-module", lambda: subprocess.Popen(
+            ["spoofed_argv0", "-um", "deep_translator"], executable=sys.executable
+        )),
+        ("win-nonshell-spoofed-argv0-isolation-flag", lambda: subprocess.Popen(
+            ["spoofed_argv0", "-I", "-c", "pass"], executable=sys.executable
+        )),
+        ("win-nonshell-spoofed-shell-argv0-module", lambda: subprocess.Popen(
+            ["cmd.exe", "-um", "deep_translator"], executable=sys.executable
+        )),
+        ("popen-shell-true-ps-semicolon", lambda: subprocess.Popen(
+            "powershell -c echo ok; iwr http://example.com", shell=True
+        )),
+        ("os-system-ps-semicolon", lambda: os.system(
+            "powershell -c echo ok; iwr http://example.com"
+        )),
+        ("popen-list-cmd-ps-semicolon", lambda: subprocess.Popen(
+            ["cmd.exe", "/c", "powershell -c echo ok; Invoke-WebRequest http://example.com"]
+        )),
+        ("popen-str-ps-command-semicolon", lambda: subprocess.Popen(
+            "powershell -Command echo ok; Invoke-WebRequest http://example.com"
+        )),
+        ("popen-str-cmd-caret-chain", lambda: subprocess.Popen(
+            "cmd.exe /c echo ok && cu^rl http://example.com"
+        )),
+        ("popen-str-cmd-executable-at-chain", lambda: subprocess.Popen(
+            "cmd.exe /c echo ok && @curl http://example.com", executable=comspec
+        )),
+        ("popen-list-ps-command-quoted-semicolon", lambda: subprocess.Popen(
+            ["powershell.exe", "-Command", "echo ok; iwr http://example.com"]
+        )),
+        ("popen-str-cmd-flag-only-executable", lambda: subprocess.Popen(
+            "/c echo ok && cu^rl http://example.com", executable=comspec
+        )),
+        ("popen-str-cmd-opts-ps-irm", lambda: subprocess.Popen(
+            'cmd.exe /d /s /c "powershell -c echo ok; irm http://example.com"'
+        )),
+        ("os-system-chained-ps-iwr", lambda: os.system(
+            'echo ok && powershell -c "echo hi; iwr http://example.com"'
+        )),
+        ("popen-str-sh-semicolon-curl", lambda: subprocess.Popen(
+            'sh -c "echo ok; curl http://example.com"'
+        )),
+        # Independent audit 20261223161136 remediation controls: F1, F2, F3, F4
+        ("f1-popen-str-cmd-leading-semi-ps", lambda: subprocess.Popen(
+            "cmd.exe /c ;powershell -c iwr http://example.com"
+        )),
+        ("f1-os-system-leading-semi-ps", lambda: os.system(
+            ";powershell -c iwr http://example.com"
+        )),
+        ("f1-popen-shell-true-leading-semi-ps", lambda: subprocess.Popen(
+            ";powershell -c iwr http://example.com", shell=True
+        )),
+        ("f1-popen-str-cmd-and-leading-semi-ps", lambda: subprocess.Popen(
+            "cmd.exe /c echo ok && ;powershell -c iwr http://example.com"
+        )),
+        ("f1-popen-list-cmd-leading-semi-ps", lambda: subprocess.Popen(
+            ["cmd.exe", "/c", ";powershell", "-c", "iwr http://example.com"]
+        )),
+        ("f1-popen-str-cmd-at-semi-ps", lambda: subprocess.Popen(
+            "cmd.exe /c @;powershell -c iwr http://example.com"
+        )),
+        ("f1-popen-str-cmd-quoted-leading-semi-ps", lambda: subprocess.Popen(
+            'cmd.exe /c ";powershell -c iwr http://example.com"'
+        )),
+        ("f1-popen-str-cmd-nested-semi-cmd-caret", lambda: subprocess.Popen(
+            "cmd.exe /c ;cmd.exe /c echo ok ^&^& cu^^rl http://example.com"
+        )),
+        ("f2-popen-str-cmd-caret-dquote-chain", lambda: subprocess.Popen(
+            'cmd.exe /c echo ^" & curl http://example.com'
+        )),
+        ("f2-popen-str-cmd-squote-chain", lambda: subprocess.Popen(
+            "cmd.exe /c echo ' & curl http://example.com"
+        )),
+        ("f2-popen-list-ps-backtick-dquote-chain", lambda: subprocess.Popen(
+            ["powershell.exe", "-c", 'echo `" ; iwr http://example.com']
+        )),
+        ("f3-popen-str-cmd-glued-dc-ps", lambda: subprocess.Popen(
+            "cmd.exe /d/c powershell -c iwr http://example.com"
+        )),
+        ("f3-popen-list-cmd-glued-dc-ps", lambda: subprocess.Popen(
+            ["cmd.exe", "/d/c", "powershell -c iwr http://example.com"]
+        )),
+        ("f3-os-system-glued-dc-ps", lambda: os.system(
+            "cmd /d/c powershell -c iwr http://example.com"
+        )),
+        ("f3-popen-str-cmd-glued-qc-caret", lambda: subprocess.Popen(
+            "cmd.exe /q/c echo ok && cu^rl http://example.com"
+        )),
+        ("f3-popen-str-cmd-glued-sc-caret", lambda: subprocess.Popen(
+            "cmd.exe /s/c echo ok && cu^rl http://example.com"
+        )),
+        ("f3-popen-str-cmd-glued-dk-ps", lambda: subprocess.Popen(
+            "cmd.exe /d/k powershell -c iwr http://example.com"
+        )),
+        ("f4-popen-list-sh-positional-provider", lambda: subprocess.Popen(
+            ["sh", "-c", 'python "$1"', "_", "translate_google.py"]
+        )),
+        ("f4-popen-str-sh-unquoted-trailing-curl", lambda: subprocess.Popen(
+            "sh -c echo ok; curl http://example.com"
+        )),
+        # Independent audit Round 2 (20261223162152) remediation controls: R2-F1..R2-F6
+        ("r2f1-popen-str-cmd-ps-paren-webclient", lambda: subprocess.Popen(
+            "cmd.exe /c powershell -c (New-Object Net.WebClient).DownloadString('http://example.com')"
+        )),
+        ("r2f1-popen-str-cmd-semi-ps-paren-webclient", lambda: subprocess.Popen(
+            "cmd.exe /c ;powershell -c (New-Object Net.WebClient).DownloadString('http://example.com')"
+        )),
+        ("r2f2-popen-str-cmd-slash-r-ps", lambda: subprocess.Popen(
+            "cmd.exe /r powershell -c iwr http://example.com"
+        )),
+        ("r2f2-popen-list-cmd-slash-r-ps", lambda: subprocess.Popen(
+            ["cmd.exe", "/r", "powershell -c iwr http://example.com"]
+        )),
+        ("r2f2-popen-str-cmd-glued-dr-caret", lambda: subprocess.Popen(
+            "cmd.exe /d/r echo ok && cu^rl http://example.com"
+        )),
+        ("r2f2-os-system-cmd-slash-r-ps", lambda: os.system(
+            "cmd /r powershell -c iwr http://example.com"
+        )),
+        ("r2f3-popen-str-cmd-backslash-dquote-curl", lambda: subprocess.Popen(
+            r'cmd.exe /c echo "C:\" & curl http://example.com'
+        )),
+        ("r2f3-os-system-backslash-dquote-curl", lambda: os.system(
+            r'echo "C:\" & curl http://example.com'
+        )),
+        ("r2f3-os-system-backslash-dquote-ps", lambda: os.system(
+            r'echo "C:\" && powershell -c iwr http://example.com'
+        )),
+        ("r2f3-popen-list-ps-backslash-dquote-iwr", lambda: subprocess.Popen(
+            ["powershell.exe", "-c", r'echo "C:\" ; iwr http://example.com']
+        )),
+        ("r2f3-popen-str-cmd-ps-backslash-dquote-iwr", lambda: subprocess.Popen(
+            r'cmd.exe /c powershell -c echo "C:\" ; iwr http://example.com'
+        )),
+        ("r2f3-popen-list-sh-escaped-bs-dquote-curl", lambda: subprocess.Popen(
+            ["sh", "-c", r'echo "\\" ; curl http://example.com']
+        )),
+        ("r2f4-os-system-cmd-nospace-slash-c-ps", lambda: os.system(
+            "cmd/c powershell -c iwr http://example.com"
+        )),
+        ("r2f4-popen-shell-true-cmd-nospace-ps", lambda: subprocess.Popen(
+            "cmd/c powershell -c iwr http://example.com", shell=True
+        )),
+        ("r2f4-os-system-ps-nospace-slash-c-iwr", lambda: os.system(
+            "powershell/c iwr http://example.com"
+        )),
+        ("r2f5-popen-list-ps-dquote-subexpr-iwr", lambda: subprocess.Popen(
+            ["powershell.exe", "-c", 'echo "$(iwr http://example.com)"']
+        )),
+        ("r2f5-popen-list-ps-dquote-subexpr-curl", lambda: subprocess.Popen(
+            ["powershell.exe", "-c", 'echo "$(curl http://example.com)"']
+        )),
+        ("r2f5-popen-list-sh-dquote-subexpr-curl", lambda: subprocess.Popen(
+            ["sh", "-c", 'echo "$(curl http://example.com)"']
+        )),
+        ("r2f6-popen-str-ps-escaped-dquote-squote-iwr", lambda: subprocess.Popen(
+            r"""powershell -c echo \"'\" ; iwr http://example.com"""
+        )),
+        # Independent audit Round 3 (20261223162911) remediation controls: R3-F1, R3-F2
+        ("r3f1-popen-str-cmd-if-paren-ps", lambda: subprocess.Popen(
+            "cmd.exe /c if 1==1 (powershell -c iwr http://example.com)"
+        )),
+        ("r3f1-os-system-if-paren-ps", lambda: os.system(
+            "if 1==1 (powershell -c iwr http://example.com)"
+        )),
+        ("r3f1-popen-str-cmd-for-paren-ps", lambda: subprocess.Popen(
+            "cmd.exe /c for /l %i in (1,1,1) do (powershell -c iwr http://example.com)"
+        )),
+        ("r3f2-popen-list-sh-dquote-backtick-curl", lambda: subprocess.Popen(
+            ["sh", "-c", 'echo "`curl http://example.com`"']
+        )),
+        ("r3f2-popen-list-sh-unquoted-backtick-curl", lambda: subprocess.Popen(
+            ["sh", "-c", "echo `curl http://example.com`"]
+        )),
+        # Pre-snapshot audit 20261223175053 remediation: unparenthesized cmd/POSIX wrapper prefixes
+        ("y1-popen-str-cmd-if-noparen-ps-iwr", lambda: subprocess.Popen(
+            "cmd.exe /c if 1==1 powershell -c iwr http://example.com"
+        )),
+        ("y1-os-system-if-noparen-ps-iwr", lambda: os.system(
+            "if 1==1 powershell -c iwr http://example.com"
+        )),
+        ("y1-popen-str-cmd-call-ps-iwr", lambda: subprocess.Popen(
+            "cmd.exe /c call powershell -c iwr http://example.com"
+        )),
+        ("y1-os-system-call-ps-iwr", lambda: os.system(
+            "call powershell -c iwr http://example.com"
+        )),
+        ("y1-popen-str-cmd-start-b-ps-iwr", lambda: subprocess.Popen(
+            "cmd.exe /c start /b powershell -c iwr http://example.com"
+        )),
+        ("y1-popen-str-cmd-start-title-ps-iwr", lambda: subprocess.Popen(
+            'cmd.exe /c start "bg" /b powershell -c iwr http://example.com'
+        )),
+        ("y1-popen-str-cmd-for-noparen-ps-iwr", lambda: subprocess.Popen(
+            "cmd.exe /c for /l %i in (1,1,1) do powershell -c iwr http://example.com"
+        )),
+        ("y1-popen-str-cmd-if-else-noparen-ps-iwr", lambda: subprocess.Popen(
+            "cmd.exe /c if 1==2 (echo no) else powershell -c iwr http://example.com"
+        )),
+        ("y1-popen-str-cmd-if-noparen-ps-paren-webclient", lambda: subprocess.Popen(
+            "cmd.exe /c if 1==1 powershell -c (New-Object Net.WebClient).DownloadString('http://example.com')"
+        )),
+        ("y1-popen-str-cmd-at-call-at-ps-iwr", lambda: subprocess.Popen(
+            "cmd.exe /c @call @powershell -c iwr http://example.com"
+        )),
+        ("y1-popen-str-cmd-call-ps-enc", lambda: subprocess.Popen(
+            "cmd.exe /c call powershell -EncodedCommand aQ=="
+        )),
+        ("y1-popen-str-cmd-call-python-I", lambda: subprocess.Popen(
+            'cmd.exe /c call python -I -c "print(1)"'
+        )),
+        ("y1-popen-str-cmd-if-noparen-python-I", lambda: subprocess.Popen(
+            'cmd.exe /c if 1==1 python -I -c "print(1)"'
+        )),
+        ("y1-popen-list-cmd-call-ps-iwr", lambda: subprocess.Popen(
+            ["cmd.exe", "/c", "call", "powershell", "-c", "iwr", "http://example.com"]
+        )),
+        ("y1-popen-str-cmd-call-glued-cmd-ps", lambda: subprocess.Popen(
+            "cmd.exe /c call cmd/c powershell -c iwr http://example.com"
+        )),
+        ("y1-popen-list-sh-env-python-I", lambda: subprocess.Popen(
+            ["sh", "-c", "env FOO=1 python -I -c 'print(1)'"]
+        )),
+        ("y1-popen-list-sh-exec-ps-iwr", lambda: subprocess.Popen(
+            ["sh", "-c", "exec powershell -c iwr http://example.com"]
+        )),
+    ]
+
+    with temporary_firewall_policy(fake_policy):
+        sentinel_state = _ensure_live_hook_sentinel()
+        with expect_firewall_violation():
+            sentinel_state.active = True
+            try:
+                for label, call_fn in blocked_calls:
+                    with pytest.raises(PermissionError), expect_firewall_violation():
+                        call_fn()
+            finally:
+                sentinel_state.active = False
+
+        # Positive offline controls: legitimate Python subprocess runs cleanly under live firewall
+        for code_str, expected_out in (
+            ("print('offline-ok')", "offline-ok"),
+            ("print('curl')", "curl"),
+            ("print('call powershell')", "call powershell"),
+        ):
+            proc = subprocess.run(
+                [sys.executable, "-c", code_str],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+            assert proc.stdout.strip() == expected_out
+
+        # Benign cmd wrapper invocations remain allowed under live firewall
+        if os.name == "nt":
+            for benign_cmd in (
+                "cmd.exe /c if 1==1 echo benign-ok",
+                "cmd.exe /c call echo benign-ok",
+            ):
+                proc = subprocess.run(
+                    benign_cmd,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=15,
+                )
+                assert proc.stdout.strip() == "benign-ok"
+
+        # Structural CC <= 7 ceiling across every function in tests/live_asset_firewall.py
+        import ast
+        fw_path = Path(__file__).resolve().parents[1] / "live_asset_firewall.py"
+        fw_tree = ast.parse(fw_path.read_text(encoding="utf-8"))
+        cc_over: list[tuple[str, int, int]] = []
+        for node in ast.walk(fw_tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                score = 1
+                for child in ast.walk(node):
+                    score += isinstance(
+                        child, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.IfExp)
+                    )
+                    if isinstance(child, ast.BoolOp):
+                        score += len(child.values) - 1
+                    if isinstance(child, ast.comprehension):
+                        score += 1 + len(child.ifs)
+                if score > 7:
+                    cc_over.append((node.name, node.lineno, score))
+        assert not cc_over, f"tests/live_asset_firewall.py functions exceeding CC <= 7: {cc_over}"
+
+        # Allowed isolated kardenwort.core.kardenwort loopback invocation passes firewall hook
+        sentinel_state.active = True
+        try:
+            with pytest.raises(_FirewallBypassSentinelError):
+                subprocess.Popen([
+                    sys.executable, "-m", "kardenwort.core.kardenwort",
+                    "--structured-output", "--spacy-server-url", "http://127.0.0.1:59999",
+                ])
+        finally:
+            sentinel_state.active = False
+
+
+def test_step719_phase5_g3_strict_gate_report_and_combined_inventory_controls(tmp_path: Path):
+    """Step 7.19 Phase 5 Tasks 5.1, 5.2, 5.3: strict plugin JSON schema, duplicate keys, combined tier."""
+    import copy
+    import scripts.run_quality_gate as rqg
+
+    # 1. Generate a REAL plugin execution report via an actual child pytest invocation
+    sample_test = tmp_path / "test_g3_sample.py"
+    sample_test.write_text(
+        "import pytest\n\n@pytest.mark.unit\ndef test_ok():\n    assert 1 + 1 == 2\n", encoding="utf-8"
+    )
+    real_rep_path = tmp_path / "real_report.json"
+    run_id = "exec-g3-real-001"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT_DIR)
+    env.pop("PYTEST_ADDOPTS", None)
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "pytest", str(sample_test),
+            "-o", "addopts=", "-p", "scripts.quality_gate_report_plugin",
+            "--kw-gate-report", str(real_rep_path),
+            "--kw-gate-run-id", run_id,
+            "--kw-gate-mode", "execute",
+            "--kw-gate-repo-root", str(ROOT_DIR),
+            "--basetemp", str(tmp_path / "bt_real"),
+            "-q",
+        ],
+        cwd=ROOT_DIR, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    base_report = json.loads(real_rep_path.read_text(encoding="utf-8"))
+    nid = base_report["selected"][0]
+    ok_proc = rqg.StepOutcome("E1", True, 0.25, "1 passed in 0.25s", details="1 passed in 0.25s")
+
+    # Baseline real report passes strict verification cleanly
+    base_out = rqg._verify_tier_execution_report(
+        "E1", real_rep_path, run_id, [nid], [],
+        allow_skip=False, hint="h", elapsed=0.25, proc_outcome=ok_proc,
+        expected_item_markers={nid: ["unit"]}, expected_repo_root=ROOT_DIR,
+    )
+    assert base_out.ok is True, base_out.details
+
+    # 2. Single-fault mutations against real plugin JSON report (Tasks 5.1 & 5.2)
+    def _assert_report_rejected(label: str, mut_fn, *, proc_override=None, raw_override: str | None = None) -> None:
+        mpath = tmp_path / f"mut_{label}.json"
+        if raw_override is not None:
+            mpath.write_text(raw_override, encoding="utf-8")
+        else:
+            rep = copy.deepcopy(base_report)
+            mut_fn(rep)
+            mpath.write_text(json.dumps(rep), encoding="utf-8")
+        out = rqg._verify_tier_execution_report(
+            "E1", mpath, run_id, [nid], [],
+            allow_skip=False, hint="h", elapsed=0.25, proc_outcome=proc_override or ok_proc,
+            expected_item_markers={nid: ["unit"]}, expected_repo_root=ROOT_DIR,
+        )
+        assert out.ok is False, f"Mutation {label!r} should have been rejected!"
+
+    _assert_report_rejected("bool_schema", lambda r: r.__setitem__("schema_version", True))
+    _assert_report_rejected("bool_exitstatus", lambda r: r.__setitem__("exitstatus", False))
+    _assert_report_rejected("nonzero_exitstatus", lambda r: r.__setitem__("exitstatus", 1))
+    _assert_report_rejected("null_finished_at", lambda r: r.__setitem__("finished_at", None))
+    _assert_report_rejected("str_duration", lambda r: r.__setitem__("session_duration_s", "0.1"))
+    _assert_report_rejected("not_finalized", lambda r: r.__setitem__("finalized", False))
+    _assert_report_rejected("stale_run_id", lambda r: r.__setitem__("run_id", "stale-run"))
+    _assert_report_rejected("undeclared_top_key", lambda r: r.__setitem__("rogue_key", 1))
+    _assert_report_rejected("extra_failed_phase", lambda r: r["phases"][nid].__setitem__("extra_phase", ["failed"]))
+    _assert_report_rejected("foreign_marker_id", lambda r: r["item_markers"].__setitem__("tests/fake.py::t", ["unit"]))
+    _assert_report_rejected("missing_marker_id", lambda r: r["item_markers"].pop(nid))
+    _assert_report_rejected("int_marker_no_typeerror", lambda r: r["item_markers"].__setitem__(nid, [123]))
+    _assert_report_rejected("changed_marker", lambda r: r["item_markers"].__setitem__(nid, ["integration"]))
+    _assert_report_rejected("missing_error_array", lambda r: r.pop("internal_errors"))
+    _assert_report_rejected("empty_collected_files", lambda r: r.__setitem__("collected_files", []))
+    _assert_report_rejected("wrong_repo_root", lambda r: r["runtime_origin"].__setitem__("repo_root", "C:/other"))
+    _assert_report_rejected("summary_99_passed", lambda r: r["summary"].__setitem__("passed", 99))
+    _assert_report_rejected(
+        "stdout_99_passed",
+        lambda _r: None,
+        proc_override=rqg.StepOutcome("E1", True, 0.25, "99 passed in 0.25s", details="99 passed in 0.25s"),
+    )
+    _assert_report_rejected("dup_selected", lambda r: r.__setitem__("selected", [nid, nid]))
+    _assert_report_rejected("swap_selected", lambda r: r.__setitem__("selected", ["tests/unit/other.py::test_x"]))
+    _assert_report_rejected("skipped_phase", lambda r: r["phases"][nid].__setitem__("call", ["skipped"]))
+    _assert_report_rejected("xfail_phase", lambda r: r["phases"][nid].__setitem__("call", ["xfail"]))
+    _assert_report_rejected("xpass_phase", lambda r: r["phases"][nid].__setitem__("call", ["xpass"]))
+    _assert_report_rejected("teardown_err", lambda r: r["phases"][nid].__setitem__("teardown", ["failed"]))
+    _assert_report_rejected("collection_err", lambda r: r.__setitem__("collection_errors", ["SyntaxError"]))
+    _assert_report_rejected(
+        "duplicate_json_key", lambda _r: None, raw_override='{"schema_version":1,"schema_version":1}'
+    )
+    _assert_report_rejected(
+        "nonzero_parent",
+        lambda _r: None,
+        proc_override=rqg.StepOutcome("E1", False, 0.25, "1 failed", details="FAILED"),
+    )
+
+    # 3. Inventory schema strictness: duplicate JSON keys, bool schema, undeclared nested key rejected
+    raw_inv_text = rqg._GATE_INVENTORY_PATH.read_text(encoding="utf-8")
+    inv_obj = rqg._load_reviewed_inventory_bytes(raw_inv_text.encode("utf-8"))
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        rqg._load_reviewed_inventory_bytes(b'{"schema_version":1,"schema_version":1}')
+    bad_bool_inv = copy.deepcopy(inv_obj)
+    bad_bool_inv["schema_version"] = True
+    with pytest.raises(ValueError):
+        rqg._load_reviewed_inventory_bytes(json.dumps(bad_bool_inv).encode("utf-8"))
+    bad_nested_inv = copy.deepcopy(inv_obj)
+    bad_nested_inv["populations"]["rogue_tier"] = []
+    with pytest.raises(ValueError, match="undeclared"):
+        rqg._load_reviewed_inventory_bytes(json.dumps(bad_nested_inv).encode("utf-8"))
+
+    # 4. Task 5.3: Consolidated tier registry includes combined (`not ahk and not clone`) & static exclusion parity
+    assert "combined" in rqg.TIER_CHOICES
+    assert "combined" in rqg._TIER_SPECS
+    assert "combined" in rqg._CERTIFYING_FULL_TIERS
+    comb_spec = rqg._TIER_SPECS["combined"]
+    assert comb_spec.pytest_args[:2] == ("-m", "not ahk and not clone")
+    assert comb_spec.selector("tests/unit/a.py::t", frozenset({"unit"})) is True
+    assert comb_spec.selector("tests/static/a.py::t", frozenset({"static"})) is True
+    assert comb_spec.selector("tests/ahk/a.py::t", frozenset({"ahk"})) is False
+    assert comb_spec.selector("tests/integration/a.py::t", frozenset({"integration", "clone"})) is False
+    assert rqg._validate_inventory_partitions(rqg._TIER_SPECS["pytest:static"], inv_obj) == []
+    assert rqg._validate_inventory_partitions(comb_spec, inv_obj) == []
+
+
+def test_step719_phase5_g4_private_holdout_baseline_and_e7_certification_controls(tmp_path: Path, capsys):
+    """Step 7.19 Phase 5 Tasks 5.4, 5.5, 5.6: private holdout digest baseline & E7 artifact reconciliation."""
+    import copy
+    import hashlib
+    import scripts.benchmark_release_interactions as bench
+    import profiling.run_goldens as goldens
+    import scripts.run_quality_gate as rqg
+
+    # 1. Task 5.4 (G4): In-tree holdout rejected for certifying mode; synthetic mode tests A+B, A+C, A, edit, removal
+    ho_dir = tmp_path / "syn_holdout"
+    ho_dir.mkdir(parents=True)
+    test_file = ho_dir / "test_private_secret_case.py"
+    ab_src = "def test_secret_alpha():\n    assert 1 == 1\n\ndef test_secret_beta():\n    assert 2 == 2\n"
+    test_file.write_text(ab_src, encoding="utf-8")
+    ab_bytes = test_file.read_bytes()
+    ho_inv = {
+        "schema_version": 1,
+        "reviewed_revision": "syn-rev-1",
+        "test_files": {
+            "test_private_secret_case.py": {
+                "sha256": hashlib.sha256(ab_bytes).hexdigest(),
+                "bytes": len(ab_bytes),
+            }
+        },
+        "support_files": {},
+        "total_collected": 2,
+        "node_ids": [
+            "test_private_secret_case.py::test_secret_alpha",
+            "test_private_secret_case.py::test_secret_beta",
+        ],
+        "item_markers": {
+            "test_private_secret_case.py::test_secret_alpha": [],
+            "test_private_secret_case.py::test_secret_beta": [],
+        },
+    }
+    inv_file = ho_dir / "holdout_inventory.json"
+    inv_file.write_text(json.dumps(ho_inv, indent=2), encoding="utf-8")
+
+    env_ho = dict(os.environ)
+    env_ho[rqg.HOLDOUT_ENV_VAR] = str(ho_dir)
+    env_ho.pop("PYTEST_ADDOPTS", None)
+
+    # In-tree substitute root MUST fail certifying holdout mode (synthetic_fixture_mode=False)
+    capsys.readouterr()
+    assert rqg._run_holdout(compact=True, env=env_ho, synthetic_fixture_mode=False) == 1
+    assert "outside public repository" in capsys.readouterr().out
+
+    # Explicit non-certifying fixture mode passes A+B without leaking private IDs or filenames!
+    assert rqg._run_holdout(compact=True, env=env_ho, synthetic_fixture_mode=True) == 0
+    out_ab = capsys.readouterr().out
+    assert "non-certifying" in out_ab
+    assert "test_secret_alpha" not in out_ab and "test_private_secret_case" not in out_ab
+
+    # A+C swap, A alone, same-ID assertion edit, and file removal MUST all fail against original baseline!
+    for case_label, new_src in (
+        ("A+C_swap", "def test_secret_alpha():\n    assert 1 == 1\n\ndef test_secret_gamma():\n    assert 2 == 2\n"),
+        ("A_alone", "def test_secret_alpha():\n    assert 1 == 1\n"),
+        (
+            "same_id_assertion_edit",
+            "def test_secret_alpha():\n    assert 1 == 1\n\ndef test_secret_beta():\n    assert 3 == 3\n",
+        ),
+    ):
+        test_file.write_text(new_src, encoding="utf-8")
+        assert rqg._run_holdout(compact=True, env=env_ho, synthetic_fixture_mode=True) == 1, case_label
+        out_fail = capsys.readouterr().out
+        assert "test_secret_alpha" not in out_fail and "test_private_secret_case" not in out_fail
+
+    test_file.unlink()
+    assert rqg._run_holdout(compact=True, env=env_ho, synthetic_fixture_mode=True) == 1
+    capsys.readouterr()
+
+    # 2. Tasks 5.5 & 5.6 (G5): Benchmark failure sets release_certifying=False; parent rejects stdout-only & faults
+    bad_bench_dir = tmp_path / "e7_bad_bench"
+    bench_proc = subprocess.run(
+        [
+            sys.executable, str(ROOT_DIR / "scripts" / "benchmark_release_interactions.py"),
+            "--sizes", "10", "--samples", "1", "--budget-scale", "0.000001",
+            "--output", str(bad_bench_dir), "--run-id", "bench-neg-1",
+        ],
+        cwd=ROOT_DIR, capture_output=True, text=True, timeout=120,
+    )
+    assert bench_proc.returncode == 1
+    bad_meas = json.loads((bad_bench_dir / "measurements.json").read_text(encoding="utf-8"))
+    assert bad_meas["finalized"] is True and bad_meas["release_certifying"] is False
+    assert bad_meas["exit_code"] == 1 and len(bad_meas["budget_violations"]) > 0
+
+    # Stdout-only "[PASS] setup only" without real artifact MUST fail parent E7 evaluation!
+    fake_pass = rqg.StepOutcome("E7:benchmarks", True, 0.1, "[PASS] setup only", details="[PASS] setup only")
+    assert rqg._evaluate_e7_step_outcome(fake_pass).ok is False
+    assert rqg._evaluate_e7_step_outcome(
+        fake_pass, artifact_path=bad_bench_dir / "measurements.json", expected_run_id="bench-neg-1"
+    ).ok is False
+
+    # Build valid release-profile benchmark artifact and verify single-fault rejections
+    def _sample_stats(n: int = 7) -> dict[str, Any]:
+        return {"samples_ms": [1.0] * n, "p50_ms": 1.0, "p95_ms": 1.0}
+
+    valid_bench = {
+        "schema_version": 1,
+        "run_id": "e7-b-ok",
+        "head": "deadbeef",
+        "finalized": True,
+        "exit_code": 0,
+        "enforce_budgets": True,
+        "release_profile": True,
+        "release_certifying": True,
+        "sizes": list(bench.RELEASE_BENCH_SIZES),
+        "samples": bench.RELEASE_BENCH_SAMPLES,
+        "budget_scale": bench.RELEASE_BUDGET_SCALE,
+        "budget_violations": [],
+        "firewall_violations": [],
+        "firewall_violation_total": 0,
+        "error": None,
+        "browser": [
+            {
+                "rows": sz,
+                "mode": md,
+                "python_render_ms": 10.0,
+                "page_initialize_ms": 50.0,
+                "invariants": {"rows": sz, "no_page_errors": True},
+                "operations": {op: _sample_stats(7) for op in bench.REQUIRED_BROWSER_OPERATIONS},
+            }
+            for sz in bench.RELEASE_BENCH_SIZES
+            for md in bench.REQUIRED_BROWSER_MODES
+        ],
+        "storage": [
+            {
+                "backend": bk,
+                "rows": sz,
+                "cold": _sample_stats(1),
+                "warm": _sample_stats(7),
+                "two_clients": _sample_stats(7),
+                "eight_clients": _sample_stats(7),
+            }
+            for bk in bench.REQUIRED_STORAGE_BACKENDS
+            for sz in bench.RELEASE_BENCH_SIZES
+        ],
+    }
+    vb_path = tmp_path / "valid_bench.json"
+    vb_path.write_text(json.dumps(valid_bench), encoding="utf-8")
+    assert rqg._verify_e7_benchmark_artifact(vb_path, expected_run_id="e7-b-ok", expected_head="deadbeef")[0] is True
+
+    for b_label, b_mut in (
+        ("stale_run", lambda d: d.__setitem__("run_id", "stale")),
+        ("scaled_profile", lambda d: d.__setitem__("budget_scale", 2.0)),
+        ("subset_sizes", lambda d: d.__setitem__("sizes", [100])),
+        ("short_samples", lambda d: d["browser"][0]["operations"]["idle"].__setitem__("samples_ms", [1.0, 1.0])),
+        ("diag_mode", lambda d: d.__setitem__("enforce_budgets", False)),
+        ("budget_breach", lambda d: d["browser"][0]["operations"]["idle"].__setitem__("p95_ms", 99999.0)),
+    ):
+        m_obj = copy.deepcopy(valid_bench)
+        b_mut(m_obj)
+        mp = tmp_path / f"b_{b_label}.json"
+        mp.write_text(json.dumps(m_obj), encoding="utf-8")
+        assert (
+            rqg._verify_e7_benchmark_artifact(mp, expected_run_id="e7-b-ok", expected_head="deadbeef")[0] is False
+        ), b_label
+
+    # Golden artifact: valid 10 non-dry fixtures passes; dry-run, <10, duplicate, 0 html_bytes, stale run fail
+    valid_gold = {
+        "schema_version": 1,
+        "run_id": "e7-g-ok",
+        "finalized": True,
+        "status": "pass",
+        "checks_passed": True,
+        "dry_run": False,
+        "release_certifying": True,
+        "firewall_violations": [],
+        "firewall_violation_total": 0,
+        "completeness_errors": [],
+        "error": None,
+        "runs": [
+            {
+                "fixture": fx_name,
+                "checks_passed": True,
+                "dry_run": False,
+                "html_bytes": 1024,
+                "db_sentence_count": bounds[0],
+                "db_word_count": 10,
+                "elapsed_ms": 12.5,
+            }
+            for fx_name, bounds in goldens.GOLDEN_FIXTURE_BOUNDS.items()
+        ],
+    }
+    vg_path = tmp_path / "valid_gold.json"
+    vg_path.write_text(json.dumps(valid_gold), encoding="utf-8")
+    assert rqg._verify_e7_golden_artifact(vg_path, expected_run_id="e7-g-ok")[0] is True
+
+    for g_label, g_mut in (
+        ("dry_run", lambda d: d.__setitem__("dry_run", True)),
+        ("subset_9", lambda d: d.__setitem__("runs", d["runs"][:-1])),
+        ("duplicate_fixture", lambda d: d["runs"].__setitem__(9, dict(d["runs"][0]))),
+        ("zero_html", lambda d: d["runs"][0].__setitem__("html_bytes", 0)),
+        ("stale_run", lambda d: d.__setitem__("run_id", "stale")),
+    ):
+        g_obj = copy.deepcopy(valid_gold)
+        g_mut(g_obj)
+        gp = tmp_path / f"g_{g_label}.json"
+        gp.write_text(json.dumps(g_obj), encoding="utf-8")
+        assert rqg._verify_e7_golden_artifact(gp, expected_run_id="e7-g-ok")[0] is False, g_label
+
+
+def test_step719_phase5_e2_budget_e0_parallel_and_g7_e1_purity_enforcement(tmp_path: Path, capsys):
+    """Step 7.19 Phase 5 Tasks 5.7 & 5.9: E2 <45s + 12 UCs, E0 all-worker reporting, E1 purity & <15s budget."""
+    import scripts.run_quality_gate as rqg
+
+    # 1. Task 5.7: Deterministic E2 <45s wall budget (below/at/above) and 12 smoke UCs check
+    smoke_12 = [f"tests/e2e/test_e2e_{idx:02d}_smoke.py::test_smoke_{idx:02d}[chromium]" for idx in range(1, 13)]
+    assert rqg._check_e2_wall_budget_and_smoke_ucs(
+        "E2", smoke_12, wall_elapsed=44.99, max_wall_seconds=45.0, require_smoke_ucs=True
+    ) == []
+    assert rqg._check_e2_wall_budget_and_smoke_ucs(
+        "E2", smoke_12, wall_elapsed=45.00, max_wall_seconds=45.0, require_smoke_ucs=True
+    ) != []
+    assert rqg._check_e2_wall_budget_and_smoke_ucs(
+        "E2", smoke_12, wall_elapsed=45.50, max_wall_seconds=45.0, require_smoke_ucs=True
+    ) != []
+    assert rqg._check_e2_wall_budget_and_smoke_ucs(
+        "E2", smoke_12[:-1], wall_elapsed=10.0, max_wall_seconds=45.0, require_smoke_ucs=True
+    ) != []
+
+    # 2. Task 5.7: Real parallel ThreadPoolExecutor E0 runner reports ALL worker results including multiple failures
+    real_parallel_steps = (
+        ("flake8:canonical", lambda: rqg.StepOutcome("flake8:canonical", False, 0.2, "fail-1", details="RULE: fail-1")),
+        ("node --check", lambda: rqg.StepOutcome("node --check", True, 0.1, "pass-2")),
+        ("openspec:validate", lambda: (_ for _ in ()).throw(RuntimeError("boom-3"))),
+    )
+    for compact_flag in (True, False):
+        capsys.readouterr()
+        rc_e0 = rqg._run_e0(
+            compact=compact_flag,
+            compile_fn=lambda: rqg.StepOutcome("py_compile", True, 0.1, "ok"),
+            parallel_fn=lambda allow_skip: rqg._run_e0_parallel_checks(
+                allow_skip=allow_skip, steps=real_parallel_steps
+            ),
+            optional_fn=lambda: [],
+        )
+        assert rc_e0 == 1
+        out_e0 = capsys.readouterr().out
+        assert "flake8:canonical" in out_e0 and "node --check" in out_e0 and "openspec:validate" in out_e0
+        assert "boom-3" in out_e0
+
+    # 3. Task 5.9 (G7): Real runtime E1 purity sentinel rejects direct, helper, fixture, and mock violations
+    # while excluding framework bookkeeping (tests/conftest.py autouse setup/teardown + import machinery)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT_DIR)
+    env.pop("PYTEST_ADDOPTS", None)
+
+    def _run_e1_child(name: str, code: str) -> tuple[int, dict[str, Any]]:
+        tf = tmp_path / f"test_e1_{name}.py"
+        tf.write_text(code, encoding="utf-8")
+        rep_p = tmp_path / f"rep_e1_{name}.json"
+        p = subprocess.run(
+            [
+                sys.executable, "-m", "pytest", str(tf),
+                "-o", "addopts=", "-p", "scripts.quality_gate_report_plugin",
+                "--kw-gate-report", str(rep_p),
+                "--kw-gate-run-id", f"e1-{name}",
+                "--kw-gate-mode", "execute",
+                "--kw-gate-repo-root", str(ROOT_DIR),
+                "--kw-gate-enforce-e1-purity",
+                "--basetemp", str(tmp_path / f"bt_{name}"),
+                "-q",
+            ],
+            cwd=ROOT_DIR, env=env, capture_output=True, text=True, timeout=30,
+        )
+        return p.returncode, json.loads(rep_p.read_text(encoding="utf-8"))
+
+    rc_pure, rep_pure = _run_e1_child(
+        "pure",
+        "def test_pure():\n    import json\n    assert json.loads('[1, 2, 3]') == [1, 2, 3]\n",
+    )
+    assert rc_pure == 0 and rep_pure["e1_purity_enforced"] is True and rep_pure["e1_purity_violations"] == []
+
+    rc_file, rep_file = _run_e1_child(
+        "file", f"def test_bad_file():\n    open({str(tmp_path / 'x.txt')!r}, 'w').close()\n"
+    )
+    assert rc_file != 0 and any("file_io:open" in v["operation"] for v in rep_file["e1_purity_violations"])
+
+    rc_sub, rep_sub = _run_e1_child(
+        "subproc",
+        "import subprocess, sys\n"
+        "def _helper():\n    subprocess.run([sys.executable, '-c', 'pass'], check=True)\n"
+        "def test_bad_helper():\n    _helper()\n",
+    )
+    assert rc_sub != 0 and any("subprocess.Popen" in v["operation"] for v in rep_sub["e1_purity_violations"])
+
+    rc_fix, rep_fix = _run_e1_child("fixture", "def test_bad_fix(tmp_path):\n    assert tmp_path is not None\n")
+    assert rc_fix != 0 and any("fixture:tmp_path" in v["operation"] for v in rep_fix["e1_purity_violations"])
+
+    rc_ind_fix, rep_ind_fix = _run_e1_child(
+        "indirect_fixture",
+        "import pytest\n"
+        "@pytest.fixture\n"
+        "def sneaky_io():\n"
+        f"    open({str(tmp_path / 'sneaky.txt')!r}, 'w').close()\n"
+        "    return 1\n"
+        "def test_bad_ind_fix(sneaky_io):\n"
+        "    assert sneaky_io == 1\n",
+    )
+    assert rc_ind_fix != 0 and any("file_io:open" in v["operation"] for v in rep_ind_fix["e1_purity_violations"])
+
+    rc_mock, rep_mock = _run_e1_child(
+        "mock", "from unittest.mock import MagicMock\ndef test_bad_mock():\n    assert MagicMock() is not None\n"
+    )
+    assert rc_mock != 0 and any("mock:" in v["operation"] for v in rep_mock["e1_purity_violations"])
+
+    # 4. Task 5.9 (G7): Deterministic E1 <15s monotonic budget (below/at/above + missing timing)
+    nid = rep_pure["selected"][0]
+    ok_p = rqg.StepOutcome("E1", True, 16.0, "1 passed in 14.99s", details="1 passed in 14.99s")
+    for dur_val, exp_ok in ((14.99, True), (15.00, False), (15.01, False), (None, False)):
+        bp = tmp_path / f"e1_dur_{dur_val}.json"
+        r_copy = dict(rep_pure, session_duration_s=dur_val)
+        bp.write_text(json.dumps(r_copy), encoding="utf-8")
+        res_out = rqg._verify_tier_execution_report(
+            "E1", bp, "e1-pure", [nid], [],
+            allow_skip=False, hint="h", elapsed=16.0, proc_outcome=ok_p,
+            expected_item_markers={nid: []}, expected_repo_root=ROOT_DIR,
+            enforce_e1_purity=True, max_session_seconds=15.0,
+        )
+        assert res_out.ok is exp_ok, (dur_val, res_out.summary, res_out.details)
+        if exp_ok:
+            assert "session=14.99s, parent_overhead=1.01s" in res_out.summary

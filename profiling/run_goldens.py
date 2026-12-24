@@ -20,6 +20,7 @@ import threading
 import time
 import traceback
 from typing import Any, Iterator
+import uuid
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -442,11 +443,17 @@ def _validate_golden_summary_entries(
         errors.append(
             f"incomplete golden fixture execution: expected {len(runs)} run(s), recorded {len(summary_entries)}"
         )
+    seen_list = [str(e.get("fixture") or "") for e in summary_entries]
     if require_all_fixtures:
-        seen = {str(e.get("fixture") or "") for e in summary_entries}
+        if len(seen_list) != len(set(seen_list)):
+            errors.append("duplicate golden fixture entries recorded in certifying run")
+        seen = set(seen_list)
         missing = sorted(set(GOLDEN_FIXTURE_BOUNDS) - seen)
+        extra = sorted(seen - set(GOLDEN_FIXTURE_BOUNDS))
         if missing:
             errors.append(f"missing required golden fixture(s): {', '.join(missing)}")
+        if extra:
+            errors.append(f"unexpected golden fixture(s): {', '.join(extra)}")
     for entry in summary_entries:
         fixture = str(entry.get("fixture") or "unknown")
         elapsed = entry.get("elapsed_ms")
@@ -461,9 +468,15 @@ def _validate_golden_summary_entries(
         if entry.get("checks_passed") is not True:
             errors.append(f"[{fixture}] checks_passed is not True")
         if not dry_run:
+            if entry.get("dry_run") is not False:
+                errors.append(f"[{fixture}] entry recorded dry_run != False in non-dry run")
             html_bytes = entry.get("html_bytes")
             if isinstance(html_bytes, bool) or not isinstance(html_bytes, int) or html_bytes <= 0:
                 errors.append(f"[{fixture}] invalid html_bytes={html_bytes!r}")
+            for db_key in ("db_sentence_count", "db_word_count"):
+                db_val = entry.get(db_key)
+                if isinstance(db_val, bool) or not isinstance(db_val, int) or db_val <= 0:
+                    errors.append(f"[{fixture}] invalid {db_key}={db_val!r}")
     return errors
 
 
@@ -489,10 +502,13 @@ def _run_isolated_goldens(
     require_all_fixtures: bool = False,
     workload_hook: Any = None,
     teardown_hook: Any = None,
+    run_id: str | None = None,
 ) -> int:
     if not runs:
         print("[FAIL] isolated goldens error: 0 golden fixtures matched")
         return 1
+    effective_run_id = str(run_id or f"goldens-{uuid.uuid4().hex[:12]}")
+    started_at = datetime.now(timezone.utc).isoformat()
 
     fw_root = Path(protected_root).resolve() if protected_root is not None else repo_root.resolve()
     policies = collect_active_policies(fw_root)
@@ -735,10 +751,21 @@ def _run_isolated_goldens(
         summary_path.write_text(
             json.dumps(
                 {
+                    "schema_version": 1,
+                    "run_id": effective_run_id,
+                    "started_at": started_at,
+                    "finished_at": datetime.now(timezone.utc).isoformat(),
+                    "finalized": True,
+                    "expected_fixture_count": len(GOLDEN_FIXTURE_BOUNDS),
                     "status": "fail" if failed else "pass",
                     "checks_passed": all_checks_passed,
                     "dry_run": dry_run,
-                    "release_certifying": bool(not dry_run and require_all_fixtures and all_checks_passed),
+                    "release_certifying": bool(
+                        not dry_run
+                        and require_all_fixtures
+                        and all_checks_passed
+                        and len(summary_entries) == len(GOLDEN_FIXTURE_BOUNDS)
+                    ),
                     "isolated_dir": str(iso_root),
                     "protected_ports": sorted(protected_ports),
                     "firewall_violations": firewall_violations,
@@ -1064,6 +1091,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Diagnostic opt-out (non-certifying): validate isolated config/DB/twin-port/sentence setup only.",
     )
+    parser.add_argument(
+        "--run-id",
+        default=None,
+        help="Optional run identifier bound into finalized isolated_golden_summary.json",
+    )
     return parser
 
 
@@ -1099,6 +1131,7 @@ def main() -> None:
                 dry_run=args.dry_run,
                 protected_root=protected_root,
                 require_all_fixtures=unfiltered,
+                run_id=args.run_id,
             )
         )
 

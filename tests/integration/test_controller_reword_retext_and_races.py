@@ -14,7 +14,9 @@ import os
 from pathlib import Path
 import queue
 import random
+import re
 import socket
+import subprocess
 import threading
 import time
 from typing import Any, Iterator
@@ -23,6 +25,7 @@ import urllib.request
 
 import pytest
 
+import kardenwort_alignment as alignment
 from kardenwort_controller import ControllerRequestHandler, ProcessSupervisor, SessionArbiter, _controller_runtime
 from kardenwort_controller_lifetime import ControllerHTTPServer
 import kardenwort_delivery as delivery
@@ -31,6 +34,7 @@ from kardenwort_desk import ErrorCode, StructuredError
 import kardenwort_events as events
 from kardenwort_save_receipts import SaveReceipt
 from kardenwort_state_runtime import refresh_preferences
+import kardenwort_unresolved_work as unresolved
 from tests.browser_test_server import create_browser_test_server
 from tests.fixtures.sidecar_twins import (
     IntelliFillerTwin,
@@ -1867,3 +1871,1492 @@ def test_task_5_6_zero_row_sqlite_and_tsv_progressive_retain_documented_behavior
             zid_tsv, env.arbiter, language="de", target_lang="ru", text_mode="single", skip_intellifiller=True
         )
         assert any(ev.get("stage") == "finished" and ev.get("status") == "success" for ev in _drain(ch))
+
+
+# =============================================================================
+# Step 7.19 Phase 5 Task 5.8 (G7): Reclassified Boundary/Static Controls
+# =============================================================================
+
+
+def test_alignment_patch_translation_rows_real_92col_dual_and_single_destination():
+    """UC-02/F7: Real 92-col anki-mapping.ini keeps main and padded columns distinct and avoids single-col clobber."""
+    mapping_path = Path(__file__).resolve().parents[2] / "anki-mapping.ini"
+    mapping = desk.load_anki_mapping(mapping_path)
+    headers = list(mapping["fields"].keys())
+    assert len(headers) == 92
+    assert "SentenceDestination" in headers
+    assert "SentenceDestination2" in headers
+
+    roles = desk.get_role_fields(mapping, headers)
+    assert roles["sentence_destination"] == "SentenceDestination2"
+
+    idx_col = headers.index("SentenceSourceIndex")
+    dst_col = headers.index("SentenceDestination")
+    dst2_col = headers.index("SentenceDestination2")
+    assert alignment.resolve_destination_columns(headers, roles) == (dst_col, dst2_col)
+    assert alignment.resolve_destination_columns(
+        ["SentenceSourceIndex", "SentenceDestination2"],
+        {"sentence_destination": "SentenceDestination2"},
+    ) == (1, None)
+    assert alignment.resolve_destination_columns(
+        ["SentenceSourceIndex", "SentenceDestination", "CustomDest2"],
+        {"sentence_destination": "SentenceDestination", "sentence_destination2": "CustomDest2"},
+    ) == (1, 2)
+    assert alignment.resolve_destination_columns(
+        ["SentenceSourceIndex", "CustomDest"],
+        {"sentence_destination": "CustomDest"},
+    ) == (1, None)
+
+    rows = []
+    for sent_idx, stale_main, stale_pad in (
+        ("1", "StaleMain1", "StalePad1"),
+        ("2", "StaleMain2", "StalePad2"),
+    ):
+        row = [""] * len(headers)
+        row[idx_col] = sent_idx
+        row[dst_col] = stale_main
+        row[dst2_col] = stale_pad
+        rows.append(row)
+
+    patched = alignment.patch_translation_rows(
+        rows,
+        headers,
+        roles,
+        {1: "MainOne", 2: "MainTwo"},
+        {1: "PadOne", 2: "PadTwo"},
+    )
+    assert [r[dst_col] for r in patched] == ["MainOne", "MainTwo"]
+    assert [r[dst2_col] for r in patched] == ["PadOne", "PadTwo"]
+
+    partial = alignment.patch_translation_rows(
+        rows,
+        headers,
+        roles,
+        {1: "MainOne", 2: "MainTwo"},
+        {1: "PadOne"},
+    )
+    assert [r[dst_col] for r in partial] == ["MainOne", "MainTwo"]
+    assert [r[dst2_col] for r in partial] == ["PadOne", "StalePad2"]
+
+    single_sd2 = alignment.patch_translation_rows(
+        [["1", "Old1"], ["2", "Old2"]],
+        ["SentenceSourceIndex", "SentenceDestination2"],
+        {"sentence_destination": "SentenceDestination2"},
+        {1: "Main1", 2: "Main2"},
+        {1: "Pad1", 2: "Pad2"},
+    )
+    assert single_sd2 == [["1", "Main1"], ["2", "Main2"]]
+
+    single_custom = alignment.patch_translation_rows(
+        [["1", "Old1"]],
+        ["SentenceSourceIndex", "CustomDest"],
+        {"sentence_destination": "CustomDest"},
+        {1: "Main1"},
+        {1: "Pad1"},
+    )
+    assert single_custom == [["1", "Main1"]]
+
+
+def _run_update_js_probe(expression: str, payload: object) -> object:
+    script = (
+        "const fs=require('fs'),vm=require('vm'),ctx={window:{},console:console};"
+        "vm.runInNewContext(fs.readFileSync('web/js/features/update.js','utf8'),ctx);"
+        "const input=JSON.parse(process.argv[1]);"
+        f"Promise.resolve(({expression})(ctx.window.UpdateOperation,input))"
+        ".then(out=>process.stdout.write(JSON.stringify(out)))"
+        ".catch(err=>{process.stderr.write(String(err&&err.stack||err));process.exit(2);});"
+    )
+    proc = subprocess.run(
+        ["node", "-e", script, json.dumps(payload)],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    return json.loads(proc.stdout)
+
+
+def test_f6_update_js_affirmative_evidence_matrix_and_cc_ceiling():
+    """Task 5.1/5.2/5.3: UpdateOperation rejects incomplete, malformed, vanished, stale, and unapplied evidence."""
+    base_origin = {"session": "20261220190001"}
+    good_cov = {
+        "version": 1,
+        "available": True,
+        "session_zid": base_origin["session"],
+        "revision": 2,
+        "truncated": False,
+        "sentences": [{"sentence_index": 1, "state": "complete"}],
+        "lemmas": [
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"},
+        ],
+    }
+    good_work = {"text": {"state": "complete", "sentence_indices": []}, "lemmas": []}
+
+    # 1. targets(null) preserves exact public shape {text, lemmas}.
+    targets_res = _run_update_js_probe(
+        "(op) => { const r = op.targets(null); return {keys: Object.keys(r), value: r}; }",
+        {},
+    )
+    assert targets_res == {"keys": ["text", "lemmas"], "value": {"text": False, "lemmas": []}}
+
+    # 2. Malformed unresolved_work shapes must throw in targets() instead of returning silent success.
+    bad_works = [
+        {"text": {}, "lemmas": []},
+        {"text": {"state": "failed", "sentence_indices": []}, "lemmas": []},
+        {"text": {"state": "missing", "sentence_indices": []}, "lemmas": []},
+        {"text": {"state": "complete", "sentence_indices": [1]}, "lemmas": []},
+        {"text": {"state": "failed", "sentence_indices": [1], "buckets": "bad"}, "lemmas": []},
+        {"text": {"state": "failed", "sentence_indices": [1], "buckets": {"bogus": [1]}}, "lemmas": []},
+        {"text": {"state": "failed", "sentence_indices": [1], "buckets": {"failed": "not-arr"}}, "lemmas": []},
+        {"text": {"state": "failed", "sentence_indices": [1], "buckets": {"failed": [0]}}, "lemmas": []},
+        {"text": {"state": "failed", "sentence_indices": [1], "buckets": {"failed": [1], "missing": [1]}},
+         "lemmas": []},
+        {"text": {"state": "failed", "sentence_indices": [1], "buckets": {"failed": [2]}}, "lemmas": []},
+    ]
+    for bad in bad_works:
+        threw = _run_update_js_probe(
+            "(op, w) => { try { op.targets(w); return false; } catch (e) { return true; } }",
+            bad,
+        )
+        assert threw is True, f"Expected targets() to reject malformed work: {bad}"
+
+    # 3. evaluateRecoverySettlement requires affirmative coverage & valid work after recovery.
+    req_text = {
+        "text": True,
+        "textIndices": [1],
+        "lemmas": [{"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "in"}],
+        "revision": 1,
+    }
+    settlement_cases = [
+        # Valid affirmative proof succeeds.
+        ({"unresolved_work": good_work, "work_coverage": good_cov}, "succeeded"),
+        # Empty text object after recovery -> unknown.
+        ({"unresolved_work": {"text": {}, "lemmas": []}, "work_coverage": good_cov}, "unknown"),
+        # Failed text without indices -> unknown.
+        (
+            {"unresolved_work": {"text": {"state": "failed", "sentence_indices": []}, "lemmas": []},
+             "work_coverage": good_cov},
+            "unknown",
+        ),
+        # Unknown text with empty lemmas -> unknown.
+        (
+            {"unresolved_work": {"text": {"state": "unknown", "sentence_indices": []}, "lemmas": []},
+             "work_coverage": good_cov},
+            "unknown",
+        ),
+        # Absent work_coverage -> unknown (cannot certify vanished targets).
+        ({"unresolved_work": good_work}, "unknown"),
+        # Unavailable coverage -> unknown.
+        ({"unresolved_work": good_work, "work_coverage": dict(good_cov, available=False)}, "unknown"),
+        # Wrong coverage version -> unknown.
+        ({"unresolved_work": good_work, "work_coverage": dict(good_cov, version=2)}, "unknown"),
+        # Wrong session origin in coverage -> unknown.
+        ({"unresolved_work": good_work, "work_coverage": dict(good_cov, session_zid="99999999999999")}, "unknown"),
+        # Stale revision in coverage -> unknown.
+        ({"unresolved_work": good_work, "work_coverage": dict(good_cov, revision=0)}, "unknown"),
+        # Vanished sentence target (omitted from coverage) -> unknown.
+        ({"unresolved_work": good_work, "work_coverage": dict(good_cov, sentences=[])}, "unknown"),
+        # Vanished lemma target (only contraction sibling 'der' present) -> unknown.
+        (
+            {
+                "unresolved_work": good_work,
+                "work_coverage": dict(
+                    good_cov,
+                    lemmas=[{"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"}],
+                ),
+            },
+            "unknown",
+        ),
+        # Missing target_lemma in coverage cannot satisfy named 'in'.
+        (
+            {
+                "unresolved_work": good_work,
+                "work_coverage": dict(
+                    good_cov,
+                    lemmas=[{"sentence_idx": 1, "token_order": 0, "state": "complete"}],
+                ),
+            },
+            "unknown",
+        ),
+        # Truncated coverage missing the requested target -> unknown.
+        (
+            {
+                "unresolved_work": good_work,
+                "work_coverage": dict(good_cov, truncated=True, lemmas=[]),
+            },
+            "unknown",
+        ),
+    ]
+    for payload, expected_phase in settlement_cases:
+        res = _run_update_js_probe(
+            """(op, inp) => op.evaluateRecoverySettlement(
+                [{kind: 'text', status: 'succeeded', message: ''}, {kind: 'words', status: 'succeeded', message: ''}],
+                inp.req,
+                {payload: inp.payload, error: null, errorText: '', applyError: null, applyErrorText: ''},
+                inp.origin
+            )""",
+            {"req": req_text, "payload": payload, "origin": base_origin},
+        )
+        assert res["phase"] == expected_phase, (payload, res)
+        if expected_phase != "succeeded":
+            assert res["message"] != "Session updated", (payload, res)
+
+    # 4. Absent unresolved_work on initial read refreshes with unknown status & zero mutations.
+    absent_init = _run_update_js_probe(
+        """async (op, origin) => {
+            const notes = [];
+            let calls = {text: 0, words: 0};
+            const mgr = op.create({
+                origin: () => origin,
+                current: () => true,
+                save: async () => {},
+                read: async () => ({ok: true, data: {data: {
+                    session_zid: origin.session, stage: 'finished', translatedText: 'ok'
+                }}}),
+                apply: () => true,
+                text: async () => { calls.text++; return {status: 'succeeded'}; },
+                words: async () => { calls.words++; return {status: 'succeeded'}; },
+                project: () => {},
+                error: e => String(e && e.message || e),
+                notify: (msg, kind) => notes.push({msg, kind}),
+            });
+            await mgr.submit();
+            return {state: mgr.snapshot(), notes, calls};
+        }""",
+        base_origin,
+    )
+    assert absent_init["calls"] == {"text": 0, "words": 0}
+    assert absent_init["state"]["phase"] == "refreshed"
+    assert "unknown" in absent_init["state"]["message"].lower()
+    assert all(n["msg"] != "Session updated" for n in absent_init["notes"])
+
+    # 5. Ignored stream (apply returns false) and thrown projection settle as saved_view_failed after commit.
+    for apply_mode in ("false", "throw"):
+        apply_body = "() => false" if apply_mode == "false" else "() => { throw new Error('DOM projection boom'); }"
+        proj_res = _run_update_js_probe(
+            f"""async (op, inp) => {{
+                let readCount = 0;
+                const notes = [];
+                const mgr = op.create({{
+                    origin: () => inp.origin,
+                    current: () => true,
+                    save: async () => {{}},
+                    read: async () => {{
+                        readCount++;
+                        if (readCount === 1) {{
+                            return {{ok: true, data: {{data: {{
+                                session_zid: inp.origin.session, stage: 'finished', translatedText: 'old',
+                                unresolved_work: {{text: {{state: 'failed', sentence_indices: [1]}}, lemmas: []}},
+                                work_coverage: Object.assign({{}}, inp.cov, {{
+                                    revision: 1, sentences: [{{sentence_index: 1, state: 'failed'}}]
+                                }}),
+                            }}}}}};
+                        }}
+                        return {{ok: true, data: {{data: {{
+                            session_zid: inp.origin.session, stage: 'finished', translatedText: 'new',
+                            unresolved_work: {{text: {{state: 'complete', sentence_indices: []}}, lemmas: []}},
+                            work_coverage: inp.cov,
+                        }}}}}};
+                    }},
+                    apply: (data) => readCount === 1 ? true : ({apply_body})(),
+                    text: async () => ({{status: 'succeeded', message: ''}}),
+                    words: async () => ({{status: 'succeeded', message: ''}}),
+                    project: () => {{}},
+                    error: e => String(e && e.message || e),
+                    notify: (msg, kind) => notes.push({{msg, kind}}),
+                }});
+                await mgr.submit();
+                return {{state: mgr.snapshot(), notes}};
+            }}""",
+            {"origin": base_origin, "cov": good_cov},
+        )
+        assert proj_res["state"]["phase"] == "saved_view_failed", (apply_mode, proj_res)
+        assert all(n["msg"] != "Session updated" for n in proj_res["notes"])
+
+    # 6. Mixed/skipped/refused outcome phases stay distinct.
+    for cmd_statuses, expected_phase in (
+        ([{"kind": "text", "status": "skipped", "message": "skip"}], "skipped"),
+        ([{"kind": "text", "status": "refused", "message": "refused"}], "refused"),
+        (
+            [
+                {"kind": "text", "status": "succeeded", "message": ""},
+                {"kind": "words", "status": "failed", "message": "boom"},
+            ],
+            "partial",
+        ),
+        (
+            [
+                {"kind": "text", "status": "succeeded", "message": ""},
+                {"kind": "words", "status": "skipped", "message": "skip"},
+            ],
+            "partial",
+        ),
+    ):
+        mixed = _run_update_js_probe(
+            """(op, inp) => op.evaluateRecoverySettlement(
+                inp.outcomes,
+                inp.req,
+                {
+                    payload: {unresolved_work: inp.work, work_coverage: inp.cov},
+                    error: null,
+                    errorText: '',
+                    applyError: null,
+                    applyErrorText: ''
+                },
+                inp.origin
+            )""",
+            {"outcomes": cmd_statuses, "req": req_text, "work": good_work, "cov": good_cov, "origin": base_origin},
+        )
+        assert mixed["phase"] == expected_phase, (cmd_statuses, mixed)
+
+    # 7. Every function in web/js/features/update.js stays at CC <= 7 and pure (no browser I/O globals).
+    update_src = Path("web/js/features/update.js").read_text(encoding="utf-8")
+    assert not re.search(r"\b(?:fetch|document|localStorage|sessionStorage)\b", update_src)
+    from tests.test_preference_js_structure import function_body
+
+    func_names = [
+        name
+        for name in re.findall(r"\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", update_src)
+        if name != "create"  # closure factory whose inner functions are each measured below
+    ]
+    assert func_names
+    scores = {
+        name: 1 + len(re.findall(r"\b(?:if|for|while|case|catch)\b|&&|\|\||\?", function_body(update_src, name)))
+        for name in func_names
+    }
+    assert max(scores.values()) <= 7, scores
+
+
+def test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls():
+    """Phase 5 Tasks 5.1/5.2: Producer and update.js reject duplicate, contradictory, coerced, and unsafe inputs."""
+    origin = {"session": "20261221510001"}
+
+    # 1. Producer coordinate strictness (zero token_order & canonical decimals accepted; coercion rejected)
+    assert unresolved.coordinate(0, 0) == 0
+    assert unresolved.coordinate("0", 0) == 0
+    assert unresolved.coordinate(1, 1) == 1
+    assert unresolved.coordinate("42", 0) == 42
+    bad_coords = [
+        True, False, None, [1], {}, "", " ", " 1 ", "+1", "-1", "01",
+        "0x1", "1e2", "1.0", 1.5, "\u0661", unresolved.MAX_COORD_INT + 1,
+    ]
+    for bad in bad_coords:
+        with pytest.raises(ValueError):
+            unresolved.coordinate(bad, 0)
+
+    # 2. Producer duplicate rejection (sentences & lemmas) while keeping contraction siblings valid
+    with pytest.raises(ValueError, match="Duplicate sentence"):
+        unresolved.sentence_states([
+            {"sentence_index": 1, "sentence_destination": "ok", "text_provenance": "live:google"},
+            {"sentence_index": 1, "sentence_destination": "[FAILED]", "text_provenance": ""},
+        ])
+    dup_headers = ["TokenOrder", "SentenceSourceIndex", "WordSource", "WordDestination"]
+    with pytest.raises(ValueError, match="Duplicate occurrence"):
+        unresolved.lemma_work(
+            dup_headers,
+            [["0", "1", "Haus", "[FAILED]"], ["0", "1", "haus", "[FAILED]"]],
+            {},
+            {},
+        )
+    with pytest.raises(ValueError, match="Duplicate occurrence"):
+        unresolved.lemma_coverage(
+            dup_headers,
+            [["0", "1", "Haus", "dom"], ["0", "1", "haus", "[FAILED]"]],
+            {},
+            {0: "live:google"},
+            False,
+        )
+    # Distinct contraction siblings at token_order=0 are permitted
+    cov_ok = unresolved.project_work_coverage(
+        {
+            "session": {"worker_status": "finished"},
+            "sentences": [{"sentence_index": 1, "sentence_destination": "ok", "text_provenance": "live:google"}],
+            "headers": dup_headers,
+            "data_rows": [["0", "1", "in", "v"], ["0", "1", "der", "art"]],
+            "row_provenances": {0: "live:google", 1: "live:google"},
+        },
+        {},
+    )
+    assert len(cov_ok["lemmas"]) == 2
+
+    # 3. Producer validate_work_envelope positive & negative controls
+    valid_work = {"text": {"state": "complete", "sentence_indices": []}, "lemmas": []}
+    valid_cov = {
+        "version": 1,
+        "available": True,
+        "truncated": False,
+        "session_zid": origin["session"],
+        "sentences": [{"sentence_index": 1, "state": "complete"}],
+        "lemmas": [
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"},
+        ],
+    }
+    parsed = unresolved.validate_work_envelope(valid_work, valid_cov, session_zid=origin["session"])
+    assert parsed["revision"] is None
+    assert parsed["sentences_by_idx"] == {1: "complete"}
+
+    bad_envelopes = [
+        (valid_work, dict(valid_cov, sentences=[
+            {"sentence_index": 1, "state": "complete"}, {"sentence_index": 1, "state": "failed"},
+        ])),
+        (valid_work, dict(valid_cov, sentences=[
+            {"sentence_index": 1, "state": "failed"}, {"sentence_index": 1, "state": "complete"},
+        ])),
+        (valid_work, dict(valid_cov, sentences=[
+            {"sentence_index": 1, "state": "complete"}, {"sentence_index": 1, "state": "complete"},
+        ])),
+        (valid_work, dict(valid_cov, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "IN"},
+        ])),
+        (valid_work, dict(valid_cov, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+        ])),
+        (valid_work, dict(valid_cov, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+        ])),
+        (valid_work, dict(valid_cov, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": ""},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"},
+        ])),
+        (valid_work, dict(valid_cov, revision="0x1")),
+        (valid_work, dict(valid_cov, revision=True)),
+        (valid_work, dict(valid_cov, revision=(1 << 53))),
+        (valid_work, dict(valid_cov, session_zid="99999999999999")),
+        ({"text": {"state": "failed", "sentence_indices": [1], "buckets": {"bad": [1]}}, "lemmas": []}, valid_cov),
+        ({"text": {"state": "complete", "sentence_indices": []}, "lemmas": []},
+         dict(valid_cov, sentences=[{"sentence_index": 1, "state": "failed"}])),
+        ({"text": {"state": "failed", "sentence_indices": [1]}, "lemmas": []}, valid_cov),
+    ]
+    for bw, bc in bad_envelopes:
+        with pytest.raises(ValueError):
+            unresolved.validate_work_envelope(bw, bc, session_zid=origin["session"])
+
+    # 4. JS initial-dispatch negative controls (0 mutations, never 'Session updated')
+    js_bad_initial = [
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": [[1]]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": [True]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": [{}]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": [""]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": [" 1 "]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": ["+1"]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": ["01"]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": ["0x1"]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": ["1e2"]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": ["1.0"]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": [2147483648]}, "lemmas": []}},
+        {"unresolved_work": {"text": {"state": "failed", "sentence_indices": [1], "buckets": {"bogus": [1]}},
+                             "lemmas": []}},
+        {"unresolved_work": dict(valid_work, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "in"},
+        ])},
+        {"unresolved_work": dict(valid_work, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": ""},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision="0x1")},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=9007199254740993)},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=[1])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision="1e2")},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, session_zid="99999999999999")},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, sentences=[
+            {"sentence_index": 1, "state": "complete"}, {"sentence_index": 1, "state": "failed"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, sentences=[
+            {"sentence_index": 1, "state": "failed"}, {"sentence_index": 1, "state": "complete"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, sentences=[
+            {"sentence_index": 1, "state": "complete"}, {"sentence_index": 1, "state": "complete"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "in"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+        ])},
+        {"unresolved_work": valid_work,
+         "work_coverage": dict(valid_cov, sentences=[{"sentence_index": 1, "state": "failed"}])},
+    ]
+    for bad_payload in js_bad_initial:
+        res = _run_update_js_probe(
+            """async (op, inp) => {
+                let calls = {text: 0, words: 0};
+                const notes = [];
+                const data = Object.assign({session_zid: inp.origin.session, stage: 'finished', translatedText: 'x'},
+                    inp.payload);
+                const mgr = op.create({
+                    origin: () => inp.origin,
+                    current: () => true,
+                    save: async () => {},
+                    read: async () => ({ok: true, data: {data}}),
+                    apply: () => true,
+                    text: async () => { calls.text++; return {status: 'succeeded'}; },
+                    words: async () => { calls.words++; return {status: 'succeeded'}; },
+                    project: () => {},
+                    error: e => String(e && e.message || e),
+                    notify: (msg, kind) => notes.push({msg, kind}),
+                });
+                await mgr.submit();
+                return {phase: mgr.snapshot().phase, calls, notes};
+            }""",
+            {"origin": origin, "payload": bad_payload},
+        )
+        assert res["calls"] == {"text": 0, "words": 0}, (bad_payload, res)
+        assert res["phase"] == "failed", (bad_payload, res)
+        assert all(n["msg"] != "Session updated" for n in res["notes"]), (bad_payload, res)
+
+    # 5. JS settlement negative controls & positive controls (canonical strings, zero token_order, absent rev)
+    req = {
+        "text": True,
+        "textIndices": [1],
+        "lemmas": [{"sentence_idx": "1", "token_order": "0", "state": "failed", "target_lemma": "in"}],
+        "revision": 1,
+    }
+    js_bad_settlement = [
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, sentences=[
+            {"sentence_index": 1, "state": "complete"}, {"sentence_index": 1, "state": "failed"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, sentences=[
+            {"sentence_index": 1, "state": "failed"}, {"sentence_index": 1, "state": "complete"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, sentences=[
+            {"sentence_index": 1, "state": "complete"}, {"sentence_index": 1, "state": "complete"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "IN"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "failed", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision="0x2")},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=9007199254740993)},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, sentences=[
+            {"sentence_index": "01", "state": "complete"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"},
+        ])},
+        {"unresolved_work": valid_work, "work_coverage": dict(valid_cov, revision=2, lemmas=[
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": ""},
+            {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"},
+        ])},
+    ]
+    for bad_after in js_bad_settlement:
+        settled = _run_update_js_probe(
+            """(op, inp) => op.evaluateRecoverySettlement(
+                [{kind: 'text', status: 'succeeded', message: ''}, {kind: 'words', status: 'succeeded', message: ''}],
+                inp.req,
+                {payload: inp.payload, error: null, errorText: '', applyError: null, applyErrorText: ''},
+                inp.origin
+            )""",
+            {"req": req, "payload": bad_after, "origin": origin},
+        )
+        assert settled["phase"] == "unknown", (bad_after, settled)
+        assert settled["message"] != "Session updated"
+
+    # Positive control: canonical decimal strings + token_order="0" + optional absent revision succeed cleanly
+    pos_cov = dict(
+        valid_cov,
+        sentences=[{"sentence_index": "1", "state": "complete"}],
+        lemmas=[
+            {"sentence_idx": "1", "token_order": "0", "state": "complete", "target_lemma": "in"},
+            {"sentence_idx": "1", "token_order": "0", "state": "complete", "target_lemma": "der"},
+        ],
+    )
+    req_no_rev = {"text": True, "textIndices": [1], "lemmas": [
+        {"sentence_idx": "1", "token_order": "0", "state": "failed", "target_lemma": "in"}
+    ]}
+    ok_res = _run_update_js_probe(
+        """(op, inp) => op.evaluateRecoverySettlement(
+            [{kind: 'text', status: 'succeeded', message: ''}, {kind: 'words', status: 'succeeded', message: ''}],
+            inp.req,
+            {payload: inp.payload, error: null, errorText: '', applyError: null, applyErrorText: ''},
+            inp.origin
+        )""",
+        {"req": req_no_rev, "payload": {"unresolved_work": valid_work, "work_coverage": pos_cov}, "origin": origin},
+    )
+    assert ok_res == {"phase": "succeeded", "message": "Session updated", "toastKind": "success"}
+
+
+def test_option_a_f6_strict_work_coverage_and_js_parity():
+    """Option A F6: bucket precedence, reverse checks, non-truncated completeness, DOM safety, refresh fence."""
+    origin = {"session": "20261222110010"}
+    base_cov = {
+        "version": 1,
+        "available": True,
+        "truncated": False,
+        "session_zid": origin["session"],
+        "revision": 2,
+        "sentences": [
+            {"sentence_index": 1, "state": "complete"},
+            {"sentence_index": 2, "state": "complete"},
+        ],
+        "lemmas": [],
+    }
+
+    # 1. Bucket precedence, reverse sentence contradiction, non-truncated completeness, and blank-lemma collision
+    bad_pairs = [
+        # Violates bucket precedence (failed > missing > unknown)
+        (
+            {
+                "text": {"state": "missing", "sentence_indices": [1, 2], "buckets": {"failed": [1], "missing": [2]}},
+                "lemmas": [],
+            },
+            dict(base_cov, sentences=[
+                {"sentence_index": 1, "state": "failed"}, {"sentence_index": 2, "state": "missing"}
+            ]),
+        ),
+        # Reverse sentence contradiction: sentence 2 is failed in coverage but absent from unresolved_work
+        (
+            {"text": {"state": "missing", "sentence_indices": [1]}, "lemmas": []},
+            dict(base_cov, sentences=[
+                {"sentence_index": 1, "state": "missing"}, {"sentence_index": 2, "state": "failed"}
+            ]),
+        ),
+        # Non-truncated coverage omits unknown sentence index
+        (
+            {"text": {"state": "unknown", "sentence_indices": [2]}, "lemmas": []},
+            dict(base_cov, sentences=[{"sentence_index": 1, "state": "complete"}]),
+        ),
+        # Unknown with empty sentence_indices contradicts non-empty coverage
+        (
+            {"text": {"state": "unknown", "sentence_indices": []}, "lemmas": []},
+            base_cov,
+        ),
+        # Initial non-actionable pending contradiction
+        (
+            {"text": {"state": "pending", "sentence_indices": [1]}, "lemmas": []},
+            base_cov,
+        ),
+    ]
+    for work, cov in bad_pairs:
+        with pytest.raises(ValueError):
+            unresolved.validate_work_envelope(work, cov, session_zid=origin["session"])
+        js_res = _run_update_js_probe(
+            """async (op, inp) => {
+                let applied = 0;
+                const mgr = op.create({
+                    origin: () => inp.origin,
+                    current: () => true,
+                    save: async () => {},
+                    read: async () => ({ok: true, data: {data: {
+                        session_zid: inp.origin.session, stage: 'finished', translatedText: 't',
+                        unresolved_work: inp.work, work_coverage: inp.cov,
+                    }}}),
+                    apply: () => { applied++; return true; },
+                    text: async () => ({status: 'succeeded'}),
+                    words: async () => ({status: 'succeeded'}),
+                    project: () => {},
+                    error: e => String(e && e.message || e),
+                    notify: () => {},
+                });
+                await mgr.submit();
+                return {phase: mgr.snapshot().phase, applied};
+            }""",
+            {"origin": origin, "work": work, "cov": cov},
+        )
+        assert js_res["phase"] == "failed", (work, cov, js_res)
+        assert js_res["applied"] == 0, f"Invalid envelope mutated DOM before rejection: {work}"
+
+    # 2. lemma_work detects blank-lemma collision against complete sibling at same (sentence_idx, token_order)
+    with pytest.raises(ValueError, match="Ambiguous blank"):
+        unresolved.lemma_work(
+            ["TokenOrder", "SentenceSourceIndex", "WordSource", "WordDestination"],
+            [["0", "1", "Haus", "dom"], ["0", "1", "", "[FAILED]"]],
+            {},
+            {0: "live:google"},
+        )
+
+    # 3. Settlement ignores unrelated unknown sentence index when requested sentence 1 is affirmatively complete
+    unrelated_unk = _run_update_js_probe(
+        """(op, inp) => op.evaluateRecoverySettlement(
+            [{kind: 'text', status: 'succeeded', message: ''}],
+            {text: true, textIndices: [1], lemmas: [], revision: 1},
+            {
+                payload: {
+                    unresolved_work: {
+                        text: {state: 'unknown', sentence_indices: [2], buckets: {unknown: [2]}},
+                        lemmas: [],
+                    },
+                    work_coverage: {
+                        version: 1, available: true, truncated: false,
+                        session_zid: inp.origin.session, revision: 2,
+                        sentences: [
+                            {sentence_index: 1, state: 'complete'},
+                            {sentence_index: 2, state: 'unknown'},
+                        ],
+                        lemmas: [],
+                    },
+                },
+                error: null, errorText: '', applyError: null, applyErrorText: ''
+            },
+            inp.origin
+        )""",
+        {"origin": origin},
+    )
+    assert unrelated_unk["phase"] == "succeeded", unrelated_unk
+
+    # 4. refresh() is fenced while submit() is busy
+    refresh_guard = _run_update_js_probe(
+        """async (op, origin) => {
+            let saveCalls = 0;
+            let releaseSave;
+            const saveGate = new Promise(r => { releaseSave = r; });
+            const mgr = op.create({
+                origin: () => origin,
+                current: () => true,
+                save: async () => { saveCalls++; if (saveCalls === 1) await saveGate; },
+                read: async () => ({ok: true, data: {data: {
+                    session_zid: origin.session, stage: 'finished', translatedText: 't',
+                    unresolved_work: {text: {state: 'complete', sentence_indices: []}, lemmas: []},
+                    work_coverage: {
+                        version: 1, available: true, truncated: false,
+                        session_zid: origin.session, revision: 1, sentences: [], lemmas: [],
+                    },
+                }}}),
+                apply: () => true,
+                text: async () => ({status: 'succeeded'}),
+                words: async () => ({status: 'succeeded'}),
+                project: () => {},
+                error: e => String(e && e.message || e),
+                notify: () => {},
+            });
+            const p1 = mgr.submit();
+            const p2 = mgr.refresh();
+            releaseSave();
+            await Promise.all([p1, p2]);
+            return {saveCalls, samePromise: p1 === p2};
+        }""",
+        origin,
+    )
+    assert refresh_guard == {"saveCalls": 1, "samePromise": True}
+
+
+def test_step717_phase2_work_envelope_python_js_parity_and_refresh_race():
+    """Step 7.17 Phase 2 Task 2.4: Python/JS work_coverage parity and refresh()-vs-submit() overwrite race."""
+    origin = {"session": "20261223100001"}
+    base_cov = {
+        "version": 1,
+        "available": True,
+        "truncated": False,
+        "session_zid": origin["session"],
+        "revision": 2,
+        "sentences": [{"sentence_index": 1, "state": "complete"}],
+        "lemmas": [],
+    }
+    valid_work = {"text": {"state": "complete", "sentence_indices": []}, "lemmas": []}
+
+    # 1. Parity negative controls: BOTH Python validate_work_envelope and JS UpdateOperation reject identically
+    parity_bad_cases = [
+        # Cross-list blank-lemma collision under truncated=True against multi-constituent contraction
+        (
+            "blank-lemma-vs-contraction-truncated",
+            {
+                "text": {"state": "complete", "sentence_indices": []},
+                "lemmas": [{"sentence_idx": 1, "token_order": 0, "state": "missing"}],
+            },
+            dict(
+                base_cov,
+                truncated=True,
+                lemmas=[
+                    {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"},
+                    {"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "dem"},
+                ],
+            ),
+        ),
+        # Cross-list blank-lemma collision under truncated=True against single named constituent
+        (
+            "blank-lemma-vs-named-truncated",
+            {
+                "text": {"state": "complete", "sentence_indices": []},
+                "lemmas": [{"sentence_idx": 1, "token_order": 0, "state": "missing"}],
+            },
+            dict(
+                base_cov,
+                truncated=True,
+                lemmas=[{"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "in"}],
+            ),
+        ),
+        # Complete text with available=True, truncated=False, sentences=[]
+        (
+            "complete-text-empty-sentences",
+            valid_work,
+            dict(base_cov, truncated=False, sentences=[]),
+        ),
+        # Required boolean truncated even when available=False (non-bool and missing)
+        (
+            "avail-false-bad-truncated-str",
+            valid_work,
+            {
+                "version": 1, "available": False, "truncated": "false",
+                "session_zid": origin["session"], "revision": 1, "sentences": [], "lemmas": [],
+            },
+        ),
+        (
+            "avail-false-missing-truncated",
+            valid_work,
+            {
+                "version": 1, "available": False,
+                "session_zid": origin["session"], "revision": 1, "sentences": [], "lemmas": [],
+            },
+        ),
+        # Explicit null handling for buckets and revision
+        (
+            "null-buckets",
+            {"text": {"state": "failed", "sentence_indices": [1], "buckets": None}, "lemmas": []},
+            dict(base_cov, sentences=[{"sentence_index": 1, "state": "failed"}]),
+        ),
+        (
+            "null-revision",
+            valid_work,
+            dict(base_cov, revision=None),
+        ),
+    ]
+    for label, work, cov in parity_bad_cases:
+        with pytest.raises(ValueError):
+            unresolved.validate_work_envelope(work, cov, session_zid=origin["session"])
+        js_res = _run_update_js_probe(
+            """async (op, inp) => {
+                let applied = 0;
+                const mgr = op.create({
+                    origin: () => inp.origin,
+                    current: () => true,
+                    save: async () => {},
+                    read: async () => ({ok: true, data: {data: {
+                        session_zid: inp.origin.session, stage: 'finished', translatedText: 't',
+                        unresolved_work: inp.work, work_coverage: inp.cov,
+                    }}}),
+                    apply: () => { applied++; return true; },
+                    text: async () => ({status: 'succeeded'}),
+                    words: async () => ({status: 'succeeded'}),
+                    project: () => {},
+                    error: e => String(e && e.message || e),
+                    notify: () => {},
+                });
+                await mgr.submit();
+                return {phase: mgr.snapshot().phase, applied};
+            }""",
+            {"origin": origin, "work": work, "cov": cov},
+        )
+        assert js_res["phase"] == "failed" and js_res["applied"] == 0, (label, js_res)
+
+    # Positive parity control: available=False with explicit boolean truncated=False is accepted by both
+    unavail_cov = {
+        "version": 1, "available": False, "truncated": False,
+        "session_zid": origin["session"], "revision": 1, "sentences": [], "lemmas": [],
+    }
+    parsed_unavail = unresolved.validate_work_envelope(valid_work, unavail_cov, session_zid=origin["session"])
+    assert parsed_unavail["revision"] == 1
+    js_unavail = _run_update_js_probe(
+        """async (op, inp) => {
+            let applied = 0;
+            const mgr = op.create({
+                origin: () => inp.origin,
+                current: () => true,
+                save: async () => {},
+                read: async () => ({ok: true, data: {data: {
+                    session_zid: inp.origin.session, stage: 'finished', translatedText: 't',
+                    unresolved_work: inp.work, work_coverage: inp.cov,
+                }}}),
+                apply: () => { applied++; return true; },
+                text: async () => ({status: 'succeeded'}),
+                words: async () => ({status: 'succeeded'}),
+                project: () => {},
+                error: e => String(e && e.message || e),
+                notify: () => {},
+            });
+            await mgr.submit();
+            return {phase: mgr.snapshot().phase, applied};
+        }""",
+        {"origin": origin, "work": valid_work, "cov": unavail_cov},
+    )
+    assert js_unavail == {"phase": "succeeded", "applied": 1}
+
+    # Positive parity control: running worker projects all coverage rows pending even when work.lemmas is empty
+    pending_work = {"text": {"state": "pending", "sentence_indices": []}, "lemmas": []}
+    pending_cov = {
+        "version": 1, "available": True, "truncated": False,
+        "session_zid": origin["session"], "revision": 2,
+        "sentences": [{"sentence_index": 1, "state": "pending"}],
+        "lemmas": [{"sentence_idx": 1, "token_order": 0, "state": "pending", "target_lemma": "der"}],
+    }
+    parsed_pending = unresolved.validate_work_envelope(pending_work, pending_cov, session_zid=origin["session"])
+    assert parsed_pending["sentences_by_idx"] == {1: "pending"}
+    js_pending = _run_update_js_probe(
+        """async (op, inp) => {
+            let applied = 0;
+            const mgr = op.create({
+                origin: () => inp.origin,
+                current: () => true,
+                save: async () => {},
+                read: async () => ({ok: true, data: {data: {
+                    session_zid: inp.origin.session, stage: 'translating', translatedText: 't',
+                    unresolved_work: inp.work, work_coverage: inp.cov,
+                }}}),
+                apply: () => { applied++; return true; },
+                text: async () => ({status: 'succeeded'}),
+                words: async () => ({status: 'succeeded'}),
+                project: () => {},
+                error: e => String(e && e.message || e),
+                notify: () => {},
+            });
+            await mgr.submit();
+            return {phase: mgr.snapshot().phase, applied};
+        }""",
+        {"origin": origin, "work": pending_work, "cov": pending_cov},
+    )
+    assert js_pending == {"phase": "refreshed", "applied": 1}
+
+    # 2. In-flight refresh() re-checks isRefreshBlocked() / sequence and never overwrites active submit()
+    race_res = _run_update_js_probe(
+        """async (op, origin) => {
+            let releaseRefreshRead;
+            const refreshReadGate = new Promise(r => { releaseRefreshRead = r; });
+            let releaseTextCmd;
+            const textCmdGate = new Promise(r => { releaseTextCmd = r; });
+            let readCall = 0;
+            const appliedTexts = [];
+            const notices = [];
+            const mgr = op.create({
+                origin: () => origin,
+                current: () => true,
+                save: async () => {},
+                read: async () => {
+                    readCall++;
+                    if (readCall === 1) {
+                        await refreshReadGate;
+                        return {ok: true, data: {data: {
+                            session_zid: origin.session, stage: 'finished', translatedText: 'STALE-REFRESH',
+                        }}};
+                    }
+                    if (readCall === 2) {
+                        return {ok: true, data: {data: {
+                            session_zid: origin.session, stage: 'finished', translatedText: 'SUBMIT-BEFORE',
+                            unresolved_work: {text: {state: 'failed', sentence_indices: [1]}, lemmas: []},
+                            work_coverage: {
+                                version: 1, available: true, truncated: false,
+                                session_zid: origin.session, revision: 1,
+                                sentences: [{sentence_index: 1, state: 'failed'}], lemmas: [],
+                            },
+                        }}};
+                    }
+                    return {ok: true, data: {data: {
+                        session_zid: origin.session, stage: 'finished', translatedText: 'SUBMIT-AFTER',
+                        unresolved_work: {text: {state: 'complete', sentence_indices: []}, lemmas: []},
+                        work_coverage: {
+                            version: 1, available: true, truncated: false,
+                            session_zid: origin.session, revision: 2,
+                            sentences: [{sentence_index: 1, state: 'complete'}], lemmas: [],
+                        },
+                    }}};
+                },
+                apply: (d) => { appliedTexts.push(d.translatedText); return true; },
+                text: async () => { await textCmdGate; return {status: 'succeeded'}; },
+                words: async () => ({status: 'succeeded'}),
+                project: () => {},
+                error: e => String(e && e.message || e),
+                notify: (msg, kind) => { notices.push([kind, msg]); },
+            });
+            const pRefresh = mgr.refresh();
+            while (readCall < 1) await Promise.resolve();
+            const pSubmit = mgr.submit();
+            while (mgr.snapshot().phase !== 'recovering') await Promise.resolve();
+            releaseRefreshRead();
+            await pRefresh;
+            const phaseDuringRecovery = mgr.snapshot().phase;
+            releaseTextCmd();
+            await pSubmit;
+            return {phaseDuringRecovery, finalPhase: mgr.snapshot().phase, appliedTexts, notices};
+        }""",
+        origin,
+    )
+    assert race_res["phaseDuringRecovery"] == "recovering"
+    assert race_res["finalPhase"] == "succeeded"
+    assert "STALE-REFRESH" not in race_res["appliedTexts"]
+    assert race_res["appliedTexts"] == ["SUBMIT-BEFORE", "SUBMIT-AFTER"]
+    assert all("View refreshed" not in msg for _k, msg in race_res["notices"])
+
+
+def test_step7_js_slices_behavioral_unit_contracts_via_node():
+    """Exercise LemmaTable, TranslationView, translation-validation, and audio JS slices directly in Node."""
+    repo_root = Path(__file__).resolve().parents[2]
+    node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const root = process.argv[1];
+
+const sandbox = {
+  console,
+  window: {},
+  addEventListener: () => {},
+  escapeHtml: s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+  AppState: { bootstrap: { ui_config: { audio_rmb_play: true, audio_rmb_source: 'lemma' } } },
+  document: {
+    addEventListener: () => {},
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  },
+  CSS: { escape: s => String(s) },
+};
+sandbox.window = sandbox;
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+
+for (const rel of [
+  'web/js/translation-validation.js',
+  'web/js/components/LemmaTable.js',
+  'web/js/components/TranslationView.js',
+  'web/js/features/audio.js',
+]) {
+  vm.runInContext(fs.readFileSync(root + '/' + rel, 'utf8'), sandbox, { filename: rel });
+}
+
+const tv = sandbox.TranslationValidation;
+const lf = sandbox.LemmaFormatters;
+const tps = sandbox.TranslationProviderSync;
+const ar = sandbox.DeskAudioResolver;
+
+// 1. Ellipsis translations are NOT unfinished; bare legacy Translating... IS unfinished
+const res = {
+  ellipsisWait: tv.isUnfinishedTranslationText({}, 'Wait...'),
+  ellipsisUsw: tv.isUnfinishedTranslationText({}, 'usw...'),
+  legacyTranslating: tv.isUnfinishedTranslationText({}, 'Translating...'),
+  skeletonMarkup: tv.isUnfinishedTranslationText('<span class="skeleton-loader">Loading</span>'),
+  storedErr: tv.isUnfinishedTranslationText('[Translation Error: timeout]'),
+  // 2. Unified RMB audio config resolver + DeskAudioResolver parity
+  rmbCfgTrue: tv.resolveAudioRmbConfig(
+    { AppState: { bootstrap: { ui_config: { audio_rmb_play: true, audio_rmb_source: 'lemma' } } } },
+    false,
+    'inflection'
+  ),
+  rmbCfgDefault: tv.resolveAudioRmbConfig({ AppState: { bootstrap: { ui_config: {} } } }, false, 'inflection'),
+  audioResolverEnabled: ar.isRmbPlayEnabled(false),
+  audioResolverSource: ar.effectiveRmbSource('inflection'),
+  // 3. LemmaFormatters tooltips and Owner Decision 4A (zero cached:sqlite tooltip)
+  provGoogle: lf.formatProvenanceTooltip('live:google'),
+  provCachedSqlite: lf.formatProvenanceTooltip('cached:sqlite'),
+  cellTooltipNone: lf.formatTranslationCellTooltip('дом', null),
+  genderBadgeM: lf.formatGenderBadge('m'),
+  genderBadgeF: lf.formatGenderBadge('f'),
+  lemmaTooltipDe: lf.formatLemmaTooltip('Haus', 'n', 'de', 'n.'),
+  // 4. TranslationView rewriteSkeletonMarkup handles both <span> and SSR <div> loaders
+  rewriteSpan: tps.rewriteSkeletonMarkup(
+    '<span class="skeleton-loader" data-skeleton-placeholder="true">Google translating...</span>',
+    'Argos translating...',
+    'argos'
+  ),
+  rewriteDiv: tps.rewriteSkeletonMarkup(
+    '<div class="skeleton-loader" data-skeleton-placeholder="true">Google translating...</div>',
+    'Argos translating...',
+    'argos'
+  ),
+};
+process.stdout.write(JSON.stringify(res));
+"""
+    proc = subprocess.run(
+        ["node", "-e", node_script, str(repo_root)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["ellipsisWait"] is False
+    assert data["ellipsisUsw"] is False
+    assert data["legacyTranslating"] is True
+    assert data["skeletonMarkup"] is True
+    assert data["storedErr"] is True
+    assert data["rmbCfgTrue"] == {"enabled": True, "source": "lemma"}
+    assert data["rmbCfgDefault"] == {"enabled": False, "source": "inflection"}
+    assert data["audioResolverEnabled"] is True
+    assert data["audioResolverSource"] == "lemma"
+    assert "Google" in data["provGoogle"]
+    assert data["provCachedSqlite"] != "Loaded from session cache (SQLite)"
+    assert data["cellTooltipNone"] == "дом"
+    assert data["genderBadgeM"] == '<span class="kw-gender kw-gender-m">m</span>'
+    assert data["genderBadgeF"] == '<span class="kw-gender kw-gender-f">f</span>'
+    assert "das Haus" in data["lemmaTooltipDe"]
+    assert "Argos translating..." in data["rewriteSpan"] and "<span" in data["rewriteSpan"]
+    assert "Argos translating..." in data["rewriteDiv"] and "<div" in data["rewriteDiv"]
+
+
+def test_step713_phase3_frontend_validation_watchdog_and_dom_contracts() -> None:
+    """Step 7.13 Phase 3: verify provenance, failure settlement, title boundary, storage origin, and watchdog timers."""
+    repo_root = Path(__file__).resolve().parents[2]
+    node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const root = process.argv[1];
+
+const listeners = {};
+let timerSeq = 1;
+const activeTimers = new Map();
+function fakeSetTimeout(fn, delay) {
+  const id = timerSeq++;
+  activeTimers.set(id, { fn, delay, type: 'timeout' });
+  return id;
+}
+function fakeClearTimeout(id) {
+  activeTimers.delete(id);
+}
+function fakeSetInterval(fn, delay) {
+  const id = timerSeq++;
+  activeTimers.set(id, { fn, delay, type: 'interval' });
+  return id;
+}
+function fakeClearInterval(id) {
+  activeTimers.delete(id);
+}
+
+function makeAttrNode(attrs, text, children) {
+  const map = Object.assign({}, attrs || {});
+  const kids = children || [];
+  const classes = new Set((map.class || '').split(/\s+/).filter(Boolean));
+  return {
+    textContent: text || '',
+    classList: { contains: c => classes.has(c), add: c => classes.add(c), remove: c => classes.delete(c) },
+    hasAttribute: k => Object.prototype.hasOwnProperty.call(map, k),
+    getAttribute: k => (Object.prototype.hasOwnProperty.call(map, k) ? map[k] : null),
+    querySelector: sel => {
+      if (sel === '[data-provenance]') return kids.find(k => k.hasAttribute('data-provenance')) || null;
+      return null;
+    },
+    querySelectorAll: sel => {
+      if (sel === '[data-provenance]') return kids.filter(k => k.hasAttribute('data-provenance'));
+      return [];
+    },
+  };
+}
+
+const tdFailedWordTrans = makeAttrNode({ 'data-col': 'word_translation' }, '[FAILED] timeout');
+const tdPendingSelf = makeAttrNode({ 'data-col': 'word_translation', 'data-pending': 'true' }, '[FAILED] pending');
+const tcNode = makeAttrNode({}, 'HTTP 429 Too Many Requests');
+let queriedSelectors = [];
+
+const sandbox = {
+  console,
+  window: {},
+  navigator: { onLine: true },
+  location: { protocol: 'http:', origin: 'http://127.0.0.1:18335', href: 'http://127.0.0.1:18335/session/20261218' },
+  origin: 'http://127.0.0.1:18335',
+  setTimeout: fakeSetTimeout,
+  clearTimeout: fakeClearTimeout,
+  setInterval: fakeSetInterval,
+  clearInterval: fakeClearInterval,
+  fetch: () => Promise.resolve({ ok: true }),
+  addEventListener: (ev, fn) => {
+    listeners[ev] = listeners[ev] || [];
+    listeners[ev].push(fn);
+  },
+  escapeHtml: s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+  AppState: { isFinished: false, rows: {} },
+  document: {
+    hidden: false,
+    body: makeAttrNode({ 'data-zid': '20261218060300' }, ''),
+    addEventListener: () => {},
+    getElementById: id => (id === 'translation-container' ? tcNode : null),
+    querySelector: () => null,
+    querySelectorAll: sel => {
+      queriedSelectors.push(sel);
+      if (sel.indexOf('word_translation') !== -1) return [tdFailedWordTrans, tdPendingSelf];
+      return [];
+    },
+  },
+};
+sandbox.window = sandbox;
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+
+for (const rel of [
+  'web/js/translation-validation.js',
+  'web/js/components/TranslationView.js',
+  'web/js/services/sse.js',
+]) {
+  vm.runInContext(fs.readFileSync(root + '/' + rel, 'utf8'), sandbox, { filename: rel });
+}
+
+const tv = sandbox.TranslationValidation;
+const sl = tv.SkeletonLifecycle;
+const tps = sandbox.TranslationProviderSync;
+
+// 1. cellHasProvenance rejects empty/whitespace provenance and accepts trimmed non-empty provenance
+const emptyProvCell = makeAttrNode({ 'data-provenance': '' }, '...');
+const wsProvCell = makeAttrNode({ 'data-provenance': '   ' }, '...');
+const liveProvCell = makeAttrNode({ 'data-provenance': 'live:google' }, '...');
+const mixedChildCell = makeAttrNode({}, '...', [
+  makeAttrNode({ 'data-provenance': '' }, ''),
+  makeAttrNode({ 'data-provenance': 'live:deepl' }, '...'),
+]);
+
+const provChecks = {
+  emptyUnfinished: tv.isUnfinishedTranslationText(emptyProvCell, '...'),
+  wsUnfinished: tv.isUnfinishedTranslationText(wsProvCell, '...'),
+  liveUnfinished: tv.isUnfinishedTranslationText(liveProvCell, '...'),
+  mixedChildUnfinished: tv.isUnfinishedTranslationText(mixedChildCell, '...'),
+};
+
+// 2. countDomTranslationFailures, isCardWordPending, inspectTranslationContainerPending & normalizeCardSkeletons
+sandbox._kwWatchdogResolved = false;
+const failedCards = [
+  { seq_num: 1, sentence_idx: 1, translated_text: 'ok', words: [] },
+  {
+    seq_num: 2,
+    sentence_idx: 2,
+    translated_text: '[FAILED] text err',
+    words: [
+      { row_id: '20', token_order: 0, is_pending: false, translation: 'HTTP 429 Too Many Requests', ipa: '/a/' },
+      { row_id: '21', token_order: 1, is_pending: false, translation: '[FAILED] timeout', morphology: 'NOUN' },
+      { row_id: '22', token_order: 2, is_pending: false, translation: 'дом', ipa: '/d/' },
+    ],
+  },
+];
+const pendingBeforeResolve = sl.countPendingSkeletons(() => failedCards);
+const selectorIncludedWordTrans = queriedSelectors.some(s => s.indexOf('td[data-col="word_translation"]') !== -1);
+sandbox._kwWatchdogResolved = true;
+const pendingAfterResolve = sl.countPendingSkeletons(() => failedCards);
+sl.normalizeCardSkeletons('timeout', () => failedCards);
+const normalizedWords = failedCards[1].words.map(w => ({
+  id: w.row_id,
+  trans: w.translation,
+  ipa: w.ipa || '',
+  morph: w.morphology || '',
+}));
+const normalizedCardText = failedCards[1].translated_text;
+
+// 3. rewriteSkeletonMarkup preserves data-orig-title and syncs title + data-tooltip on word boundaries
+const origWithTitle = '<span class="skeleton-loader" data-orig-title="x" title="Google...">Google...</span>';
+const origWithoutTitle = '<span class="skeleton-loader" data-orig-title="x">Google...</span>';
+const rewrittenWithTitle = tps.rewriteSkeletonMarkup(origWithTitle, 'Argos...', 'Argos');
+const rewrittenWithoutTitle = tps.rewriteSkeletonMarkup(origWithoutTitle, 'Argos...', 'Argos');
+
+// 4. sqlite-state.js hasLegacyStorageOrigin() returns false whenever window.origin === 'null' (data:, file:, about:)
+function probeLegacyOrigin(protocol, originVal) {
+  let touchedStorage = false;
+  const stSandbox = {
+    console,
+    AbortController,
+    performance: { getEntriesByType: () => [] },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    location: { protocol, hash: '', href: protocol + '//opaque' },
+    origin: originVal,
+    history: { replaceState: () => {} },
+    crypto: { getRandomValues: arr => { for (let i = 0; i < arr.length; i++) arr[i] = i + 1; return arr; } },
+    localStorage: {
+      getItem: () => { touchedStorage = true; return null; },
+      removeItem: () => { touchedStorage = true; },
+    },
+    sessionStorage: {
+      getItem: () => { touchedStorage = true; return null; },
+      removeItem: () => { touchedStorage = true; },
+    },
+  };
+  stSandbox.window = stSandbox;
+  stSandbox.globalThis = stSandbox;
+  vm.createContext(stSandbox);
+  vm.runInContext(
+    fs.readFileSync(root + '/web/js/features/sqlite-state.js', 'utf8'),
+    stSandbox,
+    { filename: 'web/js/features/sqlite-state.js' }
+  );
+  const client = stSandbox.SqliteState.create({
+    zid: '20261218060300',
+    connected: true,
+    ui: { state_authority: 'sqlite', client_view_enabled: true },
+    send: () => Promise.resolve({ active_card: 1, active_tokens: [], revision: 1, browser_imported: false }),
+    restore: () => false,
+    capture: () => ({ active_card: 1, active_tokens: [] }),
+  });
+  return client.start().then(() => touchedStorage);
+}
+
+// 5. DeskWatchdog: StaleStatusRead retries cleanupOrphanSkeletons on next heartbeat + stopPolling clears focus timer
+let cleanupCalls = 0;
+let stalePhase = true;
+let stripCalls = 0;
+let countCallsRun1 = 0;
+let countCallsRun2 = 0;
+let reconnectCalls = 0;
+sandbox.SSEBridge.connect = () => {};
+sandbox.SSEBridge.reconnect = () => { reconnectCalls += 1; };
+sandbox.SSEBridge.subscribe = () => () => {};
+sandbox.SSEBridge.isHttpOriginOrConfiguredBase = () => true;
+
+function makeWatchdogDeps(countFn) {
+  return {
+    serverUrl: 'http://127.0.0.1:18335',
+    fallbackZid: '20261218060300',
+    isServerDisabled: () => false,
+    readBootstrapTimeoutMs: () => 5000,
+    countPendingSkeletons: countFn,
+    stripSkeletonPlaceholderNode: () => { stripCalls += 1; },
+    readSessionStatus: () => {
+      cleanupCalls += 1;
+      if (stalePhase) {
+        stalePhase = false;
+        const err = new Error('stale');
+        err.name = 'StaleStatusRead';
+        return Promise.reject(err);
+      }
+      return Promise.resolve({ ok: true, data: { stage: 'error', is_finished: false } });
+    },
+    isSavePending: () => false,
+    isStreamRecoverySyncing: () => false,
+    getLastManualStatusAt: () => null,
+    backendHeaders: h => h || {},
+    getApiToken: () => '',
+    updateSyncFeedback: () => {},
+  };
+}
+
+// Run 1 attaches listeners; Run 2 must refresh activeWatchdogCountPending binding
+sandbox.DeskWatchdog.init(makeWatchdogDeps(() => { countCallsRun1 += 1; return 1; }));
+sandbox.DeskWatchdog.init(makeWatchdogDeps(() => { countCallsRun2 += 1; return 1; }));
+const count1BeforeEvents = countCallsRun1;
+const count2BeforeEvents = countCallsRun2;
+
+// Trigger focus -> schedules 150ms focusDebounceTimer -> stopPolling() cancels it before firing
+(listeners.focus || []).forEach(fn => fn());
+const focusTimersBeforeStop = Array.from(activeTimers.values()).filter(t => t.delay === 150).length;
+sandbox.DeskWatchdog.stopPolling();
+const focusTimersAfterStop = Array.from(activeTimers.values()).filter(t => t.delay === 150).length;
+// Flush any remaining 150ms timers (should be none)
+for (const [id, t] of Array.from(activeTimers.entries())) {
+  if (t.delay === 150) { activeTimers.delete(id); t.fn(); }
+}
+const focusBindingUsedRun2 = (countCallsRun2 > count2BeforeEvents) && (countCallsRun1 === count1BeforeEvents);
+const pollTimerAfterFocusStop = sandbox._kwSkeletonPollTimer;
+
+// Trigger budget expiry (elapsed = 5000ms < hardCeiling 65000ms) -> call #1 aborts with StaleStatusRead
+sandbox._kwAdvanceActiveElapsedMs(5000);
+sandbox._kwPollSessionStatus();
+
+Promise.resolve()
+  .then(() => new Promise(r => process.nextTick(r)))
+  .then(() => new Promise(r => process.nextTick(r)))
+  .then(() => {
+    const afterStale = {
+      isHeartbeat: Boolean(sandbox._kwIsHeartbeat),
+      resolved: Boolean(sandbox._kwWatchdogResolved),
+      cleanupCalls,
+    };
+    // Next heartbeat poll at elapsed 8000ms (still < 65000ms) must retry cleanupOrphanSkeletons()
+    sandbox._kwAdvanceActiveElapsedMs(3000);
+    sandbox._kwPollSessionStatus();
+    return new Promise(r => process.nextTick(r))
+      .then(() => new Promise(r => process.nextTick(r)))
+      .then(() => afterStale);
+  })
+  .then(async afterStale => {
+    const dataNullTouched = await probeLegacyOrigin('data:', 'null');
+    const fileNullTouched = await probeLegacyOrigin('file:', 'null');
+    const httpValidTouched = await probeLegacyOrigin('http:', 'http://127.0.0.1:18335');
+    const out = {
+      provChecks,
+      pendingBeforeResolve,
+      pendingAfterResolve,
+      selectorIncludedWordTrans,
+      normalizedWords,
+      normalizedCardText,
+      rewrittenWithTitle,
+      rewrittenWithoutTitle,
+      storageOrigin: { dataNullTouched, fileNullTouched, httpValidTouched },
+      focusDebounce: {
+        focusTimersBeforeStop,
+        focusTimersAfterStop,
+        focusBindingUsedRun2,
+        pollTimerAfterFocusStop,
+        reconnectCalls,
+      },
+      staleCleanup: {
+        afterStale,
+        afterRetryResolved: Boolean(sandbox._kwWatchdogResolved),
+        afterRetryCleanupCalls: cleanupCalls,
+      },
+    };
+    process.stdout.write(JSON.stringify(out));
+  })
+  .catch(err => {
+    process.stderr.write(String(err && err.stack || err));
+    process.exit(1);
+  });
+"""
+    proc = subprocess.run(
+        ["node", "-e", node_script, str(repo_root)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+
+    # 1. cellHasProvenance non-empty trimmed check
+    assert data["provChecks"] == {
+        "emptyUnfinished": True,
+        "wsUnfinished": True,
+        "liveUnfinished": False,
+        "mixedChildUnfinished": False,
+    }, data["provChecks"]
+
+    # 2. Failure count + direct td pending exclusion + _kwWatchdogResolved suppression + normalization
+    # Before resolve: 1 td failure (tdPendingSelf excluded) + 1 tc failure + 2 inactive words + 1 inactive text = 5
+    assert data["selectorIncludedWordTrans"] is True
+    assert data["pendingBeforeResolve"] == 5, data
+    assert data["pendingAfterResolve"] == 0, data
+    assert data["normalizedCardText"] == ""
+    assert data["normalizedWords"] == [
+        {"id": "20", "trans": "", "ipa": "/a/", "morph": ""},
+        {"id": "21", "trans": "", "ipa": "", "morph": "NOUN"},
+        {"id": "22", "trans": "дом", "ipa": "/d/", "morph": ""},
+    ], data["normalizedWords"]
+
+    # 3. Word-boundary title= & data-tooltip sync preserving data-orig-title="x"
+    assert 'data-orig-title="x"' in data["rewrittenWithTitle"], data["rewrittenWithTitle"]
+    assert 'title="Argos..."' in data["rewrittenWithTitle"], data["rewrittenWithTitle"]
+    assert 'data-tooltip="Argos"' in data["rewrittenWithTitle"], data["rewrittenWithTitle"]
+    assert 'data-orig-title="x"' in data["rewrittenWithoutTitle"], data["rewrittenWithoutTitle"]
+    assert 'title="Argos..."' in data["rewrittenWithoutTitle"], data["rewrittenWithoutTitle"]
+    assert 'data-tooltip="Argos"' in data["rewrittenWithoutTitle"], data["rewrittenWithoutTitle"]
+
+    # 4. hasLegacyStorageOrigin() rejects window.origin === 'null' across data: and file:
+    assert data["storageOrigin"] == {
+        "dataNullTouched": False,
+        "fileNullTouched": False,
+        "httpValidTouched": True,
+    }, data["storageOrigin"]
+
+    # 5. focusDebounceTimer cancelled by stopPolling() + refreshed countPending binding
+    assert data["focusDebounce"] == {
+        "focusTimersBeforeStop": 1,
+        "focusTimersAfterStop": 0,
+        "focusBindingUsedRun2": True,
+        "pollTimerAfterFocusStop": None,
+        "reconnectCalls": 0,
+    }, data["focusDebounce"]
+
+    # 6. StaleStatusRead retries cleanupOrphanSkeletons() on next heartbeat poll (#1 stale, #2 retry, #3 post-timeout)
+    assert data["staleCleanup"] == {
+        "afterStale": {"isHeartbeat": True, "resolved": False, "cleanupCalls": 1},
+        "afterRetryResolved": True,
+        "afterRetryCleanupCalls": 3,
+    }, data["staleCleanup"]
