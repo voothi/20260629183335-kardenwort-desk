@@ -6389,9 +6389,12 @@ def test_step719_phase5_g4_private_holdout_baseline_and_e7_certification_control
     env_ho[rqg.HOLDOUT_ENV_VAR] = str(ho_dir)
     env_ho.pop("PYTEST_ADDOPTS", None)
 
-    # In-tree substitute root MUST fail certifying holdout mode (synthetic_fixture_mode=False)
+    # In-tree and %TEMP% substitute roots MUST both fail certifying holdout mode (synthetic_fixture_mode=False)
     capsys.readouterr()
     assert rqg._run_holdout(compact=True, env=env_ho, synthetic_fixture_mode=False) == 1
+    assert "outside public repository" in capsys.readouterr().out
+    env_in_repo = dict(env_ho, **{rqg.HOLDOUT_ENV_VAR: str(ROOT_DIR / "tests")})
+    assert rqg._run_holdout(compact=True, env=env_in_repo, synthetic_fixture_mode=False) == 1
     assert "outside public repository" in capsys.readouterr().out
 
     # Explicit non-certifying fixture mode passes A+B without leaking private IDs or filenames!
@@ -6940,3 +6943,14 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
         _git(registry[n], "push", "origin", f"refs/tags/{tag_exact}")
     tag_full = sc.verify_coordinated_snapshot_tag(tag_exact, rec_paths_15, approved_15, check_remote_publication=True)
     assert tag_full["ok"] is True and tag_full["members_matched"] == 15 and tag_full["step8_unlocked"] is False
+
+    # 5. Windows MAX_PATH (>260 chars) extended-length cleanup helper removes deeply nested trees cleanly
+    lp_root = tmp_path / "longpath_cleanup_probe"
+    deep_dir = Path(sc._win_extended_path(lp_root))
+    for seg in ("a" * 60, "b" * 60, "c" * 60, "d" * 60):
+        deep_dir = deep_dir / seg
+    os.makedirs(str(deep_dir), exist_ok=True)
+    with open(str(deep_dir / "payload.txt"), "w", encoding="utf-8") as fh:
+        fh.write("longpath\n")
+    sc._rmtree_longpath_safe(lp_root)
+    assert not lp_root.exists()

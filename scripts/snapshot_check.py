@@ -7,6 +7,8 @@ import json
 import os
 import platform
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -674,6 +676,44 @@ def verify_candidate_repositories(
     }
 
 
+def _win_extended_path(path: Path) -> str:
+    raw = str(path.resolve())
+    if os.name != "nt" or raw.startswith("\\\\?\\"):
+        return raw
+    if raw.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + raw.lstrip("\\")
+    return "\\\\?\\" + raw
+
+
+def _rmtree_longpath_safe(path: Path) -> None:
+    if not path.exists():
+        return
+    if os.name != "nt":
+        shutil.rmtree(path)
+        return
+    root_str = _win_extended_path(path)
+    for dirpath, dirnames, filenames in os.walk(root_str, topdown=False):
+        for fname in filenames:
+            fp = os.path.join(dirpath, fname)
+            try:
+                os.chmod(fp, stat.S_IWRITE)
+            except OSError:
+                pass
+            os.unlink(fp)
+        for dname in dirnames:
+            dp = os.path.join(dirpath, dname)
+            try:
+                os.chmod(dp, stat.S_IWRITE)
+            except OSError:
+                pass
+            os.rmdir(dp)
+    try:
+        os.chmod(root_str, stat.S_IWRITE)
+    except OSError:
+        pass
+    os.rmdir(root_str)
+
+
 def run_disconnected_bundle_restore_drill(
     recovery_paths: Mapping[str, Path],
     expected_commits: Mapping[str, tuple[str, str]],
@@ -688,47 +728,54 @@ def run_disconnected_bundle_restore_drill(
             "results": {},
             "errors": ["bundle drill requires exact 15 recovery members"],
         }
-    with tempfile.TemporaryDirectory(prefix="kw-bundle-drill-") as tmp_str:
-        tmp_dir = Path(tmp_str)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="kw-bd-"))
+    try:
         for name in sorted(EXPECTED_RECOVERY_15_NAMES):
             src = recovery_paths[name]
             exp_commit, exp_tree = expected_commits[name]
             bundle_file = tmp_dir / f"{name}.bundle"
             clone_dir = tmp_dir / f"clone-{name}"
-            rc_b, _, err_b = _run_readonly_git(src, ["bundle", "create", str(bundle_file), "--all"], timeout=300)
-            if rc_b != 0 or not bundle_file.is_file():
-                errors.append(f"{name}: bundle create failed ({err_b.strip()})")
-                results[name] = {"ok": False, "stage": "bundle_create"}
-                continue
-            b_sha, b_bytes = _sha256_file(bundle_file)
-            rc_c, _, err_c = _run_readonly_git(
-                tmp_dir, ["clone", "-c", "core.longpaths=true", str(bundle_file), str(clone_dir)], timeout=300
-            )
-            if rc_c != 0:
-                errors.append(f"{name}: offline bundle clone failed ({err_c.strip()})")
-                results[name] = {"ok": False, "stage": "clone", "bundle_sha256": b_sha, "bundle_bytes": b_bytes}
-                continue
-            rc_f, _, err_f = _run_readonly_git(clone_dir, ["fsck", "--full"], timeout=300)
-            rc_ch, out_ch, _ = _run_readonly_git(clone_dir, ["rev-parse", "HEAD"])
-            rc_ct, out_ct, _ = _run_readonly_git(clone_dir, ["rev-parse", "HEAD^{tree}"])
-            obs_c = out_ch.strip()
-            obs_t = out_ct.strip()
-            ok_repo = rc_f == 0 and rc_ch == 0 and rc_ct == 0 and obs_c == exp_commit and obs_t == exp_tree
-            if not ok_repo:
-                errors.append(
-                    f"{name}: bundle restore mismatch (fsck={rc_f}, commit_match={obs_c == exp_commit}, "
-                    f"tree_match={obs_t == exp_tree})"
+            try:
+                rc_b, _, err_b = _run_readonly_git(src, ["bundle", "create", str(bundle_file), "--all"], timeout=300)
+                if rc_b != 0 or not bundle_file.is_file():
+                    errors.append(f"{name}: bundle create failed ({err_b.strip()})")
+                    results[name] = {"ok": False, "stage": "bundle_create"}
+                    continue
+                b_sha, b_bytes = _sha256_file(bundle_file)
+                rc_c, _, err_c = _run_readonly_git(
+                    tmp_dir, ["clone", "-c", "core.longpaths=true", str(bundle_file), str(clone_dir)], timeout=300
                 )
-            results[name] = {
-                "ok": ok_repo,
-                "bundle_sha256": b_sha,
-                "bundle_bytes": b_bytes,
-                "fsck_rc": rc_f,
-                "verified_commit_sha": obs_c,
-                "verified_tree_sha": obs_t,
-                "commit_sha_match": obs_c == exp_commit,
-                "tree_sha_match": obs_t == exp_tree,
-            }
+                if rc_c != 0:
+                    errors.append(f"{name}: offline bundle clone failed ({err_c.strip()})")
+                    results[name] = {"ok": False, "stage": "clone", "bundle_sha256": b_sha, "bundle_bytes": b_bytes}
+                    continue
+                rc_f, _, err_f = _run_readonly_git(clone_dir, ["fsck", "--full"], timeout=300)
+                rc_ch, out_ch, _ = _run_readonly_git(clone_dir, ["rev-parse", "HEAD"])
+                rc_ct, out_ct, _ = _run_readonly_git(clone_dir, ["rev-parse", "HEAD^{tree}"])
+                obs_c = out_ch.strip()
+                obs_t = out_ct.strip()
+                ok_repo = rc_f == 0 and rc_ch == 0 and rc_ct == 0 and obs_c == exp_commit and obs_t == exp_tree
+                if not ok_repo:
+                    errors.append(
+                        f"{name}: bundle restore mismatch (fsck={rc_f}, commit_match={obs_c == exp_commit}, "
+                        f"tree_match={obs_t == exp_tree})"
+                    )
+                results[name] = {
+                    "ok": ok_repo,
+                    "bundle_sha256": b_sha,
+                    "bundle_bytes": b_bytes,
+                    "fsck_rc": rc_f,
+                    "verified_commit_sha": obs_c,
+                    "verified_tree_sha": obs_t,
+                    "commit_sha_match": obs_c == exp_commit,
+                    "tree_sha_match": obs_t == exp_tree,
+                }
+            finally:
+                _rmtree_longpath_safe(clone_dir)
+                if bundle_file.exists():
+                    bundle_file.unlink()
+    finally:
+        _rmtree_longpath_safe(tmp_dir)
     return {"ok": len(errors) == 0, "repos_tested": len(results), "results": results, "errors": errors}
 
 

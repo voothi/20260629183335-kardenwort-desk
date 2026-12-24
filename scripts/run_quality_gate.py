@@ -2161,8 +2161,11 @@ def _load_and_verify_holdout_baseline(
     inventory_path: Path | None = None,
     synthetic_fixture_mode: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    if not synthetic_fixture_mode and _is_inside_repo_root(holdout_dir, REPO_ROOT):
-        return None, "certifying holdout root must reside outside public repository sources"
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    if not synthetic_fixture_mode and (
+        _is_inside_repo_root(holdout_dir, REPO_ROOT) or _is_inside_repo_root(holdout_dir, temp_root)
+    ):
+        return None, "certifying holdout root must reside outside public repository and temporary directories"
     inv_file = inventory_path if inventory_path is not None else (holdout_dir / _HOLDOUT_INVENTORY_NAME)
     if not inv_file.is_file():
         return None, "missing separately reviewed private holdout baseline inventory"
@@ -3186,6 +3189,8 @@ def _run_snapshot_check_stage(tier_name: str, log_dir: Path, *, compact: bool = 
     t0 = time.monotonic()
     outcome = _run_subprocess(f"snapshot:{tier_name}", cmd, timeout=3600, log_dir=log_dir, strip_pytest_addopts=True)
     elapsed = round(max(0.0, time.monotonic() - t0), 4)
+    stage_log = log_dir / f"{_safe_report_stem(tier_name)}.log"
+    stage_log.write_text(outcome.details or outcome.summary or "", encoding="utf-8", errors="replace")
     pm_data = json.loads(pm_path.read_text(encoding="utf-8")) if pm_path.is_file() else {}
     return {
         "name": tier_name,
@@ -3199,6 +3204,7 @@ def _run_snapshot_check_stage(tier_name: str, log_dir: Path, *, compact: bool = 
         "measured_scope": pm_data.get("protected_state_scope", "unknown"),
         "protected_deltas": pm_data.get("deltas_count"),
         "protected_state_manifest": pm_path.name if pm_path.is_file() else None,
+        "stage_log": stage_log.name,
         "summary": outcome.summary,
         "ok": outcome.ok and pm_data.get("deltas_count", 0) == 0,
         "certifying": bool(outcome.ok and pm_data.get("deltas_count", 0) == 0),
