@@ -1,0 +1,1834 @@
+{
+  "schema_version": 1,
+  "reviewed_revision": "a8e1cca+step719-phase6",
+  "total_files": 299,
+  "untouched_count": 298,
+  "approved_historical_exceptions": {
+    "test_config.py": {
+      "owner_decisions": [
+        "Decision 1A (L342-349)",
+        "Decision 20261216203234 (L312)"
+      ],
+      "reason": "Owner-authorized split_gap_limit fail-fast and Item 11A default alignment updates.",
+      "approved_sha256": "d1de6faa43483fcac0e6f930886efa48bafecdb48a7640f135711e70d5d698ee"
+    }
+  },
+  "assertion_supersessions": [
+    {
+      "id": "step719-decision-2-v2-to-v3-writer-transfer",
+      "owner_decision": "Step 7.19 Phase 1 Decision 2 (20261223193647)",
+      "frozen_legacy_files_modified": 0,
+      "canonical_files": [
+        "tests/unit/test_contracts_and_config_invariants.py",
+        "tests/integration/test_projects_trash_and_export.py",
+        "tests/e2e/test_e2e_12_admin_projects_and_auth.py"
+      ],
+      "summary": "Transferred active writer assertions from version == 2 to exact version == 3 while preserving frozen historical v2 reader controls; zero permissive version disjunction."
+    },
+    {
+      "id": "step719-task-5-4-explicit-synthetic-holdout-fixtures",
+      "owner_decision": "Step 7.19 Task 5.4 (approved proposal 20261223184118)",
+      "frozen_legacy_files_modified": 0,
+      "canonical_files": [
+        "tests/integration/test_controller_auth_security_and_readonly.py"
+      ],
+      "summary": "Replaced implicit in-tree synthetic holdout acceptance with explicit isolated fixture baselines and anti-leak public output redaction while retaining all skip/xfail/xpass/env-narrow/teardown/collect-error controls."
+    }
+  ],
+  "files": {
+    "test_accept_successful_empty_extraction.py": {
+      "sha256": "36328e62e6ba62fdb7abd8bb90b4a09cd9dfd98625ab9ddc7fcd936e92f6f622",
+      "bytes": 10188,
+      "ast_asserts": 37,
+      "test_defs": 6
+    },
+    "test_admin_api.py": {
+      "sha256": "e1b6b1ddb71060a0a800c09a6eb371eae5485cc3620b266a9b2d78cce0f47cac",
+      "bytes": 24229,
+      "ast_asserts": 155,
+      "test_defs": 11
+    },
+    "test_admin_control_failures.py": {
+      "sha256": "f2408972202fac1ef118e44a566db6993442c7fafa313430b21ce40e8e65dfea",
+      "bytes": 9232,
+      "ast_asserts": 26,
+      "test_defs": 7
+    },
+    "test_admin_persisted_controls.py": {
+      "sha256": "5356f39de01d50de79494575fd02570a5824002e90a9469b3adc3a914853495e",
+      "bytes": 27766,
+      "ast_asserts": 81,
+      "test_defs": 12
+    },
+    "test_admin_theme_modal_and_async_contracts.py": {
+      "sha256": "e27d6e4330f55ac4d46ff7a709b26c751ad5b1f996ec4d8daf06f7e46818521c",
+      "bytes": 14964,
+      "ast_asserts": 19,
+      "test_defs": 6
+    },
+    "test_admin_tsv_endpoints.py": {
+      "sha256": "1c9464a5f20dedbc79c9ce6ddefbd4212622eda9d5ae56d6a722d888b95b4bd2",
+      "bytes": 11834,
+      "ast_asserts": 48,
+      "test_defs": 5
+    },
+    "test_admin_ui_interactions.py": {
+      "sha256": "57560fe06b0290189525f022564f4daf2f4ffd4f0c7b32484db0c794cb73e41d",
+      "bytes": 10191,
+      "ast_asserts": 49,
+      "test_defs": 4
+    },
+    "test_align_single_session_sentence_identity.py": {
+      "sha256": "1906650b7b54c66f88e3976bbec42fc723c14f4b02d3eeefe7a82ab1bfdb1da2",
+      "bytes": 25051,
+      "ast_asserts": 86,
+      "test_defs": 11
+    },
+    "test_alignment_projection.py": {
+      "sha256": "2f5c57a4879068c38a8a846966765a534f13e21df4c24c5ab9911518a6ae7880",
+      "bytes": 856,
+      "ast_asserts": 3,
+      "test_defs": 3
+    },
+    "test_architectural_boundaries.py": {
+      "sha256": "6683d880d96aaa67bf1e712dbccf8c3df4c113e66b7e06ce4a004cc4add65387",
+      "bytes": 10983,
+      "ast_asserts": 18,
+      "test_defs": 8
+    },
+    "test_async_coordination_contract.py": {
+      "sha256": "18f343eb607fec41611b04ac4ce7e968bac70eb30cdf192c03331fca34db1968",
+      "bytes": 1656,
+      "ast_asserts": 5,
+      "test_defs": 2
+    },
+    "test_atomic_session_recovery.py": {
+      "sha256": "610e4fcac77c3e7ce5fce0fa204e4bc3f36560fe1d205a2c505ca1eed9fd143b",
+      "bytes": 18365,
+      "ast_asserts": 27,
+      "test_defs": 10
+    },
+    "test_audio_browser.py": {
+      "sha256": "84979acfdca90eda3db3df5b14734763e51e1d6e7a0ff7103dd26f36f7820da1",
+      "bytes": 19463,
+      "ast_asserts": 84,
+      "test_defs": 12
+    },
+    "test_audio_cli_boundaries_and_runtime_contracts.py": {
+      "sha256": "7f91ac4368befc358a0cab2dbfee9647ca916d8e09ea8c9bd705da0c473fc07b",
+      "bytes": 24463,
+      "ast_asserts": 69,
+      "test_defs": 14
+    },
+    "test_audio_cli_concurrency_and_timeout_contracts.py": {
+      "sha256": "5df862dbacaa1d99be40eda275104f206d5128f3b67c0be39e01ecbb5d709ba7",
+      "bytes": 28484,
+      "ast_asserts": 61,
+      "test_defs": 11
+    },
+    "test_audio_launch_context.py": {
+      "sha256": "7a169cf7162b86fe5781d2afe1d9a05f7e67223bcb2461b57e55639744d281cf",
+      "bytes": 1486,
+      "ast_asserts": 3,
+      "test_defs": 1
+    },
+    "test_audio_socket_detachment.py": {
+      "sha256": "c93ef100f59744876b5532b90fc2e99998d2bd36d11ca08c0d92fe2363ded560",
+      "bytes": 14872,
+      "ast_asserts": 40,
+      "test_defs": 9
+    },
+    "test_audio_synthesis.py": {
+      "sha256": "bff562453069e7dbdd7d3a18395a89f795a2ca0f98c40da45b9344c6dd41c2af",
+      "bytes": 11757,
+      "ast_asserts": 57,
+      "test_defs": 15
+    },
+    "test_audit_config_isolation.py": {
+      "sha256": "f22a2fb5aab4e0f3d32565fa020432470ad2bb49f8e7ed3aecb393a4b57b4b36",
+      "bytes": 2366,
+      "ast_asserts": 8,
+      "test_defs": 2
+    },
+    "test_audit_runner_integrity.py": {
+      "sha256": "5b710c90a58e893979e71d98485151653ffbfd97ec2182f3961ad591a0438f54",
+      "bytes": 8703,
+      "ast_asserts": 31,
+      "test_defs": 10
+    },
+    "test_audit_worker_admission.py": {
+      "sha256": "80bd0daf3a34c973a071ff5fd88e16cda2d1c830d53729298730cecdbca20d0e",
+      "bytes": 12463,
+      "ast_asserts": 43,
+      "test_defs": 9
+    },
+    "test_auth_lookup_and_escaping_contracts.py": {
+      "sha256": "969b921bcc28dc48050d27747e08ba30f0257143e7801eb71b200080dfa7216d",
+      "bytes": 45932,
+      "ast_asserts": 107,
+      "test_defs": 8
+    },
+    "test_authenticate_browser_tab_spawning.py": {
+      "sha256": "b295ea6323aa514871dbf5c6b72c7f770c7bce7cb9d6bab3ffb00565ba1cad8d",
+      "bytes": 20397,
+      "ast_asserts": 48,
+      "test_defs": 5
+    },
+    "test_b64util.py": {
+      "sha256": "e4f8431285e51d2d25ae64b3df6106eec16cbf12ebddf5824b637b6413d5dde7",
+      "bytes": 478,
+      "ast_asserts": 6,
+      "test_defs": 3
+    },
+    "test_benchmark.py": {
+      "sha256": "93a05501513cb0b4116be268cdf45662e2226cd742d19b1b5ed26032f1b8e139",
+      "bytes": 2968,
+      "ast_asserts": 1,
+      "test_defs": 1
+    },
+    "test_browser_server_allocation.py": {
+      "sha256": "92fab85372fa6204452c88bbca217bce1632c57a427f6b0f16bd57c4b2f27abb",
+      "bytes": 1263,
+      "ast_asserts": 6,
+      "test_defs": 1
+    },
+    "test_browser_server_lifetime.py": {
+      "sha256": "3b06c3fc8d804f871fd6abe1ad0590bb77dc1341cb0cc402cb601e215ec9c152",
+      "bytes": 12294,
+      "ast_asserts": 51,
+      "test_defs": 12
+    },
+    "test_bug_numbered_headings_and_holdout.py": {
+      "sha256": "10ae269adbad5181fa682b33e1d1f0027237f5bb24507cde0f15e092c87169dd",
+      "bytes": 9487,
+      "ast_asserts": 29,
+      "test_defs": 3
+    },
+    "test_cached_session_retranslate.py": {
+      "sha256": "7bb8cab95db2c0b209bb90b7e9483b7d50414f2b7edcb2246663d5542db98f15",
+      "bytes": 7529,
+      "ast_asserts": 25,
+      "test_defs": 1
+    },
+    "test_canonical_pipeline.py": {
+      "sha256": "e25eb94e67f43546de58d9f18116f173219fffaec3e9e705822e16ba28a89e2c",
+      "bytes": 12799,
+      "ast_asserts": 57,
+      "test_defs": 9
+    },
+    "test_clean_translation_view.py": {
+      "sha256": "a34d3748b21f53f89333a6c94a71439e1a88588fec421a46dfda49e2bae471f8",
+      "bytes": 39256,
+      "ast_asserts": 74,
+      "test_defs": 13
+    },
+    "test_coalesce_equivalent_progressive_enrichment.py": {
+      "sha256": "cdaa90d7e649d40eecc6aaf7550e730e1e42d48005c742259c35367f88e2acc0",
+      "bytes": 52495,
+      "ast_asserts": 154,
+      "test_defs": 14
+    },
+    "test_cold_retext_session_cache.py": {
+      "sha256": "392e31fc2bb7c16852946e9fd9a310a7789982d36159ce8372007262493c133f",
+      "bytes": 15468,
+      "ast_asserts": 69,
+      "test_defs": 4
+    },
+    "test_cold_stage3_enrichment_targeting.py": {
+      "sha256": "98fbb569222d4fb1002ffca0a4e61263ca141b874dcdbf703dc4bfaf75bad6b4",
+      "bytes": 22951,
+      "ast_asserts": 77,
+      "test_defs": 7
+    },
+    "test_compound_manifest_reproductions.py": {
+      "sha256": "1b896a27c9a6cc54251f28fb2e9394074c225b5be5e95a1633f163f0354f221f",
+      "bytes": 11692,
+      "ast_asserts": 30,
+      "test_defs": 7
+    },
+    "test_compound_only_token_focus.py": {
+      "sha256": "a4cfe4975122336c5a0444440df322c50e9d1994a9d628f3c544c6360a17f78f",
+      "bytes": 25726,
+      "ast_asserts": 100,
+      "test_defs": 9
+    },
+    "test_config.py": {
+      "sha256": "d1de6faa43483fcac0e6f930886efa48bafecdb48a7640f135711e70d5d698ee",
+      "bytes": 27197,
+      "ast_asserts": 138,
+      "test_defs": 21
+    },
+    "test_config_invariants.py": {
+      "sha256": "6c0b4930f31c1c418dee6bb8fded7da10898e71ca152feec9f6ef33272cfa678",
+      "bytes": 52326,
+      "ast_asserts": 141,
+      "test_defs": 31
+    },
+    "test_config_template_and_hygiene_contracts.py": {
+      "sha256": "e7a3e4af2adf63ac4e365dc1b7ff4d612d41be7b908082a38e6e334afaef2cce",
+      "bytes": 2923,
+      "ast_asserts": 19,
+      "test_defs": 2
+    },
+    "test_configuration_matrix.py": {
+      "sha256": "956483af07f16a3c68bd1604c6aa08a2d0a8fddb6fbdf23924fbc2209420c45f",
+      "bytes": 12480,
+      "ast_asserts": 29,
+      "test_defs": 4
+    },
+    "test_confirmed_occurrence_focus.py": {
+      "sha256": "72150008c437b36e5e31ab15fb0eaf961388985acd6c833115308d9dde48bbfd",
+      "bytes": 1820,
+      "ast_asserts": 10,
+      "test_defs": 1
+    },
+    "test_container_global_frequency_order.py": {
+      "sha256": "e8a4a7bf12cc725d9960b2ebdad2500537c40074b7eff3a2c342b94a78f0b7d7",
+      "bytes": 31913,
+      "ast_asserts": 68,
+      "test_defs": 8
+    },
+    "test_container_watchdog_lifecycle.py": {
+      "sha256": "7f6754de74e719b52eb339c831345092a8c07703a9ccaa25a5c7547b604b5c74",
+      "bytes": 25559,
+      "ast_asserts": 33,
+      "test_defs": 9
+    },
+    "test_controller.py": {
+      "sha256": "39aca27dfacf9a4cdbd2ccc7634ab2eb07b658e1d6b1e71cf970a3245aeb22a5",
+      "bytes": 118781,
+      "ast_asserts": 354,
+      "test_defs": 49
+    },
+    "test_controller_api.py": {
+      "sha256": "92b3ca6e025aa662482641fe442f18b8fa6d3031f3283fb4e51cf3fed33f4d88",
+      "bytes": 42033,
+      "ast_asserts": 169,
+      "test_defs": 17
+    },
+    "test_controller_concurrency_cache_reproductions.py": {
+      "sha256": "e5721cbf066567f8b0f991f5cdb963c0bc6cff745ed0ceed4b69164042ca0ea8",
+      "bytes": 32551,
+      "ast_asserts": 74,
+      "test_defs": 9
+    },
+    "test_controller_http_boundary_reproductions.py": {
+      "sha256": "90e0543470ae9cf40bd63a75cab70dcc5a347ef42c4998dacb39e28244f4c731",
+      "bytes": 27687,
+      "ast_asserts": 62,
+      "test_defs": 13
+    },
+    "test_controller_import_conflict_and_error_mapping_reproductions.py": {
+      "sha256": "3fbb0f0181590d4bab6233b24c18168e509715e9bf3b93a98f220e3674a97f6a",
+      "bytes": 10275,
+      "ast_asserts": 19,
+      "test_defs": 4
+    },
+    "test_controller_integration.py": {
+      "sha256": "5afc862affa3a4008c94db1a53cdb3e2695b96f0b2daf2ebf4ddcf0406f2fc77",
+      "bytes": 17661,
+      "ast_asserts": 35,
+      "test_defs": 3
+    },
+    "test_controller_lifetime.py": {
+      "sha256": "4ceff31c575f80486a43ecb4bee40736d3c7c208a9fb33389bbe84d633fa008f",
+      "bytes": 25962,
+      "ast_asserts": 92,
+      "test_defs": 20
+    },
+    "test_controller_lifetime_and_draft_reproductions.py": {
+      "sha256": "48f1606970e8126576a9216c430f48c6189ac86fdc3e44ffe961212e76445e38",
+      "bytes": 14120,
+      "ast_asserts": 39,
+      "test_defs": 6
+    },
+    "test_controller_locking_and_fingerprint_reproductions.py": {
+      "sha256": "8d3e2de73e40b47645ea0f1800d0388260c8b5093b5e87c2d921d95693ba40f8",
+      "bytes": 16361,
+      "ast_asserts": 26,
+      "test_defs": 4
+    },
+    "test_controller_provider_contracts.py": {
+      "sha256": "9cb69b744528da16236d5e2ffb961594117d699003946d5ee4f1e0429b49502d",
+      "bytes": 7555,
+      "ast_asserts": 34,
+      "test_defs": 4
+    },
+    "test_controller_route_scopes_and_limits.py": {
+      "sha256": "76e607b54fecea1f3ebc76b53ececa55d7e767e2918ca7d3709a4867b175198c",
+      "bytes": 26874,
+      "ast_asserts": 84,
+      "test_defs": 15
+    },
+    "test_controller_validation_security_and_runtime_reproductions.py": {
+      "sha256": "2f44317e6c11d06fa72229c69300c20a17c48f74f21e249ce10c3bb7d75125ec",
+      "bytes": 36530,
+      "ast_asserts": 66,
+      "test_defs": 18
+    },
+    "test_cross_layer_parity.py": {
+      "sha256": "7947cfb51fc619cdd99711b694c8610d1aa8ccd100f8e90a598238e961ff5aa2",
+      "bytes": 20696,
+      "ast_asserts": 28,
+      "test_defs": 7
+    },
+    "test_cross_pollination.py": {
+      "sha256": "5f4fee26135df0b70e154cabfe4cc44ddec1927c90601b26b57ab2875091a63c",
+      "bytes": 14386,
+      "ast_asserts": 25,
+      "test_defs": 8
+    },
+    "test_daily_control_persistence.py": {
+      "sha256": "404845a861c0f8e33655f4f6a82ceac519dd12e857f6cb64e5285082bc4a3380",
+      "bytes": 11925,
+      "ast_asserts": 52,
+      "test_defs": 6
+    },
+    "test_daily_keyboard_persistence.py": {
+      "sha256": "a070e830646f8602e5101935aeca0b498cc645fe9607fcaeb55eb9413dfa748e",
+      "bytes": 4027,
+      "ast_asserts": 14,
+      "test_defs": 3
+    },
+    "test_db_diagnostics.py": {
+      "sha256": "fef87d38a9ee138ef363d6f336ef445d0628bbc3b2f38f02b64c4ee136494b7b",
+      "bytes": 7376,
+      "ast_asserts": 39,
+      "test_defs": 9
+    },
+    "test_db_first_lookup.py": {
+      "sha256": "bb05432d1be9b3cb73b7fd717f2d0264607efd6330174097d81fb0b04feed9a1",
+      "bytes": 8532,
+      "ast_asserts": 36,
+      "test_defs": 3
+    },
+    "test_decoupled_enrichment.py": {
+      "sha256": "542507afc1517b527ff0b5c9557f0d407b51ec4a070c99c2743e47ec3f6b0980",
+      "bytes": 18552,
+      "ast_asserts": 48,
+      "test_defs": 6
+    },
+    "test_der_pronoun_occurrence.py": {
+      "sha256": "1d8ab533bdd86d39b9ad1a2d0797ede9df053b754ca6ebf3638b0348dd7379e7",
+      "bytes": 3318,
+      "ast_asserts": 12,
+      "test_defs": 3
+    },
+    "test_desk_core.py": {
+      "sha256": "d6f0cb594faad06ba206a7749fc1469b7a5c823ea57e43bec50fbd467a966fba",
+      "bytes": 156646,
+      "ast_asserts": 530,
+      "test_defs": 121
+    },
+    "test_dict_completion_contracts.py": {
+      "sha256": "eb525c38eade45e0a5d6b0a6ae9673cf6d1ffe7530ac88b0812709bc17585d4f",
+      "bytes": 12876,
+      "ast_asserts": 28,
+      "test_defs": 8
+    },
+    "test_dict_row_identity_regressions.py": {
+      "sha256": "93f7128806998b2bc46379bdb6e9364e6cf9982c004d0b8ca348eb7506851420",
+      "bytes": 17705,
+      "ast_asserts": 27,
+      "test_defs": 7
+    },
+    "test_dict_transport_audit_regressions.py": {
+      "sha256": "57d2e709dbf72cf3bc44ec817f74307217fced872e3a404abd5a3f875397059b",
+      "bytes": 13029,
+      "ast_asserts": 17,
+      "test_defs": 11
+    },
+    "test_drag_view_persistence.py": {
+      "sha256": "7607849268ca93a5707df2beec2d04b6a4ca8f7414827e079f9241f462bef3c0",
+      "bytes": 21108,
+      "ast_asserts": 85,
+      "test_defs": 7
+    },
+    "test_dynamic_export.py": {
+      "sha256": "7fc4c40d6b6049dd0c964f19adcef829ac94d1fe6d223142157539fa74f76f9b",
+      "bytes": 14096,
+      "ast_asserts": 30,
+      "test_defs": 3
+    },
+    "test_enrichment_deduplication.py": {
+      "sha256": "16b39902434ca53d37e40b823e85615d05fe196fc7276860a0c950df3920fbcb",
+      "bytes": 6720,
+      "ast_asserts": 27,
+      "test_defs": 4
+    },
+    "test_enrichment_wordfill_and_pipeline_reproductions.py": {
+      "sha256": "e2acf66f9fbdce0c2d68cc99459a6891d9fff080d0338560a76f69413505c56a",
+      "bytes": 24050,
+      "ast_asserts": 28,
+      "test_defs": 8
+    },
+    "test_export_and_reword_reproductions.py": {
+      "sha256": "8458d3be85c7ce1aa3bda39a94e0d429cc80b6cde2dafaa6966fd2a768b3bd45",
+      "bytes": 3792,
+      "ast_asserts": 10,
+      "test_defs": 2
+    },
+    "test_export_button_busy_state.py": {
+      "sha256": "abb006d43bde5d3feac309670a3aa944721cfbda572cd7c1bdfddc26a6782229",
+      "bytes": 11505,
+      "ast_asserts": 11,
+      "test_defs": 1
+    },
+    "test_export_occurrence_identity.py": {
+      "sha256": "725a51dd5af6478c2d7d44ed84b38e0bbfea6fea377e6eca160fb8e71b4ec4f4",
+      "bytes": 23767,
+      "ast_asserts": 68,
+      "test_defs": 9
+    },
+    "test_export_operation_outcomes.py": {
+      "sha256": "8956b6e61ef0e135076376839b4ff5e02a50c9d52b737a32d8e2c5bac2ab467f",
+      "bytes": 13520,
+      "ast_asserts": 42,
+      "test_defs": 11
+    },
+    "test_extra_fields_sanitization.py": {
+      "sha256": "e8cbe47b34ddb9ebe09bb8a955e1e3022762ba433e47effd67aabd88ba03deea",
+      "bytes": 11086,
+      "ast_asserts": 35,
+      "test_defs": 6
+    },
+    "test_extractor_artifacts.py": {
+      "sha256": "c652aa73e68f68642c8acf3b281fa6152fdbd96bae8328b455f731d7c87362c7",
+      "bytes": 2801,
+      "ast_asserts": 7,
+      "test_defs": 1
+    },
+    "test_fast_swarm_frequency.py": {
+      "sha256": "d2146f02f2a05fe7e300085c2101bf1f6a1751cd23731320abdde151b09c502b",
+      "bytes": 6558,
+      "ast_asserts": 16,
+      "test_defs": 4
+    },
+    "test_frontend_focus_columns_shell_contracts.py": {
+      "sha256": "121249cbe536d81c32d5daf2fcaf086873ae199cadd70fd5a6bd9a79777d6efd",
+      "bytes": 20437,
+      "ast_asserts": 58,
+      "test_defs": 5
+    },
+    "test_frontend_hygiene_baselines_and_errors_contracts.py": {
+      "sha256": "90f51ab1fbfe416d844487610e97baa2cd23a7f7a00cca2937c7c89af2a02f14",
+      "bytes": 23226,
+      "ast_asserts": 31,
+      "test_defs": 5
+    },
+    "test_frontend_phase1_edits_skeletons_sse_fsm_reproductions.py": {
+      "sha256": "da810a8a2a4b3ae93f062802dcc7634fcc4991b504150d13236035b83cdc8500",
+      "bytes": 66871,
+      "ast_asserts": 94,
+      "test_defs": 10
+    },
+    "test_frontend_phase2_medium_low_and_admin_reproductions.py": {
+      "sha256": "4998ae628527c00f27ef33f8fddb678ed987eb8f3c44fb002990767536ecc4f0",
+      "bytes": 43932,
+      "ast_asserts": 82,
+      "test_defs": 13
+    },
+    "test_frontend_rendering_audio_and_sse.py": {
+      "sha256": "98badb6d72ae468489c59cf90daf2243f33890c3845576b651415770345c2e53",
+      "bytes": 46054,
+      "ast_asserts": 53,
+      "test_defs": 14
+    },
+    "test_frontend_sse_lifecycle_contracts.py": {
+      "sha256": "304c0b07033541701b79e83daf8440b53db8ddf91538fad8743d70754bbe2c26",
+      "bytes": 25804,
+      "ast_asserts": 41,
+      "test_defs": 6
+    },
+    "test_frontend_state_and_source_security.py": {
+      "sha256": "20bd782824c9d3dd5861d52446b0745a59dc3d50d1857d12256d9cc65bb91349",
+      "bytes": 9181,
+      "ast_asserts": 18,
+      "test_defs": 3
+    },
+    "test_fs_free_sqlite.py": {
+      "sha256": "1314af82903fd6fd04eb07dffaa82c1b859034beaee46cac83ebe0b469795216",
+      "bytes": 22371,
+      "ast_asserts": 61,
+      "test_defs": 7
+    },
+    "test_fsm_static_verification.py": {
+      "sha256": "0c3098537d4f998a445c18e5c3f5dc33eb0d471ef7bc9150e73214bf84f5f0be",
+      "bytes": 11924,
+      "ast_asserts": 21,
+      "test_defs": 19
+    },
+    "test_goldendict_article_transport_regressions.py": {
+      "sha256": "5a41467a7bae6830f22e8755926d2adac399ac8819e1fd5ad7a6e471d47e7bcc",
+      "bytes": 21016,
+      "ast_asserts": 52,
+      "test_defs": 6
+    },
+    "test_goldendict_compact_article_contracts.py": {
+      "sha256": "07db3832ac2aa0998844c99c7dc7f15207c39eb565ff20f2ba2fdf5e829b3888",
+      "bytes": 141066,
+      "ast_asserts": 368,
+      "test_defs": 25
+    },
+    "test_harden_render_auth_and_html_escaping.py": {
+      "sha256": "8ee30f26e00e316635c1323dd3155d5f9b1ac3610cdd5c726f2e685c886c37ee",
+      "bytes": 41876,
+      "ast_asserts": 75,
+      "test_defs": 11
+    },
+    "test_highlight_and_interaction_reproductions.py": {
+      "sha256": "b0763371098731e9c24be8b4f43637875d887cdcc7c62e893b089c1de6bd00e2",
+      "bytes": 51619,
+      "ast_asserts": 92,
+      "test_defs": 19
+    },
+    "test_honor_enrichment_reprocess_policy.py": {
+      "sha256": "bd0e2fa90bef3435cd475cb2b5d7d4ad4989de40f94690b5407fc10d6a81a43f",
+      "bytes": 20291,
+      "ast_asserts": 69,
+      "test_defs": 10
+    },
+    "test_hover_highlight_mvp.py": {
+      "sha256": "08476d9e4d159f8ac6af967d12912a1256fabc29b5cdacdf341d4e943e1de56f",
+      "bytes": 36748,
+      "ast_asserts": 114,
+      "test_defs": 10
+    },
+    "test_http_server.py": {
+      "sha256": "5f1c186b953c3373b35a1d904b5c010b6dd4e66491a7bd72a0bf90578ea16f9d",
+      "bytes": 14787,
+      "ast_asserts": 0,
+      "test_defs": 12
+    },
+    "test_hydrated_table_coordinates.py": {
+      "sha256": "1f07702c963915c44926fa9b73ebeeeb3db7f0d73b07c8ce8625294363618128",
+      "bytes": 24977,
+      "ast_asserts": 49,
+      "test_defs": 4
+    },
+    "test_ignore_blank_pending_sentence_display.py": {
+      "sha256": "52b504445e83bbf352782dc228ca533b9533d048a7d40542a1d553d6b9fc9091",
+      "bytes": 14050,
+      "ast_asserts": 27,
+      "test_defs": 7
+    },
+    "test_inflected_lemma_alignment.py": {
+      "sha256": "8433a2b3260aea88a2a58b3e88840cc3e34c193d4194b3e6bcc6927b55416477",
+      "bytes": 17115,
+      "ast_asserts": 56,
+      "test_defs": 11
+    },
+    "test_initial_selection_baseline.py": {
+      "sha256": "fd909c7f5c58998d62a7058a649c163212fce20807e23c8502b09da0c1b0f267",
+      "bytes": 3555,
+      "ast_asserts": 5,
+      "test_defs": 2
+    },
+    "test_install.py": {
+      "sha256": "65541840f1719c420c7de7a4b1098c6ddd1595eebb9875cfba34ca5a4b8bd152",
+      "bytes": 599,
+      "ast_asserts": 6,
+      "test_defs": 2
+    },
+    "test_intellifiller_http.py": {
+      "sha256": "832c857d1ce1168a942019c4e4ebba623aee51ce8111acff15474331c8fa373f",
+      "bytes": 12350,
+      "ast_asserts": 26,
+      "test_defs": 7
+    },
+    "test_intent_architecture.py": {
+      "sha256": "a0db07feb1b8b18ee1f480fd981630cc6e53965197dfe0d8c78c5b7dac31978b",
+      "bytes": 4747,
+      "ast_asserts": 14,
+      "test_defs": 6
+    },
+    "test_intent_contract_integrity.py": {
+      "sha256": "4a7bf8f4112f7e2ab20205f70eb4e2bd95039fa5bda6ea0696c49a3eeaea56c9",
+      "bytes": 21393,
+      "ast_asserts": 57,
+      "test_defs": 21
+    },
+    "test_intent_delivery_failures.py": {
+      "sha256": "7f0a94b7c7da06b6ab041f89db329ad4b768f906b4f58470920fa430bf02b1ef",
+      "bytes": 7885,
+      "ast_asserts": 24,
+      "test_defs": 9
+    },
+    "test_ipc.py": {
+      "sha256": "6f48938adeada80a342dfeb9440a031029dce89375998f68d9803e0d9ac7772f",
+      "bytes": 3441,
+      "ast_asserts": 16,
+      "test_defs": 8
+    },
+    "test_ipc_jsonrpc.py": {
+      "sha256": "04ca14c87e6fbc247afbb84bb8512660e7767ab6bc7f610e31d8aea7a27c4e91",
+      "bytes": 22838,
+      "ast_asserts": 57,
+      "test_defs": 25
+    },
+    "test_json_island_escaping.py": {
+      "sha256": "d59188fff3cbee756bf4962fbbe2a3b6e29a9c77da13e913a8eb0be170c6f27e",
+      "bytes": 1853,
+      "ast_asserts": 14,
+      "test_defs": 4
+    },
+    "test_kardenwort_db.py": {
+      "sha256": "66857dd6c7fc885340a608222faf9773cd4fe59e6824779b6e217135eb5126d4",
+      "bytes": 57944,
+      "ast_asserts": 222,
+      "test_defs": 33
+    },
+    "test_language_persisted_controls.py": {
+      "sha256": "9905e7ca9bef4943396d5ad907e79e4aa694a277add1aeda9d2ed7b805450c3a",
+      "bytes": 7094,
+      "ast_asserts": 20,
+      "test_defs": 4
+    },
+    "test_language_verification.py": {
+      "sha256": "30c6258b4deb016e22194ee431d45595b9e6be05cad9bf3c23c00bf461437d28",
+      "bytes": 16673,
+      "ast_asserts": 70,
+      "test_defs": 21
+    },
+    "test_lemma_provider_failover_contracts.py": {
+      "sha256": "0ad54bc7ba28f70f4083ddd840feb3e8b7a30da1b8037497b4430c36456ca004",
+      "bytes": 16447,
+      "ast_asserts": 38,
+      "test_defs": 7
+    },
+    "test_lookup.py": {
+      "sha256": "3eb00af6a652c7c95fac4197f82a95970c4119e435621ca4e057b54bfc1775b0",
+      "bytes": 25880,
+      "ast_asserts": 70,
+      "test_defs": 13
+    },
+    "test_lookup_cli.py": {
+      "sha256": "c8b109f991ecc7c1a1b96e5661b5c3efd27c1512ae3604dd47c26100c8efa6ea",
+      "bytes": 4083,
+      "ast_asserts": 13,
+      "test_defs": 3
+    },
+    "test_lookup_renderers.py": {
+      "sha256": "8aefc4861f6ca577d1f0d138b5195defeddb7704541aa3cf57045cd4b8a520a6",
+      "bytes": 52484,
+      "ast_asserts": 180,
+      "test_defs": 23
+    },
+    "test_lookup_supported_status.py": {
+      "sha256": "6cd6aad5357a52a54b4d1c4b0f62c4fdf5796671c5ee7c989b9e82970638fd70",
+      "bytes": 3365,
+      "ast_asserts": 15,
+      "test_defs": 3
+    },
+    "test_maintained_discovery.py": {
+      "sha256": "e0e91c548ab1f5edee1ea16267219393018f2aeee85a357524a7bca5f3611bf7",
+      "bytes": 2186,
+      "ast_asserts": 6,
+      "test_defs": 2
+    },
+    "test_malformed_browser_state_import.py": {
+      "sha256": "74606a41e9a4343b4d301b984d5351a4510b8375894c64d3aa78bdd299343e16",
+      "bytes": 14231,
+      "ast_asserts": 50,
+      "test_defs": 6
+    },
+    "test_mass_decomposition.py": {
+      "sha256": "74b133845818fb4560f55baf7dfe33090f68e35e727e4e239f3da95369729b0d",
+      "bytes": 8427,
+      "ast_asserts": 30,
+      "test_defs": 3
+    },
+    "test_microservice_fast_fail.py": {
+      "sha256": "813e2222860ebe92874487fbe2677f7518af8c4317c2c8b703e837a7301cc775",
+      "bytes": 7972,
+      "ast_asserts": 31,
+      "test_defs": 8
+    },
+    "test_operation_preferences.py": {
+      "sha256": "6ece4f6acca516c036c2c5a668991e2e140ef7fe8192f323e1c16ec5b54231c2",
+      "bytes": 4250,
+      "ast_asserts": 16,
+      "test_defs": 3
+    },
+    "test_overview_tab_selection_persistence.py": {
+      "sha256": "edb72d3763f7b79364e2d66c469e145aa5c49fcbf41e632989353e3b3ba8c793",
+      "bytes": 16804,
+      "ast_asserts": 40,
+      "test_defs": 5
+    },
+    "test_overview_translation_provenance.py": {
+      "sha256": "d28e892829483dea61137f7325e29d938782fad81fe2e55b7009c1e7697e2f1f",
+      "bytes": 28333,
+      "ast_asserts": 60,
+      "test_defs": 7
+    },
+    "test_owned_config_portability.py": {
+      "sha256": "414b6787b11c4d4b1d90ff4414e706fb7a90540afd4ef8d58db28b07c0eb20bc",
+      "bytes": 1723,
+      "ast_asserts": 7,
+      "test_defs": 2
+    },
+    "test_parallel.py": {
+      "sha256": "074df360cd486bbe5acac43e197b73b32b2a0c3aa9293b84d8346a7dde92d355",
+      "bytes": 3177,
+      "ast_asserts": 13,
+      "test_defs": 4
+    },
+    "test_passive_render_readonly_contracts.py": {
+      "sha256": "42d11c548da1d1be1892ea3f5441bd341fb7eacec8a51d44de3e3ef87c3e10db",
+      "bytes": 22756,
+      "ast_asserts": 47,
+      "test_defs": 4
+    },
+    "test_performance_tracing.py": {
+      "sha256": "094ee7b8da4327f48d4f91a50d01b8b1e3c57fbef228eb25d39c4f7294d10d56",
+      "bytes": 6706,
+      "ast_asserts": 6,
+      "test_defs": 6
+    },
+    "test_phase1_controller_auth_cache_hardening.py": {
+      "sha256": "45626b06f56baaa0900424a66b35e3fe887bf07b4e42d2a153428ec62532853b",
+      "bytes": 46493,
+      "ast_asserts": 105,
+      "test_defs": 15
+    },
+    "test_phase1_critical_backend_defects.py": {
+      "sha256": "359b8232f701a94c173a9885e3206047da80b41f6422517a6a41c81cb75373bb",
+      "bytes": 14432,
+      "ast_asserts": 42,
+      "test_defs": 9
+    },
+    "test_phase1_frontend_container_bugs.py": {
+      "sha256": "80ba308755c4e9ab55b1ebc8237658033b234927a7072ca77d4345ee401a9ab3",
+      "bytes": 29033,
+      "ast_asserts": 36,
+      "test_defs": 4
+    },
+    "test_phase1_pipeline_audit_fixes.py": {
+      "sha256": "eeba32394dd70f94b990d88618073be6b2cda90dc647ecf8adb53573c0079664",
+      "bytes": 9782,
+      "ast_asserts": 32,
+      "test_defs": 11
+    },
+    "test_phase2_controller_audit_fixes.py": {
+      "sha256": "510c4a803b2f51bb4d7ceb57d3cc9a41ca88f8153b4053e8c431006614783a0d",
+      "bytes": 9789,
+      "ast_asserts": 24,
+      "test_defs": 8
+    },
+    "test_phase2_delivery_sse_state_backup_audio_hardening.py": {
+      "sha256": "cf8fc1ade1593713de0d7a8a17c80951d9c3c965864e795404461956b33d50c4",
+      "bytes": 21064,
+      "ast_asserts": 52,
+      "test_defs": 9
+    },
+    "test_phase2_frontend_hygiene_watchdog_ux.py": {
+      "sha256": "012ce7f68ae70a07770b53e5ad218935c6983c0864e295d6af54d6972b62139b",
+      "bytes": 28467,
+      "ast_asserts": 90,
+      "test_defs": 9
+    },
+    "test_phase2_high_backend_defects.py": {
+      "sha256": "e90f1de4ad4b19559ec19a3e86e09dc794dc41c955131cf71efb8e2d1b88447c",
+      "bytes": 48148,
+      "ast_asserts": 94,
+      "test_defs": 12
+    },
+    "test_phase2_pipeline_classification_tokenizer_worker_bugs.py": {
+      "sha256": "6c1fdffb31975bf440cef167dd15ca1fa34d5cee6b9dc932aae2af17d826c7f3",
+      "bytes": 40324,
+      "ast_asserts": 86,
+      "test_defs": 9
+    },
+    "test_phase3_anki_schema_orthogonality_and_export_contracts.py": {
+      "sha256": "7d5bb759f7a5a8c675725dce2ae4f4a582905f86d5ae60c390d7c6f4659ca171",
+      "bytes": 23270,
+      "ast_asserts": 64,
+      "test_defs": 8
+    },
+    "test_phase3_frontend_audit_fixes.py": {
+      "sha256": "2282252b14fc41f9d649bf1a251d24709b9e83671cfdc9c029efc3c75a771061",
+      "bytes": 7897,
+      "ast_asserts": 24,
+      "test_defs": 5
+    },
+    "test_phase3_medium_low_backend_defects.py": {
+      "sha256": "f3fa5ad119a7fdebc41d32efc0d93d1ca1604e07c5755c406655299107466d4e",
+      "bytes": 46973,
+      "ast_asserts": 141,
+      "test_defs": 22
+    },
+    "test_phase3_tts_cli_hardening.py": {
+      "sha256": "d534068938a0da98c5c6810479c54f13a24cadaa65c43516cba1d4f8c477b182",
+      "bytes": 19037,
+      "ast_asserts": 44,
+      "test_defs": 12
+    },
+    "test_phase4_cross_repo_audit_fixes.py": {
+      "sha256": "e9c7a618969ced8596c7918ce4b89c4b5c2f3f185b54127cb95be3dc5d9ebd18",
+      "bytes": 5398,
+      "ast_asserts": 21,
+      "test_defs": 6
+    },
+    "test_pipeline_architecture.py": {
+      "sha256": "11aad6b5f51d693b6b7133bf93961cf3468b14d80f7253cde39c6445b6af284c",
+      "bytes": 2350,
+      "ast_asserts": 7,
+      "test_defs": 3
+    },
+    "test_pipeline_critical_reproductions.py": {
+      "sha256": "e6f2eed1ee1c3c1064a8de2423c37dd44eb3881a7001832490db14e329045a8d",
+      "bytes": 14786,
+      "ast_asserts": 23,
+      "test_defs": 6
+    },
+    "test_pipeline_high_reproductions.py": {
+      "sha256": "691ef35e931c2edb95af7a529e8e1c5095c08553fa3ec60eaa74f6ebbc41a0d9",
+      "bytes": 35059,
+      "ast_asserts": 72,
+      "test_defs": 14
+    },
+    "test_pipeline_medium_low_reproductions.py": {
+      "sha256": "903616a24134f3d02d0a02669f8a0dc495c6d832fa92b5673b44e01f91d31fe1",
+      "bytes": 23348,
+      "ast_asserts": 61,
+      "test_defs": 14
+    },
+    "test_post_stabilization_backend_regressions.py": {
+      "sha256": "ad39628c6c49e430af90c45b59a4beccc26474951e8d1d492a0a39ac40019a07",
+      "bytes": 42457,
+      "ast_asserts": 85,
+      "test_defs": 15
+    },
+    "test_post_stabilization_controller_tts_regressions.py": {
+      "sha256": "e03bea5b52b06504fd685ec5da71183a082b6ac463ae0e5734570676ee2d071e",
+      "bytes": 42835,
+      "ast_asserts": 71,
+      "test_defs": 16
+    },
+    "test_post_step4_backend_contraction_and_hygiene.py": {
+      "sha256": "08ddfb29c3bd1805f7468e927f2593c3c12a8eb79cff93063bd8a29c973de2f9",
+      "bytes": 42193,
+      "ast_asserts": 153,
+      "test_defs": 9
+    },
+    "test_post_step4_frontend_contraction_and_hygiene.py": {
+      "sha256": "73924f4974613ad389513bf236f08105725e3287e496f14d0656db8c48a796ed",
+      "bytes": 26461,
+      "ast_asserts": 45,
+      "test_defs": 5
+    },
+    "test_preference_acknowledgments.py": {
+      "sha256": "4c9ac5d00db71bbc387a66bc28ee5282657c6dae3312282a95c5983bacbbd360",
+      "bytes": 5269,
+      "ast_asserts": 13,
+      "test_defs": 2
+    },
+    "test_preference_architecture.py": {
+      "sha256": "aa19c2550a52cba28fe3782de2ef5f598ac108604dda9ff71052beeab5f12a36",
+      "bytes": 3540,
+      "ast_asserts": 13,
+      "test_defs": 4
+    },
+    "test_preference_commands.py": {
+      "sha256": "9835f73dce1855f454987b914b04177fc37aafdcd588d9bf5c63aab6775d158d",
+      "bytes": 10223,
+      "ast_asserts": 57,
+      "test_defs": 10
+    },
+    "test_preference_contract.py": {
+      "sha256": "8789feb25be40140a8b423bed6a08db185776933c339caa029e4568b785e673a",
+      "bytes": 2182,
+      "ast_asserts": 6,
+      "test_defs": 3
+    },
+    "test_preference_js_structure.py": {
+      "sha256": "6a6fd7808f8bd0cf53267925517ac0363d5067f062a820033b99574dbd0f7173",
+      "bytes": 2118,
+      "ast_asserts": 2,
+      "test_defs": 1
+    },
+    "test_progressive.py": {
+      "sha256": "76d67b320922d016025a5d14a6ccaddb27f7176a36d785ab33519b3025165b50",
+      "bytes": 57804,
+      "ast_asserts": 122,
+      "test_defs": 22
+    },
+    "test_progressive_sentence_failures.py": {
+      "sha256": "1f7f931ba3ed3c14dac34345e2e405fb796d6221a50f0ef95e1589d6fad0e8e2",
+      "bytes": 38216,
+      "ast_asserts": 146,
+      "test_defs": 13
+    },
+    "test_progressive_sse_deduplication.py": {
+      "sha256": "bd07a13ff8096ae70826d4e7f88f87a7ec2d4313f318ca12d8112d71a3d74d09",
+      "bytes": 39063,
+      "ast_asserts": 51,
+      "test_defs": 7
+    },
+    "test_progressive_storage_ownership.py": {
+      "sha256": "5bacc0f8245ed2c107b3e8144a017e57739ceec0291f9ae08b48d9b7b509b7da",
+      "bytes": 6984,
+      "ast_asserts": 21,
+      "test_defs": 5
+    },
+    "test_project_materialization_and_host_contracts.py": {
+      "sha256": "9041fe1a529b513f53014c5f8fe0f1ba28374a0847baad6f18f9cf49aea80775",
+      "bytes": 19081,
+      "ast_asserts": 56,
+      "test_defs": 6
+    },
+    "test_project_workspace_auth_bootstrap.py": {
+      "sha256": "539696cf675da35014424bf0d2058651e8fee149d539637848580f787f733c86",
+      "bytes": 27126,
+      "ast_asserts": 67,
+      "test_defs": 9
+    },
+    "test_projects.py": {
+      "sha256": "06772fb9a07c3d5b485b9dea1df89a3d403df5580ebc3770d4f0ac44e406b7e8",
+      "bytes": 50550,
+      "ast_asserts": 176,
+      "test_defs": 18
+    },
+    "test_prompt_injection_safety.py": {
+      "sha256": "df3b514827b3292c8a4f728d252f0dc049db8e8ae05549e554b8d00d78b3aa0e",
+      "bytes": 7412,
+      "ast_asserts": 10,
+      "test_defs": 4
+    },
+    "test_provenance_wordfill_empty_extraction_and_boundary_contracts.py": {
+      "sha256": "537d7de74dc3b2cbdf5b65535dc828fc1431af3fea5e3530d6dd8c2abbbb211e",
+      "bytes": 46595,
+      "ast_asserts": 102,
+      "test_defs": 15
+    },
+    "test_reference_modes_supported_status.py": {
+      "sha256": "9e55b176b84b27285bd0efa60af3a52264c98fc7f6063989ca34e2b94bf35e65",
+      "bytes": 8676,
+      "ast_asserts": 32,
+      "test_defs": 7
+    },
+    "test_reject_unconfigured_mutation_auth.py": {
+      "sha256": "7599ab9bffd8e8d04fbfd808c9ebe533802d2b60a4316c51000f1e01b991da96",
+      "bytes": 14328,
+      "ast_asserts": 38,
+      "test_defs": 6
+    },
+    "test_release_acceptance_architecture.py": {
+      "sha256": "60221ffcdb6eef164d6ab7889925b1202ce855e10266dc112bcb16c8f20962c8",
+      "bytes": 2055,
+      "ast_asserts": 7,
+      "test_defs": 2
+    },
+    "test_release_acceptance_gaps.py": {
+      "sha256": "23943c8fcc82c0060bfe6283e3c558c4c7f6ac7cda5ef18ae5c1c6ad2d96a907",
+      "bytes": 6659,
+      "ast_asserts": 20,
+      "test_defs": 5
+    },
+    "test_release_audit_boundaries.py": {
+      "sha256": "ab12e78917d844bb5bc996ee0bffb1f641fa1c05ba7c2fb9f959b949ee40b44f",
+      "bytes": 30366,
+      "ast_asserts": 84,
+      "test_defs": 16
+    },
+    "test_release_audit_regressions.py": {
+      "sha256": "ccb0ce7ffafa18abd47ba36d37c4e44d39819b12a7c377155435740384167aec",
+      "bytes": 35153,
+      "ast_asserts": 75,
+      "test_defs": 15
+    },
+    "test_release_boundary_contracts.py": {
+      "sha256": "00fea757d48e8250ace14b8c4836ac14f6ee5f9a8b91172e07086830a41e57c1",
+      "bytes": 21900,
+      "ast_asserts": 45,
+      "test_defs": 8
+    },
+    "test_release_browser_startup_diagnostics.py": {
+      "sha256": "9c5d9fb91812a3bad12f3705b9066e91b30e99a61192a96173768f602bfb29c9",
+      "bytes": 2106,
+      "ast_asserts": 11,
+      "test_defs": 2
+    },
+    "test_release_comparison_identity.py": {
+      "sha256": "2e73f92813e9be241c86ab61e05d8901cd2a40b33021cca7db200675c8bfa395",
+      "bytes": 5992,
+      "ast_asserts": 24,
+      "test_defs": 6
+    },
+    "test_release_completion_regressions.py": {
+      "sha256": "c8d5099a8d018d770568dc1bf184ddecb77e5094652690c9b8fae7c9a7cc4448",
+      "bytes": 4420,
+      "ast_asserts": 9,
+      "test_defs": 2
+    },
+    "test_release_component_ownership.py": {
+      "sha256": "36d9cf48a44f91aba183a84d843d33bf619b2f576f9ea8435e3ad9f85b214e01",
+      "bytes": 11408,
+      "ast_asserts": 18,
+      "test_defs": 12
+    },
+    "test_release_configuration_matrix.py": {
+      "sha256": "755ff175c4e7d28d4bfbbed90ba5528a80dfdc8e7c44afda3863d8cbe67d36a9",
+      "bytes": 10236,
+      "ast_asserts": 12,
+      "test_defs": 2
+    },
+    "test_release_focus_schedules.py": {
+      "sha256": "df72df5e1e7d1506e9b62ba048eca2931f3af012955c6ad7f5d8fc5e0a5d2420",
+      "bytes": 1087,
+      "ast_asserts": 1,
+      "test_defs": 1
+    },
+    "test_release_loading_geometry.py": {
+      "sha256": "19997f0843cc54acf618f88a391efa372551990d8840b5587bc0e68d89dfb474",
+      "bytes": 2629,
+      "ast_asserts": 3,
+      "test_defs": 1
+    },
+    "test_release_membership_reads.py": {
+      "sha256": "1377a5745b40ab4da0c20f07db0fe7361a9198974afbaf1cd2b8657acaad864a",
+      "bytes": 16952,
+      "ast_asserts": 63,
+      "test_defs": 16
+    },
+    "test_release_save_convergence.py": {
+      "sha256": "ccabe96fdc4b692df6ade8655f00ac382efc85ba8d93b6f337bfdd2ae1bb8ef0",
+      "bytes": 37852,
+      "ast_asserts": 118,
+      "test_defs": 25
+    },
+    "test_release_source_integrity.py": {
+      "sha256": "e94c782a67b5f65bcb3e1b2f98eef6693fb42839fdefb354eb90fa7ff1afa242",
+      "bytes": 2125,
+      "ast_asserts": 12,
+      "test_defs": 4
+    },
+    "test_release_state_convergence.py": {
+      "sha256": "9ebc1df6de7636421c0aaeed5328b12e0c8ac36c9333c36b5359ed78039c5c29",
+      "bytes": 16190,
+      "ast_asserts": 55,
+      "test_defs": 9
+    },
+    "test_release_stream_backlog.py": {
+      "sha256": "a1cccef868a0836c01559ed94c78269668d7992ed1009d75baf9b75b57a8d239",
+      "bytes": 4850,
+      "ast_asserts": 14,
+      "test_defs": 5
+    },
+    "test_release_update_recovery.py": {
+      "sha256": "e0b10189a2a2046899a0b9a88f9aae32d5bcb01dbfb042512dd2a2f850b97841",
+      "bytes": 6862,
+      "ast_asserts": 19,
+      "test_defs": 3
+    },
+    "test_reliability_action_matrix.py": {
+      "sha256": "a702cc4abf515416672e1f2132fec41c633f1ae41ba5659540618367c715785b",
+      "bytes": 29157,
+      "ast_asserts": 77,
+      "test_defs": 8
+    },
+    "test_render_html_escaping_sinks.py": {
+      "sha256": "0e57e4e1908f0b3800d0db164122057545e97872e2b1cefc8d9f8891e8bff282",
+      "bytes": 21045,
+      "ast_asserts": 68,
+      "test_defs": 5
+    },
+    "test_render_pipeline_contracts.py": {
+      "sha256": "4af9ef44006b03e8bff106018eaa75691c1b2f30637556d4a7956f50fe970e16",
+      "bytes": 12034,
+      "ast_asserts": 41,
+      "test_defs": 6
+    },
+    "test_render_response_modes.py": {
+      "sha256": "7154aa1a0b9d41e0403e9bbf4c5f8e3f2aab5b15553c4c7bebf58f1b9aec69fc",
+      "bytes": 9410,
+      "ast_asserts": 59,
+      "test_defs": 8
+    },
+    "test_reserved_listener_port.py": {
+      "sha256": "4a705fd0c65e8e95d291424b400371eeaff12ad4d638a75aeff911cce8b469bf",
+      "bytes": 1273,
+      "ast_asserts": 3,
+      "test_defs": 1
+    },
+    "test_restore_delete_undo_selection.py": {
+      "sha256": "89887a673ebc1a1b36b99cd671984b41a1fc2271817fbffe7e02debb5690b30d",
+      "bytes": 25489,
+      "ast_asserts": 123,
+      "test_defs": 6
+    },
+    "test_restore_interactive_row_focus_highlights.py": {
+      "sha256": "de05bc455f1308739bc826bc6c8be724a49b01e5a988190fe59bbc8ac4d44918",
+      "bytes": 21214,
+      "ast_asserts": 60,
+      "test_defs": 7
+    },
+    "test_restore_projection.py": {
+      "sha256": "fef9daa6559b99b98c539322aa7167d2ed9cf7474afc83ebc7973f90105ea089",
+      "bytes": 3225,
+      "ast_asserts": 11,
+      "test_defs": 2
+    },
+    "test_retain_successful_progressive_word_batches.py": {
+      "sha256": "6932222617651e6746adb36125c93d3b5393621e21c5c346e0dbf69e897c4960",
+      "bytes": 31133,
+      "ast_asserts": 95,
+      "test_defs": 11
+    },
+    "test_retext_operation_outcomes.py": {
+      "sha256": "dfe7ccb66fcaf1eddc04c00995a32938e97b4fe60c8d00e2647e74f322c9f296",
+      "bytes": 17829,
+      "ast_asserts": 57,
+      "test_defs": 15
+    },
+    "test_retry_architecture.py": {
+      "sha256": "3e2c149a67ccdbcfc26bf378c3b1ef4997a6cd659f8b1f6e1320168f8718979e",
+      "bytes": 1682,
+      "ast_asserts": 5,
+      "test_defs": 3
+    },
+    "test_retry_persisted_controls.py": {
+      "sha256": "bfda5e7212525cf24698fdafcc7806358ef0817f10254f49a87ec1da97b6614d",
+      "bytes": 11922,
+      "ast_asserts": 49,
+      "test_defs": 7
+    },
+    "test_reword_architecture.py": {
+      "sha256": "edca50bfb58cb88a531f744d0ba9b18ecf2547e92dcb01c6621b4f70999b172a",
+      "bytes": 1133,
+      "ast_asserts": 5,
+      "test_defs": 2
+    },
+    "test_reword_batch_contracts.py": {
+      "sha256": "f123d734bac30d56a0329138d58fb8b71585efc3c88e363a6a7038335471c2b1",
+      "bytes": 6845,
+      "ast_asserts": 28,
+      "test_defs": 9
+    },
+    "test_reword_browser_actions.py": {
+      "sha256": "0ba075af4cd15d26a15600e202bfa44b58b3a9e60457199e51ac469c4a44e1d9",
+      "bytes": 1326,
+      "ast_asserts": 6,
+      "test_defs": 1
+    },
+    "test_reword_configuration_matrix.py": {
+      "sha256": "da3c5f4b01cf0d019d511e150506b77188a63200072f2b82ae6e5fae524b8483",
+      "bytes": 5975,
+      "ast_asserts": 11,
+      "test_defs": 2
+    },
+    "test_reword_context_disambiguation.py": {
+      "sha256": "b5266d10253ddfc252a4abe11927c5627fec4ee8f9460e0eb1e2512696e5bee8",
+      "bytes": 11401,
+      "ast_asserts": 47,
+      "test_defs": 9
+    },
+    "test_reword_desktop_persistence.py": {
+      "sha256": "d9e1796e33b7a32e49f2fc5d2c83eb0410e874f1ac839b1c2a10214df5a4736b",
+      "bytes": 6395,
+      "ast_asserts": 15,
+      "test_defs": 2
+    },
+    "test_reword_diagnostic_architecture.py": {
+      "sha256": "117755b95476e1dd159ef25a26a8fa05515e50408fc1a615705ec5f9765151a2",
+      "bytes": 1507,
+      "ast_asserts": 5,
+      "test_defs": 2
+    },
+    "test_reword_diagnostics.py": {
+      "sha256": "3cf9c4793768010ccb06e01d3d675dcf5a93e1a2b07039d2add6e82605401009",
+      "bytes": 9606,
+      "ast_asserts": 55,
+      "test_defs": 11
+    },
+    "test_reword_fast_batch_integrity.py": {
+      "sha256": "58f33736a452839af8af753fcf30bd536224e2c3ff1e94b3542751c7175f3b18",
+      "bytes": 5624,
+      "ast_asserts": 20,
+      "test_defs": 5
+    },
+    "test_reword_feedback_presentation.py": {
+      "sha256": "3a7a0027d9ad4021a374b91c949af04ca130d4373d28fa75fd1d7fbd5886a77c",
+      "bytes": 8874,
+      "ast_asserts": 22,
+      "test_defs": 6
+    },
+    "test_reword_history_projection.py": {
+      "sha256": "2286db1f518c8bd099860fc2f648ed41d5b50738bb23801e07faef484a9743a8",
+      "bytes": 1168,
+      "ast_asserts": 3,
+      "test_defs": 1
+    },
+    "test_reword_interleavings.py": {
+      "sha256": "e1273236a182b0958f826f6493bba388db822cff7f3b464900be833c2273fa0a",
+      "bytes": 2805,
+      "ast_asserts": 9,
+      "test_defs": 3
+    },
+    "test_reword_legacy_acknowledgement.py": {
+      "sha256": "e8644b6f9e55d0470c0035dda45ae1db3a08001e341f0b531ebf8f6ff6f42e9b",
+      "bytes": 2401,
+      "ast_asserts": 4,
+      "test_defs": 3
+    },
+    "test_reword_legacy_projection.py": {
+      "sha256": "ba76aaa8817091bfda09d647af8780f76619c70b8f8aa9994388a1a0249e769a",
+      "bytes": 4049,
+      "ast_asserts": 14,
+      "test_defs": 3
+    },
+    "test_reword_occurrence_aggregation_fix.py": {
+      "sha256": "023249aa31f17237e7eff4cd92746a62c1fe1aadeb6498bc2b289d8b971d6691",
+      "bytes": 18205,
+      "ast_asserts": 21,
+      "test_defs": 4
+    },
+    "test_reword_occurrence_sync.py": {
+      "sha256": "93ca22bc6c2251e76fc4be999c8000990cf3723341359d3a4fdc105341c7829e",
+      "bytes": 6380,
+      "ast_asserts": 9,
+      "test_defs": 2
+    },
+    "test_reword_operation_feedback.py": {
+      "sha256": "95e687ab753077f2022a866ad72a65d44d2eba5e4990f3aa83484fa53db8ead0",
+      "bytes": 4532,
+      "ast_asserts": 15,
+      "test_defs": 3
+    },
+    "test_reword_owned_fields.py": {
+      "sha256": "31d86d529a154e51a01c7a1a530482c3e6a0a416da0e5cb11b194d8aebffe9ab",
+      "bytes": 9735,
+      "ast_asserts": 28,
+      "test_defs": 7
+    },
+    "test_reword_projection_history.py": {
+      "sha256": "43b5a8d91f0eca9e0a7c550e8f4598574af33c5002170cb198ec5903f1429fd7",
+      "bytes": 12865,
+      "ast_asserts": 31,
+      "test_defs": 8
+    },
+    "test_reword_projection_outputs.py": {
+      "sha256": "4ce00bccb1c9cfc6e6b757e83814e0c195fea9737008a618d7ad1c7817797af0",
+      "bytes": 2991,
+      "ast_asserts": 16,
+      "test_defs": 2
+    },
+    "test_reword_result_delivery.py": {
+      "sha256": "67130cef6ad9f9c0eb2014896556f68514fc98f405b1accab6471cab67a3c5f6",
+      "bytes": 8242,
+      "ast_asserts": 21,
+      "test_defs": 6
+    },
+    "test_reword_shared_feedback.py": {
+      "sha256": "4c5b850e3bc919a799cf698ecdb44d578429a4dce4c3d5ec208d0c3e82198f1f",
+      "bytes": 2448,
+      "ast_asserts": 1,
+      "test_defs": 1
+    },
+    "test_reword_target_contracts.py": {
+      "sha256": "b262695eda4579e1ee3c1eaef5aebc3d1b2ccfa8a2e3216ded420edb6e300e07",
+      "bytes": 7408,
+      "ast_asserts": 23,
+      "test_defs": 11
+    },
+    "test_role_aware_selection_updates.py": {
+      "sha256": "56507421d24986b0332e164a4ac04bef0399c3b781e21f03876318ae8d6ebd12",
+      "bytes": 32260,
+      "ast_asserts": 76,
+      "test_defs": 11
+    },
+    "test_runtime_column_and_pos_config.py": {
+      "sha256": "efe1d1e696b25eb294ccfdde6295b5885e4c0c08935f51f8861e8a5b0e87ccea",
+      "bytes": 18256,
+      "ast_asserts": 31,
+      "test_defs": 4
+    },
+    "test_runtime_lifetime_regressions.py": {
+      "sha256": "a01ba805ae679c86f3bda75adbcddff3e984db934c4ff420456bbdcb8ba5197f",
+      "bytes": 2708,
+      "ast_asserts": 10,
+      "test_defs": 3
+    },
+    "test_same_lemma_projection.py": {
+      "sha256": "5ec0956a83734661c7c6ced06327536e25bfb6a846257259d43eec34e915ba49",
+      "bytes": 5054,
+      "ast_asserts": 16,
+      "test_defs": 6
+    },
+    "test_same_lemma_toggle.py": {
+      "sha256": "e004539156a90697a2e95b363ef9a888c9e824762ffed0475ee9d78ce87ff4b1",
+      "bytes": 108195,
+      "ast_asserts": 315,
+      "test_defs": 46
+    },
+    "test_save_receipts.py": {
+      "sha256": "0d6477a9325aa1a1907d3a7e95cfa5a79bd70200c49fe060253599d9678fac0c",
+      "bytes": 11775,
+      "ast_asserts": 54,
+      "test_defs": 8
+    },
+    "test_scope_cli_progressive_word_writes.py": {
+      "sha256": "449253e7cf2c467ffbe560039a12a5138d86455a7a30080755e6f2fdf0c49f31",
+      "bytes": 44085,
+      "ast_asserts": 59,
+      "test_defs": 11
+    },
+    "test_selected_rows_filter.py": {
+      "sha256": "7051ee00308ea5a5378792a2489ab50571f1ae1d5aa986fb9406b9b47d0e07d7",
+      "bytes": 25863,
+      "ast_asserts": 102,
+      "test_defs": 14
+    },
+    "test_selected_source_scroll.py": {
+      "sha256": "b64acd18ffef992e9ecf0fd644dc79e73a2e04f8a128b1a4d8ac3e5dd5213187",
+      "bytes": 5591,
+      "ast_asserts": 13,
+      "test_defs": 3
+    },
+    "test_selection_save_projection.py": {
+      "sha256": "05c627d8f266256e0b942b269e0a071bc98b97eb241db0e0c2631641d5e3740e",
+      "bytes": 1771,
+      "ast_asserts": 4,
+      "test_defs": 1
+    },
+    "test_sentence_idx_contract.py": {
+      "sha256": "60eb596fe1edb6e9a428cf85a403ae17e0ae12ce6818622fa4cc0f2994a8f78a",
+      "bytes": 17336,
+      "ast_asserts": 34,
+      "test_defs": 17
+    },
+    "test_sentence_search_strategy.py": {
+      "sha256": "20708442d76bbfa64e13428149faf2527f64b314577c4b963a1ba2328b590791",
+      "bytes": 13009,
+      "ast_asserts": 30,
+      "test_defs": 7
+    },
+    "test_serialize_supervisor_start_stop.py": {
+      "sha256": "8c6dc4ab88532f49b9e950d652f3083d0f6dc7b4b1b4046dd6b78572c0b1b2da",
+      "bytes": 19207,
+      "ast_asserts": 80,
+      "test_defs": 10
+    },
+    "test_server_sidecars.py": {
+      "sha256": "04c5b47902dfd6bf5991fbea3600575a7f1336171e1c3c09f618dcc8fa7e84f4",
+      "bytes": 18762,
+      "ast_asserts": 70,
+      "test_defs": 10
+    },
+    "test_session_mode_hydration.py": {
+      "sha256": "3223a7ee9bf7525c67a7bfa04d3a5e1c9771f7a931269559e03b1a9b1178eb4e",
+      "bytes": 1020,
+      "ast_asserts": 3,
+      "test_defs": 1
+    },
+    "test_snapshot_closure_contracts.py": {
+      "sha256": "d83856dfea3cd2e21bbbd6b64945d346b88901caf2bc34fa569787367dd5ad1a",
+      "bytes": 17549,
+      "ast_asserts": 47,
+      "test_defs": 15
+    },
+    "test_snapshot_render_layout.py": {
+      "sha256": "6281182ce3a41c1fc695bb308090f89cca5ed86bc84c091c20575ad2d42fe5b1",
+      "bytes": 2707,
+      "ast_asserts": 8,
+      "test_defs": 1
+    },
+    "test_snapshot_row_lookup.py": {
+      "sha256": "7f8c510cd1fc9f577e3f76c56fa85d5ed54062ac1b88473c44cc31254212937f",
+      "bytes": 1874,
+      "ast_asserts": 4,
+      "test_defs": 1
+    },
+    "test_spacy_service.py": {
+      "sha256": "2343b393c2b62292324e5db7af16d97ac32c9b2939bc28a54b4c8eac10ad6a72",
+      "bytes": 8568,
+      "ast_asserts": 17,
+      "test_defs": 6
+    },
+    "test_sqlite_migration_and_cache_reproductions.py": {
+      "sha256": "a984c38b045b74e3941d5b3809fa0b3c3de411fe9d3a238b007f4ba308fc11ef",
+      "bytes": 10877,
+      "ast_asserts": 19,
+      "test_defs": 4
+    },
+    "test_sqlite_mutations.py": {
+      "sha256": "85ce7be2d5a234b50f201654a92df3b6db65dd02fea5a196da6971a0ec0acd89",
+      "bytes": 19786,
+      "ast_asserts": 61,
+      "test_defs": 14
+    },
+    "test_sqlite_preferences.py": {
+      "sha256": "2206f09ae089dee94fa62a6a86a0d48e8a56050b9ee1718954dd1b765472888d",
+      "bytes": 13186,
+      "ast_asserts": 53,
+      "test_defs": 9
+    },
+    "test_sqlite_restore.py": {
+      "sha256": "7eb71cb1bcd7d9be4cbbb6fe979a99c9416222ce77b95f1ff699da6ce8c86b0a",
+      "bytes": 20776,
+      "ast_asserts": 68,
+      "test_defs": 8
+    },
+    "test_sqlite_save_identity_and_metadata_contracts.py": {
+      "sha256": "dbdc91ccb33365eaa7062f3f368e183f90f275a84c82c6af62b36bb6bffcceb9",
+      "bytes": 24214,
+      "ast_asserts": 52,
+      "test_defs": 7
+    },
+    "test_sqlite_sentence_isolation.py": {
+      "sha256": "5112224e6da3ef61348eb5d751b19edef768a53bd412608d9b332e1899b0da64",
+      "bytes": 35908,
+      "ast_asserts": 74,
+      "test_defs": 9
+    },
+    "test_sqlite_state_browser.py": {
+      "sha256": "05432f60647c8acc8bd262aac5f8b3a33793a0525186c89afd77fabfd837980c",
+      "bytes": 19356,
+      "ast_asserts": 62,
+      "test_defs": 8
+    },
+    "test_sqlite_state_http.py": {
+      "sha256": "d4bb20ccf68f0ffe9e562dd9a1f5e978b6a2f207da300dd0906cb6b5ba93fb43",
+      "bytes": 22672,
+      "ast_asserts": 98,
+      "test_defs": 18
+    },
+    "test_sqlite_state_native.py": {
+      "sha256": "a5c1101dd5973085fd625b25bca5ecf8bef5799344b24c4af3ecb1c1c19df4db",
+      "bytes": 3854,
+      "ast_asserts": 6,
+      "test_defs": 1
+    },
+    "test_sse_multiplex_hub.py": {
+      "sha256": "3b4e521be800d67fed990a025fc9e9b971e58648ea25d5b59efb738cc74184f1",
+      "bytes": 26028,
+      "ast_asserts": 69,
+      "test_defs": 10
+    },
+    "test_startup_ipc_requests.py": {
+      "sha256": "9fb554e60f20f4bc199e7943e596cdf3e82b6293d369d1e3514d466156573f7d",
+      "bytes": 13033,
+      "ast_asserts": 13,
+      "test_defs": 5
+    },
+    "test_static_assets.py": {
+      "sha256": "96e988699bb3cdcb6cc8bfeac671d45c956dfdd9c8e9b61832113eb414d1d336",
+      "bytes": 2185,
+      "ast_asserts": 9,
+      "test_defs": 4
+    },
+    "test_static_web_shell.py": {
+      "sha256": "6b0f1553ea1273de0a5b03d0372a8cb2209a5e8ddfcbfcbaf905d2946341effb",
+      "bytes": 71076,
+      "ast_asserts": 241,
+      "test_defs": 29
+    },
+    "test_status_work_evidence_compatibility.py": {
+      "sha256": "7af6de6d6c94397ea894fd551853b1b5b298a9f0ba515d5ea0799af10ccaaff7",
+      "bytes": 4007,
+      "ast_asserts": 11,
+      "test_defs": 2
+    },
+    "test_storage_router.py": {
+      "sha256": "ad357aec896ad655e1d35be5187b10460f3a8a871f73b22c95fac861e6dd7619",
+      "bytes": 13897,
+      "ast_asserts": 58,
+      "test_defs": 9
+    },
+    "test_stored_rate_limit_errors.py": {
+      "sha256": "aed3b1459b38ca111f4f1aea7a77144773fb63f5a397f7a7061a59663ca67607",
+      "bytes": 28212,
+      "ast_asserts": 63,
+      "test_defs": 9
+    },
+    "test_stream_gap_fixture.py": {
+      "sha256": "c99c62cffba3b0006dffa3800b0d58fa7763e36acc4b2ce3e4fc0ed1a4babc05",
+      "bytes": 883,
+      "ast_asserts": 2,
+      "test_defs": 1
+    },
+    "test_stream_gap_recovery.py": {
+      "sha256": "2bc7c21527034a7e7955b980e419bca2d74f1d381890f6e53139da60e7e782df",
+      "bytes": 8835,
+      "ast_asserts": 13,
+      "test_defs": 5
+    },
+    "test_stream_gap_retry.py": {
+      "sha256": "0f6b2ff40841aefeee9dbf0d67f0ff85f7d3f9d08a2ecef03124b4bf88df3f7f",
+      "bytes": 3651,
+      "ast_asserts": 2,
+      "test_defs": 2
+    },
+    "test_stream_status_ownership.py": {
+      "sha256": "9498c53d79aa914db584236dd559b6de33e330ad36fe5f5de6de4ca9f653cdee",
+      "bytes": 2678,
+      "ast_asserts": 1,
+      "test_defs": 1
+    },
+    "test_structured_enrichment.py": {
+      "sha256": "b8343beab465beb458b95be93945862c263c662ff71d77b0d81f0374ab711510",
+      "bytes": 4363,
+      "ast_asserts": 12,
+      "test_defs": 2
+    },
+    "test_suite_regression_boundaries.py": {
+      "sha256": "a9e976063b51b4579f6fe3ce6cda878bab8769ba59237830cb830e7fc0b304bc",
+      "bytes": 6586,
+      "ast_asserts": 15,
+      "test_defs": 6
+    },
+    "test_sync_retry_geometry.py": {
+      "sha256": "2f5386e66671d61b8a2d23a4f33121cea352479576e4607aafd7600bf49e3a42",
+      "bytes": 3900,
+      "ast_asserts": 9,
+      "test_defs": 1
+    },
+    "test_tab_switch_layout.py": {
+      "sha256": "64d554d1e6958d06895f00a97841f4c9d3afde8b2c17f9d47aff9034ddada992",
+      "bytes": 3075,
+      "ast_asserts": 6,
+      "test_defs": 1
+    },
+    "test_table_cell_tooltips.py": {
+      "sha256": "324cb0c6867de8d3713ab73f9314bb11a0b26b63548b7b738b728851d07f0338",
+      "bytes": 37824,
+      "ast_asserts": 264,
+      "test_defs": 17
+    },
+    "test_table_rmb_audio.py": {
+      "sha256": "4dd738f206478b3410407d67e9ff25f2346831f4ba6cfa5884257ac9d9c19cc4",
+      "bytes": 21502,
+      "ast_asserts": 45,
+      "test_defs": 11
+    },
+    "test_text_tokenizer.py": {
+      "sha256": "c47147bb661ec483127ff6debc93d7e3e984088177577b051d9af2573e43a1bc",
+      "bytes": 83,
+      "ast_asserts": 0,
+      "test_defs": 0
+    },
+    "test_thread_verification.py": {
+      "sha256": "3908d2584c8b5758b4c024b8b4409ef1a271545dc60f632571001f74c3c81385",
+      "bytes": 4412,
+      "ast_asserts": 11,
+      "test_defs": 4
+    },
+    "test_tokenizer.py": {
+      "sha256": "868b9c20b33034169b06018b562fd896699eab8c187e3e880200ba81dbad4e29",
+      "bytes": 11366,
+      "ast_asserts": 141,
+      "test_defs": 16
+    },
+    "test_toolbar_boundary_acceptance.py": {
+      "sha256": "a44fe8f7931a5b5c2f68b63a06e8a5cdb767b9e03e5073ab7ae80ae3d17d71c8",
+      "bytes": 14285,
+      "ast_asserts": 59,
+      "test_defs": 8
+    },
+    "test_toolbar_feedback_integration.py": {
+      "sha256": "b8505b77e956c3f794415b4305f756596b25b3ede9293cdbdb4ce644387af111",
+      "bytes": 14398,
+      "ast_asserts": 39,
+      "test_defs": 9
+    },
+    "test_toolbar_integrated_matrix.py": {
+      "sha256": "2841aea2a8937cb3bd09dac1ea3cf8881b9ec23e7d6c773f21feb0eeabe03e38",
+      "bytes": 12344,
+      "ast_asserts": 28,
+      "test_defs": 3
+    },
+    "test_toolbar_lookup_matrix.py": {
+      "sha256": "72016950c65d08784f4b98ff222186c46c8d105561a9de57ac9ed869eea365fb",
+      "bytes": 7173,
+      "ast_asserts": 11,
+      "test_defs": 2
+    },
+    "test_toolbar_outcome_reproductions.py": {
+      "sha256": "65828533b9fc1aa482d9dda633440b4e23cb29306b70366ea1a41e509887be08",
+      "bytes": 12107,
+      "ast_asserts": 40,
+      "test_defs": 10
+    },
+    "test_toolbar_phase3_contracts.py": {
+      "sha256": "5e3e9988bac072505e5c33483cffd9eb6607445a1f12d13d573c876bf38e3fad",
+      "bytes": 7517,
+      "ast_asserts": 34,
+      "test_defs": 4
+    },
+    "test_toolbar_update_ownership.py": {
+      "sha256": "7ed87474fbe60b2fb95a14de7e49ebd15d0dea9df31cd9b4c9c8a84fc5ebad24",
+      "bytes": 12883,
+      "ast_asserts": 48,
+      "test_defs": 16
+    },
+    "test_translation_alignment.py": {
+      "sha256": "556f7a36b25b25b4ff685112100a82e5a9a187e133e385090de45e9815a27795",
+      "bytes": 22258,
+      "ast_asserts": 67,
+      "test_defs": 25
+    },
+    "test_translation_bias_tab_sync_retext.py": {
+      "sha256": "eb7f824888325a7ade522ac02b665b6100bfe5f1d6144a66c031466d2396ec02",
+      "bytes": 44622,
+      "ast_asserts": 91,
+      "test_defs": 12
+    },
+    "test_translation_chain.py": {
+      "sha256": "dd20c6dbcf2a5143e101cfe0da65825640970c0a9aa2ea56179a402b0fc3e72a",
+      "bytes": 42929,
+      "ast_asserts": 114,
+      "test_defs": 36
+    },
+    "test_translation_fast_fail.py": {
+      "sha256": "a549a544db0e8879b1e243d78a0a0b46ee6a956e97aaeab3461b41cda2e3a693",
+      "bytes": 10100,
+      "ast_asserts": 34,
+      "test_defs": 7
+    },
+    "test_translation_http_service.py": {
+      "sha256": "f26e469c8169a466b17fedb30563447bb7ec110e879addfb7e7acbdc68b29d4e",
+      "bytes": 20061,
+      "ast_asserts": 42,
+      "test_defs": 15
+    },
+    "test_translation_optimization.py": {
+      "sha256": "669186f10b7536bdb88e6b1b41b9a0f3fe284ed40481cada10977177f39ab27c",
+      "bytes": 5014,
+      "ast_asserts": 18,
+      "test_defs": 5
+    },
+    "test_translation_provenance.py": {
+      "sha256": "179590525bdf4217ad47cb4c15f06e6e60203da0cc48bc3f95f0f0794a47422d",
+      "bytes": 68020,
+      "ast_asserts": 78,
+      "test_defs": 32
+    },
+    "test_transport_peer_close.py": {
+      "sha256": "068c9dfeba0e2962e9c64b625e8d5d502a5817a0fb90b90b9c98f0b62acc590c",
+      "bytes": 2072,
+      "ast_asserts": 6,
+      "test_defs": 1
+    },
+    "test_tray_startup.py": {
+      "sha256": "304e1f124e3c494e313bc4a74fca791d4967066f69c8521ac47bdb93a2178cb9",
+      "bytes": 26105,
+      "ast_asserts": 17,
+      "test_defs": 8
+    },
+    "test_tsv_export_occurrences.py": {
+      "sha256": "3dab24755f6725ff20e00bff83a01cb7d5952f38dfeec25d857ec52506c2f994",
+      "bytes": 7769,
+      "ast_asserts": 22,
+      "test_defs": 4
+    },
+    "test_tsv_membership_enrichment_skip_and_rate_limit_contracts.py": {
+      "sha256": "449dfb5025c3c198a98812a8bdec44be7e802134d2db775fad7a962c9944a0cd",
+      "bytes": 20332,
+      "ast_asserts": 50,
+      "test_defs": 9
+    },
+    "test_tts_cli_piper_timeout_cleanup_and_runtime.py": {
+      "sha256": "3806871efdba454f4ab4d1d765e83d27a3f6bcc42625395fac769c1057f2a12d",
+      "bytes": 16246,
+      "ast_asserts": 40,
+      "test_defs": 10
+    },
+    "test_ui_dom.py": {
+      "sha256": "bfafd9aaec702ded48dce91875d4120583f8a6be9fa79d149101beef74732ca6",
+      "bytes": 56967,
+      "ast_asserts": 133,
+      "test_defs": 26
+    },
+    "test_ui_interactions.py": {
+      "sha256": "45072d88aef4498d617aa069172e7ffb04ba72212a59e6b833fa1984a64a1fe3",
+      "bytes": 316043,
+      "ast_asserts": 665,
+      "test_defs": 97
+    },
+    "test_unslop_retext_and_sse.py": {
+      "sha256": "7c5dddb76ad471b9443350f4b9efad9170fc8e21cd6cee92f247febb942cfebf",
+      "bytes": 8179,
+      "ast_asserts": 19,
+      "test_defs": 5
+    },
+    "test_update_projection_config_only.py": {
+      "sha256": "b9d2439829a781dc0816b5ecae23592f963bc4bb70bdbcf391bcb18ab9b11ced",
+      "bytes": 1316,
+      "ast_asserts": 4,
+      "test_defs": 1
+    },
+    "test_update_projection_storage_owner.py": {
+      "sha256": "68b7030e5d95b5a2661c8b9567442721891260303e063bbd171c7797438c94fa",
+      "bytes": 4104,
+      "ast_asserts": 10,
+      "test_defs": 3
+    },
+    "test_view_capabilities.py": {
+      "sha256": "2a2ab6f3d311c06eaed0ec6022b4f9b6cc561e4a5c10f1c63218cda3aab1830f",
+      "bytes": 4112,
+      "ast_asserts": 20,
+      "test_defs": 2
+    },
+    "test_warm_argos_service.py": {
+      "sha256": "a8f3a35acb11f7f737c8bf9a4ec97632ba5d6fd2fad695775ca29469d8b3b25d",
+      "bytes": 7382,
+      "ast_asserts": 27,
+      "test_defs": 4
+    },
+    "test_watchdog_resilience.py": {
+      "sha256": "dde14d86fef4792078696ea6198a711918485e0b23afa2988805082a27fc1a0a",
+      "bytes": 11659,
+      "ast_asserts": 17,
+      "test_defs": 4
+    },
+    "test_web_action_toolbar.py": {
+      "sha256": "f5bbb1d483f4fb68c7ec7c3a51edf120b1d9f9c2b046d8e2a6785da1e9cc36cd",
+      "bytes": 70866,
+      "ast_asserts": 288,
+      "test_defs": 35
+    },
+    "test_web_language_modal.py": {
+      "sha256": "6e5988ef2b46f1c039adf88ed2530814f8fe1cd6f251c35e9e76ddb2bc088dad",
+      "bytes": 21044,
+      "ast_asserts": 70,
+      "test_defs": 12
+    },
+    "test_wordfill.py": {
+      "sha256": "4adb4a08ba3e57fa618a438909a1e825a8b896f24f9d38a60168d10362cbce4a",
+      "bytes": 29820,
+      "ast_asserts": 90,
+      "test_defs": 43
+    },
+    "test_wordfill_pipeline.py": {
+      "sha256": "3ac77543d09c63cea136a722d102f78d4f3c5b80097076ca1f3ff1d0bf5fb045",
+      "bytes": 19445,
+      "ast_asserts": 38,
+      "test_defs": 6
+    },
+    "test_wordfill_sqlite.py": {
+      "sha256": "d7eb354f8212548a7aea96f964dc17ad1648bbfe2a198c566d95409477fbe5b5",
+      "bytes": 33797,
+      "ast_asserts": 75,
+      "test_defs": 11
+    },
+    "test_worker_startup_write_failures.py": {
+      "sha256": "6227be16a7b0f0ba9a9ad6a4ba9c0515088769fa757b2d0901fdf8af1d91fa78",
+      "bytes": 23999,
+      "ast_asserts": 79,
+      "test_defs": 7
+    },
+    "test_workspace_first_display.py": {
+      "sha256": "c4c836f823eb651049f2646fbd4f86966d25e675fb473b402a688a62dbad54a3",
+      "bytes": 41914,
+      "ast_asserts": 130,
+      "test_defs": 19
+    },
+    "test_workspace_tab_container.py": {
+      "sha256": "ddc8afe501a860716807c37eb884113a26df04acff9f254a30149659e7cf83cb",
+      "bytes": 145651,
+      "ast_asserts": 368,
+      "test_defs": 45
+    }
+  }
+}

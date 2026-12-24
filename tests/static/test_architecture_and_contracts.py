@@ -3697,3 +3697,203 @@ def test_step719_e1_unit_suite_static_purity_guard(ast_cache: AstParseCache, rep
         because=f"Found {len(violations)} E1 purity violation(s): {violations[:15]}",
         fix="Move boundary/subprocess/filesystem/SQLite/mock controls to tests/integration/ or tests/static/.",
     )
+
+
+_FROZEN_BASELINE_TOP_KEYS = frozenset({
+    "schema_version",
+    "reviewed_revision",
+    "total_files",
+    "untouched_count",
+    "approved_historical_exceptions",
+    "assertion_supersessions",
+    "files",
+})
+_FROZEN_FILE_META_KEYS = frozenset({"sha256", "bytes", "ast_asserts", "test_defs"})
+_FROZEN_EXCEPTION_KEYS = frozenset({"owner_decisions", "reason", "approved_sha256"})
+_FROZEN_SUPERSESSION_KEYS = frozenset({
+    "id",
+    "owner_decision",
+    "frozen_legacy_files_modified",
+    "canonical_files",
+    "summary",
+})
+
+
+def _measure_python_test_file_identity(path: Path) -> dict[str, object]:
+    import hashlib
+
+    raw = path.read_bytes()
+    tree = ast.parse(raw.decode("utf-8"), filename=path.name)
+    asserts = 0
+    test_defs = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert):
+            asserts += 1
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "raises":
+            asserts += 1
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            test_defs += 1
+    return {
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+        "ast_asserts": asserts,
+        "test_defs": test_defs,
+    }
+
+
+def _validate_frozen_legacy_baseline(
+    baseline: Mapping[str, object],
+    tests_dir: Path,
+    expected_names: frozenset[str],
+    *,
+    approved_exception_names: frozenset[str] = frozenset({"test_config.py"}),
+) -> list[str]:
+    errors: list[str] = []
+    if set(baseline.keys()) != _FROZEN_BASELINE_TOP_KEYS:
+        return [f"frozen baseline top-level key mismatch: {sorted(baseline.keys())}"]
+    if baseline.get("schema_version") != 1 or isinstance(baseline.get("schema_version"), bool):
+        errors.append("frozen baseline schema_version must be integer 1")
+    files_map = baseline.get("files")
+    if not isinstance(files_map, Mapping):
+        return [*errors, "frozen baseline 'files' must be a mapping"]
+    if baseline.get("total_files") != len(expected_names) or set(files_map.keys()) != expected_names:
+        errors.append("frozen baseline file population mismatches FROZEN_LEGACY_TEST_FILES")
+    exceptions = baseline.get("approved_historical_exceptions")
+    if not isinstance(exceptions, Mapping) or set(exceptions.keys()) != approved_exception_names:
+        errors.append("approved_historical_exceptions must preserve exact approved exception set")
+    else:
+        if baseline.get("untouched_count") != len(expected_names) - len(exceptions):
+            errors.append("untouched_count does not equal total_files - len(approved_historical_exceptions)")
+        for exc_name, exc_meta in exceptions.items():
+            if not isinstance(exc_meta, Mapping) or set(exc_meta.keys()) != _FROZEN_EXCEPTION_KEYS:
+                errors.append(f"malformed historical exception metadata for {exc_name}")
+                continue
+            decisions = exc_meta.get("owner_decisions")
+            if (
+                not isinstance(decisions, list)
+                or not decisions
+                or not all(isinstance(d, str) and d.strip() for d in decisions)
+            ):
+                errors.append(f"historical exception {exc_name} requires non-empty owner_decisions")
+            if not isinstance(exc_meta.get("reason"), str) or not str(exc_meta["reason"]).strip():
+                errors.append(f"historical exception {exc_name} requires non-empty reason")
+            file_entry = files_map.get(exc_name)
+            if not isinstance(file_entry, Mapping) or exc_meta.get("approved_sha256") != file_entry.get("sha256"):
+                errors.append(f"historical exception {exc_name} approved_sha256 mismatches files entry")
+    supersessions = baseline.get("assertion_supersessions")
+    if not isinstance(supersessions, list) or not supersessions:
+        errors.append("assertion_supersessions must be a non-empty list tracked separately from file identity")
+    else:
+        for idx, item in enumerate(supersessions):
+            if not isinstance(item, Mapping) or set(item.keys()) != _FROZEN_SUPERSESSION_KEYS:
+                errors.append(f"assertion_supersessions[{idx}] schema key mismatch")
+                continue
+            mod_val = item.get("frozen_legacy_files_modified")
+            if mod_val != 0 or isinstance(mod_val, bool):
+                errors.append(f"assertion_supersessions[{idx}] must record frozen_legacy_files_modified == 0")
+    disk_names = {p.name for p in tests_dir.glob("test_*.py")}
+    if disk_names != expected_names:
+        errors.append(
+            f"disk test_*.py mismatch (missing={sorted(expected_names - disk_names)[:5]}, "
+            f"extra={sorted(disk_names - expected_names)[:5]})"
+        )
+    for name in sorted(expected_names & set(files_map.keys())):
+        meta = files_map[name]
+        if not isinstance(meta, Mapping) or set(meta.keys()) != _FROZEN_FILE_META_KEYS:
+            errors.append(f"{name}: malformed file metadata keys")
+            continue
+        fp = tests_dir / name
+        if not fp.is_file():
+            errors.append(f"{name}: missing on disk")
+            continue
+        obs = _measure_python_test_file_identity(fp)
+        for field in ("sha256", "bytes", "ast_asserts", "test_defs"):
+            if obs[field] != meta[field]:
+                errors.append(f"{name}: {field} mismatch (observed={obs[field]!r}, baseline={meta[field]!r})")
+                break
+    return errors
+
+
+def test_step719_frozen_legacy_content_baseline_and_supersession_governance(
+    repo_root: Path,
+    tmp_path: Path,
+) -> None:
+    """Step 7.19 Phase 6 Task 6.2: Verify 299 frozen legacy files by content hash, exception & supersession."""
+    import copy
+
+    from scripts import run_quality_gate as rqg
+
+    baseline_path = repo_root / "scripts" / "frozen_legacy_baseline.json"
+    assert baseline_path.is_file(), format_violation(
+        rule="scripts/frozen_legacy_baseline.json MUST exist and pin all 299 frozen legacy tests/test_*.py files.",
+        because=f"Missing baseline file: {baseline_path}",
+        fix="Generate and review scripts/frozen_legacy_baseline.json.",
+    )
+    baseline = rqg._strict_json_loads(baseline_path.read_text(encoding="utf-8"), label=baseline_path.name)
+    live_errors = _validate_frozen_legacy_baseline(baseline, repo_root / "tests", FROZEN_LEGACY_TEST_FILES)
+    assert not live_errors, format_violation(
+        rule="All 299 frozen legacy tests/test_*.py files MUST match approved content identities and exception rules.",
+        because=f"Frozen baseline drift ({len(live_errors)} issue(s)): {live_errors[:10]}",
+        fix=(
+            "Restore unauthorized edits or record an owner-approved exception before updating "
+            "frozen_legacy_baseline.json."
+        ),
+    )
+
+    # Negative controls: matching filename + count cannot hide removed assertion, same-size edit, or bad exception
+    syn_dir = tmp_path / "syn_legacy"
+    syn_dir.mkdir()
+    src_a = "def test_alpha():\n    assert 1 == 1\n    assert 2 == 2\n"
+    src_b = "def test_config_ex():\n    assert True\n"
+    (syn_dir / "test_alpha.py").write_text(src_a, encoding="utf-8")
+    (syn_dir / "test_config.py").write_text(src_b, encoding="utf-8")
+    id_a = _measure_python_test_file_identity(syn_dir / "test_alpha.py")
+    id_b = _measure_python_test_file_identity(syn_dir / "test_config.py")
+    syn_names = frozenset({"test_alpha.py", "test_config.py"})
+    syn_base = {
+        "schema_version": 1,
+        "reviewed_revision": "syn",
+        "total_files": 2,
+        "untouched_count": 1,
+        "approved_historical_exceptions": {
+            "test_config.py": {
+                "owner_decisions": ["Decision 1A"],
+                "reason": "Historical owner-approved exception.",
+                "approved_sha256": id_b["sha256"],
+            }
+        },
+        "assertion_supersessions": [
+            {
+                "id": "sup-1",
+                "owner_decision": "Decision 2",
+                "frozen_legacy_files_modified": 0,
+                "canonical_files": ["tests/unit/test_contracts_and_config_invariants.py"],
+                "summary": "Canonical v2->v3 transfer tracked separately.",
+            }
+        ],
+        "files": {"test_alpha.py": id_a, "test_config.py": id_b},
+    }
+    assert _validate_frozen_legacy_baseline(syn_base, syn_dir, syn_names) == []
+
+    # 1. Removing one assertion while preserving filename and total file count MUST fail
+    (syn_dir / "test_alpha.py").write_text("def test_alpha():\n    assert 1 == 1\n", encoding="utf-8")
+    errs_removed = _validate_frozen_legacy_baseline(syn_base, syn_dir, syn_names)
+    assert any("test_alpha.py" in e for e in errs_removed)
+
+    # 2. Same-byte-size 1-character assertion weakening MUST fail
+    (syn_dir / "test_alpha.py").write_text(src_a, encoding="utf-8")
+    assert _validate_frozen_legacy_baseline(syn_base, syn_dir, syn_names) == []
+    weakened = "def test_alpha():\n    assert 1 == 1\n    assert 3 == 3\n"
+    (syn_dir / "test_alpha.py").write_text(weakened, encoding="utf-8")
+    errs_samesize = _validate_frozen_legacy_baseline(syn_base, syn_dir, syn_names)
+    assert any("sha256 mismatch" in e for e in errs_samesize)
+    (syn_dir / "test_alpha.py").write_text(src_a, encoding="utf-8")
+
+    # 3. Unapproved extra exception or missing owner decision MUST fail
+    bad_exc = copy.deepcopy(syn_base)
+    bad_exc["approved_historical_exceptions"]["test_alpha.py"] = {
+        "owner_decisions": [],
+        "reason": "unauthorized",
+        "approved_sha256": id_a["sha256"],
+    }
+    assert _validate_frozen_legacy_baseline(bad_exc, syn_dir, syn_names) != []
