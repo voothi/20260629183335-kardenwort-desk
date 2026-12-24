@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "reviewed_revision": "a8e1cca+step719-phase6",
-  "total_collected": 779,
+  "reviewed_revision": "a691bce+step719-phase7a",
+  "total_collected": 781,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -509,6 +509,9 @@
       "integration"
     ],
     "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g4_private_holdout_baseline_and_e7_certification_controls": [
+      "integration"
+    ],
+    "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_controls": [
       "integration"
     ],
     "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene": [
@@ -1980,6 +1983,9 @@
     "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison": [
       "unit"
     ],
+    "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts": [
+      "unit"
+    ],
     "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures": [
       "unit"
     ],
@@ -2947,6 +2953,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_e2_budget_e0_parallel_and_g7_e1_purity_enforcement",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g3_strict_gate_report_and_combined_inventory_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g4_private_holdout_baseline_and_e7_certification_controls",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -3323,6 +3330,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
@@ -3676,6 +3684,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_e2_budget_e0_parallel_and_g7_e1_purity_enforcement",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g3_strict_gate_report_and_combined_inventory_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g4_private_holdout_baseline_and_e7_certification_controls",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -4094,6 +4103,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
@@ -4502,6 +4512,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_e2_budget_e0_parallel_and_g7_e1_purity_enforcement",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g3_strict_gate_report_and_combined_inventory_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g4_private_holdout_baseline_and_e7_certification_controls",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -4967,6 +4978,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
@@ -5331,6 +5343,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_e2_budget_e0_parallel_and_g7_e1_purity_enforcement",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g3_strict_gate_report_and_combined_inventory_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g4_private_holdout_baseline_and_e7_certification_controls",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -5734,6 +5747,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_e2_budget_e0_parallel_and_g7_e1_purity_enforcement",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g3_strict_gate_report_and_combined_inventory_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g4_private_holdout_baseline_and_e7_certification_controls",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -6111,6 +6125,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
@@ -6627,6 +6642,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
@@ -6896,6 +6912,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_e2_budget_e0_parallel_and_g7_e1_purity_enforcement",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g3_strict_gate_report_and_combined_inventory_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g4_private_holdout_baseline_and_e7_certification_controls",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -7315,6 +7332,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
@@ -7665,6 +7683,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_e2_budget_e0_parallel_and_g7_e1_purity_enforcement",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g3_strict_gate_report_and_combined_inventory_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g4_private_holdout_baseline_and_e7_certification_controls",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -8084,6 +8103,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
@@ -8503,6 +8523,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_e2_budget_e0_parallel_and_g7_e1_purity_enforcement",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g3_strict_gate_report_and_combined_inventory_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g4_private_holdout_baseline_and_e7_certification_controls",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -8921,6 +8942,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
@@ -9298,6 +9320,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_e2_budget_e0_parallel_and_g7_e1_purity_enforcement",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g3_strict_gate_report_and_combined_inventory_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase5_g4_private_holdout_baseline_and_e7_certification_controls",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_controls",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -9676,6 +9699,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step715_phase3_bundle_contracts_intent_f2_f3_hybrid_and_sparse",
       "tests/unit/test_contracts_and_config_invariants.py::test_step716_phase3_project_synthesis_admission_and_receipt_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",

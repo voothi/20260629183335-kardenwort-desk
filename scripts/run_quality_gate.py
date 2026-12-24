@@ -58,6 +58,7 @@ TIER_CHOICES = (
     "entropy",
     "canonical",
     "combined",
+    "snapshot-check",
     "legacy",
 )
 CANONICAL_TARGETS = (
@@ -77,6 +78,7 @@ CANONICAL_TARGETS = (
     "scripts/run_quality_gate.py",
     "scripts/quality_gate_report_plugin.py",
     "scripts/benchmark_release_interactions.py",
+    "scripts/snapshot_check.py",
     "profiling/run_goldens.py",
 )
 _LEGACY_MONOLITHS = frozenset({"kardenwort_desk.py", "kardenwort_controller.py", "kardenwort_db.py"})
@@ -3167,6 +3169,110 @@ def _execute_with_protected_state_guard(
     return final_rc, report
 
 
+def _run_snapshot_check_stage(tier_name: str, log_dir: Path, *, compact: bool = True) -> dict[str, Any]:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    pm_path = log_dir / f"pm_{_safe_report_stem(tier_name)}.json"
+    cmd = [
+        sys.executable,
+        str(REPO_ROOT / "scripts" / "run_quality_gate.py"),
+        "--tier",
+        tier_name,
+        "--protected-manifest",
+        str(pm_path),
+    ]
+    if compact:
+        cmd.append("--compact")
+    started = datetime.now().isoformat()
+    t0 = time.monotonic()
+    outcome = _run_subprocess(f"snapshot:{tier_name}", cmd, timeout=3600, log_dir=log_dir, strip_pytest_addopts=True)
+    elapsed = round(max(0.0, time.monotonic() - t0), 4)
+    pm_data = json.loads(pm_path.read_text(encoding="utf-8")) if pm_path.is_file() else {}
+    return {
+        "name": tier_name,
+        "command": cmd,
+        "started_at": started,
+        "finished_at": datetime.now().isoformat(),
+        "elapsed_s": elapsed,
+        "parent_exit": 0 if outcome.ok else 1,
+        "child_exit": pm_data.get("workload_exit", 0 if outcome.ok else 1),
+        "attempt": 1,
+        "measured_scope": pm_data.get("protected_state_scope", "unknown"),
+        "protected_deltas": pm_data.get("deltas_count"),
+        "protected_state_manifest": pm_path.name if pm_path.is_file() else None,
+        "summary": outcome.summary,
+        "ok": outcome.ok and pm_data.get("deltas_count", 0) == 0,
+        "certifying": bool(outcome.ok and pm_data.get("deltas_count", 0) == 0),
+    }
+
+
+def _run_snapshot_check(args: argparse.Namespace) -> int:
+    from scripts import snapshot_check as sc
+
+    t0 = time.monotonic()
+    if not args.snapshot_output_dir or not args.sync_registry:
+        _print_outcome(
+            StepOutcome(
+                "snapshot-check",
+                False,
+                time.monotonic() - t0,
+                "snapshot-check requires --snapshot-output-dir (external) and --sync-registry",
+                certifying=False,
+            ),
+            args.compact,
+        )
+        return 1
+    try:
+        registry = sc.load_sync_registry_readonly(Path(args.sync_registry).resolve())
+    except (OSError, ValueError) as exc:
+        _print_outcome(
+            StepOutcome("snapshot-check", False, time.monotonic() - t0, str(exc), certifying=False),
+            args.compact,
+        )
+        return 1
+    rel_log_text = None
+    if args.release_log:
+        rel_p = Path(args.release_log).resolve()
+        rel_log_text = rel_p.read_text(encoding="utf-8") if rel_p.is_file() else ""
+    stages = (
+        tuple(s.strip() for s in args.snapshot_stages.split(",") if s.strip())
+        if args.snapshot_stages
+        else sc.REQUIRED_CERTIFYING_STAGES
+    )
+    default_venv_py = REPO_ROOT / "venv" / "Scripts" / "python.exe"
+    exp_py = (
+        Path(args.expected_python).resolve()
+        if args.expected_python
+        else (default_venv_py if default_venv_py.is_file() else Path(sys.executable).resolve())
+    )
+    holdout_raw = os.environ.get(HOLDOUT_ENV_VAR, "").strip()
+    holdout_inv = (Path(holdout_raw).resolve() / _HOLDOUT_INVENTORY_NAME) if holdout_raw else None
+    rc, receipt = sc.run_snapshot_check_orchestration(
+        repo_root=REPO_ROOT,
+        mode=args.snapshot_mode,
+        output_dir=Path(args.snapshot_output_dir).resolve(),
+        registry=registry,
+        stage_runner=lambda name, ldir: _run_snapshot_check_stage(name, ldir, compact=args.compact),
+        stages=stages,
+        expected_python=exp_py,
+        release_log_text=rel_log_text,
+        retry_reason=args.retry_reason,
+        allow_dirty_vault_log_only=(args.snapshot_mode == "rehearsal"),
+        run_bundle_drill=not args.skip_bundle_drill,
+        run_remote_proof=not args.skip_remote,
+        holdout_inventory_path=holdout_inv,
+    )
+    if rc == 0:
+        summary = f"snapshot-check ({args.snapshot_mode}) passed (run_id={receipt.get('run_id')})"
+    else:
+        err_detail = "; ".join(receipt.get("blocking_errors") or [str(receipt.get("error") or "error")])[:240]
+        summary = f"snapshot-check ({args.snapshot_mode}) failed: {err_detail}"
+    _print_outcome(
+        StepOutcome("snapshot-check", rc == 0, time.monotonic() - t0, summary, certifying=False),
+        args.compact,
+    )
+    return rc
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Echeloned quality gate runner for Kardenwort Desk.")
     parser.add_argument("--tier", required=True, choices=TIER_CHOICES, help="Quality gate echelon to run.")
@@ -3195,11 +3301,59 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional owned file path for writing private before/after protected-state manifest JSON.",
     )
+    parser.add_argument(
+        "--snapshot-mode",
+        choices=("rehearsal", "final"),
+        default="rehearsal",
+        help="Explicit provisional rehearsal vs final certification state for --tier snapshot-check.",
+    )
+    parser.add_argument(
+        "--snapshot-output-dir",
+        default=None,
+        help="Fresh append-only private attempt directory strictly external to all participating source trees.",
+    )
+    parser.add_argument(
+        "--sync-registry",
+        default=None,
+        help="Path to multi-repo-sync.py (parsed read-only via AST) or JSON 20-repo registry.",
+    )
+    parser.add_argument(
+        "--release-log",
+        default=None,
+        help="Optional path to multi-repo-sync.md for read-only predecessor history-log reconciliation.",
+    )
+    parser.add_argument(
+        "--expected-python",
+        default=None,
+        help="Expected Python interpreter path for --tier snapshot-check.",
+    )
+    parser.add_argument(
+        "--snapshot-stages",
+        default=None,
+        help="Optional comma-separated stage subset (marks run incomplete/non-certifying).",
+    )
+    parser.add_argument(
+        "--retry-reason",
+        default=None,
+        help="Explicit explanation when creating a subsequent attempt directory.",
+    )
+    parser.add_argument("--skip-bundle-drill", action="store_true", default=False)
+    parser.add_argument("--skip-remote", action="store_true", default=False)
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.tier == "snapshot-check":
+        if args.allow_skip:
+            _print_outcome(
+                StepOutcome(
+                    "snapshot-check", False, 0.0, "--allow-skip is prohibited for snapshot-check", certifying=False
+                ),
+                args.compact,
+            )
+            return 1
+        return _run_snapshot_check(args)
     admission_err = _validate_gate_admission(f"admission:{args.tier}")
     if admission_err is not None:
         _print_outcome(admission_err, args.compact)

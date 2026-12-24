@@ -6670,3 +6670,273 @@ def test_step719_phase5_e2_budget_e0_parallel_and_g7_e1_purity_enforcement(tmp_p
         assert res_out.ok is exp_ok, (dur_val, res_out.summary, res_out.details)
         if exp_ok:
             assert "session=14.99s, parent_overhead=1.01s" in res_out.summary
+
+
+def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_controls(tmp_path: Path):
+    """Step 7.19 Phase 7 Tasks 7.1-7.3 & 7.6: Controlled 20/15-repo candidate, bundle, remote, receipt & tag tests."""
+    import copy
+    import shutil
+
+    from scripts import run_quality_gate as rqg
+    from scripts import snapshot_check as sc
+
+    def _git(cwd: Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    # Build a single bare template repo and clone all 20 synthetic repositories + 15 bare origins inside tmp_path
+    tpl_work = tmp_path / "_tpl_work"
+    tpl_work.mkdir()
+    _git(tpl_work, "init", "-b", "main")
+    _git(tpl_work, "config", "user.email", "test@example.invalid")
+    _git(tpl_work, "config", "user.name", "Test")
+    (tpl_work / "README.md").write_text("ok\n", encoding="utf-8")
+    _git(tpl_work, "add", "README.md")
+    _git(tpl_work, "commit", "-m", "initial")
+
+    repos_root = tmp_path / "repos"
+    origins_root = tmp_path / "origins"
+    repos_root.mkdir()
+    origins_root.mkdir()
+
+    registry: dict[str, Path] = {}
+    commits_map: dict[str, tuple[str, str]] = {}
+    branches_map: dict[str, str] = {}
+    for name in sorted(sc.EXPECTED_REGISTRY_20_NAMES):
+        bare = origins_root / f"{name}.git"
+        _git(origins_root, "clone", "--bare", str(tpl_work), str(bare))
+        work = repos_root / name
+        _git(repos_root, "clone", str(bare), str(work))
+        _git(work, "config", "user.email", "test@example.invalid")
+        _git(work, "config", "user.name", "Test")
+        if name == "autohotkey":
+            (work / "kardenwort-window").mkdir()
+            (work / "kardenwort-window" / "main.ahk").write_text("; ok\n", encoding="utf-8")
+            _git(work, "add", "kardenwort-window/main.ahk")
+            _git(work, "commit", "-m", "ahk subtree")
+            _git(work, "push", "origin", "main")
+        registry[name] = work
+        commits_map[name] = (_git(work, "rev-parse", "HEAD"), _git(work, "rev-parse", "HEAD^{tree}"))
+        branches_map[name] = "main"
+
+    # 1. Task 7.2: AST-only multi-repo-sync.py loader NEVER executes module code
+    sync_py = tmp_path / "multi-repo-sync.py"
+    reg_literal = "{\n" + "\n".join(f"    {k!r}: {str(v)!r}," for k, v in sorted(registry.items())) + "\n}"
+    sync_py.write_text(f"raise SystemExit('MUST_NOT_EXECUTE')\nREPOS = {reg_literal}\n", encoding="utf-8")
+    loaded_reg = sc.load_sync_registry_readonly(sync_py)
+    assert set(loaded_reg.keys()) == sc.EXPECTED_REGISTRY_20_NAMES
+
+    # Build matching release log
+    log_rows = "\n".join(
+        f"{n} clean main {commits_map[n][0][:9]} msg -" for n in sorted(sc.EXPECTED_REGISTRY_20_NAMES)
+    )
+    rel_log_txt = (
+        "## Release 20261224061000 (2026-12-24 06:10:00)\n\n"
+        f"```text\nREPOSITORY STATUS BRANCH COMMIT MESSAGE TAGS\n{log_rows}\n```\n"
+    )
+
+    # Healthy candidate verification succeeds with 0 errors
+    cand_ok = sc.verify_candidate_repositories(
+        loaded_reg,
+        recovery_members=list(sc.EXPECTED_RECOVERY_15_NAMES),
+        expected_branches=branches_map,
+        release_log_text=rel_log_txt,
+    )
+    assert cand_ok["ok"] is True, cand_ok["errors"]
+
+    # Task 7.2 negative controls: missing path, unreadable status, wrong branch, dirty tree, excluded utility, log drift
+    bad_missing = dict(loaded_reg, **{"kardenwort-desk": tmp_path / "does-not-exist"})
+    assert any("missing repository path" in e for e in sc.verify_candidate_repositories(bad_missing)["errors"])
+
+    non_git = tmp_path / "non_git_repo"
+    non_git.mkdir()
+    bad_unreadable = dict(loaded_reg, **{"kardenwort-core": non_git})
+    assert any("unreadable git status" in e for e in sc.verify_candidate_repositories(bad_unreadable)["errors"])
+
+    assert any(
+        "wrong branch" in e
+        for e in sc.verify_candidate_repositories(loaded_reg, expected_branches={"kardenwort-desk": "other"})["errors"]
+    )
+    assert any(
+        "excluded personal utility" in e
+        for e in sc.verify_candidate_repositories(
+            loaded_reg, recovery_members=[*(sc.EXPECTED_RECOVERY_15_NAMES - {"argo"}), "zid"]
+        )["errors"]
+    )
+    bad_log = rel_log_txt.replace(commits_map["kardenwort-desk"][0][:9], "000000000", 1)
+    assert any(
+        "history-log predecessor drift" in e
+        for e in sc.verify_candidate_repositories(loaded_reg, release_log_text=bad_log)["errors"]
+    )
+
+    dirty_probe = registry["kardenwort-desk"] / "untracked_dirty.tmp"
+    dirty_probe.write_text("dirty\n", encoding="utf-8")
+    try:
+        assert any("dirty working tree" in e for e in sc.verify_candidate_repositories(loaded_reg)["errors"])
+    finally:
+        dirty_probe.unlink()
+
+    # 2. Task 7.1: Orchestration controls (in-tree dir, reused dir, wrong interpreter, unexplained retry, --allow-skip)
+    assert rqg.main(["--tier", "snapshot-check", "--allow-skip"]) == 1
+
+    def _stub_stage(name: str, _log_dir: Path) -> dict[str, Any]:
+        return {"name": name, "ok": True, "certifying": True, "parent_exit": 0, "child_exit": 0, "elapsed_s": 0.01}
+
+    # Attempt dir inside a participating source repo MUST fail
+    rc_in, res_in = sc.run_snapshot_check_orchestration(
+        repo_root=ROOT_DIR, mode="rehearsal", output_dir=registry["vault"] / "bad_inside",
+        registry=loaded_reg, stage_runner=_stub_stage, run_bundle_drill=False, run_remote_proof=False,
+    )
+    assert rc_in == 1 and "overlaps" in str(res_in.get("error"))
+
+    # Clean external attempt with full 15/15 real bundle restore + 15/15 real git ls-remote!
+    ext_root = tmp_path / "external_private_evidence"
+    attempt_1 = ext_root / "attempt-1"
+    rc_1, rec_1 = sc.run_snapshot_check_orchestration(
+        repo_root=ROOT_DIR,
+        mode="final",
+        output_dir=attempt_1,
+        registry=loaded_reg,
+        stage_runner=_stub_stage,
+        expected_python=Path(sys.executable),
+        release_log_text=rel_log_txt,
+        run_bundle_drill=True,
+        run_remote_proof=True,
+    )
+    assert rc_1 == 0, rec_1["blocking_errors"]
+    assert rec_1["finalized"] is True and rec_1["bundle_restore_proof"]["ok"] is True
+    assert rec_1["remote_head_proof"]["ok"] is True
+    assert (attempt_1 / "owner_15_target_handoff.md").is_file()
+
+    # Reused attempt dir MUST fail
+    rc_reuse, res_reuse = sc.run_snapshot_check_orchestration(
+        repo_root=ROOT_DIR, mode="rehearsal", output_dir=attempt_1,
+        registry=loaded_reg, stage_runner=_stub_stage, run_bundle_drill=False, run_remote_proof=False,
+    )
+    assert rc_reuse == 1 and "reused" in str(res_reuse.get("error"))
+
+    # Wrong interpreter + unexplained retry (attempt-2 without retry_reason) MUST fail
+    attempt_2 = ext_root / "attempt-2"
+    rc_bad, rec_bad = sc.run_snapshot_check_orchestration(
+        repo_root=ROOT_DIR, mode="rehearsal", output_dir=attempt_2,
+        registry=loaded_reg, stage_runner=_stub_stage,
+        expected_python=tmp_path / "wrong_python.exe",
+        run_bundle_drill=False, run_remote_proof=False,
+    )
+    assert rc_bad == 1
+    assert any("wrong Python interpreter" in e for e in rec_bad["blocking_errors"])
+    assert any("unexplained retry" in e for e in rec_bad["blocking_errors"])
+
+    # Explained retry succeeds on attempt-3
+    attempt_3 = ext_root / "attempt-3"
+    rc_exp, rec_exp = sc.run_snapshot_check_orchestration(
+        repo_root=ROOT_DIR, mode="rehearsal", output_dir=attempt_3,
+        registry=loaded_reg, stage_runner=_stub_stage,
+        expected_python=Path(sys.executable),
+        retry_reason="recovered after quiet window",
+        run_bundle_drill=False, run_remote_proof=False,
+    )
+    assert rc_exp == 0, rec_exp["blocking_errors"]
+
+    # 3. Tasks 7.3 & 7.6: Detached manifest/receipt verification + dry-rehearsal invalidation on later Vault commit
+    m_path = attempt_1 / "snapshot_manifest.json"
+    r_path = attempt_1 / "snapshot_receipt.json"
+    # Promote independent_verdict to GREEN on a detached copy for clean verification
+    r_green = tmp_path / "external_private_evidence" / "receipt_green.json"
+    r_data = json.loads(r_path.read_text(encoding="utf-8"))
+    r_data["independent_verdict"] = "GREEN"
+    r_green.write_text(json.dumps(r_data, indent=2), encoding="utf-8")
+
+    rec_heads_15 = {n: commits_map[n] for n in sc.EXPECTED_RECOVERY_15_NAMES}
+    src_roots = list(loaded_reg.values())
+    ok_det, errs_det = sc.verify_detached_release_evidence(
+        m_path, r_green, current_candidate_heads=rec_heads_15, source_roots=src_roots, expected_mode="final"
+    )
+    assert ok_det is True and errs_det == [], errs_det
+
+    # Negative controls: pending slot, interrupted run, partial bundle recovery (14/15), wrong tree, in-repo file,
+    # manifest tamper, and Task 7.6 dry rehearsal: later Vault commit invalidates provisional/final eligibility!
+    for label, mut_fn in (
+        ("pending_slot", lambda d: d.__setitem__("independent_verdict", "pending")),
+        ("interrupted", lambda d: d.__setitem__("finalized", False)),
+        ("partial_bundle", lambda d: d["bundle_restore_proof"]["results"].pop("argo")),
+        (
+            "wrong_tree",
+            lambda d: d["bundle_restore_proof"]["results"]["kardenwort-desk"].__setitem__(
+                "verified_tree_sha", "0" * 40
+            ),
+        ),
+        ("missing_remote", lambda d: d["remote_head_proof"]["results"].pop("vault")),
+    ):
+        mut_d = copy.deepcopy(r_data)
+        mut_fn(mut_d)
+        mp = ext_root / f"receipt_{label}.json"
+        mp.write_text(json.dumps(mut_d, indent=2), encoding="utf-8")
+        ok_m, _ = sc.verify_detached_release_evidence(
+            m_path, mp, current_candidate_heads=rec_heads_15, source_roots=src_roots, expected_mode="final"
+        )
+        assert ok_m is False, label
+
+    # Receipt copied inside Vault tree MUST be rejected (final evidence must live outside all 15 histories)
+    in_vault_r = registry["vault"] / "leaked_receipt.json"
+    shutil.copy2(r_green, in_vault_r)
+    try:
+        ok_in_v, errs_in_v = sc.verify_detached_release_evidence(
+            m_path, in_vault_r, current_candidate_heads=rec_heads_15, source_roots=src_roots, expected_mode="final"
+        )
+        assert ok_in_v is False and any("inside participating source" in e for e in errs_in_v)
+    finally:
+        in_vault_r.unlink()
+
+    # Later Vault commit invalidates prior eligibility (Task 7.6)
+    (registry["vault"] / "later.md").write_text("later vault commit\n", encoding="utf-8")
+    _git(registry["vault"], "add", "later.md")
+    _git(registry["vault"], "commit", "-m", "later vault commit")
+    new_vault_c = _git(registry["vault"], "rev-parse", "HEAD")
+    new_vault_t = _git(registry["vault"], "rev-parse", "HEAD^{tree}")
+    later_heads = dict(rec_heads_15, vault=(new_vault_c, new_vault_t))
+    ok_later, errs_later = sc.verify_detached_release_evidence(
+        m_path, r_green, current_candidate_heads=later_heads, source_roots=src_roots, expected_mode="final"
+    )
+    assert ok_later is False and any("stale revision/tree for vault" in e for e in errs_later)
+
+    # 4. Task 7.3 & 7.6: Independent peeled tag & publication verification (partial tag set cannot unlock Step 8!)
+    rec_paths_15 = {n: registry[n] for n in sc.EXPECTED_RECOVERY_15_NAMES}
+    approved_15 = {n: commits_map[n][0] for n in sc.EXPECTED_RECOVERY_15_NAMES}
+    tag_name = "20261224-test-snapshot"
+    # Tag only 14/15 first (omit vault) -> partial tag set fails!
+    for n in sorted(sc.EXPECTED_RECOVERY_15_NAMES - {"vault"}):
+        _git(registry[n], "tag", "-a", tag_name, approved_15[n], "-m", "snapshot")
+        _git(registry[n], "push", "origin", f"refs/tags/{tag_name}")
+    tag_partial = sc.verify_coordinated_snapshot_tag(
+        tag_name, rec_paths_15, approved_15, check_remote_publication=True
+    )
+    assert tag_partial["ok"] is False and tag_partial["members_matched"] == 14
+    assert tag_partial["step8_unlocked"] is False
+    assert any("vault" in line for line in tag_partial["reconciliation_list"])
+
+    # Tag vault locally at WRONG (later) commit -> stale/mismatched tag target fails!
+    _git(registry["vault"], "tag", "-a", tag_name, new_vault_c, "-m", "wrong target")
+    _git(registry["vault"], "push", "origin", f"refs/tags/{tag_name}")
+    tag_wrong = sc.verify_coordinated_snapshot_tag(tag_name, rec_paths_15, approved_15, check_remote_publication=True)
+    assert tag_wrong["ok"] is False and any("vault" in line for line in tag_wrong["reconciliation_list"])
+
+    # Tag vault on exact approved commit with a fresh tag -> local-only fails remote check; pushed 15/15 passes!
+    tag_exact = "20261224-exact-snapshot"
+    for n in sorted(sc.EXPECTED_RECOVERY_15_NAMES):
+        _git(registry[n], "tag", "-a", tag_exact, approved_15[n], "-m", "exact snapshot")
+    tag_unpushed = sc.verify_coordinated_snapshot_tag(
+        tag_exact, rec_paths_15, approved_15, check_remote_publication=True
+    )
+    assert tag_unpushed["ok"] is False and tag_unpushed["members_matched"] == 0
+    for n in sorted(sc.EXPECTED_RECOVERY_15_NAMES):
+        _git(registry[n], "push", "origin", f"refs/tags/{tag_exact}")
+    tag_full = sc.verify_coordinated_snapshot_tag(tag_exact, rec_paths_15, approved_15, check_remote_publication=True)
+    assert tag_full["ok"] is True and tag_full["members_matched"] == 15 and tag_full["step8_unlocked"] is False

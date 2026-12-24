@@ -3142,3 +3142,80 @@ def test_step719_phase4_v3_writer_limits_and_readonly_comparison():
         tc.compare_session_bundles_readonly(
             orig_b, [], orig_b, [], original_zid="20261223400010", imported_zid="20261223400010"
         )
+
+
+def test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts():
+    """Step 7.19 Phase 7 Tasks 7.1-7.3: Pure 20/15/13 catalog, collisions, log parser, read-only guard, and handoff."""
+    from scripts import snapshot_check as sc
+
+    # 1. Exact 20-name registry = 15 recovery members (13 imports + vault + sync) + 5 excluded personal utilities
+    assert len(sc.EXPECTED_REGISTRY_20_NAMES) == 20
+    assert len(sc.EXPECTED_RECOVERY_15_NAMES) == 15
+    assert len(sc.EXPECTED_IMPORT_13_NAMES) == 13
+    assert len(sc.EXCLUDED_5_UTILITY_NAMES) == 5
+    assert sc.EXPECTED_IMPORT_13_NAMES < sc.EXPECTED_RECOVERY_15_NAMES < sc.EXPECTED_REGISTRY_20_NAMES
+    assert sc.EXPECTED_RECOVERY_15_NAMES.isdisjoint(sc.EXCLUDED_5_UTILITY_NAMES)
+    assert sc.EXPECTED_RECOVERY_15_NAMES | sc.EXCLUDED_5_UTILITY_NAMES == sc.EXPECTED_REGISTRY_20_NAMES
+
+    dests = [e.destination for e in sc.REPO_CATALOG_20 if e.in_import_13]
+    assert len(dests) == 13 and len(set(dests)) == 13
+    assert sc.CATALOG_BY_NAME["deep-translator-44"].destination == "vendor/deep-translator/lib/"
+    assert sc.CATALOG_BY_NAME["deep-translator-11"].destination == "vendor/deep-translator/server/"
+
+    # Constant-count registry substitution MUST fail reconciliation
+    fake_reg = {name: Path(name) for name in sc.EXPECTED_REGISTRY_20_NAMES}
+    assert sc._reconcile_registry_membership(fake_reg) == []
+    swapped_reg = {("rogue-repo" if k == "zid" else k): v for k, v in fake_reg.items()}
+    assert sc._reconcile_registry_membership(swapped_reg) != []
+
+    # 2. Case-folded destination collisions MUST fail explicitly
+    assert sc.check_projected_destination_collisions(
+        {"kardenwort-desk": ["apps/desk/a.py"], "autohotkey": ["apps/ahk-host/a.ahk"]}
+    ) == []
+    col_errs = sc.check_projected_destination_collisions(
+        {"kardenwort-desk": ["apps/desk/README.md"], "anki-templates": ["apps/desk/readme.md"]}
+    )
+    assert len(col_errs) == 1 and "case-collision" in col_errs[0]
+
+    # 3. Release-log predecessor parser & drift detector
+    rows = "\n".join(
+        f"{name} clean main {'a' * 9} msg -"
+        for name in sorted(sc.EXPECTED_REGISTRY_20_NAMES)
+    )
+    log_txt = (
+        "## Release 20261224060638 (2026-12-24 06:06:43)\n\n"
+        f"```text\nREPOSITORY STATUS BRANCH COMMIT MESSAGE TAGS\n{rows}\n```\n"
+    )
+    parsed = sc.parse_latest_release_log_entry(log_txt)
+    assert parsed is not None and parsed["release_id"] == "20261224060638" and len(parsed["repos"]) == 20
+    obs_ok = {n: {"commit_sha": "a" * 40} for n in sc.EXPECTED_REGISTRY_20_NAMES}
+    assert sc.check_release_log_predecessor(parsed, obs_ok) == []
+    obs_drift = dict(obs_ok, **{"kardenwort-desk": {"commit_sha": "b" * 40}})
+    assert any("kardenwort-desk" in e for e in sc.check_release_log_predecessor(parsed, obs_drift))
+
+    # 4. Read-only git guard rejects every mutating subcommand fail-fast before subprocess
+    mut_cmds = (
+        ["commit"],
+        ["tag", "v1"],
+        ["push"],
+        ["add", "."],
+        ["merge", "x"],
+        ["checkout", "main"],
+        ["bundle", "unbundle"],
+    )
+    for mut_cmd in mut_cmds:
+        with pytest.raises(ValueError, match="Refused"):
+            sc._run_readonly_git(Path("."), mut_cmd)
+
+    # 5. Owner-only 15-target handoff includes all 15 exact targets and excludes all 5 personal utilities
+    approved = {
+        n: {"role": sc.CATALOG_BY_NAME[n].role, "branch": "main", "commit_sha": "c" * 40, "tree_sha": "d" * 40}
+        for n in sc.EXPECTED_RECOVERY_15_NAMES
+    }
+    handoff = sc.format_owner_15_target_handoff("20261224-snapshot-desk", approved)
+    assert "Do NOT substitute generic all-repo multi-repo-sync" in handoff
+    assert "Stop-and-Reconciliation" in handoff
+    for name in sc.EXPECTED_RECOVERY_15_NAMES:
+        assert f"`{name}`" in handoff
+    for excluded in sc.EXCLUDED_5_UTILITY_NAMES:
+        assert f"| `{excluded}` |" not in handoff
