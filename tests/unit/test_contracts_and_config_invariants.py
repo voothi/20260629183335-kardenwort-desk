@@ -3967,3 +3967,40 @@ def test_step721_phase2_e7_helpers_and_snapshot_exact_type_and_final_policy_guar
     assert sc._pre_stage_proofs_failed({"ok": False}, {"ok": True}, run_bundle_drill=False) is True
     assert sc._pre_stage_proofs_failed({"ok": True}, {"ok": False}, run_bundle_drill=True) is True
     assert sc._pre_stage_proofs_failed({"ok": True}, {"ok": False}, run_bundle_drill=False) is False
+
+
+def test_step722_phase2_save_target_and_selector_pure_contracts() -> None:
+    """Step 7.22 Phase 2: Pure E1 contracts for exact-key Save routing and strict selector parsing."""
+    import kardenwort_bundle_contracts as bc
+
+    # 1. Exact session key vs genuine file classification (zero prefix extraction or fallback)
+    assert bc.resolve_save_session_target("20261225224309") == ("session", "20261225224309")
+    assert bc.resolve_save_session_target("20261225224309-1") == ("session", "20261225224309-1")
+    assert bc.resolve_save_session_target("lesson") == ("session", "lesson")
+    assert bc.resolve_save_session_target("project_7") == ("session", "project_7")
+    assert bc.resolve_save_session_target("Lesson_One", explicit_session_key=True) == ("session", "Lesson_One")
+    assert bc.resolve_save_session_target("results/20261225224309-demo.en.tsv") == ("file", None)
+    assert bc.resolve_save_session_target("20261225224309-demo.en.tsv") == ("file", None)
+    for bad_key in ("", "00000000000000", "bad/key", "CON", "a b", 123, None):
+        with pytest.raises(bc.BundleContractError):
+            bc.resolve_save_session_target(bad_key, explicit_session_key=True)
+
+    # 2. Strict selector integer & word_id/id alias agreement
+    assert bc.parse_word_id_aliases({"word_id": 5, "id": "5"}) == 5
+    assert bc.parse_word_id_aliases({"id": 7}) == 7
+    assert bc.parse_word_id_aliases({}) is None
+    with pytest.raises(bc.BundleContractError):
+        bc.parse_word_id_aliases({"word_id": 5, "id": 6})
+    for bad_id in (True, False, 0, -1, 1.5, "", "abc", "0", "-5", []):
+        with pytest.raises(bc.BundleContractError):
+            bc.parse_word_id_aliases({"word_id": bad_id})
+        with pytest.raises(bc.BundleContractError):
+            bc.parse_word_id_aliases({"id": bad_id})
+
+    # 3. Optional target_lemma strict string validation
+    assert bc.parse_optional_target_lemma("  Haus ") == "haus"
+    assert bc.parse_optional_target_lemma("   ") is None
+    assert bc.parse_optional_target_lemma(None) is None
+    for bad_lem in (123, True, ["a"], {"a": 1}):
+        with pytest.raises(bc.BundleContractError):
+            bc.parse_optional_target_lemma(bad_lem)

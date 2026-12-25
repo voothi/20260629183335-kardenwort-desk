@@ -3008,3 +3008,82 @@ def plan_sparse_word_merges(
     combined = list(untouched_by_id.values()) + updates + inserts
     _validate_word_entries_unique(combined, session_zid)
     return updates, inserts
+
+
+_MAX_SELECTOR_INT = 2_147_483_647
+
+
+def _parse_selector_digit_string(raw: str, *, field_name: str) -> int:
+    clean = raw.strip()
+    if not clean or not clean.isascii() or not clean.isdigit() or len(clean) > 12:
+        raise BundleContractError("INVALID_PAYLOAD", f"Field '{field_name}' must be a valid integer.")
+    return int(clean)
+
+
+def parse_strict_selector_int(raw: Any, *, field_name: str, minimum: int = 0) -> int:
+    """Parse a strict non-boolean integer selector bounded to safe SQLite coordinates."""
+    if isinstance(raw, bool):
+        raise BundleContractError("INVALID_PAYLOAD", f"Field '{field_name}' must be an integer, not boolean.")
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        val = _parse_selector_digit_string(raw, field_name=field_name)
+    else:
+        raise BundleContractError("INVALID_PAYLOAD", f"Field '{field_name}' must be an integer.")
+    if val < minimum or val > _MAX_SELECTOR_INT:
+        raise BundleContractError("INVALID_PAYLOAD", f"Field '{field_name}' is out of allowed range.")
+    return val
+
+
+def parse_optional_selector_int(raw: Any, *, field_name: str, minimum: int = 0) -> Optional[int]:
+    """Parse an optional strict integer selector, preserving None when omitted."""
+    if raw is None:
+        return None
+    return parse_strict_selector_int(raw, field_name=field_name, minimum=minimum)
+
+
+def parse_word_id_aliases(delta: Mapping[str, Any]) -> Optional[int]:
+    """Validate both word_id and id aliases and reject mismatches or invalid types."""
+    wid = parse_optional_selector_int(delta.get("word_id"), field_name="word_id", minimum=1)
+    aid = parse_optional_selector_int(delta.get("id"), field_name="id", minimum=1)
+    if wid is not None and aid is not None and wid != aid:
+        raise BundleContractError("INVALID_PAYLOAD", f"Conflicting word_id ({wid}) and id ({aid}) selectors.")
+    return wid if wid is not None else aid
+
+
+def parse_optional_target_lemma(raw: Any) -> Optional[str]:
+    """Validate optional target_lemma selector strictly as a string and normalize."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise BundleContractError("INVALID_PAYLOAD", "Field 'target_lemma' must be a string.")
+    clean = raw.strip().lower()
+    return clean or None
+
+
+def _validate_save_session_zid_payload(raw_target: Any) -> str:
+    try:
+        return validate_parent_session_zid(raw_target)
+    except BundleContractError as exc:
+        raise BundleContractError("INVALID_PAYLOAD", str(exc)) from exc
+
+
+def _looks_like_tsv_file_target(raw_target: str) -> bool:
+    return "\\" in raw_target or "/" in raw_target or raw_target.lower().endswith(".tsv")
+
+
+def resolve_save_session_target(
+    raw_target: Any,
+    *,
+    explicit_session_key: bool = False,
+) -> Tuple[str, Optional[str]]:
+    """Classify a Save target into ('session', validated_zid) or ('file', None) without prefix fallback."""
+    if explicit_session_key:
+        return "session", _validate_save_session_zid_payload(raw_target)
+    if hasattr(raw_target, "__fspath__"):
+        return "file", None
+    if not isinstance(raw_target, str) or not raw_target:
+        raise BundleContractError("INVALID_PAYLOAD", "Invalid Save session or file target.")
+    if _looks_like_tsv_file_target(raw_target):
+        return "file", None
+    return "session", _validate_save_session_zid_payload(raw_target)

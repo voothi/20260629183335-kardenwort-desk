@@ -4150,6 +4150,13 @@ class SessionArbiter:
         req_zid = zid or generate_unique_zid()
         adapter = getattr(self, 'storage_adapter', None) or get_storage_adapter(self.config, self.resolved_paths)
         is_sqlite = (getattr(adapter, 'backend_name', '') == 'sqlite')
+        if is_sqlite:
+            try:
+                session_zid = bundle_contracts.validate_parent_session_zid(session_zid)
+            except bundle_contracts.BundleContractError as exc:
+                raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+            if receipt is not None and receipt.session != session_zid:
+                raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Save receipt session mismatch')
 
         with self._active_session_op(session_zid):
             pre_gen, pre_id, pre_rev, memo_lang, memo_path = self._capture_save_pre_state(session_zid)
@@ -4163,6 +4170,7 @@ class SessionArbiter:
                 zid=req_zid,
                 language=language or memo_lang,
                 snapshot_out=committed_snapshot if (pre_id is not None and is_sqlite) else None,
+                explicit_session_key=is_sqlite,
             )
             if receipt is not None:
                 if not is_sqlite:
@@ -4176,6 +4184,8 @@ class SessionArbiter:
 
             if res.pop('_receipt_duplicate', False) or res.get('status') == 'uncommitted':
                 return res
+            if is_sqlite and res.get('session_zid') != session_zid:
+                raise StructuredError(ErrorCode.INVALID_STATE, 'Save acknowledgement session mismatch')
             self._publish_save_snapshot(
                 adapter, session_zid, res, committed_snapshot, pre_gen, pre_id, pre_rev, memo_path,
             )
@@ -4188,6 +4198,7 @@ class SessionArbiter:
                 "type": "update",
                 "stage": "saved",
                 "status": "success",
+                "session_zid": session_zid,
                 "fingerprint": res["fingerprint"],
                 "deltas": deltas,
                 "shared_selection": selection,
@@ -4201,7 +4212,9 @@ class SessionArbiter:
         if adapter.backend_name != 'sqlite':
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Save recovery requires SQLite')
         with adapter.db.transaction() as conn:
-            if not conn.execute('SELECT 1 FROM sessions WHERE zid = ?', (receipt.session,)).fetchone():
+            if not conn.execute(
+                'SELECT 1 FROM sessions WHERE zid = ? AND deleted_at IS NULL', (receipt.session,)
+            ).fetchone():
                 raise StructuredError(ErrorCode.NOT_FOUND, 'SQLite edit session not found')
             return receipt.resolve(conn)
 
@@ -7516,8 +7529,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Selection query requires an object')
         session_zid = body.get('session_zid')
-        if not isinstance(session_zid, str) or len(session_zid) != 14 or not session_zid.isascii() or not session_zid.isdigit() or session_zid == '0' * 14:
-            raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Selection query requires a session')
+        try:
+            session_zid = bundle_contracts.validate_parent_session_zid(session_zid)
+        except bundle_contracts.BundleContractError as exc:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Selection query requires a session') from exc
         membership = {}
         if not body.get('close'):
             adapter = getattr(self.server.arbiter, 'storage_adapter', None) or get_storage_adapter(

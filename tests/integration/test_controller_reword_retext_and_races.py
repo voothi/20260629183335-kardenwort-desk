@@ -3433,3 +3433,174 @@ Promise.resolve()
         "afterRetryResolved": True,
         "afterRetryCleanupCalls": 3,
     }, data["staleCleanup"]
+
+
+def test_step722_phase2_http_f1_f6_exact_owner_revisions_cache_sse_and_contradictory_batch(
+    tmp_path: Path,
+) -> None:
+    """Step 7.22 Tasks 2.1-2.4: Real HTTP import + Save + SSE + cache/revision isolation for F1 & F6."""
+    import sqlite3
+
+    with _reword_world(tmp_path, backend="sqlite") as env:
+        base_zid = "20261225224309"
+        twin_zid = "20261225224309-1"
+        missing_suffix = "20261225224309-9"
+        text_zid = "lesson"
+        project_zid = "project_7"
+
+        def _import_tsv(zid: str, rows: list[list[str]]) -> None:
+            tsv = "\n".join(["\t".join(HEADERS)] + ["\t".join(r) for r in rows]) + "\n"
+            st, pay = _post_json(
+                env.port,
+                "/api/v1/sessions/import-tsv",
+                {"tsv_content": tsv, "zid": zid, "slug": f"s-{zid}", "source_language": "de"},
+            )
+            assert st == 200, (zid, st, pay)
+
+        _import_tsv(base_zid, [
+            ["1", "Alpha", "alpha", "base-alpha", "1", "Alpha Beta.", "Base trans.", "", "", "0"],
+            ["2", "Beta", "beta", "base-beta", "1", "Alpha Beta.", "Base trans.", "", "", "0"],
+        ])
+        _import_tsv(twin_zid, [
+            ["1", "Alpha", "alpha", "twin-alpha", "1", "Alpha Beta.", "Twin trans.", "", "", "0"],
+            ["2", "Beta", "beta", "twin-beta", "1", "Alpha Beta.", "Twin trans.", "", "", "0"],
+        ])
+        _import_tsv(text_zid, [
+            ["1", "Gamma", "gamma", "lesson-gamma", "1", "Gamma.", "Lesson trans.", "", "", "0"],
+        ])
+        _import_tsv(project_zid, [
+            ["1", "Delta", "delta", "proj-delta", "1", "Delta.", "Proj trans.", "", "", "0"],
+        ])
+
+        # Populate arbiter cache memos for both prefix twins to verify exact cache/revision/SSE isolation
+        for zid_key in (base_zid, twin_zid):
+            restored = env.adapter.restore_session(zid_key)
+            with env.arbiter._lock:
+                env.arbiter.sessions[zid_key] = {
+                    "session_zid": zid_key,
+                    "language": "de",
+                    "headers": list(restored["headers"]),
+                    "data_rows": [list(r) for r in restored["data_rows"]],
+                    "fingerprint": desk.canonical_sqlite_fingerprint(restored),
+                    "revision": 1,
+                    "lock": threading.RLock(),
+                }
+
+        ch_base = events.EventDispatcher.get_instance().register(base_zid)
+        ch_twin = events.EventDispatcher.get_instance().register(twin_zid)
+        try:
+            def _db_rows(zid: str) -> list[dict[str, Any]]:
+                with sqlite3.connect(str(env.paths["sqlite_db_path"])) as conn:
+                    conn.row_factory = sqlite3.Row
+                    return [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT id, session_zid, sentence_index, token_order, lemma, word_destination, selected "
+                            "FROM words WHERE session_zid = ? ORDER BY id ASC",
+                            (zid,),
+                        ).fetchall()
+                    ]
+
+            base_before = _db_rows(base_zid)
+            twin_before = _db_rows(twin_zid)
+            base_fp_before = env.arbiter.sessions[base_zid]["fingerprint"]
+            base_rev_before = env.arbiter._session_revisions.get(base_zid, 0)
+            twin_fp_before = env.arbiter.sessions[twin_zid]["fingerprint"]
+            twin_rev_before = env.arbiter._session_revisions.get(twin_zid, 0)
+
+            # 1. Save selection & translation to suffixed twin 20261225224309-1
+            st_twin, pay_twin = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": twin_zid,
+                    "language": "de",
+                    "deltas": [
+                        {"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": "TWIN-EDIT"},
+                        {"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "DeskSelected", "value": "1"},
+                    ],
+                },
+            )
+            assert st_twin == 200, pay_twin
+            twin_data = pay_twin.get("data", pay_twin)
+            assert twin_data["session_zid"] == twin_zid
+            assert _db_rows(base_zid) == base_before
+            twin_after = _db_rows(twin_zid)
+            assert twin_after[0]["word_destination"] == "TWIN-EDIT" and twin_after[0]["selected"] == 1
+            assert twin_after[1]["word_destination"] == "twin-beta" and twin_after[1]["selected"] == 0
+            assert env.arbiter.sessions[base_zid]["fingerprint"] == base_fp_before
+            assert env.arbiter._session_revisions.get(base_zid, 0) == base_rev_before
+            assert env.arbiter.sessions[twin_zid]["fingerprint"] != twin_fp_before
+            assert env.arbiter._session_revisions.get(twin_zid, 0) > twin_rev_before
+            assert _drain(ch_base) == []
+            twin_events = _drain(ch_twin)
+            assert len(twin_events) == 1 and twin_events[0].get("session_zid") == twin_zid
+
+            # 2. Missing suffix returns 404 without touching prefix or emitting SSE
+            st_miss, _ = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": missing_suffix,
+                    "language": "de",
+                    "deltas": [{"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": "NOPE"}],
+                },
+            )
+            assert st_miss == 404
+            assert _db_rows(base_zid) == base_before
+            assert _drain(ch_base) == [] and _drain(ch_twin) == []
+
+            # 3. Textual owner & project-style owner save + receipt resolution succeed with exact keys
+            now_ts = int(time.time())
+            for owner_key, req_hex in ((text_zid, "1" * 32), (project_zid, "2" * 32)):
+                st_ed, pay_ed = _post_json(
+                    env.port,
+                    "/session/save",
+                    {
+                        "session_zid": owner_key,
+                        "language": "de",
+                        "deltas": [{"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": f"OK-{owner_key}"}],
+                    },
+                )
+                assert st_ed == 200 and pay_ed.get("data", pay_ed)["session_zid"] == owner_key
+                assert _db_rows(owner_key)[0]["word_destination"] == f"OK-{owner_key}"
+
+                del_body = {
+                    "session_zid": owner_key,
+                    "language": "de",
+                    "save_request_id": f"{now_ts:010d}-{req_hex}",
+                    "deltas": [{"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "_delete", "value": True}],
+                }
+                st_del, pay_del = _post_json(env.port, "/session/save", del_body)
+                assert st_del == 200 and pay_del.get("data", pay_del)["session_zid"] == owner_key
+                st_rec, pay_rec = _post_json(env.port, "/session/save-receipt", del_body)
+                rec_data = pay_rec.get("data", pay_rec)
+                assert st_rec == 200 and rec_data["status"] == "committed" and rec_data["result"]["session_zid"] == owner_key
+
+            # 4. Contradictory Alpha/Beta batch over HTTP rejects cleanly with zero DB, revision, or SSE effects
+            twin_pre_bad = _db_rows(twin_zid)
+            twin_rev_pre_bad = env.arbiter._session_revisions.get(twin_zid, 0)
+            beta_twin_id = twin_pre_bad[1]["id"]
+            st_bad, _ = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": twin_zid,
+                    "language": "de",
+                    "deltas": [
+                        {"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": "ROLLBACK-ME"},
+                        {
+                            "row_id": 0, "sentence_idx": 1, "token_order": 1, "target_lemma": "alpha",
+                            "word_id": beta_twin_id, "column": "_delete", "value": True,
+                        },
+                    ],
+                },
+            )
+            assert st_bad in (400, 422)
+            assert _db_rows(twin_zid) == twin_pre_bad
+            assert env.arbiter._session_revisions.get(twin_zid, 0) == twin_rev_pre_bad
+            assert _drain(ch_twin) == []
+            assert _drain(ch_base) == []
+        finally:
+            events.EventDispatcher.get_instance().unregister(base_zid, ch_base)
+            events.EventDispatcher.get_instance().unregister(twin_zid, ch_twin)

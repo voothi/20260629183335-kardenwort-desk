@@ -79,3 +79,203 @@ def test_e2e_04_escape_cancels_edit_and_ctrl_s_saves(e2e_world: E2EWorld, e2e_pa
     words = sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])
     assert words[0]["word_destination"] == "изба"
     assert words[1]["word_destination"] == "дерево"
+
+
+def test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_bridge(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.22 Task 2.5: Reject missing/wrong Save owner, preserve dirty/newer edits/history, verify native ack."""
+    import json
+
+    base_zid = "20261225060409"
+    twin_zid = "20261225060409-1"
+    e2e_world.seed_two_sentence_session(base_zid)
+    e2e_world.seed_two_sentence_session(twin_zid)
+    base_before = [w["word_destination"] for w in sorted(e2e_world.get_words(base_zid), key=lambda w: w["sentence_index"])]
+
+    e2e_world.open_desk(e2e_page, twin_zid)
+    expect(e2e_page.get_by_test_id("kw-tab-chip-2")).to_have_attribute("aria-selected", "true")
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+
+    # 1. Ordinary inline edit receives HTTP 200 with MISSING session_zid -> rejected, dirty state & history retained
+    trans_cell = e2e_page.get_by_test_id("kw-cell-translation").first
+    trans_cell.dblclick()
+    editor = e2e_page.get_by_test_id("kw-cell-editor")
+    expect(editor).to_be_visible()
+    editor.fill("twin-first")
+    e2e_page.keyboard.press("Enter")
+    expect(save_btn).to_be_enabled()
+
+    e2e_page.route(
+        "**/session/save",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"status": "success", "data": {"status": "success", "fingerprint": "fake-fp"}}),
+        ),
+    )
+    try:
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            save_btn.click()
+        e2e_page.wait_for_function(
+            "() => window.isDirty() === true && !document.querySelector('[data-testid=\"kw-btn-save\"]').disabled"
+        )
+        assert json.loads(e2e_page.evaluate("() => window.getDeltas()"))
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    # 2. Delayed HTTP 200 with WRONG owner (base prefix only) while a newer edit arrives in flight
+    e2e_page.evaluate(
+        """(wrongZid) => {
+            window.__origFetch722 = window.fetch;
+            window.__saveHit722 = false;
+            window.__releaseSave722 = null;
+            window.fetch = function(url, opts) {
+                if (String(url).indexOf('/session/save') !== -1) {
+                    window.__saveHit722 = true;
+                    return new Promise((resolve) => {
+                        window.__releaseSave722 = () => resolve(new Response(
+                            JSON.stringify({status: 'success', data: {status: 'success', session_zid: wrongZid, fingerprint: 'wrong-fp'}}),
+                            {status: 200, headers: {'Content-Type': 'application/json'}}
+                        ));
+                    });
+                }
+                return window.__origFetch722.apply(this, arguments);
+            };
+        }""",
+        base_zid,
+    )
+    try:
+        save_btn.click()
+        e2e_page.wait_for_function("() => window.__saveHit722 === true")
+        # Switch to Sentence 2 and apply a newer edit while Save is in flight
+        e2e_page.get_by_test_id("kw-tab-chip-3").click()
+        s2_cell = e2e_page.get_by_test_id("kw-cell-translation").first
+        s2_cell.dblclick()
+        s2_editor = e2e_page.get_by_test_id("kw-cell-editor")
+        expect(s2_editor).to_be_visible()
+        s2_editor.fill("twin-second-newer")
+        e2e_page.keyboard.press("Enter")
+        e2e_page.evaluate("() => window.__releaseSave722()")
+        e2e_page.wait_for_function(
+            "() => window.isDirty() === true && !document.querySelector('[data-testid=\"kw-btn-save\"]').disabled"
+        )
+        pending_deltas = json.loads(e2e_page.evaluate("() => window.getDeltas()"))
+        pending_vals = {d["value"] for d in pending_deltas}
+        assert {"twin-first", "twin-second-newer"} <= pending_vals
+    finally:
+        e2e_page.evaluate("() => { if (window.__origFetch722) window.fetch = window.__origFetch722; }")
+
+    # Prefix sibling untouched; twin still uncommitted
+    assert [w["word_destination"] for w in sorted(e2e_world.get_words(base_zid), key=lambda w: w["sentence_index"])] == base_before
+    assert [w["word_destination"] for w in sorted(e2e_world.get_words(twin_zid), key=lambda w: w["sentence_index"])] == ["дом", "дерево"]
+
+    # 3. Dependent action (Export) is blocked if Save acknowledgement returns wrong owner
+    export_requests: list[str] = []
+    e2e_page.on("request", lambda req: export_requests.append(req.url) if "/session/export" in req.url else None)
+    e2e_page.route(
+        "**/session/save",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"status": "success", "data": {"status": "success", "session_zid": base_zid}}),
+        ),
+    )
+    try:
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            e2e_page.get_by_test_id("kw-btn-export").click()
+        e2e_page.wait_for_function("() => window.isDirty() === true")
+        assert export_requests == []
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    # 4. Delayed VALID matching reply clears ONLY submitted changes, preserving a newer edit made in flight
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    e2e_page.evaluate(
+        """() => {
+            window.__origFetch722 = window.fetch;
+            window.__realHit722 = false;
+            window.__releaseReal722 = null;
+            let intercepted = false;
+            window.fetch = function(url, opts) {
+                if (!intercepted && String(url).indexOf('/session/save') !== -1) {
+                    intercepted = true;
+                    return window.__origFetch722.apply(this, arguments).then((realResp) => {
+                        window.__realHit722 = true;
+                        return new Promise((resolve) => {
+                            window.__releaseReal722 = () => resolve(realResp);
+                        });
+                    });
+                }
+                return window.__origFetch722.apply(this, arguments);
+            };
+        }"""
+    )
+    try:
+        save_btn.click()
+        e2e_page.wait_for_function("() => window.__realHit722 === true")
+        # Edit Sentence 1 again while the first real Save reply is delayed in flight
+        trans_cell = e2e_page.get_by_test_id("kw-cell-translation").first
+        trans_cell.dblclick()
+        editor = e2e_page.get_by_test_id("kw-cell-editor")
+        expect(editor).to_be_visible()
+        editor.fill("twin-first-v2")
+        e2e_page.keyboard.press("Enter")
+        e2e_page.evaluate("() => window.__releaseReal722()")
+        # First reply acknowledged twin-first & twin-second-newer, leaving ONLY twin-first-v2 dirty!
+        e2e_page.wait_for_function(
+            "() => { const d = JSON.parse(window.getDeltas()); return d.length === 1 && d[0].value === 'twin-first-v2'; }"
+        )
+        assert e2e_page.evaluate("() => window.isDirty()") is True
+    finally:
+        e2e_page.evaluate("() => { if (window.__origFetch722) window.fetch = window.__origFetch722; }")
+
+    # Final recovery Save commits twin-first-v2 cleanly; prefix sibling stays untouched; survives reload
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_btn.click()
+    expect(save_btn).to_be_disabled()
+    assert [w["word_destination"] for w in sorted(e2e_world.get_words(twin_zid), key=lambda w: w["sentence_index"])] == [
+        "twin-first-v2",
+        "twin-second-newer",
+    ]
+    assert [w["word_destination"] for w in sorted(e2e_world.get_words(base_zid), key=lambda w: w["sentence_index"])] == base_before
+
+    # 5. Native bridge captureSaveSnapshot / acknowledgeSaveSnapshot rejects missing/wrong owner and recovers cleanly
+    trans_cell = e2e_page.get_by_test_id("kw-cell-translation").first
+    trans_cell.dblclick()
+    editor = e2e_page.get_by_test_id("kw-cell-editor")
+    expect(editor).to_be_visible()
+    editor.fill("native-bridge-edit")
+    e2e_page.keyboard.press("Enter")
+    native_res = e2e_page.evaluate(
+        """({baseZid, twinZid}) => {
+            const out = {};
+            const snap1 = window.captureSaveSnapshot();
+            try { window.acknowledgeSaveSnapshot(snap1, ''); out.emptyErr = null; }
+            catch (e) { out.emptyErr = String(e.message || e); }
+            out.dirtyAfterEmpty = window.isDirty();
+
+            const snap2 = window.captureSaveSnapshot();
+            try { window.acknowledgeSaveSnapshot(snap2, JSON.stringify({status: 'success'})); out.missingOwnerErr = null; }
+            catch (e) { out.missingOwnerErr = String(e.message || e); }
+            out.dirtyAfterMissing = window.isDirty();
+
+            const snap3 = window.captureSaveSnapshot();
+            try { window.acknowledgeSaveSnapshot(snap3, JSON.stringify({status: 'success', session_zid: baseZid})); out.wrongOwnerErr = null; }
+            catch (e) { out.wrongOwnerErr = String(e.message || e); }
+            out.dirtyAfterWrong = window.isDirty();
+
+            const snap4 = window.captureSaveSnapshot();
+            out.dirtyAfterValid = window.acknowledgeSaveSnapshot(snap4, JSON.stringify({status: 'success', session_zid: twinZid}));
+            return out;
+        }""",
+        {"baseZid": base_zid, "twinZid": twin_zid},
+    )
+    assert native_res["emptyErr"] and "missing" in native_res["emptyErr"].lower()
+    assert native_res["dirtyAfterEmpty"] is True
+    assert native_res["missingOwnerErr"] and "mismatch" in native_res["missingOwnerErr"].lower()
+    assert native_res["dirtyAfterMissing"] is True
+    assert native_res["wrongOwnerErr"] and "mismatch" in native_res["wrongOwnerErr"].lower()
+    assert native_res["dirtyAfterWrong"] is True
+    assert native_res["dirtyAfterValid"] is False

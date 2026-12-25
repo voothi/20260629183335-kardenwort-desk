@@ -5974,3 +5974,429 @@ def test_step719_f4_readonly_uri_wal_and_zero_dblog_writes(tmp_path: Path):
     finally:
         subprocess.run(["icacls", str(wal_sidecar), "/remove:d", user], capture_output=True, text=True)
         w_hold.close()
+
+
+# =============================================================================
+# 15. Step 7.22 Phase 2 (F1, F6): Exact-Key Save, Receipts & Selector Agreement
+# =============================================================================
+
+
+def _step722_make_sqlite_env(tmp_path: Path):
+    """Build an isolated real-SQLite Desk config & adapter with editable WordSource/WordDestination/DeskSelected."""
+    results_dir = tmp_path / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "step722_p2.db"
+    mapping_path = tmp_path / "anki-mapping.ini"
+    mapping_path.write_text(
+        "[fields]\n"
+        "TokenOrder\nQuotation\nWordSource\nWordDestination\nSentenceSourceIndex\n"
+        "SentenceSource\nSentenceDestination\nDeskSelected\n\n"
+        "[desk_columns]\n"
+        "Quotation=quotation\nWordSource=lemma\nWordDestination=word_translation\n"
+        "SentenceSourceIndex=sentence_index\nSentenceSource=sentence_source\n"
+        "SentenceDestination=sentence_destination\nDeskSelected=selected\n\n"
+        "[desk_editable]\n"
+        "editable_columns=WordSource,WordDestination,DeskSelected\n",
+        encoding="utf-8",
+    )
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read_dict({
+        "storage": {"backend": "sqlite", "sqlite_db_path": str(db_path)},
+        "settings": {
+            "anki_mapping_file": str(mapping_path),
+            "default_language": "en",
+            "default_target_language": "ru",
+        },
+        "project_structure": {"generated_results_dir": str(results_dir)},
+    })
+    paths: dict[str, Any] = {
+        "base_dir": tmp_path,
+        "results_dir": results_dir,
+        "generated_results_dir": results_dir,
+        "anki_mapping_file": mapping_path,
+        "sqlite_db_path": db_path,
+        "storage_backend": "sqlite",
+        "kardenwort_workspace": tmp_path,
+    }
+    adapter = desk.SqliteStorageAdapter(config=cfg, resolved_paths=paths, db_path=db_path)
+    return cfg, paths, adapter, db_path
+
+
+def _step722_seed_owner(adapter: Any, session_zid: str, rows: list[tuple[int, int, str, str, int]]) -> dict[str, int]:
+    """Seed one real SQLite session and return {lemma: word_id} from cold read."""
+    headers = [
+        "TokenOrder", "Quotation", "WordSource", "WordDestination",
+        "SentenceSourceIndex", "SentenceSource", "SentenceDestination", "DeskSelected",
+    ]
+    data_rows = [
+        [str(tok), lem, lem, dest, str(sent), f"Sentence {sent}.", f"Trans {sent}.", "1" if sel else ""]
+        for sent, tok, lem, dest, sel in rows
+    ]
+    sents = sorted({sent for sent, *_ in rows})
+    adapter.save_session(
+        session_zid=session_zid,
+        slug=f"slug-{session_zid}",
+        source_language="en",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="\n".join(f"Sentence {s}." for s in sents),
+        headers=headers,
+        data_rows=data_rows,
+        comments=[],
+        sentences=[
+            {
+                "session_zid": session_zid,
+                "sentence_index": s,
+                "sentence_source": f"Sentence {s}.",
+                "sentence_destination": f"Trans {s}.",
+            }
+            for s in sents
+        ],
+    )
+    with adapter.db.get_connection(read_only=True) as conn:
+        word_rows = conn.execute(
+            "SELECT id, lemma FROM words WHERE session_zid = ? ORDER BY id ASC",
+            (session_zid,),
+        ).fetchall()
+    return {str(r["lemma"]): int(r["id"]) for r in word_rows}
+
+
+def _step722_cold_words(db_path: Path, session_zid: str) -> list[dict[str, Any]]:
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT id, session_zid, sentence_index, token_order, lemma, word_destination, selected "
+            "FROM words WHERE session_zid = ? ORDER BY id ASC",
+            (session_zid,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def test_step722_phase2_f1_f6_exact_key_save_receipts_and_selector_agreement(tmp_path: Path) -> None:
+    """Step 7.22 Tasks 2.1-2.4: Exact-key SQLite Save, full-key receipts/Undo, and pre-edit selector agreement."""
+    from kardenwort_save_receipts import SaveReceipt, SaveReceiptError
+
+    cfg, paths, adapter, db_path = _step722_make_sqlite_env(tmp_path)
+    base_zid = "20261225224309"
+    twin_zid = "20261225224309-1"
+    missing_suffix = "20261225224309-9"
+    text_zid = "lesson"
+    project_zid = "project_7"
+    cased_zid = "Lesson_One"
+
+    base_ids = _step722_seed_owner(adapter, base_zid, [(1, 1, "alpha", "base-alpha", 0), (1, 2, "beta", "base-beta", 0)])
+    twin_ids = _step722_seed_owner(adapter, twin_zid, [(1, 1, "alpha", "twin-alpha", 0), (1, 2, "beta", "twin-beta", 0)])
+    _step722_seed_owner(adapter, text_zid, [(1, 1, "gamma", "lesson-gamma", 0)])
+    _step722_seed_owner(adapter, project_zid, [(1, 1, "delta", "proj-delta", 0)])
+    _step722_seed_owner(adapter, cased_zid, [(1, 1, "eps", "cased-eps", 0)])
+
+    base_before = _step722_cold_words(db_path, base_zid)
+
+    # 1. F1: Prefix-twin save modifies ONLY 20261225224309-1; base 20261225224309 stays untouched
+    res_twin = desk.core_edit_save(
+        twin_zid,
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": "twin-edited"},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "DeskSelected", "value": "1"},
+        ],
+        cfg,
+        paths,
+        language="en",
+    )
+    assert res_twin["session_zid"] == twin_zid
+    assert _step722_cold_words(db_path, base_zid) == base_before
+    twin_after = _step722_cold_words(db_path, twin_zid)
+    assert twin_after[0]["word_destination"] == "twin-edited" and twin_after[0]["selected"] == 1
+    assert twin_after[1]["word_destination"] == "twin-beta" and twin_after[1]["selected"] == 0
+
+    # 2. F1: Missing suffix never falls back to prefix, filename, TSV, or generated ID
+    with pytest.raises(StructuredError) as miss_err:
+        desk.core_edit_save(
+            missing_suffix,
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": "ghost"}],
+            cfg,
+            paths,
+            language="en",
+        )
+    assert miss_err.value.error_code == ErrorCode.NOT_FOUND
+    assert _step722_cold_words(db_path, base_zid) == base_before
+
+    # 3. F1: Plain 14-digit, textual, project-style, and case-preserved keys save cleanly
+    for owner_key, expected_val in (
+        (base_zid, "base-ok"),
+        (text_zid, "lesson-ok"),
+        (project_zid, "proj-ok"),
+        (cased_zid, "cased-ok"),
+    ):
+        r_ok = desk.core_edit_save(
+            owner_key,
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": expected_val}],
+            cfg,
+            paths,
+            language="en",
+        )
+        assert r_ok["session_zid"] == owner_key
+        assert _step722_cold_words(db_path, owner_key)[0]["word_destination"] == expected_val
+
+    # 4. Task 2.3: Full-key SaveReceipt deletion, lost-reply resolve, duplicate safety,
+    # different-owner rejection, uncommitted fence, and Undo restoration for non-14-digit keys
+    now_ts = int(time.time())
+    for owner_key, req_suffix in ((twin_zid, "a" * 32), (text_zid, "b" * 32), (project_zid, "c" * 32)):
+        req_id = f"{now_ts:010d}-{req_suffix}"
+        del_deltas = [{"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "_delete", "value": True}]
+        rcpt = SaveReceipt.from_snapshot(req_id, owner_key, del_deltas, None, "en")
+        del_res = desk.core_edit_save(owner_key, del_deltas, cfg, paths, language="en", receipt=rcpt)
+        assert del_res["session_zid"] == owner_key
+        assert len(del_res["deleted_rows"]) == 1
+
+        # Duplicate request returns committed outcome idempotently
+        dup_res = desk.core_edit_save(owner_key, del_deltas, cfg, paths, language="en", receipt=rcpt)
+        assert dup_res.get("_receipt_duplicate") is True
+        assert dup_res["session_zid"] == owner_key
+
+        # Lost-reply resolution returns committed result for the exact owner
+        with adapter.db.transaction() as conn:
+            resolved = rcpt.resolve(conn)
+        assert resolved["status"] == "committed" and resolved["result"]["session_zid"] == owner_key
+
+        # Different owner cannot reuse the same request_id
+        other_owner = base_zid if owner_key != base_zid else twin_zid
+        wrong_owner_rcpt = SaveReceipt.from_snapshot(req_id, other_owner, del_deltas, None, "en")
+        with pytest.raises(SaveReceiptError):
+            desk.core_edit_save(other_owner, del_deltas, cfg, paths, language="en", receipt=wrong_owner_rcpt)
+
+        # Undo via restore_receipt restores exact deleted row under full key
+        undo_req_id = f"{now_ts:010d}-{req_suffix[:-1]}f"
+        undo_deltas = [{
+            "row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "_delete", "value": False,
+            "restore_receipt": req_id,
+        }]
+        undo_rcpt = SaveReceipt.from_snapshot(undo_req_id, owner_key, undo_deltas, None, "en")
+        undo_res = desk.core_edit_save(owner_key, undo_deltas, cfg, paths, language="en", receipt=undo_rcpt)
+        assert undo_res["session_zid"] == owner_key
+        assert any(r["token_order"] == 1 for r in _step722_cold_words(db_path, owner_key))
+
+    # Uncommitted fence blocks late arrival for suffixed owner
+    fence_id = f"{now_ts:010d}-{'d' * 32}"
+    fence_deltas = [{"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "_delete", "value": True}]
+    fence_rcpt = SaveReceipt.from_snapshot(fence_id, twin_zid, fence_deltas, None, "en")
+    with adapter.db.transaction() as conn:
+        assert fence_rcpt.resolve(conn) == {"status": "uncommitted"}
+    fenced_save = desk.core_edit_save(twin_zid, fence_deltas, cfg, paths, language="en", receipt=fence_rcpt)
+    assert fenced_save == {"status": "uncommitted"}
+    assert len(_step722_cold_words(db_path, twin_zid)) == 2
+
+    # Invalid receipt request_id syntax and invalid session keys still fail
+    with pytest.raises(SaveReceiptError):
+        SaveReceipt.from_snapshot("bad-req-id", twin_zid, fence_deltas, None, "en")
+    with pytest.raises(SaveReceiptError):
+        SaveReceipt.from_snapshot(f"{now_ts:010d}-{'e' * 32}", "00000000000000", fence_deltas, None, "en")
+
+    # 5. F6 (Task 2.4): Contradictory Alpha/Beta batch rejects ALL deltas atomically before any mutation
+    f6_zid = "20261225224366"
+    f6_ids = _step722_seed_owner(
+        adapter,
+        f6_zid,
+        [
+            (1, 1, "alpha", "alpha-orig", 0),
+            (1, 2, "beta", "beta-orig", 0),
+            (2, 1, "alpha", "alpha-s2", 0),
+        ],
+    )
+    f6_before = _step722_cold_words(db_path, f6_zid)
+    alpha_s1_id = [r["id"] for r in f6_before if r["sentence_index"] == 1 and r["lemma"] == "alpha"][0]
+    beta_s1_id = [r["id"] for r in f6_before if r["sentence_index"] == 1 and r["lemma"] == "beta"][0]
+
+    contradictory_batches = [
+        # Valid earlier delta + contradictory Alpha coords with Beta word_id on _delete
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": "SHOULD-ROLLBACK"},
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 1, "target_lemma": "alpha",
+                "word_id": beta_s1_id, "column": "_delete", "value": True,
+            },
+        ],
+        # Contradictory Alpha coords with Beta word_id on selection
+        [{
+            "row_id": 0, "sentence_idx": 1, "token_order": 1, "target_lemma": "alpha",
+            "word_id": beta_s1_id, "column": "DeskSelected", "value": "1",
+        }],
+        # Contradictory Alpha coords with Beta word_id on inline edit
+        [{
+            "row_id": 0, "sentence_idx": 1, "token_order": 1, "target_lemma": "alpha",
+            "word_id": beta_s1_id, "column": "WordDestination", "value": "corrupt",
+        }],
+        # Mismatched word_id vs id aliases
+        [{
+            "row_id": 0, "sentence_idx": 1, "token_order": 1,
+            "word_id": alpha_s1_id, "id": beta_s1_id, "column": "WordDestination", "value": "corrupt",
+        }],
+        # Wrong owner word_id (from base_zid)
+        [{
+            "row_id": 0, "sentence_idx": 1, "token_order": 1,
+            "word_id": base_ids["alpha"], "column": "WordDestination", "value": "corrupt",
+        }],
+        # Wrong sentence with valid word_id
+        [{
+            "row_id": 0, "sentence_idx": 2, "token_order": 1,
+            "word_id": alpha_s1_id, "column": "WordDestination", "value": "corrupt",
+        }],
+        # Wrong token with valid word_id
+        [{
+            "row_id": 0, "sentence_idx": 1, "token_order": 2,
+            "word_id": alpha_s1_id, "column": "WordDestination", "value": "corrupt",
+        }],
+        # Wrong lemma with valid word_id
+        [{
+            "row_id": 0, "sentence_idx": 1, "token_order": 1, "target_lemma": "beta",
+            "word_id": alpha_s1_id, "column": "WordDestination", "value": "corrupt",
+        }],
+        # Invalid selector types: bool word_id, float word_id, zero word_id, non-string lemma
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 1, "word_id": True, "column": "WordDestination", "value": "x"}],
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 1, "word_id": 1.5, "column": "WordDestination", "value": "x"}],
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 1, "word_id": 0, "column": "WordDestination", "value": "x"}],
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 1, "target_lemma": 123, "column": "WordDestination", "value": "x"}],
+        # Overview zero with contradictory target_sentence_idx vs word_id
+        [{
+            "row_id": 0, "sentence_idx": 0, "overview": True, "target_sentence_idx": 2,
+            "token_order": 1, "word_id": alpha_s1_id, "column": "DeskSelected", "value": "1",
+        }],
+    ]
+    for bad_batch in contradictory_batches:
+        with pytest.raises(StructuredError):
+            desk.core_edit_save(f6_zid, bad_batch, cfg, paths, language="en")
+        assert _step722_cold_words(db_path, f6_zid) == f6_before, bad_batch
+
+    # 6. Positive F6 siblings:
+    # 6a. Overview zero (sentence_idx=0) with matching target_sentence_idx & word_id succeeds
+    ov_res = desk.core_edit_save(
+        f6_zid,
+        [{
+            "row_id": 0, "sentence_idx": 0, "overview": True, "target_sentence_idx": 1,
+            "token_order": 1, "word_id": alpha_s1_id, "column": "DeskSelected", "value": "1",
+        }],
+        cfg,
+        paths,
+        language="en",
+    )
+    assert ov_res["session_zid"] == f6_zid
+    assert (1, 1) in adapter.get_overview_selection_coords(f6_zid)
+    assert _step722_cold_words(db_path, f6_zid)[0]["selected"] == 0  # Case A plane isolation preserved
+
+    # 6b. ID-only compatibility: word_id alone (with non-matching row_id=0) resolves Beta without row_id override
+    id_only_res = desk.core_edit_save(
+        f6_zid,
+        [
+            {"row_id": 0, "word_id": beta_s1_id, "column": "DeskSelected", "value": "1"},
+            {"row_id": 0, "word_id": beta_s1_id, "column": "WordDestination", "value": "beta-by-id"},
+        ],
+        cfg,
+        paths,
+        language="en",
+    )
+    assert id_only_res["session_zid"] == f6_zid
+    after_id_only = {r["id"]: r for r in _step722_cold_words(db_path, f6_zid)}
+    assert after_id_only[beta_s1_id]["selected"] == 1
+    assert after_id_only[beta_s1_id]["word_destination"] == "beta-by-id"
+    assert after_id_only[alpha_s1_id]["word_destination"] == "alpha-orig"
+
+    # 6c. Valid lemma rename + edit in ONE batch preserves resolved primary key across both deltas
+    rename_res = desk.core_edit_save(
+        f6_zid,
+        [
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 1, "target_lemma": "alpha",
+                "column": "WordSource", "value": "alpha_renamed",
+            },
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 1, "target_lemma": "alpha",
+                "column": "WordDestination", "value": "alpha-post-rename",
+            },
+        ],
+        cfg,
+        paths,
+        language="en",
+    )
+    assert rename_res["session_zid"] == f6_zid
+    after_rename = {r["id"]: r for r in _step722_cold_words(db_path, f6_zid)}
+    assert after_rename[alpha_s1_id]["lemma"] == "alpha_renamed"
+    assert after_rename[alpha_s1_id]["word_destination"] == "alpha-post-rename"
+    assert after_rename[beta_s1_id]["word_destination"] == "beta-by-id"
+
+    # 6d. Grouped deletion (sentence_idx=None, token_order=1 without word_id) deletes both token_order=1 rows
+    grp_del_res = desk.core_edit_save(
+        f6_zid,
+        [{"row_id": 0, "sentence_idx": None, "token_order": 1, "column": "_delete", "value": True}],
+        cfg,
+        paths,
+        language="en",
+    )
+    assert len(grp_del_res["deleted_rows"][0]["restore"]) == 2
+    assert [r["id"] for r in _step722_cold_words(db_path, f6_zid)] == [beta_s1_id]
+
+    # 6e. All-or-nothing Undo: valid restore + invalid restore in one batch rolls back completely
+    valid_restore = grp_del_res["deleted_rows"][0]["restore"]
+    with pytest.raises(StructuredError):
+        desk.core_edit_save(
+            f6_zid,
+            [
+                {"row_id": 0, "sentence_idx": None, "token_order": 1, "column": "_delete", "value": False, "restore": valid_restore},
+                {"row_id": 1, "sentence_idx": 1, "token_order": 2, "column": "_delete", "value": False, "restore": [{"session_zid": "wrong-owner", "token_order": 2}]},
+            ],
+            cfg,
+            paths,
+            language="en",
+        )
+    assert [r["id"] for r in _step722_cold_words(db_path, f6_zid)] == [beta_s1_id]
+
+    # Clean Undo succeeds atomically
+    desk.core_edit_save(
+        f6_zid,
+        [{"row_id": 0, "sentence_idx": None, "token_order": 1, "column": "_delete", "value": False, "restore": valid_restore}],
+        cfg,
+        paths,
+        language="en",
+    )
+    assert len(_step722_cold_words(db_path, f6_zid)) == 3
+
+    # 7. Native CLI edit-save bridge emits exact session_zid for suffixed owner without prefix fallback
+    import subprocess
+    import sys
+
+    cli_cfg_path = tmp_path / "cli_edit_save_config.ini"
+    with open(cli_cfg_path, "w", encoding="utf-8") as cf:
+        cfg.write(cf)
+    cli_deltas_path = tmp_path / "cli_deltas.json"
+    cli_deltas_path.write_text(
+        json.dumps([{"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": "cli-twin-ack"}]),
+        encoding="utf-8",
+    )
+    base_before_cli = _step722_cold_words(db_path, base_zid)[0]["word_destination"]
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(Path(desk.__file__).resolve()),
+            "--config",
+            str(cli_cfg_path),
+            "edit-save",
+            "--tsv",
+            str(tmp_path / f"{base_zid}.en.tsv"),
+            "--deltas",
+            str(cli_deltas_path),
+            "--zid",
+            twin_zid,
+            "--language",
+            "en",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    cli_payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert cli_payload["status"] == "success"
+    assert cli_payload["session_zid"] == twin_zid
+    assert _step722_cold_words(db_path, twin_zid)[0]["word_destination"] == "cli-twin-ack"
+    assert _step722_cold_words(db_path, base_zid)[0]["word_destination"] == base_before_cli

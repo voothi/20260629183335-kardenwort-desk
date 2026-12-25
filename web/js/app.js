@@ -10148,10 +10148,27 @@
         window.abortSaveSnapshot = function() { nativeSaveSnapshot = null; };
         window.acknowledgeSaveSnapshot = function(serialized, response) {
             var snapshot = matchingNativeSnapshot(serialized);
-            var acknowledgment = response ? JSON.parse(response) : null;
-            if (response && !successfulSaveResponse({ok: true}, acknowledgment)) throw new Error('Native save failed; changes retained');
+            var acknowledgment = null;
+            if (response) {
+                try {
+                    acknowledgment = JSON.parse(response);
+                } catch (parseErr) {
+                    nativeSaveSnapshot = null;
+                    throw new Error('Native save confirmation invalid; changes retained');
+                }
+            }
+            if (snapshot.deltas.length > 0 && !acknowledgment) {
+                nativeSaveSnapshot = null;
+                throw new Error('Native save confirmation missing; changes retained');
+            }
+            var outcome = acknowledgment && (acknowledgment.data || acknowledgment);
+            var nativeOk = acknowledgment && successfulSaveResponse({ok: true}, acknowledgment);
+            if (acknowledgment && (!nativeOk || (snapshot.deltas.length > 0 && (!outcome || outcome.session_zid !== snapshot.session)))) {
+                nativeSaveSnapshot = null;
+                throw new Error(nativeOk ? 'Native save confirmation mismatch; changes retained' : 'Native save failed; changes retained');
+            }
             var needsRead = nativeSnapshotNeedsRead(snapshot, response);
-            acknowledgeValues(snapshot.deltas, acknowledgment && (acknowledgment.data || acknowledgment));
+            acknowledgeValues(snapshot.deltas, outcome);
             nativeSaveSnapshot = null;
             if (needsRead) reconcileNativeSelections(snapshot.session);
             notifyDirtyState();
@@ -10526,13 +10543,18 @@
                         unresolvedDeletionSave = null;
                         throw new Error('Delete Save was fenced. Review the pending changes and Save again.');
                     }
-                    if (!successfulSaveResponse(parsed, data) ||
-                        (identified && (outcome.session_zid !== context.session || !Array.isArray(outcome.deleted_rows)))) {
+                    var saveOk = successfulSaveResponse(parsed, data);
+                    var ownerOk = Boolean(outcome && outcome.session_zid === context.session);
+                    var deleteOk = !identified || Array.isArray(outcome && outcome.deleted_rows);
+                    if (!saveOk || !ownerOk || !deleteOk) {
                         if (parsed.status === 400 || parsed.status === 422) {
                             if (identified && data.status === 'error' && data.error_code) unresolvedDeletionSave = null;
                             if (!context.retainRejectedEdits) rollbackRejectedEditDeltas(snapshot);
                         }
-                        throw new Error(formatErrorWithTrace(data, 'Save failed'));
+                        var fallbackMsg = (saveOk && !ownerOk)
+                            ? 'Save confirmation mismatch; changes retained'
+                            : 'Save failed';
+                        throw new Error(formatErrorWithTrace(data, fallbackMsg));
                     }
                     if (identified) unresolvedDeletionSave = null;
                     var needsRead = membershipRevision !== context.revision && snapshot.some(function(d) { return d.column === 'DeskSelected'; });

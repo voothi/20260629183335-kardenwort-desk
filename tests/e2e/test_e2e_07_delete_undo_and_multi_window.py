@@ -327,3 +327,158 @@ def test_e2e_07_persistence_barriers_detect_missing_api_held_save_faults_and_bad
                 })""",
                 zid,
             )
+
+
+def test_e2e_07_step722_delete_save_wrong_missing_owner_and_suffixed_undo_recovery(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.22 Task 2.5: Suffixed-session Delete Save rejects wrong/missing owner, recovers via receipt, and Undoes cleanly."""
+    base_zid = "20261225060709"
+    twin_zid = "20261225060709-1"
+    e2e_world.seed_two_sentence_session(base_zid)
+    e2e_world.seed_two_sentence_session(twin_zid)
+    base_before = [w["lemma"] for w in sorted(e2e_world.get_words(base_zid), key=lambda w: w["sentence_index"])]
+
+    e2e_world.open_desk(e2e_page, twin_zid)
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    delete_btn = e2e_page.get_by_test_id("kw-btn-delete")
+
+    # Select Haus token and flush selection save cleanly to twin_zid, then delete row 0 locally
+    haus_token = e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="haus"]').first
+    haus_token.click()
+    row0 = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
+    expect(row0).to_have_attribute("data-selected", "1")
+    e2e_world.flush_pending_saves(e2e_page)
+    assert [w["selected"] for w in sorted(e2e_world.get_words(base_zid), key=lambda w: w["sentence_index"])] == [0, 0]
+    assert [w["selected"] for w in sorted(e2e_world.get_words(twin_zid), key=lambda w: w["sentence_index"])] == [1, 0]
+
+    delete_btn.click()
+    expect(row0).to_be_hidden()
+    expect(save_btn).to_be_enabled()
+
+    # 1. Inject HTTP 200 with WRONG owner (base prefix only) -> browser refuses acknowledgement & preserves dirty state
+    e2e_page.route(
+        "**/session/save",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({
+                "status": "success",
+                "data": {"status": "success", "session_zid": base_zid, "deleted_rows": []},
+            }),
+        ),
+    )
+    try:
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            save_btn.click()
+        e2e_page.wait_for_function(
+            "() => window.isDirty() === true && !document.querySelector('[data-testid=\"kw-btn-save\"]').disabled"
+        )
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    # Dependent action (Export) is blocked while Delete Save outcome is unresolved
+    export_requests: list[str] = []
+    e2e_page.on("request", lambda req: export_requests.append(req.url) if "/session/export" in req.url else None)
+    e2e_page.get_by_test_id("kw-btn-export").click()
+    e2e_page.wait_for_function("() => window.isDirty() === true")
+    assert export_requests == []
+
+    # Prefix sibling and suffixed twin are both untouched in SQLite
+    assert [w["lemma"] for w in sorted(e2e_world.get_words(base_zid), key=lambda w: w["sentence_index"])] == base_before
+    assert len(e2e_world.get_words(twin_zid)) == 2
+
+    # 2. Recovery Save resolves the uncommitted receipt fence via /session/save-receipt,
+    #    then auto-chains /session/save — first inject MISSING owner on that chained /session/save
+    e2e_page.route(
+        "**/session/save",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"status": "success", "data": {"status": "success", "deleted_rows": []}}),
+        ),
+    )
+    try:
+        with e2e_page.expect_response(lambda r: "/session/save-receipt" in r.url and r.status == 200) as rcpt_r1:
+            with e2e_page.expect_response(
+                lambda r: r.url.endswith("/session/save") and r.status == 200
+            ):
+                save_btn.click()
+        assert rcpt_r1.value.json()["data"]["status"] == "uncommitted"
+        e2e_page.wait_for_function(
+            "() => window.isDirty() === true && !document.querySelector('[data-testid=\"kw-btn-save\"]').disabled"
+        )
+    finally:
+        e2e_page.unroute("**/session/save")
+    assert len(e2e_world.get_words(twin_zid)) == 2
+
+    # 3. Clean Recovery Save resolves fence and commits exact delete strictly to twin_zid
+    with e2e_page.expect_response(lambda r: "/session/save-receipt" in r.url and r.status == 200) as rcpt_r2:
+        with e2e_page.expect_response(
+            lambda r: r.url.endswith("/session/save") and r.status == 200
+        ) as save_r2:
+            save_btn.click()
+    assert rcpt_r2.value.json()["data"]["status"] == "uncommitted"
+    assert save_r2.value.json()["data"]["session_zid"] == twin_zid
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    expect(save_btn).to_be_disabled()
+    assert len(e2e_world.get_words(twin_zid)) == 1
+    assert [w["lemma"] for w in sorted(e2e_world.get_words(base_zid), key=lambda w: w["sentence_index"])] == base_before
+
+    # 4. Undo + delayed Save reply restores row strictly into twin_zid while preserving a newer edit made in flight
+    e2e_page.keyboard.press("Control+z")
+    expect(save_btn).to_be_enabled()
+    e2e_page.evaluate(
+        """() => {
+            window.__origFetch722_07 = window.fetch;
+            window.__undoSaveHit722 = false;
+            window.__releaseUndoSave722 = null;
+            let intercepted = false;
+            window.fetch = function(url, opts) {
+                if (!intercepted && String(url).indexOf('/session/save') !== -1 && String(url).indexOf('save-receipt') === -1) {
+                    intercepted = true;
+                    return window.__origFetch722_07.apply(this, arguments).then((realResp) => {
+                        window.__undoSaveHit722 = true;
+                        return new Promise((resolve) => {
+                            window.__releaseUndoSave722 = () => resolve(realResp);
+                        });
+                    });
+                }
+                return window.__origFetch722_07.apply(this, arguments);
+            };
+        }"""
+    )
+    try:
+        save_btn.click()
+        e2e_page.wait_for_function("() => window.__undoSaveHit722 === true")
+        # Edit Sentence 2 translation while Undo Save reply is delayed in flight
+        e2e_page.get_by_test_id("kw-tab-chip-3").click()
+        s2_cell = e2e_page.get_by_test_id("kw-cell-translation").first
+        s2_cell.dblclick()
+        s2_editor = e2e_page.get_by_test_id("kw-cell-editor")
+        expect(s2_editor).to_be_visible()
+        s2_editor.fill("baum-after-undo-delay")
+        e2e_page.keyboard.press("Enter")
+        e2e_page.evaluate("() => window.__releaseUndoSave722()")
+        e2e_page.wait_for_function(
+            "() => { const d = JSON.parse(window.getDeltas()); return d.length === 1 && d[0].value === 'baum-after-undo-delay'; }"
+        )
+    finally:
+        e2e_page.evaluate("() => { if (window.__origFetch722_07) window.fetch = window.__origFetch722_07; }")
+
+    # Commit the preserved newer edit and verify both rows survive reload without touching base_zid
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200) as final_save:
+        save_btn.click()
+    assert final_save.value.json()["data"]["session_zid"] == twin_zid
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    expect(save_btn).to_be_disabled()
+    twin_words = sorted(e2e_world.get_words(twin_zid), key=lambda w: w["sentence_index"])
+    assert len(twin_words) == 2
+    assert twin_words[1]["word_destination"] == "baum-after-undo-delay"
+    assert [w["lemma"] for w in sorted(e2e_world.get_words(base_zid), key=lambda w: w["sentence_index"])] == base_before
+
+    e2e_world.reload_desk(e2e_page)
+    twin_reloaded = sorted(e2e_world.get_words(twin_zid), key=lambda w: w["sentence_index"])
+    assert len(twin_reloaded) == 2
+    assert twin_reloaded[1]["word_destination"] == "baum-after-undo-delay"

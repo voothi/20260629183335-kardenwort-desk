@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass
 from time import time
 
+from kardenwort_bundle_contracts import BundleContractError, validate_parent_session_zid
+
 
 RECOVERY_SECONDS = 24 * 60 * 60
 FUTURE_SECONDS = 60
@@ -15,10 +17,18 @@ class SaveReceiptError(ValueError):
     pass
 
 
+def _validate_receipt_session(session):
+    try:
+        return validate_parent_session_zid(session)
+    except BundleContractError as exc:
+        raise SaveReceiptError('Invalid Save recovery identity') from exc
+
+
 def _validate_receipt_identity(request_id, session):
     match = re.fullmatch(r'([0-9]{10})-[0-9a-f]{32}', request_id) if isinstance(request_id, str) else None
-    if not match or not isinstance(session, str) or not re.fullmatch(r'[0-9]{14}', session):
+    if not match:
         raise SaveReceiptError('Invalid Save recovery identity')
+    _validate_receipt_session(session)
     return int(match[1])
 
 
@@ -121,6 +131,7 @@ def _has_conflicting_existing_word(conn, session, sentence, token, records, norm
 def restoration_records(conn, session, request_id, sentence, token, target_lemma=None):
     if not isinstance(request_id, str) or not re.fullmatch(r'[0-9]{10}-[0-9a-f]{32}', request_id):
         raise SaveReceiptError('Invalid Delete restoration receipt identity')
+    _validate_receipt_session(session)
     norm_target = _norm_lemma_opt(target_lemma)
     row = conn.execute(
         'SELECT outcome FROM save_receipts WHERE request_id = ? AND session_zid = ? '
