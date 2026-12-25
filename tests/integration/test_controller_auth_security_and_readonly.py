@@ -6909,10 +6909,11 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
     # 3. Tasks 7.3 & 7.6: Detached manifest/receipt verification + dry-rehearsal invalidation on later Vault commit
     m_path = attempt_1 / "snapshot_manifest.json"
     r_path = attempt_1 / "snapshot_receipt.json"
-    # Promote independent_verdict to GREEN on a detached copy for clean verification
+    # Promote independent_verdict and eligible_for_final_snapshot on a detached copy for legacy embedded verification
     r_green = tmp_path / "external_private_evidence" / "receipt_green.json"
     r_data = json.loads(r_path.read_text(encoding="utf-8"))
     r_data["independent_verdict"] = "GREEN"
+    r_data["eligible_for_final_snapshot"] = True
     r_green.write_text(json.dumps(r_data, indent=2), encoding="utf-8")
 
     rec_heads_15 = {n: commits_map[n] for n in sc.EXPECTED_RECOVERY_15_NAMES}
@@ -7049,3 +7050,367 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
         fh.write("longpath\n")
     sc._rmtree_longpath_safe(lp_root)
     assert not lp_root.exists()
+
+
+def test_step720_phase3_snapshot_final_fail_closed_verdict_binding_e1_e7_and_manifest_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Step 7.20 Phase 3 Tasks 3.1-3.6: B5 final-mode, immutable verdict, E1 sentinel, E7, & manifest guards."""
+    import hashlib
+    from profiling import run_goldens as goldens
+    from scripts import run_quality_gate as rqg
+    from scripts import snapshot_check as sc
+    from tests.live_asset_firewall import UnsafeTestStorageError
+
+    def _git(cwd: Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    tpl_work = tmp_path / "_tpl"
+    tpl_work.mkdir()
+    _git(tpl_work, "init", "-b", "main")
+    _git(tpl_work, "config", "user.email", "test@example.invalid")
+    _git(tpl_work, "config", "user.name", "Test")
+    (tpl_work / "README.md").write_text("ok\n", encoding="utf-8")
+    _git(tpl_work, "add", "README.md")
+    _git(tpl_work, "commit", "-m", "init")
+
+    repos_root = tmp_path / "repos"
+    origins_root = tmp_path / "origins"
+    repos_root.mkdir()
+    origins_root.mkdir()
+
+    registry: dict[str, Path] = {}
+    commits_map: dict[str, tuple[str, str]] = {}
+    for name in sorted(sc.EXPECTED_REGISTRY_20_NAMES):
+        bare = origins_root / f"{name}.git"
+        _git(origins_root, "clone", "--bare", str(tpl_work), str(bare))
+        work = repos_root / name
+        _git(repos_root, "clone", str(bare), str(work))
+        _git(work, "config", "user.email", "test@example.invalid")
+        _git(work, "config", "user.name", "Test")
+        registry[name] = work
+        commits_map[name] = (_git(work, "rev-parse", "HEAD"), _git(work, "rev-parse", "HEAD^{tree}"))
+
+    log_rows = "\n".join(
+        f"{n} clean main {commits_map[n][0][:9]} msg -" for n in sorted(sc.EXPECTED_REGISTRY_20_NAMES)
+    )
+    rel_log_txt = (
+        "## Release 20261225113000 (2026-12-25 11:30:00)\n\n"
+        f"```text\nREPOSITORY STATUS BRANCH COMMIT MESSAGE TAGS\n{log_rows}\n```\n"
+    )
+    rel_log_file = tmp_path / "ext_release_log.md"
+    rel_log_file.write_text(rel_log_txt, encoding="utf-8")
+    ext_root = tmp_path / "ext_attempts"
+
+    def _stub_stage(name: str, _log_dir: Path) -> dict[str, Any]:
+        is_full = name in sc._FULL_SCOPE_CERTIFYING_STAGES
+        return {
+            "name": name, "ok": True, "certifying": is_full,
+            "measured_scope": "full" if is_full else "core",
+            "parent_exit": 0, "child_exit": 0, "protected_deltas": 0, "elapsed_s": 0.01,
+        }
+
+    # 1. Task 3.1: mode="final" fails closed on skipped bundle drill, skipped remote, missing log, or subset stages
+    final_bad_cases = (
+        ("skip_bundle", dict(run_bundle_drill=False, run_remote_proof=True, release_log_path=rel_log_file)),
+        ("skip_remote", dict(run_bundle_drill=True, run_remote_proof=False, release_log_path=rel_log_file)),
+        ("no_release_log", dict(run_bundle_drill=True, run_remote_proof=True, release_log_path=None)),
+        (
+            "subset_stages",
+            dict(run_bundle_drill=True, run_remote_proof=True, release_log_path=rel_log_file, stages=("E0",)),
+        ),
+    )
+    for label, kw in final_bad_cases:
+        out_dir = ext_root / f"bad_{label}"
+        rc_f, rec_f = sc.run_snapshot_check_orchestration(
+            repo_root=ROOT_DIR,
+            mode="final",
+            output_dir=out_dir,
+            registry=registry,
+            stage_runner=_stub_stage,
+            expected_python=Path(sys.executable),
+            retry_reason=f"negative control {label}",
+            **kw,
+        )
+        assert rc_f == 1 and rec_f["ok"] is False and rec_f["blocking_errors"], label
+        assert (out_dir / "snapshot_receipt.json").is_file(), label
+        assert not (out_dir / "owner_15_target_handoff.md").exists(), label
+
+    # 2. Task 3.2: Clean final run + immutable external independent_verdict.json + forged SHA / false-eligible blocks
+    clean_dir = ext_root / "clean_final"
+    rc_ok, rec_ok = sc.run_snapshot_check_orchestration(
+        repo_root=ROOT_DIR,
+        mode="final",
+        output_dir=clean_dir,
+        registry=registry,
+        stage_runner=_stub_stage,
+        expected_python=Path(sys.executable),
+        release_log_path=rel_log_file,
+        retry_reason="clean final certification test",
+        run_bundle_drill=True,
+        run_remote_proof=True,
+    )
+    assert rc_ok == 0 and rec_ok["ok"] is True, rec_ok["blocking_errors"]
+    m_path = clean_dir / "snapshot_manifest.json"
+    r_path = clean_dir / "snapshot_receipt.json"
+    receipt_sha_before = hashlib.sha256(r_path.read_bytes()).hexdigest()
+    rec_heads_15 = {n: commits_map[n] for n in sc.EXPECTED_RECOVERY_15_NAMES}
+    src_roots = list(registry.values())
+
+    # Without verdict_path, raw receipt (PENDING / eligible=False) MUST fail
+    ok_raw, _ = sc.verify_detached_release_evidence(
+        m_path, r_path, current_candidate_heads=rec_heads_15, source_roots=src_roots, expected_mode="final"
+    )
+    assert ok_raw is False
+
+    # Mutating independent_verdict="GREEN" while leaving eligible_for_final_snapshot=False MUST fail
+    r_inelig = ext_root / "receipt_ineligible.json"
+    r_inelig_obj = json.loads(r_path.read_text(encoding="utf-8"))
+    r_inelig_obj["independent_verdict"] = "GREEN"
+    r_inelig_obj["eligible_for_final_snapshot"] = False
+    r_inelig.write_text(json.dumps(r_inelig_obj, indent=2), encoding="utf-8")
+    ok_inel, errs_inel = sc.verify_detached_release_evidence(
+        m_path, r_inelig, current_candidate_heads=rec_heads_15, source_roots=src_roots, expected_mode="final"
+    )
+    assert ok_inel is False and any("eligible_for_final_snapshot" in e for e in errs_inel)
+
+    # Immutable external verdict artifact passes WITHOUT modifying snapshot_receipt.json
+    verdict_path = clean_dir / "independent_verdict.json"
+    sc.write_independent_verdict_artifact(
+        verdict_path,
+        manifest_path=m_path,
+        receipt_path=r_path,
+        verdict="GREEN",
+        auditor_evidence_zid="20261225113500",
+        source_roots=src_roots,
+    )
+    assert hashlib.sha256(r_path.read_bytes()).hexdigest() == receipt_sha_before
+    ok_v, errs_v = sc.verify_detached_release_evidence(
+        m_path,
+        r_path,
+        current_candidate_heads=rec_heads_15,
+        source_roots=src_roots,
+        expected_mode="final",
+        verdict_path=verdict_path,
+    )
+    assert ok_v is True and errs_v == [], errs_v
+
+    # Overwriting existing immutable verdict or writing inside a source repo MUST fail
+    with pytest.raises(ValueError, match="already exists"):
+        sc.write_independent_verdict_artifact(
+            verdict_path,
+            manifest_path=m_path,
+            receipt_path=r_path,
+            verdict="GREEN",
+            auditor_evidence_zid="20261225113501",
+        )
+    with pytest.raises(ValueError, match="inside participating source"):
+        sc.write_independent_verdict_artifact(
+            registry["vault"] / "bad_verdict.json",
+            manifest_path=m_path,
+            receipt_path=r_path,
+            verdict="GREEN",
+            auditor_evidence_zid="20261225113501",
+            source_roots=src_roots,
+        )
+
+    # Forged top-level receipt SHAs, after_candidate_ok=False, missing release_log_predecessor, & tampered verdict fail
+    for field_name in ("desk_commit_sha", "desk_tree_sha", "vault_commit_sha", "vault_tree_sha"):
+        forged_r = ext_root / f"forged_{field_name}.json"
+        forged_obj = json.loads(r_path.read_text(encoding="utf-8"))
+        forged_obj[field_name] = "0" * 40
+        forged_obj["independent_verdict"] = "GREEN"
+        forged_obj["eligible_for_final_snapshot"] = True
+        forged_r.write_text(json.dumps(forged_obj, indent=2), encoding="utf-8")
+        ok_fg, errs_fg = sc.verify_detached_release_evidence(
+            m_path, forged_r, current_candidate_heads=rec_heads_15, source_roots=src_roots, expected_mode="final"
+        )
+        assert ok_fg is False and any(field_name in e for e in errs_fg), (field_name, errs_fg)
+
+    for m_label, m_mut in (
+        ("after_cand_false", lambda d: d.__setitem__("after_candidate_ok", False)),
+        ("missing_rel_log", lambda d: d["candidate"].__setitem__("release_log_predecessor", None)),
+    ):
+        m_bad_p = ext_root / f"manifest_{m_label}.json"
+        m_bad_obj = json.loads(m_path.read_text(encoding="utf-8"))
+        m_mut(m_bad_obj)
+        m_bad_p.write_text(json.dumps(m_bad_obj, indent=2), encoding="utf-8")
+        r_rebound = ext_root / f"receipt_{m_label}.json"
+        r_re_obj = json.loads(r_path.read_text(encoding="utf-8"))
+        r_re_obj["manifest_sha256"] = hashlib.sha256(m_bad_p.read_bytes()).hexdigest()
+        r_re_obj["independent_verdict"] = "GREEN"
+        r_re_obj["eligible_for_final_snapshot"] = True
+        r_rebound.write_text(json.dumps(r_re_obj, indent=2), encoding="utf-8")
+        ok_mb, _ = sc.verify_detached_release_evidence(
+            m_bad_p, r_rebound, current_candidate_heads=rec_heads_15, source_roots=src_roots, expected_mode="final"
+        )
+        assert ok_mb is False, m_label
+
+    v_tamper = ext_root / "verdict_tampered.json"
+    v_obj = json.loads(verdict_path.read_text(encoding="utf-8"))
+    v_obj["receipt_sha256"] = "0" * 64
+    v_tamper.write_text(json.dumps(v_obj, indent=2), encoding="utf-8")
+    ok_vt, errs_vt = sc.verify_detached_release_evidence(
+        m_path, r_path, current_candidate_heads=rec_heads_15, source_roots=src_roots,
+        expected_mode="final", verdict_path=v_tamper,
+    )
+    assert ok_vt is False and any("receipt_sha256" in e for e in errs_vt)
+
+    # 3. Task 3.3: Post-run release_log_path disk re-read catches mid-run tampering; bundle drill validates branch/root
+    tamper_log = tmp_path / "midrun_log.md"
+    tamper_log.write_text(rel_log_txt, encoding="utf-8")
+
+    def _tampering_stage(name: str, _log_dir: Path) -> dict[str, Any]:
+        if name == "E0":
+            tamper_log.write_text(
+                rel_log_txt.replace(commits_map["kardenwort-desk"][0][:9], "000000000", 1), encoding="utf-8"
+            )
+        return _stub_stage(name, _log_dir)
+
+    mid_dir = ext_root / "midrun_tamper"
+    rc_mid, rec_mid = sc.run_snapshot_check_orchestration(
+        repo_root=ROOT_DIR,
+        mode="rehearsal",
+        output_dir=mid_dir,
+        registry=registry,
+        stages=("E0",),
+        stage_runner=_tampering_stage,
+        expected_python=Path(sys.executable),
+        release_log_path=tamper_log,
+        retry_reason="mid-run release log tamper probe",
+        run_bundle_drill=False,
+        run_remote_proof=False,
+    )
+    assert rc_mid == 1 and rec_mid["after_candidate_unchanged"] is False
+    assert any("post-run:" in e for e in rec_mid["blocking_errors"])
+    assert not (mid_dir / "owner_15_target_handoff.md").exists()
+
+    rec_paths_15 = {n: registry[n] for n in sc.EXPECTED_RECOVERY_15_NAMES}
+    drill_bad_root = sc.run_disconnected_bundle_restore_drill(
+        rec_paths_15, rec_heads_15, scratch_root=registry["vault"] / "inside_scratch"
+    )
+    assert drill_bad_root["ok"] is False and any("overlaps" in e for e in drill_bad_root["errors"])
+    drill_bad_branch = sc.run_disconnected_bundle_restore_drill(
+        rec_paths_15,
+        rec_heads_15,
+        scratch_root=ext_root,
+        expected_branches={
+            n: ("wrong-branch" if n == "kardenwort-desk" else "main") for n in sc.EXPECTED_RECOVERY_15_NAMES
+        },
+    )
+    assert drill_bad_branch["ok"] is False and drill_bad_branch["results"]["kardenwort-desk"]["ok"] is False
+
+    # 4. Task 3.4: Runtime _E1PuritySentinel catches .pyc write, integer fd open, and unittest.mock.patch.dict
+    e1_probe_dir = tmp_path / "e1_probe"
+    e1_probe_dir.mkdir()
+    e1_probe_file = e1_probe_dir / "test_e1_probe.py"
+    pyc_target = str(e1_probe_dir / "crafted.pyc")
+    e1_probe_file.write_text(
+        "import os, unittest.mock\n"
+        f"def test_pyc_write():\n    with open({pyc_target!r}, 'wb') as fh:\n        fh.write(b'x')\n"
+        "def test_fd_open():\n    r_fd, w_fd = os.pipe()\n    try:\n"
+        "        with open(r_fd, 'rb', closefd=False):\n            pass\n"
+        "    finally:\n        os.close(r_fd)\n        os.close(w_fd)\n"
+        "def test_patch_dict():\n    with unittest.mock.patch.dict(os.environ, {'KW_E1_PROBE': '1'}):\n"
+        "        assert os.environ['KW_E1_PROBE'] == '1'\n",
+        encoding="utf-8",
+    )
+    e1_rep = tmp_path / "e1_probe_report.json"
+    e1_proc = subprocess.run(
+        [
+            sys.executable, "-m", "pytest", str(e1_probe_file), "-q",
+            "-p", "scripts.quality_gate_report_plugin",
+            "--kw-gate-report", str(e1_rep),
+            "--kw-gate-run-id", "e1-probe-720",
+            "--kw-gate-mode", "execute",
+            "--kw-gate-enforce-e1-purity",
+            "--kw-gate-repo-root", str(ROOT_DIR),
+            f"--basetemp={tmp_path / 'e1_bt'}",
+        ],
+        cwd=ROOT_DIR,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert e1_proc.returncode == 1
+    e1_data = json.loads(e1_rep.read_text(encoding="utf-8"))
+    v_by_node = {v["nodeid"].split("::")[-1]: v["operation"] for v in e1_data["e1_purity_violations"]}
+    assert "test_pyc_write" in v_by_node and "open(mode=w)" in v_by_node["test_pyc_write"]
+    assert "test_fd_open" in v_by_node and "open(fd,mode=r)" in v_by_node["test_fd_open"]
+    assert "test_patch_dict" in v_by_node and "patch.dict" in v_by_node["test_patch_dict"]
+
+    # 5. Task 3.4: E7 out-of-bounds golden count, missing HEAD fail-closed, cleanup error, manifest safety, & E6 env
+    bad_gold = {
+        "schema_version": 1, "run_id": "e7-g-bounds", "finalized": True, "status": "pass",
+        "checks_passed": True, "dry_run": False, "release_certifying": True,
+        "firewall_violations": [], "firewall_violation_total": 0, "completeness_errors": [], "error": None,
+        "runs": [
+            {
+                "fixture": fx_name, "checks_passed": True, "dry_run": False, "html_bytes": 1024,
+                "db_sentence_count": (99 if idx == 0 else bounds[0]), "db_word_count": 10, "elapsed_ms": 5.0,
+            }
+            for idx, (fx_name, bounds) in enumerate(goldens.GOLDEN_FIXTURE_BOUNDS.items())
+        ],
+    }
+    bg_path = tmp_path / "bad_gold_bounds.json"
+    bg_path.write_text(json.dumps(bad_gold), encoding="utf-8")
+    ok_bg, msg_bg = rqg._verify_e7_golden_artifact(bg_path, expected_run_id="e7-g-bounds")
+    assert ok_bg is False and "GOLDEN_FIXTURE_BOUNDS" in msg_bg
+
+    # Missing HEAD fails _run_e7 closed immediately
+    monkeypatch.setattr(rqg, "_current_repo_head", lambda: None)
+    assert rqg._run_e7(compact=True) == 1
+    monkeypatch.undo()
+
+    # E7 default temp cleanup failure is reported explicitly (returns False on non-directory path)
+    not_a_dir = tmp_path / "not_a_dir_for_rmtree.txt"
+    not_a_dir.write_text("file\n", encoding="utf-8")
+    assert rqg._cleanup_e7_temp_dir(not_a_dir, compact=True) is False
+
+    # --protected-manifest rejects protected asset target directly, via junction/symlink, and writes atomically
+    with pytest.raises(UnsafeTestStorageError):
+        rqg._validate_protected_manifest_path(str(ROOT_DIR / "config.ini"), ROOT_DIR)
+    standin_repo = tmp_path / "standin_repo"
+    (standin_repo / "results").mkdir(parents=True)
+    (standin_repo / "config.ini").write_text("[settings]\nstorage_backend = sqlite\n", encoding="utf-8")
+    junc_dir = tmp_path / "junc_to_standin_results"
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(junc_dir), str(standin_repo / "results")], check=True)
+    else:
+        os.symlink(standin_repo / "results", junc_dir)
+    try:
+        with pytest.raises(UnsafeTestStorageError):
+            rqg._validate_protected_manifest_path(str(junc_dir / "pm.json"), standin_repo)
+    finally:
+        if junc_dir.exists() or junc_dir.is_symlink():
+            junc_dir.rmdir() if os.name == "nt" else junc_dir.unlink()
+    safe_pm = tmp_path / "safe_pm.json"
+    assert rqg._validate_protected_manifest_path(str(safe_pm), ROOT_DIR) == safe_pm.resolve()
+    rqg._write_private_protected_manifest(safe_pm, {"ok": True})
+    assert json.loads(safe_pm.read_text(encoding="utf-8")) == {"ok": True}
+
+    # --tier E6 preserves live opt-in variables (clear_live_e6=False)
+    captured_clear_flags: list[bool] = []
+
+    def _capture_sub(name: str, cmd: list[str], **kwargs: Any) -> rqg.StepOutcome:
+        captured_clear_flags.append(bool(kwargs.get("clear_live_e6", True)))
+        return rqg.StepOutcome(name, True, 0.01, "stubbed", certifying=False)
+
+    monkeypatch.setattr(rqg, "_run_subprocess", _capture_sub)
+    assert rqg._run_pytest_tier("E6", ["-q"], compact=True, mandatory_accounting=False) == 0
+    assert captured_clear_flags == [False]
+    monkeypatch.undo()
+
+    # 6. Task 3.5: README lockfile documentation matches unhashed requirements.txt honestly
+    readme_txt = (ROOT_DIR / "README.md").read_text(encoding="utf-8")
+    req_txt = (ROOT_DIR / "requirements.txt").read_text(encoding="utf-8")
+    assert "--hash=" not in req_txt
+    assert "--require-hashes" not in readme_txt and "--generate-hashes" not in readme_txt

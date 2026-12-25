@@ -3510,3 +3510,140 @@ def test_step720_phase1_v3_sentence_symmetry_path_ids_and_leitner_box_contracts(
         with pytest.raises(tc.TsvContractError) as b_exc:
             tc.parse_tsv_leitner_box(bad_box, row_idx=0)
         assert b_exc.value.error_code == "INVALID_PAYLOAD", bad_box
+
+
+def test_step720_phase3_snapshot_check_and_quality_gate_pure_guards():
+    """Step 7.20 Phase 3: Pure unit controls for B5 snapshot-check, E1 sentinel, E7 bool-as-zero, & dead code."""
+    import os
+    import sys
+    from scripts import quality_gate_report_plugin as qgrp
+    from scripts import run_quality_gate as rqg
+    from scripts import snapshot_check as sc
+
+    # 1. Task 3.3: Rehearsal dirty-vault filter accepts ONLY exact root modified multi-repo-sync.md
+    for ok_line in (" M multi-repo-sync.md", "M  multi-repo-sync.md", "MM multi-repo-sync.md"):
+        assert sc._is_allowed_dirty_vault_log("vault", [ok_line], True) is True, ok_line
+        assert sc._is_allowed_dirty_vault_log("vault", [ok_line], False) is False, ok_line
+        assert sc._is_allowed_dirty_vault_log("kardenwort-desk", [ok_line], True) is False, ok_line
+    for bad_line in (
+        "?? foo/multi-repo-sync.md",
+        "?? xmulti-repo-sync.md",
+        " D multi-repo-sync.md",
+        "UU multi-repo-sync.md",
+        "R  old.md -> multi-repo-sync.md",
+        " M subdir/multi-repo-sync.md",
+        "?? multi-repo-sync.md",
+    ):
+        assert sc._is_allowed_dirty_vault_log("vault", [bad_line], True) is False, bad_line
+    assert sc._is_allowed_dirty_vault_log("vault", [], True) is False
+
+    # 2. Task 3.3: Read-only git validator forbids remote/diff/log/show and any disallowed -c/--config anywhere
+    sc._validate_readonly_git_args(["-c", "core.quotepath=false", "ls-files", "-s"])
+    sc._validate_readonly_git_args(["clone", "-c", "core.longpaths=true", "-b", "main", "a.bundle", "dst"])
+    for bad_argv in (
+        ["remote", "set-url", "origin", "https://evil.invalid/repo.git"],
+        ["remote", "remove", "origin"],
+        ["diff", "HEAD"],
+        ["log", "-1"],
+        ["show", "HEAD"],
+        ["clone", "-c", "core.fsmonitor=evil", "a", "b"],
+        ["clone", "-ccore.fsmonitor=evil", "a", "b"],
+        ["clone", "--config", "core.fsmonitor=evil", "a", "b"],
+        ["clone", "--config=core.fsmonitor=evil", "a", "b"],
+        ["-c", "core.fsmonitor=evil", "status"],
+        ["status", "-c"],
+    ):
+        with pytest.raises(ValueError, match="Refused"):
+            sc._validate_readonly_git_args(bad_argv)
+
+    # 3. Task 3.3: _FORBIDDEN_PUBLIC_PATH_PARTS includes "skills" and ".venvs"
+    assert "skills" in sc._FORBIDDEN_PUBLIC_PATH_PARTS and ".venvs" in sc._FORBIDDEN_PUBLIC_PATH_PARTS
+    assert sc._is_forbidden_public_rel_path("tools/skills/helper.md") is True
+    assert sc._is_forbidden_public_rel_path(".venvs/desk/pyvenv.cfg") is True
+
+    # 4. Task 3.3: Release-log predecessor rejects non-clean status and branch drift
+    rows = "\n".join(
+        f"{name} clean main {'a' * 9} msg -" for name in sorted(sc.EXPECTED_REGISTRY_20_NAMES)
+    )
+    log_txt = (
+        "## Release 20261225110000 (2026-12-25 11:00:00)\n\n"
+        f"```text\nREPOSITORY STATUS BRANCH COMMIT MESSAGE TAGS\n{rows}\n```\n"
+    )
+    parsed = sc.parse_latest_release_log_entry(log_txt)
+    assert parsed is not None
+    obs_ok = {n: {"commit_sha": "a" * 40, "branch": "main"} for n in sc.EXPECTED_REGISTRY_20_NAMES}
+    assert sc.check_release_log_predecessor(parsed, obs_ok) == []
+
+    dirty_parsed = sc.parse_latest_release_log_entry(
+        log_txt.replace("kardenwort-desk clean main", "kardenwort-desk dirty main", 1)
+    )
+    assert any("non-clean status" in e for e in sc.check_release_log_predecessor(dirty_parsed, obs_ok))
+    obs_wrong_branch = dict(obs_ok, **{"kardenwort-desk": {"commit_sha": "a" * 40, "branch": "feature"}})
+    assert any("branch drift" in e for e in sc.check_release_log_predecessor(parsed, obs_wrong_branch))
+
+    # 5. Task 3.1: Final-mode policy forbids skipping bundle drill, remote proof, release log, or stages
+    assert sc._collect_final_mode_policy_errors(
+        "rehearsal", run_bundle_drill=False, run_remote_proof=False, has_release_log=False, complete_ladder=False
+    ) == []
+    final_errs = sc._collect_final_mode_policy_errors(
+        "final", run_bundle_drill=False, run_remote_proof=False, has_release_log=False, complete_ladder=False
+    )
+    assert len(final_errs) == 4
+
+    # 6. Task 3.4: E1 open filter never ignores write/append/create opens under sys.prefix/.pyc or int fds
+    prefix_target = os.path.join(sys.prefix, "evil_write_probe.txt")
+    assert qgrp._is_ignored_open_target((prefix_target, "r", 0)) is True
+    assert qgrp._is_ignored_open_target(("mod.pyc", "rb", 0)) is True
+    for bad_open_args in (
+        (prefix_target, "w", 0),
+        (prefix_target, "a", 0),
+        (prefix_target, "x", 0),
+        (prefix_target, "r+", 0),
+        (prefix_target, None, getattr(os, "O_WRONLY", 1)),
+        (prefix_target, None, getattr(os, "O_RDWR", 2)),
+        ("mod.pyc", "wb", 0),
+        (3, "r", 0),
+        (),
+    ):
+        assert qgrp._is_ignored_open_target(bad_open_args) is False, bad_open_args
+
+    # 7. Task 3.4: E7 bool-as-zero checks, holdout item_markers list[str] validation, and dead helper removal
+    assert rqg._check_e7_benchmark_status(
+        {"exit_code": False, "error": None, "enforce_budgets": True, "release_certifying": True}
+    ) is not None
+    assert rqg._check_e7_benchmark_status(
+        {
+            "exit_code": 0,
+            "error": None,
+            "enforce_budgets": True,
+            "release_certifying": True,
+            "firewall_violations": [],
+            "firewall_violation_total": False,
+        }
+    ) is not None
+    assert rqg._check_e7_golden_errors(
+        {"firewall_violations": [], "firewall_violation_total": False, "completeness_errors": [], "error": None}
+    ) is not None
+    assert rqg._validate_holdout_baseline_nodes({
+        "node_ids": ["t::a"],
+        "total_collected": 1,
+        "item_markers": {"t::a": "holdout"},
+    }) is not None
+    assert rqg._validate_holdout_baseline_nodes({
+        "node_ids": ["t::a"],
+        "total_collected": 1,
+        "item_markers": {"t::a": [123]},
+    }) is not None
+    assert rqg._validate_holdout_baseline_nodes({
+        "node_ids": ["t::a"],
+        "total_collected": 1,
+        "item_markers": {"t::a": ["holdout"]},
+    }) is None
+    for removed in (
+        "_redact_public_text",
+        "_check_holdout_file_integrity",
+        "_pytest_has_skips",
+        "_extract_pytest_counts",
+        "_resolve_snapshot_release_log_text",
+    ):
+        assert not hasattr(rqg, removed), removed

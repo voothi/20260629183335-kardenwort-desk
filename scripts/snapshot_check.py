@@ -297,6 +297,8 @@ _FORBIDDEN_PUBLIC_PATH_PARTS = frozenset({
     "openspec",
     "wiki",
     "acceptance",
+    "skills",
+    ".venvs",
 })
 _FORBIDDEN_PUBLIC_FILENAMES = frozenset({"agents.md", "claude.md", ".gitmodules"})
 _AHK_ALLOWED_LIB = frozenset({
@@ -322,12 +324,14 @@ _ALLOWED_GIT_SUBCOMMANDS = frozenset({
     "bundle",
     "clone",
     "fsck",
-    "diff",
-    "log",
-    "remote",
-    "show",
 })
 _ALLOWED_GIT_CONFIG_FLAGS = frozenset({"core.quotepath=false", "core.longpaths=true"})
+_ALLOWED_DIRTY_VAULT_LOG_LINES = frozenset({
+    " M multi-repo-sync.md",
+    "M  multi-repo-sync.md",
+    "MM multi-repo-sync.md",
+})
+_VALID_INDEPENDENT_VERDICTS = frozenset({"GREEN", "YELLOW", "RED"})
 
 
 def _strict_json_loads(raw_text: str, *, label: str, max_bytes: int = _MAX_JSON_BYTES) -> Any:
@@ -366,16 +370,38 @@ def _is_inside_dir(candidate: Path, root: Path) -> bool:
         return False
 
 
+def _extract_git_config_value(args: Sequence[str], idx: int) -> tuple[str | None, int]:
+    tok = args[idx]
+    if tok in ("-c", "--config"):
+        return (args[idx + 1] if idx + 1 < len(args) else ""), 2
+    if tok.startswith("--config="):
+        return tok[len("--config="):], 1
+    if tok.startswith("-c") and len(tok) > 2:
+        return tok[2:], 1
+    return None, 0
+
+
+def _validate_all_git_config_flags(args: Sequence[str]) -> None:
+    idx = 0
+    while idx < len(args):
+        cfg_val, step = _extract_git_config_value(args, idx)
+        if step > 0 and cfg_val not in _ALLOWED_GIT_CONFIG_FLAGS:
+            raise ValueError(f"Refused unsupported git config flag: {cfg_val!r}")
+        idx += step if step > 0 else 1
+
+
 def _consume_readonly_git_config_flags(args: Sequence[str]) -> int:
     idx = 0
-    while idx + 1 < len(args) and args[idx] == "-c":
-        if args[idx + 1] not in _ALLOWED_GIT_CONFIG_FLAGS:
-            raise ValueError(f"Refused unsupported git -c config flag: {args[idx + 1]!r}")
-        idx += 2
+    while idx < len(args):
+        _cfg_val, step = _extract_git_config_value(args, idx)
+        if step == 0:
+            break
+        idx += step
     return idx
 
 
 def _validate_readonly_git_args(args: Sequence[str]) -> None:
+    _validate_all_git_config_flags(args)
     idx = _consume_readonly_git_config_flags(args)
     sub = args[idx] if idx < len(args) else ""
     if sub not in _ALLOWED_GIT_SUBCOMMANDS:
@@ -563,7 +589,8 @@ def _is_allowed_dirty_vault_log(name: str, dirty: Sequence[str], allow_dirty_vau
     return (
         allow_dirty_vault_log_only
         and name == "vault"
-        and all(d.endswith("multi-repo-sync.md") for d in dirty)
+        and bool(dirty)
+        and all(d in _ALLOWED_DIRTY_VAULT_LOG_LINES for d in dirty)
     )
 
 
@@ -721,6 +748,23 @@ def _is_matching_release_sha(
     return name == "vault" and _is_vault_predecessor_ancestor(vault_repo_path, pref)
 
 
+def _check_release_log_member_status_and_branch(
+    name: str,
+    obs: Mapping[str, Any],
+    logged: Mapping[str, Any],
+) -> str | None:
+    status = _str_field(logged, "status").lower()
+    if status != "clean":
+        return f"release log non-clean status for {name}: {status!r}"
+    log_branch = _str_field(logged, "branch")
+    if not log_branch:
+        return f"release log missing branch for {name}"
+    obs_branch = _str_field(obs, "branch")
+    if obs_branch and log_branch != obs_branch:
+        return f"release log branch drift for {name}: log={log_branch!r} vs HEAD={obs_branch!r}"
+    return None
+
+
 def _check_single_release_log_member(
     name: str,
     obs: Mapping[str, Any] | None,
@@ -729,6 +773,9 @@ def _check_single_release_log_member(
 ) -> str | None:
     if not obs or not logged:
         return f"release log missing recovery member {name}"
+    sb_err = _check_release_log_member_status_and_branch(name, obs, logged)
+    if sb_err is not None:
+        return sb_err
     obs_sha = _str_field(obs, "commit_sha")
     pref = _str_field(logged, "commit_prefix")
     if not _SHA_PREFIX_RE.match(pref):
@@ -875,12 +922,26 @@ def _rmtree_longpath_safe(path: Path) -> None:
     os.rmdir(root_str)
 
 
+def _build_bundle_clone_args(
+    bundle_file: Path,
+    clone_dir: Path,
+    exp_branch: str | None,
+) -> list[str]:
+    cmd = ["clone", "-c", "core.longpaths=true"]
+    if exp_branch:
+        cmd.extend(["-b", exp_branch])
+    cmd.extend([str(bundle_file), str(clone_dir)])
+    return cmd
+
+
 def _restore_single_bundle_member(
     name: str,
     src: Path,
     exp_commit: str,
     exp_tree: str,
     tmp_dir: Path,
+    *,
+    exp_branch: str | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     bundle_file = tmp_dir / f"{name}.bundle"
     clone_dir = tmp_dir / f"clone-{name}"
@@ -890,14 +951,16 @@ def _restore_single_bundle_member(
             return {"ok": False, "stage": "bundle_create"}, f"{name}: bundle create failed ({err_b.strip()})"
         b_sha, b_bytes = _sha256_file(bundle_file)
         rc_c, _, err_c = _run_readonly_git(
-            tmp_dir, ["clone", "-c", "core.longpaths=true", str(bundle_file), str(clone_dir)], timeout=300
+            tmp_dir, _build_bundle_clone_args(bundle_file, clone_dir, exp_branch), timeout=300
         )
         if rc_c != 0:
             return (
                 {"ok": False, "stage": "clone", "bundle_sha256": b_sha, "bundle_bytes": b_bytes},
                 f"{name}: offline bundle clone failed ({err_c.strip()})",
             )
-        return _verify_cloned_bundle_integrity(name, clone_dir, exp_commit, exp_tree, b_sha, b_bytes)
+        return _verify_cloned_bundle_integrity(
+            name, clone_dir, exp_commit, exp_tree, b_sha, b_bytes, exp_branch=exp_branch
+        )
     finally:
         _rmtree_longpath_safe(clone_dir)
         if bundle_file.exists():
@@ -911,17 +974,21 @@ def _verify_cloned_bundle_integrity(
     exp_tree: str,
     b_sha: str,
     b_bytes: int,
+    *,
+    exp_branch: str | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     rc_f, _, _ = _run_readonly_git(clone_dir, ["fsck", "--full"], timeout=300)
     rc_ch, out_ch, _ = _run_readonly_git(clone_dir, ["rev-parse", "HEAD"])
     rc_ct, out_ct, _ = _run_readonly_git(clone_dir, ["rev-parse", "HEAD^{tree}"])
-    obs_c, obs_t = out_ch.strip(), out_ct.strip()
-    ok_repo = (rc_f, rc_ch, rc_ct) == (0, 0, 0) and obs_c == exp_commit and obs_t == exp_tree
+    rc_cb, out_cb, _ = _run_readonly_git(clone_dir, ["rev-parse", "--abbrev-ref", "HEAD"])
+    obs_c, obs_t, obs_b = out_ch.strip(), out_ct.strip(), out_cb.strip()
+    branch_ok = True if exp_branch is None else (rc_cb == 0 and obs_b == exp_branch)
+    ok_repo = (rc_f, rc_ch, rc_ct) == (0, 0, 0) and obs_c == exp_commit and obs_t == exp_tree and branch_ok
     err = None
     if not ok_repo:
         err = (
             f"{name}: bundle restore mismatch (fsck={rc_f}, commit_match={obs_c == exp_commit}, "
-            f"tree_match={obs_t == exp_tree})"
+            f"tree_match={obs_t == exp_tree}, branch_match={branch_ok})"
         )
     return {
         "ok": ok_repo,
@@ -930,9 +997,21 @@ def _verify_cloned_bundle_integrity(
         "fsck_rc": rc_f,
         "verified_commit_sha": obs_c,
         "verified_tree_sha": obs_t,
+        "verified_branch": obs_b,
         "commit_sha_match": obs_c == exp_commit,
         "tree_sha_match": obs_t == exp_tree,
+        "branch_match": branch_ok,
     }, err
+
+
+def _validate_bundle_scratch_root(scratch_root: Path | None, recovery_paths: Mapping[str, Path]) -> str | None:
+    if scratch_root is None:
+        return None
+    resolved = scratch_root.resolve()
+    for src in recovery_paths.values():
+        if _is_inside_dir(resolved, src) or _is_inside_dir(src, resolved):
+            return "bundle scratch_root overlaps a participating source repository tree"
+    return None
 
 
 def run_disconnected_bundle_restore_drill(
@@ -940,6 +1019,7 @@ def run_disconnected_bundle_restore_drill(
     expected_commits: Mapping[str, tuple[str, str]],
     *,
     scratch_root: Path | None = None,
+    expected_branches: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Create temporary offline git bundles, clone with core.longpaths=true, fsck --full, and compare commit/tree."""
     if set(recovery_paths.keys()) != EXPECTED_RECOVERY_15_NAMES:
@@ -949,14 +1029,20 @@ def run_disconnected_bundle_restore_drill(
             "results": {},
             "errors": ["bundle drill requires exact 15 recovery members"],
         }
+    scratch_err = _validate_bundle_scratch_root(scratch_root, recovery_paths)
+    if scratch_err is not None:
+        return {"ok": False, "repos_tested": 0, "results": {}, "errors": [scratch_err]}
     parent_dir = str(scratch_root.resolve()) if scratch_root is not None else None
     tmp_dir = Path(tempfile.mkdtemp(prefix="kw-bd-", dir=parent_dir))
     results: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
+    exp_br = expected_branches or {}
     try:
         for name in sorted(EXPECTED_RECOVERY_15_NAMES):
             exp_c, exp_t = expected_commits[name]
-            rec, err = _restore_single_bundle_member(name, recovery_paths[name], exp_c, exp_t, tmp_dir)
+            rec, err = _restore_single_bundle_member(
+                name, recovery_paths[name], exp_c, exp_t, tmp_dir, exp_branch=exp_br.get(name)
+            )
             results[name] = rec
             if err is not None:
                 errors.append(err)
@@ -1096,6 +1182,7 @@ def _verify_detached_boolean_gates(manifest: Mapping[str, Any], receipt: Mapping
         (bool(receipt.get("blocking_errors")), "detached receipt contains non-empty blocking_errors"),
         (receipt.get("complete_ladder") is not True, "detached receipt did not execute complete certifying ladder"),
         (receipt.get("after_candidate_unchanged") is not True, "post-run candidate verification failed or missing"),
+        (manifest.get("after_candidate_ok") is not True, "manifest after_candidate_ok is not True"),
         (cand.get("ok") is not True or bool(cand.get("errors")), "manifest candidate verification failed or dirty"),
         (receipt.get("retry_unexplained") is True, "unexplained retry recorded in receipt"),
         (receipt.get("interpreter_matches") is not True, "interpreter verification failed or missing"),
@@ -1103,18 +1190,198 @@ def _verify_detached_boolean_gates(manifest: Mapping[str, Any], receipt: Mapping
     return [msg for failed, msg in checks if failed]
 
 
+def _verify_detached_top_level_shas(
+    receipt: Mapping[str, Any],
+    current_candidate_heads: Mapping[str, tuple[str, str]],
+) -> list[str]:
+    desk_c, desk_t = current_candidate_heads.get("kardenwort-desk", ("", ""))
+    vault_c, vault_t = current_candidate_heads.get("vault", ("", ""))
+    checks = (
+        (receipt.get("desk_commit_sha") != desk_c, "receipt desk_commit_sha mismatches current candidate"),
+        (receipt.get("desk_tree_sha") != desk_t, "receipt desk_tree_sha mismatches current candidate"),
+        (receipt.get("vault_commit_sha") != vault_c, "receipt vault_commit_sha mismatches current candidate"),
+        (receipt.get("vault_tree_sha") != vault_t, "receipt vault_tree_sha mismatches current candidate"),
+    )
+    return [msg for failed, msg in checks if failed]
+
+
+def _verify_final_release_log_present(manifest: Mapping[str, Any], expected_mode: str) -> list[str]:
+    if expected_mode != "final":
+        return []
+    cand = manifest.get("candidate") or {}
+    predecessor = cand.get("release_log_predecessor")
+    if not isinstance(predecessor, dict) or _has_pending_value(predecessor.get("release_id")):
+        return ["final mode manifest missing verified release_log_predecessor"]
+    return []
+
+
+def build_independent_verdict_payload(
+    *,
+    manifest_path: Path,
+    receipt_path: Path,
+    verdict: str,
+    auditor_evidence_zid: str,
+    recorded_at: str | None = None,
+) -> dict[str, Any]:
+    """Build an immutable external independent_verdict.json payload bound to manifest and receipt SHAs."""
+    if verdict not in _VALID_INDEPENDENT_VERDICTS:
+        allowed = sorted(_VALID_INDEPENDENT_VERDICTS)
+        raise ValueError(f"invalid independent verdict {verdict!r}; expected one of {allowed}")
+    if _has_pending_value(auditor_evidence_zid):
+        raise ValueError("auditor_evidence_zid must be a non-empty concrete ZID")
+    receipt = _strict_json_loads(receipt_path.read_text(encoding="utf-8"), label=receipt_path.name)
+    if not isinstance(receipt, dict):
+        raise ValueError("receipt must be a JSON object")
+    manifest_sha, _ = _sha256_file(manifest_path)
+    receipt_sha, _ = _sha256_file(receipt_path)
+    return {
+        "schema_version": 1,
+        "run_id": receipt.get("run_id"),
+        "manifest_sha256": manifest_sha,
+        "receipt_sha256": receipt_sha,
+        "desk_commit_sha": receipt.get("desk_commit_sha"),
+        "vault_commit_sha": receipt.get("vault_commit_sha"),
+        "verdict": verdict,
+        "auditor_evidence_zid": str(auditor_evidence_zid).strip(),
+        "recorded_at": recorded_at or datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def write_independent_verdict_artifact(
+    verdict_path: Path,
+    *,
+    manifest_path: Path,
+    receipt_path: Path,
+    verdict: str,
+    auditor_evidence_zid: str,
+    source_roots: Sequence[Path] = (),
+    recorded_at: str | None = None,
+) -> dict[str, Any]:
+    """Write an immutable external independent_verdict.json without mutating snapshot_receipt.json."""
+    if any(_is_inside_dir(verdict_path, src) for src in source_roots):
+        raise ValueError("independent verdict artifact resides inside participating source repository tree")
+    if verdict_path.exists():
+        raise ValueError("independent verdict artifact already exists (overwriting immutable verdict forbidden)")
+    payload = build_independent_verdict_payload(
+        manifest_path=manifest_path,
+        receipt_path=receipt_path,
+        verdict=verdict,
+        auditor_evidence_zid=auditor_evidence_zid,
+        recorded_at=recorded_at,
+    )
+    _atomic_write_json(verdict_path, payload)
+    return payload
+
+
+def _check_verdict_artifact_fields(
+    verdict_obj: Mapping[str, Any],
+    *,
+    manifest_sha: str,
+    receipt_sha: str,
+    receipt: Mapping[str, Any],
+    current_candidate_heads: Mapping[str, tuple[str, str]],
+) -> list[str]:
+    desk_c = current_candidate_heads.get("kardenwort-desk", ("", ""))[0]
+    vault_c = current_candidate_heads.get("vault", ("", ""))[0]
+    verdict_val = verdict_obj.get("verdict")
+    checks = (
+        (verdict_obj.get("schema_version") != 1, "independent verdict schema_version must be 1"),
+        (verdict_val != "GREEN", f"independent verdict must be 'GREEN', got {verdict_val!r}"),
+        (
+            _has_pending_value(verdict_obj.get("auditor_evidence_zid")),
+            "independent verdict missing auditor_evidence_zid",
+        ),
+        (_has_pending_value(verdict_obj.get("recorded_at")), "independent verdict missing recorded_at"),
+        (verdict_obj.get("run_id") != receipt.get("run_id"), "independent verdict run_id mismatches receipt"),
+        (verdict_obj.get("manifest_sha256") != manifest_sha, "independent verdict manifest_sha256 mismatch"),
+        (verdict_obj.get("receipt_sha256") != receipt_sha, "independent verdict receipt_sha256 mismatch"),
+        (verdict_obj.get("desk_commit_sha") != desk_c, "independent verdict desk_commit_sha mismatch"),
+        (verdict_obj.get("vault_commit_sha") != vault_c, "independent verdict vault_commit_sha mismatch"),
+    )
+    return [msg for failed, msg in checks if failed]
+
+
+def _verify_independent_verdict_artifact(
+    verdict_path: Path,
+    *,
+    manifest_sha: str,
+    receipt_sha: str,
+    receipt: Mapping[str, Any],
+    current_candidate_heads: Mapping[str, tuple[str, str]],
+    source_roots: Sequence[Path],
+) -> list[str]:
+    if not verdict_path.is_file():
+        return ["missing detached independent verdict file"]
+    if any(_is_inside_dir(verdict_path, src) for src in source_roots):
+        return ["detached independent verdict resides inside participating source repository tree"]
+    try:
+        verdict_obj = _strict_json_loads(verdict_path.read_text(encoding="utf-8"), label=verdict_path.name)
+    except (OSError, ValueError) as exc:
+        return [f"malformed detached verdict JSON: {type(exc).__name__}: {exc}"]
+    if not isinstance(verdict_obj, dict):
+        return ["malformed detached verdict JSON: verdict must be a JSON object"]
+    return _check_verdict_artifact_fields(
+        verdict_obj,
+        manifest_sha=manifest_sha,
+        receipt_sha=receipt_sha,
+        receipt=receipt,
+        current_candidate_heads=current_candidate_heads,
+    )
+
+
+def _verify_detached_verdict_binding(
+    receipt: Mapping[str, Any],
+    *,
+    verdict_path: Path | None,
+    manifest_sha: str,
+    receipt_sha: str,
+    current_candidate_heads: Mapping[str, tuple[str, str]],
+    source_roots: Sequence[Path],
+) -> list[str]:
+    if verdict_path is not None:
+        return _verify_independent_verdict_artifact(
+            verdict_path,
+            manifest_sha=manifest_sha,
+            receipt_sha=receipt_sha,
+            receipt=receipt,
+            current_candidate_heads=current_candidate_heads,
+            source_roots=source_roots,
+        )
+    errors: list[str] = []
+    if _has_pending_value(receipt.get("independent_verdict")) or receipt.get("independent_verdict") != "GREEN":
+        errors.append(f"independent_verdict must be 'GREEN', got {receipt.get('independent_verdict')!r}")
+    if receipt.get("eligible_for_final_snapshot") is not True:
+        errors.append("receipt eligible_for_final_snapshot must be True without bound independent_verdict.json")
+    return errors
+
+
 def _verify_detached_identities(
     manifest: Mapping[str, Any],
     receipt: Mapping[str, Any],
     *,
     expected_mode: str,
+    current_candidate_heads: Mapping[str, tuple[str, str]],
+    verdict_path: Path | None,
+    manifest_sha: str,
+    receipt_sha: str,
+    source_roots: Sequence[Path],
 ) -> list[str]:
     errors = _verify_detached_mode_and_finalization(manifest, receipt, expected_mode)
-    for req_field in ("run_id", "independent_verdict", "desk_commit_sha", "vault_commit_sha"):
+    for req_field in ("run_id", "desk_commit_sha", "desk_tree_sha", "vault_commit_sha", "vault_tree_sha"):
         if _has_pending_value(receipt.get(req_field)):
             errors.append(f"pending or missing required receipt slot: {req_field}")
-    if receipt.get("independent_verdict") != "GREEN":
-        errors.append(f"independent_verdict must be 'GREEN', got {receipt.get('independent_verdict')!r}")
+    errors.extend(_verify_detached_top_level_shas(receipt, current_candidate_heads))
+    errors.extend(_verify_final_release_log_present(manifest, expected_mode))
+    errors.extend(
+        _verify_detached_verdict_binding(
+            receipt,
+            verdict_path=verdict_path,
+            manifest_sha=manifest_sha,
+            receipt_sha=receipt_sha,
+            current_candidate_heads=current_candidate_heads,
+            source_roots=source_roots,
+        )
+    )
     errors.extend(_verify_detached_boolean_gates(manifest, receipt))
     return errors
 
@@ -1199,6 +1466,7 @@ def verify_detached_release_evidence(
     current_candidate_heads: Mapping[str, tuple[str, str]],
     source_roots: Sequence[Path],
     expected_mode: str = "final",
+    verdict_path: Path | None = None,
 ) -> tuple[bool, list[str]]:
     """Verify detached manifest + receipt binding, 15/15 recovery, remote proof, and zero stale/pending state."""
     files_present, errors = _check_detached_file_locations(manifest_path, receipt_path, source_roots)
@@ -1213,9 +1481,21 @@ def verify_detached_release_evidence(
     if not isinstance(manifest, dict) or not isinstance(receipt, dict):
         return False, ["malformed detached JSON: manifest and receipt must be JSON objects"]
     m_sha, _ = _sha256_file(manifest_path)
+    r_sha, _ = _sha256_file(receipt_path)
     if receipt.get("manifest_sha256") != m_sha:
         errors.append("receipt manifest_sha256 mismatch (manifest altered after receipt binding)")
-    errors.extend(_verify_detached_identities(manifest, receipt, expected_mode=expected_mode))
+    errors.extend(
+        _verify_detached_identities(
+            manifest,
+            receipt,
+            expected_mode=expected_mode,
+            current_candidate_heads=current_candidate_heads,
+            verdict_path=verdict_path,
+            manifest_sha=m_sha,
+            receipt_sha=r_sha,
+            source_roots=source_roots,
+        )
+    )
     errors.extend(_verify_detached_stages(receipt))
     errors.extend(_verify_detached_manifest_revisions(manifest, current_candidate_heads))
     errors.extend(_verify_detached_bundle_proof(receipt, current_candidate_heads))
@@ -1432,11 +1712,18 @@ def _run_recovery_proofs(
     repos = cand["repositories"]
     if not _recovery_members_ready(registry, repos):
         return dict(default_skip), dict(default_skip)
-    rec_paths = {n: registry[n] for n in EXPECTED_RECOVERY_15_NAMES}
-    exp_ct = {n: (repos[n]["commit_sha"], repos[n]["tree_sha"]) for n in EXPECTED_RECOVERY_15_NAMES}
-    exp_bh = {n: (repos[n]["branch"], repos[n]["commit_sha"]) for n in EXPECTED_RECOVERY_15_NAMES}
+    rec_paths: dict[str, Path] = {}
+    exp_ct: dict[str, tuple[str, str]] = {}
+    exp_br: dict[str, str] = {}
+    exp_bh: dict[str, tuple[str, str]] = {}
+    for name in EXPECTED_RECOVERY_15_NAMES:
+        rec = repos[name]
+        rec_paths[name] = registry[name]
+        exp_ct[name] = (rec["commit_sha"], rec["tree_sha"])
+        exp_br[name] = rec["branch"]
+        exp_bh[name] = (rec["branch"], rec["commit_sha"])
     bundle_proof = (
-        run_disconnected_bundle_restore_drill(rec_paths, exp_ct, scratch_root=output_dir)
+        run_disconnected_bundle_restore_drill(rec_paths, exp_ct, scratch_root=output_dir, expected_branches=exp_br)
         if run_bundle_drill
         else dict(default_skip)
     )
@@ -1454,25 +1741,64 @@ def _detect_post_run_candidate_drift(before_cand: Mapping[str, Any], after_cand:
     return drift
 
 
+def _collect_final_mode_policy_errors(
+    mode: str,
+    *,
+    run_bundle_drill: bool,
+    run_remote_proof: bool,
+    has_release_log: bool,
+    complete_ladder: bool,
+) -> list[str]:
+    if mode != "final":
+        return []
+    checks = (
+        (not run_bundle_drill, "final mode forbids skipping 15-member offline bundle restore drill"),
+        (not run_remote_proof, "final mode forbids skipping 15-member read-only remote head proof"),
+        (not has_release_log, "final mode requires a readable --release-log for predecessor reconciliation"),
+        (not complete_ladder, "final mode requires the complete REQUIRED_CERTIFYING_STAGES ladder"),
+    )
+    return [msg for failed, msg in checks if failed]
+
+
+def _read_release_log_input(
+    release_log_path: Path | None,
+    release_log_text: str | None,
+) -> tuple[str | None, str | None]:
+    if release_log_path is None:
+        return release_log_text, None
+    try:
+        if not release_log_path.is_file():
+            return None, f"release log file not found: {release_log_path.name}"
+        return release_log_path.read_text(encoding="utf-8"), None
+    except OSError as exc:
+        return None, f"unreadable release log file {release_log_path.name}: {exc}"
+
+
 def _collect_proof_errors(
+    mode: str,
     run_bundle_drill: bool,
     bundle_proof: Mapping[str, Any],
     run_remote_proof: bool,
     remote_proof: Mapping[str, Any],
 ) -> list[str]:
     errors: list[str] = []
-    if run_bundle_drill and not bundle_proof.get("ok"):
-        errors.extend(bundle_proof.get("errors") or ["bundle drill failed"])
-    if run_remote_proof and not remote_proof.get("ok"):
-        errors.extend(remote_proof.get("errors") or ["remote proof failed"])
+    for requested, proof, fallback in (
+        (run_bundle_drill, bundle_proof, "bundle drill failed"),
+        (run_remote_proof, remote_proof, "remote proof failed"),
+    ):
+        if (requested or mode == "final") and not proof.get("ok"):
+            errors.extend(proof.get("errors") or [fallback])
     return errors
 
 
 def _collect_orchestration_blocking_errors(
     *,
+    mode: str,
     interp_ok: bool,
     interp_err: str | None,
     retry_unexplained: bool,
+    final_policy_errors: Sequence[str],
+    release_log_errors: Sequence[str],
     cand: Mapping[str, Any],
     after_cand: Mapping[str, Any],
     after_drift_errors: Sequence[str],
@@ -1489,12 +1815,14 @@ def _collect_orchestration_blocking_errors(
         (not all_stages_ok, "one or more orchestrated stages failed"),
         (not complete_ladder, "incomplete certifying stage ladder"),
     )
-    errors = [msg for failed, msg in flag_checks if failed]
+    errors = list(final_policy_errors)
+    errors.extend(release_log_errors)
+    errors.extend(msg for failed, msg in flag_checks if failed)
     errors.extend(cand["errors"])
     existing = set(errors)
     errors.extend(f"post-run: {err}" for err in after_cand["errors"] if err not in existing)
     errors.extend(after_drift_errors)
-    errors.extend(_collect_proof_errors(run_bundle_drill, bundle_proof, run_remote_proof, remote_proof))
+    errors.extend(_collect_proof_errors(mode, run_bundle_drill, bundle_proof, run_remote_proof, remote_proof))
     return errors
 
 
@@ -1596,6 +1924,57 @@ def _build_snapshot_manifest_payload(
     }
 
 
+def _execute_orchestration_body(
+    *,
+    registry: Mapping[str, Path],
+    output_dir: Path,
+    stages: Sequence[str],
+    stage_runner: Callable[[str, Path], dict[str, Any]],
+    release_log_path: Path | None,
+    release_log_text: str | None,
+    allow_dirty_vault_log_only: bool,
+    run_bundle_drill: bool,
+    run_remote_proof: bool,
+    final_policy_errors: Sequence[str],
+    before_log_text: str | None,
+    before_log_err: str | None,
+) -> tuple[
+    dict[str, Any],
+    dict[str, Any],
+    list[str],
+    list[str],
+    list[dict[str, Any]],
+    bool,
+    dict[str, Any],
+    dict[str, Any],
+]:
+    default_skip = {"ok": False, "skipped": True, "results": {}, "errors": ["not executed"]}
+    if final_policy_errors:
+        empty_cand: dict[str, Any] = {"ok": False, "repositories": {}, "errors": []}
+        rel_errs = list(filter(None, (before_log_err,)))
+        return empty_cand, dict(empty_cand), [], rel_errs, [], False, dict(default_skip), dict(default_skip)
+    cand = verify_candidate_repositories(
+        registry,
+        recovery_members=list(EXPECTED_RECOVERY_15_NAMES),
+        release_log_text=before_log_text,
+        allow_dirty_vault_log_only=allow_dirty_vault_log_only,
+    )
+    stage_records, all_stages_ok = _run_orchestrated_stages(stages, stage_runner, output_dir / "stage_logs")
+    bundle_proof, remote_proof = _run_recovery_proofs(
+        registry, cand, output_dir, run_bundle_drill=run_bundle_drill, run_remote_proof=run_remote_proof
+    )
+    after_log_text, after_log_err = _read_release_log_input(release_log_path, release_log_text)
+    after_cand = verify_candidate_repositories(
+        registry,
+        recovery_members=list(EXPECTED_RECOVERY_15_NAMES),
+        release_log_text=after_log_text,
+        allow_dirty_vault_log_only=allow_dirty_vault_log_only,
+    )
+    after_drift_errors = _detect_post_run_candidate_drift(cand, after_cand)
+    rel_errs = list(filter(None, (before_log_err, after_log_err)))
+    return cand, after_cand, after_drift_errors, rel_errs, stage_records, all_stages_ok, bundle_proof, remote_proof
+
+
 def run_snapshot_check_orchestration(
     *,
     repo_root: Path,
@@ -1606,6 +1985,7 @@ def run_snapshot_check_orchestration(
     stages: Sequence[str] = REQUIRED_CERTIFYING_STAGES,
     expected_python: Path | None = None,
     release_log_text: str | None = None,
+    release_log_path: Path | None = None,
     retry_reason: str | None = None,
     allow_dirty_vault_log_only: bool = False,
     run_bundle_drill: bool = True,
@@ -1633,24 +2013,38 @@ def run_snapshot_check_orchestration(
     receipt_path = output_dir / "snapshot_receipt.json"
     _atomic_write_json(receipt_path, {"schema_version": 1, "run_id": run_id, "mode": mode, "finalized": False})
 
-    cand = verify_candidate_repositories(
-        registry,
-        recovery_members=list(EXPECTED_RECOVERY_15_NAMES),
-        release_log_text=release_log_text,
-        allow_dirty_vault_log_only=allow_dirty_vault_log_only,
-    )
-    stage_records, all_stages_ok = _run_orchestrated_stages(stages, stage_runner, output_dir / "stage_logs")
-    bundle_proof, remote_proof = _run_recovery_proofs(
-        registry, cand, output_dir, run_bundle_drill=run_bundle_drill, run_remote_proof=run_remote_proof
-    )
-    after_cand = verify_candidate_repositories(
-        registry,
-        recovery_members=list(EXPECTED_RECOVERY_15_NAMES),
-        release_log_text=release_log_text,
-        allow_dirty_vault_log_only=allow_dirty_vault_log_only,
-    )
-    after_drift_errors = _detect_post_run_candidate_drift(cand, after_cand)
     complete_ladder = tuple(stages) == REQUIRED_CERTIFYING_STAGES
+    before_log_text, before_log_err = _read_release_log_input(release_log_path, release_log_text)
+    final_policy_errors = _collect_final_mode_policy_errors(
+        mode,
+        run_bundle_drill=run_bundle_drill,
+        run_remote_proof=run_remote_proof,
+        has_release_log=before_log_text is not None,
+        complete_ladder=complete_ladder,
+    )
+    (
+        cand,
+        after_cand,
+        after_drift_errors,
+        release_log_errors,
+        stage_records,
+        all_stages_ok,
+        bundle_proof,
+        remote_proof,
+    ) = _execute_orchestration_body(
+        registry=registry,
+        output_dir=output_dir,
+        stages=stages,
+        stage_runner=stage_runner,
+        release_log_path=release_log_path,
+        release_log_text=release_log_text,
+        allow_dirty_vault_log_only=allow_dirty_vault_log_only,
+        run_bundle_drill=run_bundle_drill,
+        run_remote_proof=run_remote_proof,
+        final_policy_errors=final_policy_errors,
+        before_log_text=before_log_text,
+        before_log_err=before_log_err,
+    )
 
     manifest_payload = _build_snapshot_manifest_payload(
         run_id=run_id,
@@ -1665,9 +2059,12 @@ def run_snapshot_check_orchestration(
     manifest_sha, manifest_bytes = _sha256_file(manifest_path)
 
     blocking_errors = _collect_orchestration_blocking_errors(
+        mode=mode,
         interp_ok=interp_ok,
         interp_err=interp_err,
         retry_unexplained=retry_unexplained,
+        final_policy_errors=final_policy_errors,
+        release_log_errors=release_log_errors,
         cand=cand,
         after_cand=after_cand,
         after_drift_errors=after_drift_errors,
@@ -1694,7 +2091,7 @@ def run_snapshot_check_orchestration(
         retry_reason=retry_reason,
         retry_unexplained=retry_unexplained,
         complete_ladder=complete_ladder,
-        after_unchanged=bool(after_cand["ok"]) and not after_drift_errors,
+        after_unchanged=all((bool(after_cand["ok"]), not after_drift_errors, not release_log_errors)),
         stage_records=stage_records,
         bundle_proof=bundle_proof,
         remote_proof=remote_proof,

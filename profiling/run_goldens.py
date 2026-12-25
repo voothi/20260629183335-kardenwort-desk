@@ -477,6 +477,12 @@ def _validate_golden_summary_entries(
                 db_val = entry.get(db_key)
                 if isinstance(db_val, bool) or not isinstance(db_val, int) or db_val <= 0:
                     errors.append(f"[{fixture}] invalid {db_key}={db_val!r}")
+            bounds = GOLDEN_FIXTURE_BOUNDS.get(fixture)
+            sent_cnt = entry.get("db_sentence_count")
+            if bounds is not None and type(sent_cnt) is int and not (bounds[0] <= sent_cnt <= bounds[1]):
+                errors.append(
+                    f"[{fixture}] db_sentence_count={sent_cnt} outside GOLDEN_FIXTURE_BOUNDS [{bounds[0]}, {bounds[1]}]"
+                )
     return errors
 
 

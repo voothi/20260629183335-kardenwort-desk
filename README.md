@@ -508,7 +508,7 @@ This MVP overlay is designed as a host-side overlay. When the full `202607021541
 ├── kardenwort_desk.py      # Main CLI entrypoint
 ├── b64util.py              # Base64 transport utility
 ├── requirements.in         # Unpinned Python dependencies list
-├── requirements.txt        # Hashed, pip-compile generated lockfile
+├── requirements.txt        # Pinned pip-compile generated lockfile (unhashed)
 ├── vendor/                 # Vendored third-party dependencies
 ├── config.ini.template     # Configuration template
 ├── release-notes.md        # Release changelog and history
@@ -570,12 +570,12 @@ tests and `live:*` metadata do not certify those engines.
 This project natively supports a hybrid dependency model. You can either use a standard Python environment or a local vendored package for a zero-install runtime.
 
 **1. Package Environment (Standard)**
-If you add or update packages in `requirements.in`, regenerate the secure hashes for `requirements.txt` by running:
+`requirements.txt` is generated with `pip-compile` without `--hash` entries. If you add or update packages in `requirements.in`, regenerate `requirements.txt` by running:
 ```bash
 pip install pip-tools
-pip-compile --generate-hashes requirements.in -o requirements.txt
+pip-compile requirements.in -o requirements.txt
 ```
-To install: `pip install --require-hashes -r requirements.txt`
+To install pinned versions: `pip install -r requirements.txt` (note: `requirements.txt` pins `flake8==7.1.1`; if `flake8` is not installed inside `.\venv`, `scripts/run_quality_gate.py --tier E0` resolves `flake8` from `PATH` until `.\venv` is synced by the owner).
 
 If you plan to run the test suite locally, you must also install the Playwright browsers by running:
 ```bash

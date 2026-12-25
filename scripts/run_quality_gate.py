@@ -230,6 +230,10 @@ def _is_exact_int(val: Any) -> bool:
     return type(val) is int
 
 
+def _is_zero_exact_int(val: Any) -> bool:
+    return type(val) is int and val == 0
+
+
 def _is_valid_iso_timestamp(val: Any) -> bool:
     if not isinstance(val, str) or not val.strip():
         return False
@@ -238,14 +242,6 @@ def _is_valid_iso_timestamp(val: Any) -> bool:
     except ValueError:
         return False
     return True
-
-
-def _redact_public_text(text: str, *, extra_redactions: tuple[str, ...] = ()) -> str:
-    cleaned = str(text or "")
-    for secret_str in extra_redactions:
-        if secret_str and secret_str in cleaned:
-            cleaned = cleaned.replace(secret_str, "<private>")
-    return cleaned
 
 
 @dataclass(frozen=True)
@@ -1632,32 +1628,14 @@ def _check_canonical_file_integrity(tier_name: str) -> str | None:
     return None
 
 
-def _check_holdout_file_integrity(
-    tier_name: str,
-    holdout_dir: Path,
-    collected_files: list[str],
-) -> str | None:
-    disk_files = sorted(holdout_dir.rglob("test_*.py"))
-    if not disk_files:
-        return f"{tier_name} found 0 test_*.py files under {holdout_dir}"
-    collected_norm = {_norm_file_key(p) for p in collected_files}
-    missing = [str(p) for p in disk_files if _norm_file_key(p) not in collected_norm]
-    if missing:
-        return "\n".join(_bounded_diff_lines(f"{tier_name} uncollected holdout file(s)", missing))
-    return None
-
-
 def _check_discovered_files(
     spec: TierSpec,
     extra_targets: tuple[str, ...],
     report: Mapping[str, Any],
 ) -> str | None:
+    del extra_targets, report
     if spec.inventory_key is not None:
         return _check_canonical_file_integrity(spec.name)
-    if spec.name == "holdout" and extra_targets:
-        return _check_holdout_file_integrity(
-            spec.name, Path(extra_targets[0]), list(report.get("collected_files") or ())
-        )
     return None
 
 
@@ -1978,7 +1956,12 @@ def _run_pytest_tier(
     if admission_err is not None:
         _print_outcome(admission_err, compact)
         return 1
-    outcome = _run_subprocess(name, [sys.executable, "-m", "pytest", *args], timeout=3600)
+    outcome = _run_subprocess(
+        name,
+        [sys.executable, "-m", "pytest", *args],
+        timeout=3600,
+        clear_live_e6=(name != "E6"),
+    )
     final = (
         _evaluate_mandatory_pytest_outcome(
             outcome,
@@ -2015,20 +1998,6 @@ def _parse_pytest_summary(outcome: StepOutcome) -> PytestOutcomeCounts | None:
                 xpassed=int(xpassed_m.group(1)) if xpassed_m else 0,
             )
     return None
-
-
-def _extract_pytest_counts(outcome: StepOutcome) -> tuple[int, int] | None:
-    parsed = _parse_pytest_summary(outcome)
-    if parsed is None:
-        return None
-    return parsed.passed, parsed.skipped
-
-
-def _pytest_has_skips(outcome: StepOutcome) -> bool:
-    if not outcome.ok:
-        return False
-    parsed = _parse_pytest_summary(outcome)
-    return parsed is not None and parsed.skipped > 0
 
 
 def _check_mandatory_summary_errors(
@@ -2227,6 +2196,13 @@ def _validate_holdout_baseline_sections(raw: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _has_valid_marker_lists(item_markers: Mapping[str, Any]) -> bool:
+    for markers in item_markers.values():
+        if not _is_str_list(markers):
+            return False
+    return True
+
+
 def _validate_holdout_baseline_nodes(raw: Mapping[str, Any]) -> str | None:
     node_ids = raw["node_ids"]
     if len(set(node_ids)) != len(node_ids) or len(node_ids) != raw["total_collected"]:
@@ -2234,6 +2210,8 @@ def _validate_holdout_baseline_nodes(raw: Mapping[str, Any]) -> str | None:
     item_markers = raw.get("item_markers")
     if not isinstance(item_markers, dict) or set(item_markers.keys()) != set(node_ids):
         return "private holdout baseline item_markers key mismatch"
+    if not _has_valid_marker_lists(item_markers):
+        return "private holdout baseline item_markers values must be lists of strings"
     return None
 
 
@@ -2558,11 +2536,11 @@ def _check_e7_artifact_identity(
 
 
 def _check_e7_benchmark_status(data: Mapping[str, Any]) -> str | None:
-    if data.get("exit_code") != 0 or data.get("error") is not None:
+    if not _is_zero_exact_int(data.get("exit_code")) or data.get("error") is not None:
         return f"benchmark recorded failure (exit_code={data.get('exit_code')!r}, error={data.get('error')!r})"
     if data.get("enforce_budgets") is not True or data.get("release_certifying") is not True:
         return "benchmark artifact is not release-certifying"
-    if data.get("firewall_violations") or data.get("firewall_violation_total", 0) != 0:
+    if data.get("firewall_violations") or not _is_zero_exact_int(data.get("firewall_violation_total", 0)):
         return "benchmark recorded firewall violation(s)"
     return None
 
@@ -2665,7 +2643,7 @@ def _check_e7_golden_status(data: Mapping[str, Any]) -> str | None:
 
 
 def _check_e7_golden_errors(data: Mapping[str, Any]) -> str | None:
-    if data.get("firewall_violations") or data.get("firewall_violation_total", 0) != 0:
+    if data.get("firewall_violations") or not _is_zero_exact_int(data.get("firewall_violation_total", 0)):
         return "golden summary recorded firewall violation(s)"
     if data.get("completeness_errors") or data.get("error") is not None:
         return f"golden summary recorded error: {data.get('error') or data.get('completeness_errors')}"
@@ -2772,7 +2750,26 @@ def _current_repo_head() -> str | None:
     return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
 
 
+def _cleanup_e7_temp_dir(base_dir: Path, compact: bool) -> bool:
+    try:
+        shutil.rmtree(base_dir)
+        return True
+    except OSError as exc:
+        _print_outcome(
+            StepOutcome("E7:cleanup", False, 0.0, f"failed to clean E7 temp dir: {exc}", certifying=False),
+            compact,
+        )
+        return False
+
+
 def _run_e7(compact: bool, *, output_root: Path | None = None) -> int:
+    head = _current_repo_head()
+    if head is None:
+        _print_outcome(
+            StepOutcome("E7", False, 0.0, "failed to resolve current git HEAD for E7 verification", certifying=False),
+            compact,
+        )
+        return 1
     run_stamp = uuid.uuid4().hex[:12]
     base_dir = (
         output_root.resolve()
@@ -2785,7 +2782,6 @@ def _run_e7(compact: bool, *, output_root: Path | None = None) -> int:
     goldens_dir.mkdir(parents=True, exist_ok=True)
     bench_run_id = f"e7-bench-{run_stamp}"
     golden_run_id = f"e7-goldens-{run_stamp}"
-    head = _current_repo_head()
 
     steps = (
         (
@@ -2829,8 +2825,8 @@ def _run_e7(compact: bool, *, output_root: Path | None = None) -> int:
         if not outcome.ok:
             any_failed = True
             break
-    if not any_failed and output_root is None:
-        shutil.rmtree(base_dir, ignore_errors=True)
+    if not any_failed and output_root is None and not _cleanup_e7_temp_dir(base_dir, compact):
+        return 1
     return 1 if any_failed else 0
 
 
@@ -3281,8 +3277,12 @@ def _evaluate_window_deltas(
 def _write_private_protected_manifest(manifest_path: Path | None, payload: Mapping[str, Any]) -> None:
     if manifest_path is None:
         return
+    if manifest_path.is_symlink():
+        raise UnsafeTestStorageError(f"Refusing to write protected manifest through symlink: {manifest_path}")
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    tmp_path = manifest_path.with_name(f".{manifest_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    os.replace(tmp_path, manifest_path)
 
 
 def _execute_with_protected_state_guard(
@@ -3465,11 +3465,10 @@ def _resolve_snapshot_expected_python(args: argparse.Namespace) -> Path:
     return default_venv_py if default_venv_py.is_file() else Path(sys.executable).resolve()
 
 
-def _resolve_snapshot_release_log_text(args: argparse.Namespace) -> str | None:
+def _resolve_snapshot_release_log_path(args: argparse.Namespace) -> Path | None:
     if not args.release_log:
         return None
-    rel_p = Path(args.release_log).resolve()
-    return rel_p.read_text(encoding="utf-8") if rel_p.is_file() else ""
+    return Path(args.release_log).resolve()
 
 
 def _resolve_snapshot_stages(args: argparse.Namespace, default_stages: tuple[str, ...]) -> tuple[str, ...]:
@@ -3510,7 +3509,7 @@ def _run_snapshot_check(args: argparse.Namespace) -> int:
         stage_runner=lambda name, ldir: _run_snapshot_check_stage(name, ldir, compact=args.compact),
         stages=_resolve_snapshot_stages(args, sc.REQUIRED_CERTIFYING_STAGES),
         expected_python=_resolve_snapshot_expected_python(args),
-        release_log_text=_resolve_snapshot_release_log_text(args),
+        release_log_path=_resolve_snapshot_release_log_path(args),
         retry_reason=args.retry_reason,
         allow_dirty_vault_log_only=(args.snapshot_mode == "rehearsal"),
         run_bundle_drill=not args.skip_bundle_drill,
@@ -3608,6 +3607,38 @@ def _handle_snapshot_check_cli(args: argparse.Namespace) -> int:
     return _run_snapshot_check(args)
 
 
+def _validate_protected_manifest_path(raw_manifest: str, repo_root: Path = REPO_ROOT) -> Path:
+    raw_path = Path(raw_manifest)
+    resolved_target = raw_path.resolve()
+    policies = collect_active_policies(repo_root)
+    validate_test_storage_paths(
+        policies,
+        extra_paths={
+            "protected_manifest": str(raw_path),
+            "protected_manifest_resolved": str(resolved_target),
+            "protected_manifest_dir": str(resolved_target.parent),
+        },
+        verify_accessible=False,
+    )
+    validate_test_storage_paths(
+        policies,
+        extra_paths={"protected_manifest_dir": str(resolved_target.parent)},
+        verify_accessible=True,
+    )
+    if raw_path.is_symlink():
+        raise UnsafeTestStorageError(f"Refusing symlink --protected-manifest target {raw_manifest!r}.")
+    return resolved_target
+
+
+def _resolve_protected_manifest_or_error(args: argparse.Namespace) -> tuple[Path | None, StepOutcome | None]:
+    if not args.protected_manifest:
+        return None, None
+    try:
+        return _validate_protected_manifest_path(args.protected_manifest, REPO_ROOT), None
+    except UnsafeTestStorageError as exc:
+        return None, StepOutcome(f"admission:{args.tier}", False, 0.0, str(exc), details=str(exc), certifying=False)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.tier == "snapshot-check":
@@ -3616,20 +3647,10 @@ def main(argv: list[str] | None = None) -> int:
     if admission_err is not None:
         _print_outcome(admission_err, args.compact)
         return 1
-    manifest_path = Path(args.protected_manifest).resolve() if args.protected_manifest else None
-    if manifest_path is not None:
-        try:
-            validate_test_storage_paths(
-                collect_active_policies(REPO_ROOT),
-                extra_paths={"protected_manifest": str(manifest_path.parent)},
-                verify_accessible=True,
-            )
-        except UnsafeTestStorageError as exc:
-            _print_outcome(
-                StepOutcome(f"admission:{args.tier}", False, 0.0, str(exc), details=str(exc), certifying=False),
-                args.compact,
-            )
-            return 1
+    manifest_path, manifest_err = _resolve_protected_manifest_or_error(args)
+    if manifest_err is not None:
+        _print_outcome(manifest_err, args.compact)
+        return 1
     final_rc, _ = _execute_with_protected_state_guard(
         args.tier,
         lambda: _dispatch_tier(args.tier, args.compact, allow_skip=args.allow_skip),

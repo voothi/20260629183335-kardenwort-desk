@@ -185,13 +185,39 @@ def _collect_user_requested_fixtures(item: Any, conftest_norm: str) -> set[str]:
     return _expand_fixture_dependencies(_seed_user_fixture_roots(item, fi, conftest_norm), name2defs)
 
 
+_WRITE_OPEN_MODE_CHARS = frozenset({"w", "a", "x", "+"})
+_WRITE_OPEN_FLAGS = (
+    getattr(os, "O_WRONLY", 1)
+    | getattr(os, "O_RDWR", 2)
+    | getattr(os, "O_CREAT", 0)
+    | getattr(os, "O_APPEND", 0)
+    | getattr(os, "O_TRUNC", 0)
+)
+
+
 def _path_in_stdlib_prefixes(norm_path: str) -> bool:
     return any(norm_path == exact or norm_path.startswith(pref) for exact, pref in _STDLIB_PREFIXES)
 
 
-def _is_ignored_open_target(args: tuple[Any, ...]) -> bool:
-    if not args or not isinstance(args[0], (str, bytes, os.PathLike)):
+def _mode_is_write(mode: Any) -> bool:
+    return isinstance(mode, str) and bool(set(mode) & _WRITE_OPEN_MODE_CHARS)
+
+
+def _flags_are_write(flags: Any) -> bool:
+    return type(flags) is int and bool(flags & _WRITE_OPEN_FLAGS)
+
+
+def _is_write_open(args: tuple[Any, ...]) -> bool:
+    if len(args) > 1 and _mode_is_write(args[1]):
         return True
+    return len(args) > 2 and _flags_are_write(args[2])
+
+
+def _is_ignored_open_target(args: tuple[Any, ...]) -> bool:
+    if not args or _is_write_open(args):
+        return False
+    if not isinstance(args[0], (str, bytes, os.PathLike)):
+        return False
     raw = os.fspath(args[0])
     text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
     norm = os.path.normcase(os.path.abspath(text))
@@ -200,6 +226,8 @@ def _is_ignored_open_target(args: tuple[Any, ...]) -> bool:
 
 def _describe_open_operation(args: tuple[Any, ...]) -> str:
     mode = str(args[1]) if len(args) > 1 and args[1] is not None else "r"
+    if args and type(args[0]) is int:
+        return f"file_io:open(fd,mode={mode})"
     return f"file_io:open(mode={mode})"
 
 
@@ -221,6 +249,7 @@ class _E1PuritySentinel:
         self._seen_keys: set[tuple[str, str, str]] = set()
         self._orig_mock_new: Any = None
         self._orig_patch_start: Any = None
+        self._orig_patch_dict: Any = None
         self._armed = False
 
     def arm(self) -> None:
@@ -247,6 +276,7 @@ class _E1PuritySentinel:
         sentinel = self
         self._orig_mock_new = _unittest_mock.NonCallableMock.__new__
         self._orig_patch_start = _unittest_mock._patch.start
+        self._orig_patch_dict = _unittest_mock._patch_dict._patch_dict
 
         def _guarded_mock_new(cls: Any, *args: Any, **kwargs: Any) -> Any:
             if not _frame_in_framework_or_import(sentinel.active_phase, sentinel.harness_files_norm):
@@ -258,8 +288,14 @@ class _E1PuritySentinel:
                 sentinel.record("mock:unittest.mock.patch")
             return sentinel._orig_patch_start(patch_self)
 
+        def _guarded_patch_dict(patch_self: Any) -> Any:
+            if not _frame_in_framework_or_import(sentinel.active_phase, sentinel.harness_files_norm):
+                sentinel.record("mock:unittest.mock.patch.dict")
+            return sentinel._orig_patch_dict(patch_self)
+
         _unittest_mock.NonCallableMock.__new__ = _guarded_mock_new  # type: ignore[method-assign]
         _unittest_mock._patch.start = _guarded_patch_start  # type: ignore[method-assign]
+        _unittest_mock._patch_dict._patch_dict = _guarded_patch_dict  # type: ignore[method-assign]
 
     def _restore_mock_guards(self) -> None:
         if self._orig_mock_new is not None:
@@ -268,6 +304,9 @@ class _E1PuritySentinel:
         if self._orig_patch_start is not None:
             _unittest_mock._patch.start = self._orig_patch_start  # type: ignore[method-assign]
             self._orig_patch_start = None
+        if self._orig_patch_dict is not None:
+            _unittest_mock._patch_dict._patch_dict = self._orig_patch_dict  # type: ignore[method-assign]
+            self._orig_patch_dict = None
 
     def record(self, operation: str, *, nodeid: str | None = None, phase: str | None = None) -> None:
         nid = nodeid or self.active_nodeid
