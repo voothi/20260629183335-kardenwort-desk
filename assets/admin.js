@@ -1699,6 +1699,14 @@ function _filterNonEmptyStrings(items) {
     return items.filter((entry) => typeof entry === 'string' && entry.trim() !== '');
 }
 
+function _formatAmbiguousLegacyHeaders(ambiguous) {
+    const preview = ambiguous.slice(0, 6).join(', ');
+    if (ambiguous.length > 6) {
+        return `${preview} (+${ambiguous.length - 6} more)`;
+    }
+    return preview;
+}
+
 function formatTsvImportDiagnostics(res) {
     const quality = typeof res.transfer_quality === 'string' ? res.transfer_quality.trim() : '';
     const ambiguous = _filterNonEmptyStrings(res.ambiguous_legacy_headers);
@@ -1708,7 +1716,7 @@ function formatTsvImportDiagnostics(res) {
         notes.push(`transfer_quality=${quality}`);
     }
     if (ambiguous.length > 0) {
-        notes.push(`ambiguous_legacy_headers=${ambiguous.slice(0, 6).join(', ')}`);
+        notes.push(`ambiguous_legacy_headers=${_formatAmbiguousLegacyHeaders(ambiguous)}`);
     }
     if (warnings.length > 0) {
         notes.push(`warnings=${warnings.join(' | ')}`);
@@ -1904,8 +1912,9 @@ async function openTsvInspectorModal(session) {
     const langPart = (session.source_language || session.source_lang) ? `.${session.source_language || session.source_lang}` : '';
     const rawFilename = `${session.zid}${slugPart}${langPart}.tsv`;
     const tsvFilename = rawFilename.replace(/[\\/:*?"<>|\r\n]+/g, '_');
+    let resolvedTsvFilename = tsvFilename;
     downloadBtn.setAttribute('href', '#download-tsv');
-    downloadBtn.setAttribute('download', tsvFilename);
+    downloadBtn.setAttribute('download', resolvedTsvFilename);
     let loadedTsvBytes = null;
     const canDownload = () => !isStaleOrAborted(reqSeq, tsvInspectorSeq, controller, null);
     downloadBtn.onclick = async (e) => {
@@ -1917,7 +1926,7 @@ async function openTsvInspectorModal(session) {
                     throw new Error('TSV download exceeds maximum allowed size');
                 }
                 const blob = new Blob([loadedTsvBytes], { type: 'text/tab-separated-values;charset=utf-8' });
-                triggerBlobDownload(blob, tsvFilename);
+                triggerBlobDownload(blob, resolvedTsvFilename);
             } else {
                 await downloadAuthenticatedBlob(tsvEndpoint, tsvFilename, MAX_ADMIN_DOWNLOAD_BYTES, {
                     signal: controller ? controller.signal : undefined,
@@ -1955,6 +1964,8 @@ async function openTsvInspectorModal(session) {
         const text = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes);
         if (isStaleOrAborted(reqSeq, tsvInspectorSeq, controller, null)) return;
 
+        resolvedTsvFilename = resolveDownloadFilename(resp, tsvFilename);
+        downloadBtn.setAttribute('download', resolvedTsvFilename);
         const logicalRowCount = parseDeskTsvRowCountHeader(resp.headers.get('X-Desk-TSV-Row-Count'));
         const sizeKb = (rawBytes.byteLength / 1024).toFixed(1);
         loadedTsvBytes = rawBytes;

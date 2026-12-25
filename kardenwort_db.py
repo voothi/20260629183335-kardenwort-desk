@@ -43,10 +43,12 @@ from kardenwort_admin_contracts import (
 )
 from kardenwort_bundle_contracts import (
     BundleContractError,
+    MAX_PATH_COMPONENT_CHARS,
     SAVE_MODE_REPLACE,
     SAVE_MODE_SPARSE,
     SentenceObservation,
     classify_direct_sentence,
+    is_safe_path_component,
     normalize_sentence_text,
     parse_strict_coord_int,
     parse_strict_leitner_box,
@@ -84,7 +86,9 @@ def _kw_contains_ci(haystack: Optional[str], needle: Optional[str]) -> int:
 
 def _resolve_create_project_slug(slug: Any, clean_title: str) -> str:
     if slug is None or slug == "":
-        return re.sub(r"[^a-zA-Z0-9_\-]+", "-", clean_title.lower()).strip("-") or "project"
+        raw_auto = re.sub(r"[^a-zA-Z0-9_\-]+", "-", clean_title.lower()).strip("-")
+        capped = raw_auto[:MAX_PATH_COMPONENT_CHARS].strip("-.")
+        return capped if capped and is_safe_path_component(capped) else "project"
     try:
         validated = validate_safe_path_component(slug, field_name="slug", allow_empty=False)
     except BundleContractError as err:

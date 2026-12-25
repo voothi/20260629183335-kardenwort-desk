@@ -3348,7 +3348,6 @@ def test_step720_phase1_v3_sentence_symmetry_path_ids_and_leitner_box_contracts(
                 words=[base_word],
                 headers=headers,
                 data_rows=rows,
-                sanitize_translation_fn=lambda _v: "",
             )
         assert m_exc.value.error_code == "INVALID_STATE", bad_patch
 
@@ -3647,3 +3646,198 @@ def test_step720_phase3_snapshot_check_and_quality_gate_pure_guards():
         "_resolve_snapshot_release_log_text",
     ):
         assert not hasattr(rqg, removed), removed
+
+
+def test_step721_phase1_windows_reserved_stems_tsv_paths_and_dead_kwarg():
+    """Step 7.21 Phase 1 (Items 1, 3, 4): Windows DOS stems, v1/v2/v3 safe-path symmetry, and removed kwarg."""
+    import inspect
+    import json
+    import kardenwort_bundle_contracts as bc
+    import kardenwort_tsv_contracts as tc
+
+    # 1. Item 3: Pure Windows reserved DOS device stem rejection across path and ZID validators
+    reserved_samples = (
+        "CON", "con", "PRN", "prn", "AUX", "aux", "NUL", "nul",
+        "COM1", "com5", "COM9", "LPT1", "lpt4", "LPT9",
+        "CON.txt", "nul.de.tsv", "COM1.txt", "Lpt9.foo.bar",
+    )
+    for stem in reserved_samples:
+        assert bc.is_windows_reserved_device_name(stem) is True, stem
+        assert bc.is_safe_path_component(stem) is False, stem
+        with pytest.raises(bc.BundleContractError) as sp_exc:
+            bc.validate_safe_path_component(stem, field_name="slug")
+        assert sp_exc.value.error_code == "INVALID_PAYLOAD", stem
+
+    for zid_stem in ("CON", "con", "PRN", "AUX", "nul", "COM1", "COM9", "LPT1", "LPT9"):
+        with pytest.raises(bc.BundleContractError) as pz_exc:
+            bc.validate_parent_session_zid(zid_stem)
+        assert pz_exc.value.error_code == "INVALID_STATE", zid_stem
+        with pytest.raises(tc.TsvContractError) as iz_exc:
+            tc.validate_explicit_import_zid(zid_stem, field_name="session_zid")
+        assert iz_exc.value.error_code == "INVALID_PAYLOAD", zid_stem
+
+    for safe_ident in ("console", "com0", "com10", "lpt0", "lpt10", "20261225-con", "dr.smith"):
+        assert bc.is_windows_reserved_device_name(safe_ident) is False, safe_ident
+        assert bc.is_safe_path_component(safe_ident) is True, safe_ident
+        assert bc.validate_safe_path_component(safe_ident, field_name="slug") == safe_ident
+
+    assert bc.is_windows_reserved_device_name("") is False
+    for safe_zid in ("console", "com10", "20261225-con", "20261225140001"):
+        assert bc.validate_parent_session_zid(safe_zid) == safe_zid
+        assert tc.validate_explicit_import_zid(safe_zid, field_name="session_zid") == safe_zid
+
+    # 2. Item 1: v1 and v2 metadata enforce the same safe-path validation on session.slug and session.source_language
+    headers = [
+        "TokenOrder",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "Quotation",
+        "WordSource",
+        "WordDestination",
+    ]
+    rows = [["0", "1", "Das Haus.", "Haus", "Haus", "house"]]
+    hdr_sha = tc.compute_tsv_headers_sha256(headers)
+    row_sha = tc.compute_tsv_row_sha256(rows[0], header_count=len(headers))
+
+    def _build_legacy_meta_line(version: int, slug_val: str, lang_val: str) -> str:
+        env = {
+            "version": version,
+            "headers_sha256": hdr_sha,
+            "row_count": 1,
+            "session": {
+                "slug": slug_val,
+                "source_language": lang_val,
+                "target_language": "en",
+                "text_mode": "single",
+                "source_raw_text": "Das Haus.",
+            },
+            "sentences": [
+                {
+                    "sentence_index": 1,
+                    "sentence_source": "Das Haus.",
+                    "sentence_destination": None,
+                    "sentence_destination2": None,
+                    "sentence_source_ipa": None,
+                    "sentence_source_audio": None,
+                    "text_provenance": None,
+                }
+            ],
+            "rows": [
+                {
+                    "ordinal": 0,
+                    "sentence_index": 1,
+                    "token_order": 0,
+                    "quotation": "Haus",
+                    "lemma": "Haus",
+                    "row_sha256": row_sha,
+                    "word_provenance": None,
+                }
+            ],
+        }
+        if version == 2:
+            env["overview_selections"] = []
+        return f"{tc.DESK_TSV_META_PREFIX} {json.dumps(env, ensure_ascii=True, separators=(',', ':'))}"
+
+    for ver in (1, 2):
+        # Valid dotted slug and BCP-47 language pass on v1 and v2
+        ok_line = _build_legacy_meta_line(ver, "dr.smith", "zh-Hans")
+        ok_res = tc.validate_tsv_records_for_restore([ok_line], headers, rows, session_zid="20261225140001")
+        assert ok_res["desk_meta"]["session"]["slug"] == "dr.smith"
+        assert ok_res["desk_meta"]["session"]["source_language"] == "zh-Hans"
+
+        # Unsafe slug or source_language fails fast with INVALID_PAYLOAD on both v1 and v2
+        for bad_slug, bad_lang in (
+            ("../../v2_escaped", "de"),
+            ("has space", "de"),
+            ("CON", "de"),
+            ("COM1.txt", "de"),
+            ("a" * (bc.MAX_PATH_COMPONENT_CHARS + 1), "de"),
+            ("ok-slug", "../de"),
+            ("ok-slug", "LPT9"),
+            ("ok-slug", "de en"),
+        ):
+            bad_line = _build_legacy_meta_line(ver, bad_slug, bad_lang)
+            with pytest.raises(tc.TsvContractError) as leg_exc:
+                tc.validate_tsv_records_for_restore([bad_line], headers, rows, session_zid="20261225140001")
+            assert leg_exc.value.error_code == "INVALID_PAYLOAD", (ver, bad_slug, bad_lang)
+
+    # 3. Item 1: v3 writer (_build_meta_session_obj / build_desk_tsv_metadata_comment) fails fast with INVALID_STATE
+    base_sess = {
+        "slug": "safe-slug",
+        "source_language": "de",
+        "target_language": "en",
+        "text_mode": "single",
+        "source_raw_text": "Das Haus.",
+    }
+    base_sent = {
+        "sentence_index": 1,
+        "sentence_source": "Das Haus.",
+        "sentence_destination": None,
+        "sentence_destination2": None,
+        "sentence_source_ipa": None,
+        "sentence_source_audio": None,
+        "text_provenance": None,
+    }
+    base_word = {
+        "sentence_index": 1,
+        "token_order": 0,
+        "quotation": "Haus",
+        "inflected_form": None,
+        "lemma": "Haus",
+        "pos": None,
+        "gender": None,
+        "morphology": None,
+        "ipa": None,
+        "word_destination": "house",
+        "word_destination_inflected": None,
+        "selected": 0,
+        "leitner_box": 1,
+        "leitner_due": None,
+        "deck": None,
+        "classification_oxford": None,
+        "classification_goethe": None,
+        "word_provenance": None,
+        "extra_fields": {},
+    }
+    for empty_sess_patch in ({"slug": ""}, {"slug": None}, {"source_language": ""}, {"source_language": None}):
+        ok_comment = tc.build_desk_tsv_metadata_comment(
+            session=dict(base_sess, **empty_sess_patch),
+            sentences=[base_sent],
+            words=[base_word],
+            headers=headers,
+            data_rows=rows,
+        )
+        assert ok_comment.startswith(tc.DESK_TSV_META_PREFIX)
+
+    for bad_sess_patch in (
+        {"slug": "../../escaped"},
+        {"slug": "has space"},
+        {"slug": "CON"},
+        {"slug": "COM1.txt"},
+        {"slug": 123},
+        {"source_language": "../de"},
+        {"source_language": "NUL"},
+        {"source_language": "de en"},
+        {"source_language": 123},
+    ):
+        with pytest.raises(tc.TsvContractError) as emit_exc:
+            tc.build_desk_tsv_metadata_comment(
+                session=dict(base_sess, **bad_sess_patch),
+                sentences=[base_sent],
+                words=[base_word],
+                headers=headers,
+                data_rows=rows,
+            )
+        assert emit_exc.value.error_code == "INVALID_STATE", bad_sess_patch
+
+    # 4. Item 4: sanitize_translation_fn removed from build_desk_tsv_metadata_comment
+    assert "sanitize_translation_fn" not in inspect.signature(tc.build_desk_tsv_metadata_comment).parameters
+    with pytest.raises(TypeError):
+        tc.build_desk_tsv_metadata_comment(
+            session=base_sess,
+            sentences=[base_sent],
+            words=[base_word],
+            headers=headers,
+            data_rows=rows,
+            sanitize_translation_fn=lambda v: v,
+        )

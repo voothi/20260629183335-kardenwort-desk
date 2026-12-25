@@ -2771,6 +2771,7 @@ _GOVERNED_JS_SLICES: dict[str, tuple[str, ...]] = {
         "buildAdminBatchHeaders",
         "renderAdminSessionsErrorState",
         "_filterNonEmptyStrings",
+        "_formatAmbiguousLegacyHeaders",
         "formatTsvImportDiagnostics",
         "setTsvInspectorCopyReady",
     ),

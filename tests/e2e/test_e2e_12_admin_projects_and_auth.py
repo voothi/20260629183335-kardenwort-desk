@@ -2131,3 +2131,144 @@ def test_e2e_12_step720_phase2_upload_diagnostics_inspector_guards_nav_reflow_an
     assert all("STALE_R3_FAILURE" not in n["msg"] for n in refresh_res["notices"]), refresh_res
 
     assert page_errors == [], page_errors
+
+
+def test_step721_phase1_admin_inspector_cached_filename_and_overflow_diag(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.21 Phase 1 (Item 5): cached Content-Disposition filename reuse and (+N more) overflow diagnostics."""
+    db = e2e_world.adapter.db
+    zid_dl = "20261225210001"
+    zid_ov9 = "20261225210002"
+    zid_ov6 = "20261225210003"
+    page_errors: list[str] = []
+    e2e_page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    db.save_session_bundle(
+        session={
+            "zid": zid_dl,
+            "slug": "stale-row-slug",
+            "source_language": "de",
+            "target_language": "en",
+            "text_mode": "single",
+            "source_raw_text": "Das Haus.",
+        },
+        sentences=[{"session_zid": zid_dl, "sentence_index": 1, "sentence_source": "Das Haus."}],
+        words=[{
+            "session_zid": zid_dl,
+            "sentence_index": 1,
+            "token_order": 0,
+            "quotation": "Haus",
+            "lemma": "Haus",
+            "word_destination": "house",
+            "selected": 1,
+        }],
+    )
+
+    e2e_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+    e2e_page.get_by_test_id("admin-tab-sessions").click()
+    dl_row = e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{zid_dl}"]')
+    expect(dl_row).to_be_visible()
+
+    # Mutate slug in SQLite after table render so server Content-Disposition differs from cached table row slug
+    with db.get_connection() as conn:
+        conn.execute("UPDATE sessions SET slug = ? WHERE zid = ?;", ("fresh-server-slug", zid_dl))
+
+    e2e_page.evaluate(
+        """(targetZid) => {
+            window.__blobDownloadNames = [];
+            window.__tsvFetchCount = 0;
+            const origFetch = window.fetch.bind(window);
+            window.fetch = (url, opts) => {
+                if (String(url).includes(`/api/v1/sessions/${targetZid}/tsv`)) {
+                    window.__tsvFetchCount += 1;
+                }
+                return origFetch(url, opts);
+            };
+            const origCreate = document.createElement.bind(document);
+            document.createElement = (tag, opts) => {
+                const el = origCreate(tag, opts);
+                if (String(tag).toLowerCase() === 'a') {
+                    const origClick = el.click.bind(el);
+                    el.click = () => {
+                        if (el.download) window.__blobDownloadNames.push(el.download);
+                        return origClick();
+                    };
+                }
+                return el;
+            };
+        }""",
+        zid_dl,
+    )
+
+    modal = e2e_page.get_by_test_id("admin-tsv-modal")
+    dl_btn = e2e_page.locator("#btn-tsv-download")
+    copy_btn = e2e_page.locator("#btn-tsv-copy")
+    close_btn = e2e_page.locator("#btn-tsv-modal-close")
+
+    with e2e_page.expect_response(lambda r: f"/api/v1/sessions/{zid_dl}/tsv" in r.url and r.status == 200):
+        dl_row.locator(".btn-view-tsv").click()
+    expect(modal).to_be_visible()
+    expect(e2e_page.locator("#tsv-modal-stats")).to_have_attribute("data-row-count-state", "verified")
+    expect(copy_btn).to_be_enabled()
+
+    expected_dl_name = f"{zid_dl}-fresh-server-slug.de.tsv"
+    expect(dl_btn).to_have_attribute("download", expected_dl_name)
+
+    # Cached-bytes click MUST reuse Content-Disposition filename without issuing a second network fetch
+    dl_btn.click()
+    e2e_page.wait_for_function("() => window.__blobDownloadNames.length === 1")
+    assert e2e_page.evaluate("() => window.__blobDownloadNames") == [expected_dl_name]
+    assert e2e_page.evaluate("() => window.__tsvFetchCount") == 1
+    close_btn.click()
+    expect(modal).to_be_hidden()
+
+    # Item 5: 9 ambiguous legacy headers show first 6 + (+3 more) via safe textContent; 6 headers show no (+N more)
+    nine_custom = [
+        "<img_h1>", "CustomH2", "CustomH3", "CustomH4", "CustomH5",
+        "CustomH6", "CustomH7", "CustomH8", "CustomH9",
+    ]
+    six_custom = ["SixH1", "SixH2", "SixH3", "SixH4", "SixH5", "SixH6"]
+    base_cols = ["SentenceSourceIndex", "TokenOrder", "SentenceSource", "Quotation", "WordSource", "WordDestination"]
+    base_vals = ["1", "0", "Das Haus.", "Haus", "Haus", "house"]
+    tsv_9 = "\t".join(base_cols + nine_custom) + "\n" + "\t".join(base_vals + [f"v{i}" for i in range(9)]) + "\n"
+    tsv_6 = "\t".join(base_cols + six_custom) + "\n" + "\t".join(base_vals + [f"v{i}" for i in range(6)]) + "\n"
+
+    e2e_page.evaluate(
+        """(items) => {
+            const dt = new DataTransfer();
+            for (const item of items) {
+                dt.items.add(new File([item.text], item.name, { type: 'text/tab-separated-values' }));
+            }
+            const zone = document.getElementById('sessions-drop-zone');
+            zone.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        }""",
+        [
+            {"name": f"{zid_ov9}-overflow9.de.tsv", "text": tsv_9},
+            {"name": f"{zid_ov6}-exact6.de.tsv", "text": tsv_6},
+        ],
+    )
+
+    ov9_item = e2e_page.locator(f'[data-testid="admin-import-result"][data-filename="{zid_ov9}-overflow9.de.tsv"]')
+    ov6_item = e2e_page.locator(f'[data-testid="admin-import-result"][data-filename="{zid_ov6}-exact6.de.tsv"]')
+    expect(ov9_item).to_have_attribute("data-outcome", "imported")
+    expect(ov6_item).to_have_attribute("data-outcome", "imported")
+
+    diag9 = ov9_item.get_by_test_id("admin-import-diagnostics")
+    expect(diag9).to_be_visible()
+    diag9_text = diag9.text_content() or ""
+    expected_diag9 = (
+        "ambiguous_legacy_headers=<img_h1>, CustomH2, CustomH3, CustomH4, CustomH5, CustomH6 (+3 more)"
+    )
+    assert expected_diag9 in diag9_text, diag9_text
+    assert "CustomH7" not in diag9_text and "CustomH8" not in diag9_text and "CustomH9" not in diag9_text
+    assert diag9.locator("img").count() == 0
+
+    diag6 = ov6_item.get_by_test_id("admin-import-diagnostics")
+    expect(diag6).to_be_visible()
+    diag6_text = diag6.text_content() or ""
+    assert "ambiguous_legacy_headers=SixH1, SixH2, SixH3, SixH4, SixH5, SixH6" in diag6_text, diag6_text
+    assert "(+" not in diag6_text, diag6_text
+
+    assert page_errors == [], page_errors

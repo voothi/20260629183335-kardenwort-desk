@@ -30,6 +30,14 @@ VALID_TABULAR_AUTHORITIES = frozenset({
 _ZERO_ZID_SENTINEL = "00000000000000"
 _SAFE_SESSION_ZID_RE = re.compile(r"^[0-9A-Za-z_-]{1,128}\Z")
 _FORBIDDEN_PATH_COMPONENT_CHARS = frozenset('/\\:*?"<>|')
+_WINDOWS_RESERVED_DEVICE_STEMS: FrozenSet[str] = frozenset({
+    "con",
+    "prn",
+    "aux",
+    "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
 MAX_PATH_COMPONENT_CHARS = 128
 SQLITE_MAX_INT = (1 << 63) - 1
 MAX_COORD_INT = (1 << 31) - 1
@@ -303,11 +311,22 @@ def _has_forbidden_path_char(value: str) -> bool:
     return False
 
 
+def _has_unsafe_dot_boundary(value: str) -> bool:
+    return ".." in value or value.startswith(".") or value.endswith(".")
+
+
+def is_windows_reserved_device_name(value: str) -> bool:
+    """Return True iff value matches a Windows reserved DOS device stem (exact or before first dot)."""
+    if not value:
+        return False
+    return value.split(".", 1)[0].lower() in _WINDOWS_RESERVED_DEVICE_STEMS
+
+
 def is_safe_path_component(value: str, *, max_len: int = MAX_PATH_COMPONENT_CHARS) -> bool:
     """Return True iff non-empty string is safe as a single filename component across OSes."""
     if not value or len(value) > max_len:
         return False
-    if ".." in value or value.startswith(".") or value.endswith("."):
+    if _has_unsafe_dot_boundary(value) or is_windows_reserved_device_name(value):
         return False
     return not _has_forbidden_path_char(value)
 
@@ -343,7 +362,11 @@ def validate_parent_session_zid(raw_zid: Any) -> str:
             "INVALID_STATE",
             f"Invalid parent session_zid '{raw_zid!r}': must be a non-empty string.",
         )
-    if not _SAFE_SESSION_ZID_RE.match(raw_zid) or raw_zid == _ZERO_ZID_SENTINEL:
+    if (
+        not _SAFE_SESSION_ZID_RE.match(raw_zid)
+        or raw_zid == _ZERO_ZID_SENTINEL
+        or is_windows_reserved_device_name(raw_zid)
+    ):
         raise BundleContractError(
             "INVALID_STATE",
             f"Invalid session ZID '{raw_zid}' for SQLite storage persistence.",

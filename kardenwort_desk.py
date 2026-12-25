@@ -25318,6 +25318,12 @@ def parse_tsv_to_bundle(
             else "en"
         )
 
+    try:
+        tsv_contracts.validate_optional_safe_path_param(detected_slug, field_name="slug")
+        tsv_contracts.validate_optional_safe_path_param(detected_lang, field_name="language")
+    except tsv_contracts.TsvContractError as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+
     text_mode = meta_sess.get("text_mode") or ("multi" if len(sent_map) > 1 else "single")
     if source_raw_text is None:
         if desk_meta is not None:

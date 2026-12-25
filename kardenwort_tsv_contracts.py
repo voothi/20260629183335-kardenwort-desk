@@ -470,7 +470,11 @@ def validate_explicit_import_zid(raw: Any, *, field_name: str) -> Optional[str]:
             "INVALID_PAYLOAD",
             f"Field '{field_name}' must be a non-empty string.",
         )
-    if not _SAFE_SESSION_ZID_RE.match(raw) or raw == ZERO_ZID_SENTINEL:
+    if (
+        not _SAFE_SESSION_ZID_RE.match(raw)
+        or raw == ZERO_ZID_SENTINEL
+        or bundle_contracts.is_windows_reserved_device_name(raw)
+    ):
         raise TsvContractError(
             "INVALID_PAYLOAD",
             f"Invalid '{field_name}' value {bounded_diag(raw)} for TSV import.",
@@ -1412,15 +1416,14 @@ def _require_key_set(
     return obj
 
 
-def _validate_meta_session(raw: Any, *, version: int = DESK_TSV_META_VERSION_V1) -> Dict[str, str]:
+def _validate_meta_session(raw: Any) -> Dict[str, str]:
     obj = _require_key_set(raw, allowed=_META_SESSION_KEYS, required=_META_SESSION_KEYS, label="session")
     text_mode = _require_str(obj["text_mode"], field_name="session.text_mode")
     if text_mode not in ("single", "multi"):
         raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata 'session.text_mode' must be single or multi.")
     session_meta = {key: _require_str(obj[key], field_name=f"session.{key}") for key in _META_SESSION_KEYS}
-    if version == DESK_TSV_META_VERSION_V3:
-        validate_optional_safe_path_param(session_meta["slug"], field_name="session.slug")
-        validate_optional_safe_path_param(session_meta["source_language"], field_name="session.source_language")
+    validate_optional_safe_path_param(session_meta["slug"], field_name="session.slug")
+    validate_optional_safe_path_param(session_meta["source_language"], field_name="session.source_language")
     return session_meta
 
 
@@ -2334,7 +2337,7 @@ def parse_and_validate_desk_tsv_metadata(
     active_plan, bindings = _resolve_plan_for_meta_version(version, obj, plan, raw_headers)
     hdr_sha = _require_matching_headers_sha256(obj["headers_sha256"], active_plan.clean_headers)
     row_count = _require_exact_int(obj["row_count"], field_name="row_count", minimum=0, maximum=MAX_DESK_TSV_ROWS)
-    session_meta = _validate_meta_session(obj["session"], version=version)
+    session_meta = _validate_meta_session(obj["session"])
     sentences_meta, sents_by_idx = _validate_meta_sentences(obj["sentences"], row_count, version=version)
     rows_meta = _validate_meta_rows(obj["rows"], row_count, data_rows, active_plan, sents_by_idx, session_zid)
     overview_coords, overview_available, legacy_ev = _validate_meta_v2_extensions(
@@ -2379,13 +2382,27 @@ def _serialize_v3_sentence_source(value: Any, field_name: str) -> str:
     return value
 
 
+def _validate_meta_session_path_field(raw: Any, field_name: str) -> str:
+    if raw is None or raw == "":
+        return ""
+    try:
+        validated = bundle_contracts.validate_safe_path_component(raw, field_name=field_name, allow_empty=True)
+    except bundle_contracts.BundleContractError as err:
+        raise TsvContractError("INVALID_STATE", err.message) from err
+    return validated or ""
+
+
 def _build_meta_session_obj(session: Mapping[str, Any]) -> Dict[str, str]:
     text_mode = str(session.get("text_mode") or "single")
     if text_mode not in ("single", "multi"):
         raise TsvContractError("INVALID_STATE", f"Unsupported session text_mode {bounded_diag(text_mode)}.")
+    slug = _validate_meta_session_path_field(session.get("slug"), "session.slug")
+    source_language = _validate_meta_session_path_field(
+        session.get("source_language"), "session.source_language"
+    )
     return {
-        "slug": str(session.get("slug") or ""),
-        "source_language": str(session.get("source_language") or ""),
+        "slug": slug,
+        "source_language": source_language,
         "target_language": str(session.get("target_language") or ""),
         "text_mode": text_mode,
         "source_raw_text": str(session.get("source_raw_text") or ""),
@@ -2745,7 +2762,6 @@ def build_desk_tsv_metadata_comment(
     headers: Sequence[str],
     data_rows: Sequence[Sequence[str]],
     role_fields: Mapping[str, str] = (),
-    sanitize_translation_fn: Any = None,
     overview_selections: Sequence[Tuple[int, int]] = (),
     legacy_evidence: Sequence[Mapping[str, Any]] = (),
 ) -> str:

@@ -8234,3 +8234,261 @@ def test_step720_phase1_tombstone_v3_symmetry_download_tx_path_containment_and_e
     assert ms_dict[0]["provenance"] == "live:google"
     assert ms_dict[1]["provenance"] == "live:deepl"
     assert ms_dict[2]["provenance"] == "live:argos"
+
+
+def test_step721_phase1_v1_v2_filename_paths_autoslug_and_dos_stems(tmp_path: Path):
+    """Step 7.21 Phase 1 (Items 1-3): v1/v2 & filename path guards, auto-slug cap/export, and DOS stems."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    import kardenwort_bundle_contracts as bc
+    import kardenwort_tsv_contracts as tc
+    from kardenwort_db import QuerySecurityError
+
+    def _raw_http(
+        base_url: str,
+        token: str,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        hdrs = {"X-API-Token": token}
+        if extra_headers:
+            hdrs.update(extra_headers)
+        req = urllib.request.Request(f"{base_url}{path}", data=body, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+        except urllib.error.HTTPError as err:
+            return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
+
+    headers = [
+        "TokenOrder",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "Quotation",
+        "WordSource",
+        "WordDestination",
+    ]
+    rows = [["0", "1", "Das Haus.", "Haus", "Haus", "house"]]
+    minimal_tsv = ("\t".join(headers) + "\n" + "\t".join(rows[0]) + "\n").encode("utf-8")
+    hdr_sha = tc.compute_tsv_headers_sha256(headers)
+    row_sha = tc.compute_tsv_row_sha256(rows[0], header_count=len(headers))
+
+    def _build_versioned_tsv(version: int, slug_val: str, lang_val: str) -> bytes:
+        env = {
+            "version": version,
+            "headers_sha256": hdr_sha,
+            "row_count": 1,
+            "session": {
+                "slug": slug_val,
+                "source_language": lang_val,
+                "target_language": "en",
+                "text_mode": "single",
+                "source_raw_text": "Das Haus.",
+            },
+            "sentences": [
+                {
+                    "sentence_index": 1,
+                    "sentence_source": "Das Haus.",
+                    "sentence_destination": None,
+                    "sentence_destination2": None,
+                    "sentence_source_ipa": None,
+                    "sentence_source_audio": None,
+                    "text_provenance": None,
+                }
+            ],
+            "rows": [
+                {
+                    "ordinal": 0,
+                    "sentence_index": 1,
+                    "token_order": 0,
+                    "quotation": "Haus",
+                    "lemma": "Haus",
+                    "row_sha256": row_sha,
+                    "word_provenance": None,
+                }
+            ],
+        }
+        if version == 2:
+            env["overview_selections"] = []
+        meta_line = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(env, ensure_ascii=True, separators=(',', ':'))}\n"
+        return meta_line.encode("utf-8") + minimal_tsv
+
+    with _AdminControllerFixture(tmp_path / "step721_p1", token="step721-p1-tok") as fx:
+        db = fx.env["db"]
+        fav_dir = fx.env["resolved_paths"]["favorites_output_dir"]
+
+        # 1. Item 1: Crafted v1/v2 metadata with unsafe slug/source_language fails HTTP 400 and persists 0 rows
+        for ver, zid_bad, slug_val, lang_val in (
+            (1, "20261225141001", "../../v1_escaped", "de"),
+            (1, "20261225141002", "ok", "../de"),
+            (2, "20261225141003", "../../v2_escaped", "de"),
+            (2, "20261225141004", "ok", "LPT9"),
+        ):
+            payload = _build_versioned_tsv(ver, slug_val, lang_val)
+            st, _, raw = _raw_http(
+                fx.base_url, fx.token, "POST", f"/api/v1/sessions/import-tsv?session_zid={zid_bad}", body=payload
+            )
+            assert st == 400 and json.loads(raw.decode("utf-8"))["error_code"] == "INVALID_PAYLOAD"
+            assert db.get_session_bundle(zid_bad) is None
+
+        # 2. Item 1: Unsafe filename-derived slugs/langs fail fast without explicit safe override
+        for bad_fname, zid_check in (
+            ("20261225141011-bad..slug.en.tsv", "20261225141011"),
+            ("20261225141012-hello world.en.tsv", "20261225141012"),
+            ("20261225141013-CON.en.tsv", "20261225141013"),
+            ("20261225141014-ok.con.tsv", "20261225141014"),
+        ):
+            with pytest.raises(StructuredError) as fn_exc:
+                desk.parse_tsv_to_bundle(minimal_tsv.decode("utf-8"), filename=bad_fname, allow_path=False)
+            assert fn_exc.value.error_code == ErrorCode.INVALID_PAYLOAD, bad_fname
+
+            q = urllib.parse.urlencode({"filename": bad_fname})
+            st, _, raw = _raw_http(
+                fx.base_url, fx.token, "POST", f"/api/v1/sessions/import-tsv?{q}", body=minimal_tsv
+            )
+            assert st == 400 and json.loads(raw.decode("utf-8"))["error_code"] == "INVALID_PAYLOAD", bad_fname
+            assert db.get_session_bundle(zid_check) is None
+
+        # 3. Item 1 compatibility controls: valid legacy dotted/BCP-47 filenames & explicit safe slug override
+        default_lang = fx.env["config"].get("settings", "default_language", fallback="en")
+        for ok_fname, exp_zid, exp_slug, exp_lang, extra_qs in (
+            ("20261225141021-dr.smith.tsv", "20261225141021", "dr.smith", default_lang, {}),
+            ("20261225141022-text.zh-Hans.tsv", "20261225141022", "text", "zh-hans", {}),
+            ("20261225141023-ola.pt_br.tsv", "20261225141023", "ola", "pt_br", {}),
+            ("20261225141024-hello.und.tsv", "20261225141024", "hello", "und", {}),
+            ("20261225141025-hello world.en.tsv", "20261225141025", "clean-name", "en", {"slug": "clean-name"}),
+        ):
+            params = {"filename": ok_fname, **extra_qs}
+            q = urllib.parse.urlencode(params)
+            st, _, raw = _raw_http(
+                fx.base_url, fx.token, "POST", f"/api/v1/sessions/import-tsv?{q}", body=minimal_tsv
+            )
+            assert st == 200, (ok_fname, st, raw[:200])
+            b = db.get_session_bundle(exp_zid)
+            assert b is not None
+            assert b["session"]["slug"] == exp_slug
+            assert b["session"]["source_language"] == exp_lang
+
+        # 4. Item 1 export symmetry: poisoned SQLite slug/language fails fast with HTTP 500 INVALID_STATE on v3 GET
+        for z_poison, p_slug, p_lang in (
+            ("20261225141031", "../../poisoned", "de"),
+            ("20261225141032", "ok-slug", "../de"),
+            ("20261225141033", "CON", "de"),
+        ):
+            with db.get_connection() as conn:
+                conn.execute(
+                    "INSERT INTO sessions (zid, slug, source_language, target_language, text_mode, source_raw_text, "
+                    "created_at, updated_at) VALUES (?, ?, ?, 'en', 'single', 'Das Haus.', "
+                    "'2026-12-25T14:00:00+00:00', '2026-12-25T14:00:00+00:00');",
+                    (z_poison, p_slug, p_lang),
+                )
+                conn.execute(
+                    "INSERT INTO sentences (session_zid, sentence_index, sentence_source) VALUES (?, 1, 'Das Haus.');",
+                    (z_poison,),
+                )
+                conn.execute(
+                    "INSERT INTO words (session_zid, sentence_index, token_order, quotation, lemma, selected) "
+                    "VALUES (?, 1, 0, 'Haus', 'Haus', 1);",
+                    (z_poison,),
+                )
+            st_p, _, raw_p = _raw_http(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{z_poison}/tsv")
+            assert st_p == 500 and json.loads(raw_p.decode("utf-8"))["error_code"] == "INVALID_STATE", z_poison
+
+        # 5. Item 2: 260-char, trailing-separator, and reserved-stem titles auto-slug safely & export cleanly
+        z_exp = "20261225141040"
+        db.save_session_bundle(
+            session={
+                "zid": z_exp, "slug": "exp-member", "source_language": "de", "target_language": "en",
+                "text_mode": "single", "source_raw_text": "Das Haus.",
+            },
+            sentences=[{"session_zid": z_exp, "sentence_index": 1, "sentence_source": "Das Haus."}],
+            words=[{
+                "session_zid": z_exp, "sentence_index": 1, "token_order": 0,
+                "quotation": "Haus", "lemma": "Haus", "word_destination": "house", "selected": 1,
+            }],
+        )
+
+        long_pid = db.create_project(title="a" * 260, slug=None)
+        long_proj = db.get_project(long_pid)
+        assert long_proj is not None
+        assert len(long_proj["slug"]) == bc.MAX_PATH_COMPONENT_CHARS
+        assert bc.is_safe_path_component(long_proj["slug"])
+        assert db.link_session_to_project(long_pid, z_exp) is True
+        long_agg = aggregate_project_materials(
+            long_pid, config=fx.env["config"], resolved_paths=fx.env["resolved_paths"], language="de"
+        )
+        long_tsv = Path(long_agg["tsv_path"])
+        assert long_tsv.is_file() and long_tsv.resolve().is_relative_to(fav_dir.resolve())
+
+        sep_pid = db.create_project(title=("b" * 127) + " trailing words", slug=None)
+        sep_proj = db.get_project(sep_pid)
+        assert sep_proj is not None and sep_proj["slug"] == "b" * 127
+
+        for reserved_title in ("CON", "COM1", "nul", "LPT9", "!!!"):
+            r_pid = db.create_project(title=reserved_title, slug=None)
+            r_proj = db.get_project(r_pid)
+            assert r_proj is not None and r_proj["slug"] == "project", reserved_title
+            assert db.link_session_to_project(r_pid, z_exp) is True
+            r_agg = aggregate_project_materials(
+                r_pid, config=fx.env["config"], resolved_paths=fx.env["resolved_paths"], language="de"
+            )
+            r_tsv = Path(r_agg["tsv_path"])
+            assert r_tsv.is_file() and r_tsv.resolve().is_relative_to(fav_dir.resolve())
+
+        # Explicit unsafe/reserved/oversized project slugs still fail fast with HTTP 400 INVALID_PAYLOAD
+        for bad_slug in ("CON", "PRN", "COM1.txt", "LPT9", "a" * (bc.MAX_PATH_COMPONENT_CHARS + 1)):
+            st_cp, _, raw_cp = _raw_http(
+                fx.base_url, fx.token, "POST", "/api/v1/admin/projects",
+                body=json.dumps({"title": "Explicit Bad", "slug": bad_slug}).encode("utf-8"),
+                extra_headers={"Content-Type": "application/json"},
+            )
+            assert st_cp == 400 and json.loads(raw_cp.decode("utf-8"))["error_code"] == "INVALID_PAYLOAD", bad_slug
+            st_up, _, raw_up = _raw_http(
+                fx.base_url, fx.token, "POST", "/api/v1/admin/projects/update",
+                body=json.dumps({"project_id": long_pid, "slug": bad_slug}).encode("utf-8"),
+                extra_headers={"Content-Type": "application/json"},
+            )
+            assert st_up == 400 and json.loads(raw_up.decode("utf-8"))["error_code"] == "INVALID_PAYLOAD", bad_slug
+
+        # 6. Item 3: Windows reserved DOS stems rejected across HTTP import & SQLite persistence; safe names pass
+        for bad_imp_qs in (
+            "session_zid=CON",
+            "session_zid=nul",
+            "session_zid=COM1",
+            "session_zid=20261225141051&slug=PRN",
+            "session_zid=20261225141052&slug=COM1.txt",
+            "session_zid=20261225141053&language=LPT9",
+        ):
+            st_bi, _, raw_bi = _raw_http(
+                fx.base_url, fx.token, "POST", f"/api/v1/sessions/import-tsv?{bad_imp_qs}", body=minimal_tsv
+            )
+            assert st_bi == 400 and json.loads(raw_bi.decode("utf-8"))["error_code"] == "INVALID_PAYLOAD", bad_imp_qs
+
+        with pytest.raises(QuerySecurityError) as db_zid_exc:
+            db.save_session_bundle(
+                session={"zid": "CON", "slug": "ok", "source_language": "de", "source_raw_text": "Das Haus."},
+                sentences=[{"session_zid": "CON", "sentence_index": 1, "sentence_source": "Das Haus."}],
+                words=[{
+                    "session_zid": "CON",
+                    "sentence_index": 1,
+                    "token_order": 0,
+                    "quotation": "Haus",
+                    "lemma": "Haus",
+                }],
+            )
+        assert db_zid_exc.value.error_code == "INVALID_STATE"
+        assert db.get_session_bundle("CON") is None
+
+        # Non-reserved identifiers remain accepted end-to-end
+        st_ok, _, _ = _raw_http(
+            fx.base_url, fx.token, "POST",
+            "/api/v1/sessions/import-tsv?session_zid=20261225-con&slug=console&language=de",
+            body=minimal_tsv,
+        )
+        assert st_ok == 200
+        ok_bundle = db.get_session_bundle("20261225-con")
+        assert ok_bundle is not None and ok_bundle["session"]["slug"] == "console"
