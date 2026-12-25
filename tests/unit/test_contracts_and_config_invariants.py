@@ -3799,9 +3799,17 @@ def test_step721_phase1_windows_reserved_stems_tsv_paths_and_dead_kwarg():
         "word_provenance": None,
         "extra_fields": {},
     }
-    for empty_sess_patch in ({"slug": ""}, {"slug": None}, {"source_language": ""}, {"source_language": None}):
+    # 3. Item 1 (Owner Option 1): HTTP TSV metadata emission preserves historical Unicode/quoted slugs while ingest
+    # validation still rejects unsafe v3 session.slug and session.source_language fail-fast with INVALID_PAYLOAD
+    for compat_patch in (
+        {"slug": ""},
+        {"slug": None},
+        {"slug": 'привет"мир'},
+        {"source_language": ""},
+        {"source_language": None},
+    ):
         ok_comment = tc.build_desk_tsv_metadata_comment(
-            session=dict(base_sess, **empty_sess_patch),
+            session=dict(base_sess, **compat_patch),
             sentences=[base_sent],
             words=[base_word],
             headers=headers,
@@ -3809,26 +3817,16 @@ def test_step721_phase1_windows_reserved_stems_tsv_paths_and_dead_kwarg():
         )
         assert ok_comment.startswith(tc.DESK_TSV_META_PREFIX)
 
-    for bad_sess_patch in (
-        {"slug": "../../escaped"},
-        {"slug": "has space"},
-        {"slug": "CON"},
-        {"slug": "COM1.txt"},
-        {"slug": 123},
-        {"source_language": "../de"},
-        {"source_language": "NUL"},
-        {"source_language": "de en"},
-        {"source_language": 123},
-    ):
-        with pytest.raises(tc.TsvContractError) as emit_exc:
-            tc.build_desk_tsv_metadata_comment(
-                session=dict(base_sess, **bad_sess_patch),
-                sentences=[base_sent],
-                words=[base_word],
-                headers=headers,
-                data_rows=rows,
-            )
-        assert emit_exc.value.error_code == "INVALID_STATE", bad_sess_patch
+    quoted_v3_comment = tc.build_desk_tsv_metadata_comment(
+        session=dict(base_sess, slug='привет"мир'),
+        sentences=[base_sent],
+        words=[base_word],
+        headers=headers,
+        data_rows=rows,
+    )
+    with pytest.raises(tc.TsvContractError) as reimp_exc:
+        tc.validate_tsv_records_for_restore([quoted_v3_comment], headers, rows, session_zid="20261225140001")
+    assert reimp_exc.value.error_code == "INVALID_PAYLOAD"
 
     # 4. Item 4: sanitize_translation_fn removed from build_desk_tsv_metadata_comment
     assert "sanitize_translation_fn" not in inspect.signature(tc.build_desk_tsv_metadata_comment).parameters

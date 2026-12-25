@@ -8373,30 +8373,36 @@ def test_step721_phase1_v1_v2_filename_paths_autoslug_and_dos_stems(tmp_path: Pa
             assert b["session"]["slug"] == exp_slug
             assert b["session"]["source_language"] == exp_lang
 
-        # 4. Item 1 export symmetry: poisoned SQLite slug/language fails fast with HTTP 500 INVALID_STATE on v3 GET
-        for z_poison, p_slug, p_lang in (
-            ("20261225141031", "../../poisoned", "de"),
-            ("20261225141032", "ok-slug", "../de"),
-            ("20261225141033", "CON", "de"),
-        ):
-            with db.get_connection() as conn:
-                conn.execute(
-                    "INSERT INTO sessions (zid, slug, source_language, target_language, text_mode, source_raw_text, "
-                    "created_at, updated_at) VALUES (?, ?, ?, 'en', 'single', 'Das Haus.', "
-                    "'2026-12-25T14:00:00+00:00', '2026-12-25T14:00:00+00:00');",
-                    (z_poison, p_slug, p_lang),
-                )
-                conn.execute(
-                    "INSERT INTO sentences (session_zid, sentence_index, sentence_source) VALUES (?, 1, 'Das Haus.');",
-                    (z_poison,),
-                )
-                conn.execute(
-                    "INSERT INTO words (session_zid, sentence_index, token_order, quotation, lemma, selected) "
-                    "VALUES (?, 1, 0, 'Haus', 'Haus', 1);",
-                    (z_poison,),
-                )
-            st_p, _, raw_p = _raw_http(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{z_poison}/tsv")
-            assert st_p == 500 and json.loads(raw_p.decode("utf-8"))["error_code"] == "INVALID_STATE", z_poison
+        # 4. Item 1 (Owner Option 1): HTTP GET /tsv still streams historical Unicode/quoted slugs with sanitized
+        # Content-Disposition, while v3 re-import and disk-writing export_favorites still fail fast on unsafe slugs
+        z_hist_q = "20261225141031"
+        with db.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO sessions (zid, slug, source_language, target_language, text_mode, source_raw_text, "
+                "created_at, updated_at) VALUES (?, ?, 'de', 'en', 'single', 'Das Haus.', "
+                "'2026-12-25T14:00:00+00:00', '2026-12-25T14:00:00+00:00');",
+                (z_hist_q, 'привет"мир'),
+            )
+            conn.execute(
+                "INSERT INTO sentences (session_zid, sentence_index, sentence_source) VALUES (?, 1, 'Das Haus.');",
+                (z_hist_q,),
+            )
+            conn.execute(
+                "INSERT INTO words (session_zid, sentence_index, token_order, quotation, lemma, selected) "
+                "VALUES (?, 1, 0, 'Haus', 'Haus', 1);",
+                (z_hist_q,),
+            )
+        st_q, hdr_q, raw_q = _raw_http(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{z_hist_q}/tsv")
+        assert st_q == 200 and "filename*=UTF-8''" in hdr_q.get("content-disposition", "")
+        st_q_re, _, raw_q_re = _raw_http(
+            fx.base_url, fx.token, "POST", "/api/v1/sessions/import-tsv?session_zid=20261225141032", body=raw_q
+        )
+        assert st_q_re == 400 and json.loads(raw_q_re.decode("utf-8"))["error_code"] == "INVALID_PAYLOAD"
+        with pytest.raises(StructuredError) as q_fav_exc:
+            fx.env["adapter"].export_favorites(
+                z_hist_q, language="de", save_to_favorites_override=True, send_to_anki_override=False
+            )
+        assert q_fav_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
 
         # 5. Item 2: 260-char, trailing-separator, and reserved-stem titles auto-slug safely & export cleanly
         z_exp = "20261225141040"

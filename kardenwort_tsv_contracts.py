@@ -2382,27 +2382,13 @@ def _serialize_v3_sentence_source(value: Any, field_name: str) -> str:
     return value
 
 
-def _validate_meta_session_path_field(raw: Any, field_name: str) -> str:
-    if raw is None or raw == "":
-        return ""
-    try:
-        validated = bundle_contracts.validate_safe_path_component(raw, field_name=field_name, allow_empty=True)
-    except bundle_contracts.BundleContractError as err:
-        raise TsvContractError("INVALID_STATE", err.message) from err
-    return validated or ""
-
-
 def _build_meta_session_obj(session: Mapping[str, Any]) -> Dict[str, str]:
     text_mode = str(session.get("text_mode") or "single")
     if text_mode not in ("single", "multi"):
         raise TsvContractError("INVALID_STATE", f"Unsupported session text_mode {bounded_diag(text_mode)}.")
-    slug = _validate_meta_session_path_field(session.get("slug"), "session.slug")
-    source_language = _validate_meta_session_path_field(
-        session.get("source_language"), "session.source_language"
-    )
     return {
-        "slug": slug,
-        "source_language": source_language,
+        "slug": str(session.get("slug") or ""),
+        "source_language": str(session.get("source_language") or ""),
         "target_language": str(session.get("target_language") or ""),
         "text_mode": text_mode,
         "source_raw_text": str(session.get("source_raw_text") or ""),
