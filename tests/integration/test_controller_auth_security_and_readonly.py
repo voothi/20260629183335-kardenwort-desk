@@ -6830,11 +6830,11 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
     # Attempt dir inside a participating source repo MUST fail
     rc_in, res_in = sc.run_snapshot_check_orchestration(
         repo_root=ROOT_DIR, mode="rehearsal", output_dir=registry["vault"] / "bad_inside",
-        registry=loaded_reg, stage_runner=_stub_stage, run_bundle_drill=False, run_remote_proof=False,
+        registry=loaded_reg, stage_runner=_stub_stage, run_bundle_drill=False,
     )
     assert rc_in == 1 and "overlaps" in str(res_in.get("error"))
 
-    # Clean external attempt with full 15/15 real bundle restore + 15/15 real git ls-remote!
+    # Clean external attempt with full 15/15 real offline bundle restore (zero external/network calls)!
     ext_root = tmp_path / "external_private_evidence"
     attempt_1 = ext_root / "attempt-1"
     rc_1, rec_1 = sc.run_snapshot_check_orchestration(
@@ -6846,17 +6846,16 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
         expected_python=Path(sys.executable),
         release_log_text=rel_log_txt,
         run_bundle_drill=True,
-        run_remote_proof=True,
     )
     assert rc_1 == 0, rec_1["blocking_errors"]
     assert rec_1["finalized"] is True and rec_1["bundle_restore_proof"]["ok"] is True
-    assert rec_1["remote_head_proof"]["ok"] is True
+    assert "remote_head_proof" not in rec_1
     assert (attempt_1 / "owner_15_target_handoff.md").is_file()
 
     # Reused attempt dir MUST fail
     rc_reuse, res_reuse = sc.run_snapshot_check_orchestration(
         repo_root=ROOT_DIR, mode="rehearsal", output_dir=attempt_1,
-        registry=loaded_reg, stage_runner=_stub_stage, run_bundle_drill=False, run_remote_proof=False,
+        registry=loaded_reg, stage_runner=_stub_stage, run_bundle_drill=False,
     )
     assert rc_reuse == 1 and "reused" in str(res_reuse.get("error"))
 
@@ -6866,7 +6865,7 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
         repo_root=ROOT_DIR, mode="rehearsal", output_dir=attempt_2,
         registry=loaded_reg, stage_runner=_stub_stage,
         expected_python=tmp_path / "wrong_python.exe",
-        run_bundle_drill=False, run_remote_proof=False,
+        run_bundle_drill=False,
     )
     assert rc_bad == 1
     assert any("wrong Python interpreter" in e for e in rec_bad["blocking_errors"])
@@ -6902,7 +6901,7 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
         registry=loaded_reg, stage_runner=_stub_stage,
         expected_python=Path(sys.executable),
         retry_reason="recovered after quiet window",
-        run_bundle_drill=False, run_remote_proof=False,
+        run_bundle_drill=False,
     )
     assert rc_exp == 0, rec_exp["blocking_errors"]
 
@@ -6933,6 +6932,7 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
 
     # Negative controls: pending slot, interrupted run, partial bundle recovery (14/15), wrong tree, failed stage,
     # receipt ok=False, incomplete ladder, blocking_errors, provisional on final, post-run drift, run_id mismatch
+    assert r_data["stages"][5]["name"] == "combined"
     for label, mut_fn in (
         ("pending_slot", lambda d: d.__setitem__("independent_verdict", "pending")),
         ("interrupted", lambda d: d.__setitem__("finalized", False)),
@@ -6944,8 +6944,8 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
         ("stage_failed", lambda d: d["stages"][3].__setitem__("ok", False)),
         ("stage_bool_exit", lambda d: d["stages"][0].__setitem__("parent_exit", False)),
         ("stage_deltas", lambda d: d["stages"][0].__setitem__("protected_deltas", 1)),
-        ("full_stage_not_certifying", lambda d: d["stages"][7].__setitem__("certifying", False)),
-        ("full_stage_core_scope", lambda d: d["stages"][7].__setitem__("measured_scope", "core")),
+        ("full_stage_not_certifying", lambda d: d["stages"][5].__setitem__("certifying", False)),
+        ("full_stage_core_scope", lambda d: d["stages"][5].__setitem__("measured_scope", "core")),
         ("partial_bundle", lambda d: d["bundle_restore_proof"]["results"].pop("argo")),
         (
             "wrong_tree",
@@ -6953,7 +6953,6 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
                 "verified_tree_sha", "0" * 40
             ),
         ),
-        ("missing_remote", lambda d: d["remote_head_proof"]["results"].pop("vault")),
     ):
         mut_d = copy.deepcopy(r_data)
         mut_fn(mut_d)
@@ -7006,38 +7005,28 @@ def test_step719_phase7_snapshot_check_candidate_detached_bundle_remote_and_tag_
     )
     assert cand_div["ok"] is False and any("history-log predecessor drift for vault" in e for e in cand_div["errors"])
 
-    # 4. Task 7.3 & 7.6: Independent peeled tag & publication verification (partial tag set cannot unlock Step 8!)
+    # 4. Task 7.3 & 7.6: Local peeled tag verification (partial or mismatched tag set cannot unlock Step 8!)
     rec_paths_15 = {n: registry[n] for n in sc.EXPECTED_RECOVERY_15_NAMES}
     approved_15 = {n: commits_map[n][0] for n in sc.EXPECTED_RECOVERY_15_NAMES}
     tag_name = "20261224-test-snapshot"
-    # Tag only 14/15 first (omit vault) -> partial tag set fails!
+    # Tag only 14/15 locally first (omit vault) -> partial tag set fails!
     for n in sorted(sc.EXPECTED_RECOVERY_15_NAMES - {"vault"}):
         _git(registry[n], "tag", "-a", tag_name, approved_15[n], "-m", "snapshot")
-        _git(registry[n], "push", "origin", f"refs/tags/{tag_name}")
-    tag_partial = sc.verify_coordinated_snapshot_tag(
-        tag_name, rec_paths_15, approved_15, check_remote_publication=True
-    )
+    tag_partial = sc.verify_coordinated_snapshot_tag(tag_name, rec_paths_15, approved_15)
     assert tag_partial["ok"] is False and tag_partial["members_matched"] == 14
     assert tag_partial["step8_unlocked"] is False
     assert any("vault" in line for line in tag_partial["reconciliation_list"])
 
     # Tag vault locally at WRONG (later) commit -> stale/mismatched tag target fails!
     _git(registry["vault"], "tag", "-a", tag_name, new_vault_c, "-m", "wrong target")
-    _git(registry["vault"], "push", "origin", f"refs/tags/{tag_name}")
-    tag_wrong = sc.verify_coordinated_snapshot_tag(tag_name, rec_paths_15, approved_15, check_remote_publication=True)
+    tag_wrong = sc.verify_coordinated_snapshot_tag(tag_name, rec_paths_15, approved_15)
     assert tag_wrong["ok"] is False and any("vault" in line for line in tag_wrong["reconciliation_list"])
 
-    # Tag vault on exact approved commit with a fresh tag -> local-only fails remote check; pushed 15/15 passes!
+    # Tag all 15 locally on exact approved commit -> 15/15 passes offline with zero network calls!
     tag_exact = "20261224-exact-snapshot"
     for n in sorted(sc.EXPECTED_RECOVERY_15_NAMES):
         _git(registry[n], "tag", "-a", tag_exact, approved_15[n], "-m", "exact snapshot")
-    tag_unpushed = sc.verify_coordinated_snapshot_tag(
-        tag_exact, rec_paths_15, approved_15, check_remote_publication=True
-    )
-    assert tag_unpushed["ok"] is False and tag_unpushed["members_matched"] == 0
-    for n in sorted(sc.EXPECTED_RECOVERY_15_NAMES):
-        _git(registry[n], "push", "origin", f"refs/tags/{tag_exact}")
-    tag_full = sc.verify_coordinated_snapshot_tag(tag_exact, rec_paths_15, approved_15, check_remote_publication=True)
+    tag_full = sc.verify_coordinated_snapshot_tag(tag_exact, rec_paths_15, approved_15)
     assert tag_full["ok"] is True and tag_full["members_matched"] == 15 and tag_full["step8_unlocked"] is False
 
     # 5. Windows MAX_PATH (>260 chars) extended-length cleanup helper removes deeply nested trees cleanly
@@ -7118,14 +7107,13 @@ def test_step720_phase3_snapshot_final_fail_closed_verdict_binding_e1_e7_and_man
             "parent_exit": 0, "child_exit": 0, "protected_deltas": 0, "elapsed_s": 0.01,
         }
 
-    # 1. Task 3.1: mode="final" fails closed on skipped bundle drill, skipped remote, missing log, or subset stages
+    # 1. Task 3.1: mode="final" fails closed on skipped bundle drill, missing log, or subset stages (100% offline)
     final_bad_cases = (
-        ("skip_bundle", dict(run_bundle_drill=False, run_remote_proof=True, release_log_path=rel_log_file)),
-        ("skip_remote", dict(run_bundle_drill=True, run_remote_proof=False, release_log_path=rel_log_file)),
-        ("no_release_log", dict(run_bundle_drill=True, run_remote_proof=True, release_log_path=None)),
+        ("skip_bundle", dict(run_bundle_drill=False, release_log_path=rel_log_file)),
+        ("no_release_log", dict(run_bundle_drill=True, release_log_path=None)),
         (
             "subset_stages",
-            dict(run_bundle_drill=True, run_remote_proof=True, release_log_path=rel_log_file, stages=("E0",)),
+            dict(run_bundle_drill=True, release_log_path=rel_log_file, stages=("E0",)),
         ),
     )
     for label, kw in final_bad_cases:
@@ -7156,7 +7144,6 @@ def test_step720_phase3_snapshot_final_fail_closed_verdict_binding_e1_e7_and_man
         release_log_path=rel_log_file,
         retry_reason="clean final certification test",
         run_bundle_drill=True,
-        run_remote_proof=True,
     )
     assert rc_ok == 0 and rec_ok["ok"] is True, rec_ok["blocking_errors"]
     m_path = clean_dir / "snapshot_manifest.json"
@@ -7287,7 +7274,6 @@ def test_step720_phase3_snapshot_final_fail_closed_verdict_binding_e1_e7_and_man
         release_log_path=tamper_log,
         retry_reason="mid-run release log tamper probe",
         run_bundle_drill=False,
-        run_remote_proof=False,
     )
     assert rc_mid == 1 and rec_mid["after_candidate_unchanged"] is False
     assert any("post-run:" in e for e in rec_mid["blocking_errors"])
@@ -7500,7 +7486,6 @@ def test_step721_phase2_snapshot_bool_int_coercion_final_dirty_vault_and_e7_deco
         release_log_path=rel_log_file,
         allow_dirty_vault_log_only=True,
         run_bundle_drill=True,
-        run_remote_proof=True,
     )
     assert rc_dirty == 1
     assert rec_dirty["ok"] is False
@@ -7521,7 +7506,6 @@ def test_step721_phase2_snapshot_bool_int_coercion_final_dirty_vault_and_e7_deco
         retry_reason="baseline final run for type coercion controls",
         allow_dirty_vault_log_only=False,
         run_bundle_drill=True,
-        run_remote_proof=True,
     )
     assert rc_ok == 0 and rec_ok["ok"] is True, rec_ok["blocking_errors"]
     m_path = clean_dir / "snapshot_manifest.json"
@@ -7614,12 +7598,6 @@ def test_step721_phase2_snapshot_bool_int_coercion_final_dirty_vault_and_e7_deco
             lambda r: r["bundle_restore_proof"]["results"]["kardenwort-desk"].__setitem__("ok", 1),
             "bundle restore",
         ),
-        (
-            "remote_ok_int1",
-            None,
-            lambda r: r["remote_head_proof"]["results"]["kardenwort-desk"].__setitem__("ok", 1),
-            "remote head",
-        ),
         ("receipt_finalized_int1", None, lambda r: r.__setitem__("finalized", 1), "unfinalized"),
         ("manifest_finalized_int1", lambda m: m.__setitem__("finalized", 1), None, "unfinalized"),
         ("receipt_provisional_int0", None, lambda r: r.__setitem__("provisional", 0), "provisional"),
@@ -7653,28 +7631,29 @@ def test_step721_phase2_snapshot_bool_int_coercion_final_dirty_vault_and_e7_deco
     assert rqg._execute_e7_steps(steps, head="a" * 40, compact=True) is False
     assert executed_names == ["E7:benchmarks"]
 
-    # 4. Transient ls-remote retry recovers from TCP reset; non-transient error & failed stage fail fast
-    ls_calls: list[int] = []
+    # 4. Strictly offline: git ls-remote refused fail-fast; pre-stage candidate failure & failed stage skip later work
+    with pytest.raises(ValueError, match="Refused"):
+        sc._run_readonly_git(registry["kardenwort-desk"], ["ls-remote", "origin", "refs/heads/main"])
 
-    def _flaky_git(_src: Path, _argv: Any, **_kw: Any) -> tuple[int, str, str]:
-        ls_calls.append(1)
-        if len(ls_calls) == 1:
-            return 128, "", "fatal: Recv failure: Connection was reset"
-        return 0, f"{'a' * 40}\trefs/heads/main\n", ""
-
-    monkeypatch.setattr(sc, "_run_readonly_git", _flaky_git)
-    rc_rt, out_rt, _ = sc._ls_remote_with_retry(tmp_path, "refs/heads/main", max_attempts=3, backoff_s=0.0)
-    assert rc_rt == 0 and out_rt.startswith("a" * 40) and len(ls_calls) == 2
-
-    perm_calls: list[int] = []
-    monkeypatch.setattr(
-        sc,
-        "_run_readonly_git",
-        lambda *_a, **_kw: (perm_calls.append(1) or (128, "", "fatal: repository not found")),
-    )
-    rc_perm, _, _ = sc._ls_remote_with_retry(tmp_path, "refs/heads/main", max_attempts=3, backoff_s=0.0)
-    assert rc_perm == 128 and len(perm_calls) == 1
-    monkeypatch.undo()
+    pre_stage_calls: list[str] = []
+    dirty_probe = registry["vault"] / "untracked_prestage_probe.tmp"
+    dirty_probe.write_text("dirty\n", encoding="utf-8")
+    try:
+        rc_pre, rec_pre = sc.run_snapshot_check_orchestration(
+            repo_root=ROOT_DIR,
+            mode="final",
+            output_dir=ext_root / "prestage_dirty_failfast",
+            registry=registry,
+            stage_runner=lambda name, _ld: (pre_stage_calls.append(name) or {"name": name, "ok": True}),
+            expected_python=Path(sys.executable),
+            release_log_path=rel_log_file,
+            retry_reason="verify pre-stage dirty candidate skips all test stages",
+            run_bundle_drill=True,
+        )
+    finally:
+        if dirty_probe.exists():
+            dirty_probe.unlink()
+    assert rc_pre == 1 and rec_pre["ok"] is False and pre_stage_calls == []
 
     ran_stages: list[str] = []
 

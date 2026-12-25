@@ -3536,12 +3536,13 @@ def test_step720_phase3_snapshot_check_and_quality_gate_pure_guards():
         assert sc._is_allowed_dirty_vault_log("vault", [bad_line], True) is False, bad_line
     assert sc._is_allowed_dirty_vault_log("vault", [], True) is False
 
-    # 2. Task 3.3: Read-only git validator forbids remote/diff/log/show and any disallowed -c/--config anywhere
+    # 2. Task 3.3: Read-only git validator forbids remote/ls-remote/diff/log/show and any disallowed -c/--config
     sc._validate_readonly_git_args(["-c", "core.quotepath=false", "ls-files", "-s"])
     sc._validate_readonly_git_args(["clone", "-c", "core.longpaths=true", "-b", "main", "a.bundle", "dst"])
     for bad_argv in (
         ["remote", "set-url", "origin", "https://evil.invalid/repo.git"],
         ["remote", "remove", "origin"],
+        ["ls-remote", "origin", "refs/heads/main"],
         ["diff", "HEAD"],
         ["log", "-1"],
         ["show", "HEAD"],
@@ -3580,14 +3581,14 @@ def test_step720_phase3_snapshot_check_and_quality_gate_pure_guards():
     obs_wrong_branch = dict(obs_ok, **{"kardenwort-desk": {"commit_sha": "a" * 40, "branch": "feature"}})
     assert any("branch drift" in e for e in sc.check_release_log_predecessor(parsed, obs_wrong_branch))
 
-    # 5. Task 3.1: Final-mode policy forbids skipping bundle drill, remote proof, release log, or stages
+    # 5. Task 3.1: Final-mode policy forbids skipping bundle drill, release log, or stages (100% offline)
     assert sc._collect_final_mode_policy_errors(
-        "rehearsal", run_bundle_drill=False, run_remote_proof=False, has_release_log=False, complete_ladder=False
+        "rehearsal", run_bundle_drill=False, has_release_log=False, complete_ladder=False
     ) == []
     final_errs = sc._collect_final_mode_policy_errors(
-        "final", run_bundle_drill=False, run_remote_proof=False, has_release_log=False, complete_ladder=False
+        "final", run_bundle_drill=False, has_release_log=False, complete_ladder=False
     )
-    assert len(final_errs) == 4
+    assert len(final_errs) == 3
 
     # 6. Task 3.4: E1 open filter never ignores write/append/create opens under sys.prefix/.pyc or int fds
     prefix_target = os.path.join(sys.prefix, "evil_write_probe.txt")
@@ -3905,7 +3906,7 @@ def test_step721_phase2_e7_helpers_and_snapshot_exact_type_and_final_policy_guar
         )
         assert any("schema_version" in e for e in errs), (bad_sv, errs)
 
-    # 4. Item 7: _bundle_entry_matches & _remote_entry_matches reject ok=1, fsck_rc=False, non-mappings
+    # 4. Item 7: _bundle_entry_matches rejects ok=1, fsck_rc=False, non-mappings; remote proof helpers removed
     good_br = {"ok": True, "fsck_rc": 0, "verified_commit_sha": desk_sha, "verified_tree_sha": "c" * 40}
     assert sc._bundle_entry_matches(good_br, desk_sha, "c" * 40) is True
     for bad_br in (
@@ -3917,10 +3918,9 @@ def test_step721_phase2_e7_helpers_and_snapshot_exact_type_and_final_policy_guar
     ):
         assert sc._bundle_entry_matches(bad_br, desk_sha, "c" * 40) is False, bad_br
 
-    good_rr = {"ok": True, "remote_sha": desk_sha}
-    assert sc._remote_entry_matches(good_rr, desk_sha) is True
-    for bad_rr in (dict(good_rr, ok=1), None, "bad"):
-        assert sc._remote_entry_matches(bad_rr, desk_sha) is False, bad_rr
+    assert not hasattr(sc, "run_readonly_remote_head_proof")
+    assert not hasattr(sc, "_remote_entry_matches")
+    assert "ls-remote" not in sc._ALLOWED_GIT_SUBCOMMANDS
 
     # 5. Item 7: _verify_detached_mode_and_finalization rejects finalized=1 and provisional=0
     good_m = {"mode": "final", "finalized": True, "provisional": False, "run_id": "run-1"}
@@ -3941,7 +3941,6 @@ def test_step721_phase2_e7_helpers_and_snapshot_exact_type_and_final_policy_guar
     assert sc._collect_final_mode_policy_errors(
         "rehearsal",
         run_bundle_drill=True,
-        run_remote_proof=True,
         has_release_log=True,
         complete_ladder=True,
         allow_dirty_vault_log_only=True,
@@ -3949,7 +3948,6 @@ def test_step721_phase2_e7_helpers_and_snapshot_exact_type_and_final_policy_guar
     assert sc._collect_final_mode_policy_errors(
         "final",
         run_bundle_drill=True,
-        run_remote_proof=True,
         has_release_log=True,
         complete_ladder=True,
         allow_dirty_vault_log_only=False,
@@ -3957,7 +3955,6 @@ def test_step721_phase2_e7_helpers_and_snapshot_exact_type_and_final_policy_guar
     dirty_final_errs = sc._collect_final_mode_policy_errors(
         "final",
         run_bundle_drill=True,
-        run_remote_proof=True,
         has_release_log=True,
         complete_ladder=True,
         allow_dirty_vault_log_only=True,
@@ -3966,23 +3963,16 @@ def test_step721_phase2_e7_helpers_and_snapshot_exact_type_and_final_policy_guar
     all_final_errs = sc._collect_final_mode_policy_errors(
         "final",
         run_bundle_drill=False,
-        run_remote_proof=False,
         has_release_log=False,
         complete_ladder=False,
         allow_dirty_vault_log_only=True,
     )
-    assert len(all_final_errs) == 5
+    assert len(all_final_errs) == 4
 
-    # 7. Fail-fast pre-stage proofs, zero redundant triple-runs, and transient remote error classifier
+    # 7. Fail-fast pre-stage proofs and zero redundant triple-runs (strictly 100% offline ladder)
     assert sc.REQUIRED_CERTIFYING_STAGES == (
         "entropy", "E0", "E1", "E2", "E5", "combined", "clone", "holdout", "E7",
     )
-    assert sc._is_transient_remote_error("Recv failure: Connection was reset") is True
-    assert sc._is_transient_remote_error("OpenSSL SSL_read: timed out") is True
-    assert sc._is_transient_remote_error("fatal: repository not found") is False
-    assert sc._pre_stage_proofs_failed(
-        {"ok": True}, {"ok": True}, {"ok": False}, run_bundle_drill=True, run_remote_proof=True
-    ) is True
-    assert sc._pre_stage_proofs_failed(
-        {"ok": True}, {"ok": True}, {"ok": False}, run_bundle_drill=True, run_remote_proof=False
-    ) is False
+    assert sc._pre_stage_proofs_failed({"ok": False}, {"ok": True}, run_bundle_drill=False) is True
+    assert sc._pre_stage_proofs_failed({"ok": True}, {"ok": False}, run_bundle_drill=True) is True
+    assert sc._pre_stage_proofs_failed({"ok": True}, {"ok": False}, run_bundle_drill=False) is False

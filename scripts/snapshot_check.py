@@ -316,7 +316,6 @@ _ALLOWED_GIT_SUBCOMMANDS = frozenset({
     "status",
     "rev-parse",
     "ls-files",
-    "ls-remote",
     "merge-base",
     "bundle",
     "clone",
@@ -408,7 +407,7 @@ def _validate_readonly_git_args(args: Sequence[str]) -> None:
 
 
 def _run_readonly_git(repo_path: Path, args: Sequence[str], *, timeout: int = 120) -> tuple[int, str, str]:
-    """Execute strictly read-only git inspection commands; mutating subcommands are rejected fail-fast."""
+    """Execute strictly local read-only git inspection commands; mutating or network calls are rejected fail-fast."""
     _validate_readonly_git_args(args)
     proc = subprocess.run(
         ["git", *args],
@@ -1048,80 +1047,6 @@ def run_disconnected_bundle_restore_drill(
     return {"ok": len(errors) == 0, "repos_tested": len(results), "results": results, "errors": errors}
 
 
-_TRANSIENT_REMOTE_ERROR_MARKERS: tuple[str, ...] = (
-    "connection was reset",
-    "connection reset",
-    "recv failure",
-    "send failure",
-    "timed out",
-    "ssl_read",
-    "early eof",
-    "could not resolve",
-    "failed to connect",
-    "empty reply",
-    "remote end hung up",
-)
-
-
-def _is_transient_remote_error(stderr: str) -> bool:
-    low = (stderr or "").lower()
-    return any(marker in low for marker in _TRANSIENT_REMOTE_ERROR_MARKERS)
-
-
-def _ls_remote_with_retry(
-    src: Path,
-    ref: str,
-    *,
-    max_attempts: int = 3,
-    backoff_s: float = 1.0,
-) -> tuple[int, str, str]:
-    rc, out, err = 1, "", ""
-    for attempt in range(max_attempts):
-        rc, out, err = _run_readonly_git(src, ["ls-remote", "origin", ref], timeout=60)
-        if rc == 0 or not _is_transient_remote_error(err) or attempt + 1 >= max_attempts:
-            return rc, out, err
-        time.sleep(backoff_s * (attempt + 1))
-    return rc, out, err
-
-
-def _check_single_remote_head(name: str, src: Path, branch: str, exp_sha: str) -> tuple[dict[str, Any], str | None]:
-    ref = f"refs/heads/{branch}"
-    rc, out, err = _ls_remote_with_retry(src, ref)
-    remote_sha = out.split()[0] if (rc == 0 and out.strip()) else None
-    matched = rc == 0 and remote_sha == exp_sha
-    err_msg = (
-        None
-        if matched
-        else f"{name}: remote head mismatch for {ref} (remote={remote_sha!r}, expected={exp_sha!r})"
-    )
-    return {
-        "ok": matched,
-        "ref": ref,
-        "remote_sha": remote_sha,
-        "expected_sha": exp_sha,
-        "rc": rc,
-        "error": err.strip() if rc != 0 else None,
-    }, err_msg
-
-
-def run_readonly_remote_head_proof(
-    recovery_paths: Mapping[str, Path],
-    expected_heads: Mapping[str, tuple[str, str]],
-) -> dict[str, Any]:
-    """Verify remote origin branch heads via read-only git ls-remote across all 15 recovery members."""
-    if set(recovery_paths.keys()) != EXPECTED_RECOVERY_15_NAMES:
-        return {"ok": False, "repos_tested": len(recovery_paths), "results": {}, "errors": ["requires 15 members"]}
-    results: dict[str, dict[str, Any]] = {}
-    errors: list[str] = []
-    for name in sorted(EXPECTED_RECOVERY_15_NAMES):
-        branch, exp_sha = expected_heads[name]
-        rec, err = _check_single_remote_head(name, recovery_paths[name], branch, exp_sha)
-        results[name] = rec
-        if err is not None:
-            errors.append(err)
-    return {"ok": len(errors) == 0, "repos_tested": len(results), "results": results, "errors": errors}
-
-
 def _has_pending_value(value: Any) -> bool:
     if value is None:
         return True
@@ -1483,25 +1408,6 @@ def _verify_detached_bundle_proof(
     ]
 
 
-def _remote_entry_matches(rr: Mapping[str, Any], cur_c: str) -> bool:
-    return isinstance(rr, Mapping) and rr.get("ok") is True and rr.get("remote_sha") == cur_c
-
-
-def _verify_detached_remote_proof(
-    receipt: Mapping[str, Any],
-    current_candidate_heads: Mapping[str, tuple[str, str]],
-) -> list[str]:
-    remote = receipt.get("remote_head_proof") or {}
-    r_res = remote.get("results") or {}
-    if remote.get("ok") is not True or set(r_res.keys()) != EXPECTED_RECOVERY_15_NAMES:
-        return ["incomplete or failed 15-member read-only remote head proof"]
-    return [
-        f"remote head proof mismatch for {name}"
-        for name in sorted(EXPECTED_RECOVERY_15_NAMES)
-        if not _remote_entry_matches(r_res[name], current_candidate_heads.get(name, ("", ""))[0])
-    ]
-
-
 def verify_detached_release_evidence(
     manifest_path: Path,
     receipt_path: Path,
@@ -1511,7 +1417,7 @@ def verify_detached_release_evidence(
     expected_mode: str = "final",
     verdict_path: Path | None = None,
 ) -> tuple[bool, list[str]]:
-    """Verify detached manifest + receipt binding, 15/15 recovery, remote proof, and zero stale/pending state."""
+    """Verify detached manifest + receipt binding, 15/15 offline bundle recovery, and zero stale/pending state."""
     files_present, errors = _check_detached_file_locations(manifest_path, receipt_path, source_roots)
     if not files_present:
         return False, errors
@@ -1542,18 +1448,7 @@ def verify_detached_release_evidence(
     errors.extend(_verify_detached_stages(receipt))
     errors.extend(_verify_detached_manifest_revisions(manifest, current_candidate_heads))
     errors.extend(_verify_detached_bundle_proof(receipt, current_candidate_heads))
-    errors.extend(_verify_detached_remote_proof(receipt, current_candidate_heads))
     return len(errors) == 0, errors
-
-
-def _query_remote_peeled_tag(src: Path, tag_name: str) -> str | None:
-    rc_r, out_r, _ = _run_readonly_git(
-        src, ["ls-remote", "--tags", "origin", f"refs/tags/{tag_name}", f"refs/tags/{tag_name}^{{}}"]
-    )
-    if rc_r != 0 or not out_r.strip():
-        return None
-    by_ref = {parts[1]: parts[0] for ln in out_r.splitlines() if len(parts := ln.split()) >= 2}
-    return by_ref.get(f"refs/tags/{tag_name}^{{}}") or by_ref.get(f"refs/tags/{tag_name}")
 
 
 def _verify_single_tag_member(
@@ -1561,27 +1456,20 @@ def _verify_single_tag_member(
     src: Path,
     tag_name: str,
     exp_sha: str,
-    check_remote_publication: bool,
 ) -> tuple[dict[str, Any], str | None]:
     rc_l, out_l, _ = _run_readonly_git(src, ["rev-parse", f"refs/tags/{tag_name}^{{commit}}"])
     local_peeled = out_l.strip() if (rc_l == 0 and _SHA40_RE.match(out_l.strip())) else None
     local_ok = local_peeled == exp_sha
-    remote_peeled = _query_remote_peeled_tag(src, tag_name) if check_remote_publication else None
-    remote_ok = (remote_peeled == exp_sha) if check_remote_publication else True
-    ok_m = local_ok and remote_ok
-    rec_line = None
-    if not ok_m:
-        rec_line = (
-            f"{name}: expected={exp_sha[:12]}, local_peeled={str(local_peeled)[:12]}, "
-            f"remote_peeled={str(remote_peeled)[:12]}"
-        )
+    rec_line = (
+        None
+        if local_ok
+        else f"{name}: expected={exp_sha[:12]}, local_peeled={str(local_peeled)[:12]}"
+    )
     return {
-        "ok": ok_m,
+        "ok": local_ok,
         "expected_commit_sha": exp_sha,
         "local_peeled_sha": local_peeled,
         "local_ok": local_ok,
-        "remote_peeled_sha": remote_peeled,
-        "remote_ok": remote_ok,
     }, rec_line
 
 
@@ -1604,10 +1492,8 @@ def verify_coordinated_snapshot_tag(
     tag_name: str,
     recovery_paths: Mapping[str, Path],
     approved_commits: Mapping[str, str],
-    *,
-    check_remote_publication: bool = True,
 ) -> dict[str, Any]:
-    """Read-only verification of peeled local and remote tag targets across all 15 approved members."""
+    """Read-only local verification of peeled tag targets on disk across all 15 approved members."""
     in_err = _tag_verify_input_error(tag_name, recovery_paths, approved_commits)
     if in_err is not None:
         return {"ok": False, "tag_name": tag_name, "step8_unlocked": False, "errors": [in_err], "members": {}}
@@ -1615,16 +1501,16 @@ def verify_coordinated_snapshot_tag(
     reconciliation: list[str] = []
     for name in sorted(EXPECTED_RECOVERY_15_NAMES):
         entry, rec_line = _verify_single_tag_member(
-            name, recovery_paths[name], tag_name, approved_commits[name], check_remote_publication
+            name, recovery_paths[name], tag_name, approved_commits[name]
         )
         members[name] = entry
         if rec_line is not None:
             reconciliation.append(rec_line)
     all_ok = not reconciliation
     note = (
-        "All 15 peeled targets verified; separate explicit owner authorization is still required to enter Step 8."
+        "All 15 local peeled targets verified; separate explicit owner authorization is still required to enter Step 8."
         if all_ok
-        else "BLOCKED: partial, stale, or unpublished tag targets; do not auto-retag or retry blindly."
+        else "BLOCKED: partial, missing, or mismatched local tag targets; do not auto-retag or retry blindly."
     )
     return {
         "ok": all_ok,
@@ -1664,9 +1550,8 @@ def format_owner_15_target_handoff(
         "1. Create annotated tags locally on each exact commit SHA above "
         "(never on mutable HEAD without verifying SHA).",
         "2. Verify local peeled targets (`git rev-parse refs/tags/<tag>^{commit}`) across all 15 repos.",
-        "3. Push tags to `origin` separately only after all 15 local peeled targets match.",
-        "4. Verify published remote peeled targets via read-only `git ls-remote --tags origin` across all 15 repos.",
-        "5. Stop-and-Reconciliation on partial failure: halt immediately, do NOT force-retag or delete remotely "
+        "3. Push tags and manage remote publication separately under exclusive owner control.",
+        "4. Stop-and-Reconciliation on partial failure: halt immediately, do NOT force-retag "
         "without owner review, record the reconciliation table from `verify_coordinated_snapshot_tag`, and resolve "
         "each mismatched member explicitly before granting separate Step 8 authorization.",
     ])
@@ -1748,29 +1633,22 @@ def _run_recovery_proofs(
     output_dir: Path,
     *,
     run_bundle_drill: bool,
-    run_remote_proof: bool,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> dict[str, Any]:
     default_skip = {"ok": False, "skipped": True, "results": {}, "errors": ["not executed"]}
     repos = cand["repositories"]
-    if not _recovery_members_ready(registry, repos):
-        return dict(default_skip), dict(default_skip)
+    if not run_bundle_drill or not _recovery_members_ready(registry, repos):
+        return dict(default_skip)
     rec_paths: dict[str, Path] = {}
     exp_ct: dict[str, tuple[str, str]] = {}
     exp_br: dict[str, str] = {}
-    exp_bh: dict[str, tuple[str, str]] = {}
     for name in EXPECTED_RECOVERY_15_NAMES:
         rec = repos[name]
         rec_paths[name] = registry[name]
         exp_ct[name] = (rec["commit_sha"], rec["tree_sha"])
         exp_br[name] = rec["branch"]
-        exp_bh[name] = (rec["branch"], rec["commit_sha"])
-    bundle_proof = (
-        run_disconnected_bundle_restore_drill(rec_paths, exp_ct, scratch_root=output_dir, expected_branches=exp_br)
-        if run_bundle_drill
-        else dict(default_skip)
+    return run_disconnected_bundle_restore_drill(
+        rec_paths, exp_ct, scratch_root=output_dir, expected_branches=exp_br
     )
-    remote_proof = run_readonly_remote_head_proof(rec_paths, exp_bh) if run_remote_proof else dict(default_skip)
-    return bundle_proof, remote_proof
 
 
 def _detect_post_run_candidate_drift(before_cand: Mapping[str, Any], after_cand: Mapping[str, Any]) -> list[str]:
@@ -1787,7 +1665,6 @@ def _collect_final_mode_policy_errors(
     mode: str,
     *,
     run_bundle_drill: bool,
-    run_remote_proof: bool,
     has_release_log: bool,
     complete_ladder: bool,
     allow_dirty_vault_log_only: bool = False,
@@ -1796,7 +1673,6 @@ def _collect_final_mode_policy_errors(
         return []
     checks = (
         (not run_bundle_drill, "final mode forbids skipping 15-member offline bundle restore drill"),
-        (not run_remote_proof, "final mode forbids skipping 15-member read-only remote head proof"),
         (not has_release_log, "final mode requires a readable --release-log for predecessor reconciliation"),
         (not complete_ladder, "final mode requires the complete REQUIRED_CERTIFYING_STAGES ladder"),
         (bool(allow_dirty_vault_log_only), "final mode forbids allow_dirty_vault_log_only=True"),
@@ -1822,17 +1698,10 @@ def _collect_proof_errors(
     mode: str,
     run_bundle_drill: bool,
     bundle_proof: Mapping[str, Any],
-    run_remote_proof: bool,
-    remote_proof: Mapping[str, Any],
 ) -> list[str]:
-    errors: list[str] = []
-    for requested, proof, fallback in (
-        (run_bundle_drill, bundle_proof, "bundle drill failed"),
-        (run_remote_proof, remote_proof, "remote proof failed"),
-    ):
-        if (requested or mode == "final") and not proof.get("ok"):
-            errors.extend(proof.get("errors") or [fallback])
-    return errors
+    if (run_bundle_drill or mode == "final") and not bundle_proof.get("ok"):
+        return list(bundle_proof.get("errors") or ["bundle drill failed"])
+    return []
 
 
 def _collect_orchestration_blocking_errors(
@@ -1850,8 +1719,6 @@ def _collect_orchestration_blocking_errors(
     complete_ladder: bool,
     run_bundle_drill: bool,
     bundle_proof: Mapping[str, Any],
-    run_remote_proof: bool,
-    remote_proof: Mapping[str, Any],
 ) -> list[str]:
     flag_checks = (
         (not interp_ok and bool(interp_err), str(interp_err or "")),
@@ -1866,7 +1733,7 @@ def _collect_orchestration_blocking_errors(
     existing = set(errors)
     errors.extend(f"post-run: {err}" for err in after_cand["errors"] if err not in existing)
     errors.extend(after_drift_errors)
-    errors.extend(_collect_proof_errors(mode, run_bundle_drill, bundle_proof, run_remote_proof, remote_proof))
+    errors.extend(_collect_proof_errors(mode, run_bundle_drill, bundle_proof))
     return errors
 
 
@@ -1890,7 +1757,6 @@ def _build_snapshot_receipt_payload(
     after_unchanged: bool,
     stage_records: Sequence[Mapping[str, Any]],
     bundle_proof: Mapping[str, Any],
-    remote_proof: Mapping[str, Any],
     blocking_errors: Sequence[str],
 ) -> dict[str, Any]:
     desk_rec = cand["repositories"].get("kardenwort-desk") or {}
@@ -1929,7 +1795,6 @@ def _build_snapshot_receipt_payload(
         "after_candidate_unchanged": after_unchanged,
         "stages": list(stage_records),
         "bundle_restore_proof": dict(bundle_proof),
-        "remote_head_proof": dict(remote_proof),
         "independent_verdict": "PENDING_FRESH_CONTEXT_REVIEW",
         "eligible_for_final_snapshot": False,
         "blocking_errors": list(blocking_errors),
@@ -1971,16 +1836,12 @@ def _build_snapshot_manifest_payload(
 def _pre_stage_proofs_failed(
     cand: Mapping[str, Any],
     bundle_proof: Mapping[str, Any],
-    remote_proof: Mapping[str, Any],
     *,
     run_bundle_drill: bool,
-    run_remote_proof: bool,
 ) -> bool:
     if not cand["ok"]:
         return True
-    if run_bundle_drill and not bundle_proof["ok"]:
-        return True
-    return bool(run_remote_proof and not remote_proof["ok"])
+    return bool(run_bundle_drill and not bundle_proof["ok"])
 
 
 def _execute_orchestration_body(
@@ -1993,7 +1854,6 @@ def _execute_orchestration_body(
     release_log_text: str | None,
     allow_dirty_vault_log_only: bool,
     run_bundle_drill: bool,
-    run_remote_proof: bool,
     final_policy_errors: Sequence[str],
     before_log_text: str | None,
     before_log_err: str | None,
@@ -2005,27 +1865,22 @@ def _execute_orchestration_body(
     list[dict[str, Any]],
     bool,
     dict[str, Any],
-    dict[str, Any],
 ]:
     default_skip = {"ok": False, "skipped": True, "results": {}, "errors": ["not executed"]}
     if final_policy_errors:
         empty_cand: dict[str, Any] = {"ok": False, "repositories": {}, "errors": []}
         rel_errs = list(filter(None, (before_log_err,)))
-        return empty_cand, dict(empty_cand), [], rel_errs, [], False, dict(default_skip), dict(default_skip)
+        return empty_cand, dict(empty_cand), [], rel_errs, [], False, dict(default_skip)
     cand = verify_candidate_repositories(
         registry,
         recovery_members=list(EXPECTED_RECOVERY_15_NAMES),
         release_log_text=before_log_text,
         allow_dirty_vault_log_only=allow_dirty_vault_log_only,
     )
-    bundle_proof, remote_proof = _run_recovery_proofs(
-        registry, cand, output_dir, run_bundle_drill=run_bundle_drill, run_remote_proof=run_remote_proof
-    )
-    if _pre_stage_proofs_failed(
-        cand, bundle_proof, remote_proof, run_bundle_drill=run_bundle_drill, run_remote_proof=run_remote_proof
-    ):
+    bundle_proof = _run_recovery_proofs(registry, cand, output_dir, run_bundle_drill=run_bundle_drill)
+    if _pre_stage_proofs_failed(cand, bundle_proof, run_bundle_drill=run_bundle_drill):
         rel_errs = list(filter(None, (before_log_err,)))
-        return cand, dict(cand), [], rel_errs, [], False, bundle_proof, remote_proof
+        return cand, dict(cand), [], rel_errs, [], False, bundle_proof
     stage_records, all_stages_ok = _run_orchestrated_stages(stages, stage_runner, output_dir / "stage_logs")
     after_log_text, after_log_err = _read_release_log_input(release_log_path, release_log_text)
     after_cand = verify_candidate_repositories(
@@ -2036,7 +1891,7 @@ def _execute_orchestration_body(
     )
     after_drift_errors = _detect_post_run_candidate_drift(cand, after_cand)
     rel_errs = list(filter(None, (before_log_err, after_log_err)))
-    return cand, after_cand, after_drift_errors, rel_errs, stage_records, all_stages_ok, bundle_proof, remote_proof
+    return cand, after_cand, after_drift_errors, rel_errs, stage_records, all_stages_ok, bundle_proof
 
 
 def run_snapshot_check_orchestration(
@@ -2053,10 +1908,9 @@ def run_snapshot_check_orchestration(
     retry_reason: str | None = None,
     allow_dirty_vault_log_only: bool = False,
     run_bundle_drill: bool = True,
-    run_remote_proof: bool = True,
     holdout_inventory_path: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Orchestrate read-only snapshot-check into a fresh append-only external attempt directory."""
+    """Orchestrate 100% offline read-only snapshot-check into a fresh append-only external attempt directory."""
     if mode not in ("rehearsal", "final"):
         raise ValueError(f"invalid snapshot-check mode: {mode!r}")
     t0 = time.monotonic()
@@ -2082,7 +1936,6 @@ def run_snapshot_check_orchestration(
     final_policy_errors = _collect_final_mode_policy_errors(
         mode,
         run_bundle_drill=run_bundle_drill,
-        run_remote_proof=run_remote_proof,
         has_release_log=before_log_text is not None,
         complete_ladder=complete_ladder,
         allow_dirty_vault_log_only=allow_dirty_vault_log_only,
@@ -2095,7 +1948,6 @@ def run_snapshot_check_orchestration(
         stage_records,
         all_stages_ok,
         bundle_proof,
-        remote_proof,
     ) = _execute_orchestration_body(
         registry=registry,
         output_dir=output_dir,
@@ -2105,7 +1957,6 @@ def run_snapshot_check_orchestration(
         release_log_text=release_log_text,
         allow_dirty_vault_log_only=allow_dirty_vault_log_only,
         run_bundle_drill=run_bundle_drill,
-        run_remote_proof=run_remote_proof,
         final_policy_errors=final_policy_errors,
         before_log_text=before_log_text,
         before_log_err=before_log_err,
@@ -2137,8 +1988,6 @@ def run_snapshot_check_orchestration(
         complete_ladder=complete_ladder,
         run_bundle_drill=run_bundle_drill,
         bundle_proof=bundle_proof,
-        run_remote_proof=run_remote_proof,
-        remote_proof=remote_proof,
     )
     receipt_payload = _build_snapshot_receipt_payload(
         run_id=run_id,
@@ -2159,7 +2008,6 @@ def run_snapshot_check_orchestration(
         after_unchanged=all((bool(after_cand["ok"]), not after_drift_errors, not release_log_errors)),
         stage_records=stage_records,
         bundle_proof=bundle_proof,
-        remote_proof=remote_proof,
         blocking_errors=blocking_errors,
     )
     _atomic_write_json(receipt_path, receipt_payload)

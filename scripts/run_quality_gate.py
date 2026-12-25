@@ -3527,7 +3527,6 @@ def _run_snapshot_check(args: argparse.Namespace) -> int:
         retry_reason=args.retry_reason,
         allow_dirty_vault_log_only=(args.snapshot_mode == "rehearsal"),
         run_bundle_drill=not args.skip_bundle_drill,
-        run_remote_proof=not args.skip_remote,
         holdout_inventory_path=holdout_inv,
     )
     summary = _format_snapshot_check_summary(args.snapshot_mode, rc, receipt)
@@ -3601,7 +3600,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Explicit explanation when creating a subsequent attempt directory.",
     )
     parser.add_argument("--skip-bundle-drill", action="store_true", default=False)
-    parser.add_argument("--skip-remote", action="store_true", default=False)
     return parser.parse_args(argv)
 
 
