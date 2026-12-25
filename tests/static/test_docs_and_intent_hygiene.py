@@ -394,6 +394,41 @@ def _validate_sec2_uc_table(
     return errors
 
 
+_CM_FLAKE8_TARGET_RE = re.compile(r"`?(\d+)`?\s+canonical\s+(?:flake8\s+)?targets", re.IGNORECASE)
+_CM_PURE_UNIT_RE = re.compile(r"`?(\d+)`?\s+pure\s+unit\s+tests", re.IGNORECASE)
+_LEDGER_POST_ARCHIVE_RE = re.compile(
+    r"`(\d+)`\s+post-archive\s+items\s*=\s*`(\d+)`\s+canonical\s+specs\s*\+\s*`(\d+)`\s+queued\s+active\s+changes"
+    r"(?:;\s*`(\d+)`\s+while\s+in-flight([^)]*))?"
+)
+_LEDGER_PLAIN_ITEMS_RE = re.compile(r"`(\d+)`\s+items\s+including\s+active\s+changes")
+_LEDGER_SEC2_ROW_RE = re.compile(r"^\|\s*\d+\s*\|", re.MULTILINE)
+_ZID_TOKEN_RE = re.compile(r"\b\d{14}\b")
+
+
+def _validate_coverage_matrix_all_sections(
+    cm_text: str,
+    inventory: Mapping[str, object],
+    canonical_target_count: int,
+) -> list[str]:
+    errors: list[str] = []
+    pops = inventory.get("populations") or {}
+    assert isinstance(pops, Mapping)
+    exp_unit = len(pops.get("unit") or ())
+    for raw_n in _CM_FLAKE8_TARGET_RE.findall(cm_text):
+        if int(raw_n) != canonical_target_count:
+            errors.append(
+                f"coverage matrix cross-section flake8 target count drift: "
+                f"doc={int(raw_n)} != actual={canonical_target_count}"
+            )
+    for raw_u in _CM_PURE_UNIT_RE.findall(cm_text):
+        if int(raw_u) != exp_unit:
+            errors.append(
+                f"coverage matrix cross-section pure unit test count drift: "
+                f"doc={int(raw_u)} != inventory={exp_unit}"
+            )
+    return errors
+
+
 def _validate_coverage_matrix_semantics(
     cm_text: str,
     inventory: Mapping[str, object],
@@ -441,6 +476,68 @@ def _validate_coverage_matrix_semantics(
             )
 
     errors.extend(_validate_sec2_uc_table(cm_text, base_node_markers, smoke_bases))
+    errors.extend(_validate_coverage_matrix_all_sections(cm_text, inventory, canonical_target_count))
+    return errors
+
+
+def _active_change_names(openspec_root: Path) -> set[str]:
+    changes_dir = openspec_root / "changes"
+    if not changes_dir.is_dir():
+        return set()
+    return {p.name for p in changes_dir.iterdir() if p.is_dir() and p.name != "archive"}
+
+
+def _count_open_named_changes(named_zids: list[str], active_names: set[str]) -> int:
+    open_count = 0
+    for zid in named_zids:
+        if any(name.startswith(zid) for name in active_names):
+            open_count += 1
+    return open_count
+
+
+def _check_post_archive_clause(
+    match: re.Match[str],
+    specs_n: int,
+    active_names: set[str],
+) -> list[str]:
+    post_n, doc_specs, queued_n = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    errors: list[str] = []
+    if doc_specs != specs_n or post_n != doc_specs + queued_n:
+        errors.append(
+            f"spec ledger post-archive arithmetic drift: {post_n} != {doc_specs} + {queued_n} (disk specs={specs_n})"
+        )
+    named_zids = _ZID_TOKEN_RE.findall(match.group(5) or "")
+    inflight_open = _count_open_named_changes(named_zids, active_names)
+    if match.group(4) is not None and int(match.group(4)) != post_n + len(named_zids):
+        errors.append(f"spec ledger in-flight item count drift: {match.group(4)} != {post_n} + {len(named_zids)}")
+    live_total = specs_n + len(active_names)
+    if post_n + inflight_open != live_total:
+        errors.append(
+            f"spec ledger live OpenSpec total drift: expected={post_n + inflight_open} != disk={live_total}"
+        )
+    return errors
+
+
+def _validate_spec_ledger_all_sections(
+    ledger_text: str,
+    openspec_root: Path,
+    specs_n: int,
+    retired_n: int,
+    archival_n: int,
+) -> list[str]:
+    errors: list[str] = []
+    if "## 2." in ledger_text:
+        sec2 = ledger_text.split("## 2.", 1)[1].split("## 3.", 1)[0]
+        sec2_rows = len(_LEDGER_SEC2_ROW_RE.findall(sec2))
+        if sec2_rows != retired_n + archival_n:
+            errors.append(f"spec ledger Section 2 row count drift: rows={sec2_rows} != {retired_n + archival_n}")
+    active_names = _active_change_names(openspec_root)
+    live_total = specs_n + len(active_names)
+    for m in _LEDGER_POST_ARCHIVE_RE.finditer(ledger_text):
+        errors.extend(_check_post_archive_clause(m, specs_n, active_names))
+    for raw_total in _LEDGER_PLAIN_ITEMS_RE.findall(ledger_text):
+        if int(raw_total) != live_total:
+            errors.append(f"spec ledger plain total items drift: doc={int(raw_total)} != disk={live_total}")
     return errors
 
 
@@ -459,6 +556,7 @@ def _validate_spec_ledger_semantics(ledger_text: str, openspec_root: Path) -> li
     )
     if sep_m is None or int(sep_m.group(1)) != retired_n or int(sep_m.group(2)) != archival_n:
         errors.append(f"spec ledger separated counts drift (disk retired={retired_n}, archival={archival_n})")
+    errors.extend(_validate_spec_ledger_all_sections(ledger_text, openspec_root, specs_n, retired_n, archival_n))
     return errors
 
 
@@ -583,3 +681,34 @@ def test_step719_governance_semantic_validators_reject_drift_mutations(tmp_path:
     assert _validate_spec_ledger_semantics(good_ledger, syn_os) == []
     assert _validate_spec_ledger_semantics(good_ledger.replace("`1` directories", "`99` directories"), syn_os) != []
     assert _find_stale_import_route_prescriptions(syn_os) == ["changes/chg-1/tasks.md:1"]
+
+    # Step 7.20 Task 4.1: Cross-section drift controls for coverage matrix and spec ledger
+    sec5_drifted_cm = good_cm + "## 5. Hygiene\n- `55 canonical targets` checked.\n"
+    assert any("cross-section flake8 target count drift" in e for e in _validate_coverage_matrix_semantics(
+        sec5_drifted_cm, inv, 56
+    ))
+    sec7_drifted_cm = good_cm + "## 7. Register\n- Leaving `99` pure unit tests.\n"
+    assert any("cross-section pure unit test count drift" in e for e in _validate_coverage_matrix_semantics(
+        sec7_drifted_cm, inv, 56
+    ))
+    plain_drifted_ledger = good_ledger + "- Passing (`99` items including active changes).\n"
+    assert any("plain total items drift" in e for e in _validate_spec_ledger_semantics(plain_drifted_ledger, syn_os))
+    post_ok_ledger = (
+        good_ledger
+        + "- Passing (`2` post-archive items = `1` canonical specs + `1` queued active changes).\n"
+        + "## 2. Separated\n| 1 | m-a |\n| 2 | a-a |\n## 3. End\n"
+    )
+    assert _validate_spec_ledger_semantics(post_ok_ledger, syn_os) == []
+    assert any(
+        "Section 2 row count drift" in e
+        for e in _validate_spec_ledger_semantics(post_ok_ledger.replace("| 2 | a-a |\n", ""), syn_os)
+    )
+    assert any(
+        "live OpenSpec total drift" in e
+        for e in _validate_spec_ledger_semantics(
+            post_ok_ledger.replace("`2` post-archive items", "`3` post-archive items").replace(
+                "`1` queued active changes", "`2` queued active changes"
+            ),
+            syn_os,
+        )
+    )
