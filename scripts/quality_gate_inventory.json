@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "reviewed_revision": "a691bce+step719-phase7a",
-  "total_collected": 781,
+  "reviewed_revision": "c18490c+step720-phase1",
+  "total_collected": 783,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -985,6 +985,9 @@
       "integration"
     ],
     "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery": [
+      "integration"
+    ],
+    "tests/integration/test_projects_trash_and_export.py::test_step720_phase1_tombstone_v3_symmetry_download_tx_path_containment_and_edges": [
       "integration"
     ],
     "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity": [
@@ -1987,6 +1990,9 @@
       "unit"
     ],
     "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures": [
+      "unit"
+    ],
+    "tests/unit/test_contracts_and_config_invariants.py::test_step720_phase1_v3_sentence_symmetry_path_ids_and_leitner_box_contracts": [
       "unit"
     ],
     "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation": [
@@ -3087,6 +3093,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step719_f1_pre_switch_reproduction_and_v3_reader_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step720_phase1_tombstone_v3_symmetry_download_tx_path_containment_and_edges",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -3332,6 +3339,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step720_phase1_v3_sentence_symmetry_path_ids_and_leitner_box_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -3818,6 +3826,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step719_f1_pre_switch_reproduction_and_v3_reader_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step720_phase1_tombstone_v3_symmetry_download_tx_path_containment_and_edges",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -4105,6 +4114,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step720_phase1_v3_sentence_symmetry_path_ids_and_leitner_box_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -4646,6 +4656,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step719_f1_pre_switch_reproduction_and_v3_reader_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step720_phase1_tombstone_v3_symmetry_download_tx_path_containment_and_edges",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -4980,6 +4991,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step720_phase1_v3_sentence_symmetry_path_ids_and_leitner_box_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -5478,6 +5490,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step719_f1_pre_switch_reproduction_and_v3_reader_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step720_phase1_tombstone_v3_symmetry_download_tx_path_containment_and_edges",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -5882,6 +5895,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step719_f1_pre_switch_reproduction_and_v3_reader_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step720_phase1_tombstone_v3_symmetry_download_tx_path_containment_and_edges",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -6127,6 +6141,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step720_phase1_v3_sentence_symmetry_path_ids_and_leitner_box_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -6644,6 +6659,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step720_phase1_v3_sentence_symmetry_path_ids_and_leitner_box_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -7047,6 +7063,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step719_f1_pre_switch_reproduction_and_v3_reader_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step720_phase1_tombstone_v3_symmetry_download_tx_path_containment_and_edges",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -7334,6 +7351,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step720_phase1_v3_sentence_symmetry_path_ids_and_leitner_box_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -7818,6 +7836,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step719_f1_pre_switch_reproduction_and_v3_reader_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step720_phase1_tombstone_v3_symmetry_download_tx_path_containment_and_edges",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -8105,6 +8124,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step720_phase1_v3_sentence_symmetry_path_ids_and_leitner_box_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -8657,6 +8677,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step719_f1_pre_switch_reproduction_and_v3_reader_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step720_phase1_tombstone_v3_symmetry_download_tx_path_containment_and_edges",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -8944,6 +8965,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step720_phase1_v3_sentence_symmetry_path_ids_and_leitner_box_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -9455,6 +9477,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step719_f1_pre_switch_reproduction_and_v3_reader_parity",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase3_invalid_v3_http_cli_and_atomic_rollback_barriers",
       "tests/integration/test_projects_trash_and_export.py::test_step719_phase4_v3_writer_boundaries_concurrency_restart_and_recovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step720_phase1_tombstone_v3_symmetry_download_tx_path_containment_and_edges",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -9701,6 +9724,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_phase4_v3_writer_limits_and_readonly_comparison",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step719_v3_tsv_contract_and_frozen_historical_fixtures",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step720_phase1_v3_sentence_symmetry_path_ids_and_leitner_box_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",

@@ -28,6 +28,9 @@ VALID_TABULAR_AUTHORITIES = frozenset({
 })
 
 _ZERO_ZID_SENTINEL = "00000000000000"
+_SAFE_SESSION_ZID_RE = re.compile(r"^[0-9A-Za-z_-]{1,128}\Z")
+_FORBIDDEN_PATH_COMPONENT_CHARS = frozenset('/\\:*?"<>|')
+MAX_PATH_COMPONENT_CHARS = 128
 SQLITE_MAX_INT = (1 << 63) - 1
 MAX_COORD_INT = (1 << 31) - 1
 MAX_COORD_RAW_DIGITS = 19
@@ -293,20 +296,59 @@ def resolve_save_intent(
 # ---------------------------------------------------------------------------
 # Ownership, Coordinate & Occurrence Validators (F2)
 # ---------------------------------------------------------------------------
+def _has_forbidden_path_char(value: str) -> bool:
+    for ch in value:
+        if ch in _FORBIDDEN_PATH_COMPONENT_CHARS or ch.isspace() or ord(ch) < 32 or ord(ch) == 127:
+            return True
+    return False
+
+
+def is_safe_path_component(value: str, *, max_len: int = MAX_PATH_COMPONENT_CHARS) -> bool:
+    """Return True iff non-empty string is safe as a single filename component across OSes."""
+    if not value or len(value) > max_len:
+        return False
+    if ".." in value or value.startswith(".") or value.endswith("."):
+        return False
+    return not _has_forbidden_path_char(value)
+
+
+def validate_safe_path_component(
+    raw: Any,
+    *,
+    field_name: str,
+    allow_empty: bool = False,
+    max_len: int = MAX_PATH_COMPONENT_CHARS,
+) -> Optional[str]:
+    """Validate an optional or required single-segment filename identifier (slug/language)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise BundleContractError("INVALID_PAYLOAD", f"Field '{field_name}' must be a string.")
+    if raw == "":
+        if allow_empty:
+            return None
+        raise BundleContractError("INVALID_PAYLOAD", f"Field '{field_name}' cannot be empty.")
+    if not is_safe_path_component(raw, max_len=max_len):
+        raise BundleContractError(
+            "INVALID_PAYLOAD",
+            f"Invalid '{field_name}' value {_bounded_value_repr(raw)}: forbidden path characters or whitespace.",
+        )
+    return raw
+
+
 def validate_parent_session_zid(raw_zid: Any) -> str:
-    """Validate that a bundle parent session identifier is a concrete non-blank string."""
+    """Validate that a bundle parent session identifier is a safe, URL-addressable non-sentinel ZID."""
     if not isinstance(raw_zid, str):
         raise BundleContractError(
             "INVALID_STATE",
             f"Invalid parent session_zid '{raw_zid!r}': must be a non-empty string.",
         )
-    cleaned = raw_zid.strip()
-    if not cleaned or cleaned == _ZERO_ZID_SENTINEL or cleaned != raw_zid:
+    if not _SAFE_SESSION_ZID_RE.match(raw_zid) or raw_zid == _ZERO_ZID_SENTINEL:
         raise BundleContractError(
             "INVALID_STATE",
             f"Invalid session ZID '{raw_zid}' for SQLite storage persistence.",
         )
-    return cleaned
+    return raw_zid
 
 
 def validate_child_owner(

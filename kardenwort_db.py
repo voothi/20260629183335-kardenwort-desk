@@ -54,6 +54,7 @@ from kardenwort_bundle_contracts import (
     plan_session_bundle_persistence,
     reconcile_direct_sentences,
     validate_parent_session_zid,
+    validate_safe_path_component,
 )
 from kardenwort_tsv_contracts import format_import_conflict_message
 from kardenwort_translation_validation import is_stored_translation_failure
@@ -79,6 +80,27 @@ def _kw_contains_ci(haystack: Optional[str], needle: Optional[str]) -> int:
     if haystack is None or needle is None:
         return 0
     return 1 if str(needle).casefold() in str(haystack).casefold() else 0
+
+
+def _resolve_create_project_slug(slug: Any, clean_title: str) -> str:
+    if slug is None or slug == "":
+        return re.sub(r"[^a-zA-Z0-9_\-]+", "-", clean_title.lower()).strip("-") or "project"
+    try:
+        validated = validate_safe_path_component(slug, field_name="slug", allow_empty=False)
+    except BundleContractError as err:
+        raise QuerySecurityError("INVALID_PAYLOAD", err.message) from err
+    assert validated is not None
+    return validated
+
+
+def _validate_project_update_slug(raw_slug: Any) -> str:
+    try:
+        validated = validate_safe_path_component(raw_slug, field_name="slug", allow_empty=False)
+    except BundleContractError as err:
+        raise QuerySecurityError("INVALID_PAYLOAD", err.message) from err
+    if validated is None:
+        raise QuerySecurityError("INVALID_PAYLOAD", "Field 'slug' cannot be empty.")
+    return validated
 
 
 def _normalize_sentence_text(text: str) -> str:
@@ -2258,10 +2280,7 @@ class KardenwortDB:
         if not clean_title:
             raise QuerySecurityError("INVALID_STATE", "Project title cannot be empty.")
 
-        if not slug:
-            clean_slug = re.sub(r"[^a-zA-Z0-9_\-]+", "-", clean_title.lower()).strip("-") or "project"
-        else:
-            clean_slug = slug.strip()
+        clean_slug = _resolve_create_project_slug(slug, clean_title)
 
         with self.get_connection(zid=zid) as conn:
             cursor = conn.cursor()
@@ -2361,6 +2380,8 @@ class KardenwortDB:
             raw_title = valid_updates["title"]
             if not isinstance(raw_title, str) or not raw_title.strip():
                 raise QuerySecurityError("INVALID_PAYLOAD", "Project title cannot be empty.")
+        if "slug" in valid_updates:
+            valid_updates["slug"] = _validate_project_update_slug(valid_updates["slug"])
         if "updated_at" not in valid_updates:
             valid_updates["updated_at"] = datetime.now(timezone.utc).isoformat()
 

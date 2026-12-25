@@ -3258,3 +3258,255 @@ def test_step719_snapshot_check_catalog_collisions_and_handoff_pure_contracts():
         assert f"`{name}`" in handoff
     for excluded in sc.EXCLUDED_5_UTILITY_NAMES:
         assert f"| `{excluded}` |" not in handoff
+
+
+def test_step720_phase1_v3_sentence_symmetry_path_ids_and_leitner_box_contracts():
+    """Step 7.20 Phase 1: Pure unit controls for B2 v3 symmetry, B4 path IDs, and LeitnerBox >= 1."""
+    import json
+    import kardenwort_bundle_contracts as bc
+    import kardenwort_tsv_contracts as tc
+
+    base_sess = {
+        "slug": "sym-test",
+        "source_language": "de",
+        "target_language": "en",
+        "text_mode": "single",
+        "source_raw_text": "Das Haus.",
+    }
+    base_sent = {
+        "sentence_index": 1,
+        "sentence_source": "Das Haus.",
+        "sentence_destination": "The house.",
+        "sentence_destination2": "Home.",
+        "sentence_source_ipa": "/das haʊs/",
+        "sentence_source_audio": "[sound:s1.mp3]",
+        "text_provenance": "live:google",
+    }
+    base_word = {
+        "sentence_index": 1,
+        "token_order": 0,
+        "quotation": "Haus",
+        "inflected_form": None,
+        "lemma": "Haus",
+        "pos": "NOUN",
+        "gender": "n",
+        "morphology": None,
+        "ipa": None,
+        "word_destination": "house",
+        "word_destination_inflected": None,
+        "selected": 0,
+        "leitner_box": 1,
+        "leitner_due": None,
+        "deck": None,
+        "classification_oxford": None,
+        "classification_goethe": None,
+        "word_provenance": None,
+        "extra_fields": {},
+    }
+    headers = [
+        "TokenOrder",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "SentenceDestination",
+        "SentenceDestination2",
+        "Quotation",
+        "WordSource",
+        "WordDestination",
+    ]
+    rows = [["0", "1", "Das Haus.", "The house.", "Home.", "Haus", "Haus", "house"]]
+
+    # 1. Task 1.2 (B2): v3 writer rejects failure markers, whitespace-only, and oversized text on sentence fields
+    oversized = "x" * (tc.MAX_V3_FACT_TEXT_CHARS + 1)
+    bad_sent_patches = (
+        {"sentence_destination": "[Translation Error: timeout]"},
+        {"sentence_destination": "[FAILED]"},
+        {"sentence_destination": "[Error: 500]"},
+        {"sentence_destination": "HTTP 429 Too Many Requests"},
+        {"sentence_destination": "   "},
+        {"sentence_destination": oversized},
+        {"sentence_destination2": "[Translation Error: timeout]"},
+        {"sentence_destination2": "[FAILED]"},
+        {"sentence_destination2": "   "},
+        {"sentence_destination2": oversized},
+        {"sentence_source_ipa": "   "},
+        {"sentence_source_ipa": oversized},
+        {"sentence_source_audio": "   "},
+        {"sentence_source_audio": oversized},
+        {"text_provenance": "   "},
+        {"text_provenance": oversized},
+        {"sentence_source": oversized},
+    )
+    for bad_patch in bad_sent_patches:
+        bad_sent = dict(base_sent, **bad_patch)
+        with pytest.raises(tc.TsvContractError) as w_exc:
+            tc.validate_transfer_snapshot_bundle(base_sess, [bad_sent], [base_word], ())
+        assert w_exc.value.error_code == "INVALID_STATE", bad_patch
+        with pytest.raises(tc.TsvContractError) as m_exc:
+            tc.build_desk_tsv_metadata_comment(
+                session=base_sess,
+                sentences=[bad_sent],
+                words=[base_word],
+                headers=headers,
+                data_rows=rows,
+                sanitize_translation_fn=lambda _v: "",
+            )
+        assert m_exc.value.error_code == "INVALID_STATE", bad_patch
+
+    # 2. Task 1.2 (B2): v3 reader rejects failure markers, empty/whitespace-only, and oversized optional sentence fields
+    valid_meta_line = tc.build_desk_tsv_metadata_comment(
+        session=base_sess,
+        sentences=[base_sent],
+        words=[base_word],
+        headers=headers,
+        data_rows=rows,
+    )
+    valid_meta_obj = json.loads(valid_meta_line[len(tc.DESK_TSV_META_PREFIX):].strip())
+
+    def _build_tampered_v3_tsv(sent_patch: dict, cell_col: int | None = None, cell_val: str | None = None):
+        tampered = json.loads(json.dumps(valid_meta_obj))
+        tampered["sentences"][0].update(sent_patch)
+        t_rows = [list(rows[0])]
+        if cell_col is not None and cell_val is not None:
+            t_rows[0][cell_col] = cell_val
+            tampered["rows"][0]["row_sha256"] = tc.compute_tsv_row_sha256(t_rows[0], header_count=len(headers))
+            tampered["facts_sha256"] = tc.compute_v3_facts_sha256(
+                tampered["headers_sha256"],
+                tampered["header_bindings"],
+                tampered["rows"],
+                tampered["word_facts"],
+            )
+        line = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(tampered, ensure_ascii=True, separators=(',', ':'))}"
+        return [line], t_rows
+
+    bad_reader_cases = (
+        ({"sentence_destination": "[Translation Error: injected]"}, 3, "[Translation Error: injected]"),
+        ({"sentence_destination": "[FAILED]"}, 3, "[FAILED]"),
+        ({"sentence_destination": ""}, 3, ""),
+        ({"sentence_destination": "   "}, 3, "   "),
+        ({"sentence_destination": oversized}, 3, oversized),
+        ({"sentence_destination2": "[Translation Error: injected]"}, 4, "[Translation Error: injected]"),
+        ({"sentence_destination2": "[FAILED]"}, 4, "[FAILED]"),
+        ({"sentence_destination2": ""}, 4, ""),
+        ({"sentence_destination2": "   "}, 4, "   "),
+        ({"sentence_source_ipa": ""}, None, None),
+        ({"sentence_source_ipa": "   "}, None, None),
+        ({"sentence_source_audio": ""}, None, None),
+        ({"text_provenance": "   "}, None, None),
+    )
+    for patch, col, val in bad_reader_cases:
+        t_comments, t_rows = _build_tampered_v3_tsv(patch, col, val)
+        with pytest.raises(tc.TsvContractError) as r_exc:
+            tc.validate_tsv_records_for_restore(t_comments, headers, t_rows, session_zid="20261225090001")
+        assert r_exc.value.error_code == "INVALID_PAYLOAD", patch
+
+    # Historical v1 & v2 reader compatibility remains intact for pre-v3 sentence fields
+    plan_v12 = tc.build_tsv_header_plan(headers)
+    for hist_ver in (1, 2):
+        hist_rows = [["0", "1", "Das Haus.", "[Translation Error: legacy]", "", "Haus", "Haus", "house"]]
+        hist_row_sha = tc.compute_tsv_row_sha256(hist_rows[0], header_count=len(headers))
+        hist_obj = {
+            "version": hist_ver,
+            "headers_sha256": tc.compute_tsv_headers_sha256(headers),
+            "row_count": 1,
+            "session": base_sess,
+            "sentences": [{
+                "sentence_index": 1,
+                "sentence_source": "Das Haus.",
+                "sentence_destination": "[Translation Error: legacy]",
+                "sentence_destination2": "",
+                "sentence_source_ipa": "",
+                "sentence_source_audio": None,
+                "text_provenance": None,
+            }],
+            "rows": [{
+                "ordinal": 0,
+                "sentence_index": 1,
+                "token_order": 0,
+                "quotation": "Haus",
+                "lemma": "Haus",
+                "row_sha256": hist_row_sha,
+                "word_provenance": None,
+            }],
+        }
+        if hist_ver == 2:
+            hist_obj["overview_selections"] = []
+        hist_line = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(hist_obj, ensure_ascii=True, separators=(',', ':'))}"
+        hist_res = tc.parse_and_validate_desk_tsv_metadata([hist_line], plan_v12, hist_rows)
+        assert hist_res is not None and hist_res["version"] == hist_ver
+
+    # 3. Task 1.4 (B4): Strict safe path-component validation on ZID, slug, language, and v3 session metadata
+    assert tc.validate_explicit_import_zid("20261225094324", field_name="session_zid") == "20261225094324"
+    assert tc.validate_explicit_import_zid("sess_ok-1", field_name="session_zid") == "sess_ok-1"
+    assert bc.validate_parent_session_zid("20261225094324") == "20261225094324"
+    for bad_zid in (
+        "../../escaped_zid",
+        "C:\\Temp\\pwn",
+        "a/b",
+        "a\\b",
+        "2026:01",
+        "2026.01",
+        "has space",
+        "ctrl\x00id",
+        "20261225094324\n",
+        "00000000000000",
+        "a" * 129,
+        123,
+        True,
+    ):
+        with pytest.raises(tc.TsvContractError) as z_exc:
+            tc.validate_explicit_import_zid(bad_zid, field_name="session_zid")
+        assert z_exc.value.error_code == "INVALID_PAYLOAD", bad_zid
+        with pytest.raises(bc.BundleContractError):
+            bc.validate_parent_session_zid(bad_zid)
+
+    for ok_comp in ("das-haus", "привет-мир", "v1.2", "de", "en-US", "zh_Hans"):
+        assert tc.validate_optional_safe_path_param(ok_comp, field_name="slug") == ok_comp
+    assert tc.validate_optional_safe_path_param(None, field_name="slug") is None
+    assert tc.validate_optional_safe_path_param("", field_name="slug") is None
+    for bad_comp in (
+        "a/../../../escaped_slug",
+        "C:\\Temp\\pwn",
+        "foo\\bar",
+        "foo/bar",
+        "foo:bar",
+        "..",
+        ".hidden",
+        "trailing.",
+        "has space",
+        "   ",
+        "ctrl\x00char",
+        "line\nbreak",
+        "a" * 129,
+        123,
+        True,
+    ):
+        with pytest.raises(tc.TsvContractError) as s_exc:
+            tc.validate_optional_safe_path_param(bad_comp, field_name="slug")
+        assert s_exc.value.error_code == "INVALID_PAYLOAD", bad_comp
+        with pytest.raises(tc.TsvContractError) as q_exc:
+            tc.reduce_import_request_params(
+                {"slug": [bad_comp]} if isinstance(bad_comp, str) else {}, body_slug=bad_comp
+            )
+        assert q_exc.value.error_code == "INVALID_PAYLOAD", bad_comp
+        with pytest.raises(tc.TsvContractError) as l_exc:
+            tc.reduce_import_request_params(
+                {"language": [bad_comp]} if isinstance(bad_comp, str) else {}, body_language=bad_comp
+            )
+        assert l_exc.value.error_code == "INVALID_PAYLOAD", bad_comp
+
+    # Crafted v3 metadata session.slug traversal rejected fail-fast
+    bad_slug_meta = json.loads(json.dumps(valid_meta_obj))
+    bad_slug_meta["session"]["slug"] = "a/../../../escaped_slug"
+    bad_slug_line = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(bad_slug_meta, ensure_ascii=True, separators=(',', ':'))}"
+    with pytest.raises(tc.TsvContractError) as ms_exc:
+        tc.validate_tsv_records_for_restore([bad_slug_line], headers, rows, session_zid="20261225090002")
+    assert ms_exc.value.error_code == "INVALID_PAYLOAD"
+
+    # 4. Task 1.5: parse_tsv_leitner_box enforces minimum=1 (HTTP 400 INVALID_PAYLOAD instead of 500)
+    assert tc.parse_tsv_leitner_box("", row_idx=0) == 1
+    assert tc.parse_tsv_leitner_box("1", row_idx=0) == 1
+    assert tc.parse_tsv_leitner_box("5", row_idx=0) == 5
+    for bad_box in ("0", "-1", "abc"):
+        with pytest.raises(tc.TsvContractError) as b_exc:
+            tc.parse_tsv_leitner_box(bad_box, row_idx=0)
+        assert b_exc.value.error_code == "INVALID_PAYLOAD", bad_box

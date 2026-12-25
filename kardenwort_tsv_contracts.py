@@ -189,6 +189,7 @@ LEGACY_INFERRED_WARNING = (
 
 _LEADING_ZID_RE = re.compile(r"^(\d{14})")
 _STRICT_ZID_RE = re.compile(r"^\d{14}\Z")
+_SAFE_SESSION_ZID_RE = re.compile(r"^[0-9A-Za-z_-]{1,128}\Z")
 _META_UNSET = object()
 _BCP47_LANG_RE = re.compile(r"^[A-Za-z]{2,3}(?:[-_](?:[A-Za-z]{2,4}|\d{3}))*$")
 _ASCII_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
@@ -469,13 +470,12 @@ def validate_explicit_import_zid(raw: Any, *, field_name: str) -> Optional[str]:
             "INVALID_PAYLOAD",
             f"Field '{field_name}' must be a non-empty string.",
         )
-    cleaned = raw.strip()
-    if not cleaned or cleaned == ZERO_ZID_SENTINEL or cleaned != raw:
+    if not _SAFE_SESSION_ZID_RE.match(raw) or raw == ZERO_ZID_SENTINEL:
         raise TsvContractError(
             "INVALID_PAYLOAD",
             f"Invalid '{field_name}' value {bounded_diag(raw)} for TSV import.",
         )
-    return cleaned
+    return raw
 
 
 def _collect_distinct_explicit_zids(fields: Sequence[Tuple[str, Any]]) -> Optional[str]:
@@ -502,6 +502,14 @@ def validate_optional_string_param(raw: Any, *, field_name: str) -> Optional[str
             f"Field '{field_name}' must be a string.",
         )
     return raw.strip() or None
+
+
+def validate_optional_safe_path_param(raw: Any, *, field_name: str) -> Optional[str]:
+    """Validate an optional single-segment path parameter (slug/language) fail-fast."""
+    try:
+        return bundle_contracts.validate_safe_path_component(raw, field_name=field_name, allow_empty=True)
+    except bundle_contracts.BundleContractError as err:
+        raise TsvContractError("INVALID_PAYLOAD", err.message) from err
 
 
 def _collect_distinct_filename_zids(fields: Sequence[Tuple[str, Any]]) -> Optional[str]:
@@ -584,6 +592,16 @@ def _reduce_query_opt_list(qs: Mapping[str, Sequence[str]], key: str) -> Optiona
     return _first_unique_non_none(cleaned, key)
 
 
+def _reduce_query_safe_path_list(qs: Mapping[str, Sequence[str]], key: str) -> Optional[str]:
+    values = list(qs.get(key) or ())
+    if not values:
+        return None
+    cleaned = [validate_optional_safe_path_param(val, field_name=f"query.{key}") for val in values]
+    if _has_blank_in_repeated(cleaned):
+        raise TsvContractError("INVALID_PAYLOAD", f"Blank value in repeated query parameter '{key}'.")
+    return _first_unique_non_none(cleaned, key)
+
+
 def _reconcile_query_body_scalar(q_val: Optional[str], b_val: Optional[str], key: str) -> Optional[str]:
     if q_val is not None and b_val is not None and q_val != b_val:
         raise TsvContractError("INVALID_PAYLOAD", f"Conflicting query and body values for '{key}'.")
@@ -603,11 +621,11 @@ def reduce_import_request_params(
     q_session_zid = _reduce_query_zid_list(qs, "session_zid")
     q_zid = _reduce_query_zid_list(qs, "zid")
     q_filename = _reduce_query_opt_list(qs, "filename")
-    q_lang = _reduce_query_opt_list(qs, "language")
-    q_slug = _reduce_query_opt_list(qs, "slug")
+    q_lang = _reduce_query_safe_path_list(qs, "language")
+    q_slug = _reduce_query_safe_path_list(qs, "slug")
     b_filename = validate_optional_string_param(body_filename, field_name="body.filename")
-    b_lang = validate_optional_string_param(body_language, field_name="body.language")
-    b_slug = validate_optional_string_param(body_slug, field_name="body.slug")
+    b_lang = validate_optional_safe_path_param(body_language, field_name="body.language")
+    b_slug = validate_optional_safe_path_param(body_slug, field_name="body.slug")
     resolved_zid, is_explicit = resolve_import_identity(
         query_session_zid=q_session_zid,
         query_zid=q_zid,
@@ -1256,7 +1274,7 @@ def parse_tsv_leitner_box(raw: Any, *, row_idx: int) -> int:
     try:
         return bundle_contracts.parse_strict_coord_int(
             clean,
-            minimum=0,
+            minimum=1,
             maximum=bundle_contracts.MAX_COORD_INT,
             label="LeitnerBox",
             session_zid=f"row-{row_idx + 1}",
@@ -1394,15 +1412,53 @@ def _require_key_set(
     return obj
 
 
-def _validate_meta_session(raw: Any) -> Dict[str, str]:
+def _validate_meta_session(raw: Any, *, version: int = DESK_TSV_META_VERSION_V1) -> Dict[str, str]:
     obj = _require_key_set(raw, allowed=_META_SESSION_KEYS, required=_META_SESSION_KEYS, label="session")
     text_mode = _require_str(obj["text_mode"], field_name="session.text_mode")
     if text_mode not in ("single", "multi"):
         raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata 'session.text_mode' must be single or multi.")
-    return {key: _require_str(obj[key], field_name=f"session.{key}") for key in _META_SESSION_KEYS}
+    session_meta = {key: _require_str(obj[key], field_name=f"session.{key}") for key in _META_SESSION_KEYS}
+    if version == DESK_TSV_META_VERSION_V3:
+        validate_optional_safe_path_param(session_meta["slug"], field_name="session.slug")
+        validate_optional_safe_path_param(session_meta["source_language"], field_name="session.source_language")
+    return session_meta
 
 
-def _validate_meta_sentence_item(raw: Any, pos: int, prev_idx: Optional[int]) -> Dict[str, Any]:
+def _validate_v3_opt_sentence_str(value: Any, field_name: str) -> Optional[str]:
+    text = _validate_v3_nullable_text(value, field_name)
+    if text is not None and not text.strip():
+        raise TsvContractError("INVALID_PAYLOAD", f"Invalid v3 sentence fact '{field_name}'.")
+    return text
+
+
+def _validate_meta_sentence_optional_field(
+    value: Any,
+    key: str,
+    pos: int,
+    version: int,
+) -> Optional[str]:
+    field_name = f"sentences[{pos}].{key}"
+    if version != DESK_TSV_META_VERSION_V3:
+        return _require_optional_str(value, field_name=field_name)
+    if key in _V3_SENTENCE_DEST_ROLES:
+        return _validate_v3_translation_text(value, field_name)
+    return _validate_v3_opt_sentence_str(value, field_name)
+
+
+def _validate_meta_sentence_source(value: Any, pos: int, version: int) -> str:
+    text = _require_str(value, field_name="sentence_source")
+    if version == DESK_TSV_META_VERSION_V3 and len(text) > MAX_V3_FACT_TEXT_CHARS:
+        raise TsvContractError("INVALID_PAYLOAD", f"Invalid v3 sentence fact 'sentences[{pos}].sentence_source'.")
+    return text
+
+
+def _validate_meta_sentence_item(
+    raw: Any,
+    pos: int,
+    prev_idx: Optional[int],
+    *,
+    version: int = DESK_TSV_META_VERSION_V1,
+) -> Dict[str, Any]:
     obj = _require_key_set(
         raw, allowed=_META_SENTENCE_KEYS, required=_META_SENTENCE_KEYS, label=f"sentences[{pos}]"
     )
@@ -1413,14 +1469,19 @@ def _validate_meta_sentence_item(raw: Any, pos: int, prev_idx: Optional[int]) ->
         raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata sentences must be strictly ordered and unique.")
     rec: Dict[str, Any] = {
         "sentence_index": s_idx,
-        "sentence_source": _require_str(obj["sentence_source"], field_name="sentence_source"),
+        "sentence_source": _validate_meta_sentence_source(obj["sentence_source"], pos, version),
     }
     for key in _META_SENTENCE_OPTIONAL_KEYS:
-        rec[key] = _require_optional_str(obj[key], field_name=f"sentences[{pos}].{key}")
+        rec[key] = _validate_meta_sentence_optional_field(obj[key], key, pos, version)
     return rec
 
 
-def _validate_meta_sentences(raw: Any, row_count: int) -> Tuple[List[Dict[str, Any]], Dict[int, Dict[str, Any]]]:
+def _validate_meta_sentences(
+    raw: Any,
+    row_count: int,
+    *,
+    version: int = DESK_TSV_META_VERSION_V1,
+) -> Tuple[List[Dict[str, Any]], Dict[int, Dict[str, Any]]]:
     if not isinstance(raw, list) or len(raw) > MAX_DESK_TSV_ROWS:
         raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata 'sentences' must be a bounded array.")
     if row_count > 0 and not raw:
@@ -1429,7 +1490,7 @@ def _validate_meta_sentences(raw: Any, row_count: int) -> Tuple[List[Dict[str, A
     by_idx: Dict[int, Dict[str, Any]] = {}
     prev_idx: Optional[int] = None
     for pos, item in enumerate(raw):
-        rec = _validate_meta_sentence_item(item, pos, prev_idx)
+        rec = _validate_meta_sentence_item(item, pos, prev_idx, version=version)
         prev_idx = rec["sentence_index"]
         result.append(rec)
         by_idx[prev_idx] = rec
@@ -2273,8 +2334,8 @@ def parse_and_validate_desk_tsv_metadata(
     active_plan, bindings = _resolve_plan_for_meta_version(version, obj, plan, raw_headers)
     hdr_sha = _require_matching_headers_sha256(obj["headers_sha256"], active_plan.clean_headers)
     row_count = _require_exact_int(obj["row_count"], field_name="row_count", minimum=0, maximum=MAX_DESK_TSV_ROWS)
-    session_meta = _validate_meta_session(obj["session"])
-    sentences_meta, sents_by_idx = _validate_meta_sentences(obj["sentences"], row_count)
+    session_meta = _validate_meta_session(obj["session"], version=version)
+    sentences_meta, sents_by_idx = _validate_meta_sentences(obj["sentences"], row_count, version=version)
     rows_meta = _validate_meta_rows(obj["rows"], row_count, data_rows, active_plan, sents_by_idx, session_zid)
     overview_coords, overview_available, legacy_ev = _validate_meta_v2_extensions(
         version, obj, sents_by_idx, rows_meta, data_rows, active_plan
@@ -2302,11 +2363,20 @@ def parse_and_validate_desk_tsv_metadata(
     return result
 
 
-def _sanitize_meta_dest(value: Any, sanitize_fn: Any) -> Optional[str]:
-    if value is None:
+def _serialize_v3_opt_sentence_str(value: Any, field_name: str) -> Optional[str]:
+    if value is None or value == "":
         return None
-    text = sanitize_fn(value) if sanitize_fn is not None else str(value)
-    return text if text != "" else None
+    if not isinstance(value, str) or not value.strip() or len(value) > MAX_V3_FACT_TEXT_CHARS:
+        raise TsvContractError("INVALID_STATE", f"Unrepresentable v3 sentence field '{field_name}'.")
+    return value
+
+
+def _serialize_v3_sentence_source(value: Any, field_name: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str) or len(value) > MAX_V3_FACT_TEXT_CHARS:
+        raise TsvContractError("INVALID_STATE", f"Unrepresentable v3 sentence field '{field_name}'.")
+    return value
 
 
 def _build_meta_session_obj(session: Mapping[str, Any]) -> Dict[str, str]:
@@ -2324,25 +2394,37 @@ def _build_meta_session_obj(session: Mapping[str, Any]) -> Dict[str, str]:
 
 def _build_meta_sentence_list(
     sentences: Sequence[Mapping[str, Any]],
-    sanitize_fn: Any,
 ) -> List[Dict[str, Any]]:
     ordered = sorted(sentences, key=lambda rec: int(rec.get("sentence_index", 0)))
     items: List[Dict[str, Any]] = []
-    for rec in ordered:
+    for pos, rec in enumerate(ordered):
         s_idx = _require_exact_int(
             int(rec.get("sentence_index", 0)),
             field_name="sentence_index",
             minimum=0,
             maximum=bundle_contracts.MAX_COORD_INT,
+            error_code="INVALID_STATE",
         )
         items.append({
             "sentence_index": s_idx,
-            "sentence_source": str(rec.get("sentence_source") or ""),
-            "sentence_destination": _sanitize_meta_dest(rec.get("sentence_destination"), sanitize_fn),
-            "sentence_destination2": _sanitize_meta_dest(rec.get("sentence_destination2"), sanitize_fn),
-            "sentence_source_ipa": _opt_text_or_none(rec.get("sentence_source_ipa")),
-            "sentence_source_audio": _opt_text_or_none(rec.get("sentence_source_audio")),
-            "text_provenance": _opt_text_or_none(rec.get("text_provenance")),
+            "sentence_source": _serialize_v3_sentence_source(
+                rec.get("sentence_source"), f"sentences[{pos}].sentence_source"
+            ),
+            "sentence_destination": _serialize_v3_translation(
+                rec.get("sentence_destination"), f"sentences[{pos}].sentence_destination"
+            ),
+            "sentence_destination2": _serialize_v3_translation(
+                rec.get("sentence_destination2"), f"sentences[{pos}].sentence_destination2"
+            ),
+            "sentence_source_ipa": _serialize_v3_opt_sentence_str(
+                rec.get("sentence_source_ipa"), f"sentences[{pos}].sentence_source_ipa"
+            ),
+            "sentence_source_audio": _serialize_v3_opt_sentence_str(
+                rec.get("sentence_source_audio"), f"sentences[{pos}].sentence_source_audio"
+            ),
+            "text_provenance": _serialize_v3_opt_sentence_str(
+                rec.get("text_provenance"), f"sentences[{pos}].text_provenance"
+            ),
         })
     return items
 
@@ -2539,23 +2621,33 @@ def _build_meta_legacy_evidence(
     return entries
 
 
+def _validate_transfer_single_sentence(pos: int, rec: Any, seen_s: Set[int]) -> int:
+    if not isinstance(rec, Mapping):
+        raise TsvContractError("INVALID_STATE", f"Sentence record {pos} is not a mapping.")
+    s_idx = _require_exact_int(
+        rec.get("sentence_index"),
+        field_name=f"sentences[{pos}].sentence_index",
+        minimum=0,
+        maximum=bundle_contracts.MAX_COORD_INT,
+        error_code="INVALID_STATE",
+    )
+    if s_idx in seen_s:
+        raise TsvContractError("AMBIGUOUS_OCCURRENCE", f"Duplicate sentence_index {s_idx} in stored session.")
+    _serialize_v3_sentence_source(rec.get("sentence_source"), f"sentences[{pos}].sentence_source")
+    _serialize_v3_translation(rec.get("sentence_destination"), f"sentences[{pos}].sentence_destination")
+    _serialize_v3_translation(rec.get("sentence_destination2"), f"sentences[{pos}].sentence_destination2")
+    for key in ("sentence_source_ipa", "sentence_source_audio", "text_provenance"):
+        _serialize_v3_opt_sentence_str(rec.get(key), f"sentences[{pos}].{key}")
+    seen_s.add(s_idx)
+    return s_idx
+
+
 def _validate_transfer_sentences(sentences: Sequence[Mapping[str, Any]]) -> Set[int]:
     if not isinstance(sentences, Sequence):
         raise TsvContractError("INVALID_STATE", "Session sentences collection is invalid for exact transfer.")
     seen_s: Set[int] = set()
     for pos, rec in enumerate(sentences):
-        if not isinstance(rec, Mapping):
-            raise TsvContractError("INVALID_STATE", f"Sentence record {pos} is not a mapping.")
-        s_idx = _require_exact_int(
-            rec.get("sentence_index"),
-            field_name=f"sentences[{pos}].sentence_index",
-            minimum=0,
-            maximum=bundle_contracts.MAX_COORD_INT,
-            error_code="INVALID_STATE",
-        )
-        if s_idx in seen_s:
-            raise TsvContractError("AMBIGUOUS_OCCURRENCE", f"Duplicate sentence_index {s_idx} in stored session.")
-        seen_s.add(s_idx)
+        _validate_transfer_single_sentence(pos, rec, seen_s)
     return seen_s
 
 
@@ -2663,7 +2755,7 @@ def build_desk_tsv_metadata_comment(
     validate_transfer_snapshot_bundle(session, sentences, words, overview_selections)
     plan, header_bindings = build_v3_header_bindings(headers, role_fields=role_fields)
     hdr_sha = compute_tsv_headers_sha256(plan.clean_headers)
-    sentences_meta = _build_meta_sentence_list(sentences, sanitize_translation_fn)
+    sentences_meta = _build_meta_sentence_list(sentences)
     rows_meta = [
         _build_meta_row_entry(pos, words[pos], data_rows[pos], plan)
         for pos in range(len(data_rows))

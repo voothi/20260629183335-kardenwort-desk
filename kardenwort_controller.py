@@ -64,7 +64,7 @@ import ipaddress
 import concurrent.futures
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
-from typing import Callable, Dict, Any, List, Optional, Tuple
+from typing import Callable, Dict, Any, List, Mapping, Optional, Sequence, Set, Tuple
 from http.server import BaseHTTPRequestHandler
 from b64util import encode
 
@@ -602,7 +602,7 @@ def _reword_sources(rows, source):
                             if isinstance(value, str) and len(value) >= 4)
 
 
-def _reword_failure(exc, config, rows, source, trace_id):
+def _reword_failure(exc, config, rows, source, trace_id, base_dir=None):
     envelope = getattr(exc, 'envelope', None)
     if envelope is None:
         envelope = {'message': str(exc)}
@@ -612,9 +612,46 @@ def _reword_failure(exc, config, rows, source, trace_id):
     if kind not in provider_diagnostics.CAUSES:
         kind = 'provider_rejected'
     safe = provider_diagnostics.failure(kind, envelope, trace_id,
-        _reword_secrets(config), _reword_sources(rows, source))
+        _reword_secrets(config, base_dir=base_dir), _reword_sources(rows, source))
     return StructuredError(safe['error_code'], 'Re-word failed: ' + safe['message'],
         {key: safe[key] for key in ('trace_id', 'diagnostic_kind', 'retryable')})
+
+
+def _count_token_order_sentences(words: Sequence[Mapping[str, Any]]) -> Dict[str, Set[str]]:
+    counts: Dict[str, Set[str]] = {}
+    for w in words:
+        t_ord = str(w.get("token_order", ""))
+        if t_ord:
+            counts.setdefault(t_ord, set()).add(str(w.get("sentence_index", 1)))
+    return counts
+
+
+def _record_fallback_word_provenance(
+    provs: Dict[Any, str],
+    word: Mapping[str, Any],
+    token_sentences: Mapping[str, Set[str]],
+) -> None:
+    w_prov = word.get("word_provenance")
+    t_ord = str(word.get("token_order", ""))
+    if not w_prov or not t_ord:
+        return
+    provs[f"{word.get('sentence_index', 1)}:{t_ord}"] = w_prov
+    if len(token_sentences.get(t_ord, ())) != 1:
+        return
+    provs[t_ord] = w_prov
+    if t_ord.isdigit():
+        provs[int(t_ord)] = w_prov
+
+
+def _build_sqlite_fallback_row_provenances(restored: Optional[Dict[str, Any]]) -> Dict[Any, str]:
+    words = restored.get("words") if isinstance(restored, dict) else None
+    if not words:
+        return {}
+    token_sentences = _count_token_order_sentences(words)
+    provs: Dict[Any, str] = {}
+    for w in words:
+        _record_fallback_word_provenance(provs, w, token_sentences)
+    return provs
 
 
 def _reword_skip(provider, selection, rows, lemma_column):
@@ -5220,7 +5257,8 @@ class SessionArbiter:
                 except StructuredError:
                     raise
                 except Exception as exc:
-                    raise _reword_failure(exc, self.config, data_rows, source_text, req_zid + ':reword') from exc
+                    base_dir = self.resolved_paths.get('base_dir') if isinstance(self.resolved_paths, dict) else None
+                    raise _reword_failure(exc, self.config, data_rows, source_text, req_zid + ':reword', base_dir=base_dir) from exc
 
                 # Propagate newly enriched lemmas to open sibling sessions strictly if Master Overview explicit Re-word
                 if not progressive_automatic and enriched_lemma_map and is_master_overview:
@@ -5292,7 +5330,8 @@ class SessionArbiter:
                 except StructuredError:
                     raise
                 except Exception as e:
-                    raise _reword_failure(e, self.config, data_rows, source_text, req_zid + ':reword') from e
+                    base_dir = self.resolved_paths.get('base_dir') if isinstance(self.resolved_paths, dict) else None
+                    raise _reword_failure(e, self.config, data_rows, source_text, req_zid + ':reword', base_dir=base_dir) from e
 
         # Re-evaluate dictionary classifications if enabled
         class_cols: List[Tuple[str, int]] = []
@@ -6572,6 +6611,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             'Access-Control-Allow-Headers',
             f'X-API-Token, X-ZID, {ADMIN_MEMBERSHIP_HEADER}, Content-Type, Authorization',
         )
+        self.send_header(
+            'Access-Control-Expose-Headers',
+            'X-Desk-TSV-Row-Count, Content-Disposition, X-Kardenwort-Restore-Warnings',
+        )
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
 
     @staticmethod
@@ -6834,6 +6877,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         self.send_header(
             'Access-Control-Allow-Headers',
             f'X-API-Token, X-ZID, {ADMIN_MEMBERSHIP_HEADER}, Content-Type, Authorization',
+        )
+        self.send_header(
+            'Access-Control-Expose-Headers',
+            'X-Desk-TSV-Row-Count, Content-Disposition, X-Kardenwort-Restore-Warnings',
         )
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
 
@@ -7998,16 +8045,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
         session_is_busy = is_busy or (has_untranslated_lemmas and is_recent)
 
-        fallback_row_provs = {}
-        if is_sqlite:
-            for w in (restored or {}).get("words") or []:
-                w_prov = w.get("word_provenance")
-                if w_prov:
-                    t_ord = str(w.get("token_order", ""))
-                    if t_ord:
-                        fallback_row_provs[t_ord] = w_prov
-                        if t_ord.isdigit():
-                            fallback_row_provs[int(t_ord)] = w_prov
+        fallback_row_provs = _build_sqlite_fallback_row_provenances(restored) if is_sqlite else {}
 
         if is_sqlite:
             snapshot_meta = restored_occurrence_metadata(restored or {}) if ('TokenOrder' in headers and role_fields.get('sentence_index', 'SentenceSourceIndex') in headers) else {}
@@ -9736,19 +9774,12 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 return str(val)
         return ""
 
-    @staticmethod
-    def _lookup_sqlite_session_row(adapter: Any, target_zid: str) -> Dict[str, Any]:
-        if getattr(adapter, 'backend_name', '') != 'sqlite' or not hasattr(adapter, 'db'):
-            return {}
-        return adapter.db.get_session(str(target_zid)) or {}
-
-    def _resolve_session_tsv_filename(self, adapter: Any, target_zid: str, restored: Dict[str, Any]) -> str:
-        sess = self._lookup_sqlite_session_row(adapter, target_zid)
+    def _resolve_session_tsv_filename(self, target_zid: str, restored: Dict[str, Any]) -> str:
         nested = restored.get("session") if isinstance(restored.get("session"), dict) else {}
-        slug = self._first_nonempty_str(sess.get("slug"), restored.get("slug"), nested.get("slug"))
+        slug = self._first_nonempty_str(nested.get("slug"), restored.get("slug"))
         lang = self._first_nonempty_str(
-            sess.get("source_language"),
-            sess.get("source_lang"),
+            nested.get("source_language"),
+            nested.get("source_lang"),
             restored.get("source_language"),
             restored.get("language"),
         )
@@ -9783,7 +9814,6 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 headers=headers,
                 data_rows=data_rows,
                 role_fields=role_fields,
-                sanitize_translation_fn=sanitize_translation_value,
                 overview_selections=() if ov_coords is None else ov_coords,
                 legacy_evidence=() if leg_ev is None else leg_ev,
             )
@@ -9887,7 +9917,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         restored = self._read_session_for_download(adapter, target_zid)
 
         tsv_data, logical_row_count = self._serialize_session_download_tsv(adapter, restored)
-        filename = self._resolve_session_tsv_filename(adapter, target_zid, restored)
+        filename = self._resolve_session_tsv_filename(target_zid, restored)
         self._send_bytes(
             200,
             tsv_data,
@@ -9981,7 +10011,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         body_lang = None
         body_slug = None
 
-        if 'application/json' in content_type:
+        if 'application/json' in content_type.lower():
             body = self._read_json_body(max_bytes=MAX_IMPORT_TSV_BYTES)
             self._authenticate_token(body, require_configured=True)
             try:

@@ -7809,3 +7809,428 @@ def test_step716_phase2_bundle_planner_intent_coherence_extras_and_overview():
     for bad_hdr in (["id", "word_id", "WordSource"], ["pos", "WordSourcePOS", "WordSource"]):
         with pytest.raises(tc.TsvContractError):
             tc.build_tsv_header_plan(bad_hdr)
+
+
+def test_step720_phase1_tombstone_v3_symmetry_download_tx_path_containment_and_edges(tmp_path: Path, monkeypatch):
+    """Step 7.20 Phase 1 Tasks 1.1-1.5: B1-B4 regressions plus all bounded backend/controller edge cases."""
+    import sqlite3
+    import threading
+    import urllib.error
+    import urllib.request
+    import kardenwort_controller as ctrl
+    import kardenwort_tsv_contracts as tc
+
+    def _raw_http(
+        base_url: str,
+        token: str,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        hdrs = {"X-API-Token": token}
+        if extra_headers:
+            hdrs.update(extra_headers)
+        req = urllib.request.Request(f"{base_url}{path}", data=body, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+        except urllib.error.HTTPError as err:
+            return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
+
+    with _AdminControllerFixture(tmp_path / "step720_p1", token="step720-p1-tok") as fx:
+        db = fx.env["db"]
+        adapter = fx.env["adapter"]
+        db_file = fx.env["resolved_paths"]["sqlite_db_path"]
+
+        # 1. Task 1.1 (B1): Deselected Overview tombstone (selected=0) neither resurrects nor causes false diff
+        z_tomb = "20261225100001"
+        z_rec = "20261225100002"
+        z_rt = "20261225100003"
+        db.save_session_bundle(
+            session={
+                "zid": z_tomb, "slug": "tombstone", "source_language": "de", "target_language": "en",
+                "text_mode": "single", "source_raw_text": "Das Haus.",
+            },
+            sentences=[{
+                "session_zid": z_tomb, "sentence_index": 1,
+                "sentence_source": "Das Haus.", "sentence_destination": "The house.",
+            }],
+            words=[
+                {
+                    "session_zid": z_tomb, "sentence_index": 1, "token_order": 0,
+                    "quotation": "Das", "lemma": "der", "word_destination": "the", "selected": 0, "leitner_box": 1,
+                },
+                {
+                    "session_zid": z_tomb, "sentence_index": 1, "token_order": 1,
+                    "quotation": "Haus", "lemma": "Haus", "word_destination": "house", "selected": 0, "leitner_box": 1,
+                },
+            ],
+        )
+        with db.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO overview_selections (session_zid, sentence_index, token_order, selected) "
+                "VALUES (?, 1, 0, 0), (?, 1, 1, 1);",
+                (z_tomb, z_tomb),
+            )
+        rec_info = desk.recover_session_from_verified_source(
+            db_file, source_zid=z_tomb, target_zid=z_rec
+        )
+        assert rec_info["recovered_zid"] == z_rec and rec_info["overview_selections"] == 1
+        with db.get_connection(read_only=True) as ro_conn:
+            rec_ov_rows = ro_conn.execute(
+                "SELECT sentence_index, token_order, selected FROM overview_selections "
+                "WHERE session_zid = ? ORDER BY sentence_index, token_order;",
+                (z_rec,),
+            ).fetchall()
+        assert [(int(r[0]), int(r[1]), int(r[2])) for r in rec_ov_rows] == [(1, 1, 1)]
+
+        st_dl, hdr_dl, raw_dl = _raw_http(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{z_tomb}/tsv")
+        assert st_dl == 200
+        # Task 1.5: CORS Access-Control-Expose-Headers includes download metadata headers
+        expose_hdr = hdr_dl.get("access-control-expose-headers", "")
+        for exp_h in ("X-Desk-TSV-Row-Count", "Content-Disposition", "X-Kardenwort-Restore-Warnings"):
+            assert exp_h in expose_hdr
+
+        st_rt, _, _ = _raw_http(
+            fx.base_url, fx.token, "POST", f"/api/v1/sessions/import-tsv?session_zid={z_rt}", body=raw_dl
+        )
+        assert st_rt == 200
+        cmp_rt = desk.compare_historical_sessions_readonly(db_file, z_tomb, z_rt)
+        assert cmp_rt["comparable"] is True and cmp_rt["identical"] is True
+        assert cmp_rt["overview_selection_diffs"] == {"missing_in_imported": [], "additional_in_imported": []}
+
+        # Missing overview_selections table in legacy SQLite DB is handled cleanly by _read_session_for_comparison
+        legacy_db_path = tmp_path / "no_ov_table.db"
+        legacy_db = KardenwortDB(db_path=legacy_db_path, read_only=False)
+        legacy_db.run_migrations()
+        legacy_db.save_session_bundle(
+            session={
+                "zid": "20261225100009", "slug": "no-ov", "source_language": "de", "target_language": "en",
+                "text_mode": "single", "source_raw_text": "Das Haus.",
+            },
+            sentences=[{"session_zid": "20261225100009", "sentence_index": 1, "sentence_source": "Das Haus."}],
+            words=[{
+                "session_zid": "20261225100009", "sentence_index": 1, "token_order": 0,
+                "quotation": "Haus", "lemma": "Haus", "word_destination": "house",
+            }],
+        )
+        with sqlite3.connect(str(legacy_db_path)) as raw_conn:
+            raw_conn.execute("DROP TABLE overview_selections;")
+            raw_conn.commit()
+        with legacy_db.get_connection(read_only=True) as ro_leg:
+            leg_b, leg_ov = desk._read_session_for_comparison(legacy_db, ro_leg, "20261225100009")
+        assert leg_b is not None and leg_ov == []
+
+        # 2. Task 1.2 (B2): Stored sentence [Translation Error] fails fast 500 on download; crafted v3 fails 400
+        for z_err, bad_col, bad_val in (
+            ("20261225100010", "sentence_destination", "[Translation Error: timeout]"),
+            ("20261225100011", "sentence_destination2", "[FAILED]"),
+        ):
+            db.save_session_bundle(
+                session={
+                    "zid": z_err, "slug": "sent-err", "source_language": "de", "target_language": "en",
+                    "text_mode": "single", "source_raw_text": "Das Haus.",
+                },
+                sentences=[{"session_zid": z_err, "sentence_index": 1, "sentence_source": "Das Haus."}],
+                words=[{
+                    "session_zid": z_err, "sentence_index": 1, "token_order": 0,
+                    "quotation": "Haus", "lemma": "Haus", "word_destination": "house",
+                }],
+            )
+            with db.get_connection() as conn:
+                conn.execute(f"UPDATE sentences SET {bad_col} = ? WHERE session_zid = ?;", (bad_val, z_err))
+            st_e, _, body_e = _raw_http(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{z_err}/tsv")
+            assert st_e == 500 and json.loads(body_e.decode("utf-8"))["error_code"] == "INVALID_STATE"
+
+        # Crafted v3 import carrying [Translation Error: injected] with matching visible cell & checksums -> HTTP 400
+        dl_comments, dl_headers, dl_rows = tc.parse_logical_tsv_stream(raw_dl.decode("utf-8"))
+        dl_meta_line = tc.extract_desk_tsv_metadata_line(dl_comments)
+        assert dl_meta_line is not None
+        crafted_meta = json.loads(dl_meta_line[len(tc.DESK_TSV_META_PREFIX):].strip())
+        sd_idx = dl_headers.index("SentenceDestination")
+        crafted_rows = [list(r) for r in dl_rows]
+        for idx, r in enumerate(crafted_rows):
+            r[sd_idx] = "[Translation Error: injected]"
+            crafted_meta["rows"][idx]["row_sha256"] = tc.compute_tsv_row_sha256(r, header_count=len(dl_headers))
+        crafted_meta["sentences"][0]["sentence_destination"] = "[Translation Error: injected]"
+        crafted_meta["facts_sha256"] = tc.compute_v3_facts_sha256(
+            crafted_meta["headers_sha256"],
+            crafted_meta["header_bindings"],
+            crafted_meta["rows"],
+            crafted_meta["word_facts"],
+        )
+        crafted_bytes = tc.serialize_logical_tsv(
+            [f"{tc.DESK_TSV_META_PREFIX} {json.dumps(crafted_meta, ensure_ascii=True, separators=(',', ':'))}"],
+            dl_headers,
+            crafted_rows,
+        ).encode("utf-8")
+        st_cr, _, body_cr = _raw_http(
+            fx.base_url, fx.token, "POST", "/api/v1/sessions/import-tsv?session_zid=20261225100012", body=crafted_bytes
+        )
+        assert st_cr == 400 and json.loads(body_cr.decode("utf-8"))["error_code"] == "INVALID_PAYLOAD"
+        assert db.get_session_bundle("20261225100012") is None
+
+        # 3. Task 1.3 (B3): Exactly ONE get_connection per TSV download + zero torn slug under concurrent mutation
+        z_conc = "20261225100020"
+        db.save_session_bundle(
+            session={
+                "zid": z_conc, "slug": "rev1-slug", "source_language": "de", "target_language": "en",
+                "text_mode": "single", "source_raw_text": "Das Haus.",
+            },
+            sentences=[{
+                "session_zid": z_conc, "sentence_index": 1,
+                "sentence_source": "Das Haus.", "sentence_destination": "The house.",
+            }],
+            words=[{
+                "session_zid": z_conc, "sentence_index": 1, "token_order": 0,
+                "quotation": "Haus", "lemma": "Haus", "word_destination": "house",
+            }],
+        )
+        entered_tx = threading.Event()
+        release_tx = threading.Event()
+        orig_get_conn = KardenwortDB.get_connection
+        orig_get_ov = SqliteStorageAdapter.get_overview_selection_coords
+
+        def _gated_ov(self, session_zid, *args, **kwargs):
+            if session_zid == z_conc:
+                entered_tx.set()
+                release_tx.wait(timeout=10.0)
+            return orig_get_ov(self, session_zid, *args, **kwargs)
+
+        req_get_conn_calls = 0
+        dl_active = threading.Event()
+
+        def _track_get_conn(self, *args, **kwargs):
+            nonlocal req_get_conn_calls
+            if dl_active.is_set() and kwargs.get("read_only", False) and Path(self.db_path) == Path(db_file):
+                req_get_conn_calls += 1
+            return orig_get_conn(self, *args, **kwargs)
+
+        conc_res: dict[str, Any] = {}
+        KardenwortDB.get_connection = _track_get_conn
+        SqliteStorageAdapter.get_overview_selection_coords = _gated_ov
+        try:
+            def _do_dl() -> None:
+                dl_active.set()
+                conc_res["res"] = _raw_http(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{z_conc}/tsv")
+                dl_active.clear()
+
+            t_conc = threading.Thread(target=_do_dl)
+            t_conc.start()
+            assert entered_tx.wait(timeout=10.0)
+            with orig_get_conn(db) as wconn:
+                wconn.execute(
+                    "UPDATE sessions SET slug = 'rev2-slug', source_language = 'fr' WHERE zid = ?;",
+                    (z_conc,),
+                )
+            release_tx.set()
+            t_conc.join(timeout=15.0)
+        finally:
+            KardenwortDB.get_connection = orig_get_conn
+            SqliteStorageAdapter.get_overview_selection_coords = orig_get_ov
+
+        st_cc, hdr_cc, body_cc = conc_res["res"]
+        assert st_cc == 200
+        assert req_get_conn_calls == 1, f"Expected exactly 1 read-only get_connection, got {req_get_conn_calls}"
+        cc_meta = json.loads(body_cc.decode("utf-8").splitlines()[0][len(tc.DESK_TSV_META_PREFIX):].strip())
+        assert cc_meta["session"]["slug"] == "rev1-slug"
+        assert cc_meta["session"]["source_language"] == "de"
+        cd_hdr = hdr_cc.get("content-disposition", "")
+        assert "rev1-slug" in cd_hdr and ".de.tsv" in cd_hdr
+        assert "rev2-slug" not in cd_hdr
+
+        # 4. Task 1.4 (B4): HTTP admission rejects traversal/drive-root/non-string ZID/slug/language -> 400
+        for bad_imp_path, bad_body in (
+            ("/api/v1/sessions/import-tsv?session_zid=../../escaped_zid", raw_dl),
+            ("/api/v1/sessions/import-tsv?session_zid=C:\\Temp\\pwn", raw_dl),
+            ("/api/v1/sessions/import-tsv?session_zid=bad.zid", raw_dl),
+            ("/api/v1/sessions/import-tsv?session_zid=20261225100030&slug=a/../../../escaped", raw_dl),
+            ("/api/v1/sessions/import-tsv?session_zid=20261225100031&language=../de", raw_dl),
+        ):
+            st_bi, _, b_bi = _raw_http(fx.base_url, fx.token, "POST", bad_imp_path, body=bad_body)
+            assert st_bi == 400 and json.loads(b_bi.decode("utf-8"))["error_code"] == "INVALID_PAYLOAD", bad_imp_path
+
+        for bad_proj_payload in (
+            {"title": "T", "slug": 123},
+            {"title": "T", "slug": True},
+            {"title": "T", "slug": "../../escaped"},
+            {"title": "T", "slug": "a/b"},
+            {"title": "T", "slug": "C:\\Temp\\pwn"},
+            {"title": "T", "slug": "has space"},
+        ):
+            st_p, _, b_p = _raw_http(
+                fx.base_url, fx.token, "POST", "/api/v1/admin/projects",
+                body=json.dumps(bad_proj_payload).encode("utf-8"),
+                extra_headers={"Content-Type": "application/json"},
+            )
+            assert st_p == 400 and json.loads(b_p.decode("utf-8"))["error_code"] == "INVALID_PAYLOAD", bad_proj_payload
+
+        ok_pid = db.create_project(title="Safe Project", slug="safe-project")
+        for bad_upd_slug in (123, "../../escaped", "a/b", "", "   "):
+            st_pu, _, b_pu = _raw_http(
+                fx.base_url, fx.token, "POST", "/api/v1/admin/projects/update",
+                body=json.dumps({"project_id": ok_pid, "slug": bad_upd_slug}).encode("utf-8"),
+                extra_headers={"Content-Type": "application/json"},
+            )
+            assert st_pu == 400 and json.loads(b_pu.decode("utf-8"))["error_code"] == "INVALID_PAYLOAD", bad_upd_slug
+
+        # Defense-in-depth containment against pre-existing poisoned DB rows in export_favorites & aggregate_project
+        fav_dir = fx.env["resolved_paths"]["favorites_output_dir"]
+        for poisoned_zid, poisoned_slug in (
+            ("../../escaped_zid", "ok"),
+            ("20261225100040", "a/../../../escaped_slug"),
+            ("C:\\Temp\\pwn", "ok"),
+        ):
+            with db.get_connection() as conn:
+                conn.execute(
+                    "INSERT INTO sessions (zid, slug, source_language, target_language, text_mode, source_raw_text, "
+                    "created_at, updated_at) VALUES (?, ?, 'de', 'en', 'single', 'Das Haus.', "
+                    "'2026-12-25T10:00:00+00:00', '2026-12-25T10:00:00+00:00');",
+                    (poisoned_zid, poisoned_slug),
+                )
+                conn.execute(
+                    "INSERT INTO sentences (session_zid, sentence_index, sentence_source) VALUES (?, 1, 'Das Haus.');",
+                    (poisoned_zid,),
+                )
+                conn.execute(
+                    "INSERT INTO words (session_zid, sentence_index, token_order, quotation, lemma, selected) "
+                    "VALUES (?, 1, 0, 'Haus', 'Haus', 1);",
+                    (poisoned_zid,),
+                )
+            for save_fav in (True, False):
+                with pytest.raises(StructuredError) as ef_exc:
+                    adapter.export_favorites(
+                        poisoned_zid, language="de", save_to_favorites_override=save_fav, send_to_anki_override=False
+                    )
+                assert ef_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+        assert not (fav_dir.parent / "escaped_zid.de.tsv").exists()
+        assert not (fav_dir.parent / "escaped_slug.de.tsv").exists()
+
+        poisoned_pid = db.create_project(title="Will Poison", slug="will-poison")
+        with db.get_connection() as conn:
+            conn.execute("UPDATE projects SET slug = 'a/../../../escaped_proj' WHERE id = ?;", (poisoned_pid,))
+        with pytest.raises(StructuredError) as ap_exc:
+            aggregate_project_materials(
+                poisoned_pid, config=fx.env["config"], resolved_paths=fx.env["resolved_paths"], language="de"
+            )
+        assert ap_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+        assert not (fav_dir.parent / "escaped_proj.de.tsv").exists()
+
+        # 5. Task 1.5: LeitnerBox=0 -> HTTP 400 (never 500) & mixed-case Content-Type: Application/JSON -> HTTP 200
+        box0_tsv = (
+            "TokenOrder\tSentenceSourceIndex\tSentenceSource\tQuotation\tWordSource\tLeitnerBox\n"
+            "0\t1\tDas Haus.\tHaus\tHaus\t0\n"
+        ).encode("utf-8")
+        st_b0, _, b_b0 = _raw_http(
+            fx.base_url, fx.token, "POST", "/api/v1/sessions/import-tsv?session_zid=20261225100050", body=box0_tsv
+        )
+        assert st_b0 == 400 and json.loads(b_b0.decode("utf-8"))["error_code"] == "INVALID_PAYLOAD"
+        assert db.get_session_bundle("20261225100050") is None
+
+        z_ct = "20261225100051"
+        st_ct, _, b_ct = _raw_http(
+            fx.base_url, fx.token, "POST", "/api/v1/sessions/import-tsv",
+            body=json.dumps({"session_zid": z_ct, "tsv_content": raw_dl.decode("utf-8")}).encode("utf-8"),
+            extra_headers={"Content-Type": "Application/JSON; charset=utf-8"},
+        )
+        assert st_ct == 200 and json.loads(b_ct.decode("utf-8"))["data"]["session_zid"] == z_ct
+
+    # 6. Task 1.5: Mixed-case [desk_columns] CustomPos = POS restores populated values & passes v3 download
+    mc_map = (
+        "[fields]\nTokenOrder\nSentenceSourceIndex\nSentenceSource\nQuotation\n"
+        "WordSource\nWordDestination\nCustomPos\n"
+        "[desk_columns]\nCustomPos = POS\n"
+    )
+    with _AdminControllerFixture(tmp_path / "step720_mc_pos", token="mc-pos-tok", mapping_text=mc_map) as fx_mc:
+        z_mc = "20261225100060"
+        fx_mc.env["db"].save_session_bundle(
+            session={
+                "zid": z_mc, "slug": "mc-pos", "source_language": "de", "target_language": "en",
+                "text_mode": "single", "source_raw_text": "Das Haus.",
+            },
+            sentences=[{"session_zid": z_mc, "sentence_index": 1, "sentence_source": "Das Haus."}],
+            words=[{
+                "session_zid": z_mc, "sentence_index": 1, "token_order": 0,
+                "quotation": "Haus", "lemma": "Haus", "pos": "NOUN", "word_destination": "house",
+            }],
+        )
+        mc_rest = fx_mc.env["adapter"].restore_session(z_mc)
+        assert mc_rest["data_rows"][0][mc_rest["headers"].index("CustomPos")] == "NOUN"
+        st_mc, _, b_mc = _raw_http(fx_mc.base_url, fx_mc.token, "GET", f"/api/v1/sessions/{z_mc}/tsv")
+        assert st_mc == 200
+
+        # 7. Task 1.5: TsvStorageAdapter.restore_session restores v3 without .txt & despite malformed anki-mapping.ini
+        flat_dir = tmp_path / "step720_flat_v3"
+        flat_res = flat_dir / "results"
+        flat_res.mkdir(parents=True)
+        bad_ini = flat_dir / "broken-anki-mapping.ini"
+        bad_ini.write_text("[fields\nbroken_section_header\n", encoding="utf-8")
+        (flat_res / f"{z_mc}-mc-pos.de.tsv").write_bytes(b_mc)
+        flat_adapter = TsvStorageAdapter(
+            config=None,
+            resolved_paths={"base_dir": flat_dir, "results_dir": flat_res, "anki_mapping_file": bad_ini},
+        )
+        flat_rest = flat_adapter.restore_session(z_mc)
+        assert flat_rest["transport_version"] == 3
+        assert flat_rest["source_text"] == "Das Haus."
+        assert len(flat_rest["data_rows"]) == 1
+
+    # 8. Task 1.5: Thread-safe generate_unique_zid, _reword_failure base_dir redaction, multi-sentence row_provenances
+    barrier = threading.Barrier(8)
+    emitted_zids: list[str] = []
+    emit_lock = threading.Lock()
+
+    def _zid_worker() -> None:
+        barrier.wait(timeout=5.0)
+        local = [desk.generate_unique_zid() for _ in range(25)]
+        with emit_lock:
+            emitted_zids.extend(local)
+
+    threads = [threading.Thread(target=_zid_worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+    assert len(emitted_zids) == 200 and len(set(emitted_zids)) == 200
+
+    sec_dir = tmp_path / "reword_base_dir_sec"
+    sec_dir.mkdir()
+    (sec_dir / "local-secrets.ini").write_text("[translation]\napi_key = SUPER_SECRET_KEY_720\n", encoding="utf-8")
+    sec_cfg = configparser.ConfigParser()
+    sec_cfg["secrets"] = {"secrets_file": "local-secrets.ini"}
+    monkeypatch.delenv("KARDENWORT_HOME", raising=False)
+    monkeypatch.delenv("KARDENWORT_SECRETS_FILE", raising=False)
+    rw_err = ctrl._reword_failure(
+        RuntimeError("Provider leaked SUPER_SECRET_KEY_720 in error body"),
+        sec_cfg,
+        [],
+        "Das Haus.",
+        "trace-720",
+        base_dir=sec_dir,
+    )
+    assert "SUPER_SECRET_KEY_720" not in str(rw_err)
+
+    ms_restored = {
+        "words": [
+            {"sentence_index": 1, "token_order": 0, "word_provenance": "live:google"},
+            {"sentence_index": 2, "token_order": 0, "word_provenance": "live:deepl"},
+            {"sentence_index": 2, "token_order": 1, "word_provenance": "live:argos"},
+        ]
+    }
+    ms_provs = ctrl._build_sqlite_fallback_row_provenances(ms_restored)
+    assert ms_provs["1:0"] == "live:google"
+    assert ms_provs["2:0"] == "live:deepl"
+    assert "0" not in ms_provs and 0 not in ms_provs
+    assert ms_provs["2:1"] == "live:argos" and ms_provs["1"] == "live:argos" and ms_provs[1] == "live:argos"
+    ms_headers = ["TokenOrder", "SentenceSourceIndex", "SentenceSource", "Quotation", "WordSource", "WordDestination"]
+    ms_rows = [
+        ["0", "1", "S1.", "Haus", "Haus", "house"],
+        ["0", "2", "S2.", "Baum", "Baum", "tree"],
+        ["1", "2", "S2.", "Hund", "Hund", "dog"],
+    ]
+    ms_dict = desk.format_update_rows_dict(ms_rows, ms_headers, {}, row_provenances=ms_provs)
+    assert ms_dict[0]["provenance"] == "live:google"
+    assert ms_dict[1]["provenance"] == "live:deepl"
+    assert ms_dict[2]["provenance"] == "live:argos"

@@ -2011,14 +2011,16 @@ class TraceTimer(contextlib.ContextDecorator):
         return False
 
 _last_zid = None
+_last_zid_lock = threading.Lock()
 def generate_unique_zid():
     global _last_zid
     from datetime import datetime
-    current = datetime.now().strftime("%Y%m%d%H%M%S")
-    if _last_zid and current <= _last_zid:
-        current = str(int(_last_zid) + 1)
-    _last_zid = current
-    return current
+    with _last_zid_lock:
+        current = datetime.now().strftime("%Y%m%d%H%M%S")
+        if _last_zid and current <= _last_zid:
+            current = str(int(_last_zid) + 1)
+        _last_zid = current
+        return current
 
 def parse_sections_list(raw, valid_tokens):
     if not raw or not raw.strip():
@@ -3453,8 +3455,9 @@ def get_role_fields(mapping, headers):
     if mapping and 'desk_columns' in mapping:
         for field, role in mapping['desk_columns'].items():
             field_lower = field.strip().lower()
-            if field_lower in headers_lower:
-                role_fields[role] = headers_lower[field_lower]
+            role_norm = str(role or "").strip().lower()
+            if field_lower in headers_lower and role_norm:
+                role_fields[role_norm] = headers_lower[field_lower]
 
     if 'lemma' not in role_fields:
         if 'wordsource' in headers_lower:
@@ -3491,16 +3494,17 @@ def get_role_fields(mapping, headers):
     sentence_index_col = role_fields.get('sentence_index') or headers_lower.get("sentencesourceindex", "SentenceSourceIndex")
     if mapping and 'fields_mapping.word' in mapping:
         for col, role in mapping['fields_mapping.word'].items():
-            if role == 'sentence_index':
+            if str(role or "").strip().lower() == 'sentence_index':
                 sentence_index_col = headers_lower.get(col.lower(), col)
                 break
     role_fields['sentence_index'] = sentence_index_col
 
     if mapping and 'fields_mapping.sentence' in mapping:
         for col, role in mapping['fields_mapping.sentence'].items():
-            if role == 'destination_sentence':
+            role_norm = str(role or "").strip().lower()
+            if role_norm == 'destination_sentence':
                 role_fields['sentence_destination'] = col
-            elif role == 'source_sentence':
+            elif role_norm == 'source_sentence':
                 role_fields['sentence_source'] = col
 
     if 'sentence_source' not in role_fields and 'sentencesource' in headers_lower:
@@ -4204,9 +4208,16 @@ class TsvStorageAdapter(StorageAdapter):
         tsv_path = tsv_files[0]
         try:
             comments, headers, data_rows = self.load_tsv_rows(tsv_path)
-            role_fields = _resolve_tsv_role_fields(headers, self.resolved_paths)
+            parsed_root = tsv_contracts.parse_raw_desk_tsv_meta_envelope(comments)
+            is_v3 = parsed_root is not None and parsed_root[0] == tsv_contracts.DESK_TSV_META_VERSION_V3
+            role_fields = {} if is_v3 else _resolve_tsv_role_fields(headers, self.resolved_paths)
             validation = tsv_contracts.validate_tsv_records_for_restore(
-                comments, headers, data_rows, session_zid=str(zid), role_fields=role_fields
+                comments,
+                headers,
+                data_rows,
+                session_zid=str(zid),
+                role_fields=role_fields,
+                _parsed_root=parsed_root,
             )
         except (tsv_contracts.TsvContractError, bundle_contracts.BundleContractError) as err:
             raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
@@ -4223,8 +4234,14 @@ class TsvStorageAdapter(StorageAdapter):
 
         source_text = ""
         if txt_path is not None:
-            has_nonempty_src = _tsv_rows_have_nonempty_sentence_source(headers, data_rows, self.resolved_paths)
+            has_nonempty_src = any(
+                validation["plan"].cell(row, "sentence_source").strip() for row in data_rows
+            )
             source_text = _read_validated_companion_source(txt_path, has_nonempty_sentences=has_nonempty_src)
+        elif validation.get("transport_version") == tsv_contracts.DESK_TSV_META_VERSION_V3:
+            desk_meta = validation.get("desk_meta")
+            if isinstance(desk_meta, Mapping) and isinstance(desk_meta.get("session"), Mapping):
+                source_text = str(desk_meta["session"].get("source_raw_text") or "")
 
         if not slug and source_text:
             slug = generate_slug(source_text)
@@ -7454,7 +7471,6 @@ class SqliteStorageAdapter(StorageAdapter):
         lang = session.get("source_language") or language or "en"
         filename_base = f"{session_zid}-{slug}.{lang}.tsv" if slug else f"{session_zid}.{lang}.tsv"
         dest_filename = f"{fav_prefix}{filename_base}"
-        dest_path = fav_dir / dest_filename
 
         save_to_favorites = True
         if self.config and hasattr(self.config, "getboolean"):
@@ -7463,7 +7479,12 @@ class SqliteStorageAdapter(StorageAdapter):
             save_to_favorites = save_to_favorites_override
 
         results_dir = resolve_results_dir(self.resolved_paths, self.config)
-        import_path = dest_path if save_to_favorites else (results_dir / f"temp_import_{dest_filename}")
+        if save_to_favorites:
+            import_path = _resolve_contained_export_path(fav_dir, dest_filename, label="favorites export")
+        else:
+            import_path = _resolve_contained_export_path(
+                results_dir, f"temp_import_{dest_filename}", label="temporary favorites export"
+            )
         import_path.parent.mkdir(parents=True, exist_ok=True)
 
         comments = []
@@ -7695,12 +7716,11 @@ def aggregate_project_materials(
 
     # Destination directories
     fav_dir = resolve_favorites_output_dir(resolved_paths, config)
-    fav_dir.mkdir(parents=True, exist_ok=True)
-
     slug = project.get("slug") or f"project_{project_id}"
     base_filename = f"{project_id}-{slug}.{lang}"
-    tsv_dest = fav_dir / f"{base_filename}.tsv"
-    json_dest = fav_dir / f"{base_filename}.json"
+    tsv_dest = _resolve_contained_export_path(fav_dir, f"{base_filename}.tsv", label="project export")
+    json_dest = _resolve_contained_export_path(fav_dir, f"{base_filename}.json", label="project export")
+    fav_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Save TSV (Anki TSV imports start cleanly on Line 1 without # comment headers)
     comments: List[str] = []
@@ -11721,19 +11741,26 @@ def _resolve_companion_source_txt_path(
     return matched_path
 
 
-def _tsv_rows_have_nonempty_sentence_source(
-    headers: List[str],
-    data_rows: List[List[str]],
-    resolved_paths: Optional[Dict[str, Any]] = None,
-) -> bool:
-    if not headers or not data_rows:
-        return False
-    role_fields = _resolve_tsv_role_fields(headers, resolved_paths)
-    plan = tsv_contracts.build_tsv_header_plan(headers, role_fields=role_fields)
-    for row in data_rows:
-        if plan.cell(row, "sentence_source").strip():
-            return True
-    return False
+def _resolve_contained_export_path(
+    root_dir: Path,
+    filename: str,
+    *,
+    label: str,
+) -> Path:
+    """Resolve a single-segment export filename strictly inside root_dir before mkdir or write."""
+    if not isinstance(filename, str) or not bundle_contracts.is_safe_path_component(filename, max_len=255):
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            f"Refusing unsafe {label} filename {tsv_contracts.bounded_diag(filename)}.",
+        )
+    resolved_root = root_dir.resolve()
+    resolved_dest = (resolved_root / filename).resolve()
+    if resolved_dest == resolved_root or not resolved_dest.is_relative_to(resolved_root):
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            f"Refusing {label} path escaping authorized directory.",
+        )
+    return resolved_dest
 
 
 def _read_validated_companion_source(txt_path: Path, *, has_nonempty_sentences: bool) -> str:
@@ -20756,8 +20783,11 @@ def format_update_rows_dict(data_rows, headers, role_fields, class_cols=None, ro
                 row_obj['provenance'] = occ_prov
         elif row_provenances:
             occ_key_str = (str(sent_idx_val), str(token_order_val))
+            occ_key_colon = f"{sent_idx_val}:{token_order_val}"
             if occ_key_str in row_provenances:
                 row_obj["provenance"] = row_provenances[occ_key_str]
+            elif occ_key_colon in row_provenances:
+                row_obj["provenance"] = row_provenances[occ_key_colon]
             elif str(token_order_val) in row_provenances:
                 row_obj["provenance"] = row_provenances[str(token_order_val)]
             elif token_order_val in row_provenances:
@@ -25151,22 +25181,21 @@ def _extract_tsv_rows_bundle_parts_with_meta(
             role_fields=role_fields,
             _parsed_root=parsed_root,
         )
-    except (tsv_contracts.TsvContractError, bundle_contracts.BundleContractError) as err:
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
-
-    plan = validation["plan"]
-    desk_meta = validation["desk_meta"]
-    if validation["transport_version"] == tsv_contracts.DESK_TSV_META_VERSION_V3:
-        return _extract_tsv_rows_from_v3_meta(plan, data_rows, desk_meta, file_zid)
-    if desk_meta is not None:
-        sent_map, word_list, meta_info = _extract_tsv_rows_from_desk_meta(
-            plan, data_rows, desk_meta, file_zid, strict_lemma=strict_lemma
+        plan = validation["plan"]
+        desk_meta = validation["desk_meta"]
+        if validation["transport_version"] == tsv_contracts.DESK_TSV_META_VERSION_V3:
+            return _extract_tsv_rows_from_v3_meta(plan, data_rows, desk_meta, file_zid)
+        if desk_meta is not None:
+            sent_map, word_list, meta_info = _extract_tsv_rows_from_desk_meta(
+                plan, data_rows, desk_meta, file_zid, strict_lemma=strict_lemma
+            )
+            return sent_map, word_list, _attach_transfer_quality_meta(meta_info, validation)
+        sent_map, word_list, meta_info = _extract_tsv_rows_from_legacy_plan(
+            plan, data_rows, file_zid, strict_lemma=strict_lemma
         )
         return sent_map, word_list, _attach_transfer_quality_meta(meta_info, validation)
-    sent_map, word_list, meta_info = _extract_tsv_rows_from_legacy_plan(
-        plan, data_rows, file_zid, strict_lemma=strict_lemma
-    )
-    return sent_map, word_list, _attach_transfer_quality_meta(meta_info, validation)
+    except (tsv_contracts.TsvContractError, bundle_contracts.BundleContractError) as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
 
 
 def _extract_tsv_rows_bundle_parts(
@@ -25243,6 +25272,12 @@ def parse_tsv_to_bundle(
             body_session_zid=session_zid,
             filename=filename,
         )
+        validated_lang = tsv_contracts.validate_optional_safe_path_param(language, field_name="language")
+        validated_slug = (
+            ""
+            if slug == ""
+            else tsv_contracts.validate_optional_safe_path_param(slug, field_name="slug")
+        )
     except tsv_contracts.TsvContractError as err:
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
     file_zid = resolved_zid or generate_unique_zid()
@@ -25268,8 +25303,8 @@ def parse_tsv_to_bundle(
 
     meta_sess = desk_meta["session"] if desk_meta is not None else {}
     # Determine language and slug (explicit caller args override metadata, metadata overrides filename)
-    detected_lang = language
-    detected_slug = slug
+    detected_lang = validated_lang
+    detected_slug = validated_slug
     parsed_slug, parsed_lang = _parse_bundle_filename_slug_and_language(filename) if filename else ("", "")
     if not detected_lang:
         detected_lang = meta_sess.get("source_language") or parsed_lang
@@ -25614,9 +25649,13 @@ def _read_session_for_comparison(
     bundle = db.get_session_bundle(target_zid, parse_json=True, zid=target_zid, connection=conn)
     if not bundle or not bundle.get("session"):
         return None, []
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='overview_selections';"
+    ).fetchone():
+        return bundle, []
     rows = conn.execute(
         "SELECT sentence_index, token_order FROM overview_selections "
-        "WHERE session_zid = ? ORDER BY sentence_index ASC, token_order ASC;",
+        "WHERE session_zid = ? AND selected = 1 ORDER BY sentence_index ASC, token_order ASC;",
         (target_zid,),
     ).fetchall()
     return bundle, [(int(r[0]), int(r[1])) for r in rows]
