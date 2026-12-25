@@ -1667,7 +1667,6 @@ def _collect_final_mode_policy_errors(
     run_bundle_drill: bool,
     has_release_log: bool,
     complete_ladder: bool,
-    allow_dirty_vault_log_only: bool = False,
 ) -> list[str]:
     if mode != "final":
         return []
@@ -1675,7 +1674,6 @@ def _collect_final_mode_policy_errors(
         (not run_bundle_drill, "final mode forbids skipping 15-member offline bundle restore drill"),
         (not has_release_log, "final mode requires a readable --release-log for predecessor reconciliation"),
         (not complete_ladder, "final mode requires the complete REQUIRED_CERTIFYING_STAGES ladder"),
-        (bool(allow_dirty_vault_log_only), "final mode forbids allow_dirty_vault_log_only=True"),
     )
     return [msg for failed, msg in checks if failed]
 
@@ -1906,7 +1904,7 @@ def run_snapshot_check_orchestration(
     release_log_text: str | None = None,
     release_log_path: Path | None = None,
     retry_reason: str | None = None,
-    allow_dirty_vault_log_only: bool = False,
+    allow_dirty_vault_log_only: bool = True,
     run_bundle_drill: bool = True,
     holdout_inventory_path: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
@@ -1938,7 +1936,6 @@ def run_snapshot_check_orchestration(
         run_bundle_drill=run_bundle_drill,
         has_release_log=before_log_text is not None,
         complete_ladder=complete_ladder,
-        allow_dirty_vault_log_only=allow_dirty_vault_log_only,
     )
     (
         cand,

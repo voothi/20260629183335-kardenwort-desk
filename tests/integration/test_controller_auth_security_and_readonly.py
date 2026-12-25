@@ -7474,24 +7474,66 @@ def test_step721_phase2_snapshot_bool_int_coercion_final_dirty_vault_and_e7_deco
             "elapsed_s": 0.01,
         }
 
-    # 1. Item 7: Direct Python call with mode="final", allow_dirty_vault_log_only=True fails closed
-    dirty_dir = ext_root / "bad_direct_dirty_vault"
-    rc_dirty, rec_dirty = sc.run_snapshot_check_orchestration(
+    # 1. Final mode permits ONLY exact root modified multi-repo-sync.md in vault (appended post-commit by sync)
+    vault_log_path = registry["vault"] / "multi-repo-sync.md"
+    vault_log_path.write_text("# History\n", encoding="utf-8")
+    _git(registry["vault"], "add", "multi-repo-sync.md")
+    _git(registry["vault"], "commit", "-m", "track release log")
+    commits_map["vault"] = (
+        _git(registry["vault"], "rev-parse", "HEAD"),
+        _git(registry["vault"], "rev-parse", "HEAD^{tree}"),
+    )
+    log_rows = "\n".join(
+        f"{n} clean main {commits_map[n][0][:9]} msg -" for n in sorted(sc.EXPECTED_REGISTRY_20_NAMES)
+    )
+    rel_log_txt = (
+        "## Release 20261225150000 (2026-12-25 15:00:00)\n\n"
+        f"```text\nREPOSITORY STATUS BRANCH COMMIT MESSAGE TAGS\n{log_rows}\n```\n"
+    )
+    rel_log_file.write_text(rel_log_txt, encoding="utf-8")
+    vault_log_path.write_text("# History\n\n" + rel_log_txt, encoding="utf-8")
+
+    dirty_log_only_dir = ext_root / "final_dirty_vault_log_only"
+    rc_log_only, rec_log_only = sc.run_snapshot_check_orchestration(
         repo_root=ROOT_DIR,
         mode="final",
-        output_dir=dirty_dir,
+        output_dir=dirty_log_only_dir,
         registry=registry,
         stage_runner=_stub_stage,
         expected_python=Path(sys.executable),
-        release_log_path=rel_log_file,
+        release_log_path=vault_log_path,
         allow_dirty_vault_log_only=True,
         run_bundle_drill=True,
     )
-    assert rc_dirty == 1
-    assert rec_dirty["ok"] is False
-    assert "final mode forbids allow_dirty_vault_log_only=True" in rec_dirty["blocking_errors"]
+    assert rc_log_only == 0 and rec_log_only["ok"] is True, rec_log_only["blocking_errors"]
+    assert (dirty_log_only_dir / "owner_15_target_handoff.md").is_file()
+
+    # Any additional dirty/untracked file in vault alongside multi-repo-sync.md MUST fail closed before stages
+    stage_calls.clear()
+    extra_vault_file = registry["vault"] / "other_dirty.md"
+    extra_vault_file.write_text("uncommitted\n", encoding="utf-8")
+    try:
+        dirty_extra_dir = ext_root / "bad_dirty_vault_plus_extra"
+        rc_extra, rec_extra = sc.run_snapshot_check_orchestration(
+            repo_root=ROOT_DIR,
+            mode="final",
+            output_dir=dirty_extra_dir,
+            registry=registry,
+            stage_runner=_stub_stage,
+            expected_python=Path(sys.executable),
+            release_log_path=vault_log_path,
+            retry_reason="verify vault extra dirty file fails closed",
+            allow_dirty_vault_log_only=True,
+            run_bundle_drill=True,
+        )
+    finally:
+        if extra_vault_file.exists():
+            extra_vault_file.unlink()
+    assert rc_extra == 1 and rec_extra["ok"] is False
+    assert any("vault: dirty working tree" in e for e in rec_extra["blocking_errors"])
     assert stage_calls == []
-    assert not (dirty_dir / "owner_15_target_handoff.md").exists()
+    assert not (dirty_extra_dir / "owner_15_target_handoff.md").exists()
+    vault_log_path.write_text("# History\n", encoding="utf-8")
 
     # 2. Item 7: Clean final run establishes valid baseline; single-field JSON bool/int coercions all fail closed
     clean_dir = ext_root / "clean_final"

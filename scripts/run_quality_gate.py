@@ -3525,7 +3525,7 @@ def _run_snapshot_check(args: argparse.Namespace) -> int:
         expected_python=_resolve_snapshot_expected_python(args),
         release_log_path=_resolve_snapshot_release_log_path(args),
         retry_reason=args.retry_reason,
-        allow_dirty_vault_log_only=(args.snapshot_mode == "rehearsal"),
+        allow_dirty_vault_log_only=True,
         run_bundle_drill=not args.skip_bundle_drill,
         holdout_inventory_path=holdout_inv,
     )

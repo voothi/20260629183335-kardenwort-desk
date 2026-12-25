@@ -3937,37 +3937,28 @@ def test_step721_phase2_e7_helpers_and_snapshot_exact_type_and_final_policy_guar
         )
         assert any(expect_substr in e for e in errs), (m_patch, r_patch, errs)
 
-    # 6. Item 7: _collect_final_mode_policy_errors rejects allow_dirty_vault_log_only=True in final mode only
+    # 6. Item 7: _collect_final_mode_policy_errors enforces 3 final-mode invariants; root vault release log allowed
     assert sc._collect_final_mode_policy_errors(
         "rehearsal",
         run_bundle_drill=True,
         has_release_log=True,
         complete_ladder=True,
-        allow_dirty_vault_log_only=True,
     ) == []
     assert sc._collect_final_mode_policy_errors(
         "final",
         run_bundle_drill=True,
         has_release_log=True,
         complete_ladder=True,
-        allow_dirty_vault_log_only=False,
     ) == []
-    dirty_final_errs = sc._collect_final_mode_policy_errors(
-        "final",
-        run_bundle_drill=True,
-        has_release_log=True,
-        complete_ladder=True,
-        allow_dirty_vault_log_only=True,
-    )
-    assert dirty_final_errs == ["final mode forbids allow_dirty_vault_log_only=True"]
     all_final_errs = sc._collect_final_mode_policy_errors(
         "final",
         run_bundle_drill=False,
         has_release_log=False,
         complete_ladder=False,
-        allow_dirty_vault_log_only=True,
     )
-    assert len(all_final_errs) == 4
+    assert len(all_final_errs) == 3
+    assert sc._is_allowed_dirty_vault_log("vault", [" M multi-repo-sync.md"], True) is True
+    assert sc._is_allowed_dirty_vault_log("vault", [" M multi-repo-sync.md", "?? extra.md"], True) is False
 
     # 7. Fail-fast pre-stage proofs and zero redundant triple-runs (strictly 100% offline ladder)
     assert sc.REQUIRED_CERTIFYING_STAGES == (
