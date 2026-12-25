@@ -16815,6 +16815,10 @@ html, body {{
 
     table_rows = []
     all_word_objs = []
+    _desk_atomic_targets = _disambiguate_shared_occurrence_targets({
+        str(idx_r): lookup_row_occurrence(r_item, col_index, col_token_order, col_lemma)
+        for idx_r, r_item in enumerate(data_rows)
+    })
     for row_id, row in enumerate(data_rows):
         if col_lemma != -1 and len(row) > col_lemma and re.match(r'^\d{14}-', row[col_lemma]):
             row = list(row)
@@ -16972,7 +16976,7 @@ html, body {{
             except Exception:
                 occ_attr = ""
 
-        occurrence_target = lookup_row_occurrence(row, col_index, col_token_order)
+        occurrence_target = _desk_atomic_targets.get(str(row_id))
         occurrence_targets = [occurrence_target] if occurrence_target else []
         targets_attr = html.escape(json.dumps(occurrence_targets), quote=True)
         tok_ord_attr = html.escape(str(token_order_val), quote=True)
@@ -17258,6 +17262,10 @@ html, body {{
             return (s_k, t_k)
 
         used_primary_ids = set()
+        _ov_atomic_targets = _disambiguate_shared_occurrence_targets({
+            str(idx_r): lookup_row_occurrence(r_item, col_index, col_token_order, col_lemma)
+            for idx_r, r_item in enumerate(overview_data_rows)
+        })
         for ov_id, ov_r in enumerate(overview_rows):
             ov_lemma = ov_r[col_lemma] if col_lemma != -1 and len(ov_r) > col_lemma else ""
             ov_inflected = resolve_row_inflected_form(ov_r, col_inflected, col_inflected2, col_quotation, col_lemma)
@@ -17558,7 +17566,7 @@ html, body {{
             ov_hl_class = "highlight-orange"
             if ov_is_sel == "1":
                 ov_hl_class += " selected kw-row-selected"
-            overview_targets = [lookup_row_occurrence(overview_data_rows[mid], col_index, col_token_order) for mid in matched_ids]
+            overview_targets = [_ov_atomic_targets.get(str(mid)) for mid in matched_ids]
             overview_targets = overview_targets if all(overview_targets) else []
             targets_attr = html.escape(json.dumps(overview_targets), quote=True)
             ov_tok_ord_attr = html.escape(str(ov_token_order), quote=True)
@@ -17676,7 +17684,16 @@ html, body {{
                             ) or "highlight-orange"
                             recovered_w["highlight_class"] = base_cls
                             tok_str = str(recovered_w.get("token_order", "")).strip()
-                            recovered_targets = [{"sentence_idx": sent_i, "token_order": int(tok_str)}] if tok_str.isdigit() else []
+                            ow_prev_targets = ow.get("occurrence_targets") or []
+                            ow_first_lemma = (
+                                ow_prev_targets[0].get("target_lemma")
+                                if ow_prev_targets and isinstance(ow_prev_targets[0], dict)
+                                else None
+                            )
+                            rec_target_obj = {"sentence_idx": sent_i, "token_order": int(tok_str)} if tok_str.isdigit() else None
+                            if rec_target_obj is not None and ow_first_lemma:
+                                rec_target_obj["target_lemma"] = ow_first_lemma
+                            recovered_targets = [rec_target_obj] if rec_target_obj else []
                             recovered_w["occurrence_targets"] = recovered_targets
                             if recovered_w.get("row_html"):
                                 row_html_rec = recovered_w["row_html"]

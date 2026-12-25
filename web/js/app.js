@@ -601,14 +601,28 @@
         });
     };
 
-    function addExportTarget(list, seen, sentenceIdx, tokenOrder) {
+    function normalizeExportTargetLemma(raw) {
+        if (typeof raw !== 'string') return '';
+        return raw.trim().toLowerCase();
+    }
+
+    function addExportTarget(list, seen, sentenceIdx, tokenOrder, targetLemma) {
         if (!/^[0-9]+$/.test(String(sentenceIdx)) || Number(sentenceIdx) < 1) return;
         if (!/^[0-9]+$/.test(String(tokenOrder))) return;
         var sNum = Number(sentenceIdx), tNum = Number(tokenOrder);
-        var key = sNum + ':' + tNum;
+        var normLemma = normalizeExportTargetLemma(targetLemma);
+        var key = sNum + ':' + tNum + ':' + normLemma;
         if (seen[key]) return;
         seen[key] = true;
-        list.push({ sentence_idx: sNum, token_order: tNum });
+        var entry = { sentence_idx: sNum, token_order: tNum };
+        if (normLemma) entry.target_lemma = normLemma;
+        list.push(entry);
+    }
+
+    function rowFallbackTargetLemma(el) {
+        if (!el || !el.getAttribute) return '';
+        var explicit = el.getAttribute('data-target-lemma') || el.getAttribute('data-lemma') || '';
+        return normalizeExportTargetLemma(explicit);
     }
 
     function rowOccurrenceTargets(tr, fallbackEl) {
@@ -618,7 +632,13 @@
         var el = tr || fallbackEl;
         if (!el) return [];
         var out = [], seen = {};
-        addExportTarget(out, seen, el.getAttribute('data-sentence-idx'), el.getAttribute('data-token-order'));
+        addExportTarget(
+            out,
+            seen,
+            el.getAttribute('data-sentence-idx'),
+            el.getAttribute('data-token-order'),
+            rowFallbackTargetLemma(el)
+        );
         return out;
     }
 
@@ -627,7 +647,7 @@
         Array.prototype.forEach.call(document.querySelectorAll('.kw-tag-checkbox:checked'), function (cb) {
             var tr = cb.closest ? cb.closest('tr') : (cb.parentElement ? cb.parentElement.parentElement : null);
             rowOccurrenceTargets(tr, cb).forEach(function (t) {
-                addExportTarget(targets, seen, t.sentence_idx, t.token_order);
+                addExportTarget(targets, seen, t.sentence_idx, t.token_order, t.target_lemma);
             });
         });
         if (!targets.length) {
@@ -635,7 +655,7 @@
                 document.querySelectorAll('#lemma-table tbody tr.kw-row-selected, #lemma-table tbody tr.selected, #lemma-table tbody tr[data-selected="1"]'),
                 function (tr) {
                     rowOccurrenceTargets(tr, null).forEach(function (t) {
-                        addExportTarget(targets, seen, t.sentence_idx, t.token_order);
+                        addExportTarget(targets, seen, t.sentence_idx, t.token_order, t.target_lemma);
                     });
                 }
             );
@@ -11273,7 +11293,7 @@
         }
         function appendTrTargets(tr, targets, seen) {
             rowOccurrenceTargets(tr, null).forEach(function(t) {
-                addExportTarget(targets, seen, t.sentence_idx, t.token_order);
+                addExportTarget(targets, seen, t.sentence_idx, t.token_order, t.target_lemma);
             });
         }
         function tokenItemRowIds(item) {
@@ -11281,19 +11301,24 @@
             return item.row_ids || [];
         }
         function appendTokenRowTargets(item, trList, targets, seen) {
-            var rowIdSet = {};
+            var rowIdSet = {}, before = targets.length;
             tokenItemRowIds(item).forEach(function(id) { rowIdSet[String(id)] = true; });
             Array.prototype.forEach.call(trList || [], function(tr) {
                 if (getRowGroupIds(tr).some(function(id) { return rowIdSet[String(id)]; })) appendTrTargets(tr, targets, seen);
             });
+            return targets.length > before;
         }
         function appendTokenItemTargets(item, activeSent, trList, targets, seen) {
             if (activeSent > 0 && Number(item.sentence_idx) > 0 && Number(item.sentence_idx) !== activeSent) return;
-            if (Number(item.sentence_idx) > 0 && /^[0-9]+$/.test(String(item.token_order))) {
-                addExportTarget(targets, seen, item.sentence_idx, item.token_order);
+            var itemLemma = normalizeExportTargetLemma(item.target_lemma || item.lemma);
+            if (itemLemma && Number(item.sentence_idx) > 0 && /^[0-9]+$/.test(String(item.token_order))) {
+                addExportTarget(targets, seen, item.sentence_idx, item.token_order, itemLemma);
                 return;
             }
-            appendTokenRowTargets(item, trList, targets, seen);
+            if (appendTokenRowTargets(item, trList, targets, seen)) return;
+            if (Number(item.sentence_idx) > 0 && /^[0-9]+$/.test(String(item.token_order))) {
+                addExportTarget(targets, seen, item.sentence_idx, item.token_order, itemLemma);
+            }
         }
         function collectTokenExportTargets(activeCard, trList) {
             var targets = [], seen = {};

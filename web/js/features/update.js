@@ -625,19 +625,36 @@
         }
         return {phase: 'failed', message: composeRecoveryMessage(outcomes, resolution), toastKind: 'error'};
     }
+    function allCommandsCommitted(outcomes) {
+        return outcomes.length > 0 && outcomes.every(function(o) {
+            return o.status === 'succeeded' || o.status === 'saved_view_failed';
+        });
+    }
+    function appendProjectionEvidence(settled, readOutcome) {
+        if (!readOutcome.applyError) return settled;
+        return {
+            phase: settled.phase,
+            message: settled.message + '; view projection failed: ' + readOutcome.applyErrorText,
+            toastKind: 'error'
+        };
+    }
+    function isSavedProjectionFailure(outcomes, resolution, readOutcome) {
+        if (!allCommandsCommitted(outcomes) || resolution.unresolved) return false;
+        return Boolean(readOutcome.applyError) || outcomes.some(function(o) { return o.status === 'saved_view_failed'; });
+    }
     function evaluateRecoverySettlement(outcomes, requested, readOutcome, origin) {
         if (readOutcome.error) return classifyReadErrorSettlement(outcomes, readOutcome);
         var hasUnknownCmd = outcomes.some(function(o) { return o.status === 'unknown'; });
         var resolution = checkCommittedResolution(requested, readOutcome.payload, origin);
         if (hasUnknownCmd || !resolution.valid) {
-            return {phase: 'unknown', message: 'Update outcome unknown; ' + composeRecoveryMessage(outcomes, resolution), toastKind: 'error'};
+            var unkBase = {phase: 'unknown', message: 'Update outcome unknown; ' + composeRecoveryMessage(outcomes, resolution), toastKind: 'error'};
+            return appendProjectionEvidence(unkBase, readOutcome);
         }
-        var hasSavedViewFail = outcomes.some(function(o) { return o.status === 'saved_view_failed'; });
-        if (readOutcome.applyError || hasSavedViewFail) {
+        if (isSavedProjectionFailure(outcomes, resolution, readOutcome)) {
             var reason = readOutcome.applyErrorText || composeRecoveryMessage(outcomes, resolution);
             return {phase: 'saved_view_failed', message: 'Update saved; view projection failed: ' + reason, toastKind: 'error'};
         }
-        return classifyCommittedPhase(outcomes, resolution);
+        return appendProjectionEvidence(classifyCommittedPhase(outcomes, resolution), readOutcome);
     }
     function noMutationOutcome(work) {
         if (work.observed === 'pending') {
@@ -709,6 +726,7 @@
             publish(item, 'recovering', 'View refreshed; recovery pending.');
             return dispatchCommands(item, work).then(function(outcomes) {
                 if (!active(item)) throw new Error('Inactive Update origin');
+                item.recoveryEvidence = {requested: work, outcomes: outcomes};
                 return readCommittedAfter(item).then(function(readOutcome) {
                     return evaluateRecoverySettlement(outcomes, work, readOutcome, item.origin);
                 });
@@ -752,8 +770,15 @@
             }).catch(function(error) { failure(item, error); });
             return item.promise;
         }
-        function finishRefresh(origin) {
-            if (request && active(request) && request.state.phase === 'saved_view_failed') {
+        function canUpgradeSavedViewFailure(origin, freshData) {
+            if (!request || !active(request) || request.state.phase !== 'saved_view_failed') return false;
+            var ev = request.recoveryEvidence;
+            if (!ev || !allCommandsCommitted(ev.outcomes)) return false;
+            var resolution = checkCommittedResolution(ev.requested, freshData, origin);
+            return resolution.valid && !resolution.unresolved;
+        }
+        function finishRefresh(origin, freshData) {
+            if (canUpgradeSavedViewFailure(origin, freshData)) {
                 publish(request, 'succeeded', 'View refreshed; saved updates applied.');
                 options.notify('View refreshed; saved updates applied.', 'info');
                 return;
@@ -766,6 +791,14 @@
         function isRefreshStale(origin, startSeq, myRefreshSeq) {
             return !options.current(origin) || isRefreshBlocked() || sequence !== startSeq || refreshSequence !== myRefreshSeq;
         }
+        function readRefresh(origin, startSeq, myRefreshSeq, retriesLeft) {
+            return options.read(origin, {committed: true, fresh: true}).catch(function(err) {
+                if (retriesLeft > 0 && Boolean(err && err.name === 'StaleStatusRead') && !isRefreshStale(origin, startSeq, myRefreshSeq)) {
+                    return readRefresh(origin, startSeq, myRefreshSeq, retriesLeft - 1);
+                }
+                throw err;
+            });
+        }
         function refresh() {
             if (isRefreshBlocked()) return request.promise;
             var origin = options.origin();
@@ -773,11 +806,12 @@
             var myRefreshSeq = ++refreshSequence;
             return Promise.resolve().then(options.save).then(function() {
                 if (isRefreshStale(origin, startSeq, myRefreshSeq)) return null;
-                return options.read(origin, {committed: true, fresh: true});
+                return readRefresh(origin, startSeq, myRefreshSeq, 1);
             }).then(function(response) {
                 if (!response || isRefreshStale(origin, startSeq, myRefreshSeq)) return;
-                applyView(view(response, origin.session));
-                finishRefresh(origin);
+                var freshData = view(response, origin.session);
+                applyView(freshData);
+                finishRefresh(origin, freshData);
             }).catch(function(error) {
                 if (isRefreshStale(origin, startSeq, myRefreshSeq)) return;
                 options.notify('View refresh failed: ' + options.error(error), 'error');

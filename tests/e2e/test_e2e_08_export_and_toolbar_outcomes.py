@@ -1289,3 +1289,327 @@ def test_e2e_08_step722_phase4_partial_selection_failure_and_explicit_resend(
     assert "queued for Anki import" in transfer_classified["message"]
     assert "source selection skipped" in transfer_classified["message"]
     assert "exported to Anki" not in transfer_classified["message"]
+
+
+def _seed_beim_session_for_f9(e2e_world: E2EWorld, zid: str) -> None:
+    e2e_world.adapter.save_session(
+        session_zid=zid,
+        slug=f"beim-{zid}",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Beim Haus.\nDer Baum.",
+        sentences=[
+            {
+                "session_zid": zid,
+                "sentence_index": 1,
+                "sentence_source": "Beim Haus.",
+                "sentence_destination": "U doma.",
+                "sentence_destination2": "U doma.",
+                "text_provenance": "live:google",
+            },
+            {
+                "session_zid": zid,
+                "sentence_index": 2,
+                "sentence_source": "Der Baum.",
+                "sentence_destination": "Derevo.",
+                "sentence_destination2": "Derevo.",
+                "text_provenance": "live:google",
+            },
+        ],
+        words=[
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "bei",
+                "pos": "ADP", "word_destination": "pri", "word_provenance": "live:google", "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "der",
+                "pos": "DET", "word_destination": "art", "word_provenance": "live:google", "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 1,
+                "quotation": "Haus", "inflected_form": "Haus", "lemma": "Haus",
+                "pos": "NOUN", "word_destination": "dom", "word_provenance": "live:google", "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 2, "token_order": 0,
+                "quotation": "Baum", "inflected_form": "Baum", "lemma": "Baum",
+                "pos": "NOUN", "word_destination": "derevo", "word_provenance": "live:google", "selected": 0,
+            },
+        ],
+    )
+
+
+def test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.22 Tasks 5.1-5.2: Main/Overview Beim constituent export preserves target_lemma across capture, dedup, resend, and server binding."""
+    zid = "20261225060811"
+    _seed_beim_session_for_f9(e2e_world, zid)
+
+    # 0. Bare ambiguous pair on BOTH HTTP endpoints rejects with 400 and zero DB/file effects
+    for ep, body in (
+        ("/session/export", {"session_zid": zid, "language": "de", "target_coordinates": [{"sentence_idx": 1, "token_order": 0}]}),
+        ("/api/v1/export", {"session_zid": zid, "language": "de", "selected_row_ids": [], "target_coordinates": [{"sentence_idx": 1, "token_order": 0}]}),
+    ):
+        st_amb, _ = e2e_world.api_request("POST", ep, body=body)
+        assert st_amb == 400, (ep, st_amb)
+    assert [w["selected"] for w in e2e_world.get_words(zid)] == [0, 0, 0, 0]
+
+    e2e_world.open_desk(e2e_page, zid)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+
+    # 1. Select ONLY 'der' from Beim -> emitted /session/export payload carries target_lemma='der'
+    der_row = e2e_page.locator('[data-testid="kw-lemma-row"]').filter(
+        has=e2e_page.locator('[data-testid="kw-cell-lemma"]', has_text="der")
+    ).first
+    der_row.click()
+    expect(der_row).to_have_attribute("data-selected", "1")
+
+    captured_payloads: list[dict] = []
+    fail_once = {"remaining": 1}
+
+    def _intercept_export(route) -> None:
+        captured_payloads.append(route.request.post_data_json or {})
+        if fail_once["remaining"] > 0:
+            fail_once["remaining"] -= 1
+            route.fulfill(status=502, content_type="text/plain", body="Transient gateway error")
+            return
+        route.continue_()
+
+    e2e_page.route("**/session/export", _intercept_export)
+    try:
+        e2e_page.get_by_test_id("kw-btn-export").click()
+        resend_btn = e2e_page.get_by_test_id("kw-export-resend")
+        expect(resend_btn).to_be_visible()
+        assert len(captured_payloads) == 1
+        with e2e_page.expect_response(lambda r: "/session/export" in r.url and r.status == 200):
+            resend_btn.click()
+    finally:
+        e2e_page.unroute("**/session/export", _intercept_export)
+
+    assert len(captured_payloads) == 2
+    for pay in captured_payloads:
+        tcoords = pay.get("target_coordinates") or []
+        assert tcoords == [{"sentence_idx": 1, "token_order": 0, "target_lemma": "der"}], pay
+
+    words_after_der = {w["lemma"]: w["selected"] for w in e2e_world.get_words(zid)}
+    assert words_after_der == {"bei": 0, "der": 1, "Haus": 0, "Baum": 0}
+    tsv_path = e2e_world.favorites_dir / f"{zid}-beim-{zid}.de.tsv"
+    assert tsv_path.is_file()
+    records_der = list(csv.DictReader(tsv_path.read_text(encoding="utf-8").splitlines(), delimiter="\t"))
+    assert [r["WordSource"] for r in records_der] == ["der"]
+    # Study headers never leak internal identity columns
+    header_cols = tsv_path.read_text(encoding="utf-8").splitlines()[0].split("\t")
+    assert "word_id" not in header_cols and "session_zid" not in header_cols
+
+    # 2. Select BOTH 'bei' and 'der' -> deduplication preserves both distinct constituents
+    bei_row = e2e_page.locator('[data-testid="kw-lemma-row"]').filter(
+        has=e2e_page.locator('[data-testid="kw-cell-lemma"]', has_text="bei")
+    ).first
+    bei_row.click()
+    expect(bei_row).to_have_attribute("data-selected", "1")
+    both_payloads: list[dict] = []
+    e2e_page.route("**/session/export", lambda route: (both_payloads.append(route.request.post_data_json or {}), route.continue_()))
+    try:
+        with e2e_page.expect_response(lambda r: "/session/export" in r.url and r.status == 200):
+            e2e_page.get_by_test_id("kw-btn-export").click()
+    finally:
+        e2e_page.unroute("**/session/export")
+    assert len(both_payloads) == 1
+    both_lemmas = sorted(t.get("target_lemma") for t in (both_payloads[0].get("target_coordinates") or []))
+    assert both_lemmas == ["bei", "der"], both_payloads[0]
+    records_both = list(csv.DictReader(tsv_path.read_text(encoding="utf-8").splitlines(), delimiter="\t"))
+    assert sorted(r["WordSource"] for r in records_both) == ["bei", "der"]
+
+    # 3. Overview tab constituent export preserves target_lemma and Overview plane isolation
+    e2e_page.get_by_test_id("kw-tab-chip-1").click()
+    ov_haus = e2e_page.locator('[data-testid="kw-lemma-row"]').filter(
+        has=e2e_page.locator('[data-testid="kw-cell-lemma"]', has_text="Haus")
+    ).first
+    ov_haus.click()
+    expect(ov_haus).to_have_attribute("data-selected", "1")
+    ov_payloads: list[dict] = []
+    e2e_page.route("**/session/export", lambda route: (ov_payloads.append(route.request.post_data_json or {}), route.continue_()))
+    try:
+        with e2e_page.expect_response(lambda r: "/session/export" in r.url and r.status == 200):
+            e2e_page.get_by_test_id("kw-btn-export").click()
+    finally:
+        e2e_page.unroute("**/session/export")
+    assert ov_payloads and ov_payloads[0].get("overview") is True
+    assert (1, 1) in e2e_world.adapter.get_overview_selection_coords(zid)
+
+
+def test_e2e_08_step722_phase5_f10_failed_recovery_projection_and_refresh_gating(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.22 Tasks 5.3-5.5: Failed recovery + rejected projection never becomes saved success; refresh requires matching committed coverage."""
+    zid = "20261225060812"
+    _seed_beim_session_for_f9(e2e_world, zid)
+    with e2e_world.adapter.db.get_connection() as conn:
+        conn.execute(
+            "UPDATE words SET word_destination = '[FAILED]', word_provenance = NULL "
+            "WHERE session_zid = ? AND sentence_index = 1 AND token_order = 0 AND lemma = 'bei';",
+            (zid,),
+        )
+    e2e_world.open_desk(e2e_page, zid)
+
+    # 1. Deterministic live-browser UpdateOperation matrix covering every F10 scenario
+    matrix = e2e_page.evaluate(
+        """async (sessionZid) => {
+            function makePayload(rev, lemmaState, covState, targetLemma) {
+                return {ok: true, data: {data: {
+                    session_zid: sessionZid,
+                    stage: 'finished',
+                    translatedText: 'U doma.',
+                    unresolved_work: {
+                        text: {state: 'complete', sentence_indices: []},
+                        lemmas: lemmaState === 'complete' ? [] : [{sentence_idx: 1, token_order: 0, target_lemma: targetLemma || 'bei', state: lemmaState}],
+                    },
+                    work_coverage: {
+                        version: 1, available: true, truncated: false,
+                        session_zid: sessionZid, revision: rev,
+                        sentences: [{sentence_index: 1, state: 'complete'}],
+                        lemmas: [{sentence_idx: 1, token_order: 0, target_lemma: targetLemma || 'bei', state: covState}],
+                    },
+                }}};
+            }
+
+            // Case A: Failed word recovery + ignored projection (apply -> false) + unresolved refresh -> stays failed, 0 extra mutations
+            let aReads = 0, aWordCalls = 0, aToasts = [];
+            const mgrA = window.UpdateOperation.create({
+                origin: () => ({session: sessionZid, mount: 1}),
+                current: (o) => o.session === sessionZid && o.mount === 1,
+                save: () => Promise.resolve(),
+                read: async () => { aReads += 1; return makePayload(1, 'failed', 'failed'); },
+                apply: () => aReads === 2 ? false : true,
+                text: async () => ({status: 'succeeded'}),
+                words: async () => { aWordCalls += 1; return {status: 'failed', message: 'provider 503'}; },
+                project: () => {},
+                error: e => String(e && e.message || e),
+                notify: (m, k) => aToasts.push({m, k}),
+            });
+            await mgrA.submit();
+            const aAfterSubmit = Object.assign({}, mgrA.snapshot());
+            await mgrA.refresh();
+            const aAfterRefresh = Object.assign({}, mgrA.snapshot());
+
+            // Case B: Skipped / refused / partial command + throwing projection -> never saved_view_failed or succeeded
+            async function runCmdThrow(cmdOutcome) {
+                let r = 0;
+                const m = window.UpdateOperation.create({
+                    origin: () => ({session: sessionZid, mount: 1}),
+                    current: () => true,
+                    save: () => Promise.resolve(),
+                    read: async () => { r += 1; return makePayload(1, 'failed', 'failed'); },
+                    apply: () => { if (r === 2) throw new Error('DOM projection exploded'); return true; },
+                    text: async () => ({status: 'succeeded'}),
+                    words: async () => cmdOutcome,
+                    project: () => {},
+                    error: e => String(e && e.message || e),
+                    notify: () => {},
+                });
+                await m.submit();
+                return Object.assign({}, m.snapshot());
+            }
+            const bSkipped = await runCmdThrow({status: 'skipped', message: 'budget skip'});
+            const bRefused = await runCmdThrow({status: 'refused', message: 'guard refused'});
+            const bUnknown = await runCmdThrow({status: 'unknown', message: 'timeout'});
+
+            // Case C: Proven committed command + failed projection -> enters saved_view_failed;
+            //         refresh with insufficient revision or wrong target_lemma stays saved_view_failed;
+            //         refresh with StaleStatusRead single retry + matching rev & affirmative coverage upgrades to succeeded with 0 extra mutations!
+            let cReads = 0, cWordCalls = 0, cStaleThrown = false;
+            const mgrC = window.UpdateOperation.create({
+                origin: () => ({session: sessionZid, mount: 1}),
+                current: () => true,
+                save: () => Promise.resolve(),
+                read: async () => {
+                    cReads += 1;
+                    if (cReads === 1) return makePayload(2, 'failed', 'failed', 'bei');
+                    if (cReads === 2) return makePayload(3, 'complete', 'complete', 'bei');
+                    if (cReads === 3) return makePayload(1, 'complete', 'complete', 'bei'); // insufficient revision (< 2)
+                    if (cReads === 4) return makePayload(3, 'complete', 'complete', 'der'); // wrong constituent lemma
+                    if (cReads === 5 && !cStaleThrown) {
+                        cStaleThrown = true;
+                        const err = new Error('Stale read'); err.name = 'StaleStatusRead';
+                        throw err;
+                    }
+                    return makePayload(4, 'complete', 'complete', 'bei'); // valid matching rev & coverage
+                },
+                apply: () => cReads === 2 ? false : true,
+                text: async () => ({status: 'succeeded'}),
+                words: async () => { cWordCalls += 1; return {status: 'succeeded'}; },
+                project: () => {},
+                error: e => String(e && e.message || e),
+                notify: () => {},
+            });
+            await mgrC.submit();
+            const cAfterSubmit = Object.assign({}, mgrC.snapshot());
+            await mgrC.refresh(); // rev 1 < 2 -> rejected
+            const cAfterStaleRev = Object.assign({}, mgrC.snapshot());
+            await mgrC.refresh(); // wrong lemma 'der' -> rejected
+            const cAfterWrongLemma = Object.assign({}, mgrC.snapshot());
+            await mgrC.refresh(); // StaleStatusRead retried once -> rev 4 & 'bei' complete -> succeeded!
+            const cAfterGoodRefresh = Object.assign({}, mgrC.snapshot());
+
+            return {
+                aAfterSubmit, aAfterRefresh, aWordCalls, aReads,
+                bSkipped, bRefused, bUnknown,
+                cAfterSubmit, cAfterStaleRev, cAfterWrongLemma, cAfterGoodRefresh, cWordCalls, cStaleThrown,
+            };
+        }""",
+        zid,
+    )
+
+    assert matrix["aAfterSubmit"]["phase"] == "failed", matrix["aAfterSubmit"]
+    assert "provider 503" in matrix["aAfterSubmit"]["message"]
+    assert "projection failed" in matrix["aAfterSubmit"]["message"].lower()
+    assert matrix["aAfterRefresh"]["phase"] == "failed", matrix["aAfterRefresh"]
+    assert matrix["aWordCalls"] == 1 and matrix["aReads"] == 3
+
+    assert matrix["bSkipped"]["phase"] == "skipped" and "projection failed" in matrix["bSkipped"]["message"].lower()
+    assert matrix["bRefused"]["phase"] == "refused" and "projection failed" in matrix["bRefused"]["message"].lower()
+    assert matrix["bUnknown"]["phase"] == "unknown"
+
+    assert matrix["cAfterSubmit"]["phase"] == "saved_view_failed"
+    assert matrix["cAfterStaleRev"]["phase"] == "saved_view_failed"
+    assert matrix["cAfterWrongLemma"]["phase"] == "saved_view_failed"
+    assert matrix["cAfterGoodRefresh"]["phase"] == "succeeded"
+    assert matrix["cWordCalls"] == 1 and matrix["cStaleThrown"] is True
+
+    # 2. End-to-end Update button & F5 with failing /session/reword + clicking Refresh view never claims success
+    reword_hits: list[dict] = []
+    e2e_page.route(
+        "**/session/reword",
+        lambda route: (
+            reword_hits.append(route.request.post_data_json or {}),
+            route.fulfill(
+                status=503,
+                content_type="application/json",
+                body=json.dumps({"status": "error", "message": "Provider outage", "trace_id": "f10-tr-1"}),
+            ),
+        ),
+    )
+    try:
+        status_region = e2e_page.get_by_role("status", name="Update status", exact=True)
+        e2e_page.locator("#kw-btn-update").click()
+        expect(status_region).to_be_visible()
+        expect(status_region).to_contain_text("Provider outage")
+        assert len(reword_hits) == 1
+
+        status_region.get_by_role("button", name="Refresh view", exact=True).click()
+        expect(e2e_page.locator(".kw-toast-info").last).to_contain_text("unchanged")
+        expect(e2e_page.locator(".kw-toast-success", has_text="Session updated")).to_have_count(0)
+        assert len(reword_hits) == 1, "Refresh view MUST NEVER repeat recovery"
+
+        e2e_page.keyboard.press("F5")
+        expect(status_region).to_contain_text("Provider outage")
+        expect(e2e_page.locator(".kw-toast-success", has_text="Session updated")).to_have_count(0)
+        assert len(reword_hits) == 2
+    finally:
+        e2e_page.unroute("**/session/reword")

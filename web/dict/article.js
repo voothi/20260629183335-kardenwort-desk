@@ -377,7 +377,8 @@
     }
 
     function targetDedupKey(target) {
-        return target.sentence_idx + ':' + target.token_order + ':' + (target.target_lemma || '');
+        var normLemma = typeof target.target_lemma === 'string' ? target.target_lemma.trim().toLowerCase() : '';
+        return target.sentence_idx + ':' + target.token_order + ':' + normLemma;
     }
 
     function appendUniqueTarget(acc, sessionZid, target) {
@@ -386,8 +387,9 @@
             token_order: target.token_order,
             session_zid: sessionZid
         };
-        if (target.target_lemma) {
-            item.target_lemma = target.target_lemma;
+        var normLemma = typeof target.target_lemma === 'string' ? target.target_lemma.trim().toLowerCase() : '';
+        if (normLemma) {
+            item.target_lemma = normLemma;
         }
         var key = targetDedupKey(item);
         if (!acc.seen[key]) {
