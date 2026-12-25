@@ -140,12 +140,14 @@ function resolveDownloadFilename(response, fallbackFilename) {
     return fallbackFilename;
 }
 
-async function downloadAuthenticatedBlob(endpoint, filename, maxBytes = MAX_ADMIN_DOWNLOAD_BYTES) {
+async function downloadAuthenticatedBlob(endpoint, filename, maxBytes = MAX_ADMIN_DOWNLOAD_BYTES, options = {}) {
     const headers = {};
     if (state.token) {
         headers['X-API-Token'] = state.token;
     }
-    const response = await fetch(endpoint, { headers });
+    const fetchOpts = options && options.signal ? { headers, signal: options.signal } : { headers };
+    const response = await fetch(endpoint, fetchOpts);
+    if (options && typeof options.shouldContinue === 'function' && !options.shouldContinue()) return false;
     if (!response.ok) {
         const errMsg = await parseResponseErrorMessage(response);
         throw new Error(errMsg);
@@ -159,10 +161,12 @@ async function downloadAuthenticatedBlob(endpoint, filename, maxBytes = MAX_ADMI
     const blob = typeof response.blob === 'function'
         ? await response.blob()
         : new Blob([await response.text()]);
+    if (options && typeof options.shouldContinue === 'function' && !options.shouldContinue()) return false;
     if (blob.size > maxBytes) {
         throw new Error(`Download exceeds maximum allowed size (${Math.round(maxBytes / (1024 * 1024))} MB)`);
     }
     triggerBlobDownload(blob, resolveDownloadFilename(response, filename));
+    return true;
 }
 
 let authErrorToastShown = false;
@@ -691,8 +695,9 @@ function initModals() {
         document.getElementById('btn-tsv-modal-close').addEventListener('click', dismissTsvModal);
         document.getElementById('btn-tsv-modal-dismiss').addEventListener('click', dismissTsvModal);
         document.getElementById('btn-tsv-copy').addEventListener('click', async () => {
+            const copyBtn = document.getElementById('btn-tsv-copy');
             const viewer = document.getElementById('tsv-raw-viewer');
-            if (!viewer || !viewer.value) return;
+            if (!viewer || !viewer.value || viewer.dataset.tsvReady !== '1' || (copyBtn && copyBtn.disabled)) return;
             try {
                 await copyInspectorText(viewer);
                 showToast('TSV content copied to clipboard', 'success');
@@ -1689,6 +1694,28 @@ async function uploadImportedTsvFile(text, fname) {
     });
 }
 
+function _filterNonEmptyStrings(items) {
+    if (!Array.isArray(items)) return [];
+    return items.filter((entry) => typeof entry === 'string' && entry.trim() !== '');
+}
+
+function formatTsvImportDiagnostics(res) {
+    const quality = typeof res.transfer_quality === 'string' ? res.transfer_quality.trim() : '';
+    const ambiguous = _filterNonEmptyStrings(res.ambiguous_legacy_headers);
+    const warnings = _filterNonEmptyStrings(res.warnings);
+    const notes = [];
+    if (quality && quality !== 'exact_v3') {
+        notes.push(`transfer_quality=${quality}`);
+    }
+    if (ambiguous.length > 0) {
+        notes.push(`ambiguous_legacy_headers=${ambiguous.slice(0, 6).join(', ')}`);
+    }
+    if (warnings.length > 0) {
+        notes.push(`warnings=${warnings.join(' | ')}`);
+    }
+    return { quality, ambiguous, warnings, summaryText: notes.join('; ') };
+}
+
 function renderTsvImportBatchStatus(statusDiv, results, counts) {
     statusDiv.textContent = '';
     const { successCount, conflictCount, errorCount } = counts;
@@ -1718,7 +1745,19 @@ function renderTsvImportBatchStatus(statusDiv, results, counts) {
             if (item.overviewMode) {
                 li.setAttribute('data-overview-mode', item.overviewMode);
             }
-            li.textContent = `${item.filename}: ${item.detail}`;
+            if (item.transferQuality) {
+                li.setAttribute('data-transfer-quality', item.transferQuality);
+            }
+            const mainSpan = document.createElement('span');
+            mainSpan.textContent = `${item.filename}: ${item.detail}`;
+            li.appendChild(mainSpan);
+            if (item.diagnosticsText) {
+                const diagDiv = document.createElement('div');
+                diagDiv.className = 'drop-zone-result-diagnostics';
+                diagDiv.setAttribute('data-testid', 'admin-import-diagnostics');
+                diagDiv.textContent = item.diagnosticsText;
+                li.appendChild(diagDiv);
+            }
             list.appendChild(li);
         }
         statusDiv.appendChild(list);
@@ -1748,12 +1787,15 @@ async function handleTsvFileUpload(files) {
             const overviewNotice = res.overview_selections_available === false
                 ? '; Overview selection history unavailable in legacy TSV'
                 : '';
+            const diag = formatTsvImportDiagnostics(res);
             const detail = `Imported ${createdZid} (${res.sentences_count} sent, ${res.words_count} words${inferredSuffix}${overviewNotice})`;
             results.push({
                 filename: fname,
                 outcome: 'imported',
                 detail,
-                overviewMode: res.overview_selections_mode || ''
+                overviewMode: res.overview_selections_mode || '',
+                transferQuality: diag.quality,
+                diagnosticsText: diag.summaryText,
             });
             showToast(`Ingested session ${createdZid} (${res.sentences_count} sent, ${res.words_count} words)`, 'success');
         } catch (err) {
@@ -1809,12 +1851,27 @@ let sessionsExplorerSeq = 0;
 let sessionsExplorerAbort = null;
 let sessionsSearchDebouncePending = false;
 
+function setTsvInspectorCopyReady(copyBtn, viewer, ready) {
+    if (viewer) {
+        viewer.dataset.tsvReady = ready ? '1' : '0';
+    }
+    if (copyBtn) {
+        copyBtn.disabled = !ready;
+        copyBtn.setAttribute('aria-disabled', ready ? 'false' : 'true');
+    }
+}
+
 function cancelPendingTsvInspector() {
     tsvInspectorSeq += 1;
     if (tsvInspectorAbort) {
         tsvInspectorAbort.abort();
         tsvInspectorAbort = null;
     }
+    setTsvInspectorCopyReady(
+        document.getElementById('btn-tsv-copy'),
+        document.getElementById('tsv-raw-viewer'),
+        false,
+    );
 }
 
 function isStaleOrAborted(reqSeq, currentSeq, controller, err) {
@@ -1834,9 +1891,11 @@ async function openTsvInspectorModal(session) {
     const statsEl = document.getElementById('tsv-modal-stats');
     const viewer = document.getElementById('tsv-raw-viewer');
     const downloadBtn = document.getElementById('btn-tsv-download');
+    const copyBtn = document.getElementById('btn-tsv-copy');
 
     titleEl.textContent = `Session TSV: ${session.zid} - ${session.slug || 'untitled'}`;
     setTsvInspectorStats(statsEl, 'loading', 'Streaming dynamic TSV from SQLite...');
+    setTsvInspectorCopyReady(copyBtn, viewer, false);
     viewer.value = 'Loading TSV...';
     modal.classList.remove('hidden');
 
@@ -1848,9 +1907,10 @@ async function openTsvInspectorModal(session) {
     downloadBtn.setAttribute('href', '#download-tsv');
     downloadBtn.setAttribute('download', tsvFilename);
     let loadedTsvBytes = null;
+    const canDownload = () => !isStaleOrAborted(reqSeq, tsvInspectorSeq, controller, null);
     downloadBtn.onclick = async (e) => {
         e.preventDefault();
-        if (reqSeq !== tsvInspectorSeq) return;
+        if (!canDownload()) return;
         try {
             if (loadedTsvBytes !== null) {
                 if (loadedTsvBytes.byteLength > MAX_ADMIN_DOWNLOAD_BYTES) {
@@ -1859,10 +1919,13 @@ async function openTsvInspectorModal(session) {
                 const blob = new Blob([loadedTsvBytes], { type: 'text/tab-separated-values;charset=utf-8' });
                 triggerBlobDownload(blob, tsvFilename);
             } else {
-                await downloadAuthenticatedBlob(tsvEndpoint, tsvFilename);
+                await downloadAuthenticatedBlob(tsvEndpoint, tsvFilename, MAX_ADMIN_DOWNLOAD_BYTES, {
+                    signal: controller ? controller.signal : undefined,
+                    shouldContinue: canDownload,
+                });
             }
         } catch (dlErr) {
-            if (reqSeq !== tsvInspectorSeq) return;
+            if (isStaleOrAborted(reqSeq, tsvInspectorSeq, controller, dlErr)) return;
             showToast(`Failed to download TSV: ${dlErr.message}`, 'error');
         }
     };
@@ -1896,6 +1959,7 @@ async function openTsvInspectorModal(session) {
         const sizeKb = (rawBytes.byteLength / 1024).toFixed(1);
         loadedTsvBytes = rawBytes;
         viewer.value = text;
+        setTsvInspectorCopyReady(copyBtn, viewer, true);
         if (logicalRowCount !== null) {
             setTsvInspectorStats(
                 statsEl,
@@ -1913,6 +1977,7 @@ async function openTsvInspectorModal(session) {
         }
     } catch (err) {
         if (isStaleOrAborted(reqSeq, tsvInspectorSeq, controller, err)) return;
+        setTsvInspectorCopyReady(copyBtn, viewer, false);
         viewer.value = `Error loading TSV: ${err.message}`;
         setTsvInspectorStats(statsEl, 'error', 'Error loading TSV');
         showToast(err.message, 'error');

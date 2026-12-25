@@ -186,7 +186,7 @@ body {
 .nav-tab {
     background: transparent;
     border: 1px solid transparent;
-    border-bottom: none;
+    border-bottom: 1px solid transparent;
     color: var(--text-muted);
     font-size: var(--font-size-sm);
     font-weight: 500;
@@ -905,6 +905,13 @@ body {
 .drop-zone-result-item.is-conflict,
 .drop-zone-result-item.is-error {
     color: #f85149;
+}
+
+.drop-zone-result-diagnostics {
+    color: var(--text-muted);
+    font-size: var(--font-size-xs);
+    margin-top: 2px;
+    word-break: break-word;
 }
 
 /* --------------------------------------------------------------------------

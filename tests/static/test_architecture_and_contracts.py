@@ -2764,6 +2764,9 @@ _GOVERNED_JS_SLICES: dict[str, tuple[str, ...]] = {
         "buildAdminBatchPayloadFromFrozen",
         "buildAdminBatchHeaders",
         "renderAdminSessionsErrorState",
+        "_filterNonEmptyStrings",
+        "formatTsvImportDiagnostics",
+        "setTsvInspectorCopyReady",
     ),
     "web/js/features/update.js": (
         "allRequestedAffirmativelyCovered",
@@ -2777,6 +2780,7 @@ _GOVERNED_JS_SLICES: dict[str, tuple[str, ...]] = {
         "finishRefresh",
         "hasLemmaState",
         "hasUnknownTextBucket",
+        "isRefreshStale",
         "invalidResolution",
         "isPlainObject",
         "lemmaAffirmativelyComplete",

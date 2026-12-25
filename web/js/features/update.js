@@ -649,7 +649,7 @@
         return {phase: 'succeeded', message: 'Session updated', toastKind: 'success'};
     }
     function create(options) {
-        var request = null, sequence = 0;
+        var request = null, sequence = 0, refreshSequence = 0;
         function active(item) { return request === item && options.current(item.origin); }
         function publish(item, phase, message) {
             item.state = transition(item.state, phase, message);
@@ -754,22 +754,23 @@
         function isRefreshBlocked() {
             return Boolean(request && active(request) && busy(request.state));
         }
-        function isRefreshStale(origin, startSeq) {
-            return !options.current(origin) || isRefreshBlocked() || sequence !== startSeq;
+        function isRefreshStale(origin, startSeq, myRefreshSeq) {
+            return !options.current(origin) || isRefreshBlocked() || sequence !== startSeq || refreshSequence !== myRefreshSeq;
         }
         function refresh() {
             if (isRefreshBlocked()) return request.promise;
             var origin = options.origin();
             var startSeq = sequence;
+            var myRefreshSeq = ++refreshSequence;
             return Promise.resolve().then(options.save).then(function() {
-                if (isRefreshStale(origin, startSeq)) return null;
+                if (isRefreshStale(origin, startSeq, myRefreshSeq)) return null;
                 return options.read(origin, {committed: true, fresh: true});
             }).then(function(response) {
-                if (!response || isRefreshStale(origin, startSeq)) return;
+                if (!response || isRefreshStale(origin, startSeq, myRefreshSeq)) return;
                 applyView(view(response, origin.session));
                 finishRefresh(origin);
             }).catch(function(error) {
-                if (isRefreshStale(origin, startSeq)) return;
+                if (isRefreshStale(origin, startSeq, myRefreshSeq)) return;
                 options.notify('View refresh failed: ' + options.error(error), 'error');
             });
         }

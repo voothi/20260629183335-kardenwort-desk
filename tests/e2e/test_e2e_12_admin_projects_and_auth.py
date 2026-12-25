@@ -1852,3 +1852,282 @@ def test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation(
         e2e_page.unroute(f"**/api/v1/sessions/{multi_zid}/tsv", _hold_multi)
 
     assert page_errors == [], page_errors
+
+
+def test_e2e_12_step720_phase2_upload_diagnostics_inspector_guards_nav_reflow_and_refresh_fence(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.20 Phase 2: upload diagnostics, inspector fallback/copy guards, .nav-tab height, and refresh fence."""
+    import threading
+    from playwright.sync_api import Error as PlaywrightError
+
+    db = e2e_world.adapter.db
+    s1_zid = "20261225200001"
+    s2_zid = "20261225200002"
+    leg_zid = "20261225200003"
+    page_errors: list[str] = []
+    e2e_page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    for z, slug, word in (
+        (s1_zid, "p2-s1", "Haus"),
+        (s2_zid, "p2-s2", "Buch"),
+    ):
+        db.save_session_bundle(
+            session={
+                "zid": z, "slug": slug, "source_language": "de", "target_language": "en",
+                "text_mode": "single", "source_raw_text": f"Das {word}.",
+            },
+            sentences=[{"session_zid": z, "sentence_index": 1, "sentence_source": f"Das {word}."}],
+            words=[{
+                "session_zid": z, "sentence_index": 1, "token_order": 0,
+                "quotation": word, "lemma": word, "word_destination": word.lower(), "selected": 1,
+            }],
+        )
+
+    e2e_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+
+    # 1. Task 2.3: .nav-tab / .nav-tab.active height invariance (0.0px height reflow across all tabs)
+    tab_ids = ("admin-tab-tree", "admin-tab-sessions", "admin-tab-trash")
+    measured_heights: dict[str, list[float]] = {tid: [] for tid in tab_ids}
+    for active_tid in tab_ids:
+        e2e_page.get_by_test_id(active_tid).click()
+        for tid in tab_ids:
+            box = e2e_page.get_by_test_id(tid).bounding_box()
+            assert box is not None and box["height"] > 0
+            measured_heights[tid].append(box["height"])
+    for tid, heights in measured_heights.items():
+        assert max(heights) - min(heights) <= 0.05, (tid, heights)
+
+    # 2. Task 2.1: Admin upload renders escaped Step 7.19 transfer_quality, ambiguous_legacy_headers, and warnings
+    e2e_page.get_by_test_id("admin-tab-sessions").click()
+    ambig_hdr = "<img_custom>"
+    legacy_tsv = (
+        f"SentenceSourceIndex\tTokenOrder\tSentenceSource\tQuotation\tWordSource\tWordDestination\t{ambig_hdr}\n"
+        "1\t0\tDas Haus.\tHaus\tHaus\thouse\tcustom_val\n"
+    )
+    e2e_page.evaluate(
+        """(item) => {
+            const dt = new DataTransfer();
+            dt.items.add(new File([item.text], item.name, { type: 'text/tab-separated-values' }));
+            const zone = document.getElementById('sessions-drop-zone');
+            zone.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        }""",
+        {"name": f"{leg_zid}-diag.de.tsv", "text": legacy_tsv},
+    )
+    leg_item = e2e_page.locator(f'[data-testid="admin-import-result"][data-filename="{leg_zid}-diag.de.tsv"]')
+    expect(leg_item).to_have_attribute("data-outcome", "imported")
+    expect(leg_item).to_have_attribute("data-transfer-quality", "legacy_unversioned_partial")
+    diag_box = leg_item.get_by_test_id("admin-import-diagnostics")
+    expect(diag_box).to_be_visible()
+    expect(diag_box).to_contain_text("transfer_quality=legacy_unversioned_partial")
+    expect(diag_box).to_contain_text(f"ambiguous_legacy_headers={ambig_hdr}")
+    expect(diag_box).to_contain_text("warnings=")
+    assert diag_box.locator("img").count() == 0
+
+    # 3. Task 2.2: Inspector guards placeholder copy (loading + error) & cancels stale fallback download
+    e2e_page.evaluate(
+        """() => {
+            window.__copiedTexts = [];
+            window.__blobDownloadNames = [];
+            Object.defineProperty(navigator, 'clipboard', {
+                configurable: true,
+                value: {
+                    writeText: async (text) => { window.__copiedTexts.push(String(text)); }
+                }
+            });
+            document.execCommand = () => { window.__copiedTexts.push('EXEC_COMMAND'); return true; };
+            const origCreate = document.createElement.bind(document);
+            document.createElement = (tag, opts) => {
+                const el = origCreate(tag, opts);
+                if (String(tag).toLowerCase() === 'a') {
+                    const origClick = el.click.bind(el);
+                    el.click = () => {
+                        if (el.download) window.__blobDownloadNames.push(el.download);
+                        return origClick();
+                    };
+                }
+                return el;
+            };
+        }"""
+    )
+
+    s1_row = e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{s1_zid}"]')
+    s2_row = e2e_page.locator(f'[data-testid="admin-session-row"][data-zid="{s2_zid}"]')
+    expect(s1_row).to_be_visible()
+    expect(s2_row).to_be_visible()
+
+    modal = e2e_page.get_by_test_id("admin-tsv-modal")
+    viewer = e2e_page.get_by_test_id("admin-tsv-viewer")
+    copy_btn = e2e_page.locator("#btn-tsv-copy")
+    dl_btn = e2e_page.locator("#btn-tsv-download")
+    close_btn = e2e_page.locator("#btn-tsv-modal-close")
+
+    held_s1: list = []
+    s1_two_hits = threading.Event()
+    s1_first_hit = threading.Event()
+
+    def _hold_s1(route) -> None:
+        held_s1.append(route)
+        s1_first_hit.set()
+        if len(held_s1) >= 2:
+            s1_two_hits.set()
+
+    e2e_page.route(f"**/api/v1/sessions/{s1_zid}/tsv", _hold_s1)
+    try:
+        s1_row.locator(".btn-view-tsv").click()
+        assert s1_first_hit.wait(timeout=5.0)
+        expect(modal).to_be_visible()
+        expect(copy_btn).to_be_disabled()
+        expect(copy_btn).to_have_attribute("aria-disabled", "true")
+        assert viewer.input_value() == "Loading TSV..."
+
+        # Programmatic click while loading MUST NOT copy placeholder
+        e2e_page.evaluate("() => document.getElementById('btn-tsv-copy').dispatchEvent(new MouseEvent('click'))")
+        assert e2e_page.evaluate("() => window.__copiedTexts.length") == 0
+
+        # Click Download while loading -> triggers fallback fetch bound to active AbortController/reqSeq
+        dl_btn.click()
+        assert s1_two_hits.wait(timeout=5.0)
+
+        # Dismiss and open s2 before s1 resolves -> aborts/invalidates stale s1 fallback download!
+        close_btn.click()
+        expect(modal).to_be_hidden()
+        with e2e_page.expect_response(lambda r: f"/api/v1/sessions/{s2_zid}/tsv" in r.url and r.status == 200):
+            s2_row.locator(".btn-view-tsv").click()
+        expect(copy_btn).to_be_enabled()
+        expect(copy_btn).to_have_attribute("aria-disabled", "false")
+
+        while held_s1:
+            stale_r = held_s1.pop(0)
+            try:
+                stale_r.fulfill(
+                    status=200,
+                    headers={"Content-Type": "text/tab-separated-values; charset=utf-8", "X-Desk-TSV-Row-Count": "1"},
+                    body=b"WordSource\nSTALE_DL\n",
+                )
+            except PlaywrightError:
+                pass
+
+        # Flush two animation frames and prove stale s1 never triggered blob download
+        e2e_page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        assert e2e_page.evaluate("() => window.__blobDownloadNames") == []
+
+        # Loaded s2 CAN be copied and clipboard receives real s2 TSV text
+        copy_btn.click()
+        e2e_page.wait_for_function("() => window.__copiedTexts.length === 1")
+        copied = e2e_page.evaluate("() => window.__copiedTexts[0]")
+        assert "Buch" in copied and "Loading TSV" not in copied
+        close_btn.click()
+    finally:
+        e2e_page.unroute(f"**/api/v1/sessions/{s1_zid}/tsv", _hold_s1)
+
+    # Error state keeps #btn-tsv-copy disabled and blocks placeholder copy
+    def _fail_s1(route) -> None:
+        route.fulfill(
+            status=500,
+            headers={"Content-Type": "application/json"},
+            body='{"ok":false,"error":"Simulated inspector failure"}',
+        )
+
+    e2e_page.route(f"**/api/v1/sessions/{s1_zid}/tsv", _fail_s1)
+    try:
+        s1_row.locator(".btn-view-tsv").click()
+        expect(e2e_page.locator("#tsv-modal-stats")).to_have_attribute("data-row-count-state", "error")
+        expect(copy_btn).to_be_disabled()
+        expect(copy_btn).to_have_attribute("aria-disabled", "true")
+        e2e_page.evaluate("() => document.getElementById('btn-tsv-copy').dispatchEvent(new MouseEvent('click'))")
+        assert e2e_page.evaluate("() => window.__copiedTexts.length") == 1
+        close_btn.click()
+    finally:
+        e2e_page.unroute(f"**/api/v1/sessions/{s1_zid}/tsv", _fail_s1)
+
+    # 4. Task 2.3: UpdateOperation.refresh() fences overlapping out-of-order refresh calls
+    e2e_world.open_desk(e2e_page, s2_zid)
+    refresh_res = e2e_page.evaluate(
+        """async () => {
+            const applied = [];
+            const notices = [];
+            const pending = [];
+            let onReadEnter = null;
+            const waitReadEnter = () => new Promise((res) => { onReadEnter = res; });
+            const op = window.UpdateOperation.create({
+                origin: () => ({ session: '20261225200002' }),
+                current: () => true,
+                save: () => Promise.resolve(),
+                read: () => new Promise((resolve, reject) => {
+                    pending.push({ resolve, reject });
+                    if (onReadEnter) {
+                        const notifyEnter = onReadEnter;
+                        onReadEnter = null;
+                        notifyEnter();
+                    }
+                }),
+                apply: (data) => { applied.push(data.translatedText); return true; },
+                project: () => {},
+                notify: (msg, kind) => { notices.push({ msg, kind }); },
+                text: () => Promise.resolve(),
+                words: () => Promise.resolve(),
+                error: (e) => String(e && e.message || e),
+            });
+            const r1Ready = waitReadEnter();
+            const p1 = op.refresh();
+            await r1Ready;
+            const r2Ready = waitReadEnter();
+            const p2 = op.refresh();
+            await r2Ready;
+            // Resolve newer refresh #2 BEFORE older slow refresh #1
+            pending[1].resolve({
+                ok: true,
+                data: {
+                    session_zid: '20261225200002',
+                    stage: 'finished',
+                    is_finished: true,
+                    translatedText: 'NEW_FRESH_R2',
+                    rows: {},
+                    sentences: [],
+                },
+            });
+            await p2;
+            pending[0].resolve({
+                ok: true,
+                data: {
+                    session_zid: '20261225200002',
+                    stage: 'finished',
+                    is_finished: true,
+                    translatedText: 'OLD_STALE_R1',
+                    rows: {},
+                    sentences: [],
+                },
+            });
+            await p1;
+
+            // Also verify stale refresh failure does not toast over a newer refresh
+            const r3Ready = waitReadEnter();
+            const p3 = op.refresh();
+            await r3Ready;
+            const r4Ready = waitReadEnter();
+            const p4 = op.refresh();
+            await r4Ready;
+            pending[3].resolve({
+                ok: true,
+                data: {
+                    session_zid: '20261225200002',
+                    stage: 'finished',
+                    is_finished: true,
+                    translatedText: 'NEW_FRESH_R4',
+                    rows: {},
+                    sentences: [],
+                },
+            });
+            await p4;
+            pending[2].reject(new Error('STALE_R3_FAILURE'));
+            await p3;
+
+            return { applied, notices };
+        }"""
+    )
+    assert refresh_res["applied"] == ["NEW_FRESH_R2", "NEW_FRESH_R4"], refresh_res
+    assert all("STALE_R3_FAILURE" not in n["msg"] for n in refresh_res["notices"]), refresh_res
+
+    assert page_errors == [], page_errors
