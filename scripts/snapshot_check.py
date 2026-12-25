@@ -1696,10 +1696,18 @@ def _collect_proof_errors(
     mode: str,
     run_bundle_drill: bool,
     bundle_proof: Mapping[str, Any],
+    *,
+    should_check: bool = True,
 ) -> list[str]:
+    if not should_check:
+        return []
     if (run_bundle_drill or mode == "final") and not bundle_proof.get("ok"):
         return list(bundle_proof.get("errors") or ["bundle drill failed"])
     return []
+
+
+def _unique_post_run_errors(after_cand: Mapping[str, Any], existing: set[str]) -> list[str]:
+    return [f"post-run: {err}" for err in after_cand["errors"] if err not in existing]
 
 
 def _collect_orchestration_blocking_errors(
@@ -1713,7 +1721,7 @@ def _collect_orchestration_blocking_errors(
     cand: Mapping[str, Any],
     after_cand: Mapping[str, Any],
     after_drift_errors: Sequence[str],
-    all_stages_ok: bool,
+    stages_failed: bool,
     complete_ladder: bool,
     run_bundle_drill: bool,
     bundle_proof: Mapping[str, Any],
@@ -1721,17 +1729,23 @@ def _collect_orchestration_blocking_errors(
     flag_checks = (
         (not interp_ok and bool(interp_err), str(interp_err or "")),
         (retry_unexplained, "unexplained retry: prior attempt exists without --retry-reason"),
-        (not all_stages_ok, "one or more orchestrated stages failed"),
+        (stages_failed, "one or more orchestrated stages failed"),
         (not complete_ladder, "incomplete certifying stage ladder"),
     )
     errors = list(final_policy_errors)
     errors.extend(release_log_errors)
     errors.extend(msg for failed, msg in flag_checks if failed)
     errors.extend(cand["errors"])
-    existing = set(errors)
-    errors.extend(f"post-run: {err}" for err in after_cand["errors"] if err not in existing)
+    errors.extend(_unique_post_run_errors(after_cand, set(errors)))
     errors.extend(after_drift_errors)
-    errors.extend(_collect_proof_errors(mode, run_bundle_drill, bundle_proof))
+    errors.extend(
+        _collect_proof_errors(
+            mode,
+            run_bundle_drill,
+            bundle_proof,
+            should_check=not final_policy_errors and bool(cand["ok"]),
+        )
+    )
     return errors
 
 
@@ -1875,6 +1889,9 @@ def _execute_orchestration_body(
         release_log_text=before_log_text,
         allow_dirty_vault_log_only=allow_dirty_vault_log_only,
     )
+    if not cand["ok"]:
+        rel_errs = list(filter(None, (before_log_err,)))
+        return cand, dict(cand), [], rel_errs, [], False, dict(default_skip)
     bundle_proof = _run_recovery_proofs(registry, cand, output_dir, run_bundle_drill=run_bundle_drill)
     if _pre_stage_proofs_failed(cand, bundle_proof, run_bundle_drill=run_bundle_drill):
         rel_errs = list(filter(None, (before_log_err,)))
@@ -1981,7 +1998,7 @@ def run_snapshot_check_orchestration(
         cand=cand,
         after_cand=after_cand,
         after_drift_errors=after_drift_errors,
-        all_stages_ok=all_stages_ok,
+        stages_failed=bool(stage_records) and not all_stages_ok,
         complete_ladder=complete_ladder,
         run_bundle_drill=run_bundle_drill,
         bundle_proof=bundle_proof,

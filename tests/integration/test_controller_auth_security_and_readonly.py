@@ -7531,6 +7531,9 @@ def test_step721_phase2_snapshot_bool_int_coercion_final_dirty_vault_and_e7_deco
             extra_vault_file.unlink()
     assert rc_extra == 1 and rec_extra["ok"] is False
     assert any("vault: dirty working tree" in e for e in rec_extra["blocking_errors"])
+    assert "one or more orchestrated stages failed" not in rec_extra["blocking_errors"]
+    assert "not executed" not in rec_extra["blocking_errors"]
+    assert rec_extra["bundle_restore_proof"].get("skipped") is True
     assert stage_calls == []
     assert not (dirty_extra_dir / "owner_15_target_handoff.md").exists()
     vault_log_path.write_text("# History\n", encoding="utf-8")

@@ -2210,6 +2210,79 @@ def test_f6_update_js_affirmative_evidence_matrix_and_cc_ceiling():
         )
         assert mixed["phase"] == expected_phase, (cmd_statuses, mixed)
 
+    # 6b. Bounded single fresh retry on StaleStatusRead (SSE echo during read/readback); persistent/other errors fail.
+    stale_probe = _run_update_js_probe(
+        """async (op, inp) => {
+            function makeResp(state, rev) {
+                const text = state === 'failed'
+                    ? {state: 'failed', sentence_indices: [1]}
+                    : {state: 'complete', sentence_indices: []};
+                return {ok: true, data: {data: {
+                    session_zid: inp.zid, stage: 'finished',
+                    unresolved_work: {text, lemmas: []},
+                    work_coverage: {
+                        version: 1, available: true, truncated: false,
+                        session_zid: inp.zid, revision: rev,
+                        sentences: [{sentence_index: 1, state}], lemmas: [],
+                    },
+                }}};
+            }
+            function staleErr() {
+                const e = new Error('Status read superseded by a save or session change');
+                e.name = 'StaleStatusRead';
+                return e;
+            }
+            async function runCase(readBehaviors) {
+                let reads = 0;
+                let retexts = 0;
+                const mgr = op.create({
+                    origin: () => ({session: inp.zid}),
+                    current: () => true,
+                    save: async () => {},
+                    read: async () => {
+                        const fn = readBehaviors[reads++];
+                        return fn();
+                    },
+                    apply: () => true,
+                    text: async () => { retexts++; return {status: 'succeeded'}; },
+                    words: async () => ({status: 'succeeded'}),
+                    project: () => {},
+                    error: e => String(e && e.message || e),
+                    notify: () => {},
+                });
+                await mgr.submit();
+                return {phase: mgr.snapshot().phase, reads, retexts};
+            }
+            return {
+                after_single_stale: await runCase([
+                    () => makeResp('failed', 1),
+                    () => { throw staleErr(); },
+                    () => makeResp('complete', 2),
+                ]),
+                after_double_stale: await runCase([
+                    () => makeResp('failed', 1),
+                    () => { throw staleErr(); },
+                    () => { throw staleErr(); },
+                ]),
+                initial_single_stale: await runCase([
+                    () => { throw staleErr(); },
+                    () => makeResp('complete', 1),
+                ]),
+                after_real_error: await runCase([
+                    () => makeResp('failed', 1),
+                    () => { throw new Error('HTTP 500'); },
+                ]),
+            };
+        }""",
+        {"zid": "20261225193001"},
+    )
+    assert stale_probe == {
+        "after_single_stale": {"phase": "succeeded", "reads": 3, "retexts": 1},
+        "after_double_stale": {"phase": "failed", "reads": 3, "retexts": 1},
+        "initial_single_stale": {"phase": "succeeded", "reads": 2, "retexts": 0},
+        "after_real_error": {"phase": "failed", "reads": 2, "retexts": 1},
+    }
+
     # 7. Every function in web/js/features/update.js stays at CC <= 7 and pure (no browser I/O globals).
     update_src = Path("web/js/features/update.js").read_text(encoding="utf-8")
     assert not re.search(r"\b(?:fetch|document|localStorage|sessionStorage)\b", update_src)

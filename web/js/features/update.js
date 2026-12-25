@@ -659,13 +659,20 @@
             var applied = options.apply(data);
             if (applied === false) throw new Error('View projection was ignored');
         }
-        function read(item, readOpts) {
+        function isRetryableStaleRead(item, err, retriesLeft) {
+            return retriesLeft > 0 && Boolean(err && err.name === 'StaleStatusRead') && active(item);
+        }
+        function read(item, readOpts, retriesLeft) {
+            var left = retriesLeft === undefined ? 1 : retriesLeft;
             return options.read(item.origin, readOpts || {committed: true, fresh: true}).then(function(response) {
                 if (!active(item)) throw new Error('Inactive Update origin');
                 var data = view(response, item.origin.session);
                 var work = recoveryPlan(data, item.origin);
                 applyView(data);
                 return work;
+            }, function(err) {
+                if (isRetryableStaleRead(item, err, left)) return read(item, readOpts, left - 1);
+                throw err;
             });
         }
         function dispatchCommands(item, work) {
@@ -687,11 +694,13 @@
                 return {payload: data, error: null, errorText: '', applyError: applyErr, applyErrorText: options.error(applyErr)};
             }
         }
-        function readCommittedAfter(item) {
+        function readCommittedAfter(item, retriesLeft) {
+            var left = retriesLeft === undefined ? 1 : retriesLeft;
             return options.read(item.origin, {committed: true, fresh: true}).then(function(response) {
                 if (!active(item)) throw new Error('Inactive Update origin');
                 return safeApplyAfter(item, view(response, item.origin.session));
             }, function(err) {
+                if (isRetryableStaleRead(item, err, left)) return readCommittedAfter(item, left - 1);
                 return {payload: null, error: err, errorText: options.error(err), applyError: null, applyErrorText: ''};
             });
         }
