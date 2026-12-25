@@ -778,29 +778,206 @@ def parse_logical_tsv_stream(
     return comments, rows[0], rows[1:]
 
 
-def _quote_tsv_cell(cell: Any) -> str:
+TSV_WRITE_PURPOSE_WORKING = "working"
+TSV_WRITE_PURPOSE_STUDY = "study"
+TSV_WRITE_PURPOSE_TRANSFER = "transfer"
+VALID_TSV_WRITE_PURPOSES: FrozenSet[str] = frozenset({
+    TSV_WRITE_PURPOSE_WORKING,
+    TSV_WRITE_PURPOSE_STUDY,
+    TSV_WRITE_PURPOSE_TRANSFER,
+})
+_TSV_QUOTE_CHARS: Tuple[str, ...] = ("\t", "\n", "\r", '"')
+_MAPPED_TRANSLATION_ROLES: FrozenSet[str] = frozenset({
+    "word_translation",
+    "word_destination_inflected",
+    "sentence_destination",
+    "sentence_destination2",
+    "morphology",
+    "ipa",
+})
+_DEFAULT_TRANSLATION_COLS_LOWER: FrozenSet[str] = frozenset({
+    "worddestination",
+    "worddestinationinflectedform",
+    "sentencedestination",
+    "sentencedestination2",
+    "wordsourcemorphologyai",
+    "wordsourceipa",
+})
+
+
+def _quote_tsv_cell(cell: Any, *, quote_leading_hash: bool = False) -> str:
     text = "" if cell is None else str(cell)
-    if "\t" in text or "\n" in text or "\r" in text or '"' in text:
+    if any(ch in text for ch in _TSV_QUOTE_CHARS) or (quote_leading_hash and text.startswith("#")):
         return '"' + text.replace('"', '""') + '"'
     return text
 
 
-def _format_tsv_row(cells: Sequence[Any]) -> str:
-    return "\t".join(_quote_tsv_cell(cell) for cell in cells)
+def _format_tsv_row(cells: Sequence[Any], *, quote_leading_hash: bool = False) -> str:
+    if not cells:
+        return ""
+    first = _quote_tsv_cell(cells[0], quote_leading_hash=quote_leading_hash)
+    return "\t".join([first] + [_quote_tsv_cell(cell) for cell in cells[1:]])
+
+
+def detect_tsv_file_conventions(raw_bytes: bytes) -> Tuple[bool, str]:
+    """Detect existing UTF-8 BOM and ASCII line-ending convention ('\\r\\n' vs '\\n')."""
+    has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+    lf_pos = raw_bytes.find(b"\n")
+    if lf_pos > 0 and raw_bytes[lf_pos - 1 : lf_pos] == b"\r":
+        return has_bom, "\r\n"
+    return has_bom, "\n"
 
 
 def serialize_logical_tsv(
     comments: Sequence[str],
     headers: Sequence[str],
     data_rows: Sequence[Sequence[Any]],
+    *,
+    line_ending: str = "\n",
+    include_bom: bool = False,
 ) -> str:
-    """Serialize comments, headers, and rows using RFC-4180-compatible TSV quoting."""
-    lines: List[str] = [f"{comment}\n" for comment in comments]
+    """Serialize comments, headers, and rows using lossless RFC-4180-compatible TSV quoting."""
+    eol = "\r\n" if line_ending == "\r\n" else "\n"
+    lines: List[str] = [f"{comment}{eol}" for comment in comments]
     if headers:
-        lines.append(_format_tsv_row(headers) + "\n")
+        lines.append(_format_tsv_row(headers, quote_leading_hash=True) + eol)
+    quote_row_hash = not headers
     for row in data_rows:
-        lines.append(_format_tsv_row(row) + "\n")
+        lines.append(_format_tsv_row(row, quote_leading_hash=quote_row_hash) + eol)
+    body = "".join(lines)
+    return ("\ufeff" + body) if include_bom else body
+
+
+def _flatten_study_cell(cell: Any) -> str:
+    text = "" if cell is None else str(cell)
+    return text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+
+
+def _norm_mapped_role(raw_role: Any) -> str:
+    clean = str(raw_role or "").strip().lower()
+    return _ROLE_KEY_ALIASES.get(clean, clean)
+
+
+def _mapping_col_role_pairs(mapping: Any) -> Sequence[Tuple[Any, Any]]:
+    if mapping is None:
+        return ()
+    if hasattr(mapping, "has_section") and mapping.has_section("desk_columns"):
+        return tuple(mapping.items("desk_columns"))
+    if isinstance(mapping, Mapping):
+        return tuple((col, role) for role, col in mapping.items() if col)
+    return ()
+
+
+def _extract_mapped_translation_cols(mapping: Any) -> Set[str]:
+    return {
+        str(col).strip().lower()
+        for col, role in _mapping_col_role_pairs(mapping)
+        if _norm_mapped_role(role) in _MAPPED_TRANSLATION_ROLES
+    }
+
+
+def resolve_translation_column_indices(
+    headers: Sequence[str],
+    mapping: Optional[Any] = None,
+) -> FrozenSet[int]:
+    """Return 0-based column indices mapped to translation/enrichment roles only."""
+    target_names = _extract_mapped_translation_cols(mapping) | _DEFAULT_TRANSLATION_COLS_LOWER
+    return frozenset(idx for idx, h in enumerate(headers) if str(h or "").strip().lower() in target_names)
+
+
+def _sanitize_single_row_translations(
+    row: Sequence[Any],
+    translation_indices: FrozenSet[int],
+) -> List[str]:
+    out: List[str] = []
+    for idx, cell in enumerate(row):
+        text = "" if cell is None else str(cell)
+        if idx in translation_indices and is_stored_translation_failure(text):
+            out.append("")
+        else:
+            out.append(text)
+    return out
+
+
+def sanitize_mapped_translation_cells(
+    headers: Sequence[str],
+    data_rows: Sequence[Sequence[Any]],
+    *,
+    mapping: Optional[Any] = None,
+) -> List[List[str]]:
+    """Strip recognized stored translation failure markers strictly from mapped translation columns."""
+    trans_indices = resolve_translation_column_indices(headers, mapping=mapping)
+    return [_sanitize_single_row_translations(row, trans_indices) for row in data_rows]
+
+
+def _normalize_study_rows(
+    headers: Sequence[str],
+    data_rows: Sequence[Sequence[Any]],
+    mapping: Optional[Any],
+    sanitize_translations: bool,
+) -> List[List[str]]:
+    if sanitize_translations:
+        return sanitize_mapped_translation_cells(headers, data_rows, mapping=mapping)
+    return [[("" if cell is None else str(cell)) for cell in row] for row in data_rows]
+
+
+def _format_flattened_study_row(cells: Sequence[Any], *, quote_leading_hash: bool = False) -> str:
+    return _format_tsv_row([_flatten_study_cell(c) for c in cells], quote_leading_hash=quote_leading_hash)
+
+
+def serialize_study_tsv(
+    headers: Sequence[str],
+    data_rows: Sequence[Sequence[Any]],
+    *,
+    mapping: Optional[Any] = None,
+    line_ending: str = "\n",
+    sanitize_translations: bool = True,
+) -> str:
+    """Serialize single-line study TSV (header on line 1, one physical line per data row)."""
+    eol = "\r\n" if line_ending == "\r\n" else "\n"
+    effective_rows = _normalize_study_rows(headers, data_rows, mapping, sanitize_translations)
+    lines: List[str] = []
+    if headers:
+        lines.append(_format_flattened_study_row(headers, quote_leading_hash=True) + eol)
+    for row in effective_rows:
+        lines.append(_format_flattened_study_row(row) + eol)
     return "".join(lines)
+
+
+def classify_tsv_document(
+    comments: Sequence[str],
+    headers: Sequence[str],
+    data_rows: Sequence[Sequence[str]],
+    *,
+    mapping: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Classify a parsed TSV by metadata content; fail closed on invalid, duplicate, or unsupported envelopes."""
+    if not has_desk_tsv_metadata_marker(comments):
+        return {"kind": "plain_working", "version": None, "meta": None}
+    plan = build_tsv_header_plan(headers) if headers else None
+    meta = parse_and_validate_desk_tsv_metadata(comments, plan, data_rows, raw_headers=headers)
+    return {"kind": "versioned_transfer", "version": meta["version"], "meta": meta}
+
+
+def classify_tsv_bytes(
+    raw_bytes: bytes,
+    *,
+    mapping: Optional[Any] = None,
+    label: str = "TSV file",
+) -> Dict[str, Any]:
+    """Decode, parse, and classify raw TSV bytes by metadata content before any source mutation."""
+    has_bom, line_ending = detect_tsv_file_conventions(raw_bytes)
+    text = decode_strict_utf8(raw_bytes, label=label, error_code="INVALID_STATE")
+    comments, headers, data_rows = parse_logical_tsv_stream(text)
+    classified = classify_tsv_document(comments, headers, data_rows, mapping=mapping)
+    return {
+        **classified,
+        "comments": comments,
+        "headers": headers,
+        "data_rows": data_rows,
+        "has_bom": has_bom,
+        "line_ending": line_ending,
+    }
 
 
 # ---------------------------------------------------------------------------

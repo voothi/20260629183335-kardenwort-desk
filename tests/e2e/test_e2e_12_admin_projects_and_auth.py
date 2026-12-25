@@ -219,6 +219,7 @@ def test_e2e_12_batch_scope_normalization_confirmation_pagination_rejection_and_
 ) -> None:
     """Step 7.14 Task 1.2: Admin UI batch scope normalization, ordering, rejection preservation, and cache fences."""
     import json
+    import urllib.request
     from kardenwort_db import KardenwortDB
 
     db = e2e_world.adapter.db
@@ -414,6 +415,7 @@ def test_e2e_12_f7_active_assignment_badges_dropdown_filters_and_trash_restore_p
     e2e_page,
 ) -> None:
     """Step 7.14 Task 1.3: Active assignment parity across badges, dropdown, filters, cross-page selection, Trash."""
+    import urllib.request
     from kardenwort_db import KardenwortDB
 
     db = e2e_world.adapter.db
@@ -490,6 +492,7 @@ def test_e2e_12_f3_f8_mixed_browser_drop_strict_utf8_and_collision_protection(
 ) -> None:
     """Step 7.14 Task 3.3: Mixed browser drop distinguishes valid, 409 active/trashed collisions, and bad UTF-8."""
     import json
+    import urllib.request
     from kardenwort_db import KardenwortDB
 
     db = e2e_world.adapter.db
@@ -628,6 +631,7 @@ def _seed_bulk_sessions(db, items: list[tuple[str, str, str]]) -> None:
 
 
 def _snapshot_explorer_db_state(db_path, keep_project_id: int, target_project_id: int) -> dict:
+    import urllib.request
     from kardenwort_db import KardenwortDB
 
     ro_db = KardenwortDB(db_path=db_path, read_only=True)
@@ -777,6 +781,7 @@ def test_e2e_12_f1_debounce_modal_invalidation_same_filter_paging_and_stale_409(
 ) -> None:
     """Step 7.15 Task 2.1: Debounce fences open modals, same-filter paging retains scope, swap yields 409."""
     import json
+    import urllib.request
     from kardenwort_db import KardenwortDB
 
     db = e2e_world.adapter.db
@@ -913,6 +918,7 @@ def test_e2e_12_f4_f5_download_browser_drop_unicode_separators_and_metadata_roun
     e2e_page,
 ) -> None:
     """Step 7.15 Tasks 4.2 & 4.5: Authenticated download, browser drop, Unicode separators & tamper rejection."""
+    import urllib.request
     from kardenwort_db import KardenwortDB
 
     db = e2e_world.adapter.db
@@ -1069,6 +1075,7 @@ def test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render
 ) -> None:
     """Step 7.16 Task 3.2/3.5: Uncertain retry identity, double-dispatch fence, and Desk occurrence parity."""
     import json
+    import urllib.request
     from kardenwort_db import KardenwortDB
 
     db = e2e_world.adapter.db
@@ -1270,6 +1277,7 @@ def test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice(e2e
     """Phase 4 Task 4.5: Admin drop preserves v2 selections, falls back to raw upload, and flags legacy TSV."""
     import json
 
+    import urllib.request
     from kardenwort_db import KardenwortDB
 
     db = e2e_world.adapter.db
@@ -2269,6 +2277,115 @@ def test_step721_phase1_admin_inspector_cached_filename_and_overflow_diag(
     expect(diag6).to_be_visible()
     diag6_text = diag6.text_content() or ""
     assert "ambiguous_legacy_headers=SixH1, SixH2, SixH3, SixH4, SixH5, SixH6" in diag6_text, diag6_text
-    assert "(+" not in diag6_text, diag6_text
+    assert diag6_text.find("(+") == -1 or "(+" not in diag6_text, diag6_text
 
     assert page_errors == [], page_errors
+
+
+def test_e2e_12_step722_phase3_v3_transfer_import_edit_and_cold_read(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.22 Task 3.5: Import v3 transfer into a fresh editable session, edit in Desk, cold-read facts & re-import original."""
+    import urllib.request
+    from kardenwort_db import KardenwortDB
+
+    db = e2e_world.adapter.db
+    ro_db = KardenwortDB(db_path=db.db_path, read_only=True)
+    src_zid = "20261225230501"
+    db.save_session_bundle(
+        session={
+            "zid": src_zid,
+            "slug": "transfer-e2e",
+            "source_language": "de",
+            "target_language": "ru",
+            "text_mode": "single",
+            "source_raw_text": "Beim Haus.",
+        },
+        sentences=[{"session_zid": src_zid, "sentence_index": 1, "sentence_source": "Beim Haus.", "sentence_destination": "U doma."}],
+        words=[
+            {
+                "session_zid": src_zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "lemma": "bei", "word_destination": "pri", "selected": 0,
+            },
+            {
+                "session_zid": src_zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "lemma": "der", "word_destination": "art", "selected": 1,
+            },
+            {
+                "session_zid": src_zid, "sentence_index": 1, "token_order": 5,
+                "quotation": "Haus", "lemma": "Haus", "word_destination": "dom-orig", "selected": 0,
+            },
+        ],
+    )
+    with db.get_connection() as conn:
+        db.insert_overview_selections_in_tx(conn, src_zid, [(1, 5)], require_table=True)
+
+    # 1. Download authentic v3 transfer bytes
+    req_dl = urllib.request.Request(f"{e2e_world.base_url}/api/v1/sessions/{src_zid}/tsv", method="GET")
+    req_dl.add_header("X-API-Token", e2e_world.token)
+    with urllib.request.urlopen(req_dl, timeout=15) as resp:
+        assert resp.status == 200
+        v3_bytes = resp.read()
+    v3_text = v3_bytes.decode("utf-8")
+    assert v3_text.startswith("# kardenwort-desk-tsv-meta:")
+
+    # 2. Drop renamed v3 transfer file in Admin UI to import into a distinct editable SQLite session
+    e2e_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+    e2e_page.get_by_test_id("admin-tab-sessions").click()
+    editable_zid = "20261225230502"
+    renamed_filename = f"{editable_zid}-editable-copy.de.tsv"
+    e2e_page.evaluate(
+        """(item) => {
+            const dt = new DataTransfer();
+            dt.items.add(new File([item.text], item.name, { type: 'text/tab-separated-values' }));
+            const zone = document.getElementById('sessions-drop-zone');
+            zone.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        }""",
+        {"name": renamed_filename, "text": v3_text},
+    )
+    imp_item = e2e_page.locator(f'[data-testid="admin-import-result"][data-filename="{renamed_filename}"]')
+    expect(imp_item).to_have_attribute("data-outcome", "imported")
+
+    # 3. Open the new editable SQLite session in Desk, edit Haus (sparse token_order=5), and Save
+    e2e_world.open_desk(e2e_page, editable_zid)
+    haus_row = e2e_page.locator('[data-testid="kw-lemma-row"][data-token-order="5"]').first
+    trans_cell = haus_row.get_by_test_id("kw-cell-translation")
+    trans_cell.dblclick()
+    editor = e2e_page.get_by_test_id("kw-cell-editor")
+    expect(editor).to_be_visible()
+    editor.fill("dom-edited-e2e")
+    e2e_page.keyboard.press("Enter")
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    expect(save_btn).to_be_enabled()
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+
+    # 4. Cold-read edited session from SQLite: edit, sparse coord, contractions, and Overview preserved; original untouched
+    cold_bundle = ro_db.get_session_bundle(editable_zid)
+    assert cold_bundle is not None
+    by_key = {(w["sentence_index"], w["token_order"], w["lemma"]): w for w in cold_bundle["words"]}
+    assert (1, 0, "bei") in by_key and (1, 0, "der") in by_key
+    assert by_key[(1, 0, "der")]["selected"] == 1
+    assert by_key[(1, 5, "Haus")]["word_destination"] == "dom-edited-e2e"
+    assert (1, 5) in e2e_world.adapter.get_overview_selection_coords(editable_zid)
+
+    # Original session untouched and original v3 transfer bytes remain re-importable into a third distinct session
+    orig_bundle = ro_db.get_session_bundle(src_zid)
+    assert orig_bundle is not None
+    orig_by_key = {(w["sentence_index"], w["token_order"], w["lemma"]): w for w in orig_bundle["words"]}
+    assert orig_by_key[(1, 5, "Haus")]["word_destination"] == "dom-orig"
+
+    reimp_zid = "20261225230503"
+    req_reimp = urllib.request.Request(
+        f"{e2e_world.base_url}/api/v1/sessions/import-tsv?session_zid={reimp_zid}",
+        data=v3_bytes,
+        method="POST",
+    )
+    req_reimp.add_header("X-API-Token", e2e_world.token)
+    with urllib.request.urlopen(req_reimp, timeout=15) as resp2:
+        assert resp2.status == 200
+    reimp_bundle = ro_db.get_session_bundle(reimp_zid)
+    assert reimp_bundle is not None and len(reimp_bundle["words"]) == 3
+    assert (1, 5) in e2e_world.adapter.get_overview_selection_coords(reimp_zid)

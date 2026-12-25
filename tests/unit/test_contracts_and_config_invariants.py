@@ -4004,3 +4004,77 @@ def test_step722_phase2_save_target_and_selector_pure_contracts() -> None:
     for bad_lem in (123, True, ["a"], {"a": 1}):
         with pytest.raises(bc.BundleContractError):
             bc.parse_optional_target_lemma(bad_lem)
+
+
+def test_step722_phase3_working_study_and_transfer_tsv_pure_contracts() -> None:
+    """Step 7.22 Phase 3 (Task 3.2/3.4): Lossless working TSV, study formatting, and transfer classification."""
+    import kardenwort_tsv_contracts as tc
+
+    # 1. Lossless working round-trip: CR, LF, CRLF, tabs, quotes, Unicode, preamble, comment-like header/data, unknown cols
+    comments = ["# preamble-a", "# preamble-b"]
+    headers = ["#HashHeader", "WordSource", "WordDestination", "Note", "UnknownExtra"]
+    rows = [
+        [
+            "#row-comment-like",
+            "alpha",
+            "alpha-tr",
+            'line1\nline2\r\nline3\rlone-cr\ttab "quoted" Привет 日本語',
+            "[Error] use the red key",
+        ],
+        [
+            "plain",
+            "beta",
+            "[Error] Google timeout",
+            "[Error] keep literal note",
+            "extra-val",
+        ],
+    ]
+    raw_crlf_bom = tc.serialize_logical_tsv(comments, headers, rows, line_ending="\r\n", include_bom=True).encode("utf-8")
+    has_bom, eol = tc.detect_tsv_file_conventions(raw_crlf_bom)
+    assert has_bom is True and eol == "\r\n"
+
+    classified = tc.classify_tsv_bytes(raw_crlf_bom)
+    assert classified["kind"] == "plain_working"
+    assert classified["version"] is None
+    assert classified["comments"] == comments
+    assert classified["headers"] == headers
+    assert classified["data_rows"] == rows
+
+    # 2. Study TSV confines flattening to study output & translation-marker stripping strictly to mapped translation columns
+    study_text = tc.serialize_study_tsv(headers, rows, sanitize_translations=True)
+    study_lines = study_text.splitlines()
+    assert len(study_lines) == 3  # header + 2 single-line data rows
+    c_s, h_s, r_s = tc.parse_logical_tsv_stream(study_text)
+    assert c_s == [] and h_s == headers
+    assert "\n" not in r_s[0][3] and "\r" not in r_s[0][3]
+    assert r_s[0][4] == "[Error] use the red key"  # non-translation column preserved
+    assert r_s[1][2] == ""  # mapped WordDestination stored translation failure cleared
+    assert r_s[1][3] == "[Error] keep literal note"  # non-translation Note preserved
+
+    # 3. Transfer classification fails closed on corrupt, duplicate, or unsupported future version envelopes
+    v3_meta = tc.build_desk_tsv_metadata_comment(
+        session={"zid": "20261225230150", "slug": "demo", "source_language": "de", "target_language": "ru", "text_mode": "single"},
+        sentences=[{"sentence_index": 1, "sentence_source": "Haus."}],
+        headers=["SentenceSourceIndex", "TokenOrder", "Quotation", "WordSource", "WordDestination"],
+        data_rows=[["1", "0", "Haus", "Haus", "dom"]],
+        words=[{
+            "sentence_index": 1, "token_order": 0, "quotation": "Haus",
+            "lemma": "Haus", "word_destination": "dom", "selected": 0, "leitner_box": 1,
+        }],
+    )
+    v3_bytes = tc.serialize_logical_tsv(
+        [v3_meta],
+        ["SentenceSourceIndex", "TokenOrder", "Quotation", "WordSource", "WordDestination"],
+        [["1", "0", "Haus", "Haus", "dom"]],
+    ).encode("utf-8")
+    v3_cls = tc.classify_tsv_bytes(v3_bytes)
+    assert v3_cls["kind"] == "versioned_transfer" and v3_cls["version"] == 3
+
+    for bad_bytes in (
+        v3_bytes.replace(b"dom", b"BAD", 1),
+        (v3_meta + "\n").encode("utf-8") + v3_bytes,
+        v3_bytes.replace(b'"version":3', b'"version":4', 1),
+        b"# kardenwort-desk-tsv-meta: {not-json}\nWordSource\nHaus\n",
+    ):
+        with pytest.raises(tc.TsvContractError):
+            tc.classify_tsv_bytes(bad_bytes)

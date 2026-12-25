@@ -21,6 +21,7 @@ import json
 import logging
 import configparser
 import csv
+import hashlib
 import os
 import re
 import sqlite3
@@ -36,6 +37,7 @@ import ipaddress
 import socket
 import threading
 import time
+import uuid
 import functools
 import traceback
 import urllib.request
@@ -4299,19 +4301,94 @@ class TsvStorageAdapter(StorageAdapter):
         data_rows: List[List[str]],
         **kwargs,
     ) -> None:
-        temp_path = tsv_path.with_suffix('.tsv.tmp')
+        purpose = str(kwargs.get("purpose") or tsv_contracts.TSV_WRITE_PURPOSE_WORKING).strip().lower()
+        if purpose not in tsv_contracts.VALID_TSV_WRITE_PURPOSES:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Unsupported TSV write purpose: {purpose!r}")
+        mapping = kwargs.get("mapping")
+        sanitize_translations = kwargs.get("sanitize_translations")
+        allow_transfer_overwrite = bool(kwargs.get("allow_transfer_overwrite", False))
+        path = Path(tsv_path)
+        existing_bytes: Optional[bytes] = None
+        has_bom = False
+        line_ending = "\n"
+
+        if path.exists():
+            existing_bytes = path.read_bytes()
+            if purpose != tsv_contracts.TSV_WRITE_PURPOSE_TRANSFER and not allow_transfer_overwrite:
+                try:
+                    existing_info = tsv_contracts.classify_tsv_bytes(
+                        existing_bytes, mapping=mapping, label=f"TSV file '{path.name}'"
+                    )
+                except tsv_contracts.TsvContractError as err:
+                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+                if existing_info["kind"] == "versioned_transfer":
+                    raise StructuredError(
+                        ErrorCode.INVALID_STATE,
+                        f"Cannot overwrite versioned Desk transfer TSV (v{existing_info['version']}) in place: "
+                        f"'{path.name}'. Import it into a fresh editable SQLite session via "
+                        "/api/v1/sessions/import-tsv (or /api/v1/admin/sessions/import-tsv) or recover it into a "
+                        "distinct session ZID.",
+                    )
+                has_bom = bool(existing_info["has_bom"])
+                line_ending = str(existing_info["line_ending"])
+
+        if purpose == tsv_contracts.TSV_WRITE_PURPOSE_WORKING:
+            if tsv_contracts.has_desk_tsv_metadata_marker(comments or ()):
+                raise StructuredError(
+                    ErrorCode.INVALID_STATE,
+                    f"Working TSV write refused for versioned Desk transfer metadata in '{path.name}'. "
+                    "Import or recover into a fresh editable SQLite session instead.",
+                )
+            effective_rows = (
+                tsv_contracts.sanitize_mapped_translation_cells(headers, data_rows, mapping=mapping)
+                if sanitize_translations
+                else data_rows
+            )
+            serialized = tsv_contracts.serialize_logical_tsv(
+                comments or [],
+                headers,
+                effective_rows,
+                line_ending=line_ending,
+                include_bom=has_bom,
+            )
+        elif purpose == tsv_contracts.TSV_WRITE_PURPOSE_STUDY:
+            serialized = tsv_contracts.serialize_study_tsv(
+                headers,
+                data_rows,
+                mapping=mapping,
+                line_ending="\n",
+                sanitize_translations=(True if sanitize_translations is None else bool(sanitize_translations)),
+            )
+        else:
+            serialized = tsv_contracts.serialize_logical_tsv(
+                comments or [],
+                headers,
+                data_rows,
+                line_ending="\n",
+                include_bom=False,
+            )
+
+        new_bytes = serialized.encode("utf-8")
+        if purpose == tsv_contracts.TSV_WRITE_PURPOSE_WORKING and existing_bytes is not None and new_bytes == existing_bytes:
+            return
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = path.parent / f".kwtmp.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp"
+        fd = -1
         try:
-            with open(temp_path, 'w', encoding='utf-8', newline='') as f:
-                import csv
-                writer = csv.writer(f, delimiter='\t', lineterminator='\n')
-                for comment in comments:
-                    f.write(comment + '\n')
-                writer.writerow(headers)
-                for row in data_rows:
-                    sanitized_row = [("" if cell is None else str(cell)).replace('\r\n', ' ').replace('\n', ' ').replace('\r', ' ') for cell in row]
-                    writer.writerow(sanitized_row)
-            os.replace(temp_path, tsv_path)
+            fd = os.open(str(temp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            with os.fdopen(fd, "wb") as f:
+                fd = -1
+                f.write(new_bytes)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_path, path)
         except Exception as e:
+            if fd != -1:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             if temp_path.exists():
                 try:
                     os.remove(temp_path)
@@ -4338,36 +4415,36 @@ class TsvStorageAdapter(StorageAdapter):
 
     @contextlib.contextmanager
     def file_lock(self, file_path: Path):
-        file_path_str = str(file_path)
-        if file_path_str.endswith('.lock'):
-            lock_file_path = file_path
-        else:
-            lock_file_path = Path(file_path_str + '.lock')
+        canonical_key, lock_file_path = _canonical_file_lock_target(file_path)
+        thread_lock = _get_canonical_thread_lock(canonical_key)
         lock_file_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_file = open(lock_file_path, 'w')
-        try:
-            if sys.platform == 'win32':
-                import msvcrt
-                msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            yield
-        finally:
+        with thread_lock:
+            lock_file = open(lock_file_path, "a+b")
             try:
+                lock_file.seek(0)
                 if sys.platform == 'win32':
                     import msvcrt
-                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
                 else:
                     import fcntl
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-            except OSError as unlock_err:
-                logger.debug("File lock unlock cleanup failed for %s: %s", lock_file_path, unlock_err)
-            lock_file.close()
-            try:
-                os.remove(lock_file_path)
-            except OSError as remove_err:
-                logger.debug("File lock removal cleanup skipped for %s: %s", lock_file_path, remove_err)
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                yield
+            finally:
+                try:
+                    lock_file.seek(0)
+                    if sys.platform == 'win32':
+                        import msvcrt
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                except OSError as unlock_err:
+                    logger.debug("File lock unlock cleanup failed for %s: %s", lock_file_path, unlock_err)
+                lock_file.close()
+                try:
+                    os.remove(lock_file_path)
+                except OSError as remove_err:
+                    logger.debug("File lock removal cleanup skipped for %s: %s", lock_file_path, remove_err)
 
 
 def _has_stored_failure_in_fields(record: Dict[str, Any], fields: Tuple[str, ...]) -> bool:
@@ -7650,8 +7727,16 @@ class SqliteStorageAdapter(StorageAdapter):
         import_path.parent.mkdir(parents=True, exist_ok=True)
 
         comments = []
+        export_mapping = _load_optional_anki_mapping(self.resolved_paths)
         with self._tsv_fallback.file_lock(import_path):
-            self._tsv_fallback.save_tsv_rows_safely(import_path, comments, headers, exported_rows)
+            self._tsv_fallback.save_tsv_rows_safely(
+                import_path,
+                comments,
+                headers,
+                exported_rows,
+                purpose=tsv_contracts.TSV_WRITE_PURPOSE_STUDY,
+                mapping=export_mapping,
+            )
 
         if save_to_favorites:
             logger.info(f"Exported favorites to {import_path}")
@@ -7886,7 +7971,15 @@ def aggregate_project_materials(
 
     # 1. Save TSV (Anki TSV imports start cleanly on Line 1 without # comment headers)
     comments: List[str] = []
-    save_tsv_rows_safely(tsv_dest, comments, headers, all_data_rows)
+    agg_mapping = _load_optional_anki_mapping(resolved_paths)
+    save_tsv_rows_safely(
+        tsv_dest,
+        comments,
+        headers,
+        all_data_rows,
+        purpose=tsv_contracts.TSV_WRITE_PURPOSE_STUDY,
+        mapping=agg_mapping,
+    )
 
     # 2. Synthesize Deck Descriptions JSON
     deck_descriptions = synthesize_project_deck_descriptions(project_id, db, language=lang)
@@ -9096,10 +9189,101 @@ def get_storage_adapter(config=None, resolved_paths=None, storage_override=None,
 SQLiteStorageAdapter = SqliteStorageAdapter
 
 
+_CANONICAL_FILE_LOCK_GUARD = threading.Lock()
+_CANONICAL_FILE_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _canonical_path_str(file_path: Union[str, Path]) -> str:
+    return os.path.normcase(os.path.realpath(str(Path(file_path))))
+
+
+def _canonical_file_lock_target(file_path: Union[str, Path]) -> Tuple[str, Path]:
+    raw = str(file_path)
+    if raw.endswith(".lock"):
+        base_real = os.path.realpath(raw[:-5])
+        lock_path = Path(base_real + ".lock")
+    else:
+        base_real = os.path.realpath(raw)
+        lock_path = Path(base_real + ".lock")
+    return os.path.normcase(str(lock_path)), lock_path
+
+
+def _get_canonical_thread_lock(canonical_key: str) -> threading.Lock:
+    with _CANONICAL_FILE_LOCK_GUARD:
+        lock = _CANONICAL_FILE_LOCKS.get(canonical_key)
+        if lock is None:
+            lock = threading.Lock()
+            _CANONICAL_FILE_LOCKS[canonical_key] = lock
+        return lock
+
+
+def _paths_alias_same_file(path_a: Path, path_b: Path) -> bool:
+    if _canonical_path_str(path_a) == _canonical_path_str(path_b):
+        return True
+    try:
+        if path_a.exists() and path_b.exists() and os.path.samefile(path_a, path_b):
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _classify_tsv_source_file(
+    tsv_path: Path,
+    *,
+    mapping: Any = None,
+) -> Dict[str, Any]:
+    path = Path(tsv_path)
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        raise StructuredError(ErrorCode.DESK_FAILED, f"Failed to read working TSV '{path.name}': {exc}") from exc
+    try:
+        return tsv_contracts.classify_tsv_bytes(
+            raw_bytes,
+            mapping=mapping,
+            label=f"TSV file '{path.name}'",
+        )
+    except tsv_contracts.TsvContractError as err:
+        code = ErrorCode.INVALID_PAYLOAD if err.error_code == "INVALID_PAYLOAD" else ErrorCode.INVALID_STATE
+        raise StructuredError(code, err.message) from err
+
+
+def _guard_tsv_source_for_mutation(
+    tsv_path: Path,
+    *,
+    mapping: Any = None,
+) -> Dict[str, Any]:
+    info = _classify_tsv_source_file(tsv_path, mapping=mapping)
+    if info["kind"] == "versioned_transfer":
+        raise StructuredError(
+            ErrorCode.INVALID_STATE,
+            f"Versioned Desk transfer TSV (v{info['version']}) '{Path(tsv_path).name}' is read-only and cannot be "
+            "edited in place. Import it into a fresh editable SQLite session via /api/v1/sessions/import-tsv "
+            "(or /api/v1/admin/sessions/import-tsv), or run verified recovery into a distinct session ZID.",
+        )
+    return info
+
+
 @contextlib.contextmanager
 def file_lock(file_path: Path, adapter: Optional[StorageAdapter] = None):
     act_adapter = adapter or _DEFAULT_TSV_ADAPTER
     with act_adapter.file_lock(file_path):
+        yield
+
+
+@contextlib.contextmanager
+def canonical_multi_file_lock(paths: Sequence[Path], adapter: Optional[StorageAdapter] = None):
+    """Acquire canonical locks for multiple paths in deterministic ascending canonical-path order."""
+    unique: Dict[str, Path] = {}
+    for p in paths:
+        if p is None:
+            continue
+        key, _ = _canonical_file_lock_target(p)
+        unique.setdefault(key, Path(p))
+    with contextlib.ExitStack() as stack:
+        for _key, target in sorted(unique.items(), key=lambda kv: kv[0]):
+            stack.enter_context(file_lock(target, adapter=adapter))
         yield
 
 
@@ -9121,9 +9305,29 @@ def load_tsv_rows(tsv_path: Path, adapter: Optional[StorageAdapter] = None) -> T
     return act_adapter.load_tsv_rows(tsv_path)
 
 
-def save_tsv_rows_safely(tsv_path: Path, comments: List[str], headers: List[str], data_rows: List[List[str]], adapter: Optional[StorageAdapter] = None) -> None:
+def save_tsv_rows_safely(
+    tsv_path: Path,
+    comments: List[str],
+    headers: List[str],
+    data_rows: List[List[str]],
+    adapter: Optional[StorageAdapter] = None,
+    *,
+    purpose: str = tsv_contracts.TSV_WRITE_PURPOSE_WORKING,
+    mapping: Any = None,
+    sanitize_translations: Optional[bool] = None,
+    allow_transfer_overwrite: bool = False,
+) -> None:
     act_adapter = adapter or _DEFAULT_TSV_ADAPTER
-    act_adapter.save_tsv_rows_safely(tsv_path, comments, headers, _sanitize_rows(data_rows) or [])
+    act_adapter.save_tsv_rows_safely(
+        tsv_path,
+        comments,
+        headers,
+        data_rows or [],
+        purpose=purpose,
+        mapping=mapping,
+        sanitize_translations=sanitize_translations,
+        allow_transfer_overwrite=allow_transfer_overwrite,
+    )
 
 
 def extract_zid(path):
@@ -15092,8 +15296,8 @@ html, body {{
         python_exe_path = str(resolved_paths['kardenwort_python']).replace('\\', '/')
 
 
-    kardenwort_workspace = resolved_paths['kardenwort_workspace']
-    kw_config = load_kardenwort_config(kardenwort_workspace)
+    kardenwort_workspace = resolved_paths.get('kardenwort_workspace') if resolved_paths else None
+    kw_config = load_kardenwort_config(kardenwort_workspace) if kardenwort_workspace else None
     results_dir = resolve_results_dir(resolved_paths, kw_config)
 
     slug = generate_slug(text)
@@ -20001,51 +20205,35 @@ def core_export(
     if not tsv_path or not tsv_path.exists():
         raise StructuredError(ErrorCode.DESK_FAILED, f"Working TSV file not found: {tsv_path}")
 
-    if check_coordination_busy(tsv_path):
-        raise StructuredError(ErrorCode.ROW_BUSY, f"Working TSV file is locked by a background worker: {tsv_path.name}")
-
-    try:
-        comments, headers, data_rows = load_tsv_rows(tsv_path)
-    except Exception as e:
-        raise StructuredError(ErrorCode.DESK_FAILED, f"Failed to read working TSV: {e}")
-
-    if fingerprint:
-        current_fp = compute_content_fingerprint(data_rows)
-        if fingerprint != current_fp:
-            raise StructuredError(ErrorCode.ROW_STALE, f"Row content hash mismatch. Rendered: {fingerprint}, Current: {current_fp}")
-
-    if rendered_selectors or any(selector is not None for selector in
-                                 (target_coordinates, token_orders, visual_indices, rendered_manifest)):
-        mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
-        roles = get_role_fields(mapping, headers)
-        if (rendered_manifest is None and selected_row_ids and target_coordinates is None
-                and token_orders is None and visual_indices is None):
-            if roles.get('lemma') in headers and export_order_is_unambiguous(
-                    data_rows, headers, roles, language, config, resolved_paths):
-                rendered_manifest = (headers, data_rows)
-        selected_row_ids = resolve_tsv_export_rows(
-            data_rows, headers, roles, tsv_path_or_session if rendered_selectors else extract_zid(tsv_path), config,
-            selected_row_ids, target_coordinates, token_orders, visual_indices, rendered_manifest, rendered_source,
-        )
-        if selected_row_ids is None:
-            selected_field = roles.get('selected', 'DeskSelected')
-            selected_row_ids = [i for i, row in enumerate(data_rows)
-                                if dict(zip(headers, row)).get(selected_field) in ('1', 'true', 'True')]
-
-    export_selection_mode = config.get(SEC_SETTINGS, 'export_selection_mode', fallback='selected').lower()
-    if export_selection_mode == 'all':
-        actual_export_rows = list(range(len(data_rows)))
-    elif export_selection_mode == 'unselected':
-        actual_export_rows = [i for i in range(len(data_rows)) if i not in selected_row_ids]
-    else:
-        actual_export_rows = selected_row_ids
-
-    kardenwort_workspace = resolved_paths['kardenwort_workspace']
-    kw_config = load_kardenwort_config(kardenwort_workspace)
+    kardenwort_workspace = resolved_paths.get('kardenwort_workspace') if resolved_paths else None
+    kw_config = load_kardenwort_config(kardenwort_workspace) if kardenwort_workspace else None
     results_dir = resolve_results_dir(resolved_paths, kw_config)
     lang = language or config.get(SEC_SETTINGS, 'default_language', fallback='en')
+    session_ref = tsv_path_or_session if rendered_selectors else extract_zid(tsv_path)
 
-    res = execute_export(tsv_path, actual_export_rows, config, resolved_paths, results_dir, zid, lang, is_from_ui=False, data_rows=data_rows, headers=headers, comments=comments, trace_id=trace_id)
+    res = execute_export(
+        tsv_path,
+        selected_row_ids,
+        config,
+        resolved_paths,
+        results_dir,
+        zid,
+        lang,
+        is_from_ui=False,
+        data_rows=None,
+        headers=None,
+        comments=None,
+        trace_id=trace_id,
+        fingerprint=fingerprint,
+        target_coordinates=target_coordinates,
+        token_orders=token_orders,
+        visual_indices=visual_indices,
+        rendered_manifest=rendered_manifest,
+        rendered_source=rendered_source,
+        rendered_selectors=rendered_selectors,
+        session_ref=session_ref,
+        apply_selection_mode=True,
+    )
     if not isinstance(res, dict):
         res = {"status": "success", "import_started": False, "tsv": str(tsv_path), "zid": zid}
     else:
@@ -20108,21 +20296,112 @@ def dispatch_export_import(path, config, paths, zid, trace_id, favorites_saved, 
         raise export_import_failure(favorites_saved, 'unknown') from exc
 
 
-def execute_export(tsv_path, actual_export_rows, config, resolved_paths, results_dir, zid, lang, is_from_ui, data_rows, headers, comments, save_to_favorites_override=None, send_to_anki_override=None, trace_id=None):
-    if not actual_export_rows:
-        logger.warning("No rows to export based on selection mode.")
-        skipped_payload: ExportSkippedPayload = {
-            "status": "skipped",
-            "message": "Warning: No rows to export based on selection mode. Export skipped.",
-        }
-        if is_from_ui:
-            emit_payload(skipped_payload)
-        return skipped_payload
+def _resolve_safe_tsv_study_destination(
+    tsv_path: Path,
+    fav_dir: Path,
+    results_dir: Path,
+    fav_prefix: str,
+    save_to_favorites: bool,
+) -> Path:
+    """Resolve a study export path strictly contained under its root and distinct from tsv_path."""
+    dest_filename = f"{fav_prefix}{tsv_path.name}"
+    root_dir = fav_dir if save_to_favorites else results_dir
+    candidate_name = dest_filename if save_to_favorites else f"temp_import_{dest_filename}"
+    candidate = _resolve_contained_export_path(root_dir, candidate_name, label="tsv study export")
+    if not _paths_alias_same_file(candidate, tsv_path):
+        return candidate
+    owner_digest = hashlib.sha256(_canonical_path_str(tsv_path).encode("utf-8")).hexdigest()[:16]
+    safe_root = root_dir / "_kardenwort_exports" / owner_digest
+    safe_candidate = _resolve_contained_export_path(safe_root, candidate_name, label="tsv study export")
+    try:
+        safe_resolved = Path(os.path.realpath(str(safe_candidate)))
+        root_resolved = Path(os.path.realpath(str(root_dir)))
+        if not safe_resolved.is_relative_to(root_resolved):
+            raise StructuredError(ErrorCode.INVALID_STATE, "Export destination escapes allowed output directory.")
+    except StructuredError:
+        raise
+    except Exception as exc:
+        raise StructuredError(ErrorCode.INVALID_STATE, f"Failed to validate export destination: {exc}") from exc
+    if _paths_alias_same_file(safe_candidate, tsv_path):
+        raise StructuredError(ErrorCode.INVALID_STATE, "Export destination aliases source working TSV.")
+    return safe_candidate
+
+
+def _resolve_tsv_export_indices_locked(
+    *,
+    tsv_path: Path,
+    actual_export_rows: Any,
+    data_rows: List[List[str]],
+    headers: List[str],
+    mapping: Any,
+    config: Any,
+    resolved_paths: Dict[str, Any],
+    lang: str,
+    target_coordinates: Any,
+    token_orders: Any,
+    visual_indices: Any,
+    rendered_manifest: Any,
+    rendered_source: str,
+    rendered_selectors: bool,
+    session_ref: Any,
+    apply_selection_mode: bool,
+) -> List[int]:
+    selected_rows_in = actual_export_rows
+    if rendered_selectors or any(
+        selector is not None for selector in (target_coordinates, token_orders, visual_indices, rendered_manifest)
+    ):
+        eff_mapping = mapping if mapping is not None else load_anki_mapping(resolved_paths['anki_mapping_file'])
+        roles = get_role_fields(eff_mapping, headers)
+        eff_manifest = rendered_manifest
+        if (
+            eff_manifest is None
+            and selected_rows_in
+            and target_coordinates is None
+            and token_orders is None
+            and visual_indices is None
+        ):
+            if roles.get('lemma') in headers and export_order_is_unambiguous(
+                data_rows, headers, roles, lang, config, resolved_paths
+            ):
+                eff_manifest = (headers, data_rows)
+        resolved_ids = resolve_tsv_export_rows(
+            data_rows,
+            headers,
+            roles,
+            session_ref if session_ref is not None else extract_zid(tsv_path),
+            config,
+            selected_rows_in,
+            target_coordinates,
+            token_orders,
+            visual_indices,
+            eff_manifest,
+            rendered_source,
+        )
+        if resolved_ids is None:
+            selected_field = roles.get('selected', 'DeskSelected')
+            resolved_ids = [
+                i for i, row in enumerate(data_rows)
+                if dict(zip(headers, row)).get(selected_field) in ('1', 'true', 'True')
+            ]
+        selected_rows_in = list(resolved_ids)
+
+    if apply_selection_mode:
+        export_selection_mode = config.get(SEC_SETTINGS, 'export_selection_mode', fallback='selected').lower()
+        if export_selection_mode == 'all':
+            selected_rows_in = list(range(len(data_rows)))
+        elif export_selection_mode == 'unselected':
+            sel_set = set(selected_rows_in or ())
+            selected_rows_in = [i for i in range(len(data_rows)) if i not in sel_set]
+        elif selected_rows_in is None:
+            selected_rows_in = []
+
+    if not selected_rows_in:
+        return []
 
     col_token_order = headers.index("TokenOrder") if "TokenOrder" in headers else -1
-    target_indices = []
-    seen = set()
-    for r in actual_export_rows:
+    target_indices: List[int] = []
+    seen: Set[int] = set()
+    for r in selected_rows_in:
         if isinstance(r, int) or (isinstance(r, str) and str(r).isdigit()):
             r_idx = int(r)
             if 0 <= r_idx < len(data_rows) and r_idx not in seen and data_rows[r_idx] is not None:
@@ -20134,94 +20413,215 @@ def execute_export(tsv_path, actual_export_rows, config, resolved_paths, results
                 if row and i not in seen and len(row) > col_token_order and str(row[col_token_order]).strip() == r_str:
                     target_indices.append(i)
                     seen.add(i)
+    return target_indices
 
-    exported_rows = []
-    for idx in target_indices:
-        exported_rows.append(list(data_rows[idx]))  # copy so we can mutate independently
 
-    if not exported_rows:
-        skipped_payload: ExportSkippedPayload = {
-            "status": "skipped",
-            "message": "Warning: None of the selected row indices were valid.",
-        }
-        if is_from_ui:
-            emit_payload(skipped_payload)
-        return skipped_payload
-
-    # Resolve the selected column name from mapping config.
-    selected_col_name = 'DeskSelected'
+def execute_export(
+    tsv_path,
+    actual_export_rows,
+    config,
+    resolved_paths,
+    results_dir,
+    zid,
+    lang,
+    is_from_ui,
+    data_rows,
+    headers,
+    comments,
+    save_to_favorites_override=None,
+    send_to_anki_override=None,
+    trace_id=None,
+    *,
+    fingerprint=None,
+    target_coordinates=None,
+    token_orders=None,
+    visual_indices=None,
+    rendered_manifest=None,
+    rendered_source='',
+    rendered_selectors=False,
+    session_ref=None,
+    apply_selection_mode=False,
+    select_already_marked_rows=False,
+):
+    tsv_path = Path(tsv_path)
     mapping = _load_optional_anki_mapping(resolved_paths)
-    if mapping is not None:
-        _rf = get_role_fields(mapping, headers)
-        selected_col_name = _rf.get('selected', selected_col_name)
+    fav_dir = resolve_favorites_output_dir(resolved_paths, config)
+    fav_prefix = config.get(SEC_SETTINGS, 'favorites_prefix', fallback='')
+    save_to_favorites = (
+        config.getboolean(SEC_SETTINGS, 'save_to_favorites_on_export', fallback=True)
+        if save_to_favorites_override is None
+        else save_to_favorites_override
+    )
+    import_path = _resolve_safe_tsv_study_destination(tsv_path, fav_dir, results_dir, fav_prefix, save_to_favorites)
 
-    selected_col_idx = headers.index(selected_col_name) if selected_col_name in headers else -1
+    is_versioned_transfer = False
+    source_selection_skipped = False
+    exported_rows: List[List[str]] = []
 
-    if selected_col_idx != -1:
-        # 1. Stamp DeskSelected=1 on every exported (favorites) row copy
-        for row in exported_rows:
-            if len(row) > selected_col_idx:
-                row[selected_col_idx] = '1'
-            else:
-                row.extend([''] * (selected_col_idx - len(row) + 1))
-                row[selected_col_idx] = '1'
+    try:
+        with canonical_multi_file_lock([tsv_path, import_path]):
+            if tsv_path.exists():
+                if check_coordination_busy(tsv_path):
+                    raise StructuredError(
+                        ErrorCode.ROW_BUSY,
+                        f"Working TSV file is locked by a background worker: {tsv_path.name}",
+                    )
+                classified = _classify_tsv_source_file(tsv_path, mapping=mapping)
+                is_versioned_transfer = classified["kind"] == "versioned_transfer"
+                comments = classified["comments"]
+                headers = classified["headers"]
+                data_rows = classified["data_rows"]
+            elif data_rows is None or headers is None:
+                raise StructuredError(ErrorCode.DESK_FAILED, f"Working TSV file not found: {tsv_path}")
 
-        # 2. Auto-save DeskSelected=1 back into the source TSV so the
-        #    window does not need to be manually saved after Send to Anki.
-        try:
-            target_indices_set = set(target_indices)
-            for row_id, row in enumerate(data_rows):
-                if row is None:
-                    continue
-                if row_id in target_indices_set:
+            if fingerprint:
+                current_fp = compute_content_fingerprint(data_rows)
+                if fingerprint != current_fp:
+                    raise StructuredError(
+                        ErrorCode.ROW_STALE,
+                        f"Row content hash mismatch. Rendered: {fingerprint}, Current: {current_fp}",
+                    )
+
+            selected_col_name = 'DeskSelected'
+            if mapping is not None:
+                _rf = get_role_fields(mapping, headers)
+                selected_col_name = _rf.get('selected', selected_col_name)
+            selected_col_idx = headers.index(selected_col_name) if selected_col_name in headers else -1
+
+            if select_already_marked_rows:
+                if selected_col_idx == -1:
+                    skipped_payload: ExportSkippedPayload = {
+                        "status": "skipped",
+                        "message": f"Warning: No {selected_col_name} column found in {tsv_path.name}. Export skipped.",
+                    }
+                    if is_from_ui:
+                        emit_payload(skipped_payload)
+                    return skipped_payload
+                actual_export_rows = [
+                    i for i, row in enumerate(data_rows)
+                    if row and len(row) > selected_col_idx and row[selected_col_idx] == '1'
+                ]
+
+            target_indices = _resolve_tsv_export_indices_locked(
+                tsv_path=tsv_path,
+                actual_export_rows=actual_export_rows,
+                data_rows=data_rows,
+                headers=headers,
+                mapping=mapping,
+                config=config,
+                resolved_paths=resolved_paths,
+                lang=lang,
+                target_coordinates=target_coordinates,
+                token_orders=token_orders,
+                visual_indices=visual_indices,
+                rendered_manifest=rendered_manifest,
+                rendered_source=rendered_source,
+                rendered_selectors=rendered_selectors,
+                session_ref=session_ref,
+                apply_selection_mode=apply_selection_mode,
+            )
+
+            if not target_indices:
+                skipped_payload = {
+                    "status": "skipped",
+                    "message": "Warning: No rows to export based on selection mode. Export skipped.",
+                }
+                if is_from_ui:
+                    emit_payload(skipped_payload)
+                return skipped_payload
+
+            exported_rows = [list(data_rows[idx]) for idx in target_indices]
+
+            if selected_col_idx != -1:
+                for row in exported_rows:
                     if len(row) > selected_col_idx:
                         row[selected_col_idx] = '1'
                     else:
                         row.extend([''] * (selected_col_idx - len(row) + 1))
                         row[selected_col_idx] = '1'
-            with file_lock(tsv_path):
-                save_tsv_rows_safely(tsv_path, comments, headers, data_rows)
-            logger.info(f"Auto-saved DeskSelected state to source TSV: {tsv_path}")
-        except Exception as e:
-            logger.warning(f"Failed to auto-save DeskSelected to source TSV: {e}")
 
-    fav_dir = resolve_favorites_output_dir(resolved_paths, config)
-    fav_dir.mkdir(parents=True, exist_ok=True)
+            # 1. Publish study artifact atomically to a validated distinct destination first
+            import_path.parent.mkdir(parents=True, exist_ok=True)
+            save_tsv_rows_safely(
+                import_path,
+                [],
+                headers,
+                exported_rows,
+                purpose=tsv_contracts.TSV_WRITE_PURPOSE_STUDY,
+                mapping=mapping,
+            )
+            if save_to_favorites:
+                logger.info(f"Exported favorites to {import_path}")
+                copy_txt = config.getboolean(SEC_SETTINGS, 'copy_source_txt_to_favorites_on_export', fallback=False)
+                if copy_txt:
+                    txt_files = list(tsv_path.parent.glob(f"{zid}-*.txt"))
+                    for txt_file in txt_files:
+                        try:
+                            dest_txt_path = fav_dir / f"{fav_prefix}{txt_file.name}"
+                            if not _paths_alias_same_file(dest_txt_path, txt_file):
+                                shutil.copy2(txt_file, dest_txt_path)
+                                logger.info(f"Copied source text {txt_file.name} to favorites")
+                        except Exception as e:
+                            logger.error(f"Failed to copy source text {txt_file.name} to favorites: {e}")
+            else:
+                logger.info(f"Exported temporary file for Anki import to {import_path}")
 
-    fav_prefix = config.get(SEC_SETTINGS, 'favorites_prefix', fallback='')
-    dest_filename = f"{fav_prefix}{tsv_path.name}"
-    dest_path = fav_dir / dest_filename
-
-    save_to_favorites = config.getboolean(SEC_SETTINGS, 'save_to_favorites_on_export', fallback=True) if save_to_favorites_override is None else save_to_favorites_override
-    import_path = dest_path if save_to_favorites else (results_dir / f"temp_import_{dest_filename}")
-
-    try:
-        with file_lock(import_path):
-            save_tsv_rows_safely(import_path, [], headers, exported_rows)
-        if save_to_favorites:
-            logger.info(f"Exported favorites to {import_path}")
-
-            copy_txt = config.getboolean(SEC_SETTINGS, 'copy_source_txt_to_favorites_on_export', fallback=False)
-            if copy_txt:
-                txt_files = list(tsv_path.parent.glob(f"{zid}-*.txt"))
-                for txt_file in txt_files:
+            # 2. Apply minimal selection patch to plain working source only; never mutate versioned transfers
+            if is_versioned_transfer:
+                source_selection_skipped = True
+                logger.info(f"Skipped source selection mutation for read-only versioned transfer TSV: {tsv_path}")
+            elif selected_col_idx != -1 and tsv_path.exists():
+                changed_source = False
+                for idx in target_indices:
+                    row = data_rows[idx]
+                    if len(row) <= selected_col_idx:
+                        row.extend([''] * (selected_col_idx - len(row) + 1))
+                    if row[selected_col_idx] != '1':
+                        row[selected_col_idx] = '1'
+                        changed_source = True
+                if changed_source:
                     try:
-                        dest_txt_path = fav_dir / f"{fav_prefix}{txt_file.name}"
-                        shutil.copy2(txt_file, dest_txt_path)
-                        logger.info(f"Copied source text {txt_file.name} to favorites")
-                    except Exception as e:
-                        logger.error(f"Failed to copy source text {txt_file.name} to favorites: {e}")
-        else:
-            logger.info(f"Exported temporary file for Anki import to {import_path}")
+                        save_tsv_rows_safely(
+                            tsv_path,
+                            comments,
+                            headers,
+                            data_rows,
+                            purpose=tsv_contracts.TSV_WRITE_PURPOSE_WORKING,
+                            mapping=mapping,
+                        )
+                        logger.info(f"Auto-saved DeskSelected state to source TSV: {tsv_path}")
+                    except Exception as src_err:
+                        raise StructuredError(
+                            ErrorCode.DESK_FAILED,
+                            f"Study export published to '{import_path}', but updating source selection in "
+                            f"'{tsv_path.name}' failed: {src_err}",
+                            details={
+                                "published_artifact": str(import_path),
+                                "source_selection_committed": False,
+                                "import_started": False,
+                                "exported_count": len(exported_rows),
+                            },
+                        ) from src_err
 
-        send_to_anki = config.getboolean(SEC_SETTINGS, 'send_to_anki_after_export', fallback=False) if send_to_anki_override is None else send_to_anki_override
+        # Canonical file locks are released before launching any external importer subprocess.
+        send_to_anki = (
+            config.getboolean(SEC_SETTINGS, 'send_to_anki_after_export', fallback=False)
+            if send_to_anki_override is None
+            else send_to_anki_override
+        )
+        transfer_extra: Dict[str, Any] = {}
+        if source_selection_skipped:
+            transfer_extra["source_selection_skipped"] = True
+            transfer_extra["source_selection_skip_reason"] = "versioned_transfer_read_only"
+
         if send_to_anki:
             detach = config.getboolean(SEC_SETTINGS, 'detach_import_on_send', fallback=True)
             show_window = config.getboolean(SEC_SETTINGS, 'show_import_window', fallback=False)
             if detach:
                 show_window = False
-                pid, log_path = dispatch_export_import(import_path, config, resolved_paths,
-                    zid, trace_id, save_to_favorites, detached=True)
+                pid, log_path = dispatch_export_import(
+                    import_path, config, resolved_paths, zid, trace_id, save_to_favorites, detached=True
+                )
                 response: ExportImportStartedPayload = {
                     "import_started": True,
                     "show_window": show_window,
@@ -20231,13 +20631,15 @@ def execute_export(tsv_path, actual_export_rows, config, resolved_paths, results
                     "note": "safe to close the window",
                     "delivery_state": "import_started",
                     "exported_count": len(exported_rows),
+                    **transfer_extra,
                 }
                 if is_from_ui:
                     emit_payload(response)
                 return response
             else:
-                success, output = dispatch_export_import(import_path, config, resolved_paths,
-                    zid, trace_id, save_to_favorites, detached=False)
+                success, output = dispatch_export_import(
+                    import_path, config, resolved_paths, zid, trace_id, save_to_favorites, detached=False
+                )
                 if success:
                     import_complete_payload: ExportImportCompletePayload = {
                         "import_complete": True,
@@ -20245,6 +20647,7 @@ def execute_export(tsv_path, actual_export_rows, config, resolved_paths, results
                         "output": output,
                         "delivery_state": "import_complete",
                         "exported_count": len(exported_rows),
+                        **transfer_extra,
                     }
                     if is_from_ui:
                         emit_payload(import_complete_payload)
@@ -20256,16 +20659,16 @@ def execute_export(tsv_path, actual_export_rows, config, resolved_paths, results
                         sys.exit(1)
                     else:
                         raise export_import_failure(save_to_favorites, 'failed')
-
         else:
             if save_to_favorites:
                 show_window = config.getboolean(SEC_SETTINGS, 'show_import_window', fallback=False)
-                import_complete_payload: ExportImportCompletePayload = {
+                import_complete_payload = {
                     "import_complete": True,
                     "show_window": show_window,
                     "output": f"SUCCESS: Exported to {import_path}",
                     "delivery_state": "favorites_saved",
                     "exported_count": len(exported_rows),
+                    **transfer_extra,
                 }
                 if is_from_ui:
                     emit_payload(import_complete_payload)
@@ -20276,6 +20679,7 @@ def execute_export(tsv_path, actual_export_rows, config, resolved_paths, results
                     "message": "SUCCESS: Ready for Anki (no favorites file created)",
                     "delivery_state": "ready",
                     "exported_count": len(exported_rows),
+                    **transfer_extra,
                 }
                 if is_from_ui:
                     emit_payload(success_payload)
@@ -20297,8 +20701,8 @@ def execute_export(tsv_path, actual_export_rows, config, resolved_paths, results
 def execute_selected_pipeline(args, force_send_to_anki: bool):
     logger.info(f"Selected pipeline invoked (force_send_to_anki={force_send_to_anki})")
     config, resolved_paths, goldendict, _wordfill = load_config(args.config)
-    kardenwort_workspace = resolved_paths['kardenwort_workspace']
-    kw_config = load_kardenwort_config(kardenwort_workspace)
+    kardenwort_workspace = resolved_paths.get('kardenwort_workspace') if resolved_paths else None
+    kw_config = load_kardenwort_config(kardenwort_workspace) if kardenwort_workspace else None
     results_dir = resolve_results_dir(resolved_paths, kw_config)
 
     lang = args.language or config.get(SEC_SETTINGS, 'default_language', fallback='en')
@@ -20349,47 +20753,23 @@ def execute_selected_pipeline(args, force_send_to_anki: bool):
             logger.warning(f"Could not extract ZID from {tsv_path.name}. Using default.")
             zid = "00000000000000"
 
-        try:
-            comments, headers, data_rows = load_tsv_rows(tsv_path)
-        except Exception as e:
-            logger.error(f"Failed to read TSV {tsv_path}: {e}")
-            continue
-
-        selected_col_name = 'DeskSelected'
-        if mapping:
-            _rf = get_role_fields(mapping, headers)
-            selected_col_name = _rf.get('selected', selected_col_name)
-
-        selected_col_idx = headers.index(selected_col_name) if selected_col_name in headers else -1
-        if selected_col_idx == -1:
-            logger.warning(f"No {selected_col_name} column found in {tsv_path}. Skipping.")
-            continue
-
-        actual_export_rows = []
-        for i, row in enumerate(data_rows):
-            if row and len(row) > selected_col_idx and row[selected_col_idx] == '1':
-                actual_export_rows.append(i)
-
-        if not actual_export_rows:
-            logger.info(f"No selected rows found in {tsv_path.name}. Skipping.")
-            continue
-
         trace_id = getattr(args, 'trace_id', None) or (f"{zid}:export:selected" if zid else None)
         execute_export(
             tsv_path=tsv_path,
-            actual_export_rows=actual_export_rows,
+            actual_export_rows=None,
             config=config,
             resolved_paths=resolved_paths,
             results_dir=results_dir,
             zid=zid,
             lang=lang,
             is_from_ui=False,
-            data_rows=data_rows,
-            headers=headers,
-            comments=comments,
+            data_rows=None,
+            headers=None,
+            comments=None,
             save_to_favorites_override=True,
             send_to_anki_override=force_send_to_anki,
-            trace_id=trace_id
+            trace_id=trace_id,
+            select_already_marked_rows=True,
         )
 
     print("Selected pipeline execution complete.")
@@ -20449,77 +20829,62 @@ def cmd_reprocess(args):
     storage_adapter = get_storage_adapter(config, resolved_paths)
     is_sqlite = (getattr(storage_adapter, 'backend_name', '') == 'sqlite')
 
+    mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
+
+    def _clear_reprocess_rows(
+        cur_headers: List[str],
+        cur_rows: List[List[str]],
+    ) -> Tuple[int, List[int], Dict[str, str]]:
+        cur_roles = get_role_fields(mapping, cur_headers)
+        editable_cols = [c.strip() for c in mapping.get('desk_editable', 'editable_columns', fallback='').split(',') if c.strip()]
+        exclude_roles = {'lemma', 'inflected', 'word_translation', 'selected', 'source_word', 'source_sentence', 'sentence_index', 'quotation'}
+        exclude_from_clear = set()
+        for role, col in cur_roles.items():
+            if role in exclude_roles and col in cur_headers:
+                exclude_from_clear.add(col)
+        for sec in ('fields', 'desk_columns', 'fields_mapping.word', 'fields_mapping.sentence'):
+            if sec in mapping:
+                for col, role in mapping[sec].items():
+                    if role in exclude_roles and col in cur_headers:
+                        exclude_from_clear.add(col)
+        for col in cur_headers:
+            if col.lower() in ('wordsource', 'wordsourceinflectedform', 'quotation', 'sentencesource', 'sentencesourceindex'):
+                exclude_from_clear.add(col)
+        fields_to_clear = [c for c in editable_cols if c not in exclude_from_clear]
+        for col in cur_headers:
+            if col.startswith('Word') and col not in exclude_from_clear and col not in fields_to_clear:
+                fields_to_clear.append(col)
+        cur_cleared = 0
+        cur_valid: List[int] = []
+        source_col = cur_roles.get('lemma', 'WordSource')
+        source_idx = cur_headers.index(source_col) if source_col in cur_headers else -1
+        for row_id in selected_rows:
+            if 0 <= row_id < len(cur_rows):
+                row = cur_rows[row_id]
+                if not any(str(cell).strip() for cell in row):
+                    continue
+                if source_idx != -1 and len(row) > source_idx and not str(row[source_idx]).strip():
+                    continue
+                cur_valid.append(row_id)
+                for col in fields_to_clear:
+                    if col in cur_headers:
+                        col_idx = cur_headers.index(col)
+                        if len(cur_rows[row_id]) > col_idx:
+                            cur_rows[row_id][col_idx] = ""
+                cur_cleared += 1
+        return cur_cleared, cur_valid, cur_roles
+
+    trace_id = getattr(args, 'trace_id', None) or (f"{zid}:reprocess:worker" if zid else None)
     if is_sqlite:
         restored = storage_adapter.restore_session(zid)
         comments = restored.get("comments", [])
         headers, data_rows = reword.restored_manifest_rows(restored)
         tsv_path = Path(tsv_path_str) if tsv_path_str else (results_dir / f"{zid}.{lang}.tsv")
-    else:
-        if not tsv_path or not tsv_path.exists():
-            print_structured_error("DESK_FAILED", f"Working TSV file not found for session ZID {zid}")
-            sys.exit(1)
+        cleared_count, selected_rows, role_fields = _clear_reprocess_rows(headers, data_rows)
+        if cleared_count == 0:
+            emit_payload({"status": "skipped", "message": "Warning: None of the selected row indices were valid."})
+            sys.exit(0)
         try:
-            comments, headers, data_rows = load_tsv_rows(tsv_path)
-        except Exception as e:
-            print_structured_error("DESK_FAILED", f"Failed to read working TSV: {e}")
-            sys.exit(1)
-
-    mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
-    role_fields = get_role_fields(mapping, headers)
-
-    editable_cols = [c.strip() for c in mapping.get('desk_editable', 'editable_columns', fallback='').split(',') if c.strip()]
-
-    exclude_roles = {'lemma', 'inflected', 'word_translation', 'selected', 'source_word', 'source_sentence', 'sentence_index', 'quotation'}
-    exclude_from_clear = set()
-    for role, col in role_fields.items():
-        if role in exclude_roles and col in headers:
-            exclude_from_clear.add(col)
-    for sec in ('fields', 'desk_columns', 'fields_mapping.word', 'fields_mapping.sentence'):
-        if sec in mapping:
-            for col, role in mapping[sec].items():
-                if role in exclude_roles and col in headers:
-                    exclude_from_clear.add(col)
-    # Ensure source word columns are always protected from clearing
-    for col in headers:
-        if col.lower() in ('wordsource', 'wordsourceinflectedform', 'quotation', 'sentencesource', 'sentencesourceindex'):
-            exclude_from_clear.add(col)
-
-    fields_to_clear = [c for c in editable_cols if c not in exclude_from_clear]
-    for col in headers:
-        if col.startswith('Word') and col not in exclude_from_clear:
-            if col not in fields_to_clear:
-                fields_to_clear.append(col)
-
-    cleared_count = 0
-    valid_selected = []
-    source_col = role_fields.get('lemma', 'WordSource')
-    source_idx = headers.index(source_col) if source_col in headers else -1
-
-    for row_id in selected_rows:
-        if 0 <= row_id < len(data_rows):
-            row = data_rows[row_id]
-            if not any(str(cell).strip() for cell in row):
-                continue
-            if source_idx != -1 and len(row) > source_idx and not str(row[source_idx]).strip():
-                continue
-
-            valid_selected.append(row_id)
-            for col in fields_to_clear:
-                if col in headers:
-                    col_idx = headers.index(col)
-                    if len(data_rows[row_id]) > col_idx:
-                        data_rows[row_id][col_idx] = ""
-            cleared_count += 1
-
-    selected_rows = valid_selected
-
-    if cleared_count == 0:
-        emit_payload({"status": "skipped", "message": "Warning: None of the selected row indices were valid."})
-        sys.exit(0)
-
-    trace_id = getattr(args, 'trace_id', None) or (f"{zid}:reprocess:worker" if zid else None)
-    try:
-        if is_sqlite:
             storage_adapter.save_session(
                 session_zid=zid,
                 comments=comments,
@@ -20529,17 +20894,46 @@ def cmd_reprocess(args):
                 zid=zid,
                 save_mode=bundle_contracts.SAVE_MODE_REPLACE,
             )
-        else:
+            run_enrich = config.get(SEC_TRIGGERS, 'run_lemma_enrichment', fallback='manual')
+            if run_enrich == 'auto':
+                safe_write_update_js(tsv_path, data_rows, headers, role_fields, zid=zid, trace_id=trace_id, config=config, resolved_paths=resolved_paths, storage_adapter=storage_adapter)
+        except Exception as e:
+            print_structured_error("DESK_FAILED", f"Failed to save working TSV after clearing fields: {e}")
+            sys.exit(1)
+    else:
+        if not tsv_path or not tsv_path.exists():
+            print_structured_error("DESK_FAILED", f"Working TSV file not found for session ZID {zid}")
+            sys.exit(1)
+        try:
             with file_lock(tsv_path):
-                save_tsv_rows_safely(tsv_path, comments, headers, data_rows)
-
-        role_fields = get_role_fields(mapping, headers)
-        run_enrich = config.get(SEC_TRIGGERS, 'run_lemma_enrichment', fallback='manual')
-        if run_enrich == 'auto':
-            safe_write_update_js(tsv_path, data_rows, headers, role_fields, zid=zid, trace_id=trace_id, config=config, resolved_paths=resolved_paths, storage_adapter=storage_adapter)
-    except Exception as e:
-        print_structured_error("DESK_FAILED", f"Failed to save working TSV after clearing fields: {e}")
-        sys.exit(1)
+                if check_coordination_busy(tsv_path):
+                    raise StructuredError(ErrorCode.ROW_BUSY, f"Working TSV file is locked by a background worker: {tsv_path.name}")
+                source_info = _guard_tsv_source_for_mutation(tsv_path, mapping=mapping)
+                comments = source_info["comments"]
+                headers = source_info["headers"]
+                data_rows = source_info["data_rows"]
+                cleared_count, selected_rows, role_fields = _clear_reprocess_rows(headers, data_rows)
+                if cleared_count > 0:
+                    save_tsv_rows_safely(
+                        tsv_path,
+                        comments,
+                        headers,
+                        data_rows,
+                        purpose=tsv_contracts.TSV_WRITE_PURPOSE_WORKING,
+                        mapping=mapping,
+                    )
+            if cleared_count == 0:
+                emit_payload({"status": "skipped", "message": "Warning: None of the selected row indices were valid."})
+                sys.exit(0)
+            run_enrich = config.get(SEC_TRIGGERS, 'run_lemma_enrichment', fallback='manual')
+            if run_enrich == 'auto':
+                safe_write_update_js(tsv_path, data_rows, headers, role_fields, zid=zid, trace_id=trace_id, config=config, resolved_paths=resolved_paths, storage_adapter=storage_adapter)
+        except StructuredError as se:
+            print_structured_error(se.error_code, se.message, se.details)
+            sys.exit(1)
+        except Exception as e:
+            print_structured_error("DESK_FAILED", f"Failed to save working TSV after clearing fields: {e}")
+            sys.exit(1)
 
     prompt_name = config.get(SEC_LANGUAGES, f'{lang}_prompt')
     logger.info(f"Triggering IntelliFiller async to reprocess {cleared_count} rows in batches.")
@@ -22740,8 +23134,31 @@ def cross_pollinate_from_siblings(working_tsv_path, data_rows, headers, role_fie
 
         if modified:
             with file_lock(working_tsv_path):
-                comments, headers_latest, _ = load_tsv_rows(working_tsv_path)
-                save_tsv_rows_safely(working_tsv_path, comments, headers_latest, data_rows)
+                info_latest = _guard_tsv_source_for_mutation(working_tsv_path)
+                comments = info_latest["comments"]
+                headers_latest = info_latest["headers"]
+                rows_latest = info_latest["data_rows"]
+                col_idx_map = {h: idx for idx, h in enumerate(headers_latest)}
+                for r_idx, src_row in enumerate(data_rows):
+                    if r_idx >= len(rows_latest):
+                        continue
+                    dst_row = rows_latest[r_idx]
+                    for h_idx, h_name in enumerate(headers):
+                        if h_name not in col_idx_map or not is_wordfill_eligible(h_name):
+                            continue
+                        dst_c = col_idx_map[h_name]
+                        if h_idx < len(src_row) and str(src_row[h_idx]).strip():
+                            while len(dst_row) <= dst_c:
+                                dst_row.append("")
+                            if is_unfinished_translation(dst_row[dst_c].strip()):
+                                dst_row[dst_c] = src_row[h_idx]
+                save_tsv_rows_safely(
+                    working_tsv_path,
+                    comments,
+                    headers_latest,
+                    rows_latest,
+                    purpose=tsv_contracts.TSV_WRITE_PURPOSE_WORKING,
+                )
 
     return data_rows
 
@@ -23888,17 +24305,16 @@ def core_edit_save(
     if not tsv_path or not tsv_path.exists():
         raise StructuredError(ErrorCode.DESK_FAILED, f"Working TSV file not found: {tsv_path}")
 
-    if check_coordination_busy(tsv_path):
-        raise StructuredError(ErrorCode.ROW_BUSY, f"Working TSV file is locked by a background worker: {tsv_path.name}")
-
     mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
     editable_cols = [c.strip() for c in mapping.get('desk_editable', 'editable_columns', fallback='').split(',') if c.strip()]
 
     with file_lock(tsv_path):
-        try:
-            comments, headers, data_rows = load_tsv_rows(tsv_path)
-        except Exception as e:
-            raise StructuredError(ErrorCode.DESK_FAILED, f"Failed to load working TSV: {e}")
+        if check_coordination_busy(tsv_path):
+            raise StructuredError(ErrorCode.ROW_BUSY, f"Working TSV file is locked by a background worker: {tsv_path.name}")
+        source_info = _guard_tsv_source_for_mutation(tsv_path, mapping=mapping)
+        comments = source_info["comments"]
+        headers = source_info["headers"]
+        data_rows = source_info["data_rows"]
 
         if fingerprint:
             current_fp = compute_content_fingerprint(data_rows)
@@ -23991,7 +24407,14 @@ def core_edit_save(
                 data_rows[target_row_idx][col_idx] = val
 
         data_rows = [r for r in data_rows if r is not None]
-        save_tsv_rows_safely(tsv_path, comments, headers, data_rows)
+        save_tsv_rows_safely(
+            tsv_path,
+            comments,
+            headers,
+            data_rows,
+            purpose=tsv_contracts.TSV_WRITE_PURPOSE_WORKING,
+            mapping=mapping,
+        )
         new_fingerprint = compute_content_fingerprint(data_rows)
         session_zid = extract_zid(tsv_path)
         tsv_shared_selection = (

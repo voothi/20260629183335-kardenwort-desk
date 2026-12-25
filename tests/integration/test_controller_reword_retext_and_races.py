@@ -3604,3 +3604,199 @@ def test_step722_phase2_http_f1_f6_exact_owner_revisions_cache_sse_and_contradic
         finally:
             events.EventDispatcher.get_instance().unregister(base_zid, ch_base)
             events.EventDispatcher.get_instance().unregister(twin_zid, ch_twin)
+
+
+def _capture_phase3_call(sink: list[Any], fn: Any, *args: Any, **kwargs: Any) -> None:
+    try:
+        sink.append(fn(*args, **kwargs))
+    except Exception as exc:
+        sink.append(exc)
+
+
+def _make_phase3_tsv_race_env(tmp_path: Path):
+    cfg, paths, _, _ = desk.load_config()
+    results_dir = tmp_path / "results"
+    fav_dir = tmp_path / "favorites"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    fav_dir.mkdir(parents=True, exist_ok=True)
+    cfg.set("storage", "backend", "tsv")
+    cfg.set("settings", "results_dir", str(results_dir))
+    cfg.set("settings", "favorites_dir", str(fav_dir))
+    cfg.set("settings", "favorites_prefix", "")
+    cfg.set("settings", "send_to_anki_after_export", "false")
+    cfg.set("settings", "save_to_favorites_on_export", "true")
+    paths = dict(paths, storage_backend="tsv", results_dir=results_dir, favorites_dir=fav_dir)
+    headers = [
+        "TokenOrder", "SentenceSourceIndex", "SentenceSource",
+        "Quotation", "WordSource", "WordDestination", "DeskSelected",
+    ]
+    init_rows = [
+        ["0", "1", "Alpha Beta.", "Alpha", "alpha", "Alpha", "0"],
+        ["1", "1", "Alpha Beta.", "Beta", "beta", "Beta", "0"],
+    ]
+    return cfg, paths, results_dir, headers, init_rows
+
+
+def test_step722_phase3_f3_tsv_export_save_canonical_lock_and_commit_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7.22 Tasks 3.1, 3.3: Export and Save share one canonical TSV lock across both commit orders and path aliases."""
+    from kardenwort_desk import (
+        ErrorCode,
+        StructuredError,
+        compute_content_fingerprint,
+        core_edit_save,
+        core_export,
+        load_tsv_rows,
+        save_tsv_rows_safely,
+    )
+
+    cfg, paths, results_dir, headers, init_rows = _make_phase3_tsv_race_env(tmp_path)
+    zid = "20261225230301"
+    tsv_path = results_dir / f"{zid}-race.en.tsv"
+    save_tsv_rows_safely(tsv_path, [], headers, init_rows)
+    fp_initial = compute_content_fingerprint(init_rows)
+
+    # 1. Commit order A: Concurrent Save commits USER-EDIT on Beta while Export is preparing.
+    entered_prep = threading.Event()
+    release_prep = threading.Event()
+    orig_exec_export = desk.execute_export
+
+    def _paused_exec_export(*args, **kwargs):
+        if not entered_prep.is_set():
+            entered_prep.set()
+            assert release_prep.wait(timeout=10), "Barrier never released"
+        return orig_exec_export(*args, **kwargs)
+
+    export_outcome: list[Any] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(desk, "execute_export", _paused_exec_export)
+        t_exp = threading.Thread(
+            target=lambda: _capture_phase3_call(
+                export_outcome, core_export, tsv_path, [0], cfg, paths,
+                fingerprint=fp_initial, zid=zid, language="en",
+            )
+        )
+        t_exp.start()
+        assert entered_prep.wait(timeout=10)
+        alias_path = results_dir / ".." / "results" / tsv_path.name.upper()
+        save_res = core_edit_save(
+            alias_path,
+            [{"row_id": 1, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": "USER-EDIT"}],
+            cfg, paths, fingerprint=fp_initial, zid=zid, language="en",
+        )
+        assert save_res["status"] == "success"
+        release_prep.set()
+        t_exp.join(timeout=10)
+
+    assert len(export_outcome) == 1
+    assert isinstance(export_outcome[0], StructuredError) and export_outcome[0].error_code == ErrorCode.ROW_STALE
+    _, _, rows_after_a = load_tsv_rows(tsv_path)
+    assert rows_after_a[1][5] == "USER-EDIT" and rows_after_a[0][6] == "0"
+
+    # Compatible minimal merge without stale fingerprint preserves USER-EDIT on Beta while marking ONLY Alpha selected
+    exp_ok = core_export(
+        tsv_path, None, cfg, paths, zid=zid, language="en",
+        target_coordinates=[{"sentence_idx": 1, "token_order": 0, "target_lemma": "alpha"}],
+    )
+    assert exp_ok.get("exported_count") == 1
+    _, _, rows_after_b = load_tsv_rows(tsv_path)
+    assert rows_after_b[0][6] == "1" and rows_after_b[1][5] == "USER-EDIT"
+
+    # 2. Commit order B: Export acquires canonical lock FIRST; Save via alias blocks until Export commits.
+    zid3 = "20261225230303"
+    tsv_path3 = results_dir / f"{zid3}-orderb.en.tsv"
+    save_tsv_rows_safely(tsv_path3, [], headers, init_rows)
+    fp_orderb = compute_content_fingerprint(init_rows)
+
+    exp_locked = threading.Event()
+    release_exp_lock = threading.Event()
+    orig_save_safely = desk.save_tsv_rows_safely
+
+    def _pause_during_study_write(*args, **kwargs):
+        if kwargs.get("purpose") == "study" and not exp_locked.is_set():
+            exp_locked.set()
+            assert release_exp_lock.wait(timeout=10), "Order-B barrier never released"
+        return orig_save_safely(*args, **kwargs)
+
+    orderb_exp_out: list[Any] = []
+    orderb_save_out: list[Any] = []
+    alias_path3 = results_dir / ".." / "results" / tsv_path3.name.upper()
+    with monkeypatch.context() as mp:
+        mp.setattr(desk, "save_tsv_rows_safely", _pause_during_study_write)
+        t_b_exp = threading.Thread(
+            target=lambda: _capture_phase3_call(orderb_exp_out, core_export, tsv_path3, [0], cfg, paths, zid=zid3, language="en")
+        )
+        t_b_exp.start()
+        assert exp_locked.wait(timeout=10)
+        t_b_save = threading.Thread(
+            target=lambda: _capture_phase3_call(
+                orderb_save_out, core_edit_save, alias_path3,
+                [{"row_id": 1, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": "ORDER-B-STALE"}],
+                cfg, paths, fingerprint=fp_orderb, zid=zid3, language="en",
+            )
+        )
+        t_b_save.start()
+        release_exp_lock.set()
+        t_b_exp.join(timeout=10)
+        t_b_save.join(timeout=10)
+
+    assert len(orderb_exp_out) == 1 and orderb_exp_out[0].get("exported_count") == 1
+    assert len(orderb_save_out) == 1 and isinstance(orderb_save_out[0], StructuredError)
+    assert orderb_save_out[0].error_code == ErrorCode.ROW_STALE
+    _, _, rows_b1 = load_tsv_rows(tsv_path3)
+    assert rows_b1[0][6] == "1" and rows_b1[1][5] == "Beta"
+
+    core_edit_save(
+        alias_path3,
+        [{"row_id": 1, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": "ORDER-B-FRESH"}],
+        cfg, paths, fingerprint=compute_content_fingerprint(rows_b1), zid=zid3, language="en",
+    )
+    _, _, rows_b2 = load_tsv_rows(tsv_path3)
+    assert rows_b2[0][6] == "1" and rows_b2[1][5] == "ORDER-B-FRESH"
+
+
+def test_step722_phase3_f3_tsv_export_replace_failure_and_importer_lock_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7.22 Task 3.3: Failed working-TSV replacement reports published artifact without dispatch; locks release before importer."""
+    from kardenwort_desk import ErrorCode, StructuredError, core_export, load_tsv_rows, save_tsv_rows_safely
+
+    cfg, paths, results_dir, headers, init_rows = _make_phase3_tsv_race_env(tmp_path)
+    cfg.set("settings", "send_to_anki_after_export", "true")
+    zid2 = "20261225230302"
+    tsv_path2 = results_dir / f"{zid2}-failrep.en.tsv"
+    save_tsv_rows_safely(tsv_path2, [], headers, init_rows)
+
+    importer_calls: list[Any] = []
+    lock_held_during_importer: list[bool] = []
+
+    def _probe_importer(*a, **kw):
+        with desk.file_lock(tsv_path2):
+            lock_held_during_importer.append(False)
+        importer_calls.append((a, kw))
+        return (1234, "log")
+
+    orig_replace = os.replace
+
+    def _fail_working_replace(src, dst):
+        if os.path.normcase(os.path.realpath(str(dst))) == os.path.normcase(os.path.realpath(str(tsv_path2))):
+            raise PermissionError("Simulated working TSV replace lock failure")
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(desk, "dispatch_export_import", _probe_importer)
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", _fail_working_replace)
+        with pytest.raises(StructuredError) as rep_err:
+            core_export(tsv_path2, [0], cfg, paths, zid=zid2, language="en")
+
+    assert importer_calls == [], "Importer MUST NOT dispatch when source selection patch fails"
+    assert rep_err.value.details and rep_err.value.details.get("published_artifact")
+    assert Path(rep_err.value.details["published_artifact"]).is_file()
+    _, _, rows_preserved = load_tsv_rows(tsv_path2)
+    assert rows_preserved == init_rows
+
+    # Clean export dispatches importer strictly AFTER releasing canonical source lock
+    exp_imp = core_export(tsv_path2, [0], cfg, paths, zid=zid2, language="en")
+    assert exp_imp.get("import_started") is True
+    assert len(importer_calls) == 1 and lock_held_during_importer == [False]

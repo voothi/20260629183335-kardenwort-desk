@@ -8498,3 +8498,347 @@ def test_step721_phase1_v1_v2_filename_paths_autoslug_and_dos_stems(tmp_path: Pa
         assert st_ok == 200
         ok_bundle = db.get_session_bundle("20261225-con")
         assert ok_bundle is not None and ok_bundle["session"]["slug"] == "console"
+
+
+def test_step722_phase3_f2_f3_f7_working_files_canonical_lock_and_transfer_protection(tmp_path: Path) -> None:
+    """Step 7.22 Tasks 3.1-3.5: Lossless working TSV writes, self-overwrite guard, and versioned transfer protection."""
+    import os
+    import urllib.error
+    import urllib.request
+    import kardenwort_tsv_contracts as tsv_contracts
+    from kardenwort_desk import (
+        ErrorCode,
+        StructuredError,
+        compute_content_fingerprint,
+        core_edit_save,
+        core_export,
+        load_tsv_rows,
+        recover_session_from_verified_source,
+        save_tsv_rows_safely,
+    )
+
+    with _AdminControllerFixture(tmp_path / "step722_p3", token="step722-p3-tok") as fx:
+        cfg = fx.env["config"]
+        paths = fx.env["resolved_paths"]
+        db = fx.env["db"]
+        fav_dir = desk.resolve_favorites_output_dir(paths, cfg)
+        fav_dir.mkdir(parents=True, exist_ok=True)
+
+        # Create isolated TSV-backend config pointing to the same tmp workspace
+        tsv_cfg = configparser.ConfigParser()
+        for sec in cfg.sections():
+            tsv_cfg.add_section(sec)
+            for k, v in cfg.items(sec):
+                tsv_cfg.set(sec, k, v)
+        tsv_cfg.set("storage", "backend", "tsv")
+        tsv_cfg.set("settings", "favorites_prefix", "")
+        tsv_cfg.set("settings", "send_to_anki_after_export", "false")
+        tsv_cfg.set("settings", "save_to_favorites_on_export", "true")
+        tsv_paths = dict(paths, storage_backend="tsv")
+
+        # 1. F2: Working TSV preserves CR, LF, CRLF, tabs, quotes, Unicode, preamble, comment-like data,
+        #        unknown columns, and literal [Error] notes; unchanged write skipped; fingerprint matches fresh reader.
+        working_tsv = tmp_path / "20261225230101-notes.en.tsv"
+        comments = ["# preamble line 1", "# preamble line 2"]
+        headers = [
+            "TokenOrder", "SentenceSourceIndex", "SentenceSource",
+            "Quotation", "WordSource", "WordDestination", "DeskSelected", "CustomNote", "#HashCol",
+        ]
+        alpha_note = "line1\nline2\r\nline3\rlone-cr\ttab \"quoted\" Привет 日本語"
+        beta_note = "[Error] use the red key"
+        rows = [
+            ["0", "1", "Alpha sentence.", "Alpha", "alpha", "alpha-tr", "0", alpha_note, "#leading-hash-data"],
+            ["1", "1", "Beta sentence.", "Beta", "beta", "beta-tr", "0", beta_note, "plain-extra"],
+        ]
+        save_tsv_rows_safely(working_tsv, comments, headers, rows)
+        bytes_after_create = working_tsv.read_bytes()
+
+        # Independent parse via tsv_contracts
+        c_read, h_read, r_read = tsv_contracts.parse_logical_tsv_stream(
+            tsv_contracts.decode_strict_utf8(bytes_after_create)
+        )
+        assert c_read == comments
+        assert h_read == headers
+        assert r_read == rows
+
+        # Unchanged working write MUST be skipped (mtime_ns unchanged, bytes identical)
+        old_mtime = working_tsv.stat().st_mtime_ns - 5_000_000_000
+        os.utime(working_tsv, ns=(old_mtime, old_mtime))
+        save_tsv_rows_safely(working_tsv, comments, headers, rows)
+        assert working_tsv.stat().st_mtime_ns == old_mtime
+        assert working_tsv.read_bytes() == bytes_after_create
+
+        # Save changing ONLY Alpha's selection preserves all untargeted cells & returns matching fingerprint
+        fp0 = compute_content_fingerprint(r_read)
+        save_res = core_edit_save(
+            working_tsv,
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "DeskSelected", "value": "1"}],
+            tsv_cfg,
+            tsv_paths,
+            fingerprint=fp0,
+            zid="20261225230101",
+            language="en",
+        )
+        c_after, h_after, r_after = load_tsv_rows(working_tsv)
+        assert c_after == comments and h_after == headers
+        assert r_after[0][6] == "1"
+        assert r_after[0][7] == alpha_note
+        assert r_after[0][8] == "#leading-hash-data"
+        assert r_after[1][7] == beta_note
+        assert save_res["fingerprint"] == compute_content_fingerprint(r_after)
+
+        # Next edit using returned fingerprint succeeds without spurious ROW_STALE
+        save_res2 = core_edit_save(
+            working_tsv,
+            [{"row_id": 1, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": "beta-tr-2"}],
+            tsv_cfg,
+            tsv_paths,
+            fingerprint=save_res["fingerprint"],
+            zid="20261225230101",
+            language="en",
+        )
+        assert save_res2["status"] == "success"
+
+        # Study export keeps single physical line per data row while working source retains multiline note
+        exp_res = core_export(
+            working_tsv,
+            [0],
+            tsv_cfg,
+            tsv_paths,
+            fingerprint=save_res2["fingerprint"],
+            zid="20261225230101",
+            language="en",
+        )
+        assert exp_res.get("exported_count") == 1
+        study_path = Path(str(exp_res["output"]).replace("SUCCESS: Exported to ", "").strip())
+        assert study_path.is_file()
+        study_raw = study_path.read_text(encoding="utf-8")
+        study_lines = study_raw.splitlines()
+        assert len(study_lines) == 2  # header + 1 physical data line
+        assert study_lines[0].startswith("TokenOrder\t")
+        _, _, r_still_multiline = load_tsv_rows(working_tsv)
+        assert r_still_multiline[0][7] == alpha_note
+        assert r_still_multiline[1][7] == beta_note
+
+        # 2. F2: Source already inside favorites/ with empty prefix is NEVER self-overwritten
+        in_fav_src = fav_dir / "20261225230102-infav.en.tsv"
+        save_tsv_rows_safely(in_fav_src, comments, headers, rows)
+        exp_infav = core_export(
+            in_fav_src,
+            [0],
+            tsv_cfg,
+            tsv_paths,
+            zid="20261225230102",
+            language="en",
+        )
+        _, _, infav_rows_after = load_tsv_rows(in_fav_src)
+        assert len(infav_rows_after) == 2
+        assert infav_rows_after[0][6] == "1"
+        assert infav_rows_after[1][7] == beta_note
+        exported_infav_path = Path(str(exp_infav["output"]).replace("SUCCESS: Exported to ", "").strip())
+        assert exported_infav_path.is_file()
+        assert not os.path.samefile(in_fav_src, exported_infav_path)
+        assert len(exported_infav_path.read_text(encoding="utf-8").splitlines()) == 2
+
+        # 3. F7: Real v3 download across all 3 download aliases -> renamed file protected from in-place edits;
+        #        corrupt/duplicate/v4 fail closed; read-only study export skips source selection;
+        #        editable import (both HTTP aliases) + CLI recovery preserve sparse facts, Overview, contractions.
+        def _http_raw(method: str, path: str, body: bytes | None = None) -> tuple[int, dict[str, str], bytes]:
+            req = urllib.request.Request(f"{fx.base_url}{path}", data=body, method=method)
+            req.add_header("X-API-Token", fx.token)
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    return resp.status, dict(resp.headers.items()), resp.read()
+            except urllib.error.HTTPError as err:
+                return err.code, dict(err.headers.items()), err.read()
+
+        src_zid = "20261225230103"
+        db.save_session_bundle(
+            session={
+                "zid": src_zid,
+                "slug": "beim-transfer",
+                "source_language": "de",
+                "target_language": "ru",
+                "text_mode": "single",
+                "source_raw_text": "Beim Haus.",
+            },
+            sentences=[{"session_zid": src_zid, "sentence_index": 1, "sentence_source": "Beim Haus.", "sentence_destination": "U doma."}],
+            words=[
+                {
+                    "session_zid": src_zid, "sentence_index": 1, "token_order": 0,
+                    "quotation": "Beim", "lemma": "bei", "word_destination": "pri", "selected": 0,
+                    "extra_fields": json.dumps({"CustomNote": "line1\nline2"}),
+                },
+                {
+                    "session_zid": src_zid, "sentence_index": 1, "token_order": 0,
+                    "quotation": "Beim", "lemma": "der", "word_destination": "art", "selected": 1,
+                },
+                {
+                    "session_zid": src_zid, "sentence_index": 1, "token_order": 5,
+                    "quotation": "Haus", "lemma": "Haus", "word_destination": "dom", "selected": 0,
+                    "extra_fields": json.dumps({"CustomNote": "[Error] use the red key"}),
+                },
+            ],
+        )
+        with db.get_connection() as conn:
+            db.insert_overview_selections_in_tx(conn, src_zid, [(1, 5)], require_table=True)
+
+        dl_bodies: list[bytes] = []
+        for dl_url in (
+            f"/sessions/{src_zid}/tsv",
+            f"/api/v1/sessions/{src_zid}/tsv",
+            f"/api/v1/admin/sessions/{src_zid}/tsv",
+        ):
+            st_dl, _, raw_dl = _http_raw("GET", dl_url)
+            assert st_dl == 200, (dl_url, st_dl)
+            dl_bodies.append(raw_dl)
+        assert dl_bodies[0] == dl_bodies[1] == dl_bodies[2]
+        v3_bytes = dl_bodies[0]
+
+        renamed_v3 = tmp_path / "renamed_transfer.de.tsv"
+        renamed_v3.write_bytes(v3_bytes)
+        meta_before = tsv_contracts.classify_tsv_bytes(v3_bytes)
+        assert meta_before["kind"] == "versioned_transfer" and meta_before["version"] == 3
+
+        # Direct in-place edit MUST be refused with conversion guidance; original bytes & checksums intact
+        with pytest.raises(StructuredError) as edit_v3_err:
+            core_edit_save(
+                renamed_v3,
+                [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "bei", "column": "WordDestination", "value": "broken"}],
+                tsv_cfg,
+                tsv_paths,
+                language="de",
+            )
+        assert "import" in edit_v3_err.value.message.lower() or "recover" in edit_v3_err.value.message.lower()
+        assert renamed_v3.read_bytes() == v3_bytes
+        assert tsv_contracts.classify_tsv_bytes(renamed_v3.read_bytes())["version"] == 3
+
+        # Corrupt, duplicate, and unsupported future-version (v4) envelopes fail closed before write/export
+        corrupt_v3 = tmp_path / "corrupt_v3.de.tsv"
+        corrupt_v3.write_bytes(v3_bytes.replace(b"dom", b"MUTATED", 1))
+        dup_v3 = tmp_path / "dup_v3.de.tsv"
+        first_line, rest_bytes = v3_bytes.split(b"\n", 1)
+        dup_v3.write_bytes(first_line + b"\n" + first_line + b"\n" + rest_bytes)
+        future_v4 = tmp_path / "future_v4.de.tsv"
+        future_v4.write_bytes(first_line.replace(b'"version":3', b'"version":4', 1) + b"\n" + rest_bytes)
+        for bad_transfer in (corrupt_v3, dup_v3, future_v4):
+            bad_before = bad_transfer.read_bytes()
+            with pytest.raises(StructuredError):
+                core_edit_save(
+                    bad_transfer,
+                    [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "WordDestination", "value": "x"}],
+                    tsv_cfg,
+                    tsv_paths,
+                    language="de",
+                )
+            with pytest.raises(StructuredError):
+                core_export(bad_transfer, [0], tsv_cfg, tsv_paths, language="de")
+            assert bad_transfer.read_bytes() == bad_before
+
+        # Validated read-only study export from renamed v3 writes a distinct study file with source_selection_skipped=True
+        exp_v3 = core_export(renamed_v3, [1], tsv_cfg, tsv_paths, zid="20261225230199", language="de")
+        assert exp_v3.get("source_selection_skipped") is True
+        assert renamed_v3.read_bytes() == v3_bytes
+        v3_study_path = Path(str(exp_v3["output"]).replace("SUCCESS: Exported to ", "").strip())
+        assert v3_study_path.is_file() and not os.path.samefile(renamed_v3, v3_study_path)
+
+        # Supported historical v1 and v2 transfers remain readable, refuse in-place edit, and support read-only study export
+        hist_headers = ["SentenceSourceIndex", "TokenOrder", "SentenceSource", "Quotation", "WordSource", "WordDestination", "DeskSelected"]
+        hist_row = ["1", "0", "Das Haus.", "Haus", "Haus", "dom", "1"]
+        hist_hdr_sha = tsv_contracts.compute_tsv_headers_sha256(hist_headers)
+        hist_row_sha = tsv_contracts.compute_tsv_row_sha256(hist_row, header_count=len(hist_headers))
+        v1_obj = {
+            "version": 1,
+            "headers_sha256": hist_hdr_sha,
+            "row_count": 1,
+            "session": {
+                "slug": "hist-v1",
+                "source_language": "de",
+                "target_language": "ru",
+                "text_mode": "single",
+                "source_raw_text": "Das Haus.",
+            },
+            "sentences": [{
+                "sentence_index": 1,
+                "sentence_source": "Das Haus.",
+                "sentence_destination": "Dom.",
+                "sentence_destination2": None,
+                "sentence_source_ipa": None,
+                "sentence_source_audio": None,
+                "text_provenance": None,
+            }],
+            "rows": [{
+                "ordinal": 0,
+                "sentence_index": 1,
+                "token_order": 0,
+                "quotation": "Haus",
+                "lemma": "Haus",
+                "row_sha256": hist_row_sha,
+                "word_provenance": None,
+            }],
+        }
+        v2_obj = {**v1_obj, "version": 2, "overview_selections": []}
+        for ver_num, meta_obj in ((1, v1_obj), (2, v2_obj)):
+            h_path = tmp_path / f"hist_v{ver_num}.de.tsv"
+            h_bytes = tsv_contracts.serialize_logical_tsv(
+                [tsv_contracts.DESK_TSV_META_PREFIX + " " + json.dumps(meta_obj, separators=(",", ":"))],
+                hist_headers,
+                [hist_row],
+            ).encode("utf-8")
+            h_path.write_bytes(h_bytes)
+            assert tsv_contracts.classify_tsv_bytes(h_bytes)["version"] == ver_num
+            with pytest.raises(StructuredError):
+                core_edit_save(
+                    h_path,
+                    [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "WordDestination", "value": "mut"}],
+                    tsv_cfg,
+                    tsv_paths,
+                    language="de",
+                )
+            assert h_path.read_bytes() == h_bytes
+            exp_hist = core_export(h_path, [0], tsv_cfg, tsv_paths, zid=f"2026122523012{ver_num}", language="de")
+            assert exp_hist.get("source_selection_skipped") is True
+            assert h_path.read_bytes() == h_bytes
+
+        # Editable copy via both HTTP import-tsv aliases + CLI recovery on renamed file
+        for idx_imp, (imp_url, fresh_zid) in enumerate(
+            (
+                ("/api/v1/sessions/import-tsv", "20261225230111"),
+                ("/api/v1/admin/sessions/import-tsv", "20261225230112"),
+            )
+        ):
+            st_imp, _, raw_imp = _http_raw(
+                "POST",
+                f"{imp_url}?session_zid={fresh_zid}",
+                body=v3_bytes,
+            )
+            assert st_imp == 200, (imp_url, st_imp, raw_imp)
+            # Edit the new SQLite session and cold-read sparse coords, contractions, and Overview
+            core_edit_save(
+                fresh_zid,
+                [{"row_id": 2, "sentence_idx": 1, "token_order": 5, "column": "WordDestination", "value": f"dom-edited-{idx_imp}"}],
+                cfg,
+                paths,
+                language="de",
+                explicit_session_key=True,
+            )
+            fresh_bundle = db.get_session_bundle(fresh_zid)
+            assert fresh_bundle is not None
+            words_by_key = {(w["sentence_index"], w["token_order"], w["lemma"]): w for w in fresh_bundle["words"]}
+            assert (1, 0, "bei") in words_by_key and (1, 0, "der") in words_by_key
+            assert words_by_key[(1, 5, "Haus")]["word_destination"] == f"dom-edited-{idx_imp}"
+            assert (1, 5) in fx.env["adapter"].get_overview_selection_coords(fresh_zid)
+
+        rec_zid = "20261225230113"
+        rec_res = recover_session_from_verified_source(
+            db.db_path,
+            target_zid=rec_zid,
+            source_tsv_path=renamed_v3,
+            resolved_paths=paths,
+        )
+        assert rec_res["recovered_zid"] == rec_zid
+        assert rec_res["overview_selections"] == 1
+        assert renamed_v3.read_bytes() == v3_bytes
+        rec_bundle = db.get_session_bundle(rec_zid)
+        assert rec_bundle is not None and len(rec_bundle["words"]) == 3
+        assert (1, 5) in fx.env["adapter"].get_overview_selection_coords(rec_zid)
