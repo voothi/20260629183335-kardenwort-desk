@@ -1100,8 +1100,16 @@ def _has_pending_value(value: Any) -> bool:
 _FULL_SCOPE_CERTIFYING_STAGES: frozenset[str] = frozenset({"canonical", "combined", "clone", "E7"})
 
 
+def _is_exact_int(val: Any) -> bool:
+    return type(val) is int
+
+
 def _is_zero_int(val: Any) -> bool:
     return type(val) is int and val == 0
+
+
+def _both_exact_bool(a: Any, b: Any, expected: bool) -> bool:
+    return a is expected and b is expected
 
 
 def _check_full_scope_stage_attestation(name: str, st: Mapping[str, Any]) -> str | None:
@@ -1156,12 +1164,12 @@ def _verify_detached_mode_and_finalization(
     expected_mode: str,
 ) -> list[str]:
     mode_mismatch = (receipt.get("mode"), manifest.get("mode")) != (expected_mode, expected_mode)
-    provisional_in_final = expected_mode == "final" and (
-        receipt.get("provisional"), manifest.get("provisional")
-    ) != (False, False)
+    provisional_in_final = expected_mode == "final" and not _both_exact_bool(
+        receipt.get("provisional"), manifest.get("provisional"), False
+    )
     checks = (
         (
-            (receipt.get("finalized"), manifest.get("finalized")) != (True, True),
+            not _both_exact_bool(receipt.get("finalized"), manifest.get("finalized"), True),
             "interrupted or unfinalized detached release evidence",
         ),
         (
@@ -1284,8 +1292,9 @@ def _check_verdict_artifact_fields(
     desk_c = current_candidate_heads.get("kardenwort-desk", ("", ""))[0]
     vault_c = current_candidate_heads.get("vault", ("", ""))[0]
     verdict_val = verdict_obj.get("verdict")
+    schema_ver = verdict_obj.get("schema_version")
     checks = (
-        (verdict_obj.get("schema_version") != 1, "independent verdict schema_version must be 1"),
+        (not (_is_exact_int(schema_ver) and schema_ver == 1), "independent verdict schema_version must be 1"),
         (verdict_val != "GREEN", f"independent verdict must be 'GREEN', got {verdict_val!r}"),
         (
             _has_pending_value(verdict_obj.get("auditor_evidence_zid")),
@@ -1418,11 +1427,12 @@ def _verify_detached_manifest_revisions(
 
 def _bundle_entry_matches(br: Mapping[str, Any], cur_c: str, cur_t: str) -> bool:
     return (
-        br.get("ok"),
-        br.get("fsck_rc"),
-        br.get("verified_commit_sha"),
-        br.get("verified_tree_sha"),
-    ) == (True, 0, cur_c, cur_t)
+        isinstance(br, Mapping)
+        and br.get("ok") is True
+        and _is_zero_int(br.get("fsck_rc"))
+        and br.get("verified_commit_sha") == cur_c
+        and br.get("verified_tree_sha") == cur_t
+    )
 
 
 def _verify_detached_bundle_proof(
@@ -1441,7 +1451,7 @@ def _verify_detached_bundle_proof(
 
 
 def _remote_entry_matches(rr: Mapping[str, Any], cur_c: str) -> bool:
-    return (rr.get("ok"), rr.get("remote_sha")) == (True, cur_c)
+    return isinstance(rr, Mapping) and rr.get("ok") is True and rr.get("remote_sha") == cur_c
 
 
 def _verify_detached_remote_proof(
@@ -1748,6 +1758,7 @@ def _collect_final_mode_policy_errors(
     run_remote_proof: bool,
     has_release_log: bool,
     complete_ladder: bool,
+    allow_dirty_vault_log_only: bool = False,
 ) -> list[str]:
     if mode != "final":
         return []
@@ -1756,6 +1767,7 @@ def _collect_final_mode_policy_errors(
         (not run_remote_proof, "final mode forbids skipping 15-member read-only remote head proof"),
         (not has_release_log, "final mode requires a readable --release-log for predecessor reconciliation"),
         (not complete_ladder, "final mode requires the complete REQUIRED_CERTIFYING_STAGES ladder"),
+        (bool(allow_dirty_vault_log_only), "final mode forbids allow_dirty_vault_log_only=True"),
     )
     return [msg for failed, msg in checks if failed]
 
@@ -2021,6 +2033,7 @@ def run_snapshot_check_orchestration(
         run_remote_proof=run_remote_proof,
         has_release_log=before_log_text is not None,
         complete_ladder=complete_ladder,
+        allow_dirty_vault_log_only=allow_dirty_vault_log_only,
     )
     (
         cand,

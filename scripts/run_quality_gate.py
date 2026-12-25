@@ -2762,28 +2762,20 @@ def _cleanup_e7_temp_dir(base_dir: Path, compact: bool) -> bool:
         return False
 
 
-def _run_e7(compact: bool, *, output_root: Path | None = None) -> int:
-    head = _current_repo_head()
-    if head is None:
-        _print_outcome(
-            StepOutcome("E7", False, 0.0, "failed to resolve current git HEAD for E7 verification", certifying=False),
-            compact,
-        )
-        return 1
-    run_stamp = uuid.uuid4().hex[:12]
-    base_dir = (
-        output_root.resolve()
-        if output_root is not None
-        else (Path(tempfile.gettempdir()) / "kardenwort-e7-gate" / f"attempt-{run_stamp}").resolve()
-    )
+def _resolve_e7_base_dir(output_root: Path | None, run_stamp: str) -> Path:
+    if output_root is not None:
+        return output_root.resolve()
+    return (Path(tempfile.gettempdir()) / "kardenwort-e7-gate" / f"attempt-{run_stamp}").resolve()
+
+
+def _build_e7_steps(base_dir: Path, run_stamp: str) -> tuple[tuple[str, list[str], Path, str], ...]:
     bench_dir = base_dir / "benchmarks"
     goldens_dir = base_dir / "goldens"
     bench_dir.mkdir(parents=True, exist_ok=True)
     goldens_dir.mkdir(parents=True, exist_ok=True)
     bench_run_id = f"e7-bench-{run_stamp}"
     golden_run_id = f"e7-goldens-{run_stamp}"
-
-    steps = (
+    return (
         (
             "E7:benchmarks",
             [
@@ -2812,7 +2804,14 @@ def _run_e7(compact: bool, *, output_root: Path | None = None) -> int:
             golden_run_id,
         ),
     )
-    any_failed = False
+
+
+def _execute_e7_steps(
+    steps: tuple[tuple[str, list[str], Path, str], ...],
+    *,
+    head: str,
+    compact: bool,
+) -> bool:
     for name, cmd, artifact_path, run_id in steps:
         raw_outcome = _run_subprocess(name, cmd, timeout=1800)
         outcome = _evaluate_e7_step_outcome(
@@ -2823,11 +2822,26 @@ def _run_e7(compact: bool, *, output_root: Path | None = None) -> int:
         )
         _print_outcome(outcome, compact)
         if not outcome.ok:
-            any_failed = True
-            break
-    if not any_failed and output_root is None and not _cleanup_e7_temp_dir(base_dir, compact):
+            return False
+    return True
+
+
+def _run_e7(compact: bool, *, output_root: Path | None = None) -> int:
+    head = _current_repo_head()
+    if head is None:
+        _print_outcome(
+            StepOutcome("E7", False, 0.0, "failed to resolve current git HEAD for E7 verification", certifying=False),
+            compact,
+        )
         return 1
-    return 1 if any_failed else 0
+    run_stamp = uuid.uuid4().hex[:12]
+    base_dir = _resolve_e7_base_dir(output_root, run_stamp)
+    steps = _build_e7_steps(base_dir, run_stamp)
+    if not _execute_e7_steps(steps, head=head, compact=compact):
+        return 1
+    if output_root is None and not _cleanup_e7_temp_dir(base_dir, compact):
+        return 1
+    return 0
 
 
 def _entropy_untracked_clutter(repo_root: Path = REPO_ROOT) -> tuple[int, list[str], str | None]:

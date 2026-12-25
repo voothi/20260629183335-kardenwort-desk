@@ -3841,3 +3841,136 @@ def test_step721_phase1_windows_reserved_stems_tsv_paths_and_dead_kwarg():
             data_rows=rows,
             sanitize_translation_fn=lambda v: v,
         )
+
+
+def test_step721_phase2_e7_helpers_and_snapshot_exact_type_and_final_policy_guards():
+    """Step 7.21 Phase 2 (Items 6-7): _run_e7 helpers, exact non-bool int/bool checks, and final-mode policy."""
+    from scripts import run_quality_gate as rqg
+    from scripts import snapshot_check as sc
+
+    # 1. Item 6: Decomposed _run_e7 helpers are present and callable
+    for fn_name in ("_resolve_e7_base_dir", "_build_e7_steps", "_execute_e7_steps", "_run_e7"):
+        assert callable(getattr(rqg, fn_name, None)), fn_name
+
+    # 2. Item 7: Exact non-bool int and exact bool helpers reject Python bool/int coercion
+    for ok_int in (0, 1, -1, 42):
+        assert sc._is_exact_int(ok_int) is True, ok_int
+    for bad_int in (True, False, 1.0, 0.0, "1", None):
+        assert sc._is_exact_int(bad_int) is False, bad_int
+
+    assert sc._is_zero_int(0) is True
+    for bad_zero in (False, True, 0.0, "0", 1, None):
+        assert sc._is_zero_int(bad_zero) is False, bad_zero
+
+    assert sc._both_exact_bool(True, True, True) is True
+    assert sc._both_exact_bool(False, False, False) is True
+    for a, b, exp in (
+        (1, True, True),
+        (True, 1, True),
+        (1, 1, True),
+        (0, False, False),
+        (False, 0, False),
+        (0, 0, False),
+    ):
+        assert sc._both_exact_bool(a, b, exp) is False, (a, b, exp)
+
+    # 3. Item 7: _check_verdict_artifact_fields rejects schema_version=True/1.0/"1"
+    desk_sha = "a" * 40
+    vault_sha = "b" * 40
+    heads = {"kardenwort-desk": (desk_sha, "c" * 40), "vault": (vault_sha, "d" * 40)}
+    base_receipt = {"run_id": "snap-final-test"}
+    base_verdict = {
+        "schema_version": 1,
+        "verdict": "GREEN",
+        "auditor_evidence_zid": "20261225150000",
+        "recorded_at": "2026-12-25T15:00:00+00:00",
+        "run_id": "snap-final-test",
+        "manifest_sha256": "m" * 64,
+        "receipt_sha256": "r" * 64,
+        "desk_commit_sha": desk_sha,
+        "vault_commit_sha": vault_sha,
+    }
+    assert sc._check_verdict_artifact_fields(
+        base_verdict,
+        manifest_sha="m" * 64,
+        receipt_sha="r" * 64,
+        receipt=base_receipt,
+        current_candidate_heads=heads,
+    ) == []
+    for bad_sv in (True, False, 1.0, "1", 2, None):
+        errs = sc._check_verdict_artifact_fields(
+            dict(base_verdict, schema_version=bad_sv),
+            manifest_sha="m" * 64,
+            receipt_sha="r" * 64,
+            receipt=base_receipt,
+            current_candidate_heads=heads,
+        )
+        assert any("schema_version" in e for e in errs), (bad_sv, errs)
+
+    # 4. Item 7: _bundle_entry_matches & _remote_entry_matches reject ok=1, fsck_rc=False, non-mappings
+    good_br = {"ok": True, "fsck_rc": 0, "verified_commit_sha": desk_sha, "verified_tree_sha": "c" * 40}
+    assert sc._bundle_entry_matches(good_br, desk_sha, "c" * 40) is True
+    for bad_br in (
+        dict(good_br, ok=1),
+        dict(good_br, fsck_rc=False),
+        dict(good_br, fsck_rc=0.0),
+        None,
+        "bad",
+    ):
+        assert sc._bundle_entry_matches(bad_br, desk_sha, "c" * 40) is False, bad_br
+
+    good_rr = {"ok": True, "remote_sha": desk_sha}
+    assert sc._remote_entry_matches(good_rr, desk_sha) is True
+    for bad_rr in (dict(good_rr, ok=1), None, "bad"):
+        assert sc._remote_entry_matches(bad_rr, desk_sha) is False, bad_rr
+
+    # 5. Item 7: _verify_detached_mode_and_finalization rejects finalized=1 and provisional=0
+    good_m = {"mode": "final", "finalized": True, "provisional": False, "run_id": "run-1"}
+    good_r = {"mode": "final", "finalized": True, "provisional": False, "run_id": "run-1"}
+    assert sc._verify_detached_mode_and_finalization(good_m, good_r, "final") == []
+    for m_patch, r_patch, expect_substr in (
+        ({"finalized": 1}, {}, "unfinalized"),
+        ({}, {"finalized": 1}, "unfinalized"),
+        ({"provisional": 0}, {}, "provisional"),
+        ({}, {"provisional": 0}, "provisional"),
+    ):
+        errs = sc._verify_detached_mode_and_finalization(
+            dict(good_m, **m_patch), dict(good_r, **r_patch), "final"
+        )
+        assert any(expect_substr in e for e in errs), (m_patch, r_patch, errs)
+
+    # 6. Item 7: _collect_final_mode_policy_errors rejects allow_dirty_vault_log_only=True in final mode only
+    assert sc._collect_final_mode_policy_errors(
+        "rehearsal",
+        run_bundle_drill=True,
+        run_remote_proof=True,
+        has_release_log=True,
+        complete_ladder=True,
+        allow_dirty_vault_log_only=True,
+    ) == []
+    assert sc._collect_final_mode_policy_errors(
+        "final",
+        run_bundle_drill=True,
+        run_remote_proof=True,
+        has_release_log=True,
+        complete_ladder=True,
+        allow_dirty_vault_log_only=False,
+    ) == []
+    dirty_final_errs = sc._collect_final_mode_policy_errors(
+        "final",
+        run_bundle_drill=True,
+        run_remote_proof=True,
+        has_release_log=True,
+        complete_ladder=True,
+        allow_dirty_vault_log_only=True,
+    )
+    assert dirty_final_errs == ["final mode forbids allow_dirty_vault_log_only=True"]
+    all_final_errs = sc._collect_final_mode_policy_errors(
+        "final",
+        run_bundle_drill=False,
+        run_remote_proof=False,
+        has_release_log=False,
+        complete_ladder=False,
+        allow_dirty_vault_log_only=True,
+    )
+    assert len(all_final_errs) == 5

@@ -7414,3 +7414,241 @@ def test_step720_phase3_snapshot_final_fail_closed_verdict_binding_e1_e7_and_man
     req_txt = (ROOT_DIR / "requirements.txt").read_text(encoding="utf-8")
     assert "--hash=" not in req_txt
     assert "--require-hashes" not in readme_txt and "--generate-hashes" not in readme_txt
+
+
+def test_step721_phase2_snapshot_bool_int_coercion_final_dirty_vault_and_e7_decomposition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Step 7.21 Phase 2 (Items 6-7): JSON bool/int coercion, direct final dirty-vault reject, & E7 helpers."""
+    import hashlib
+    from scripts import run_quality_gate as rqg
+    from scripts import snapshot_check as sc
+
+    def _git(cwd: Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    tpl_work = tmp_path / "_tpl"
+    tpl_work.mkdir()
+    _git(tpl_work, "init", "-b", "main")
+    _git(tpl_work, "config", "user.email", "test@example.invalid")
+    _git(tpl_work, "config", "user.name", "Test")
+    (tpl_work / "README.md").write_text("ok\n", encoding="utf-8")
+    _git(tpl_work, "add", "README.md")
+    _git(tpl_work, "commit", "-m", "init")
+
+    repos_root = tmp_path / "repos"
+    origins_root = tmp_path / "origins"
+    repos_root.mkdir()
+    origins_root.mkdir()
+
+    registry: dict[str, Path] = {}
+    commits_map: dict[str, tuple[str, str]] = {}
+    for name in sorted(sc.EXPECTED_REGISTRY_20_NAMES):
+        bare = origins_root / f"{name}.git"
+        _git(origins_root, "clone", "--bare", str(tpl_work), str(bare))
+        work = repos_root / name
+        _git(repos_root, "clone", str(bare), str(work))
+        _git(work, "config", "user.email", "test@example.invalid")
+        _git(work, "config", "user.name", "Test")
+        registry[name] = work
+        commits_map[name] = (_git(work, "rev-parse", "HEAD"), _git(work, "rev-parse", "HEAD^{tree}"))
+
+    log_rows = "\n".join(
+        f"{n} clean main {commits_map[n][0][:9]} msg -" for n in sorted(sc.EXPECTED_REGISTRY_20_NAMES)
+    )
+    rel_log_txt = (
+        "## Release 20261225150000 (2026-12-25 15:00:00)\n\n"
+        f"```text\nREPOSITORY STATUS BRANCH COMMIT MESSAGE TAGS\n{log_rows}\n```\n"
+    )
+    rel_log_file = tmp_path / "ext_release_log.md"
+    rel_log_file.write_text(rel_log_txt, encoding="utf-8")
+    ext_root = tmp_path / "ext_attempts"
+
+    stage_calls: list[str] = []
+
+    def _stub_stage(name: str, _log_dir: Path) -> dict[str, Any]:
+        stage_calls.append(name)
+        is_full = name in sc._FULL_SCOPE_CERTIFYING_STAGES
+        return {
+            "name": name,
+            "ok": True,
+            "certifying": is_full,
+            "measured_scope": "full" if is_full else "core",
+            "parent_exit": 0,
+            "child_exit": 0,
+            "protected_deltas": 0,
+            "elapsed_s": 0.01,
+        }
+
+    # 1. Item 7: Direct Python call with mode="final", allow_dirty_vault_log_only=True fails closed
+    dirty_dir = ext_root / "bad_direct_dirty_vault"
+    rc_dirty, rec_dirty = sc.run_snapshot_check_orchestration(
+        repo_root=ROOT_DIR,
+        mode="final",
+        output_dir=dirty_dir,
+        registry=registry,
+        stage_runner=_stub_stage,
+        expected_python=Path(sys.executable),
+        release_log_path=rel_log_file,
+        allow_dirty_vault_log_only=True,
+        run_bundle_drill=True,
+        run_remote_proof=True,
+    )
+    assert rc_dirty == 1
+    assert rec_dirty["ok"] is False
+    assert "final mode forbids allow_dirty_vault_log_only=True" in rec_dirty["blocking_errors"]
+    assert stage_calls == []
+    assert not (dirty_dir / "owner_15_target_handoff.md").exists()
+
+    # 2. Item 7: Clean final run establishes valid baseline; single-field JSON bool/int coercions all fail closed
+    clean_dir = ext_root / "clean_final"
+    rc_ok, rec_ok = sc.run_snapshot_check_orchestration(
+        repo_root=ROOT_DIR,
+        mode="final",
+        output_dir=clean_dir,
+        registry=registry,
+        stage_runner=_stub_stage,
+        expected_python=Path(sys.executable),
+        release_log_path=rel_log_file,
+        retry_reason="baseline final run for type coercion controls",
+        allow_dirty_vault_log_only=False,
+        run_bundle_drill=True,
+        run_remote_proof=True,
+    )
+    assert rc_ok == 0 and rec_ok["ok"] is True, rec_ok["blocking_errors"]
+    m_path = clean_dir / "snapshot_manifest.json"
+    r_path = clean_dir / "snapshot_receipt.json"
+    v_path = clean_dir / "independent_verdict.json"
+    rec_heads_15 = {n: commits_map[n] for n in sc.EXPECTED_RECOVERY_15_NAMES}
+    src_roots = list(registry.values())
+
+    sc.write_independent_verdict_artifact(
+        v_path,
+        manifest_path=m_path,
+        receipt_path=r_path,
+        verdict="GREEN",
+        auditor_evidence_zid="20261225150500",
+        source_roots=src_roots,
+    )
+    ok_base, errs_base = sc.verify_detached_release_evidence(
+        m_path,
+        r_path,
+        current_candidate_heads=rec_heads_15,
+        source_roots=src_roots,
+        expected_mode="final",
+        verdict_path=v_path,
+    )
+    assert ok_base is True and errs_base == [], errs_base
+
+    # 2a. independent_verdict.json schema_version=true fails closed
+    v_bool_p = ext_root / "verdict_schema_bool.json"
+    v_bool_obj = json.loads(v_path.read_text(encoding="utf-8"))
+    v_bool_obj["schema_version"] = True
+    v_bool_p.write_text(json.dumps(v_bool_obj, indent=2), encoding="utf-8")
+    ok_vb, errs_vb = sc.verify_detached_release_evidence(
+        m_path,
+        r_path,
+        current_candidate_heads=rec_heads_15,
+        source_roots=src_roots,
+        expected_mode="final",
+        verdict_path=v_bool_p,
+    )
+    assert ok_vb is False and any("schema_version" in e for e in errs_vb), errs_vb
+
+    # 2b. Mutated receipt/manifest bool/int coercions (with rebound SHAs & verdict so ONLY type checks fire)
+    def _write_rebound_case(
+        label: str,
+        *,
+        m_mut: Any = None,
+        r_mut: Any = None,
+    ) -> tuple[bool, list[str]]:
+        case_dir = ext_root / f"coerce_{label}"
+        case_dir.mkdir(parents=True, exist_ok=True)
+        cm_path = case_dir / "snapshot_manifest.json"
+        cr_path = case_dir / "snapshot_receipt.json"
+        cv_path = case_dir / "independent_verdict.json"
+        m_obj = json.loads(m_path.read_text(encoding="utf-8"))
+        r_obj = json.loads(r_path.read_text(encoding="utf-8"))
+        if m_mut is not None:
+            m_mut(m_obj)
+        cm_path.write_text(json.dumps(m_obj, indent=2), encoding="utf-8")
+        r_obj["manifest_sha256"] = hashlib.sha256(cm_path.read_bytes()).hexdigest()
+        if r_mut is not None:
+            r_mut(r_obj)
+        cr_path.write_text(json.dumps(r_obj, indent=2), encoding="utf-8")
+        sc.write_independent_verdict_artifact(
+            cv_path,
+            manifest_path=cm_path,
+            receipt_path=cr_path,
+            verdict="GREEN",
+            auditor_evidence_zid="20261225150600",
+            source_roots=src_roots,
+        )
+        return sc.verify_detached_release_evidence(
+            cm_path,
+            cr_path,
+            current_candidate_heads=rec_heads_15,
+            source_roots=src_roots,
+            expected_mode="final",
+            verdict_path=cv_path,
+        )
+
+    coercion_cases = (
+        (
+            "bundle_fsck_false",
+            None,
+            lambda r: r["bundle_restore_proof"]["results"]["kardenwort-desk"].__setitem__("fsck_rc", False),
+            "bundle restore",
+        ),
+        (
+            "bundle_ok_int1",
+            None,
+            lambda r: r["bundle_restore_proof"]["results"]["kardenwort-desk"].__setitem__("ok", 1),
+            "bundle restore",
+        ),
+        (
+            "remote_ok_int1",
+            None,
+            lambda r: r["remote_head_proof"]["results"]["kardenwort-desk"].__setitem__("ok", 1),
+            "remote head",
+        ),
+        ("receipt_finalized_int1", None, lambda r: r.__setitem__("finalized", 1), "unfinalized"),
+        ("manifest_finalized_int1", lambda m: m.__setitem__("finalized", 1), None, "unfinalized"),
+        ("receipt_provisional_int0", None, lambda r: r.__setitem__("provisional", 0), "provisional"),
+        ("manifest_provisional_int0", lambda m: m.__setitem__("provisional", 0), None, "provisional"),
+    )
+    for label, m_mut, r_mut, expect_substr in coercion_cases:
+        ok_c, errs_c = _write_rebound_case(label, m_mut=m_mut, r_mut=r_mut)
+        assert ok_c is False and any(expect_substr in e for e in errs_c), (label, errs_c)
+
+    # 3. Item 6: Decomposed _run_e7 helpers preserve directory layout, step commands, and fail-fast short-circuit
+    e7_out = tmp_path / "e7_decomp_out"
+    assert rqg._resolve_e7_base_dir(e7_out, "deadbeef1234") == e7_out.resolve()
+    steps = rqg._build_e7_steps(e7_out, "deadbeef1234")
+    assert [s[0] for s in steps] == ["E7:benchmarks", "E7:goldens"]
+    assert (e7_out / "benchmarks").is_dir() and (e7_out / "goldens").is_dir()
+    assert steps[0][2] == e7_out / "benchmarks" / "measurements.json"
+    assert steps[1][2] == e7_out / "goldens" / "isolated_golden_summary.json"
+
+    executed_names: list[str] = []
+
+    def _fail_first_sub(name: str, _cmd: list[str], **_kw: Any) -> rqg.StepOutcome:
+        executed_names.append(name)
+        return rqg.StepOutcome(name, False, 0.01, "forced failure", certifying=False)
+
+    monkeypatch.setattr(rqg, "_run_subprocess", _fail_first_sub)
+    monkeypatch.setattr(
+        rqg,
+        "_evaluate_e7_step_outcome",
+        lambda raw, **_kw: raw,
+    )
+    assert rqg._execute_e7_steps(steps, head="a" * 40, compact=True) is False
+    assert executed_names == ["E7:benchmarks"]
