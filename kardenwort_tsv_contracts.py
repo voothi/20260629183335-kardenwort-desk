@@ -980,6 +980,107 @@ def classify_tsv_bytes(
     }
 
 
+EXPORT_SUBDIR_NAME = "_kardenwort_exports"
+_SAFE_STEM_CHAR_RE = re.compile(r"[^0-9A-Za-z._-]+")
+
+
+def compute_export_owner_digest(export_kind: str, owner_parts: Sequence[str]) -> str:
+    """Compute a deterministic case-sensitive SHA-256 prefix over a length-delimited owner tuple."""
+    pieces = [export_kind, *(str(p) for p in owner_parts)]
+    encoded = "|".join(f"{len(part)}:{part}" for part in pieces).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def _validate_export_prefix(fav_prefix: str) -> str:
+    prefix = "" if fav_prefix is None else str(fav_prefix)
+    if not prefix:
+        return ""
+    if len(prefix) > 64 or any(sep in prefix for sep in ("/", "\\", ":", "..", "\x00")):
+        raise TsvContractError("INVALID_PAYLOAD", f"Unsafe favorites prefix {bounded_diag(prefix)}.")
+    if not bundle_contracts.is_safe_path_component(f"{prefix}x.tsv", max_len=128):
+        raise TsvContractError("INVALID_PAYLOAD", f"Unsafe favorites prefix {bounded_diag(prefix)}.")
+    return prefix
+
+
+def _validate_session_export_slug_and_lang(slug: str, lang: str) -> Tuple[str, str]:
+    clean_slug = "" if slug is None else str(slug)
+    if clean_slug and not bundle_contracts.is_safe_path_component(clean_slug, max_len=128):
+        raise TsvContractError("INVALID_PAYLOAD", f"Unsafe session export slug {bounded_diag(clean_slug)}.")
+    clean_lang = "" if lang is None else str(lang).strip()
+    if not clean_lang or not bundle_contracts.is_safe_path_component(clean_lang, max_len=32):
+        raise TsvContractError("INVALID_PAYLOAD", f"Unsafe session export language {bounded_diag(lang)}.")
+    return clean_slug, clean_lang
+
+
+def _validate_session_export_parts(
+    session_zid: str,
+    slug: str,
+    lang: str,
+    fav_prefix: str,
+) -> Tuple[str, str, str, str]:
+    try:
+        clean_zid = bundle_contracts.validate_parent_session_zid(session_zid)
+    except bundle_contracts.BundleContractError as exc:
+        raise TsvContractError("INVALID_PAYLOAD", str(exc)) from exc
+    clean_slug, clean_lang = _validate_session_export_slug_and_lang(slug, lang)
+    clean_prefix = _validate_export_prefix(fav_prefix)
+    return clean_zid, clean_slug, clean_lang, clean_prefix
+
+
+def _bounded_export_stem(session_zid: str, slug: str, max_chars: int = 48) -> str:
+    zid_head = _SAFE_STEM_CHAR_RE.sub("_", session_zid)[:20].strip("._-") or "session"
+    slug_head = _SAFE_STEM_CHAR_RE.sub("_", slug)[:24].strip("._-") if slug else ""
+    combined = f"{zid_head}-{slug_head}" if slug_head else zid_head
+    trimmed = combined[:max_chars].rstrip("._-") or "session"
+    if not bundle_contracts.is_safe_path_component(trimmed, max_len=max_chars):
+        return f"s_{zid_head[:16]}"
+    return trimmed
+
+
+def _format_export_filename(stem: str, lang: str, fav_prefix: str, save_to_favorites: bool) -> str:
+    base = f"{fav_prefix}{stem}.{lang}.tsv"
+    return base if save_to_favorites else f"temp_import_{base}"
+
+
+def plan_session_export_destination(
+    session_zid: str,
+    slug: str,
+    lang: str,
+    fav_prefix: str = "",
+    *,
+    save_to_favorites: bool = True,
+) -> Dict[str, Any]:
+    """Plan a bounded, unambiguous export path preserving legacy flat names strictly for 14-digit ZIDs."""
+    clean_zid, clean_slug, clean_lang, clean_prefix = _validate_session_export_parts(
+        session_zid, slug, lang, fav_prefix
+    )
+    export_kind = "session" if save_to_favorites else "session_temp"
+    digest = compute_export_owner_digest(export_kind, (clean_zid, clean_slug, clean_lang, clean_prefix))
+    flat_stem = f"{clean_zid}-{clean_slug}" if clean_slug else clean_zid
+    flat_name = _format_export_filename(flat_stem, clean_lang, clean_prefix, save_to_favorites)
+    if _STRICT_ZID_RE.match(clean_zid) and bundle_contracts.is_safe_path_component(flat_name, max_len=190):
+        return {"mode": "legacy_flat", "rel_parts": (flat_name,), "owner_digest": digest, "basename": flat_name}
+    stem = _bounded_export_stem(clean_zid, clean_slug, max_chars=48)
+    bounded_name = _format_export_filename(stem, clean_lang, clean_prefix, save_to_favorites)
+    if not bundle_contracts.is_safe_path_component(bounded_name, max_len=140):
+        raise TsvContractError("INVALID_PAYLOAD", f"Unsafe bounded export filename {bounded_diag(bounded_name)}.")
+    return {
+        "mode": "owner_contained",
+        "rel_parts": (EXPORT_SUBDIR_NAME, export_kind, digest, bounded_name),
+        "owner_digest": digest,
+        "basename": bounded_name,
+    }
+
+
+def plan_detached_import_rel_parts(op_id: str, basename: str) -> Tuple[str, ...]:
+    """Return contained relative path segments for an immutable operation-owned detached importer copy."""
+    if not bundle_contracts.is_safe_path_component(op_id, max_len=64):
+        raise TsvContractError("INVALID_PAYLOAD", f"Unsafe detached import operation id {bounded_diag(op_id)}.")
+    if not bundle_contracts.is_safe_path_component(basename, max_len=190):
+        raise TsvContractError("INVALID_PAYLOAD", f"Unsafe detached import filename {bounded_diag(basename)}.")
+    return (EXPORT_SUBDIR_NAME, "detached_import", op_id, basename)
+
+
 # ---------------------------------------------------------------------------
 # Mapping Validation & Canonical Header Plan (F4/F5)
 # ---------------------------------------------------------------------------

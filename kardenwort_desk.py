@@ -7512,40 +7512,22 @@ class SqliteStorageAdapter(StorageAdapter):
     def vacuum(self, zid: Optional[str] = None) -> bool:
         return self.db.vacuum(zid=zid)
 
-    def export_favorites(
+    def _resolve_sqlite_export_rows_in_tx(
         self,
+        *,
         session_zid: str,
-        selected_row_ids: Optional[List[int]] = None,
-        save_to_favorites_override: Optional[bool] = None,
-        send_to_anki_override: Optional[bool] = None,
-        language: Optional[str] = None,
-        zid: Optional[str] = None,
-        trace_id: Optional[str] = None,
-        target_coordinates: Optional[List[Any]] = None,
-        token_orders: Optional[List[Any]] = None,
-        visual_indices: Optional[List[Any]] = None,
-        rendered_manifest: Optional[Any] = None,
-        overview: bool = False,
-    ) -> Dict[str, Any]:
-        """
-        Dynamically exports selected rows from SQLite storage directly to standard favorites TSV.
-        Guarantees 100% column format and ordering equivalence with anki-mapping.ini.
-        """
-        zid = zid or session_zid or generate_unique_zid()
-        if target_coordinates is not None:
-            try:
-                reword.validate_session_targets(session_zid, target_coordinates)
-            except ValueError as exc:
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
-
-        restored = self.restore_session(session_zid, include_overview_selections=bool(overview))
-        if restored.get("legacy_export_blocked_reason"):
-            raise StructuredError(ErrorCode.AMBIGUOUS_OCCURRENCE, str(restored["legacy_export_blocked_reason"]))
-        headers = list(restored.get("headers") or [])
-        data_rows = [list(r) for r in (restored.get("data_rows") or [])]
-        db_words = restored.get("words", [])
-        session = restored.get("session", {})
-
+        restored: Dict[str, Any],
+        headers: List[str],
+        data_rows: List[List[str]],
+        session: Dict[str, Any],
+        pinned_mapping: Any,
+        selected_row_ids: Optional[List[int]],
+        language: Optional[str],
+        target_coordinates: Optional[List[Any]],
+        token_orders: Optional[List[Any]],
+        visual_indices: Optional[List[Any]],
+        rendered_manifest: Optional[Any],
+    ) -> Tuple[List[int], int, str]:
         resolved_explicit = None
         if (
             target_coordinates is not None
@@ -7555,7 +7537,7 @@ class SqliteStorageAdapter(StorageAdapter):
         ):
             try:
                 manifest_headers, manifest_rows = reword.restored_manifest_rows(restored)
-                role_fields = self._role_fields(manifest_headers)
+                role_fields = get_role_fields(pinned_mapping, manifest_headers)
                 sentence_field = role_fields.get("sentence_index", "SentenceSourceIndex")
                 visuals = reword.request_visuals(
                     reword.descriptors(target_coordinates), visual_indices
@@ -7598,14 +7580,13 @@ class SqliteStorageAdapter(StorageAdapter):
             except ValueError as exc:
                 raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
 
-        export_role_fields = self._role_fields(headers)
+        export_role_fields = get_role_fields(pinned_mapping, headers)
         selected_col_name = export_role_fields.get("selected", "DeskSelected")
         selected_col_idx = (
             headers.index(selected_col_name)
             if selected_col_name in headers
             else (headers.index("DeskSelected") if "DeskSelected" in headers else -1)
         )
-
         export_selection_mode = "selected"
         if self.config and hasattr(self.config, "get"):
             export_selection_mode = self.config.get(SEC_SETTINGS, "export_selection_mode", fallback="selected").lower()
@@ -7622,7 +7603,6 @@ class SqliteStorageAdapter(StorageAdapter):
                     if not (len(row) > selected_col_idx and selected_col_idx != -1 and row[selected_col_idx] in ("1", "true", "True"))
                 ]
         else:
-            # "selected"
             if resolved_explicit is not None:
                 actual_export_rows = list(resolved_explicit)
             else:
@@ -7630,178 +7610,404 @@ class SqliteStorageAdapter(StorageAdapter):
                     i for i, row in enumerate(data_rows)
                     if len(row) > selected_col_idx and selected_col_idx != -1 and row[selected_col_idx] in ("1", "true", "True")
                 ]
+        return actual_export_rows, selected_col_idx, export_selection_mode
 
-        if not actual_export_rows:
-            logger.warning("No rows to export based on selection mode.")
-            return {
-                "status": "skipped",
-                "message": "Warning: No rows to export based on selection mode. Export skipped.",
-            }
+    def _apply_project_deck_in_tx(
+        self,
+        conn: Any,
+        session_zid: str,
+        session: Dict[str, Any],
+        headers: List[str],
+        exported_rows: List[List[str]],
+        language: Optional[str],
+    ) -> None:
+        rows = conn.execute(
+            "SELECT p.id FROM project_sessions ps JOIN projects p ON ps.project_id = p.id "
+            "WHERE ps.session_zid = ? AND p.deleted_at IS NULL "
+            "ORDER BY p.order_index ASC, p.id ASC LIMIT 1;",
+            (session_zid,),
+        ).fetchall()
+        if not rows:
+            return
+        lang_for_deck = session.get("source_language") or language or "en"
+        hierarchical_deck = resolve_project_deck_path(
+            int(rows[0]["id"]), self.db, language=lang_for_deck, connection=conn
+        )
+        deck_col_idx = headers.index("Deck") if "Deck" in headers else -1
+        if deck_col_idx != -1:
+            for row_copy in exported_rows:
+                if len(row_copy) > deck_col_idx:
+                    row_copy[deck_col_idx] = hierarchical_deck
+                else:
+                    row_copy.extend([""] * (deck_col_idx - len(row_copy) + 1))
+                    row_copy[deck_col_idx] = hierarchical_deck
 
-        exported_rows = []
-        for row_id in actual_export_rows:
-            if 0 <= row_id < len(data_rows):
-                row_copy = list(data_rows[row_id])
-                if selected_col_idx != -1:
-                    if len(row_copy) > selected_col_idx:
-                        row_copy[selected_col_idx] = "1"
-                    else:
-                        row_copy.extend([""] * (selected_col_idx - len(row_copy) + 1))
-                        row_copy[selected_col_idx] = "1"
-                exported_rows.append(row_copy)
+    def _apply_sqlite_export_selection_in_tx(
+        self,
+        conn: Any,
+        session_zid: str,
+        selected_words: List[Dict[str, Any]],
+        *,
+        overview: bool,
+        zid: str,
+    ) -> None:
+        if not selected_words:
+            return
+        if overview:
+            for word in selected_words:
+                self.update_word_selection(
+                    session_zid, 0, word["token_order"], 1,
+                    zid=zid, _connection=conn,
+                    target_sentence_idx=word.get("sentence_index"), overview=True,
+                    word_id=word.get("id"), target_lemma=word.get("lemma"),
+                )
+            return
+        for word in selected_words:
+            wid = word.get("id")
+            if not wid:
+                raise StructuredError(ErrorCode.INVALID_STATE, "Export target missing authoritative word_id.")
+            cur = conn.execute(
+                "UPDATE words SET selected = 1 WHERE session_zid = ? AND id = ?;",
+                (session_zid, int(wid)),
+            )
+            if cur.rowcount != 1:
+                raise StructuredError(
+                    ErrorCode.ROW_STALE,
+                    f"Export target word_id={wid} no longer belongs to session '{session_zid}'.",
+                )
 
-        if not exported_rows:
-            return {
-                "status": "skipped",
-                "message": "Warning: None of the selected row indices were valid.",
-            }
-
-        # Auto-save selected=1 back into SQLite only for explicit 'selected' export mode (single atomic transaction)
-        if export_selection_mode == "selected":
-            try:
-                selected_set = set(actual_export_rows)
-                selected_words = [
-                    word for row_idx, word in enumerate(db_words)
-                    if row_idx in selected_set
-                ]
-                if selected_words:
-                    with self.db.get_connection(zid=zid) as conn:
-                        if overview:
-                            for word in selected_words:
-                                self.update_word_selection(
-                                    session_zid, 0, word["token_order"], 1,
-                                    zid=zid, _connection=conn,
-                                    target_sentence_idx=word.get("sentence_index"), overview=True,
-                                    word_id=word.get("id"), target_lemma=word.get("lemma"),
-                                )
-                        else:
-                            word_id_params = [(word["id"],) for word in selected_words if word.get("id")]
-                            if word_id_params:
-                                conn.executemany("UPDATE words SET selected = 1 WHERE id = ?;", word_id_params)
-            except Exception as e:
-                logger.warning(f"Failed to auto-save selected state to SQLite: {e}")
-
-        # Check if session belongs to any project hierarchy and resolve deck path
-        try:
-            linked_projects = self.db.get_session_projects(session_zid)
-            if linked_projects:
-                primary_project = linked_projects[0]
-                lang_for_deck = session.get("source_language") or language or "en"
-                hierarchical_deck = resolve_project_deck_path(primary_project["id"], self.db, language=lang_for_deck)
-                deck_col_idx = headers.index("Deck") if "Deck" in headers else -1
-                if deck_col_idx != -1:
-                    for row_copy in exported_rows:
-                        if len(row_copy) > deck_col_idx:
-                            row_copy[deck_col_idx] = hierarchical_deck
-                        else:
-                            row_copy.extend([""] * (deck_col_idx - len(row_copy) + 1))
-                            row_copy[deck_col_idx] = hierarchical_deck
-        except Exception as e:
-            logger.warning(f"Failed to resolve project hierarchical deck: {e}")
-
-        # Resolve destination path
+    def _resolve_sqlite_export_paths(
+        self,
+        *,
+        session_zid: str,
+        slug: str,
+        lang: str,
+        fav_prefix: str,
+        save_to_favorites: bool,
+    ) -> Tuple[Path, Dict[str, Any], Path, Path]:
         fav_dir = resolve_favorites_output_dir(self.resolved_paths, self.config)
-
-        fav_prefix = ""
-        if self.config and hasattr(self.config, "get"):
-            fav_prefix = self.config.get(SEC_SETTINGS, "favorites_prefix", fallback="")
-
-        slug = session.get("slug", "")
-        lang = session.get("source_language") or language or "en"
-        filename_base = f"{session_zid}-{slug}.{lang}.tsv" if slug else f"{session_zid}.{lang}.tsv"
-        dest_filename = f"{fav_prefix}{filename_base}"
-
-        save_to_favorites = True
-        if self.config and hasattr(self.config, "getboolean"):
-            save_to_favorites = self.config.getboolean(SEC_SETTINGS, "save_to_favorites_on_export", fallback=True)
-        if save_to_favorites_override is not None:
-            save_to_favorites = save_to_favorites_override
-
         results_dir = resolve_results_dir(self.resolved_paths, self.config)
-        if save_to_favorites:
-            import_path = _resolve_contained_export_path(fav_dir, dest_filename, label="favorites export")
-        else:
-            import_path = _resolve_contained_export_path(
-                results_dir, f"temp_import_{dest_filename}", label="temporary favorites export"
+        root_dir = fav_dir if save_to_favorites else results_dir
+        try:
+            dest_plan = tsv_contracts.plan_session_export_destination(
+                session_zid, slug, lang, fav_prefix, save_to_favorites=save_to_favorites
             )
-        import_path.parent.mkdir(parents=True, exist_ok=True)
+        except tsv_contracts.TsvContractError as err:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
 
-        comments = []
-        export_mapping = _load_optional_anki_mapping(self.resolved_paths)
-        with self._tsv_fallback.file_lock(import_path):
-            self._tsv_fallback.save_tsv_rows_safely(
-                import_path,
-                comments,
-                headers,
-                exported_rows,
-                purpose=tsv_contracts.TSV_WRITE_PURPOSE_STUDY,
-                mapping=export_mapping,
-            )
+        import_path = _resolve_checked_export_destination(
+            root_dir,
+            dest_plan["rel_parts"],
+            label="favorites export" if save_to_favorites else "temporary favorites export",
+            refuse_hardlink_adoption=(dest_plan["mode"] == "legacy_flat"),
+        )
+        return import_path, dest_plan, fav_dir, results_dir
 
+    def export_favorites(
+        self,
+        session_zid: str,
+        selected_row_ids: Optional[List[int]] = None,
+        save_to_favorites_override: Optional[bool] = None,
+        send_to_anki_override: Optional[bool] = None,
+        language: Optional[str] = None,
+        zid: Optional[str] = None,
+        trace_id: Optional[str] = None,
+        target_coordinates: Optional[List[Any]] = None,
+        token_orders: Optional[List[Any]] = None,
+        visual_indices: Optional[List[Any]] = None,
+        rendered_manifest: Optional[Any] = None,
+        overview: bool = False,
+        fingerprint: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Atomically export selected rows from one committed SQLite snapshot to a bounded owned study TSV.
+        Stages output before selection update and publishes before commit; never dispatches on failed commit.
+        """
+        zid = zid or session_zid or generate_unique_zid()
+        if target_coordinates is not None:
+            try:
+                reword.validate_session_targets(session_zid, target_coordinates)
+            except ValueError as exc:
+                raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+
+        pinned_mapping = _load_pinned_anki_mapping(self.resolved_paths, self.config)
+        fav_prefix = (
+            self.config.get(SEC_SETTINGS, "favorites_prefix", fallback="")
+            if self.config and hasattr(self.config, "get")
+            else ""
+        )
+        save_to_favorites = (
+            self.config.getboolean(SEC_SETTINGS, "save_to_favorites_on_export", fallback=True)
+            if self.config and hasattr(self.config, "getboolean")
+            else True
+        )
+        if save_to_favorites_override is not None:
+            save_to_favorites = bool(save_to_favorites_override)
+
+        send_to_anki = (
+            self.config.getboolean(SEC_SETTINGS, "send_to_anki_after_export", fallback=False)
+            if self.config and hasattr(self.config, "getboolean")
+            else False
+        )
+        if send_to_anki_override is not None:
+            send_to_anki = bool(send_to_anki_override)
+
+        detach = (
+            self.config.getboolean(SEC_SETTINGS, "detach_import_on_send", fallback=True)
+            if self.config and hasattr(self.config, "getboolean")
+            else True
+        )
+        show_window = (
+            self.config.getboolean(SEC_SETTINGS, "show_import_window", fallback=False)
+            if self.config and hasattr(self.config, "getboolean")
+            else False
+        )
+
+        published = False
+        import_path: Optional[Path] = None
+        staged_path: Optional[Path] = None
+        detached_input_path: Optional[Path] = None
+        exported_rows: List[List[str]] = []
+        selection_state = "skipped"
+
+        try:
+            with self.db.transaction(zid=zid) as conn:
+                bundle = self.db.get_session_bundle(session_zid, parse_json=True, zid=zid, connection=conn)
+                if not bundle or not bundle.get("session"):
+                    raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{session_zid}' not found in SQLite database")
+
+                restored_base = self.restore_session(
+                    session_zid,
+                    include_overview_selections=False,
+                    connection=conn,
+                    _pinned_mapping=pinned_mapping,
+                    _preloaded_bundle=bundle,
+                )
+                if fingerprint:
+                    current_fp = canonical_sqlite_fingerprint(restored_base)
+                    if fingerprint != current_fp:
+                        raise StructuredError(
+                            ErrorCode.ROW_STALE,
+                            f"Row content hash mismatch. Rendered: {fingerprint}, Current: {current_fp}",
+                        )
+
+                restored = (
+                    self.restore_session(
+                        session_zid,
+                        include_overview_selections=True,
+                        connection=conn,
+                        _pinned_mapping=pinned_mapping,
+                        _preloaded_bundle=bundle,
+                    )
+                    if overview
+                    else restored_base
+                )
+                if restored.get("legacy_export_blocked_reason"):
+                    raise StructuredError(ErrorCode.AMBIGUOUS_OCCURRENCE, str(restored["legacy_export_blocked_reason"]))
+
+                headers = list(restored.get("headers") or [])
+                data_rows = [list(r) for r in (restored.get("data_rows") or [])]
+                db_words = restored.get("words", [])
+                session = restored.get("session", {})
+
+                actual_export_rows, selected_col_idx, export_selection_mode = self._resolve_sqlite_export_rows_in_tx(
+                    session_zid=session_zid,
+                    restored=restored,
+                    headers=headers,
+                    data_rows=data_rows,
+                    session=session,
+                    pinned_mapping=pinned_mapping,
+                    selected_row_ids=selected_row_ids,
+                    language=language,
+                    target_coordinates=target_coordinates,
+                    token_orders=token_orders,
+                    visual_indices=visual_indices,
+                    rendered_manifest=rendered_manifest,
+                )
+
+                if not actual_export_rows:
+                    logger.warning("No rows to export based on selection mode.")
+                    return {
+                        "status": "skipped",
+                        "session_zid": session_zid,
+                        "message": "Warning: No rows to export based on selection mode. Export skipped.",
+                    }
+
+                for row_id in actual_export_rows:
+                    if 0 <= row_id < len(data_rows):
+                        row_copy = list(data_rows[row_id])
+                        if selected_col_idx != -1:
+                            if len(row_copy) > selected_col_idx:
+                                row_copy[selected_col_idx] = "1"
+                            else:
+                                row_copy.extend([""] * (selected_col_idx - len(row_copy) + 1))
+                                row_copy[selected_col_idx] = "1"
+                        exported_rows.append(row_copy)
+
+                if not exported_rows:
+                    return {
+                        "status": "skipped",
+                        "session_zid": session_zid,
+                        "message": "Warning: None of the selected row indices were valid.",
+                    }
+
+                self._apply_project_deck_in_tx(conn, session_zid, session, headers, exported_rows, language)
+
+                slug = session.get("slug", "")
+                lang = session.get("source_language") or language or "en"
+                import_path, dest_plan, _fav_dir, results_dir = self._resolve_sqlite_export_paths(
+                    session_zid=session_zid,
+                    slug=slug,
+                    lang=lang,
+                    fav_prefix=fav_prefix,
+                    save_to_favorites=save_to_favorites,
+                )
+
+                study_bytes = tsv_contracts.serialize_study_tsv(
+                    headers,
+                    exported_rows,
+                    mapping=pinned_mapping,
+                    line_ending="\n",
+                    sanitize_translations=True,
+                ).encode("utf-8")
+
+                # Stage complete study bytes (and detached operation-owned input if requested) BEFORE SQL selection or publish
+                staged_path = _stage_bytes_exclusive(import_path, study_bytes)
+                if send_to_anki and detach:
+                    detached_input_path = _stage_operation_detached_copy(
+                        results_dir, zid, dest_plan["basename"], study_bytes
+                    )
+
+                # Uncommitted SQLite selection update inside BEGIN IMMEDIATE (rolls back automatically if replace fails)
+                if export_selection_mode == "selected":
+                    selected_set = set(actual_export_rows)
+                    selected_words = [w for idx_w, w in enumerate(db_words) if idx_w in selected_set]
+                    self._apply_sqlite_export_selection_in_tx(
+                        conn, session_zid, selected_words, overview=bool(overview), zid=zid
+                    )
+                    selection_state = "committed"
+
+                # Atomic publication under canonical output file lock
+                with self._tsv_fallback.file_lock(import_path):
+                    os.replace(staged_path, import_path)
+                    staged_path = None
+                    published = True
+        except StructuredError:
+            _cleanup_owned_scratch_paths(staged_path, detached_input_path)
+            raise
+        except Exception as exc:
+            _cleanup_owned_scratch_paths(staged_path, detached_input_path)
+            if published and import_path is not None:
+                # Publication already succeeded while SQLite commit failed: preserve published file, never auto-dispatch.
+                raise StructuredError(
+                    ErrorCode.DESK_FAILED,
+                    f"Export published to '{import_path.name}', but committing source selection failed: {exc}",
+                    details={
+                        "export_effects": {
+                            "prepared": True,
+                            "favorites_saved": bool(save_to_favorites),
+                            "published_artifact": str(import_path),
+                            "source_selection_state": "failed",
+                            "import_state": "not_requested",
+                        },
+                        "published_artifact": str(import_path),
+                        "source_selection_committed": False,
+                        "import_started": False,
+                        "session_zid": session_zid,
+                    },
+                ) from exc
+            raise StructuredError(ErrorCode.DESK_FAILED, f"Failed to publish export: {exc}") from exc
+
+        assert import_path is not None
         if save_to_favorites:
             logger.info(f"Exported favorites to {import_path}")
         else:
             logger.info(f"Exported temporary file for Anki import to {import_path}")
 
-        send_to_anki = False
-        if self.config and hasattr(self.config, "getboolean"):
-            send_to_anki = self.config.getboolean(SEC_SETTINGS, "send_to_anki_after_export", fallback=False)
-        if send_to_anki_override is not None:
-            send_to_anki = send_to_anki_override
+        base_effects = {
+            "prepared": True,
+            "favorites_saved": bool(save_to_favorites),
+            "published_artifact": str(import_path),
+            "source_selection_state": selection_state,
+        }
 
+        # All DB transactions and file locks are released before launching any external importer.
         if send_to_anki:
-            detach = True
-            show_window = False
-            if self.config and hasattr(self.config, "getboolean"):
-                detach = self.config.getboolean(SEC_SETTINGS, "detach_import_on_send", fallback=True)
-                show_window = self.config.getboolean(SEC_SETTINGS, "show_import_window", fallback=False)
-
             if detach:
-                show_window = False
-                pid, log_path = dispatch_export_import(import_path, self.config, self.resolved_paths,
-                    zid, trace_id, save_to_favorites, detached=True)
+                importer_target = detached_input_path or import_path
+                pid, log_path = dispatch_export_import(
+                    importer_target,
+                    self.config,
+                    self.resolved_paths,
+                    zid,
+                    trace_id,
+                    save_to_favorites,
+                    detached=True,
+                    published_artifact=str(import_path),
+                    source_selection_state=selection_state,
+                )
                 return {
                     "import_started": True,
-                    "show_window": show_window,
+                    "show_window": False,
                     "pid": pid,
                     "log": log_path,
                     "tsv": str(import_path),
+                    "detached_input_tsv": str(importer_target),
+                    "session_zid": session_zid,
                     "note": "safe to close the window",
                     "delivery_state": "import_started",
                     "exported_count": len(exported_rows),
+                    "export_effects": {**base_effects, "import_state": "started"},
                 }
-            else:
-                success, output = dispatch_export_import(import_path, self.config, self.resolved_paths,
-                    zid, trace_id, save_to_favorites, detached=False)
-                if success:
-                    return {
-                        "import_complete": True,
-                        "show_window": show_window,
-                        "output": output,
-                        "delivery_state": "import_complete",
-                        "exported_count": len(exported_rows),
-                    }
-                else:
-                    raise export_import_failure(save_to_favorites, 'failed')
-        else:
-            if save_to_favorites:
-                show_window = False
-                if self.config and hasattr(self.config, "getboolean"):
-                    show_window = self.config.getboolean(SEC_SETTINGS, "show_import_window", fallback=False)
+            success, output = dispatch_export_import(
+                import_path,
+                self.config,
+                self.resolved_paths,
+                zid,
+                trace_id,
+                save_to_favorites,
+                detached=False,
+                published_artifact=str(import_path),
+                source_selection_state=selection_state,
+            )
+            if success:
                 return {
                     "import_complete": True,
                     "show_window": show_window,
-                    "output": f"SUCCESS: Exported to {import_path}",
-                    "delivery_state": "favorites_saved",
+                    "output": output,
+                    "tsv": str(import_path),
+                    "session_zid": session_zid,
+                    "delivery_state": "import_complete",
                     "exported_count": len(exported_rows),
+                    "export_effects": {**base_effects, "import_state": "complete"},
                 }
-            else:
-                return {
-                    "status": "success",
-                    "message": "SUCCESS: Ready for Anki (no favorites file created)",
-                    "delivery_state": "ready",
-                    "exported_count": len(exported_rows),
-                }
+            raise export_import_failure(
+                save_to_favorites,
+                "failed",
+                published_artifact=str(import_path),
+                source_selection_state=selection_state,
+            )
+
+        if save_to_favorites:
+            return {
+                "import_complete": True,
+                "show_window": show_window,
+                "output": f"SUCCESS: Exported to {import_path}",
+                "tsv": str(import_path),
+                "session_zid": session_zid,
+                "delivery_state": "favorites_saved",
+                "exported_count": len(exported_rows),
+                "export_effects": {**base_effects, "import_state": "not_requested"},
+            }
+        return {
+            "status": "success",
+            "message": "SUCCESS: Ready for Anki (no favorites file created)",
+            "tsv": str(import_path),
+            "session_zid": session_zid,
+            "delivery_state": "ready",
+            "exported_count": len(exported_rows),
+            "export_effects": {**base_effects, "import_state": "not_requested"},
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -12127,6 +12333,118 @@ def _resolve_contained_export_path(
             f"Refusing {label} path escaping authorized directory.",
         )
     return resolved_dest
+
+
+def _resolve_checked_export_destination(
+    root_dir: Path,
+    rel_parts: Sequence[str],
+    *,
+    label: str,
+    forbid_alias_paths: Sequence[Path] = (),
+    refuse_hardlink_adoption: bool = False,
+) -> Path:
+    """Validate multi-segment export destination for containment, symlink/junction redirection, hardlinks, and path budget."""
+    if not rel_parts:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Empty {label} destination.")
+    for seg in rel_parts:
+        if not isinstance(seg, str) or not bundle_contracts.is_safe_path_component(seg, max_len=255):
+            raise StructuredError(
+                ErrorCode.INVALID_PAYLOAD,
+                f"Refusing unsafe {label} path component {tsv_contracts.bounded_diag(seg)}.",
+            )
+    root_real = Path(os.path.realpath(str(root_dir)))
+    candidate = root_real.joinpath(*rel_parts)
+    # Walk every existing ancestor between root_real and candidate to catch redirected symlinks/junctions
+    cur = root_real
+    for seg in rel_parts[:-1]:
+        cur = cur / seg
+        if cur.exists() or cur.is_symlink():
+            cur_real = Path(os.path.realpath(str(cur)))
+            if cur_real != root_real and not cur_real.is_relative_to(root_real):
+                raise StructuredError(
+                    ErrorCode.INVALID_PAYLOAD,
+                    f"Refusing {label} through redirected parent directory '{seg}'.",
+                )
+    dest_real = Path(os.path.realpath(str(candidate)))
+    if dest_real == root_real or not dest_real.is_relative_to(root_real):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Refusing {label} path escaping authorized directory.")
+    if sys.platform == "win32" and len(str(candidate)) > 250:
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            f"Refusing {label} path exceeding Windows path budget ({len(str(candidate))} chars).",
+        )
+    for forbidden in forbid_alias_paths:
+        if _paths_alias_same_file(candidate, Path(forbidden)):
+            raise StructuredError(ErrorCode.INVALID_STATE, f"Refusing {label} aliasing protected source file.")
+    if refuse_hardlink_adoption and candidate.exists():
+        try:
+            st = os.stat(candidate)
+            if getattr(st, "st_nlink", 1) > 1:
+                raise StructuredError(
+                    ErrorCode.INVALID_STATE,
+                    f"Refusing {label} over hardlinked pre-existing file '{candidate.name}'.",
+                )
+        except OSError:
+            pass
+    return candidate
+
+
+def _stage_bytes_exclusive(target_path: Path, payload_bytes: bytes) -> Path:
+    """Create parent dir and stage complete bytes into an exclusive sibling temp file with fsync."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = target_path.parent / f".kwtmp.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp"
+    fd = -1
+    try:
+        fd = os.open(str(temp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(payload_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        return temp_path
+    except Exception:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if temp_path.exists():
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _stage_operation_detached_copy(
+    results_dir: Path,
+    zid: str,
+    basename: str,
+    payload_bytes: bytes,
+) -> Path:
+    """Create an immutable operation-owned study file for a detached importer subprocess."""
+    op_id = f"op_{os.getpid()}_{uuid.uuid4().hex[:12]}"
+    try:
+        rel_parts = tsv_contracts.plan_detached_import_rel_parts(op_id, basename)
+    except tsv_contracts.TsvContractError as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+    det_path = _resolve_checked_export_destination(results_dir, rel_parts, label="detached import input")
+    staged = _stage_bytes_exclusive(det_path, payload_bytes)
+    try:
+        os.replace(staged, det_path)
+    except Exception:
+        _cleanup_owned_scratch_paths(staged)
+        raise
+    return det_path
+
+
+def _cleanup_owned_scratch_paths(*paths: Optional[Path]) -> None:
+    for p in paths:
+        if p is not None and p.exists():
+            try:
+                os.remove(p)
+            except OSError:
+                pass
 
 
 def _read_validated_companion_source(txt_path: Path, *, has_nonempty_sentences: bool) -> str:
@@ -20169,12 +20487,6 @@ def core_export(
                     is_external_tsv = True
 
             if not is_external_tsv:
-                if fingerprint:
-                    restored = adapter.restore_session(sess_zid)
-                    current_fp = canonical_sqlite_fingerprint(restored)
-                    if fingerprint != current_fp:
-                        raise StructuredError(ErrorCode.ROW_STALE, f"Row content hash mismatch. Rendered: {fingerprint}, Current: {current_fp}")
-
                 res = adapter.export_favorites(
                     session_zid=sess_zid,
                     selected_row_ids=selected_row_ids,
@@ -20186,6 +20498,7 @@ def core_export(
                     visual_indices=visual_indices,
                     rendered_manifest=rendered_manifest,
                     overview=bool(overview),
+                    fingerprint=fingerprint,
                 )
                 if isinstance(res, dict):
                     res["zid"] = zid
@@ -20280,20 +20593,52 @@ def cmd_export(args):
         sys.exit(1)
 
 
-def export_import_failure(favorites_saved, import_state):
-    return StructuredError(ErrorCode.DESK_FAILED, 'Export prepared; Anki import did not complete normally',
-        details=dict(export_effects=dict(prepared=True, favorites_saved=bool(favorites_saved),
-                                        import_state=import_state)))
+def export_import_failure(
+    favorites_saved,
+    import_state,
+    *,
+    published_artifact: Optional[str] = None,
+    source_selection_state: str = "committed",
+):
+    effects: Dict[str, Any] = {
+        "prepared": True,
+        "favorites_saved": bool(favorites_saved),
+        "import_state": import_state,
+        "source_selection_state": source_selection_state,
+    }
+    if published_artifact:
+        effects["published_artifact"] = str(published_artifact)
+    return StructuredError(
+        ErrorCode.DESK_FAILED,
+        "Export prepared; Anki import did not complete normally",
+        details={"export_effects": effects},
+    )
 
 
-def dispatch_export_import(path, config, paths, zid, trace_id, favorites_saved, *, detached):
+def dispatch_export_import(
+    path,
+    config,
+    paths,
+    zid,
+    trace_id,
+    favorites_saved,
+    *,
+    detached,
+    published_artifact: Optional[str] = None,
+    source_selection_state: str = "committed",
+):
     """Keep prepared-file evidence when an unmanaged importer loses acknowledgement."""
     try:
         if detached:
             return run_detached_import(path, config, paths, zid, trace_id=trace_id)
         return run_synchronous_import(path, config, paths, zid=zid, trace_id=trace_id)
     except Exception as exc:
-        raise export_import_failure(favorites_saved, 'unknown') from exc
+        raise export_import_failure(
+            favorites_saved,
+            "unknown",
+            published_artifact=(published_artifact or str(path)),
+            source_selection_state=source_selection_state,
+        ) from exc
 
 
 def _resolve_safe_tsv_study_destination(
@@ -20596,6 +20941,13 @@ def execute_export(
                             f"Study export published to '{import_path}', but updating source selection in "
                             f"'{tsv_path.name}' failed: {src_err}",
                             details={
+                                "export_effects": {
+                                    "prepared": True,
+                                    "favorites_saved": bool(save_to_favorites),
+                                    "published_artifact": str(import_path),
+                                    "source_selection_state": "failed",
+                                    "import_state": "not_requested",
+                                },
                                 "published_artifact": str(import_path),
                                 "source_selection_committed": False,
                                 "import_started": False,

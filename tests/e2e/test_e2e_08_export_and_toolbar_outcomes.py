@@ -1210,3 +1210,82 @@ def test_e2e_08_step717_phase2_work_coverage_parity_and_refresh_vs_submit_race(
         "endPhase": "succeeded",
         "applied": ["LIVE-BEFORE", "LIVE-AFTER"],
     }
+
+
+def test_e2e_08_step722_phase4_partial_selection_failure_and_explicit_resend(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.22 Task 4.6: Export distinguishes published file + failed selection, blocks silent retry, supports explicit resend & transfer skip."""
+    zid = e2e_world.seed_two_sentence_session("20261225060809")
+    e2e_world.open_desk(e2e_page, zid)
+
+    row0 = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
+    row0.click()
+    expect(row0).to_have_attribute("data-selected", "1")
+
+    seen_calls: list[str] = []
+
+    def _partial_selection_failure(route) -> None:
+        seen_calls.append(route.request.url)
+        route.fulfill(
+            status=500,
+            content_type="application/json",
+            body=json.dumps({
+                "status": "error",
+                "error_code": "DESK_FAILED",
+                "message": "Export published, but source selection failed",
+                "details": {
+                    "export_effects": {
+                        "prepared": True,
+                        "favorites_saved": True,
+                        "published_artifact": f"C:\\favorites\\{zid}-sample.de.tsv",
+                        "source_selection_state": "failed",
+                        "import_state": "not_requested",
+                    }
+                },
+            }),
+        )
+
+    e2e_page.route("**/session/export", _partial_selection_failure)
+    e2e_page.get_by_test_id("kw-btn-export").click()
+
+    status_banner = e2e_page.get_by_test_id("kw-export-status")
+    expect(status_banner).to_be_visible()
+    expect(status_banner).to_contain_text(f"{zid}-sample.de.tsv")
+    expect(status_banner).to_contain_text("source selection failed")
+    expect(status_banner).to_contain_text("Anki import was not started")
+    resend_btn = e2e_page.get_by_test_id("kw-export-resend")
+    expect(resend_btn).to_be_visible()
+    assert len(seen_calls) == 1, "Must not silently auto-retry after partial failure"
+
+    # Explicit Resend after removing fault succeeds cleanly against real SQLite + Favorites
+    e2e_page.unroute("**/session/export", _partial_selection_failure)
+    with e2e_page.expect_response(lambda r: "/session/export" in r.url and r.status == 200):
+        resend_btn.click()
+
+    expect(status_banner).to_be_hidden()
+    expect(e2e_page.locator(".kw-toast-success").last).to_contain_text("1 card saved to favorites")
+    tsv_files = list(e2e_world.favorites_dir.glob(f"{zid}-*.tsv"))
+    assert len(tsv_files) == 1
+
+    # Pure browser ExportOperation classification for validated read-only transfer + import_started
+    transfer_classified = e2e_page.evaluate(
+        """(sessionZid) => window.ExportOperation.classify({
+            ok: true,
+            data: {
+                status: 'success',
+                data: {
+                    session_zid: sessionZid,
+                    delivery_state: 'import_started',
+                    exported_count: 1,
+                    source_selection_skipped: true,
+                }
+            }
+        }, {session: sessionZid})""",
+        zid,
+    )
+    assert transfer_classified["phase"] == "succeeded"
+    assert "queued for Anki import" in transfer_classified["message"]
+    assert "source selection skipped" in transfer_classified["message"]
+    assert "exported to Anki" not in transfer_classified["message"]

@@ -4078,3 +4078,42 @@ def test_step722_phase3_working_study_and_transfer_tsv_pure_contracts() -> None:
     ):
         with pytest.raises(tc.TsvContractError):
             tc.classify_tsv_bytes(bad_bytes)
+
+
+def test_step722_phase4_bounded_export_destination_policy_pure_contracts() -> None:
+    """Step 7.22 Phase 4 (Task 4.2): Bounded distinct export destination policy and owner digest separation."""
+    import kardenwort_tsv_contracts as tc
+
+    # 1. Ambiguous Cat/Dog concatenation & case-only differences produce distinct contained destinations
+    p_cat = tc.plan_session_export_destination("lesson-one", "test", "en")
+    p_dog = tc.plan_session_export_destination("lesson", "one-test", "en")
+    p_case = tc.plan_session_export_destination("Lesson", "one-test", "en")
+    assert p_cat["mode"] == "owner_contained" and p_dog["mode"] == "owner_contained"
+    assert len({p_cat["rel_parts"], p_dog["rel_parts"], p_case["rel_parts"]}) == 3
+    assert p_cat["basename"].endswith(".en.tsv") and p_dog["basename"].endswith(".en.tsv")
+
+    # Same-owner repeat call is 100% deterministic
+    assert tc.plan_session_export_destination("lesson-one", "test", "en") == p_cat
+
+    # 2. Unambiguous 14-digit ZID preserves legacy flat name; suffixed twin uses distinct owner_contained path
+    p_14 = tc.plan_session_export_destination("20261225231001", "1-fox", "en")
+    p_twin = tc.plan_session_export_destination("20261225231001-1", "fox", "en")
+    assert p_14["mode"] == "legacy_flat" and p_14["rel_parts"] == ("20261225231001-1-fox.en.tsv",)
+    assert p_twin["mode"] == "owner_contained" and p_twin["rel_parts"] != p_14["rel_parts"]
+    assert p_twin["basename"].startswith("20261225231001") and p_twin["basename"].endswith(".en.tsv")
+
+    # 3. Overlength 128-char ZID + 128-char slug stays bounded; unsafe prefix/slug/lang fails closed
+    p_long = tc.plan_session_export_destination("z" * 128, "s" * 128, "de")
+    assert p_long["mode"] == "owner_contained" and len(p_long["basename"]) <= 140
+    for bad_args in (
+        ("20261225231001", 'bad"slug', "de", ""),
+        ("20261225231001", "ok", "de", "../escape_"),
+        ("20261225231001", "ok", "CON", ""),
+        ("CON", "ok", "de", ""),
+    ):
+        with pytest.raises(tc.TsvContractError):
+            tc.plan_session_export_destination(*bad_args)
+
+    # 4. Detached import rel parts are bounded and contained
+    det = tc.plan_detached_import_rel_parts("op_12345_abcdef", "20261225231001-fox.en.tsv")
+    assert det == ("_kardenwort_exports", "detached_import", "op_12345_abcdef", "20261225231001-fox.en.tsv")

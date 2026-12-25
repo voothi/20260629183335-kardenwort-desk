@@ -10,8 +10,21 @@
         if (!value || value.prepared !== true || typeof value.favorites_saved !== 'boolean') return null;
         return ['not_requested','failed','unknown'].indexOf(value.import_state) === -1 ? null : value;
     }
+    function artifactLabel(value) {
+        if (!value || typeof value.published_artifact !== 'string' || !value.published_artifact) return '';
+        var parts = value.published_artifact.split(/[\\/]/);
+        return parts[parts.length - 1] || '';
+    }
     function partial(value) {
-        var saved = value.favorites_saved ? 'Favorites saved; ' : 'Export file prepared; ';
+        var name = artifactLabel(value);
+        var fileTag = name ? ' (' + name + ')' : '';
+        var saved = (value.favorites_saved ? 'Favorites saved' : 'Export file prepared') + fileTag + '; ';
+        if (value.source_selection_state === 'failed' || value.source_selection_state === 'unknown') {
+            var selText = value.source_selection_state === 'failed'
+                ? 'source selection failed to commit and Anki import was not started.'
+                : 'source selection outcome is unknown and Anki import was not started.';
+            return {phase:'partial',message:saved + selText + ' Review the exported file before resending.'};
+        }
         var importText = value.import_state === 'failed' ? 'Anki import failed and may have partial effects.' : 'Anki import outcome unknown.';
         return {phase:'partial',message:saved + importText + ' Check Anki before resending; completion cannot be confirmed here.'};
     }
@@ -35,7 +48,9 @@
         var count = payload.exported_count;
         if (!Object.prototype.hasOwnProperty.call(outcomes,payload.delivery_state)) return {phase:'unknown'};
         if (!Number.isInteger(count) || count < 1) return {phase:'unknown'};
-        return {phase:'succeeded',message:count + (count === 1 ? ' card ' : ' cards ') + outcomes[payload.delivery_state]};
+        var msg = count + (count === 1 ? ' card ' : ' cards ') + outcomes[payload.delivery_state];
+        if (payload.source_selection_skipped === true) msg += ' (source selection skipped)';
+        return {phase:'succeeded',message:msg};
     }
     function busy(state) { return ['saving','pending'].indexOf(state.phase) !== -1; }
     function risky(state) { return ['unknown','partial'].indexOf(state.phase) !== -1; }

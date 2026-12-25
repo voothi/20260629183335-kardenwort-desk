@@ -8842,3 +8842,343 @@ def test_step722_phase3_f2_f3_f7_working_files_canonical_lock_and_transfer_prote
         rec_bundle = db.get_session_bundle(rec_zid)
         assert rec_bundle is not None and len(rec_bundle["words"]) == 3
         assert (1, 5) in fx.env["adapter"].get_overview_selection_coords(rec_zid)
+
+
+def _step722_p4_post_export(
+    base_url: str, token: str, endpoint: str, body: dict[str, Any]
+) -> tuple[int, dict[str, Any]]:
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(
+        f"{base_url}{endpoint}",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-API-Token": token},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        return err.code, json.loads(err.read().decode("utf-8"))
+
+
+def _step722_p4_seed_session(
+    db: KardenwortDB,
+    zid: str,
+    slug: str,
+    lemma: str,
+    word_dest: str,
+    *,
+    lang: str = "en",
+    selected: int = 0,
+) -> None:
+    db.save_session_bundle(
+        session={
+            "zid": zid,
+            "slug": slug,
+            "source_language": lang,
+            "target_language": "ru",
+            "text_mode": "single",
+            "source_raw_text": f"{lemma}.",
+        },
+        sentences=[{"session_zid": zid, "sentence_index": 1, "sentence_source": f"{lemma}.", "sentence_destination": f"{word_dest}."}],
+        words=[{
+            "session_zid": zid,
+            "sentence_index": 1,
+            "token_order": 0,
+            "quotation": lemma,
+            "lemma": lemma,
+            "word_destination": word_dest,
+            "selected": selected,
+        }],
+    )
+
+
+def test_step722_phase4_f4_f8_bounded_destination_ownership_and_failure_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7.22 Tasks 4.1, 4.2, 4.4: Bounded distinct export ownership, Cat/Dog isolation, overlength & detached inputs."""
+    import os
+    from kardenwort_desk import ErrorCode, StructuredError
+
+    with _AdminControllerFixture(tmp_path / "p4_f4", token="p4-f4-tok") as fx:
+        db: KardenwortDB = fx.env["db"]
+        adapter: SqliteStorageAdapter = fx.env["adapter"]
+        cfg = fx.env["config"]
+        paths = fx.env["resolved_paths"]
+        fav_dir = desk.resolve_favorites_output_dir(paths, cfg)
+        fav_dir.mkdir(parents=True, exist_ok=True)
+        cfg.set("settings", "send_to_anki_after_export", "false")
+        cfg.set("settings", "save_to_favorites_on_export", "true")
+        cfg.set("settings", "favorites_prefix", "")
+
+        # 1. F4: Cat/Dog ambiguous concatenation via both HTTP endpoints -> distinct recoverable files in either order
+        _step722_p4_seed_session(db, "lesson-one", "test", "Cat", "kot")
+        _step722_p4_seed_session(db, "lesson", "one-test", "Dog", "sobaka")
+        st_cat, pay_cat = _step722_p4_post_export(
+            fx.base_url, fx.token, "/session/export",
+            {"session_zid": "lesson-one", "language": "en", "target_coordinates": [{"sentence_idx": 1, "token_order": 0}]},
+        )
+        st_dog, pay_dog = _step722_p4_post_export(
+            fx.base_url, fx.token, "/api/v1/export",
+            {"session_zid": "lesson", "language": "en", "selected_row_ids": [0]},
+        )
+        assert st_cat == 200 and st_dog == 200, (pay_cat, pay_dog)
+        cat_path = Path(str(pay_cat["data"]["output"]).replace("SUCCESS: Exported to ", "").strip())
+        dog_path = Path(str(pay_dog["data"]["output"]).replace("SUCCESS: Exported to ", "").strip())
+        assert cat_path.is_file() and dog_path.is_file()
+        assert not os.path.samefile(cat_path, dog_path)
+        assert "Cat" in cat_path.read_text(encoding="utf-8") and "Dog" not in cat_path.read_text(encoding="utf-8")
+        assert "Dog" in dog_path.read_text(encoding="utf-8") and "Cat" not in dog_path.read_text(encoding="utf-8")
+        assert cat_path.name.endswith(".en.tsv") and dog_path.name.endswith(".en.tsv")
+
+        # Same-owner repeat export updates the exact same owned path cleanly
+        st_cat2, pay_cat2 = _step722_p4_post_export(
+            fx.base_url, fx.token, "/session/export",
+            {"session_zid": "lesson-one", "language": "en", "target_coordinates": [{"sentence_idx": 1, "token_order": 0}]},
+        )
+        assert st_cat2 == 200
+        cat_path2 = Path(str(pay_cat2["data"]["output"]).replace("SUCCESS: Exported to ", "").strip())
+        assert os.path.samefile(cat_path, cat_path2)
+
+        # 2. Case-only difference on Windows ('Lesson' vs 'lesson') and 14-digit vs suffixed twin stay separated
+        _step722_p4_seed_session(db, "Lesson", "one-test", "Wolf", "volk")
+        st_wolf, pay_wolf = _step722_p4_post_export(
+            fx.base_url, fx.token, "/session/export",
+            {"session_zid": "Lesson", "language": "en", "target_coordinates": [{"sentence_idx": 1, "token_order": 0}]},
+        )
+        assert st_wolf == 200
+        wolf_path = Path(str(pay_wolf["data"]["output"]).replace("SUCCESS: Exported to ", "").strip())
+        assert wolf_path.is_file() and not os.path.samefile(wolf_path, dog_path)
+        assert "Dog" in dog_path.read_text(encoding="utf-8")
+        assert "Wolf" in wolf_path.read_text(encoding="utf-8")
+
+        base_zid = "20261225231001"
+        twin_zid = "20261225231001-1"
+        _step722_p4_seed_session(db, base_zid, "1-fox", "Fox", "lisa")
+        _step722_p4_seed_session(db, twin_zid, "fox", "Bear", "medved")
+        r_base = adapter.export_favorites(base_zid, selected_row_ids=[0], language="en")
+        r_twin = adapter.export_favorites(twin_zid, selected_row_ids=[0], language="en")
+        base_path = Path(str(r_base["output"]).replace("SUCCESS: Exported to ", "").strip())
+        twin_path = Path(str(r_twin["output"]).replace("SUCCESS: Exported to ", "").strip())
+        # Legacy unambiguous 14-digit name stays flat; suffixed twin stays contained and distinct
+        assert base_path == fav_dir / f"{base_zid}-1-fox.en.tsv"
+        assert not os.path.samefile(base_path, twin_path)
+        assert desk.extract_zid(base_path) == base_zid
+        assert desk.extract_zid(twin_path) == base_zid
+        assert "Fox" in base_path.read_text(encoding="utf-8") and "Bear" in twin_path.read_text(encoding="utf-8")
+
+        # 3. F8: Overlength 128-char ZID + 128-char slug publishes safely into bounded contained path;
+        #        when destination is rejected (unsafe prefix), cold read MUST keep selected=0 and 0 dispatches.
+        long_zid = "z" * 128
+        long_slug = "s" * 128
+        _step722_p4_seed_session(db, long_zid, long_slug, "Whale", "kit", selected=0)
+        cfg.set("settings", "favorites_prefix", "../escape_")
+        with pytest.raises(StructuredError) as bad_pref_err:
+            adapter.export_favorites(long_zid, selected_row_ids=[0], language="en")
+        assert bad_pref_err.value.error_code == ErrorCode.INVALID_PAYLOAD
+        assert db.get_words_by_session(long_zid)[0]["selected"] == 0
+
+        cfg.set("settings", "favorites_prefix", "")
+        st_long, pay_long = _step722_p4_post_export(
+            fx.base_url, fx.token, "/session/export",
+            {"session_zid": long_zid, "language": "en", "target_coordinates": [{"sentence_idx": 1, "token_order": 0}]},
+        )
+        assert st_long == 200, pay_long
+        long_path = Path(str(pay_long["data"]["output"]).replace("SUCCESS: Exported to ", "").strip())
+        assert long_path.is_file() and long_path.resolve().is_relative_to(fav_dir.resolve())
+        assert long_path.name.endswith(".en.tsv")
+        assert db.get_words_by_session(long_zid)[0]["selected"] == 1
+
+        # 4. Detached import uses an operation-owned immutable input file across overlapping exports
+        det_zid = "20261225231002"
+        db.save_session_bundle(
+            session={
+                "zid": det_zid, "slug": "detached-own", "source_language": "en",
+                "target_language": "ru", "text_mode": "single", "source_raw_text": "One. Two.",
+            },
+            sentences=[
+                {"session_zid": det_zid, "sentence_index": 1, "sentence_source": "One."},
+                {"session_zid": det_zid, "sentence_index": 2, "sentence_source": "Two."},
+            ],
+            words=[
+                {"session_zid": det_zid, "sentence_index": 1, "token_order": 0, "quotation": "One", "lemma": "One", "word_destination": "odin", "selected": 0},
+                {"session_zid": det_zid, "sentence_index": 2, "token_order": 0, "quotation": "Two", "lemma": "Two", "word_destination": "dva", "selected": 0},
+            ],
+        )
+        captured_detached_paths: list[Path] = []
+
+        def _fake_detached_runner(tsv_in, *_args, **_kwargs):
+            captured_detached_paths.append(Path(tsv_in))
+            return (9991, str(Path(tsv_in).with_suffix(".log")))
+
+        monkeypatch.setattr(desk, "run_detached_import", _fake_detached_runner)
+        r_det1 = adapter.export_favorites(
+            det_zid, target_coordinates=[{"sentence_idx": 1, "token_order": 0}],
+            language="en", send_to_anki_override=True,
+        )
+        r_det2 = adapter.export_favorites(
+            det_zid, target_coordinates=[{"sentence_idx": 2, "token_order": 0}],
+            language="en", send_to_anki_override=True,
+        )
+        assert r_det1["delivery_state"] == "import_started" and r_det2["delivery_state"] == "import_started"
+        assert len(captured_detached_paths) == 2
+        assert not os.path.samefile(captured_detached_paths[0], captured_detached_paths[1])
+        assert "One" in captured_detached_paths[0].read_text(encoding="utf-8")
+        assert "Two" not in captured_detached_paths[0].read_text(encoding="utf-8")
+        assert "Two" in captured_detached_paths[1].read_text(encoding="utf-8")
+
+
+def test_step722_phase4_f5_f8_single_snapshot_admission_and_fault_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7.22 Tasks 4.1, 4.3, 4.5: Single-snapshot SQLite export admission, stale 409, and staging/replace/commit/import faults."""
+    import os
+    from kardenwort_desk import ErrorCode, StructuredError, canonical_sqlite_fingerprint
+
+    with _AdminControllerFixture(tmp_path / "p4_f5", token="p4-f5-tok") as fx:
+        db: KardenwortDB = fx.env["db"]
+        adapter: SqliteStorageAdapter = fx.env["adapter"]
+        cfg = fx.env["config"]
+        paths = fx.env["resolved_paths"]
+        fav_dir = desk.resolve_favorites_output_dir(paths, cfg)
+        fav_dir.mkdir(parents=True, exist_ok=True)
+        cfg.set("settings", "send_to_anki_after_export", "false")
+        cfg.set("settings", "save_to_favorites_on_export", "true")
+        cfg.set("settings", "favorites_prefix", "")
+
+        # 1. F5: Concurrent Save mutates WordDestination before export admission -> BOTH HTTP endpoints return 409 ROW_STALE
+        #        with zero file output and zero selection mutation.
+        f5_zid = "20261225231011"
+        _step722_p4_seed_session(db, f5_zid, "snap-race", "Haus", "OLD-DEST", selected=0)
+        fp_old = canonical_sqlite_fingerprint(adapter.restore_session(f5_zid))
+
+        # Mutate WordDestination from a second independent connection
+        with db.get_connection() as conn2:
+            conn2.execute("UPDATE words SET word_destination = 'NEW-EDIT' WHERE session_zid = ?;", (f5_zid,))
+
+        for endpoint, body in (
+            ("/session/export", {"session_zid": f5_zid, "language": "en", "fingerprint": fp_old, "target_coordinates": [{"sentence_idx": 1, "token_order": 0}]}),
+            ("/api/v1/export", {"session_zid": f5_zid, "language": "en", "fingerprint": fp_old, "selected_row_ids": [0]}),
+        ):
+            st_stale, pay_stale = _step722_p4_post_export(fx.base_url, fx.token, endpoint, body)
+            assert st_stale == 409 and pay_stale.get("error_code") == "ROW_STALE", (endpoint, st_stale, pay_stale)
+        assert db.get_words_by_session(f5_zid)[0]["selected"] == 0
+        assert not (fav_dir / f"{f5_zid}-snap-race.en.tsv").exists()
+
+        # Admitted export with fresh fingerprint exports exact admitted value and commits selected=1
+        fp_fresh = canonical_sqlite_fingerprint(adapter.restore_session(f5_zid))
+        st_ok, pay_ok = _step722_p4_post_export(
+            fx.base_url, fx.token, "/session/export",
+            {"session_zid": f5_zid, "language": "en", "fingerprint": fp_fresh, "target_coordinates": [{"sentence_idx": 1, "token_order": 0}]},
+        )
+        assert st_ok == 200, pay_ok
+        pub_path = Path(str(pay_ok["data"]["output"]).replace("SUCCESS: Exported to ", "").strip())
+        assert pub_path.is_file() and "NEW-EDIT" in pub_path.read_text(encoding="utf-8")
+        assert db.get_words_by_session(f5_zid)[0]["selected"] == 1
+        prior_bytes = pub_path.read_bytes()
+
+        # 2. Failed os.replace on BOTH first export (new session) and repeat export (existing artifact)
+        #    keeps cold selected=0, preserves prior artifact bit-for-bit, leaves 0 scratch files, and dispatches 0 importers.
+        rep_zid = "20261225231012"
+        _step722_p4_seed_session(db, rep_zid, "fail-first", "Tree", "derevo", selected=0)
+        importer_hits: list[Any] = []
+        monkeypatch.setattr(desk, "run_detached_import", lambda *a, **kw: (importer_hits.append(a) or (1, "log")))
+
+        orig_replace = os.replace
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "replace", lambda src, dst: (_ for _ in ()).throw(PermissionError("Simulated replace deny")))
+            # First export fails -> selected stays 0, no artifact
+            with pytest.raises(StructuredError):
+                adapter.export_favorites(rep_zid, selected_row_ids=[0], language="en", send_to_anki_override=True)
+            assert db.get_words_by_session(rep_zid)[0]["selected"] == 0
+            assert not (fav_dir / f"{rep_zid}-fail-first.en.tsv").exists()
+
+            # Repeat export on existing f5_zid fails -> prior artifact preserved bit-for-bit
+            with db.get_connection() as conn_rst:
+                conn_rst.execute("UPDATE words SET selected = 0 WHERE session_zid = ?;", (f5_zid,))
+            with pytest.raises(StructuredError):
+                adapter.export_favorites(f5_zid, selected_row_ids=[0], language="en", send_to_anki_override=True)
+            assert db.get_words_by_session(f5_zid)[0]["selected"] == 0
+            assert pub_path.read_bytes() == prior_bytes
+
+        assert importer_hits == []
+        assert list(fav_dir.glob(".kwtmp.*")) == []
+
+        # 3. Failed importer launch AFTER successful publication + selection commit reports export_effects clearly
+        def _boom_import(*_a, **_kw):
+            raise RuntimeError("AnkiConnect process failed to spawn")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(desk, "run_detached_import", _boom_import)
+            with pytest.raises(StructuredError) as imp_err:
+                adapter.export_favorites(rep_zid, selected_row_ids=[0], language="en", send_to_anki_override=True)
+        effects = (imp_err.value.details or {}).get("export_effects") or {}
+        assert effects.get("prepared") is True
+        assert effects.get("favorites_saved") is True
+        assert effects.get("import_state") == "unknown"
+        assert effects.get("published_artifact") and Path(effects["published_artifact"]).is_file()
+        assert db.get_words_by_session(rep_zid)[0]["selected"] == 1
+
+
+def test_step722_phase4_f5_f8_post_publication_commit_failure_and_hardlink_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7.22 Tasks 4.2, 4.5: Post-publication commit failure preserves artifact without dispatch; hardlinked file refused."""
+    import contextlib
+    import os
+    from kardenwort_desk import ErrorCode, StructuredError
+
+    with _AdminControllerFixture(tmp_path / "p4_commit", token="p4-com-tok") as fx:
+        db: KardenwortDB = fx.env["db"]
+        adapter: SqliteStorageAdapter = fx.env["adapter"]
+        cfg = fx.env["config"]
+        paths = fx.env["resolved_paths"]
+        fav_dir = desk.resolve_favorites_output_dir(paths, cfg)
+        fav_dir.mkdir(parents=True, exist_ok=True)
+        cfg.set("settings", "send_to_anki_after_export", "true")
+        cfg.set("settings", "save_to_favorites_on_export", "true")
+        cfg.set("settings", "favorites_prefix", "")
+
+        # 1. Hardlinked pre-existing file at legacy flat destination is refused BEFORE selection or overwrite
+        hl_zid = "20261225231021"
+        _step722_p4_seed_session(db, hl_zid, "hl-guard", "River", "reka", selected=0)
+        unrelated = tmp_path / "unrelated_owner.tsv"
+        unrelated.write_text("UNRELATED-OWNER-DATA\n", encoding="utf-8")
+        legacy_target = fav_dir / f"{hl_zid}-hl-guard.en.tsv"
+        os.link(unrelated, legacy_target)
+        with pytest.raises(StructuredError) as hl_err:
+            adapter.export_favorites(hl_zid, selected_row_ids=[0], language="en")
+        assert hl_err.value.error_code == ErrorCode.INVALID_STATE
+        assert unrelated.read_text(encoding="utf-8") == "UNRELATED-OWNER-DATA\n"
+        assert db.get_words_by_session(hl_zid)[0]["selected"] == 0
+
+        # 2. Failed SQLite commit AFTER os.replace publication preserves published file, keeps selected=0, and skips dispatch
+        cf_zid = "20261225231022"
+        _step722_p4_seed_session(db, cf_zid, "commit-fail", "Stone", "kamen", selected=0)
+        importer_hits: list[Any] = []
+        monkeypatch.setattr(desk, "run_detached_import", lambda *a, **kw: (importer_hits.append(a) or (1, "log")))
+
+        orig_tx = adapter.db.transaction
+
+        @contextlib.contextmanager
+        def _failing_commit_tx(*a, **kw):
+            with orig_tx(*a, **kw) as conn:
+                yield conn
+                raise sqlite3.OperationalError("Simulated commit I/O failure after publication")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(adapter.db, "transaction", _failing_commit_tx)
+            with pytest.raises(StructuredError) as cf_err:
+                adapter.export_favorites(cf_zid, selected_row_ids=[0], language="en")
+
+        effects = (cf_err.value.details or {}).get("export_effects") or {}
+        assert effects.get("prepared") is True
+        assert effects.get("favorites_saved") is True
+        assert effects.get("source_selection_state") == "failed"
+        assert effects.get("import_state") == "not_requested"
+        pub_file = Path(str(effects.get("published_artifact") or ""))
+        assert pub_file.is_file() and "Stone" in pub_file.read_text(encoding="utf-8")
+        assert importer_hits == []
+        assert db.get_words_by_session(cf_zid)[0]["selected"] == 0
