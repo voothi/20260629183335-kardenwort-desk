@@ -3972,3 +3972,17 @@ def test_step721_phase2_e7_helpers_and_snapshot_exact_type_and_final_policy_guar
         allow_dirty_vault_log_only=True,
     )
     assert len(all_final_errs) == 5
+
+    # 7. Fail-fast pre-stage proofs, zero redundant triple-runs, and transient remote error classifier
+    assert sc.REQUIRED_CERTIFYING_STAGES == (
+        "entropy", "E0", "E1", "E2", "E5", "combined", "clone", "holdout", "E7",
+    )
+    assert sc._is_transient_remote_error("Recv failure: Connection was reset") is True
+    assert sc._is_transient_remote_error("OpenSSL SSL_read: timed out") is True
+    assert sc._is_transient_remote_error("fatal: repository not found") is False
+    assert sc._pre_stage_proofs_failed(
+        {"ok": True}, {"ok": True}, {"ok": False}, run_bundle_drill=True, run_remote_proof=True
+    ) is True
+    assert sc._pre_stage_proofs_failed(
+        {"ok": True}, {"ok": True}, {"ok": False}, run_bundle_drill=True, run_remote_proof=False
+    ) is False

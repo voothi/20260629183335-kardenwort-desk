@@ -280,10 +280,7 @@ REQUIRED_CERTIFYING_STAGES: tuple[str, ...] = (
     "E0",
     "E1",
     "E2",
-    "E3",
-    "E4",
     "E5",
-    "canonical",
     "combined",
     "clone",
     "holdout",
@@ -1051,9 +1048,45 @@ def run_disconnected_bundle_restore_drill(
     return {"ok": len(errors) == 0, "repos_tested": len(results), "results": results, "errors": errors}
 
 
+_TRANSIENT_REMOTE_ERROR_MARKERS: tuple[str, ...] = (
+    "connection was reset",
+    "connection reset",
+    "recv failure",
+    "send failure",
+    "timed out",
+    "ssl_read",
+    "early eof",
+    "could not resolve",
+    "failed to connect",
+    "empty reply",
+    "remote end hung up",
+)
+
+
+def _is_transient_remote_error(stderr: str) -> bool:
+    low = (stderr or "").lower()
+    return any(marker in low for marker in _TRANSIENT_REMOTE_ERROR_MARKERS)
+
+
+def _ls_remote_with_retry(
+    src: Path,
+    ref: str,
+    *,
+    max_attempts: int = 3,
+    backoff_s: float = 1.0,
+) -> tuple[int, str, str]:
+    rc, out, err = 1, "", ""
+    for attempt in range(max_attempts):
+        rc, out, err = _run_readonly_git(src, ["ls-remote", "origin", ref], timeout=60)
+        if rc == 0 or not _is_transient_remote_error(err) or attempt + 1 >= max_attempts:
+            return rc, out, err
+        time.sleep(backoff_s * (attempt + 1))
+    return rc, out, err
+
+
 def _check_single_remote_head(name: str, src: Path, branch: str, exp_sha: str) -> tuple[dict[str, Any], str | None]:
     ref = f"refs/heads/{branch}"
-    rc, out, err = _run_readonly_git(src, ["ls-remote", "origin", ref], timeout=60)
+    rc, out, err = _ls_remote_with_retry(src, ref)
     remote_sha = out.split()[0] if (rc == 0 and out.strip()) else None
     matched = rc == 0 and remote_sha == exp_sha
     err_msg = (
@@ -1097,7 +1130,7 @@ def _has_pending_value(value: Any) -> bool:
     return False
 
 
-_FULL_SCOPE_CERTIFYING_STAGES: frozenset[str] = frozenset({"canonical", "combined", "clone", "E7"})
+_FULL_SCOPE_CERTIFYING_STAGES: frozenset[str] = frozenset({"combined", "clone", "E7"})
 
 
 def _is_exact_int(val: Any) -> bool:
@@ -1695,13 +1728,12 @@ def _run_orchestrated_stages(
     log_dir: Path,
 ) -> tuple[list[dict[str, Any]], bool]:
     records: list[dict[str, Any]] = []
-    all_ok = True
     for st_name in stages:
         st_res = stage_runner(st_name, log_dir)
         records.append(st_res)
         if not _stage_record_passed(st_name, st_res):
-            all_ok = False
-    return records, all_ok
+            return records, False
+    return records, True
 
 
 def _recovery_members_ready(registry: Mapping[str, Path], repos: Mapping[str, Any]) -> bool:
@@ -1936,6 +1968,21 @@ def _build_snapshot_manifest_payload(
     }
 
 
+def _pre_stage_proofs_failed(
+    cand: Mapping[str, Any],
+    bundle_proof: Mapping[str, Any],
+    remote_proof: Mapping[str, Any],
+    *,
+    run_bundle_drill: bool,
+    run_remote_proof: bool,
+) -> bool:
+    if not cand["ok"]:
+        return True
+    if run_bundle_drill and not bundle_proof["ok"]:
+        return True
+    return bool(run_remote_proof and not remote_proof["ok"])
+
+
 def _execute_orchestration_body(
     *,
     registry: Mapping[str, Path],
@@ -1971,10 +2018,15 @@ def _execute_orchestration_body(
         release_log_text=before_log_text,
         allow_dirty_vault_log_only=allow_dirty_vault_log_only,
     )
-    stage_records, all_stages_ok = _run_orchestrated_stages(stages, stage_runner, output_dir / "stage_logs")
     bundle_proof, remote_proof = _run_recovery_proofs(
         registry, cand, output_dir, run_bundle_drill=run_bundle_drill, run_remote_proof=run_remote_proof
     )
+    if _pre_stage_proofs_failed(
+        cand, bundle_proof, remote_proof, run_bundle_drill=run_bundle_drill, run_remote_proof=run_remote_proof
+    ):
+        rel_errs = list(filter(None, (before_log_err,)))
+        return cand, dict(cand), [], rel_errs, [], False, bundle_proof, remote_proof
+    stage_records, all_stages_ok = _run_orchestrated_stages(stages, stage_runner, output_dir / "stage_logs")
     after_log_text, after_log_err = _read_release_log_input(release_log_path, release_log_text)
     after_cand = verify_candidate_repositories(
         registry,

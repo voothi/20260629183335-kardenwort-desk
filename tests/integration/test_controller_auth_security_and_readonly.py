@@ -7652,3 +7652,35 @@ def test_step721_phase2_snapshot_bool_int_coercion_final_dirty_vault_and_e7_deco
     )
     assert rqg._execute_e7_steps(steps, head="a" * 40, compact=True) is False
     assert executed_names == ["E7:benchmarks"]
+
+    # 4. Transient ls-remote retry recovers from TCP reset; non-transient error & failed stage fail fast
+    ls_calls: list[int] = []
+
+    def _flaky_git(_src: Path, _argv: Any, **_kw: Any) -> tuple[int, str, str]:
+        ls_calls.append(1)
+        if len(ls_calls) == 1:
+            return 128, "", "fatal: Recv failure: Connection was reset"
+        return 0, f"{'a' * 40}\trefs/heads/main\n", ""
+
+    monkeypatch.setattr(sc, "_run_readonly_git", _flaky_git)
+    rc_rt, out_rt, _ = sc._ls_remote_with_retry(tmp_path, "refs/heads/main", max_attempts=3, backoff_s=0.0)
+    assert rc_rt == 0 and out_rt.startswith("a" * 40) and len(ls_calls) == 2
+
+    perm_calls: list[int] = []
+    monkeypatch.setattr(
+        sc,
+        "_run_readonly_git",
+        lambda *_a, **_kw: (perm_calls.append(1) or (128, "", "fatal: repository not found")),
+    )
+    rc_perm, _, _ = sc._ls_remote_with_retry(tmp_path, "refs/heads/main", max_attempts=3, backoff_s=0.0)
+    assert rc_perm == 128 and len(perm_calls) == 1
+    monkeypatch.undo()
+
+    ran_stages: list[str] = []
+
+    def _fail_first_stage(name: str, _ld: Path) -> dict[str, Any]:
+        ran_stages.append(name)
+        return {"name": name, "ok": False, "parent_exit": 1, "child_exit": 1, "protected_deltas": 0}
+
+    recs_ff, ok_ff = sc._run_orchestrated_stages(("E0", "E1", "combined"), _fail_first_stage, tmp_path)
+    assert ok_ff is False and ran_stages == ["E0"] and len(recs_ff) == 1
