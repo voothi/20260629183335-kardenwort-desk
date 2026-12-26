@@ -20,7 +20,7 @@ from contextlib import closing, contextmanager, nullcontext
 from operator import itemgetter
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Dict, Any, List, Mapping, Optional, Sequence, Set, Tuple, Union, Generator
+from typing import Dict, Any, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, Union, Generator
 from kardenwort_admin_contracts import (
     AdminContractError,
     AdminMembershipPrecondition,
@@ -60,6 +60,7 @@ from kardenwort_bundle_contracts import (
     validate_safe_path_component,
 )
 from kardenwort_tsv_contracts import format_import_conflict_message
+import kardenwort_overview_membership as overview_membership
 from kardenwort_translation_validation import is_stored_translation_failure
 from kardenwort_grammar import normalize_gender_code
 
@@ -767,6 +768,39 @@ class KardenwortDB:
                 continue
             conn.execute(stmt)
 
+    @classmethod
+    def _apply_overview_selection_members_migration(
+        cls,
+        conn: KardenwortConnection,
+        sql_content: str,
+    ) -> None:
+        cols = [row[1] for row in conn.execute("PRAGMA table_info(overview_selections);").fetchall()]
+        if not cols:
+            raise sqlite3.OperationalError("Required parent table overview_selections is missing.")
+        for statement in sql_content.split(";"):
+            stmt = statement.strip()
+            if not stmt:
+                continue
+            if "member_count" in cols and stmt.upper().startswith("ALTER TABLE"):
+                continue
+            conn.execute(stmt)
+
+    @classmethod
+    def _exec_named_migration(
+        cls,
+        conn: KardenwortConnection,
+        filename: str,
+        sql_content: str,
+    ) -> None:
+        if filename == "20261128160500_overview_selections_sentence_index.sql":
+            cls._apply_overview_selections_migration(conn, sql_content)
+        elif filename == "20261209120000_cleanup_legacy_overview_and_orphan_synthesized.sql":
+            cls._apply_orphan_cleanup_migration(conn, sql_content)
+        elif filename == overview_membership.OVERVIEW_MEMBERS_MIGRATION:
+            cls._apply_overview_selection_members_migration(conn, sql_content)
+        else:
+            cls._exec_migration_statements(conn, sql_content)
+
     def _apply_migration(self, sql_file: Path, zid: Optional[str]) -> bool:
         """Recheck ownership under SQLite's writer lock before any migration effect."""
         from kardenwort_state_backup import backup_preference_migration
@@ -780,12 +814,7 @@ class KardenwortDB:
             ).fetchone():
                 return False
             backup_preference_migration(self, sql_file.name)
-            if sql_file.name == "20261128160500_overview_selections_sentence_index.sql":
-                self._apply_overview_selections_migration(conn, sql_content)
-            elif sql_file.name == "20261209120000_cleanup_legacy_overview_and_orphan_synthesized.sql":
-                self._apply_orphan_cleanup_migration(conn, sql_content)
-            else:
-                self._exec_migration_statements(conn, sql_content)
+            self._exec_named_migration(conn, sql_file.name, sql_content)
             conn.execute("INSERT INTO _migrations (filename, applied_at) VALUES (?, ?)",
                          (sql_file.name, datetime.now(timezone.utc).isoformat()))
         return True
@@ -2954,41 +2983,23 @@ class KardenwortDB:
         self,
         conn: KardenwortConnection,
         session_zid: str,
-        coords: Sequence[Tuple[int, int]],
+        coords: Sequence[Any],
         *,
         require_table: bool = False,
     ) -> None:
-        """Insert independent Overview-only selection coordinates inside the caller's transaction."""
-        if not coords:
-            return
-        if "overview_selections" not in self._existing_tables(conn, ("overview_selections",)):
-            if require_table:
-                raise QuerySecurityError(
-                    "INVALID_STATE",
-                    "overview_selections table is missing during transactional import.",
-                )
-            return
+        """Insert whole-slot and exact partial Overview selections inside the caller's transaction."""
         try:
-            unique_coords = sorted({
-                (
-                    parse_strict_coord_int(c[0], minimum=0, label="sentence_index", session_zid=session_zid),
-                    parse_strict_coord_int(c[1], minimum=0, label="token_order", session_zid=session_zid),
-                )
-                for c in coords
-            })
-        except BundleContractError as err:
+            overview_membership.insert_overview_selections(
+                conn, session_zid, coords, require_table=require_table
+            )
+        except overview_membership.OverviewMembershipError as err:
             raise QuerySecurityError(err.error_code, err.message) from err
-        conn.executemany(
-            "INSERT INTO overview_selections (session_zid, sentence_index, token_order, selected) "
-            "VALUES (?, ?, ?, 1);",
-            [(session_zid, s_idx, t_ord) for s_idx, t_ord in unique_coords],
-        )
 
     def _collect_project_synthesis_session_snapshot(
         self,
         conn: KardenwortConnection,
         session_zid: str,
-        has_overview_table: bool,
+        has_overview_table: bool = True,
     ) -> Optional[Dict[str, Any]]:
         s_row = conn.execute(
             "SELECT zid, slug, source_language, target_language, text_mode, source_raw_text "
@@ -3045,16 +3056,10 @@ class KardenwortDB:
                 (session_zid,),
             ).fetchall()
         ]
-        ov_rows: List[List[Any]] = []
-        if has_overview_table:
-            ov_rows = [
-                [r["sentence_index"], r["token_order"], r["selected"]]
-                for r in conn.execute(
-                    "SELECT sentence_index, token_order, selected FROM overview_selections "
-                    "WHERE session_zid = ? ORDER BY sentence_index ASC, token_order ASC;",
-                    (session_zid,),
-                ).fetchall()
-            ]
+        try:
+            ov_rows, ov_member_rows = overview_membership.collect_overview_fingerprint_rows(conn, session_zid)
+        except overview_membership.OverviewMembershipError as err:
+            raise QueryExecutionError(err.error_code, err.message) from err
         return {
             "session": [
                 s_row["zid"],
@@ -3067,6 +3072,7 @@ class KardenwortDB:
             "sentences": sents,
             "words": words,
             "overview_selections": ov_rows,
+            "overview_selection_members": ov_member_rows,
         }
 
     def _load_active_project_subtree(
@@ -3293,12 +3299,11 @@ class KardenwortDB:
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
             self._assert_session_not_trashed(conn, session_zid)
+            try:
+                overview_membership.delete_sentence_overview_selections(conn, session_zid, sentence_index)
+            except overview_membership.OverviewMembershipError as err:
+                raise QuerySecurityError(err.error_code, err.message) from err
             cursor = conn.cursor()
-            if "overview_selections" in self._existing_tables(conn, ("overview_selections",)):
-                cursor.execute(
-                    "DELETE FROM overview_selections WHERE session_zid = ? AND sentence_index = ?;",
-                    (session_zid, sentence_index),
-                )
             cursor.execute(
                 "DELETE FROM sentences WHERE session_zid = ? AND sentence_index = ?;",
                 (session_zid, sentence_index),
@@ -3534,12 +3539,26 @@ class KardenwortDB:
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
             checked_zids: Set[str] = set()
-            cursor = conn.cursor()
+            by_session_slot: Dict[str, Dict[Tuple[int, int], List[Any]]] = {}
             for w in words:
                 w_zid = w["session_zid"]
                 if w_zid not in checked_zids:
                     self._assert_session_not_trashed(conn, w_zid)
                     checked_zids.add(w_zid)
+                coord = (int(w["sentence_index"]), int(w.get("token_order", 0)))
+                by_session_slot.setdefault(w_zid, {}).setdefault(coord, []).append(w["lemma"])
+            pre_by_session: Dict[str, Dict[Tuple[int, int], Tuple[bool, Set[str]]]] = {}
+            try:
+                for w_zid, slot_lemmas in by_session_slot.items():
+                    for coord, lemmas in slot_lemmas.items():
+                        overview_membership.check_slot_no_collision(conn, w_zid, coord[0], coord[1], lemmas)
+                    pre_by_session[w_zid] = overview_membership.capture_slots_before_word_mutation(
+                        conn, w_zid, slot_lemmas.keys()
+                    )
+            except overview_membership.OverviewMembershipError as err:
+                raise QuerySecurityError(err.error_code, err.message) from err
+            cursor = conn.cursor()
+            for w in words:
                 cursor.execute(
                     sql,
                     (
@@ -3566,6 +3585,13 @@ class KardenwortDB:
                     ),
                 )
                 inserted_ids.append(cursor.lastrowid)
+            try:
+                for w_zid, slot_lemmas in by_session_slot.items():
+                    overview_membership.reconcile_after_word_inserts(
+                        conn, w_zid, slot_lemmas.keys(), pre_by_session.get(w_zid, {})
+                    )
+            except overview_membership.OverviewMembershipError as err:
+                raise QuerySecurityError(err.error_code, err.message) from err
 
         return inserted_ids
 
@@ -3798,25 +3824,63 @@ class KardenwortDB:
         values.append(word_id)
 
         sql = f"UPDATE words SET {', '.join(set_clauses)} WHERE id = ?;"
+        has_identity_change = any(k in valid_updates for k in ("sentence_index", "token_order", "lemma"))
         with self.get_connection(zid=zid) as conn:
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
             self._assert_word_owner_not_trashed(conn, word_id)
+            move_ctx = None
+            if has_identity_change:
+                try:
+                    move_ctx = overview_membership.prepare_word_identity_change(
+                        conn,
+                        word_id,
+                        new_sentence_index=valid_updates.get("sentence_index"),
+                        new_token_order=valid_updates.get("token_order"),
+                        new_lemma=valid_updates.get("lemma"),
+                    )
+                except overview_membership.OverviewMembershipError as err:
+                    raise QuerySecurityError(err.error_code, err.message) from err
             cursor = conn.cursor()
             cursor.execute(sql, values)
-            return cursor.rowcount > 0
+            updated = cursor.rowcount > 0
+            if updated and move_ctx is not None:
+                try:
+                    overview_membership.finalize_word_identity_change(conn, move_ctx)
+                except overview_membership.OverviewMembershipError as err:
+                    raise QuerySecurityError(err.error_code, err.message) from err
+            return updated
 
     def delete_word(self, word_id: int, zid: Optional[str] = None) -> bool:
         """
-        Deletes a word token record by primary key ID.
+        Deletes a word token record by primary key ID and reconciles Overview membership.
         """
         with self.get_connection(zid=zid) as conn:
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
             self._assert_word_owner_not_trashed(conn, word_id)
             cursor = conn.cursor()
+            existing = cursor.execute(
+                "SELECT session_zid, sentence_index, token_order, lemma FROM words WHERE id = ?;",
+                (word_id,),
+            ).fetchone()
+            if existing is None:
+                return False
+            rec = dict(existing)
+            s_zid = str(rec["session_zid"])
+            coord = (int(rec["sentence_index"]), int(rec["token_order"]))
+            try:
+                pre_states = overview_membership.capture_slots_before_word_mutation(conn, s_zid, (coord,))
+            except overview_membership.OverviewMembershipError as err:
+                raise QuerySecurityError(err.error_code, err.message) from err
             cursor.execute("DELETE FROM words WHERE id = ?;", (word_id,))
-            return cursor.rowcount > 0
+            deleted = cursor.rowcount > 0
+            if deleted:
+                try:
+                    overview_membership.reconcile_after_word_deletions(conn, s_zid, [rec], pre_states)
+                except overview_membership.OverviewMembershipError as err:
+                    raise QuerySecurityError(err.error_code, err.message) from err
+            return deleted
 
     def _sanitize_extra_fields_where(self, predicate, zid: Optional[str] = None) -> int:
         """
@@ -3863,7 +3927,7 @@ class KardenwortDB:
         raw = item.get("target_lemma") if item.get("target_lemma") is not None else item.get("lemma")
         if raw is None:
             return None
-        clean = str(raw).strip().lower()
+        clean = normalize_lemma_key(raw)
         return clean or None
 
     @staticmethod
@@ -4158,9 +4222,30 @@ class KardenwortDB:
                 direct_cols, custom_fields = self._extract_batch_item_columns(
                     field_updates, field_mapping, self._serialize_extra_fields
                 )
+                move_contexts: List[Any] = []
+                if any(k in direct_cols for k in ("lemma", "sentence_index", "token_order")):
+                    try:
+                        for tid in target_ids:
+                            ctx = overview_membership.prepare_word_identity_change(
+                                conn,
+                                tid,
+                                new_sentence_index=direct_cols.get("sentence_index"),
+                                new_token_order=direct_cols.get("token_order"),
+                                new_lemma=direct_cols.get("lemma"),
+                            )
+                            if ctx is not None:
+                                move_contexts.append(ctx)
+                    except overview_membership.OverviewMembershipError as err:
+                        raise QuerySecurityError(err.error_code, err.message) from err
                 updated_count += self._apply_batch_target_updates(
                     cursor, target_ids, direct_cols, custom_fields, self._serialize_extra_fields
                 )
+                if move_contexts:
+                    try:
+                        for ctx in move_contexts:
+                            overview_membership.finalize_word_identity_change(conn, ctx)
+                    except overview_membership.OverviewMembershipError as err:
+                        raise QuerySecurityError(err.error_code, err.message) from err
 
         return updated_count
 
@@ -4385,16 +4470,10 @@ class KardenwortDB:
             )
 
     def _apply_plan_overview_sql(self, conn: KardenwortConnection, plan) -> None:
-        if "overview_selections" not in self._existing_tables(conn, ("overview_selections",)):
-            return
-        if plan.clear_all_overview:
-            conn.execute("DELETE FROM overview_selections WHERE session_zid = ?;", (plan.session_zid,))
-        elif plan.overview_coords_to_delete:
-            conn.executemany(
-                "DELETE FROM overview_selections "
-                "WHERE session_zid = ? AND sentence_index = ? AND token_order = ?;",
-                [(plan.session_zid, s_idx, t_ord) for s_idx, t_ord in plan.overview_coords_to_delete],
-            )
+        try:
+            overview_membership.apply_persistence_plan_overview(conn, plan)
+        except overview_membership.OverviewMembershipError as err:
+            raise QuerySecurityError(err.error_code, err.message) from err
 
     def _apply_persistence_plan_sql(self, conn: KardenwortConnection, plan, insert_only: bool) -> None:
         self._apply_plan_session_sql(conn, plan.session_zid, plan.session_record, insert_only)
@@ -4459,6 +4538,7 @@ class KardenwortDB:
 
             existing_by_idx: Dict[int, Dict[str, Any]] = {}
             existing_words: List[Dict[str, Any]] = []
+            existing_ov_map: Dict[Tuple[int, int], Optional[FrozenSet[str]]] = {}
             existing_ov_coords: Set[Tuple[int, int]] = set()
             if existing_sess is not None:
                 existing_rows = conn.execute(
@@ -4475,14 +4555,11 @@ class KardenwortDB:
                         (session_zid,),
                     ).fetchall()
                 ]
-                if "overview_selections" in self._existing_tables(conn, ("overview_selections",)):
-                    existing_ov_coords = {
-                        (int(r[0]), int(r[1]))
-                        for r in conn.execute(
-                            "SELECT sentence_index, token_order FROM overview_selections WHERE session_zid = ?;",
-                            (session_zid,),
-                        ).fetchall()
-                    }
+                try:
+                    existing_ov_map = overview_membership.read_session_overview_membership(conn, session_zid)
+                except overview_membership.OverviewMembershipError as err:
+                    raise QuerySecurityError(err.error_code, err.message) from err
+                existing_ov_coords = set(existing_ov_map.keys())
 
             try:
                 plan = plan_session_bundle_persistence(
@@ -4495,6 +4572,7 @@ class KardenwortDB:
                     existing_sentences_by_idx=existing_by_idx,
                     existing_words=existing_words,
                     existing_overview_coords=existing_ov_coords,
+                    existing_overview_membership=existing_ov_map,
                     now_iso=now_iso,
                     tabular_sentence_groups=tabular_sentence_groups,
                     tabular_word_rows=tabular_word_rows,

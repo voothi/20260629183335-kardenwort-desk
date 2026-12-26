@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "reviewed_revision": "1c6434a+step723-phase4",
-  "total_collected": 830,
+  "reviewed_revision": "a6936b9+step723-phase5",
+  "total_collected": 837,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -1092,6 +1092,12 @@
     "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls": [
       "integration"
     ],
+    "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_beim_project_aggregate_synthesis_and_fingerprint": [
+      "integration"
+    ],
+    "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_comparison_recovery_transfer_block_and_render_refusal": [
+      "integration"
+    ],
     "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity": [
       "integration"
     ],
@@ -1213,6 +1219,15 @@
       "integration"
     ],
     "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase2_a2_sqlite_save_direct_adapter_and_undo_invariants": [
+      "integration"
+    ],
+    "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_all_writers_undo_zero_index_and_normalization": [
+      "integration"
+    ],
+    "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_beim_exact_overview_exports_and_flag_controls": [
+      "integration"
+    ],
+    "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_migration_integrity_damaged_store_and_legacy_ro": [
       "integration"
     ],
     "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]": [
@@ -1472,6 +1487,9 @@
       "static"
     ],
     "tests/static/test_architecture_and_contracts.py::test_step723_phase3_export_destinations_written_only_via_publication_module": [
+      "static"
+    ],
+    "tests/static/test_architecture_and_contracts.py::test_step723_phase5_overview_membership_single_writer_and_no_replace": [
       "static"
     ],
     "tests/static/test_architecture_and_contracts.py::test_testing_isolation_config_schema_parity_and_validation": [
@@ -2134,6 +2152,9 @@
       "unit"
     ],
     "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts": [
+      "unit"
+    ],
+    "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts": [
       "unit"
     ],
     "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation": [
@@ -3269,6 +3290,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_beim_project_aggregate_synthesis_and_fingerprint",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_comparison_recovery_transfer_block_and_render_refusal",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -3310,6 +3333,9 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step719_g1_content_sensitive_protected_inventory_controls",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step722_phase2_f1_f6_exact_key_save_receipts_and_selector_agreement",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase2_a2_sqlite_save_direct_adapter_and_undo_invariants",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_all_writers_undo_zero_index_and_normalization",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_beim_exact_overview_exports_and_flag_controls",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_migration_integrity_damaged_store_and_legacy_ro",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -3526,6 +3552,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -4047,6 +4074,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_beim_project_aggregate_synthesis_and_fingerprint",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_comparison_recovery_transfer_block_and_render_refusal",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -4088,6 +4117,9 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step719_g1_content_sensitive_protected_inventory_controls",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step722_phase2_f1_f6_exact_key_save_receipts_and_selector_agreement",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase2_a2_sqlite_save_direct_adapter_and_undo_invariants",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_all_writers_undo_zero_index_and_normalization",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_beim_exact_overview_exports_and_flag_controls",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_migration_integrity_damaged_store_and_legacy_ro",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -4168,6 +4200,7 @@
       "tests/static/test_architecture_and_contracts.py::test_step719_frozen_legacy_content_baseline_and_supersession_governance",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase2_no_bool_or_truthy_overview_coercion",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase3_export_destinations_written_only_via_publication_module",
+      "tests/static/test_architecture_and_contracts.py::test_step723_phase5_overview_membership_single_writer_and_no_replace",
       "tests/static/test_architecture_and_contracts.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/static/test_architecture_and_contracts.py::test_zero_broad_silent_python_exception_handlers",
       "tests/static/test_docs_and_intent_hygiene.py::test_parse_wiki_http_error_status_table_stops_at_unnumbered_heading",
@@ -4348,6 +4381,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -4603,6 +4637,7 @@
       "tests/static/test_architecture_and_contracts.py::test_step719_frozen_legacy_content_baseline_and_supersession_governance",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase2_no_bool_or_truthy_overview_coercion",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase3_export_destinations_written_only_via_publication_module",
+      "tests/static/test_architecture_and_contracts.py::test_step723_phase5_overview_membership_single_writer_and_no_replace",
       "tests/static/test_architecture_and_contracts.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/static/test_architecture_and_contracts.py::test_zero_broad_silent_python_exception_handlers",
       "tests/static/test_docs_and_intent_hygiene.py::test_parse_wiki_http_error_status_table_stops_at_unnumbered_heading",
@@ -4926,6 +4961,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_beim_project_aggregate_synthesis_and_fingerprint",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_comparison_recovery_transfer_block_and_render_refusal",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -4967,6 +5004,9 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step719_g1_content_sensitive_protected_inventory_controls",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step722_phase2_f1_f6_exact_key_save_receipts_and_selector_agreement",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase2_a2_sqlite_save_direct_adapter_and_undo_invariants",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_all_writers_undo_zero_index_and_normalization",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_beim_exact_overview_exports_and_flag_controls",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_migration_integrity_damaged_store_and_legacy_ro",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -5048,6 +5088,7 @@
       "tests/static/test_architecture_and_contracts.py::test_step719_frozen_legacy_content_baseline_and_supersession_governance",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase2_no_bool_or_truthy_overview_coercion",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase3_export_destinations_written_only_via_publication_module",
+      "tests/static/test_architecture_and_contracts.py::test_step723_phase5_overview_membership_single_writer_and_no_replace",
       "tests/static/test_architecture_and_contracts.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/static/test_architecture_and_contracts.py::test_zero_broad_silent_python_exception_handlers",
       "tests/static/test_docs_and_intent_hygiene.py::test_parse_wiki_http_error_status_table_stops_at_unnumbered_heading",
@@ -5094,6 +5135,7 @@
       "tests/static/test_architecture_and_contracts.py::test_step719_frozen_legacy_content_baseline_and_supersession_governance",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase2_no_bool_or_truthy_overview_coercion",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase3_export_destinations_written_only_via_publication_module",
+      "tests/static/test_architecture_and_contracts.py::test_step723_phase5_overview_membership_single_writer_and_no_replace",
       "tests/static/test_architecture_and_contracts.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/static/test_architecture_and_contracts.py::test_zero_broad_silent_python_exception_handlers",
       "tests/static/test_docs_and_intent_hygiene.py::test_parse_wiki_http_error_status_table_stops_at_unnumbered_heading",
@@ -5276,6 +5318,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -5809,6 +5852,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_beim_project_aggregate_synthesis_and_fingerprint",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_comparison_recovery_transfer_block_and_render_refusal",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -5850,6 +5895,9 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step719_g1_content_sensitive_protected_inventory_controls",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step722_phase2_f1_f6_exact_key_save_receipts_and_selector_agreement",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase2_a2_sqlite_save_direct_adapter_and_undo_invariants",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_all_writers_undo_zero_index_and_normalization",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_beim_exact_overview_exports_and_flag_controls",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_migration_integrity_damaged_store_and_legacy_ro",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -5930,6 +5978,7 @@
       "tests/static/test_architecture_and_contracts.py::test_step719_frozen_legacy_content_baseline_and_supersession_governance",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase2_no_bool_or_truthy_overview_coercion",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase3_export_destinations_written_only_via_publication_module",
+      "tests/static/test_architecture_and_contracts.py::test_step723_phase5_overview_membership_single_writer_and_no_replace",
       "tests/static/test_architecture_and_contracts.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/static/test_architecture_and_contracts.py::test_zero_broad_silent_python_exception_handlers",
       "tests/static/test_docs_and_intent_hygiene.py::test_parse_wiki_http_error_status_table_stops_at_unnumbered_heading",
@@ -6252,6 +6301,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_beim_project_aggregate_synthesis_and_fingerprint",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_comparison_recovery_transfer_block_and_render_refusal",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -6293,6 +6344,9 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step719_g1_content_sensitive_protected_inventory_controls",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step722_phase2_f1_f6_exact_key_save_receipts_and_selector_agreement",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase2_a2_sqlite_save_direct_adapter_and_undo_invariants",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_all_writers_undo_zero_index_and_normalization",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_beim_exact_overview_exports_and_flag_controls",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_migration_integrity_damaged_store_and_legacy_ro",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -6509,6 +6563,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -6871,6 +6926,7 @@
       "tests/static/test_architecture_and_contracts.py::test_step719_frozen_legacy_content_baseline_and_supersession_governance",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase2_no_bool_or_truthy_overview_coercion",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase3_export_destinations_written_only_via_publication_module",
+      "tests/static/test_architecture_and_contracts.py::test_step723_phase5_overview_membership_single_writer_and_no_replace",
       "tests/static/test_architecture_and_contracts.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/static/test_architecture_and_contracts.py::test_zero_broad_silent_python_exception_handlers",
       "tests/static/test_docs_and_intent_hygiene.py::test_parse_wiki_http_error_status_table_stops_at_unnumbered_heading",
@@ -7051,6 +7107,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -7476,6 +7533,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_beim_project_aggregate_synthesis_and_fingerprint",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_comparison_recovery_transfer_block_and_render_refusal",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -7517,6 +7576,9 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step719_g1_content_sensitive_protected_inventory_controls",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step722_phase2_f1_f6_exact_key_save_receipts_and_selector_agreement",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase2_a2_sqlite_save_direct_adapter_and_undo_invariants",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_all_writers_undo_zero_index_and_normalization",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_beim_exact_overview_exports_and_flag_controls",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_migration_integrity_damaged_store_and_legacy_ro",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -7597,6 +7659,7 @@
       "tests/static/test_architecture_and_contracts.py::test_step719_frozen_legacy_content_baseline_and_supersession_governance",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase2_no_bool_or_truthy_overview_coercion",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase3_export_destinations_written_only_via_publication_module",
+      "tests/static/test_architecture_and_contracts.py::test_step723_phase5_overview_membership_single_writer_and_no_replace",
       "tests/static/test_architecture_and_contracts.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/static/test_architecture_and_contracts.py::test_zero_broad_silent_python_exception_handlers",
       "tests/static/test_docs_and_intent_hygiene.py::test_parse_wiki_http_error_status_table_stops_at_unnumbered_heading",
@@ -7777,6 +7840,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -8296,6 +8360,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_beim_project_aggregate_synthesis_and_fingerprint",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_comparison_recovery_transfer_block_and_render_refusal",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -8337,6 +8403,9 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step719_g1_content_sensitive_protected_inventory_controls",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step722_phase2_f1_f6_exact_key_save_receipts_and_selector_agreement",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase2_a2_sqlite_save_direct_adapter_and_undo_invariants",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_all_writers_undo_zero_index_and_normalization",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_beim_exact_overview_exports_and_flag_controls",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_migration_integrity_damaged_store_and_legacy_ro",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -8417,6 +8486,7 @@
       "tests/static/test_architecture_and_contracts.py::test_step719_frozen_legacy_content_baseline_and_supersession_governance",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase2_no_bool_or_truthy_overview_coercion",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase3_export_destinations_written_only_via_publication_module",
+      "tests/static/test_architecture_and_contracts.py::test_step723_phase5_overview_membership_single_writer_and_no_replace",
       "tests/static/test_architecture_and_contracts.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/static/test_architecture_and_contracts.py::test_zero_broad_silent_python_exception_handlers",
       "tests/static/test_docs_and_intent_hygiene.py::test_parse_wiki_http_error_status_table_stops_at_unnumbered_heading",
@@ -8597,6 +8667,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -8853,6 +8924,7 @@
       "tests/static/test_architecture_and_contracts.py::test_step719_frozen_legacy_content_baseline_and_supersession_governance",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase2_no_bool_or_truthy_overview_coercion",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase3_export_destinations_written_only_via_publication_module",
+      "tests/static/test_architecture_and_contracts.py::test_step723_phase5_overview_membership_single_writer_and_no_replace",
       "tests/static/test_architecture_and_contracts.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/static/test_architecture_and_contracts.py::test_zero_broad_silent_python_exception_handlers",
       "tests/static/test_docs_and_intent_hygiene.py::test_parse_wiki_http_error_status_table_stops_at_unnumbered_heading",
@@ -9186,6 +9258,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_beim_project_aggregate_synthesis_and_fingerprint",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_comparison_recovery_transfer_block_and_render_refusal",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -9227,6 +9301,9 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step719_g1_content_sensitive_protected_inventory_controls",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step722_phase2_f1_f6_exact_key_save_receipts_and_selector_agreement",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase2_a2_sqlite_save_direct_adapter_and_undo_invariants",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_all_writers_undo_zero_index_and_normalization",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_beim_exact_overview_exports_and_flag_controls",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_migration_integrity_damaged_store_and_legacy_ro",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -9307,6 +9384,7 @@
       "tests/static/test_architecture_and_contracts.py::test_step719_frozen_legacy_content_baseline_and_supersession_governance",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase2_no_bool_or_truthy_overview_coercion",
       "tests/static/test_architecture_and_contracts.py::test_step723_phase3_export_destinations_written_only_via_publication_module",
+      "tests/static/test_architecture_and_contracts.py::test_step723_phase5_overview_membership_single_writer_and_no_replace",
       "tests/static/test_architecture_and_contracts.py::test_testing_isolation_config_schema_parity_and_validation",
       "tests/static/test_architecture_and_contracts.py::test_zero_broad_silent_python_exception_handlers",
       "tests/static/test_docs_and_intent_hygiene.py::test_parse_wiki_http_error_status_table_stops_at_unnumbered_heading",
@@ -9487,6 +9565,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -10033,6 +10112,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_beim_project_aggregate_synthesis_and_fingerprint",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase5_a6_comparison_recovery_transfer_block_and_render_refusal",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -10074,6 +10155,9 @@
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step719_g1_content_sensitive_protected_inventory_controls",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step722_phase2_f1_f6_exact_key_save_receipts_and_selector_agreement",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase2_a2_sqlite_save_direct_adapter_and_undo_invariants",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_all_writers_undo_zero_index_and_normalization",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_beim_exact_overview_exports_and_flag_controls",
+      "tests/integration/test_sqlite_storage_and_cqrs.py::test_step723_phase5_a6_migration_integrity_damaged_store_and_legacy_ro",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[ambig_roles-[fields]\\nA\\nB\\n\\n[desk_columns]\\nA=lemma\\nB=lemma\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[bad_utf8-[fields]\\n\\xff\\xfe\\n]",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_task_5_6_malformed_configured_mapping_fails_fast_without_defaults_or_leaks[broken_ini-SECRET_MAPPING_LINE_XYZ = bad\\n[fields]\\nWordSource\\n]",
@@ -10291,6 +10375,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",

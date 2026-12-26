@@ -116,6 +116,7 @@ BOUNDED_EXTRACTED_MODULES = (
     "kardenwort_isolation",
     "kardenwort_lemma_routing",
     "kardenwort_lookup_flow",
+    "kardenwort_overview_membership",
     "kardenwort_preference_contract",
     "kardenwort_preferences",
     "kardenwort_progressive_completion",
@@ -468,6 +469,7 @@ SQL_TABLE_AUDIT_MODULES = (
     "kardenwort_controller.py",
     "kardenwort_db.py",
     "kardenwort_desk.py",
+    "kardenwort_overview_membership.py",
     "kardenwort_provider_state.py",
     "kardenwort_save_receipts.py",
     "kardenwort_sqlite_preferences.py",
@@ -532,6 +534,7 @@ CORE_REQUIRED_SQLITE_TABLES = frozenset({
     "projects",
     "project_sessions",
     "overview_selections",
+    "overview_selection_members",
     "save_receipts",
     "preferences",
     "client_view_state",
@@ -4288,4 +4291,117 @@ def test_step723_phase3_export_destinations_written_only_via_publication_module(
         label="clean",
         allowlist=_PHASE3_NON_EXPORT_WRITER_ALLOWLIST["kardenwort_desk.py"],
         required_producers=frozenset({"execute_export"}),
+    ) == []
+
+
+_PHASE5_OVERVIEW_REPLACE_RE = re.compile(
+    r"\b(?:INSERT\s+OR\s+REPLACE\s+INTO|REPLACE\s+INTO)\s+"
+    r"(?:main\.)?(?:overview_selections|overview_selection_members)\b",
+    re.IGNORECASE,
+)
+_PHASE5_OVERVIEW_DML_WRITE_RE = re.compile(
+    r"\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM|REPLACE\s+INTO)\s+"
+    r"(?:main\.)?(?:overview_selections|overview_selection_members)\b",
+    re.IGNORECASE,
+)
+
+
+def _scan_overview_membership_write_violations(
+    tree: ast.AST,
+    *,
+    label: str,
+    allow_non_replace_writes: bool = False,
+) -> list[str]:
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+            continue
+        collapsed = " ".join(node.value.split())
+        if _PHASE5_OVERVIEW_REPLACE_RE.search(collapsed):
+            violations.append(
+                f"{label}:{getattr(node, 'lineno', '?')}: forbidden INSERT OR REPLACE / REPLACE INTO on overview table"
+            )
+            continue
+        if not allow_non_replace_writes and _PHASE5_OVERVIEW_DML_WRITE_RE.search(collapsed):
+            violations.append(
+                f"{label}:{getattr(node, 'lineno', '?')}: "
+                "raw overview table write outside kardenwort_overview_membership.py"
+            )
+    return violations
+
+
+def test_step723_phase5_overview_membership_single_writer_and_no_replace(
+    ast_cache: AstParseCache,
+    repo_root: Path,
+) -> None:
+    """Step 7.23 Phase 5 Ratchet: Single-owner Overview writers and zero INSERT OR REPLACE on overview tables."""
+    live_violations: list[str] = []
+    for py_path in sorted(repo_root.glob("kardenwort_*.py")):
+        tree = ast_cache.parse(py_path)
+        live_violations.extend(
+            _scan_overview_membership_write_violations(
+                tree,
+                label=py_path.name,
+                allow_non_replace_writes=(py_path.name == "kardenwort_overview_membership.py"),
+            )
+        )
+    for sql_path in sorted((repo_root / "schemas" / "migrations").glob("*.sql")):
+        collapsed = " ".join(sql_path.read_text(encoding="utf-8").split())
+        if _PHASE5_OVERVIEW_REPLACE_RE.search(collapsed):
+            live_violations.append(
+                f"schemas/migrations/{sql_path.name}: forbidden INSERT OR REPLACE / REPLACE INTO on overview table"
+            )
+    assert not live_violations, format_violation(
+        rule=(
+            "Only kardenwort_overview_membership.py and schemas/migrations/ may write overview tables; "
+            "zero INSERT OR REPLACE."
+        ),
+        because=f"Found {len(live_violations)} violation(s): {live_violations}",
+        fix=(
+            "Route all overview_selections / overview_selection_members DML through "
+            "kardenwort_overview_membership.py with ON CONFLICT DO UPDATE."
+        ),
+    )
+
+    # Synthetic violation controls proving raw writers and INSERT OR REPLACE are always caught
+    bad_outside = (
+        ("raw_insert_parent", 'def f(c):\n    c.execute("INSERT INTO overview_selections VALUES (1)")\n'),
+        ("raw_delete_parent", 'def f(c):\n    c.execute("DELETE FROM overview_selections WHERE session_zid = ?")\n'),
+        ("raw_update_parent", 'def f(c):\n    c.execute("UPDATE overview_selections SET selected = 1")\n'),
+        ("raw_insert_child", 'def f(c):\n    c.execute("INSERT INTO overview_selection_members VALUES (1)")\n'),
+    )
+    for case_label, src in bad_outside:
+        assert _scan_overview_membership_write_violations(
+            ast.parse(src), label=case_label, allow_non_replace_writes=False
+        ), f"Synthetic violation '{case_label}' was not caught!"
+
+    bad_replace = (
+        (
+            "insert_or_replace_parent",
+            'def f(c):\n    c.execute("INSERT OR REPLACE INTO overview_selections VALUES (1)")\n',
+        ),
+        (
+            "replace_into_child",
+            'def f(c):\n    c.execute("REPLACE INTO overview_selection_members VALUES (1)")\n',
+        ),
+    )
+    for case_label, src in bad_replace:
+        assert _scan_overview_membership_write_violations(
+            ast.parse(src), label=case_label, allow_non_replace_writes=True
+        ), f"Synthetic replace violation '{case_label}' was not caught!"
+
+    # Clean controls pass cleanly
+    clean_outside = 'def f(c):\n    c.execute("SELECT sentence_index, token_order FROM overview_selections")\n'
+    clean_owner = (
+        "def f(c):\n"
+        '    c.execute("INSERT INTO overview_selections '
+        "(session_zid, sentence_index, token_order, selected, member_count) "
+        "VALUES (?, ?, ?, ?, ?) "
+        'ON CONFLICT(session_zid, sentence_index, token_order) DO UPDATE SET selected = excluded.selected")\n'
+    )
+    assert _scan_overview_membership_write_violations(
+        ast.parse(clean_outside), label="clean_read", allow_non_replace_writes=False
+    ) == []
+    assert _scan_overview_membership_write_violations(
+        ast.parse(clean_owner), label="clean_owner", allow_non_replace_writes=True
     ) == []

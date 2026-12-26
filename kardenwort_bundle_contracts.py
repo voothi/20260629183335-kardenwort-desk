@@ -122,6 +122,7 @@ class PersistencePlan:
     words_to_insert: Tuple[Dict[str, Any], ...]
     overview_coords_to_delete: Tuple[Tuple[int, int], ...]
     clear_all_overview: bool
+    overview_slots_to_reconcile: Tuple[Tuple[int, int, Tuple[str, ...]], ...] = ()
 
 
 OMITTED_FACT = FieldFact(FIELD_OMITTED, None)
@@ -518,7 +519,7 @@ def validate_word_required_text(
 
 
 def _norm_identity_text(value: Any) -> str:
-    return "" if value is None else str(value).strip().lower()
+    return normalize_lemma_key(value)
 
 
 def _count_coord_pairs(entries: Sequence[Tuple[int, int, Any, Any]]) -> Dict[Tuple[int, int], int]:
@@ -2607,6 +2608,118 @@ def _check_unmarked_replace_if_needed(
         )
 
 
+def _sparse_old_members_for_coord(
+    coord: Tuple[int, int],
+    existing_overview_membership: Mapping[Tuple[int, int], Optional[AbstractSet[str]]],
+    old_by_coord: Mapping[Tuple[int, int], Sequence[Mapping[str, Any]]],
+) -> Set[str]:
+    val = existing_overview_membership.get(coord)
+    if val is None:
+        return {_norm_identity_text(w.get("lemma")) for w in old_by_coord.get(coord, ())}
+    return {_norm_identity_text(m) for m in val}
+
+
+def _apply_sparse_update_to_members(
+    old_word: Mapping[str, Any],
+    upd_word: Mapping[str, Any],
+    members_by_coord: Dict[Tuple[int, int], Set[str]],
+    touched_coords: Set[Tuple[int, int]],
+) -> None:
+    old_coord = (int(old_word["sentence_index"]), int(old_word["token_order"]))
+    new_coord = (int(upd_word["sentence_index"]), int(upd_word["token_order"]))
+    old_lem = _norm_identity_text(old_word.get("lemma"))
+    new_lem = _norm_identity_text(upd_word.get("lemma"))
+    if old_coord == new_coord and old_lem == new_lem:
+        return
+    src_set = members_by_coord.get(old_coord)
+    if src_set is None:
+        return
+    touched_coords.add(old_coord)
+    if old_lem in src_set:
+        src_set.discard(old_lem)
+        members_by_coord.setdefault(new_coord, set()).add(new_lem)
+        touched_coords.add(new_coord)
+
+
+def _collect_sparse_surviving_members(
+    existing_overview_coords: AbstractSet[Tuple[int, int]],
+    existing_overview_membership: Mapping[Tuple[int, int], Optional[AbstractSet[str]]],
+    old_by_coord: Mapping[Tuple[int, int], Sequence[Mapping[str, Any]]],
+    new_by_coord: Mapping[Tuple[int, int], Sequence[Mapping[str, Any]]],
+    cleared_sents: AbstractSet[int],
+    existing_sentences_by_idx: Mapping[int, Mapping[str, Any]],
+    final_sentences_by_idx: Mapping[int, Mapping[str, Any]],
+) -> Tuple[List[Tuple[int, int]], Dict[Tuple[int, int], Set[str]]]:
+    to_delete: List[Tuple[int, int]] = []
+    members_by_coord: Dict[Tuple[int, int], Set[str]] = {}
+    for coord in sorted(existing_overview_coords):
+        old_src = _sent_source_at(existing_sentences_by_idx, coord[0])
+        new_src = _sent_source_at(final_sentences_by_idx, coord[0])
+        if coord[0] in cleared_sents or old_src != new_src or not new_by_coord.get(coord):
+            to_delete.append(coord)
+            continue
+        members_by_coord[coord] = _sparse_old_members_for_coord(coord, existing_overview_membership, old_by_coord)
+    return to_delete, members_by_coord
+
+
+def _collect_sparse_touched_reconciliations(
+    members_by_coord: Dict[Tuple[int, int], Set[str]],
+    new_by_coord: Mapping[Tuple[int, int], Sequence[Mapping[str, Any]]],
+    existing_words: Sequence[Mapping[str, Any]],
+    words_to_update: Sequence[Mapping[str, Any]],
+    words_to_insert: Sequence[Mapping[str, Any]],
+) -> Tuple[Tuple[int, int, Tuple[str, ...]], ...]:
+    touched: Set[Tuple[int, int]] = {
+        (int(w["sentence_index"]), int(w["token_order"])) for w in words_to_insert
+    } & set(members_by_coord)
+    old_by_id = _index_words_by_id(existing_words)
+    for upd in words_to_update:
+        old_w = old_by_id.get(int(upd["id"])) if upd.get("id") is not None else None
+        if old_w is not None:
+            _apply_sparse_update_to_members(old_w, upd, members_by_coord, touched)
+    reconcile: List[Tuple[int, int, Tuple[str, ...]]] = []
+    for coord in sorted(touched):
+        live_lemmas = {_norm_identity_text(w.get("lemma")) for w in new_by_coord.get(coord, ())}
+        kept = tuple(sorted(members_by_coord.get(coord, set()) & live_lemmas))
+        reconcile.append((coord[0], coord[1], kept))
+    return tuple(reconcile)
+
+
+def _plan_sparse_overview_updates(
+    existing_overview_coords: AbstractSet[Tuple[int, int]],
+    *,
+    existing_overview_membership: Optional[Mapping[Tuple[int, int], Optional[AbstractSet[str]]]],
+    existing_words: Sequence[Mapping[str, Any]],
+    final_words: Sequence[Mapping[str, Any]],
+    words_to_update: Sequence[Mapping[str, Any]],
+    words_to_insert: Sequence[Mapping[str, Any]],
+    changed_clears: Sequence[int],
+    existing_sentences_by_idx: Mapping[int, Mapping[str, Any]],
+    final_sentences_by_idx: Mapping[int, Mapping[str, Any]],
+) -> Tuple[Tuple[Tuple[int, int], ...], Tuple[Tuple[int, int, Tuple[str, ...]], ...]]:
+    if not existing_overview_coords:
+        return (), ()
+    if existing_overview_membership is None:
+        ov_del = plan_overview_selection_deletions(
+            existing_overview_coords,
+            existing_words=existing_words,
+            final_words=final_words,
+            existing_sentences_by_idx=existing_sentences_by_idx,
+            final_sentences_by_idx=final_sentences_by_idx,
+        )
+        return ov_del, ()
+    old_by_coord = _group_words_by_coord(existing_words)
+    new_by_coord = _group_words_by_coord(final_words)
+    to_delete, members_by_coord = _collect_sparse_surviving_members(
+        existing_overview_coords, existing_overview_membership, old_by_coord, new_by_coord,
+        set(changed_clears), existing_sentences_by_idx, final_sentences_by_idx,
+    )
+    reconcile = _collect_sparse_touched_reconciliations(
+        members_by_coord, new_by_coord, existing_words, words_to_update, words_to_insert
+    )
+    return tuple(to_delete), reconcile
+
+
 def _compute_plan_flags_and_ov(
     *,
     intent: SaveIntent,
@@ -2616,20 +2729,28 @@ def _compute_plan_flags_and_ov(
     reconciled_sents: Sequence[Mapping[str, Any]],
     norm_words: Sequence[Mapping[str, Any]],
     existing_overview_coords: AbstractSet[Tuple[int, int]],
+    existing_overview_membership: Optional[Mapping[Tuple[int, int], Optional[AbstractSet[str]]]],
     existing_words: Sequence[Mapping[str, Any]],
     final_words: Sequence[Mapping[str, Any]],
+    words_to_update: Sequence[Mapping[str, Any]],
+    words_to_insert: Sequence[Mapping[str, Any]],
+    changed_clears: Sequence[int],
     existing_sentences_by_idx: Mapping[int, Mapping[str, Any]],
     effective_sent_map: Mapping[int, Mapping[str, Any]],
-) -> Tuple[bool, bool, bool, Tuple[Tuple[int, int], ...]]:
+) -> Tuple[bool, bool, bool, Tuple[Tuple[int, int], ...], Tuple[Tuple[int, int, Tuple[str, ...]], ...]]:
     if intent.mode == SAVE_MODE_SPARSE:
-        ov_del = plan_overview_selection_deletions(
+        ov_del, ov_rec = _plan_sparse_overview_updates(
             existing_overview_coords,
+            existing_overview_membership=existing_overview_membership,
             existing_words=existing_words,
             final_words=final_words,
+            words_to_update=words_to_update,
+            words_to_insert=words_to_insert,
+            changed_clears=changed_clears,
             existing_sentences_by_idx=existing_sentences_by_idx,
             final_sentences_by_idx=effective_sent_map,
         )
-        return False, False, False, ov_del
+        return False, False, False, ov_del, ov_rec
     clear_s, clear_w, clear_ov = _compute_replace_clear_flags(
         intent,
         is_explicit_empty_clear=is_empty_clear,
@@ -2645,7 +2766,7 @@ def _compute_plan_flags_and_ov(
         existing_sentences_by_idx=existing_sentences_by_idx,
         final_sentences_by_idx=effective_sent_map,
     )
-    return clear_s, clear_w, clear_ov, ov_del
+    return clear_s, clear_w, clear_ov, ov_del, ()
 
 
 def _resolve_plan_text_mode(
@@ -2762,6 +2883,7 @@ def _assemble_non_projection_plan(
     existing_sentences_by_idx: Mapping[int, Mapping[str, Any]],
     existing_words: Sequence[Mapping[str, Any]],
     existing_overview_coords: AbstractSet[Tuple[int, int]],
+    existing_overview_membership: Optional[Mapping[Tuple[int, int], Optional[AbstractSet[str]]]] = None,
     tabular_sentence_groups: Optional[Mapping[int, Sequence[SentenceObservation]]],
     default_text_provenance: Optional[str],
     allow_companion_source_text: bool,
@@ -2834,7 +2956,7 @@ def _assemble_non_projection_plan(
         session, existing_session, session_zid=session_zid,
         is_sparse=is_sparse, source_raw_text=raw_text, now_iso=now_iso,
     )
-    clear_s, clear_w, clear_ov, ov_del = _compute_plan_flags_and_ov(
+    clear_s, clear_w, clear_ov, ov_del, ov_rec = _compute_plan_flags_and_ov(
         intent=intent,
         is_empty_clear=is_empty_clear,
         sentences=sentences,
@@ -2842,8 +2964,12 @@ def _assemble_non_projection_plan(
         reconciled_sents=reconciled_sents,
         norm_words=norm_words,
         existing_overview_coords=existing_overview_coords,
+        existing_overview_membership=existing_overview_membership,
         existing_words=existing_words,
         final_words=final_words,
+        words_to_update=w_updates,
+        words_to_insert=w_inserts,
+        changed_clears=changed_clears,
         existing_sentences_by_idx=existing_sentences_by_idx,
         effective_sent_map=eff_sent_map,
     )
@@ -2860,6 +2986,7 @@ def _assemble_non_projection_plan(
         words_to_insert=tuple(w_inserts),
         overview_coords_to_delete=ov_del,
         clear_all_overview=clear_ov,
+        overview_slots_to_reconcile=ov_rec,
     )
 
 
@@ -2875,6 +3002,7 @@ def plan_session_bundle_persistence(
     existing_words: Sequence[Mapping[str, Any]],
     existing_overview_coords: AbstractSet[Tuple[int, int]],
     now_iso: str,
+    existing_overview_membership: Optional[Mapping[Tuple[int, int], Optional[AbstractSet[str]]]] = None,
     tabular_sentence_groups: Optional[Mapping[int, Sequence[SentenceObservation]]] = None,
     tabular_word_rows: Optional[Sequence[Mapping[str, Any]]] = None,
     has_tabular: bool = False,
@@ -2927,6 +3055,7 @@ def plan_session_bundle_persistence(
         existing_sentences_by_idx=existing_sentences_by_idx,
         existing_words=existing_words,
         existing_overview_coords=existing_overview_coords,
+        existing_overview_membership=existing_overview_membership,
         tabular_sentence_groups=tabular_sentence_groups,
         default_text_provenance=default_text_provenance,
         allow_companion_source_text=allow_companion_source_text,

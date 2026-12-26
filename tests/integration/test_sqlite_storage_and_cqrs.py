@@ -6778,3 +6778,821 @@ def test_step723_phase2_a2_sqlite_save_direct_adapter_and_undo_invariants(tmp_pa
     assert _step722_cold_words(db_path, ord_zid)[0]["selected"] == 0
     assert adapter.update_word_selection(shared_zid, 0, 1, True) is True
     assert (1, 1) in adapter.get_overview_selection_coords(shared_zid)
+
+
+def _step723_p5_read_tsv_lemmas(tsv_path: Path) -> list[str]:
+    import csv
+
+    with open(tsv_path, "r", encoding="utf-8", newline="") as handle:
+        rows = [r for r in csv.reader(handle, delimiter="\t") if r and not r[0].startswith("#")]
+    assert len(rows) >= 1, f"Missing header row in {tsv_path}"
+    headers = rows[0]
+    lem_idx = headers.index("WordSource")
+    return [r[lem_idx] for r in rows[1:]]
+
+
+def test_step723_phase5_a6_beim_exact_overview_exports_and_flag_controls(tmp_path: Path) -> None:
+    """Step 7.23 Phase 5 Task 5.1 (A6): Exact Overview constituent export, cold restore, & 4-flag controls."""
+    cfg, paths, adapter = _make_sqlite_env(tmp_path)
+    cfg.set("settings", "save_to_favorites_on_export", "true")
+    cfg.set("settings", "send_to_anki_after_export", "false")
+    cfg.set("settings", "favorites_prefix", "")
+    fav_dir = tmp_path / "favorites"
+    fav_dir.mkdir(parents=True, exist_ok=True)
+    paths["favorites_dir"] = str(fav_dir)
+    db_path = Path(paths["sqlite_db_path"])
+
+    # 1. Valid sibling control: unique token Haus at (1, 1) exports 1 card explicitly and implicitly
+    valid_zid = "20261226060100"
+    adapter.save_session(
+        session_zid=valid_zid,
+        slug="valid-haus",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Das Haus.",
+        sentences=[{"sentence_index": 1, "sentence_source": "Das Haus.", "sentence_destination": "Dom."}],
+        words=[
+            {
+                "sentence_index": 1, "token_order": 0, "quotation": "Das",
+                "lemma": "das", "word_destination": "the", "selected": 0,
+            },
+            {
+                "sentence_index": 1, "token_order": 1, "quotation": "Haus",
+                "lemma": "Haus", "word_destination": "dom", "selected": 0,
+            },
+        ],
+    )
+    assert adapter.update_word_selection(
+        valid_zid, 0, 1, True, target_sentence_idx=1, overview=True, target_lemma="Haus"
+    ) is True
+    v_exp = adapter.export_favorites(
+        valid_zid,
+        target_coordinates=[{"sentence_idx": 1, "token_order": 1, "target_lemma": "Haus"}],
+        language="de",
+        overview=True,
+    )
+    assert _step723_p5_read_tsv_lemmas(Path(v_exp["tsv"])) == ["Haus"]
+    fresh_valid = SqliteStorageAdapter(config=cfg, resolved_paths=paths, db_path=db_path)
+    v_imp = fresh_valid.export_favorites(valid_zid, language="de", overview=True)
+    assert _step723_p5_read_tsv_lemmas(Path(v_imp["tsv"])) == ["Haus"]
+    assert all(w["selected"] == 0 for w in _step722_cold_words(db_path, valid_zid))
+
+    # 2. A6 core: real Beim (bei + der at (1, 0)), unique Haus, second sentence (2, 0), tombstone s3, 4 flags in s4
+    beim_zid = "20261226060101"
+    adapter.save_session(
+        session_zid=beim_zid,
+        slug="beim-a6",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Beim Haus.\nAm Wald.\nStille.\nVier.",
+        sentences=[
+            {"sentence_index": 1, "sentence_source": "Beim Haus.", "sentence_destination": "At the house."},
+            {"sentence_index": 2, "sentence_source": "Am Wald.", "sentence_destination": "At the forest."},
+            {"sentence_index": 3, "sentence_source": "Stille.", "sentence_destination": "Silence."},
+            {"sentence_index": 4, "sentence_source": "Vier.", "sentence_destination": "Four."},
+        ],
+        words=[
+            {
+                "sentence_index": 1, "token_order": 0, "quotation": "Beim",
+                "lemma": "bei", "word_destination": "at", "selected": 0,
+            },
+            {
+                "sentence_index": 1, "token_order": 0, "quotation": "Beim",
+                "lemma": "der", "word_destination": "the", "selected": 0,
+            },
+            {
+                "sentence_index": 1, "token_order": 1, "quotation": "Haus",
+                "lemma": "Haus", "word_destination": "house", "selected": 0,
+            },
+            {
+                "sentence_index": 2, "token_order": 0, "quotation": "Am",
+                "lemma": "an", "word_destination": "on", "selected": 0,
+            },
+            {
+                "sentence_index": 2, "token_order": 0, "quotation": "Am",
+                "lemma": "der", "word_destination": "the2", "selected": 0,
+            },
+            {
+                "sentence_index": 4, "token_order": 0, "quotation": "Nullw",
+                "lemma": "nullw", "word_destination": "zero", "selected": 0,
+            },
+            {
+                "sentence_index": 4, "token_order": 1, "quotation": "Childw",
+                "lemma": "childonly", "word_destination": "child", "selected": 1,
+            },
+            {
+                "sentence_index": 4, "token_order": 2, "quotation": "Ovw",
+                "lemma": "ovonly", "word_destination": "ov", "selected": 0,
+            },
+            {
+                "sentence_index": 4, "token_order": 3, "quotation": "Bothw",
+                "lemma": "bothflag", "word_destination": "both", "selected": 1,
+            },
+        ],
+    )
+    # Set Overview flags for (4, 2) ovonly and (4, 3) bothflag, plus ONLY der at (1, 0)
+    assert adapter.update_word_selection(
+        beim_zid, 0, 2, True, target_sentence_idx=4, overview=True, target_lemma="ovonly"
+    ) is True
+    assert adapter.update_word_selection(
+        beim_zid, 0, 3, True, target_sentence_idx=4, overview=True, target_lemma="bothflag"
+    ) is True
+    assert adapter.update_word_selection(
+        beim_zid, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="der"
+    ) is True
+
+    # Explicit 1-card Overview export of der at (1, 0)
+    explicit_res = adapter.export_favorites(
+        beim_zid,
+        target_coordinates=[{"sentence_idx": 1, "token_order": 0, "target_lemma": "der"}],
+        language="de",
+        overview=True,
+    )
+    assert _step723_p5_read_tsv_lemmas(Path(explicit_res["tsv"])) == ["der"]
+
+    # Fresh adapter: clear s4 flags and run IMPLICIT Overview export (no targets) -> MUST be 1 card (der), NOT 2!
+    fresh_adapter = SqliteStorageAdapter(config=cfg, resolved_paths=paths, db_path=db_path)
+    assert fresh_adapter.update_word_selection(
+        beim_zid, 0, 2, False, target_sentence_idx=4, overview=True, target_lemma="ovonly"
+    ) is True
+    assert fresh_adapter.update_word_selection(
+        beim_zid, 0, 3, False, target_sentence_idx=4, overview=True, target_lemma="bothflag"
+    ) is True
+    assert fresh_adapter.update_word_selection(beim_zid, 4, 1, False, overview=False) is True
+    assert fresh_adapter.update_word_selection(beim_zid, 4, 3, False, overview=False) is True
+
+    implicit_res = fresh_adapter.export_favorites(beim_zid, language="de", overview=True)
+    assert _step723_p5_read_tsv_lemmas(Path(implicit_res["tsv"])) == ["der"]
+
+    # Re-apply 4-flag controls on s4 and verify cold restore + non-mutation of _preloaded_bundle["words"]
+    assert fresh_adapter.update_word_selection(
+        beim_zid, 0, 2, True, target_sentence_idx=4, overview=True, target_lemma="ovonly"
+    ) is True
+    assert fresh_adapter.update_word_selection(
+        beim_zid, 0, 3, True, target_sentence_idx=4, overview=True, target_lemma="bothflag"
+    ) is True
+    assert fresh_adapter.update_word_selection(beim_zid, 4, 1, True, overview=False) is True
+    assert fresh_adapter.update_word_selection(beim_zid, 4, 3, True, overview=False) is True
+
+    preloaded = fresh_adapter.db.get_session_bundle(beim_zid)
+    assert preloaded is not None
+    preloaded_sel_before = [
+        (w["sentence_index"], w["token_order"], w["lemma"], w["selected"]) for w in preloaded["words"]
+    ]
+    restored_ov = fresh_adapter.restore_session(
+        beim_zid, include_overview_selections=True, _preloaded_bundle=preloaded
+    )
+    preloaded_sel_after = [
+        (w["sentence_index"], w["token_order"], w["lemma"], w["selected"]) for w in preloaded["words"]
+    ]
+    assert preloaded_sel_after == preloaded_sel_before, "restore_session mutated _preloaded_bundle['words'] in place!"
+
+    sel_by_key = {
+        (int(w["sentence_index"]), int(w["token_order"]), w["lemma"]): int(w["selected"])
+        for w in restored_ov["words"]
+    }
+    assert sel_by_key[(1, 0, "der")] == 1
+    assert sel_by_key[(1, 0, "bei")] == 0, f"A6 leak: bei widened in cold restore: {sel_by_key}"
+    assert sel_by_key[(1, 1, "Haus")] == 0
+    assert sel_by_key[(2, 0, "an")] == 0 and sel_by_key[(2, 0, "der")] == 0
+    assert sel_by_key[(4, 0, "nullw")] == 0
+    assert sel_by_key[(4, 1, "childonly")] == 1
+    assert sel_by_key[(4, 2, "ovonly")] == 1
+    assert sel_by_key[(4, 3, "bothflag")] == 1
+
+    # Cold SQL verification: child flags untouched (0 for bei & der), tombstone sentence 3 preserved
+    cold_words = _step722_cold_words(db_path, beim_zid)
+    cold_sel = {(w["sentence_index"], w["token_order"], w["lemma"]): w["selected"] for w in cold_words}
+    assert cold_sel[(1, 0, "bei")] == 0 and cold_sel[(1, 0, "der")] == 0
+    with sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True) as ro_c:
+        s3_exists = ro_c.execute(
+            "SELECT sentence_source FROM sentences WHERE session_zid = ? AND sentence_index = 3;",
+            (beim_zid,),
+        ).fetchone()
+        s3_words = ro_c.execute(
+            "SELECT COUNT(*) FROM words WHERE session_zid = ? AND sentence_index = 3;",
+            (beim_zid,),
+        ).fetchone()[0]
+    assert s3_exists == ("Stille.",) and s3_words == 0
+
+
+def _step723_p5_build_pre_upgrade_db(db_path: Path, *, repo_migrations_dir: Path) -> KardenwortDB:
+    """Create a genuine 18-migration pre-upgrade disposable DB without overview_selection_members."""
+    import kardenwort_overview_membership as om
+
+    pre_dir = db_path.parent / "pre_upgrade_migrations"
+    pre_dir.mkdir(parents=True, exist_ok=True)
+    for sql_f in sorted(repo_migrations_dir.glob("*.sql")):
+        if sql_f.name == om.OVERVIEW_MEMBERS_MIGRATION:
+            continue
+        (pre_dir / sql_f.name).write_text(sql_f.read_text(encoding="utf-8"), encoding="utf-8")
+    pre_db = KardenwortDB(
+        db_path=db_path, migrations_dir=pre_dir, resolved_paths={"results_dir": db_path.parent / "res"}
+    )
+    pre_db.run_migrations()
+    return pre_db
+
+
+def test_step723_phase5_a6_migration_integrity_damaged_store_and_legacy_ro(tmp_path: Path) -> None:
+    """Step 7.23 Phase 5 Tasks 5.2-5.3 (A6): Pre-upgrade RO, atomic migration, rollback, backup, & damaged refusal."""
+    import shutil
+    from kardenwort_db import QuerySecurityError
+    import kardenwort_overview_membership as om
+
+    repo_migrations = Path(__file__).resolve().parents[2] / "schemas" / "migrations"
+    pre_db_path = tmp_path / "pre_upgrade_disposable.db"
+    pre_db = _step723_p5_build_pre_upgrade_db(pre_db_path, repo_migrations_dir=repo_migrations)
+    z_hist = "20261226060401"
+    pre_db.save_session_bundle(
+        session={
+            "zid": z_hist, "slug": "hist-beim", "source_language": "de", "target_language": "ru",
+            "text_mode": "multi", "source_raw_text": "Beim Haus.\nStille.",
+        },
+        sentences=[
+            {"sentence_index": 1, "sentence_source": "Beim Haus.", "sentence_destination": "At the house."},
+            {"sentence_index": 2, "sentence_source": "Stille.", "sentence_destination": "Silence."},
+        ],
+        words=[
+            {"sentence_index": 1, "token_order": 0, "quotation": "Beim", "lemma": "bei", "selected": 0},
+            {"sentence_index": 1, "token_order": 0, "quotation": "Beim", "lemma": "der", "selected": 0},
+            {"sentence_index": 1, "token_order": 1, "quotation": "Haus", "lemma": "Haus", "selected": 0},
+        ],
+    )
+    with pre_db.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO overview_selections (session_zid, sentence_index, token_order, selected) "
+            "VALUES (?, 1, 0, 1), (?, 1, 1, 1);",
+            (z_hist, z_hist),
+        )
+    chk_conn = sqlite3.connect(str(pre_db_path))
+    try:
+        chk_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    finally:
+        chk_conn.close()
+
+    # 1. Genuine pre-upgrade read-only DB performs ZERO DDL and keeps whole-slot semantics
+    ro_env_dir = tmp_path / "ro_env"
+    ro_env_dir.mkdir(parents=True, exist_ok=True)
+    cfg, paths, _ = _make_sqlite_env(ro_env_dir)
+    paths["sqlite_db_path"] = str(pre_db_path)
+    cfg.set("storage", "sqlite_db_path", str(pre_db_path))
+    ro_adapter = SqliteStorageAdapter(config=cfg, resolved_paths=paths, db_path=pre_db_path, read_only=True)
+    with ro_adapter.db.get_connection(read_only=True) as ro_c:
+        assert om.inspect_overview_schema_state(ro_c) == om.SCHEMA_LEGACY_WHOLE_SLOT
+        migs_before = [r[0] for r in ro_c.execute("SELECT filename FROM _migrations ORDER BY filename;").fetchall()]
+        assert om.OVERVIEW_MEMBERS_MIGRATION not in migs_before
+    ro_restored = ro_adapter.restore_session(z_hist, include_overview_selections=True)
+    ro_sel = {(w["sentence_index"], w["token_order"], w["lemma"]): w["selected"] for w in ro_restored["words"]}
+    assert ro_sel == {(1, 0, "bei"): 1, (1, 0, "der"): 1, (1, 1, "Haus"): 1}
+    with ro_adapter.db.get_connection(read_only=True) as ro_c:
+        tbls_after_ro = {
+            r[0] for r in ro_c.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
+        }
+        assert "overview_selection_members" not in tbls_after_ro
+
+    # 2. Failed forward migration rolls back atomically leaving pre-upgrade DB usable
+    fail_copy = tmp_path / "failed_mig_copy.db"
+    shutil.copy2(pre_db_path, fail_copy)
+    fault_mig_dir = tmp_path / "fault_migs"
+    fault_mig_dir.mkdir()
+    for sql_f in sorted(repo_migrations.glob("*.sql")):
+        content = sql_f.read_text(encoding="utf-8")
+        if sql_f.name == om.OVERVIEW_MEMBERS_MIGRATION:
+            content += "\nSELECT * FROM nonexistent_table_forcing_atomic_rollback;\n"
+        (fault_mig_dir / sql_f.name).write_text(content, encoding="utf-8")
+    fail_db = KardenwortDB(
+        db_path=fail_copy, migrations_dir=fault_mig_dir, resolved_paths={"results_dir": tmp_path / "fres"}
+    )
+    with pytest.raises(QueryExecutionError) as mig_err:
+        fail_db.run_migrations()
+    assert mig_err.value.error_code == "MIGRATION_FAILED"
+    with sqlite3.connect(f"{fail_copy.resolve().as_uri()}?mode=ro", uri=True) as chk_c:
+        assert om.inspect_overview_schema_state(chk_c) == om.SCHEMA_LEGACY_WHOLE_SLOT
+        assert chk_c.execute("PRAGMA integrity_check;").fetchone()[0] == "ok"
+        assert chk_c.execute("SELECT COUNT(*) FROM words WHERE session_zid = ?;", (z_hist,)).fetchone()[0] == 3
+
+    # 3. Clean atomic & repeatable upgrade + restart + backup snapshot/restore
+    up_copy = tmp_path / "upgraded_copy.db"
+    shutil.copy2(pre_db_path, up_copy)
+    up_db = KardenwortDB(
+        db_path=up_copy, migrations_dir=repo_migrations, resolved_paths={"results_dir": tmp_path / "ures"}
+    )
+    first_mig = up_db.run_migrations()
+    assert om.OVERVIEW_MEMBERS_MIGRATION in first_mig["applied"]
+    second_mig = up_db.run_migrations()
+    assert second_mig["applied"] == []
+    with up_db.get_connection(read_only=True) as up_ro:
+        assert om.inspect_overview_schema_state(up_ro) == om.SCHEMA_UPGRADED
+        assert up_ro.execute("PRAGMA integrity_check;").fetchone()[0] == "ok"
+        assert up_ro.execute("PRAGMA foreign_key_check;").fetchall() == []
+        # Historical whole-slot rows preserved with member_count=0
+        hist_rows = up_ro.execute(
+            "SELECT sentence_index, token_order, selected, member_count FROM overview_selections "
+            "WHERE session_zid = ? ORDER BY sentence_index, token_order;",
+            (z_hist,),
+        ).fetchall()
+        assert [(r[0], r[1], r[2], r[3]) for r in hist_rows] == [(1, 0, 1, 0), (1, 1, 1, 0)]
+
+    # Switch (1, 0) to partial der-only, restart fresh adapter, backup & verify backup copy
+    up_paths = {**paths, "sqlite_db_path": str(up_copy)}
+    up_cfg = configparser.ConfigParser(interpolation=None)
+    up_cfg.read_dict({s: dict(cfg.items(s)) for s in cfg.sections()})
+    up_cfg.set("storage", "sqlite_db_path", str(up_copy))
+    up_adapter = SqliteStorageAdapter(config=up_cfg, resolved_paths=up_paths, db_path=up_copy)
+    assert up_adapter.update_word_selection(
+        z_hist, 0, 0, False, target_sentence_idx=1, overview=True, target_lemma="bei"
+    ) is True
+    snap_path = up_db.backup_snapshot(backup_dir=tmp_path / "backups", zid="20261226060499")
+    snap_adapter = SqliteStorageAdapter(
+        config=up_cfg,
+        resolved_paths={**up_paths, "sqlite_db_path": str(snap_path)},
+        db_path=snap_path,
+        read_only=True,
+    )
+    snap_restored = snap_adapter.restore_session(z_hist, include_overview_selections=True)
+    snap_sel = {(w["sentence_index"], w["token_order"], w["lemma"]): w["selected"] for w in snap_restored["words"]}
+    assert snap_sel == {(1, 0, "bei"): 0, (1, 0, "der"): 1, (1, 1, "Haus"): 1}
+
+    # 4. Older-writer stale-deselect: toggle ONLY selected=0 on partial parent -> reads empty, next write repairs!
+    stale_copy = tmp_path / "stale_deselect.db"
+    shutil.copy2(snap_path, stale_copy)
+    with sqlite3.connect(str(stale_copy)) as raw_s:
+        raw_s.execute(
+            "UPDATE overview_selections SET selected = 0 "
+            "WHERE session_zid = ? AND sentence_index = 1 AND token_order = 0;",
+            (z_hist,),
+        )
+        raw_s.commit()
+    stale_adapter = SqliteStorageAdapter(
+        config=up_cfg, resolved_paths={**up_paths, "sqlite_db_path": str(stale_copy)}, db_path=stale_copy
+    )
+    stale_restored = stale_adapter.restore_session(z_hist, include_overview_selections=True)
+    stale_sel = {(w["sentence_index"], w["token_order"], w["lemma"]): w["selected"] for w in stale_restored["words"]}
+    assert stale_sel[(1, 0, "bei")] == 0 and stale_sel[(1, 0, "der")] == 0
+    assert (1, 0) not in stale_adapter.get_overview_selection_coords(z_hist)
+    # Next write to (1, 0) repairs member_count and removes stale detail row
+    assert stale_adapter.update_word_selection(
+        z_hist, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="bei"
+    ) is True
+    with stale_adapter.db.get_connection(read_only=True) as sr_c:
+        p_row = sr_c.execute(
+            "SELECT selected, member_count FROM overview_selections "
+            "WHERE session_zid = ? AND sentence_index = 1 AND token_order = 0;",
+            (z_hist,),
+        ).fetchone()
+        d_rows = sr_c.execute(
+            "SELECT target_lemma FROM overview_selection_members "
+            "WHERE session_zid = ? AND sentence_index = 1 AND token_order = 0;",
+            (z_hist,),
+        ).fetchall()
+    assert (p_row[0], p_row[1]) == (1, 1) and [r[0] for r in d_rows] == ["bei"]
+
+    # 5. Session purge (DELETE FROM sessions) cascades cleanly leaving ZERO orphan rows in overview_selection_members
+    assert stale_adapter.db.delete_session(z_hist) is True
+    with stale_adapter.db.get_connection(read_only=True) as sr_c:
+        assert sr_c.execute(
+            "SELECT COUNT(*) FROM overview_selections WHERE session_zid = ?;", (z_hist,)
+        ).fetchone()[0] == 0
+        assert sr_c.execute(
+            "SELECT COUNT(*) FROM overview_selection_members WHERE session_zid = ?;", (z_hist,)
+        ).fetchone()[0] == 0
+
+    # 6. Damaged upgraded DB refusal matrix (INVALID_STATE without widening across all 9 corruption classes)
+    z_tri = "20261226060402"
+    tri_env_dir = tmp_path / "tri_env"
+    tri_env_dir.mkdir(parents=True, exist_ok=True)
+    tri_cfg, tri_paths, tri_ad = _make_sqlite_env(tri_env_dir)
+    tri_base = Path(tri_paths["sqlite_db_path"])
+    tri_ad.save_session(
+        session_zid=z_tri,
+        slug="tri-slot",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Tri.",
+        sentences=[{"sentence_index": 1, "sentence_source": "Tri.", "sentence_destination": "Three."}],
+        words=[
+            {"sentence_index": 1, "token_order": 0, "quotation": "Tri", "lemma": "alpha", "selected": 0},
+            {"sentence_index": 1, "token_order": 0, "quotation": "Tri", "lemma": "beta", "selected": 0},
+            {"sentence_index": 1, "token_order": 0, "quotation": "Tri", "lemma": "gamma", "selected": 0},
+            {"sentence_index": 1, "token_order": 1, "quotation": "Solo", "lemma": "solo", "selected": 0},
+        ],
+    )
+    assert tri_ad.update_word_selection(z_tri, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="alpha")
+    assert tri_ad.update_word_selection(z_tri, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="beta")
+    assert tri_ad.update_word_selection(z_tri, 0, 1, True, target_sentence_idx=1, overview=True, target_lemma="solo")
+    tri_chk = sqlite3.connect(str(tri_base))
+    try:
+        tri_chk.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    finally:
+        tri_chk.close()
+
+    corruption_cases = (
+        (
+            "drop_one_of_two_details",
+            lambda c: c.execute(
+                "DELETE FROM overview_selection_members WHERE session_zid = ? AND target_lemma = 'beta';",
+                (z_tri,),
+            ),
+        ),
+        (
+            "drop_all_details_on_partial",
+            lambda c: c.execute(
+                "DELETE FROM overview_selection_members WHERE session_zid = ?;",
+                (z_tri,),
+            ),
+        ),
+        (
+            "extra_detail_on_whole_slot",
+            lambda c: c.execute(
+                "INSERT INTO overview_selection_members (session_zid, sentence_index, token_order, target_lemma) "
+                "VALUES (?, 1, 1, 'solo');",
+                (z_tri,),
+            ),
+        ),
+        (
+            "member_count_ge_len_w",
+            lambda c: (
+                c.execute(
+                    "UPDATE overview_selections SET member_count = 3 "
+                    "WHERE session_zid = ? AND sentence_index = 1 AND token_order = 0;",
+                    (z_tri,),
+                ),
+                c.execute(
+                    "INSERT INTO overview_selection_members (session_zid, sentence_index, token_order, target_lemma) "
+                    "VALUES (?, 1, 0, 'gamma');",
+                    (z_tri,),
+                ),
+            ),
+        ),
+        (
+            "unnormalized_detail_lemma",
+            lambda c: c.execute(
+                "UPDATE overview_selection_members SET target_lemma = 'Alpha' "
+                "WHERE session_zid = ? AND target_lemma = 'alpha';",
+                (z_tri,),
+            ),
+        ),
+        (
+            "orphan_detail_without_parent",
+            lambda c: (
+                c.execute("PRAGMA foreign_keys = OFF;"),
+                c.execute(
+                    "INSERT INTO overview_selection_members (session_zid, sentence_index, token_order, target_lemma) "
+                    "VALUES (?, 9, 9, 'ghost');",
+                    (z_tri,),
+                ),
+            ),
+        ),
+        (
+            "missing_members_table",
+            lambda c: c.execute("DROP TABLE overview_selection_members;"),
+        ),
+        (
+            "missing_parent_table",
+            lambda c: (
+                c.execute("PRAGMA foreign_keys = OFF;"),
+                c.execute("DROP TABLE overview_selections;"),
+            ),
+        ),
+        (
+            "mismatched_migration_record",
+            lambda c: c.execute(
+                "DELETE FROM _migrations WHERE filename = ?;",
+                (om.OVERVIEW_MEMBERS_MIGRATION,),
+            ),
+        ),
+    )
+    for label, corrupt_fn in corruption_cases:
+        dmg_path = tmp_path / f"dmg_{label}.db"
+        shutil.copy2(tri_base, dmg_path)
+        with sqlite3.connect(str(dmg_path)) as raw_c:
+            corrupt_fn(raw_c)
+            raw_c.commit()
+        dmg_ad = SqliteStorageAdapter(
+            config=tri_cfg,
+            resolved_paths={**tri_paths, "sqlite_db_path": str(dmg_path)},
+            db_path=dmg_path,
+            read_only=True,
+        )
+        with pytest.raises(StructuredError) as exc_info:
+            dmg_ad.restore_session(z_tri, include_overview_selections=True)
+        assert exc_info.value.error_code == ErrorCode.INVALID_STATE, (label, exc_info.value)
+        with pytest.raises(StructuredError) as coords_exc:
+            dmg_ad.get_overview_selection_coords(z_tri)
+        assert coords_exc.value.error_code == ErrorCode.INVALID_STATE, (label, coords_exc.value)
+        with pytest.raises(QuerySecurityError):
+            dmg_w_db = KardenwortDB(db_path=dmg_path, resolved_paths={"results_dir": tmp_path / f"res_{label}"})
+            dmg_w_db.save_session_bundle(
+                session={"zid": z_tri, "slug": "tri-slot", "source_language": "de", "source_raw_text": "Tri."},
+                words=[{"sentence_index": 1, "token_order": 0, "lemma": "alpha", "word_destination": "a"}],
+                save_mode="sparse",
+            )
+
+
+def test_step723_phase5_a6_all_writers_undo_zero_index_and_normalization(tmp_path: Path) -> None:
+    """Step 7.23 Phase 5 Tasks 5.3-5.4 (A6): All D4 word writers, Undo, sparse, 0->1, NFC/sigma, & bounded queries."""
+    from kardenwort_bundle_contracts import SAVE_MODE_REPLACE, SAVE_MODE_SPARSE
+    from kardenwort_db import QuerySecurityError
+    import kardenwort_overview_membership as om
+
+    cfg, paths, adapter = _make_sqlite_env(tmp_path)
+    db = adapter.db
+    db_path = Path(paths["sqlite_db_path"])
+    zid = "20261226060501"
+
+    def _slot_raw(s_idx: int, t_ord: int, target_zid: str = zid) -> tuple[Any, list[str]]:
+        with db.get_connection(read_only=True) as ro_c:
+            p = ro_c.execute(
+                "SELECT selected, member_count FROM overview_selections "
+                "WHERE session_zid = ? AND sentence_index = ? AND token_order = ?;",
+                (target_zid, s_idx, t_ord),
+            ).fetchone()
+            ds = [
+                r[0]
+                for r in ro_c.execute(
+                    "SELECT target_lemma FROM overview_selection_members "
+                    "WHERE session_zid = ? AND sentence_index = ? AND token_order = ? ORDER BY target_lemma ASC;",
+                    (target_zid, s_idx, t_ord),
+                ).fetchall()
+            ]
+        return ((p[0], p[1]) if p is not None else None), ds
+
+    adapter.save_session(
+        session_zid=zid,
+        slug="writers-beim",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Beim Haus.\nIm Wald.",
+        sentences=[
+            {"sentence_index": 1, "sentence_source": "Beim Haus.", "sentence_destination": "S1"},
+            {"sentence_index": 2, "sentence_source": "Im Wald.", "sentence_destination": "S2"},
+        ],
+        words=[
+            {
+                "sentence_index": 1, "token_order": 0, "quotation": "Beim",
+                "lemma": "bei", "word_destination": "at", "selected": 0,
+            },
+            {
+                "sentence_index": 1, "token_order": 0, "quotation": "Beim",
+                "lemma": "der", "word_destination": "the", "selected": 0,
+            },
+            {
+                "sentence_index": 1, "token_order": 1, "quotation": "Haus",
+                "lemma": "Haus", "word_destination": "house", "selected": 0,
+            },
+            {
+                "sentence_index": 2, "token_order": 0, "quotation": "Im",
+                "lemma": "in", "word_destination": "in", "selected": 0,
+            },
+            {
+                "sentence_index": 2, "token_order": 0, "quotation": "Im",
+                "lemma": "dem", "word_destination": "the2", "selected": 0,
+            },
+        ],
+    )
+
+    # 1. Exact toggle cycle on (1, 0): empty -> der -> whole (bei+der) -> partial bei -> empty
+    assert adapter.update_word_selection(zid, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="der")
+    assert _slot_raw(1, 0) == ((1, 1), ["der"])
+    assert adapter.update_word_selection(zid, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="bei")
+    assert _slot_raw(1, 0) == ((1, 0), [])
+    assert adapter.update_word_selection(zid, 0, 0, False, target_sentence_idx=1, overview=True, target_lemma="der")
+    assert _slot_raw(1, 0) == ((1, 1), ["bei"])
+    assert adapter.update_word_selection(zid, 0, 0, False, target_sentence_idx=1, overview=True, target_lemma="bei")
+    assert _slot_raw(1, 0) == ((0, 0), [])
+
+    # 2. Delete selected der -> surviving bei stays unselected -> Undo der restores ONLY der
+    assert adapter.update_word_selection(zid, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="der")
+    del_der = desk.core_edit_save(
+        zid,
+        [{"row_id": 1, "sentence_idx": 1, "token_order": 0, "target_lemma": "der", "column": "_delete", "value": True}],
+        cfg, paths, language="de",
+    )
+    assert _slot_raw(1, 0) == ((0, 0), [])
+    assert del_der["deleted_rows"][0]["restore"][0].get("_overview_selected") is True
+    desk.core_edit_save(
+        zid,
+        [{"row_id": 1, "sentence_idx": 1, "token_order": 0, "target_lemma": "der", "column": "_delete", "value": False,
+          "restore": del_der["deleted_rows"][0]["restore"]}],
+        cfg, paths, language="de",
+    )
+    assert _slot_raw(1, 0) == ((1, 1), ["der"])
+
+    # 3. Delete UNSELECTED bei while der is selected -> Undo bei MUST NOT widen bei into Overview!
+    del_bei = desk.core_edit_save(
+        zid,
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "bei", "column": "_delete", "value": True}],
+        cfg, paths, language="de",
+    )
+    assert _slot_raw(1, 0) == ((1, 0), [])  # der is sole survivor -> whole slot (member_count=0)
+    assert not del_bei["deleted_rows"][0]["restore"][0].get("_overview_selected")
+    desk.core_edit_save(
+        zid,
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "bei", "column": "_delete", "value": False,
+          "restore": del_bei["deleted_rows"][0]["restore"]}],
+        cfg, paths, language="de",
+    )
+    assert _slot_raw(1, 0) == ((1, 1), ["der"])
+
+    # 4. Direct delete_word & insert_word/insert_words & SAVE_MODE_SPARSE never widen sole selected survivor!
+    bei_id = [w["id"] for w in db.get_words_by_session(zid) if w["sentence_index"] == 1 and w["lemma"] == "bei"][0]
+    assert db.delete_word(bei_id) is True
+    assert _slot_raw(1, 0) == ((1, 0), [])
+    # Direct insert_word adds unselected sibling -> der stays selected, new sibling stays unselected
+    new_bei_id = db.insert_word({
+        "session_zid": zid, "sentence_index": 1, "token_order": 0,
+        "quotation": "Beim", "lemma": "bei", "word_destination": "at", "selected": 0,
+    })
+    assert new_bei_id > 0 and _slot_raw(1, 0) == ((1, 1), ["der"])
+    # Colliding normalized insert rejected BEFORE effects
+    with pytest.raises(QuerySecurityError) as ins_col:
+        db.insert_word({
+            "session_zid": zid, "sentence_index": 1, "token_order": 0,
+            "quotation": "Beim", "lemma": "DER", "word_destination": "dup", "selected": 0,
+        })
+    assert ins_col.value.error_code == "INVALID_STATE"
+    # Direct delete_word + SAVE_MODE_SPARSE sibling insert -> zero widening
+    assert db.delete_word(new_bei_id) is True
+    assert _slot_raw(1, 0) == ((1, 0), [])
+    db.save_session_bundle(
+        session={"zid": zid, "slug": "writers-beim", "source_language": "de"},
+        words=[{"sentence_index": 1, "token_order": 0, "quotation": "Beim", "lemma": "bei", "word_destination": "at"}],
+        save_mode=SAVE_MODE_SPARSE,
+    )
+    assert _slot_raw(1, 0) == ((1, 1), ["der"])
+
+    # 5. Direct update_word (rename AND cross-slot move) + batch_update_words + Save rename+select
+    der_id = [w["id"] for w in db.get_words_by_session(zid) if w["sentence_index"] == 1 and w["lemma"] == "der"][0]
+    assert db.update_word(der_id, {"lemma": "das"}) is True
+    assert _slot_raw(1, 0) == ((1, 1), ["das"])
+    # Rename back via batch_update_words
+    assert db.batch_update_words(zid, [{"id": der_id, "updates": {"lemma": "der"}}]) == 1
+    assert _slot_raw(1, 0) == ((1, 1), ["der"])
+    # Colliding rename rejected before effects
+    with pytest.raises(QuerySecurityError) as ren_col:
+        db.update_word(der_id, {"lemma": "BEI"})
+    assert ren_col.value.error_code == "INVALID_STATE"
+    assert _slot_raw(1, 0) == ((1, 1), ["der"])
+
+    # Move selected der from (1, 0) into occupied (2, 0) where neither (in, dem) is selected -> carries der!
+    assert db.update_word(der_id, {"sentence_index": 2, "token_order": 0}) is True
+    assert _slot_raw(1, 0) == ((0, 0), [])
+    assert _slot_raw(2, 0) == ((1, 1), ["der"])
+
+    # Save batch: inline rename + select_overview on same word in one batch carries updated lemma
+    haus_id = [w["id"] for w in db.get_words_by_session(zid) if w["sentence_index"] == 1 and w["lemma"] == "Haus"][0]
+    desk.core_edit_save(
+        zid,
+        [
+            {
+                "row_id": 0, "word_id": haus_id, "sentence_idx": 1,
+                "token_order": 1, "column": "WordSource", "value": "Hause",
+            },
+            {
+                "row_id": 0, "word_id": haus_id, "sentence_idx": 1,
+                "token_order": 1, "overview": True, "column": "DeskSelected", "value": "1",
+            },
+        ],
+        cfg, paths, language="de",
+    )
+    assert _slot_raw(1, 1) == ((1, 0), [])
+
+    # Move UNSELECTED bei from (1, 0) into sole-selected (1, 1) Hause -> Hause stays selected, bei stays unselected!
+    bei_id2 = [w["id"] for w in db.get_words_by_session(zid) if w["sentence_index"] == 1 and w["lemma"] == "bei"][0]
+    assert db.update_word(bei_id2, {"sentence_index": 1, "token_order": 1}) is True
+    assert _slot_raw(1, 0) == (None, [])  # empty slot pruned
+    assert _slot_raw(1, 1) == ((1, 1), ["hause"])
+
+    # Direct delete_sentence removes sentence 2 and cascades overview_selection_members
+    assert db.delete_sentence(zid, 2) is True
+    assert _slot_raw(2, 0) == (None, [])
+
+    # SAVE_MODE_REPLACE exact slot preservation vs explicit empty clear
+    assert db.update_word(bei_id2, {"quotation": "Haus"}) is True
+    cur_bundle = db.get_session_bundle(zid)
+    assert cur_bundle is not None
+    db.save_session_bundle(
+        session=cur_bundle["session"],
+        sentences=cur_bundle["sentences"],
+        words=cur_bundle["words"],
+        save_mode=SAVE_MODE_REPLACE,
+    )
+    assert _slot_raw(1, 1) == ((1, 1), ["hause"])
+    db.save_session_bundle(
+        session={**cur_bundle["session"], "source_raw_text": ""},
+        sentences=[],
+        words=[],
+        save_mode=SAVE_MODE_REPLACE,
+    )
+    assert _slot_raw(1, 1) == (None, [])
+
+    # 6. Legacy zero-to-one promotion preserves exact partial details (parent 0->1, details 0->1, delete parent 0 last)
+    z_zero = "20261226060502"
+    db.save_session_bundle(
+        session={"zid": z_zero, "slug": "zero-beim", "source_language": "de", "source_raw_text": "Beim."},
+        sentences=[{"sentence_index": 0, "sentence_source": "Beim."}],
+        words=[
+            {"sentence_index": 0, "token_order": 0, "quotation": "Beim", "lemma": "bei", "selected": 0},
+            {"sentence_index": 0, "token_order": 0, "quotation": "Beim", "lemma": "der", "selected": 0},
+        ],
+    )
+    with db.get_connection() as conn:
+        om.toggle_overview_member(conn, z_zero, 0, 0, "der", True)
+    assert _slot_raw(0, 0, target_zid=z_zero) == ((1, 1), ["der"])
+    adapt_res = adapter.adapt_legacy_zero_index_session(z_zero)
+    assert adapt_res["adapted"] is True and adapt_res["mode"] == "promote"
+    assert _slot_raw(0, 0, target_zid=z_zero) == (None, [])
+    assert _slot_raw(1, 0, target_zid=z_zero) == ((1, 1), ["der"])
+
+    # Conflicting destination at sentence_index=1 in overview_selections rejects atomically without partial writes
+    z_zero_conf = "20261226060503"
+    db.save_session_bundle(
+        session={"zid": z_zero_conf, "slug": "zero-conf", "source_language": "de", "source_raw_text": "Beim."},
+        sentences=[
+            {"sentence_index": 0, "sentence_source": "Beim."},
+            {"sentence_index": 1, "sentence_source": "Beim."},
+        ],
+        words=[
+            {"sentence_index": 0, "token_order": 0, "quotation": "Beim", "lemma": "bei", "selected": 0},
+            {"sentence_index": 0, "token_order": 0, "quotation": "Beim", "lemma": "der", "selected": 0},
+        ],
+    )
+    with db.get_connection() as conn:
+        om.toggle_overview_member(conn, z_zero_conf, 0, 0, "der", True)
+        om.insert_overview_selections(conn, z_zero_conf, [(1, 0)], require_table=True)
+    with pytest.raises(StructuredError) as conf_exc:
+        adapter.adapt_legacy_zero_index_session(z_zero_conf)
+    assert conf_exc.value.error_code == ErrorCode.INVALID_STATE
+    assert _slot_raw(0, 0, target_zid=z_zero_conf) == ((1, 1), ["der"])
+
+    # 7. Legacy NFC+NFD colliding slot stays readable as whole slot; targeted write rejected; Greek final sigma works
+    z_norm = "20261226060504"
+    nfc_u = "\u00fcber"
+    nfd_u = "u\u0308ber"
+    greek_sigma = "\u03bb\u03cc\u03b3\u03bf\u03c2"
+    db.save_session_bundle(
+        session={"zid": z_norm, "slug": "norm-slot", "source_language": "de", "source_raw_text": "Über logos."},
+        sentences=[{"sentence_index": 1, "sentence_source": "Über logos."}],
+        words=[
+            {"sentence_index": 1, "token_order": 0, "quotation": "Über", "lemma": nfc_u, "selected": 0},
+            {"sentence_index": 1, "token_order": 1, "quotation": "logos", "lemma": greek_sigma, "selected": 0},
+            {"sentence_index": 1, "token_order": 1, "quotation": "logos", "lemma": "extra", "selected": 0},
+        ],
+    )
+    # Seed legacy colliding NFD sibling directly into words + whole-slot overview_selections (member_count=0)
+    with sqlite3.connect(str(db_path)) as raw_c:
+        raw_c.execute(
+            "INSERT INTO words (session_zid, sentence_index, token_order, quotation, lemma, selected) "
+            "VALUES (?, 1, 0, 'Über', ?, 0);",
+            (z_norm, nfd_u),
+        )
+        raw_c.execute(
+            "INSERT INTO overview_selections (session_zid, sentence_index, token_order, selected, member_count) "
+            "VALUES (?, 1, 0, 1, 0);",
+            (z_norm,),
+        )
+        raw_c.commit()
+    norm_restored = adapter.restore_session(z_norm, include_overview_selections=True)
+    slot0_sels = [w["selected"] for w in norm_restored["words"] if w["token_order"] == 0]
+    assert slot0_sels == [1, 1]  # readable as whole slot!
+    with pytest.raises(StructuredError) as targ_col:
+        adapter.update_word_selection(z_norm, 0, 0, False, target_sentence_idx=1, overview=True, target_lemma=nfc_u)
+    assert targ_col.value.error_code == ErrorCode.INVALID_STATE
+    # Greek final sigma partial selection round-trips cleanly via canonical key
+    assert adapter.update_word_selection(
+        z_norm, 0, 1, True, target_sentence_idx=1, overview=True, target_lemma=greek_sigma
+    ) is True
+    assert _slot_raw(1, 1, target_zid=z_norm) == ((1, 1), [greek_sigma])
+
+    # 8. Bounded O(1) query count for batched reads over 25 partial shared slots + pair-summary coords check
+    z_batch = "20261226060505"
+    batch_words = []
+    for t_i in range(25):
+        batch_words.append({
+            "sentence_index": 1, "token_order": t_i, "quotation": f"T{t_i}", "lemma": f"a{t_i}", "selected": 0,
+        })
+        batch_words.append({
+            "sentence_index": 1, "token_order": t_i, "quotation": f"T{t_i}", "lemma": f"b{t_i}", "selected": 0,
+        })
+    db.save_session_bundle(
+        session={"zid": z_batch, "slug": "batch-25", "source_language": "de", "source_raw_text": "Batch."},
+        sentences=[{"sentence_index": 1, "sentence_source": "Batch."}],
+        words=batch_words,
+    )
+    with db.get_connection() as conn:
+        for t_i in range(25):
+            om.toggle_overview_member(conn, z_batch, 1, t_i, f"b{t_i}", True)
+    traced_sql: list[str] = []
+    with db.get_connection(read_only=True) as ro_c:
+        ro_c.set_trace_callback(traced_sql.append)
+        batched_map = om.read_session_overview_membership(ro_c, z_batch)
+        ro_c.set_trace_callback(None)
+    assert len(batched_map) == 25 and all(batched_map[(1, t_i)] == frozenset({f"b{t_i}"}) for t_i in range(25))
+    assert len(traced_sql) <= 6, f"Expected O(1) <= 6 queries, executed {len(traced_sql)}: {traced_sql}"
+    coords_summary = adapter.get_overview_selection_coords(z_batch)
+    assert coords_summary == {(1, t_i) for t_i in range(25)}
+    assert all(isinstance(c, tuple) and len(c) == 2 for c in coords_summary)

@@ -4664,15 +4664,25 @@ def _has_comparison_diffs(
     return any(bool(item) for item in collections)
 
 
+def _normalize_overview_diff_entry(entry: Sequence[Any]) -> Tuple[Any, ...]:
+    if len(entry) == 3:
+        return (int(entry[0]), int(entry[1]), str(entry[2]))
+    return (int(entry[0]), int(entry[1]))
+
+
+def _overview_diff_sort_key(entry: Tuple[Any, ...]) -> Tuple[int, int, str]:
+    return (int(entry[0]), int(entry[1]), str(entry[2]) if len(entry) == 3 else "")
+
+
 def _diff_overview_coords(
-    orig_overview: Sequence[Tuple[int, int]],
-    imp_overview: Sequence[Tuple[int, int]],
-) -> Dict[str, List[List[int]]]:
-    o_ov = {(int(c[0]), int(c[1])) for c in orig_overview}
-    i_ov = {(int(c[0]), int(c[1])) for c in imp_overview}
+    orig_overview: Sequence[Sequence[Any]],
+    imp_overview: Sequence[Sequence[Any]],
+) -> Dict[str, List[List[Any]]]:
+    o_ov = {_normalize_overview_diff_entry(c) for c in orig_overview}
+    i_ov = {_normalize_overview_diff_entry(c) for c in imp_overview}
     return {
-        "missing_in_imported": [list(c) for c in sorted(o_ov - i_ov)],
-        "additional_in_imported": [list(c) for c in sorted(i_ov - o_ov)],
+        "missing_in_imported": [list(c) for c in sorted(o_ov - i_ov, key=_overview_diff_sort_key)],
+        "additional_in_imported": [list(c) for c in sorted(i_ov - o_ov, key=_overview_diff_sort_key)],
     }
 
 

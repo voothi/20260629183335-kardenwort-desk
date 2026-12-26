@@ -2931,9 +2931,16 @@ def test_step717_phase2_admin_db_status_parity_pre_overview_guard_and_producer_w
             assert mat_exc.value.error_code == desk.ErrorCode.INVALID_STATE, (missing_tbl, mat_exc.value)
         assert synth_req.project_id == pid
 
-        # Task 2.3: Legacy pre-overview_selections read-only DB succeeds across adapter, download, and synthesis
+        # Task 2.3: Genuine pre-overview_selections legacy read-only DB succeeds across adapter, download, and synthesis
         with db.get_connection() as conn:
+            conn.execute("DROP TABLE IF EXISTS overview_selection_members;")
             conn.execute("DROP TABLE IF EXISTS overview_selections;")
+            conn.execute(
+                "DELETE FROM _migrations WHERE filename IN ("
+                "'20260907042302_overview_selections.sql', "
+                "'20261128160500_overview_selections_sentence_index.sql', "
+                "'20261226172703_overview_selection_members.sql');"
+            )
 
         ro_adapter = desk.SqliteStorageAdapter(
             config=server.config, resolved_paths=server.resolved_paths, db_path=db.db_path, read_only=True

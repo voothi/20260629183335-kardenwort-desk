@@ -7917,7 +7917,14 @@ def test_step720_phase1_tombstone_v3_symmetry_download_tx_path_containment_and_e
             }],
         )
         with sqlite3.connect(str(legacy_db_path)) as raw_conn:
+            raw_conn.execute("DROP TABLE IF EXISTS overview_selection_members;")
             raw_conn.execute("DROP TABLE overview_selections;")
+            raw_conn.execute(
+                "DELETE FROM _migrations WHERE filename IN ("
+                "'20260907042302_overview_selections.sql', "
+                "'20261128160500_overview_selections_sentence_index.sql', "
+                "'20261226172703_overview_selection_members.sql');"
+            )
             raw_conn.commit()
         with legacy_db.get_connection(read_only=True) as ro_leg:
             leg_b, leg_ov = desk._read_session_for_comparison(legacy_db, ro_leg, "20261225100009")
@@ -11874,3 +11881,327 @@ def test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companio
     assert "Updated." in c_pub_txt.read_text(encoding="utf-8")
     assert len(comp_dispatches) == 1
     assert c_fav.is_dir() and export_pub.active_canonical_lock_count() == 0
+
+
+def test_step723_phase5_a6_beim_project_aggregate_synthesis_and_fingerprint(tmp_path: Path) -> None:
+    """Step 7.23 Phase 5 Tasks 5.1 & 5.5 (A6): Project export, synthesis, materialization & fingerprint on Beim."""
+    import csv
+
+    with _AdminControllerFixture(tmp_path / "a6_proj") as fx:
+        env = fx.env
+        db, cfg, paths, adapter = env["db"], env["config"], env["resolved_paths"], env["adapter"]
+        cfg.set("settings", "favorites_prefix", "")
+        cfg.set("settings", "save_to_favorites_on_export", "true")
+        cfg.set("settings", "send_to_anki_after_export", "false")
+
+        pid = db.create_project("BeimBook", slug="beim-book")
+        s1_zid = "20261226060201"
+        s2_zid = "20261226060202"
+        adapter.save_session(
+            session_zid=s1_zid,
+            slug="beim-ch1",
+            source_language="de",
+            target_language="ru",
+            text_mode="multi",
+            source_raw_text="Beim Haus.\nAm Baum.",
+            sentences=[
+                {"sentence_index": 1, "sentence_source": "Beim Haus.", "sentence_destination": "At the house."},
+                {"sentence_index": 2, "sentence_source": "Am Baum.", "sentence_destination": "At the tree."},
+            ],
+            words=[
+                {
+                    "sentence_index": 1, "token_order": 0, "quotation": "Beim",
+                    "lemma": "bei", "word_destination": "at", "selected": 0,
+                },
+                {
+                    "sentence_index": 1, "token_order": 0, "quotation": "Beim",
+                    "lemma": "der", "word_destination": "the", "selected": 0,
+                },
+                {
+                    "sentence_index": 1, "token_order": 1, "quotation": "Haus",
+                    "lemma": "Haus", "word_destination": "house", "selected": 0,
+                },
+                {
+                    "sentence_index": 2, "token_order": 0, "quotation": "Baum",
+                    "lemma": "Baum", "word_destination": "tree", "selected": 0,
+                },
+            ],
+        )
+        adapter.save_session(
+            session_zid=s2_zid,
+            slug="vogel-ch2",
+            source_language="de",
+            target_language="ru",
+            text_mode="single",
+            source_raw_text="Der Vogel.",
+            sentences=[
+                {"sentence_index": 1, "sentence_source": "Der Vogel.", "sentence_destination": "The bird."},
+            ],
+            words=[
+                {
+                    "sentence_index": 1, "token_order": 0, "quotation": "Vogel",
+                    "lemma": "Vogel", "word_destination": "bird", "selected": 1,
+                    "extra_fields": {"CustomTag": "sky"},
+                },
+            ],
+        )
+        db.link_session_to_project(pid, s1_zid, order_index=0)
+        db.link_session_to_project(pid, s2_zid, order_index=1)
+
+        # Select ONLY der from Beim in Overview (both child flags remain 0)
+        assert adapter.update_word_selection(
+            s1_zid, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="der"
+        ) is True
+
+        # Explicit 1-card export yields only der
+        exp1 = adapter.export_favorites(
+            s1_zid,
+            target_coordinates=[{"sentence_idx": 1, "token_order": 0, "target_lemma": "der"}],
+            language="de",
+            overview=True,
+        )
+        with open(exp1["tsv"], "r", encoding="utf-8", newline="") as fh:
+            rows_exp1 = [r for r in csv.reader(fh, delimiter="\t") if r and not r[0].startswith("#")]
+        assert [r[rows_exp1[0].index("WordSource")] for r in rows_exp1[1:]] == ["der"]
+
+        # Selected-only project export MUST emit ONLY der (never bei) + Vogel with aligned CustomTag
+        agg = aggregate_project_materials(pid, config=cfg, resolved_paths=paths, language="de", export_all=False)
+        with open(agg["tsv_path"], "r", encoding="utf-8", newline="") as fh:
+            agg_rows = [r for r in csv.reader(fh, delimiter="\t") if r and not r[0].startswith("#")]
+        hdrs = agg_rows[0]
+        lem_col = hdrs.index("WordSource")
+        tag_col = hdrs.index("CustomTag")
+        exported_pairs = [(r[lem_col], r[tag_col]) for r in agg_rows[1:]]
+        assert exported_pairs == [("der", ""), ("Vogel", "sky")], f"A6 project leak: {exported_pairs}"
+
+        # Child words.selected on s1 remains 0 for both bei and der
+        s1_words = {
+            (w["sentence_index"], w["token_order"], w["lemma"]): w["selected"]
+            for w in db.get_words_by_session(s1_zid)
+        }
+        assert s1_words[(1, 0, "bei")] == 0 and s1_words[(1, 0, "der")] == 0
+
+        # selected_count counts distinct selected slots (1 for partial der at (1, 0))
+        page_sessions, _ = db.search_sessions(project_id=pid)
+        sel_count_by_zid = {s["zid"]: s["selected_count"] for s in page_sessions}
+        assert sel_count_by_zid[s1_zid] == 1 and sel_count_by_zid[s2_zid] == 1
+        tree_nodes = db.get_project_tree(pid)
+        tree_sel = {s["session_zid"]: s["selected_count"] for s in tree_nodes[0]["sessions"]}
+        assert tree_sel[s1_zid] == 1 and tree_sel[s2_zid] == 1
+
+        # Fingerprint changes when Overview switches der -> bei at identical (1, 0), invalidating reuse!
+        with db.get_connection(read_only=True) as ro_conn:
+            fp_der = db.compute_project_synthesis_inputs_fingerprint(pid, connection=ro_conn)
+        assert fp_der is not None
+
+        st_m1, pay_m1 = _admin_json_request(
+            fx.base_url, fx.token, "POST", "/api/v1/admin/projects/synthesize",
+            {"project_id": pid, "materialize": True, "language": "de", "enrich_headings": False},
+        )
+        assert st_m1 == 200 and pay_m1["data"]["materialized"] is True
+        mat_zid_1 = pay_m1["data"]["session_zid"]
+        fresh_ad = SqliteStorageAdapter(config=cfg, resolved_paths=paths, db_path=db.db_path)
+        mat_restored_1 = fresh_ad.restore_session(mat_zid_1, include_overview_selections=True)
+        mat_sel_1 = [w["lemma"] for w in mat_restored_1["words"] if int(w.get("selected") or 0) == 1]
+        assert mat_sel_1 == ["der", "Vogel"], f"Materialized session widened: {mat_sel_1}"
+        mat_child_1 = {w["lemma"]: w["selected"] for w in db.get_words_by_session(mat_zid_1)}
+        assert mat_child_1["bei"] == 0 and mat_child_1["der"] == 0
+
+        # Switch Overview selection on s1 from der -> bei at identical (1, 0)
+        assert adapter.update_word_selection(
+            s1_zid, 0, 0, False, target_sentence_idx=1, overview=True, target_lemma="der"
+        ) is True
+        assert adapter.update_word_selection(
+            s1_zid, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="bei"
+        ) is True
+        with db.get_connection(read_only=True) as ro_conn:
+            fp_bei = db.compute_project_synthesis_inputs_fingerprint(pid, connection=ro_conn)
+        assert fp_bei != fp_der, "Switching der -> bei at (1, 0) failed to invalidate synthesis fingerprint!"
+
+        # Explicit reuse of mat_zid_1 MUST NOT reuse stale der selection; fresh synthesis yields bei + Vogel
+        st_m2, pay_m2 = _admin_json_request(
+            fx.base_url, fx.token, "POST", "/api/v1/admin/projects/synthesize",
+            {"project_id": pid, "materialize": True, "language": "de", "enrich_headings": False},
+        )
+        assert st_m2 == 200 and pay_m2["data"]["reused"] is False
+        mat_zid_2 = pay_m2["data"]["session_zid"]
+        assert mat_zid_2 != mat_zid_1
+        mat_restored_2 = fresh_ad.restore_session(mat_zid_2, include_overview_selections=True)
+        mat_sel_2 = [w["lemma"] for w in mat_restored_2["words"] if int(w.get("selected") or 0) == 1]
+        assert mat_sel_2 == ["bei", "Vogel"], f"Switched materialized session wrong: {mat_sel_2}"
+
+
+def test_step723_phase5_a6_comparison_recovery_transfer_block_and_render_refusal(tmp_path: Path) -> None:
+    """Step 7.23 Phase 5 Task 5.5 (A6): Comparison, recovery, Phase-5 transfer block, & render refusal."""
+    import sqlite3
+
+    with _AdminControllerFixture(tmp_path / "a6_cmp") as fx:
+        env = fx.env
+        db, cfg, paths, adapter = env["db"], env["config"], env["resolved_paths"], env["adapter"]
+        db_file = db.db_path
+        pid = db.create_project("RefusalBook", slug="refusal-book")
+
+        z_der = "20261226060301"
+        z_bei = "20261226060302"
+        z_whole = "20261226060303"
+        z_empty = "20261226060304"
+        z_rec = "20261226060305"
+
+        for sz, slug in (
+            (z_der, "beim-der"), (z_bei, "beim-bei"), (z_whole, "beim-whole"), (z_empty, "beim-empty")
+        ):
+            adapter.save_session(
+                session_zid=sz,
+                slug=slug,
+                source_language="de",
+                target_language="ru",
+                text_mode="multi",
+                source_raw_text="Beim Haus.\nEin Baum.",
+                sentences=[
+                    {"sentence_index": 1, "sentence_source": "Beim Haus.", "sentence_destination": "Dom."},
+                    {"sentence_index": 2, "sentence_source": "Ein Baum.", "sentence_destination": "Tree."},
+                ],
+                words=[
+                    {
+                        "sentence_index": 1, "token_order": 0, "quotation": "Beim",
+                        "lemma": "bei", "word_destination": "at", "selected": 0,
+                    },
+                    {
+                        "sentence_index": 1, "token_order": 0, "quotation": "Beim",
+                        "lemma": "der", "word_destination": "the", "selected": 0,
+                    },
+                    {
+                        "sentence_index": 1, "token_order": 1, "quotation": "Haus",
+                        "lemma": "Haus", "word_destination": "house", "selected": 0,
+                    },
+                    {
+                        "sentence_index": 2, "token_order": 0, "quotation": "Baum",
+                        "lemma": "Baum", "word_destination": "tree", "selected": 0,
+                    },
+                ],
+            )
+        db.link_session_to_project(pid, z_der, order_index=0)
+
+        assert adapter.update_word_selection(
+            z_der, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="der"
+        ) is True
+        assert adapter.update_word_selection(
+            z_bei, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="bei"
+        ) is True
+        assert adapter.update_word_selection(
+            z_whole, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="bei"
+        ) is True
+        assert adapter.update_word_selection(
+            z_whole, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="der"
+        ) is True
+
+        # 1. Comparison detects der vs bei at identical (1, 0) slot!
+        cmp_diff = desk.compare_historical_sessions_readonly(db_file, z_der, z_bei)
+        assert cmp_diff["comparable"] is True and cmp_diff["identical"] is False
+        assert cmp_diff["overview_selection_diffs"] == {
+            "missing_in_imported": [[1, 0, "der"]],
+            "additional_in_imported": [[1, 0, "bei"]],
+        }
+        cmp_whole = desk.compare_historical_sessions_readonly(db_file, z_der, z_whole)
+        assert cmp_whole["identical"] is False
+        assert cmp_whole["overview_selection_diffs"] == {
+            "missing_in_imported": [[1, 0, "der"]],
+            "additional_in_imported": [[1, 0]],
+        }
+
+        # 2. Recovery from verified SQLite source into fresh owner preserves ONLY der (never widens to bei)
+        rec_out = desk.recover_session_from_verified_source(db_file, source_zid=z_der, target_zid=z_rec)
+        assert rec_out["recovered_zid"] == z_rec and rec_out["overview_selections"] == 1
+        cmp_rec = desk.compare_historical_sessions_readonly(db_file, z_der, z_rec)
+        assert cmp_rec["comparable"] is True and cmp_rec["identical"] is True
+        fresh_ad = SqliteStorageAdapter(config=cfg, resolved_paths=paths, db_path=db_file)
+        rec_restored = fresh_ad.restore_session(z_rec, include_overview_selections=True)
+        assert [w["lemma"] for w in rec_restored["words"] if int(w.get("selected") or 0) == 1] == ["der"]
+        assert all(w["selected"] == 0 for w in db.get_words_by_session(z_rec))
+
+        # 3. Phase 5 lossy transfer block: partial session refuses across all 3 GET download aliases until Phase 6
+        with pytest.raises(StructuredError) as snap_exc:
+            fresh_ad.build_download_transfer_snapshot(z_der)
+        assert snap_exc.value.error_code == ErrorCode.INVALID_STATE
+        for dl_route in (
+            f"/sessions/{z_der}/tsv",
+            f"/api/v1/sessions/{z_der}/tsv",
+            f"/api/v1/admin/sessions/{z_der}/tsv",
+        ):
+            st_b, raw_b = _admin_raw_request(fx.base_url, fx.token, "GET", dl_route)
+            assert st_b == 500, (dl_route, st_b, raw_b)
+            assert json.loads(raw_b.decode("utf-8"))["error_code"] == "INVALID_STATE"
+
+        # Empty and whole-slot sessions STILL download cleanly as v3
+        for ok_z in (z_whole, z_empty):
+            st_ok, raw_ok = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{ok_z}/tsv")
+            assert st_ok == 200 and b"# kardenwort-desk-tsv-meta:" in raw_ok, (ok_z, st_ok)
+
+        # 4. Container render flow on valid der-only Beim marks ONLY der selected in Overview
+        if not cfg.has_section("sentences_mode"):
+            cfg.add_section("sentences_mode")
+        cfg.set("sentences_mode", "enabled", "true")
+        cfg.set("sentences_mode", "min_sentences", "2")
+        cfg.set("sentences_mode", "multi_mode_decompose", "true")
+        cfg.set("sentences_mode", "delivery_mode", "container")
+        restored_der = fresh_ad.restore_session(z_der, include_overview_selections=False)
+        html_ok = desk.run_render_flow(
+            restored_der["source_text"],
+            "de",
+            z_der,
+            "multi",
+            cfg,
+            paths,
+            read_only=True,
+            spawn_children=False,
+        )
+        assert html_ok and "Beim" in html_ok
+        entries_der = set(fresh_ad.get_overview_selection_entries(z_der))
+        h_der = restored_der["headers"]
+        rows_der = restored_der["data_rows"]
+        col_tok = h_der.index("TokenOrder")
+        col_s = h_der.index("SentenceSourceIndex")
+        col_sel = h_der.index("DeskSelected")
+        col_lem = h_der.index("WordSource")
+        idx_bei = [i for i, r in enumerate(rows_der) if r[col_lem] == "bei"][0]
+        idx_der = [i for i, r in enumerate(rows_der) if r[col_lem] == "der"][0]
+        assert desk._overview_row_is_selected(
+            rows_der, [idx_der], "0", col_tok, col_sel, entries_der, True, col_index=col_s, col_lemma=col_lem
+        ) == "1"
+        assert desk._overview_row_is_selected(
+            rows_der, [idx_bei], "0", col_tok, col_sel, entries_der, True, col_index=col_s, col_lemma=col_lem
+        ) == "0"
+
+        # 5. Damaged upgraded DB (delete sole detail row for z_der) fails closed with INVALID_STATE everywhere
+        with sqlite3.connect(str(db_file)) as raw_c:
+            raw_c.execute("DELETE FROM overview_selection_members WHERE session_zid = ?;", (z_der,))
+            raw_c.commit()
+
+        with pytest.raises(StructuredError) as cmp_dmg:
+            desk.compare_historical_sessions_readonly(db_file, z_der, z_bei)
+        assert cmp_dmg.value.error_code == ErrorCode.INVALID_STATE
+
+        with pytest.raises(StructuredError) as rec_dmg:
+            desk.recover_session_from_verified_source(db_file, source_zid=z_der, target_zid="20261226060309")
+        assert rec_dmg.value.error_code == ErrorCode.INVALID_STATE
+
+        st_dl_dmg, raw_dl_dmg = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{z_der}/tsv")
+        assert st_dl_dmg == 500 and json.loads(raw_dl_dmg.decode("utf-8"))["error_code"] == "INVALID_STATE"
+
+        st_syn_dmg, pay_syn_dmg = _admin_json_request(
+            fx.base_url, fx.token, "GET", f"/api/v1/admin/projects/synthesize?project_id={pid}&language=de"
+        )
+        assert st_syn_dmg == 500 and pay_syn_dmg.get("error_code") == "INVALID_STATE"
+
+        with pytest.raises(StructuredError) as ren_dmg:
+            desk.run_render_flow(
+                restored_der["source_text"],
+                "de",
+                z_der,
+                "multi",
+                cfg,
+                paths,
+                read_only=True,
+                spawn_children=False,
+            )
+        assert ren_dmg.value.error_code == ErrorCode.INVALID_STATE

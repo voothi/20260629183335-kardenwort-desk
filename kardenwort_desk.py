@@ -53,6 +53,7 @@ from enum import Enum, auto
 from kardenwort_secrets import resolve_secret
 import kardenwort_bundle_contracts as bundle_contracts
 import kardenwort_export_publication as export_publication
+import kardenwort_overview_membership as overview_membership
 import kardenwort_tsv_contracts as tsv_contracts
 from kardenwort_grammar import (
     POS_FULL_NAME_MAP,
@@ -4485,20 +4486,39 @@ class SqliteStorageAdapter(StorageAdapter):
         self._tsv_fallback = TsvStorageAdapter(config=config, resolved_paths=resolved_paths)
 
     @staticmethod
+    def _structured_from_ov_err(err: overview_membership.OverviewMembershipError) -> "StructuredError":
+        code = getattr(ErrorCode, err.error_code, ErrorCode.INVALID_STATE)
+        return StructuredError(code, err.message)
+
+    @staticmethod
     def _effective_overview_coords_for_display(
         words: Sequence[Any],
-        overview_coords: Set[Tuple[int, int]],
+        overview_coords: Set[Any],
         *,
         is_synthesized: bool,
-    ) -> Set[Tuple[int, int]]:
+    ) -> Set[Any]:
         if not is_synthesized:
             return set(overview_coords)
-        child_coords = {
-            (int(w["sentence_index"]), int(w["token_order"]))
-            for w in words
-            if int(w["selected"] or 0) == 1
-        }
-        return set(overview_coords) | child_coords
+        by_coord: Dict[Tuple[int, int], List[Tuple[str, bool]]] = {}
+        for w in words:
+            coord = (int(w["sentence_index"]), int(w["token_order"]))
+            lem = bundle_contracts.normalize_lemma_key(w["lemma"])
+            by_coord.setdefault(coord, []).append((lem, int(w["selected"] or 0) == 1))
+        merged: Set[Any] = set(overview_coords)
+        for coord, items in by_coord.items():
+            if coord in merged:
+                continue
+            selected_lemmas = {lem for lem, is_sel in items if is_sel}
+            if not selected_lemmas:
+                continue
+            all_lemmas = {lem for lem, _ in items}
+            if len(items) == 1 or selected_lemmas == all_lemmas:
+                merged.add(coord)
+                merged = {e for e in merged if not (isinstance(e, tuple) and len(e) == 3 and (e[0], e[1]) == coord)}
+            else:
+                for lem in selected_lemmas:
+                    merged.add((coord[0], coord[1], lem))
+        return merged
 
     def _read_shared_selection(self, session_zid, zid=None):
         with self.db.get_connection(read_only=True, zid=zid) as conn:
@@ -4513,10 +4533,10 @@ class SqliteStorageAdapter(StorageAdapter):
                 'WHERE session_zid = ? ORDER BY sentence_index, token_order',
                 (session_zid,),
             ).fetchall()
-            overview_coords = self.get_overview_selection_coords(session_zid, zid=zid, _connection=conn)
+            overview_entries = set(self.get_overview_selection_entries(session_zid, zid=zid, _connection=conn))
             effective_overview = self._effective_overview_coords_for_display(
                 words,
-                overview_coords,
+                overview_entries,
                 is_synthesized=(session["synthesized_project_id"] is not None),
             )
             return project_shared_selection(
@@ -4929,22 +4949,14 @@ class SqliteStorageAdapter(StorageAdapter):
                     session_zid,
                 ),
             )
+        try:
+            overview_membership.promote_legacy_zero_index_overview(conn, session_zid)
+        except overview_membership.OverviewMembershipError as err:
+            raise SqliteStorageAdapter._structured_from_ov_err(err) from err
         moved_words = conn.execute(
             "UPDATE words SET sentence_index = 1 WHERE session_zid = ? AND sentence_index = 0;",
             (session_zid,),
         ).rowcount
-        conn.execute(
-            "INSERT INTO overview_selections (session_zid, sentence_index, token_order, selected) "
-            "SELECT session_zid, 1, token_order, selected FROM overview_selections "
-            "WHERE session_zid = ? AND sentence_index = 0 "
-            "ON CONFLICT(session_zid, sentence_index, token_order) DO UPDATE SET "
-            "selected = MAX(overview_selections.selected, excluded.selected);",
-            (session_zid,),
-        )
-        conn.execute(
-            "DELETE FROM overview_selections WHERE session_zid = ? AND sentence_index = 0;",
-            (session_zid,),
-        )
         conn.execute(
             "DELETE FROM sentences WHERE session_zid = ? AND sentence_index = 0;",
             (session_zid,),
@@ -6011,14 +6023,23 @@ class SqliteStorageAdapter(StorageAdapter):
             )
 
         with TraceTimer("sqlite_restore", zid, self.config, self.resolved_paths):
-            bundle = (
-                _preloaded_bundle
-                if _preloaded_bundle is not None
-                else self.db.get_session_bundle(zid, parse_json=True, zid=zid, connection=connection)
-            )
+            with (
+                contextlib.nullcontext(connection)
+                if connection is not None
+                else self.db.get_connection(read_only=True, zid=zid)
+            ) as read_conn:
+                bundle = (
+                    _preloaded_bundle
+                    if _preloaded_bundle is not None
+                    else self.db.get_session_bundle(zid, parse_json=True, zid=zid, connection=read_conn)
+                )
 
-            if not bundle or not bundle.get('session'):
-                raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{zid}' not found in SQLite database")
+                if not bundle or not bundle.get('session'):
+                    raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{zid}' not found in SQLite database")
+
+                overview_slot_map: overview_membership.OverviewSlotMap = {}
+                if include_overview_selections:
+                    overview_slot_map = self.get_overview_membership(zid, zid=zid, _connection=read_conn)
 
             session = bundle["session"]
             db_sentences = bundle.get("sentences", [])
@@ -6113,16 +6134,17 @@ class SqliteStorageAdapter(StorageAdapter):
             headers.extend(extra_projection.extra_headers)
             header_pairs = [(header, header.lower()) for header in headers]
 
-            overview_selected_coords: Set[Tuple[int, int]] = set()
+            overview_selected_coords: Set[Tuple[int, int]] = set(overview_slot_map.keys())
             if include_overview_selections:
-                overview_selected_coords = self.get_overview_selection_coords(zid, zid=zid, _connection=connection)
-
+                unique_db_words = [dict(word) for word in unique_db_words]
                 for word in unique_db_words:
                     s_idx_w = word.get("sentence_index", 1)
                     t_ord = word.get("token_order")
                     t_ord_int = int(t_ord) if (t_ord is not None and str(t_ord).strip().isdigit()) else None
                     s_idx_int = int(s_idx_w) if (s_idx_w is not None and str(s_idx_w).strip().isdigit()) else 1
-                    if t_ord_int is not None and (s_idx_int, t_ord_int) in overview_selected_coords:
+                    if t_ord_int is not None and overview_membership.is_word_selected(
+                        overview_slot_map, s_idx_int, t_ord_int, word.get("lemma")
+                    ):
                         word["selected"] = 1
 
             restore_roles = get_role_fields(pinned_mapping, headers)
@@ -6242,7 +6264,14 @@ class SqliteStorageAdapter(StorageAdapter):
                         t_ord = word.get("token_order")
                         t_ord_int = int(t_ord) if (t_ord is not None and str(t_ord).strip().isdigit()) else None
                         s_idx_int = int(s_idx) if (s_idx is not None and str(s_idx).strip().isdigit()) else 1
-                        is_sel = 1 if (word.get("selected", 0) or (include_overview_selections and t_ord_int is not None and (s_idx_int, t_ord_int) in overview_selected_coords)) else 0
+                        is_ov_hit = (
+                            include_overview_selections
+                            and t_ord_int is not None
+                            and overview_membership.is_word_selected(
+                                overview_slot_map, s_idx_int, t_ord_int, word.get("lemma")
+                            )
+                        )
+                        is_sel = 1 if (word.get("selected", 0) or is_ov_hit) else 0
                         row_cells.append("1" if is_sel else "")
                     elif (restore_leitner_box_idx is not None and h_idx == restore_leitner_box_idx) or h_lower in ("leitnerbox", "leitner_box"):
                         row_cells.append(str(word.get("leitner_box", 1)))
@@ -6322,6 +6351,10 @@ class SqliteStorageAdapter(StorageAdapter):
             }
             if include_overview_selections:
                 restored_payload["overview_selections"] = set(overview_selected_coords)
+                restored_payload["overview_membership"] = {
+                    coord: (sorted(members) if members is not None else None)
+                    for coord, members in sorted(overview_slot_map.items())
+                }
             return restored_payload
 
     @staticmethod
@@ -6344,6 +6377,22 @@ class SqliteStorageAdapter(StorageAdapter):
             )
             raise StructuredError(err_code, err.message) from err
 
+    def _read_v3_download_overview_coords(
+        self,
+        zid: str,
+        *,
+        connection=None,
+    ) -> List[Tuple[int, int]]:
+        ov_coords = self.get_overview_selection_coords(zid, zid=zid, _connection=connection)
+        if ov_coords and overview_membership.has_partial_slots(
+            self.get_overview_membership(zid, zid=zid, _connection=connection)
+        ):
+            raise StructuredError(
+                ErrorCode.INVALID_STATE,
+                f"Session '{zid}' has partial Overview slot selections that cannot be losslessly serialized in v3.",
+            )
+        return sorted(ov_coords)
+
     def build_download_transfer_snapshot(
         self,
         zid: str,
@@ -6354,7 +6403,7 @@ class SqliteStorageAdapter(StorageAdapter):
         bundle = self.db.get_session_bundle(zid, parse_json=True, zid=zid, connection=connection)
         if not bundle or not bundle.get("session"):
             raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{zid}' not found in SQLite database")
-        sorted_ov = sorted(self.get_overview_selection_coords(zid, zid=zid, _connection=connection))
+        sorted_ov = self._read_v3_download_overview_coords(zid, connection=connection)
         self._validate_transfer_snapshot_or_raise(bundle, sorted_ov)
         pinned_mapping = _load_pinned_anki_mapping(self.resolved_paths, self.config)
         restored = self.restore_session(
@@ -7003,8 +7052,26 @@ class SqliteStorageAdapter(StorageAdapter):
             resolved_id = target_row["id"]
             if db_col and db_col not in ("wordsource2", "wordsourceinflectedform2"):
                 cast_val = self._cast_update_word_value(db_col, value)
+                move_ctx = None
+                if db_col in ("lemma", "sentence_index", "token_order"):
+                    try:
+                        move_ctx = overview_membership.prepare_word_identity_change(
+                            conn,
+                            resolved_id,
+                            new_sentence_index=cast_val if db_col == "sentence_index" else None,
+                            new_token_order=cast_val if db_col == "token_order" else None,
+                            new_lemma=cast_val if db_col == "lemma" else None,
+                        )
+                    except overview_membership.OverviewMembershipError as err:
+                        raise self._structured_from_ov_err(err) from err
                 cursor.execute(f"UPDATE words SET {db_col} = ? WHERE id = ?;", (cast_val, resolved_id))
-                return cursor.rowcount > 0
+                updated = cursor.rowcount > 0
+                if updated and move_ctx is not None:
+                    try:
+                        overview_membership.finalize_word_identity_change(conn, move_ctx)
+                    except overview_membership.OverviewMembershipError as err:
+                        raise self._structured_from_ov_err(err) from err
+                return updated
 
             from kardenwort_db import parse_extra_fields_strict
             ef_dict = parse_extra_fields_strict(target_row["extra_fields"], record_label=f"word_id={resolved_id}")
@@ -7065,16 +7132,8 @@ class SqliteStorageAdapter(StorageAdapter):
             if is_overview:
                 if word_id is None and norm_lemma is None and eff_s is not None:
                     parsed_tok = self._parse_selector_int(token_order_int, field_name="token_order", minimum=0)
-                    rows = self._query_overview_rows(conn, session_zid, eff_s, parsed_tok)
-                    if not rows:
-                        return False
-                    lemmas = [bundle_contracts.normalize_lemma_key(r["lemma"]) for r in rows]
-                    if len(set(lemmas)) != len(lemmas):
-                        raise StructuredError(
-                            ErrorCode.INVALID_STATE,
-                            f"Normalization collision at overview slot ({eff_s}, {parsed_tok}) in '{session_zid}'",
-                        )
                     target_coord = (eff_s, parsed_tok)
+                    member_lemma = None
                 else:
                     target = self._resolve_overview_selection_target(
                         conn,
@@ -7089,12 +7148,13 @@ class SqliteStorageAdapter(StorageAdapter):
                     if target is None:
                         return False
                     target_coord = (int(target["sentence_index"]), int(target["token_order"]))
-                cursor = conn.execute(
-                    "INSERT INTO overview_selections(session_zid, sentence_index, token_order, selected) VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT(session_zid, sentence_index, token_order) DO UPDATE SET selected = excluded.selected",
-                    (session_zid, target_coord[0], target_coord[1], selected_value),
-                )
-                return cursor.rowcount > 0
+                    member_lemma = target["lemma"]
+                try:
+                    return overview_membership.toggle_overview_member(
+                        conn, session_zid, target_coord[0], target_coord[1], member_lemma, bool(selected_value)
+                    )
+                except overview_membership.OverviewMembershipError as err:
+                    raise self._structured_from_ov_err(err) from err
 
             if eff_s is None and s_idx_int is not None and s_idx_int < 1 and word_id is None:
                 return False
@@ -7116,6 +7176,34 @@ class SqliteStorageAdapter(StorageAdapter):
             )
             return cursor.rowcount == 1
 
+    def get_overview_membership(
+        self,
+        session_zid: str,
+        zid: Optional[str] = None,
+        _connection=None,
+    ) -> overview_membership.OverviewSlotMap:
+        """Batch-read and validate exact Overview slot membership for session_zid."""
+        with (
+            contextlib.nullcontext(_connection)
+            if _connection is not None
+            else self.db.get_connection(read_only=True, zid=zid)
+        ) as conn:
+            try:
+                return overview_membership.read_session_overview_membership(conn, session_zid)
+            except overview_membership.OverviewMembershipError as err:
+                raise self._structured_from_ov_err(err) from err
+
+    def get_overview_selection_entries(
+        self,
+        session_zid: str,
+        zid: Optional[str] = None,
+        _connection=None,
+    ) -> List[overview_membership.OverviewEntry]:
+        """Return sorted exact Overview entries (2-tuples for whole slots, 3-tuples for partial members)."""
+        return overview_membership.slot_map_to_entries(
+            self.get_overview_membership(session_zid, zid=zid, _connection=_connection)
+        )
+
     def get_overview_selections(
         self,
         session_zid: str,
@@ -7124,13 +7212,7 @@ class SqliteStorageAdapter(StorageAdapter):
         """
         Retrieves the set of selected token orders for the master overview (sentence_idx = 0).
         """
-        with self.db.get_connection(read_only=True, zid=zid) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT token_order FROM overview_selections WHERE session_zid = ? AND selected = 1;",
-                (session_zid,),
-            )
-            return {int(row[0]) for row in cursor.fetchall()}
+        return {t_ord for (_s_idx, t_ord) in self.get_overview_selection_coords(session_zid, zid=zid)}
 
     def get_overview_selection_coords(
         self,
@@ -7139,43 +7221,9 @@ class SqliteStorageAdapter(StorageAdapter):
         _connection=None,
     ) -> Set[Tuple[int, int]]:
         """
-        Retrieves composite (sentence_index, token_order) coordinates selected in overview_selections.
+        Retrieves composite (sentence_index, token_order) pair summary selected in overview_selections.
         """
-        with (contextlib.nullcontext(_connection) if _connection is not None else self.db.get_connection(read_only=True, zid=zid)) as conn:
-            if not conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='overview_selections';"
-            ).fetchone():
-                return set()
-            cursor = conn.cursor()
-            raw_coords = [
-                (int(row[0]), int(row[1]))
-                for row in cursor.execute(
-                    "SELECT sentence_index, token_order FROM overview_selections WHERE session_zid = ? AND selected = 1;",
-                    (session_zid,),
-                ).fetchall()
-            ]
-            if not raw_coords:
-                return set()
-            word_coords = [
-                (int(row[0]), int(row[1]))
-                for row in cursor.execute(
-                    "SELECT sentence_index, token_order FROM words WHERE session_zid = ?;",
-                    (session_zid,),
-                ).fetchall()
-            ]
-            word_coord_set = set(word_coords)
-            by_token: Dict[int, List[int]] = {}
-            for w_sent, w_tok in word_coords:
-                by_token.setdefault(w_tok, []).append(w_sent)
-            resolved: Set[Tuple[int, int]] = set()
-            for s_idx, t_ord in raw_coords:
-                if (s_idx, t_ord) in word_coord_set or s_idx != 1:
-                    resolved.add((s_idx, t_ord))
-                elif len(by_token.get(t_ord, ())) == 1:
-                    resolved.add((by_token[t_ord][0], t_ord))
-                else:
-                    resolved.add((s_idx, t_ord))
-            return resolved
+        return set(self.get_overview_membership(session_zid, zid=zid, _connection=_connection).keys())
 
     @staticmethod
     def _assert_unique_deletion_coords(filtered: List[Dict[str, Any]], session_zid: str) -> None:
@@ -7250,26 +7298,18 @@ class SqliteStorageAdapter(StorageAdapter):
         ).fetchone()
         if remaining is not None:
             return False
-        ov_row = conn.execute(
-            "SELECT selected FROM overview_selections "
-            "WHERE session_zid = ? AND sentence_index = ? AND token_order = ?;",
-            (session_zid, s_idx, t_ord),
-        ).fetchone()
-        conn.execute(
-            "DELETE FROM overview_selections "
-            "WHERE session_zid = ? AND sentence_index = ? AND token_order = ?;",
-            (session_zid, s_idx, t_ord),
+        was_selected = (s_idx, t_ord) in overview_membership.read_session_overview_coords(conn, session_zid)
+        overview_membership.reconcile_slot_membership(
+            conn, session_zid, s_idx, t_ord, set(), delete_when_empty=True, had_parent=True
         )
-        return ov_row is not None and int(ov_row[0] or 0) == 1
+        return was_selected
 
     @staticmethod
     def _prune_orphaned_overview_selections_in_conn(
         conn, session_zid: str, deleted_records: List[Dict[str, Any]]
     ) -> Set[Tuple[int, int]]:
-        has_ov = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='overview_selections';"
-        ).fetchone()
-        if not has_ov:
+        state = overview_membership.inspect_overview_schema_state(conn)
+        if state == overview_membership.SCHEMA_LEGACY_ABSENT:
             return set()
         pruned_selected: Set[Tuple[int, int]] = set()
         coords = sorted({(int(rec["sentence_index"]), int(rec["token_order"])) for rec in deleted_records})
@@ -7321,6 +7361,11 @@ class SqliteStorageAdapter(StorageAdapter):
             )
             if not records:
                 raise StructuredError(ErrorCode.NOT_FOUND, f"Deletion target not found for session '{session_zid}'")
+            del_coords = [(int(r["sentence_index"]), int(r["token_order"])) for r in records]
+            try:
+                pre_states = overview_membership.capture_slots_before_word_mutation(conn, session_zid, del_coords)
+            except overview_membership.OverviewMembershipError as err:
+                raise self._structured_from_ov_err(err) from err
             placeholders = ",".join("?" for _ in records)
             cursor = conn.execute(
                 f"DELETE FROM words WHERE session_zid = ? AND id IN ({placeholders})",
@@ -7328,9 +7373,19 @@ class SqliteStorageAdapter(StorageAdapter):
             )
             if cursor.rowcount != len(records):
                 raise StructuredError(ErrorCode.ROW_STALE, f"Expected to delete {len(records)} word(s), affected {cursor.rowcount}")
-            pruned_ov = self._prune_orphaned_overview_selections_in_conn(conn, session_zid, records)
+            try:
+                selected_deleted = overview_membership.reconcile_after_word_deletions(
+                    conn, session_zid, records, pre_states
+                )
+            except overview_membership.OverviewMembershipError as err:
+                raise self._structured_from_ov_err(err) from err
             for rec in records:
-                if (int(rec["sentence_index"]), int(rec["token_order"])) in pruned_ov:
+                key = (
+                    int(rec["sentence_index"]),
+                    int(rec["token_order"]),
+                    bundle_contracts.normalize_lemma_key(rec.get("lemma")),
+                )
+                if key in selected_deleted:
                     rec["_overview_selected"] = True
             return records
 
@@ -7426,9 +7481,20 @@ class SqliteStorageAdapter(StorageAdapter):
             conn, session_zid, token_order, records,
             sentence_idx=sentence_idx, word_id=word_id, target_lemma=target_lemma,
         )
+        restore_coords = [(int(r["sentence_index"]), int(r["token_order"])) for r in validated]
+        try:
+            pre_states = overview_membership.capture_slots_before_word_mutation(conn, session_zid, restore_coords)
+        except overview_membership.OverviewMembershipError as err:
+            raise SqliteStorageAdapter._structured_from_ov_err(err) from err
         allowed = {row[1] for row in conn.execute('PRAGMA table_info(words)')}
         for record in validated:
-            SqliteStorageAdapter._insert_restored_word(conn, session_zid, token_order, record, allowed)
+            SqliteStorageAdapter._insert_restored_word(
+                conn, session_zid, token_order, record, allowed, defer_overview_restore=True
+            )
+        try:
+            overview_membership.reconcile_after_word_restores(conn, session_zid, validated, pre_states)
+        except overview_membership.OverviewMembershipError as err:
+            raise SqliteStorageAdapter._structured_from_ov_err(err) from err
 
     @staticmethod
     def _restore_overview_selection_if_flagged(conn, session_zid: str, record: Dict[str, Any]) -> None:
@@ -7439,19 +7505,15 @@ class SqliteStorageAdapter(StorageAdapter):
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Invalid restoration overview flag")
         if not raw_flag:
             return
-        has_ov = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='overview_selections';"
-        ).fetchone()
-        if has_ov:
-            conn.execute(
-                "INSERT INTO overview_selections(session_zid, sentence_index, token_order, selected) "
-                "VALUES (?, ?, ?, 1) "
-                "ON CONFLICT(session_zid, sentence_index, token_order) DO UPDATE SET selected = 1;",
-                (session_zid, int(record["sentence_index"]), int(record["token_order"])),
+        try:
+            overview_membership.toggle_overview_member(
+                conn, session_zid, int(record["sentence_index"]), int(record["token_order"]), record.get("lemma"), True
             )
+        except overview_membership.OverviewMembershipError as err:
+            raise SqliteStorageAdapter._structured_from_ov_err(err) from err
 
     @staticmethod
-    def _insert_restored_word(conn, session_zid, token_order, record, allowed):
+    def _insert_restored_word(conn, session_zid, token_order, record, allowed, *, defer_overview_restore: bool = False):
         if record.get('session_zid') != session_zid:
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Undo deletion identity mismatch')
         if token_order is not None and record.get('token_order') != token_order:
@@ -7464,7 +7526,8 @@ class SqliteStorageAdapter(StorageAdapter):
         cursor = conn.execute(f'INSERT INTO words ({names}) VALUES ({placeholders})', list(map(record.__getitem__, columns)))
         if cursor.rowcount != 1:
             raise StructuredError(ErrorCode.INVALID_STATE, 'Undo insertion failed to affect exactly one word row')
-        SqliteStorageAdapter._restore_overview_selection_if_flagged(conn, session_zid, record)
+        if not defer_overview_restore:
+            SqliteStorageAdapter._restore_overview_selection_if_flagged(conn, session_zid, record)
 
     def persist_retext(self, session_zid, main, padded, provenance=None, zid=None, *, connection=None):
         """Commit a translation patch, context fields and provenance together."""
@@ -8843,6 +8906,40 @@ def _overview_row_coords(
     return coords
 
 
+def _overview_row_matches_tuples(
+    overview_data_rows: List[List[str]],
+    matched_ids: List[int],
+    ov_token_order: str,
+    col_token_order: int,
+    saved_overview_selections: Set[Any],
+    col_index: int = -1,
+    col_lemma: int = -1,
+) -> bool:
+    found_any = False
+    for mid in matched_ids:
+        t_ord = _row_token_order(overview_data_rows, mid, col_token_order)
+        if t_ord is None:
+            continue
+        found_any = True
+        s_idx = 1
+        raw_lem: Optional[str] = None
+        if 0 <= mid < len(overview_data_rows):
+            row = overview_data_rows[mid]
+            if 0 <= col_index < len(row):
+                parsed_s = _parse_int_order(row[col_index])
+                if parsed_s is not None and parsed_s >= 1:
+                    s_idx = parsed_s
+            if 0 <= col_lemma < len(row):
+                raw_lem = row[col_lemma]
+        if overview_membership.entry_matches_row(saved_overview_selections, s_idx, t_ord, raw_lem):
+            return True
+    if not found_any:
+        fallback = _parse_int_order(ov_token_order)
+        if fallback is not None and (1, fallback) in saved_overview_selections:
+            return True
+    return False
+
+
 def _overview_row_is_selected(
     overview_data_rows: List[List[str]],
     matched_ids: List[int],
@@ -8852,14 +8949,20 @@ def _overview_row_is_selected(
     saved_overview_selections: Set[Any],
     is_container: bool,
     col_index: int = -1,
+    col_lemma: int = -1,
 ) -> str:
     if not is_container:
         return "1" if _overview_row_has_highlighted(overview_data_rows, matched_ids, col_highlighted) else "0"
     if any(isinstance(item, tuple) for item in saved_overview_selections):
-        matched_coords = _overview_row_coords(
-            overview_data_rows, matched_ids, ov_token_order, col_token_order, col_index=col_index
+        matched = _overview_row_matches_tuples(
+            overview_data_rows,
+            matched_ids,
+            ov_token_order,
+            col_token_order,
+            saved_overview_selections,
+            col_index=col_index,
+            col_lemma=col_lemma,
         )
-        matched = bool(matched_coords & saved_overview_selections)
     else:
         matched_orders = _overview_row_token_orders(
             overview_data_rows, matched_ids, ov_token_order, col_token_order
@@ -9212,19 +9315,66 @@ def _synthesize_session_word_rows(
         state["paired_entries"].append((word_copy, row_copy))
 
 
+def _extract_child_selected_entries(
+    overview_data_rows: List[List[str]],
+    col_index: int,
+    col_token_order: int,
+    col_highlighted: int,
+    col_lemma: int,
+) -> Set[Any]:
+    if col_highlighted == -1 or col_token_order == -1:
+        return set()
+    if col_lemma == -1:
+        return set(_extract_child_selected_coords(overview_data_rows, col_index, col_token_order, col_highlighted))
+    by_coord: Dict[Tuple[int, int], List[Tuple[str, bool]]] = {}
+    for row in overview_data_rows:
+        t_ord = _parse_int_order(row[col_token_order]) if len(row) > col_token_order else None
+        if t_ord is None:
+            continue
+        coord = (_resolve_row_sent_idx(row, col_index), t_ord)
+        is_sel = len(row) > col_highlighted and str(row[col_highlighted]).strip().lower() in ("1", "true")
+        lem = bundle_contracts.normalize_lemma_key(row[col_lemma]) if len(row) > col_lemma else ""
+        by_coord.setdefault(coord, []).append((lem, is_sel))
+    entries: Set[Any] = set()
+    for coord, items in by_coord.items():
+        sel_lemmas = {lem for lem, flag in items if flag}
+        if not sel_lemmas:
+            continue
+        all_lemmas = {lem for lem, _ in items}
+        if len(items) == 1 or sel_lemmas == all_lemmas:
+            entries.add(coord)
+        else:
+            entries.update((coord[0], coord[1], lem) for lem in sel_lemmas if lem)
+    return entries
+
+
 def _merge_member_overview_coords(
     sess_words: List[Dict[str, Any]],
-    member_ov_coords: Set[Tuple[int, int]],
+    member_ov_coords: Sequence[Any],
     zero_shift: int,
     global_offset: int,
-    persisted: Set[Tuple[int, int]],
+    persisted: Set[Any],
 ) -> None:
     valid_member_coords = {
         (int(w.get("sentence_index", 1)), int(w.get("token_order", 0))) for w in sess_words
     }
-    for ov_s, ov_t in member_ov_coords:
-        if (int(ov_s), int(ov_t)) in valid_member_coords:
-            persisted.add((int(ov_s) + zero_shift + global_offset, int(ov_t)))
+    valid_member_triples = {
+        (
+            int(w.get("sentence_index", 1)),
+            int(w.get("token_order", 0)),
+            bundle_contracts.normalize_lemma_key(w.get("lemma")),
+        )
+        for w in sess_words
+    }
+    for entry in member_ov_coords:
+        ov_s, ov_t = int(entry[0]), int(entry[1])
+        shifted_s = ov_s + zero_shift + global_offset
+        if len(entry) == 3:
+            ov_lem = bundle_contracts.normalize_lemma_key(entry[2])
+            if (ov_s, ov_t, ov_lem) in valid_member_triples:
+                persisted.add((shifted_s, ov_t, ov_lem))
+        elif (ov_s, ov_t) in valid_member_coords:
+            persisted.add((shifted_s, ov_t))
 
 
 def _synthesize_session_sentences_and_overview(
@@ -9306,7 +9456,11 @@ def _synthesize_member_session_snapshot(
         return
     s_zid = sess["session_zid"]
     restored = adapter.restore_session(s_zid, include_overview_selections=False, connection=read_conn)
-    member_ov_coords = adapter.get_overview_selection_coords(s_zid, zid=s_zid, _connection=read_conn)
+    member_ov_coords = (
+        adapter.get_overview_selection_entries(s_zid, zid=s_zid, _connection=read_conn)
+        if hasattr(adapter, "get_overview_selection_entries")
+        else adapter.get_overview_selection_coords(s_zid, zid=s_zid, _connection=read_conn)
+    )
     remapped_rows, deck_idx, sent_idx_col = _prepare_member_synthesis_headers_and_rows(
         restored, state["headers"], adapter, state
     )
@@ -9584,13 +9738,13 @@ def synthesize_project_materials(
     } if col_lem != -1 else set()
     total_words_count = len(unique_lemmas) if unique_lemmas else len(all_data_rows)
 
-    child_selected_coords = {
-        (int(w["sentence_index"]), int(w["token_order"]))
-        for w in all_words
-        if int(w.get("selected") or 0) == 1
-    }
-    member_overview_coords = sorted(persisted_overview_coords)
-    display_overview_coords = sorted(persisted_overview_coords | child_selected_coords)
+    member_overview_coords = sorted(persisted_overview_coords, key=overview_membership.sort_overview_entry_key)
+    display_overview_coords = sorted(
+        SqliteStorageAdapter._effective_overview_coords_for_display(
+            all_words, persisted_overview_coords, is_synthesized=True
+        ),
+        key=overview_membership.sort_overview_entry_key,
+    )
 
     return {
         "ok": True,
@@ -9663,6 +9817,16 @@ class StorageRouter:
         if hasattr(self.adapter, 'get_overview_selection_coords'):
             return self.adapter.get_overview_selection_coords(*args, **kwargs)
         return {(1, t) for t in self.adapter.get_overview_selections(*args, **kwargs)}
+
+    def get_overview_selection_entries(self, *args, **kwargs):
+        if hasattr(self.adapter, 'get_overview_selection_entries'):
+            return self.adapter.get_overview_selection_entries(*args, **kwargs)
+        return sorted(self.get_overview_selection_coords(*args, **kwargs))
+
+    def get_overview_membership(self, *args, **kwargs):
+        if hasattr(self.adapter, 'get_overview_membership'):
+            return self.adapter.get_overview_membership(*args, **kwargs)
+        return {coord: None for coord in self.get_overview_selection_coords(*args, **kwargs)}
 
     def get_shared_selection(self, *args, **kwargs):
         return self.adapter.get_shared_selection(*args, **kwargs)
@@ -17595,7 +17759,9 @@ html, body {{
         elif is_container and zid and str(zid).strip() and str(zid).strip() != "00000000000000":
             zid_clean = str(zid).strip()
             try:
-                if hasattr(storage_adapter, "get_overview_selection_coords"):
+                if hasattr(storage_adapter, "get_overview_selection_entries"):
+                    saved_overview_selections = set(storage_adapter.get_overview_selection_entries(zid_clean))
+                elif hasattr(storage_adapter, "get_overview_selection_coords"):
                     saved_overview_selections = set(storage_adapter.get_overview_selection_coords(zid_clean))
                 else:
                     saved_overview_selections = set(storage_adapter.get_overview_selections(zid_clean))
@@ -17604,10 +17770,17 @@ html, body {{
                     if sess_meta_ov and sess_meta_ov.get("synthesized_project_id") is not None:
                         saved_overview_selections = (
                             saved_overview_selections
-                            | _extract_child_selected_coords(
-                                overview_data_rows, col_index, col_token_order, col_highlighted
+                            | _extract_child_selected_entries(
+                                overview_data_rows, col_index, col_token_order, col_highlighted, col_lemma
                             )
                         )
+            except StructuredError as se:
+                if se.error_code == ErrorCode.INVALID_STATE:
+                    raise
+                logger.warning(f"[{zid}] Failed to retrieve overview selections: {se}")
+                saved_overview_selections = set()
+            except overview_membership.OverviewMembershipError as ome:
+                raise SqliteStorageAdapter._structured_from_ov_err(ome) from ome
             except Exception as e:
                 logger.warning(f"[{zid}] Failed to retrieve overview selections: {e}")
                 saved_overview_selections = set()
@@ -17658,6 +17831,7 @@ html, body {{
                 saved_overview_selections,
                 is_container,
                 col_index=col_index,
+                col_lemma=col_lemma,
             )
 
             # Translation deduplication and rollup across atomic occurrences for merged rows
@@ -25582,9 +25756,20 @@ def _apply_planned_sqlite_save_op(
     delta = op["delta"]
     col_name, val = delta["column"], delta["value"]
     if kind == "restore":
+        restore_coords = [(int(r["sentence_index"]), int(r["token_order"])) for r in op["records"]]
+        try:
+            pre_states = overview_membership.capture_slots_before_word_mutation(conn, session_zid, restore_coords)
+        except overview_membership.OverviewMembershipError as err:
+            raise SqliteStorageAdapter._structured_from_ov_err(err) from err
         allowed = {row[1] for row in conn.execute("PRAGMA table_info(words)")}
         for rec in op["records"]:
-            SqliteStorageAdapter._insert_restored_word(conn, session_zid, op["token_order"], rec, allowed)
+            SqliteStorageAdapter._insert_restored_word(
+                conn, session_zid, op["token_order"], rec, allowed, defer_overview_restore=True
+            )
+        try:
+            overview_membership.reconcile_after_word_restores(conn, session_zid, op["records"], pre_states)
+        except overview_membership.OverviewMembershipError as err:
+            raise SqliteStorageAdapter._structured_from_ov_err(err) from err
         if receipt is None:
             deleted_rows.append(dict(delta, restore=[]))
         else:
@@ -25606,14 +25791,29 @@ def _apply_planned_sqlite_save_op(
         ]
         if len(live_records) != len(word_ids):
             raise StructuredError(ErrorCode.ROW_STALE, "Expected deleted word rows changed during Save")
+        del_coords = [(int(r["sentence_index"]), int(r["token_order"])) for r in live_records]
+        try:
+            pre_states = overview_membership.capture_slots_before_word_mutation(conn, session_zid, del_coords)
+        except overview_membership.OverviewMembershipError as err:
+            raise SqliteStorageAdapter._structured_from_ov_err(err) from err
         live_ids = [r["id"] for r in live_records]
         live_ph = ",".join("?" for _ in live_ids)
         cursor = conn.execute(f"DELETE FROM words WHERE session_zid = ? AND id IN ({live_ph})", [session_zid, *live_ids])
         if cursor.rowcount != len(live_ids):
             raise StructuredError(ErrorCode.ROW_STALE, "Delete affected unexpected SQLite row count")
-        pruned_ov = storage_adapter._prune_orphaned_overview_selections_in_conn(conn, session_zid, live_records)
+        try:
+            selected_deleted = overview_membership.reconcile_after_word_deletions(
+                conn, session_zid, live_records, pre_states
+            )
+        except overview_membership.OverviewMembershipError as err:
+            raise SqliteStorageAdapter._structured_from_ov_err(err) from err
         for rec in live_records:
-            if (int(rec["sentence_index"]), int(rec["token_order"])) in pruned_ov:
+            key = (
+                int(rec["sentence_index"]),
+                int(rec["token_order"]),
+                bundle_contracts.normalize_lemma_key(rec.get("lemma")),
+            )
+            if key in selected_deleted:
                 rec["_overview_selected"] = True
         if receipt is None:
             deleted_rows.append(dict(delta, restore=live_records))
@@ -25625,12 +25825,24 @@ def _apply_planned_sqlite_save_op(
             deleted_rows.append(del_item)
         return
     if kind == "select_overview":
-        cursor = conn.execute(
-            "INSERT INTO overview_selections(session_zid, sentence_index, token_order, selected) VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(session_zid, sentence_index, token_order) DO UPDATE SET selected = excluded.selected",
-            (session_zid, op["sentence_index"], op["token_order"], op["selected_value"]),
-        )
-        if cursor.rowcount != 1:
+        cur_row = conn.execute(
+            "SELECT sentence_index, token_order, lemma FROM words WHERE session_zid = ? AND id = ?;",
+            (session_zid, int(op["resolved_word_id"])),
+        ).fetchone()
+        if cur_row is None:
+            raise StructuredError(ErrorCode.NOT_FOUND, "Overview selection occurrence not found")
+        try:
+            changed = overview_membership.toggle_overview_member(
+                conn,
+                session_zid,
+                int(cur_row["sentence_index"]),
+                int(cur_row["token_order"]),
+                cur_row["lemma"],
+                bool(op["selected_value"]),
+            )
+        except overview_membership.OverviewMembershipError as err:
+            raise SqliteStorageAdapter._structured_from_ov_err(err) from err
+        if not changed:
             raise StructuredError(ErrorCode.INVALID_STATE, "Overview selection update affected unexpected row count")
         return
     if kind == "select_word":
@@ -25747,13 +25959,15 @@ def core_edit_save(
             updated_restored = storage_adapter.restore_session(session_zid, connection=conn)
             new_fingerprint = canonical_sqlite_fingerprint(updated_restored)
             if has_selection_mutation:
-                overview_coords = storage_adapter.get_overview_selection_coords(
-                    session_zid, zid=zid, _connection=conn
+                overview_entries = set(
+                    storage_adapter.get_overview_selection_entries(
+                        session_zid, zid=zid, _connection=conn
+                    )
                 )
                 is_synth = (updated_restored.get("session") or {}).get("synthesized_project_id") is not None
                 effective_overview = SqliteStorageAdapter._effective_overview_coords_for_display(
                     updated_restored.get("words", []),
-                    overview_coords,
+                    overview_entries,
                     is_synthesized=is_synth,
                 )
                 committed_shared_selection = build_committed_shared_selection(
@@ -27918,20 +28132,15 @@ def _read_session_for_comparison(
     db: Any,
     conn: Any,
     target_zid: str,
-) -> Tuple[Optional[Dict[str, Any]], List[Tuple[int, int]]]:
+) -> Tuple[Optional[Dict[str, Any]], List[overview_membership.OverviewEntry]]:
     bundle = db.get_session_bundle(target_zid, parse_json=True, zid=target_zid, connection=conn)
     if not bundle or not bundle.get("session"):
         return None, []
-    if not conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='overview_selections';"
-    ).fetchone():
-        return bundle, []
-    rows = conn.execute(
-        "SELECT sentence_index, token_order FROM overview_selections "
-        "WHERE session_zid = ? AND selected = 1 ORDER BY sentence_index ASC, token_order ASC;",
-        (target_zid,),
-    ).fetchall()
-    return bundle, [(int(r[0]), int(r[1])) for r in rows]
+    try:
+        entries = overview_membership.read_session_overview_entries(conn, target_zid)
+    except overview_membership.OverviewMembershipError as err:
+        raise SqliteStorageAdapter._structured_from_ov_err(err) from err
+    return bundle, entries
 
 
 def compare_historical_sessions_readonly(

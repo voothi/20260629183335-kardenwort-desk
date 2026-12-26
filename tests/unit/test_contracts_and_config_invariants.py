@@ -4402,3 +4402,99 @@ def test_step723_phase4_d3_language_and_detached_basename_pure_contracts() -> No
     bounded_proj = tc.bound_detached_import_basename(long_proj_tsv, max_utf16_units=56)
     assert tc.utf16_code_unit_len(bounded_proj) <= 56
     assert bounded_proj.startswith("12-") and bounded_proj.endswith(".en.tsv")
+
+
+def test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts() -> None:
+    """Step 7.23 Phase 5 (D4): Pure E1 contracts for sparse Overview planning, slot helpers, and comparison diffs."""
+    import kardenwort_bundle_contracts as bc
+    import kardenwort_overview_membership as om
+    import kardenwort_tsv_contracts as tc
+
+    # 1. Pure Overview slot helpers (partial vs whole, collisions, NFC, entry matching)
+    slot_map = {(1, 0): frozenset({"der"}), (1, 1): None}
+    assert om.has_partial_slots(slot_map) is True
+    assert om.has_partial_slots({(1, 1): None}) is False
+    assert om.is_word_selected(slot_map, 1, 0, "Der") is True
+    assert om.is_word_selected(slot_map, 1, 0, "bei") is False
+    assert om.is_word_selected(slot_map, 1, 1, "Haus") is True
+    assert om.is_word_selected(slot_map, 2, 0, "der") is False
+
+    entries = om.slot_map_to_entries(slot_map)
+    assert entries == [(1, 0, "der"), (1, 1)]
+    entry_set = set(entries)
+    assert om.entry_matches_row(entry_set, 1, 0, "der") is True
+    assert om.entry_matches_row(entry_set, 1, 0, "bei") is False
+    assert om.entry_matches_row(entry_set, 1, 1, "Haus") is True
+
+    assert om.has_lemma_collision(["bei", "der"]) is False
+    assert om.has_lemma_collision(["der", "der"]) is True
+    assert om.has_lemma_collision(["", "der"]) is True
+    assert om.has_lemma_collision([""]) is False
+
+    # 2. Pure NFC normalization in bundle uniqueness checks rejects NFC+NFD collision at shared slot
+    nfc_lem = "\u00fcber"
+    nfd_lem = "u\u0308ber"
+    assert bc.normalize_lemma_key(nfc_lem) == bc.normalize_lemma_key(nfd_lem)
+    with pytest.raises(bc.BundleContractError) as col_exc:
+        bc.validate_unique_occurrence_coords(
+            [(1, 0, nfc_lem, "über"), (1, 0, nfd_lem, "über")],
+            "20261226060001",
+        )
+    assert col_exc.value.error_code == "INVALID_STATE"
+
+    # 3. Pure PersistencePlan sparse sibling insertion preserves S_old without widening
+    plan = bc.plan_session_bundle_persistence(
+        session={"zid": "20261226060001", "slug": "beim", "source_language": "de", "source_raw_text": "Beim."},
+        sentences=None,
+        words=[
+            {
+                "sentence_index": 1, "token_order": 0, "quotation": "Beim",
+                "lemma": "bei", "word_destination": "at", "selected": 0,
+            },
+        ],
+        save_mode=bc.SAVE_MODE_SPARSE,
+        insert_only=False,
+        existing_session={
+            "zid": "20261226060001", "slug": "beim", "source_language": "de",
+            "target_language": "ru", "text_mode": "single", "source_raw_text": "Beim.",
+            "synthesized_project_id": None, "created_at": "2026-12-26T00:00:00Z",
+        },
+        existing_sentences_by_idx={1: {"sentence_index": 1, "sentence_source": "Beim."}},
+        existing_words=[
+            {
+                "id": 10, "session_zid": "20261226060001", "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "lemma": "der", "word_destination": "the", "selected": 0,
+            },
+        ],
+        existing_overview_coords={(1, 0)},
+        existing_overview_membership={(1, 0): None},
+        now_iso="2026-12-26T00:01:00Z",
+    )
+    assert plan.overview_coords_to_delete == ()
+    assert plan.overview_slots_to_reconcile == ((1, 0, ("der",)),)
+
+    # 4. Pure comparison report detects member-level diff at identical (1, 0) slot
+    base_bundle = {
+        "session": {
+            "zid": "20261226060001", "slug": "beim", "source_language": "de",
+            "target_language": "ru", "text_mode": "single", "source_raw_text": "Beim.",
+        },
+        "sentences": [{"sentence_index": 1, "sentence_source": "Beim."}],
+        "words": [
+            {"sentence_index": 1, "token_order": 0, "quotation": "Beim", "lemma": "bei", "selected": 0},
+            {"sentence_index": 1, "token_order": 0, "quotation": "Beim", "lemma": "der", "selected": 0},
+        ],
+    }
+    cmp_res = tc.compare_session_bundles_readonly(
+        base_bundle,
+        [(1, 0, "der")],
+        base_bundle,
+        [(1, 0, "bei")],
+        original_zid="20261226060001",
+        imported_zid="20261226060002",
+    )
+    assert cmp_res["comparable"] is True and cmp_res["identical"] is False
+    assert cmp_res["overview_selection_diffs"] == {
+        "missing_in_imported": [[1, 0, "der"]],
+        "additional_in_imported": [[1, 0, "bei"]],
+    }
