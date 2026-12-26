@@ -490,7 +490,9 @@
             }
             if (typeof inner.exported_count === 'number') {
                 var suffix = inner.exported_count === 1 ? ' card' : ' cards';
-                setStatus(root, state, 'Exported ' + inner.exported_count + suffix, 'success', 2500);
+                var moved = (inner.destination_mode === 'owner_contained' && inner.destination_relocated === true)
+                    ? ' (separate owner folder)' : '';
+                setStatus(root, state, 'Exported ' + inner.exported_count + suffix + moved, 'success', 2500);
                 return;
             }
             setStatus(root, state, 'Export started!', 'success', 2500);

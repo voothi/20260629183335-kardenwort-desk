@@ -9720,3 +9720,1035 @@ def test_step723_phase2_a7_working_tsv_strict_selectors_headers_and_multi_row_un
     _, _, _, r_restored, fp_restored = _independent_read(tsv_undo)
     assert r_restored == r_u1
     assert res_undo["fingerprint"] == fp_restored
+
+
+def _step723_p3_read_study_rows(path: Path) -> tuple[list[str], list[dict[str, str]]]:
+    import csv
+
+    raw_text = path.read_text(encoding="utf-8")
+    with path.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh, delimiter="\t"))
+    assert rows and raw_text, f"Empty study artifact: {path}"
+    headers = rows[0]
+    return headers, [dict(zip(headers, r)) for r in rows[1:]]
+
+
+def _step723_p3_http_raw(
+    base_url: str, token: str, method: str, path: str, body: bytes | None = None
+) -> tuple[int, dict[str, str], bytes]:
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(f"{base_url}{path}", data=body, method=method)
+    req.add_header("X-API-Token", token)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, dict(resp.headers.items()), resp.read()
+    except urllib.error.HTTPError as err:
+        return err.code, dict(err.headers.items()), err.read()
+
+
+def test_step723_phase3_a1_recovery_transfer_and_unproven_favorites_protection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7.23 Phase 3 (A1/D2): Recovery transfers and unproven Favorites stay byte-identical across all producers."""
+    import os
+    import subprocess
+    from types import SimpleNamespace
+    import kardenwort_export_publication as export_pub
+    import kardenwort_tsv_contracts as tsv_contracts
+
+    with _AdminControllerFixture(tmp_path / "p3_a1", token="p3-a1-tok") as fx:
+        db: KardenwortDB = fx.env["db"]
+        adapter: SqliteStorageAdapter = fx.env["adapter"]
+        cfg = fx.env["config"]
+        paths = fx.env["resolved_paths"]
+        fav_dir = desk.resolve_favorites_output_dir(paths, cfg)
+        fav_dir.mkdir(parents=True, exist_ok=True)
+        cfg.set("settings", "send_to_anki_after_export", "false")
+        cfg.set("settings", "save_to_favorites_on_export", "true")
+        cfg.set("settings", "favorites_prefix", "")
+
+        # 1. Valid siblings: unused flat destination + verified same-owner repeat stay legacy_flat
+        valid_zid = "20261226024229"
+        _step722_p4_seed_session(db, valid_zid, "valid-flat", "Fox", "lisa", lang="en", selected=0)
+        res_valid1 = adapter.export_favorites(
+            valid_zid, target_coordinates=[{"sentence_idx": 1, "token_order": 0}], language="en"
+        )
+        valid_path = Path(str(res_valid1["output"]).replace("SUCCESS: Exported to ", "").strip())
+        assert valid_path == fav_dir / f"{valid_zid}-valid-flat.en.tsv"
+        assert res_valid1["destination_mode"] == "legacy_flat"
+        assert res_valid1["destination_relocated"] is False
+        _, valid_recs = _step723_p3_read_study_rows(valid_path)
+        assert [r["WordSource"] for r in valid_recs] == ["Fox"]
+
+        res_valid2 = adapter.export_favorites(
+            valid_zid, target_coordinates=[{"sentence_idx": 1, "token_order": 0}], language="en"
+        )
+        valid_path2 = Path(str(res_valid2["output"]).replace("SUCCESS: Exported to ", "").strip())
+        assert os.path.samefile(valid_path, valid_path2)
+        assert res_valid2["destination_mode"] == "legacy_flat"
+        assert res_valid2["destination_reason"] == "verified_same_owner_repeat"
+
+        # 2. A1 Core across HTTP /session/export, HTTP /api/v1/export, direct adapter, working TSV, CLI, project
+        cat_zid = "20261226024227"
+        dog_zid = "20261226024228"
+        _step722_p4_seed_session(db, cat_zid, "lesson", "Cat", "kot", lang="en", selected=0)
+        _step722_p4_seed_session(db, dog_zid, "lesson", "Dog", "sobaka", lang="en", selected=0)
+
+        st_dl, _, dog_v3_bytes = _step723_p3_http_raw(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{dog_zid}/tsv")
+        assert st_dl == 200 and len(dog_v3_bytes) > 0
+        prospective_flat = fav_dir / f"{cat_zid}-lesson.en.tsv"
+        prospective_flat.write_bytes(dog_v3_bytes)
+
+        # HTTP /session/export preserves Dog transfer & writes Cat to owner_contained
+        st_exp, pay_exp = _step722_p4_post_export(
+            fx.base_url,
+            fx.token,
+            "/session/export",
+            {
+                "session_zid": cat_zid,
+                "language": "en",
+                "target_coordinates": [{"sentence_idx": 1, "token_order": 0}],
+            },
+        )
+        assert st_exp == 200, pay_exp
+        assert prospective_flat.read_bytes() == dog_v3_bytes
+        cat_out = Path(str(pay_exp["data"]["output"]).replace("SUCCESS: Exported to ", "").strip())
+        assert cat_out.is_file() and not os.path.samefile(cat_out, prospective_flat)
+        _, cat_recs = _step723_p3_read_study_rows(cat_out)
+        assert [r["WordSource"] for r in cat_recs] == ["Cat"]
+        assert pay_exp["data"].get("destination_mode") == "owner_contained"
+        assert pay_exp["data"].get("destination_relocated") is True
+        assert pay_exp["data"].get("destination_reason") == "protected_transfer_at_flat_destination"
+        assert "_kardenwort_exports" not in str(pay_exp["data"].get("destination_reason"))
+
+        # HTTP /api/v1/export (with required selected_row_ids) + direct adapter preserve Dog and update Cat's owned path
+        st_v1, pay_v1 = _step722_p4_post_export(
+            fx.base_url, fx.token, "/api/v1/export",
+            {"session_zid": cat_zid, "language": "en", "selected_row_ids": [0]},
+        )
+        assert st_v1 == 200, pay_v1
+        assert prospective_flat.read_bytes() == dog_v3_bytes
+        cat_v1_out = Path(str(pay_v1["data"]["output"]).replace("SUCCESS: Exported to ", "").strip())
+        assert os.path.samefile(cat_v1_out, cat_out)
+
+        res_direct = adapter.export_favorites(cat_zid, selected_row_ids=[0], language="en")
+        assert prospective_flat.read_bytes() == dog_v3_bytes
+        assert os.path.samefile(Path(str(res_direct["output"]).replace("SUCCESS: Exported to ", "").strip()), cat_out)
+
+        # Dog recovery file MUST still re-import cleanly into a fresh SQLite session
+        st_reimp, _, raw_reimp = _step723_p3_http_raw(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/api/v1/sessions/import-tsv?session_zid=20261226024230",
+            body=prospective_flat.read_bytes(),
+        )
+        assert st_reimp == 200, (st_reimp, raw_reimp)
+        reimp_bundle = db.get_session_bundle("20261226024230")
+        assert reimp_bundle is not None and [w["lemma"] for w in reimp_bundle["words"]] == ["Dog"]
+
+        # 3. Transfer variants: corrupt, duplicate-marker, historical v1/v2, unsupported v4/v5, stale-proof-claimed
+        first_line, rest_bytes = dog_v3_bytes.split(b"\n", 1)
+        hist_headers = [
+            "SentenceSourceIndex", "TokenOrder", "SentenceSource", "Quotation", "WordSource", "DeskSelected"
+        ]
+        hist_row = ["1", "0", "Dog.", "Dog", "Dog", "1"]
+        v1_obj = {
+            "version": 1,
+            "headers_sha256": tsv_contracts.compute_tsv_headers_sha256(hist_headers),
+            "row_count": 1,
+            "session": {
+                "slug": "hv1", "source_language": "en", "target_language": "ru",
+                "text_mode": "single", "source_raw_text": "Dog.",
+            },
+            "sentences": [{
+                "sentence_index": 1, "sentence_source": "Dog.", "sentence_destination": None,
+                "sentence_destination2": None, "sentence_source_ipa": None,
+                "sentence_source_audio": None, "text_provenance": None,
+            }],
+            "rows": [{
+                "ordinal": 0, "sentence_index": 1, "token_order": 0, "quotation": "Dog", "lemma": "Dog",
+                "row_sha256": tsv_contracts.compute_tsv_row_sha256(hist_row, header_count=len(hist_headers)),
+                "word_provenance": None,
+            }],
+        }
+        v1_bytes = tsv_contracts.serialize_logical_tsv(
+            [tsv_contracts.DESK_TSV_META_PREFIX + " " + json.dumps(v1_obj, separators=(",", ":"))],
+            hist_headers,
+            [hist_row],
+        ).encode("utf-8")
+        v2_bytes = tsv_contracts.serialize_logical_tsv(
+            [tsv_contracts.DESK_TSV_META_PREFIX + " " + json.dumps(
+                {**v1_obj, "version": 2, "overview_selections": []}, separators=(",", ":")
+            )],
+            hist_headers,
+            [hist_row],
+        ).encode("utf-8")
+        variants = (
+            ("20261226024231", "corrupt", dog_v3_bytes.replace(b"sobaka", b"TAMPER", 1)),
+            ("20261226024232", "dup", first_line + b"\n" + first_line + b"\n" + rest_bytes),
+            ("20261226024233", "hist-v1", v1_bytes),
+            ("20261226024234", "hist-v2", v2_bytes),
+            ("20261226024235", "v4-unsup", first_line.replace(b'"version":3', b'"version":4', 1) + b"\n" + rest_bytes),
+            ("20261226024236", "v5-future", first_line.replace(b'"version":3', b'"version":5', 1) + b"\n" + rest_bytes),
+        )
+        for v_zid, v_slug, v_bytes in variants:
+            _step722_p4_seed_session(db, v_zid, v_slug, "Cat", "kot", lang="en", selected=0)
+            flat_v = fav_dir / f"{v_zid}-{v_slug}.en.tsv"
+            flat_v.write_bytes(v_bytes)
+            r_v = adapter.export_favorites(v_zid, selected_row_ids=[0], language="en")
+            assert flat_v.read_bytes() == v_bytes, f"Variant {v_slug} was modified!"
+            out_v = Path(str(r_v["output"]).replace("SUCCESS: Exported to ", "").strip())
+            assert out_v.is_file() and not os.path.samefile(out_v, flat_v)
+            assert r_v["destination_mode"] == "owner_contained"
+
+        # 4. Stale-proof-claimed transfer: even if a valid .kwmeta claims that path, transfer check runs FIRST!
+        stale_zid = "20261226024237"
+        _step722_p4_seed_session(db, stale_zid, "stale-proof", "Cat", "kot", lang="en", selected=0)
+        r_seed = adapter.export_favorites(stale_zid, selected_row_ids=[0], language="en")
+        stale_flat = Path(str(r_seed["output"]).replace("SUCCESS: Exported to ", "").strip())
+        assert stale_flat == fav_dir / f"{stale_zid}-stale-proof.en.tsv"
+        # Replace flat file with a recovery transfer AND fabricate matching .kwmeta proof for stale_zid!
+        stale_flat.write_bytes(dog_v3_bytes)
+        st_tr = os.lstat(stale_flat)
+        canon_stale = export_pub.canonical_path_str(stale_flat)
+        stale_plan = tsv_contracts.plan_session_export_destination(
+            stale_zid, "stale-proof", "en", "", save_to_favorites=True,
+            db_identity=export_pub.canonical_path_str(db.db_path),
+        )
+        export_pub._write_private_json_atomic(
+            fav_dir,
+            "proof",
+            export_pub._dest_token(canon_stale),
+            {
+                "schema_version": 1,
+                "owner": stale_plan["owner"],
+                "canonical_dest": canon_stale,
+                "operation_id": "stale_op",
+                "st_dev": int(st_tr.st_dev),
+                "st_ino": int(st_tr.st_ino),
+                "size": len(dog_v3_bytes),
+                "mtime_ns": int(st_tr.st_mtime_ns),
+                "sha256": export_pub._sha256_bytes(dog_v3_bytes),
+            },
+            label="test stale proof",
+        )
+        r_after_stale = adapter.export_favorites(stale_zid, selected_row_ids=[0], language="en")
+        assert stale_flat.read_bytes() == dog_v3_bytes
+        out_stale = Path(str(r_after_stale["output"]).replace("SUCCESS: Exported to ", "").strip())
+        assert not os.path.samefile(out_stale, stale_flat)
+        assert r_after_stale["destination_mode"] == "owner_contained"
+
+        # 5. Bounded-path (owner_contained) occupied by transfer -> REFUSED with INVALID_STATE, selected=0, 0 dispatch
+        bnd_zid = "20261226024238-suf"
+        _step722_p4_seed_session(db, bnd_zid, "bounded-tr", "Cat", "kot", lang="en", selected=0)
+        bnd_plan = tsv_contracts.plan_session_export_destination(
+            bnd_zid, "bounded-tr", "en", "", save_to_favorites=True,
+            db_identity=export_pub.canonical_path_str(db.db_path),
+        )
+        bnd_target = fav_dir.joinpath(*bnd_plan["owner_rel_parts"])
+        bnd_target.parent.mkdir(parents=True, exist_ok=True)
+        bnd_target.write_bytes(dog_v3_bytes)
+        dispatch_hits: list[Any] = []
+        monkeypatch.setattr(desk, "run_detached_import", lambda *a, **kw: (dispatch_hits.append(a) or (42, "log")))
+        with pytest.raises(StructuredError) as bnd_err:
+            adapter.export_favorites(bnd_zid, selected_row_ids=[0], language="en", send_to_anki_override=True)
+        assert bnd_err.value.error_code == ErrorCode.INVALID_STATE
+        assert bnd_target.read_bytes() == dog_v3_bytes
+        assert db.get_words_by_session(bnd_zid)[0]["selected"] == 0
+        assert dispatch_hits == []
+
+        # 6. Project destination occupied by transfer -> transfer preserved, BOTH project TSV and JSON move together!
+        proj_id = db.create_project(title="ProjA1", slug="proj-a1", description="ProjA1 desc")
+        assert db.link_session_to_project(proj_id, cat_zid) is True
+        proj_flat_tsv = fav_dir / f"{proj_id}-proj-a1.en.tsv"
+        proj_flat_tsv.write_bytes(dog_v3_bytes)
+        agg_res = aggregate_project_materials(proj_id, config=cfg, resolved_paths=paths, language="en")
+        assert proj_flat_tsv.read_bytes() == dog_v3_bytes
+        agg_tsv = Path(agg_res["tsv_path"])
+        agg_json = Path(agg_res["json_path"])
+        assert agg_tsv.is_file() and agg_json.is_file()
+        assert agg_tsv.parent == agg_json.parent
+        assert agg_tsv.stem == agg_json.stem
+        assert not os.path.samefile(agg_tsv, proj_flat_tsv)
+        assert agg_res["destination_mode"] == "owner_contained"
+        assert agg_res["destination_relocated"] is True
+        assert not (fav_dir / f"{proj_id}-proj-a1.en.json").exists()
+
+        # CLI cmd_export_project_deck also honors unified paired ownership
+        cli_cfg_path = tmp_path / "cli_a1.ini"
+        kw_ws = tmp_path / "kw_ws_a1"
+        kw_ws.mkdir(exist_ok=True)
+        (kw_ws / "config.ini").write_text("[settings]\ndefault_language = en\n", encoding="utf-8")
+        cli_cfg_path.write_text(
+            f"[environment]\nkardenwort_workspace = {kw_ws}\n"
+            f"[project_structure]\ngenerated_results_dir = {paths['results_dir']}\n"
+            f"[storage]\nbackend = sqlite\nsqlite_db_path = {db.db_path}\n"
+            f"[settings]\ndefault_language = en\nfavorites_output_dir = {fav_dir}\n"
+            f"anki_mapping_file = {paths['anki_mapping_file']}\n"
+            f"save_to_favorites_on_export = true\nsend_to_anki_after_export = false\n",
+            encoding="utf-8",
+        )
+        proj_args = SimpleNamespace(
+            config=cli_cfg_path, project_id=proj_id, language="en", send_to_anki=False, zid=None, json_output=True
+        )
+        with pytest.raises(SystemExit) as proj_exit:
+            desk.cmd_export_project_deck(proj_args)
+        assert proj_exit.value.code == 0
+        assert proj_flat_tsv.read_bytes() == dog_v3_bytes
+
+        # 7. CLI cmd_export_selected & cmd_import_selected protect transfer at flat destination
+        cli_zid = "20261226024239"
+        _step722_p4_seed_session(db, cli_zid, "cli-sel", "Cat", "kot", lang="en", selected=1)
+        cli_flat = fav_dir / f"{cli_zid}-cli-sel.en.tsv"
+        cli_flat.write_bytes(dog_v3_bytes)
+        sel_args = SimpleNamespace(config=cli_cfg_path, language="en", files=[cli_zid], trace_id=None, pause=False)
+        desk.cmd_export_selected(sel_args)
+        assert cli_flat.read_bytes() == dog_v3_bytes
+        assert dispatch_hits == []
+        desk.cmd_import_selected(sel_args)
+        assert cli_flat.read_bytes() == dog_v3_bytes
+        assert len(dispatch_hits) == 1
+
+        # 8. Upgrade visibility: pre-upgrade unproven Favorites file (no .kwmeta) stays byte-identical,
+        #    new output relocates to bounded owner dir, reports destination_mode & reason, importer finds it,
+        #    and export.js surfaces the relocation notice without leaking private paths!
+        upg_zid = "20261226024240"
+        _step722_p4_seed_session(db, upg_zid, "pre-upgrade", "Cat", "kot", lang="en", selected=0)
+        old_flat = fav_dir / f"{upg_zid}-pre-upgrade.en.tsv"
+        old_pre_bytes = b"TokenOrder\tWordSource\tWordDestination\tDeskSelected\n0\tOldCat\told-kot\t1\n"
+        old_flat.write_bytes(old_pre_bytes)
+        dispatch_hits.clear()
+        res_upg = adapter.export_favorites(upg_zid, selected_row_ids=[0], language="en", send_to_anki_override=True)
+        assert old_flat.read_bytes() == old_pre_bytes
+        relocated_path = Path(res_upg["tsv"])
+        assert relocated_path.is_file() and not os.path.samefile(relocated_path, old_flat)
+        assert res_upg["destination_mode"] == "owner_contained"
+        assert res_upg["destination_relocated"] is True
+        assert res_upg["destination_reason"] == "unproven_or_foreign_flat_destination"
+        assert len(dispatch_hits) == 1
+        imp_input = Path(dispatch_hits[0][0])
+        assert imp_input.is_file() and "Cat" in imp_input.read_text(encoding="utf-8")
+
+        # Verify web/js/features/export.js surfaces relocation message cleanly (zero private paths)
+        export_js_src = (ROOT_DIR / "web" / "js" / "features" / "export.js").read_text(encoding="utf-8")
+        node_probe = (
+            "const vm = require('vm');\n"
+            "const ctx = { window: {} };\n"
+            "vm.runInNewContext(" + json.dumps(export_js_src) + ", ctx);\n"
+            "const out = ctx.window.ExportOperation.classify({ ok: true, data: { status: 'success', data: "
+            + json.dumps({
+                "session_zid": upg_zid,
+                "delivery_state": "favorites_saved",
+                "exported_count": 1,
+                "destination_mode": "owner_contained",
+                "destination_relocated": True,
+                "destination_reason": "unproven_or_foreign_flat_destination",
+            })
+            + " } }, { session: " + json.dumps(upg_zid) + " });\n"
+            "process.stdout.write(JSON.stringify(out));\n"
+        )
+        node_res = subprocess.run(["node", "-e", node_probe], capture_output=True, text=True, check=True, timeout=10)
+        ui_out = json.loads(node_res.stdout)
+        assert ui_out["phase"] == "succeeded"
+        assert "separate owner folder" in ui_out["message"]
+        assert "_kardenwort_exports" not in ui_out["message"]
+        assert str(fav_dir) not in ui_out["message"]
+
+
+def test_step723_phase3_a3_colliding_sources_companions_boundaries_and_crash_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7.23 Phase 3 (A3/D2): Colliding sources, paired companions, boundaries, faults & crash window."""
+    import os
+    import sys
+    import uuid
+    from types import SimpleNamespace
+    import kardenwort_export_publication as export_pub
+    import kardenwort_tsv_contracts as tsv_contracts
+    from kardenwort_desk import core_export, load_tsv_rows, save_tsv_rows_safely
+
+    env = _make_project_env(tmp_path / "p3_a3")
+    cfg = env["config"]
+    paths = dict(env["resolved_paths"], storage_backend="tsv")
+    cfg.set("storage", "backend", "tsv")
+    cfg.set("settings", "favorites_prefix", "")
+    cfg.set("settings", "send_to_anki_after_export", "false")
+    cfg.set("settings", "save_to_favorites_on_export", "true")
+    cfg.set("settings", "copy_source_txt_to_favorites_on_export", "true")
+    fav_dir = env["favorites_dir"]
+
+    headers = [
+        "TokenOrder", "SentenceSourceIndex", "SentenceSource",
+        "Quotation", "WordSource", "WordDestination", "DeskSelected",
+    ]
+    base_name = "20261226024227-lesson.en.tsv"
+    dir_a = tmp_path / "dirA"
+    dir_b = tmp_path / "dirB"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    tsv_a = dir_a / base_name
+    tsv_b = dir_b / base_name
+    save_tsv_rows_safely(
+        tsv_a, [], headers,
+        [
+            ["0", "1", "Cat Other.", "Cat", "Cat", "kot", "0"],
+            ["1", "1", "Cat Other.", "Other", "Other", "drugoi", "0"],
+        ],
+    )
+    save_tsv_rows_safely(
+        tsv_b, [], headers,
+        [
+            ["0", "1", "Dog Other.", "Dog", "Dog", "sobaka", "0"],
+            ["1", "1", "Dog Other.", "Other", "Other", "drugoi", "0"],
+        ],
+    )
+    (dir_a / "20261226024227-lesson.en.txt").write_text("Source A text.\n", encoding="utf-8")
+    (dir_a / "20261226024227-other.txt").write_text("UNRELATED SIBLING A\n", encoding="utf-8")
+    (dir_a / "20261226024227-lesson.ru.txt").write_text("TRANSLATION SIDECAR A\n", encoding="utf-8")
+    (dir_b / "20261226024227-lesson.en.txt").write_text("Source B text.\n", encoding="utf-8")
+
+    # 1. A/B/A order: both owners and their companion TXTs survive independently; unrelated same-ZID TXTs untouched
+    res_a1 = core_export(tsv_a, [0], cfg, paths, zid="20261226024227", language="en")
+    path_a1 = Path(str(res_a1["output"]).replace("SUCCESS: Exported to ", "").strip())
+    comp_a1 = Path(res_a1["companion_txt"])
+    res_b1 = core_export(tsv_b, [0], cfg, paths, zid="20261226024227", language="en")
+    path_b1 = Path(str(res_b1["output"]).replace("SUCCESS: Exported to ", "").strip())
+    comp_b1 = Path(res_b1["companion_txt"])
+    res_a2 = core_export(tsv_a, [0], cfg, paths, zid="20261226024227", language="en")
+    path_a2 = Path(str(res_a2["output"]).replace("SUCCESS: Exported to ", "").strip())
+
+    assert not os.path.samefile(path_a1, path_b1)
+    assert not os.path.samefile(comp_a1, comp_b1)
+    assert path_b1.parent == comp_b1.parent and path_b1.stem == comp_b1.stem
+    assert os.path.samefile(path_a1, path_a2)
+    _, recs_a = _step723_p3_read_study_rows(path_a2)
+    _, recs_b = _step723_p3_read_study_rows(path_b1)
+    assert [r["WordSource"] for r in recs_a] == ["Cat"]
+    assert [r["WordSource"] for r in recs_b] == ["Dog"]
+    assert comp_a1.read_text(encoding="utf-8") == "Source A text.\n"
+    assert comp_b1.read_text(encoding="utf-8") == "Source B text.\n"
+    assert not (fav_dir / "20261226024227-other.txt").exists()
+    assert not (fav_dir / "20261226024227-lesson.ru.txt").exists()
+
+    # 2. B/A/B order in a fresh Favorites dir + foreign companion TXT forces BOTH TSV & TXT to paired bounded stem!
+    fav_bab = tmp_path / "fav_bab"
+    paths_bab = dict(paths, favorites_output_dir=fav_bab)
+    res_b_f = core_export(tsv_b, [0], cfg, paths_bab, zid="20261226024227", language="en")
+    res_a_f = core_export(tsv_a, [0], cfg, paths_bab, zid="20261226024227", language="en")
+    res_b_f2 = core_export(tsv_b, [0], cfg, paths_bab, zid="20261226024227", language="en")
+    assert Path(res_b_f["tsv"]) == fav_bab / base_name
+    assert os.path.samefile(Path(res_b_f["tsv"]), Path(res_b_f2["tsv"]))
+    assert not os.path.samefile(Path(res_a_f["tsv"]), Path(res_b_f["tsv"]))
+    assert [r["WordSource"] for r in _step723_p3_read_study_rows(Path(res_a_f["tsv"]))[1]] == ["Cat"]
+    assert [r["WordSource"] for r in _step723_p3_read_study_rows(Path(res_b_f2["tsv"]))[1]] == ["Dog"]
+
+    fav_comp_occ = tmp_path / "fav_comp_occ"
+    fav_comp_occ.mkdir()
+    foreign_txt = fav_comp_occ / "20261226024227-lesson.en.txt"
+    foreign_txt.write_text("FOREIGN-TXT-OWNER\n", encoding="utf-8")
+    res_pair_move = core_export(
+        tsv_a, [0], cfg, dict(paths, favorites_output_dir=fav_comp_occ), zid="20261226024227", language="en"
+    )
+    assert foreign_txt.read_text(encoding="utf-8") == "FOREIGN-TXT-OWNER\n"
+    assert not (fav_comp_occ / base_name).exists(), "TSV must move together with companion TXT!"
+    moved_tsv = Path(res_pair_move["tsv"])
+    moved_txt = Path(res_pair_move["companion_txt"])
+    assert moved_tsv.parent == moved_txt.parent and moved_tsv.stem == moved_txt.stem
+    assert moved_txt.read_text(encoding="utf-8") == "Source A text.\n"
+
+    # 3. Disabled Favorites NEVER creates favorites/ directory (both TSV and SQLite); disabled TXT copies zero TXT
+    absent_fav = tmp_path / "never_created_favorites"
+    cfg_nofav = configparser.ConfigParser(interpolation=None)
+    for sec in cfg.sections():
+        cfg_nofav.add_section(sec)
+        for k, v in cfg.items(sec):
+            cfg_nofav.set(sec, k, v)
+    cfg_nofav.set("settings", "save_to_favorites_on_export", "false")
+    res_nofav = core_export(
+        tsv_a, [0], cfg_nofav, dict(paths, favorites_output_dir=absent_fav), zid="20261226024227", language="en"
+    )
+    assert res_nofav["delivery_state"] == "ready"
+    assert not absent_fav.exists()
+
+    cfg_notxt = configparser.ConfigParser(interpolation=None)
+    for sec in cfg.sections():
+        cfg_notxt.add_section(sec)
+        for k, v in cfg.items(sec):
+            cfg_notxt.set(sec, k, v)
+    cfg_notxt.set("settings", "copy_source_txt_to_favorites_on_export", "false")
+    fav_notxt = tmp_path / "fav_notxt"
+    res_notxt = core_export(
+        tsv_a, [0], cfg_notxt, dict(paths, favorites_output_dir=fav_notxt), zid="20261226024227", language="en"
+    )
+    assert "companion_txt" not in res_notxt
+    assert list(fav_notxt.rglob("*.txt")) == []
+
+    # 4. External edit & identical-bytes new-identity (new st_ino) replacement are NOT silently adopted!
+    fav_id = tmp_path / "fav_identity"
+    paths_id = dict(paths, favorites_output_dir=fav_id)
+    r_id1 = core_export(tsv_a, [0], cfg_notxt, paths_id, zid="20261226024227", language="en")
+    flat_id = Path(r_id1["tsv"])
+    assert flat_id == fav_id / base_name
+    exact_bytes = flat_id.read_bytes()
+    # Replace with IDENTICAL BYTES under a NEW file identity (delete + recreate via fresh file)
+    alt_holder = tmp_path / "recreated_same_bytes.tmp"
+    alt_holder.write_bytes(exact_bytes)
+    os.unlink(flat_id)
+    os.replace(alt_holder, flat_id)
+    r_id2 = core_export(tsv_a, [0], cfg_notxt, paths_id, zid="20261226024227", language="en")
+    assert flat_id.read_bytes() == exact_bytes
+    assert not os.path.samefile(Path(r_id2["tsv"]), flat_id)
+    assert r_id2["destination_mode"] == "owner_contained"
+
+    # External edit of bounded owned file refuses with INVALID_STATE (never overwrites!)
+    bounded_id_path = Path(r_id2["tsv"])
+    edited_bytes = bounded_id_path.read_bytes() + b"# user note\n"
+    bounded_id_path.write_bytes(edited_bytes)
+    with pytest.raises(StructuredError) as ext_err:
+        core_export(tsv_a, [0], cfg_notxt, paths_id, zid="20261226024227", language="en")
+    assert ext_err.value.error_code == ErrorCode.INVALID_STATE
+    assert bounded_id_path.read_bytes() == edited_bytes
+
+    # 5. Hardlinked targets at BOTH flat AND bounded destinations refuse with INVALID_STATE (never divert!)
+    fav_hl = tmp_path / "fav_hl"
+    fav_hl.mkdir()
+    hl_src = tmp_path / "hardlink_external.tsv"
+    hl_src.write_text("KEEP-ME\n", encoding="utf-8")
+    os.link(hl_src, fav_hl / base_name)
+    with pytest.raises(StructuredError) as hl_flat_err:
+        core_export(
+            tsv_a, [0], cfg_notxt, dict(paths, favorites_output_dir=fav_hl),
+            zid="20261226024227", language="en",
+        )
+    assert hl_flat_err.value.error_code == ErrorCode.INVALID_STATE
+    assert hl_src.read_text(encoding="utf-8") == "KEEP-ME\n"
+    assert not (fav_hl / "_kardenwort_exports").exists()
+
+    # Hardlinked target at bounded (owner_contained) destination ALSO refuses with INVALID_STATE
+    hl_bnd_plan = tsv_contracts.plan_tsv_working_export_destination(
+        tsv_a.name, canonical_source_path=export_pub.canonical_path_str(tsv_a),
+        lang="en", fav_prefix="", save_to_favorites=True,
+    )
+    fav_hl_bnd = tmp_path / "fav_hl_bnd"
+    fav_hl_bnd.mkdir()
+    (fav_hl_bnd / base_name).write_text("UNRELATED-FLAT\n", encoding="utf-8")
+    hl_bnd_target = fav_hl_bnd.joinpath(*hl_bnd_plan["study"]["owner_rel_parts"])
+    hl_bnd_target.parent.mkdir(parents=True, exist_ok=True)
+    os.link(hl_src, hl_bnd_target)
+    with pytest.raises(StructuredError) as hl_bnd_err:
+        core_export(
+            tsv_a, [0], cfg_notxt, dict(paths, favorites_output_dir=fav_hl_bnd),
+            zid="20261226024227", language="en",
+        )
+    assert hl_bnd_err.value.error_code == ErrorCode.INVALID_STATE
+    assert hl_src.read_text(encoding="utf-8") == "KEEP-ME\n"
+
+    # Corrupt .kwmeta proof at bounded owned destination refuses adoption with INVALID_STATE
+    fav_corrupt_meta = tmp_path / "fav_corrupt_meta"
+    r_cm = core_export(
+        tsv_a, [0], cfg_notxt, dict(paths, favorites_output_dir=fav_corrupt_meta),
+        zid="20261226024227", language="en",
+    )
+    cm_dest = Path(r_cm["tsv"])
+    cm_proof = export_pub.read_ownership_proof(fav_corrupt_meta, export_pub.canonical_path_str(cm_dest))
+    assert cm_proof["status"] == "valid"
+    cm_proof["path"].write_text("{CORRUPT-JSON", encoding="utf-8")
+    cm_orig_bytes = cm_dest.read_bytes()
+    r_cm2 = core_export(
+        tsv_a, [0], cfg_notxt, dict(paths, favorites_output_dir=fav_corrupt_meta),
+        zid="20261226024227", language="en",
+    )
+    assert cm_dest.read_bytes() == cm_orig_bytes
+    assert not os.path.samefile(Path(r_cm2["tsv"]), cm_dest) and r_cm2["destination_mode"] == "owner_contained"
+
+    # 6. Two distinct SQLite databases sharing ONE favorites/ directory stay isolated
+    shared_fav = tmp_path / "shared_two_dbs_fav"
+    env_db1 = _make_project_env(tmp_path / "db1_env")
+    env_db2 = _make_project_env(tmp_path / "db2_env")
+    env_db1["resolved_paths"]["favorites_output_dir"] = shared_fav
+    env_db2["resolved_paths"]["favorites_output_dir"] = shared_fav
+    _step722_p4_seed_session(env_db1["db"], "20261226024250", "shared", "CatDB1", "k1", lang="en", selected=1)
+    _step722_p4_seed_session(env_db2["db"], "20261226024250", "shared", "DogDB2", "d2", lang="en", selected=1)
+    r_db1 = env_db1["adapter"].export_favorites("20261226024250", selected_row_ids=[0], language="en")
+    r_db2 = env_db2["adapter"].export_favorites("20261226024250", selected_row_ids=[0], language="en")
+    p_db1, p_db2 = Path(r_db1["tsv"]), Path(r_db2["tsv"])
+    assert not os.path.samefile(p_db1, p_db2)
+    assert [r["WordSource"] for r in _step723_p3_read_study_rows(p_db1)[1]] == ["CatDB1"]
+    assert [r["WordSource"] for r in _step723_p3_read_study_rows(p_db2)[1]] == ["DogDB2"]
+
+    # 7. Windows NTFS directory junction refused BEFORE .resolve() + execute_selected_pipeline external TSV
+    if sys.platform == "win32":
+        import _winapi
+
+        real_outside = tmp_path / "outside_dir"
+        real_outside.mkdir()
+        junc_fav = tmp_path / "junc_fav_root"
+        junc_fav.mkdir()
+        junc_sub = junc_fav / "_kardenwort_exports"
+        _winapi.CreateJunction(str(real_outside), str(junc_sub))
+        try:
+            with pytest.raises(StructuredError) as junc_err:
+                core_export(
+                    tsv_a, [0], cfg_notxt, dict(paths, favorites_output_dir=junc_fav),
+                    zid="20261226024227", language="en",
+                )
+            assert junc_err.value.error_code == ErrorCode.INVALID_STATE
+            # Junction as source parent in execute_selected_pipeline is refused before .resolve()!
+            junc_src_dir = tmp_path / "junc_src_dir"
+            _winapi.CreateJunction(str(dir_a), str(junc_src_dir))
+            try:
+                with pytest.raises(StructuredError) as src_junc_err:
+                    core_export(
+                        junc_src_dir / base_name, [0], cfg_notxt, paths_id, zid="20261226024227", language="en"
+                    )
+                assert src_junc_err.value.error_code == ErrorCode.INVALID_STATE
+            finally:
+                os.rmdir(junc_src_dir)
+        finally:
+            os.rmdir(junc_sub)
+
+    # External TSV passed to cmd_export_selected under SQLite backend routes to execute_export
+    ext_tsv = tmp_path / "ext_cli_dir" / "20261226024250-ext-only.en.tsv"
+    ext_tsv.parent.mkdir()
+    save_tsv_rows_safely(
+        ext_tsv, [], headers, [["0", "1", "ExternalWord.", "ExternalWord", "ExternalWord", "vnesh", "1"]]
+    )
+    ext_fav = tmp_path / "ext_cli_fav"
+    kw_ws = tmp_path / "kw_ws_ext"
+    kw_ws.mkdir()
+    (kw_ws / "config.ini").write_text("[settings]\ndefault_language = en\n", encoding="utf-8")
+    ext_cfg_path = tmp_path / "ext_cli.ini"
+    ext_cfg_path.write_text(
+        f"[environment]\nkardenwort_workspace = {kw_ws}\n"
+        f"[project_structure]\ngenerated_results_dir = {env_db1['results_dir']}\n"
+        f"[storage]\nbackend = sqlite\nsqlite_db_path = {env_db1['db'].db_path}\n"
+        f"[settings]\ndefault_language = en\nfavorites_output_dir = {ext_fav}\n"
+        f"anki_mapping_file = {env_db1['resolved_paths']['anki_mapping_file']}\n"
+        f"save_to_favorites_on_export = true\nsend_to_anki_after_export = false\n",
+        encoding="utf-8",
+    )
+    desk.cmd_export_selected(
+        SimpleNamespace(config=ext_cfg_path, language="en", files=[str(ext_tsv)], trace_id=None, pause=False)
+    )
+    ext_out = ext_fav / ext_tsv.name
+    assert ext_out.is_file()
+    assert [r["WordSource"] for r in _step723_p3_read_study_rows(ext_out)[1]] == ["ExternalWord"]
+
+    # Direct save_tsv_rows_safely(..., purpose=STUDY) protects foreign existing files
+    direct_foreign = tmp_path / "direct_study_foreign.en.tsv"
+    direct_foreign.write_text("FOREIGN-DATA\n", encoding="utf-8")
+    with pytest.raises(StructuredError) as dir_study_err:
+        save_tsv_rows_safely(
+            direct_foreign, [], headers, [["0", "1", "S.", "W", "W", "t", "1"]],
+            purpose=tsv_contracts.TSV_WRITE_PURPOSE_STUDY,
+        )
+    assert dir_study_err.value.error_code == ErrorCode.INVALID_STATE
+    assert direct_foreign.read_text(encoding="utf-8") == "FOREIGN-DATA\n"
+
+    # 8. Fixed created_by_us cleanup on FileExistsError in BOTH _stage_bytes_exclusive & save_tsv_rows_safely
+    fixed_hex = "deadbeef1234"
+    collide_target = tmp_path / "collide_working.en.tsv"
+    existing_tmp = collide_target.parent / f".kwtmp.{os.getpid()}.{fixed_hex}.tmp"
+    existing_tmp.write_bytes(b"COMPETING-WRITER-SCRATCH")
+    with monkeypatch.context() as mp:
+        mp.setattr(uuid, "uuid4", lambda: SimpleNamespace(hex=fixed_hex + "0" * 20))
+        with pytest.raises(FileExistsError):
+            desk._stage_bytes_exclusive(collide_target, b"NEW-DATA")
+        assert existing_tmp.read_bytes() == b"COMPETING-WRITER-SCRATCH"
+        with pytest.raises(FileExistsError):
+            save_tsv_rows_safely(collide_target, [], headers, [["0", "1", "S.", "W", "W", "t", "1"]])
+        assert existing_tmp.read_bytes() == b"COMPETING-WRITER-SCRATCH"
+    existing_tmp.unlink()
+
+    # 9. Competing fresh-name win at actual os.link boundary WITH send_to_anki=False
+    fav_race_pub = tmp_path / "fav_race_pub"
+    env_r = _make_project_env(tmp_path / "race_pub_env")
+    env_r["resolved_paths"]["favorites_output_dir"] = fav_race_pub
+    race_zid = "20261226024255"
+    _step722_p4_seed_session(env_r["db"], race_zid, "race-win", "Loser", "l", lang="en", selected=0)
+    orig_os_link = os.link
+
+    def _competing_winner_link(src, dst):
+        Path(dst).write_bytes(b"COMPETING-WINNER-BYTES")
+        return orig_os_link(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "link", _competing_winner_link)
+        with pytest.raises(StructuredError) as win_err:
+            env_r["adapter"].export_favorites(
+                race_zid, selected_row_ids=[0], language="en", send_to_anki_override=False
+            )
+    assert win_err.value.error_code == ErrorCode.INVALID_STATE
+    winner_file = fav_race_pub / f"{race_zid}-race-win.en.tsv"
+    assert winner_file.read_bytes() == b"COMPETING-WINNER-BYTES"
+    assert env_r["db"].get_words_by_session(race_zid)[0]["selected"] == 0
+
+    # 10. Proof-write failure after single-file publish preserves artifact, reports partial effects, blocks adoption
+    fav_pf = tmp_path / "fav_proof_fail"
+    pf_zid = "20261226024256"
+    env_r["resolved_paths"]["favorites_output_dir"] = fav_pf
+    _step722_p4_seed_session(env_r["db"], pf_zid, "proof-fail", "ProofWord", "pw", lang="en", selected=0)
+    orig_write_priv = export_pub._write_private_json_atomic
+
+    def _fail_final_proof(root_dir, kind, token, payload, *, label):
+        if kind == "proof":
+            raise PermissionError("Simulated .kwmeta proof write denial")
+        return orig_write_priv(root_dir, kind, token, payload, label=label)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(export_pub, "_write_private_json_atomic", _fail_final_proof)
+        with pytest.raises(StructuredError) as pf_err:
+            env_r["adapter"].export_favorites(
+                pf_zid, selected_row_ids=[0], language="en", send_to_anki_override=False
+            )
+    assert pf_err.value.error_code == ErrorCode.DESK_FAILED
+    pf_effects = (pf_err.value.details or {}).get("export_effects") or {}
+    pf_pub = Path(str(pf_effects.get("published_artifact") or ""))
+    assert pf_pub.is_file() and "ProofWord" in pf_pub.read_text(encoding="utf-8")
+    assert env_r["db"].get_words_by_session(pf_zid)[0]["selected"] == 0
+    # Next export MUST NOT silently adopt the unproven file (moves to bounded owner dir instead!)
+    pf_bytes = pf_pub.read_bytes()
+    r_pf_next = env_r["adapter"].export_favorites(
+        pf_zid, selected_row_ids=[0], language="en", send_to_anki_override=False
+    )
+    assert pf_pub.read_bytes() == pf_bytes
+    assert r_pf_next["destination_mode"] == "owner_contained" and r_pf_next["destination_relocated"] is True
+
+    # 11. Crash-window recovery:
+    #     (a) Crash between public claim and .kwmeta finalization (st_nlink == 1, .kwpend present)
+    #     (b) Crash between os.link and unlinking staged_path (st_nlink == 2, staged_path in .m/s/ matches .kwpend)
+    fav_cr = tmp_path / "fav_crash"
+    env_r["resolved_paths"]["favorites_output_dir"] = fav_cr
+    cr1_zid = "20261226024257"
+    _step722_p4_seed_session(env_r["db"], cr1_zid, "crash-proof", "CrashOne", "c1", lang="en", selected=0)
+    r_cr1 = env_r["adapter"].export_favorites(cr1_zid, selected_row_ids=[0], language="en")
+    cr1_dest = Path(r_cr1["tsv"])
+    cr1_canon = export_pub.canonical_path_str(cr1_dest)
+    cr1_tok = export_pub._dest_token(cr1_canon)
+    cr1_proof = export_pub.read_ownership_proof(fav_cr, cr1_canon)
+    assert cr1_proof["status"] == "valid"
+    cr1_bytes = cr1_dest.read_bytes()
+    # Simulate crash between publish and proof write: delete .kwmeta, leave valid .kwpend!
+    cr1_proof["path"].unlink()
+    orig_write_priv(
+        fav_cr,
+        "pending",
+        cr1_tok,
+        {
+            "schema_version": 1,
+            "owner": cr1_proof["data"]["owner"],
+            "canonical_dest": cr1_canon,
+            "operation_id": "crash_op_1",
+            "staged_path": "",
+            "expected_size": len(cr1_bytes),
+            "expected_sha256": export_pub._sha256_bytes(cr1_bytes),
+        },
+        label="crash1 pending",
+    )
+    r_cr1_rec = env_r["adapter"].export_favorites(cr1_zid, selected_row_ids=[0], language="en")
+    assert os.path.samefile(Path(r_cr1_rec["tsv"]), cr1_dest)
+    assert r_cr1_rec["destination_mode"] == "legacy_flat"
+    assert export_pub.read_ownership_proof(fav_cr, cr1_canon)["status"] == "valid"
+
+    # (b) Simulate crash between os.link(staged, dest) and unlinking staged_path (st_nlink == 2)
+    cr2_zid = "20261226024258"
+    _step722_p4_seed_session(env_r["db"], cr2_zid, "crash-link", "CrashTwo", "c2", lang="en", selected=0)
+    r_cr2 = env_r["adapter"].export_favorites(cr2_zid, selected_row_ids=[0], language="en")
+    cr2_dest = Path(r_cr2["tsv"])
+    cr2_canon = export_pub.canonical_path_str(cr2_dest)
+    cr2_tok = export_pub._dest_token(cr2_canon)
+    cr2_proof = export_pub.read_ownership_proof(fav_cr, cr2_canon)
+    cr2_bytes = cr2_dest.read_bytes()
+    cr2_proof["path"].unlink()
+    staged_leftover, _ = export_pub._private_meta_path(fav_cr, "staging", "crash_leftover", label="crash2 stage")
+    staged_leftover.parent.mkdir(parents=True, exist_ok=True)
+    os.link(cr2_dest, staged_leftover)
+    assert os.lstat(cr2_dest).st_nlink == 2
+    orig_write_priv(
+        fav_cr,
+        "pending",
+        cr2_tok,
+        {
+            "schema_version": 1,
+            "owner": cr2_proof["data"]["owner"],
+            "canonical_dest": cr2_canon,
+            "operation_id": "crash_op_2",
+            "staged_path": str(staged_leftover),
+            "expected_size": len(cr2_bytes),
+            "expected_sha256": export_pub._sha256_bytes(cr2_bytes),
+        },
+        label="crash2 pending",
+    )
+    # Same owner recovers cleanly: unlinks staged_leftover, confirms st_nlink == 1, finalizes .kwmeta!
+    r_cr2_rec = env_r["adapter"].export_favorites(cr2_zid, selected_row_ids=[0], language="en")
+    assert os.path.samefile(Path(r_cr2_rec["tsv"]), cr2_dest)
+    assert r_cr2_rec["destination_mode"] == "legacy_flat"
+    assert not staged_leftover.exists()
+    assert os.lstat(cr2_dest).st_nlink == 1
+    assert export_pub.read_ownership_proof(fav_cr, cr2_canon)["status"] == "valid"
+
+    # Real foreign hardlink (outside .m/s/) STILL fails closed with INVALID_STATE!
+    foreign_hl_copy = tmp_path / "foreign_hl_target.tsv"
+    os.link(cr2_dest, foreign_hl_copy)
+    with pytest.raises(StructuredError) as real_hl_err:
+        env_r["adapter"].export_favorites(cr2_zid, selected_row_ids=[0], language="en")
+    assert real_hl_err.value.error_code == ErrorCode.INVALID_STATE
+    foreign_hl_copy.unlink()
+    assert len(load_tsv_rows(tsv_a)[2]) == 2
+
+
+def test_step723_phase3_a3_lock_order_cross_process_contention_and_eviction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7.23 Phase 3 (Task 3.5): Dual-order concurrent writers, shared cross-process .kwlock, timeout & eviction."""
+    import os
+    import subprocess
+    import sys
+    import threading
+    import kardenwort_export_publication as export_pub
+    from kardenwort_desk import (
+        canonical_multi_file_lock,
+        check_coordination_busy,
+        core_export,
+        load_tsv_rows,
+        save_tsv_rows_safely,
+    )
+
+    lock_root = tmp_path / "shared_lock_root"
+    monkeypatch.setenv("KARDENWORT_LOCK_DIR", str(lock_root))
+
+    headers = [
+        "TokenOrder", "SentenceSourceIndex", "SentenceSource",
+        "Quotation", "WordSource", "WordDestination", "DeskSelected",
+    ]
+    base_name = "20261226024227-lesson.en.tsv"
+
+    # 1. Two writers coordinated in BOTH orders (A-first and B-first) at admission & publication
+    for order_label in ("A_first", "B_first"):
+        env = _make_project_env(tmp_path / f"race_{order_label}")
+        cfg = env["config"]
+        paths = dict(env["resolved_paths"], storage_backend="tsv")
+        cfg.set("storage", "backend", "tsv")
+        cfg.set("settings", "favorites_prefix", "")
+        cfg.set("settings", "send_to_anki_after_export", "false")
+        cfg.set("settings", "save_to_favorites_on_export", "true")
+        dir_a = tmp_path / f"race_{order_label}_A"
+        dir_b = tmp_path / f"race_{order_label}_B"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        tsv_a = dir_a / base_name
+        tsv_b = dir_b / base_name
+        save_tsv_rows_safely(tsv_a, [], headers, [["0", "1", "Cat.", "Cat", "Cat", "kot", "0"]])
+        save_tsv_rows_safely(tsv_b, [], headers, [["0", "1", "Dog.", "Dog", "Dog", "sobaka", "0"]])
+
+        first_preflight_done = threading.Event()
+        release_first = threading.Event()
+        second_preflight_done = threading.Event()
+        orig_preflight = export_pub.preflight_publication_set
+        preflight_calls: list[str] = []
+        call_lock = threading.Lock()
+
+        def _gated_preflight(*a, **kw):
+            res = orig_preflight(*a, **kw)
+            with call_lock:
+                idx = len(preflight_calls)
+                preflight_calls.append(res["mode"])
+            if idx == 0:
+                first_preflight_done.set()
+                assert release_first.wait(timeout=10)
+            elif idx == 1:
+                second_preflight_done.set()
+            return res
+
+        first_tsv, second_tsv = (tsv_a, tsv_b) if order_label == "A_first" else (tsv_b, tsv_a)
+        out_first: list[Any] = []
+        out_second: list[Any] = []
+
+        def _run_writer(sink, src_tsv):
+            try:
+                sink.append(core_export(src_tsv, [0], cfg, paths, zid="20261226024227", language="en"))
+            except Exception as exc:
+                sink.append(exc)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(export_pub, "preflight_publication_set", _gated_preflight)
+            t1 = threading.Thread(target=_run_writer, args=(out_first, first_tsv))
+            t2 = threading.Thread(target=_run_writer, args=(out_second, second_tsv))
+            t1.start()
+            assert first_preflight_done.wait(timeout=10)
+            t2.start()
+            assert second_preflight_done.wait(timeout=10)
+            release_first.set()
+            t1.join(timeout=15)
+            t2.join(timeout=15)
+
+        assert len(out_first) == 1 and isinstance(out_first[0], dict), out_first
+        assert len(out_second) == 1 and isinstance(out_second[0], dict), out_second
+        p1, p2 = Path(out_first[0]["tsv"]), Path(out_second[0]["tsv"])
+        assert p1.is_file() and p2.is_file() and not os.path.samefile(p1, p2)
+        exp1 = "Cat" if first_tsv == tsv_a else "Dog"
+        exp2 = "Dog" if first_tsv == tsv_a else "Cat"
+        assert [r["WordSource"] for r in _step723_p3_read_study_rows(p1)[1]] == [exp1]
+        assert [r["WordSource"] for r in _step723_p3_read_study_rows(p2)[1]] == [exp2]
+        # Both sources committed DeskSelected='1' cleanly
+        assert load_tsv_rows(tsv_a)[2][0][6] == "1"
+        assert load_tsv_rows(tsv_b)[2][0][6] == "1"
+
+    # 2. Idle lock eviction: zero leaked entries in _CANONICAL_LOCK_ENTRIES once locks release
+    assert export_pub.active_canonical_lock_count() == 0
+
+    # 3. canonical_multi_file_lock NEVER degrades to no-op SqliteStorageAdapter.file_lock
+    sql_env = _make_project_env(tmp_path / "sql_lock_check")
+    probe_file = tmp_path / "sql_lock_probe.tsv"
+    probe_file.write_text("x\n", encoding="utf-8")
+    _, expected_kwlock = export_pub.canonical_file_lock_target(probe_file)
+    with canonical_multi_file_lock([probe_file], adapter=sql_env["adapter"]):
+        assert expected_kwlock.is_file()
+        assert expected_kwlock.parent == lock_root / "kardenwort_desk_locks"
+        assert export_pub.active_canonical_lock_count() >= 1
+    assert export_pub.active_canonical_lock_count() == 0
+
+    # 4. .worker.lock & .intellifiller.lock sentinels remain at exact sibling paths and check_coordination_busy works
+    sentinel_src = tmp_path / "sentinel_dir" / "20261226024227-sent.en.tsv"
+    sentinel_src.parent.mkdir()
+    sentinel_src.write_text("x\n", encoding="utf-8")
+    worker_sentinel = Path(str(sentinel_src) + ".worker.lock")
+    _, sent_lock_path = export_pub.canonical_file_lock_target(worker_sentinel)
+    assert os.path.normcase(str(sent_lock_path)) == os.path.normcase(os.path.realpath(str(worker_sentinel)))
+    # Hold sentinel in a child process and verify check_coordination_busy detects it
+    holder_env = {**os.environ, "KARDENWORT_LOCK_DIR": str(lock_root)}
+    hold_script = (
+        "import sys; from pathlib import Path; import kardenwort_desk as d\n"
+        "p = Path(sys.argv[1])\n"
+        "with d.file_lock(p):\n"
+        "    print('LOCKED', flush=True)\n"
+        "    sys.stdin.readline()\n"
+    )
+    proc_sent = subprocess.Popen(
+        [sys.executable, "-B", "-c", hold_script, str(worker_sentinel)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(ROOT_DIR),
+        env=holder_env,
+    )
+    try:
+        assert proc_sent.stdout is not None and proc_sent.stdout.readline().strip() == "LOCKED"
+        assert check_coordination_busy(sentinel_src) is True
+    finally:
+        if proc_sent.stdin is not None:
+            proc_sent.stdin.write("go\n")
+            proc_sent.stdin.flush()
+        proc_sent.wait(timeout=10)
+    assert check_coordination_busy(sentinel_src) is False
+
+    # 5. Two REAL OS subprocesses with DIFFERENT results_dir exporting into SAME favorites/ share ONE .kwlock,
+    #    write ZERO lock files into favorites/ or source dirs, AND enforce bounded LK_NBLCK lock timeout!
+    shared_fav_xp = tmp_path / "xp_shared_fav"
+    shared_fav_xp.mkdir()
+    res_dir_1 = tmp_path / "xp_results_1"
+    res_dir_2 = tmp_path / "xp_results_2"
+    res_dir_1.mkdir()
+    res_dir_2.mkdir()
+    src_xp_1 = tmp_path / "xp_src_1" / base_name
+    src_xp_2 = tmp_path / "xp_src_2" / base_name
+    src_xp_1.parent.mkdir()
+    src_xp_2.parent.mkdir()
+    save_tsv_rows_safely(src_xp_1, [], headers, [["0", "1", "SubOne.", "SubOne", "SubOne", "s1", "0"]])
+    save_tsv_rows_safely(src_xp_2, [], headers, [["0", "1", "SubTwo.", "SubTwo", "SubTwo", "s2", "0"]])
+
+    # Verify bounded LK_NBLCK lock timeout across two OS processes on shared .kwlock
+    target_flat_xp = shared_fav_xp / base_name
+    proc_hold = subprocess.Popen(
+        [sys.executable, "-B", "-c", hold_script, str(target_flat_xp)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(ROOT_DIR),
+        env=holder_env,
+    )
+    try:
+        assert proc_hold.stdout is not None and proc_hold.stdout.readline().strip() == "LOCKED"
+        with pytest.raises(export_pub.ExportPublicationError) as to_err:
+            with export_pub.canonical_file_lock(target_flat_xp, timeout_seconds=0.12):
+                pass
+        assert to_err.value.error_code == "ROW_BUSY"
+    finally:
+        if proc_hold.stdin is not None:
+            proc_hold.stdin.write("go\n")
+            proc_hold.stdin.flush()
+        proc_hold.wait(timeout=10)
+
+    # Now launch two concurrent OS processes with DIFFERENT results_dir exporting into shared_fav_xp!
+    xp_worker = (
+        "import configparser, json, sys; from pathlib import Path\n"
+        "import kardenwort_desk as d, kardenwort_export_publication as ep\n"
+        "src, res_d, fav_d, map_f = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])\n"
+        "cfg = configparser.ConfigParser(interpolation=None)\n"
+        "cfg.read_dict({'storage': {'backend': 'tsv'}, 'settings': {'favorites_prefix': '', "
+        "'save_to_favorites_on_export': 'true', 'send_to_anki_after_export': 'false', "
+        "'default_language': 'en', 'anki_mapping_file': str(map_f)}})\n"
+        "paths = {'storage_backend': 'tsv', 'results_dir': res_d, 'generated_results_dir': res_d, "
+        "'favorites_output_dir': fav_d, 'anki_mapping_file': map_f}\n"
+        "_, lpath = ep.canonical_file_lock_target(fav_d / src.name)\n"
+        "out = d.core_export(src, [0], cfg, paths, zid='20261226024227', language='en')\n"
+        "print(json.dumps({'tsv': out['tsv'], 'lock': str(lpath)}), flush=True)\n"
+    )
+    map_file = tmp_path / "xp_mapping.ini"
+    map_file.write_text(EXPORT_MAPPING, encoding="utf-8")
+    p1_proc = subprocess.Popen(
+        [sys.executable, "-B", "-c", xp_worker, str(src_xp_1), str(res_dir_1), str(shared_fav_xp), str(map_file)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(ROOT_DIR), env=holder_env,
+    )
+    p2_proc = subprocess.Popen(
+        [sys.executable, "-B", "-c", xp_worker, str(src_xp_2), str(res_dir_2), str(shared_fav_xp), str(map_file)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(ROOT_DIR), env=holder_env,
+    )
+    out1_s, err1_s = p1_proc.communicate(timeout=20)
+    out2_s, err2_s = p2_proc.communicate(timeout=20)
+    assert p1_proc.returncode == 0, (out1_s, err1_s)
+    assert p2_proc.returncode == 0, (out2_s, err2_s)
+    j1 = json.loads(out1_s.strip().splitlines()[-1])
+    j2 = json.loads(out2_s.strip().splitlines()[-1])
+    assert j1["lock"] == j2["lock"]
+    assert Path(j1["lock"]).parent == lock_root / "kardenwort_desk_locks"
+    assert not os.path.samefile(Path(j1["tsv"]), Path(j2["tsv"]))
+    assert [r["WordSource"] for r in _step723_p3_read_study_rows(Path(j1["tsv"]))[1]] == ["SubOne"]
+    assert [r["WordSource"] for r in _step723_p3_read_study_rows(Path(j2["tsv"]))[1]] == ["SubTwo"]
+    # Zero .kwlock or .lock files created in favorites/ or either source directory
+    assert list(shared_fav_xp.rglob("*.kwlock")) == [] and list(shared_fav_xp.rglob("*.lock")) == []
+    assert list(src_xp_1.parent.glob("*.kwlock")) == [] and list(src_xp_1.parent.glob("*.lock")) == []
+    assert list(src_xp_2.parent.glob("*.kwlock")) == [] and list(src_xp_2.parent.glob("*.lock")) == []
+    # Zero .tsv/.json/.txt/.kwtmp files inside private .m/ metadata storage
+    meta_root = shared_fav_xp / "_kardenwort_exports" / ".m"
+    if meta_root.exists():
+        bad_priv = [
+            p.name for p in meta_root.rglob("*")
+            if p.is_file() and (p.suffix.lower() in (".tsv", ".json", ".txt") or p.name.startswith(".kwtmp."))
+        ]
+        assert bad_priv == []
+    assert export_pub.active_canonical_lock_count() == 0
+
+    # 6. Windows os.rename fallback when os.link raises EXDEV (hardlinks unsupported) remains atomic & exclusive
+    if os.name == "nt":
+        import errno
+
+        fav_exdev = tmp_path / "fav_exdev"
+        env_exdev = _make_project_env(tmp_path / "exdev_env")
+        env_exdev["resolved_paths"]["favorites_output_dir"] = fav_exdev
+        ex_zid = "20261226024260"
+        _step722_p4_seed_session(env_exdev["db"], ex_zid, "exdev-fb", "ExdevWord", "ex", lang="en", selected=0)
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "link", lambda s, d: (_ for _ in ()).throw(OSError(errno.EXDEV, "Cross-device link")))
+            r_ex = env_exdev["adapter"].export_favorites(
+                ex_zid, selected_row_ids=[0], language="en", send_to_anki_override=False
+            )
+        ex_dest = Path(r_ex["tsv"])
+        assert ex_dest.is_file() and "ExdevWord" in ex_dest.read_text(encoding="utf-8")
+        assert export_pub.read_ownership_proof(fav_exdev, export_pub.canonical_path_str(ex_dest))["status"] == "valid"
+        assert export_pub.active_canonical_lock_count() == 0

@@ -52,6 +52,7 @@ from enum import Enum, auto
 
 from kardenwort_secrets import resolve_secret
 import kardenwort_bundle_contracts as bundle_contracts
+import kardenwort_export_publication as export_publication
 import kardenwort_tsv_contracts as tsv_contracts
 from kardenwort_grammar import (
     POS_FULL_NAME_MAP,
@@ -4322,6 +4323,35 @@ class TsvStorageAdapter(StorageAdapter):
         has_bom = False
         line_ending = "\n"
 
+        if purpose == tsv_contracts.TSV_WRITE_PURPOSE_STUDY:
+            serialized = tsv_contracts.serialize_study_tsv(
+                headers,
+                data_rows,
+                mapping=mapping,
+                line_ending="\n",
+                sanitize_translations=(True if sanitize_translations is None else bool(sanitize_translations)),
+            )
+            study_bytes = serialized.encode("utf-8")
+            pub_ctx = kwargs.get("publication_context")
+            try:
+                if isinstance(pub_ctx, dict):
+                    payloads = {"study_tsv": study_bytes, **dict(pub_ctx.get("extra_payloads") or ())}
+                    pub_ctx["result"] = export_publication.publish_member_set_locked(
+                        root_dir=pub_ctx["root_dir"],
+                        admission=pub_ctx["admission"],
+                        payloads_by_role=payloads,
+                        operation_id=pub_ctx.get("operation_id"),
+                        label=str(pub_ctx.get("label") or "study export"),
+                        save_to_favorites=bool(pub_ctx.get("save_to_favorites", True)),
+                        forbid_alias_paths=tuple(pub_ctx.get("forbid_alias_paths") or ()),
+                        mapping=mapping,
+                    )
+                else:
+                    export_publication.publish_direct_study_file(path, study_bytes, mapping=mapping)
+            except export_publication.ExportPublicationError as pub_err:
+                raise _structured_from_export_pub(pub_err) from pub_err
+            return
+
         if path.exists():
             existing_bytes = path.read_bytes()
             if purpose != tsv_contracts.TSV_WRITE_PURPOSE_TRANSFER and not allow_transfer_overwrite:
@@ -4361,14 +4391,6 @@ class TsvStorageAdapter(StorageAdapter):
                 line_ending=line_ending,
                 include_bom=has_bom,
             )
-        elif purpose == tsv_contracts.TSV_WRITE_PURPOSE_STUDY:
-            serialized = tsv_contracts.serialize_study_tsv(
-                headers,
-                data_rows,
-                mapping=mapping,
-                line_ending="\n",
-                sanitize_translations=(True if sanitize_translations is None else bool(sanitize_translations)),
-            )
         else:
             serialized = tsv_contracts.serialize_logical_tsv(
                 comments or [],
@@ -4382,29 +4404,15 @@ class TsvStorageAdapter(StorageAdapter):
         if purpose == tsv_contracts.TSV_WRITE_PURPOSE_WORKING and existing_bytes is not None and new_bytes == existing_bytes:
             return
 
-        path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = path.parent / f".kwtmp.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp"
-        fd = -1
+        staged_id: Optional[Tuple[int, int]] = None
         try:
-            fd = os.open(str(temp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            with os.fdopen(fd, "wb") as f:
-                fd = -1
-                f.write(new_bytes)
-                f.flush()
-                os.fsync(f.fileno())
+            temp_path, staged_id = export_publication.stage_bytes_exclusive_at(temp_path, new_bytes)
             os.replace(temp_path, path)
-        except Exception as e:
-            if fd != -1:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            if temp_path.exists():
-                try:
-                    os.remove(temp_path)
-                except OSError:
-                    pass
-            raise e
+        except Exception:
+            if staged_id is not None:
+                export_publication._cleanup_owned_path(temp_path, staged_id)
+            raise
 
     def load_tsv_rows(
         self,
@@ -4425,36 +4433,11 @@ class TsvStorageAdapter(StorageAdapter):
 
     @contextlib.contextmanager
     def file_lock(self, file_path: Path):
-        canonical_key, lock_file_path = _canonical_file_lock_target(file_path)
-        thread_lock = _get_canonical_thread_lock(canonical_key)
-        lock_file_path.parent.mkdir(parents=True, exist_ok=True)
-        with thread_lock:
-            lock_file = open(lock_file_path, "a+b")
-            try:
-                lock_file.seek(0)
-                if sys.platform == 'win32':
-                    import msvcrt
-                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            with export_publication.canonical_file_lock(file_path):
                 yield
-            finally:
-                try:
-                    lock_file.seek(0)
-                    if sys.platform == 'win32':
-                        import msvcrt
-                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-                except OSError as unlock_err:
-                    logger.debug("File lock unlock cleanup failed for %s: %s", lock_file_path, unlock_err)
-                lock_file.close()
-                try:
-                    os.remove(lock_file_path)
-                except OSError as remove_err:
-                    logger.debug("File lock removal cleanup skipped for %s: %s", lock_file_path, remove_err)
+        except export_publication.ExportPublicationError as lock_err:
+            raise _structured_from_export_pub(lock_err) from lock_err
 
 
 def _has_stored_failure_in_fields(record: Dict[str, Any], fields: Tuple[str, ...]) -> bool:
@@ -7823,24 +7806,46 @@ class SqliteStorageAdapter(StorageAdapter):
         lang: str,
         fav_prefix: str,
         save_to_favorites: bool,
-    ) -> Tuple[Path, Dict[str, Any], Path, Path]:
+        mapping: Any = None,
+    ) -> Tuple[Path, Dict[str, Any], Path, Path, Dict[str, Any]]:
         fav_dir = resolve_favorites_output_dir(self.resolved_paths, self.config)
         results_dir = resolve_results_dir(self.resolved_paths, self.config)
         root_dir = fav_dir if save_to_favorites else results_dir
+        db_identity = export_publication.canonical_path_str(self.db.db_path)
         try:
             dest_plan = tsv_contracts.plan_session_export_destination(
-                session_zid, slug, lang, fav_prefix, save_to_favorites=save_to_favorites
+                session_zid,
+                slug,
+                lang,
+                fav_prefix,
+                save_to_favorites=save_to_favorites,
+                db_identity=db_identity,
             )
         except tsv_contracts.TsvContractError as err:
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
 
-        import_path = _resolve_checked_export_destination(
-            root_dir,
-            dest_plan["rel_parts"],
-            label="favorites export" if save_to_favorites else "temporary favorites export",
-            refuse_hardlink_adoption=(dest_plan["mode"] == "legacy_flat"),
-        )
-        return import_path, dest_plan, fav_dir, results_dir
+        member_spec = {
+            "role": "study_tsv",
+            "owner": dest_plan["owner"],
+            "flat_rel_parts": (
+                dest_plan["rel_parts"] if dest_plan["mode"] == tsv_contracts.EXPORT_DEST_MODE_LEGACY_FLAT else None
+            ),
+            "owner_rel_parts": dest_plan["owner_rel_parts"],
+            "is_tsv": True,
+        }
+        label = "favorites export" if save_to_favorites else "temporary favorites export"
+        try:
+            admission = export_publication.preflight_publication_set(
+                root_dir, (member_spec,), label=label, mapping=mapping
+            )
+        except export_publication.ExportPublicationError as pub_err:
+            raise _structured_from_export_pub(pub_err) from pub_err
+        import_path = admission["targets"][0]["dest"]
+        return import_path, dest_plan, root_dir, results_dir, {
+            "member_spec": member_spec,
+            "admission": admission,
+            "label": label,
+        }
 
     def export_favorites(
         self,
@@ -7905,10 +7910,10 @@ class SqliteStorageAdapter(StorageAdapter):
 
         published = False
         import_path: Optional[Path] = None
-        staged_path: Optional[Path] = None
         detached_input_path: Optional[Path] = None
         exported_rows: List[List[str]] = []
         selection_state = "skipped"
+        pub_result: Dict[str, Any] = {}
 
         try:
             with self.db.transaction(zid=zid) as conn:
@@ -7995,14 +8000,6 @@ class SqliteStorageAdapter(StorageAdapter):
 
                 slug = session.get("slug", "")
                 lang = session.get("source_language") or language or "en"
-                import_path, dest_plan, _fav_dir, results_dir = self._resolve_sqlite_export_paths(
-                    session_zid=session_zid,
-                    slug=slug,
-                    lang=lang,
-                    fav_prefix=fav_prefix,
-                    save_to_favorites=save_to_favorites,
-                )
-
                 study_bytes = tsv_contracts.serialize_study_tsv(
                     headers,
                     exported_rows,
@@ -8011,14 +8008,23 @@ class SqliteStorageAdapter(StorageAdapter):
                     sanitize_translations=True,
                 ).encode("utf-8")
 
-                # Stage complete study bytes (and detached operation-owned input if requested) BEFORE SQL selection or publish
-                staged_path = _stage_bytes_exclusive(import_path, study_bytes)
+                # Read-only preflight before creating directories or applying uncommitted SQL selection
+                import_path, dest_plan, root_dir, results_dir, pub_meta = self._resolve_sqlite_export_paths(
+                    session_zid=session_zid,
+                    slug=slug,
+                    lang=lang,
+                    fav_prefix=fav_prefix,
+                    save_to_favorites=save_to_favorites,
+                    mapping=pinned_mapping,
+                )
+
+                # Stage detached operation-owned input if requested (keeps _stage_operation_detached_copy on os.replace)
                 if send_to_anki and detach:
                     detached_input_path = _stage_operation_detached_copy(
-                        results_dir, zid, dest_plan["basename"], study_bytes
+                        results_dir, zid, import_path.name, study_bytes
                     )
 
-                # Uncommitted SQLite selection update inside BEGIN IMMEDIATE (rolls back automatically if replace fails)
+                # Uncommitted SQLite selection update inside BEGIN IMMEDIATE (rolls back automatically if publish fails)
                 if export_selection_mode == "selected":
                     selected_set = set(actual_export_rows)
                     selected_words = [w for idx_w, w in enumerate(db_words) if idx_w in selected_set]
@@ -8027,16 +8033,47 @@ class SqliteStorageAdapter(StorageAdapter):
                     )
                     selection_state = "committed"
 
-                # Atomic publication under canonical output file lock
-                with self._tsv_fallback.file_lock(import_path):
-                    os.replace(staged_path, import_path)
-                    staged_path = None
-                    published = True
+                # Publish under real canonical output lock with bounded admission restart on competing flat wins
+                admission = pub_meta["admission"]
+                member_spec = pub_meta["member_spec"]
+                pub_label = pub_meta["label"]
+                for _attempt in range(3):
+                    import_path = admission["targets"][0]["dest"]
+                    try:
+                        with export_publication.canonical_file_lock(import_path):
+                            pub_result = export_publication.publish_member_set_locked(
+                                root_dir=root_dir,
+                                admission=admission,
+                                payloads_by_role={"study_tsv": study_bytes},
+                                label=pub_label,
+                                save_to_favorites=save_to_favorites,
+                                mapping=pinned_mapping,
+                            )
+                        import_path = pub_result["published"]["study_tsv"]["dest"]
+                        published = True
+                        break
+                    except export_publication.RestartAdmissionSignal:
+                        admission = export_publication.preflight_publication_set(
+                            root_dir, (member_spec,), label=pub_label, mapping=pinned_mapping
+                        )
+                        if send_to_anki and detach:
+                            _cleanup_owned_scratch_paths(detached_input_path)
+                            detached_input_path = _stage_operation_detached_copy(
+                                results_dir, zid, admission["targets"][0]["dest"].name, study_bytes
+                            )
+                if not published:
+                    raise StructuredError(
+                        ErrorCode.ROW_STALE,
+                        "Export admission exceeded retry bound due to concurrent destination changes.",
+                    )
+        except export_publication.ExportPublicationError as pub_err:
+            _cleanup_owned_scratch_paths(detached_input_path)
+            raise _structured_from_export_pub(pub_err) from pub_err
         except StructuredError:
-            _cleanup_owned_scratch_paths(staged_path, detached_input_path)
+            _cleanup_owned_scratch_paths(detached_input_path)
             raise
         except Exception as exc:
-            _cleanup_owned_scratch_paths(staged_path, detached_input_path)
+            _cleanup_owned_scratch_paths(detached_input_path)
             if published and import_path is not None:
                 # Publication already succeeded while SQLite commit failed: preserve published file, never auto-dispatch.
                 raise StructuredError(
@@ -8059,6 +8096,14 @@ class SqliteStorageAdapter(StorageAdapter):
             raise StructuredError(ErrorCode.DESK_FAILED, f"Failed to publish export: {exc}") from exc
 
         assert import_path is not None
+        dest_mode = str(pub_result.get("destination_mode") or dest_plan["mode"])
+        dest_relocated = bool(pub_result.get("destination_relocated", False))
+        dest_reason = str(pub_result.get("destination_reason") or "")
+        dest_meta_fields = {
+            "destination_mode": dest_mode,
+            "destination_relocated": dest_relocated,
+            "destination_reason": dest_reason,
+        }
         if save_to_favorites:
             logger.info(f"Exported favorites to {import_path}")
         else:
@@ -8069,6 +8114,7 @@ class SqliteStorageAdapter(StorageAdapter):
             "favorites_saved": bool(save_to_favorites),
             "published_artifact": str(import_path),
             "source_selection_state": selection_state,
+            **dest_meta_fields,
         }
 
         # All DB transactions and file locks are released before launching any external importer.
@@ -8097,6 +8143,7 @@ class SqliteStorageAdapter(StorageAdapter):
                     "note": "safe to close the window",
                     "delivery_state": "import_started",
                     "exported_count": len(exported_rows),
+                    **dest_meta_fields,
                     "export_effects": {**base_effects, "import_state": "started"},
                 }
             success, output = dispatch_export_import(
@@ -8119,6 +8166,7 @@ class SqliteStorageAdapter(StorageAdapter):
                     "session_zid": session_zid,
                     "delivery_state": "import_complete",
                     "exported_count": len(exported_rows),
+                    **dest_meta_fields,
                     "export_effects": {**base_effects, "import_state": "complete"},
                 }
             raise export_import_failure(
@@ -8137,6 +8185,7 @@ class SqliteStorageAdapter(StorageAdapter):
                 "session_zid": session_zid,
                 "delivery_state": "favorites_saved",
                 "exported_count": len(exported_rows),
+                **dest_meta_fields,
                 "export_effects": {**base_effects, "import_state": "not_requested"},
             }
         return {
@@ -8146,6 +8195,7 @@ class SqliteStorageAdapter(StorageAdapter):
             "session_zid": session_zid,
             "delivery_state": "ready",
             "exported_count": len(exported_rows),
+            **dest_meta_fields,
             "export_effects": {**base_effects, "import_state": "not_requested"},
         }
 
@@ -8321,27 +8371,26 @@ def aggregate_project_materials(
                     remapped[union_deck_idx] = deck_path
                 all_data_rows.append(remapped)
 
-    # Destination directories (validated BEFORE staging or writing any artifact)
+    # Plan & validate paired (project_tsv, project_json) destinations BEFORE creating fav_dir or writing
     fav_dir = resolve_favorites_output_dir(resolved_paths, config)
     slug = project.get("slug") or f"project_{project_id}"
-    base_filename = f"{project_id}-{slug}.{lang}"
-    tsv_dest = _resolve_contained_export_path(fav_dir, f"{base_filename}.tsv", label="project export")
-    json_dest = _resolve_contained_export_path(fav_dir, f"{base_filename}.json", label="project export")
-    fav_dir.mkdir(parents=True, exist_ok=True)
+    db_identity = export_publication.canonical_path_str(db.db_path)
+    try:
+        pair_plan = tsv_contracts.plan_project_deck_export_destination(
+            int(project_id), slug, lang, db_identity=db_identity, namespace="favorites"
+        )
+    except tsv_contracts.TsvContractError as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
 
-    # 1. Save TSV (Anki TSV imports start cleanly on Line 1 without # comment headers)
-    comments: List[str] = []
     agg_mapping = _load_optional_anki_mapping(resolved_paths)
-    save_tsv_rows_safely(
-        tsv_dest,
-        comments,
+    study_bytes = tsv_contracts.serialize_study_tsv(
         headers,
         all_data_rows,
-        purpose=tsv_contracts.TSV_WRITE_PURPOSE_STUDY,
         mapping=agg_mapping,
-    )
+        line_ending="\n",
+        sanitize_translations=True,
+    ).encode("utf-8")
 
-    # 2. Synthesize Deck Descriptions JSON (atomic staged replacement)
     deck_descriptions = synthesize_project_deck_descriptions(project_id, db, language=lang)
     metadata = {
         "deck_descriptions": deck_descriptions,
@@ -8354,12 +8403,33 @@ def aggregate_project_materials(
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     json_bytes = json.dumps(metadata, indent=2, ensure_ascii=False).encode("utf-8")
-    staged_json = _stage_bytes_exclusive(json_dest, json_bytes)
+
+    member_specs = tuple(
+        {
+            "role": m["role"],
+            "owner": m["owner"],
+            "flat_rel_parts": (
+                m["rel_parts"] if pair_plan["mode"] == tsv_contracts.EXPORT_DEST_MODE_LEGACY_FLAT else None
+            ),
+            "owner_rel_parts": m["owner_rel_parts"],
+            "is_tsv": m["is_tsv"],
+        }
+        for m in pair_plan["members"]
+    )
     try:
-        os.replace(staged_json, json_dest)
-    except Exception:
-        _cleanup_owned_scratch_paths(staged_json)
-        raise
+        pub_res = export_publication.publish_export_set(
+            root_dir=fav_dir,
+            member_specs=member_specs,
+            payloads_by_role={"project_tsv": study_bytes, "project_json": json_bytes},
+            label="project export",
+            mapping=agg_mapping,
+            save_to_favorites=True,
+        )
+    except export_publication.ExportPublicationError as pub_err:
+        raise _structured_from_export_pub(pub_err) from pub_err
+
+    tsv_dest = pub_res["published"]["project_tsv"]["dest"]
+    json_dest = pub_res["published"]["project_json"]["dest"]
 
     return {
         "ok": True,
@@ -8371,6 +8441,9 @@ def aggregate_project_materials(
         "total_sessions": total_sessions,
         "total_words": len(all_data_rows),
         "deck_descriptions": deck_descriptions,
+        "destination_mode": pub_res["destination_mode"],
+        "destination_relocated": bool(pub_res["destination_relocated"]),
+        "destination_reason": pub_res["destination_reason"],
     }
 
 
@@ -9555,43 +9628,28 @@ def get_storage_adapter(config=None, resolved_paths=None, storage_override=None,
 SQLiteStorageAdapter = SqliteStorageAdapter
 
 
-_CANONICAL_FILE_LOCK_GUARD = threading.Lock()
-_CANONICAL_FILE_LOCKS: Dict[str, threading.Lock] = {}
+_CANONICAL_FILE_LOCK_GUARD = export_publication._CANONICAL_LOCK_GUARD
+_CANONICAL_FILE_LOCKS = export_publication._CANONICAL_LOCK_ENTRIES
+
+
+def _structured_from_export_pub(exc: export_publication.ExportPublicationError) -> StructuredError:
+    code = getattr(ErrorCode, exc.error_code, ErrorCode.DESK_FAILED)
+    return StructuredError(code, exc.message, details=exc.details or None)
 
 
 def _canonical_path_str(file_path: Union[str, Path]) -> str:
-    return os.path.normcase(os.path.realpath(str(Path(file_path))))
+    return export_publication.canonical_path_str(file_path)
 
 
 def _canonical_file_lock_target(file_path: Union[str, Path]) -> Tuple[str, Path]:
-    raw = str(file_path)
-    if raw.endswith(".lock"):
-        base_real = os.path.realpath(raw[:-5])
-        lock_path = Path(base_real + ".lock")
-    else:
-        base_real = os.path.realpath(raw)
-        lock_path = Path(base_real + ".lock")
-    return os.path.normcase(str(lock_path)), lock_path
-
-
-def _get_canonical_thread_lock(canonical_key: str) -> threading.Lock:
-    with _CANONICAL_FILE_LOCK_GUARD:
-        lock = _CANONICAL_FILE_LOCKS.get(canonical_key)
-        if lock is None:
-            lock = threading.Lock()
-            _CANONICAL_FILE_LOCKS[canonical_key] = lock
-        return lock
+    return export_publication.canonical_file_lock_target(file_path)
 
 
 def _paths_alias_same_file(path_a: Path, path_b: Path) -> bool:
-    if _canonical_path_str(path_a) == _canonical_path_str(path_b):
-        return True
     try:
-        if path_a.exists() and path_b.exists() and os.path.samefile(path_a, path_b):
-            return True
-    except OSError:
-        return False
-    return False
+        return export_publication.paths_alias_same_file(path_a, path_b)
+    except export_publication.ExportPublicationError as exc:
+        raise _structured_from_export_pub(exc) from exc
 
 
 def _classify_tsv_source_file(
@@ -9631,16 +9689,25 @@ def _guard_tsv_source_for_mutation(
     return info
 
 
+def _resolve_real_file_lock_adapter(adapter: Optional[StorageAdapter]) -> StorageAdapter:
+    if adapter is None or isinstance(adapter, SqliteStorageAdapter):
+        return _DEFAULT_TSV_ADAPTER
+    if isinstance(adapter, StorageRouter) and isinstance(getattr(adapter, "adapter", None), SqliteStorageAdapter):
+        return _DEFAULT_TSV_ADAPTER
+    return adapter
+
+
 @contextlib.contextmanager
 def file_lock(file_path: Path, adapter: Optional[StorageAdapter] = None):
-    act_adapter = adapter or _DEFAULT_TSV_ADAPTER
+    act_adapter = _resolve_real_file_lock_adapter(adapter)
     with act_adapter.file_lock(file_path):
         yield
 
 
 @contextlib.contextmanager
 def canonical_multi_file_lock(paths: Sequence[Path], adapter: Optional[StorageAdapter] = None):
-    """Acquire canonical locks for multiple paths in deterministic ascending canonical-path order."""
+    """Acquire real canonical locks for multiple paths in deterministic ascending canonical order."""
+    act_adapter = _resolve_real_file_lock_adapter(adapter)
     unique: Dict[str, Path] = {}
     for p in paths:
         if p is None:
@@ -9649,7 +9716,7 @@ def canonical_multi_file_lock(paths: Sequence[Path], adapter: Optional[StorageAd
         unique.setdefault(key, Path(p))
     with contextlib.ExitStack() as stack:
         for _key, target in sorted(unique.items(), key=lambda kv: kv[0]):
-            stack.enter_context(file_lock(target, adapter=adapter))
+            stack.enter_context(act_adapter.file_lock(target))
         yield
 
 
@@ -9682,6 +9749,7 @@ def save_tsv_rows_safely(
     mapping: Any = None,
     sanitize_translations: Optional[bool] = None,
     allow_transfer_overwrite: bool = False,
+    publication_context: Optional[Dict[str, Any]] = None,
 ) -> None:
     act_adapter = adapter or _DEFAULT_TSV_ADAPTER
     act_adapter.save_tsv_rows_safely(
@@ -9693,6 +9761,7 @@ def save_tsv_rows_safely(
         mapping=mapping,
         sanitize_translations=sanitize_translations,
         allow_transfer_overwrite=allow_transfer_overwrite,
+        publication_context=publication_context,
     )
 
 
@@ -12501,79 +12570,26 @@ def _resolve_checked_export_destination(
     *,
     label: str,
     forbid_alias_paths: Sequence[Path] = (),
-    refuse_hardlink_adoption: bool = False,
+    refuse_hardlink_adoption: bool = True,
 ) -> Path:
-    """Validate multi-segment export destination for containment, symlink/junction redirection, hardlinks, and path budget."""
-    if not rel_parts:
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Empty {label} destination.")
-    for seg in rel_parts:
-        if not isinstance(seg, str) or not bundle_contracts.is_safe_path_component(seg, max_len=255):
-            raise StructuredError(
-                ErrorCode.INVALID_PAYLOAD,
-                f"Refusing unsafe {label} path component {tsv_contracts.bounded_diag(seg)}.",
-            )
-    root_real = Path(os.path.realpath(str(root_dir)))
-    candidate = root_real.joinpath(*rel_parts)
-    # Walk every existing ancestor between root_real and candidate to catch redirected symlinks/junctions
-    cur = root_real
-    for seg in rel_parts[:-1]:
-        cur = cur / seg
-        if cur.exists() or cur.is_symlink():
-            cur_real = Path(os.path.realpath(str(cur)))
-            if cur_real != root_real and not cur_real.is_relative_to(root_real):
-                raise StructuredError(
-                    ErrorCode.INVALID_PAYLOAD,
-                    f"Refusing {label} through redirected parent directory '{seg}'.",
-                )
-    dest_real = Path(os.path.realpath(str(candidate)))
-    if dest_real == root_real or not dest_real.is_relative_to(root_real):
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Refusing {label} path escaping authorized directory.")
-    if sys.platform == "win32" and len(str(candidate)) > 250:
-        raise StructuredError(
-            ErrorCode.INVALID_PAYLOAD,
-            f"Refusing {label} path exceeding Windows path budget ({len(str(candidate))} chars).",
+    """Fail-closed destination boundary validation delegated to kardenwort_export_publication."""
+    try:
+        return export_publication.resolve_checked_export_destination(
+            root_dir,
+            rel_parts,
+            label=label,
+            forbid_alias_paths=forbid_alias_paths,
+            refuse_hardlink_adoption=refuse_hardlink_adoption,
         )
-    for forbidden in forbid_alias_paths:
-        if _paths_alias_same_file(candidate, Path(forbidden)):
-            raise StructuredError(ErrorCode.INVALID_STATE, f"Refusing {label} aliasing protected source file.")
-    if refuse_hardlink_adoption and candidate.exists():
-        try:
-            st = os.stat(candidate)
-            if getattr(st, "st_nlink", 1) > 1:
-                raise StructuredError(
-                    ErrorCode.INVALID_STATE,
-                    f"Refusing {label} over hardlinked pre-existing file '{candidate.name}'.",
-                )
-        except OSError:
-            pass
-    return candidate
+    except export_publication.ExportPublicationError as exc:
+        raise _structured_from_export_pub(exc) from exc
 
 
 def _stage_bytes_exclusive(target_path: Path, payload_bytes: bytes) -> Path:
-    """Create parent dir and stage complete bytes into an exclusive sibling temp file with fsync."""
-    target_path.parent.mkdir(parents=True, exist_ok=True)
+    """Create parent dir and stage complete bytes exclusively; never unlink on FileExistsError."""
     temp_path = target_path.parent / f".kwtmp.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp"
-    fd = -1
-    try:
-        fd = os.open(str(temp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        with os.fdopen(fd, "wb") as fh:
-            fd = -1
-            fh.write(payload_bytes)
-            fh.flush()
-            os.fsync(fh.fileno())
-        return temp_path
-    except Exception:
-        if fd != -1:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if temp_path.exists():
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
-        raise
+    staged_path, _staged_id = export_publication.stage_bytes_exclusive_at(temp_path, payload_bytes)
+    return staged_path
 
 
 def _stage_operation_detached_copy(
@@ -20594,6 +20610,52 @@ def resolve_tsv_export_rows(rows, headers, roles, session, config, selected_rows
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
 
 
+def _validate_existing_source_path(raw_path: Union[str, Path], *, label: str) -> Optional[Path]:
+    cand = Path(os.path.abspath(str(raw_path)))
+    try:
+        os.lstat(cand)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise StructuredError(ErrorCode.INVALID_STATE, f"Inaccessible {label} path '{cand.name}': {exc}") from exc
+    try:
+        return export_publication.validate_source_file_boundary(cand, label=label)
+    except export_publication.ExportPublicationError as pub_err:
+        raise _structured_from_export_pub(pub_err) from pub_err
+
+
+def _is_external_tsv_for_sqlite_export(
+    p: Path,
+    sess_zid: str,
+    adapter: SqliteStorageAdapter,
+    resolved_paths: Optional[Dict[str, Any]],
+) -> bool:
+    validated = _validate_existing_source_path(p, label="working TSV")
+    if validated is None:
+        return False
+    results_dir = None
+    if resolved_paths and "results_dir" in resolved_paths:
+        results_dir = Path(os.path.realpath(str(resolved_paths["results_dir"])))
+    p_real = Path(os.path.realpath(str(validated)))
+    is_in_results = bool(results_dir and p_real.is_relative_to(results_dir))
+    restored = None
+    try:
+        restored = adapter.restore_session(sess_zid)
+    except StructuredError as exc:
+        if exc.error_code != ErrorCode.NOT_FOUND:
+            raise
+    parsed_file_slug, _ = (
+        _parse_tsv_filename_slug_and_language(validated) if validated.suffix.lower() == ".tsv" else ("", "")
+    )
+    file_slug = parsed_file_slug.strip().lower()
+    db_slug = str(restored.get("slug") or "").strip().lower() if restored else ""
+    return (
+        not is_in_results
+        or (bool(db_slug) and bool(file_slug) and db_slug != file_slug)
+        or (restored is None or "data_rows" not in restored)
+    )
+
+
 def core_export(
     tsv_path_or_session,
     selected_row_ids,
@@ -20629,7 +20691,7 @@ def core_export(
         elif isinstance(tsv_path_or_session, str):
             if '/' in tsv_path_or_session or '\\' in tsv_path_or_session or tsv_path_or_session.endswith('.tsv'):
                 cand = Path(tsv_path_or_session)
-                if cand.exists():
+                if _validate_existing_source_path(cand, label="working TSV") is not None:
                     p = cand
                 sess_zid = extract_zid(cand) or tsv_path_or_session
             else:
@@ -20639,31 +20701,11 @@ def core_export(
 
         adapter = get_storage_adapter(config, resolved_paths)
         if isinstance(adapter, SqliteStorageAdapter):
-            is_external_tsv = False
-            if p is not None and p.exists():
-                results_dir = None
-                if resolved_paths and "results_dir" in resolved_paths:
-                    results_dir = Path(resolved_paths["results_dir"]).resolve()
-                try:
-                    is_in_results = bool(results_dir and p.resolve().is_relative_to(results_dir))
-                except Exception:
-                    is_in_results = False
-
-                restored = None
-                try:
-                    restored = adapter.restore_session(sess_zid)
-                except Exception:
-                    restored = None
-
-                parsed_file_slug, _ = (
-                    _parse_tsv_filename_slug_and_language(p) if p.suffix.lower() == ".tsv" else ("", "")
-                )
-                file_slug = parsed_file_slug.strip().lower()
-                db_slug = str(restored.get("slug") or "").strip().lower() if restored else ""
-
-                if not is_in_results or (db_slug and file_slug and db_slug != file_slug) or (restored is None or "data_rows" not in restored):
-                    is_external_tsv = True
-
+            is_external_tsv = (
+                _is_external_tsv_for_sqlite_export(p, sess_zid, adapter, resolved_paths)
+                if p is not None
+                else False
+            )
             if not is_external_tsv:
                 res = adapter.export_favorites(
                     session_zid=sess_zid,
@@ -20684,7 +20726,11 @@ def core_export(
 
     if isinstance(tsv_path_or_session, Path):
         tsv_path = tsv_path_or_session
-    elif isinstance(tsv_path_or_session, str) and (Path(tsv_path_or_session).exists() or '\\' in tsv_path_or_session or '/' in tsv_path_or_session):
+    elif isinstance(tsv_path_or_session, str) and (
+        _validate_existing_source_path(tsv_path_or_session, label="working TSV") is not None
+        or '\\' in tsv_path_or_session
+        or '/' in tsv_path_or_session
+    ):
         tsv_path = Path(tsv_path_or_session)
     else:
         kardenwort_workspace = resolved_paths['kardenwort_workspace']
@@ -20693,8 +20739,12 @@ def core_export(
         lang = language or config.get(SEC_SETTINGS, 'default_language', fallback='en')
         tsv_path = find_working_tsv(results_dir, str(tsv_path_or_session), lang)
 
-    if not tsv_path or not tsv_path.exists():
+    if not tsv_path:
         raise StructuredError(ErrorCode.DESK_FAILED, f"Working TSV file not found: {tsv_path}")
+    validated_tsv = _validate_existing_source_path(tsv_path, label="working TSV")
+    if validated_tsv is None:
+        raise StructuredError(ErrorCode.DESK_FAILED, f"Working TSV file not found: {tsv_path}")
+    tsv_path = validated_tsv
 
     kardenwort_workspace = resolved_paths.get('kardenwort_workspace') if resolved_paths else None
     kw_config = load_kardenwort_config(kardenwort_workspace) if kardenwort_workspace else None
@@ -20819,35 +20869,64 @@ def dispatch_export_import(
         ) from exc
 
 
+def _build_working_tsv_member_specs(
+    tsv_path: Path,
+    *,
+    lang: str,
+    fav_prefix: str,
+    save_to_favorites: bool,
+    companion_src: Optional[Path] = None,
+) -> Tuple[Dict[str, Any], Tuple[Dict[str, Any], ...]]:
+    try:
+        plan = tsv_contracts.plan_tsv_working_export_destination(
+            tsv_path.name,
+            canonical_source_path=export_publication.canonical_path_str(tsv_path),
+            lang=lang or "en",
+            fav_prefix=fav_prefix,
+            save_to_favorites=save_to_favorites,
+            companion_source_basename=(companion_src.name if companion_src is not None else None),
+            companion_canonical_source_path=(
+                export_publication.canonical_path_str(companion_src) if companion_src is not None else None
+            ),
+        )
+    except tsv_contracts.TsvContractError as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+    use_flat = plan["mode"] == tsv_contracts.EXPORT_DEST_MODE_LEGACY_FLAT
+    specs = tuple(
+        {
+            "role": m["role"],
+            "owner": m["owner"],
+            "flat_rel_parts": (m["rel_parts"] if use_flat else None),
+            "owner_rel_parts": m["owner_rel_parts"],
+            "is_tsv": m["is_tsv"],
+        }
+        for m in plan["members"]
+    )
+    return plan, specs
+
+
 def _resolve_safe_tsv_study_destination(
     tsv_path: Path,
     fav_dir: Path,
     results_dir: Path,
     fav_prefix: str,
     save_to_favorites: bool,
+    *,
+    lang: str = "en",
+    mapping: Any = None,
 ) -> Path:
     """Resolve a study export path strictly contained under its root and distinct from tsv_path."""
-    dest_filename = f"{fav_prefix}{tsv_path.name}"
     root_dir = fav_dir if save_to_favorites else results_dir
-    candidate_name = dest_filename if save_to_favorites else f"temp_import_{dest_filename}"
-    candidate = _resolve_contained_export_path(root_dir, candidate_name, label="tsv study export")
-    if not _paths_alias_same_file(candidate, tsv_path):
-        return candidate
-    owner_digest = hashlib.sha256(_canonical_path_str(tsv_path).encode("utf-8")).hexdigest()[:16]
-    safe_root = root_dir / "_kardenwort_exports" / owner_digest
-    safe_candidate = _resolve_contained_export_path(safe_root, candidate_name, label="tsv study export")
+    _plan, specs = _build_working_tsv_member_specs(
+        tsv_path, lang=lang, fav_prefix=fav_prefix, save_to_favorites=save_to_favorites
+    )
     try:
-        safe_resolved = Path(os.path.realpath(str(safe_candidate)))
-        root_resolved = Path(os.path.realpath(str(root_dir)))
-        if not safe_resolved.is_relative_to(root_resolved):
-            raise StructuredError(ErrorCode.INVALID_STATE, "Export destination escapes allowed output directory.")
-    except StructuredError:
-        raise
-    except Exception as exc:
-        raise StructuredError(ErrorCode.INVALID_STATE, f"Failed to validate export destination: {exc}") from exc
-    if _paths_alias_same_file(safe_candidate, tsv_path):
-        raise StructuredError(ErrorCode.INVALID_STATE, "Export destination aliases source working TSV.")
-    return safe_candidate
+        admission = export_publication.preflight_publication_set(
+            root_dir, specs, forbid_alias_paths=(tsv_path,), label="tsv study export", mapping=mapping
+        )
+    except export_publication.ExportPublicationError as pub_err:
+        raise _structured_from_export_pub(pub_err) from pub_err
+    return admission["targets"][0]["dest"]
 
 
 def _resolve_tsv_export_indices_locked(
@@ -20939,6 +21018,40 @@ def _resolve_tsv_export_indices_locked(
     return target_indices
 
 
+def _resolve_working_export_companion(
+    tsv_path: Path,
+    zid: str,
+    config: Any,
+    *,
+    save_to_favorites: bool,
+) -> Optional[Path]:
+    copy_txt = bool(
+        save_to_favorites
+        and config
+        and hasattr(config, "getboolean")
+        and config.getboolean(SEC_SETTINGS, "copy_source_txt_to_favorites_on_export", fallback=False)
+    )
+    if not copy_txt or not tsv_path.exists():
+        return None
+    parsed_slug, _parsed_lang = _parse_tsv_filename_slug_and_language(tsv_path)
+    src_zid = extract_zid(tsv_path)
+    eff_zid = src_zid if src_zid != "00000000000000" else str(zid or "")
+    target_lang = (
+        config.get(SEC_SETTINGS, "default_target_language", fallback="")
+        if config and hasattr(config, "get")
+        else ""
+    )
+    companion_src, _origin = _resolve_companion_source_txt_with_origin(
+        tsv_path, eff_zid, parsed_slug, tsv_path.parent, target_lang=target_lang
+    )
+    if companion_src is None:
+        return None
+    validated = _validate_existing_source_path(companion_src, label="companion source TXT")
+    if validated is None:
+        raise StructuredError(ErrorCode.INVALID_STATE, f"Companion source TXT missing: '{companion_src.name}'.")
+    return validated
+
+
 def execute_export(
     tsv_path,
     actual_export_rows,
@@ -20966,172 +21079,237 @@ def execute_export(
     apply_selection_mode=False,
     select_already_marked_rows=False,
 ):
-    tsv_path = Path(tsv_path)
+    raw_tsv_path = Path(tsv_path)
     mapping = _load_optional_anki_mapping(resolved_paths)
     fav_dir = resolve_favorites_output_dir(resolved_paths, config)
     fav_prefix = config.get(SEC_SETTINGS, 'favorites_prefix', fallback='')
     save_to_favorites = (
         config.getboolean(SEC_SETTINGS, 'save_to_favorites_on_export', fallback=True)
         if save_to_favorites_override is None
-        else save_to_favorites_override
+        else bool(save_to_favorites_override)
     )
-    import_path = _resolve_safe_tsv_study_destination(tsv_path, fav_dir, results_dir, fav_prefix, save_to_favorites)
+    root_dir = fav_dir if save_to_favorites else Path(results_dir)
+    pub_label = "tsv study export" if save_to_favorites else "temporary tsv study export"
 
     is_versioned_transfer = False
     source_selection_skipped = False
     exported_rows: List[List[str]] = []
+    pub_result: Dict[str, Any] = {}
+    import_path: Optional[Path] = None
+    companion_dest: Optional[Path] = None
 
     try:
-        with canonical_multi_file_lock([tsv_path, import_path]):
-            if tsv_path.exists():
-                if check_coordination_busy(tsv_path):
-                    raise StructuredError(
-                        ErrorCode.ROW_BUSY,
-                        f"Working TSV file is locked by a background worker: {tsv_path.name}",
+        validated_src = _validate_existing_source_path(raw_tsv_path, label="working TSV")
+        tsv_path = validated_src if validated_src is not None else raw_tsv_path
+        companion_src = _resolve_working_export_companion(
+            tsv_path, zid, config, save_to_favorites=save_to_favorites
+        )
+        _plan, member_specs = _build_working_tsv_member_specs(
+            tsv_path,
+            lang=(lang or "en"),
+            fav_prefix=fav_prefix,
+            save_to_favorites=save_to_favorites,
+            companion_src=companion_src,
+        )
+        forbid_aliases: Tuple[Path, ...] = (tsv_path, companion_src) if companion_src is not None else (tsv_path,)
+
+        published = False
+        for _attempt in range(3):
+            try:
+                admission = export_publication.preflight_publication_set(
+                    root_dir,
+                    member_specs,
+                    forbid_alias_paths=forbid_aliases,
+                    label=pub_label,
+                    mapping=mapping,
+                )
+            except export_publication.ExportPublicationError as pub_err:
+                raise _structured_from_export_pub(pub_err) from pub_err
+
+            lock_paths: List[Path] = [tsv_path]
+            if companion_src is not None:
+                lock_paths.append(companion_src)
+            lock_paths.extend(t["dest"] for t in admission["targets"])
+            study_dest = admission["targets"][0]["dest"]
+
+            try:
+                with canonical_multi_file_lock(lock_paths):
+                    if tsv_path.exists():
+                        if check_coordination_busy(tsv_path):
+                            raise StructuredError(
+                                ErrorCode.ROW_BUSY,
+                                f"Working TSV file is locked by a background worker: {tsv_path.name}",
+                            )
+                        classified = _classify_tsv_source_file(tsv_path, mapping=mapping)
+                        is_versioned_transfer = classified["kind"] == "versioned_transfer"
+                        comments = classified["comments"]
+                        headers = classified["headers"]
+                        data_rows = classified["data_rows"]
+                    elif data_rows is None or headers is None:
+                        raise StructuredError(ErrorCode.DESK_FAILED, f"Working TSV file not found: {tsv_path}")
+
+                    if fingerprint:
+                        current_fp = compute_content_fingerprint(data_rows)
+                        if fingerprint != current_fp:
+                            raise StructuredError(
+                                ErrorCode.ROW_STALE,
+                                f"Row content hash mismatch. Rendered: {fingerprint}, Current: {current_fp}",
+                            )
+
+                    selected_col_name = 'DeskSelected'
+                    if mapping is not None:
+                        _rf = get_role_fields(mapping, headers)
+                        selected_col_name = _rf.get('selected', selected_col_name)
+                    selected_col_idx = headers.index(selected_col_name) if selected_col_name in headers else -1
+
+                    if select_already_marked_rows:
+                        if selected_col_idx == -1:
+                            skipped_payload: ExportSkippedPayload = {
+                                "status": "skipped",
+                                "message": f"Warning: No {selected_col_name} column found in {tsv_path.name}. Export skipped.",
+                            }
+                            if is_from_ui:
+                                emit_payload(skipped_payload)
+                            return skipped_payload
+                        actual_export_rows = [
+                            i for i, row in enumerate(data_rows)
+                            if row and len(row) > selected_col_idx and row[selected_col_idx] == '1'
+                        ]
+
+                    target_indices = _resolve_tsv_export_indices_locked(
+                        tsv_path=tsv_path,
+                        actual_export_rows=actual_export_rows,
+                        data_rows=data_rows,
+                        headers=headers,
+                        mapping=mapping,
+                        config=config,
+                        resolved_paths=resolved_paths,
+                        lang=lang,
+                        target_coordinates=target_coordinates,
+                        token_orders=token_orders,
+                        visual_indices=visual_indices,
+                        rendered_manifest=rendered_manifest,
+                        rendered_source=rendered_source,
+                        rendered_selectors=rendered_selectors,
+                        session_ref=session_ref,
+                        apply_selection_mode=apply_selection_mode,
                     )
-                classified = _classify_tsv_source_file(tsv_path, mapping=mapping)
-                is_versioned_transfer = classified["kind"] == "versioned_transfer"
-                comments = classified["comments"]
-                headers = classified["headers"]
-                data_rows = classified["data_rows"]
-            elif data_rows is None or headers is None:
-                raise StructuredError(ErrorCode.DESK_FAILED, f"Working TSV file not found: {tsv_path}")
 
-            if fingerprint:
-                current_fp = compute_content_fingerprint(data_rows)
-                if fingerprint != current_fp:
-                    raise StructuredError(
-                        ErrorCode.ROW_STALE,
-                        f"Row content hash mismatch. Rendered: {fingerprint}, Current: {current_fp}",
-                    )
+                    if not target_indices:
+                        skipped_payload = {
+                            "status": "skipped",
+                            "message": "Warning: No rows to export based on selection mode. Export skipped.",
+                        }
+                        if is_from_ui:
+                            emit_payload(skipped_payload)
+                        return skipped_payload
 
-            selected_col_name = 'DeskSelected'
-            if mapping is not None:
-                _rf = get_role_fields(mapping, headers)
-                selected_col_name = _rf.get('selected', selected_col_name)
-            selected_col_idx = headers.index(selected_col_name) if selected_col_name in headers else -1
+                    exported_rows = [list(data_rows[idx]) for idx in target_indices]
 
-            if select_already_marked_rows:
-                if selected_col_idx == -1:
-                    skipped_payload: ExportSkippedPayload = {
-                        "status": "skipped",
-                        "message": f"Warning: No {selected_col_name} column found in {tsv_path.name}. Export skipped.",
-                    }
-                    if is_from_ui:
-                        emit_payload(skipped_payload)
-                    return skipped_payload
-                actual_export_rows = [
-                    i for i, row in enumerate(data_rows)
-                    if row and len(row) > selected_col_idx and row[selected_col_idx] == '1'
-                ]
+                    if selected_col_idx != -1:
+                        for row in exported_rows:
+                            if len(row) > selected_col_idx:
+                                row[selected_col_idx] = '1'
+                            else:
+                                row.extend([''] * (selected_col_idx - len(row) + 1))
+                                row[selected_col_idx] = '1'
 
-            target_indices = _resolve_tsv_export_indices_locked(
-                tsv_path=tsv_path,
-                actual_export_rows=actual_export_rows,
-                data_rows=data_rows,
-                headers=headers,
-                mapping=mapping,
-                config=config,
-                resolved_paths=resolved_paths,
-                lang=lang,
-                target_coordinates=target_coordinates,
-                token_orders=token_orders,
-                visual_indices=visual_indices,
-                rendered_manifest=rendered_manifest,
-                rendered_source=rendered_source,
-                rendered_selectors=rendered_selectors,
-                session_ref=session_ref,
-                apply_selection_mode=apply_selection_mode,
-            )
-
-            if not target_indices:
-                skipped_payload = {
-                    "status": "skipped",
-                    "message": "Warning: No rows to export based on selection mode. Export skipped.",
-                }
-                if is_from_ui:
-                    emit_payload(skipped_payload)
-                return skipped_payload
-
-            exported_rows = [list(data_rows[idx]) for idx in target_indices]
-
-            if selected_col_idx != -1:
-                for row in exported_rows:
-                    if len(row) > selected_col_idx:
-                        row[selected_col_idx] = '1'
-                    else:
-                        row.extend([''] * (selected_col_idx - len(row) + 1))
-                        row[selected_col_idx] = '1'
-
-            # 1. Publish study artifact atomically to a validated distinct destination first
-            import_path.parent.mkdir(parents=True, exist_ok=True)
-            save_tsv_rows_safely(
-                import_path,
-                [],
-                headers,
-                exported_rows,
-                purpose=tsv_contracts.TSV_WRITE_PURPOSE_STUDY,
-                mapping=mapping,
-            )
-            if save_to_favorites:
-                logger.info(f"Exported favorites to {import_path}")
-                copy_txt = config.getboolean(SEC_SETTINGS, 'copy_source_txt_to_favorites_on_export', fallback=False)
-                if copy_txt:
-                    txt_files = list(tsv_path.parent.glob(f"{zid}-*.txt"))
-                    for txt_file in txt_files:
+                    extra_payloads: Dict[str, bytes] = {}
+                    if companion_src is not None:
                         try:
-                            dest_txt_path = fav_dir / f"{fav_prefix}{txt_file.name}"
-                            if not _paths_alias_same_file(dest_txt_path, txt_file):
-                                shutil.copy2(txt_file, dest_txt_path)
-                                logger.info(f"Copied source text {txt_file.name} to favorites")
-                        except Exception as e:
-                            logger.error(f"Failed to copy source text {txt_file.name} to favorites: {e}")
-            else:
-                logger.info(f"Exported temporary file for Anki import to {import_path}")
+                            extra_payloads["companion_txt"] = companion_src.read_bytes()
+                        except OSError as c_err:
+                            raise StructuredError(
+                                ErrorCode.INVALID_STATE,
+                                f"Failed to read companion source text '{companion_src.name}': {c_err}",
+                            ) from c_err
 
-            # 2. Apply minimal selection patch to plain working source only; never mutate versioned transfers
-            if is_versioned_transfer:
-                source_selection_skipped = True
-                logger.info(f"Skipped source selection mutation for read-only versioned transfer TSV: {tsv_path}")
-            elif selected_col_idx != -1 and tsv_path.exists():
-                changed_source = False
-                for idx in target_indices:
-                    row = data_rows[idx]
-                    if len(row) <= selected_col_idx:
-                        row.extend([''] * (selected_col_idx - len(row) + 1))
-                    if row[selected_col_idx] != '1':
-                        row[selected_col_idx] = '1'
-                        changed_source = True
-                if changed_source:
-                    try:
-                        save_tsv_rows_safely(
-                            tsv_path,
-                            comments,
-                            headers,
-                            data_rows,
-                            purpose=tsv_contracts.TSV_WRITE_PURPOSE_WORKING,
-                            mapping=mapping,
-                        )
-                        logger.info(f"Auto-saved DeskSelected state to source TSV: {tsv_path}")
-                    except Exception as src_err:
-                        raise StructuredError(
-                            ErrorCode.DESK_FAILED,
-                            f"Study export published to '{import_path}', but updating source selection in "
-                            f"'{tsv_path.name}' failed: {src_err}",
-                            details={
-                                "export_effects": {
-                                    "prepared": True,
-                                    "favorites_saved": bool(save_to_favorites),
-                                    "published_artifact": str(import_path),
-                                    "source_selection_state": "failed",
-                                    "import_state": "not_requested",
-                                },
-                                "published_artifact": str(import_path),
-                                "source_selection_committed": False,
-                                "import_started": False,
-                                "exported_count": len(exported_rows),
-                            },
-                        ) from src_err
+                    # 1. Publish study TSV (and paired companion TXT if enabled) through unified publication policy
+                    pub_ctx: Dict[str, Any] = {
+                        "root_dir": root_dir,
+                        "admission": admission,
+                        "extra_payloads": extra_payloads,
+                        "forbid_alias_paths": forbid_aliases,
+                        "save_to_favorites": bool(save_to_favorites),
+                        "label": pub_label,
+                    }
+                    save_tsv_rows_safely(
+                        study_dest,
+                        [],
+                        headers,
+                        exported_rows,
+                        purpose=tsv_contracts.TSV_WRITE_PURPOSE_STUDY,
+                        mapping=mapping,
+                        publication_context=pub_ctx,
+                    )
+                    pub_result = pub_ctx.get("result") or {}
+                    published_map = pub_result.get("published") or {}
+                    import_path = (
+                        published_map["study_tsv"]["dest"]
+                        if "study_tsv" in published_map
+                        else study_dest
+                    )
+                    if "companion_txt" in published_map:
+                        companion_dest = published_map["companion_txt"]["dest"]
+                        logger.info(f"Published companion source text to {companion_dest}")
+                    if save_to_favorites:
+                        logger.info(f"Exported favorites to {import_path}")
+                    else:
+                        logger.info(f"Exported temporary file for Anki import to {import_path}")
+
+                    # 2. Apply minimal selection patch to plain working source only; never mutate versioned transfers
+                    if is_versioned_transfer:
+                        source_selection_skipped = True
+                        logger.info(f"Skipped source selection mutation for read-only versioned transfer TSV: {tsv_path}")
+                    elif selected_col_idx != -1 and tsv_path.exists():
+                        changed_source = False
+                        for idx in target_indices:
+                            row = data_rows[idx]
+                            if len(row) <= selected_col_idx:
+                                row.extend([''] * (selected_col_idx - len(row) + 1))
+                            if row[selected_col_idx] != '1':
+                                row[selected_col_idx] = '1'
+                                changed_source = True
+                        if changed_source:
+                            try:
+                                save_tsv_rows_safely(
+                                    tsv_path,
+                                    comments,
+                                    headers,
+                                    data_rows,
+                                    purpose=tsv_contracts.TSV_WRITE_PURPOSE_WORKING,
+                                    mapping=mapping,
+                                )
+                                logger.info(f"Auto-saved DeskSelected state to source TSV: {tsv_path}")
+                            except Exception as src_err:
+                                raise StructuredError(
+                                    ErrorCode.DESK_FAILED,
+                                    f"Study export published to '{import_path}', but updating source selection in "
+                                    f"'{tsv_path.name}' failed: {src_err}",
+                                    details={
+                                        "export_effects": {
+                                            "prepared": True,
+                                            "favorites_saved": bool(save_to_favorites),
+                                            "published_artifact": str(import_path),
+                                            "source_selection_state": "failed",
+                                            "import_state": "not_requested",
+                                        },
+                                        "published_artifact": str(import_path),
+                                        "source_selection_committed": False,
+                                        "import_started": False,
+                                        "exported_count": len(exported_rows),
+                                    },
+                                ) from src_err
+                    published = True
+                    break
+            except export_publication.RestartAdmissionSignal:
+                continue
+
+        if not published or import_path is None:
+            raise StructuredError(
+                ErrorCode.ROW_STALE,
+                "Export admission exceeded retry bound due to concurrent destination changes.",
+            )
 
         # Canonical file locks are released before launching any external importer subprocess.
         send_to_anki = (
@@ -21139,7 +21317,14 @@ def execute_export(
             if send_to_anki_override is None
             else send_to_anki_override
         )
-        transfer_extra: Dict[str, Any] = {}
+        transfer_extra: Dict[str, Any] = {
+            "tsv": str(import_path),
+            "destination_mode": str(pub_result.get("destination_mode") or "legacy_flat"),
+            "destination_relocated": bool(pub_result.get("destination_relocated", False)),
+            "destination_reason": str(pub_result.get("destination_reason") or ""),
+        }
+        if companion_dest is not None:
+            transfer_extra["companion_txt"] = str(companion_dest)
         if source_selection_skipped:
             transfer_extra["source_selection_skipped"] = True
             transfer_extra["source_selection_skip_reason"] = "versioned_transfer_read_only"
@@ -21228,6 +21413,41 @@ def execute_export(
         else:
             raise StructuredError(ErrorCode.DESK_FAILED, f"Failed to execute export: {e}")
 
+
+def _run_selected_pipeline_for_tsv(
+    tsv_path: Path,
+    *,
+    config: Any,
+    resolved_paths: Dict[str, Any],
+    results_dir: Path,
+    lang: str,
+    force_send_to_anki: bool,
+    trace_id_override: Optional[str],
+) -> None:
+    zid = extract_zid(tsv_path)
+    if not zid:
+        logger.warning(f"Could not extract ZID from {tsv_path.name}. Using default.")
+        zid = "00000000000000"
+    trace_id = trace_id_override or (f"{zid}:export:selected" if zid else None)
+    execute_export(
+        tsv_path=tsv_path,
+        actual_export_rows=None,
+        config=config,
+        resolved_paths=resolved_paths,
+        results_dir=results_dir,
+        zid=zid,
+        lang=lang,
+        is_from_ui=False,
+        data_rows=None,
+        headers=None,
+        comments=None,
+        save_to_favorites_override=True,
+        send_to_anki_override=force_send_to_anki,
+        trace_id=trace_id,
+        select_already_marked_rows=True,
+    )
+
+
 def execute_selected_pipeline(args, force_send_to_anki: bool):
     logger.info(f"Selected pipeline invoked (force_send_to_anki={force_send_to_anki})")
     config, resolved_paths, goldendict, _wordfill = load_config(args.config)
@@ -21241,21 +21461,40 @@ def execute_selected_pipeline(args, force_send_to_anki: bool):
         logger.warning("No files provided for selected pipeline.")
         return
 
+    _load_optional_anki_mapping(resolved_paths)
+
     storage_backend = "sqlite"
     if resolved_paths and "storage_backend" in resolved_paths:
         storage_backend = resolved_paths["storage_backend"]
     elif config and hasattr(config, "get"):
         storage_backend = config.get(SEC_STORAGE, "backend", fallback="sqlite")
 
+    trace_override = getattr(args, 'trace_id', None)
+
     if storage_backend == "sqlite":
         adapter = get_storage_adapter(config, resolved_paths)
         if isinstance(adapter, SqliteStorageAdapter):
             for file_or_zid in args.files:
-                p = Path(file_or_zid)
-                sess_zid = extract_zid(p) if (p.exists() or '/' in file_or_zid or '\\' in file_or_zid or file_or_zid.endswith('.tsv')) else file_or_zid
+                raw_str = str(file_or_zid)
+                is_path_like = '/' in raw_str or '\\' in raw_str or raw_str.lower().endswith('.tsv')
+                validated_file = _validate_existing_source_path(raw_str, label="working TSV") if is_path_like else None
+                sess_zid = extract_zid(validated_file or Path(raw_str)) if is_path_like else raw_str
+                if validated_file is not None and _is_external_tsv_for_sqlite_export(
+                    validated_file, sess_zid, adapter, resolved_paths
+                ):
+                    _run_selected_pipeline_for_tsv(
+                        validated_file,
+                        config=config,
+                        resolved_paths=resolved_paths,
+                        results_dir=results_dir,
+                        lang=lang,
+                        force_send_to_anki=force_send_to_anki,
+                        trace_id_override=trace_override,
+                    )
+                    continue
                 if not sess_zid:
                     continue
-                trace_id = getattr(args, 'trace_id', None) or (f"{sess_zid}:export:selected" if sess_zid else None)
+                trace_id = trace_override or (f"{sess_zid}:export:selected" if sess_zid else None)
                 adapter.export_favorites(
                     session_zid=sess_zid,
                     selected_row_ids=None,
@@ -21270,36 +21509,19 @@ def execute_selected_pipeline(args, force_send_to_anki: bool):
                 input("\nPress Enter to exit...")
             return
 
-    mapping = _load_optional_anki_mapping(resolved_paths)
-
     for tsv_path_str in args.files:
-        tsv_path = Path(tsv_path_str).resolve()
-        if not tsv_path.exists():
-            logger.error(f"File not found: {tsv_path}")
+        validated_tsv = _validate_existing_source_path(tsv_path_str, label="working TSV")
+        if validated_tsv is None:
+            logger.error(f"File not found: {tsv_path_str}")
             continue
-
-        zid = extract_zid(tsv_path)
-        if not zid:
-            logger.warning(f"Could not extract ZID from {tsv_path.name}. Using default.")
-            zid = "00000000000000"
-
-        trace_id = getattr(args, 'trace_id', None) or (f"{zid}:export:selected" if zid else None)
-        execute_export(
-            tsv_path=tsv_path,
-            actual_export_rows=None,
+        _run_selected_pipeline_for_tsv(
+            validated_tsv,
             config=config,
             resolved_paths=resolved_paths,
             results_dir=results_dir,
-            zid=zid,
             lang=lang,
-            is_from_ui=False,
-            data_rows=None,
-            headers=None,
-            comments=None,
-            save_to_favorites_override=True,
-            send_to_anki_override=force_send_to_anki,
-            trace_id=trace_id,
-            select_already_marked_rows=True,
+            force_send_to_anki=force_send_to_anki,
+            trace_id_override=trace_override,
         )
 
     print("Selected pipeline execution complete.")

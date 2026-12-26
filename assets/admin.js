@@ -597,7 +597,9 @@ async function exportProjectDeck(projectId, title) {
             method: 'POST',
             body: JSON.stringify({ project_id: projectId })
         });
-        showToast(`Exported deck for "${title}" (${res.total_words || 0} words).`, 'success');
+        const relocatedNote = (res && res.destination_mode === 'owner_contained' && res.destination_relocated === true)
+            ? ' (saved in separate owner folder to preserve existing file)' : '';
+        showToast(`Exported deck for "${title}" (${res.total_words || 0} words)${relocatedNote}.`, 'success');
     } catch (e) {
         if (!e || !e._toastShown) {
             showToast(`Failed to export deck: ${e && e.message ? e.message : 'Unknown error'}`, 'error');

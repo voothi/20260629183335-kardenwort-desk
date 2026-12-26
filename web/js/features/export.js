@@ -41,6 +41,10 @@
         if (phase === 'succeeded') return 'success';
         return phase === 'failed' ? 'error' : 'warning';
     }
+    function relocationNote(payload) {
+        if (payload.destination_mode !== 'owner_contained' || payload.destination_relocated !== true) return '';
+        return ' (saved in separate owner folder to preserve existing file)';
+    }
     function acknowledged(payload) {
         if (payload.status === 'skipped' && typeof payload.message === 'string') return {phase:'skipped',payload:payload};
         var outcomes = {ready:'prepared for export',favorites_saved:'saved to favorites',
@@ -50,6 +54,7 @@
         if (!Number.isInteger(count) || count < 1) return {phase:'unknown'};
         var msg = count + (count === 1 ? ' card ' : ' cards ') + outcomes[payload.delivery_state];
         if (payload.source_selection_skipped === true) msg += ' (source selection skipped)';
+        msg += relocationNote(payload);
         return {phase:'succeeded',message:msg};
     }
     function busy(state) { return ['saving','pending'].indexOf(state.phase) !== -1; }

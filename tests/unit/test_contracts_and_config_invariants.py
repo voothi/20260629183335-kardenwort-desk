@@ -4247,3 +4247,130 @@ def test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contr
                 bad_rec, session_zid="20261226024227", allowed_columns=allowed
             )
         assert sr_exc.value.error_code == "INVALID_PAYLOAD", bad_rec
+
+
+def test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts() -> None:
+    """Step 7.23 Phase 3 (Task 3.2): Pure E1 contracts for D2 owner tuples, pairs, and UTF-16 budgets."""
+    import kardenwort_tsv_contracts as tc
+
+    # 1. Backward-compatible signatures preserved + distinct db_identity separation
+    p_default = tc.plan_session_export_destination("20261226024227", "lesson", "en")
+    p_db_a = tc.plan_session_export_destination("20261226024227", "lesson", "en", db_identity="c:/db_a/kw.db")
+    p_db_b = tc.plan_session_export_destination("20261226024227", "lesson", "en", db_identity="c:/db_b/kw.db")
+    assert p_default["mode"] == "legacy_flat" and p_default["rel_parts"] == ("20261226024227-lesson.en.tsv",)
+    assert p_db_a["owner"]["db_identity"] == "c:/db_a/kw.db"
+    assert p_db_b["owner"]["db_identity"] == "c:/db_b/kw.db"
+    assert p_db_a["owner_digest"] != p_db_b["owner_digest"]
+    assert p_db_a["owner_rel_parts"] != p_db_b["owner_rel_parts"]
+    assert p_db_a["owner_rel_parts"][:2] == ("_kardenwort_exports", "session")
+    assert tc.plan_detached_import_rel_parts("op_1", "20261226024227-lesson.en.tsv") == (
+        "_kardenwort_exports", "detached_import", "op_1", "20261226024227-lesson.en.tsv"
+    )
+
+    # Case sensitivity & prefixes & namespaces remain strictly distinct
+    p_lo = tc.plan_session_export_destination("lesson", "s", "en", "", db_identity="db1")
+    p_hi = tc.plan_session_export_destination("Lesson", "s", "en", "", db_identity="db1")
+    p_pref = tc.plan_session_export_destination("lesson", "s", "en", "fav_", db_identity="db1")
+    p_tmp = tc.plan_session_export_destination("lesson", "s", "en", "", save_to_favorites=False, db_identity="db1")
+    assert len({
+        p_lo["owner_rel_parts"], p_hi["owner_rel_parts"], p_pref["owner_rel_parts"], p_tmp["owner_rel_parts"]
+    }) == 4
+
+    # 2. Working TSV + paired companion TXT planning (shared owner dir and matching bounded stems)
+    w_a = tc.plan_tsv_working_export_destination(
+        "20261226024227-lesson.en.tsv",
+        canonical_source_path="c:/dira/20261226024227-lesson.en.tsv",
+        lang="en",
+        fav_prefix="",
+        save_to_favorites=True,
+        companion_source_basename="20261226024227-lesson.en.txt",
+        companion_canonical_source_path="c:/dira/20261226024227-lesson.en.txt",
+    )
+    w_b = tc.plan_tsv_working_export_destination(
+        "20261226024227-lesson.en.tsv",
+        canonical_source_path="c:/dirb/20261226024227-lesson.en.tsv",
+        lang="en",
+        fav_prefix="",
+        save_to_favorites=True,
+        companion_source_basename="20261226024227-lesson.en.txt",
+        companion_canonical_source_path="c:/dirb/20261226024227-lesson.en.txt",
+    )
+    assert w_a["mode"] == "legacy_flat" and len(w_a["members"]) == 2
+    assert w_a["owner_digest"] != w_b["owner_digest"]
+    assert w_a["study"]["owner_rel_parts"][:-1] == w_a["companion"]["owner_rel_parts"][:-1]
+    assert w_a["study"]["owner_basename"][:-4] == w_a["companion"]["owner_basename"][:-4]
+    assert w_a["study"]["owner_rel_parts"] != w_b["study"]["owner_rel_parts"]
+    assert w_a["companion"]["owner_rel_parts"] != w_b["companion"]["owner_rel_parts"]
+    assert w_a["study"]["owner"]["kind"] == "tsv_working"
+    assert w_a["companion"]["owner"]["kind"] == "companion_txt"
+
+    # Disabled Favorites uses temp namespace and omits companion
+    w_nofav = tc.plan_tsv_working_export_destination(
+        "20261226024227-lesson.en.tsv",
+        canonical_source_path="c:/dira/20261226024227-lesson.en.tsv",
+        lang="en",
+        save_to_favorites=False,
+        companion_source_basename="20261226024227-lesson.en.txt",
+        companion_canonical_source_path="c:/dira/20261226024227-lesson.en.txt",
+    )
+    assert w_nofav["companion"] is None and w_nofav["study"]["owner"]["namespace"] == "temp"
+    assert w_nofav["study"]["basename"].startswith("temp_import_")
+
+    # 3. Project deck paired planning (project_tsv + project_json share owner dir & bounded stem)
+    proj_a = tc.plan_project_deck_export_destination(7, "book-one", "de", db_identity="c:/db_a/kw.db")
+    proj_b = tc.plan_project_deck_export_destination(7, "book-one", "de", db_identity="c:/db_b/kw.db")
+    assert proj_a["mode"] == "legacy_flat"
+    assert proj_a["tsv"]["rel_parts"] == ("7-book-one.de.tsv",)
+    assert proj_a["json"]["rel_parts"] == ("7-book-one.de.json",)
+    assert proj_a["owner_digest"] != proj_b["owner_digest"]
+    assert proj_a["tsv"]["owner_rel_parts"][:-1] == proj_a["json"]["owner_rel_parts"][:-1]
+    assert proj_a["tsv"]["owner_basename"][:-4] == proj_a["json"]["owner_basename"][:-5]
+    assert proj_a["tsv"]["owner"]["component"] == "project_tsv"
+    assert proj_a["json"]["owner"]["component"] == "project_json"
+
+    # 4. Windows 250-unit UTF-16 budget including supplementary Unicode characters (2 UTF-16 units per char)
+    sup = "\U0001f600"
+    assert len(sup) == 1 and tc.utf16_code_unit_len(sup) == 2
+    assert tc.validate_windows_utf16_path_budget("C:\\" + ("a" * 247), label="test") == 250
+    with pytest.raises(tc.TsvContractError):
+        tc.validate_windows_utf16_path_budget("C:\\" + ("a" * 248), label="test")
+    # 125 supplementary chars = 250 UTF-16 units (+ "C:\\" = 253 > 250) MUST fail even though len() == 128!
+    sup_path = "C:\\" + (sup * 125)
+    assert len(sup_path) == 128
+    with pytest.raises(tc.TsvContractError):
+        tc.validate_windows_utf16_path_budget(sup_path, label="supplementary")
+    # Overlength supplementary slug forces owner_contained with bounded ASCII stem & preserved lang suffix
+    sup_slug = sup * 100
+    assert len(sup_slug) == 100 and tc.utf16_code_unit_len(sup_slug) == 200
+    p_sup = tc.plan_session_export_destination("20261226024227", sup_slug, "en")
+    assert p_sup["mode"] == "owner_contained"
+    assert p_sup["basename"].endswith(".en.tsv")
+    assert tc.utf16_code_unit_len(p_sup["basename"]) <= 140
+    # Paired working TSV with overlength supplementary basename moves BOTH TSV and TXT to owner_contained
+    w_sup = tc.plan_tsv_working_export_destination(
+        f"20261226024227-{sup * 95}.en.tsv",
+        canonical_source_path="c:/dira/sup.en.tsv",
+        lang="en",
+        companion_source_basename=f"20261226024227-{sup * 95}.en.txt",
+        companion_canonical_source_path="c:/dira/sup.en.txt",
+    )
+    assert w_sup["mode"] == "owner_contained"
+    assert w_sup["study"]["mode"] == "owner_contained" and w_sup["companion"]["mode"] == "owner_contained"
+    assert w_sup["study"]["basename"].endswith(".en.tsv") and w_sup["companion"]["basename"].endswith(".en.txt")
+
+    # 5. Private metadata path planning emits zero .tsv/.json/.txt/.kwtmp extensions
+    for kind, expected_ext in (
+        ("proof", ".kwmeta"),
+        ("pending", ".kwpend"),
+        ("staging", ".kwstage"),
+        ("journal", ".kwjournal"),
+        ("backup", ".kwbak"),
+    ):
+        rel = tc.plan_private_metadata_rel_parts(kind, "abc123")
+        assert rel[:2] == ("_kardenwort_exports", ".m")
+        assert rel[-1].endswith(expected_ext)
+        assert not rel[-1].endswith((".tsv", ".json", ".txt", ".tmp"))
+    with pytest.raises(tc.TsvContractError):
+        tc.plan_private_metadata_rel_parts("unknown_kind", "abc")
+    with pytest.raises(tc.TsvContractError):
+        tc.plan_private_metadata_rel_parts("proof", "../escape")

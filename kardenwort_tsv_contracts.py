@@ -981,7 +981,79 @@ def classify_tsv_bytes(
 
 
 EXPORT_SUBDIR_NAME = "_kardenwort_exports"
+EXPORT_META_SUBDIR_NAME = ".m"
+EXPORT_DEST_MODE_LEGACY_FLAT = "legacy_flat"
+EXPORT_DEST_MODE_OWNER_CONTAINED = "owner_contained"
+WINDOWS_EXPORT_PATH_UTF16_BUDGET = 250
 _SAFE_STEM_CHAR_RE = re.compile(r"[^0-9A-Za-z._-]+")
+_VALID_EXPORT_NAMESPACES: FrozenSet[str] = frozenset({"favorites", "temp"})
+_PRIVATE_META_SPECS: Dict[str, Tuple[str, str]] = {
+    "proof": ("p", ".kwmeta"),
+    "pending": ("p", ".kwpend"),
+    "staging": ("s", ".kwstage"),
+    "journal": ("j", ".kwjournal"),
+    "backup": ("b", ".kwbak"),
+}
+
+
+def utf16_code_unit_len(text: str) -> int:
+    """Return the exact Windows UTF-16 code-unit length (supplementary chars count as 2)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def validate_windows_utf16_path_budget(
+    path_str: str,
+    *,
+    label: str,
+    max_units: int = WINDOWS_EXPORT_PATH_UTF16_BUDGET,
+) -> int:
+    """Validate that a Windows path string fits within the UTF-16 code-unit budget."""
+    units = utf16_code_unit_len(path_str)
+    if units > max_units:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"Refusing {label} path exceeding Windows UTF-16 path budget ({units} > {max_units} units).",
+        )
+    return units
+
+
+def validate_relative_utf16_path_budget(
+    root_path_str: str,
+    rel_parts: Sequence[str],
+    *,
+    label: str,
+    max_units: int = WINDOWS_EXPORT_PATH_UTF16_BUDGET,
+) -> int:
+    """Validate combined root + relative segments against the Windows UTF-16 budget."""
+    cleaned_root = str(root_path_str).rstrip("\\/")
+    joined = "\\".join([cleaned_root, *(str(p) for p in rel_parts)]) if cleaned_root else "\\".join(rel_parts)
+    return validate_windows_utf16_path_budget(joined, label=label, max_units=max_units)
+
+
+def _truncate_utf16_units(text: str, max_units: int) -> str:
+    """Truncate text without splitting surrogate pairs so UTF-16 code units stay <= max_units."""
+    if max_units <= 0 or not text:
+        return ""
+    out: List[str] = []
+    used = 0
+    for ch in text:
+        step = 2 if ord(ch) > 0xFFFF else 1
+        if used + step > max_units:
+            break
+        out.append(ch)
+        used += step
+    return "".join(out)
+
+
+def canonical_export_owner_json(owner: Mapping[str, Any]) -> str:
+    """Serialize an export owner tuple into canonical unambiguous UTF-8 JSON."""
+    return json.dumps(dict(owner), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def compute_export_owner_tuple_digest(owner: Mapping[str, Any], *, length: int = 16) -> str:
+    """Compute a deterministic case-sensitive SHA-256 prefix over a canonical owner JSON tuple."""
+    raw = canonical_export_owner_json(owner).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:length]
 
 
 def compute_export_owner_digest(export_kind: str, owner_parts: Sequence[str]) -> str:
@@ -991,11 +1063,140 @@ def compute_export_owner_digest(export_kind: str, owner_parts: Sequence[str]) ->
     return hashlib.sha256(encoded).hexdigest()[:16]
 
 
+def _validate_export_namespace(namespace: Any) -> str:
+    if not isinstance(namespace, str) or namespace not in _VALID_EXPORT_NAMESPACES:
+        raise TsvContractError("INVALID_PAYLOAD", f"Unsupported export namespace {bounded_diag(namespace)}.")
+    return namespace
+
+
+def _validate_owner_string(raw: Any, *, field_name: str, allow_empty: bool = False) -> str:
+    if not isinstance(raw, str):
+        raise TsvContractError("INVALID_PAYLOAD", f"Export owner field '{field_name}' must be a string.")
+    if "\x00" in raw:
+        raise TsvContractError("INVALID_PAYLOAD", f"Export owner field '{field_name}' contains NUL byte.")
+    if not allow_empty and not raw.strip():
+        raise TsvContractError("INVALID_PAYLOAD", f"Export owner field '{field_name}' must be non-empty.")
+    return raw
+
+
+def _validate_positive_owner_int(raw: Any, *, field_name: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise TsvContractError("INVALID_PAYLOAD", f"Export owner field '{field_name}' must be a positive integer.")
+    return raw
+
+
+def build_sqlite_session_export_owner(
+    *,
+    db_identity: str = "",
+    session_zid: str,
+    namespace: str,
+    lang: str,
+    prefix: str = "",
+    component: str = "study_tsv",
+) -> Dict[str, Any]:
+    """Build the canonical case-sensitive owner tuple for a SQLite session study export."""
+    clean_db = _validate_owner_string(db_identity, field_name="db_identity", allow_empty=True)
+    clean_zid = _validate_owner_string(session_zid, field_name="session_zid")
+    clean_ns = _validate_export_namespace(namespace)
+    clean_lang = _validate_owner_string(lang, field_name="lang")
+    clean_prefix = _validate_export_prefix(prefix)
+    if component != "study_tsv":
+        raise TsvContractError("INVALID_PAYLOAD", f"Invalid sqlite_session component {bounded_diag(component)}.")
+    return {
+        "kind": "sqlite_session",
+        "db_identity": clean_db,
+        "session_zid": clean_zid,
+        "namespace": clean_ns,
+        "lang": clean_lang,
+        "prefix": clean_prefix,
+        "component": component,
+    }
+
+
+def build_tsv_working_export_owner(
+    *,
+    canonical_source_path: str,
+    namespace: str,
+    lang: str,
+    prefix: str = "",
+    component: str = "study_tsv",
+) -> Dict[str, Any]:
+    """Build the canonical owner tuple for a working TSV study export."""
+    clean_src = _validate_owner_string(canonical_source_path, field_name="canonical_source_path")
+    clean_ns = _validate_export_namespace(namespace)
+    clean_lang = _validate_owner_string(lang, field_name="lang")
+    clean_prefix = _validate_export_prefix(prefix)
+    if component != "study_tsv":
+        raise TsvContractError("INVALID_PAYLOAD", f"Invalid tsv_working component {bounded_diag(component)}.")
+    return {
+        "kind": "tsv_working",
+        "canonical_source_path": clean_src,
+        "namespace": clean_ns,
+        "lang": clean_lang,
+        "prefix": clean_prefix,
+        "component": component,
+    }
+
+
+def build_project_deck_export_owner(
+    *,
+    db_identity: str = "",
+    project_id: int,
+    namespace: str = "favorites",
+    lang: str,
+    prefix: str = "",
+    component: str = "project_tsv",
+) -> Dict[str, Any]:
+    """Build the canonical owner tuple for a project deck TSV or JSON artifact."""
+    clean_db = _validate_owner_string(db_identity, field_name="db_identity", allow_empty=True)
+    clean_pid = _validate_positive_owner_int(project_id, field_name="project_id")
+    clean_ns = _validate_export_namespace(namespace)
+    clean_lang = _validate_owner_string(lang, field_name="lang")
+    if prefix != "":
+        raise TsvContractError("INVALID_PAYLOAD", "Project deck export owner prefix must be empty.")
+    if component not in ("project_tsv", "project_json"):
+        raise TsvContractError("INVALID_PAYLOAD", f"Invalid project_deck component {bounded_diag(component)}.")
+    return {
+        "kind": "project_deck",
+        "db_identity": clean_db,
+        "project_id": clean_pid,
+        "namespace": clean_ns,
+        "lang": clean_lang,
+        "prefix": "",
+        "component": component,
+    }
+
+
+def build_companion_txt_export_owner(
+    *,
+    canonical_source_path: str,
+    namespace: str = "favorites",
+    lang: str,
+    prefix: str = "",
+    component: str = "companion_txt",
+) -> Dict[str, Any]:
+    """Build the canonical owner tuple for a companion source TXT export."""
+    clean_src = _validate_owner_string(canonical_source_path, field_name="canonical_source_path")
+    clean_ns = _validate_export_namespace(namespace)
+    clean_lang = _validate_owner_string(lang, field_name="lang")
+    clean_prefix = _validate_export_prefix(prefix)
+    if component != "companion_txt":
+        raise TsvContractError("INVALID_PAYLOAD", f"Invalid companion_txt component {bounded_diag(component)}.")
+    return {
+        "kind": "companion_txt",
+        "canonical_source_path": clean_src,
+        "namespace": clean_ns,
+        "lang": clean_lang,
+        "prefix": clean_prefix,
+        "component": component,
+    }
+
+
 def _validate_export_prefix(fav_prefix: str) -> str:
     prefix = "" if fav_prefix is None else str(fav_prefix)
     if not prefix:
         return ""
-    if len(prefix) > 64 or any(sep in prefix for sep in ("/", "\\", ":", "..", "\x00")):
+    if utf16_code_unit_len(prefix) > 64 or any(sep in prefix for sep in ("/", "\\", ":", "..", "\x00")):
         raise TsvContractError("INVALID_PAYLOAD", f"Unsafe favorites prefix {bounded_diag(prefix)}.")
     if not bundle_contracts.is_safe_path_component(f"{prefix}x.tsv", max_len=128):
         raise TsvContractError("INVALID_PAYLOAD", f"Unsafe favorites prefix {bounded_diag(prefix)}.")
@@ -1028,18 +1229,28 @@ def _validate_session_export_parts(
 
 
 def _bounded_export_stem(session_zid: str, slug: str, max_chars: int = 48) -> str:
-    zid_head = _SAFE_STEM_CHAR_RE.sub("_", session_zid)[:20].strip("._-") or "session"
-    slug_head = _SAFE_STEM_CHAR_RE.sub("_", slug)[:24].strip("._-") if slug else ""
+    zid_head = _truncate_utf16_units(_SAFE_STEM_CHAR_RE.sub("_", session_zid), 20).strip("._-") or "session"
+    slug_head = _truncate_utf16_units(_SAFE_STEM_CHAR_RE.sub("_", slug), 24).strip("._-") if slug else ""
     combined = f"{zid_head}-{slug_head}" if slug_head else zid_head
-    trimmed = combined[:max_chars].rstrip("._-") or "session"
+    trimmed = _truncate_utf16_units(combined, max_chars).rstrip("._-") or "session"
     if not bundle_contracts.is_safe_path_component(trimmed, max_len=max_chars):
-        return f"s_{zid_head[:16]}"
+        return f"s_{_truncate_utf16_units(zid_head, 16)}"
     return trimmed
 
 
 def _format_export_filename(stem: str, lang: str, fav_prefix: str, save_to_favorites: bool) -> str:
     base = f"{fav_prefix}{stem}.{lang}.tsv"
     return base if save_to_favorites else f"temp_import_{base}"
+
+
+def _is_safe_flat_filename(name: str, *, max_units: int = 190) -> bool:
+    return bundle_contracts.is_safe_path_component(name, max_len=max_units) and utf16_code_unit_len(name) <= max_units
+
+
+def _validate_bounded_filename(name: str, *, label: str, max_units: int = 140) -> str:
+    if not bundle_contracts.is_safe_path_component(name, max_len=max_units) or utf16_code_unit_len(name) > max_units:
+        raise TsvContractError("INVALID_PAYLOAD", f"Unsafe bounded {label} filename {bounded_diag(name)}.")
+    return name
 
 
 def plan_session_export_destination(
@@ -1049,27 +1260,324 @@ def plan_session_export_destination(
     fav_prefix: str = "",
     *,
     save_to_favorites: bool = True,
+    db_identity: str = "",
 ) -> Dict[str, Any]:
     """Plan a bounded, unambiguous export path preserving legacy flat names strictly for 14-digit ZIDs."""
     clean_zid, clean_slug, clean_lang, clean_prefix = _validate_session_export_parts(
         session_zid, slug, lang, fav_prefix
     )
+    namespace = "favorites" if save_to_favorites else "temp"
     export_kind = "session" if save_to_favorites else "session_temp"
-    digest = compute_export_owner_digest(export_kind, (clean_zid, clean_slug, clean_lang, clean_prefix))
+    owner = build_sqlite_session_export_owner(
+        db_identity=db_identity,
+        session_zid=clean_zid,
+        namespace=namespace,
+        lang=clean_lang,
+        prefix=clean_prefix,
+    )
+    digest = compute_export_owner_tuple_digest(owner)
+    stem = _bounded_export_stem(clean_zid, clean_slug, max_chars=48)
+    bounded_name = _validate_bounded_filename(
+        _format_export_filename(stem, clean_lang, clean_prefix, save_to_favorites),
+        label="export",
+    )
+    owner_rel_parts = (EXPORT_SUBDIR_NAME, export_kind, digest, bounded_name)
     flat_stem = f"{clean_zid}-{clean_slug}" if clean_slug else clean_zid
     flat_name = _format_export_filename(flat_stem, clean_lang, clean_prefix, save_to_favorites)
-    if _STRICT_ZID_RE.match(clean_zid) and bundle_contracts.is_safe_path_component(flat_name, max_len=190):
-        return {"mode": "legacy_flat", "rel_parts": (flat_name,), "owner_digest": digest, "basename": flat_name}
-    stem = _bounded_export_stem(clean_zid, clean_slug, max_chars=48)
-    bounded_name = _format_export_filename(stem, clean_lang, clean_prefix, save_to_favorites)
-    if not bundle_contracts.is_safe_path_component(bounded_name, max_len=140):
-        raise TsvContractError("INVALID_PAYLOAD", f"Unsafe bounded export filename {bounded_diag(bounded_name)}.")
+    if _STRICT_ZID_RE.match(clean_zid) and _is_safe_flat_filename(flat_name):
+        return {
+            "mode": EXPORT_DEST_MODE_LEGACY_FLAT,
+            "rel_parts": (flat_name,),
+            "owner_rel_parts": owner_rel_parts,
+            "owner_digest": digest,
+            "owner": owner,
+            "basename": flat_name,
+            "owner_basename": bounded_name,
+        }
     return {
-        "mode": "owner_contained",
-        "rel_parts": (EXPORT_SUBDIR_NAME, export_kind, digest, bounded_name),
+        "mode": EXPORT_DEST_MODE_OWNER_CONTAINED,
+        "rel_parts": owner_rel_parts,
+        "owner_rel_parts": owner_rel_parts,
         "owner_digest": digest,
+        "owner": owner,
         "basename": bounded_name,
+        "owner_basename": bounded_name,
     }
+
+
+def _bounded_working_tsv_stem(
+    source_basename: str, clean_lang: str, *, default_stem: str = "study"
+) -> Tuple[str, bool]:
+    base = _pure_basename(source_basename)
+    lang_tsv = f".{clean_lang}.tsv"
+    if base.lower().endswith(lang_tsv.lower()):
+        core = base[: -len(lang_tsv)]
+        has_lang_suffix = True
+    else:
+        core = base[:-4] if base.lower().endswith(".tsv") else base
+        has_lang_suffix = False
+    safe = _truncate_utf16_units(_SAFE_STEM_CHAR_RE.sub("_", core), 48).strip("._-") or default_stem
+    if not bundle_contracts.is_safe_path_component(safe, max_len=48):
+        safe = default_stem
+    return safe, has_lang_suffix
+
+
+def _plan_companion_member(
+    *,
+    bounded_core_stem: str,
+    has_lang_suffix: bool,
+    companion_source_basename: str,
+    companion_canonical_source_path: str,
+    clean_lang: str,
+    clean_prefix: str,
+    owner_dir: Tuple[str, ...],
+) -> Tuple[Dict[str, Any], bool]:
+    if not bundle_contracts.is_safe_path_component(companion_source_basename, max_len=255):
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"Unsafe companion filename {bounded_diag(companion_source_basename)}.",
+        )
+    if not companion_source_basename.lower().endswith(".txt"):
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"Companion source filename must end with '.txt': {bounded_diag(companion_source_basename)}.",
+        )
+    comp_owner = build_companion_txt_export_owner(
+        canonical_source_path=companion_canonical_source_path,
+        namespace="favorites",
+        lang=clean_lang,
+        prefix=clean_prefix,
+    )
+    flat_txt = f"{clean_prefix}{companion_source_basename}"
+    comp_lang_suffix = f".{clean_lang}.txt" if (
+        has_lang_suffix and companion_source_basename.lower().endswith(f".{clean_lang}.txt".lower())
+    ) else ".txt"
+    bounded_txt = _validate_bounded_filename(
+        f"{clean_prefix}{bounded_core_stem}{comp_lang_suffix}",
+        label="companion export",
+    )
+    owner_rel = (*owner_dir, bounded_txt)
+    flat_ok = _is_safe_flat_filename(flat_txt)
+    member = {
+        "role": "companion_txt",
+        "owner": comp_owner,
+        "flat_rel_parts": (flat_txt,) if flat_ok else None,
+        "owner_rel_parts": owner_rel,
+        "flat_basename": flat_txt if flat_ok else None,
+        "owner_basename": bounded_txt,
+        "is_tsv": False,
+    }
+    return member, flat_ok
+
+
+def _finalize_paired_member_plan(member: Mapping[str, Any], use_flat: bool) -> Dict[str, Any]:
+    mode = EXPORT_DEST_MODE_LEGACY_FLAT if use_flat else EXPORT_DEST_MODE_OWNER_CONTAINED
+    rel_parts = member["flat_rel_parts"] if use_flat else member["owner_rel_parts"]
+    basename = member["flat_basename"] if use_flat else member["owner_basename"]
+    return {
+        "role": member["role"],
+        "mode": mode,
+        "rel_parts": rel_parts,
+        "owner_rel_parts": member["owner_rel_parts"],
+        "owner": member["owner"],
+        "basename": basename,
+        "owner_basename": member["owner_basename"],
+        "is_tsv": member["is_tsv"],
+    }
+
+
+def _plan_working_study_member(
+    *,
+    source_basename: str,
+    study_owner: Dict[str, Any],
+    clean_lang: str,
+    clean_prefix: str,
+    save_to_favorites: bool,
+    owner_dir: Tuple[str, ...],
+) -> Tuple[Dict[str, Any], bool, str, bool]:
+    bounded_core, has_lang = _bounded_working_tsv_stem(source_basename, clean_lang)
+    tsv_ext = f".{clean_lang}.tsv" if has_lang else ".tsv"
+    flat_tsv = (
+        f"{clean_prefix}{source_basename}"
+        if save_to_favorites
+        else f"temp_import_{clean_prefix}{source_basename}"
+    )
+    bounded_base = f"{clean_prefix}{bounded_core}{tsv_ext}"
+    bounded_tsv = _validate_bounded_filename(
+        bounded_base if save_to_favorites else f"temp_import_{bounded_base}",
+        label="working TSV export",
+    )
+    flat_ok = _is_safe_flat_filename(flat_tsv)
+    raw_member = {
+        "role": "study_tsv",
+        "owner": study_owner,
+        "flat_rel_parts": (flat_tsv,) if flat_ok else None,
+        "owner_rel_parts": (*owner_dir, bounded_tsv),
+        "flat_basename": flat_tsv if flat_ok else None,
+        "owner_basename": bounded_tsv,
+        "is_tsv": True,
+    }
+    return raw_member, flat_ok, bounded_core, has_lang
+
+
+def _require_safe_working_tsv_name(source_basename: Any) -> str:
+    if not isinstance(source_basename, str) or not bundle_contracts.is_safe_path_component(
+        source_basename, max_len=255
+    ):
+        raise TsvContractError("INVALID_PAYLOAD", f"Unsafe working TSV filename {bounded_diag(source_basename)}.")
+    return source_basename
+
+
+def _plan_optional_working_companion(
+    *,
+    save_to_favorites: bool,
+    bounded_core: str,
+    has_lang: bool,
+    companion_source_basename: Optional[str],
+    companion_canonical_source_path: Optional[str],
+    clean_lang: str,
+    clean_prefix: str,
+    owner_dir: Tuple[str, ...],
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    if companion_source_basename is None or not save_to_favorites:
+        return None, True
+    return _plan_companion_member(
+        bounded_core_stem=bounded_core,
+        has_lang_suffix=has_lang,
+        companion_source_basename=companion_source_basename,
+        companion_canonical_source_path=str(companion_canonical_source_path or ""),
+        clean_lang=clean_lang,
+        clean_prefix=clean_prefix,
+        owner_dir=owner_dir,
+    )
+
+
+def plan_tsv_working_export_destination(
+    source_basename: str,
+    *,
+    canonical_source_path: str,
+    lang: str,
+    fav_prefix: str = "",
+    save_to_favorites: bool = True,
+    companion_source_basename: Optional[str] = None,
+    companion_canonical_source_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Plan study TSV (and optional paired companion TXT) destinations as one unit."""
+    clean_base = _require_safe_working_tsv_name(source_basename)
+    _, clean_lang = _validate_session_export_slug_and_lang("", lang)
+    clean_prefix = _validate_export_prefix(fav_prefix)
+    namespace = "favorites" if save_to_favorites else "temp"
+    kind_dir = "tsv" if save_to_favorites else "tsv_temp"
+    study_owner = build_tsv_working_export_owner(
+        canonical_source_path=canonical_source_path, namespace=namespace, lang=clean_lang, prefix=clean_prefix
+    )
+    digest = compute_export_owner_tuple_digest(study_owner)
+    owner_dir = (EXPORT_SUBDIR_NAME, kind_dir, digest)
+    study_raw, study_flat_ok, bounded_core, has_lang = _plan_working_study_member(
+        source_basename=clean_base, study_owner=study_owner, clean_lang=clean_lang,
+        clean_prefix=clean_prefix, save_to_favorites=save_to_favorites, owner_dir=owner_dir,
+    )
+    comp_raw, comp_flat_ok = _plan_optional_working_companion(
+        save_to_favorites=save_to_favorites, bounded_core=bounded_core, has_lang=has_lang,
+        companion_source_basename=companion_source_basename,
+        companion_canonical_source_path=companion_canonical_source_path,
+        clean_lang=clean_lang, clean_prefix=clean_prefix, owner_dir=owner_dir,
+    )
+    use_flat = study_flat_ok and comp_flat_ok
+    study_member = _finalize_paired_member_plan(study_raw, use_flat)
+    comp_member = _finalize_paired_member_plan(comp_raw, use_flat) if comp_raw is not None else None
+    members = (study_member, comp_member) if comp_member is not None else (study_member,)
+    return {
+        "mode": EXPORT_DEST_MODE_LEGACY_FLAT if use_flat else EXPORT_DEST_MODE_OWNER_CONTAINED,
+        "owner_digest": digest,
+        "study": study_member,
+        "companion": comp_member,
+        "members": members,
+    }
+
+
+def _build_project_member_raw(
+    *,
+    role: str,
+    owner: Dict[str, Any],
+    flat_name: str,
+    owner_dir: Tuple[str, ...],
+    bounded_name: str,
+    use_flat: bool,
+    is_tsv: bool,
+) -> Dict[str, Any]:
+    return _finalize_paired_member_plan(
+        {
+            "role": role,
+            "owner": owner,
+            "flat_rel_parts": (flat_name,) if use_flat else None,
+            "owner_rel_parts": (*owner_dir, bounded_name),
+            "flat_basename": flat_name if use_flat else None,
+            "owner_basename": bounded_name,
+            "is_tsv": is_tsv,
+        },
+        use_flat,
+    )
+
+
+def plan_project_deck_export_destination(
+    project_id: int,
+    slug: Optional[str],
+    lang: str,
+    *,
+    db_identity: str = "",
+    namespace: str = "favorites",
+) -> Dict[str, Any]:
+    """Plan paired project TSV and JSON destinations as one unit with a shared owner stem."""
+    clean_pid = _validate_positive_owner_int(project_id, field_name="project_id")
+    raw_slug = str(slug) if (slug is not None and str(slug).strip()) else f"project_{clean_pid}"
+    clean_slug, clean_lang = _validate_session_export_slug_and_lang(raw_slug, lang)
+    clean_ns = _validate_export_namespace(namespace)
+    tsv_owner = build_project_deck_export_owner(
+        db_identity=db_identity, project_id=clean_pid, namespace=clean_ns, lang=clean_lang, component="project_tsv"
+    )
+    json_owner = build_project_deck_export_owner(
+        db_identity=db_identity, project_id=clean_pid, namespace=clean_ns, lang=clean_lang, component="project_json"
+    )
+    digest = compute_export_owner_tuple_digest({
+        "kind": "project_deck_pair",
+        "db_identity": tsv_owner["db_identity"],
+        "project_id": clean_pid,
+        "namespace": clean_ns,
+        "lang": clean_lang,
+    })
+    owner_dir = (EXPORT_SUBDIR_NAME, "project", digest)
+    bounded_stem = _bounded_export_stem(str(clean_pid), clean_slug, max_chars=48)
+    flat_base = f"{clean_pid}-{clean_slug}.{clean_lang}"
+    flat_tsv, flat_json = f"{flat_base}.tsv", f"{flat_base}.json"
+    bounded_tsv = _validate_bounded_filename(f"{bounded_stem}.{clean_lang}.tsv", label="project TSV")
+    bounded_json = _validate_bounded_filename(f"{bounded_stem}.{clean_lang}.json", label="project JSON")
+    use_flat = _is_safe_flat_filename(flat_tsv) and _is_safe_flat_filename(flat_json)
+    tsv_member = _build_project_member_raw(
+        role="project_tsv", owner=tsv_owner, flat_name=flat_tsv,
+        owner_dir=owner_dir, bounded_name=bounded_tsv, use_flat=use_flat, is_tsv=True,
+    )
+    json_member = _build_project_member_raw(
+        role="project_json", owner=json_owner, flat_name=flat_json,
+        owner_dir=owner_dir, bounded_name=bounded_json, use_flat=use_flat, is_tsv=False,
+    )
+    return {
+        "mode": EXPORT_DEST_MODE_LEGACY_FLAT if use_flat else EXPORT_DEST_MODE_OWNER_CONTAINED,
+        "owner_digest": digest,
+        "tsv": tsv_member,
+        "json": json_member,
+        "members": (tsv_member, json_member),
+    }
+
+
+def plan_private_metadata_rel_parts(kind: str, token: str) -> Tuple[str, ...]:
+    """Return contained private metadata path parts under _kardenwort_exports/.m/ with zero study extensions."""
+    if kind not in _PRIVATE_META_SPECS:
+        raise TsvContractError("INVALID_PAYLOAD", f"Unsupported private metadata kind {bounded_diag(kind)}.")
+    if not isinstance(token, str) or not bundle_contracts.is_safe_path_component(token, max_len=64):
+        raise TsvContractError("INVALID_PAYLOAD", f"Unsafe private metadata token {bounded_diag(token)}.")
+    subdir, ext = _PRIVATE_META_SPECS[kind]
+    return (EXPORT_SUBDIR_NAME, EXPORT_META_SUBDIR_NAME, subdir, f"{token}{ext}")
 
 
 def plan_detached_import_rel_parts(op_id: str, basename: str) -> Tuple[str, ...]:

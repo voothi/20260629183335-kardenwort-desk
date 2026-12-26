@@ -110,6 +110,7 @@ BOUNDED_EXTRACTED_MODULES = (
     "kardenwort_delivery",
     "kardenwort_enrichment",
     "kardenwort_events",
+    "kardenwort_export_publication",
     "kardenwort_extraction",
     "kardenwort_grammar",
     "kardenwort_isolation",
@@ -4133,3 +4134,158 @@ def test_step723_phase2_no_bool_or_truthy_overview_coercion(
         "    return 1 if (ov_flag or ov_param) else 0\n"
     )
     assert _scan_overview_coercion_violations(ast.parse(clean_src), ("f",), "clean") == []
+
+
+_PHASE3_NON_EXPORT_WRITER_ALLOWLIST: dict[str, frozenset[str]] = {
+    "kardenwort_desk.py": frozenset({
+        "TsvStorageAdapter.save_tsv_rows_safely",
+        "_stage_operation_detached_copy",
+        "write_update_js",
+        "_run_headless_intellifiller_impl",
+    }),
+    "kardenwort_controller.py": frozenset(),
+}
+_PHASE3_FORBIDDEN_EXPORT_PRODUCERS: frozenset[str] = frozenset({
+    "SqliteStorageAdapter.export_favorites",
+    "aggregate_project_materials",
+    "execute_export",
+})
+_PHASE3_DIRECT_REPLACE_OR_COPY_CALLS: frozenset[tuple[str, str]] = frozenset({
+    ("os", "replace"),
+    ("os", "link"),
+    ("shutil", "copy"),
+    ("shutil", "copy2"),
+    ("shutil", "copyfile"),
+    ("shutil", "move"),
+})
+_PHASE3_EXPORT_PRODUCER_EXTRA_CALLS: frozenset[tuple[str, str]] = frozenset({
+    ("os", "rename"),
+})
+
+
+def _iter_qualified_functions(tree: ast.AST):
+    for node in getattr(tree, "body", ()):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield node.name, node
+        elif isinstance(node, ast.ClassDef):
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    yield f"{node.name}.{child.name}", child
+
+
+def _call_mod_attr(call: ast.Call) -> tuple[str, str] | None:
+    if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+        return (call.func.value.id, call.func.attr)
+    return None
+
+
+def _scan_direct_export_writer_violations(
+    tree: ast.AST,
+    *,
+    label: str,
+    allowlist: frozenset[str],
+    required_producers: frozenset[str] = frozenset(),
+) -> list[str]:
+    violations: list[str] = []
+    seen_funcs: set[str] = set()
+    for qual_name, fn in _iter_qualified_functions(tree):
+        seen_funcs.add(qual_name)
+        for child in ast.walk(fn):
+            if not isinstance(child, ast.Call):
+                continue
+            pair = _call_mod_attr(child)
+            if pair in _PHASE3_DIRECT_REPLACE_OR_COPY_CALLS and qual_name not in allowlist:
+                violations.append(
+                    f"{label}:{qual_name}:{child.lineno}: forbidden direct {pair[0]}.{pair[1]}(...) outside allowlist"
+                )
+            if qual_name in required_producers:
+                if pair in _PHASE3_EXPORT_PRODUCER_EXTRA_CALLS:
+                    violations.append(
+                        f"{label}:{qual_name}:{child.lineno}: forbidden {pair[0]}.{pair[1]}(...) in export producer"
+                    )
+                if isinstance(child.func, ast.Attribute) and child.func.attr in ("write_bytes", "write_text"):
+                    violations.append(
+                        f"{label}:{qual_name}:{child.lineno}: forbidden .{child.func.attr}(...) in export producer"
+                    )
+    for missing in sorted(required_producers - seen_funcs):
+        violations.append(f"{label}: expected export producer '{missing}' not found")
+    return violations
+
+
+def test_step723_phase3_export_destinations_written_only_via_publication_module(
+    ast_cache: AstParseCache,
+    repo_root: Path,
+) -> None:
+    """Step 7.23 Phase 3 Ratchet: Export destinations MUST be written ONLY through kardenwort_export_publication.py."""
+    live_violations: list[str] = []
+    for rel_path, allowlist in _PHASE3_NON_EXPORT_WRITER_ALLOWLIST.items():
+        tree = ast_cache.parse(repo_root / rel_path)
+        req_prods = _PHASE3_FORBIDDEN_EXPORT_PRODUCERS if rel_path == "kardenwort_desk.py" else frozenset()
+        live_violations.extend(
+            _scan_direct_export_writer_violations(
+                tree, label=rel_path, allowlist=allowlist, required_producers=req_prods
+            )
+        )
+
+    # Also verify TsvStorageAdapter.save_tsv_rows_safely routes study purpose through export_publication
+    desk_tree = ast_cache.parse(repo_root / "kardenwort_desk.py")
+    save_fn = dict(_iter_qualified_functions(desk_tree)).get("TsvStorageAdapter.save_tsv_rows_safely")
+    assert save_fn is not None, "TsvStorageAdapter.save_tsv_rows_safely not found"
+    calls_pub = any(
+        isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "export_publication"
+        for n in ast.walk(save_fn)
+    )
+    if not calls_pub:
+        live_violations.append("kardenwort_desk.py:TsvStorageAdapter.save_tsv_rows_safely: missing export_publication")
+
+    assert not live_violations, format_violation(
+        rule="Export destinations MUST be written exclusively via kardenwort_export_publication.py.",
+        because=f"Found {len(live_violations)} direct export writer violation(s): {live_violations}",
+        fix=(
+            "Route export writes through kardenwort_export_publication.py; "
+            "keep allowlist strictly to non-export paths."
+        ),
+    )
+
+    # Synthetic violation controls proving every forbidden direct export write is caught
+    synthetic_bad = (
+        (
+            "export_favorites_replace",
+            "class SqliteStorageAdapter:\n    def export_favorites(self):\n        os.replace(a, b)\n",
+        ),
+        ("aggregate_replace", "def aggregate_project_materials():\n    os.replace(a, b)\n"),
+        ("execute_export_copy2", "def execute_export():\n    shutil.copy2(a, b)\n"),
+        ("unallowlisted_link", "def sneaky_export():\n    os.link(a, b)\n"),
+        ("controller_move", "def handle_export():\n    shutil.move(a, b)\n"),
+        ("producer_write_bytes", "def execute_export():\n    dest.write_bytes(b'x')\n"),
+    )
+    for case_label, src in synthetic_bad:
+        syn_tree = ast.parse(src, filename=f"<synthetic:{case_label}>")
+        req = (
+            frozenset({"execute_export"})
+            if "execute_export" in case_label or "producer_write" in case_label
+            else frozenset()
+        )
+        syn_v = _scan_direct_export_writer_violations(
+            syn_tree,
+            label=case_label,
+            allowlist=_PHASE3_NON_EXPORT_WRITER_ALLOWLIST["kardenwort_desk.py"],
+            required_producers=req,
+        )
+        assert syn_v, f"Synthetic violation control '{case_label}' was not caught!"
+
+    # Clean allowlisted non-export control passes cleanly
+    clean_src = (
+        "def _stage_operation_detached_copy():\n"
+        "    os.replace(staged, det_path)\n"
+        "def write_update_js():\n"
+        "    os.replace(tmp, target)\n"
+        "def execute_export():\n"
+        "    return export_publication.publish_export_set()\n"
+    )
+    assert _scan_direct_export_writer_violations(
+        ast.parse(clean_src),
+        label="clean",
+        allowlist=_PHASE3_NON_EXPORT_WRITER_ALLOWLIST["kardenwort_desk.py"],
+        required_producers=frozenset({"execute_export"}),
+    ) == []
