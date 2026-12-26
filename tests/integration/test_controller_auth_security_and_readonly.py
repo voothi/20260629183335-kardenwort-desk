@@ -7708,3 +7708,187 @@ def test_step721_phase2_snapshot_bool_int_coercion_final_dirty_vault_and_e7_deco
 
     recs_ff, ok_ff = sc._run_orchestrated_stages(("E0", "E1", "combined"), _fail_first_stage, tmp_path)
     assert ok_ff is False and ran_stages == ["E0"] and len(recs_ff) == 1
+
+
+def test_step722_phase6_f11_mandatory_typed_browser_import_revisions(tmp_path: Path) -> None:
+    """Step 7.22 Tasks 6.1-6.2: Browser state import requires safe nonnegative int revisions for every preference and view."""
+    from kardenwort_client_views import ClientViewAdapter
+    from kardenwort_events import EventDispatcher
+    from kardenwort_state_runtime import preference_store
+
+    with _controller_world(tmp_path) as (server_url, server, _, _):
+        token = server.api_key
+        store = preference_store(server.config, server.resolved_paths)
+        view_adapter = ClientViewAdapter(store.db)
+
+        zid = "20261225232001"
+        store.db.save_session_bundle(
+            session={
+                "zid": zid, "slug": "f11-import", "source_language": "de",
+                "target_language": "ru", "text_mode": "multi", "source_raw_text": "Das Haus.\nDer Baum.",
+            },
+            sentences=[
+                {"session_zid": zid, "sentence_index": 1, "sentence_source": "Das Haus."},
+                {"session_zid": zid, "sentence_index": 2, "sentence_source": "Der Baum."},
+            ],
+            words=[
+                {"session_zid": zid, "sentence_index": 1, "token_order": 0, "quotation": "Haus", "lemma": "Haus", "word_destination": "dom"},
+                {"session_zid": zid, "sentence_index": 2, "token_order": 0, "quotation": "Baum", "lemma": "Baum", "word_destination": "derevo"},
+            ],
+        )
+
+        # Commit baseline preferences (rev 1) and participating view (rev 1)
+        r_lang = store.set("default_language", "de")
+        r_hl = store.set("highlight_same_lemma", False)
+        lang_rev = r_lang["revision"]
+        hl_rev = r_hl["revision"]
+        client_main = "a" * 32
+        view_adapter.set(zid, client_main, 2, [], expected_revision=0)
+        view_before = view_adapter.get(zid, client_main)
+        assert view_before["revision"] == 1
+
+        def _post_state(path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            st, _, data = _http_json(
+                f"{server_url}{path}",
+                method="POST",
+                body=payload,
+                headers={"X-API-Token": token},
+            )
+            return st, data
+
+        global_q = EventDispatcher.get_instance().register(zid)
+        try:
+            # 1. Mixed batch with absent, null, bool, str, float, negative, or unsafe (> 2^53-1) revisions -> 400, zero effects
+            bad_revs: list[Any] = [None, True, False, "1", 1.0, -1, (1 << 53)]
+            for idx_b, bad_rev in enumerate(bad_revs):
+                cid = f"{idx_b:032x}"
+                # Bad preference revision alongside a valid key
+                st_p, _ = _post_state(
+                    "/api/v1/browser-state/import",
+                    {
+                        "session_zid": zid,
+                        "client_id": cid,
+                        "preferences": {"highlight_same_lemma": True, "default_language": "en"},
+                        "revisions": {"highlight_same_lemma": hl_rev, "default_language": bad_rev},
+                    },
+                )
+                assert st_p == 400, (bad_rev, st_p)
+                # Bad view revision alongside valid preference revision
+                st_v, _ = _post_state(
+                    "/api/v1/browser-state/import",
+                    {
+                        "session_zid": zid,
+                        "client_id": cid,
+                        "preferences": {"highlight_same_lemma": True},
+                        "revisions": {"highlight_same_lemma": hl_rev},
+                        "view": {"active_card": 1, "active_tokens": [], "expected_revision": bad_rev},
+                    },
+                )
+                assert st_v == 400, (bad_rev, st_v)
+                with store.db.get_connection(read_only=True) as conn:
+                    assert conn.execute("SELECT 1 FROM browser_state_imports WHERE client_id=?", (cid,)).fetchone() is None
+
+            # Absent preference revision & absent view expected_revision -> 400, zero effects
+            cid_abs = "b" * 32
+            st_abs1, _ = _post_state(
+                "/api/v1/browser-state/import",
+                {
+                    "session_zid": zid,
+                    "client_id": cid_abs,
+                    "preferences": {"highlight_same_lemma": True, "default_language": "en"},
+                    "revisions": {"highlight_same_lemma": hl_rev},
+                },
+            )
+            st_abs2, _ = _post_state(
+                "/api/v1/browser-state/import",
+                {
+                    "session_zid": zid,
+                    "client_id": cid_abs,
+                    "preferences": {"highlight_same_lemma": True},
+                    "revisions": {"highlight_same_lemma": hl_rev},
+                    "view": {"active_card": 1, "active_tokens": []},
+                },
+            )
+            assert st_abs1 == 400 and st_abs2 == 400
+            assert store.snapshot()["values"]["default_language"] == "de"
+            assert store.snapshot()["values"]["highlight_same_lemma"] is False
+            assert global_q.empty()
+
+            # 2. Well-typed stale revision (preference OR participating view) -> 409 ROW_STALE with complete current state
+            st_c1, pay_c1 = _post_state(
+                "/api/v1/browser-state/import",
+                {
+                    "session_zid": zid,
+                    "client_id": client_main,
+                    "preferences": {"highlight_same_lemma": True, "default_language": "en"},
+                    "revisions": {"highlight_same_lemma": hl_rev, "default_language": 0},
+                    "view": {"active_card": 1, "active_tokens": [], "expected_revision": 1},
+                },
+            )
+            assert st_c1 == 409 and pay_c1.get("error_code") == "ROW_STALE", (st_c1, pay_c1)
+            cur1 = (pay_c1.get("details") or {}).get("current") or pay_c1.get("current") or {}
+            assert cur1["values"]["default_language"] == "de"
+            assert cur1["revisions"]["default_language"] == lang_rev
+            assert cur1["view"]["active_card"] == 2 and cur1["view"]["revision"] == 1
+
+            st_c2, pay_c2 = _post_state(
+                "/api/v1/browser-state/import",
+                {
+                    "session_zid": zid,
+                    "client_id": client_main,
+                    "preferences": {"highlight_same_lemma": True},
+                    "revisions": {"highlight_same_lemma": hl_rev},
+                    "view": {"active_card": 1, "active_tokens": [], "expected_revision": 0},
+                },
+            )
+            assert st_c2 == 409 and pay_c2.get("error_code") == "ROW_STALE", (st_c2, pay_c2)
+            assert store.snapshot()["values"]["highlight_same_lemma"] is False
+            with store.db.get_connection(read_only=True) as conn:
+                assert conn.execute("SELECT 1 FROM browser_state_imports WHERE client_id=?", (client_main,)).fetchone() is None
+
+            # 3. Positive siblings: new preference rev 0 + expired view rev 0 restarts at rev 1; repeat is no-op
+            cid_exp = "c" * 32
+            view_adapter.set(zid, cid_exp, 2, [], expected_revision=0)
+            with store.db.get_connection() as conn:
+                conn.execute("UPDATE client_view_state SET touched_at = 1 WHERE session_zid=? AND client_id=?", (zid, cid_exp))
+            st_ok, pay_ok = _post_state(
+                "/api/v1/browser-state/import",
+                {
+                    "session_zid": zid,
+                    "client_id": cid_exp,
+                    "preferences": {"filter_selected_only": True},
+                    "revisions": {"filter_selected_only": 0},
+                    "view": {"active_card": 1, "active_tokens": [], "expected_revision": 0},
+                },
+            )
+            assert st_ok == 200 and pay_ok["data"]["imported"] is True, (st_ok, pay_ok)
+            assert store.snapshot()["values"]["filter_selected_only"] is True
+            assert view_adapter.get(zid, cid_exp)["revision"] == 1
+
+            # Completed client repeat is no-op
+            st_rep, pay_rep = _post_state(
+                "/api/v1/browser-state/import",
+                {
+                    "session_zid": zid,
+                    "client_id": cid_exp,
+                    "preferences": {"filter_selected_only": False},
+                    "revisions": {"filter_selected_only": 0},
+                },
+            )
+            assert st_rep == 200 and pay_rep["data"]["imported"] is False
+            assert store.snapshot()["values"]["filter_selected_only"] is True
+
+            # Empty keep-current records completion without mutating user values
+            cid_keep = "d" * 32
+            st_keep, pay_keep = _post_state(
+                "/api/v1/browser-state/import",
+                {"session_zid": zid, "client_id": cid_keep, "preferences": {}, "revisions": {}},
+            )
+            assert st_keep == 200 and pay_keep["data"]["imported"] is True
+            assert store.snapshot()["values"]["default_language"] == "de"
+
+            # Unrelated optional-revision commands keep their documented contracts
+            st_opt, _ = _post_state("/api/v1/set-language", {"language": "en"})
+            assert st_opt == 200 and store.snapshot()["values"]["default_language"] == "en"
+        finally:
+            EventDispatcher.get_instance().unregister(zid, global_q)

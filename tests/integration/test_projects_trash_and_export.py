@@ -9182,3 +9182,211 @@ def test_step722_phase4_f5_f8_post_publication_commit_failure_and_hardlink_guard
         assert pub_file.is_file() and "Stone" in pub_file.read_text(encoding="utf-8")
         assert importer_hits == []
         assert db.get_words_by_session(cf_zid)[0]["selected"] == 0
+
+
+def test_step722_phase6_f12_project_aggregate_role_and_header_alignment(tmp_path: Path) -> None:
+    """Step 7.22 Tasks 6.4-6.5: aggregate_project_materials aligns heterogeneous extras, moved roles, Overview, contractions & rejects duplicates."""
+    import csv
+    from kardenwort_desk import ErrorCode, StructuredError
+
+    with _AdminControllerFixture(tmp_path / "p6_f12", token="p6-f12-tok") as fx:
+        db: KardenwortDB = fx.env["db"]
+        cfg = fx.env["config"]
+        paths = fx.env["resolved_paths"]
+
+        # Seed Bird (CustomA=ValA) and Cloud (CustomB=ValB) plus contraction Beim (bei/der) and Overview selection
+        z_bird = "20261225232101"
+        z_cloud = "20261225232102"
+        db.save_session_bundle(
+            session={
+                "zid": z_bird, "slug": "bird", "source_language": "en",
+                "target_language": "ru", "text_mode": "single", "source_raw_text": "Beim Bird.",
+            },
+            sentences=[{"session_zid": z_bird, "sentence_index": 1, "sentence_source": "Beim Bird."}],
+            words=[
+                {
+                    "session_zid": z_bird, "sentence_index": 1, "token_order": 0,
+                    "quotation": "Beim", "lemma": "bei", "word_destination": "pri", "selected": 0,
+                    "extra_fields": json.dumps({"CustomA": "ValBei"}),
+                },
+                {
+                    "session_zid": z_bird, "sentence_index": 1, "token_order": 0,
+                    "quotation": "Beim", "lemma": "der", "word_destination": "art", "selected": 1,
+                    "extra_fields": json.dumps({"CustomA": "ValDer"}),
+                },
+                {
+                    "session_zid": z_bird, "sentence_index": 1, "token_order": 1,
+                    "quotation": "Bird", "lemma": "bird", "word_destination": "ptitsa", "selected": 0,
+                    "extra_fields": json.dumps({"CustomA": "ValA"}),
+                },
+            ],
+        )
+        # Select Bird via Overview only (child selected=0, Overview (1,1)=selected)
+        with db.get_connection() as conn:
+            db.insert_overview_selections_in_tx(conn, z_bird, [(1, 1)], require_table=True)
+
+        db.save_session_bundle(
+            session={
+                "zid": z_cloud, "slug": "cloud", "source_language": "en",
+                "target_language": "ru", "text_mode": "single", "source_raw_text": "Cloud.",
+            },
+            sentences=[{"session_zid": z_cloud, "sentence_index": 1, "sentence_source": "Cloud."}],
+            words=[{
+                "session_zid": z_cloud, "sentence_index": 1, "token_order": 0,
+                "quotation": "Cloud", "lemma": "cloud", "word_destination": "oblako", "selected": 1,
+                "extra_fields": json.dumps({"CustomB": "ValB"}),
+            }],
+        )
+
+        # 1. Test BOTH member orders ([Bird, Cloud] and [Cloud, Bird]) -> CustomA & CustomB aligned with zero cross-column bleed
+        for label, order_zids in (("bird-first", (z_bird, z_cloud)), ("cloud-first", (z_cloud, z_bird))):
+            root_id = db.create_project(title=f"Root-{label}", slug=f"root-{label}", description="Root desc")
+            child_a = db.create_project(title="PartA", slug=f"parta-{label}", parent_id=root_id, description="PartA desc")
+            child_b = db.create_project(title="PartB", slug=f"partb-{label}", parent_id=root_id, description="PartB desc")
+            assert db.link_session_to_project(child_a, order_zids[0]) is True
+            assert db.link_session_to_project(child_b, order_zids[1]) is True
+
+            agg = aggregate_project_materials(
+                root_id, config=cfg, resolved_paths=paths, language="en", export_all=False
+            )
+            tsv_file = Path(agg["tsv_path"])
+            json_file = Path(agg["json_path"])
+            assert tsv_file.is_file() and json_file.is_file()
+
+            records = list(csv.DictReader(tsv_file.read_text(encoding="utf-8").splitlines(), delimiter="\t"))
+            header_row = tsv_file.read_text(encoding="utf-8").splitlines()[0].split("\t")
+            assert "CustomA" in header_row and "CustomB" in header_row, header_row
+
+            by_lemma = {r["WordSource"]: r for r in records}
+            # Contraction member 'der' (child selected) + 'bird' (Overview selected) + 'cloud' (child selected); 'bei' unselected!
+            assert set(by_lemma.keys()) == {"der", "bird", "cloud"}, by_lemma
+            assert by_lemma["bird"]["CustomA"] == "ValA" and by_lemma["bird"]["CustomB"] == ""
+            assert by_lemma["der"]["CustomA"] == "ValDer" and by_lemma["der"]["CustomB"] == ""
+            assert by_lemma["cloud"]["CustomB"] == "ValB" and by_lemma["cloud"]["CustomA"] == ""
+
+            # Verify deterministic member ordering and hierarchical deck paths
+            expected_order = ["der", "bird", "cloud"] if label == "bird-first" else ["cloud", "der", "bird"]
+            assert [r["WordSource"] for r in records] == expected_order
+            assert by_lemma["bird"]["Deck"].endswith(f"Root-{label}::PartA" if label == "bird-first" else f"Root-{label}::PartB")
+            assert by_lemma["cloud"]["Deck"].endswith(f"Root-{label}::PartB" if label == "bird-first" else f"Root-{label}::PartA")
+
+            meta_json = json.loads(json_file.read_text(encoding="utf-8"))
+            assert meta_json["total_sessions"] == 2
+            assert meta_json["total_words"] == 3
+            assert agg["total_words"] == 3
+
+        # 1b. Homogeneous compatibility (two members with identical headers) preserves schema cleanly
+        z_homo1 = "20261225232103"
+        z_homo2 = "20261225232104"
+        _step722_p4_seed_session(db, z_homo1, "homo-1", "Oak", "dub", selected=1)
+        _step722_p4_seed_session(db, z_homo2, "homo-2", "Pine", "sosna", selected=1)
+        homo_pid = db.create_project(title="HomoRoot", slug="homo-root")
+        assert db.link_session_to_project(homo_pid, z_homo1) is True
+        assert db.link_session_to_project(homo_pid, z_homo2) is True
+        homo_agg = aggregate_project_materials(homo_pid, config=cfg, resolved_paths=paths, language="en")
+        homo_rows = list(csv.DictReader(Path(homo_agg["tsv_path"]).read_text(encoding="utf-8").splitlines(), delimiter="\t"))
+        assert [r["WordSource"] for r in homo_rows] == ["Oak", "Pine"]
+        assert homo_agg["total_sessions"] == 2 and homo_agg["total_words"] == 2
+
+        # 1c. Legacy export-blocked extra_fields fails closed BEFORE publishing any TSV/JSON artifact
+        z_legacy = "20261225232105"
+        _step722_p4_seed_session(db, z_legacy, "legacy-block", "Blocked", "blok", selected=1)
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE words SET extra_fields = ? WHERE session_zid = ?;",
+                (json.dumps({"WordSource": {"nested": "unrepresentable"}}), z_legacy),
+            )
+        blk_pid = db.create_project(title="BlockedRoot", slug="blocked-root")
+        assert db.link_session_to_project(blk_pid, z_legacy) is True
+        fav_dir = desk.resolve_favorites_output_dir(paths, cfg)
+        before_files = set(fav_dir.rglob("*")) if fav_dir.exists() else set()
+        with pytest.raises(StructuredError) as blk_err:
+            aggregate_project_materials(blk_pid, config=cfg, resolved_paths=paths, language="en")
+        assert blk_err.value.error_code == ErrorCode.AMBIGUOUS_OCCURRENCE
+        after_files = set(fav_dir.rglob("*")) if fav_dir.exists() else set()
+        assert after_files == before_files
+
+        # 2. Moved selected/deck columns across members + conflicting normalized duplicate header rejected before publication
+        import kardenwort_tsv_contracts as tsv_contracts
+
+        m1_headers = ["WordSource", "WordDestination", "CustomA", "Deck", "DeskSelected"]
+        m2_headers = ["DeskSelected", "Deck", "WordSource", "CustomB", "WordDestination"]
+        plan = tsv_contracts.plan_project_aggregate_layout([
+            {"headers": m1_headers, "roles": {"lemma": "WordSource", "word_translation": "WordDestination", "deck": "Deck", "selected": "DeskSelected"}},
+            {"headers": m2_headers, "roles": {"lemma": "WordSource", "word_translation": "WordDestination", "deck": "Deck", "selected": "DeskSelected"}},
+        ], canonical_base=["WordSource", "WordDestination", "Deck", "DeskSelected"])
+        assert plan["headers"] == ["WordSource", "WordDestination", "Deck", "DeskSelected", "CustomA", "CustomB"]
+        remapped_m1 = tsv_contracts.remap_project_aggregate_row(
+            ["bird", "ptitsa", "ValA", "", "1"], plan["layout_maps"][tuple(m1_headers)], len(plan["headers"])
+        )
+        remapped_m2 = tsv_contracts.remap_project_aggregate_row(
+            ["1", "", "cloud", "ValB", "oblako"], plan["layout_maps"][tuple(m2_headers)], len(plan["headers"])
+        )
+        assert remapped_m1 == ["bird", "ptitsa", "", "1", "ValA", ""]
+        assert remapped_m2 == ["cloud", "oblako", "", "1", "", "ValB"]
+
+        # Conflicting normalized duplicate column fails closed before publication
+        with pytest.raises(tsv_contracts.TsvContractError):
+            tsv_contracts.plan_project_aggregate_layout([
+                {"headers": ["WordSource", "CustomA", " customa "], "roles": {"lemma": "WordSource"}},
+            ], canonical_base=["WordSource"])
+
+        # Incompatible role binding (same column -> two roles AND same role -> two columns) fails closed
+        with pytest.raises(tsv_contracts.TsvContractError):
+            tsv_contracts.plan_project_aggregate_layout([
+                {"headers": ["WordSource", "MyCol"], "roles": {"lemma": "WordSource", "deck": "MyCol"}},
+                {"headers": ["WordSource", "mycol"], "roles": {"lemma": "WordSource", "selected": "mycol"}},
+            ], canonical_base=["WordSource"])
+        with pytest.raises(tsv_contracts.TsvContractError):
+            tsv_contracts.plan_project_aggregate_layout([
+                {"headers": ["WordSource", "DeckA"], "roles": {"lemma": "WordSource", "deck": "DeckA"}},
+                {"headers": ["WordSource", "DeckB"], "roles": {"lemma": "WordSource", "deck": "DeckB"}},
+            ], canonical_base=["WordSource"])
+
+        # 3. End-to-end aggregate_project_materials with moved DeskSelected & Deck columns via custom anki-mapping.ini
+        moved_mapping = (
+            "[fields]\n"
+            "DeskSelected =\n"
+            "Deck =\n"
+            "WordSource =\n"
+            "WordDestination =\n"
+            "SentenceSource =\n"
+            "SentenceSourceIndex =\n"
+            "TokenOrder =\n"
+            "Quotation =\n"
+            "[desk_columns]\n"
+            "DeskSelected = selected\n"
+            "Deck = deck\n"
+            "WordSource = lemma\n"
+            "WordDestination = word_translation\n"
+            "SentenceSource = sentence\n"
+            "SentenceSourceIndex = sentence_idx\n"
+            "TokenOrder = token_order\n"
+            "Quotation = quotation\n"
+        )
+        moved_env = _make_project_env(tmp_path / "moved_roles", mapping_text=moved_mapping)
+        m_db: KardenwortDB = moved_env["db"]
+        z_m1 = "20261225232106"
+        z_m2 = "20261225232107"
+        m_db.save_session_bundle(
+            session={"zid": z_m1, "slug": "m-bird", "source_language": "en", "target_language": "ru", "text_mode": "single", "source_raw_text": "Bird."},
+            sentences=[{"session_zid": z_m1, "sentence_index": 1, "sentence_source": "Bird."}],
+            words=[{"session_zid": z_m1, "sentence_index": 1, "token_order": 0, "quotation": "Bird", "lemma": "bird", "word_destination": "ptitsa", "selected": 1, "extra_fields": json.dumps({"CustomA": "ValA"})}],
+        )
+        m_db.save_session_bundle(
+            session={"zid": z_m2, "slug": "m-cloud", "source_language": "en", "target_language": "ru", "text_mode": "single", "source_raw_text": "Cloud."},
+            sentences=[{"session_zid": z_m2, "sentence_index": 1, "sentence_source": "Cloud."}],
+            words=[{"session_zid": z_m2, "sentence_index": 1, "token_order": 0, "quotation": "Cloud", "lemma": "cloud", "word_destination": "oblako", "selected": 1, "extra_fields": json.dumps({"CustomB": "ValB"})}],
+        )
+        m_pid = m_db.create_project(title="MovedRoles", slug="moved-roles")
+        assert m_db.link_session_to_project(m_pid, z_m1) is True
+        assert m_db.link_session_to_project(m_pid, z_m2) is True
+        m_agg = aggregate_project_materials(m_pid, config=moved_env["config"], resolved_paths=moved_env["resolved_paths"], language="en")
+        m_lines = Path(m_agg["tsv_path"]).read_text(encoding="utf-8").splitlines()
+        assert m_lines[0].split("\t")[:2] == ["DeskSelected", "Deck"]
+        m_recs = list(csv.DictReader(m_lines, delimiter="\t"))
+        assert [(r["WordSource"], r["DeskSelected"], r["CustomA"], r["CustomB"]) for r in m_recs] == [
+            ("bird", "1", "ValA", ""),
+            ("cloud", "1", "", "ValB"),
+        ]
+        assert all(r["Deck"].endswith("MovedRoles") for r in m_recs)

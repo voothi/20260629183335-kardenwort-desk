@@ -228,6 +228,7 @@ _ROLE_KEY_ALIASES: Dict[str, str] = {
     "oxford": "classification_oxford",
     "goethe": "classification_goethe",
     "sentence": "sentence_source",
+    "sentence_idx": "sentence_index",
     "provenance": "word_provenance",
     "sentence_provenance": "text_provenance",
     "word_destination": "word_translation",
@@ -1079,6 +1080,170 @@ def plan_detached_import_rel_parts(op_id: str, basename: str) -> Tuple[str, ...]
     if not bundle_contracts.is_safe_path_component(basename, max_len=190):
         raise TsvContractError("INVALID_PAYLOAD", f"Unsafe detached import filename {bounded_diag(basename)}.")
     return (EXPORT_SUBDIR_NAME, "detached_import", op_id, basename)
+
+
+def _normalize_member_headers(headers: Sequence[str]) -> Tuple[List[str], Dict[str, int]]:
+    clean_list: List[str] = []
+    norm_to_idx: Dict[str, int] = {}
+    for idx, raw in enumerate(headers):
+        clean = str(raw or "").strip()
+        norm = clean.lower()
+        if not norm:
+            raise TsvContractError("INVALID_PAYLOAD", "Project aggregate member contains an empty column header.")
+        if norm in norm_to_idx:
+            raise TsvContractError(
+                "INVALID_PAYLOAD",
+                f"Duplicate normalized column header {bounded_diag(clean)} in project aggregate member.",
+            )
+        clean_list.append(clean)
+        norm_to_idx[norm] = idx
+    return clean_list, norm_to_idx
+
+
+def _extract_member_role_bindings(
+    norm_to_idx: Mapping[str, int],
+    roles: Optional[Mapping[str, str]],
+) -> Dict[str, str]:
+    col_to_role: Dict[str, str] = {}
+    if not roles:
+        return col_to_role
+    for role_name, col_name in roles.items():
+        if not col_name:
+            continue
+        norm_col = str(col_name).strip().lower()
+        if norm_col in norm_to_idx:
+            norm_role = _norm_mapped_role(role_name)
+            prev = col_to_role.get(norm_col)
+            if prev is not None and prev != norm_role:
+                raise TsvContractError(
+                    "INVALID_PAYLOAD",
+                    f"Incompatible role binding for column {bounded_diag(col_name)} ('{prev}' vs '{norm_role}').",
+                )
+            col_to_role[norm_col] = norm_role
+    return col_to_role
+
+
+def _merge_global_role_bindings(
+    global_col_roles: Dict[str, str],
+    global_role_cols: Dict[str, str],
+    member_col_roles: Mapping[str, str],
+) -> None:
+    for norm_col, norm_role in member_col_roles.items():
+        prev_role = global_col_roles.get(norm_col)
+        if prev_role is not None and prev_role != norm_role:
+            raise TsvContractError(
+                "INVALID_PAYLOAD",
+                f"Incompatible role binding across project members for column '{norm_col}' ('{prev_role}' vs '{norm_role}').",
+            )
+        prev_col = global_role_cols.get(norm_role)
+        if prev_col is not None and prev_col != norm_col:
+            raise TsvContractError(
+                "INVALID_PAYLOAD",
+                f"Incompatible role binding across project members for role '{norm_role}' ('{prev_col}' vs '{norm_col}').",
+            )
+        global_col_roles[norm_col] = norm_role
+        global_role_cols[norm_role] = norm_col
+
+
+def _collect_present_header_norms(member_header_lists: Sequence[Sequence[str]]) -> Set[str]:
+    present: Set[str] = set()
+    for hdrs in member_header_lists:
+        present.update(h.lower() for h in hdrs)
+    return present
+
+
+def _append_unique_header(
+    union: List[str],
+    norm_to_pos: Dict[str, int],
+    label: str,
+) -> None:
+    norm = label.lower()
+    if norm and norm not in norm_to_pos:
+        norm_to_pos[norm] = len(union)
+        union.append(label)
+
+
+def _build_ordered_aggregate_union(
+    canonical_base: Sequence[str],
+    member_header_lists: Sequence[Sequence[str]],
+) -> Tuple[List[str], Dict[str, int]]:
+    present_norms = _collect_present_header_norms(member_header_lists)
+    union: List[str] = []
+    norm_to_pos: Dict[str, int] = {}
+    for base_h in canonical_base:
+        clean = str(base_h or "").strip()
+        if clean.lower() in present_norms:
+            _append_unique_header(union, norm_to_pos, clean)
+    for hdrs in member_header_lists:
+        for h in hdrs:
+            _append_unique_header(union, norm_to_pos, h)
+    return union, norm_to_pos
+
+
+def _resolve_aggregate_role_index(
+    norm_to_pos: Mapping[str, int],
+    global_col_roles: Mapping[str, str],
+    role_name: str,
+    fallback_norms: Tuple[str, ...],
+) -> int:
+    for norm_col, bound_role in global_col_roles.items():
+        if bound_role == role_name and norm_col in norm_to_pos:
+            return norm_to_pos[norm_col]
+    for fb in fallback_norms:
+        if fb in norm_to_pos:
+            return norm_to_pos[fb]
+    return -1
+
+
+def plan_project_aggregate_layout(
+    members: Sequence[Mapping[str, Any]],
+    *,
+    canonical_base: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Validate every project member layout and precompute per-layout index maps into one ordered union."""
+    global_col_roles: Dict[str, str] = {}
+    global_role_cols: Dict[str, str] = {}
+    cleaned_lists: List[List[str]] = []
+    raw_keys: List[Tuple[str, ...]] = []
+    for member in members:
+        raw_headers = list(member.get("headers") or ())
+        if not raw_headers:
+            continue
+        clean_hdrs, norm_to_idx = _normalize_member_headers(raw_headers)
+        col_roles = _extract_member_role_bindings(norm_to_idx, member.get("roles"))
+        _merge_global_role_bindings(global_col_roles, global_role_cols, col_roles)
+        cleaned_lists.append(clean_hdrs)
+        raw_keys.append(tuple(raw_headers))
+
+    union_headers, norm_to_pos = _build_ordered_aggregate_union(canonical_base, cleaned_lists)
+    layout_maps: Dict[Tuple[str, ...], Tuple[Tuple[int, int], ...]] = {}
+    for raw_key, clean_hdrs in zip(raw_keys, cleaned_lists):
+        if raw_key not in layout_maps:
+            layout_maps[raw_key] = tuple((src_i, norm_to_pos[h.lower()]) for src_i, h in enumerate(clean_hdrs))
+
+    return {
+        "headers": union_headers,
+        "layout_maps": layout_maps,
+        "selected_index": _resolve_aggregate_role_index(
+            norm_to_pos, global_col_roles, "selected", ("deskselected", "selected")
+        ),
+        "deck_index": _resolve_aggregate_role_index(norm_to_pos, global_col_roles, "deck", ("deck",)),
+    }
+
+
+def remap_project_aggregate_row(
+    row: Sequence[Any],
+    index_map: Sequence[Tuple[int, int]],
+    width: int,
+) -> List[str]:
+    """Remap one member row into the target aggregate union width, padding absent cells explicitly."""
+    out = [""] * width
+    row_len = len(row)
+    for src_i, dst_i in index_map:
+        if src_i < row_len:
+            val = row[src_i]
+            out[dst_i] = "" if val is None else str(val)
+    return out
 
 
 # ---------------------------------------------------------------------------

@@ -101,8 +101,11 @@ def checked_view(connection, zid, active_card, tokens):
     return active_card, json.dumps(tokens)
 
 
+MAX_SAFE_VIEW_REVISION = (1 << 53) - 1
+
+
 def _require_expected_revision(expected):
-    if expected is not None and (type(expected) is not int or expected < 0):
+    if expected is not None and (type(expected) is not int or expected < 0 or expected > MAX_SAFE_VIEW_REVISION):
         raise ValueError('Invalid client view revision')
 
 

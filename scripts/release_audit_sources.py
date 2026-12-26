@@ -244,7 +244,7 @@ def render_fixture(module, owner, config_path):
 
 TRANSPORT = """<script>
 window.EventSource=undefined;
-window.fetch=function(){return Promise.resolve({ok:true,status:200,json:function(){return Promise.resolve({ok:true,stage:'finished'});}});};
+window.fetch=function(url,options){var sid=(window.AppState&&window.AppState.sessionZid)||'20261023221555';try{if(options&&typeof options.body==='string'){var b=JSON.parse(options.body);if(b&&b.session_zid)sid=b.session_zid;}}catch(e){}return Promise.resolve({ok:true,status:200,json:function(){return Promise.resolve({ok:true,stage:'finished',session_zid:sid});}});};
 </script>"""
 
 

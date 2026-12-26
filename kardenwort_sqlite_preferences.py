@@ -33,9 +33,18 @@ def stored_value(key, serialized):
         raise sqlite3.DatabaseError('Committed preference is invalid') from error
 
 
+MAX_SAFE_REVISION = (1 << 53) - 1
+
+
+def parse_mandatory_revision(expected, label='preference revision'):
+    if type(expected) is not int or expected < 0 or expected > MAX_SAFE_REVISION:
+        raise ValueError(f'Invalid {label}')
+    return expected
+
+
 def require_revision(connection, key, expected):
-    if expected is not None and (type(expected) is not int or expected < 0):
-        raise ValueError('Invalid preference revision')
+    if expected is not None:
+        parse_mandatory_revision(expected, 'preference revision')
     row = connection.execute('SELECT revision FROM preferences WHERE key=?', (key,)).fetchone()
     revision = row['revision'] if row else 0
     if expected is not None and expected != revision:
@@ -92,19 +101,29 @@ class PreferencesAdapter:
         if not isinstance(values, dict) or not isinstance(revisions, dict):
             raise ValueError('Browser preferences and revisions must be objects')
         normalized = {key: preference_value(key, value) for key, value in values.items()}
+        checked_revisions = self._validate_import_revisions(normalized, revisions)
         with self.db.get_connection() as connection:
             done = connection.execute('SELECT 1 FROM browser_state_imports WHERE client_id=?', (client_id,)).fetchone()
             if done:
                 return dict(imported=False, **read_snapshot(connection))
-            self._import_values(connection, normalized, revisions)
+            self._import_values(connection, normalized, checked_revisions)
             if write_view is not None:
                 write_view(connection)
             connection.execute('INSERT INTO browser_state_imports(client_id) VALUES(?)', (client_id,))
             result = dict(imported=True, **read_snapshot(connection))
         return result
 
-    def _import_values(self, connection, values, revisions):
-        for key, value in values.items():
+    @staticmethod
+    def _validate_import_revisions(values, revisions):
+        checked = {}
+        for key in values:
             if key not in revisions:
                 raise ValueError('Browser import requires committed revisions')
-            write_preference(connection, key, value, revisions[key])
+            checked[key] = parse_mandatory_revision(revisions[key], 'preference revision')
+        return checked
+
+    def _import_values(self, connection, values, checked_revisions):
+        for key, expected in checked_revisions.items():
+            require_revision(connection, key, expected)
+        for key, value in values.items():
+            write_preference(connection, key, value, checked_revisions[key])

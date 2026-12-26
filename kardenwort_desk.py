@@ -8112,11 +8112,11 @@ def aggregate_project_materials(
     lang = language or (config.get(SEC_SETTINGS, "default_language", fallback="en") if config and hasattr(config, "get") else "en")
 
     all_data_rows: List[List[str]] = []
-    headers: List[str] = []
+    member_entries: List[Dict[str, Any]] = []
     total_sessions = 0
 
     def _collect(node: Dict[str, Any]):
-        nonlocal headers, total_sessions
+        nonlocal total_sessions
         p_id = node["id"]
         deck_path = resolve_project_deck_path(p_id, db, language=lang)
         sessions = db.get_project_sessions(p_id)
@@ -8126,36 +8126,20 @@ def aggregate_project_materials(
             restored = adapter.restore_session(s_zid, include_overview_selections=True)
             if restored.get("legacy_export_blocked_reason"):
                 raise StructuredError(ErrorCode.AMBIGUOUS_OCCURRENCE, str(restored["legacy_export_blocked_reason"]))
-            if not headers and restored.get("headers"):
-                headers = list(restored["headers"])
-
-            sess_rows = restored.get("data_rows", [])
-            h_lower = [h.lower() for h in headers]
-            sel_idx = h_lower.index("deskselected") if "deskselected" in h_lower else (h_lower.index("selected") if "selected" in h_lower else -1)
-            deck_idx = h_lower.index("deck") if "deck" in h_lower else -1
-
-            for row in sess_rows:
-                is_selected = (
-                    sel_idx != -1
-                    and len(row) > sel_idx
-                    and str(row[sel_idx]).strip() in ("1", "true", "True")
-                )
-                if export_all or is_selected:
-                    row_copy = list(row)
-                    if sel_idx != -1:
-                        if len(row_copy) > sel_idx:
-                            row_copy[sel_idx] = "1"
-                        else:
-                            row_copy.extend([""] * (sel_idx - len(row_copy) + 1))
-                            row_copy[sel_idx] = "1"
-                    if deck_idx != -1:
-                        if len(row_copy) > deck_idx:
-                            row_copy[deck_idx] = deck_path
-                        else:
-                            row_copy.extend([""] * (deck_idx - len(row_copy) + 1))
-                            row_copy[deck_idx] = deck_path
-                    all_data_rows.append(row_copy)
-
+            sess_headers = list(restored.get("headers") or ())
+            sess_roles = adapter._role_fields(sess_headers) if sess_headers else {}
+            sess_sel_idx = (
+                _resolve_header_index(sess_headers, sess_roles, ("selected",), ("DeskSelected", "Selected"))
+                if sess_headers
+                else -1
+            )
+            member_entries.append({
+                "headers": sess_headers,
+                "roles": sess_roles,
+                "selected_index": sess_sel_idx,
+                "rows": list(restored.get("data_rows") or ()),
+                "deck_path": deck_path,
+            })
             total_sessions += 1
 
         for child in node.get("children", []):
@@ -8164,10 +8148,40 @@ def aggregate_project_materials(
     for root_node in trees:
         _collect(root_node)
 
-    if not headers:
-        headers = resolve_canonical_anki_headers(resolved_paths, config)
+    canonical_base = resolve_canonical_anki_headers(resolved_paths, config)
+    try:
+        agg_plan = tsv_contracts.plan_project_aggregate_layout(member_entries, canonical_base=canonical_base)
+    except tsv_contracts.TsvContractError as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
 
-    # Destination directories
+    headers = list(agg_plan["headers"]) or canonical_base
+    layout_maps = agg_plan["layout_maps"]
+    union_sel_idx = int(agg_plan["selected_index"])
+    union_deck_idx = int(agg_plan["deck_index"])
+    width = len(headers)
+
+    for entry in member_entries:
+        sess_headers = entry["headers"]
+        if not sess_headers:
+            continue
+        idx_map = layout_maps[tuple(sess_headers)]
+        member_sel_idx = int(entry["selected_index"])
+        deck_path = entry["deck_path"]
+        for row in entry["rows"]:
+            is_selected = (
+                member_sel_idx != -1
+                and len(row) > member_sel_idx
+                and str(row[member_sel_idx]).strip() in ("1", "true", "True")
+            )
+            if export_all or is_selected:
+                remapped = tsv_contracts.remap_project_aggregate_row(row, idx_map, width)
+                if union_sel_idx != -1:
+                    remapped[union_sel_idx] = "1"
+                if union_deck_idx != -1:
+                    remapped[union_deck_idx] = deck_path
+                all_data_rows.append(remapped)
+
+    # Destination directories (validated BEFORE staging or writing any artifact)
     fav_dir = resolve_favorites_output_dir(resolved_paths, config)
     slug = project.get("slug") or f"project_{project_id}"
     base_filename = f"{project_id}-{slug}.{lang}"
@@ -8187,7 +8201,7 @@ def aggregate_project_materials(
         mapping=agg_mapping,
     )
 
-    # 2. Synthesize Deck Descriptions JSON
+    # 2. Synthesize Deck Descriptions JSON (atomic staged replacement)
     deck_descriptions = synthesize_project_deck_descriptions(project_id, db, language=lang)
     metadata = {
         "deck_descriptions": deck_descriptions,
@@ -8199,7 +8213,13 @@ def aggregate_project_materials(
         "total_words": len(all_data_rows),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    json_dest.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
+    json_bytes = json.dumps(metadata, indent=2, ensure_ascii=False).encode("utf-8")
+    staged_json = _stage_bytes_exclusive(json_dest, json_bytes)
+    try:
+        os.replace(staged_json, json_dest)
+    except Exception:
+        _cleanup_owned_scratch_paths(staged_json)
+        raise
 
     return {
         "ok": True,

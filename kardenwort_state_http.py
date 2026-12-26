@@ -2,7 +2,7 @@
 from kardenwort_client_views import ClientViewAdapter, ClientViewConflict, write_view
 from kardenwort_events import EventDispatcher
 from kardenwort_preference_contract import parse_preference_command
-from kardenwort_sqlite_preferences import PreferenceConflict
+from kardenwort_sqlite_preferences import PreferenceConflict, parse_mandatory_revision
 from kardenwort_state_runtime import STATE_LOCK, preference_store, project_preferences
 
 
@@ -72,6 +72,9 @@ def _import_view_callback(zid, client, view):
         return None
     if not isinstance(view, dict) or not {'active_card', 'active_tokens'} <= view.keys():
         raise ValueError('Invalid browser view')
+    if 'expected_revision' not in view:
+        raise ValueError('Browser view import requires expected_revision')
+    expected_rev = parse_mandatory_revision(view['expected_revision'], 'client view revision')
 
     def _apply(connection):
         return write_view(
@@ -80,7 +83,7 @@ def _import_view_callback(zid, client, view):
             client,
             view['active_card'],
             view['active_tokens'],
-            view.get('expected_revision'),
+            expected_rev,
         )
     return _apply
 

@@ -99,3 +99,72 @@ def test_e2e_09_language_modal_yes_reprocess_and_retains_error_on_failure(
 
     stored_lang = preference_store(e2e_world.config, e2e_world.paths).get("default_language")
     assert stored_lang == "de"
+
+
+def test_e2e_09_step722_phase6_f11_browser_import_conflict_retains_keys_and_reconciles(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.22 Task 6.3: Failed/conflicting browser-state import retains localStorage/sessionStorage keys until acknowledged."""
+    zid = e2e_world.seed_two_sentence_session("20261225060909")
+    store = preference_store(e2e_world.config, e2e_world.paths)
+    store.set("highlight_same_lemma", False)
+    store.set("filter_selected_only", False)
+
+    # Pre-seed legacy browser recovery keys on the controller origin before opening Desk
+    e2e_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+    e2e_page.evaluate(
+        """(sessionZid) => {
+            localStorage.setItem('kw_highlight_same_lemma', 'true');
+            localStorage.setItem('kw_filter_selected_only', 'true');
+            sessionStorage.setItem('kw_active_card_' + sessionZid, '2');
+        }""",
+        zid,
+    )
+
+    # Open Desk: legacy import modal appears with both buttons enabled
+    e2e_page.goto(e2e_world.desk_url(zid), wait_until="domcontentloaded")
+    dialog = e2e_page.get_by_test_id("legacy-state-import")
+    expect(dialog).to_be_visible()
+    accept_btn = dialog.get_by_role("button", name="Import browser settings")
+    keep_btn = dialog.get_by_role("button", name="Keep database settings")
+    expect(accept_btn).to_be_enabled()
+    expect(keep_btn).to_be_enabled()
+
+    # Mutate SQLite preference concurrently so the browser's initially loaded revision becomes stale -> 409 ROW_STALE!
+    store.set("highlight_same_lemma", False)
+
+    with e2e_page.expect_response(lambda r: "/api/v1/browser-state/import" in r.url and r.status == 409):
+        accept_btn.click()
+
+    # On 409 conflict: dialog stays open with retryable buttons, error shown, and legacy browser keys are RETAINED!
+    expect(dialog).to_be_visible()
+    expect(dialog).to_contain_text("Import not saved")
+    expect(accept_btn).to_be_enabled()
+    expect(keep_btn).to_be_enabled()
+    retained = e2e_page.evaluate(
+        """(sessionZid) => ({
+            hl: localStorage.getItem('kw_highlight_same_lemma'),
+            fl: localStorage.getItem('kw_filter_selected_only'),
+            card: sessionStorage.getItem('kw_active_card_' + sessionZid),
+        })""",
+        zid,
+    )
+    assert retained == {"hl": "true", "fl": "true", "card": "2"}
+
+    # Explicit retry uses reconciled revisions from 409 current -> 200 OK, commits preferences, and ONLY THEN removes keys
+    with e2e_page.expect_response(lambda r: "/api/v1/browser-state/import" in r.url and r.status == 200):
+        accept_btn.click()
+
+    expect(dialog).to_be_hidden()
+    cleared = e2e_page.evaluate(
+        """(sessionZid) => ({
+            hl: localStorage.getItem('kw_highlight_same_lemma'),
+            fl: localStorage.getItem('kw_filter_selected_only'),
+            card: sessionStorage.getItem('kw_active_card_' + sessionZid),
+        })""",
+        zid,
+    )
+    assert cleared == {"hl": None, "fl": None, "card": None}
+    snap = store.snapshot()["values"]
+    assert snap["highlight_same_lemma"] is True and snap["filter_selected_only"] is True
