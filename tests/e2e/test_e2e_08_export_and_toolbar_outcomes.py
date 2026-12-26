@@ -1878,3 +1878,720 @@ def test_e2e_08_step723_phase6_a6_beim_overview_export_resend_active_token_and_p
         "bei": 1, "der": 0, "Haus": 0, "Baum": 0
     }
     assert e2e_world.adapter.get_overview_selection_entries(zid) == [(1, 0, "der")]
+
+
+def test_e2e_08_step723_phase7_a8_revision_floor_matrix_and_edge_contracts(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.23 Phase 7 (Tasks 7.1, 7.3 / A8): Monotonic minRevision floor, applyView counts, and edge gates."""
+    zid = "20261226060831"
+    _seed_beim_session_for_f9(e2e_world, zid)
+    with e2e_world.adapter.db.get_connection() as conn:
+        conn.execute(
+            "UPDATE words SET word_destination = '[FAILED]', word_provenance = NULL "
+            "WHERE session_zid = ? AND sentence_index = 1 AND token_order = 0 AND lemma = 'bei';",
+            (zid,),
+        )
+    e2e_world.open_desk(e2e_page, zid)
+
+    results = e2e_page.evaluate(
+        """async (sessionZid) => {
+            function makePayload(rev, lemmaState, covState, opts) {
+                const cfg = opts || {};
+                const cov = {
+                    version: cfg.version !== undefined ? cfg.version : 1,
+                    available: cfg.available !== undefined ? cfg.available : true,
+                    truncated: false,
+                    session_zid: cfg.covSession !== undefined ? cfg.covSession : sessionZid,
+                    sentences: cfg.sentences || [{sentence_index: 1, state: 'complete'}],
+                    lemmas: cfg.lemmas || [{
+                        sentence_idx: 1, token_order: 0,
+                        target_lemma: cfg.lemma || 'bei', state: covState,
+                    }],
+                };
+                if (!cfg.omitRevision) cov.revision = rev;
+                const data = {
+                    session_zid: cfg.dataSession !== undefined ? cfg.dataSession : sessionZid,
+                    stage: 'finished',
+                    translatedText: 'rev-' + String(rev),
+                    unresolved_work: cfg.work || {
+                        text: {state: 'complete', sentence_indices: []},
+                        lemmas: lemmaState === 'complete' ? [] : [{
+                            sentence_idx: 1, token_order: 0,
+                            target_lemma: cfg.lemma || 'bei', state: lemmaState,
+                        }],
+                    },
+                };
+                if (!cfg.omitCoverage) data.work_coverage = cov;
+                return {ok: true, data: {data}};
+            }
+
+            // 1. Exact 2 -> 5 -> 3 -> 5 sequence with BOTH applyView -> false AND applyView -> throw
+            async function run253(failMode) {
+                let reads = 0, wordCalls = 0;
+                const applyLog = [];
+                const toasts = [];
+                const responses = [
+                    () => makePayload(2, 'failed', 'failed'),
+                    () => makePayload(5, 'complete', 'complete'),
+                    () => makePayload(3, 'complete', 'complete'),
+                    () => makePayload(5, 'complete', 'complete'),
+                    () => makePayload(5, 'complete', 'complete'),
+                ];
+                const mgr = window.UpdateOperation.create({
+                    origin: () => ({session: sessionZid, mount: 1}),
+                    current: (o) => o.session === sessionZid && o.mount === 1,
+                    save: async () => {},
+                    read: async () => responses[reads++](),
+                    apply: (d) => {
+                        const rev = d.work_coverage ? d.work_coverage.revision : null;
+                        applyLog.push({readIdx: reads, rev});
+                        if (reads === 2) {
+                            if (failMode === 'false') return false;
+                            throw new Error('projection threw at rev 5');
+                        }
+                        return true;
+                    },
+                    text: async () => ({status: 'succeeded'}),
+                    words: async () => { wordCalls += 1; return {status: 'succeeded'}; },
+                    project: () => {},
+                    error: (e) => String(e && e.message || e),
+                    notify: (m, k) => toasts.push({m, k}),
+                });
+                await mgr.submit();
+                const afterSubmit = Object.assign({}, mgr.snapshot());
+                await mgr.refresh(); // rev 3 < 5 -> MUST NOT call applyView or settle
+                const afterRev3 = Object.assign({}, mgr.snapshot());
+                const rev3ApplyCount = applyLog.filter((x) => x.rev === 3).length;
+                const toastsAfterRev3 = toasts.slice();
+                await mgr.refresh(); // rev 5 >= 5 -> settles ONCE
+                const afterRev5 = Object.assign({}, mgr.snapshot());
+                await mgr.refresh(); // second rev 5 -> informational only, no second settlement
+                const afterSecondRev5 = Object.assign({}, mgr.snapshot());
+                return {
+                    afterSubmit, afterRev3, rev3ApplyCount, toastsAfterRev3,
+                    afterRev5, afterSecondRev5, applyLog, toasts, wordCalls,
+                };
+            }
+
+            // 2. Exact 5 -> wrong-lemma 9 -> valid 6 (apply fail) -> stale 5 -> valid 6
+            async function run59656(failMode) {
+                let reads = 0, wordCalls = 0;
+                const applyLog = [];
+                const toasts = [];
+                const responses = [
+                    () => makePayload(2, 'failed', 'failed'),
+                    () => makePayload(5, 'complete', 'complete'),
+                    () => makePayload(9, 'complete', 'complete', {lemma: 'der'}),
+                    () => makePayload(6, 'complete', 'complete'),
+                    () => makePayload(5, 'complete', 'complete'),
+                    () => makePayload(6, 'complete', 'complete'),
+                ];
+                const mgr = window.UpdateOperation.create({
+                    origin: () => ({session: sessionZid, mount: 1}),
+                    current: () => true,
+                    save: async () => {},
+                    read: async () => responses[reads++](),
+                    apply: (d) => {
+                        const rev = d.work_coverage ? d.work_coverage.revision : null;
+                        applyLog.push({readIdx: reads, rev});
+                        if (reads === 2 || reads === 4) {
+                            if (failMode === 'false') return false;
+                            throw new Error('projection failed at read ' + reads);
+                        }
+                        return true;
+                    },
+                    text: async () => ({status: 'succeeded'}),
+                    words: async () => { wordCalls += 1; return {status: 'succeeded'}; },
+                    project: () => {},
+                    error: (e) => String(e && e.message || e),
+                    notify: (m, k) => toasts.push({m, k}),
+                });
+                await mgr.submit(); // rev 2 -> rev 5 (apply fail, floor=5)
+                const pSubmit = mgr.snapshot().phase;
+                await mgr.refresh(); // wrong-lemma 9 -> floor MUST stay 5
+                const pWrong9 = mgr.snapshot().phase;
+                await mgr.refresh(); // valid 6 (apply fail) -> floor MUST become 6
+                const pFail6 = mgr.snapshot().phase;
+                const countBeforeStale5 = applyLog.length;
+                await mgr.refresh(); // stale 5 < 6 -> MUST have 0 applyView calls!
+                const pStale5 = mgr.snapshot().phase;
+                const stale5ApplyDelta = applyLog.length - countBeforeStale5;
+                await mgr.refresh(); // valid 6 -> settles ONCE!
+                const pFinal6 = mgr.snapshot().phase;
+                return {pSubmit, pWrong9, pFail6, pStale5, stale5ApplyDelta, pFinal6, applyLog, wordCalls};
+            }
+
+            // 3. Revision format & boundary matrix: zero, canonical strings, missing, fractional, unsafe, malformed
+            async function runRevFormats() {
+                let reads = 0;
+                const applyLog = [];
+                const badCases = [
+                    {label: 'missing', opts: {omitRevision: true}},
+                    {label: 'no_cov', opts: {omitCoverage: true}},
+                    {label: 'avail_false', opts: {available: false}, rev: '6'},
+                    {label: 'ver_2', opts: {version: 2}, rev: '6'},
+                    {label: 'wrong_origin', opts: {covSession: '99999999999999'}, rev: '6'},
+                    {label: 'fractional_num', rev: 5.5},
+                    {label: 'fractional_str', rev: '5.0'},
+                    {label: 'leading_zero', rev: '05'},
+                    {label: 'hex_str', rev: '0x5'},
+                    {label: 'empty_str', rev: ''},
+                    {label: 'unsafe_int', rev: 9007199254740993},
+                    {label: 'neg_int', rev: -1},
+                    {label: 'bool_true', rev: true},
+                    {label: 'null_rev', rev: null},
+                ];
+                let step = 0;
+                const mgr = window.UpdateOperation.create({
+                    origin: () => ({session: sessionZid, mount: 1}),
+                    current: () => true,
+                    save: async () => {},
+                    read: async () => {
+                        reads += 1;
+                        if (reads === 1) return makePayload('0', 'failed', 'failed');
+                        if (reads === 2) return makePayload('0', 'complete', 'complete');
+                        if (step < badCases.length) {
+                            const bc = badCases[step++];
+                            return makePayload(bc.rev, 'complete', 'complete', bc.opts);
+                        }
+                        return makePayload('0', 'complete', 'complete');
+                    },
+                    apply: (d) => {
+                        applyLog.push({reads, rev: d.work_coverage ? d.work_coverage.revision : null});
+                        return reads === 2 ? false : true;
+                    },
+                    text: async () => ({status: 'succeeded'}),
+                    words: async () => ({status: 'succeeded'}),
+                    project: () => {},
+                    error: (e) => String(e && e.message || e),
+                    notify: () => {},
+                });
+                await mgr.submit(); // initial "0" -> committed "0" (apply fail -> saved_view_failed, floor=0)
+                const badResults = [];
+                for (let i = 0; i < badCases.length; i++) {
+                    const before = applyLog.length;
+                    await mgr.refresh();
+                    badResults.push({
+                        label: badCases[i].label,
+                        delta: applyLog.length - before,
+                        phase: mgr.snapshot().phase,
+                    });
+                }
+                await mgr.refresh(); // canonical string "0" >= 0 -> settles!
+                return {badResults, finalPhase: mgr.snapshot().phase};
+            }
+
+            // 4. StaleStatusRead single retry on refresh + readCommittedAfter stale/contradictory block
+            async function runStaleRetryAndAfterBlock() {
+                // 4a. readCommittedAfter stale rev 1 < 2 -> 0 applyView calls on read 2, settles unknown
+                let rA = 0, applyA = 0;
+                const mgrA = window.UpdateOperation.create({
+                    origin: () => ({session: sessionZid, mount: 1}),
+                    current: () => true,
+                    save: async () => {},
+                    read: async () => {
+                        rA += 1;
+                        return rA === 1
+                            ? makePayload(2, 'failed', 'failed')
+                            : makePayload(1, 'complete', 'complete');
+                    },
+                    apply: () => { applyA += 1; return true; },
+                    text: async () => ({status: 'succeeded'}),
+                    words: async () => ({status: 'succeeded'}),
+                    project: () => {},
+                    error: (e) => String(e && e.message || e),
+                    notify: () => {},
+                });
+                await mgrA.submit();
+
+                // 4b. refresh StaleStatusRead: single retry -> stale 3 (0 apply),
+                //     double StaleStatusRead (0 apply), single retry -> valid 5 (settles)
+                let rB = 0, applyB = 0;
+                const staleErr = () => { const e = new Error('stale'); e.name = 'StaleStatusRead'; return e; };
+                const seqB = [
+                    () => makePayload(2, 'failed', 'failed'),
+                    () => makePayload(5, 'complete', 'complete'),
+                    () => { throw staleErr(); },
+                    () => makePayload(3, 'complete', 'complete'),
+                    () => { throw staleErr(); },
+                    () => { throw staleErr(); },
+                    () => { throw staleErr(); },
+                    () => makePayload(5, 'complete', 'complete'),
+                ];
+                const mgrB = window.UpdateOperation.create({
+                    origin: () => ({session: sessionZid, mount: 1}),
+                    current: () => true,
+                    save: async () => {},
+                    read: async () => seqB[rB++](),
+                    apply: () => { applyB += 1; return rB === 2 ? false : true; },
+                    text: async () => ({status: 'succeeded'}),
+                    words: async () => ({status: 'succeeded'}),
+                    project: () => {},
+                    error: (e) => String(e && e.message || e),
+                    notify: () => {},
+                });
+                await mgrB.submit(); // applyB === 2
+                const bAfterSubmit = applyB;
+                await mgrB.refresh(); // 1 StaleStatusRead -> rev 3 < 5 -> 0 apply
+                const bAfterRetryStale3 = {applyDelta: applyB - bAfterSubmit, phase: mgrB.snapshot().phase};
+                await mgrB.refresh(); // 2 StaleStatusRead -> stops after 1 retry -> 0 apply
+                const bAfterDoubleStale = {applyDelta: applyB - bAfterSubmit, phase: mgrB.snapshot().phase};
+                await mgrB.refresh(); // 1 StaleStatusRead -> rev 5 -> settles
+                const bAfterRetryGood5 = {applyDelta: applyB - bAfterSubmit, phase: mgrB.snapshot().phase};
+                return {
+                    afterBlockPhase: mgrA.snapshot().phase, afterBlockApplies: applyA,
+                    bAfterRetryStale3, bAfterDoubleStale, bAfterRetryGood5,
+                };
+            }
+
+            // 5. Overlapping out-of-order reads (superseded rev 8 cannot raise floor above 5 or block rev 6),
+            //    changed mount, and failed pending Save on refresh
+            async function runOverlapMountAndSave() {
+                let releaseRef1, releaseRef2;
+                const gate1 = new Promise((r) => { releaseRef1 = r; });
+                const gate2 = new Promise((r) => { releaseRef2 = r; });
+                let reads = 0;
+                const applyRevs = [];
+                const toasts = [];
+                let activeMount = 1;
+                let failSave = false;
+                const mgr = window.UpdateOperation.create({
+                    origin: () => ({session: sessionZid, mount: activeMount}),
+                    current: (o) => o.session === sessionZid && o.mount === activeMount,
+                    save: async () => { if (failSave) throw new Error('pending save rejected'); },
+                    read: async () => {
+                        reads += 1;
+                        if (reads === 1) return makePayload(2, 'failed', 'failed');
+                        if (reads === 2) return makePayload(5, 'complete', 'complete');
+                        if (reads === 3) { await gate1; return makePayload(8, 'complete', 'complete'); }
+                        if (reads === 4) { await gate2; return makePayload(6, 'complete', 'complete'); }
+                        return makePayload(6, 'complete', 'complete');
+                    },
+                    apply: (d) => {
+                        const rev = d.work_coverage ? d.work_coverage.revision : null;
+                        applyRevs.push(rev);
+                        return reads === 2 ? false : true;
+                    },
+                    text: async () => ({status: 'succeeded'}),
+                    words: async () => ({status: 'succeeded'}),
+                    project: () => {},
+                    error: (e) => String(e && e.message || e),
+                    notify: (m, k) => toasts.push({m, k}),
+                });
+                await mgr.submit(); // rev 2 -> 5 (apply fail, floor=5)
+                // Failed pending Save stops refresh before read or apply
+                failSave = true;
+                const readsBeforeFailSave = reads;
+                const appliesBeforeFailSave = applyRevs.length;
+                await mgr.refresh();
+                const saveFailDelta = {
+                    reads: reads - readsBeforeFailSave,
+                    applies: applyRevs.length - appliesBeforeFailSave,
+                    phase: mgr.snapshot().phase,
+                };
+                failSave = false;
+                // Overlap: start Refresh #1 (rev 8), then start Refresh #2 (rev 6)
+                const p1 = mgr.refresh();
+                while (reads < 3) await Promise.resolve();
+                const p2 = mgr.refresh();
+                while (reads < 4) await Promise.resolve();
+                // Release superseded Refresh #1 (rev 8) FIRST: MUST be dropped (0 applies, floor stays 5!)
+                releaseRef1();
+                await p1;
+                const afterSuperseded8 = {phase: mgr.snapshot().phase, applyRevs: applyRevs.slice()};
+                // Release newer Refresh #2 (rev 6): MUST succeed!
+                releaseRef2();
+                await p2;
+                const afterNewer6 = {phase: mgr.snapshot().phase, applyRevs: applyRevs.slice()};
+
+                // Changed mount drops in-flight refresh cleanly
+                let rM = 0, releaseM;
+                const gateM = new Promise((r) => { releaseM = r; });
+                let curM = 1, applyM = 0, notifyM = 0;
+                const mgrM = window.UpdateOperation.create({
+                    origin: () => ({session: sessionZid, mount: curM}),
+                    current: (o) => o.session === sessionZid && o.mount === curM,
+                    save: async () => {},
+                    read: async () => {
+                        rM += 1;
+                        if (rM === 1) return makePayload(2, 'failed', 'failed');
+                        if (rM === 2) return makePayload(5, 'complete', 'complete');
+                        await gateM;
+                        return makePayload(6, 'complete', 'complete');
+                    },
+                    apply: () => { applyM += 1; return rM === 2 ? false : true; },
+                    text: async () => ({status: 'succeeded'}),
+                    words: async () => ({status: 'succeeded'}),
+                    project: () => {},
+                    error: (e) => String(e && e.message || e),
+                    notify: () => { notifyM += 1; },
+                });
+                await mgrM.submit();
+                const mBefore = {applyM, notifyM};
+                const pM = mgrM.refresh();
+                while (rM < 3) await Promise.resolve();
+                curM = 2; // mount changed while refresh in flight!
+                releaseM();
+                await pM;
+                const mountDelta = {apply: applyM - mBefore.applyM, notify: notifyM - mBefore.notifyM};
+                return {saveFailDelta, afterSuperseded8, afterNewer6, mountDelta};
+            }
+
+            // 6. Unknown-phase informational refresh contract (contradictory coverage at rev >= floor repaints
+            //    without advancing floor or upgrading) & mixed outcomes stay distinguishable after repaint
+            async function runUnknownAndMixed() {
+                let rU = 0;
+                const uApplies = [];
+                const uToasts = [];
+                const uSeq = [
+                    () => makePayload(2, 'failed', 'failed'),
+                    () => makePayload(5, 'complete', 'complete', {
+                        sentences: [{sentence_index: 1, state: 'complete'}, {sentence_index: 1, state: 'failed'}],
+                    }),
+                    // Refresh in unknown phase with contradictory coverage at rev 6 >= 2
+                    // MUST repaint without raising floor
+                    () => makePayload(6, 'complete', 'complete', {
+                        sentences: [{sentence_index: 1, state: 'complete'}, {sentence_index: 1, state: 'failed'}],
+                    }),
+                    // Refresh at rev 3 >= 2 -> STILL passes because rev 6 did NOT raise floor!
+                    () => makePayload(3, 'complete', 'complete'),
+                    // Refresh at stale rev 1 < 2 -> BLOCKED (0 applyView calls!)
+                    () => makePayload(1, 'complete', 'complete'),
+                ];
+                const mgrU = window.UpdateOperation.create({
+                    origin: () => ({session: sessionZid, mount: 1}),
+                    current: () => true,
+                    save: async () => {},
+                    read: async () => uSeq[rU++](),
+                    apply: (d) => { uApplies.push(d.work_coverage.revision); return true; },
+                    text: async () => ({status: 'succeeded'}),
+                    words: async () => ({status: 'succeeded'}),
+                    project: () => {},
+                    error: (e) => String(e && e.message || e),
+                    notify: (m, k) => uToasts.push({m, k}),
+                });
+                await mgrU.submit(); // read 1 (rev 2, applied) -> read 2 (contradictory rev 5, NOT applied, unknown)
+                const uAfterSubmit = {phase: mgrU.snapshot().phase, applies: uApplies.slice()};
+                await mgrU.refresh(); // contradictory rev 6 -> repaints, stays unknown, floor stays 2
+                const uAfterContra6 = {
+                    phase: mgrU.snapshot().phase,
+                    applies: uApplies.slice(),
+                    lastToast: uToasts[uToasts.length - 1],
+                };
+                await mgrU.refresh(); // rev 3 >= 2 -> repaints, stays unknown
+                const uAfterRev3 = {phase: mgrU.snapshot().phase, applies: uApplies.slice()};
+                await mgrU.refresh(); // rev 1 < 2 -> blocked (0 apply)
+                const uAfterStale1 = {phase: mgrU.snapshot().phase, applies: uApplies.slice()};
+
+                // Mixed outcomes (text succeeded + words failed -> partial):
+                // stale rev < floor blocked, valid rev repaints
+                let rMix = 0;
+                const mixApplies = [];
+                const mixSeq = [
+                    () => ({ok: true, data: {data: {
+                        session_zid: sessionZid, stage: 'finished', translatedText: 'mix-2',
+                        unresolved_work: {
+                            text: {state: 'failed', sentence_indices: [1]},
+                            lemmas: [{sentence_idx: 1, token_order: 0, target_lemma: 'bei', state: 'failed'}],
+                        },
+                        work_coverage: {
+                            version: 1, available: true, truncated: false, session_zid: sessionZid, revision: 2,
+                            sentences: [{sentence_index: 1, state: 'failed'}],
+                            lemmas: [{sentence_idx: 1, token_order: 0, target_lemma: 'bei', state: 'failed'}],
+                        },
+                    }}}),
+                    () => makePayload(3, 'failed', 'failed'),
+                    () => makePayload(1, 'failed', 'failed'),
+                    () => makePayload(3, 'failed', 'failed'),
+                ];
+                const mgrMix = window.UpdateOperation.create({
+                    origin: () => ({session: sessionZid, mount: 1}),
+                    current: () => true,
+                    save: async () => {},
+                    read: async () => mixSeq[rMix++](),
+                    apply: (d) => { mixApplies.push(d.work_coverage.revision); return true; },
+                    text: async () => ({status: 'succeeded'}),
+                    words: async () => ({status: 'failed', message: 'word err'}),
+                    project: () => {},
+                    error: (e) => String(e && e.message || e),
+                    notify: () => {},
+                });
+                await mgrMix.submit();
+                const mixAfterSubmit = mgrMix.snapshot().phase;
+                await mgrMix.refresh(); // rev 1 < 2 -> blocked
+                const mixAfterStale1 = {phase: mgrMix.snapshot().phase, applies: mixApplies.slice()};
+                await mgrMix.refresh(); // rev 3 >= 2 -> repaints, stays partial
+                const mixAfterRev3 = {phase: mgrMix.snapshot().phase, applies: mixApplies.slice()};
+                return {
+                    uAfterSubmit, uAfterContra6, uAfterRev3, uAfterStale1,
+                    mixAfterSubmit, mixAfterStale1, mixAfterRev3,
+                };
+            }
+
+            return {
+                seq253False: await run253('false'),
+                seq253Throw: await run253('throw'),
+                seq59656False: await run59656('false'),
+                seq59656Throw: await run59656('throw'),
+                revFormats: await runRevFormats(),
+                staleAndAfter: await runStaleRetryAndAfterBlock(),
+                overlapMountSave: await runOverlapMountAndSave(),
+                unknownAndMixed: await runUnknownAndMixed(),
+            };
+        }""",
+        zid,
+    )
+
+    for mode_key in ("seq253False", "seq253Throw"):
+        r253 = results[mode_key]
+        assert r253["afterSubmit"]["phase"] == "saved_view_failed", (mode_key, r253)
+        assert r253["afterRev3"]["phase"] == "saved_view_failed", (mode_key, r253)
+        assert r253["rev3ApplyCount"] == 0, (mode_key, r253["applyLog"])
+        assert all(t["k"] != "success" and "saved updates applied" not in t["m"] for t in r253["toastsAfterRev3"])
+        assert r253["afterRev5"]["phase"] == "succeeded", (mode_key, r253)
+        assert r253["afterSecondRev5"]["phase"] == "succeeded", (mode_key, r253)
+        settled_toasts = [t for t in r253["toasts"] if "saved updates applied" in t["m"]]
+        assert len(settled_toasts) == 1, (mode_key, r253["toasts"])
+        assert r253["wordCalls"] == 1, (mode_key, r253)
+
+    for mode_key in ("seq59656False", "seq59656Throw"):
+        r59 = results[mode_key]
+        assert r59["pSubmit"] == "saved_view_failed", (mode_key, r59)
+        assert r59["pWrong9"] == "saved_view_failed", (mode_key, r59)
+        assert r59["pFail6"] == "saved_view_failed", (mode_key, r59)
+        assert r59["pStale5"] == "saved_view_failed", (mode_key, r59)
+        assert r59["stale5ApplyDelta"] == 0, (mode_key, r59["applyLog"])
+        assert r59["pFinal6"] == "succeeded", (mode_key, r59)
+        assert r59["wordCalls"] == 1, (mode_key, r59)
+
+    rf = results["revFormats"]
+    for item in rf["badResults"]:
+        assert item["delta"] == 0 and item["phase"] == "saved_view_failed", item
+    assert rf["finalPhase"] == "succeeded", rf
+
+    sa = results["staleAndAfter"]
+    assert sa["afterBlockPhase"] == "unknown" and sa["afterBlockApplies"] == 1, sa
+    assert sa["bAfterRetryStale3"] == {"applyDelta": 0, "phase": "saved_view_failed"}, sa
+    assert sa["bAfterDoubleStale"] == {"applyDelta": 0, "phase": "saved_view_failed"}, sa
+    assert sa["bAfterRetryGood5"] == {"applyDelta": 1, "phase": "succeeded"}, sa
+
+    oms = results["overlapMountSave"]
+    assert oms["saveFailDelta"] == {"reads": 0, "applies": 0, "phase": "saved_view_failed"}, oms
+    assert oms["afterSuperseded8"] == {"phase": "saved_view_failed", "applyRevs": [2, 5]}, oms
+    assert oms["afterNewer6"] == {"phase": "succeeded", "applyRevs": [2, 5, 6]}, oms
+    assert oms["mountDelta"] == {"apply": 0, "notify": 0}, oms
+
+    um = results["unknownAndMixed"]
+    assert um["uAfterSubmit"] == {"phase": "unknown", "applies": [2]}, um
+    assert um["uAfterContra6"]["phase"] == "unknown" and um["uAfterContra6"]["applies"] == [2, 6], um
+    assert "View refreshed; recovery status is unchanged." in um["uAfterContra6"]["lastToast"]["m"], um
+    assert um["uAfterRev3"] == {"phase": "unknown", "applies": [2, 6, 3]}, um
+    assert um["uAfterStale1"] == {"phase": "unknown", "applies": [2, 6, 3]}, um
+    assert um["mixAfterSubmit"] == "partial", um
+    assert um["mixAfterStale1"] == {"phase": "partial", "applies": [2, 3]}, um
+    assert um["mixAfterRev3"] == {"phase": "partial", "applies": [2, 3, 3]}, um
+
+
+@pytest.mark.parametrize("trigger_mode", ["button", "f5"])
+def test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls(
+    e2e_world: E2EWorld,
+    e2e_page,
+    trigger_mode: str,
+) -> None:
+    """Step 7.23 Phase 7 (Tasks 7.1, 7.3 / A8): Live Update & F5 HTTP replay with exact applyView counts & geometry."""
+    zid = f"202612260608{'32' if trigger_mode == 'button' else '33'}"
+    _seed_beim_session_for_f9(e2e_world, zid)
+    with e2e_world.adapter.db.get_connection() as conn:
+        conn.execute(
+            "UPDATE words SET word_destination = '[FAILED]', word_provenance = NULL "
+            "WHERE session_zid = ? AND sentence_index = 1 AND token_order = 0 AND lemma = 'bei';",
+            (zid,),
+        )
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    status_region = e2e_page.get_by_role("status", name="Update status", exact=True)
+
+    measure_js = """() => ['#source-container', '#translation-container', '#lemma-table', '#kw-action-toolbar'].map(
+        sel => {
+            const el = document.querySelector(sel);
+            const b = el.getBoundingClientRect();
+            return [b.x, b.y, b.width, b.height];
+        }
+    )"""
+    geom_before = e2e_page.evaluate(measure_js)
+
+    # Instrument real window.receiveUpdate to track exact applyView calls per revision and simulate
+    # BOTH return-false and throw projection failures across button & f5 trigger modes.
+    fail_rev5_mode = "false" if trigger_mode == "button" else "throw"
+    fail_rev6_mode = "throw" if trigger_mode == "button" else "false"
+    e2e_page.evaluate(
+        """([mode5, mode6]) => {
+            window.__origReceiveA8 = window.receiveUpdate;
+            window.__a8ApplyCalls = [];
+            window.__a8FailRev6Once = true;
+            window.__a8FailRev5Once = true;
+            window.receiveUpdate = function(data) {
+                const rev = data && data.work_coverage ? data.work_coverage.revision : null;
+                window.__a8ApplyCalls.push(rev);
+                if (rev === 5 && window.__a8FailRev5Once) {
+                    window.__a8FailRev5Once = false;
+                    if (mode5 === 'false') return false;
+                    throw new Error('Live DOM projection threw at rev 5');
+                }
+                if (rev === 6 && window.__a8FailRev6Once) {
+                    window.__a8FailRev6Once = false;
+                    if (mode6 === 'false') return false;
+                    throw new Error('Live DOM projection threw at rev 6');
+                }
+                return window.__origReceiveA8.call(this, data);
+            };
+        }""",
+        [fail_rev5_mode, fail_rev6_mode],
+    )
+
+    reword_calls: list[dict] = []
+    committed_status_calls: list[int] = []
+    # Sequence of committed /session/status?committed=1 responses:
+    # 1: rev 2 (initial read, failed 'bei')
+    # 2: rev 5 (post-recovery committed read, complete 'bei'; applyView fails -> saved_view_failed, floor=5)
+    # 3: rev 3 (stale refresh with complete 'bei' -> MUST have 0 applyView calls!)
+    # 4: rev 9 (wrong-lemma 'der' only -> floor MUST stay 5)
+    # 5: rev 6 (valid complete 'bei', second applyView failure -> floor advances to 6!)
+    # 6: rev 5 (stale refresh < floor 6 -> MUST have 0 applyView calls!)
+    # 7: rev 6 (valid complete 'bei', applyView succeeds -> settles ONCE!)
+    plan = [
+        {"rev": 2, "mode": "initial"},
+        {"rev": 5, "mode": "complete"},
+        {"rev": 3, "mode": "complete"},
+        {"rev": 9, "mode": "wrong_lemma"},
+        {"rev": 6, "mode": "complete"},
+        {"rev": 5, "mode": "complete"},
+        {"rev": 6, "mode": "complete"},
+    ]
+
+    def _route_status(route) -> None:
+        if "committed=1" not in route.request.url:
+            route.continue_()
+            return
+        idx = len(committed_status_calls)
+        committed_status_calls.append(idx)
+        resp = route.fetch()
+        body = resp.json()
+        if idx < len(plan):
+            step = plan[idx]
+            cov = body["data"]["work_coverage"]
+            cov["revision"] = step["rev"]
+            if step["mode"] == "wrong_lemma":
+                body["data"]["unresolved_work"] = {"text": {"state": "complete", "sentence_indices": []}, "lemmas": []}
+                cov["lemmas"] = [{"sentence_idx": 1, "token_order": 0, "state": "complete", "target_lemma": "der"}]
+        route.fulfill(response=resp, json=body)
+
+    e2e_page.route("**/session/reword", lambda r: (reword_calls.append(r.request.post_data_json or {}), r.continue_()))
+    e2e_page.route("**/session/status?*", _route_status)
+    try:
+        # 1. Trigger Update (button or F5): rev 2 -> real Re-word -> rev 5 (projection fails -> saved_view_failed)
+        _trigger_update(e2e_page, trigger_mode)
+        expect(status_region).to_be_visible()
+        expect(status_region).to_have_attribute("data-update-phase", "saved_view_failed")
+        expect(e2e_page.locator("#kw-btn-update")).to_be_disabled()
+        assert len(reword_calls) == 1
+        assert len(committed_status_calls) == 2
+        assert e2e_page.locator(".kw-toast-success", has_text="Session updated").count() == 0
+
+        # 2. Press F5 while #kw-btn-update is disabled in saved_view_failed -> 0 extra reword/status, stays locked
+        e2e_page.keyboard.press("F5")
+        expect(status_region).to_be_visible()
+        expect(status_region).to_have_attribute("data-update-phase", "saved_view_failed")
+        assert len(reword_calls) == 1
+        assert len(committed_status_calls) == 2
+
+        # 3. Dismiss status banner, then press F5 -> re-projects retained saved_view_failed without rerunning recovery
+        status_region.get_by_role("button", name="Dismiss", exact=True).click()
+        expect(status_region).to_be_hidden()
+        e2e_page.keyboard.press("F5")
+        expect(status_region).to_be_visible()
+        expect(status_region).to_have_attribute("data-update-phase", "saved_view_failed")
+        assert len(reword_calls) == 1
+        assert len(committed_status_calls) == 2
+
+        # 4. Refresh view receives stale rev 3 (complete 'bei') -> 0 applyView calls for rev 3, stays saved_view_failed
+        _expire_toasts(e2e_page)
+        refresh_btn = status_region.get_by_role("button", name="Refresh view", exact=True)
+        refresh_btn.click()
+        expect(e2e_page.locator(".kw-toast-error").last).to_contain_text("View refresh failed")
+        expect(status_region).to_have_attribute("data-update-phase", "saved_view_failed")
+        expect(e2e_page.locator("#kw-btn-update")).to_be_disabled()
+        calls_after_3 = e2e_page.evaluate("() => window.__a8ApplyCalls.slice()")
+        assert 3 not in calls_after_3, calls_after_3
+        assert len(reword_calls) == 1
+
+        # 5. Refresh view receives wrong-lemma 'der' at rev 9 -> stays saved_view_failed, floor stays 5
+        _expire_toasts(e2e_page)
+        refresh_btn.click()
+        expect(e2e_page.locator(".kw-toast-info").last).to_contain_text("recovery status is unchanged")
+        expect(status_region).to_have_attribute("data-update-phase", "saved_view_failed")
+        assert len(reword_calls) == 1
+
+        # 6. Refresh view receives valid 'bei' at rev 6 with second projection failure -> raises floor to 6!
+        _expire_toasts(e2e_page)
+        refresh_btn.click()
+        expect(e2e_page.locator(".kw-toast-error").last).to_contain_text("View refresh failed")
+        expect(status_region).to_have_attribute("data-update-phase", "saved_view_failed")
+        assert len(reword_calls) == 1
+
+        # 7. Refresh view receives stale rev 5 (< floor 6) -> 0 applyView calls for this stale rev 5!
+        _expire_toasts(e2e_page)
+        rev5_before = e2e_page.evaluate("() => window.__a8ApplyCalls.filter(r => r === 5).length")
+        refresh_btn.click()
+        expect(e2e_page.locator(".kw-toast-error").last).to_contain_text("View refresh failed")
+        expect(status_region).to_have_attribute("data-update-phase", "saved_view_failed")
+        rev5_after = e2e_page.evaluate("() => window.__a8ApplyCalls.filter(r => r === 5).length")
+        assert rev5_after == rev5_before, (rev5_before, rev5_after)
+        assert len(reword_calls) == 1
+
+        # 8. Pending inline edit + Refresh view receives valid rev 6 -> saves edit first, settles ONCE!
+        save_order: list[str] = []
+        e2e_page.route("**/session/save", lambda r: (save_order.append("save"), r.continue_()))
+        try:
+            haus_trans = e2e_page.locator('[data-testid="kw-lemma-row"]').filter(
+                has=e2e_page.locator('[data-testid="kw-cell-lemma"]', has_text="Haus")
+            ).first.get_by_test_id("kw-cell-translation")
+            haus_trans.dblclick()
+            editor = e2e_page.get_by_test_id("kw-cell-editor")
+            editor.fill(f"a8-pending-{trigger_mode}")
+            e2e_page.keyboard.press("Enter")
+            assert e2e_page.evaluate("() => window.isDirty()") is True
+
+            _expire_toasts(e2e_page)
+            refresh_btn.click()
+            expect(e2e_page.locator(".kw-toast-info").last).to_contain_text("saved updates applied")
+            expect(e2e_page.get_by_test_id("kw-update-status")).to_have_attribute("data-update-phase", "succeeded")
+            expect(e2e_page.get_by_test_id("kw-update-status")).to_be_hidden()
+            expect(e2e_page.locator("#kw-btn-update")).to_be_enabled()
+            assert save_order == ["save"]
+            assert len(reword_calls) == 1
+        finally:
+            e2e_page.unroute("**/session/save")
+
+        assert any(
+            w["lemma"] == "Haus" and w["word_destination"] == f"a8-pending-{trigger_mode}"
+            for w in e2e_world.get_words(zid)
+        )
+
+        # 9. Explicit Reload button flushes pending saves and triggers onSessionReload cleanly
+        e2e_page.evaluate(
+            "() => { window.__a8Reloads = 0; window.onSessionReload = () => { window.__a8Reloads += 1; }; "
+            "const btn = document.getElementById('kw-update-reload'); if (btn) btn.click(); }"
+        )
+        e2e_page.wait_for_function("() => window.__a8Reloads === 1")
+
+        # 10. Layout geometry stayed invariant across all Update/F5/Refresh transitions
+        geom_after = e2e_page.evaluate(measure_js)
+        for before_box, after_box in zip(geom_before, geom_after):
+            for bv, av in zip(before_box, after_box):
+                assert abs(av - bv) < 0.5, (geom_before, geom_after)
+    finally:
+        e2e_page.unroute("**/session/status?*", _route_status)
+        e2e_page.unroute("**/session/reword")
+        e2e_page.evaluate("() => { if (window.__origReceiveA8) window.receiveUpdate = window.__origReceiveA8; }")

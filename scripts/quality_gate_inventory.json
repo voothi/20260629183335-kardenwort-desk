@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "reviewed_revision": "b94354c+step723-phase6",
-  "total_collected": 844,
+  "reviewed_revision": "af19678+step723-phase7",
+  "total_collected": 847,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -189,6 +189,17 @@
       "e2e"
     ],
     "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase6_a6_beim_overview_export_resend_active_token_and_project[chromium]": [
+      "e2e"
+    ],
+    "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-button]": [
+      "e2e",
+      "parametrize"
+    ],
+    "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-f5]": [
+      "e2e",
+      "parametrize"
+    ],
+    "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_revision_floor_matrix_and_edge_contracts[chromium]": [
       "e2e"
     ],
     "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]": [
@@ -3046,6 +3057,9 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase6_a6_beim_overview_export_resend_active_token_and_project[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-button]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-f5]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_revision_floor_matrix_and_edge_contracts[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -3836,6 +3850,9 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase6_a6_beim_overview_export_resend_active_token_and_project[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-button]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-f5]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_revision_floor_matrix_and_edge_contracts[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -4729,6 +4746,9 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase6_a6_beim_overview_export_resend_active_token_and_project[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-button]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-f5]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_revision_floor_matrix_and_edge_contracts[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -5629,6 +5649,9 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase6_a6_beim_overview_export_resend_active_token_and_project[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-button]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-f5]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_revision_floor_matrix_and_edge_contracts[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -6088,6 +6111,9 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase6_a6_beim_overview_export_resend_active_token_and_project[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-button]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-f5]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_revision_floor_matrix_and_edge_contracts[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -6884,6 +6910,9 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase6_a6_beim_overview_export_resend_active_token_and_project[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-button]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-f5]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_revision_floor_matrix_and_edge_contracts[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -8158,6 +8187,9 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase6_a6_beim_overview_export_resend_active_token_and_project[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-button]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-f5]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_revision_floor_matrix_and_edge_contracts[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -9065,6 +9097,9 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase6_a6_beim_overview_export_resend_active_token_and_project[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-button]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-f5]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_revision_floor_matrix_and_edge_contracts[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -9925,6 +9960,9 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase6_a6_beim_overview_export_resend_active_token_and_project[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-button]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls[chromium-f5]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase7_a8_revision_floor_matrix_and_edge_contracts[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",

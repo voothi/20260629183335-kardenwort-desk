@@ -300,7 +300,7 @@
             coordLemmas: lemRes.coordLemmas
         };
     }
-    function validateCoverage(cov, origin, minRevision) {
+    function validateCoverageHeader(cov, origin, minRevision) {
         if (!isPlainObject(cov)) return {valid: false, reason: 'Committed coverage evidence is unavailable'};
         if (cov.version !== COVERAGE_VERSION || cov.available !== true) {
             return {valid: false, reason: 'Committed coverage evidence is incompatible or unavailable'};
@@ -311,6 +311,11 @@
         if (!coverageRevisionValid(cov, minRevision)) {
             return {valid: false, reason: 'Committed coverage revision is stale or invalid'};
         }
+        return {valid: true, reason: ''};
+    }
+    function validateCoverage(cov, origin, minRevision) {
+        var header = validateCoverageHeader(cov, origin, minRevision);
+        if (!header.valid) return header;
         return validateCoverageArrays(cov);
     }
     function bucketStateForIndex(buckets, idxKey) {
@@ -567,8 +572,23 @@
             ? 'unresolved work remains: committed coverage disagrees with unresolved buckets'
             : 'Committed coverage disagrees with unresolved work';
     }
-    function checkCommittedResolution(requested, afterPayload, origin) {
-        var check = validateResolutionInputs(afterPayload, origin, requested.revision);
+    function resolveMinRevision(requested, minRevision) {
+        return minRevision !== undefined ? minRevision : requested.revision;
+    }
+    function seedInitialMinRevision(item, data, work) {
+        var cov = data ? data.work_coverage : undefined;
+        if (isPlainObject(cov) && cov.available === true && work.revision !== undefined) {
+            item.minRevision = work.revision;
+        }
+    }
+    function advanceMinRevision(item, data) {
+        var cov = data ? data.work_coverage : undefined;
+        if (!isPlainObject(cov) || !strictCovRevision(cov.revision)) return;
+        var rev = Number(cov.revision);
+        if (item.minRevision === undefined || rev > item.minRevision) item.minRevision = rev;
+    }
+    function checkCommittedResolution(requested, afterPayload, origin, minRevision) {
+        var check = validateResolutionInputs(afterPayload, origin, resolveMinRevision(requested, minRevision));
         if (!check.valid) return invalidResolution(check.reason);
         var afterWork = afterPayload.unresolved_work;
         if (textResolutionUncertain(requested, afterWork) || lemmaResolutionUncertain(requested, afterWork)) {
@@ -642,10 +662,10 @@
         if (!allCommandsCommitted(outcomes) || resolution.unresolved) return false;
         return Boolean(readOutcome.applyError) || outcomes.some(function(o) { return o.status === 'saved_view_failed'; });
     }
-    function evaluateRecoverySettlement(outcomes, requested, readOutcome, origin) {
+    function evaluateRecoverySettlement(outcomes, requested, readOutcome, origin, minRevision) {
         if (readOutcome.error) return classifyReadErrorSettlement(outcomes, readOutcome);
         var hasUnknownCmd = outcomes.some(function(o) { return o.status === 'unknown'; });
-        var resolution = checkCommittedResolution(requested, readOutcome.payload, origin);
+        var resolution = checkCommittedResolution(requested, readOutcome.payload, origin, minRevision);
         if (hasUnknownCmd || !resolution.valid) {
             var unkBase = {phase: 'unknown', message: 'Update outcome unknown; ' + composeRecoveryMessage(outcomes, resolution), toastKind: 'error'};
             return appendProjectionEvidence(unkBase, readOutcome);
@@ -685,6 +705,7 @@
                 if (!active(item)) throw new Error('Inactive Update origin');
                 var data = view(response, item.origin.session);
                 var work = recoveryPlan(data, item.origin);
+                seedInitialMinRevision(item, data, work);
                 applyView(data);
                 return work;
             }, function(err) {
@@ -711,11 +732,20 @@
                 return {payload: data, error: null, errorText: '', applyError: applyErr, applyErrorText: options.error(applyErr)};
             }
         }
+        function applyCommittedAfter(item, data) {
+            var ev = item.recoveryEvidence;
+            var resolution = checkCommittedResolution(ev.requested, data, item.origin, item.minRevision);
+            if (!resolution.valid) {
+                return {payload: data, error: null, errorText: '', applyError: null, applyErrorText: ''};
+            }
+            if (!resolution.unresolved) advanceMinRevision(item, data);
+            return safeApplyAfter(item, data);
+        }
         function readCommittedAfter(item, retriesLeft) {
             var left = retriesLeft === undefined ? 1 : retriesLeft;
             return options.read(item.origin, {committed: true, fresh: true}).then(function(response) {
                 if (!active(item)) throw new Error('Inactive Update origin');
-                return safeApplyAfter(item, view(response, item.origin.session));
+                return applyCommittedAfter(item, view(response, item.origin.session));
             }, function(err) {
                 if (isRetryableStaleRead(item, err, left)) return readCommittedAfter(item, left - 1);
                 return {payload: null, error: err, errorText: options.error(err), applyError: null, applyErrorText: ''};
@@ -728,7 +758,7 @@
                 if (!active(item)) throw new Error('Inactive Update origin');
                 item.recoveryEvidence = {requested: work, outcomes: outcomes};
                 return readCommittedAfter(item).then(function(readOutcome) {
-                    return evaluateRecoverySettlement(outcomes, work, readOutcome, item.origin);
+                    return evaluateRecoverySettlement(outcomes, work, readOutcome, item.origin, item.minRevision);
                 });
             });
         }
@@ -754,7 +784,7 @@
                 options.project(request.state);
                 return request.promise;
             }
-            var item = {origin: options.origin(), id: ++sequence, state: {phase: 'saving', message: 'Updating...'}};
+            var item = {origin: options.origin(), id: ++sequence, state: {phase: 'saving', message: 'Updating...'}, minRevision: undefined};
             request = item;
             options.project(item.state);
             item.promise = Promise.resolve().then(options.save).then(function() {
@@ -774,8 +804,31 @@
             if (!request || !active(request) || request.state.phase !== 'saved_view_failed') return false;
             var ev = request.recoveryEvidence;
             if (!ev || !allCommandsCommitted(ev.outcomes)) return false;
-            var resolution = checkCommittedResolution(ev.requested, freshData, origin);
+            var resolution = checkCommittedResolution(ev.requested, freshData, origin, request.minRevision);
             return resolution.valid && !resolution.unresolved;
+        }
+        function activeFlooredRequest() {
+            if (!request || !active(request)) return null;
+            if (request.state.phase === 'saved_view_failed' || request.minRevision !== undefined) return request;
+            return null;
+        }
+        function gateRefreshProjection(origin, freshData) {
+            var floored = activeFlooredRequest();
+            if (floored) {
+                var check = validateCoverageHeader(freshData.work_coverage, origin, floored.minRevision);
+                if (!check.valid) throw new Error(check.reason);
+            } else if (freshData.work_coverage !== undefined) {
+                assertInitialCovHeader(freshData.work_coverage, origin);
+            }
+            if (canUpgradeSavedViewFailure(origin, freshData)) advanceMinRevision(request, freshData);
+        }
+        function applyRefreshResponse(origin, startSeq, myRefreshSeq, response) {
+            if (!response || isRefreshStale(origin, startSeq, myRefreshSeq)) return;
+            var freshData = view(response, origin.session);
+            gateRefreshProjection(origin, freshData);
+            applyView(freshData);
+            if (isRefreshStale(origin, startSeq, myRefreshSeq)) return;
+            finishRefresh(origin, freshData);
         }
         function finishRefresh(origin, freshData) {
             if (canUpgradeSavedViewFailure(origin, freshData)) {
@@ -808,10 +861,7 @@
                 if (isRefreshStale(origin, startSeq, myRefreshSeq)) return null;
                 return readRefresh(origin, startSeq, myRefreshSeq, 1);
             }).then(function(response) {
-                if (!response || isRefreshStale(origin, startSeq, myRefreshSeq)) return;
-                var freshData = view(response, origin.session);
-                applyView(freshData);
-                finishRefresh(origin, freshData);
+                applyRefreshResponse(origin, startSeq, myRefreshSeq, response);
             }).catch(function(error) {
                 if (isRefreshStale(origin, startSeq, myRefreshSeq)) return;
                 options.notify('View refresh failed: ' + options.error(error), 'error');
