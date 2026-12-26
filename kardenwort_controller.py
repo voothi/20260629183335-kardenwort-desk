@@ -27,6 +27,7 @@ from kardenwort_admin_contracts import (
     parse_admin_membership_token,
 )
 import kardenwort_bundle_contracts as bundle_contracts
+import kardenwort_export_publication as export_publication
 import kardenwort_tsv_contracts as tsv_contracts
 from kardenwort_translation_validation import sanitize_translation_value
 import kardenwort_reword as reword
@@ -4149,6 +4150,7 @@ class SessionArbiter:
     ) -> Dict[str, Any]:
         session_zid = _validate_http_session_zid(session_zid, field_name="session_zid")
         req_zid = _validate_optional_http_zid(zid) or generate_unique_zid()
+        validated_lang = _validate_optional_http_language(language)
         try:
             bundle_contracts.validate_save_deltas_batch(deltas)
         except bundle_contracts.BundleContractError as exc:
@@ -4168,7 +4170,7 @@ class SessionArbiter:
                 resolved_paths=self.resolved_paths,
                 fingerprint=fingerprint,
                 zid=req_zid,
-                language=language or memo_lang,
+                language=validated_lang or _validate_optional_http_language(memo_lang),
                 snapshot_out=committed_snapshot if (pre_id is not None and is_sqlite) else None,
                 explicit_session_key=True,
             )
@@ -4228,9 +4230,15 @@ class SessionArbiter:
         candidate = path or memo.get('tsv_path')
         if candidate:
             return Path(candidate)
-        language = memo.get('language') or self.config.get(SEC_SETTINGS, 'default_language', fallback='en')
+        language = (
+            _validate_optional_http_language(memo.get('language'))
+            or self.config.get(SEC_SETTINGS, 'default_language', fallback='en')
+        )
         results = resolve_results_dir(self.resolved_paths, self.config)
-        return find_working_tsv(results, session_zid, language, storage_adapter=adapter) or results / f'{session_zid}.{language}.tsv'
+        return (
+            find_working_tsv(results, session_zid, language, storage_adapter=adapter, allow_direct_path=False)
+            or results / f'{session_zid}.{language}.tsv'
+        )
 
     @staticmethod
     def _prepare_legacy_retext(adapter, path, memo):
@@ -4398,9 +4406,10 @@ class SessionArbiter:
 
     @operation_preferences
     def retext_session(self, session_zid, language=None, text_mode='single', zid=None, request_id=None):
+        session_zid = _validate_http_session_zid(session_zid, field_name="session_zid")
         request_id = validated_retext_request_id(request_id)
-        req_zid = zid or generate_unique_zid()
-        language = language or self.config.get(SEC_SETTINGS, 'default_language', fallback='en')
+        req_zid = _validate_optional_http_zid(zid) or generate_unique_zid()
+        language = _validate_optional_http_language(language) or self.config.get(SEC_SETTINGS, 'default_language', fallback='en')
         target = self.config.get(SEC_SETTINGS, 'default_target_language', fallback='ru')
         adapter = getattr(self, 'storage_adapter', None) or get_storage_adapter(self.config, self.resolved_paths)
         records = self._read_retext_sentences(adapter, session_zid)
@@ -5124,11 +5133,13 @@ class SessionArbiter:
         progressive_generation: Optional[int] = None,
         progressive_queue: Optional[Any] = None,
     ) -> Dict[str, Any]:
+        session_zid = _validate_http_session_zid(session_zid, field_name="session_zid")
+        language = _validate_optional_http_language(language)
         try:
             reword.validate_session_targets(session_zid, target_coordinates)
         except ValueError as exc:
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
-        req_zid = zid or generate_unique_zid()
+        req_zid = _validate_optional_http_zid(zid) or generate_unique_zid()
         if sentence_idx is not None:
             try:
                 sentence_idx = reword.index_value(sentence_idx)
@@ -5146,7 +5157,11 @@ class SessionArbiter:
         is_sqlite = (getattr(storage_adapter, 'backend_name', '') == 'sqlite')
 
         results_dir = resolve_results_dir(self.resolved_paths, self.config)
-        tsv_path = session_zid if is_sqlite else find_working_tsv(results_dir, session_zid, lang, storage_adapter=storage_adapter)
+        tsv_path = (
+            session_zid
+            if is_sqlite
+            else find_working_tsv(results_dir, session_zid, lang, storage_adapter=storage_adapter, allow_direct_path=False)
+        )
         if not tsv_path:
             tsv_path = results_dir / f"{session_zid}.{lang}.tsv"
 
@@ -5506,16 +5521,21 @@ class SessionArbiter:
         zid: Optional[str] = None,
         trace_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        session_zid = _validate_http_session_zid(session_zid, field_name="session_zid")
+        safe_lang = _validate_optional_http_language(language) or "en"
+        safe_target = _validate_optional_http_language(target_lang, field_name="target_lang") or "ru"
+        safe_zid = _validate_optional_http_zid(zid)
+        safe_trace = _validate_optional_http_trace_id(trace_id)
         return self.enrichment_queue.enqueue_progressive_task(
             session_zid=session_zid,
             arbiter=self,
-            language=language,
-            target_lang=target_lang,
+            language=safe_lang,
+            target_lang=safe_target,
             text_mode=text_mode,
             prompt_name=prompt_name,
             skip_intellifiller=skip_intellifiller,
-            zid=zid,
-            trace_id=trace_id,
+            zid=safe_zid,
+            trace_id=safe_trace,
         )
 
     def propagate_translations_to_siblings(
@@ -5699,11 +5719,15 @@ class SessionArbiter:
         token_orders: Optional[List[Any]] = None,
         target_coordinates=None,
     ) -> Dict[str, Any]:
+        session_zid = _validate_http_session_zid(session_zid, field_name="session_zid")
+        language = _validate_optional_http_language(language)
+        target_lang = _validate_optional_http_language(target_lang, field_name="target_lang")
+        trace_id = _validate_optional_http_trace_id(trace_id)
         try:
             reword.validate_session_targets(session_zid, target_coordinates)
         except ValueError as exc:
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
-        req_zid = zid or generate_unique_zid()
+        req_zid = _validate_optional_http_zid(zid) or generate_unique_zid()
         eff_trace_id = trace_id or f"{session_zid}:retry"
         lang = language or self.config.get(SEC_SETTINGS, 'default_language', fallback='en')
         target_l = target_lang or self.config.get(SEC_SETTINGS, 'default_target_language', fallback='ru')
@@ -5726,7 +5750,9 @@ class SessionArbiter:
 
         results_dir = resolve_results_dir(self.resolved_paths, self.config)
         if not tsv_path:
-            tsv_path = find_working_tsv(results_dir, session_zid, lang, storage_adapter=storage_adapter)
+            tsv_path = find_working_tsv(
+                results_dir, session_zid, lang, storage_adapter=storage_adapter, allow_direct_path=False
+            )
             if not tsv_path:
                 tsv_path = results_dir / f"{session_zid}.{lang}.tsv"
 
@@ -6321,51 +6347,8 @@ def _sync_request_language(req_cfg, shared_cfg, lang_res):
     req_cfg.set(SEC_SETTINGS, 'default_language', lang_res['language'])
 
 
-_URL_TOKEN_PARAM_RE = re.compile(
-    r'([?&#](?:token|api_token|api_key)=)([^&#\s"\']+)',
-    re.IGNORECASE,
-)
-_BEARER_TOKEN_RE = re.compile(
-    r'\b(authorization\s*[:=]\s*)?(bearer\s+)([^\s"\',;]+)',
-    re.IGNORECASE,
-)
-_SECRET_KV_RE = re.compile(
-    r'''\b(x-api-token|x-api-key|api[-_]?key|api[-_]?token|password|secret)\b(["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)''',
-    re.IGNORECASE,
-)
-_POSIX_PATH_ROOTS = r'/(?:home|Users|tmp|var|etc|opt|usr|mnt|srv|private)/'
-_PATH_END_BOUND = r'(?=$|[\s\'",;)\]:]|\.(?:$|[\s\'",;)\]]))'
-_PATH_EXT_STOP = r'\.[A-Za-z0-9]{1,8}' + _PATH_END_BOUND
-_PATH_DIR_GUARD = rf'(?!{_PATH_EXT_STOP}|(?i:\bhttps?/)|\s[/\\])'
-_WIN_DIR_SEG = rf'(?:{_PATH_DIR_GUARD}[^/\\:*?"<>|\r\n\'",;])+[/\\]'
-_WIN_FILE_EXT = rf'[^\s/\\:*?"<>|\r\n\'",;)]+(?: [^\s/\\:*?"<>|\r\n\'",;)]+)*?{_PATH_EXT_STOP}'
-_WIN_FILE_PLAIN = r'[^\s/\\:*?"<>|\r\n\'",;)]+'
-_POSIX_DIR_SEG = rf'(?:{_PATH_DIR_GUARD}[^/\r\n\'",;:])+/'
-_POSIX_FILE_EXT = rf'[^\s/\r\n\'",;:)]+(?: [^\s/\r\n\'",;:)]+)*?{_PATH_EXT_STOP}'
-_POSIX_FILE_PLAIN = r'[^\s/\r\n\'",;:)]+'
-
-_UNC_PATH_RE = re.compile(
-    r'(?<=[\'"])(?:\\\\|(?<![A-Za-z0-9_:])//)(?:\?[/\\])?[^\'"\r\n]+(?=[\'"])'
-    r'|(?:\\\\|(?<![A-Za-z0-9_:])//)(?:\?[/\\])?[^\s/\\:*?"<>|\r\n\'",;)]+[/\\][^\s\r\n\'",;)]+'
-)
-_PRIVATE_EXPORT_PATH_RE = re.compile(
-    r'(?:[^\s\'",;)\]]*[/\\])?_kardenwort_exports[/\\](?:\.m|detached_import)(?:[/\\][^\s\'",;)\]]*)?',
-    re.IGNORECASE,
-)
-_WIN_PATH_RE = re.compile(
-    rf'(?<=[\'"])[A-Za-z]:[/\\][^\'"\r\n]+(?=[\'"])'
-    rf'|[A-Za-z]:[/\\](?:{_WIN_DIR_SEG})*(?:{_WIN_FILE_EXT}|{_WIN_FILE_PLAIN})'
-)
-_POSIX_PATH_RE = re.compile(
-    rf'(?<=[\'"]){_POSIX_PATH_ROOTS}[^\'"\r\n]+(?=[\'"])'
-    rf'|(?<![A-Za-z0-9_:])(?:{_POSIX_PATH_ROOTS})(?:{_POSIX_DIR_SEG})*(?:{_POSIX_FILE_EXT}|{_POSIX_FILE_PLAIN})'
-)
-
-
 def _redact_url_tokens(text: str) -> str:
-    if not text:
-        return ""
-    return _URL_TOKEN_PARAM_RE.sub(r'\1[REDACTED]', str(text))
+    return bundle_contracts.redact_url_tokens(text)
 
 
 def _controller_error_secrets(server: Any) -> Tuple[str, ...]:
@@ -6378,18 +6361,7 @@ def _controller_error_secrets(server: Any) -> Tuple[str, ...]:
 
 
 def _redact_unhandled_error(text: str, secrets: Tuple[str, ...] = ()) -> str:
-    if not text:
-        return ""
-    redacted = _redact_url_tokens(str(text))
-    redacted = _BEARER_TOKEN_RE.sub(lambda m: f"{m.group(1) or ''}{m.group(2)}[REDACTED]", redacted)
-    redacted = _SECRET_KV_RE.sub(r'\1\2[REDACTED]', redacted)
-    redacted = _UNC_PATH_RE.sub('[PATH]', redacted)
-    redacted = _PRIVATE_EXPORT_PATH_RE.sub('[PATH]', redacted)
-    redacted = _WIN_PATH_RE.sub('[PATH]', redacted)
-    redacted = _POSIX_PATH_RE.sub('[PATH]', redacted)
-    if secrets:
-        redacted = provider_diagnostics.redact_values(redacted, secrets)
-    return redacted
+    return bundle_contracts.redact_sensitive_text(text, secrets)
 
 
 def _tokens_match(provided_token: Any, expected_api_key: str) -> bool:
@@ -6455,6 +6427,140 @@ def _validate_optional_http_zid(raw: Any) -> Optional[str]:
     if raw is None:
         return None
     return _validate_http_session_zid(raw, field_name="zid")
+
+
+def _validate_optional_http_language(
+    raw: Any,
+    *,
+    field_name: str = "language",
+    allow_empty: bool = True,
+) -> Optional[str]:
+    try:
+        return bundle_contracts.validate_optional_session_language(
+            raw, field_name=field_name, allow_empty=allow_empty
+        )
+    except bundle_contracts.BundleContractError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, exc.message) from exc
+
+
+def _validate_optional_http_trace_id(raw: Any, *, field_name: str = "trace_id") -> Optional[str]:
+    try:
+        return bundle_contracts.validate_optional_trace_id(raw, field_name=field_name)
+    except bundle_contracts.BundleContractError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, exc.message) from exc
+
+
+def _resolve_render_tsv_candidate(raw_tsv: str, results_abs: Path) -> Tuple[Path, Optional[os.stat_result]]:
+    cand = Path(os.path.abspath(raw_tsv)) if os.path.isabs(raw_tsv) else Path(os.path.abspath(str(results_abs / raw_tsv)))
+    try:
+        st = export_publication._lstat_or_missing(cand, label="render TSV")
+        return Path(os.path.realpath(str(cand))), st
+    except (export_publication.ExportPublicationError, OSError, ValueError) as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Invalid 'tsv' path.") from exc
+
+
+def _validate_http_render_tsv(raw_tsv: Any, resolved_paths: Any, config: Any) -> Optional[str]:
+    if raw_tsv is None or raw_tsv == "":
+        return None
+    if not isinstance(raw_tsv, str) or "\x00" in raw_tsv:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Invalid 'tsv' path.")
+    results_dir = resolve_results_dir(resolved_paths, config)
+    if results_dir is None:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'tsv' cannot be resolved without results directory.")
+    results_abs = Path(os.path.abspath(str(results_dir)))
+    results_real = Path(os.path.realpath(str(results_abs)))
+    cand_real, st = _resolve_render_tsv_candidate(raw_tsv, results_abs)
+    if cand_real == results_real or not cand_real.is_relative_to(results_real):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'tsv' must stay inside results directory.")
+    if st is not None and not export_publication._is_valid_real_reg(st):
+        raise StructuredError(ErrorCode.INVALID_STATE, "Refusing 'tsv' through symlink or non-regular file.")
+    return str(cand_real)
+
+
+def _parse_retext_body(body: Dict[str, Any]) -> Tuple[str, Optional[str], Optional[str]]:
+    raw_sid = body.get('session_zid')
+    if not raw_sid:
+        raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+    return (
+        _validate_http_session_zid(raw_sid, field_name="session_zid"),
+        _validate_optional_http_language(body.get('language')),
+        _validate_optional_http_zid(body.get('zid')),
+    )
+
+
+def _parse_reword_body_identity(body: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    raw_sid = body.get('session_zid')
+    if not raw_sid:
+        raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+    return (
+        _validate_http_session_zid(raw_sid, field_name="session_zid"),
+        _validate_optional_http_language(body.get('language')),
+    )
+
+
+def _parse_retry_body_identity(
+    body: Dict[str, Any],
+) -> Tuple[str, Optional[str], Optional[str], Optional[str], Optional[str]]:
+    raw_sid = body.get('session_zid') or body.get('zid')
+    if not raw_sid:
+        raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+    return (
+        _validate_http_session_zid(raw_sid, field_name="session_zid"),
+        _validate_optional_http_zid(body.get('zid')),
+        _validate_optional_http_language(body.get('language')),
+        _validate_optional_http_language(body.get('target_lang'), field_name="target_lang"),
+        _validate_optional_http_trace_id(body.get('trace_id')),
+    )
+
+
+def _parse_progressive_enqueue_body(
+    body: Dict[str, Any],
+) -> Tuple[str, str, str, Optional[str], Optional[str]]:
+    raw_sid = body.get('session_zid') or body.get('zid')
+    if not raw_sid:
+        raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+    return (
+        _validate_http_session_zid(raw_sid, field_name="session_zid"),
+        _validate_optional_http_language(body.get('language')) or 'en',
+        _validate_optional_http_language(body.get('target_lang'), field_name="target_lang") or 'ru',
+        _validate_optional_http_zid(body.get('zid')),
+        _validate_optional_http_trace_id(body.get('trace_id')),
+    )
+
+
+def _first_body_or_qs_value(body: Dict[str, Any], qs: Dict[str, List[str]], keys: Sequence[str]) -> Any:
+    for key in keys:
+        val = body.get(key)
+        if val:
+            return val
+    for key in keys:
+        vals = qs.get(key)
+        if vals and vals[0]:
+            return vals[0]
+    return None
+
+
+def _parse_render_identity(
+    body: Dict[str, Any],
+    qs: Dict[str, List[str]],
+    resolved_paths: Any,
+    config: Any,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    raw_sid = _first_body_or_qs_value(body, qs, ('session_zid', 'zid'))
+    raw_lang = _first_body_or_qs_value(body, qs, ('language', 'lang'))
+    raw_tsv = _first_body_or_qs_value(body, qs, ('tsv',))
+    session_zid = _validate_http_session_zid(raw_sid, field_name="session_zid") if raw_sid else None
+    language = _validate_optional_http_language(raw_lang) if raw_lang is not None else None
+    tsv_path = _validate_http_render_tsv(raw_tsv, resolved_paths, config)
+    return session_zid, language, tsv_path
+
+
+def _parse_tag_identity(body: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    raw_sid = body["session_zid"]
+    sid = raw_sid.strip() if isinstance(raw_sid, str) else raw_sid
+    session_zid = _validate_http_session_zid(sid, field_name="session_zid")
+    language = _validate_optional_http_language(body["language"], field_name="language", allow_empty=False)
+    return session_zid, language
 
 
 _ADMIN_DB_SECURITY_ERROR_CODES: Dict[str, ErrorCode] = {
@@ -7369,7 +7475,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             "selected_row_ids": selected_rows,
             "req_zid": req_zid,
             "trace_id": trace_id,
-            "language": body.get('language'),
+            "language": _validate_optional_http_language(body.get('language')),
         }
 
     @staticmethod
@@ -7599,16 +7705,17 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         return
 
     @staticmethod
-    def _parse_session_save_body(body: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]], Optional[str]]:
+    def _parse_session_save_body(body: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]], Optional[str], Optional[str]]:
         session_zid = body.get('session_zid')
         if not session_zid:
             raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
         session_zid = _validate_http_session_zid(session_zid, field_name="session_zid")
         req_zid = _validate_optional_http_zid(body.get('zid'))
+        language = _validate_optional_http_language(body.get('language'))
         deltas = body.get('deltas', [])
         if not isinstance(deltas, list) or any(not isinstance(item, dict) for item in deltas):
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'deltas' must be a list of delta objects")
-        return session_zid, deltas, req_zid
+        return session_zid, deltas, req_zid, language
 
     def _route_session_save(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         if method != 'POST':
@@ -7616,12 +7723,12 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         body = self._read_json_body()
         self._authenticate_token(body, require_configured=True)
 
-        session_zid, deltas, req_zid = self._parse_session_save_body(body)
+        session_zid, deltas, req_zid, language = self._parse_session_save_body(body)
         params = dict(
             session_zid=session_zid,
             deltas=deltas,
             fingerprint=body.get('fingerprint'),
-            language=body.get('language'),
+            language=language,
             zid=req_zid,
         )
         try:
@@ -7644,12 +7751,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         body = self._read_json_body()
         self._authenticate_token(body, require_configured=True)
 
-        session_zid = body.get('session_zid')
-        if not session_zid:
-            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+        session_zid, language, req_zid = _parse_retext_body(body)
 
-        params = dict(session_zid=session_zid, language=body.get('language'),
-                      text_mode=body.get('text_mode', 'single'), zid=body.get('zid'))
+        params = dict(session_zid=session_zid, language=language,
+                      text_mode=body.get('text_mode', 'single'), zid=req_zid)
         if 'retext_request_id' in body:
             params['request_id'] = validated_retext_request_id(body['retext_request_id'])
         res = self.server.arbiter.retext_session(**params)
@@ -7662,13 +7767,11 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         body = self._read_json_body()
         self._authenticate_token(body, require_configured=True)
 
-        session_zid = body.get('session_zid')
+        session_zid, language = _parse_reword_body_identity(body)
         selected_rows = body.get('row_ids') if 'row_ids' in body else body.get('selected_rows')
         token_orders = body.get('token_orders')
         target_coordinates = body.get('target_coordinates')
         visual_indices = body.get('visual_indices')
-        if not session_zid:
-            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
 
         request_zid = generate_unique_zid()
         try:
@@ -7676,7 +7779,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 session_zid=session_zid,
                 selected_rows=selected_rows,
                 prompt=body.get('prompt'),
-                language=body.get('language'),
+                language=language,
                 zid=request_zid,
                 token_orders=token_orders,
                 target_coordinates=target_coordinates,
@@ -7702,9 +7805,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         body = self._read_json_body()
         self._authenticate_token(body, require_configured=True)
 
-        session_zid = body.get('session_zid') or body.get('zid')
-        if not session_zid:
-            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+        session_zid, req_zid, language, target_lang, trace_id = _parse_retry_body_identity(body)
 
         row_ids = _parse_retry_row_ids(body.get('row_ids', body.get('selected_rows')))
         token_orders = body.get('token_orders')
@@ -7712,10 +7813,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         res = self.server.arbiter.retry_session_rows(
             session_zid=session_zid,
             row_ids=row_ids,
-            language=body.get('language'),
-            target_lang=body.get('target_lang'),
-            zid=body.get('zid'),
-            trace_id=body.get('trace_id'),
+            language=language,
+            target_lang=target_lang,
+            zid=req_zid,
+            trace_id=trace_id,
             token_orders=token_orders,
             target_coordinates=body.get('target_coordinates'),
         )
@@ -7736,19 +7837,17 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if 'storage_owner' in body and body['storage_owner'] != progressive_storage_owner(operation_configuration(self.server.config), self.server.resolved_paths):
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Progressive storage owner differs from controller')
 
-        session_zid = body.get('session_zid') or body.get('zid')
-        if not session_zid:
-            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+        session_zid, language, target_lang, req_zid, trace_id = _parse_progressive_enqueue_body(body)
 
         res = self.server.arbiter.enqueue_progressive_translation(
             session_zid=session_zid,
-            language=body.get('language') or 'en',
-            target_lang=body.get('target_lang') or 'ru',
+            language=language,
+            target_lang=target_lang,
             text_mode=body.get('text_mode', 'single'),
             prompt_name=body.get('prompt', ''),
             skip_intellifiller=body.get('skip_intellifiller', False),
-            zid=body.get('zid'),
-            trace_id=body.get('trace_id'),
+            zid=req_zid,
+            trace_id=trace_id,
         )
         self._send_json(200, res)
         return
@@ -8184,8 +8283,9 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         )
         response_mode = _parse_render_response_mode(body, qs)
 
-        session_zid = body.get('session_zid') or body.get('zid') or qs.get('session_zid', [None])[0] or qs.get('zid', [None])[0]
-        language = body.get('language') or body.get('lang') or qs.get('language', [None])[0] or qs.get('lang', [None])[0]
+        session_zid, language, tsv_path = _parse_render_identity(
+            body, qs, self.server.resolved_paths, operation_configuration(self.server.config)
+        )
         text = body.get('text') or qs.get('text', [None])[0]
         text_mode = body.get('text_mode') or body.get('text-mode') or qs.get('text_mode', ['single'])[0]
         theme = body.get('theme') or qs.get('theme', [operation_configuration(self.server.config).get('ui', 'theme', fallback='dark')])[0]
@@ -8194,7 +8294,6 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         split_gap = body.get('split_gap_limit') if 'split_gap_limit' in body else (body.get('split-gap-limit') if 'split-gap-limit' in body else qs.get('split_gap_limit', [None])[0])
         parsed_seq_num = _parse_strict_int(seq_num, 'seq_num', min_value=1, allow_str=True) if (seq_num is not None and str(seq_num).strip() != '') else None
         parsed_split_gap = _parse_strict_int(split_gap, 'split_gap_limit', min_value=0, allow_str=True) if (split_gap is not None and str(split_gap).strip() != '') else None
-        tsv_path = body.get('tsv') or qs.get('tsv', [None])[0]
         raw_bypass = body.get('bypass_lang_check')
         if raw_bypass is None:
             raw_bypass = body.get('bypass-lang-check')
@@ -8891,7 +8990,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             else row_id_val
         )
         occurrence_targets = _parse_tag_occurrence_targets(body.get("occurrence_targets"))
-        session_zid_val = str(body["session_zid"]).strip()
+        session_zid_val, lang_val = _parse_tag_identity(body)
         cfg = operation_configuration(self.server.config)
         mapping_file = self.server.resolved_paths.get('anki_mapping_file') if self.server.resolved_paths else None
         mapping = load_anki_mapping(mapping_file) if mapping_file else None
@@ -8930,7 +9029,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             session_zid=session_zid_val,
             deltas=deltas,
             fingerprint=body["fingerprint"],
-            language=body["language"],
+            language=lang_val,
             zid=req_zid,
         )
         self._send_json(200, {

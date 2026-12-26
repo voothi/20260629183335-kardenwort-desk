@@ -13121,3 +13121,178 @@ def test_step723_phase8a_spec_w3_w4d_companion_components_and_cli_edit_save(
             )
         assert bad_cli_exit.value.code == 1
         assert cli_tsv.read_bytes() == before_bad_cli
+
+
+def test_step723_phase8c_sec8b4_sec8b6_zero_inode_bounded_reads_and_lock_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Step 7.23 Phase 8C (SEC-8B-3/4/6, SEC-8B-I1..I3, CODE-8B-2/3): Positive inode, bounded reads, & lock id."""
+    import json
+    import os
+    import stat
+    import subprocess
+    from types import SimpleNamespace
+    import kardenwort_export_publication as ep
+
+    sample = tmp_path / "sample.tsv"
+    sample.write_bytes(b"TokenOrder\tWordSource\n0\tCat\n")
+    real_st = os.lstat(sample)
+    zero_st = SimpleNamespace(st_dev=0, st_ino=0, st_mode=real_st.st_mode, st_size=real_st.st_size)
+
+    # 1. SEC-8B-3: Bounded-read helpers reject NUL paths fail-closed (never uncaught ValueError)
+    nul_path = Path(str(sample) + "\x00bad")
+    for call in (
+        lambda: ep._read_bounded_bytes(nul_path, max_bytes=128, label="test"),
+        lambda: ep._read_existing_head_or_fail(nul_path, label="test"),
+        lambda: ep._stream_file_sha256_and_size(nul_path, label="test"),
+    ):
+        with pytest.raises(ep.ExportPublicationError) as nul_exc:
+            call()
+        assert nul_exc.value.error_code == "INVALID_STATE"
+
+    # 2. SEC-8B-4: Strictly positive non-bool ints required across all identity matchers
+    bad_pairs = ((0, 0), (42, 0), (0, 99), (-1, 10), (True, 1), (1, False), (None, 1), (1, None))
+    for st_obj in (real_st, zero_st):
+        for dev, ino in bad_pairs:
+            assert ep._published_identity_matches(st_obj, {"published_st_dev": dev, "published_st_ino": ino}) is False
+            assert ep._prior_identity_matches(st_obj, {"prior_st_dev": dev, "prior_st_ino": ino}) is False
+            assert (
+                ep._repeat_identity_and_proof_match(
+                    {"st": st_obj, "sha256": "a", "operation_id": "op1"},
+                    {"st_dev": dev, "st_ino": ino, "sha256": "a", "operation_id": "op1"},
+                )
+                is False
+            )
+            assert ep._identity_matches(st_obj, (dev, ino)) is False
+            assert ep._file_identity_matches_proof({"st_dev": dev, "st_ino": ino}, st_obj) is False
+
+    # Valid positive non-bool pair matches cleanly
+    pos_dev, pos_ino = int(real_st.st_dev), int(real_st.st_ino)
+    assert pos_dev > 0 and pos_ino > 0
+    assert ep._published_identity_matches(real_st, {"published_st_dev": pos_dev, "published_st_ino": pos_ino}) is True
+    assert ep._prior_identity_matches(real_st, {"prior_st_dev": pos_dev, "prior_st_ino": pos_ino}) is True
+    assert (
+        ep._repeat_identity_and_proof_match(
+            {"st": real_st, "sha256": "a", "operation_id": "op1"},
+            {"st_dev": pos_dev, "st_ino": pos_ino, "sha256": "a", "operation_id": "op1"},
+        )
+        is True
+    )
+    assert ep._identity_matches(real_st, (pos_dev, pos_ino)) is True
+    assert ep._file_identity_matches_proof({"st_dev": pos_dev, "st_ino": pos_ino}, real_st) is True
+    assert ep._identity_matches(real_st, None) is True
+
+    # 3. SEC-8B-6: Zero remaining raw .read_bytes() calls in kardenwort_export_publication.py
+    ep_src = (ROOT_DIR / "kardenwort_export_publication.py").read_text(encoding="utf-8")
+    assert ".read_bytes(" not in ep_src
+
+    # 4. SEC-8B-I1..I3: _read_existing_or_fail uses _is_valid_real_reg & _open_non_symlink_lock_file checks post-open id
+    reparse_st = SimpleNamespace(
+        st_mode=stat.S_IFREG | 0o644,
+        st_size=10,
+        st_file_attributes=ep._REPARSE_ATTR,
+        st_reparse_tag=0,
+        st_dev=pos_dev,
+        st_ino=pos_ino,
+    )
+    lock_file = tmp_path / "post_open.kwlock"
+    orig_lstat = ep._lstat_or_missing
+    calls = {"n": 0}
+
+    def _lstat_swap(path: Path, *, label: str):
+        if path == sample:
+            return reparse_st
+        if path == lock_file:
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                return SimpleNamespace(
+                    st_mode=stat.S_IFREG | 0o600,
+                    st_size=0,
+                    st_file_attributes=0,
+                    st_reparse_tag=0,
+                    st_dev=pos_dev,
+                    st_ino=pos_ino + 999999,
+                )
+        return orig_lstat(path, label=label)
+
+    monkeypatch.setattr(ep, "_lstat_or_missing", _lstat_swap)
+    with pytest.raises(ep.ExportPublicationError) as reg_exc:
+        ep._read_existing_or_fail(sample, label="reparse test")
+    assert reg_exc.value.error_code == "INVALID_STATE"
+
+    with pytest.raises(ep.ExportPublicationError) as lock_exc:
+        ep._open_non_symlink_lock_file(lock_file)
+    assert lock_exc.value.error_code == "INVALID_STATE"
+    monkeypatch.undo()
+
+    # Normal lock open passes post-open identity check cleanly
+    fh = ep._open_non_symlink_lock_file(tmp_path / "good.kwlock")
+    fh.close()
+
+    # 5. CODE-8B-2 & CODE-8B-3: export_import_failure components & decomposed export.js/article.js behavioral parity
+    err = desk.export_import_failure(
+        True,
+        "failed",
+        published_artifact=str(sample),
+        components=[{"role": "study_tsv", "label": str(sample), "state": "published"}],
+    )
+    assert err.details["components"] == [{"role": "study_tsv", "label": "sample.tsv", "state": "published"}]
+    assert "Anki import failed" in err.details["reconciliation"]
+
+    node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const expCtx = { window: {} };
+vm.runInNewContext(fs.readFileSync('web/js/features/export.js', 'utf8'), expCtx);
+const cProof = expCtx.window.ExportOperation.classify({
+  ok: false,
+  data: { status: 'error', details: { export_effects: {
+    prepared: true, favorites_saved: true, import_state: 'not_requested',
+    proof_failed: true, source_selection_state: 'failed', published_artifact: 'C:\\x\\a.tsv',
+    reconciliation: 'Check file.'
+  }}}
+}, { session: 's1' });
+const cNotReq = expCtx.window.ExportOperation.classify({
+  ok: false,
+  data: { status: 'error', details: { export_effects: {
+    prepared: true, favorites_saved: false, import_state: 'not_requested',
+    published_artifact: 'C:\\x\\b.tsv'
+  }}}
+}, { session: 's1' });
+
+const artSrc = fs.readFileSync('web/dict/article.js', 'utf8');
+const artCtx = {
+  window: { KardenwortSelectionMembership: {} },
+  document: { querySelectorAll: () => [], addEventListener: () => {} },
+  console,
+  setTimeout,
+  clearTimeout,
+};
+vm.runInNewContext(
+  artSrc.replace(/\}\)\(\);\s*$/, 'window.__artTest = { formatArticleExportEffects }; })();'),
+  artCtx
+);
+const f = artCtx.window.__artTest.formatArticleExportEffects;
+const aProof = f({ details: { export_effects: {
+  prepared: true, proof_failed: true, source_selection_state: 'failed',
+  import_state: 'not_requested', published_artifact: 'C:\\x\\a.tsv', reconciliation: 'Check file.'
+}}}, {});
+const aComp = f({ details: { export_effects: {
+  prepared: true, operation_id: 'op1',
+  components: [{ role: 'study_tsv', label: 'C:\\x\\a.tsv', state: 'published' }],
+  reconciliation: 'Fix pair.'
+}}}, {});
+const aNotReq = f({ details: { export_effects: {
+  prepared: true, import_state: 'not_requested', published_artifact: 'C:\\x\\b.tsv'
+}}}, {});
+process.stdout.write(JSON.stringify({ cProof, cNotReq, aProof, aComp, aNotReq }));
+"""
+    node_res = json.loads(
+        subprocess.run(["node", "-e", node_script], cwd=ROOT_DIR, check=True, capture_output=True, text=True).stdout
+    )
+    assert node_res["cProof"]["phase"] == "partial" and "ownership proof failed" in node_res["cProof"]["message"]
+    assert "Anki import outcome unknown" not in node_res["cProof"]["message"]
+    assert node_res["cNotReq"]["phase"] == "partial" and "Anki import was not started" in node_res["cNotReq"]["message"]
+    assert "ownership proof failed" in node_res["aProof"] and "rolled back" in node_res["aProof"]
+    assert "Export incomplete [op1] (a.tsv: published). Fix pair." == node_res["aComp"]
+    assert "Anki import was not started" in node_res["aNotReq"]

@@ -8123,3 +8123,186 @@ def test_step723_phase8a_sec1_sec2_sec6_w4ab_http_ingress_redaction_and_bounds(
             body={"session_zid": zid, "language": "en", "deltas": []},
         )
         assert st_tr == 409 and body_tr.get("error_code") == "ROW_STALE", (st_tr, body_tr)
+
+
+def test_step723_phase8c_sec8b1_to_sec8b5_tsv_containment_sibling_routes_and_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Step 7.23 Phase 8C (SEC-8B-1..3, SEC-8B-5, CODE-8B-1): TSV containment, sibling routes, trace/NUL & redaction."""
+    import kardenwort_desk as desk
+
+    # 1. SEC-8B-1a & SEC-8B-1b: find_working_tsv blocks language glob traversal and CWD escape by default
+    res_dir = tmp_path / "results_8c"
+    (res_dir / "20261226000001-x.updates").mkdir(parents=True)
+    victim = tmp_path / "victim.tsv"
+    victim_text = (
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tQuotation\tWordSource\tWordDestination\tDeskSelected\n"
+        "0\t1\tSecret.\tSecret\tSecret\torig\t0\n"
+    )
+    victim.write_text(victim_text, encoding="utf-8")
+
+    tsv_adapter = desk.TsvStorageAdapter()
+    for bad_lang in ("updates/../../victim", "*", "en*", "e?", "[a-z]", "../victim"):
+        assert desk.find_working_tsv(res_dir, "20261226000001", bad_lang, storage_adapter=tsv_adapter) is None, bad_lang
+
+    cwd_dir = tmp_path / "cwd_escape"
+    cwd_dir.mkdir()
+    cwd_secret = cwd_dir / "20261226000099"
+    cwd_secret.write_text(victim_text, encoding="utf-8")
+    monkeypatch.chdir(cwd_dir)
+    assert desk.find_working_tsv(res_dir, "20261226000099", "en", storage_adapter=tsv_adapter) is None
+
+    # Valid contained working TSV inside results_dir still resolves cleanly
+    good_tsv = res_dir / "20261226000001-legit.en.tsv"
+    good_tsv.write_text(victim_text, encoding="utf-8")
+    assert desk.find_working_tsv(res_dir, "20261226000001", "en", storage_adapter=tsv_adapter) == good_tsv
+
+    # 2. SEC-8B-1 & SEC-8B-2: HTTP ingress (TSV + sibling routes) rejects bad language, path/dash ZID, & bad tsv
+    with _controller_world(tmp_path / "ctrl_8c") as (server_url, server, _store, _twins):
+        hdrs = {"X-API-Token": server.api_key}
+        cfg = server.config
+        paths = server.resolved_paths
+        ctrl_results = Path(paths["generated_results_dir"])
+        (ctrl_results / "20261226000001-x.updates").mkdir(parents=True, exist_ok=True)
+        outside_victim = ctrl_results.parent / "victim.tsv"
+        outside_victim.write_text(victim_text, encoding="utf-8")
+
+        # Direct core_edit_save / core_export reject bad language before find_working_tsv
+        tsv_cfg = configparser.ConfigParser()
+        tsv_cfg.read_dict({s: dict(cfg.items(s)) for s in cfg.sections()})
+        tsv_cfg.set("storage", "backend", "tsv")
+        tsv_paths = dict(paths, storage_backend="tsv")
+        for fn_call in (
+            lambda: desk.core_edit_save(
+                "20261226000001", [], tsv_cfg, tsv_paths, language="updates/../../victim", explicit_session_key=True
+            ),
+            lambda: desk.core_export(
+                "20261226000001", [0], tsv_cfg, tsv_paths, language="updates/../../victim", allow_path=False
+            ),
+        ):
+            with pytest.raises(desk.StructuredError) as lang_err:
+                fn_call()
+            assert lang_err.value.error_code == desk.ErrorCode.INVALID_PAYLOAD
+
+        # HTTP save/export/tag reject glob/traversal language and leading-dash ZIDs
+        for ep, body in (
+            ("/session/save", {"session_zid": "20261226000001", "language": "updates/../../victim", "deltas": []}),
+            ("/session/save", {"session_zid": "--evil", "language": "en", "deltas": []}),
+            ("/session/export", {"session_zid": "20261226000001", "language": "*", "selected_row_ids": [0]}),
+            ("/api/v1/export", {"session_zid": "20261226000001", "language": "e?", "selected_row_ids": [0]}),
+            (
+                "/api/v1/tag",
+                {
+                    "session_zid": "20261226000001",
+                    "language": "[a-z]",
+                    "row_id": 0,
+                    "status": True,
+                    "fingerprint": "fp",
+                },
+            ),
+            # SEC-8B-2 sibling routes reject path/dash ZIDs, bad language, bad trace_id, and outside tsv
+            ("/session/retext", {"session_zid": "../victim.tsv", "language": "en"}),
+            ("/session/retext", {"session_zid": "--evil", "language": "en"}),
+            ("/session/retext", {"session_zid": "20261226000001", "language": "updates/../../victim"}),
+            ("/session/reword", {"session_zid": str(outside_victim), "language": "en", "row_ids": [0]}),
+            ("/session/reword", {"session_zid": "20261226000001", "language": "en*", "row_ids": [0]}),
+            ("/session/retry", {"session_zid": "--evil", "language": "en", "row_ids": [0]}),
+            ("/session/retry", {"session_zid": "20261226000001", "language": "en", "trace_id": "--inject"}),
+            ("/session/progressive/enqueue", {"session_zid": "../victim", "language": "en"}),
+            (
+                "/session/progressive/enqueue",
+                {"session_zid": "20261226000001", "language": "en", "trace_id": "a\nforged"},
+            ),
+            ("/api/v1/render", {"session_zid": "../victim.tsv", "language": "en"}),
+            ("/api/v1/render", {"session_zid": "20261226000001", "language": "en", "tsv": str(outside_victim)}),
+            ("/api/v1/render", {"session_zid": "20261226000001", "language": "en", "tsv": "../../victim.tsv"}),
+        ):
+            st, _, payload = _http_json(f"{server_url}{ep}", method="POST", headers=hdrs, body=body)
+            assert st == 400 and payload.get("error_code") == "INVALID_PAYLOAD", (ep, body, st, payload)
+        assert outside_victim.read_text(encoding="utf-8") == victim_text
+
+        # 3. SEC-8B-3: trace_id validation & fail-closed NUL parent_dir in log helpers
+        for bad_tid in ("--evil", "a\nforged", "a\rforged", "a\x00null"):
+            with pytest.raises(desk.StructuredError) as det_err:
+                desk.run_detached_import(good_tsv, cfg, paths, "20261226000001", trace_id=bad_tid)
+            assert det_err.value.error_code == desk.ErrorCode.INVALID_PAYLOAD
+            with pytest.raises(desk.StructuredError) as sync_err:
+                desk.run_synchronous_import(good_tsv, cfg, paths, zid="20261226000001", trace_id=bad_tid)
+            assert sync_err.value.error_code == desk.ErrorCode.INVALID_PAYLOAD
+            with pytest.raises(desk.StructuredError) as log_init_err:
+                desk.SessionLogger("20261226000001", ctrl_results, trace_id=bad_tid)
+            assert log_init_err.value.error_code == desk.ErrorCode.INVALID_PAYLOAD
+            valid_logger = desk.SessionLogger("20261226000001", ctrl_results)
+            with pytest.raises(desk.StructuredError) as log_write_err:
+                valid_logger.info("hello", trace_id=bad_tid)
+            assert log_write_err.value.error_code == desk.ErrorCode.INVALID_PAYLOAD
+
+        with pytest.raises(desk.StructuredError) as nul_log_err:
+            desk._resolve_contained_log_file(Path(str(ctrl_results) + "\x00bad"), "20261226000001.log", label="log")
+        assert nul_log_err.value.error_code == desk.ErrorCode.INVALID_PAYLOAD
+
+        # 4. SEC-8B-5 / CODE-8B-1: Live HTTP 200 sync import output preserves URLs & redacts spaced paths & secrets
+        zid_ok = "20261226220001"
+        _store.db.save_session_bundle(
+            session={
+                "zid": zid_ok,
+                "source_language": "en",
+                "target_language": "ru",
+                "text_mode": "single",
+                "slug": "sync-redaction",
+                "source_raw_text": "Cat.",
+            },
+            sentences=[{"session_zid": zid_ok, "sentence_index": 1, "sentence_source": "Cat."}],
+            words=[
+                {
+                    "session_zid": zid_ok,
+                    "sentence_index": 1,
+                    "token_order": 0,
+                    "quotation": "Cat",
+                    "lemma": "Cat",
+                    "word_destination": "kot",
+                    "selected": 1,
+                }
+            ],
+        )
+
+        def _fake_sync_run(cmd, **_kwargs):
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    'IMPORT_OK https://anki.example.org/docs '
+                    'http://127.0.0.1:8765/ok '
+                    'file="C:\\Users\\John Smith\\secret.tsv" '
+                    'unc="\\\\filesrv02\\My Share\\priv.tsv" '
+                    r'ext=\\?\C:\Users\alice\x.tsv '
+                    f'Authorization: Bearer sync_tok_777 api_key=sync_key_888 raw={server.api_key}'
+                ),
+                stderr="",
+            )
+
+        monkeypatch.setattr(subprocess, "run", _fake_sync_run)
+        cfg.set("settings", "send_to_anki_after_export", "true")
+        cfg.set("settings", "detach_import_on_send", "false")
+        try:
+            st_ok, _, body_ok = _http_json(
+                f"{server_url}/session/export",
+                method="POST",
+                headers=hdrs,
+                body={
+                    "session_zid": zid_ok,
+                    "language": "en",
+                    "target_coordinates": [{"sentence_idx": 1, "token_order": 0}],
+                },
+            )
+            assert st_ok == 200, (st_ok, body_ok)
+            out_txt = str(body_ok.get("data", {}).get("output") or "")
+            assert "https://anki.example.org/docs" in out_txt, out_txt
+            assert "http://127.0.0.1:8765/ok" in out_txt, out_txt
+            for leaked in (
+                "John Smith", "filesrv02", "My Share", "\\\\?\\", "sync_tok_777", "sync_key_888", server.api_key
+            ):
+                assert leaked not in out_txt, (leaked, out_txt)
+        finally:
+            cfg.set("settings", "send_to_anki_after_export", "false")
+            cfg.set("settings", "detach_import_on_send", "true")

@@ -918,15 +918,18 @@ def _rmtree_longpath_safe(path: Path) -> None:
     os.rmdir(root_str)
 
 
+_WIN_BUNDLE_SCRATCH_MAX_CHARS = 130
+
+
 def _build_bundle_clone_args(
     bundle_file: Path,
     clone_dir: Path,
     exp_branch: str | None,
 ) -> list[str]:
-    cmd = ["clone", "-c", "core.longpaths=true"]
+    cmd = ["-c", "core.longpaths=true", "clone", "-c", "core.longpaths=true"]
     if exp_branch:
         cmd.extend(["-b", exp_branch])
-    cmd.extend([str(bundle_file), str(clone_dir)])
+    cmd.extend([bundle_file.name, clone_dir.name])
     return cmd
 
 
@@ -939,8 +942,8 @@ def _restore_single_bundle_member(
     *,
     exp_branch: str | None = None,
 ) -> tuple[dict[str, Any], str | None]:
-    bundle_file = tmp_dir / f"{name}.bundle"
-    clone_dir = tmp_dir / f"clone-{name}"
+    bundle_file = tmp_dir / "b.bundle"
+    clone_dir = tmp_dir / "c"
     try:
         rc_b, _, err_b = _run_readonly_git(src, ["bundle", "create", str(bundle_file), "--all"], timeout=300)
         if rc_b != 0 or not bundle_file.is_file():
@@ -973,7 +976,7 @@ def _verify_cloned_bundle_integrity(
     *,
     exp_branch: str | None = None,
 ) -> tuple[dict[str, Any], str | None]:
-    rc_f, _, _ = _run_readonly_git(clone_dir, ["fsck", "--full"], timeout=300)
+    rc_f, _, _ = _run_readonly_git(clone_dir, ["-c", "core.longpaths=true", "fsck", "--full"], timeout=300)
     rc_ch, out_ch, _ = _run_readonly_git(clone_dir, ["rev-parse", "HEAD"])
     rc_ct, out_ct, _ = _run_readonly_git(clone_dir, ["rev-parse", "HEAD^{tree}"])
     rc_cb, out_cb, _ = _run_readonly_git(clone_dir, ["rev-parse", "--abbrev-ref", "HEAD"])
@@ -1010,6 +1013,31 @@ def _validate_bundle_scratch_root(scratch_root: Path | None, recovery_paths: Map
     return None
 
 
+def _is_short_safe_bundle_parent(candidate: Path, recovery_paths: Mapping[str, Path]) -> bool:
+    if len(str(candidate)) > _WIN_BUNDLE_SCRATCH_MAX_CHARS or not candidate.is_dir():
+        return False
+    return not any(_is_inside_dir(candidate, src) for src in recovery_paths.values())
+
+
+def _resolve_bundle_scratch_parent(
+    scratch_root: Path | None,
+    recovery_paths: Mapping[str, Path],
+) -> str | None:
+    if scratch_root is None:
+        return None
+    resolved = scratch_root.resolve()
+    if os.name != "nt" or len(str(resolved)) <= _WIN_BUNDLE_SCRATCH_MAX_CHARS:
+        return str(resolved)
+    candidates = [Path(tempfile.gettempdir()).resolve()]
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        candidates.append(Path(local_app).resolve())
+    for cand in candidates:
+        if _is_short_safe_bundle_parent(cand, recovery_paths):
+            return str(cand)
+    return str(resolved)
+
+
 def run_disconnected_bundle_restore_drill(
     recovery_paths: Mapping[str, Path],
     expected_commits: Mapping[str, tuple[str, str]],
@@ -1028,12 +1056,15 @@ def run_disconnected_bundle_restore_drill(
     scratch_err = _validate_bundle_scratch_root(scratch_root, recovery_paths)
     if scratch_err is not None:
         return {"ok": False, "repos_tested": 0, "results": {}, "errors": [scratch_err]}
-    parent_dir = str(scratch_root.resolve()) if scratch_root is not None else None
+    parent_dir = _resolve_bundle_scratch_parent(scratch_root, recovery_paths)
     tmp_dir = Path(tempfile.mkdtemp(prefix="kw-bd-", dir=parent_dir))
     results: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
     exp_br = expected_branches or {}
     try:
+        tmp_err = _validate_bundle_scratch_root(tmp_dir, recovery_paths)
+        if tmp_err is not None:
+            return {"ok": False, "repos_tested": 0, "results": {}, "errors": [tmp_err]}
         for name in sorted(EXPECTED_RECOVERY_15_NAMES):
             exp_c, exp_t = expected_commits[name]
             rec, err = _restore_single_bundle_member(

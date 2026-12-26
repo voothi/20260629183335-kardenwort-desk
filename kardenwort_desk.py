@@ -51,7 +51,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional, Any, Union, List, FrozenSet, Mapping, Sequence, TypedDict, Tuple, Dict, Set, Literal
 from enum import Enum, auto
 
-from kardenwort_secrets import resolve_secret
+from kardenwort_secrets import collect_redaction_secrets, resolve_secret
 import kardenwort_bundle_contracts as bundle_contracts
 import kardenwort_export_publication as export_publication
 import kardenwort_overview_membership as overview_membership
@@ -3568,38 +3568,83 @@ class JSONFormatter(logging.Formatter):
 
 logger = logging.getLogger("kardenwort_desk")
 
-def _validate_safe_log_zid(raw_zid: Any, *, field_name: str = "zid") -> str:
-    if raw_zid is None or isinstance(raw_zid, bool):
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid '{field_name}': must be a non-empty identifier.")
-    zid_str = str(raw_zid)
-    if (
+def _is_unsafe_log_zid_str(zid_str: str) -> bool:
+    return (
         not zid_str
         or "\x00" in zid_str
         or zid_str.startswith("-")
         or os.path.isabs(zid_str)
         or not bundle_contracts.is_safe_path_component(zid_str, max_len=128)
-    ):
+    )
+
+
+def _validate_safe_log_zid(raw_zid: Any, *, field_name: str = "zid") -> str:
+    if raw_zid is None or isinstance(raw_zid, bool):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid '{field_name}': must be a non-empty identifier.")
+    zid_str = str(raw_zid)
+    if _is_unsafe_log_zid_str(zid_str):
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid '{field_name}': unsafe path identifier.")
     return zid_str
 
 
-def _resolve_contained_log_file(parent_dir: Path, filename: str, *, label: str) -> Path:
+def _validate_optional_trace_id(raw_trace_id: Any, *, field_name: str = "trace_id") -> Optional[str]:
+    try:
+        return bundle_contracts.validate_optional_trace_id(raw_trace_id, field_name=field_name)
+    except bundle_contracts.BundleContractError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, exc.message) from exc
+
+
+def _validate_optional_session_language_or_raise(
+    raw_language: Any,
+    *,
+    field_name: str = "language",
+    allow_empty: bool = True,
+) -> Optional[str]:
+    try:
+        return bundle_contracts.validate_optional_session_language(
+            raw_language, field_name=field_name, allow_empty=allow_empty
+        )
+    except bundle_contracts.BundleContractError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, exc.message) from exc
+
+
+def _check_log_parent_and_filename(parent_dir: Path, filename: str, *, label: str) -> Tuple[Path, Path]:
+    raw_parent = str(parent_dir)
+    if "\x00" in raw_parent or "\x00" in filename:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid {label} path containing NUL byte.")
     if not bundle_contracts.is_safe_path_component(filename, max_len=255):
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid {label} filename.")
-    parent_abs = Path(os.path.abspath(str(parent_dir)))
-    parent_real = Path(os.path.realpath(str(parent_abs)))
-    log_path = parent_abs / filename
-    log_real = Path(os.path.realpath(str(log_path)))
-    if log_real.parent != parent_real:
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"{label} path escaped authorized directory.")
+    try:
+        parent_abs = Path(os.path.abspath(raw_parent))
+        parent_real = Path(os.path.realpath(str(parent_abs)))
+    except (OSError, ValueError) as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid {label} directory.") from exc
+    return parent_abs, parent_real
+
+
+def _stat_contained_log_target(log_path: Path, filename: str, *, label: str) -> None:
     try:
         st = os.lstat(log_path)
     except FileNotFoundError:
-        st = None
+        return
+    except ValueError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid {label} path.") from exc
     except OSError as exc:
         raise StructuredError(ErrorCode.INVALID_STATE, f"Inaccessible {label} path '{filename}'.") from exc
-    if st is not None and (export_publication._is_reparse_or_symlink(st) or not stat.S_ISREG(st.st_mode)):
+    if not export_publication._is_valid_real_reg(st):
         raise StructuredError(ErrorCode.INVALID_STATE, f"Refusing {label} through symlink or non-regular file.")
+
+
+def _resolve_contained_log_file(parent_dir: Path, filename: str, *, label: str) -> Path:
+    parent_abs, parent_real = _check_log_parent_and_filename(parent_dir, filename, label=label)
+    log_path = parent_abs / filename
+    try:
+        log_real = Path(os.path.realpath(str(log_path)))
+    except (OSError, ValueError) as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid {label} path.") from exc
+    if log_real.parent != parent_real:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"{label} path escaped authorized directory.")
+    _stat_contained_log_target(log_path, filename, label=label)
     return log_path
 
 
@@ -3609,14 +3654,18 @@ class SessionLogger:
             zid = "session_mock"
         safe_zid = _validate_safe_log_zid(zid, field_name="zid")
         self.zid = safe_zid
-        self.results_dir = Path(os.path.abspath(str(results_dir)))
-        self.trace_id = str(trace_id) if trace_id and not ("Mock" in str(type(trace_id))) else f"{safe_zid}:session"
-        self.log_path = _resolve_contained_log_file(self.results_dir, f"{safe_zid}.log", label="session log")
+        self.log_path = _resolve_contained_log_file(Path(results_dir), f"{safe_zid}.log", label="session log")
+        self.results_dir = self.log_path.parent
+        is_mock_trace = trace_id is not None and (hasattr(trace_id, "_mock_name") or "Mock" in str(type(trace_id)))
+        safe_trace = None if is_mock_trace else _validate_optional_trace_id(trace_id)
+        self.trace_id = safe_trace or f"{safe_zid}:session"
 
     def _write_entry(self, level, message, trace_id=None):
+        is_mock_trace = trace_id is not None and (hasattr(trace_id, "_mock_name") or "Mock" in str(type(trace_id)))
+        validated_tid = None if is_mock_trace else _validate_optional_trace_id(trace_id)
+        tid = validated_tid or self.trace_id
         now = datetime.now()
         timestamp_str = now.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        tid = trace_id or self.trace_id
         entry = f"[{timestamp_str}] [{tid}] [{level.upper()}] {message}\n"
         try:
             self.results_dir.mkdir(parents=True, exist_ok=True)
@@ -7225,7 +7274,6 @@ class SqliteStorageAdapter(StorageAdapter):
         s_idx_int, target_s_int, ov_flag, eff_s = self._resolve_effective_sentence(
             sentence_idx, target_sentence_idx, overview
         )
-        norm_lemma = self._parse_opt_target_lemma(target_lemma)
         is_overview = ov_flag or (s_idx_int == 0)
         with (contextlib.nullcontext(_connection) if _connection is not None else self.db.get_connection(zid=zid)) as conn:
             if not conn.in_transaction:
@@ -8328,7 +8376,9 @@ class SqliteStorageAdapter(StorageAdapter):
                 return {
                     "import_complete": True,
                     "show_window": show_window,
-                    "output": _sanitize_sync_import_output(output),
+                    "output": _sanitize_sync_import_output(
+                        output, secrets=_collect_sync_import_secrets(self.config, self.resolved_paths)
+                    ),
                     "tsv": str(import_path),
                     "session_zid": session_zid,
                     "delivery_state": "import_complete",
@@ -10231,62 +10281,179 @@ def is_base_translation_finished(headers, data_rows, role_fields, lemma_base_pro
 
 
 
-def find_working_tsv(results_dir, zid, language="en", storage_adapter=None):
-    if not zid:
+_GLOB_META_CHARS = frozenset("*?[]")
+
+
+def _is_safe_results_lookup_token(raw: str) -> bool:
+    if not raw or raw.startswith("-") or any(ch in _GLOB_META_CHARS for ch in raw):
+        return False
+    return bundle_contracts.is_safe_path_component(raw, max_len=255)
+
+
+def _is_contained_in_results_root(results_real: Path, candidate: Path) -> Optional[Path]:
+    raw = str(candidate)
+    if "\x00" in raw:
         return None
-    p = Path(zid)
-    if p.exists() and p.is_file():
-        return p
-    if results_dir is None:
+    try:
+        cand_real = Path(os.path.realpath(raw))
+    except (OSError, ValueError):
         return None
-    results_dir = Path(results_dir)
-    if (results_dir / zid).exists() and (results_dir / zid).is_file():
-        return results_dir / zid
-    if not str(zid).endswith('.tsv') and (results_dir / f"{zid}.tsv").exists():
-        return results_dir / f"{zid}.tsv"
+    if cand_real == results_real or not cand_real.is_relative_to(results_real):
+        return None
+    return cand_real
 
-    files = list(results_dir.glob(f"{zid}-*.{language}.tsv"))
-    if not files:
-        files = list(results_dir.glob(f"{zid}-*.tsv"))
-    if not files:
-        files = list(results_dir.glob(f"*{zid}*.tsv"))
-    if files:
-        return files[0]
 
-    # Check for matching .updates directories
-    update_dirs = [d for d in results_dir.glob(f"{zid}-*.{language}.updates") if d.is_dir()]
-    if not update_dirs:
-        update_dirs = [d for d in results_dir.glob(f"{zid}-*.updates") if d.is_dir()]
-    if not update_dirs:
-        update_dirs = [d for d in results_dir.glob(f"*{zid}*.updates") if d.is_dir()]
-    if update_dirs:
-        first_dir = update_dirs[0]
-        base_stem = first_dir.name[:-8] if first_dir.name.endswith('.updates') else first_dir.stem
-        return results_dir / f"{base_stem}.tsv"
+def _contained_existing_results_file(results_real: Path, candidate: Path) -> Optional[Path]:
+    if _is_contained_in_results_root(results_real, candidate) is None:
+        return None
+    try:
+        st = os.lstat(candidate)
+    except (OSError, ValueError):
+        return None
+    return candidate if export_publication._is_valid_real_reg(st) else None
 
-    # Fallback to query SQLite session slug if storage adapter is available
-    adapter = storage_adapter
-    if adapter is None:
-        try:
-            adapter = get_storage_adapter()
-        except Exception:
-            adapter = None
 
-    if adapter and getattr(adapter, 'backend_name', '') == 'sqlite':
-        try:
-            bundle = adapter.db.get_session_bundle(str(zid)) if hasattr(adapter, 'db') and hasattr(adapter.db, 'get_session_bundle') else None
-            if bundle and bundle.get("session"):
-                sess = bundle["session"]
-                slug = sess.get("slug") or ""
-                source_lang = sess.get("source_language") or language or "en"
-                if slug:
-                    return results_dir / f"{zid}-{slug}.{source_lang}.tsv"
-                else:
-                    return results_dir / f"{zid}.{source_lang}.tsv"
-        except (sqlite3.Error, OSError, KeyError, TypeError, ValueError) as db_err:
-            logger.warning("SQLite fallback lookup failed in find_working_tsv for %s: %s", zid, db_err)
-
+def _first_contained_glob_file(results_dir: Path, results_real: Path, patterns: Sequence[str]) -> Optional[Path]:
+    for pat in patterns:
+        for cand in sorted(results_dir.glob(pat), key=lambda item: item.name):
+            verified = _contained_existing_results_file(results_real, cand)
+            if verified is not None:
+                return verified
     return None
+
+
+def _first_contained_updates_tsv(results_dir: Path, results_real: Path, patterns: Sequence[str]) -> Optional[Path]:
+    for pat in patterns:
+        for cand in sorted(results_dir.glob(pat), key=lambda item: item.name):
+            if _is_contained_in_results_root(results_real, cand) is None or not cand.is_dir():
+                continue
+            base_stem = cand.name[:-8] if cand.name.endswith(".updates") else cand.stem
+            target = results_dir / f"{base_stem}.tsv"
+            if _is_contained_in_results_root(results_real, target) is not None:
+                return target
+    return None
+
+
+def _resolve_sqlite_fallback_adapter(storage_adapter: Any) -> Any:
+    if storage_adapter is not None:
+        return storage_adapter
+    try:
+        return get_storage_adapter(read_only=True)
+    except Exception as exc:
+        logger.debug("Storage adapter lookup skipped in find_working_tsv: %s", exc)
+        return None
+
+
+def _sqlite_session_row_for_lookup(adapter: Any, zid_str: str) -> Optional[Dict[str, Any]]:
+    if not (adapter and getattr(adapter, "backend_name", "") == "sqlite"):
+        return None
+    db = getattr(adapter, "db", None)
+    if db is None or not hasattr(db, "get_session_bundle"):
+        return None
+    bundle = db.get_session_bundle(zid_str)
+    sess = bundle.get("session") if isinstance(bundle, dict) else None
+    return sess if isinstance(sess, dict) else None
+
+
+def _build_sqlite_fallback_candidate(
+    results_dir: Path,
+    results_real: Path,
+    sess: Dict[str, Any],
+    zid_str: str,
+    lang_str: Optional[str],
+) -> Optional[Path]:
+    slug = sess.get("slug") or ""
+    source_lang = sess.get("source_language") or lang_str or "en"
+    name = f"{zid_str}-{slug}.{source_lang}.tsv" if slug else f"{zid_str}.{source_lang}.tsv"
+    candidate = results_dir / name
+    return candidate if _is_contained_in_results_root(results_real, candidate) is not None else None
+
+
+def _find_contained_sqlite_fallback_tsv(
+    results_dir: Path,
+    results_real: Path,
+    zid_str: str,
+    lang_str: Optional[str],
+    storage_adapter: Any,
+) -> Optional[Path]:
+    adapter = _resolve_sqlite_fallback_adapter(storage_adapter)
+    try:
+        sess = _sqlite_session_row_for_lookup(adapter, zid_str)
+        if sess is None:
+            return None
+        return _build_sqlite_fallback_candidate(results_dir, results_real, sess, zid_str, lang_str)
+    except (sqlite3.Error, OSError, KeyError, TypeError, ValueError) as db_err:
+        logger.warning("SQLite fallback lookup failed in find_working_tsv for %s: %s", zid_str, db_err)
+        return None
+
+
+def _normalize_lookup_language(language: Any) -> Tuple[bool, Optional[str]]:
+    if language is None:
+        return True, None
+    try:
+        return True, bundle_contracts.validate_optional_session_language(language, allow_empty=True)
+    except bundle_contracts.BundleContractError:
+        return False, None
+
+
+def _find_direct_results_match(results_dir: Path, results_real: Path, zid_str: str) -> Optional[Path]:
+    direct = _contained_existing_results_file(results_real, results_dir / zid_str)
+    if direct is not None:
+        return direct
+    if not zid_str.endswith(".tsv"):
+        return _contained_existing_results_file(results_real, results_dir / f"{zid_str}.tsv")
+    return None
+
+
+def _find_glob_patterns(zid_str: str, lang_str: Optional[str], suffix: str) -> Tuple[str, ...]:
+    if lang_str:
+        return (f"{zid_str}-*.{lang_str}.{suffix}", f"{zid_str}-*.{suffix}", f"*{zid_str}*.{suffix}")
+    return (f"{zid_str}-*.{suffix}", f"*{zid_str}*.{suffix}")
+
+
+def _resolve_results_root_for_lookup(results_dir: Any) -> Optional[Tuple[Path, Path]]:
+    if results_dir is None or "\x00" in str(results_dir):
+        return None
+    try:
+        results_path = Path(os.path.abspath(str(results_dir)))
+        return results_path, Path(os.path.realpath(str(results_path)))
+    except (OSError, ValueError):
+        return None
+
+
+def _lookup_contained_working_tsv(
+    results_path: Path,
+    results_real: Path,
+    zid_str: str,
+    lang_str: Optional[str],
+    storage_adapter: Any,
+) -> Optional[Path]:
+    return (
+        _find_direct_results_match(results_path, results_real, zid_str)
+        or _first_contained_glob_file(results_path, results_real, _find_glob_patterns(zid_str, lang_str, "tsv"))
+        or _first_contained_updates_tsv(results_path, results_real, _find_glob_patterns(zid_str, lang_str, "updates"))
+        or _find_contained_sqlite_fallback_tsv(results_path, results_real, zid_str, lang_str, storage_adapter)
+    )
+
+
+def _direct_working_tsv_if_allowed(zid_str: str, allow_direct_path: bool) -> Optional[Path]:
+    if allow_direct_path and Path(zid_str).is_file():
+        return Path(zid_str)
+    return None
+
+
+def find_working_tsv(results_dir, zid, language="en", storage_adapter=None, *, allow_direct_path: bool = False):
+    if not zid or "\x00" in str(zid):
+        return None
+    zid_str = str(zid)
+    direct = _direct_working_tsv_if_allowed(zid_str, allow_direct_path)
+    if direct is not None:
+        return direct
+    root_pair = _resolve_results_root_for_lookup(results_dir)
+    lang_ok, lang_str = _normalize_lookup_language(language)
+    if root_pair is None or not lang_ok or not _is_safe_results_lookup_token(zid_str):
+        return None
+    return _lookup_contained_working_tsv(root_pair[0], root_pair[1], zid_str, lang_str, storage_adapter)
 
 def run_google_translation(text, source, target, config, resolved_paths, zid=None, trace_id=None):
     server_url = None
@@ -12954,29 +13121,14 @@ def _stage_bytes_exclusive(target_path: Path, payload_bytes: bytes) -> Path:
     return staged_path
 
 
-_SYNC_OUTPUT_UNC_RE = re.compile(
-    r'(?:\\\\|(?<![A-Za-z0-9_:])//)(?:\?[/\\])?[^\s/\\:*?"<>|\r\n\'",;)]+[/\\][^\s\r\n\'",;)]+'
-)
-_SYNC_OUTPUT_PRIV_RE = re.compile(
-    r'(?:[^\s\'",;)\]]*[/\\])?_kardenwort_exports[/\\](?:\.m|detached_import)(?:[/\\][^\s\'",;)\]]*)?',
-    re.IGNORECASE,
-)
-_SYNC_OUTPUT_WIN_RE = re.compile(r'[A-Za-z]:[/\\][^\s\'",;)\]]+')
-_SYNC_OUTPUT_POSIX_RE = re.compile(
-    r'(?<![A-Za-z0-9_:])/(?:home|Users|tmp|var|etc|opt|usr|mnt|srv|private)/[^\s\'",;)\]]+'
-)
+def _collect_sync_import_secrets(config: Any, resolved_paths: Any) -> Tuple[str, ...]:
+    base_dir = resolved_paths.get("base_dir") if isinstance(resolved_paths, dict) else None
+    return collect_redaction_secrets(config, base_dir=base_dir)
 
 
-def _sanitize_sync_import_output(raw_output: Any) -> str:
-    """Redact host, UNC, and private detached_import/.m paths from synchronous importer stdout."""
-    if not raw_output:
-        return ""
-    text = str(raw_output)
-    text = _SYNC_OUTPUT_UNC_RE.sub("[PATH]", text)
-    text = _SYNC_OUTPUT_PRIV_RE.sub("[PATH]", text)
-    text = _SYNC_OUTPUT_WIN_RE.sub("[PATH]", text)
-    text = _SYNC_OUTPUT_POSIX_RE.sub("[PATH]", text)
-    return text
+def _sanitize_sync_import_output(raw_output: Any, secrets: Sequence[str] = ()) -> str:
+    """Redact host, UNC, private detached_import/.m paths, and secrets from synchronous importer stdout."""
+    return bundle_contracts.redact_sensitive_text(raw_output, secrets)
 
 
 def _safe_import_log_label(log_path: Any) -> str:
@@ -13611,12 +13763,10 @@ def run_progressive_worker_async(tsv_path, language, target_lang, prompt_name, l
 
 def run_detached_import(favorites_tsv_path, config, resolved_paths, zid, trace_id=None):
     safe_zid = _validate_safe_log_zid(zid, field_name="zid")
+    safe_trace = _validate_optional_trace_id(trace_id) or f"{safe_zid}:export:anki"
     python_exe = resolved_paths['kardenwort_python']
     kardenwort_workspace = resolved_paths['kardenwort_workspace']
     runner_script = kardenwort_workspace / "src" / "kardenwort" / "core" / "kardenwort_runner.py"
-
-    if not trace_id:
-        trace_id = f"{safe_zid}:export:anki"
 
     cmd = [
         str(python_exe),
@@ -13624,7 +13774,7 @@ def run_detached_import(favorites_tsv_path, config, resolved_paths, zid, trace_i
         "--import-only",
         "--tsv", str(favorites_tsv_path),
         "--zid", safe_zid,
-        "--trace-id", str(trace_id),
+        "--trace-id", safe_trace,
         "--play-sound-on-completion"
     ]
 
@@ -13674,6 +13824,7 @@ def run_detached_import(favorites_tsv_path, config, resolved_paths, zid, trace_i
 
 def run_synchronous_import(favorites_tsv_path, config, resolved_paths, zid=None, trace_id=None):
     safe_zid = _validate_safe_log_zid(zid, field_name="zid") if zid is not None else None
+    safe_trace = _validate_optional_trace_id(trace_id)
     python_exe = resolved_paths['kardenwort_python']
     kardenwort_workspace = resolved_paths['kardenwort_workspace']
     runner_script = kardenwort_workspace / "src" / "kardenwort" / "core" / "kardenwort_runner.py"
@@ -13686,8 +13837,8 @@ def run_synchronous_import(favorites_tsv_path, config, resolved_paths, zid=None,
     ]
     if safe_zid:
         cmd.extend(["--zid", safe_zid])
-    if trace_id:
-        cmd.extend(["--trace-id", str(trace_id)])
+    if safe_trace:
+        cmd.extend(["--trace-id", safe_trace])
     elif safe_zid:
         cmd.extend(["--trace-id", f"{safe_zid}:export:anki"])
 
@@ -21184,6 +21335,7 @@ def core_export(
     allow_path: bool = True,
 ):
     overview_flag = SqliteStorageAdapter._parse_optional_overview_flag(overview)
+    language = _validate_optional_session_language_or_raise(language)
     if zid is None:
         zid = generate_unique_zid()
     else:
@@ -21259,7 +21411,10 @@ def core_export(
         results_dir = resolve_results_dir(resolved_paths, kw_config)
         lang = language or config.get(SEC_SETTINGS, 'default_language', fallback='en')
         lookup_zid = strict_session_zid if not allow_path else str(tsv_path_or_session)
-        tsv_path = find_working_tsv(results_dir, lookup_zid, lang)
+        lookup_adapter = get_storage_adapter(config, resolved_paths)
+        tsv_path = find_working_tsv(
+            results_dir, lookup_zid, lang, storage_adapter=lookup_adapter, allow_direct_path=False
+        )
 
     if not tsv_path:
         raise StructuredError(ErrorCode.DESK_FAILED, f"Working TSV file not found: {tsv_path}")
@@ -21355,6 +21510,27 @@ def _published_companion_components(
     ]
 
 
+def _normalize_export_failure_components(
+    components: Sequence[Dict[str, str]],
+    import_state: Any,
+    reconciliation: Optional[str],
+) -> Tuple[List[Dict[str, str]], str]:
+    safe_comps = [
+        {
+            "role": str(c.get("role") or "artifact"),
+            "label": Path(str(c.get("label") or "")).name,
+            "state": str(c.get("state") or "unknown"),
+        }
+        for c in components
+    ]
+    default_hint = (
+        "Anki import failed after publishing files; check Anki before resending."
+        if import_state == "failed"
+        else "Anki import outcome is unknown after publishing files; check Anki before resending."
+    )
+    return safe_comps, (reconciliation or default_hint)
+
+
 def export_import_failure(
     favorites_saved,
     import_state,
@@ -21374,19 +21550,7 @@ def export_import_failure(
         effects["published_artifact"] = str(published_artifact)
     details: Dict[str, Any] = {"export_effects": effects}
     if components:
-        safe_comps = [
-            {
-                "role": str(c.get("role") or "artifact"),
-                "label": Path(str(c.get("label") or "")).name,
-                "state": str(c.get("state") or "unknown"),
-            }
-            for c in components
-        ]
-        hint = reconciliation or (
-            "Anki import failed after publishing files; check Anki before resending."
-            if import_state == "failed"
-            else "Anki import outcome is unknown after publishing files; check Anki before resending."
-        )
+        safe_comps, hint = _normalize_export_failure_components(components, import_state, reconciliation)
         effects["components"] = safe_comps
         effects["reconciliation"] = hint
         details["components"] = safe_comps
@@ -21992,7 +22156,9 @@ def execute_export(
                     import_complete_payload: ExportImportCompletePayload = {
                         "import_complete": True,
                         "show_window": show_window,
-                        "output": _sanitize_sync_import_output(output),
+                        "output": _sanitize_sync_import_output(
+                            output, secrets=_collect_sync_import_secrets(config, resolved_paths)
+                        ),
                         "delivery_state": "import_complete",
                         "exported_count": len(exported_rows),
                         **transfer_extra,
@@ -26122,6 +26288,8 @@ def core_edit_save(
     except bundle_contracts.BundleContractError as exc:
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
 
+    language = _validate_optional_session_language_or_raise(language)
+
     if zid is None:
         zid = generate_unique_zid()
     else:
@@ -26250,7 +26418,9 @@ def core_edit_save(
         kw_config = load_kardenwort_config(kardenwort_workspace)
         results_dir = resolve_results_dir(resolved_paths, kw_config)
         lang = language or config.get(SEC_SETTINGS, 'default_language', fallback='en')
-        tsv_path = find_working_tsv(results_dir, strict_tsv_zid, lang)
+        tsv_path = find_working_tsv(
+            results_dir, strict_tsv_zid, lang, storage_adapter=storage_adapter, allow_direct_path=False
+        )
     elif isinstance(tsv_path_or_session, Path):
         tsv_path = tsv_path_or_session
     elif isinstance(tsv_path_or_session, str) and (
@@ -26264,7 +26434,9 @@ def core_edit_save(
         kw_config = load_kardenwort_config(kardenwort_workspace)
         results_dir = resolve_results_dir(resolved_paths, kw_config)
         lang = language or config.get(SEC_SETTINGS, 'default_language', fallback='en')
-        tsv_path = find_working_tsv(results_dir, str(tsv_path_or_session), lang)
+        tsv_path = find_working_tsv(
+            results_dir, str(tsv_path_or_session), lang, storage_adapter=storage_adapter, allow_direct_path=False
+        )
 
     if not tsv_path:
         raise StructuredError(ErrorCode.DESK_FAILED, f"Working TSV file not found: {tsv_path}")

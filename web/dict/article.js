@@ -495,43 +495,72 @@
         }).join(', ');
     }
 
+    function resolveArticleExportDetails(payload, inner) {
+        var details = (payload && payload.details) || (inner && inner.details);
+        return details && typeof details === 'object' ? details : null;
+    }
+
+    function extractArticleExportEffects(details) {
+        return details.export_effects && typeof details.export_effects === 'object'
+            ? details.export_effects : null;
+    }
+
+    function readArticleEffectField(fx, details, key) {
+        return (fx && fx[key]) || details[key];
+    }
+
+    function formatArticleComponentOutcome(summary, opId, hint) {
+        var opTag = typeof opId === 'string' && opId ? ' [' + opId + ']' : '';
+        var tail = typeof hint === 'string' && hint ? ' ' + hint : ' Reconcile affected files before retrying.';
+        return 'Export incomplete' + opTag + ' (' + summary + ').' + tail;
+    }
+
+    function formatArticlePreparedTag(fx) {
+        var name = safeArticleBaseName(fx.published_artifact);
+        return name ? ' (' + name + ')' : '';
+    }
+
+    function isArticleProofFailure(details, fx) {
+        return fx.proof_failed === true || details.proof_failed === true;
+    }
+
     function formatArticleProofFailed(tag, fx, hint) {
         var sel = fx.source_selection_state === 'failed' ? ', source selection was rolled back,' : '';
         var tail = typeof hint === 'string' && hint ? ' ' + hint : ' Reconcile the exported file before retrying.';
         return 'Export saved' + tag + '; ownership proof failed' + sel + ' and Anki import was not started.' + tail;
     }
 
+    function formatArticleNotRequested(tag, hint) {
+        var nrTail = typeof hint === 'string' && hint ? ' ' + hint : ' Review the exported file before retrying.';
+        return 'Export saved' + tag + '; export did not complete cleanly and Anki import was not started.' + nrTail;
+    }
+
+    function formatArticlePreparedEffect(details, fx, hint) {
+        var tag = formatArticlePreparedTag(fx);
+        if (isArticleProofFailure(details, fx)) {
+            return formatArticleProofFailed(tag, fx, hint);
+        }
+        if (fx.source_selection_state === 'failed' || fx.source_selection_state === 'unknown') {
+            return 'Export saved' + tag + '; source selection did not complete and Anki import was not started.';
+        }
+        if (fx.import_state === 'not_requested') {
+            return formatArticleNotRequested(tag, hint);
+        }
+        return 'Export saved' + tag + '; Anki import ' + (fx.import_state === 'failed' ? 'failed.' : 'outcome unknown.');
+    }
+
     function formatArticleExportEffects(payload, inner) {
-        var details = (payload && payload.details) || (inner && inner.details);
-        if (!details || typeof details !== 'object') {
+        var details = resolveArticleExportDetails(payload, inner);
+        if (!details) {
             return '';
         }
-        var fx = details.export_effects && typeof details.export_effects === 'object' ? details.export_effects : null;
-        var comps = (fx && fx.components) || details.components;
-        var summary = formatArticleComponentSummary(comps);
-        var opId = (fx && fx.operation_id) || details.operation_id;
-        var hint = (fx && fx.reconciliation) || details.reconciliation;
+        var fx = extractArticleExportEffects(details);
+        var summary = formatArticleComponentSummary(readArticleEffectField(fx, details, 'components'));
+        var hint = readArticleEffectField(fx, details, 'reconciliation');
         if (summary) {
-            var opTag = typeof opId === 'string' && opId ? ' [' + opId + ']' : '';
-            var tail = typeof hint === 'string' && hint ? ' ' + hint : ' Reconcile affected files before retrying.';
-            return 'Export incomplete' + opTag + ' (' + summary + ').' + tail;
+            return formatArticleComponentOutcome(summary, readArticleEffectField(fx, details, 'operation_id'), hint);
         }
-        if (fx && fx.prepared === true) {
-            var name = safeArticleBaseName(fx.published_artifact);
-            var tag = name ? ' (' + name + ')' : '';
-            if (fx.proof_failed === true || details.proof_failed === true) {
-                return formatArticleProofFailed(tag, fx, hint);
-            }
-            if (fx.source_selection_state === 'failed' || fx.source_selection_state === 'unknown') {
-                return 'Export saved' + tag + '; source selection did not complete and Anki import was not started.';
-            }
-            if (fx.import_state === 'not_requested') {
-                var nrTail = typeof hint === 'string' && hint ? ' ' + hint : ' Review the exported file before retrying.';
-                return 'Export saved' + tag + '; export did not complete cleanly and Anki import was not started.' + nrTail;
-            }
-            return 'Export saved' + tag + '; Anki import ' + (fx.import_state === 'failed' ? 'failed.' : 'outcome unknown.');
-        }
-        return '';
+        return fx && fx.prepared === true ? formatArticlePreparedEffect(details, fx, hint) : '';
     }
 
     function handleExportResponse(root, state, res) {

@@ -29,7 +29,8 @@ VALID_TABULAR_AUTHORITIES = frozenset({
 })
 
 _ZERO_ZID_SENTINEL = "00000000000000"
-_SAFE_SESSION_ZID_RE = re.compile(r"^[0-9A-Za-z_-]{1,128}\Z")
+_SAFE_SESSION_ZID_RE = re.compile(r"^[0-9A-Za-z_][0-9A-Za-z_-]{0,127}\Z")
+_SAFE_SESSION_LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,16}(?:[-_][A-Za-z0-9]{2,8}){0,2}\Z")
 _FORBIDDEN_PATH_COMPONENT_CHARS = frozenset('/\\:*?"<>|')
 _WINDOWS_RESERVED_DEVICE_STEMS: FrozenSet[str] = frozenset({
     "con",
@@ -3400,3 +3401,131 @@ def resolve_save_session_target(
     if _looks_like_tsv_file_target(raw_target):
         return "file", None
     return "session", _validate_save_session_zid_payload(raw_target)
+
+
+def validate_optional_session_language(
+    raw: Any,
+    *,
+    field_name: str = "language",
+    allow_empty: bool = True,
+) -> Optional[str]:
+    """Validate an optional session/route language tag rejecting separators, traversal, and glob chars."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise BundleContractError("INVALID_PAYLOAD", f"Field '{field_name}' must be a string.")
+    cleaned = raw.strip()
+    if not cleaned:
+        if allow_empty:
+            return None
+        raise BundleContractError("INVALID_PAYLOAD", f"Field '{field_name}' cannot be empty.")
+    if not _SAFE_SESSION_LANGUAGE_RE.fullmatch(cleaned) or is_windows_reserved_device_name(cleaned):
+        raise BundleContractError(
+            "INVALID_PAYLOAD",
+            f"Invalid '{field_name}' value {_bounded_value_repr(raw)}.",
+        )
+    return cleaned
+
+
+def _has_control_char(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def validate_optional_trace_id(
+    raw: Any,
+    *,
+    field_name: str = "trace_id",
+    max_len: int = 256,
+) -> Optional[str]:
+    """Validate an optional trace_id rejecting leading '-', NUL, CR/LF, and control characters."""
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        raise BundleContractError("INVALID_PAYLOAD", f"Field '{field_name}' must be a string.")
+    if len(raw) > max_len or raw.lstrip().startswith("-") or _has_control_char(raw):
+        raise BundleContractError(
+            "INVALID_PAYLOAD",
+            f"Invalid '{field_name}' value {_bounded_value_repr(raw)}.",
+        )
+    return raw
+
+
+_REDACT_URL_TOKEN_PARAM_RE = re.compile(
+    r'([?&#](?:token|api_token|api_key)=)([^&#\s"\']+)',
+    re.IGNORECASE,
+)
+_REDACT_BEARER_TOKEN_RE = re.compile(
+    r'\b(authorization\s*[:=]\s*)?(bearer\s+)([^\s"\',;]+)',
+    re.IGNORECASE,
+)
+_REDACT_SECRET_KV_RE = re.compile(
+    r'''\b(x-api-token|x-api-key|api[-_]?key|api[-_]?token|password|secret)\b'''
+    r'''(["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&#]+)''',
+    re.IGNORECASE,
+)
+_REDACT_POSIX_ROOTS = r'/(?:home|Users|tmp|var|etc|opt|usr|mnt|srv|private)/'
+_REDACT_PATH_END_BOUND = r'(?=$|[\s\'",;)\]:]|\.(?:$|[\s\'",;)\]]))'
+_REDACT_PATH_EXT_STOP = r'\.[A-Za-z0-9]{1,8}' + _REDACT_PATH_END_BOUND
+_REDACT_PATH_DIR_GUARD = rf'(?!{_REDACT_PATH_EXT_STOP}|(?i:\bhttps?/)|\s[/\\])'
+_REDACT_WIN_DIR_SEG = rf'(?:{_REDACT_PATH_DIR_GUARD}[^/\\:*?"<>|\r\n\'",;])+[/\\]'
+_REDACT_WIN_FILE_EXT = rf'[^\s/\\:*?"<>|\r\n\'",;)]+(?: [^\s/\\:*?"<>|\r\n\'",;)]+)*?{_REDACT_PATH_EXT_STOP}'
+_REDACT_WIN_FILE_PLAIN = r'[^\s/\\:*?"<>|\r\n\'",;)]+'
+_REDACT_POSIX_DIR_SEG = rf'(?:{_REDACT_PATH_DIR_GUARD}[^/\r\n\'",;:])+/'
+_REDACT_POSIX_FILE_EXT = rf'[^\s/\r\n\'",;:)]+(?: [^\s/\r\n\'",;:)]+)*?{_REDACT_PATH_EXT_STOP}'
+_REDACT_POSIX_FILE_PLAIN = r'[^\s/\r\n\'",;:)]+'
+
+_REDACT_UNC_PATH_RE = re.compile(
+    r'(?<=")(?:\\\\|(?<![A-Za-z0-9_:])//)(?:[?.][/\\])?[^"\r\n]+(?=")'
+    r"|(?<=')(?:\\\\|(?<![A-Za-z0-9_:])//)(?:[?.][/\\])?[^'\r\n]+(?=')"
+    rf'|\\\\[?.][/\\][A-Za-z]:[/\\](?:{_REDACT_WIN_DIR_SEG})*(?:{_REDACT_WIN_FILE_EXT}|{_REDACT_WIN_FILE_PLAIN})'
+    rf'|\\\\[?.][/\\]UNC[/\\][^\s/\\:*?"<>|\r\n\'",;)]+[/\\]'
+    rf'(?:{_REDACT_WIN_DIR_SEG})*(?:{_REDACT_WIN_FILE_EXT}|{_REDACT_WIN_FILE_PLAIN})'
+    rf'|(?:\\\\|(?<![A-Za-z0-9_:])//)[^\s/\\:*?"<>|\r\n\'",;)]+[/\\]'
+    rf'(?:{_REDACT_WIN_DIR_SEG})*(?:{_REDACT_WIN_FILE_EXT}|{_REDACT_WIN_FILE_PLAIN})'
+)
+_REDACT_PRIVATE_EXPORT_PATH_RE = re.compile(
+    r'(?<=")[^"\r\n]*_kardenwort_exports[/\\](?:\.m|detached_import)[^"\r\n]*(?=")'
+    r"|(?<=')[^'\r\n]*_kardenwort_exports[/\\](?:\.m|detached_import)[^'\r\n]*(?=')"
+    r'|(?:[^\s\'",;)\]]*[/\\])?_kardenwort_exports[/\\](?:\.m|detached_import)(?:[/\\][^\s\'",;)\]]*)?',
+    re.IGNORECASE,
+)
+_REDACT_WIN_PATH_RE = re.compile(
+    r'(?<=")[A-Za-z]:[/\\][^"\r\n]+(?=")'
+    r"|(?<=')[A-Za-z]:[/\\][^'\r\n]+(?=')"
+    rf'|(?<![A-Za-z0-9_])[A-Za-z]:[/\\](?:{_REDACT_WIN_DIR_SEG})*(?:{_REDACT_WIN_FILE_EXT}|{_REDACT_WIN_FILE_PLAIN})'
+)
+_REDACT_POSIX_PATH_RE = re.compile(
+    rf'(?<="){_REDACT_POSIX_ROOTS}[^"\r\n]+(?=")'
+    rf"|(?<='){_REDACT_POSIX_ROOTS}[^'\r\n]+(?=')"
+    rf'|(?<![A-Za-z0-9_:])(?:{_REDACT_POSIX_ROOTS})(?:{_REDACT_POSIX_DIR_SEG})*'
+    rf'(?:{_REDACT_POSIX_FILE_EXT}|{_REDACT_POSIX_FILE_PLAIN})'
+)
+
+
+def redact_url_tokens(text: Any) -> str:
+    """Redact query-string token/api_token/api_key parameter values while preserving URL structure."""
+    if not text:
+        return ""
+    return _REDACT_URL_TOKEN_PARAM_RE.sub(r'\1[REDACTED]', str(text))
+
+
+def _redact_literal_secrets(text: str, secrets: Sequence[str]) -> str:
+    redacted = text
+    for value in secrets:
+        if isinstance(value, str) and value:
+            redacted = re.sub(re.escape(value), '[redacted]', redacted, flags=re.IGNORECASE)
+    return redacted
+
+
+def redact_sensitive_text(text: Any, secrets: Sequence[str] = ()) -> str:
+    """Single-owner URL-safe redaction of secrets, Bearer tokens, UNC/Windows/POSIX, and private export paths."""
+    if not text:
+        return ""
+    redacted = redact_url_tokens(text)
+    redacted = _REDACT_BEARER_TOKEN_RE.sub(lambda m: f"{m.group(1) or ''}{m.group(2)}[REDACTED]", redacted)
+    redacted = _REDACT_SECRET_KV_RE.sub(r'\1\2[REDACTED]', redacted)
+    redacted = _REDACT_UNC_PATH_RE.sub('[PATH]', redacted)
+    redacted = _REDACT_PRIVATE_EXPORT_PATH_RE.sub('[PATH]', redacted)
+    redacted = _REDACT_WIN_PATH_RE.sub('[PATH]', redacted)
+    redacted = _REDACT_POSIX_PATH_RE.sub('[PATH]', redacted)
+    return _redact_literal_secrets(redacted, secrets) if secrets else redacted

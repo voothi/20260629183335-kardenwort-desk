@@ -56,7 +56,6 @@
         return selNote + hint;
     }
     function partialNotRequestedText(value) {
-        if (value.proof_failed === true) return partialProofFailedText(value);
         var hint = typeof value.reconciliation === 'string' && value.reconciliation
             ? value.reconciliation : 'Review the exported file before retrying.';
         return 'export did not complete cleanly and Anki import was not started. ' + hint;

@@ -4906,3 +4906,97 @@ def test_step723_phase6_d4_v3_v4_transfer_fixtures_and_strict_validation() -> No
     with pytest.raises(tc.TsvContractError) as lim_exc:
         tc.validate_tsv_records_for_restore([huge_meta_line], headers, rows, session_zid="20261226061098")
     assert lim_exc.value.error_code == "INVALID_PAYLOAD"
+
+
+def test_step723_phase8c_validation_and_single_owner_redaction_pure_contracts():
+    """Step 7.23 Phase 8C (SEC-8B-1..5, CODE-8B-1, ENV-8B-1): Pure validation, redaction, & bundle args contracts."""
+    from pathlib import Path
+    import kardenwort_bundle_contracts as bc
+    from scripts import snapshot_check as sc
+
+    # 1. SEC-8B-1: Optional session language validator accepts valid codes & rejects traversal/globs/reserved stems
+    for ok_lang, exp_lang in (
+        (None, None),
+        ("", None),
+        ("   ", None),
+        ("en", "en"),
+        ("de", "de"),
+        ("und", "und"),
+        ("zh-CN", "zh-CN"),
+        ("pt_br", "pt_br"),
+        ("zh-Hans-CN", "zh-Hans-CN"),
+        ("German", "German"),
+    ):
+        assert bc.validate_optional_session_language(ok_lang) == exp_lang, ok_lang
+
+    with pytest.raises(bc.BundleContractError) as empty_lang_exc:
+        bc.validate_optional_session_language("", allow_empty=False)
+    assert empty_lang_exc.value.error_code == "INVALID_PAYLOAD"
+
+    for bad_lang in (
+        "updates/../../victim",
+        r"a\b",
+        "..",
+        "en.tsv",
+        "*",
+        "en*",
+        "e?",
+        "[a-z]",
+        "-en",
+        "en\x00de",
+        "en\nde",
+        "CON",
+        "nul",
+        "aux",
+        123,
+        True,
+    ):
+        with pytest.raises(bc.BundleContractError) as bad_lang_exc:
+            bc.validate_optional_session_language(bad_lang)
+        assert bad_lang_exc.value.error_code == "INVALID_PAYLOAD", bad_lang
+
+    # 2. SEC-8B-3: Leading '-' rejected in parent session ZID and trace_id; CR/LF/NUL/control chars rejected
+    for bad_dash_zid in ("-", "-a", "--evil-flag", "--import-only"):
+        with pytest.raises(bc.BundleContractError) as dash_exc:
+            bc.validate_parent_session_zid(bad_dash_zid)
+        assert dash_exc.value.error_code == "INVALID_STATE", bad_dash_zid
+    assert bc.validate_parent_session_zid("20261226-ok") == "20261226-ok"
+
+    for ok_tid, exp_tid in ((None, None), ("", None), ("20261226:export:anki", "20261226:export:anki")):
+        assert bc.validate_optional_trace_id(ok_tid) == exp_tid
+    for bad_tid in (
+        "-x", "--evil", " --flag", "a\x00b", "a\nb", "a\rb", "a\tb", "a\x1fb", "a\x7fb", "x" * 257, 42, True
+    ):
+        with pytest.raises(bc.BundleContractError) as tid_exc:
+            bc.validate_optional_trace_id(bad_tid)
+        assert tid_exc.value.error_code == "INVALID_PAYLOAD", bad_tid
+
+    # 3. SEC-8B-5 / CODE-8B-1: Single-owner pure redaction preserves URLs & strips spaced/UNC/extended/secret leaks
+    url_sample = "See http://localhost:8080/a and https://example.com/v1?api_key=sekret123&lang=de on route=/api/v1/tag"
+    url_red = bc.redact_sensitive_text(url_sample)
+    assert "http://localhost:8080/a" in url_red, url_red
+    assert "https://example.com/v1?api_key=[REDACTED]&lang=de" in url_red, url_red
+    assert "route=/api/v1/tag" in url_red and "sekret123" not in url_red, url_red
+
+    spaced_sample = (
+        'Read "C:\\Users\\John Smith\\secret.tsv" and "C:\\Users\\O\'Brien\\My Docs\\x.tsv" '
+        'and "\\\\srv\\My Share\\a.tsv" and \'\\\\?\\C:\\Users\\Jane Doe\\b.tsv\''
+    )
+    spaced_red = bc.redact_sensitive_text(spaced_sample)
+    assert spaced_red == 'Read "[PATH]" and "[PATH]" and "[PATH]" and \'[PATH]\'', spaced_red
+
+    ext_sample = (
+        r"Fail \\?\C:\Users\alice\b.tsv and \\?\UNC\filesrv\priv\c.tsv "
+        r"and rel/_kardenwort_exports/.m/p/abc.kwmeta "
+        r"Authorization: Bearer tok_999 api_key=my_secret_888"
+    )
+    ext_red = bc.redact_sensitive_text(ext_sample)
+    assert "\\\\?\\" not in ext_red and "\\\\?\\[PATH]" not in ext_red, ext_red
+    assert "tok_999" not in ext_red and "my_secret_888" not in ext_red, ext_red
+    assert "alice" not in ext_red and "filesrv" not in ext_red and "_kardenwort_exports" not in ext_red, ext_red
+
+    # 4. ENV-8B-1: Bundle clone args include leading -c core.longpaths=true & short relative names
+    clone_args = sc._build_bundle_clone_args(Path("C:/deep/b.bundle"), Path("C:/deep/c"), "main")
+    sc._validate_readonly_git_args(clone_args)
+    assert clone_args[:3] == ["-c", "core.longpaths=true", "clone"]
+    assert clone_args[-2:] == ["b.bundle", "c"]

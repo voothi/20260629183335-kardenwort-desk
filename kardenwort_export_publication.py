@@ -235,9 +235,18 @@ def _ensure_non_symlink_lock_dir(lock_dir: Path) -> None:
         raise ExportPublicationError("INVALID_STATE", "Refusing canonical lock inside redirected directory.")
 
 
+def _verify_opened_lock_identity(lock_path: Path, fd: int) -> None:
+    fst = os.fstat(fd)
+    if not stat.S_ISREG(fst.st_mode):
+        raise ExportPublicationError("INVALID_STATE", f"Refusing non-regular lock '{lock_path.name}'.")
+    post_st = _lstat_or_missing(lock_path, label="canonical lock file")
+    if not _is_valid_real_reg(post_st) or not _stat_identities_match(fst, post_st):
+        raise ExportPublicationError("INVALID_STATE", f"Refusing redirected or mismatched lock '{lock_path.name}'.")
+
+
 def _open_non_symlink_lock_file(lock_path: Path):
     st = _lstat_or_missing(lock_path, label="canonical lock file")
-    if st is not None and (_is_reparse_or_symlink(st) or not stat.S_ISREG(st.st_mode)):
+    if st is not None and not _is_valid_real_reg(st):
         raise ExportPublicationError("INVALID_STATE", f"Refusing symlink or non-regular lock '{lock_path.name}'.")
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
@@ -245,9 +254,7 @@ def _open_non_symlink_lock_file(lock_path: Path):
     except OSError as exc:
         raise ExportPublicationError("INVALID_STATE", f"Cannot open canonical lock '{lock_path.name}'.") from exc
     try:
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode):
-            raise ExportPublicationError("INVALID_STATE", f"Refusing non-regular lock '{lock_path.name}'.")
+        _verify_opened_lock_identity(lock_path, fd)
         return os.fdopen(fd, "r+b")
     except Exception:
         os.close(fd)
@@ -513,6 +520,22 @@ def _is_strict_nonneg_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def _is_strict_pos_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _valid_dev_ino_pair(dev: Any, ino: Any) -> Optional[Tuple[int, int]]:
+    if _is_strict_pos_int(dev) and _is_strict_pos_int(ino):
+        return (int(dev), int(ino))
+    return None
+
+
+def _stat_identities_match(st_a: os.stat_result, st_b: os.stat_result) -> bool:
+    pair_a = _valid_dev_ino_pair(getattr(st_a, "st_dev", None), getattr(st_a, "st_ino", None))
+    pair_b = _valid_dev_ino_pair(getattr(st_b, "st_dev", None), getattr(st_b, "st_ino", None))
+    return pair_a is not None and pair_b is not None and pair_a == pair_b
+
+
 def _is_valid_sha256_hex(value: Any) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
 
@@ -627,10 +650,12 @@ def _journal_block_details(doc: Any, dest_name: str) -> Dict[str, Any]:
 
 
 def _read_bounded_bytes(path: Path, *, max_bytes: int, label: str) -> bytes:
+    if "\x00" in str(path):
+        raise ExportPublicationError("INVALID_STATE", f"Invalid {label} path containing NUL byte.")
     try:
         with open(path, "rb") as fh:
             raw = fh.read(max_bytes + 1)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise ExportPublicationError("INVALID_STATE", f"Unreadable {label} '{path.name}'.") from exc
     if len(raw) > max_bytes:
         raise ExportPublicationError("INVALID_STATE", f"Oversized {label} '{path.name}' exceeds size limit.")
@@ -645,14 +670,18 @@ def _read_private_json_bounded(path: Path, st: os.stat_result, *, label: str) ->
 
 
 def _read_existing_head_or_fail(dest_real: Path, *, max_bytes: int = _TRANSFER_HEAD_BYTES, label: str) -> bytes:
+    if "\x00" in str(dest_real):
+        raise ExportPublicationError("INVALID_STATE", f"Invalid {label} path containing NUL byte.")
     try:
         with open(dest_real, "rb") as fh:
             return fh.read(max_bytes)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise ExportPublicationError("INVALID_STATE", f"Unreadable {label} destination '{dest_real.name}'.") from exc
 
 
 def _stream_file_sha256_and_size(path: Path, *, label: str) -> Tuple[str, int]:
+    if "\x00" in str(path):
+        raise ExportPublicationError("INVALID_STATE", f"Invalid {label} path containing NUL byte.")
     digest = hashlib.sha256()
     total = 0
     try:
@@ -663,7 +692,7 @@ def _stream_file_sha256_and_size(path: Path, *, label: str) -> Tuple[str, int]:
                     break
                 digest.update(chunk)
                 total += len(chunk)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise ExportPublicationError("INVALID_STATE", f"Unreadable {label} '{path.name}'.") from exc
     return digest.hexdigest(), total
 
@@ -702,9 +731,13 @@ def _inspect_single_journal(
 
 
 def _identity_matches(st: os.stat_result, expected_id: Optional[Tuple[int, int]]) -> bool:
-    if expected_id is None or not (expected_id[0] and expected_id[1]):
+    if expected_id is None:
         return True
-    return (int(st.st_dev), int(st.st_ino)) == expected_id
+    if not isinstance(expected_id, tuple) or len(expected_id) != 2:
+        return False
+    exp_pair = _valid_dev_ino_pair(expected_id[0], expected_id[1])
+    cur_pair = _valid_dev_ino_pair(getattr(st, "st_dev", None), getattr(st, "st_ino", None))
+    return exp_pair is not None and cur_pair is not None and cur_pair == exp_pair
 
 
 def _cleanup_owned_path(path: Optional[Path], expected_id: Optional[Tuple[int, int]] = None) -> None:
@@ -864,10 +897,9 @@ def read_pending_proof(root_dir: Path, canonical_dest: str) -> Dict[str, Any]:
 
 
 def _file_identity_matches_proof(proof: Mapping[str, Any], target_st: os.stat_result) -> bool:
-    dev, ino = int(target_st.st_dev), int(target_st.st_ino)
-    if dev == 0 or ino == 0:
-        return True
-    return proof["st_dev"] == dev and proof["st_ino"] == ino
+    proof_pair = _valid_dev_ino_pair(proof.get("st_dev"), proof.get("st_ino"))
+    cur_pair = _valid_dev_ino_pair(getattr(target_st, "st_dev", None), getattr(target_st, "st_ino", None))
+    return proof_pair is not None and cur_pair is not None and proof_pair == cur_pair
 
 
 def _proof_matches_file(
@@ -1107,7 +1139,7 @@ def _divert_or_refuse(allow_divert: bool, reason: str, message: str) -> Dict[str
 
 def _read_existing_or_fail(dest_real: Path, *, label: str) -> bytes:
     st = _lstat_or_missing(dest_real, label=label)
-    if st is None or not stat.S_ISREG(st.st_mode):
+    if not _is_valid_real_reg(st):
         raise ExportPublicationError("INVALID_STATE", f"Unreadable {label} destination '{dest_real.name}'.")
     if int(st.st_size) > MAX_EXISTING_DEST_READ_BYTES:
         raise ExportPublicationError(
@@ -1737,8 +1769,9 @@ def _repeat_identity_and_proof_match(rechecked: Mapping[str, Any], expected: Map
         return False
     if rechecked.get("operation_id") != expected.get("operation_id"):
         return False
-    exp_dev, exp_ino = expected.get("st_dev"), expected.get("st_ino")
-    return not (exp_dev and exp_ino) or (int(st.st_dev), int(st.st_ino)) == (exp_dev, exp_ino)
+    exp_pair = _valid_dev_ino_pair(expected.get("st_dev"), expected.get("st_ino"))
+    cur_pair = _valid_dev_ino_pair(getattr(st, "st_dev", None), getattr(st, "st_ino", None))
+    return exp_pair is not None and cur_pair is not None and cur_pair == exp_pair
 
 
 def _single_generation_matches(rechecked: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
@@ -1867,7 +1900,8 @@ def _backup_one_prior_member(
         raise ExportPublicationError("INVALID_STATE", f"Prior proof mismatch before backing up '{dest_path.name}'.")
     bak_path, _ = _private_meta_path(root_dir, "backup", f"{op_id}_{item['idx']}", label=f"{label} backup")
     bak_path, bak_id = stage_bytes_exclusive_at(bak_path, prior_bytes)
-    if _sha256_bytes(bak_path.read_bytes()) != prior_sha:
+    bak_sha, bak_size = _stream_file_sha256_and_size(bak_path, label=f"{label} backup")
+    if bak_sha != prior_sha or bak_size != len(prior_bytes):
         _cleanup_owned_path(bak_path, bak_id)
         raise ExportPublicationError("DESK_FAILED", f"Backup integrity verification failed for '{dest_path.name}'.")
     st = rechecked["st"]
@@ -2047,14 +2081,9 @@ def _publish_pair_member_step(
 
 
 def _published_identity_matches(cur_st: os.stat_result, comp: Mapping[str, Any]) -> bool:
-    pub_dev, pub_ino = comp.get("published_st_dev"), comp.get("published_st_ino")
-    if not _is_strict_nonneg_int(pub_dev) or not _is_strict_nonneg_int(pub_ino):
-        return False
-    cur_pair = (int(cur_st.st_dev), int(cur_st.st_ino))
-    pub_pair = (int(pub_dev), int(pub_ino))
-    if any(cur_pair) or any(pub_pair):
-        return cur_pair == pub_pair
-    return True
+    pub_pair = _valid_dev_ino_pair(comp.get("published_st_dev"), comp.get("published_st_ino"))
+    cur_pair = _valid_dev_ino_pair(getattr(cur_st, "st_dev", None), getattr(cur_st, "st_ino", None))
+    return pub_pair is not None and cur_pair is not None and cur_pair == pub_pair
 
 
 def _verify_our_published_provenance(dest_path: Path, comp: Mapping[str, Any]) -> bool:
@@ -2087,6 +2116,20 @@ def _validated_backup_path(root_dir: Path, raw_backup: Optional[str]) -> Optiona
     return cand_real if cand_real.is_relative_to(bak_root) and cand_real.suffix == ".kwbak" else None
 
 
+def _verify_restored_member_stat(
+    dest_path: Path,
+    expected_sha: str,
+    expected_size: int,
+) -> Optional[os.stat_result]:
+    restored_st = _lstat_or_missing(dest_path, label="restored destination")
+    if not _is_valid_real_reg(restored_st):
+        return None
+    restored_sha, restored_size = _stream_file_sha256_and_size(dest_path, label="restored destination")
+    if restored_sha != expected_sha or restored_size != expected_size:
+        return None
+    return restored_st
+
+
 def _restore_prior_member_from_backup(
     root_dir: Path,
     dest_path: Path,
@@ -2097,7 +2140,7 @@ def _restore_prior_member_from_backup(
     bak_path = _validated_backup_path(root_dir, comp.get("backup_path"))
     if bak_path is None:
         return "uncertain"
-    bak_bytes = bak_path.read_bytes()
+    bak_bytes = _read_existing_or_fail(bak_path, label=f"{label} backup")
     if _sha256_bytes(bak_bytes) != comp["prior_sha256"]:
         return "uncertain"
     stage_tok = f"rb_{os.getpid()}_{uuid.uuid4().hex[:10]}"
@@ -2107,8 +2150,8 @@ def _restore_prior_member_from_backup(
     except Exception:
         _cleanup_owned_path(staged_bak, staged_id)
         raise
-    restored_st = _lstat_or_missing(dest_path, label="restored destination")
-    if restored_st is None or _sha256_bytes(dest_path.read_bytes()) != comp["prior_sha256"]:
+    restored_st = _verify_restored_member_stat(dest_path, comp["prior_sha256"], len(bak_bytes))
+    if restored_st is None:
         return "uncertain"
     prior_proof = comp["prior_proof"]
     regen_proof = _build_proof_payload(
@@ -2139,14 +2182,29 @@ def _remove_fresh_member_on_rollback(
 
 
 def _prior_identity_matches(cur_st: os.stat_result, comp: Mapping[str, Any]) -> bool:
-    prior_dev, prior_ino = comp.get("prior_st_dev"), comp.get("prior_st_ino")
-    return not (prior_dev and prior_ino) or (int(cur_st.st_dev), int(cur_st.st_ino)) == (prior_dev, prior_ino)
+    prior_pair = _valid_dev_ino_pair(comp.get("prior_st_dev"), comp.get("prior_st_ino"))
+    cur_pair = _valid_dev_ino_pair(getattr(cur_st, "st_dev", None), getattr(cur_st, "st_ino", None))
+    return prior_pair is not None and cur_pair is not None and cur_pair == prior_pair
 
 
 def _untouched_existing_stat_valid(cur_st: Optional[os.stat_result], comp: Mapping[str, Any]) -> bool:
     if cur_st is None or not _is_valid_regular_unshared_file(cur_st):
         return False
     return _prior_identity_matches(cur_st, comp)
+
+
+def _stream_proof_matches_file(
+    dest_path: Path,
+    proof_data: Mapping[str, Any],
+    *,
+    owner: Mapping[str, Any],
+    canonical_dest: str,
+    target_st: os.stat_result,
+) -> bool:
+    if not _proof_header_matches_stat(proof_data, owner=owner, canonical_dest=canonical_dest, target_st=target_st):
+        return False
+    sha_hex, total = _stream_file_sha256_and_size(dest_path, label="untouched rollback check")
+    return total == proof_data["size"] and sha_hex == proof_data["sha256"]
 
 
 def _verify_untouched_member_on_rollback(
@@ -2162,9 +2220,12 @@ def _verify_untouched_member_on_rollback(
     proof_info = read_ownership_proof(root_dir, comp["canonical_dest"])
     if proof_info["status"] != "valid":
         return "uncertain"
-    matched = _proof_matches_file(
-        proof_info["data"], owner=comp["owner"], canonical_dest=comp["canonical_dest"],
-        target_st=cur_st, actual_bytes=dest_path.read_bytes(),
+    matched = _stream_proof_matches_file(
+        dest_path,
+        proof_info["data"],
+        owner=comp["owner"],
+        canonical_dest=comp["canonical_dest"],
+        target_st=cur_st,
     )
     return "unchanged" if matched else "uncertain"
 
