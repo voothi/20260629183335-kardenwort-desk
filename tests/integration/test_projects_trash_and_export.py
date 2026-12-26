@@ -9457,3 +9457,266 @@ def test_step722_phase6_f12_project_aggregate_role_and_header_alignment(tmp_path
             ("cloud", "1", "", "ValB"),
         ]
         assert all(r["Deck"].endswith("MovedRoles") for r in m_recs)
+
+
+def test_step723_phase2_a7_working_tsv_strict_selectors_headers_and_multi_row_undo(tmp_path: Path) -> None:
+    """Step 7.23 Phase 2 (A7/D1): Working TSV strict lemma/coord/flag/header checks and multi-row Undo."""
+    import kardenwort_tsv_contracts as tsv_contracts
+    from kardenwort_desk import (
+        ErrorCode,
+        StructuredError,
+        compute_content_fingerprint,
+        core_edit_save,
+        save_tsv_rows_safely,
+    )
+
+    cfg, paths, _, _ = desk.load_config()
+    results_dir = tmp_path / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    cfg.set("storage", "backend", "tsv")
+    cfg.set("settings", "results_dir", str(results_dir))
+    paths = dict(paths, storage_backend="tsv", results_dir=results_dir)
+
+    def _independent_read(tsv_file: Path) -> tuple[bytes, list[str], list[str], list[list[str]], str]:
+        raw = tsv_file.read_bytes()
+        comments_r, headers_r, rows_r = tsv_contracts.parse_logical_tsv_stream(
+            tsv_contracts.decode_strict_utf8(raw)
+        )
+        return raw, comments_r, headers_r, rows_r, compute_content_fingerprint(rows_r)
+
+    # 1. Core A7 counterexample: Cat alone at (1, 0) with BOM, CRLF, comments, #HashCol, multiline & [Error]
+    tsv_a7 = results_dir / "20261226024227-a7.en.tsv"
+    comments = ["# a7 preamble"]
+    headers = [
+        "TokenOrder", "SentenceSourceIndex", "SentenceSource", "Quotation",
+        "WordSource", "WordDestination", "DeskSelected", "CustomNote", "#HashCol",
+    ]
+    note_multi = 'line1\nline2\r\n"quoted"\t[Error] keep literal'
+    init_rows = [
+        ["0", "1", "Cat sits.", "Cat", "Cat", "for Cat", "0", note_multi, "#hash-val"],
+    ]
+    tsv_a7.write_bytes(
+        tsv_contracts.serialize_logical_tsv(
+            comments, headers, init_rows, line_ending="\r\n", include_bom=True
+        ).encode("utf-8")
+    )
+    raw0, _, _, _, fp0 = _independent_read(tsv_a7)
+
+    sel_cat = {"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "DeskSelected", "value": "1"}
+    a7_rejected_batches = [
+        # Wrong lemma on sole candidate at (1, 0)
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Dog",
+          "column": "WordDestination", "value": "for Dog"}],
+        # Wrong lemma after valid selection delta in same batch
+        [sel_cat, {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Dog",
+                   "column": "WordDestination", "value": "for Dog"}],
+        # Wrong lemma through _delete
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Dog",
+          "column": "_delete", "value": True}],
+        # Wrong lemma in row-only mode
+        [{"row_id": 0, "sentence_idx": None, "token_order": None, "target_lemma": "Dog",
+          "column": "WordDestination", "value": "for Dog"}],
+        # Blank & non-string target_lemma
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "   ",
+          "column": "WordDestination", "value": "bad"}],
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": 42,
+          "column": "WordDestination", "value": "bad"}],
+        # Bool, negative, and OOB row_id on _delete and row-only edit
+        [{"row_id": True, "column": "_delete", "value": True}],
+        [{"row_id": False, "column": "_delete", "value": True}],
+        [{"row_id": -1, "column": "_delete", "value": True}],
+        [{"row_id": 99, "column": "_delete", "value": True}],
+        [{"row_id": True, "column": "WordDestination", "value": "bad"}],
+        # Unverifiable word_id on working TSV
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "word_id": 1,
+          "column": "WordDestination", "value": "bad"}],
+        # Strict overview & sentence conflict & non-bool delete value
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "overview": "false",
+          "column": "DeskSelected", "value": "1"}],
+        [{"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+          "column": "DeskSelected", "value": "1"}],
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "_delete", "value": "false"}],
+        # Double-delete & edit-after-delete in one batch
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "_delete", "value": True},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "_delete", "value": True},
+        ],
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "_delete", "value": True},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "WordDestination", "value": "late"},
+        ],
+        # Unvalidated restore payloads
+        [{"row_id": 0, "column": "_delete", "value": False, "restore": []}],
+        [{"row_id": 0, "column": "_delete", "value": False, "restore": ["bad"]}],
+        [{"row_id": 0, "column": "_delete", "value": False, "restore": [{"row_id": True, "values": ["x"]}]}],
+        [{"row_id": 0, "column": "_delete", "value": False, "restore": [{"row_id": 0, "values": [123]}]}],
+    ]
+    for bad_batch in a7_rejected_batches:
+        with pytest.raises(StructuredError):
+            core_edit_save(tsv_a7, bad_batch, cfg, paths, fingerprint=fp0, language="en")
+        raw_now, _, _, _, fp_now = _independent_read(tsv_a7)
+        assert raw_now == raw0 and fp_now == fp0, bad_batch
+
+    # Stale fingerprint & non-editable column still reject cleanly
+    with pytest.raises(StructuredError) as stale_exc:
+        core_edit_save(
+            tsv_a7,
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Cat",
+              "column": "WordDestination", "value": "stale"}],
+            cfg, paths, fingerprint="deadbeef", language="en",
+        )
+    assert stale_exc.value.error_code == ErrorCode.ROW_STALE
+    with pytest.raises(StructuredError) as nonedit_exc:
+        core_edit_save(
+            tsv_a7,
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "SentenceSource", "value": "x"}],
+            cfg, paths, fingerprint=fp0, language="en",
+        )
+    assert nonedit_exc.value.error_code == ErrorCode.DESK_FAILED
+
+    # 2. Missing lemma header when target_lemma supplied -> INVALID_PAYLOAD
+    tsv_nolem = results_dir / "20261226024228-nolem.en.tsv"
+    save_tsv_rows_safely(
+        tsv_nolem, [], ["TokenOrder", "SentenceSourceIndex", "WordDestination", "DeskSelected"],
+        [["0", "1", "val0", "0"]],
+    )
+    raw_nl0, _, _, _, fp_nl0 = _independent_read(tsv_nolem)
+    with pytest.raises(StructuredError) as nl_exc:
+        core_edit_save(
+            tsv_nolem,
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Cat",
+              "column": "WordDestination", "value": "x"}],
+            cfg, paths, fingerprint=fp_nl0, language="en",
+        )
+    assert nl_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+    assert tsv_nolem.read_bytes() == raw_nl0
+
+    # 3. Valid siblings on tsv_a7: matching normalized lemma, rename+edit in one batch, row-only edit,
+    #    DeskSelected="" unselect, BOM/CRLF/comments/multiline/[Error]/#HashCol preserved, valid next Save
+    res_ok = core_edit_save(
+        tsv_a7,
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": " cat ",
+             "column": "WordSource", "value": "Feline"},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Cat",
+             "column": "WordDestination", "value": "for Feline"},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "DeskSelected", "value": "1"},
+        ],
+        cfg, paths, fingerprint=fp0, language="en",
+    )
+    raw1, c1, h1, r1, fp1 = _independent_read(tsv_a7)
+    has_bom1, eol1 = tsv_contracts.detect_tsv_file_conventions(raw1)
+    assert has_bom1 is True and eol1 == "\r\n"
+    assert c1 == comments and h1 == headers
+    assert r1[0][4] == "Feline" and r1[0][5] == "for Feline" and r1[0][6] == "1"
+    assert r1[0][7] == note_multi and r1[0][8] == "#hash-val"
+    assert res_ok["fingerprint"] == fp1
+
+    # Valid row-only edit + DeskSelected="" unselect using returned fingerprint
+    res_ok2 = core_edit_save(
+        tsv_a7,
+        [
+            {"row_id": 0, "target_lemma": "feline", "column": "WordDestination", "value": "for Feline 2"},
+            {"row_id": 0, "column": "DeskSelected", "value": ""},
+        ],
+        cfg, paths, fingerprint=fp1, language="en",
+    )
+    _, _, _, r2, fp2 = _independent_read(tsv_a7)
+    assert r2[0][5] == "for Feline 2" and r2[0][6] == ""
+    assert res_ok2["fingerprint"] == fp2
+
+    # 4. Renamed mapped headers (SentenceSourceIndex, TokenOrder, WordSource, DeskSelected)
+    renamed_map_path = tmp_path / "renamed-anki-mapping.ini"
+    renamed_map_path.write_text(
+        "[fields]\nSentIdx\nTokPos\nLemmaCol\nWordDestination\nSelFlag\n\n"
+        "[desk_columns]\nLemmaCol = lemma\nWordDestination = word_translation\nSelFlag = selected\n\n"
+        "[fields_mapping.word]\nSentIdx = sentence_index\nTokPos = token_order\n\n"
+        "[desk_editable]\neditable_columns = LemmaCol, WordDestination, SelFlag\n",
+        encoding="utf-8",
+    )
+    ren_paths = dict(paths, anki_mapping_file=renamed_map_path)
+    tsv_ren = results_dir / "20261226024229-ren.en.tsv"
+    save_tsv_rows_safely(
+        tsv_ren, [], ["SentIdx", "TokPos", "LemmaCol", "WordDestination", "SelFlag"],
+        [["1", "0", "Cat", "for Cat", "0"]],
+    )
+    raw_r0, _, _, _, fp_r0 = _independent_read(tsv_ren)
+    with pytest.raises(StructuredError):
+        core_edit_save(
+            tsv_ren,
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Dog",
+              "column": "WordDestination", "value": "bad"}],
+            cfg, ren_paths, fingerprint=fp_r0, language="en",
+        )
+    assert tsv_ren.read_bytes() == raw_r0
+    res_ren = core_edit_save(
+        tsv_ren,
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Cat",
+             "column": "WordDestination", "value": "renamed-ok"},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "DeskSelected", "value": "1"},
+        ],
+        cfg, ren_paths, fingerprint=fp_r0, language="en",
+    )
+    _, _, _, r_ren, fp_ren = _independent_read(tsv_ren)
+    assert r_ren == [["1", "0", "Cat", "renamed-ok", "1"]]
+    assert res_ren["fingerprint"] == fp_ren
+
+    # 5. Real shared slot Beim (bei/der) + 4-row multi-row reverse Undo including deleted tail row
+    tsv_undo = results_dir / "20261226024230-undo.de.tsv"
+    undo_rows = [
+        ["0", "1", "Beim Haus und Baum.", "Beim", "bei", "pri", "0", "n0", "#h0"],
+        ["0", "1", "Beim Haus und Baum.", "Beim", "der", "art", "0", "n1", "#h1"],
+        ["1", "1", "Beim Haus und Baum.", "Haus", "Haus", "dom", "0", "n2", "#h2"],
+        ["2", "1", "Beim Haus und Baum.", "Baum", "Baum", "derevo", "0", "n3", "#h3"],
+    ]
+    save_tsv_rows_safely(tsv_undo, comments, headers, undo_rows)
+    _, _, _, _, fp_u0 = _independent_read(tsv_undo)
+
+    # Edit ONLY der in shared slot (1, 0)
+    res_sh = core_edit_save(
+        tsv_undo,
+        [{"row_id": 1, "sentence_idx": 1, "token_order": 0, "target_lemma": "der",
+          "column": "WordDestination", "value": "art-edited"}],
+        cfg, paths, fingerprint=fp_u0, language="de",
+    )
+    _, _, _, r_u1, fp_u1 = _independent_read(tsv_undo)
+    assert r_u1[0][5] == "pri" and r_u1[1][5] == "art-edited" and res_sh["fingerprint"] == fp_u1
+
+    # Delete middle (row_id=1: der) and tail (row_id=3: Baum)
+    res_del = core_edit_save(
+        tsv_undo,
+        [
+            {"row_id": 1, "sentence_idx": 1, "token_order": 0, "target_lemma": "der",
+             "column": "_delete", "value": True},
+            {"row_id": 3, "sentence_idx": 1, "token_order": 2, "target_lemma": "Baum",
+             "column": "_delete", "value": True},
+        ],
+        cfg, paths, fingerprint=fp_u1, language="de",
+    )
+    raw_short, _, _, r_short, fp_short = _independent_read(tsv_undo)
+    assert [row[4] for row in r_short] == ["bei", "Haus"]
+    rec_der = res_del["deleted_rows"][0]["restore"][0]
+    rec_baum = res_del["deleted_rows"][1]["restore"][0]
+
+    # Duplicate or impossible positions reject whole Undo without changing shortened file
+    for bad_undo in (
+        [{"row_id": 0, "column": "_delete", "value": False, "restore": [rec_baum, rec_baum]}],
+        [{"row_id": 0, "column": "_delete", "value": False,
+          "restore": [{"row_id": 9, "values": list(rec_baum["values"])}]}],
+        [{"row_id": 0, "column": "_delete", "value": False,
+          "restore": [{"row_id": 1, "values": list(r_short[0])}]}],  # duplicate exact (1, 0, bei)
+    ):
+        with pytest.raises(StructuredError):
+            core_edit_save(tsv_undo, bad_undo, cfg, paths, fingerprint=fp_short, language="de")
+        assert tsv_undo.read_bytes() == raw_short
+
+    # Reverse multi-row Undo (tail row_id=3 BEFORE middle row_id=1) restores exact original order & values!
+    res_undo = core_edit_save(
+        tsv_undo,
+        [{"row_id": 0, "column": "_delete", "value": False, "restore": [rec_baum, rec_der]}],
+        cfg, paths, fingerprint=fp_short, language="de",
+    )
+    _, _, _, r_restored, fp_restored = _independent_read(tsv_undo)
+    assert r_restored == r_u1
+    assert res_undo["fingerprint"] == fp_restored

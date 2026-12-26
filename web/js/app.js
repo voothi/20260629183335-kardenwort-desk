@@ -10530,9 +10530,9 @@
             var headers = {'Content-Type': 'application/json'};
             if (token) headers['X-API-Token'] = token;
             var bodyObj = {session_zid: context.session, language: getSessionLang(), deltas: snapshot};
-            var identified = (window.__CONFIG__ || {}).client_view_enabled &&
-                !(window.ahkCall && (document.documentMode || typeof fetch === 'undefined')) &&
-                snapshot.some(function(delta) { return delta.column === '_delete'; });
+            var isNativeBridge = Boolean(window.ahkCall && (document.documentMode || typeof fetch === 'undefined'));
+            var hasDelete = snapshot.some(function(delta) { return delta && delta.column === '_delete'; });
+            var identified = (window.__CONFIG__ || {}).client_view_enabled && !isNativeBridge && hasDelete;
             if (identified) {
                 var bytes = window.crypto.getRandomValues(new Uint8Array(16));
                 bodyObj.save_request_id = Math.floor(Date.now() / 1000) + '-' +
@@ -10540,12 +10540,13 @@
                 unresolvedDeletionSave = {body: bodyObj, origin: context};
             }
             var request;
-            if (window.ahkCall && (document.documentMode || typeof fetch === 'undefined')) {
+            if (isNativeBridge) {
                 var nativeBody = JSON.stringify(token ? Object.assign({}, bodyObj, {token: token}) : bodyObj);
                 request = Promise.resolve().then(function() {
                     if (!window.ahkCall) throw new Error('Native bridge is no longer attached');
                     var data = JSON.parse(window.ahkCall('persist_selection', nativeBody));
-                    return {ok: data.ok !== false && !data.error, status: data.ok !== false && !data.error ? 200 : 400, json: function() { return Promise.resolve(data); }};
+                    var okFlag = data.ok !== false && !data.error && data.status !== 'error';
+                    return {ok: okFlag, status: okFlag ? 200 : 400, json: function() { return Promise.resolve(data); }};
                 });
             } else {
                 request = fetch(resolveBackendUrl('/session/save'), {
@@ -10567,13 +10568,15 @@
                     var ownerOk = Boolean(outcome && outcome.session_zid === context.session);
                     var deleteOk = !identified || Array.isArray(outcome && outcome.deleted_rows);
                     if (!saveOk || !ownerOk || !deleteOk) {
-                        if (parsed.status === 400 || parsed.status === 422) {
+                        if (parsed.status === 400 || parsed.status === 404 || parsed.status === 422) {
                             if (identified && data.status === 'error' && data.error_code) unresolvedDeletionSave = null;
-                            if (!context.retainRejectedEdits) rollbackRejectedEditDeltas(snapshot);
+                            if (!isNativeBridge && !hasDelete && parsed.status !== 404 && !context.retainRejectedEdits) {
+                                rollbackRejectedEditDeltas(snapshot);
+                            }
                         }
                         var fallbackMsg = (saveOk && !ownerOk)
                             ? 'Save confirmation mismatch; changes retained'
-                            : 'Save failed';
+                            : ((isNativeBridge || hasDelete) ? 'Save failed; changes retained' : 'Save failed');
                         throw new Error(formatErrorWithTrace(data, fallbackMsg));
                     }
                     if (identified) unresolvedDeletionSave = null;

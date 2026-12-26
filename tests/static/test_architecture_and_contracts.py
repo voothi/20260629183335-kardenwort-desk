@@ -299,6 +299,32 @@ GOVERNED_SHELL_SLICES: dict[str, frozenset[str]] = {
         "_remap_rows_for_synthesis",
         "_prepare_member_synthesis_headers_and_rows",
         "_synthesize_member_session_snapshot",
+        "_tsv_mapped_role_names",
+        "_tsv_find_header_index",
+        "_tsv_lemma_col_idx",
+        "_narrow_tsv_edit_matches",
+        "_tsv_resolve_save_header_plan",
+        "_tsv_find_coord_matches",
+        "_tsv_resolve_occurrence_row_idx",
+        "_tsv_resolve_row_only_idx",
+        "_tsv_has_occurrence_selector",
+        "_tsv_resolve_target_idx",
+        "_tsv_check_restore_cell",
+        "_tsv_check_restore_lemma",
+        "_tsv_extract_restore_values",
+        "_tsv_check_restore_record_selectors",
+        "_tsv_validate_restore_delta",
+        "_plan_tsv_delete_or_restore_delta",
+        "_format_tsv_cell_edit_value",
+        "_plan_tsv_cell_edit_delta",
+        "_plan_tsv_save_delta",
+        "_check_tsv_plan_conflicts",
+        "_extract_tsv_row_occ_key",
+        "_validate_tsv_final_occurrence_uniqueness",
+        "_apply_tsv_planned_edit",
+        "_apply_single_tsv_save_op",
+        "_apply_tsv_save_plan",
+        "_reconstruct_tsv_rows_checked",
     }),
     "kardenwort_controller.py": frozenset({
         "_dispatch_route",
@@ -4002,3 +4028,108 @@ def test_step719_frozen_legacy_content_baseline_and_supersession_governance(
         "approved_sha256": id_a["sha256"],
     }
     assert _validate_frozen_legacy_baseline(bad_exc, syn_dir, syn_names) != []
+
+
+_PHASE2_OVERVIEW_RATCHET_FUNCS: dict[str, tuple[str, ...]] = {
+    "kardenwort_desk.py": (
+        "update_word_selection",
+        "export_favorites",
+        "core_export",
+        "_apply_sqlite_export_selection_in_tx",
+        "_plan_sqlite_save_delta",
+        "_resolve_deletion_records",
+        "persist_word_deletion",
+        "core_edit_save",
+        "_plan_tsv_save_delta",
+    ),
+    "kardenwort_controller.py": (
+        "_handle_export_request",
+    ),
+}
+
+
+def _is_overview_lookup_expr(node: ast.AST) -> bool:
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+        if node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "overview":
+            return True
+    if isinstance(node, ast.Subscript):
+        sl = node.slice
+        if isinstance(sl, ast.Constant) and sl.value == "overview":
+            return True
+    return False
+
+
+def _expr_references_raw_overview(node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name) and child.id == "overview":
+            return True
+        if _is_overview_lookup_expr(child):
+            return True
+    return False
+
+
+def _scan_overview_coercion_violations(tree: ast.AST, func_names: Sequence[str], label: str) -> list[str]:
+    targets = set(func_names)
+    found: set[str] = set()
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name not in targets:
+            continue
+        found.add(node.name)
+        for child in ast.walk(node):
+            if isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == "bool":
+                if any(_expr_references_raw_overview(arg) for arg in child.args):
+                    violations.append(f"{label}:{node.name}:{child.lineno}: forbidden bool(...) coercion on overview")
+            elif isinstance(child, (ast.If, ast.IfExp, ast.While)):
+                if _expr_references_raw_overview(child.test):
+                    violations.append(f"{label}:{node.name}:{child.lineno}: forbidden implicit truthiness on overview")
+            elif isinstance(child, ast.BoolOp):
+                if any(_expr_references_raw_overview(val) for val in child.values):
+                    violations.append(f"{label}:{node.name}:{child.lineno}: forbidden BoolOp truthiness on overview")
+            elif isinstance(child, ast.UnaryOp) and isinstance(child.op, ast.Not):
+                if _expr_references_raw_overview(child.operand):
+                    violations.append(f"{label}:{node.name}:{child.lineno}: forbidden `not` truthiness on overview")
+    for missing in sorted(targets - found):
+        violations.append(f"{label}: expected governed function '{missing}' not found")
+    return violations
+
+
+def test_step723_phase2_no_bool_or_truthy_overview_coercion(
+    ast_cache: AstParseCache,
+    repo_root: Path,
+) -> None:
+    """Step 7.23 Phase 2 Ratchet: Forbid bool(...) and implicit truthiness coercion of overview across Save/Export."""
+    live_violations: list[str] = []
+    for rel_path, fn_names in _PHASE2_OVERVIEW_RATCHET_FUNCS.items():
+        tree = ast_cache.parse(repo_root / rel_path)
+        live_violations.extend(_scan_overview_coercion_violations(tree, fn_names, rel_path))
+    assert not live_violations, format_violation(
+        rule="Save and Export entry points MUST parse `overview` strictly as bool, never via bool(...) or truthiness.",
+        because=f"Found {len(live_violations)} overview coercion violation(s): {live_violations}",
+        fix="Validate `overview` via bundle_contracts.parse_optional_bool_flag or resolve_effective_sentence_selector.",
+    )
+
+    # Synthetic violation controls proving every forbidden coercion form is caught
+    synthetic_cases = (
+        ("bool_delta_get", 'def f(delta):\n    return bool(delta.get("overview"))\n'),
+        ("bool_body_get", 'def f(body):\n    return bool(body.get("overview"))\n'),
+        ("bool_param", "def f(overview=False):\n    return bool(overview)\n"),
+        ("if_delta_get", 'def f(delta):\n    if delta.get("overview"):\n        return 1\n    return 0\n'),
+        ("if_body_get", 'def f(body):\n    if body.get("overview"):\n        return 1\n    return 0\n'),
+        ("if_param", "def f(overview=False):\n    return 1 if overview else 0\n"),
+        ("boolop_param", "def f(overview=False, s=1):\n    return overview or s == 0\n"),
+        ("not_param", "def f(overview=False):\n    return not overview\n"),
+    )
+    for case_label, src in synthetic_cases:
+        syn_tree = ast.parse(src, filename=f"<synthetic:{case_label}>")
+        syn_violations = _scan_overview_coercion_violations(syn_tree, ("f",), case_label)
+        assert syn_violations, f"Synthetic violation control '{case_label}' was not caught!"
+
+    # Clean strict-parsed control passes cleanly
+    clean_src = (
+        "def f(delta, overview=False):\n"
+        "    ov_flag = parse_flag(delta.get('overview'))\n"
+        "    ov_param = parse_flag(overview)\n"
+        "    return 1 if (ov_flag or ov_param) else 0\n"
+    )
+    assert _scan_overview_coercion_violations(ast.parse(clean_src), ("f",), "clean") == []

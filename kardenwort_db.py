@@ -49,6 +49,7 @@ from kardenwort_bundle_contracts import (
     SentenceObservation,
     classify_direct_sentence,
     is_safe_path_component,
+    normalize_lemma_key,
     normalize_sentence_text,
     parse_strict_coord_int,
     parse_strict_leitner_box,
@@ -3867,8 +3868,7 @@ class KardenwortDB:
 
     @staticmethod
     def _row_norm_lemma(row: Any) -> str:
-        raw = row["lemma"]
-        return "" if raw is None else str(raw).strip().lower()
+        return normalize_lemma_key(row["lemma"])
 
     @classmethod
     def _narrow_rows_by_lemma(cls, rows: List[Any], norm_target: str) -> List[Any]:
@@ -3889,9 +3889,12 @@ class KardenwortDB:
             if norm_target and cls._row_norm_lemma(rows[0]) != norm_target:
                 return []
             return [int(rows[0]["id"])]
-        narrowed = cls._narrow_rows_by_lemma(rows, norm_target) if norm_target else []
-        if len(narrowed) == 1:
-            return [int(narrowed[0]["id"])]
+        if norm_target:
+            narrowed = cls._narrow_rows_by_lemma(rows, norm_target)
+            if not narrowed:
+                return []
+            if len(narrowed) == 1:
+                return [int(narrowed[0]["id"])]
         raise QueryExecutionError(
             "AMBIGUOUS_OCCURRENCE",
             f"Ambiguous word occurrence for session '{session_zid}' at ({sentence_idx}, {token_order}); "

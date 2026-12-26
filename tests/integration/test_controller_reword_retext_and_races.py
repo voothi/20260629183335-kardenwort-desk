@@ -3820,3 +3820,184 @@ def test_step722_phase3_f3_tsv_export_replace_failure_and_importer_lock_release(
     exp_imp = core_export(tsv_path2, [0], cfg, paths, zid=zid2, language="en")
     assert exp_imp.get("import_started") is True
     assert len(importer_calls) == 1 and lock_held_during_importer == [False]
+
+
+def test_step723_phase2_a2_http_conflicting_sentences_receipts_events_and_export_overview(
+    tmp_path: Path,
+) -> None:
+    """Step 7.23 Phase 2 (A2/D1): HTTP Save/receipt/tag/export strict selectors, zero events/receipts on reject."""
+    import sqlite3
+
+    with _reword_world(tmp_path, backend="sqlite") as env:
+        ord_zid = "20261226024227"
+        suf_zid = "20261226024227-1"
+        now_ts = int(time.time())
+
+        def _seed_cat_dog(owner: str) -> None:
+            tsv = "\n".join([
+                "\t".join(HEADERS),
+                "\t".join(["0", "Cat", "Cat", "cat-orig", "1", "Cat.", "Kot.", "", "", "0"]),
+                "\t".join(["0", "Dog", "Dog", "dog-orig", "2", "Dog.", "Pes.", "", "", "0"]),
+            ]) + "\n"
+            st, pay = _post_json(
+                env.port,
+                "/api/v1/sessions/import-tsv",
+                {"tsv_content": tsv, "zid": owner, "slug": f"s-{owner}", "source_language": "en"},
+            )
+            assert st == 200, (owner, st, pay)
+
+        def _cold_state(owner: str) -> tuple[list[dict[str, Any]], list[tuple[int, int, int]], int]:
+            with sqlite3.connect(str(env.paths["sqlite_db_path"])) as conn:
+                conn.row_factory = sqlite3.Row
+                words = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT id, session_zid, sentence_index, token_order, lemma, word_destination, selected "
+                        "FROM words WHERE session_zid = ? ORDER BY id ASC",
+                        (owner,),
+                    ).fetchall()
+                ]
+                ov = [
+                    (int(r[0]), int(r[1]), int(r[2]))
+                    for r in conn.execute(
+                        "SELECT sentence_index, token_order, selected FROM overview_selections "
+                        "WHERE session_zid = ? ORDER BY sentence_index ASC, token_order ASC",
+                        (owner,),
+                    ).fetchall()
+                ]
+                rcpts = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM save_receipts WHERE session_zid = ?", (owner,)
+                    ).fetchone()[0]
+                )
+                return words, ov, rcpts
+
+        _seed_cat_dog(ord_zid)
+        _seed_cat_dog(suf_zid)
+
+        ch_ord = events.EventDispatcher.get_instance().register(ord_zid)
+        ch_suf = events.EventDispatcher.get_instance().register(suf_zid)
+        try:
+            for owner_idx, (owner, ch) in enumerate(((ord_zid, ch_ord), (suf_zid, ch_suf))):
+                before_words, before_ov, before_rcpts = _cold_state(owner)
+                rev_before = env.arbiter._session_revisions.get(owner, 0)
+                cat_id = [w["id"] for w in before_words if w["lemma"] == "Cat"][0]
+                dog_id = [w["id"] for w in before_words if w["lemma"] == "Dog"][0]
+                sel_cat = {"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "DeskSelected", "value": "1"}
+
+                bad_deltas = [
+                    {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+                     "overview": True, "column": "_delete", "value": True},
+                    {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+                     "overview": False, "column": "_delete", "value": True},
+                    {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+                     "overview": "false", "column": "_delete", "value": True},
+                    {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+                     "overview": False, "word_id": cat_id, "column": "_delete", "value": True},
+                    {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+                     "overview": True, "word_id": dog_id, "column": "_delete", "value": True},
+                    {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+                     "overview": False, "column": "DeskSelected", "value": "1"},
+                    {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+                     "column": "WordDestination", "value": "corrupt"},
+                ]
+                for idx, bad_d in enumerate(bad_deltas):
+                    payload: dict[str, Any] = {
+                        "session_zid": owner, "language": "en", "deltas": [sel_cat, bad_d],
+                    }
+                    st, res = _post_json(env.port, "/session/save", payload)
+                    assert st == 400 and res.get("error_code") == "INVALID_PAYLOAD", (owner, idx, st, res)
+                    assert _cold_state(owner) == (before_words, before_ov, before_rcpts)
+                    assert env.arbiter._session_revisions.get(owner, 0) == rev_before
+                    assert _drain(ch) == []
+
+                    if bad_d["column"] == "_delete":
+                        req_id = f"{now_ts:010d}-{(owner_idx + 1):01d}{idx:031x}"
+                        st_r, res_r = _post_json(
+                            env.port, "/session/save", dict(payload, save_request_id=req_id)
+                        )
+                        assert st_r == 400 and res_r.get("error_code") == "INVALID_PAYLOAD", (owner, idx, st_r, res_r)
+                        assert _cold_state(owner) == (before_words, before_ov, before_rcpts)
+                        assert env.arbiter._session_revisions.get(owner, 0) == rev_before
+                        assert _drain(ch) == []
+
+                # Missing non-ID delete -> 404 NOT_FOUND, zero events/revisions
+                st_miss, res_miss = _post_json(
+                    env.port, "/session/save",
+                    {
+                        "session_zid": owner, "language": "en",
+                        "deltas": [{"row_id": 0, "sentence_idx": 1, "token_order": 9,
+                                    "column": "_delete", "value": True}],
+                    },
+                )
+                assert st_miss == 404 and res_miss.get("error_code") == "NOT_FOUND", (st_miss, res_miss)
+                assert _cold_state(owner) == (before_words, before_ov, before_rcpts)
+                assert _drain(ch) == []
+
+            # Export routes reject non-boolean string "overview": "false" with 400 INVALID_PAYLOAD
+            st_exp1, pay_exp1 = _post_json(
+                env.port, "/session/export", {"session_zid": ord_zid, "language": "en", "overview": "false"}
+            )
+            assert st_exp1 == 400 and pay_exp1.get("error_code") == "INVALID_PAYLOAD", (st_exp1, pay_exp1)
+            st_exp2, pay_exp2 = _post_json(
+                env.port, "/api/v1/export",
+                {"session_zid": ord_zid, "language": "en", "selected_row_ids": [0], "overview": "false"},
+            )
+            assert st_exp2 == 400 and pay_exp2.get("error_code") == "INVALID_PAYLOAD", (st_exp2, pay_exp2)
+
+            # Non-editable column retains 500 DESK_FAILED; deltas=[] succeeds on active session
+            st_500, pay_500 = _post_json(
+                env.port, "/session/save",
+                {
+                    "session_zid": ord_zid, "language": "en",
+                    "deltas": [{"row_id": 0, "sentence_idx": 1, "token_order": 0,
+                                "column": "SentenceSource", "value": "bad"}],
+                },
+            )
+            assert st_500 == 500 and pay_500.get("error_code") == "DESK_FAILED", (st_500, pay_500)
+            st_empty, pay_empty = _post_json(
+                env.port, "/session/save", {"session_zid": ord_zid, "language": "en", "deltas": []}
+            )
+            assert st_empty == 200, (st_empty, pay_empty)
+            _drain(ch_ord)
+
+            # Completed receipt retry after original word is gone: same result, zero second SSE event;
+            # reused request_id with changed payload or owner -> 409 ROW_STALE; fenced uncommitted -> uncommitted
+            req_done = f"{now_ts:010d}-{'9' * 32}"
+            del_body = {
+                "session_zid": ord_zid, "language": "en", "save_request_id": req_done,
+                "deltas": [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "_delete", "value": True}],
+            }
+            st_d1, pay_d1 = _post_json(env.port, "/session/save", del_body)
+            assert st_d1 == 200, (st_d1, pay_d1)
+            assert len(_drain(ch_ord)) == 1
+            st_d2, pay_d2 = _post_json(env.port, "/session/save", del_body)
+            assert st_d2 == 200 and pay_d2.get("data", pay_d2) == pay_d1.get("data", pay_d1)
+            assert _drain(ch_ord) == []
+
+            st_stale_pay, pay_sp = _post_json(
+                env.port, "/session/save",
+                dict(del_body, deltas=[{"row_id": 0, "sentence_idx": 2, "token_order": 0,
+                                        "column": "_delete", "value": True}]),
+            )
+            assert st_stale_pay == 409 and pay_sp.get("error_code") == "ROW_STALE", (st_stale_pay, pay_sp)
+            st_stale_own, pay_so = _post_json(
+                env.port, "/session/save", dict(del_body, session_zid=suf_zid)
+            )
+            assert st_stale_own == 409 and pay_so.get("error_code") == "ROW_STALE", (st_stale_own, pay_so)
+
+            req_fence = f"{now_ts:010d}-{'8' * 32}"
+            fence_body = {
+                "session_zid": suf_zid, "language": "en", "save_request_id": req_fence,
+                "deltas": [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "_delete", "value": True}],
+            }
+            st_f1, pay_f1 = _post_json(env.port, "/session/save-receipt", fence_body)
+            assert st_f1 == 200 and pay_f1.get("data", pay_f1)["status"] == "uncommitted"
+            suf_before_fence = _cold_state(suf_zid)[0]
+            st_f2, pay_f2 = _post_json(env.port, "/session/save", fence_body)
+            assert st_f2 == 200 and pay_f2.get("data", pay_f2) == {"status": "uncommitted"}
+            assert _cold_state(suf_zid)[0] == suf_before_fence
+            assert _drain(ch_suf) == []
+        finally:
+            events.EventDispatcher.get_instance().unregister(ord_zid, ch_ord)
+            events.EventDispatcher.get_instance().unregister(suf_zid, ch_suf)

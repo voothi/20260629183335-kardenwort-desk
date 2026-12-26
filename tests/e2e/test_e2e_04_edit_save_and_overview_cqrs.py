@@ -308,3 +308,127 @@ def test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_b
     assert native_res["wrongOwnerErr"] and "mismatch" in native_res["wrongOwnerErr"].lower()
     assert native_res["dirtyAfterWrong"] is True
     assert native_res["dirtyAfterValid"] is False
+
+
+def test_e2e_04_step723_phase2_a2_rejected_delete_batch_retains_typed_edit_http_and_native(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.23 Task 2.6: Batch with typed edit + contradictory delete retains edit over HTTP & native bridge."""
+    import json
+
+    zid = "20261226060423"
+    e2e_world.seed_two_sentence_session(zid)
+    e2e_world.open_desk(e2e_page, zid)
+    expect(e2e_page.get_by_test_id("kw-tab-chip-2")).to_have_attribute("aria-selected", "true")
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    delete_btn = e2e_page.get_by_test_id("kw-btn-delete")
+
+    # 1. Type an inline edit on sentence 1 (Haus) AND delete sentence 2 (Baum) locally in the same pending batch
+    trans_cell = e2e_page.get_by_test_id("kw-cell-translation").first
+    trans_cell.dblclick()
+    editor = e2e_page.get_by_test_id("kw-cell-editor")
+    expect(editor).to_be_visible()
+    editor.fill("typed-edit-keep-me")
+    e2e_page.keyboard.press("Enter")
+    expect(save_btn).to_be_enabled()
+
+    e2e_page.get_by_test_id("kw-tab-chip-3").click()
+    s2_row = e2e_page.locator('[data-testid="kw-lemma-row"]').first
+    s2_row.click()
+    delete_btn.click()
+
+    # 2. HTTP path: rewrite outgoing /session/save _delete delta to inject contradictory sentence_idx=1/target=2
+    #    Server returns real HTTP 400 INVALID_PAYLOAD -> typed edit & history MUST stay retained (not rolled back!)
+    def _corrupt_delete_and_forward(route):
+        body = json.loads(route.request.post_data or "{}")
+        for d in body.get("deltas") or []:
+            if d.get("column") == "_delete":
+                d["sentence_idx"] = 1
+                d["target_sentence_idx"] = 2
+                d["overview"] = True
+        resp = route.fetch(post_data=json.dumps(body))
+        route.fulfill(response=resp)
+
+    e2e_page.route("**/session/save", _corrupt_delete_and_forward)
+    try:
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 400):
+            save_btn.click()
+        e2e_page.wait_for_function(
+            "() => window.isDirty() === true && !document.querySelector('[data-testid=\"kw-btn-save\"]').disabled"
+        )
+        pending_http = json.loads(e2e_page.evaluate("() => window.getDeltas()"))
+        assert any(d.get("value") == "typed-edit-keep-me" for d in pending_http), pending_http
+        assert e2e_page.evaluate("() => window.canUndo && window.canUndo()") is True or len(pending_http) >= 2
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    # 3. Native bridge path: persist_selection returns error (both with _delete and uncertain non-delete failure)
+    #    Typed edit MUST stay retained and reported cleanly without rollback!
+    native_bridge_res = e2e_page.evaluate(
+        """async () => {
+            const origFetch = window.fetch;
+            const origAhk = window.ahkCall;
+            const calls = [];
+            try {
+                window.fetch = undefined;
+                window.ahkCall = function(action, payload) {
+                    calls.push({action, payload});
+                    if (action === 'persist_selection') {
+                        return JSON.stringify({
+                            ok: false, status: 'error', error_code: 'INVALID_PAYLOAD',
+                            message: 'Conflicting sentence_idx and target_sentence_idx'
+                        });
+                    }
+                    return JSON.stringify({ok: true});
+                };
+                const saved = await window.onSaveClick(false);
+                const deltasAfter = JSON.parse(window.getDeltas());
+                const dirtyAfter = window.isDirty();
+                const persistCalls = calls.filter(c => c.action === 'persist_selection').length;
+                return {saved, deltasAfter, dirtyAfter, persistCalls};
+            } finally {
+                window.fetch = origFetch;
+                window.ahkCall = origAhk;
+            }
+        }"""
+    )
+    assert native_bridge_res["saved"] is False
+    assert native_bridge_res["persistCalls"] == 1
+    assert native_bridge_res["dirtyAfter"] is True
+    assert any(d.get("value") == "typed-edit-keep-me" for d in native_bridge_res["deltasAfter"])
+
+    # 4. Non-receipt delete retried after word is gone -> server returns 404 NOT_FOUND, no endless retry, edit kept!
+    save_hits: list[int] = []
+    e2e_page.route(
+        "**/session/save",
+        lambda route: (
+            save_hits.append(404),
+            route.fulfill(
+                status=404,
+                content_type="application/json",
+                body=json.dumps({
+                    "status": "error", "error_code": "NOT_FOUND",
+                    "message": "Deleted occurrence no longer exists",
+                }),
+            ),
+        ),
+    )
+    try:
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 404):
+            save_btn.click()
+        e2e_page.wait_for_function(
+            "() => window.isDirty() === true && !document.querySelector('[data-testid=\"kw-btn-save\"]').disabled"
+        )
+        assert len(save_hits) == 1
+        pending_404 = json.loads(e2e_page.evaluate("() => window.getDeltas()"))
+        assert any(d.get("value") == "typed-edit-keep-me" for d in pending_404)
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    # 5. Clean Save commits both typed edit and valid delete cleanly to SQLite
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    final_words = sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])
+    assert len(final_words) == 1 and final_words[0]["word_destination"] == "typed-edit-keep-me"

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import json
 import re
 from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
+import unicodedata
 
 from kardenwort_translation_validation import is_stored_translation_failure
 
@@ -3059,6 +3060,189 @@ def parse_optional_target_lemma(raw: Any) -> Optional[str]:
         raise BundleContractError("INVALID_PAYLOAD", "Field 'target_lemma' must be a string.")
     clean = raw.strip().lower()
     return clean or None
+
+
+def normalize_lemma_key(raw: Any) -> str:
+    """Return canonical trimmed lowercase NFC lemma key (shared across D1 and D4)."""
+    if raw is None:
+        return ""
+    return unicodedata.normalize("NFC", str(raw)).strip().lower()
+
+
+def parse_strict_supplied_target_lemma(raw: Any) -> Optional[str]:
+    """Validate target_lemma at mutation boundaries: None -> None, blank or non-string -> INVALID_PAYLOAD."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise BundleContractError("INVALID_PAYLOAD", "Field 'target_lemma' must be a string.")
+    clean = normalize_lemma_key(raw)
+    if not clean:
+        raise BundleContractError("INVALID_PAYLOAD", "Field 'target_lemma' cannot be blank when supplied.")
+    return clean
+
+
+def parse_strict_bool_flag(raw: Any, *, field_name: str) -> bool:
+    """Require an exact Python bool (rejecting strings, integers, and None)."""
+    if type(raw) is not bool:
+        raise BundleContractError("INVALID_PAYLOAD", f"Field '{field_name}' must be a boolean.")
+    return raw
+
+
+def parse_optional_bool_flag(raw: Any, *, field_name: str, default: bool = False) -> bool:
+    """Return default when raw is None; otherwise require an exact Python bool."""
+    if raw is None:
+        return default
+    return parse_strict_bool_flag(raw, field_name=field_name)
+
+
+def _positive_sentence_or_none(value: Optional[int]) -> Optional[int]:
+    if value is None or value < 1:
+        return None
+    return value
+
+
+def resolve_positive_sentence_agreement(
+    sentence_idx: Optional[int],
+    target_sentence_idx: Optional[int],
+) -> Optional[int]:
+    """Return agreed positive child sentence index or raise INVALID_PAYLOAD on contradiction."""
+    pos_s = _positive_sentence_or_none(sentence_idx)
+    pos_t = _positive_sentence_or_none(target_sentence_idx)
+    if pos_s is not None and pos_t is not None and pos_s != pos_t:
+        raise BundleContractError(
+            "INVALID_PAYLOAD",
+            f"Conflicting sentence_idx ({pos_s}) and target_sentence_idx ({pos_t}).",
+        )
+    return pos_t if pos_t is not None else pos_s
+
+
+def resolve_effective_sentence_selector(
+    raw_sentence_idx: Any,
+    raw_target_sentence_idx: Any,
+    raw_overview: Any = None,
+) -> Tuple[Optional[int], Optional[int], bool, Optional[int]]:
+    """Parse sentence_idx, target_sentence_idx, and strict overview flag; reject any positive conflict."""
+    overview = parse_optional_bool_flag(raw_overview, field_name="overview", default=False)
+    s_idx = parse_optional_selector_int(raw_sentence_idx, field_name="sentence_idx", minimum=0)
+    target_s = parse_optional_selector_int(
+        raw_target_sentence_idx, field_name="target_sentence_idx", minimum=1
+    )
+    eff_s = resolve_positive_sentence_agreement(s_idx, target_s)
+    return s_idx, target_s, overview, eff_s
+
+
+def validate_save_deltas_batch(deltas: Any) -> Sequence[Mapping[str, Any]]:
+    """Validate that Save deltas is a list of mapping objects (preserving empty list [])."""
+    if not isinstance(deltas, list):
+        raise BundleContractError("INVALID_PAYLOAD", "Field 'deltas' must be a list of delta objects.")
+    for idx, item in enumerate(deltas):
+        if not isinstance(item, Mapping):
+            raise BundleContractError("INVALID_PAYLOAD", f"Delta at index {idx} must be an object.")
+    return deltas
+
+
+def _validate_tsv_restore_record(record: Any, *, final_len: int) -> Tuple[int, List[str]]:
+    if not isinstance(record, Mapping):
+        raise BundleContractError("INVALID_PAYLOAD", "Invalid TSV restoration record.")
+    pos = parse_strict_selector_int(record.get("row_id"), field_name="row_id", minimum=0)
+    if pos >= final_len:
+        raise BundleContractError(
+            "INVALID_PAYLOAD",
+            f"Restoration row_id {pos} is out of bounds for reconstructed length {final_len}.",
+        )
+    values = record.get("values")
+    if not isinstance(values, list) or any(not isinstance(cell, str) for cell in values):
+        raise BundleContractError("INVALID_PAYLOAD", "TSV restoration values must be a list of strings.")
+    return pos, list(values)
+
+
+def reconstruct_tsv_undo_rows(
+    remaining_rows: Sequence[Sequence[str]],
+    restore_records: Sequence[Mapping[str, Any]],
+) -> List[List[str]]:
+    """Place restored TSV rows at exact original positions against reconstructed final length."""
+    final_len = len(remaining_rows) + len(restore_records)
+    by_pos: Dict[int, List[str]] = {}
+    for rec in restore_records:
+        pos, values = _validate_tsv_restore_record(rec, final_len=final_len)
+        if pos in by_pos:
+            raise BundleContractError("INVALID_PAYLOAD", f"Duplicate TSV restoration position {pos}.")
+        by_pos[pos] = values
+    rem_iter = iter(remaining_rows)
+    return [by_pos[i] if i in by_pos else list(next(rem_iter)) for i in range(final_len)]
+
+
+_RESTORE_INT_SPECS: Tuple[Tuple[str, int, int, bool], ...] = (
+    ("sentence_index", 0, MAX_COORD_INT, True),
+    ("token_order", 0, MAX_COORD_INT, True),
+    ("id", 1, SQLITE_MAX_INT, False),
+    ("selected", 0, 1, False),
+    ("leitner_box", 1, MAX_COORD_INT, False),
+)
+_RESTORE_INT_COL_NAMES = frozenset(spec[0] for spec in _RESTORE_INT_SPECS)
+_RESTORE_REQUIRED_TEXT_COLS = ("session_zid", "quotation", "lemma")
+
+
+def _check_restore_int_field(
+    record: Mapping[str, Any],
+    key: str,
+    minimum: int,
+    maximum: int,
+    required: bool,
+) -> None:
+    if key not in record or record[key] is None:
+        if required:
+            raise BundleContractError("INVALID_PAYLOAD", f"Undo record requires integer '{key}'.")
+        return
+    val = record[key]
+    if type(val) is not int or val < minimum or val > maximum:
+        raise BundleContractError("INVALID_PAYLOAD", f"Undo record field '{key}' must be an integer in range.")
+
+
+def _check_restore_required_text(record: Mapping[str, Any]) -> None:
+    for req_col in _RESTORE_REQUIRED_TEXT_COLS:
+        if req_col not in record or not isinstance(record[req_col], str):
+            raise BundleContractError("INVALID_PAYLOAD", f"Undo record requires string '{req_col}'.")
+
+
+def _check_restore_optional_text(record: Mapping[str, Any]) -> None:
+    for col, val in record.items():
+        if col == "_overview_selected" or col in _RESTORE_INT_COL_NAMES or val is None:
+            continue
+        if not isinstance(val, str):
+            raise BundleContractError("INVALID_PAYLOAD", f"Undo record field '{col}' must be a string or null.")
+
+
+def _check_restore_overview_flag(record: Mapping[str, Any]) -> None:
+    raw_flag = record.get("_overview_selected")
+    if raw_flag is not None and type(raw_flag) is not bool:
+        raise BundleContractError("INVALID_PAYLOAD", "Invalid restoration overview flag.")
+
+
+def _check_restore_columns(record: Mapping[str, Any], allowed_columns: AbstractSet[str]) -> None:
+    columns = [col for col in record if col != "_overview_selected"]
+    if not columns or not set(columns).issubset(allowed_columns):
+        raise BundleContractError("INVALID_PAYLOAD", "Invalid restoration fields.")
+
+
+def validate_sqlite_restore_record_shape(
+    record: Any,
+    *,
+    session_zid: str,
+    allowed_columns: AbstractSet[str],
+) -> Dict[str, Any]:
+    """Validate SQLite Undo record shape, owner, required fields, and strict non-bool integer types."""
+    if not isinstance(record, dict):
+        raise BundleContractError("INVALID_PAYLOAD", "Invalid restoration record.")
+    if record.get("session_zid") != session_zid:
+        raise BundleContractError("INVALID_PAYLOAD", "Undo deletion identity mismatch.")
+    _check_restore_columns(record, allowed_columns)
+    _check_restore_overview_flag(record)
+    for key, minimum, maximum, required in _RESTORE_INT_SPECS:
+        _check_restore_int_field(record, key, minimum, maximum, required)
+    _check_restore_required_text(record)
+    _check_restore_optional_text(record)
+    return record
 
 
 def _validate_save_session_zid_payload(raw_target: Any) -> str:

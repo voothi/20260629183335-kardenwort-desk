@@ -6,7 +6,11 @@ import re
 from dataclasses import dataclass
 from time import time
 
-from kardenwort_bundle_contracts import BundleContractError, validate_parent_session_zid
+from kardenwort_bundle_contracts import (
+    BundleContractError,
+    normalize_lemma_key,
+    validate_parent_session_zid,
+)
 
 
 RECOVERY_SECONDS = 24 * 60 * 60
@@ -87,7 +91,7 @@ class SaveReceipt:
 
 
 def _norm_lemma_opt(value):
-    clean = "" if value is None else str(value).strip().lower()
+    clean = normalize_lemma_key(value)
     return clean or None
 
 

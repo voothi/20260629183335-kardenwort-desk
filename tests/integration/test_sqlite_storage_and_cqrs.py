@@ -6423,3 +6423,358 @@ def test_step722_phase2_f1_f6_exact_key_save_receipts_and_selector_agreement(tmp
     assert cli_payload["session_zid"] == twin_zid
     assert _step722_cold_words(db_path, twin_zid)[0]["word_destination"] == "cli-twin-ack"
     assert _step722_cold_words(db_path, base_zid)[0]["word_destination"] == base_before_cli
+
+
+def _step723_cold_overview_and_receipts(db_path: Path, session_zid: str) -> tuple[list[tuple[int, int, int]], int]:
+    with sqlite3.connect(str(db_path)) as conn:
+        ov = [
+            (int(r[0]), int(r[1]), int(r[2]))
+            for r in conn.execute(
+                "SELECT sentence_index, token_order, selected FROM overview_selections "
+                "WHERE session_zid = ? ORDER BY sentence_index ASC, token_order ASC",
+                (session_zid,),
+            ).fetchall()
+        ]
+        rcpt_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM save_receipts WHERE session_zid = ?",
+                (session_zid,),
+            ).fetchone()[0]
+        )
+        return ov, rcpt_cnt
+
+
+def test_step723_phase2_a2_sqlite_save_direct_adapter_and_undo_invariants(tmp_path: Path) -> None:
+    """Step 7.23 Phase 2 (A2/D1): Conflicting sentences, strict flags/lemmas, intra-batch & Undo invariants."""
+    from kardenwort_save_receipts import SaveReceipt, SaveReceiptError
+
+    cfg, paths, adapter, db_path = _step722_make_sqlite_env(tmp_path)
+    ord_zid = "20261226024227"
+    suf_zid = "20261226024227-1"
+    shared_zid = "20261226024228"
+    now_ts = int(time.time())
+
+    # Seed ordinary 14-digit and suffixed owners with Cat at (1, 0) and Dog at (2, 0), both unselected
+    for owner in (ord_zid, suf_zid):
+        _step722_seed_owner(
+            adapter,
+            owner,
+            [(1, 0, "Cat", "cat-orig", 0), (2, 0, "Dog", "dog-orig", 0)],
+        )
+
+    # Seed shared contraction slot Beim (bei + der) at (1, 0) plus Haus at (1, 1)
+    adapter.save_session(
+        session_zid=shared_zid,
+        slug="beim-a2",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Beim Haus.",
+        sentences=[{"session_zid": shared_zid, "sentence_index": 1, "sentence_source": "Beim Haus."}],
+        words=[
+            {
+                "session_zid": shared_zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "lemma": "bei", "word_destination": "pri", "selected": 0,
+            },
+            {
+                "session_zid": shared_zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "lemma": "der", "word_destination": "art", "selected": 0,
+            },
+            {
+                "session_zid": shared_zid, "sentence_index": 1, "token_order": 1,
+                "quotation": "Haus", "lemma": "Haus", "word_destination": "dom", "selected": 0,
+            },
+        ],
+    )
+
+    # 1. Core A2 counterexamples across ordinary 14-digit & suffixed owners:
+    #    valid selection of Cat + conflicting sentence_idx=1 vs target_sentence_idx=2
+    for owner_idx, owner in enumerate((ord_zid, suf_zid)):
+        words_before = _step722_cold_words(db_path, owner)
+        ov_before, rcpt_before = _step723_cold_overview_and_receipts(db_path, owner)
+        cat_id = [w["id"] for w in words_before if w["lemma"] == "Cat"][0]
+        dog_id = [w["id"] for w in words_before if w["lemma"] == "Dog"][0]
+        select_cat = {"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "DeskSelected", "value": "1"}
+
+        a2_delete_variants = [
+            # overview=True / False / "false" without word_id
+            {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+             "overview": True, "column": "_delete", "value": True},
+            {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+             "overview": False, "column": "_delete", "value": True},
+            {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+             "overview": "false", "column": "_delete", "value": True},
+            # with word_id=cat_id or dog_id and id=cat_id (including overview=False!)
+            {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+             "overview": True, "word_id": cat_id, "column": "_delete", "value": True},
+            {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+             "overview": False, "word_id": cat_id, "column": "_delete", "value": True},
+            {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+             "overview": False, "id": cat_id, "column": "_delete", "value": True},
+            {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+             "overview": True, "word_id": dog_id, "column": "_delete", "value": True},
+            # conflicting select_word, select_overview, edit_word, restore
+            {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+             "overview": False, "column": "DeskSelected", "value": "1"},
+            {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+             "overview": True, "column": "DeskSelected", "value": "1"},
+            {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+             "overview": "false", "column": "DeskSelected", "value": "1"},
+            {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+             "column": "WordDestination", "value": "bad-edit"},
+            {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+             "word_id": cat_id, "column": "WordDestination", "value": "bad-edit-id"},
+            {"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+             "column": "_delete", "value": False, "restore": [{
+                 "session_zid": owner, "sentence_index": 1, "token_order": 0,
+                 "quotation": "Cat", "lemma": "Cat",
+             }]},
+            # non-boolean _delete value without receipt, blank target_lemma
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "_delete", "value": "false"},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "_delete", "value": 1},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "   ",
+             "column": "WordDestination", "value": "blank-lem"},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "",
+             "column": "_delete", "value": True},
+        ]
+        for v_idx, bad_delta in enumerate(a2_delete_variants):
+            batch = [select_cat, bad_delta]
+            with pytest.raises(StructuredError) as err_no_rcpt:
+                desk.core_edit_save(owner, batch, cfg, paths, language="en")
+            assert err_no_rcpt.value.error_code == ErrorCode.INVALID_PAYLOAD, (owner, v_idx, bad_delta)
+            assert _step722_cold_words(db_path, owner) == words_before
+            assert _step723_cold_overview_and_receipts(db_path, owner) == (ov_before, rcpt_before)
+
+            if bad_delta["column"] == "_delete":
+                req_id = f"{now_ts:010d}-{owner_idx:01d}{v_idx:031x}"
+                rcpt = SaveReceipt.from_snapshot(req_id, owner, batch, None, "en")
+                with pytest.raises(StructuredError) as err_rcpt:
+                    desk.core_edit_save(owner, batch, cfg, paths, language="en", receipt=rcpt)
+                assert err_rcpt.value.error_code == ErrorCode.INVALID_PAYLOAD, (owner, v_idx, "receipt")
+                assert _step722_cold_words(db_path, owner) == words_before
+                assert _step723_cold_overview_and_receipts(db_path, owner) == (ov_before, rcpt_before)
+
+        # Missing target delete without word_id, single-row lemma mismatch -> NOT_FOUND
+        for miss_delta in (
+            {"row_id": 0, "sentence_idx": 1, "token_order": 9, "column": "_delete", "value": True},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Dog",
+             "column": "_delete", "value": True},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Dog",
+             "column": "WordDestination", "value": "wrong-lem"},
+        ):
+            with pytest.raises(StructuredError) as miss_exc:
+                desk.core_edit_save(owner, [select_cat, miss_delta], cfg, paths, language="en")
+            assert miss_exc.value.error_code == ErrorCode.NOT_FOUND, (owner, miss_delta)
+            assert _step722_cold_words(db_path, owner) == words_before
+
+        # sentence_idx=0 with target_sentence_idx=None and word_id=None NEVER widens into grouped deletion
+        with pytest.raises(StructuredError) as ov0_del_exc:
+            desk.core_edit_save(
+                owner,
+                [{"row_id": 0, "sentence_idx": 0, "token_order": 0, "column": "_delete", "value": True}],
+                cfg, paths, language="en",
+            )
+        assert ov0_del_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+        assert _step722_cold_words(db_path, owner) == words_before
+
+        # Intra-batch conflicts: double-delete, edit/select/select_overview-after-delete -> INVALID_PAYLOAD
+        del_cat = {"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "_delete", "value": True}
+        for intra_batch in (
+            [del_cat, dict(del_cat)],
+            [del_cat, {"row_id": 0, "sentence_idx": 1, "token_order": 0, "word_id": cat_id,
+                       "column": "_delete", "value": True}],
+            [del_cat, {"row_id": 0, "sentence_idx": 1, "token_order": 0,
+                       "column": "WordDestination", "value": "after-del"}],
+            [del_cat, {"row_id": 0, "sentence_idx": 1, "token_order": 0,
+                       "column": "DeskSelected", "value": "1"}],
+            [del_cat, {"row_id": 0, "sentence_idx": 0, "target_sentence_idx": 1, "token_order": 0,
+                       "overview": True, "column": "DeskSelected", "value": "1"}],
+        ):
+            with pytest.raises(StructuredError) as intra_exc:
+                desk.core_edit_save(owner, intra_batch, cfg, paths, language="en")
+            assert intra_exc.value.error_code == ErrorCode.INVALID_PAYLOAD, intra_batch
+            assert _step722_cold_words(db_path, owner) == words_before
+            assert _step723_cold_overview_and_receipts(db_path, owner) == (ov_before, rcpt_before)
+
+        # Direct adapter calls: update_word_selection & persist_word_deletion
+        for bad_ov in (False, True, "false"):
+            with pytest.raises(StructuredError) as uws_exc:
+                adapter.update_word_selection(owner, 1, 0, True, target_sentence_idx=2, overview=bad_ov)
+            assert uws_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+            with pytest.raises(StructuredError) as pwd_exc:
+                adapter.persist_word_deletion(owner, 1, 0, True, target_sentence_idx=2, overview=bad_ov)
+            assert pwd_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+        with pytest.raises(StructuredError) as pwd_bool_exc:
+            adapter.persist_word_deletion(owner, 1, 0, "false")
+        assert pwd_bool_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+        with pytest.raises(StructuredError) as pwd_miss_exc:
+            adapter.persist_word_deletion(owner, 1, 9, True)
+        assert pwd_miss_exc.value.error_code == ErrorCode.NOT_FOUND
+        assert _step722_cold_words(db_path, owner) == words_before
+        assert _step723_cold_overview_and_receipts(db_path, owner) == (ov_before, rcpt_before)
+
+    # 2. Strict overview boolean on export_favorites and core_export
+    for bad_exp_ov in ("false", "true", 1):
+        with pytest.raises(StructuredError) as exp_ov_exc:
+            desk.core_export(ord_zid, [0], cfg, paths, language="en", overview=bad_exp_ov)
+        assert exp_ov_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+        with pytest.raises(StructuredError) as fav_ov_exc:
+            adapter.export_favorites(ord_zid, [0], language="en", overview=bad_exp_ov)
+        assert fav_ov_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+
+    # 3. Shared slot Beim: missing lemma -> NOT_FOUND (not ambiguity!), ambiguous select_overview rejected,
+    #    rename collision rejected before op 1, and _select_single_coord_target_ids missing lemma -> []
+    shared_before = _step722_cold_words(db_path, shared_zid)
+    with pytest.raises(StructuredError) as sh_miss:
+        desk.core_edit_save(
+            shared_zid,
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "dog",
+              "column": "WordDestination", "value": "nope"}],
+            cfg, paths, language="de",
+        )
+    assert sh_miss.value.error_code == ErrorCode.NOT_FOUND
+
+    with pytest.raises(StructuredError) as sh_ov_amb:
+        desk.core_edit_save(
+            shared_zid,
+            [{"row_id": 0, "sentence_idx": 0, "target_sentence_idx": 1, "token_order": 0,
+              "overview": True, "column": "DeskSelected", "value": "1"}],
+            cfg, paths, language="de",
+        )
+    assert sh_ov_amb.value.error_code == ErrorCode.INVALID_STATE
+
+    with pytest.raises(StructuredError) as sh_rename_col:
+        desk.core_edit_save(
+            shared_zid,
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "bei",
+              "column": "WordSource", "value": "der"}],
+            cfg, paths, language="de",
+        )
+    assert sh_rename_col.value.error_code in (ErrorCode.INVALID_PAYLOAD, ErrorCode.INVALID_STATE)
+    assert _step722_cold_words(db_path, shared_zid) == shared_before
+
+    assert adapter.db._select_single_coord_target_ids(
+        [{"id": 1, "lemma": "bei"}, {"id": 2, "lemma": "der"}], "dog", shared_zid, 1, 0
+    ) == []
+
+    # 4. Non-list / non-dict batches, empty batch on active vs missing vs trashed, DESK_FAILED on non-editable
+    for bad_batch_shape in ("not-a-list", 123, ["not-a-dict"]):
+        with pytest.raises(StructuredError) as shape_exc:
+            desk.core_edit_save(ord_zid, bad_batch_shape, cfg, paths, language="en")
+        assert shape_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+
+    assert desk.core_edit_save(ord_zid, [], cfg, paths, language="en")["status"] == "success"
+    with pytest.raises(StructuredError) as miss_empty:
+        desk.core_edit_save("20261226029999", [], cfg, paths, language="en")
+    assert miss_empty.value.error_code == ErrorCode.NOT_FOUND
+
+    with pytest.raises(StructuredError) as non_edit:
+        desk.core_edit_save(
+            ord_zid,
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "SentenceSource", "value": "nope"}],
+            cfg, paths, language="en",
+        )
+    assert non_edit.value.error_code == ErrorCode.DESK_FAILED
+
+    # 5. Undo validation: mixed restore+restore_receipt, restore_receipt without receipt, bool in int cols,
+    #    missing parent FK, occupied ID / colliding occurrence (no raw IntegrityError!), ID-only Undo succeeds!
+    ord_words = _step722_cold_words(db_path, ord_zid)
+    cat_id_ord = [w["id"] for w in ord_words if w["lemma"] == "Cat"][0]
+    del_req_id = f"{now_ts:010d}-{'a' * 32}"
+    del_delta = [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "_delete", "value": True}]
+    del_rcpt = SaveReceipt.from_snapshot(del_req_id, ord_zid, del_delta, None, "en")
+    del_out = desk.core_edit_save(ord_zid, del_delta, cfg, paths, language="en", receipt=del_rcpt)
+    deleted_cat_rec = del_out["deleted_rows"][0]["restore"][0]
+
+    # Completed receipt replay after word is gone returns identical outcome idempotently
+    dup_out = desk.core_edit_save(ord_zid, del_delta, cfg, paths, language="en", receipt=del_rcpt)
+    assert dup_out.get("_receipt_duplicate") is True and dup_out["deleted_rows"] == del_out["deleted_rows"]
+
+    # Changed payload or changed owner with same request_id raises SaveReceiptError
+    changed_pay_rcpt = SaveReceipt.from_snapshot(
+        del_req_id, ord_zid,
+        [{"row_id": 0, "sentence_idx": 2, "token_order": 0, "column": "_delete", "value": True}],
+        None, "en",
+    )
+    with pytest.raises(SaveReceiptError):
+        desk.core_edit_save(ord_zid, del_delta, cfg, paths, language="en", receipt=changed_pay_rcpt)
+    changed_owner_rcpt = SaveReceipt.from_snapshot(del_req_id, suf_zid, del_delta, None, "en")
+    with pytest.raises(SaveReceiptError):
+        desk.core_edit_save(suf_zid, del_delta, cfg, paths, language="en", receipt=changed_owner_rcpt)
+
+    # Mixed restore + restore_receipt -> INVALID_PAYLOAD
+    mixed_undo = [{
+        "row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "_delete", "value": False,
+        "restore": [deleted_cat_rec], "restore_receipt": del_req_id,
+    }]
+    with pytest.raises(StructuredError) as mix_exc:
+        desk.core_edit_save(
+            ord_zid, mixed_undo, cfg, paths, language="en",
+            receipt=SaveReceipt.from_snapshot(f"{now_ts:010d}-{'b' * 32}", ord_zid, mixed_undo, None, "en"),
+        )
+    assert mix_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+
+    # restore_receipt without receipt-backed Save -> INVALID_PAYLOAD
+    with pytest.raises(StructuredError) as no_rcpt_undo:
+        desk.core_edit_save(
+            ord_zid,
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "_delete", "value": False,
+              "restore_receipt": del_req_id}],
+            cfg, paths, language="en",
+        )
+    assert no_rcpt_undo.value.error_code == ErrorCode.INVALID_PAYLOAD
+
+    # Receipt for different constituent fails with SaveReceiptError
+    wrong_lem_undo = [{
+        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Dog",
+        "column": "_delete", "value": False, "restore_receipt": del_req_id,
+    }]
+    with pytest.raises(SaveReceiptError):
+        desk.core_edit_save(
+            ord_zid, wrong_lem_undo, cfg, paths, language="en",
+            receipt=SaveReceipt.from_snapshot(f"{now_ts:010d}-{'c' * 32}", ord_zid, wrong_lem_undo, None, "en"),
+        )
+
+    # Malformed Undo records (bool in int column, missing parent sentence FK, occupied existing Dog id)
+    dog_id_ord = [w["id"] for w in ord_words if w["lemma"] == "Dog"][0]
+    for bad_rec in (
+        dict(deleted_cat_rec, sentence_index=True),
+        dict(deleted_cat_rec, token_order=False),
+        dict(deleted_cat_rec, selected=True),
+        dict(deleted_cat_rec, id=True),
+        dict(deleted_cat_rec, sentence_index=99),
+        dict(deleted_cat_rec, id=dog_id_ord),
+    ):
+        with pytest.raises(StructuredError) as bad_rec_exc:
+            desk.core_edit_save(
+                ord_zid,
+                [{"row_id": 0, "column": "_delete", "value": False, "restore": [bad_rec]}],
+                cfg, paths, language="en",
+            )
+        assert bad_rec_exc.value.error_code in (ErrorCode.INVALID_PAYLOAD, ErrorCode.ROW_STALE), bad_rec
+
+    # Valid ID-only Undo (word_id supplied, token_order=None, sentence_idx=None) restores Cat cleanly!
+    id_only_undo = desk.core_edit_save(
+        ord_zid,
+        [{"row_id": 0, "word_id": cat_id_ord, "column": "_delete", "value": False, "restore": [deleted_cat_rec]}],
+        cfg, paths, language="en",
+    )
+    assert id_only_undo["status"] == "success"
+    restored_lemmas = [w["lemma"] for w in _step722_cold_words(db_path, ord_zid)]
+    assert restored_lemmas == ["Cat", "Dog"]
+
+    # Valid siblings: DeskSelected="" unselects, unambiguous update_word_selection(zid, 0, 1, True)
+    desk.core_edit_save(
+        ord_zid,
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "DeskSelected", "value": "1"}],
+        cfg, paths, language="en",
+    )
+    assert _step722_cold_words(db_path, ord_zid)[0]["selected"] == 1
+    desk.core_edit_save(
+        ord_zid,
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "DeskSelected", "value": ""}],
+        cfg, paths, language="en",
+    )
+    assert _step722_cold_words(db_path, ord_zid)[0]["selected"] == 0
+    assert adapter.update_word_selection(shared_zid, 0, 1, True) is True
+    assert (1, 1) in adapter.get_overview_selection_coords(shared_zid)

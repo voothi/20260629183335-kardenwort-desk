@@ -4122,3 +4122,128 @@ def test_step722_phase4_bounded_export_destination_policy_pure_contracts() -> No
     # 4. Detached import rel parts are bounded and contained
     det = tc.plan_detached_import_rel_parts("op_12345_abcdef", "20261225231001-fox.en.tsv")
     assert det == ("_kardenwort_exports", "detached_import", "op_12345_abcdef", "20261225231001-fox.en.tsv")
+
+
+def test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts() -> None:
+    """Step 7.23 Phase 2 (Task 2.2): Pure E1 contracts for D1 flags, lemmas, sentence agreement, and Undo."""
+    import kardenwort_bundle_contracts as bc
+
+    # 1. Existing parse_optional_target_lemma("   ") is None preserved; strict boundary parser rejects blanks
+    assert bc.parse_optional_target_lemma("   ") is None
+    assert bc.parse_optional_target_lemma(None) is None
+    assert bc.parse_strict_supplied_target_lemma(None) is None
+    assert bc.parse_strict_supplied_target_lemma("  Haus ") == "haus"
+    assert bc.parse_strict_supplied_target_lemma("u\u0308ber") == "\u00fcber"
+    assert bc.normalize_lemma_key("U\u0308ber ") == "\u00fcber"
+    assert bc.normalize_lemma_key(None) == ""
+    for bad_lem in ("", "   ", "\t\n", 123, True, False, ["a"], {"a": 1}):
+        with pytest.raises(bc.BundleContractError) as lem_exc:
+            bc.parse_strict_supplied_target_lemma(bad_lem)
+        assert lem_exc.value.error_code == "INVALID_PAYLOAD"
+
+    # 2. Strict boolean flag parsing (never coercing "false", 0, 1)
+    assert bc.parse_strict_bool_flag(True, field_name="value") is True
+    assert bc.parse_strict_bool_flag(False, field_name="value") is False
+    for bad_flag in (None, "false", "true", "0", "1", 0, 1, [], {}):
+        with pytest.raises(bc.BundleContractError) as flag_exc:
+            bc.parse_strict_bool_flag(bad_flag, field_name="value")
+        assert flag_exc.value.error_code == "INVALID_PAYLOAD"
+
+    assert bc.parse_optional_bool_flag(None, field_name="overview") is False
+    assert bc.parse_optional_bool_flag(None, field_name="overview", default=True) is True
+    assert bc.parse_optional_bool_flag(True, field_name="overview") is True
+    assert bc.parse_optional_bool_flag(False, field_name="overview") is False
+    for bad_ov in ("false", "true", 0, 1, "", []):
+        with pytest.raises(bc.BundleContractError) as ov_exc:
+            bc.parse_optional_bool_flag(bad_ov, field_name="overview")
+        assert ov_exc.value.error_code == "INVALID_PAYLOAD"
+
+    # 3. Effective sentence agreement rejects positive contradictions unconditionally (overview True or False)
+    assert bc.resolve_effective_sentence_selector(0, 2, True) == (0, 2, True, 2)
+    assert bc.resolve_effective_sentence_selector(0, 2, False) == (0, 2, False, 2)
+    assert bc.resolve_effective_sentence_selector(0, None, None) == (0, None, False, None)
+    assert bc.resolve_effective_sentence_selector(None, 2, False) == (None, 2, False, 2)
+    assert bc.resolve_effective_sentence_selector(2, 2, True) == (2, 2, True, 2)
+    assert bc.resolve_effective_sentence_selector(2, 2, False) == (2, 2, False, 2)
+    assert bc.resolve_effective_sentence_selector(None, None, None) == (None, None, False, None)
+    for bad_combo in (
+        (1, 2, True),
+        (1, 2, False),
+        (1, 2, None),
+        (1, 2, "false"),
+        (1, 0, True),
+        (0, 0, False),
+        (True, 1, False),
+        (1, False, True),
+        (-1, None, False),
+    ):
+        with pytest.raises(bc.BundleContractError) as sent_exc:
+            bc.resolve_effective_sentence_selector(*bad_combo)
+        assert sent_exc.value.error_code == "INVALID_PAYLOAD", bad_combo
+
+    # 4. Save deltas batch validation preserves [] and rejects non-list / non-dict
+    assert list(bc.validate_save_deltas_batch([])) == []
+    assert len(bc.validate_save_deltas_batch([{"row_id": 0}])) == 1
+    for bad_batch in (None, "[]", 123, {}, ["not-dict"], [{"ok": 1}, None]):
+        with pytest.raises(bc.BundleContractError) as b_exc:
+            bc.validate_save_deltas_batch(bad_batch)
+        assert b_exc.value.error_code == "INVALID_PAYLOAD", bad_batch
+
+    # 5. Multi-row TSV Undo reconstruction against final length (including deleted tail row in reverse order)
+    rem = [["0", "1", "bei"], ["1", "1", "Haus"]]
+    rec_tail = {"row_id": 3, "values": ["2", "1", "Baum"]}
+    rec_mid = {"row_id": 1, "values": ["0", "1", "der"]}
+    reconstructed = bc.reconstruct_tsv_undo_rows(rem, [rec_tail, rec_mid])
+    assert reconstructed == [
+        ["0", "1", "bei"],
+        ["0", "1", "der"],
+        ["1", "1", "Haus"],
+        ["2", "1", "Baum"],
+    ]
+    for bad_restores in (
+        [rec_mid, rec_mid],  # duplicate position
+        [{"row_id": 4, "values": ["x"]}],  # impossible gap beyond final_len=3
+        [{"row_id": True, "values": ["x"]}],  # bool row_id
+        [{"row_id": -1, "values": ["x"]}],  # negative row_id
+        [{"row_id": 0, "values": "not-list"}],  # non-list values
+        [{"row_id": 0, "values": [123]}],  # non-string cell
+        ["not-a-mapping"],
+    ):
+        with pytest.raises(bc.BundleContractError) as u_exc:
+            bc.reconstruct_tsv_undo_rows(rem, bad_restores)
+        assert u_exc.value.error_code == "INVALID_PAYLOAD", bad_restores
+
+    # 6. SQLite Undo record shape & strict non-boolean integer columns
+    allowed = frozenset({
+        "id", "session_zid", "sentence_index", "token_order", "quotation", "lemma",
+        "word_destination", "selected", "leitner_box", "extra_fields",
+    })
+    good_rec = {
+        "id": 10, "session_zid": "20261226024227", "sentence_index": 1, "token_order": 0,
+        "quotation": "Cat", "lemma": "Cat", "word_destination": "kot",
+        "selected": 0, "leitner_box": 1, "extra_fields": None, "_overview_selected": True,
+    }
+    assert bc.validate_sqlite_restore_record_shape(
+        good_rec, session_zid="20261226024227", allowed_columns=allowed
+    ) == good_rec
+    for bad_rec in (
+        "not-dict",
+        dict(good_rec, session_zid="other"),
+        dict(good_rec, unknown_col="x"),
+        dict(good_rec, _overview_selected="true"),
+        dict(good_rec, sentence_index=True),
+        dict(good_rec, token_order=False),
+        dict(good_rec, id=True),
+        dict(good_rec, selected=True),
+        dict(good_rec, selected=2),
+        dict(good_rec, leitner_box=0),
+        dict(good_rec, leitner_box=True),
+        {k: v for k, v in good_rec.items() if k != "quotation"},
+        {k: v for k, v in good_rec.items() if k != "lemma"},
+        dict(good_rec, word_destination=123),
+    ):
+        with pytest.raises(bc.BundleContractError) as sr_exc:
+            bc.validate_sqlite_restore_record_shape(
+                bad_rec, session_zid="20261226024227", allowed_columns=allowed
+            )
+        assert sr_exc.value.error_code == "INVALID_PAYLOAD", bad_rec

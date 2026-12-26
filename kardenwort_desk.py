@@ -3887,34 +3887,44 @@ def project_shared_selection(records, overview_selections=(), *, allow_blank_lem
 
 def _project_tsv_shared_selection(headers: List[str], rows: List[List[str]], mapping=None) -> Dict[str, Any]:
     """Project canonical occurrence-keyed selection membership from TSV headers and rows."""
-    selected_name = resolve_selected_column(mapping)
-    if selected_name not in headers:
-        return {"occurrences": {}, "overview_selections": {}}
+    headers_lower = {str(h).strip().lower(): idx for idx, h in enumerate(headers)}
     roles = get_role_fields(mapping, headers)
-    lemma_name = roles.get("lemma")
-    if lemma_name not in headers:
+    selected_col = _tsv_find_header_index(
+        headers_lower,
+        [roles.get("selected"), resolve_selected_column(mapping), "deskselected", "selected"],
+    )
+    if selected_col < 0:
+        return {"occurrences": {}, "overview_selections": {}}
+    lemma_col = _tsv_find_header_index(
+        headers_lower,
+        [roles.get("lemma"), *_tsv_mapped_role_names(mapping, "lemma"), "wordsource", "lemma"],
+    )
+    if lemma_col < 0:
         raise ValueError("TSV is missing required lemma column")
-    lemma_col = headers.index(lemma_name)
-    selected_col = headers.index(selected_name)
     required_width = max(lemma_col, selected_col) + 1
     if any(len(row) < required_width for row in rows):
         raise IndexError("TSV row truncated before required selection columns")
 
-    sentence_col = -1
-    for cand in (roles.get("sentence_index"), "SentenceSourceIndex", "SentenceIndex", "sentence_index", "sentence_idx"):
-        if cand and cand in headers:
-            sentence_col = headers.index(cand)
-            break
-    token_col = -1
-    for cand in ("TokenOrder", "token_order"):
-        if cand in headers:
-            token_col = headers.index(cand)
-            break
-    pos_col = -1
-    for cand in (roles.get("pos"), "WordSourcePOS", "pos"):
-        if cand and cand in headers:
-            pos_col = headers.index(cand)
-            break
+    sentence_col = _tsv_find_header_index(
+        headers_lower,
+        [
+            roles.get("sentence_index"),
+            *_tsv_mapped_role_names(mapping, "sentence_index"),
+            "sentencesourceindex", "sentenceindex", "sentence_index", "sentence_idx",
+        ],
+    )
+    token_col = _tsv_find_header_index(
+        headers_lower,
+        [
+            roles.get("token_order"),
+            *_tsv_mapped_role_names(mapping, "token_order"),
+            "tokenorder", "token_order",
+        ],
+    )
+    pos_col = _tsv_find_header_index(
+        headers_lower,
+        [roles.get("pos"), "wordsourcepos", "pos"],
+    )
 
     records = []
     for row_idx, row in enumerate(rows):
@@ -5024,6 +5034,16 @@ class SqliteStorageAdapter(StorageAdapter):
             self.db._assert_session_not_trashed(conn, session_zid)
         except QuerySecurityError as err:
             raise StructuredError(ErrorCode.ROW_STALE, err.message) from err
+
+    def _assert_existing_active_session_in_conn(self, conn, session_zid: str) -> None:
+        row = conn.execute("SELECT deleted_at FROM sessions WHERE zid = ?;", (session_zid,)).fetchone()
+        if row is None:
+            raise StructuredError(ErrorCode.NOT_FOUND, f"SQLite edit session '{session_zid}' not found")
+        if row[0] is not None:
+            raise StructuredError(
+                ErrorCode.ROW_STALE,
+                f"Session '{session_zid}' is in Trash and cannot be modified; restore it explicitly first.",
+            )
 
     @staticmethod
     def _ensure_headers_with_token_order(
@@ -6600,7 +6620,7 @@ class SqliteStorageAdapter(StorageAdapter):
 
     @staticmethod
     def _lemma_matches(row: Any, norm_lemma: Optional[str]) -> bool:
-        return not norm_lemma or str(row["lemma"] or "").strip().lower() == norm_lemma
+        return not norm_lemma or bundle_contracts.normalize_lemma_key(row["lemma"]) == norm_lemma
 
     @classmethod
     def _filter_rows_by_lemma(cls, rows: List[Any], norm_lemma: Optional[str]) -> List[Dict[str, Any]]:
@@ -6620,9 +6640,12 @@ class SqliteStorageAdapter(StorageAdapter):
         if len(rows) == 1:
             row = dict(rows[0])
             return row if cls._lemma_matches(row, norm_lemma) else None
-        narrowed = cls._filter_rows_by_lemma(rows, norm_lemma) if norm_lemma else []
-        if len(narrowed) == 1:
-            return narrowed[0]
+        if norm_lemma:
+            narrowed = cls._filter_rows_by_lemma(rows, norm_lemma)
+            if not narrowed:
+                return None
+            if len(narrowed) == 1:
+                return narrowed[0]
         raise StructuredError(ErrorCode.INVALID_STATE, error_message)
 
     @staticmethod
@@ -6658,7 +6681,34 @@ class SqliteStorageAdapter(StorageAdapter):
     @staticmethod
     def _parse_opt_target_lemma(raw: Any) -> Optional[str]:
         try:
-            return bundle_contracts.parse_optional_target_lemma(raw)
+            return bundle_contracts.parse_strict_supplied_target_lemma(raw)
+        except bundle_contracts.BundleContractError as exc:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+
+    @staticmethod
+    def _parse_optional_overview_flag(raw: Any) -> bool:
+        try:
+            return bundle_contracts.parse_optional_bool_flag(raw, field_name="overview", default=False)
+        except bundle_contracts.BundleContractError as exc:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+
+    @staticmethod
+    def _parse_strict_bool_flag(raw: Any, *, field_name: str) -> bool:
+        try:
+            return bundle_contracts.parse_strict_bool_flag(raw, field_name=field_name)
+        except bundle_contracts.BundleContractError as exc:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+
+    @staticmethod
+    def _resolve_effective_sentence(
+        raw_sentence_idx: Any,
+        raw_target_sentence_idx: Any,
+        raw_overview: Any = None,
+    ) -> Tuple[Optional[int], Optional[int], bool, Optional[int]]:
+        try:
+            return bundle_contracts.resolve_effective_sentence_selector(
+                raw_sentence_idx, raw_target_sentence_idx, raw_overview
+            )
         except bundle_contracts.BundleContractError as exc:
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
 
@@ -6784,19 +6834,13 @@ class SqliteStorageAdapter(StorageAdapter):
     def _overview_effective_sentence(
         s_idx_int: Optional[int],
         target_sentence_idx: Optional[int],
-        overview: bool,
+        overview: bool = False,
     ) -> Optional[int]:
-        if overview and s_idx_int is not None and s_idx_int >= 1 and target_sentence_idx is not None:
-            if s_idx_int != target_sentence_idx:
-                raise StructuredError(
-                    ErrorCode.INVALID_PAYLOAD,
-                    f"Conflicting sentence_idx ({s_idx_int}) and target_sentence_idx ({target_sentence_idx})",
-                )
-        if target_sentence_idx is not None:
-            return target_sentence_idx
-        if overview and s_idx_int is not None and s_idx_int >= 1:
-            return s_idx_int
-        return None
+        SqliteStorageAdapter._parse_optional_overview_flag(overview)
+        try:
+            return bundle_contracts.resolve_positive_sentence_agreement(s_idx_int, target_sentence_idx)
+        except bundle_contracts.BundleContractError as exc:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
 
     @staticmethod
     def _query_overview_rows(conn, session_zid: str, eff_s: Optional[int], token_order_int: int) -> List[Any]:
@@ -6825,6 +6869,12 @@ class SqliteStorageAdapter(StorageAdapter):
                 f"Ambiguous overview selection target for session '{session_zid}' at token_order={token_order_int} "
                 f"across sentences {sorted(distinct_sentences)}; target_sentence_idx or word_id is required",
             )
+        if len(filtered) > 1:
+            raise StructuredError(
+                ErrorCode.INVALID_STATE,
+                f"Ambiguous overview selection target for session '{session_zid}' at "
+                f"({filtered[0]['sentence_index']}, {token_order_int}); word_id or target_lemma is required",
+            )
         return dict(filtered[0])
 
     @classmethod
@@ -6836,14 +6886,14 @@ class SqliteStorageAdapter(StorageAdapter):
         token_order_int: Optional[int],
         target_sentence_idx: Optional[int],
         *,
-        overview: bool,
+        overview: bool = False,
         word_id: Optional[int] = None,
         target_lemma: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        parsed_s = cls._parse_opt_selector_int(s_idx_int, field_name="sentence_idx", minimum=0)
-        parsed_target_s = cls._parse_opt_selector_int(target_sentence_idx, field_name="target_sentence_idx", minimum=1)
+        _parsed_s, _parsed_target_s, _ov_flag, eff_s = cls._resolve_effective_sentence(
+            s_idx_int, target_sentence_idx, overview
+        )
         norm_lemma = cls._parse_opt_target_lemma(target_lemma)
-        eff_s = cls._overview_effective_sentence(parsed_s, parsed_target_s, overview)
         if word_id is not None:
             return cls._lookup_word_by_id_checked(
                 conn,
@@ -7010,46 +7060,62 @@ class SqliteStorageAdapter(StorageAdapter):
         _connection=None,
         *,
         target_sentence_idx: Optional[int] = None,
-        overview: bool = False,
+        overview: Any = False,
         word_id: Optional[int] = None,
         target_lemma: Optional[str] = None,
     ) -> bool:
         """Apply strict occurrence-isolated selection update to either overview_selections or words."""
         selected_value = int(selection_is_selected(selected))
         token_order_int = self._parse_opt_selector_int(token_order, field_name="token_order", minimum=0)
-        s_idx_int = self._parse_opt_selector_int(sentence_idx, field_name="sentence_idx", minimum=0)
-        target_s_int = self._parse_opt_selector_int(target_sentence_idx, field_name="target_sentence_idx", minimum=1)
-        is_overview = bool(overview) or (s_idx_int == 0)
+        s_idx_int, target_s_int, ov_flag, eff_s = self._resolve_effective_sentence(
+            sentence_idx, target_sentence_idx, overview
+        )
+        norm_lemma = self._parse_opt_target_lemma(target_lemma)
+        is_overview = ov_flag or (s_idx_int == 0)
         with (contextlib.nullcontext(_connection) if _connection is not None else self.db.get_connection(zid=zid)) as conn:
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
             self._assert_active_session_in_conn(conn, session_zid)
             if is_overview:
-                target = self._resolve_overview_selection_target(
-                    conn,
-                    session_zid,
-                    s_idx_int,
-                    token_order_int,
-                    target_s_int,
-                    overview=bool(overview),
-                    word_id=word_id,
-                    target_lemma=target_lemma,
-                )
-                if target is None:
-                    return False
-                conn.execute(
+                if word_id is None and norm_lemma is None and eff_s is not None:
+                    parsed_tok = self._parse_selector_int(token_order_int, field_name="token_order", minimum=0)
+                    rows = self._query_overview_rows(conn, session_zid, eff_s, parsed_tok)
+                    if not rows:
+                        return False
+                    lemmas = [bundle_contracts.normalize_lemma_key(r["lemma"]) for r in rows]
+                    if len(set(lemmas)) != len(lemmas):
+                        raise StructuredError(
+                            ErrorCode.INVALID_STATE,
+                            f"Normalization collision at overview slot ({eff_s}, {parsed_tok}) in '{session_zid}'",
+                        )
+                    target_coord = (eff_s, parsed_tok)
+                else:
+                    target = self._resolve_overview_selection_target(
+                        conn,
+                        session_zid,
+                        s_idx_int,
+                        token_order_int,
+                        target_s_int,
+                        overview=ov_flag,
+                        word_id=word_id,
+                        target_lemma=target_lemma,
+                    )
+                    if target is None:
+                        return False
+                    target_coord = (int(target["sentence_index"]), int(target["token_order"]))
+                cursor = conn.execute(
                     "INSERT INTO overview_selections(session_zid, sentence_index, token_order, selected) VALUES (?, ?, ?, ?) "
                     "ON CONFLICT(session_zid, sentence_index, token_order) DO UPDATE SET selected = excluded.selected",
-                    (session_zid, int(target["sentence_index"]), int(target["token_order"]), selected_value),
+                    (session_zid, target_coord[0], target_coord[1], selected_value),
                 )
-                return True
+                return cursor.rowcount > 0
 
-            if s_idx_int is not None and s_idx_int < 1 and word_id is None:
+            if eff_s is None and s_idx_int is not None and s_idx_int < 1 and word_id is None:
                 return False
             target_row = self._resolve_target_word_row(
                 conn,
                 session_zid,
-                s_idx_int,
+                eff_s,
                 token_order_int,
                 word_id=word_id,
                 target_lemma=target_lemma,
@@ -7062,7 +7128,7 @@ class SqliteStorageAdapter(StorageAdapter):
                 "UPDATE words SET selected = ? WHERE id = ?",
                 (selected_value, target_row["id"]),
             )
-            return cursor.rowcount > 0
+            return cursor.rowcount == 1
 
     def get_overview_selections(
         self,
@@ -7148,17 +7214,14 @@ class SqliteStorageAdapter(StorageAdapter):
         *,
         word_id: Optional[int] = None,
         target_lemma: Optional[str] = None,
-        overview: bool = False,
+        overview: Any = False,
         target_sentence_idx: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         norm_lemma = cls._parse_opt_target_lemma(target_lemma)
-        parsed_s = cls._parse_opt_selector_int(sentence_idx, field_name="sentence_idx", minimum=0)
-        parsed_target_s = cls._parse_opt_selector_int(target_sentence_idx, field_name="target_sentence_idx", minimum=1)
+        parsed_s, parsed_target_s, ov_flag, eff_sent = cls._resolve_effective_sentence(
+            sentence_idx, target_sentence_idx, overview
+        )
         if word_id is not None:
-            if parsed_s == 0 and not overview and parsed_target_s is None:
-                eff_sent = None
-            else:
-                eff_sent = cls._overview_effective_sentence(parsed_s, parsed_target_s, overview) if (overview or parsed_s == 0) else parsed_s
             row = cls._lookup_word_by_id_checked(
                 conn,
                 session_zid,
@@ -7170,7 +7233,6 @@ class SqliteStorageAdapter(StorageAdapter):
             )
             return [row] if row else []
         parsed_tok = cls._parse_selector_int(token_order, field_name="token_order", minimum=0)
-        eff_sent = parsed_target_s if parsed_target_s is not None else (parsed_s if (parsed_s is not None and parsed_s > 0) else None)
         if eff_sent is not None:
             rows = conn.execute(
                 "SELECT * FROM words WHERE session_zid = ? AND sentence_index = ? AND token_order = ? ORDER BY id ASC",
@@ -7188,6 +7250,9 @@ class SqliteStorageAdapter(StorageAdapter):
             (session_zid, parsed_tok),
         ).fetchall()
         filtered = cls._filter_rows_by_lemma(rows, norm_lemma)
+        if parsed_s == 0 or ov_flag:
+            single = cls._single_overview_target(filtered, session_zid, parsed_tok)
+            return [single] if single else []
         cls._assert_unique_deletion_coords(filtered, session_zid)
         return filtered
 
@@ -7239,30 +7304,48 @@ class SqliteStorageAdapter(StorageAdapter):
         *,
         word_id: Optional[int] = None,
         target_lemma: Optional[str] = None,
+        target_sentence_idx: Optional[int] = None,
+        overview: Any = False,
     ):
         """Delete exact word records or restore an acknowledged Undo snapshot."""
+        deleted_flag = self._parse_strict_bool_flag(deleted, field_name="deleted")
+        parsed_s, parsed_target_s, ov_flag, eff_s = self._resolve_effective_sentence(
+            sentence_idx, target_sentence_idx, overview
+        )
+        self._parse_opt_target_lemma(target_lemma)
         with (contextlib.nullcontext(_connection) if _connection is not None else self.db.get_connection(zid=zid)) as conn:
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
             self._assert_active_session_in_conn(conn, session_zid)
-            if not deleted:
-                self._restore_deleted_words(conn, session_zid, token_order, restore)
+            if not deleted_flag:
+                self._restore_deleted_words(
+                    conn, session_zid, token_order, restore,
+                    sentence_idx=eff_s, word_id=word_id, target_lemma=target_lemma,
+                )
                 return []
             records = self._resolve_deletion_records(
                 conn,
                 session_zid,
-                sentence_idx,
+                parsed_s,
                 token_order,
                 word_id=word_id,
                 target_lemma=target_lemma,
+                overview=ov_flag,
+                target_sentence_idx=parsed_target_s,
             )
-            if records:
-                placeholders = ",".join("?" for _ in records)
-                conn.execute(f"DELETE FROM words WHERE id IN ({placeholders})", [rec["id"] for rec in records])
-                pruned_ov = self._prune_orphaned_overview_selections_in_conn(conn, session_zid, records)
-                for rec in records:
-                    if (int(rec["sentence_index"]), int(rec["token_order"])) in pruned_ov:
-                        rec["_overview_selected"] = True
+            if not records:
+                raise StructuredError(ErrorCode.NOT_FOUND, f"Deletion target not found for session '{session_zid}'")
+            placeholders = ",".join("?" for _ in records)
+            cursor = conn.execute(
+                f"DELETE FROM words WHERE session_zid = ? AND id IN ({placeholders})",
+                [session_zid, *[rec["id"] for rec in records]],
+            )
+            if cursor.rowcount != len(records):
+                raise StructuredError(ErrorCode.ROW_STALE, f"Expected to delete {len(records)} word(s), affected {cursor.rowcount}")
+            pruned_ov = self._prune_orphaned_overview_selections_in_conn(conn, session_zid, records)
+            for rec in records:
+                if (int(rec["sentence_index"]), int(rec["token_order"])) in pruned_ov:
+                    rec["_overview_selected"] = True
             return records
 
     @staticmethod
@@ -7280,32 +7363,83 @@ class SqliteStorageAdapter(StorageAdapter):
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Undo deletion requires an acknowledged row snapshot')
         allowed = {row[1] for row in conn.execute('PRAGMA table_info(words)')}
         norm_lemma = SqliteStorageAdapter._parse_opt_target_lemma(target_lemma)
+        existing_sentences = {
+            int(r[0]) for r in conn.execute("SELECT sentence_index FROM sentences WHERE session_zid = ?;", (session_zid,)).fetchall()
+        }
+        existing_words = [
+            dict(r) for r in conn.execute(
+                "SELECT id, sentence_index, token_order, lemma, quotation FROM words WHERE session_zid = ?;",
+                (session_zid,),
+            ).fetchall()
+        ]
+        live_occ: Dict[Tuple[int, int], List[Tuple[str, str]]] = {}
+        for w in existing_words:
+            live_occ.setdefault((int(w["sentence_index"]), int(w["token_order"])), []).append(
+                (bundle_contracts.normalize_lemma_key(w["lemma"]), bundle_contracts.normalize_lemma_key(w["quotation"]))
+            )
+        seen_ids: Set[int] = set()
+        seen_batch_occ: Dict[Tuple[int, int], List[Tuple[str, str]]] = {}
         validated: List[Dict[str, Any]] = []
         for record in records:
-            if not isinstance(record, dict):
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Invalid restoration record')
-            if record.get('session_zid') != session_zid:
+            try:
+                bundle_contracts.validate_sqlite_restore_record_shape(
+                    record, session_zid=session_zid, allowed_columns=allowed
+                )
+            except bundle_contracts.BundleContractError as exc:
+                raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+            if token_order is not None and record['token_order'] != token_order:
                 raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Undo deletion identity mismatch')
-            if token_order is not None and record.get('token_order') != token_order:
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Undo deletion identity mismatch')
-            if sentence_idx is not None and sentence_idx >= 1 and record.get('sentence_index') != sentence_idx:
+            if sentence_idx is not None and sentence_idx >= 1 and record['sentence_index'] != sentence_idx:
                 raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Undo deletion sentence mismatch')
             if word_id is not None and record.get('id') != word_id:
                 raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Undo deletion word_id mismatch')
             if norm_lemma is not None and not SqliteStorageAdapter._lemma_matches(record, norm_lemma):
                 raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Undo deletion lemma mismatch')
-            columns = [col for col in record if col != '_overview_selected']
-            if not columns or not set(columns).issubset(allowed):
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Invalid restoration fields')
-            raw_flag = record.get('_overview_selected')
-            if raw_flag is not None and type(raw_flag) is not bool:
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Invalid restoration overview flag')
+            rec_sent = int(record["sentence_index"])
+            if rec_sent not in existing_sentences:
+                raise StructuredError(
+                    ErrorCode.INVALID_PAYLOAD,
+                    f"Undo deletion parent sentence {rec_sent} does not exist in session '{session_zid}'",
+                )
+            rec_id = record.get("id")
+            if rec_id is not None:
+                if rec_id in seen_ids:
+                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Duplicate restoration word id {rec_id}")
+                if conn.execute("SELECT 1 FROM words WHERE id = ?;", (rec_id,)).fetchone() is not None:
+                    raise StructuredError(ErrorCode.ROW_STALE, f"Restored word id {rec_id} is already occupied")
+                seen_ids.add(rec_id)
+            coord = (rec_sent, int(record["token_order"]))
+            rec_lem = bundle_contracts.normalize_lemma_key(record["lemma"])
+            rec_quot = bundle_contracts.normalize_lemma_key(record["quotation"])
+            for ex_lem, ex_quot in live_occ.get(coord, ()):
+                if ex_lem == rec_lem:
+                    raise StructuredError(ErrorCode.ROW_STALE, f"Restored occurrence at {coord} already exists")
+                if not rec_lem or not ex_lem or ex_quot != rec_quot:
+                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Restored occurrence at {coord} conflicts with existing constituent")
+            for b_lem, b_quot in seen_batch_occ.get(coord, ()):
+                if b_lem == rec_lem:
+                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Duplicate restored occurrence at {coord}")
+                if not rec_lem or not b_lem or b_quot != rec_quot:
+                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Conflicting restored constituents at {coord}")
+            seen_batch_occ.setdefault(coord, []).append((rec_lem, rec_quot))
             validated.append(record)
         return validated
 
     @staticmethod
-    def _restore_deleted_words(conn, session_zid, token_order, records):
-        validated = SqliteStorageAdapter._validate_restore_records(conn, session_zid, token_order, records)
+    def _restore_deleted_words(
+        conn,
+        session_zid,
+        token_order,
+        records,
+        *,
+        sentence_idx: Optional[int] = None,
+        word_id: Optional[int] = None,
+        target_lemma: Optional[str] = None,
+    ):
+        validated = SqliteStorageAdapter._validate_restore_records(
+            conn, session_zid, token_order, records,
+            sentence_idx=sentence_idx, word_id=word_id, target_lemma=target_lemma,
+        )
         allowed = {row[1] for row in conn.execute('PRAGMA table_info(words)')}
         for record in validated:
             SqliteStorageAdapter._insert_restored_word(conn, session_zid, token_order, record, allowed)
@@ -7332,14 +7466,18 @@ class SqliteStorageAdapter(StorageAdapter):
 
     @staticmethod
     def _insert_restored_word(conn, session_zid, token_order, record, allowed):
-        if record.get('session_zid') != session_zid or record.get('token_order') != token_order:
+        if record.get('session_zid') != session_zid:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Undo deletion identity mismatch')
+        if token_order is not None and record.get('token_order') != token_order:
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Undo deletion identity mismatch')
         columns = [col for col in record if col != '_overview_selected']
-        if not set(columns).issubset(allowed):
+        if not columns or not set(columns).issubset(allowed):
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Invalid restoration fields')
         names = ','.join('"' + name + '"' for name in columns)
         placeholders = ','.join('?' * len(columns))
-        conn.execute(f'INSERT INTO words ({names}) VALUES ({placeholders})', list(map(record.__getitem__, columns)))
+        cursor = conn.execute(f'INSERT INTO words ({names}) VALUES ({placeholders})', list(map(record.__getitem__, columns)))
+        if cursor.rowcount != 1:
+            raise StructuredError(ErrorCode.INVALID_STATE, 'Undo insertion failed to affect exactly one word row')
         SqliteStorageAdapter._restore_overview_selection_if_flagged(conn, session_zid, record)
 
     def persist_retext(self, session_zid, main, padded, provenance=None, zid=None, *, connection=None):
@@ -7648,12 +7786,13 @@ class SqliteStorageAdapter(StorageAdapter):
         session_zid: str,
         selected_words: List[Dict[str, Any]],
         *,
-        overview: bool,
+        overview: Any,
         zid: str,
     ) -> None:
+        overview_flag = self._parse_optional_overview_flag(overview)
         if not selected_words:
             return
-        if overview:
+        if overview_flag:
             for word in selected_words:
                 self.update_word_selection(
                     session_zid, 0, word["token_order"], 1,
@@ -7723,6 +7862,7 @@ class SqliteStorageAdapter(StorageAdapter):
         Atomically export selected rows from one committed SQLite snapshot to a bounded owned study TSV.
         Stages output before selection update and publishes before commit; never dispatches on failed commit.
         """
+        overview_flag = self._parse_optional_overview_flag(overview)
         zid = zid or session_zid or generate_unique_zid()
         if target_coordinates is not None:
             try:
@@ -7799,7 +7939,7 @@ class SqliteStorageAdapter(StorageAdapter):
                         _pinned_mapping=pinned_mapping,
                         _preloaded_bundle=bundle,
                     )
-                    if overview
+                    if overview_flag
                     else restored_base
                 )
                 if restored.get("legacy_export_blocked_reason"):
@@ -7883,7 +8023,7 @@ class SqliteStorageAdapter(StorageAdapter):
                     selected_set = set(actual_export_rows)
                     selected_words = [w for idx_w, w in enumerate(db_words) if idx_w in selected_set]
                     self._apply_sqlite_export_selection_in_tx(
-                        conn, session_zid, selected_words, overview=bool(overview), zid=zid
+                        conn, session_zid, selected_words, overview=overview_flag, zid=zid
                     )
                     selection_state = "committed"
 
@@ -20471,6 +20611,7 @@ def core_export(
     rendered_selectors=False,
     overview=False,
 ):
+    overview_flag = SqliteStorageAdapter._parse_optional_overview_flag(overview)
     if zid is None:
         zid = generate_unique_zid()
 
@@ -20534,7 +20675,7 @@ def core_export(
                     token_orders=token_orders,
                     visual_indices=visual_indices,
                     rendered_manifest=rendered_manifest,
-                    overview=bool(overview),
+                    overview=overview_flag,
                     fingerprint=fingerprint,
                 )
                 if isinstance(res, dict):
@@ -24279,26 +24420,416 @@ def _resolve_edit_word_id(conn, session_zid, sentence_idx, token_order, *, word_
     return int(row["id"])
 
 
-def _tsv_lemma_col_idx(headers, role_fields):
-    lemma_col = role_fields.get('lemma', 'WordSource')
-    if lemma_col in headers:
-        return headers.index(lemma_col)
-    if 'WordSource' in headers:
-        return headers.index('WordSource')
+def _tsv_mapped_role_names(mapping: Any, role_name: str) -> List[str]:
+    if not mapping:
+        return []
+    target_role = role_name.strip().lower()
+    names: List[str] = []
+    for section in ("desk_columns", "fields_mapping.word"):
+        if section not in mapping:
+            continue
+        for field, role in mapping[section].items():
+            if str(role or "").strip().lower() == target_role:
+                names.append(str(field).strip())
+    return names
+
+
+def _tsv_find_header_index(headers_lower: Dict[str, int], candidates: Sequence[Optional[str]]) -> int:
+    for cand in candidates:
+        if not cand:
+            continue
+        idx = headers_lower.get(str(cand).strip().lower())
+        if idx is not None:
+            return idx
     return -1
 
 
+def _tsv_lemma_col_idx(headers, role_fields):
+    headers_lower = {str(h).strip().lower(): i for i, h in enumerate(headers)}
+    return _tsv_find_header_index(headers_lower, [role_fields.get("lemma"), "wordsource", "lemma"])
+
+
 def _narrow_tsv_edit_matches(matching_indices, data_rows, headers, role_fields, target_lemma):
-    norm_lemma = SqliteStorageAdapter._normalize_target_lemma(target_lemma)
-    if len(matching_indices) <= 1 or not norm_lemma:
-        return matching_indices
+    norm_lemma = SqliteStorageAdapter._parse_opt_target_lemma(target_lemma)
+    if not norm_lemma:
+        return list(matching_indices)
     col_idx = _tsv_lemma_col_idx(headers, role_fields)
     if col_idx < 0:
-        return matching_indices
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            "TSV is missing required lemma header for target_lemma verification",
+        )
     return [
         idx_r for idx_r in matching_indices
-        if len(data_rows[idx_r]) > col_idx and str(data_rows[idx_r][col_idx]).strip().lower() == norm_lemma
+        if len(data_rows[idx_r]) > col_idx
+        and bundle_contracts.normalize_lemma_key(data_rows[idx_r][col_idx]) == norm_lemma
     ]
+
+
+def _tsv_resolve_save_header_plan(headers: Sequence[str], mapping: Any, editable_cols: Sequence[str]) -> Dict[str, Any]:
+    headers_list = list(headers)
+    headers_lower = {str(h).strip().lower(): idx for idx, h in enumerate(headers_list)}
+    role_fields = get_role_fields(mapping, headers_list)
+    selected_col_name = role_fields.get("selected") or resolve_selected_column(mapping)
+    editable_lower = {c.strip().lower() for c in editable_cols if c.strip()}
+    editable_lower.add(selected_col_name.strip().lower())
+    sent_col_idx = _tsv_find_header_index(
+        headers_lower,
+        [
+            role_fields.get("sentence_index"),
+            *_tsv_mapped_role_names(mapping, "sentence_index"),
+            "sentencesourceindex", "sentenceindex", "sentence_index", "sentence_idx",
+        ],
+    )
+    tok_col_idx = _tsv_find_header_index(
+        headers_lower,
+        [
+            role_fields.get("token_order"),
+            *_tsv_mapped_role_names(mapping, "token_order"),
+            "tokenorder", "token_order",
+        ],
+    )
+    lemma_col_idx = _tsv_find_header_index(
+        headers_lower,
+        [role_fields.get("lemma"), *_tsv_mapped_role_names(mapping, "lemma"), "wordsource", "lemma"],
+    )
+    return {
+        "headers": headers_list,
+        "headers_lower": headers_lower,
+        "role_fields": role_fields,
+        "selected_col_name": selected_col_name,
+        "editable_lower": editable_lower,
+        "sent_col_idx": sent_col_idx,
+        "tok_col_idx": tok_col_idx,
+        "lemma_col_idx": lemma_col_idx,
+    }
+
+
+def _tsv_find_coord_matches(
+    original_rows: Sequence[Sequence[str]],
+    sent_idx: int,
+    tok_idx: int,
+    s_str: str,
+    t_str: str,
+) -> List[int]:
+    min_width = max(sent_idx, tok_idx)
+    matches: List[int] = []
+    for idx_r, row in enumerate(original_rows):
+        if len(row) > min_width and str(row[sent_idx]).strip() == s_str and str(row[tok_idx]).strip() == t_str:
+            matches.append(idx_r)
+    return matches
+
+
+def _tsv_resolve_occurrence_row_idx(
+    original_rows: Sequence[Sequence[str]],
+    header_plan: Dict[str, Any],
+    eff_s: Optional[int],
+    raw_t_ord: Any,
+    norm_lemma: Optional[str],
+) -> int:
+    sent_idx = header_plan["sent_col_idx"]
+    tok_idx = header_plan["tok_col_idx"]
+    if sent_idx < 0 or tok_idx < 0:
+        raise StructuredError(ErrorCode.INVALID_STATE, "TSV has no complete occurrence manifest")
+    s_val, t_val = edit_occurrence_coordinates(eff_s, raw_t_ord)
+    matches = _tsv_find_coord_matches(original_rows, sent_idx, tok_idx, str(s_val), str(t_val))
+    narrowed = _narrow_tsv_edit_matches(
+        matches, original_rows, header_plan["headers"], header_plan["role_fields"], norm_lemma
+    )
+    if len(narrowed) == 1:
+        return narrowed[0]
+    if len(narrowed) > 1:
+        raise StructuredError(
+            ErrorCode.INVALID_STATE,
+            f"Ambiguous occurrences ({len(narrowed)}) in TSV for sentence {s_val}, token {t_val}",
+        )
+    raise StructuredError(ErrorCode.NOT_FOUND, f"TSV occurrence not found for sentence {s_val}, token {t_val}")
+
+
+def _tsv_resolve_row_only_idx(
+    original_rows: Sequence[Sequence[str]],
+    header_plan: Dict[str, Any],
+    parsed_row_id: int,
+    norm_lemma: Optional[str],
+) -> int:
+    if parsed_row_id >= len(original_rows):
+        raise StructuredError(
+            ErrorCode.NOT_FOUND,
+            f"Row index {parsed_row_id} is out of bounds (total rows: {len(original_rows)})",
+        )
+    if norm_lemma is not None:
+        narrowed = _narrow_tsv_edit_matches(
+            [parsed_row_id], original_rows, header_plan["headers"], header_plan["role_fields"], norm_lemma
+        )
+        if not narrowed:
+            raise StructuredError(
+                ErrorCode.NOT_FOUND,
+                f"TSV row {parsed_row_id} does not match target_lemma '{norm_lemma}'",
+            )
+    return parsed_row_id
+
+
+def _tsv_has_occurrence_selector(delta: Mapping[str, Any]) -> bool:
+    return (
+        delta.get("sentence_idx") is not None
+        or delta.get("target_sentence_idx") is not None
+        or delta.get("token_order") is not None
+    )
+
+
+def _tsv_resolve_target_idx(
+    original_rows: Sequence[Sequence[str]],
+    header_plan: Dict[str, Any],
+    delta: Mapping[str, Any],
+    parsed_row_id: int,
+    eff_s: Optional[int],
+    norm_lemma: Optional[str],
+) -> int:
+    if _tsv_has_occurrence_selector(delta):
+        return _tsv_resolve_occurrence_row_idx(original_rows, header_plan, eff_s, delta.get("token_order"), norm_lemma)
+    return _tsv_resolve_row_only_idx(original_rows, header_plan, parsed_row_id, norm_lemma)
+
+
+def _tsv_check_restore_cell(values: Sequence[str], col_idx: int, expected: str, label: str) -> None:
+    if col_idx < 0:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"TSV is missing required {label} header for Undo verification")
+    actual = values[col_idx].strip() if len(values) > col_idx else ""
+    if actual != expected:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"TSV Undo {label} mismatch: expected '{expected}', got '{actual}'")
+
+
+def _tsv_check_restore_lemma(values: Sequence[str], lemma_col_idx: int, norm_lemma: str) -> None:
+    if lemma_col_idx < 0:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "TSV is missing required lemma header for Undo verification")
+    actual = bundle_contracts.normalize_lemma_key(values[lemma_col_idx]) if len(values) > lemma_col_idx else ""
+    if actual != norm_lemma:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"TSV Undo lemma mismatch: expected '{norm_lemma}'")
+
+
+def _tsv_extract_restore_values(record: Any) -> List[str]:
+    if not isinstance(record, Mapping) or not isinstance(record.get("values"), list):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Invalid TSV restoration record.")
+    values = record["values"]
+    if any(not isinstance(cell, str) for cell in values):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "TSV restoration values must be strings.")
+    return values
+
+
+def _tsv_check_restore_record_selectors(
+    record: Any,
+    header_plan: Dict[str, Any],
+    eff_s: Optional[int],
+    tok_val: Optional[int],
+    norm_lemma: Optional[str],
+) -> None:
+    values = _tsv_extract_restore_values(record)
+    if eff_s is not None:
+        _tsv_check_restore_cell(values, header_plan["sent_col_idx"], str(eff_s), "sentence_idx")
+    if tok_val is not None:
+        _tsv_check_restore_cell(values, header_plan["tok_col_idx"], str(tok_val), "token_order")
+    if norm_lemma is not None:
+        _tsv_check_restore_lemma(values, header_plan["lemma_col_idx"], norm_lemma)
+
+
+def _tsv_validate_restore_delta(
+    delta: Mapping[str, Any],
+    header_plan: Dict[str, Any],
+    eff_s: Optional[int],
+    norm_lemma: Optional[str],
+) -> List[Dict[str, Any]]:
+    if "restore_receipt" in delta:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "restore_receipt is not supported on working TSV")
+    records = delta.get("restore")
+    if not isinstance(records, list) or not records:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "TSV Undo requires a non-empty restore record list")
+    tok_val = SqliteStorageAdapter._parse_opt_selector_int(delta.get("token_order"), field_name="token_order", minimum=0)
+    for rec in records:
+        _tsv_check_restore_record_selectors(rec, header_plan, eff_s, tok_val, norm_lemma)
+    return list(records)
+
+
+def _plan_tsv_delete_or_restore_delta(
+    delta: Mapping[str, Any],
+    original_rows: Sequence[Sequence[str]],
+    header_plan: Dict[str, Any],
+    parsed_row_id: int,
+    eff_s: Optional[int],
+    norm_lemma: Optional[str],
+) -> Dict[str, Any]:
+    del_flag = SqliteStorageAdapter._parse_strict_bool_flag(delta.get("value"), field_name="value")
+    if not del_flag:
+        records = _tsv_validate_restore_delta(delta, header_plan, eff_s, norm_lemma)
+        return {"kind": "restore", "delta": delta, "records": records}
+    target_idx = _tsv_resolve_target_idx(original_rows, header_plan, delta, parsed_row_id, eff_s, norm_lemma)
+    return {"kind": "delete", "delta": delta, "target_idx": target_idx}
+
+
+def _format_tsv_cell_edit_value(col_name: str, val: Any, is_selection: bool, mapping: Any) -> str:
+    if _is_gender_edit_column(col_name, mapping):
+        return _grammar_normalize_gender_code(val) or ""
+    if is_selection:
+        return "1" if selection_is_selected(val) else ""
+    return val
+
+
+def _plan_tsv_cell_edit_delta(
+    delta: Mapping[str, Any],
+    original_rows: Sequence[Sequence[str]],
+    header_plan: Dict[str, Any],
+    parsed_row_id: int,
+    eff_s: Optional[int],
+    norm_lemma: Optional[str],
+    mapping: Any,
+) -> Dict[str, Any]:
+    col_name = str(delta["column"])
+    is_selection = is_selected_column(col_name, selected_column=header_plan["selected_col_name"])
+    eff_col_low = header_plan["selected_col_name"].strip().lower() if is_selection else col_name.strip().lower()
+    if eff_col_low not in header_plan["editable_lower"]:
+        raise StructuredError(ErrorCode.DESK_FAILED, f"Column '{col_name}' is not inline-editable.")
+    col_idx = header_plan["headers_lower"].get(eff_col_low, -1)
+    if col_idx < 0:
+        raise StructuredError(ErrorCode.DESK_FAILED, f"Column '{col_name}' not found in TSV headers.")
+    target_idx = _tsv_resolve_target_idx(original_rows, header_plan, delta, parsed_row_id, eff_s, norm_lemma)
+    formatted_val = _format_tsv_cell_edit_value(col_name, delta["value"], is_selection, mapping)
+    is_lemma_edit = (col_idx == header_plan["lemma_col_idx"])
+    return {
+        "kind": "edit",
+        "delta": delta,
+        "target_idx": target_idx,
+        "col_idx": col_idx,
+        "value": formatted_val,
+        "is_selection": is_selection,
+        "is_lemma_edit": is_lemma_edit,
+    }
+
+
+def _plan_tsv_save_delta(
+    delta: Mapping[str, Any],
+    original_rows: Sequence[Sequence[str]],
+    header_plan: Dict[str, Any],
+    mapping: Any,
+) -> Dict[str, Any]:
+    row_id, col_name, val = delta.get("row_id"), delta.get("column"), delta.get("value")
+    if row_id is None or not isinstance(col_name, str) or val is None:
+        raise StructuredError(ErrorCode.INVALID_STATE, "Each delta must have 'row_id', 'column', and 'value'")
+    parsed_row_id = SqliteStorageAdapter._parse_selector_int(row_id, field_name="row_id", minimum=0)
+    try:
+        word_id = bundle_contracts.parse_word_id_aliases(delta)
+    except bundle_contracts.BundleContractError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+    if word_id is not None:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Working TSV does not support verifiable word_id selectors")
+    _s_idx, _target_s, _ov_flag, eff_s = SqliteStorageAdapter._resolve_effective_sentence(
+        delta.get("sentence_idx"), delta.get("target_sentence_idx"), delta.get("overview")
+    )
+    norm_lemma = SqliteStorageAdapter._parse_opt_target_lemma(delta.get("target_lemma"))
+    if col_name == "_delete":
+        return _plan_tsv_delete_or_restore_delta(delta, original_rows, header_plan, parsed_row_id, eff_s, norm_lemma)
+    return _plan_tsv_cell_edit_delta(delta, original_rows, header_plan, parsed_row_id, eff_s, norm_lemma, mapping)
+
+
+def _check_tsv_plan_conflicts(planned_ops: Sequence[Dict[str, Any]]) -> None:
+    deleted_indices: Set[int] = set()
+    for op in planned_ops:
+        kind = op["kind"]
+        if kind == "delete":
+            idx = op["target_idx"]
+            if idx in deleted_indices:
+                raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Duplicate deletion for TSV row {idx}")
+            deleted_indices.add(idx)
+        elif kind == "edit" and op["target_idx"] in deleted_indices:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Cannot edit TSV row {op['target_idx']} after deletion")
+
+
+def _extract_tsv_row_occ_key(row: Sequence[str], header_plan: Dict[str, Any]) -> Optional[Tuple[str, str, str]]:
+    sent_idx, tok_idx = header_plan["sent_col_idx"], header_plan["tok_col_idx"]
+    if len(row) <= max(sent_idx, tok_idx):
+        return None
+    s_raw, t_raw = row[sent_idx].strip(), row[tok_idx].strip()
+    if not s_raw or not t_raw:
+        return None
+    lem_idx = header_plan["lemma_col_idx"]
+    lem_norm = bundle_contracts.normalize_lemma_key(row[lem_idx]) if (lem_idx >= 0 and len(row) > lem_idx) else ""
+    return (s_raw, t_raw, lem_norm)
+
+
+def _validate_tsv_final_occurrence_uniqueness(final_rows: Sequence[Sequence[str]], header_plan: Dict[str, Any]) -> None:
+    if header_plan["sent_col_idx"] < 0 or header_plan["tok_col_idx"] < 0:
+        return
+    seen: Set[Tuple[str, str, str]] = set()
+    for row in final_rows:
+        key = _extract_tsv_row_occ_key(row, header_plan)
+        if key is None:
+            continue
+        if key in seen:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Duplicate TSV occurrence {key} after Save/Undo")
+        seen.add(key)
+
+
+def _apply_tsv_planned_edit(working_rows: List[List[str]], op: Dict[str, Any]) -> None:
+    row = working_rows[op["target_idx"]]
+    col_idx = op["col_idx"]
+    while len(row) <= col_idx:
+        row.append("")
+    row[col_idx] = op["value"]
+
+
+def _apply_single_tsv_save_op(
+    op: Dict[str, Any],
+    working_rows: List[List[str]],
+    deleted_indices: Set[int],
+    deleted_rows: List[Dict[str, Any]],
+    restore_records: List[Dict[str, Any]],
+) -> Tuple[bool, bool]:
+    kind = op["kind"]
+    if kind == "edit":
+        _apply_tsv_planned_edit(working_rows, op)
+        return bool(op["is_selection"]), bool(op["is_lemma_edit"])
+    if kind == "delete":
+        idx = op["target_idx"]
+        deleted_indices.add(idx)
+        deleted_rows.append(dict(op["delta"], restore=[{"row_id": idx, "values": list(working_rows[idx])}]))
+        return False, False
+    restore_records.extend(op["records"])
+    deleted_rows.append(dict(op["delta"], restore=[]))
+    return False, True
+
+
+def _apply_tsv_save_plan(
+    original_rows: Sequence[Sequence[str]],
+    planned_ops: Sequence[Dict[str, Any]],
+    header_plan: Dict[str, Any],
+) -> Tuple[List[List[str]], List[Dict[str, Any]], bool]:
+    _check_tsv_plan_conflicts(planned_ops)
+    working_rows = [list(r) for r in original_rows]
+    deleted_indices: Set[int] = set()
+    deleted_rows: List[Dict[str, Any]] = []
+    restore_records: List[Dict[str, Any]] = []
+    sel_flags: List[bool] = []
+    uniq_flags: List[bool] = []
+    for op in planned_ops:
+        op_sel, op_uniq = _apply_single_tsv_save_op(
+            op, working_rows, deleted_indices, deleted_rows, restore_records
+        )
+        sel_flags.append(op_sel)
+        uniq_flags.append(op_uniq)
+    remaining = [row for idx, row in enumerate(working_rows) if idx not in deleted_indices]
+    final_rows = _reconstruct_tsv_rows_checked(remaining, restore_records)
+    if any(uniq_flags):
+        _validate_tsv_final_occurrence_uniqueness(final_rows, header_plan)
+    return final_rows, deleted_rows, any(sel_flags)
+
+
+def _reconstruct_tsv_rows_checked(
+    remaining_rows: List[List[str]],
+    restore_records: Sequence[Mapping[str, Any]],
+) -> List[List[str]]:
+    if not restore_records:
+        return remaining_rows
+    try:
+        return bundle_contracts.reconstruct_tsv_undo_rows(remaining_rows, restore_records)
+    except bundle_contracts.BundleContractError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
 
 
 def _resolve_sqlite_save_key(tsv_path_or_session, *, explicit_session_key: bool) -> str:
@@ -24318,6 +24849,21 @@ def _resolve_sqlite_save_key(tsv_path_or_session, *, explicit_session_key: bool)
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
 
 
+def _resolve_sqlite_edit_identity_role(col_name: str, mapping: Any) -> Optional[str]:
+    norm = str(col_name or "").strip().lower().replace("_", "")
+    if norm in ("wordsource", "lemma"):
+        return "lemma"
+    if norm == "quotation":
+        return "quotation"
+    if mapping and "desk_columns" in mapping:
+        for field, role in mapping["desk_columns"].items():
+            if field and field.strip().lower().replace("_", "") == norm:
+                role_low = str(role or "").strip().lower()
+                if role_low in ("lemma", "quotation"):
+                    return role_low
+    return None
+
+
 def _plan_sqlite_save_delta(
     conn,
     storage_adapter,
@@ -24333,6 +24879,7 @@ def _plan_sqlite_save_delta(
     row_id, col_name, val = delta.get("row_id"), delta.get("column"), delta.get("value")
     if row_id is None or not isinstance(col_name, str) or val is None:
         raise StructuredError(ErrorCode.INVALID_STATE, "Each delta requires row_id, column and value")
+    parsed_row_id = SqliteStorageAdapter._parse_selector_int(row_id, field_name="row_id", minimum=0)
     is_selection = is_selected_column(col_name, selected_column=selected_col_name)
     effective_col = selected_col_name if is_selection else col_name
     if effective_col != "_delete" and effective_col.lower() not in editable_cols_lower:
@@ -24340,44 +24887,52 @@ def _plan_sqlite_save_delta(
 
     try:
         word_id = bundle_contracts.parse_word_id_aliases(delta)
-        target_lemma_norm = bundle_contracts.parse_optional_target_lemma(delta.get("target_lemma"))
     except bundle_contracts.BundleContractError as exc:
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+    target_lemma_norm = SqliteStorageAdapter._parse_opt_target_lemma(delta.get("target_lemma"))
     target_lemma = delta.get("target_lemma")
     raw_s_idx = delta.get("sentence_idx")
     raw_t_ord = delta.get("token_order")
     raw_target_s_idx = delta.get("target_sentence_idx")
-    overview_flag = bool(delta.get("overview"))
+    parsed_s, parsed_target_s, overview_flag, eff_s = SqliteStorageAdapter._resolve_effective_sentence(
+        raw_s_idx, raw_target_s_idx, delta.get("overview")
+    )
 
     if effective_col == "_delete":
+        del_flag = SqliteStorageAdapter._parse_strict_bool_flag(val, field_name="value")
         if receipt is not None:
-            sentence_idx, token_order = edit_occurrence_coordinates(raw_s_idx, raw_t_ord)
-            if type(val) is not bool:
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Deletion value must be boolean")
+            sentence_idx, token_order = edit_occurrence_coordinates(eff_s, raw_t_ord)
         else:
-            sentence_idx = SqliteStorageAdapter._parse_opt_selector_int(raw_s_idx, field_name="sentence_idx", minimum=0)
+            sentence_idx = parsed_s
             token_order = (
                 SqliteStorageAdapter._parse_opt_selector_int(raw_t_ord, field_name="token_order", minimum=0)
                 if (raw_t_ord is not None or word_id is not None)
-                else SqliteStorageAdapter._parse_selector_int(row_id, field_name="row_id", minimum=0)
+                else parsed_row_id
             )
-        target_s_idx = SqliteStorageAdapter._parse_opt_selector_int(raw_target_s_idx, field_name="target_sentence_idx", minimum=1)
-        if not val:
-            records = delta.get("restore")
-            if receipt is not None and "restore_receipt" in delta:
+        if not del_flag:
+            has_rcpt_ref = "restore_receipt" in delta
+            if has_rcpt_ref:
+                if receipt is None:
+                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, "restore_receipt requires a receipt-backed Save")
+                if "restore" in delta:
+                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Cannot mix inline restore and restore_receipt")
                 records = restoration_records_fn(
                     conn, session_zid, delta["restore_receipt"],
-                    sentence_idx, token_order, target_lemma=target_lemma,
+                    eff_s, token_order, target_lemma=target_lemma,
                 )
+            else:
+                records = delta.get("restore")
             validated_records = SqliteStorageAdapter._validate_restore_records(
                 conn, session_zid, token_order, records,
-                sentence_idx=sentence_idx, word_id=word_id, target_lemma=target_lemma,
+                sentence_idx=eff_s, word_id=word_id, target_lemma=target_lemma,
             )
             return {
                 "kind": "restore",
                 "delta": delta,
                 "sentence_idx": sentence_idx,
+                "eff_sentence_idx": eff_s,
                 "token_order": token_order,
+                "word_id": word_id,
                 "target_lemma": target_lemma,
                 "records": validated_records,
             }
@@ -24389,10 +24944,10 @@ def _plan_sqlite_save_delta(
             word_id=word_id,
             target_lemma=target_lemma,
             overview=overview_flag,
-            target_sentence_idx=target_s_idx,
+            target_sentence_idx=parsed_target_s,
         )
-        if word_id is not None and not del_records:
-            raise StructuredError(ErrorCode.NOT_FOUND, f"Word id {word_id} not found for session {session_zid}")
+        if not del_records:
+            raise StructuredError(ErrorCode.NOT_FOUND, f"Deletion target not found for session {session_zid}")
         return {
             "kind": "delete",
             "delta": delta,
@@ -24403,17 +24958,15 @@ def _plan_sqlite_save_delta(
         }
 
     if is_selection:
-        s_idx = SqliteStorageAdapter._parse_opt_selector_int(raw_s_idx, field_name="sentence_idx", minimum=0)
-        target_s_idx = SqliteStorageAdapter._parse_opt_selector_int(raw_target_s_idx, field_name="target_sentence_idx", minimum=1)
         t_ord = (
             SqliteStorageAdapter._parse_opt_selector_int(raw_t_ord, field_name="token_order", minimum=0)
             if (raw_t_ord is not None or word_id is not None)
-            else SqliteStorageAdapter._parse_selector_int(row_id, field_name="row_id", minimum=0)
+            else parsed_row_id
         )
-        is_overview = overview_flag or (s_idx == 0)
+        is_overview = overview_flag or (parsed_s == 0)
         if is_overview:
             ov_target = SqliteStorageAdapter._resolve_overview_selection_target(
-                conn, session_zid, s_idx, t_ord, target_s_idx,
+                conn, session_zid, parsed_s, t_ord, parsed_target_s,
                 overview=overview_flag, word_id=word_id, target_lemma=target_lemma,
             )
             if ov_target is None:
@@ -24421,14 +24974,15 @@ def _plan_sqlite_save_delta(
             return {
                 "kind": "select_overview",
                 "delta": delta,
+                "resolved_word_id": int(ov_target["id"]),
                 "sentence_index": int(ov_target["sentence_index"]),
                 "token_order": int(ov_target["token_order"]),
                 "selected_value": int(selection_is_selected(val)),
             }
-        if s_idx is not None and s_idx < 1 and word_id is None:
+        if eff_s is None and parsed_s is not None and parsed_s < 1 and word_id is None:
             raise StructuredError(ErrorCode.NOT_FOUND, "Selection occurrence not found")
         sel_row = SqliteStorageAdapter._resolve_target_word_row(
-            conn, session_zid, s_idx, t_ord,
+            conn, session_zid, eff_s, t_ord,
             word_id=word_id, target_lemma=target_lemma,
             select_cols="id, session_zid, sentence_index, token_order, lemma",
             multi_sent_error_code=ErrorCode.INVALID_PAYLOAD,
@@ -24444,9 +24998,9 @@ def _plan_sqlite_save_delta(
 
     # Inline word edit
     if word_id is None:
-        sentence_idx, token_order = edit_occurrence_coordinates(raw_s_idx, raw_t_ord)
+        sentence_idx, token_order = edit_occurrence_coordinates(eff_s, raw_t_ord)
     else:
-        sentence_idx = SqliteStorageAdapter._parse_opt_selector_int(raw_s_idx, field_name="sentence_idx", minimum=1)
+        sentence_idx = eff_s
         token_order = SqliteStorageAdapter._parse_opt_selector_int(raw_t_ord, field_name="token_order", minimum=0)
     edit_row = SqliteStorageAdapter._resolve_target_word_row(
         conn, session_zid, sentence_idx, token_order,
@@ -24463,6 +25017,82 @@ def _plan_sqlite_save_delta(
         "token_order": int(edit_row["token_order"]),
         "target_lemma": target_lemma if target_lemma_norm else edit_row.get("lemma"),
     }
+
+
+def _validate_sqlite_planned_batch_conflicts(
+    conn,
+    session_zid: str,
+    planned_ops: Sequence[Dict[str, Any]],
+    mapping: Any,
+) -> None:
+    """Reject intra-batch double-delete, op-after-delete, conflicting restores, and final identity collisions."""
+    if not planned_ops:
+        return
+    live_by_id: Dict[int, Dict[str, Any]] = {
+        int(r["id"]): dict(r)
+        for r in conn.execute(
+            "SELECT id, sentence_index, token_order, lemma, quotation FROM words WHERE session_zid = ? ORDER BY id ASC;",
+            (session_zid,),
+        ).fetchall()
+    }
+    deleted_ids: Set[int] = set()
+    restored_ids: Set[int] = set()
+    restored_no_id_seq = -1
+    touched_identity_coords: Set[Tuple[int, int]] = set()
+
+    for op in planned_ops:
+        kind = op["kind"]
+        if kind == "delete":
+            for wid in op["word_ids"]:
+                if wid in deleted_ids or wid not in live_by_id:
+                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Duplicate or overlapping deletion for word_id={wid}")
+                deleted_ids.add(wid)
+                live_by_id.pop(wid, None)
+        elif kind in ("edit_word", "select_word", "select_overview"):
+            wid = op["resolved_word_id"]
+            if wid in deleted_ids or wid not in live_by_id:
+                raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Cannot apply {kind} to word_id={wid} deleted in same batch")
+            if kind == "edit_word":
+                id_role = _resolve_sqlite_edit_identity_role(op["delta"]["column"], mapping)
+                if id_role is not None:
+                    live_by_id[wid][id_role] = str(op["delta"]["value"])
+                    touched_identity_coords.add((int(live_by_id[wid]["sentence_index"]), int(live_by_id[wid]["token_order"])))
+        elif kind == "restore":
+            for rec in op["records"]:
+                rec_id = rec.get("id")
+                if rec_id is not None:
+                    if rec_id in deleted_ids or rec_id in restored_ids or rec_id in live_by_id:
+                        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Conflicting restore for word_id={rec_id}")
+                    restored_ids.add(rec_id)
+                    key_id = int(rec_id)
+                else:
+                    key_id = restored_no_id_seq
+                    restored_no_id_seq -= 1
+                coord = (int(rec["sentence_index"]), int(rec["token_order"]))
+                live_by_id[key_id] = {
+                    "id": key_id,
+                    "sentence_index": coord[0],
+                    "token_order": coord[1],
+                    "lemma": rec["lemma"],
+                    "quotation": rec["quotation"],
+                }
+                touched_identity_coords.add(coord)
+
+    if touched_identity_coords:
+        entries = [
+            (
+                int(w["sentence_index"]),
+                int(w["token_order"]),
+                bundle_contracts.normalize_lemma_key(w.get("lemma")),
+                bundle_contracts.normalize_lemma_key(w.get("quotation")),
+            )
+            for w in live_by_id.values()
+            if (int(w["sentence_index"]), int(w["token_order"])) in touched_identity_coords
+        ]
+        try:
+            bundle_contracts.validate_unique_occurrence_coords(entries, session_zid)
+        except bundle_contracts.BundleContractError as exc:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
 
 
 def _apply_planned_sqlite_save_op(
@@ -24483,10 +25113,9 @@ def _apply_planned_sqlite_save_op(
     delta = op["delta"]
     col_name, val = delta["column"], delta["value"]
     if kind == "restore":
-        storage_adapter.persist_word_deletion(
-            session_zid, op["sentence_idx"], op["token_order"],
-            False, op["records"], zid=zid, _connection=conn,
-        )
+        allowed = {row[1] for row in conn.execute("PRAGMA table_info(words)")}
+        for rec in op["records"]:
+            SqliteStorageAdapter._insert_restored_word(conn, session_zid, op["token_order"], rec, allowed)
         if receipt is None:
             deleted_rows.append(dict(delta, restore=[]))
         else:
@@ -24498,24 +25127,25 @@ def _apply_planned_sqlite_save_op(
         return
     if kind == "delete":
         word_ids = op["word_ids"]
-        live_records: List[Dict[str, Any]] = []
-        if word_ids:
-            placeholders = ",".join("?" for _ in word_ids)
-            live_records = [
-                dict(r)
-                for r in conn.execute(
-                    f"SELECT * FROM words WHERE session_zid = ? AND id IN ({placeholders}) ORDER BY id ASC",
-                    [session_zid, *word_ids],
-                ).fetchall()
-            ]
-            if live_records:
-                live_ids = [r["id"] for r in live_records]
-                live_ph = ",".join("?" for _ in live_ids)
-                conn.execute(f"DELETE FROM words WHERE id IN ({live_ph})", live_ids)
-                pruned_ov = storage_adapter._prune_orphaned_overview_selections_in_conn(conn, session_zid, live_records)
-                for rec in live_records:
-                    if (int(rec["sentence_index"]), int(rec["token_order"])) in pruned_ov:
-                        rec["_overview_selected"] = True
+        placeholders = ",".join("?" for _ in word_ids)
+        live_records = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT * FROM words WHERE session_zid = ? AND id IN ({placeholders}) ORDER BY id ASC",
+                [session_zid, *word_ids],
+            ).fetchall()
+        ]
+        if len(live_records) != len(word_ids):
+            raise StructuredError(ErrorCode.ROW_STALE, "Expected deleted word rows changed during Save")
+        live_ids = [r["id"] for r in live_records]
+        live_ph = ",".join("?" for _ in live_ids)
+        cursor = conn.execute(f"DELETE FROM words WHERE session_zid = ? AND id IN ({live_ph})", [session_zid, *live_ids])
+        if cursor.rowcount != len(live_ids):
+            raise StructuredError(ErrorCode.ROW_STALE, "Delete affected unexpected SQLite row count")
+        pruned_ov = storage_adapter._prune_orphaned_overview_selections_in_conn(conn, session_zid, live_records)
+        for rec in live_records:
+            if (int(rec["sentence_index"]), int(rec["token_order"])) in pruned_ov:
+                rec["_overview_selected"] = True
         if receipt is None:
             deleted_rows.append(dict(delta, restore=live_records))
         else:
@@ -24526,18 +25156,20 @@ def _apply_planned_sqlite_save_op(
             deleted_rows.append(del_item)
         return
     if kind == "select_overview":
-        conn.execute(
+        cursor = conn.execute(
             "INSERT INTO overview_selections(session_zid, sentence_index, token_order, selected) VALUES (?, ?, ?, ?) "
             "ON CONFLICT(session_zid, sentence_index, token_order) DO UPDATE SET selected = excluded.selected",
             (session_zid, op["sentence_index"], op["token_order"], op["selected_value"]),
         )
+        if cursor.rowcount != 1:
+            raise StructuredError(ErrorCode.INVALID_STATE, "Overview selection update affected unexpected row count")
         return
     if kind == "select_word":
         cursor = conn.execute(
             "UPDATE words SET selected = ? WHERE session_zid = ? AND id = ?",
             (op["selected_value"], session_zid, op["resolved_word_id"]),
         )
-        if cursor.rowcount <= 0:
+        if cursor.rowcount != 1:
             raise StructuredError(ErrorCode.NOT_FOUND, "Selection occurrence not found")
         return
     if _is_gender_edit_column(col_name, mapping):
@@ -24566,6 +25198,11 @@ def core_edit_save(
     explicit_session_key: bool = False,
 ):
     from kardenwort_save_receipts import restoration_records
+
+    try:
+        bundle_contracts.validate_save_deltas_batch(deltas)
+    except bundle_contracts.BundleContractError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
 
     if zid is None:
         zid = generate_unique_zid()
@@ -24601,7 +25238,7 @@ def core_edit_save(
                     if prior['outcome'] is None:
                         return {"status": "uncommitted"}
                     return dict(json.loads(prior['outcome']), _receipt_duplicate=True)
-            storage_adapter._assert_active_session_in_conn(conn, session_zid)
+            storage_adapter._assert_existing_active_session_in_conn(conn, session_zid)
             restored = edit_save_projection(
                 storage_adapter, session_zid, deltas, selected_col_name, fingerprint, connection=conn
             )
@@ -24621,6 +25258,8 @@ def core_edit_save(
                 if op["kind"] in ("select_overview", "select_word"):
                     has_selection_mutation = True
                 planned_ops.append(op)
+
+            _validate_sqlite_planned_batch_conflicts(conn, session_zid, planned_ops, mapping)
 
             for op in planned_ops:
                 _apply_planned_sqlite_save_op(
@@ -24710,107 +25349,27 @@ def core_edit_save(
             if fingerprint != current_fp:
                 raise StructuredError(ErrorCode.ROW_STALE, f"Row content hash mismatch. Rendered: {fingerprint}, Current: {current_fp}")
 
-        role_fields = {role: field for field, role in mapping['desk_columns'].items() if field in headers}
-        selected_col_name = role_fields.get('selected', 'DeskSelected')
-        if selected_col_name not in editable_cols:
-            editable_cols.append(selected_col_name)
-
-        sent_header_idx = -1
-        for cand in ("SentenceSourceIndex", "SentenceIndex", "sentence_index", "sentence_idx"):
-            if cand in headers:
-                sent_header_idx = headers.index(cand)
-                break
-        to_header_idx = headers.index("TokenOrder") if "TokenOrder" in headers else (headers.index("token_order") if "token_order" in headers else -1)
-
-        deleted_rows = []
-        has_selection_mutation = False
-        for delta in deltas:
-            row_id = delta.get("row_id")
-            token_order = delta.get("token_order")
-            sentence_idx = delta.get("sentence_idx")
-            col_name = delta.get("column")
-            val = delta.get("value")
-
-            if col_name in ("DeskSelected", "selected"):
-                col_name = selected_col_name
-
-            if row_id is None or col_name is None or val is None:
-                raise StructuredError(ErrorCode.INVALID_STATE, "Each delta must have 'row_id', 'column', and 'value'")
-
-            if col_name == "_delete":
-                if not val:
-                    for record in delta.get('restore') or []:
-                        data_rows.insert(record['row_id'], record['values'])
-                elif 0 <= row_id < len(data_rows):
-                    deleted_rows.append(dict(delta, restore=[{'row_id': row_id, 'values': list(data_rows[row_id])}]))
-                    data_rows[row_id] = None
-                continue
-
-            if col_name not in editable_cols:
-                raise StructuredError(ErrorCode.DESK_FAILED, f"Column '{col_name}' is not inline-editable.")
-
-            if col_name not in headers:
-                raise StructuredError(ErrorCode.DESK_FAILED, f"Column '{col_name}' not found in TSV headers.")
-
-            if is_selected_column(col_name, selected_column=selected_col_name):
-                has_selection_mutation = True
-                if (bool(delta.get("overview")) or sentence_idx == 0) and delta.get("target_sentence_idx") is not None:
-                    sentence_idx = delta.get("target_sentence_idx")
-
-            col_idx = headers.index(col_name)
-
-            target_row_idx = None
-            if sentence_idx is not None or token_order is not None:
-                if sent_header_idx == -1 or to_header_idx == -1:
-                    raise StructuredError(ErrorCode.INVALID_STATE, "TSV has no complete occurrence manifest")
-                sentence_idx, token_order = edit_occurrence_coordinates(sentence_idx, token_order)
-                s_str, t_str = str(sentence_idx), str(token_order)
-                matching_indices = [
-                    idx_r for idx_r, r in enumerate(data_rows)
-                    if r is not None and len(r) > max(sent_header_idx, to_header_idx)
-                    and str(r[sent_header_idx]).strip() == s_str and str(r[to_header_idx]).strip() == t_str
-                ]
-                matching_indices = _narrow_tsv_edit_matches(
-                    matching_indices, data_rows, headers, role_fields, delta.get("target_lemma")
-                )
-                if len(matching_indices) == 1:
-                    target_row_idx = matching_indices[0]
-                elif len(matching_indices) > 1:
-                    raise StructuredError(ErrorCode.INVALID_STATE, f"Ambiguous occurrences ({len(matching_indices)}) in TSV for sentence {s_str}, token {t_str}")
-                else:
-                    raise StructuredError(ErrorCode.NOT_FOUND, f"TSV occurrence not found for sentence {s_str}, token {t_str}")
-
-            if target_row_idx is None:
-                if 0 <= row_id < len(data_rows):
-                    target_row_idx = row_id
-                else:
-                    raise StructuredError(ErrorCode.DESK_FAILED, f"Row index {row_id} is out of bounds (total rows: {len(data_rows)})")
-
-            if data_rows[target_row_idx] is not None:
-                if _is_gender_edit_column(col_name, mapping):
-                    val = _grammar_normalize_gender_code(val) or ""
-                elif is_selected_column(col_name, selected_column=selected_col_name):
-                    val = "1" if selection_is_selected(val) else ""
-                while len(data_rows[target_row_idx]) <= col_idx:
-                    data_rows[target_row_idx].append("")
-                data_rows[target_row_idx][col_idx] = val
-
-        data_rows = [r for r in data_rows if r is not None]
+        header_plan = _tsv_resolve_save_header_plan(headers, mapping, editable_cols)
+        original_rows = tuple(tuple(r) for r in data_rows)
+        planned_ops = [_plan_tsv_save_delta(delta, original_rows, header_plan, mapping) for delta in deltas]
+        final_rows, deleted_rows, has_selection_mutation = _apply_tsv_save_plan(
+            original_rows, planned_ops, header_plan
+        )
+        tsv_shared_selection = (
+            _project_tsv_shared_selection(headers, final_rows, mapping)
+            if has_selection_mutation
+            else None
+        )
         save_tsv_rows_safely(
             tsv_path,
             comments,
             headers,
-            data_rows,
+            final_rows,
             purpose=tsv_contracts.TSV_WRITE_PURPOSE_WORKING,
             mapping=mapping,
         )
-        new_fingerprint = compute_content_fingerprint(data_rows)
+        new_fingerprint = compute_content_fingerprint(final_rows)
         session_zid = extract_zid(tsv_path)
-        tsv_shared_selection = (
-            _project_tsv_shared_selection(headers, data_rows, mapping)
-            if has_selection_mutation
-            else None
-        )
 
     results_dir = resolve_results_dir(resolved_paths, config)
     if (zid or session_zid) and results_dir:

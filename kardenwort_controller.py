@@ -4148,6 +4148,10 @@ class SessionArbiter:
         receipt: Optional[SaveReceipt] = None,
     ) -> Dict[str, Any]:
         req_zid = zid or generate_unique_zid()
+        try:
+            bundle_contracts.validate_save_deltas_batch(deltas)
+        except bundle_contracts.BundleContractError as exc:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
         adapter = getattr(self, 'storage_adapter', None) or get_storage_adapter(self.config, self.resolved_paths)
         is_sqlite = (getattr(adapter, 'backend_name', '') == 'sqlite')
         if is_sqlite:
@@ -7347,12 +7351,20 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             "language": body.get('language'),
         }
 
+    @staticmethod
+    def _parse_optional_overview_flag(raw: Any) -> bool:
+        try:
+            return bundle_contracts.parse_optional_bool_flag(raw, field_name="overview", default=False)
+        except bundle_contracts.BundleContractError as exc:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+
     def _handle_export_request(self, method: str, path: str, *, require_selected_field: bool):
         if method != 'POST':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
         body = self._read_json_body()
         self._authenticate_token(body, require_configured=True)
         params = self._parse_export_request(body, require_selected_field)
+        overview_flag = self._parse_optional_overview_flag(body.get('overview'))
         manifest, source = self._session_rendered_manifest(params["session_zid"], params["language"])
         res = core_export(
             tsv_path_or_session=params["session_zid"],
@@ -7369,7 +7381,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             rendered_manifest=manifest,
             rendered_source=source,
             rendered_selectors=True,
-            overview=bool(body.get('overview')),
+            overview=overview_flag,
         )
         self._send_json(200, res)
 
