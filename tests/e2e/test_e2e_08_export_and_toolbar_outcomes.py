@@ -1636,3 +1636,91 @@ def test_e2e_08_step722_phase5_f10_failed_recovery_projection_and_refresh_gating
         assert len(reword_hits) == 2
     finally:
         e2e_page.unroute("**/session/reword")
+
+
+def test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.23 Phase 4 (Task 4.6/D3): Multi-component partial reporting in Desk export.js and article.js."""
+    zid = e2e_world.seed_two_sentence_session("20261226060809")
+    e2e_world.open_desk(e2e_page, zid)
+
+    row0 = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
+    row0.click()
+    expect(row0).to_have_attribute("data-selected", "1")
+
+    seen_exports: list[str] = []
+    priv_tsv = f"C:\\private\\_kardenwort_exports\\{zid}-sample.de.tsv"
+    pair_components = [
+        {"role": "study_tsv", "label": priv_tsv, "state": "preserved_external"},
+        {"role": "companion_txt", "label": f"{zid}-sample.de.txt", "state": "unchanged"},
+    ]
+    reconcile_hint = "Inspect and reconcile affected files for operation pub_p4_001 before retrying export."
+    uncertain_body = {
+        "status": "error",
+        "error_code": "DESK_FAILED",
+        "message": "Paired export interrupted (pub_p4_001); rollback could not confirm all outputs.",
+        "details": {
+            "operation_id": "pub_p4_001",
+            "rollback_state": "uncertain",
+            "components": pair_components,
+            "reconciliation": reconcile_hint,
+            "export_effects": {
+                "prepared": True,
+                "favorites_saved": True,
+                "import_state": "not_requested",
+                "source_selection_state": "not_run",
+                "operation_id": "pub_p4_001",
+                "components": pair_components,
+                "reconciliation": reconcile_hint,
+            },
+        },
+    }
+
+    def _uncertain_pair_route(route) -> None:
+        seen_exports.append(route.request.url)
+        route.fulfill(status=500, content_type="application/json", body=json.dumps(uncertain_body))
+
+    e2e_page.route("**/session/export", _uncertain_pair_route)
+    try:
+        e2e_page.get_by_test_id("kw-btn-export").click()
+        banner = e2e_page.get_by_test_id("kw-export-status")
+        expect(banner).to_be_visible()
+        banner_text = banner.inner_text()
+        assert "pub_p4_001" in banner_text
+        assert f"{zid}-sample.de.tsv: preserved_external" in banner_text
+        assert f"{zid}-sample.de.txt: unchanged" in banner_text
+        assert "reconcile" in banner_text.lower()
+        assert "_kardenwort_exports" not in banner_text and "C:\\private" not in banner_text
+        expect(e2e_page.get_by_test_id("kw-export-resend")).to_be_visible()
+        assert len(seen_exports) == 1, "Must never auto-replay after uncertain multi-component failure"
+    finally:
+        e2e_page.unroute("**/session/export", _uncertain_pair_route)
+
+    # GoldenDict compact article handleExportResponse surfaces safe component summary & zero private paths
+    e2e_page.goto(e2e_world.dict_url(zid, theme="compact"), wait_until="domcontentloaded")
+    expect(e2e_page.get_by_test_id("kw-dict-article")).to_have_attribute("data-kw-article-bound", "1")
+    first_cb = e2e_page.get_by_test_id("kw-dict-tag-checkbox").first
+    if not first_cb.is_checked():
+        with e2e_page.expect_response(lambda r: "/api/v1/tag" in r.url and r.status == 200):
+            first_cb.click()
+
+    art_calls: list[str] = []
+
+    def _art_uncertain(route) -> None:
+        art_calls.append(route.request.url)
+        route.fulfill(status=500, content_type="application/json", body=json.dumps(uncertain_body))
+
+    e2e_page.route("**/api/v1/export", _art_uncertain)
+    try:
+        e2e_page.get_by_test_id("kw-dict-export-btn").click()
+        art_status = e2e_page.get_by_test_id("kw-dict-status")
+        expect(art_status).to_contain_text("pub_p4_001")
+        art_text = art_status.inner_text()
+        assert f"{zid}-sample.de.tsv: preserved_external" in art_text
+        assert f"{zid}-sample.de.txt: unchanged" in art_text
+        assert "_kardenwort_exports" not in art_text and "C:\\private" not in art_text
+        assert len(art_calls) == 1
+    finally:
+        e2e_page.unroute("**/api/v1/export", _art_uncertain)

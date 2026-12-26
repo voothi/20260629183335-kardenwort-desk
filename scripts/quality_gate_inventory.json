@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "reviewed_revision": "23c3673+step723-phase3",
-  "total_collected": 823,
+  "reviewed_revision": "1c6434a+step723-phase4",
+  "total_collected": 830,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -182,6 +182,9 @@
     "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]": [
       "e2e"
     ],
+    "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]": [
+      "e2e"
+    ],
     "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]": [
       "e2e"
     ],
@@ -265,6 +268,9 @@
       "e2e"
     ],
     "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step722_phase3_v3_transfer_import_edit_and_cold_read[chromium]": [
+      "e2e"
+    ],
+    "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step723_phase4_admin_project_export_deck_outcomes_and_open_json[chromium]": [
       "e2e"
     ],
     "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]": [
@@ -1072,6 +1078,18 @@
       "integration"
     ],
     "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_lock_order_cross_process_contention_and_eviction": [
+      "integration"
+    ],
+    "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_delayed_importer_isolation_and_runner_discovery": [
+      "integration"
+    ],
+    "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary": [
+      "integration"
+    ],
+    "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions": [
+      "integration"
+    ],
+    "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls": [
       "integration"
     ],
     "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity": [
@@ -2115,6 +2133,9 @@
     "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts": [
       "unit"
     ],
+    "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts": [
+      "unit"
+    ],
     "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation": [
       "unit"
     ],
@@ -2980,6 +3001,7 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase4_partial_selection_failure_and_explicit_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f10_failed_recovery_projection_and_refresh_gating[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -3007,6 +3029,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step720_phase2_upload_diagnostics_inspector_guards_nav_reflow_and_refresh_fence[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step722_phase3_v3_transfer_import_edit_and_cold_read[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step723_phase4_admin_project_export_deck_outcomes_and_open_json[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_step721_phase1_admin_inspector_cached_filename_and_overflow_diag[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
@@ -3242,6 +3265,10 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a1_recovery_transfer_and_unproven_favorites_protection",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_colliding_sources_companions_boundaries_and_crash_recovery",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_lock_order_cross_process_contention_and_eviction",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_delayed_importer_isolation_and_runner_discovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -3498,6 +3525,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step722_phase4_bounded_export_destination_policy_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -3751,6 +3779,7 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase4_partial_selection_failure_and_explicit_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f10_failed_recovery_projection_and_refresh_gating[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -3778,6 +3807,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step720_phase2_upload_diagnostics_inspector_guards_nav_reflow_and_refresh_fence[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step722_phase3_v3_transfer_import_edit_and_cold_read[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step723_phase4_admin_project_export_deck_outcomes_and_open_json[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_step721_phase1_admin_inspector_cached_filename_and_overflow_diag[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
@@ -4013,6 +4043,10 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a1_recovery_transfer_and_unproven_favorites_protection",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_colliding_sources_companions_boundaries_and_crash_recovery",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_lock_order_cross_process_contention_and_eviction",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_delayed_importer_isolation_and_runner_discovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -4313,6 +4347,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step722_phase4_bounded_export_destination_policy_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -4621,6 +4656,7 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase4_partial_selection_failure_and_explicit_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f10_failed_recovery_projection_and_refresh_gating[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -4648,6 +4684,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step720_phase2_upload_diagnostics_inspector_guards_nav_reflow_and_refresh_fence[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step722_phase3_v3_transfer_import_edit_and_cold_read[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step723_phase4_admin_project_export_deck_outcomes_and_open_json[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_step721_phase1_admin_inspector_cached_filename_and_overflow_diag[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
@@ -4885,6 +4922,10 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a1_recovery_transfer_and_unproven_favorites_protection",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_colliding_sources_companions_boundaries_and_crash_recovery",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_lock_order_cross_process_contention_and_eviction",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_delayed_importer_isolation_and_runner_discovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -5234,6 +5275,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step722_phase4_bounded_export_destination_policy_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -5498,6 +5540,7 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase4_partial_selection_failure_and_explicit_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f10_failed_recovery_projection_and_refresh_gating[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -5525,6 +5568,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step720_phase2_upload_diagnostics_inspector_guards_nav_reflow_and_refresh_fence[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step722_phase3_v3_transfer_import_edit_and_cold_read[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step723_phase4_admin_project_export_deck_outcomes_and_open_json[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_step721_phase1_admin_inspector_cached_filename_and_overflow_diag[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
@@ -5761,6 +5805,10 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a1_recovery_transfer_and_unproven_favorites_protection",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_colliding_sources_companions_boundaries_and_crash_recovery",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_lock_order_cross_process_contention_and_eviction",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_delayed_importer_isolation_and_runner_discovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -5939,6 +5987,7 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase4_partial_selection_failure_and_explicit_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f10_failed_recovery_projection_and_refresh_gating[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -5962,6 +6011,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step720_phase2_upload_diagnostics_inspector_guards_nav_reflow_and_refresh_fence[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step722_phase3_v3_transfer_import_edit_and_cold_read[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step723_phase4_admin_project_export_deck_outcomes_and_open_json[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_step721_phase1_admin_inspector_cached_filename_and_overflow_diag[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
@@ -6198,6 +6248,10 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a1_recovery_transfer_and_unproven_favorites_protection",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_colliding_sources_companions_boundaries_and_crash_recovery",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_lock_order_cross_process_contention_and_eviction",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_delayed_importer_isolation_and_runner_discovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -6454,6 +6508,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step722_phase4_bounded_export_destination_policy_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -6716,6 +6771,7 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase4_partial_selection_failure_and_explicit_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f10_failed_recovery_projection_and_refresh_gating[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -6743,6 +6799,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step720_phase2_upload_diagnostics_inspector_guards_nav_reflow_and_refresh_fence[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step722_phase3_v3_transfer_import_edit_and_cold_read[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step723_phase4_admin_project_export_deck_outcomes_and_open_json[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_step721_phase1_admin_inspector_cached_filename_and_overflow_diag[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
@@ -6993,6 +7050,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step722_phase4_bounded_export_destination_policy_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -7414,6 +7472,10 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a1_recovery_transfer_and_unproven_favorites_protection",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_colliding_sources_companions_boundaries_and_crash_recovery",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_lock_order_cross_process_contention_and_eviction",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_delayed_importer_isolation_and_runner_discovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -7714,6 +7776,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step722_phase4_bounded_export_destination_policy_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -7964,6 +8027,7 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase4_partial_selection_failure_and_explicit_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f10_failed_recovery_projection_and_refresh_gating[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -7991,6 +8055,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step720_phase2_upload_diagnostics_inspector_guards_nav_reflow_and_refresh_fence[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step722_phase3_v3_transfer_import_edit_and_cold_read[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step723_phase4_admin_project_export_deck_outcomes_and_open_json[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_step721_phase1_admin_inspector_cached_filename_and_overflow_diag[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
@@ -8227,6 +8292,10 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a1_recovery_transfer_and_unproven_favorites_protection",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_colliding_sources_companions_boundaries_and_crash_recovery",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_lock_order_cross_process_contention_and_eviction",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_delayed_importer_isolation_and_runner_discovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -8527,6 +8596,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step722_phase4_bounded_export_destination_policy_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -8848,6 +8918,7 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase4_partial_selection_failure_and_explicit_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f10_failed_recovery_projection_and_refresh_gating[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -8875,6 +8946,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step720_phase2_upload_diagnostics_inspector_guards_nav_reflow_and_refresh_fence[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step722_phase3_v3_transfer_import_edit_and_cold_read[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step723_phase4_admin_project_export_deck_outcomes_and_open_json[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_step721_phase1_admin_inspector_cached_filename_and_overflow_diag[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
@@ -9110,6 +9182,10 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a1_recovery_transfer_and_unproven_favorites_protection",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_colliding_sources_companions_boundaries_and_crash_recovery",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_lock_order_cross_process_contention_and_eviction",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_delayed_importer_isolation_and_runner_discovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -9410,6 +9486,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step722_phase4_bounded_export_destination_policy_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -9687,6 +9764,7 @@
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase4_partial_selection_failure_and_explicit_resend[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f10_failed_recovery_projection_and_refresh_gating[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend[chromium]",
+      "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_task_5_6_failed_sentence_read_settles_skeletons_without_provider_dispatch[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_unknown_export_outcome_offers_explicit_resend_without_auto_retry[chromium]",
       "tests/e2e/test_e2e_08_export_and_toolbar_outcomes.py::test_e2e_08_update_rejects_wrong_origin_stale_read_unknown_lock_and_failed_save[chromium]",
@@ -9714,6 +9792,7 @@
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step719_f2_tsv_inspector_logical_row_count_and_cancellation[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step720_phase2_upload_diagnostics_inspector_guards_nav_reflow_and_refresh_fence[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step722_phase3_v3_transfer_import_edit_and_cold_read[chromium]",
+      "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_e2e_12_step723_phase4_admin_project_export_deck_outcomes_and_open_json[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice[chromium]",
       "tests/e2e/test_e2e_12_admin_projects_and_auth.py::test_step721_phase1_admin_inspector_cached_filename_and_overflow_diag[chromium]",
       "tests/e2e/test_ui_pairwise_matrix.py::test_interaction_matrix_pair_coverage_and_ignored_setting_controls",
@@ -9950,6 +10029,10 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a1_recovery_transfer_and_unproven_favorites_protection",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_colliding_sources_companions_boundaries_and_crash_recovery",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase3_a3_lock_order_cross_process_contention_and_eviction",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_delayed_importer_isolation_and_runner_discovery",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -10207,6 +10290,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step722_phase4_bounded_export_destination_policy_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase2_d1_strict_selectors_flags_lemmas_and_tsv_undo_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase4_d3_language_and_detached_basename_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",

@@ -2384,3 +2384,115 @@ def test_e2e_12_step722_phase3_v3_transfer_import_edit_and_cold_read(
     reimp_bundle = ro_db.get_session_bundle(reimp_zid)
     assert reimp_bundle is not None and len(reimp_bundle["words"]) == 3
     assert (1, 5) in e2e_world.adapter.get_overview_selection_coords(reimp_zid)
+
+
+def test_e2e_12_step723_phase4_admin_project_export_deck_outcomes_and_open_json(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.23 Phase 4 (Task 4.6/A5): Admin exportProjectDeck surfaces open-JSON refusal & uncertain components."""
+    import json
+    import os
+    from pathlib import Path
+
+    db = e2e_world.adapter.db
+    pid = db.create_project("AdminDeckA5", slug="admin-deck-a5", description="Admin Desc V1")
+    s1 = "20261226061201"
+    s2 = "20261226061202"
+    for szid, word, trans in ((s1, "Cat", "kot"), (s2, "Dog", "sobaka")):
+        e2e_world.adapter.save_session(
+            session_zid=szid, slug=f"ad-{szid}", source_language="en", target_language="ru",
+            text_mode="single", source_raw_text=f"{word}.",
+            sentences=[{"session_zid": szid, "sentence_index": 1, "sentence_source": f"{word}."}],
+            words=[{
+                "session_zid": szid, "sentence_index": 1, "token_order": 0,
+                "quotation": word, "lemma": word, "word_destination": trans, "selected": 1,
+            }],
+        )
+    db.link_session_to_project(pid, s1)
+
+    e2e_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+    export_btn = e2e_page.locator(".btn-export-deck").first
+    expect(export_btn).to_be_visible()
+
+    # 1. First real click exports 1 word cleanly
+    with e2e_page.expect_response(lambda r: "/api/v1/admin/projects/export-deck" in r.url and r.status == 200) as resp1:
+        export_btn.click()
+    expect(e2e_page.get_by_test_id("admin-toast").last).to_contain_text("1 words")
+    data1 = resp1.value.json()["data"]
+    tsv_p = Path(data1["tsv_path"])
+    json_p = Path(data1["json_path"])
+    assert tsv_p.is_file() and json_p.is_file()
+    v1_tsv, v1_json = tsv_p.read_bytes(), json_p.read_bytes()
+
+    # 2. Add Dog and hold existing JSON open without delete sharing on Windows -> actionable error toast, 0 auto-replay
+    db.link_session_to_project(pid, s2)
+    if os.name == "nt":
+        seen_posts: list[str] = []
+        e2e_page.on("request", lambda req: seen_posts.append(req.url) if "/export-deck" in req.url else None)
+        with open(json_p, "r", encoding="utf-8"):
+            with e2e_page.expect_response(lambda r: "/api/v1/admin/projects/export-deck" in r.url and r.status == 409):
+                export_btn.click()
+            err_toast = e2e_page.get_by_test_id("admin-toast").last
+            expect(err_toast).to_be_visible()
+            toast_txt = err_toast.inner_text()
+            assert json_p.name in toast_txt
+            assert "_kardenwort_exports" not in toast_txt
+            assert tsv_p.read_bytes() == v1_tsv and json_p.read_bytes() == v1_json
+            assert len(seen_posts) == 1
+
+        # After closing handle, clicking Export Deck again succeeds cleanly with 2 words
+        with e2e_page.expect_response(lambda r: "/api/v1/admin/projects/export-deck" in r.url and r.status == 200):
+            export_btn.click()
+        expect(e2e_page.get_by_test_id("admin-toast").last).to_contain_text("2 words")
+        assert json.loads(json_p.read_text(encoding="utf-8"))["total_words"] == 2
+
+    # 3. Uncertain multi-component paired rollback surfaces operation_id, safe labels & reconciliation without paths
+    unc_calls: list[str] = []
+
+    unc_components = [
+        {"role": "project_tsv", "label": f"C:\\priv\\_kardenwort_exports\\{tsv_p.name}", "state": "preserved_external"},
+        {"role": "project_json", "label": json_p.name, "state": "unchanged"},
+    ]
+    unc_hint = "Inspect and reconcile affected files for operation pub_admin_99 before retrying export."
+
+    def _uncertain_deck(route) -> None:
+        unc_calls.append(route.request.url)
+        route.fulfill(
+            status=500,
+            content_type="application/json",
+            body=json.dumps({
+                "status": "error",
+                "error_code": "DESK_FAILED",
+                "message": "Paired export interrupted (pub_admin_99); rollback could not confirm all outputs.",
+                "details": {
+                    "operation_id": "pub_admin_99",
+                    "rollback_state": "uncertain",
+                    "components": unc_components,
+                    "reconciliation": unc_hint,
+                    "export_effects": {
+                        "prepared": True,
+                        "favorites_saved": True,
+                        "import_state": "not_requested",
+                        "source_selection_state": "not_run",
+                        "operation_id": "pub_admin_99",
+                        "components": unc_components,
+                        "reconciliation": unc_hint,
+                    },
+                },
+            }),
+        )
+
+    e2e_page.route("**/api/v1/admin/projects/export-deck", _uncertain_deck)
+    try:
+        export_btn.click()
+        toast_el = e2e_page.get_by_test_id("admin-toast").last
+        expect(toast_el).to_contain_text("pub_admin_99")
+        txt = toast_el.inner_text()
+        assert f"{tsv_p.name}: preserved_external" in txt
+        assert f"{json_p.name}: unchanged" in txt
+        assert "reconcile" in txt.lower()
+        assert "_kardenwort_exports" not in txt and "C:\\priv" not in txt
+        assert len(unc_calls) == 1
+    finally:
+        e2e_page.unroute("**/api/v1/admin/projects/export-deck", _uncertain_deck)

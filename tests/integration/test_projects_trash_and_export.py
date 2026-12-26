@@ -10752,3 +10752,1125 @@ def test_step723_phase3_a3_lock_order_cross_process_contention_and_eviction(
         assert ex_dest.is_file() and "ExdevWord" in ex_dest.read_text(encoding="utf-8")
         assert export_pub.read_ownership_proof(fav_exdev, export_pub.canonical_path_str(ex_dest))["status"] == "valid"
         assert export_pub.active_canonical_lock_count() == 0
+
+
+def _step723_p4_seed_two_word_session(
+    db: KardenwortDB, zid: str, slug: str, word1: str, word2: str, *, lang: str = "en", selected1: int = 0
+) -> None:
+    db.save_session_bundle(
+        session={
+            "zid": zid, "slug": slug, "source_language": lang, "target_language": "ru",
+            "text_mode": "single", "source_raw_text": f"{word1}. {word2}.",
+        },
+        sentences=[
+            {"session_zid": zid, "sentence_index": 1, "sentence_source": f"{word1}."},
+            {"session_zid": zid, "sentence_index": 2, "sentence_source": f"{word2}."},
+        ],
+        words=[
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                "quotation": word1, "lemma": word1, "word_destination": f"tr_{word1}", "selected": selected1,
+            },
+            {
+                "session_zid": zid, "sentence_index": 2, "token_order": 0,
+                "quotation": word2, "lemma": word2, "word_destination": f"tr_{word2}", "selected": 0,
+            },
+        ],
+    )
+
+
+def _step723_p4_write_two_row_tsv(path: Path, word1: str, word2: str, *, sel1: str = "0", sel2: str = "0") -> None:
+    headers = [
+        "TokenOrder", "SentenceSourceIndex", "SentenceSource", "Quotation",
+        "WordSource", "WordDestination", "DeskSelected",
+    ]
+    rows = [
+        ["0", "1", f"{word1}.", word1, word1, f"tr_{word1}", sel1],
+        ["1", "1", f"{word2}.", word2, word2, f"tr_{word2}", sel2],
+    ]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    desk.save_tsv_rows_safely(path, [], headers, rows)
+
+
+def test_step723_phase4_a4_delayed_importer_isolation_and_runner_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7.23 Phase 4 (A4/D3): Delayed importers read exact admitted bytes across SQLite, TSV, and project CLI."""
+    import threading
+    from types import SimpleNamespace
+    import kardenwort_export_publication as export_pub
+
+    # 1. Working TSV matrix: detached AND synchronous, Favorites ON and OFF (A4 primary baseline corruption)
+    for detach_mode in (True, False):
+        for save_fav in (True, False):
+            tag = f"tsv_d{int(detach_mode)}_f{int(save_fav)}"
+            env = _make_project_env(tmp_path / tag)
+            cfg = env["config"]
+            paths = env["resolved_paths"]
+            cfg.set("storage", "backend", "tsv")
+            paths["storage_backend"] = "tsv"
+            cfg.set("settings", "favorites_prefix", "")
+            cfg.set("settings", "save_to_favorites_on_export", str(save_fav).lower())
+            cfg.set("settings", "send_to_anki_after_export", "true")
+            cfg.set("settings", "detach_import_on_send", str(detach_mode).lower())
+            if not save_fav:
+                paths["favorites_output_dir"] = tmp_path / f"{tag}_unused_fav"
+            src_tsv = tmp_path / f"{tag}_src" / "20261226024227-lesson.en.tsv"
+            _step723_p4_write_two_row_tsv(src_tsv, "Cat", "Other")
+
+            entered1 = threading.Event()
+            release1 = threading.Event()
+            observed_t: list[tuple[Path, str]] = []
+            c_idx = 0
+            c_lock = threading.Lock()
+
+            def _delayed_tsv_consumer(in_path, *_a, **_kw):
+                nonlocal c_idx
+                with c_lock:
+                    c_idx += 1
+                    idx = c_idx
+                p = Path(in_path)
+                assert export_pub.active_canonical_lock_count() == 0
+                if idx == 1:
+                    entered1.set()
+                    assert release1.wait(timeout=10)
+                observed_t.append((p, p.read_text(encoding="utf-8")))
+                return (9200 + idx, str(p.parent / "20261226024227-import.log")) if detach_mode else (True, "ok")
+
+            hook_name = "run_detached_import" if detach_mode else "run_synchronous_import"
+            with monkeypatch.context() as mp:
+                mp.setattr(desk, hook_name, _delayed_tsv_consumer)
+                out1_box: list[dict[str, Any]] = []
+                err1_box: list[BaseException] = []
+
+                def _tsv_first() -> None:
+                    try:
+                        out1_box.append(
+                            desk.core_export(src_tsv, [0], cfg, paths, zid="20261226024227", language="en")
+                        )
+                    except BaseException as exc:
+                        err1_box.append(exc)
+
+                t1 = threading.Thread(target=_tsv_first)
+                t1.start()
+                assert entered1.wait(timeout=10), f"{tag}: TSV first consumer never entered"
+                out2 = desk.core_export(src_tsv, [1], cfg, paths, zid="20261226024227", language="en")
+                release1.set()
+                t1.join(timeout=10)
+                assert not err1_box, err1_box
+                assert len(out1_box) == 1
+                out1 = out1_box[0]
+
+            assert len(observed_t) == 2
+            by_order = sorted(observed_t, key=lambda item: ("Other" in item[1], str(item[0])))
+            p_cat, txt_cat = by_order[0]
+            p_oth, txt_oth = by_order[1]
+            assert "Cat" in txt_cat and "Other" not in txt_cat, (tag, txt_cat)
+            assert "Other" in txt_oth and "Cat" not in txt_oth, (tag, txt_oth)
+            assert p_cat.parent != p_oth.parent
+            assert "detached_import" in p_cat.parts and "detached_import" in p_oth.parts
+            pub_path = Path(out2["tsv"])
+            assert "detached_import" not in pub_path.parts
+            assert "Other" in pub_path.read_text(encoding="utf-8")
+            if detach_mode:
+                assert "detached_import" not in str(out1.get("log") or "")
+                assert p_cat.is_file() and p_oth.is_file()
+            else:
+                assert not p_cat.exists() and not p_cat.parent.exists()
+                assert not p_oth.exists() and not p_oth.parent.exists()
+            if not save_fav:
+                assert not desk.resolve_favorites_output_dir(paths, cfg).exists()
+
+    # 2. SQLite matrix: detached AND synchronous, Favorites ON and OFF
+    for detach_mode in (True, False):
+        for save_fav in (True, False):
+            tag = f"sq_d{int(detach_mode)}_f{int(save_fav)}"
+            env = _make_project_env(tmp_path / tag)
+            db: KardenwortDB = env["db"]
+            adapter: SqliteStorageAdapter = env["adapter"]
+            cfg = env["config"]
+            cfg.set("settings", "favorites_prefix", "")
+            cfg.set("settings", "save_to_favorites_on_export", str(save_fav).lower())
+            cfg.set("settings", "send_to_anki_after_export", "true")
+            cfg.set("settings", "detach_import_on_send", str(detach_mode).lower())
+            if not save_fav:
+                env["resolved_paths"]["favorites_output_dir"] = tmp_path / f"{tag}_unused_fav"
+            zid = f"20261226040{int(detach_mode)}{int(save_fav)}1"
+            _step723_p4_seed_two_word_session(db, zid, f"a4-{tag}", "Cat", "Other")
+
+            entered1 = threading.Event()
+            release1 = threading.Event()
+            observed: list[tuple[Path, str]] = []
+            call_count = 0
+            call_lock = threading.Lock()
+
+            def _delayed_consumer(in_path, *_a, **_kw):
+                nonlocal call_count
+                with call_lock:
+                    call_count += 1
+                    idx = call_count
+                p = Path(in_path)
+                assert export_pub.active_canonical_lock_count() == 0, "Locks must be released before importer launch"
+                if idx == 1:
+                    entered1.set()
+                    assert release1.wait(timeout=10), "Timed out waiting for second export"
+                text = p.read_text(encoding="utf-8")
+                observed.append((p, text))
+                return (9100 + idx, str(p.parent / f"{zid}-import.log")) if detach_mode else (True, "ok")
+
+            hook_name = "run_detached_import" if detach_mode else "run_synchronous_import"
+            with monkeypatch.context() as mp:
+                mp.setattr(desk, hook_name, _delayed_consumer)
+                res1_box: list[dict[str, Any]] = []
+                err1_box: list[BaseException] = []
+
+                def _run_first() -> None:
+                    try:
+                        res1_box.append(
+                            adapter.export_favorites(
+                                zid, target_coordinates=[{"sentence_idx": 1, "token_order": 0}],
+                                language="en", save_to_favorites_override=save_fav, send_to_anki_override=True,
+                            )
+                        )
+                    except BaseException as exc:
+                        err1_box.append(exc)
+
+                t1 = threading.Thread(target=_run_first)
+                t1.start()
+                assert entered1.wait(timeout=10), f"{tag}: first consumer never entered"
+
+                res2 = adapter.export_favorites(
+                    zid, target_coordinates=[{"sentence_idx": 2, "token_order": 0}],
+                    language="en", save_to_favorites_override=save_fav, send_to_anki_override=True,
+                )
+                release1.set()
+                t1.join(timeout=10)
+                assert not err1_box, err1_box
+                assert len(res1_box) == 1
+                res1 = res1_box[0]
+
+            assert len(observed) == 2, tag
+            by_order = sorted(observed, key=lambda item: ("Other" in item[1], str(item[0])))
+            p_cat, txt_cat = by_order[0]
+            p_oth, txt_oth = by_order[1]
+            assert "Cat" in txt_cat and "Other" not in txt_cat, (tag, txt_cat)
+            assert "Other" in txt_oth and "Cat" not in txt_oth, (tag, txt_oth)
+            assert p_cat.parent != p_oth.parent, (tag, p_cat, p_oth)
+            assert "detached_import" in p_cat.parts and "detached_import" in p_oth.parts, (tag, p_cat, p_oth)
+            pub_path = Path(res2["tsv"])
+            assert "detached_import" not in pub_path.parts
+            assert "Other" in pub_path.read_text(encoding="utf-8")
+            assert "detached_input_tsv" not in res1 and "detached_input_tsv" not in res2
+            if detach_mode:
+                assert "detached_import" not in str(res1.get("log") or "")
+                assert p_cat.is_file() and p_oth.is_file()
+            else:
+                assert not p_cat.exists() and not p_cat.parent.exists()
+                assert not p_oth.exists() and not p_oth.parent.exists()
+            if not save_fav:
+                assert not desk.resolve_favorites_output_dir(env["resolved_paths"], cfg).exists()
+
+    # 3. cmd_export_project_deck --send-to-anki stages BOTH TSV and matching JSON into one exclusive <op_id> dir
+    proj_env = _make_project_env(tmp_path / "proj_a4")
+    p_db: KardenwortDB = proj_env["db"]
+    p_cfg = proj_env["config"]
+    p_paths = proj_env["resolved_paths"]
+    p_cfg.set("settings", "favorites_prefix", "")
+    pid = p_db.create_project("BookA4", slug="book-a4", description="Gen 1 desc")
+    s1 = "20261226040501"
+    s2 = "20261226040502"
+    _step722_p4_seed_session(p_db, s1, "ch1", "Cat", "kot", lang="en", selected=1)
+    p_db.link_session_to_project(pid, s1)
+
+    p_entered = threading.Event()
+    p_release = threading.Event()
+    p_observed: list[tuple[Path, str, dict[str, Any]]] = []
+    p_calls = 0
+    p_lock = threading.Lock()
+
+    def _delayed_proj_consumer(in_path, *_a, **_kw):
+        nonlocal p_calls
+        with p_lock:
+            p_calls += 1
+            idx = p_calls
+        p = Path(in_path)
+        j = p.with_suffix(".json")
+        assert export_pub.active_canonical_lock_count() == 0
+        if idx == 1:
+            p_entered.set()
+            assert p_release.wait(timeout=10)
+        assert j.is_file(), f"Matching sibling JSON missing in private dir: {j}"
+        p_observed.append((p, p.read_text(encoding="utf-8"), json.loads(j.read_text(encoding="utf-8"))))
+        return (9300 + idx, str(p.parent / f"project_{pid}-import.log"))
+
+    def _run_proj_cli(out_list: list[dict[str, Any]], err_list: list[BaseException]) -> None:
+        args = SimpleNamespace(
+            config=None, project_id=pid, language="en",
+            send_to_anki=True, json_output=True, json=False, zid=None,
+        )
+        try:
+            with pytest.raises(SystemExit) as se:
+                desk.cmd_export_project_deck(args)
+            assert se.value.code == 0
+            out_list.append({"ok": True})
+        except BaseException as exc:
+            err_list.append(exc)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(desk, "load_config", lambda _c=None: (p_cfg, p_paths, {}, {}))
+        mp.setattr(desk, "run_detached_import", _delayed_proj_consumer)
+        o1: list[dict[str, Any]] = []
+        e1: list[BaseException] = []
+        t_proj = threading.Thread(target=_run_proj_cli, args=(o1, e1))
+        t_proj.start()
+        assert p_entered.wait(timeout=10), "Project delayed consumer never entered"
+
+        # Mutate project for generation 2 while first detached reader is waiting
+        _step722_p4_seed_session(p_db, s2, "ch2", "Dog", "sobaka", lang="en", selected=1)
+        p_db.link_session_to_project(pid, s2)
+        p_db.update_project(pid, {"description": "Gen 2 desc"})
+        o2: list[dict[str, Any]] = []
+        e2: list[BaseException] = []
+        _run_proj_cli(o2, e2)
+        assert not e2, e2
+
+        p_release.set()
+        t_proj.join(timeout=10)
+        assert not e1, e1
+
+    assert len(p_observed) == 2
+    p_by_gen = sorted(p_observed, key=lambda item: item[2]["total_words"])
+    (pt1, ptxt1, pjson1), (pt2, ptxt2, pjson2) = p_by_gen
+    assert "detached_import" in pt1.parts and "detached_import" in pt2.parts
+    assert pt1.parent != pt2.parent
+    assert "Cat" in ptxt1 and "Dog" not in ptxt1 and pjson1["total_words"] == 1
+    assert pjson1["deck_descriptions"].get("English::BookA4") == "Gen 1 desc"
+    assert "Cat" in ptxt2 and "Dog" in ptxt2 and pjson2["total_words"] == 2
+    assert pjson2["deck_descriptions"].get("English::BookA4") == "Gen 2 desc"
+
+    # 4. export_selection_mode='all' also isolates delayed consumer bytes for SQLite & working TSV
+    all_env = _make_project_env(tmp_path / "a4_all_mode")
+    a_db, a_adapter, a_cfg = all_env["db"], all_env["adapter"], all_env["config"]
+    a_cfg.set("settings", "favorites_prefix", "")
+    a_cfg.set("settings", "export_selection_mode", "all")
+    a_cfg.set("settings", "send_to_anki_after_export", "true")
+    a_cfg.set("settings", "detach_import_on_send", "true")
+    a_zid = "20261226040599"
+    _step723_p4_seed_two_word_session(a_db, a_zid, "all-mode", "Cat", "Other")
+    all_seen: list[tuple[Path, str]] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            desk,
+            "run_detached_import",
+            lambda p, *_a, **_kw: (
+                all_seen.append((Path(p), Path(p).read_text(encoding="utf-8")))
+                or (9401, str(Path(p).parent / "a.log"))
+            ),
+        )
+        r_all = a_adapter.export_favorites(a_zid, selected_row_ids=None, language="en", send_to_anki_override=True)
+    assert r_all["delivery_state"] == "import_started" and len(all_seen) == 1
+    assert "detached_import" in all_seen[0][0].parts
+    assert "Cat" in all_seen[0][1] and "Other" in all_seen[0][1]
+    assert export_pub.active_canonical_lock_count() == 0
+
+
+def test_step723_phase4_a5_project_snapshot_windows_preflight_and_f12_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7.23 Phase 4 (A5/D3): Windows open-JSON preflight, single-snapshot reads, stale rejection & F12."""
+    import os
+    import threading
+    import kardenwort_export_publication as export_pub
+    from kardenwort_desk import ErrorCode, StructuredError
+
+    with _AdminControllerFixture(tmp_path / "p4_a5", token="p4-a5-tok") as fx:
+        db: KardenwortDB = fx.env["db"]
+        cfg = fx.env["config"]
+        paths = fx.env["resolved_paths"]
+        cfg.set("settings", "favorites_prefix", "")
+        fav_dir = desk.resolve_favorites_output_dir(paths, cfg)
+
+        # 1. Valid sibling: export project with 1 word ("Cat"), verify TSV + JSON coherence
+        pid = db.create_project("BookA5", slug="book-a5", description="Desc V1")
+        s1 = "20261226050101"
+        _step722_p4_seed_session(db, s1, "ch1", "Cat", "kot", lang="en", selected=1)
+        db.link_session_to_project(pid, s1)
+        r1 = desk.aggregate_project_materials(pid, config=cfg, resolved_paths=paths, language="en")
+        tsv_path = Path(r1["tsv_path"])
+        json_path = Path(r1["json_path"])
+        assert tsv_path.is_file() and json_path.is_file()
+        assert json.loads(json_path.read_text(encoding="utf-8"))["total_words"] == 1
+        orig_tsv_bytes = tsv_path.read_bytes()
+        orig_json_bytes = json_path.read_bytes()
+
+        # 2. A5 Reproduction: add Dog, hold existing JSON open without delete sharing on Windows
+        s2 = "20261226050102"
+        _step722_p4_seed_session(db, s2, "ch2", "Dog", "sobaka", lang="en", selected=1)
+        db.link_session_to_project(pid, s2)
+        db.update_project(pid, {"description": "Desc V2"})
+
+        if os.name == "nt":
+            with open(json_path, "r", encoding="utf-8"):
+                # Direct call must refuse cleanly leaving BOTH files byte-identical (no torn 2-word TSV / 1-word JSON)
+                with pytest.raises(StructuredError) as direct_err:
+                    desk.aggregate_project_materials(pid, config=cfg, resolved_paths=paths, language="en")
+                assert direct_err.value.error_code in (
+                    ErrorCode.ROW_BUSY, ErrorCode.INVALID_STATE, ErrorCode.DESK_FAILED
+                )
+                assert tsv_path.read_bytes() == orig_tsv_bytes, "Torn pair! TSV was mutated while JSON was open"
+                assert json_path.read_bytes() == orig_json_bytes
+
+                # HTTP route POST /api/v1/admin/projects/export-deck also refuses cleanly with zero torn bytes
+                st_http, pay_http = _step722_p4_post_export(
+                    fx.base_url, fx.token, "/api/v1/admin/projects/export-deck",
+                    {"project_id": pid, "language": "en"},
+                )
+                assert st_http in (409, 500), (st_http, pay_http)
+                assert pay_http.get("status") == "error"
+                assert tsv_path.read_bytes() == orig_tsv_bytes
+                assert json_path.read_bytes() == orig_json_bytes
+
+            # After closing the open JSON handle, retry at the SAME paths succeeds with both words & V2 description
+            st_ok, pay_ok = _step722_p4_post_export(
+                fx.base_url, fx.token, "/api/v1/admin/projects/export-deck",
+                {"project_id": pid, "language": "en"},
+            )
+            assert st_ok == 200, pay_ok
+            assert Path(pay_ok["data"]["tsv_path"]) == tsv_path
+            assert Path(pay_ok["data"]["json_path"]) == json_path
+            _, rows_ok = _step723_p3_read_study_rows(tsv_path)
+            assert [r["WordSource"] for r in rows_ok] == ["Cat", "Dog"]
+            meta_ok = json.loads(json_path.read_text(encoding="utf-8"))
+            assert meta_ok["total_words"] == 2
+            assert meta_ok["deck_descriptions"].get("English::BookA5") == "Desc V2"
+
+        # 3. Route language validation rejects malformed/unsafe language payloads with 400 INVALID_PAYLOAD
+        for bad_lang in ("", "   ", 123, True, "../evil", "en/de", "bad lang"):
+            st_bad, pay_bad = _step722_p4_post_export(
+                fx.base_url, fx.token, "/api/v1/admin/projects/export-deck",
+                {"project_id": pid, "language": bad_lang},
+            )
+            assert st_bad == 400 and pay_bad.get("error_code") == "INVALID_PAYLOAD", (bad_lang, st_bad, pay_bad)
+
+        # 4. Stale snapshot race: hold an old snapshot while a newer export publishes -> old must reject ROW_STALE
+        snap_paused = threading.Event()
+        snap_resume = threading.Event()
+        orig_synth = desk.synthesize_project_deck_descriptions
+        paused_once = False
+
+        def _pause_after_synth(*args, **kwargs):
+            nonlocal paused_once
+            out = orig_synth(*args, **kwargs)
+            if not paused_once:
+                paused_once = True
+                snap_paused.set()
+                assert snap_resume.wait(timeout=10)
+            return out
+
+        stale_err_box: list[BaseException] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(desk, "synthesize_project_deck_descriptions", _pause_after_synth)
+
+            def _old_exporter() -> None:
+                try:
+                    desk.aggregate_project_materials(pid, config=cfg, resolved_paths=paths, language="en")
+                except BaseException as exc:
+                    stale_err_box.append(exc)
+
+            t_old = threading.Thread(target=_old_exporter)
+            t_old.start()
+            assert snap_paused.wait(timeout=10), "Old snapshot never paused"
+
+            # Newer export adds Bird + Desc V3 and publishes cleanly
+            s3 = "20261226050103"
+            _step722_p4_seed_session(db, s3, "ch3", "Bird", "ptitsa", lang="en", selected=1)
+            db.link_session_to_project(pid, s3)
+            db.update_project(pid, {"description": "Desc V3"})
+            r_new = desk.aggregate_project_materials(pid, config=cfg, resolved_paths=paths, language="en")
+            assert r_new["total_words"] == 3
+            v3_tsv = tsv_path.read_bytes()
+            v3_json = json_path.read_bytes()
+
+            snap_resume.set()
+            t_old.join(timeout=10)
+
+        assert len(stale_err_box) == 1 and isinstance(stale_err_box[0], StructuredError), stale_err_box
+        assert stale_err_box[0].error_code == ErrorCode.ROW_STALE, stale_err_box[0]
+        assert tsv_path.read_bytes() == v3_tsv and json_path.read_bytes() == v3_json
+
+        # 5. Concurrent edit DURING single read-only SQLite snapshot cannot mix generations
+        orig_synth_2 = desk.synthesize_project_deck_descriptions
+        mutated_mid_read = False
+
+        def _mutate_during_read(*args, **kwargs):
+            nonlocal mutated_mid_read
+            assert kwargs.get("connection") is not None, "synthesize_project_deck_descriptions must share snapshot conn"
+            if not mutated_mid_read:
+                mutated_mid_read = True
+                # Commit a new description on an independent writer connection while our read tx is open
+                db.update_project(pid, {"description": "Desc V4 Concurrent"})
+            return orig_synth_2(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(desk, "synthesize_project_deck_descriptions", _mutate_during_read)
+            r_snap = desk.aggregate_project_materials(pid, config=cfg, resolved_paths=paths, language="en")
+        assert r_snap["deck_descriptions"].get("English::BookA5") == "Desc V3", (
+            f"Mixed generation! Read transaction saw concurrent write: {r_snap['deck_descriptions']}"
+        )
+        assert export_pub.active_canonical_lock_count() == 0
+        assert fav_dir.is_dir()
+
+
+def _step723_p4_invoke_real_runner_discovery(
+    tsv_path: Path,
+    *,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, Any]:
+    """Exercise the real kardenwort_runner.run_importer_script discovery logic cleanly inside the firewall."""
+    import configparser
+    import importlib.util
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    runner_file = ROOT_DIR.parent / "20241223170748-kardenwort" / "src" / "kardenwort" / "core" / "kardenwort_runner.py"
+    assert runner_file.is_file(), f"Missing real kardenwort_runner.py at {runner_file}"
+    spec = importlib.util.spec_from_file_location("_kw_runner_boundary_probe", str(runner_file))
+    assert spec is not None and spec.loader is not None
+    runner_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner_mod)
+
+    captured_cmd: list[list[str]] = []
+    fake_cfg = configparser.ConfigParser(interpolation=None)
+    fake_cfg.read_dict({
+        "scripts": {"importer_script_filename": "importer_stub.py"},
+        "anki_importer_settings": {"note_type": "Basic"},
+        "project_structure": {"generated_results_dir": "results"},
+    })
+    runner_args = SimpleNamespace(
+        anki_markdown_decks=False,
+        anki_create_subdecks=False,
+        anki_parent_deck="",
+        suspend_cards=False,
+        zid=None,
+        trace_id=None,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            runner_mod.subprocess,
+            "run",
+            lambda cmd, **_kw: (captured_cmd.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0)),
+        )
+        runner_mod.run_importer_script(
+            str(tsv_path),
+            runner_args,
+            Path(sys.executable),
+            tmp_path / "kw_ws",
+            tmp_path / "imp_ws",
+            fake_cfg,
+        )
+    assert len(captured_cmd) == 1
+    cmd = captured_cmd[0]
+    tsv_arg = cmd[cmd.index("--path") + 1] if "--path" in cmd else ""
+    meta_arg = cmd[cmd.index("--deck-metadata-file") + 1] if "--deck-metadata-file" in cmd else ""
+    return {
+        "argv": cmd,
+        "tsv_arg": tsv_arg,
+        "meta_arg": meta_arg,
+        "tsv_text": Path(tsv_arg).read_text(encoding="utf-8") if tsv_arg and Path(tsv_arg).is_file() else "",
+        "meta_json": (
+            json.loads(Path(meta_arg).read_text(encoding="utf-8"))
+            if meta_arg and Path(meta_arg).is_file()
+            else None
+        ),
+    }
+
+
+def test_step723_phase4_a4_staging_lifecycle_cleanup_prune_and_runner_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7.23 Phase 4 (Task 4.2/A4): Op-dir collisions, cleanup, prune immunity, extraction-only & runner."""
+    import contextlib
+    import os
+    import sqlite3
+    import sys
+    from types import SimpleNamespace
+    import kardenwort_export_publication as export_pub
+    from kardenwort_desk import ErrorCode, StructuredError
+
+    env = _make_project_env(tmp_path / "a4_life")
+    db: KardenwortDB = env["db"]
+    adapter: SqliteStorageAdapter = env["adapter"]
+    cfg = env["config"]
+    paths = env["resolved_paths"]
+    results_dir = desk.resolve_results_dir(paths, cfg)
+    cfg.set("settings", "favorites_prefix", "")
+    cfg.set("settings", "save_to_favorites_on_export", "true")
+    cfg.set("settings", "send_to_anki_after_export", "true")
+
+    # 1. Pre-existing <op_id> dir is rejected as collision even when target filename inside it is free
+    collision_op = "op_fixed_collision_01"
+    pre_dir = results_dir / "_kardenwort_exports" / "detached_import" / collision_op
+    pre_dir.mkdir(parents=True, exist_ok=True)
+    sentinel = pre_dir / "keep.txt"
+    sentinel.write_text("KEEP-ME", encoding="utf-8")
+    with pytest.raises(StructuredError) as col_err:
+        desk._stage_operation_detached_copy(
+            results_dir, "20261226041001", "20261226041001-a.en.tsv", b"data\n", op_id=collision_op
+        )
+    assert col_err.value.error_code == ErrorCode.INVALID_STATE
+    assert sentinel.read_text(encoding="utf-8") == "KEEP-ME"
+
+    # 2. Incomplete multi-file preparation cleans owned files and empty <op_id> dir
+    orig_replace = os.replace
+    replace_hits = 0
+
+    def _fail_second_replace(src, dst):
+        nonlocal replace_hits
+        replace_hits += 1
+        if replace_hits == 2:
+            raise OSError("Simulated second sibling replace failure")
+        return orig_replace(src, dst)
+
+    incomp_op = "op_incomplete_pair_02"
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", _fail_second_replace)
+        with pytest.raises(OSError):
+            desk._stage_operation_detached_copy(
+                results_dir, "20261226041002", "1-book.en.tsv", b"tsv\n",
+                op_id=incomp_op, extra_files={"1-book.en.json": b"{}"},
+            )
+    assert not (results_dir / "_kardenwort_exports" / "detached_import" / incomp_op).exists()
+
+    # 3. Source commit failure (SQLite) cleans staged <op_id> dir, preserves public artifact, starts 0 importers
+    cf_zid = "20261226041003"
+    _step722_p4_seed_session(db, cf_zid, "cf-clean", "Stone", "kamen", lang="en", selected=0)
+    det_root = results_dir / "_kardenwort_exports" / "detached_import"
+    before_ops = {p.name for p in det_root.iterdir()} if det_root.exists() else set()
+    orig_tx = adapter.db.transaction
+
+    @contextlib.contextmanager
+    def _fail_commit_tx(*a, **kw):
+        with orig_tx(*a, **kw) as conn:
+            yield conn
+            raise sqlite3.OperationalError("Simulated commit failure")
+
+    dispatch_hits: list[Any] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(adapter.db, "transaction", _fail_commit_tx)
+        mp.setattr(desk, "run_detached_import", lambda *a, **kw: dispatch_hits.append(a) or (1, "log"))
+        with pytest.raises(StructuredError) as cf_err:
+            adapter.export_favorites(cf_zid, selected_row_ids=[0], language="en", send_to_anki_override=True)
+    assert dispatch_hits == []
+    assert cf_err.value.details["export_effects"]["source_selection_state"] == "failed"
+    assert "detached_import" not in cf_err.value.details["export_effects"]["published_artifact"]
+    after_ops = {p.name for p in det_root.iterdir()} if det_root.exists() else set()
+    assert after_ops == before_ops, f"Leaked staged dir on pre-launch commit failure: {after_ops - before_ops}"
+
+    # 4. Launch failure / uncertain acknowledgement retains private input, keeps public artifact, zero auto-resend
+    unc_zid = "20261226041004"
+    _step722_p4_seed_session(db, unc_zid, "unc-launch", "River", "reka", lang="en", selected=0)
+    unc_calls: list[Path] = []
+
+    def _boom_launch(in_p, *_a, **_kw):
+        unc_calls.append(Path(in_p))
+        raise RuntimeError("Simulated launch ack lost")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(desk, "run_detached_import", _boom_launch)
+        with pytest.raises(StructuredError) as unc_err:
+            adapter.export_favorites(unc_zid, selected_row_ids=[0], language="en", send_to_anki_override=True)
+    assert len(unc_calls) == 1 and unc_calls[0].is_file(), "Uncertain launch must retain private input"
+    fx_unc = unc_err.value.details["export_effects"]
+    assert fx_unc["import_state"] == "unknown"
+    assert fx_unc["source_selection_state"] == "committed"
+    assert "detached_import" not in fx_unc["published_artifact"]
+
+    # Explicit resend creates a distinct fresh <op_id> dir and dispatches cleanly
+    resend_calls: list[Path] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            desk,
+            "run_detached_import",
+            lambda p, *_a, **_kw: (resend_calls.append(Path(p)) or (77, str(Path(p).parent / "r.log"))),
+        )
+        r_res = adapter.export_favorites(unc_zid, selected_row_ids=[0], language="en", send_to_anki_override=True)
+    assert r_res["delivery_state"] == "import_started"
+    assert len(resend_calls) == 1 and resend_calls[0].parent != unc_calls[0].parent
+
+    # 5. Working TSV execute_export forwards explicit published_artifact & source_selection_state on import failure
+    tsv_env = _make_project_env(tmp_path / "a4_tsv_fail")
+    t_cfg, t_paths = tsv_env["config"], tsv_env["resolved_paths"]
+    t_cfg.set("storage", "backend", "tsv")
+    t_paths["storage_backend"] = "tsv"
+    t_cfg.set("settings", "send_to_anki_after_export", "true")
+    t_cfg.set("settings", "detach_import_on_send", "false")
+    t_cfg.set("settings", "favorites_prefix", "")
+    src_f = tmp_path / "a4_tsv_fail_src" / "20261226041005-fail.en.tsv"
+    _step723_p4_write_two_row_tsv(src_f, "Oak", "Pine")
+    sync_seen: list[Path] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            desk,
+            "run_synchronous_import",
+            lambda p, *_a, **_kw: (sync_seen.append(Path(p)) or (False, "importer fail")),
+        )
+        with pytest.raises(StructuredError) as tf_err:
+            desk.core_export(src_f, [0], t_cfg, t_paths, zid="20261226041005", language="en")
+    tf_fx = tf_err.value.details["export_effects"]
+    assert tf_fx["import_state"] == "failed" and tf_fx["source_selection_state"] == "committed"
+    assert "detached_import" not in tf_fx["published_artifact"]
+    assert Path(tf_fx["published_artifact"]).is_file()
+    assert len(sync_seen) == 1 and not sync_seen[0].exists() and not sync_seen[0].parent.exists()
+
+    # 6. prune_stale_results_artifacts NEVER deletes detached_import by age (even max_age_seconds=0 & old mtime)
+    old_ts = 1_600_000_000
+    os.utime(unc_calls[0], (old_ts, old_ts))
+    os.utime(unc_calls[0].parent, (old_ts, old_ts))
+    os.utime(results_dir / "_kardenwort_exports", (old_ts, old_ts))
+    desk.prune_stale_results_artifacts(results_dir, max_age_seconds=0)
+    assert unc_calls[0].is_file(), "prune_stale_results_artifacts must never prune detached_import by age"
+
+    # 7. cmd_export_selected is strictly extraction-only (zero importer dispatches)
+    sel_hits: list[Any] = []
+    sel_zid = "20261226041006"
+    _step722_p4_seed_session(db, sel_zid, "sel-only", "Moon", "luna", lang="en", selected=1)
+    with monkeypatch.context() as mp:
+        mp.setattr(desk, "load_config", lambda _c=None: (cfg, paths, {}, {}))
+        mp.setattr(desk, "run_detached_import", lambda *a, **kw: sel_hits.append(a) or (1, "log"))
+        mp.setattr(desk, "run_synchronous_import", lambda *a, **kw: sel_hits.append(a) or (True, "ok"))
+        desk.cmd_export_selected(SimpleNamespace(config=None, language="en", files=[sel_zid], pause=False))
+    assert sel_hits == [], "cmd_export_selected must never dispatch an importer"
+
+    # 8. Real kardenwort_runner.py discovery at the subprocess CLI boundary:
+    #    capture exact subprocess cmd from run_synchronous_import / run_detached_import, then feed the exact --tsv
+    #    argument into real kardenwort_runner.run_importer_script to verify --deck-metadata-file discovery!
+    import subprocess as _sp
+
+    run_env = _make_project_env(tmp_path / "a4_runner")
+    r_db: KardenwortDB = run_env["db"]
+    r_adapter: SqliteStorageAdapter = run_env["adapter"]
+    r_cfg, r_paths = run_env["config"], run_env["resolved_paths"]
+    r_paths["kardenwort_workspace"] = tmp_path / "fake_kw_ws"
+    r_paths["kardenwort_python"] = Path(sys.executable)
+    r_cfg.set("settings", "favorites_prefix", "")
+    r_cfg.set("settings", "save_to_favorites_on_export", "true")
+    r_cfg.set("settings", "send_to_anki_after_export", "true")
+    r_cfg.set("settings", "detach_import_on_send", "false")
+
+    # 8a. Study export with a foreign sibling JSON in favorites/ must NOT forward --deck-metadata-file
+    study_zid = "20261226041008"
+    _step722_p4_seed_session(r_db, study_zid, "plain-study", "Sun", "solntse", lang="en", selected=0)
+    r_fav = desk.resolve_favorites_output_dir(r_paths, r_cfg)
+    r_fav.mkdir(parents=True, exist_ok=True)
+    foreign_json = r_fav / f"{study_zid}-plain-study.en.json"
+    foreign_json.write_text('{"deck_descriptions":{"Foreign":"Do not use"}}', encoding="utf-8")
+    study_recs: list[dict[str, Any]] = []
+
+    def _capture_sync_cmd(cmd, **_kw):
+        assert "--import-only" in cmd and "--tsv" in cmd
+        tsv_in = Path(cmd[cmd.index("--tsv") + 1])
+        study_recs.append(_step723_p4_invoke_real_runner_discovery(tsv_in, tmp_path=tmp_path, monkeypatch=monkeypatch))
+        return _sp.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(desk.subprocess, "run", _capture_sync_cmd)
+        r_study = r_adapter.export_favorites(
+            study_zid, selected_row_ids=[0], language="en", send_to_anki_override=True
+        )
+    assert r_study["delivery_state"] == "import_complete" and len(study_recs) == 1
+    study_rec = study_recs[0]
+    assert "detached_import" in Path(study_rec["tsv_arg"]).parts
+    assert study_rec["meta_arg"] == "" and "--deck-metadata-file" not in study_rec["argv"]
+    assert "Sun" in study_rec["tsv_text"]
+
+    # 8b. Project deck CLI --send-to-anki launches runner with matching private TSV + JSON across two generations
+    r_pid = r_db.create_project("RealRunnerBook", slug="rr-book", description="Runner Desc V1")
+    rs1 = "20261226041009"
+    _step722_p4_seed_session(r_db, rs1, "rr-ch1", "Star", "zvezda", lang="en", selected=1)
+    r_db.link_session_to_project(r_pid, rs1)
+    proj_cmds: list[list[str]] = []
+
+    class _FakePopen:
+        pid = 42421
+
+    def _capture_popen(cmd, **_kw):
+        proj_cmds.append(list(cmd))
+        return _FakePopen()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(desk, "load_config", lambda _c=None: (r_cfg, r_paths, {}, {}))
+        mp.setattr(desk.subprocess, "Popen", _capture_popen)
+        with pytest.raises(SystemExit) as se_p1:
+            desk.cmd_export_project_deck(
+                SimpleNamespace(
+                    config=None, project_id=r_pid, language="en",
+                    send_to_anki=True, json_output=True, json=False, zid=None,
+                )
+            )
+        assert se_p1.value.code == 0
+        # Publish generation 2 BEFORE running real runner discovery on generation 1's captured --tsv argument!
+        rs2 = "20261226041010"
+        _step722_p4_seed_session(r_db, rs2, "rr-ch2", "Comet", "kometa", lang="en", selected=1)
+        r_db.link_session_to_project(r_pid, rs2)
+        r_db.update_project(r_pid, {"description": "Runner Desc V2"})
+        with pytest.raises(SystemExit) as se_p2:
+            desk.cmd_export_project_deck(
+                SimpleNamespace(
+                    config=None, project_id=r_pid, language="en",
+                    send_to_anki=True, json_output=True, json=False, zid=None,
+                )
+            )
+        assert se_p2.value.code == 0
+
+    assert len(proj_cmds) == 2
+    tsv_gen1 = Path(proj_cmds[0][proj_cmds[0].index("--tsv") + 1])
+    tsv_gen2 = Path(proj_cmds[1][proj_cmds[1].index("--tsv") + 1])
+    assert tsv_gen1.parent != tsv_gen2.parent
+    rec1 = _step723_p4_invoke_real_runner_discovery(tsv_gen1, tmp_path=tmp_path, monkeypatch=monkeypatch)
+    rec2 = _step723_p4_invoke_real_runner_discovery(tsv_gen2, tmp_path=tmp_path, monkeypatch=monkeypatch)
+    assert "detached_import" in Path(rec1["tsv_arg"]).parts and "detached_import" in Path(rec1["meta_arg"]).parts
+    assert Path(rec1["tsv_arg"]).with_suffix(".json") == Path(rec1["meta_arg"])
+    assert "Star" in rec1["tsv_text"] and "Comet" not in rec1["tsv_text"]
+    assert rec1["meta_json"]["total_words"] == 1
+    assert rec1["meta_json"]["deck_descriptions"].get("English::RealRunnerBook") == "Runner Desc V1"
+    assert "Star" in rec2["tsv_text"] and "Comet" in rec2["tsv_text"]
+    assert rec2["meta_json"]["total_words"] == 2
+    assert rec2["meta_json"]["deck_descriptions"].get("English::RealRunnerBook") == "Runner Desc V2"
+    assert export_pub.active_canonical_lock_count() == 0
+
+
+def test_step723_phase4_a5_paired_journal_rollback_restart_blocking_and_companions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7.23 Phase 4 (Task 4.5/A5): Paired journaled rollback, provenance guard, restart block & companions."""
+    import os
+    import kardenwort_export_publication as export_pub
+    from kardenwort_desk import ErrorCode, StructuredError
+
+    env = _make_project_env(tmp_path / "a5_rb")
+    db: KardenwortDB = env["db"]
+    cfg, paths = env["config"], env["resolved_paths"]
+    cfg.set("settings", "favorites_prefix", "")
+    fav_dir = desk.resolve_favorites_output_dir(paths, cfg)
+
+    pid = db.create_project("RollbackBook", slug="rb-book", description="V1")
+    s1 = "20261226051001"
+    _step722_p4_seed_session(db, s1, "rb1", "Cat", "kot", lang="en", selected=1)
+    db.link_session_to_project(pid, s1)
+
+    # 1. Fresh pair (prior absence): fail component 2 replacement -> component 1 removed cleanly, retry succeeds!
+    orig_pub_fresh = export_pub._publish_fresh_exclusive
+    fresh_hits = 0
+
+    def _fail_second_fresh(staged, dest, staged_id):
+        nonlocal fresh_hits
+        fresh_hits += 1
+        if fresh_hits == 2:
+            raise OSError("Simulated fresh component 2 failure")
+        return orig_pub_fresh(staged, dest, staged_id)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(export_pub, "_publish_fresh_exclusive", _fail_second_fresh)
+        with pytest.raises(StructuredError) as f_err:
+            desk.aggregate_project_materials(pid, config=cfg, resolved_paths=paths, language="en")
+    assert f_err.value.details.get("rollback_state") == "restored"
+    assert not (fav_dir / "1-rb-book.en.tsv").exists()
+    assert not (fav_dir / "1-rb-book.en.json").exists()
+    assert list((fav_dir / "_kardenwort_exports" / ".m" / "j").glob("*.kwjournal")) == []
+
+    # Same-path retry succeeds cleanly after fresh rollback
+    r_v1 = desk.aggregate_project_materials(pid, config=cfg, resolved_paths=paths, language="en")
+    tsv_p, json_p = Path(r_v1["tsv_path"]), Path(r_v1["json_path"])
+    v1_tsv_bytes, v1_json_bytes = tsv_p.read_bytes(), json_p.read_bytes()
+
+    # Add Dog for V2 repeat-export failure tests
+    s2 = "20261226051002"
+    _step722_p4_seed_session(db, s2, "rb2", "Dog", "sobaka", lang="en", selected=1)
+    db.link_session_to_project(pid, s2)
+    db.update_project(pid, {"description": "V2"})
+
+    # 2. Interrupt staging -> zero public changes, zero leftover journal/backups
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            export_pub,
+            "stage_bytes_exclusive_private",
+            lambda *a, **kw: (_ for _ in ()).throw(OSError("Stage boom")),
+        )
+        with pytest.raises(OSError):
+            desk.aggregate_project_materials(pid, config=cfg, resolved_paths=paths, language="en")
+    assert tsv_p.read_bytes() == v1_tsv_bytes and json_p.read_bytes() == v1_json_bytes
+    assert list((fav_dir / "_kardenwort_exports" / ".m" / "j").glob("*.kwjournal")) == []
+
+    # 3. Post-preflight component 1 & 2 replace failures on existing pair -> restore cleanly & regenerate proofs!
+    orig_replace = os.replace
+
+    def _fail_tsv_replace(src, dst):
+        if Path(dst) == tsv_p:
+            raise PermissionError("Simulated post-preflight TSV lock")
+        return orig_replace(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", _fail_tsv_replace)
+        with pytest.raises(StructuredError) as r1_err:
+            desk.aggregate_project_materials(pid, config=cfg, resolved_paths=paths, language="en")
+    assert r1_err.value.details.get("rollback_state") == "restored"
+    assert tsv_p.read_bytes() == v1_tsv_bytes and json_p.read_bytes() == v1_json_bytes
+
+    def _fail_json_replace(src, dst):
+        if Path(dst) == json_p:
+            raise PermissionError("Simulated post-preflight JSON lock")
+        return orig_replace(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", _fail_json_replace)
+        with pytest.raises(StructuredError) as r2_err:
+            desk.aggregate_project_materials(pid, config=cfg, resolved_paths=paths, language="en")
+    assert r2_err.value.details.get("rollback_state") == "restored"
+    assert tsv_p.read_bytes() == v1_tsv_bytes and json_p.read_bytes() == v1_json_bytes
+    assert export_pub.read_ownership_proof(fav_dir, export_pub.canonical_path_str(tsv_p))["status"] == "valid"
+    assert list((fav_dir / "_kardenwort_exports" / ".m" / "j").glob("*.kwjournal")) == []
+    assert list((fav_dir / "_kardenwort_exports" / ".m" / "b").glob("*.kwbak")) == []
+
+    # 4. Proof write failure on component 1 AND component 2 -> rolls back cleanly and same-path retry succeeds!
+    orig_proof = export_pub._write_pair_member_proof
+    for fail_on in (1, 2):
+        proof_hits = 0
+
+        def _fail_nth_proof(root_dir, item, op_id, *, label, _target=fail_on):
+            nonlocal proof_hits
+            proof_hits += 1
+            if proof_hits == _target:
+                raise OSError(f"Simulated proof write {_target} failure")
+            return orig_proof(root_dir, item, op_id, label=label)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(export_pub, "_write_pair_member_proof", _fail_nth_proof)
+            with pytest.raises(StructuredError) as pr_err:
+                desk.aggregate_project_materials(pid, config=cfg, resolved_paths=paths, language="en")
+        assert pr_err.value.details.get("rollback_state") == "restored", fail_on
+        assert tsv_p.read_bytes() == v1_tsv_bytes and json_p.read_bytes() == v1_json_bytes
+
+    # 4b. Interrupt rollback itself (restore failure) -> retains .kwjournal + .kwbak and blocks single & paired reuse!
+    env_rb_fail = _make_project_env(tmp_path / "a5_rb_itself")
+    rf_db, rf_cfg, rf_paths = env_rb_fail["db"], env_rb_fail["config"], env_rb_fail["resolved_paths"]
+    rf_cfg.set("settings", "favorites_prefix", "")
+    rf_fav = desk.resolve_favorites_output_dir(rf_paths, rf_cfg)
+    rf_pid = rf_db.create_project("RbFailBook", slug="rbf-book")
+    rfs1 = "20261226051031"
+    _step722_p4_seed_session(rf_db, rfs1, "rf1", "Owl", "sova", lang="en", selected=1)
+    rf_db.link_session_to_project(rf_pid, rfs1)
+    rf_r1 = desk.aggregate_project_materials(rf_pid, config=rf_cfg, resolved_paths=rf_paths, language="en")
+    rf_json = Path(rf_r1["json_path"])
+    rfs2 = "20261226051032"
+    _step722_p4_seed_session(rf_db, rfs2, "rf2", "Hawk", "yastreb", lang="en", selected=1)
+    rf_db.link_session_to_project(rf_pid, rfs2)
+
+    def _deny_rf_json(src, dst):
+        if Path(dst) == rf_json:
+            raise PermissionError("Deny JSON")
+        return orig_replace(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", _deny_rf_json)
+        mp.setattr(
+            export_pub,
+            "_restore_prior_member_from_backup",
+            lambda *a, **kw: (_ for _ in ()).throw(OSError("Rollback disk I/O error")),
+        )
+        with pytest.raises(StructuredError) as rbf_err:
+            desk.aggregate_project_materials(rf_pid, config=rf_cfg, resolved_paths=rf_paths, language="en")
+    assert rbf_err.value.details.get("rollback_state") == "uncertain"
+    assert len(list((rf_fav / "_kardenwort_exports" / ".m" / "j").glob("*.kwjournal"))) == 1
+    assert len(list((rf_fav / "_kardenwort_exports" / ".m" / "b").glob("*.kwbak"))) >= 1
+    with pytest.raises(StructuredError) as rbf_blk:
+        desk.aggregate_project_materials(rf_pid, config=rf_cfg, resolved_paths=rf_paths, language="en")
+    assert rbf_blk.value.error_code == ErrorCode.INVALID_STATE
+
+    # Verify CLI & native UI structured error reporting exposes operation_id, components, and zero private paths
+    from types import SimpleNamespace
+    import io
+    import sys
+
+    cli_stderr = io.StringIO()
+    with monkeypatch.context() as mp:
+        mp.setattr(desk, "load_config", lambda _c=None: (rf_cfg, rf_paths, {}, {}))
+        mp.setattr(sys, "stderr", cli_stderr)
+        with pytest.raises(SystemExit) as cli_se:
+            desk.cmd_export_project_deck(
+                SimpleNamespace(
+                    config=None, project_id=rf_pid, language="en",
+                    send_to_anki=False, json_output=True, json=False, zid=None,
+                )
+            )
+    assert cli_se.value.code == 1
+    cli_err_obj = json.loads(cli_stderr.getvalue().strip().splitlines()[-1])
+    assert cli_err_obj["error_code"] == "INVALID_STATE"
+    assert cli_err_obj["details"]["operation_id"] and cli_err_obj["details"]["reconciliation"]
+    assert "_kardenwort_exports" not in cli_stderr.getvalue()
+
+    # Same-path retry after regenerated proofs succeeds cleanly!
+    r_v2 = desk.aggregate_project_materials(pid, config=cfg, resolved_paths=paths, language="en")
+    assert Path(r_v2["tsv_path"]) == tsv_p and Path(r_v2["json_path"]) == json_p
+    assert r_v2["total_words"] == 2
+
+    # 5. Provenance-checked rollback vs external replacement WITH IDENTICAL BYTES under a NEW inode!
+    #    Component 1 gets replaced externally with identical bytes before component 2 fails -> MUST preserve it,
+    #    mark rollback uncertain, retain .kwjournal + .kwbak, and block single & paired reuse across restart!
+    s3 = "20261226051003"
+    _step722_p4_seed_session(db, s3, "rb3", "Bird", "ptitsa", lang="en", selected=1)
+    db.link_session_to_project(pid, s3)
+    ext_replaced = False
+    ext_inode_box: list[tuple[int, int]] = []
+
+    def _replace_with_external_identical_bytes(src, dst):
+        nonlocal ext_replaced
+        if Path(dst) == json_p and not ext_replaced:
+            ext_replaced = True
+            # Swap component 1 with a brand-new inode containing the EXACT SAME bytes just published
+            ident_bytes = tsv_p.read_bytes()
+            ext_tmp = tmp_path / "ext_identical.tmp"
+            ext_tmp.write_bytes(ident_bytes)
+            orig_replace(ext_tmp, tsv_p)
+            st_ext = os.lstat(tsv_p)
+            ext_inode_box.append((int(st_ext.st_dev), int(st_ext.st_ino)))
+            raise PermissionError("Simulated JSON replace fail after external identical-byte TSV swap")
+        return orig_replace(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", _replace_with_external_identical_bytes)
+        with pytest.raises(StructuredError) as ext_err:
+            desk.aggregate_project_materials(pid, config=cfg, resolved_paths=paths, language="en")
+    ext_details = ext_err.value.details
+    assert ext_details["rollback_state"] == "uncertain"
+    assert ext_details["operation_id"]
+    assert ext_details["reconciliation"]
+    assert ext_details["export_effects"]["prepared"] is True
+    comp_states = {c["role"]: c for c in ext_details["components"]}
+    assert comp_states["project_tsv"]["state"] == "preserved_external"
+    assert comp_states["project_tsv"]["label"] == tsv_p.name
+    assert "_kardenwort_exports" not in json.dumps(ext_details)
+    # Competing external file identity survived untouched (was NOT overwritten by rollback)
+    st_after = os.lstat(tsv_p)
+    assert (int(st_after.st_dev), int(st_after.st_ino)) == ext_inode_box[0]
+    # .kwjournal and .kwbak retained, blocking BOTH paired and single-file reuse across restarts!
+    j_files = list((fav_dir / "_kardenwort_exports" / ".m" / "j").glob("*.kwjournal"))
+    b_files = list((fav_dir / "_kardenwort_exports" / ".m" / "b").glob("*.kwbak"))
+    assert len(j_files) == 1 and len(b_files) >= 1
+    with pytest.raises(StructuredError) as blk_pair:
+        desk.aggregate_project_materials(pid, config=cfg, resolved_paths=paths, language="en")
+    assert blk_pair.value.error_code == ErrorCode.INVALID_STATE
+    with pytest.raises(export_pub.ExportPublicationError) as blk_single:
+        export_pub.preflight_publication_set(
+            fav_dir,
+            ({
+                "role": "study_tsv",
+                "owner": {"kind": "other", "canonical_dest": str(tsv_p)},
+                "flat_rel_parts": (tsv_p.name,),
+                "owner_rel_parts": ("_kardenwort_exports", "other", "a" * 32, tsv_p.name),
+                "is_tsv": True,
+            },),
+            label="single blocked test",
+        )
+    assert blk_single.value.error_code == "INVALID_STATE"
+
+    # 6. Interrupted interval between public write and journal ack retains journal & blocks reuse
+    env_j = _make_project_env(tmp_path / "a5_jack")
+    j_db, j_cfg, j_paths = env_j["db"], env_j["config"], env_j["resolved_paths"]
+    j_cfg.set("settings", "favorites_prefix", "")
+    j_fav = desk.resolve_favorites_output_dir(j_paths, j_cfg)
+    j_pid = j_db.create_project("JackBook", slug="jack-book")
+    js1 = "20261226051011"
+    _step722_p4_seed_session(j_db, js1, "j1", "Fox", "lisa", lang="en", selected=1)
+    j_db.link_session_to_project(j_pid, js1)
+    orig_write_j = export_pub._write_pair_journal
+    j_calls = 0
+
+    def _fail_post_write_journal_ack(root_dir, op_id, journal_doc, *, label):
+        nonlocal j_calls
+        j_calls += 1
+        # Call 1 = prepared, Call 2 = replacing comp 0, Call 3 = post-write replaced ack for comp 0 -> FAIL!
+        if j_calls == 3:
+            raise OSError("Simulated crash between public write and journal ack")
+        return orig_write_j(root_dir, op_id, journal_doc, label=label)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(export_pub, "_write_pair_journal", _fail_post_write_journal_ack)
+        with pytest.raises(StructuredError) as jack_err:
+            desk.aggregate_project_materials(j_pid, config=j_cfg, resolved_paths=j_paths, language="en")
+    assert jack_err.value.details.get("rollback_state") == "uncertain"
+    assert len(list((j_fav / "_kardenwort_exports" / ".m" / "j").glob("*.kwjournal"))) == 1
+    with pytest.raises(StructuredError) as jack_blk:
+        desk.aggregate_project_materials(j_pid, config=j_cfg, resolved_paths=j_paths, language="en")
+    assert jack_blk.value.error_code == ErrorCode.INVALID_STATE
+
+    # 7. Corrupt / malformed .kwjournal blocks reuse with INVALID_STATE and is never deleted or auto-restored
+    corrupt_j = list((j_fav / "_kardenwort_exports" / ".m" / "j").glob("*.kwjournal"))[0]
+    corrupt_j.write_text("{CORRUPT-NOT-JSON", encoding="utf-8")
+    with pytest.raises(StructuredError) as cor_err:
+        desk.aggregate_project_materials(j_pid, config=j_cfg, resolved_paths=j_paths, language="en")
+    assert cor_err.value.error_code == ErrorCode.INVALID_STATE
+    assert corrupt_j.is_file() and corrupt_j.read_text(encoding="utf-8") == "{CORRUPT-NOT-JSON"
+
+    # 8. Companion pair (study_tsv + companion_txt): rollback on companion failure + source-commit failure
+    c_env = _make_project_env(tmp_path / "a5_comp")
+    c_cfg, c_paths = c_env["config"], c_env["resolved_paths"]
+    c_cfg.set("storage", "backend", "tsv")
+    c_paths["storage_backend"] = "tsv"
+    c_cfg.set("settings", "favorites_prefix", "")
+    c_cfg.set("settings", "save_to_favorites_on_export", "true")
+    c_cfg.set("settings", "send_to_anki_after_export", "true")
+    c_cfg.set("settings", "copy_source_txt_to_favorites_on_export", "true")
+    c_fav = desk.resolve_favorites_output_dir(c_paths, c_cfg)
+    c_src_dir = tmp_path / "a5_comp_src"
+    c_tsv = c_src_dir / "20261226051021-comp.en.tsv"
+    c_txt = c_src_dir / "20261226051021-comp.en.txt"
+    _step723_p4_write_two_row_tsv(c_tsv, "Leaf", "Root")
+    c_txt.write_text("Leaf. Root.", encoding="utf-8")
+    comp_dispatches: list[Any] = []
+
+    with monkeypatch.context() as mp:
+        mp.setattr(desk, "run_detached_import", lambda *a, **kw: comp_dispatches.append(a) or (1, "log"))
+        r_c1 = desk.core_export(c_tsv, [0], c_cfg, c_paths, zid="20261226051021", language="en")
+    c_pub_tsv = Path(r_c1["tsv"])
+    c_pub_txt = Path(r_c1["companion_txt"])
+    c1_tsv_bytes, c1_txt_bytes = c_pub_tsv.read_bytes(), c_pub_txt.read_bytes()
+    assert len(comp_dispatches) == 1
+
+    # Fail companion TXT replacement on repeat export -> study TSV rolls back cleanly, 0 new dispatches!
+    c_txt.write_text("Leaf. Root. Updated.", encoding="utf-8")
+
+    def _fail_comp_txt(src, dst):
+        if Path(dst) == c_pub_txt:
+            raise PermissionError("Simulated companion TXT replace deny")
+        return orig_replace(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", _fail_comp_txt)
+        mp.setattr(desk, "run_detached_import", lambda *a, **kw: comp_dispatches.append(a) or (2, "log"))
+        with pytest.raises(StructuredError) as comp_err:
+            desk.core_export(c_tsv, [1], c_cfg, c_paths, zid="20261226051021", language="en")
+    assert comp_err.value.details.get("rollback_state") == "restored"
+    assert c_pub_tsv.read_bytes() == c1_tsv_bytes and c_pub_txt.read_bytes() == c1_txt_bytes
+    assert len(comp_dispatches) == 1
+
+    # Fail working-TSV source commit AFTER successful companion pair publication -> pair stays published, 0 importers!
+    orig_save_tsv = desk.save_tsv_rows_safely
+
+    def _fail_working_source_commit(path, *a, **kw):
+        if kw.get("purpose") == "working" and Path(path) == c_tsv:
+            raise OSError("Simulated working source commit fail")
+        return orig_save_tsv(path, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(desk, "save_tsv_rows_safely", _fail_working_source_commit)
+        mp.setattr(desk, "run_detached_import", lambda *a, **kw: comp_dispatches.append(a) or (3, "log"))
+        with pytest.raises(StructuredError) as src_fail_err:
+            desk.core_export(c_tsv, [1], c_cfg, c_paths, zid="20261226051021", language="en")
+    assert src_fail_err.value.details["export_effects"]["source_selection_state"] == "failed"
+    assert src_fail_err.value.details["export_effects"]["import_state"] == "not_requested"
+    assert "Root" in c_pub_tsv.read_text(encoding="utf-8")
+    assert "Updated." in c_pub_txt.read_text(encoding="utf-8")
+    assert len(comp_dispatches) == 1
+    assert c_fav.is_dir() and export_pub.active_canonical_lock_count() == 0

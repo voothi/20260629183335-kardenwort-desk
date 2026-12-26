@@ -10,20 +10,49 @@
         if (!value || value.prepared !== true || typeof value.favorites_saved !== 'boolean') return null;
         return ['not_requested','failed','unknown'].indexOf(value.import_state) === -1 ? null : value;
     }
-    function artifactLabel(value) {
-        if (!value || typeof value.published_artifact !== 'string' || !value.published_artifact) return '';
-        var parts = value.published_artifact.split(/[\\/]/);
+    function safeExportBaseName(raw) {
+        if (typeof raw !== 'string' || !raw) return '';
+        var parts = raw.split(/[\\/]/);
         return parts[parts.length - 1] || '';
     }
-    function partial(value) {
+    function artifactLabel(value) {
+        return value ? safeExportBaseName(value.published_artifact) : '';
+    }
+    function formatOneExportComponent(entry) {
+        var item = entry || {};
+        var lbl = safeExportBaseName(item.label) || String(item.role || 'artifact');
+        var st = typeof item.state === 'string' ? item.state : 'unknown';
+        return lbl + ': ' + st;
+    }
+    function formatExportComponentList(items) {
+        if (!Array.isArray(items) || !items.length) return '';
+        return items.map(formatOneExportComponent).join(', ');
+    }
+    function partialPairOutcome(value) {
+        var summary = formatExportComponentList(value.components);
+        if (!summary) return null;
+        var opTag = typeof value.operation_id === 'string' && value.operation_id ? ' [' + value.operation_id + ']' : '';
+        var hint = typeof value.reconciliation === 'string' && value.reconciliation
+            ? value.reconciliation : 'Reconcile affected files before retrying; Anki import was not started.';
+        return {phase:'partial',message:'Export incomplete' + opTag + ' (' + summary + '). ' + hint};
+    }
+    function partialSelectionText(selState) {
+        var detail = selState === 'failed'
+            ? 'source selection failed to commit and Anki import was not started.'
+            : 'source selection outcome is unknown and Anki import was not started.';
+        return detail + ' Review the exported file before resending.';
+    }
+    function savedArtifactPrefix(value) {
         var name = artifactLabel(value);
         var fileTag = name ? ' (' + name + ')' : '';
-        var saved = (value.favorites_saved ? 'Favorites saved' : 'Export file prepared') + fileTag + '; ';
+        return (value.favorites_saved ? 'Favorites saved' : 'Export file prepared') + fileTag + '; ';
+    }
+    function partial(value) {
+        var pairRes = partialPairOutcome(value);
+        if (pairRes) return pairRes;
+        var saved = savedArtifactPrefix(value);
         if (value.source_selection_state === 'failed' || value.source_selection_state === 'unknown') {
-            var selText = value.source_selection_state === 'failed'
-                ? 'source selection failed to commit and Anki import was not started.'
-                : 'source selection outcome is unknown and Anki import was not started.';
-            return {phase:'partial',message:saved + selText + ' Review the exported file before resending.'};
+            return {phase:'partial',message:saved + partialSelectionText(value.source_selection_state)};
         }
         var importText = value.import_state === 'failed' ? 'Anki import failed and may have partial effects.' : 'Anki import outcome unknown.';
         return {phase:'partial',message:saved + importText + ' Check Anki before resending; completion cannot be confirmed here.'};
@@ -45,6 +74,10 @@
         if (payload.destination_mode !== 'owner_contained' || payload.destination_relocated !== true) return '';
         return ' (saved in separate owner folder to preserve existing file)';
     }
+    function acknowledgedSuffix(payload) {
+        var skip = payload.source_selection_skipped === true ? ' (source selection skipped)' : '';
+        return skip + relocationNote(payload);
+    }
     function acknowledged(payload) {
         if (payload.status === 'skipped' && typeof payload.message === 'string') return {phase:'skipped',payload:payload};
         var outcomes = {ready:'prepared for export',favorites_saved:'saved to favorites',
@@ -53,9 +86,7 @@
         if (!Object.prototype.hasOwnProperty.call(outcomes,payload.delivery_state)) return {phase:'unknown'};
         if (!Number.isInteger(count) || count < 1) return {phase:'unknown'};
         var msg = count + (count === 1 ? ' card ' : ' cards ') + outcomes[payload.delivery_state];
-        if (payload.source_selection_skipped === true) msg += ' (source selection skipped)';
-        msg += relocationNote(payload);
-        return {phase:'succeeded',message:msg};
+        return {phase:'succeeded',message:msg + acknowledgedSuffix(payload)};
     }
     function busy(state) { return ['saving','pending'].indexOf(state.phase) !== -1; }
     function risky(state) { return ['unknown','partial'].indexOf(state.phase) !== -1; }

@@ -4374,3 +4374,31 @@ def test_step723_phase3_d2_owner_tuples_bounded_paths_and_utf16_budgets_pure_con
         tc.plan_private_metadata_rel_parts("unknown_kind", "abc")
     with pytest.raises(tc.TsvContractError):
         tc.plan_private_metadata_rel_parts("proof", "../escape")
+
+
+def test_step723_phase4_d3_language_and_detached_basename_pure_contracts() -> None:
+    """Step 7.23 Phase 4 (D3): Pure E1 contracts for export language validation and bounded detached basenames."""
+    import kardenwort_tsv_contracts as tc
+
+    assert tc.validate_optional_export_language(None) is None
+    assert tc.validate_optional_export_language("en") == "en"
+    assert tc.validate_optional_export_language("  DE ") == "de"
+    assert tc.validate_optional_export_language("zh-CN") == "zh-cn"
+    for bad_lang in ("", "   ", 42, True, ["en"], "../evil", "en/de", "a", "en bad"):
+        with pytest.raises(tc.TsvContractError) as exc:
+            tc.validate_optional_export_language(bad_lang)
+        assert exc.value.error_code == "INVALID_PAYLOAD", bad_lang
+
+    short_name = "20261226024227-lesson.en.tsv"
+    assert tc.bound_detached_import_basename(short_name, max_utf16_units=80) == short_name
+
+    long_tsv = f"temp_import_20261226024227-{'word' * 30}.de.tsv"
+    bounded_tsv = tc.bound_detached_import_basename(long_tsv, max_utf16_units=64)
+    assert tc.utf16_code_unit_len(bounded_tsv) <= 64
+    assert bounded_tsv.startswith("temp_import_20261226024227-")
+    assert bounded_tsv.endswith(".de.tsv")
+
+    long_proj_tsv = f"12-{'chapter' * 20}.en.tsv"
+    bounded_proj = tc.bound_detached_import_basename(long_proj_tsv, max_utf16_units=56)
+    assert tc.utf16_code_unit_len(bounded_proj) <= 56
+    assert bounded_proj.startswith("12-") and bounded_proj.endswith(".en.tsv")

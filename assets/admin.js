@@ -60,8 +60,41 @@ if (typeof window !== 'undefined') {
     window.state = state;
 }
 
-// Helper: Extract clean error text from JSON or non-JSON HTTP error responses
-async function parseResponseErrorMessage(response) {
+function safeAdminBaseName(raw) {
+    if (typeof raw !== 'string' || !raw) return '';
+    const parts = raw.split(/[\\/]/);
+    return parts[parts.length - 1] || '';
+}
+
+function formatAdminExportFailureDetails(parsed) {
+    const details = parsed && typeof parsed === 'object' ? parsed.details : null;
+    if (!details || typeof details !== 'object') return '';
+    const fx = details.export_effects && typeof details.export_effects === 'object' ? details.export_effects : null;
+    const comps = (fx && Array.isArray(fx.components) && fx.components)
+        || (Array.isArray(details.components) && details.components)
+        || [];
+    const opId = (fx && typeof fx.operation_id === 'string' && fx.operation_id)
+        || (typeof details.operation_id === 'string' && details.operation_id)
+        || '';
+    const hint = (fx && typeof fx.reconciliation === 'string' && fx.reconciliation)
+        || (typeof details.reconciliation === 'string' && details.reconciliation)
+        || '';
+    const parts = [];
+    if (opId) parts.push(`[${opId}]`);
+    if (comps.length) {
+        const compStr = comps.map((c) => {
+            const item = c || {};
+            const lbl = safeAdminBaseName(item.label) || String(item.role || 'artifact');
+            return `${lbl}: ${typeof item.state === 'string' ? item.state : 'unknown'}`;
+        }).join(', ');
+        parts.push(`(${compStr})`);
+    }
+    if (hint) parts.push(hint);
+    return parts.join(' ');
+}
+
+// Helper: Extract clean error text + optional structured details from HTTP error responses
+async function parseResponseErrorInfo(response) {
     const statusLabel = `HTTP ${response.status}${response.statusText ? ' ' + response.statusText : ''}`;
     let rawText = '';
     try {
@@ -69,16 +102,19 @@ async function parseResponseErrorMessage(response) {
             rawText = await response.text();
         }
     } catch (e) {
-        return statusLabel;
+        return { message: statusLabel, details: null };
     }
     const trimmed = String(rawText || '').trim();
     if (!trimmed) {
-        return statusLabel;
+        return { message: statusLabel, details: null };
     }
     try {
         const parsed = JSON.parse(trimmed);
         if (parsed && typeof parsed === 'object') {
-            return parsed.message || parsed.error || statusLabel;
+            const baseMsg = parsed.message || parsed.error || statusLabel;
+            const extra = formatAdminExportFailureDetails(parsed);
+            const fullMsg = extra && !String(baseMsg).includes(extra) ? `${baseMsg} ${extra}` : baseMsg;
+            return { message: fullMsg, details: parsed.details || null };
         }
     } catch (e) {
         let snippet = trimmed;
@@ -87,9 +123,14 @@ async function parseResponseErrorMessage(response) {
             snippet = (doc && doc.body && doc.body.textContent) ? doc.body.textContent : trimmed;
         }
         snippet = String(snippet).replace(/\s+/g, ' ').trim().slice(0, 140);
-        return snippet ? `${statusLabel}: ${snippet}` : statusLabel;
+        return { message: snippet ? `${statusLabel}: ${snippet}` : statusLabel, details: null };
     }
-    return statusLabel;
+    return { message: statusLabel, details: null };
+}
+
+async function parseResponseErrorMessage(response) {
+    const info = await parseResponseErrorInfo(response);
+    return info.message;
 }
 
 // Helper: Populate <select> safely via DOM nodes (never raw HTML interpolation)
@@ -204,9 +245,12 @@ async function apiFetch(endpoint, options = {}) {
     try {
         const response = await fetch(endpoint, { ...options, headers });
         if (!response.ok) {
-            const errMsg = await parseResponseErrorMessage(response);
-            const httpErr = new Error(errMsg);
+            const errInfo = await parseResponseErrorInfo(response);
+            const httpErr = new Error(errInfo.message);
             httpErr.status = response.status;
+            if (errInfo.details) {
+                httpErr.details = errInfo.details;
+            }
             throw httpErr;
         }
         clearAuthErrorToastState();
@@ -592,6 +636,10 @@ async function deleteProject(projectId, title) {
 }
 
 async function exportProjectDeck(projectId, title) {
+    const key = String(projectId);
+    if (!state.projectExportInFlight) state.projectExportInFlight = {};
+    if (state.projectExportInFlight[key]) return;
+    state.projectExportInFlight[key] = true;
     try {
         const res = await apiFetch('/api/v1/admin/projects/export-deck', {
             method: 'POST',
@@ -604,6 +652,8 @@ async function exportProjectDeck(projectId, title) {
         if (!e || !e._toastShown) {
             showToast(`Failed to export deck: ${e && e.message ? e.message : 'Unknown error'}`, 'error');
         }
+    } finally {
+        delete state.projectExportInFlight[key];
     }
 }
 

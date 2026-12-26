@@ -475,12 +475,59 @@
         setStatus(root, state, msg, 'error', 0);
     }
 
+    function safeArticleBaseName(raw) {
+        if (typeof raw !== 'string' || !raw) {
+            return '';
+        }
+        var parts = raw.split(/[\\/]/);
+        return parts[parts.length - 1] || '';
+    }
+
+    function formatArticleComponentSummary(items) {
+        if (!Array.isArray(items) || !items.length) {
+            return '';
+        }
+        return items.map(function (entry) {
+            var item = entry || {};
+            var lbl = safeArticleBaseName(item.label) || String(item.role || 'artifact');
+            var st = typeof item.state === 'string' ? item.state : 'unknown';
+            return lbl + ': ' + st;
+        }).join(', ');
+    }
+
+    function formatArticleExportEffects(payload, inner) {
+        var details = (payload && payload.details) || (inner && inner.details);
+        if (!details || typeof details !== 'object') {
+            return '';
+        }
+        var fx = details.export_effects && typeof details.export_effects === 'object' ? details.export_effects : null;
+        var comps = (fx && fx.components) || details.components;
+        var summary = formatArticleComponentSummary(comps);
+        var opId = (fx && fx.operation_id) || details.operation_id;
+        var hint = (fx && fx.reconciliation) || details.reconciliation;
+        if (summary) {
+            var opTag = typeof opId === 'string' && opId ? ' [' + opId + ']' : '';
+            var tail = typeof hint === 'string' && hint ? ' ' + hint : ' Reconcile affected files before retrying.';
+            return 'Export incomplete' + opTag + ' (' + summary + ').' + tail;
+        }
+        if (fx && fx.prepared === true) {
+            var name = safeArticleBaseName(fx.published_artifact);
+            var tag = name ? ' (' + name + ')' : '';
+            if (fx.source_selection_state === 'failed' || fx.source_selection_state === 'unknown') {
+                return 'Export saved' + tag + '; source selection did not complete and Anki import was not started.';
+            }
+            return 'Export saved' + tag + '; Anki import ' + (fx.import_state === 'failed' ? 'failed.' : 'outcome unknown.');
+        }
+        return '';
+    }
+
     function handleExportResponse(root, state, res) {
         return readJsonResponse(res).then(function (payload) {
             var inner = unwrapPayload(payload);
             if (isFailureResponse(res, payload)) {
-                var errMsg = formatErrorResponse(res, payload, 'Export failed');
-                failExport(root, state, 'Export failed: ' + errMsg);
+                var fxMsg = formatArticleExportEffects(payload, inner);
+                var errMsg = fxMsg || ('Export failed: ' + formatErrorResponse(res, payload, 'Export failed'));
+                failExport(root, state, errMsg);
                 return;
             }
             state.lastExportError = null;
@@ -492,7 +539,8 @@
                 var suffix = inner.exported_count === 1 ? ' card' : ' cards';
                 var moved = (inner.destination_mode === 'owner_contained' && inner.destination_relocated === true)
                     ? ' (separate owner folder)' : '';
-                setStatus(root, state, 'Exported ' + inner.exported_count + suffix + moved, 'success', 2500);
+                var skipNote = inner.source_selection_skipped === true ? ' (source selection skipped)' : '';
+                setStatus(root, state, 'Exported ' + inner.exported_count + suffix + skipNote + moved, 'success', 2500);
                 return;
             }
             setStatus(root, state, 'Export started!', 'success', 2500);

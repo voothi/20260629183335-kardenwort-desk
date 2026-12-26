@@ -9405,6 +9405,13 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"ok": ok, "project_id": pid_int, "session_zids": session_zids})
         return
 
+    @staticmethod
+    def _parse_optional_export_deck_language(raw: Any) -> Optional[str]:
+        try:
+            return tsv_contracts.validate_optional_export_language(raw)
+        except tsv_contracts.TsvContractError as err:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+
     def _route_admin_projects_export_deck(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         if method != 'POST':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
@@ -9414,7 +9421,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if project_id is None:
             raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'project_id' in payload")
         pid_int = _parse_strict_int(project_id, 'project_id', min_value=1)
-        lang = body.get('language')
+        lang = self._parse_optional_export_deck_language(body.get('language'))
         req_zid = generate_server_zid(self.server)
         res = _call_admin_db(
             lambda: aggregate_project_materials(

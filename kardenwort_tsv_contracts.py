@@ -1580,6 +1580,47 @@ def plan_private_metadata_rel_parts(kind: str, token: str) -> Tuple[str, ...]:
     return (EXPORT_SUBDIR_NAME, EXPORT_META_SUBDIR_NAME, subdir, f"{token}{ext}")
 
 
+_EXPORT_LANG_CODE_RE = re.compile(r"^[a-z]{2,16}(?:-[a-z0-9]{2,8})?$")
+
+
+def validate_optional_export_language(raw: Any) -> Optional[str]:
+    """Validate an optional export language code string or None."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise TsvContractError("INVALID_PAYLOAD", "Field 'language' must be a string or null.")
+    cleaned = raw.strip()
+    if not cleaned or not _EXPORT_LANG_CODE_RE.fullmatch(cleaned.lower()):
+        raise TsvContractError("INVALID_PAYLOAD", f"Invalid export language {bounded_diag(raw)}.")
+    return cleaned.lower()
+
+
+def _split_export_filename_suffix(basename: str) -> Tuple[str, str]:
+    lower = basename.lower()
+    for ext in (".tsv", ".json"):
+        if lower.endswith(ext):
+            stem = basename[:-len(ext)]
+            if "." in stem:
+                head, maybe_lang = stem.rsplit(".", 1)
+                if _EXPORT_LANG_CODE_RE.fullmatch(maybe_lang.lower()):
+                    return head, f".{maybe_lang}{ext}"
+            return stem, ext
+    return basename, ""
+
+
+def bound_detached_import_basename(basename: str, *, max_utf16_units: int = 80) -> str:
+    """Shorten an overlong detached import filename preserving temp_import_, ZID, and suffix."""
+    if utf16_code_unit_len(basename) <= max_utf16_units:
+        return basename
+    prefix = "temp_import_" if basename.startswith("temp_import_") else ""
+    rest = basename[len(prefix):]
+    core, suffix = _split_export_filename_suffix(rest)
+    budget = max(12, max_utf16_units - utf16_code_unit_len(prefix) - utf16_code_unit_len(suffix) - 9)
+    digest = hashlib.sha256(basename.encode("utf-8")).hexdigest()[:8]
+    short_core = _truncate_utf16_units(core, budget).rstrip("._-") or "export"
+    return _validate_bounded_filename(f"{prefix}{short_core}_{digest}{suffix}", label="detached import")
+
+
 def plan_detached_import_rel_parts(op_id: str, basename: str) -> Tuple[str, ...]:
     """Return contained relative path segments for an immutable operation-owned detached importer copy."""
     if not bundle_contracts.is_safe_path_component(op_id, max_len=64):

@@ -4324,15 +4324,18 @@ class TsvStorageAdapter(StorageAdapter):
         line_ending = "\n"
 
         if purpose == tsv_contracts.TSV_WRITE_PURPOSE_STUDY:
-            serialized = tsv_contracts.serialize_study_tsv(
-                headers,
-                data_rows,
-                mapping=mapping,
-                line_ending="\n",
-                sanitize_translations=(True if sanitize_translations is None else bool(sanitize_translations)),
-            )
-            study_bytes = serialized.encode("utf-8")
             pub_ctx = kwargs.get("publication_context")
+            if isinstance(pub_ctx, dict) and isinstance(pub_ctx.get("pre_serialized_bytes"), (bytes, bytearray)):
+                study_bytes = bytes(pub_ctx["pre_serialized_bytes"])
+            else:
+                serialized = tsv_contracts.serialize_study_tsv(
+                    headers,
+                    data_rows,
+                    mapping=mapping,
+                    line_ending="\n",
+                    sanitize_translations=(True if sanitize_translations is None else bool(sanitize_translations)),
+                )
+                study_bytes = serialized.encode("utf-8")
             try:
                 if isinstance(pub_ctx, dict):
                     payloads = {"study_tsv": study_bytes, **dict(pub_ctx.get("extra_payloads") or ())}
@@ -8018,8 +8021,8 @@ class SqliteStorageAdapter(StorageAdapter):
                     mapping=pinned_mapping,
                 )
 
-                # Stage detached operation-owned input if requested (keeps _stage_operation_detached_copy on os.replace)
-                if send_to_anki and detach:
+                # Stage operation-owned immutable importer input BEFORE public publication (both detached & sync)
+                if send_to_anki:
                     detached_input_path = _stage_operation_detached_copy(
                         results_dir, zid, import_path.name, study_bytes
                     )
@@ -8056,8 +8059,8 @@ class SqliteStorageAdapter(StorageAdapter):
                         admission = export_publication.preflight_publication_set(
                             root_dir, (member_spec,), label=pub_label, mapping=pinned_mapping
                         )
-                        if send_to_anki and detach:
-                            _cleanup_owned_scratch_paths(detached_input_path)
+                        if send_to_anki:
+                            _cleanup_detached_operation_dir(detached_input_path)
                             detached_input_path = _stage_operation_detached_copy(
                                 results_dir, zid, admission["targets"][0]["dest"].name, study_bytes
                             )
@@ -8067,13 +8070,13 @@ class SqliteStorageAdapter(StorageAdapter):
                         "Export admission exceeded retry bound due to concurrent destination changes.",
                     )
         except export_publication.ExportPublicationError as pub_err:
-            _cleanup_owned_scratch_paths(detached_input_path)
+            _cleanup_detached_operation_dir(detached_input_path)
             raise _structured_from_export_pub(pub_err) from pub_err
         except StructuredError:
-            _cleanup_owned_scratch_paths(detached_input_path)
+            _cleanup_detached_operation_dir(detached_input_path)
             raise
         except Exception as exc:
-            _cleanup_owned_scratch_paths(detached_input_path)
+            _cleanup_detached_operation_dir(detached_input_path)
             if published and import_path is not None:
                 # Publication already succeeded while SQLite commit failed: preserve published file, never auto-dispatch.
                 raise StructuredError(
@@ -8119,10 +8122,10 @@ class SqliteStorageAdapter(StorageAdapter):
 
         # All DB transactions and file locks are released before launching any external importer.
         if send_to_anki:
+            assert detached_input_path is not None
             if detach:
-                importer_target = detached_input_path or import_path
                 pid, log_path = dispatch_export_import(
-                    importer_target,
+                    detached_input_path,
                     self.config,
                     self.resolved_paths,
                     zid,
@@ -8136,9 +8139,8 @@ class SqliteStorageAdapter(StorageAdapter):
                     "import_started": True,
                     "show_window": False,
                     "pid": pid,
-                    "log": log_path,
+                    "log": _safe_import_log_label(log_path),
                     "tsv": str(import_path),
-                    "detached_input_tsv": str(importer_target),
                     "session_zid": session_zid,
                     "note": "safe to close the window",
                     "delivery_state": "import_started",
@@ -8147,7 +8149,7 @@ class SqliteStorageAdapter(StorageAdapter):
                     "export_effects": {**base_effects, "import_state": "started"},
                 }
             success, output = dispatch_export_import(
-                import_path,
+                detached_input_path,
                 self.config,
                 self.resolved_paths,
                 zid,
@@ -8157,6 +8159,8 @@ class SqliteStorageAdapter(StorageAdapter):
                 published_artifact=str(import_path),
                 source_selection_state=selection_state,
             )
+            # Confirmed synchronous exit: clean up private staged file and empty <op_id> dir
+            _cleanup_detached_operation_dir(detached_input_path)
             if success:
                 return {
                     "import_complete": True,
@@ -8251,17 +8255,23 @@ def synthesize_project_deck_descriptions(
     project_id: int,
     db: Any,
     language: Optional[str] = None,
+    *,
+    connection=None,
 ) -> Dict[str, str]:
     """
     Traverses project subtree and maps hierarchical deck paths to node descriptions
     for companion anki-csv-importer metadata JSON.
     """
     descriptions: Dict[str, str] = {}
-    trees = db.get_project_tree(project_id)
+    trees = (
+        db.get_project_tree(project_id, connection=connection)
+        if connection is not None
+        else db.get_project_tree(project_id)
+    )
 
     def _traverse(node: Dict[str, Any]):
         p_id = node["id"]
-        deck_path = resolve_project_deck_path(p_id, db, language=language)
+        deck_path = resolve_project_deck_path(p_id, db, language=language, connection=connection)
         desc = node.get("description")
         if desc:
             descriptions[deck_path] = desc
@@ -8274,6 +8284,32 @@ def synthesize_project_deck_descriptions(
     return descriptions
 
 
+def _build_project_pair_member_specs(
+    project_id: int,
+    slug: str,
+    lang: str,
+    db_identity: str,
+) -> Tuple[Dict[str, Any], Tuple[Dict[str, Any], ...]]:
+    try:
+        pair_plan = tsv_contracts.plan_project_deck_export_destination(
+            int(project_id), slug, lang, db_identity=db_identity, namespace="favorites"
+        )
+    except tsv_contracts.TsvContractError as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+    use_flat = pair_plan["mode"] == tsv_contracts.EXPORT_DEST_MODE_LEGACY_FLAT
+    member_specs = tuple(
+        {
+            "role": m["role"],
+            "owner": m["owner"],
+            "flat_rel_parts": (m["rel_parts"] if use_flat else None),
+            "owner_rel_parts": m["owner_rel_parts"],
+            "is_tsv": m["is_tsv"],
+        }
+        for m in pair_plan["members"]
+    )
+    return pair_plan, member_specs
+
+
 def aggregate_project_materials(
     project_id: int,
     config: Optional[Any] = None,
@@ -8281,64 +8317,118 @@ def aggregate_project_materials(
     language: Optional[str] = None,
     export_all: bool = False,
     zid: Optional[str] = None,
+    *,
+    stage_import_copy: bool = False,
+    staged_import_out: Optional[Dict[str, Path]] = None,
 ) -> Dict[str, Any]:
     """
     Bottom-up material aggregator collecting selected words across all sessions
     in a project and its subprojects ordered sequentially by order_index.
-    Synthesizes both a consolidated hierarchical TSV and deck description JSON.
+    Captures prior destination generation before opening one pinned read-only SQLite snapshot,
+    then publishes the paired TSV and JSON under ordered canonical locks and journaled rollback.
     """
     from kardenwort_db import KardenwortDB
     db = KardenwortDB(config=config, resolved_paths=resolved_paths)
     adapter = SqliteStorageAdapter(config=config, resolved_paths=resolved_paths)
 
-    project = db.get_project(project_id)
-    if not project:
+    if language is not None:
+        try:
+            language = tsv_contracts.validate_optional_export_language(language)
+        except tsv_contracts.TsvContractError as err:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+
+    pinned_mapping = _load_pinned_anki_mapping(resolved_paths, config)
+    lang = language or (
+        config.get(SEC_SETTINGS, "default_language", fallback="en")
+        if config and hasattr(config, "get")
+        else "en"
+    )
+
+    project_pre = db.get_project(project_id)
+    if not project_pre:
         raise StructuredError(ErrorCode.NOT_FOUND, f"Project with ID '{project_id}' not found.")
 
-    trees = db.get_project_tree(project_id)
-    if not trees:
-        raise StructuredError(ErrorCode.NOT_FOUND, f"No project tree found for ID '{project_id}'.")
-
-    lang = language or (config.get(SEC_SETTINGS, "default_language", fallback="en") if config and hasattr(config, "get") else "en")
+    fav_dir = resolve_favorites_output_dir(resolved_paths, config)
+    pre_slug = project_pre.get("slug") or f"project_{project_id}"
+    db_identity = export_publication.canonical_path_str(db.db_path)
+    pre_plan, pre_member_specs = _build_project_pair_member_specs(project_id, pre_slug, lang, db_identity)
+    try:
+        pre_admission = export_publication.preflight_publication_set(
+            fav_dir, pre_member_specs, label="project export", mapping=pinned_mapping
+        )
+    except export_publication.ExportPublicationError as pub_err:
+        raise _structured_from_export_pub(pub_err) from pub_err
+    expected_generations = export_publication.capture_admission_generations(pre_admission)
 
     all_data_rows: List[List[str]] = []
     member_entries: List[Dict[str, Any]] = []
     total_sessions = 0
 
-    def _collect(node: Dict[str, Any]):
-        nonlocal total_sessions
-        p_id = node["id"]
-        deck_path = resolve_project_deck_path(p_id, db, language=lang)
-        sessions = db.get_project_sessions(p_id)
+    with db.transaction(read_only=True, zid=zid) as conn:
+        project = db.get_project(project_id, connection=conn)
+        if not project:
+            raise StructuredError(ErrorCode.NOT_FOUND, f"Project with ID '{project_id}' not found.")
 
-        for sess in sessions:
-            s_zid = sess["session_zid"]
-            restored = adapter.restore_session(s_zid, include_overview_selections=True)
-            if restored.get("legacy_export_blocked_reason"):
-                raise StructuredError(ErrorCode.AMBIGUOUS_OCCURRENCE, str(restored["legacy_export_blocked_reason"]))
-            sess_headers = list(restored.get("headers") or ())
-            sess_roles = adapter._role_fields(sess_headers) if sess_headers else {}
-            sess_sel_idx = (
-                _resolve_header_index(sess_headers, sess_roles, ("selected",), ("DeskSelected", "Selected"))
-                if sess_headers
-                else -1
+        slug = project.get("slug") or f"project_{project_id}"
+        snap_plan, _ = _build_project_pair_member_specs(project_id, slug, lang, db_identity)
+        if snap_plan["owner_digest"] != pre_plan["owner_digest"] or slug != pre_slug:
+            raise StructuredError(
+                ErrorCode.ROW_STALE,
+                f"Project '{project_id}' destination metadata changed before snapshot admission.",
             )
-            member_entries.append({
-                "headers": sess_headers,
-                "roles": sess_roles,
-                "selected_index": sess_sel_idx,
-                "rows": list(restored.get("data_rows") or ()),
-                "deck_path": deck_path,
-            })
-            total_sessions += 1
 
-        for child in node.get("children", []):
-            _collect(child)
+        trees = db.get_project_tree(project_id, connection=conn)
+        if not trees:
+            raise StructuredError(ErrorCode.NOT_FOUND, f"No project tree found for ID '{project_id}'.")
 
-    for root_node in trees:
-        _collect(root_node)
+        def _collect(node: Dict[str, Any]):
+            nonlocal total_sessions
+            p_id = node["id"]
+            deck_path = resolve_project_deck_path(p_id, db, language=lang, connection=conn)
+            sessions = db.get_project_sessions(p_id, connection=conn)
 
-    canonical_base = resolve_canonical_anki_headers(resolved_paths, config)
+            for sess in sessions:
+                s_zid = sess["session_zid"]
+                restored = adapter.restore_session(
+                    s_zid,
+                    include_overview_selections=True,
+                    connection=conn,
+                    _pinned_mapping=pinned_mapping,
+                )
+                if restored.get("legacy_export_blocked_reason"):
+                    raise StructuredError(
+                        ErrorCode.AMBIGUOUS_OCCURRENCE,
+                        str(restored["legacy_export_blocked_reason"]),
+                    )
+                sess_headers = list(restored.get("headers") or ())
+                sess_roles = get_role_fields(pinned_mapping, sess_headers) if sess_headers else {}
+                sess_sel_idx = (
+                    _resolve_header_index(sess_headers, sess_roles, ("selected",), ("DeskSelected", "Selected"))
+                    if sess_headers
+                    else -1
+                )
+                member_entries.append({
+                    "headers": sess_headers,
+                    "roles": sess_roles,
+                    "selected_index": sess_sel_idx,
+                    "rows": list(restored.get("data_rows") or ()),
+                    "deck_path": deck_path,
+                })
+                total_sessions += 1
+
+            for child in node.get("children", []):
+                _collect(child)
+
+        for root_node in trees:
+            _collect(root_node)
+
+        deck_descriptions = synthesize_project_deck_descriptions(
+            project_id, db, language=lang, connection=conn
+        )
+
+    canonical_base = resolve_canonical_anki_headers(
+        resolved_paths, config, pinned_mapping=pinned_mapping
+    )
     try:
         agg_plan = tsv_contracts.plan_project_aggregate_layout(member_entries, canonical_base=canonical_base)
     except tsv_contracts.TsvContractError as err:
@@ -8371,27 +8461,14 @@ def aggregate_project_materials(
                     remapped[union_deck_idx] = deck_path
                 all_data_rows.append(remapped)
 
-    # Plan & validate paired (project_tsv, project_json) destinations BEFORE creating fav_dir or writing
-    fav_dir = resolve_favorites_output_dir(resolved_paths, config)
-    slug = project.get("slug") or f"project_{project_id}"
-    db_identity = export_publication.canonical_path_str(db.db_path)
-    try:
-        pair_plan = tsv_contracts.plan_project_deck_export_destination(
-            int(project_id), slug, lang, db_identity=db_identity, namespace="favorites"
-        )
-    except tsv_contracts.TsvContractError as err:
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
-
-    agg_mapping = _load_optional_anki_mapping(resolved_paths)
     study_bytes = tsv_contracts.serialize_study_tsv(
         headers,
         all_data_rows,
-        mapping=agg_mapping,
+        mapping=pinned_mapping,
         line_ending="\n",
         sanitize_translations=True,
     ).encode("utf-8")
 
-    deck_descriptions = synthesize_project_deck_descriptions(project_id, db, language=lang)
     metadata = {
         "deck_descriptions": deck_descriptions,
         "project_id": project_id,
@@ -8404,29 +8481,45 @@ def aggregate_project_materials(
     }
     json_bytes = json.dumps(metadata, indent=2, ensure_ascii=False).encode("utf-8")
 
-    member_specs = tuple(
-        {
-            "role": m["role"],
-            "owner": m["owner"],
-            "flat_rel_parts": (
-                m["rel_parts"] if pair_plan["mode"] == tsv_contracts.EXPORT_DEST_MODE_LEGACY_FLAT else None
-            ),
-            "owner_rel_parts": m["owner_rel_parts"],
-            "is_tsv": m["is_tsv"],
-        }
-        for m in pair_plan["members"]
-    )
-    try:
-        pub_res = export_publication.publish_export_set(
-            root_dir=fav_dir,
-            member_specs=member_specs,
-            payloads_by_role={"project_tsv": study_bytes, "project_json": json_bytes},
-            label="project export",
-            mapping=agg_mapping,
-            save_to_favorites=True,
+    staged_tsv_path: Optional[Path] = None
+    staged_json_path: Optional[Path] = None
+    if stage_import_copy:
+        results_dir = resolve_results_dir(resolved_paths, config)
+        target_by_role = {t["role"]: t["dest"] for t in pre_admission["targets"]}
+        staged_tsv_name = target_by_role["project_tsv"].name
+        staged_json_name = target_by_role["project_json"].name
+        staged_tsv_path = _stage_operation_detached_copy(
+            results_dir,
+            zid or f"project_{project_id}",
+            staged_tsv_name,
+            study_bytes,
+            extra_files={staged_json_name: json_bytes},
         )
+        staged_json_path = staged_tsv_path.with_suffix(".json")
+
+    lock_targets = [t["dest"] for t in pre_admission["targets"]]
+    try:
+        with export_publication.canonical_multi_file_lock(lock_targets):
+            pub_res = export_publication.publish_member_set_locked(
+                root_dir=fav_dir,
+                admission=pre_admission,
+                payloads_by_role={"project_tsv": study_bytes, "project_json": json_bytes},
+                label="project export",
+                mapping=pinned_mapping,
+                save_to_favorites=True,
+                expected_generations=expected_generations,
+            )
     except export_publication.ExportPublicationError as pub_err:
+        _cleanup_detached_operation_dir(staged_tsv_path, staged_json_path)
         raise _structured_from_export_pub(pub_err) from pub_err
+    except Exception:
+        _cleanup_detached_operation_dir(staged_tsv_path, staged_json_path)
+        raise
+
+    if stage_import_copy and staged_import_out is not None and staged_tsv_path is not None:
+        staged_import_out["tsv"] = staged_tsv_path
+        if staged_json_path is not None:
+            staged_import_out["json"] = staged_json_path
 
     tsv_dest = pub_res["published"]["project_tsv"]["dest"]
     json_dest = pub_res["published"]["project_json"]["dest"]
@@ -12592,26 +12685,116 @@ def _stage_bytes_exclusive(target_path: Path, payload_bytes: bytes) -> Path:
     return staged_path
 
 
+def _safe_import_log_label(log_path: Any) -> str:
+    """Return only the safe log filename without exposing private detached_import paths."""
+    return Path(str(log_path)).name if log_path else ""
+
+
+def _cleanup_detached_operation_dir(
+    primary_path: Optional[Path],
+    *extra_paths: Optional[Path],
+) -> None:
+    """Safely remove proven staged files inside detached_import/<op_id> and its empty directory."""
+    if primary_path is None:
+        return
+    op_dir = primary_path.parent
+    if op_dir.parent.name != "detached_import" or op_dir.parent.parent.name != tsv_contracts.EXPORT_SUBDIR_NAME:
+        return
+    for candidate in (primary_path, *extra_paths):
+        if candidate is None or candidate.parent != op_dir:
+            continue
+        export_publication._cleanup_owned_path(candidate)
+    try:
+        op_dir.rmdir()
+    except OSError as exc:
+        logger.debug("Detached operation dir rmdir skipped for %s: %s", op_dir.name, exc)
+
+
+def _plan_detached_import_names(
+    results_dir: Path,
+    op_id: str,
+    basename: str,
+    extra_files: Optional[Mapping[str, bytes]] = None,
+) -> Tuple[str, List[Tuple[str, bytes]]]:
+    extras_list = list((extra_files or {}).items())
+    prefix_dir = (
+        Path(os.path.realpath(str(Path(os.path.abspath(str(results_dir))))))
+        / tsv_contracts.EXPORT_SUBDIR_NAME
+        / "detached_import"
+        / op_id
+    )
+    prefix_units = tsv_contracts.utf16_code_unit_len(str(prefix_dir)) + 1
+    # Reserve room for .kwtmp.<pid>.<12hex>.tmp (<= 34 units) inside the 250-unit Windows UTF-16 budget
+    max_name_units = max(24, tsv_contracts.WINDOWS_EXPORT_PATH_UTF16_BUDGET - prefix_units - 36)
+    all_names = [basename] + [k for k, _ in extras_list]
+    if sys.platform != "win32" or all(tsv_contracts.utf16_code_unit_len(n) <= max_name_units for n in all_names):
+        return basename, extras_list
+    try:
+        bounded_primary = tsv_contracts.bound_detached_import_basename(basename, max_utf16_units=max_name_units)
+    except tsv_contracts.TsvContractError as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+    bounded_extras: List[Tuple[str, bytes]] = []
+    for extra_name, extra_bytes in extras_list:
+        if extra_name == Path(basename).with_suffix(".json").name:
+            bounded_extras.append((Path(bounded_primary).with_suffix(".json").name, extra_bytes))
+        else:
+            try:
+                bounded_extras.append(
+                    (tsv_contracts.bound_detached_import_basename(extra_name, max_utf16_units=max_name_units), extra_bytes)
+                )
+            except tsv_contracts.TsvContractError as err:
+                raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+    return bounded_primary, bounded_extras
+
+
 def _stage_operation_detached_copy(
     results_dir: Path,
     zid: str,
     basename: str,
     payload_bytes: bytes,
+    *,
+    op_id: Optional[str] = None,
+    extra_files: Optional[Mapping[str, bytes]] = None,
 ) -> Path:
-    """Create an immutable operation-owned study file for a detached importer subprocess."""
-    op_id = f"op_{os.getpid()}_{uuid.uuid4().hex[:12]}"
+    """Claim an exclusive detached_import/<op_id> dir and stage immutable importer input(s) via os.replace."""
+    eff_op_id = op_id if op_id is not None else f"op_{os.getpid()}_{uuid.uuid4().hex[:12]}"
+    eff_base, eff_extras = _plan_detached_import_names(results_dir, eff_op_id, basename, extra_files)
+    planned_targets: List[Tuple[Path, bytes]] = []
+    for fname, fbytes in ((eff_base, payload_bytes), *eff_extras):
+        try:
+            rel_parts = tsv_contracts.plan_detached_import_rel_parts(eff_op_id, fname)
+        except tsv_contracts.TsvContractError as err:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+        det_p = _resolve_checked_export_destination(results_dir, rel_parts, label="detached import input")
+        planned_targets.append((det_p, fbytes))
+    primary_path = planned_targets[0][0]
+    op_dir = primary_path.parent
+    op_dir.parent.mkdir(parents=True, exist_ok=True)
     try:
-        rel_parts = tsv_contracts.plan_detached_import_rel_parts(op_id, basename)
-    except tsv_contracts.TsvContractError as err:
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
-    det_path = _resolve_checked_export_destination(results_dir, rel_parts, label="detached import input")
-    staged = _stage_bytes_exclusive(det_path, payload_bytes)
+        os.mkdir(op_dir)
+    except FileExistsError as exc:
+        raise StructuredError(
+            ErrorCode.INVALID_STATE,
+            f"Detached import operation directory already exists for '{eff_op_id}'.",
+        ) from exc
+    created_files: List[Path] = []
+    staged: Optional[Path] = None
     try:
-        os.replace(staged, det_path)
+        for target_p, raw_bytes in planned_targets:
+            staged = _stage_bytes_exclusive(target_p, raw_bytes)
+            os.replace(staged, target_p)
+            staged = None
+            created_files.append(target_p)
     except Exception:
         _cleanup_owned_scratch_paths(staged)
+        for cf in created_files:
+            export_publication._cleanup_owned_path(cf)
+        try:
+            op_dir.rmdir()
+        except OSError as rm_err:
+            logger.debug("Detached staging cleanup rmdir skipped for %s: %s", op_dir.name, rm_err)
         raise
-    return det_path
+    return primary_path
 
 
 def _cleanup_owned_scratch_paths(*paths: Optional[Path]) -> None:
@@ -21088,14 +21271,21 @@ def execute_export(
         if save_to_favorites_override is None
         else bool(save_to_favorites_override)
     )
+    send_to_anki = (
+        config.getboolean(SEC_SETTINGS, 'send_to_anki_after_export', fallback=False)
+        if send_to_anki_override is None
+        else bool(send_to_anki_override)
+    )
     root_dir = fav_dir if save_to_favorites else Path(results_dir)
     pub_label = "tsv study export" if save_to_favorites else "temporary tsv study export"
 
     is_versioned_transfer = False
     source_selection_skipped = False
+    source_selection_state = "skipped"
     exported_rows: List[List[str]] = []
     pub_result: Dict[str, Any] = {}
     import_path: Optional[Path] = None
+    detached_input_path: Optional[Path] = None
     companion_dest: Optional[Path] = None
 
     try:
@@ -21224,10 +21414,25 @@ def execute_export(
                                 f"Failed to read companion source text '{companion_src.name}': {c_err}",
                             ) from c_err
 
+                    study_bytes = tsv_contracts.serialize_study_tsv(
+                        headers,
+                        exported_rows,
+                        mapping=mapping,
+                        line_ending="\n",
+                        sanitize_translations=True,
+                    ).encode("utf-8")
+
+                    if send_to_anki:
+                        _cleanup_detached_operation_dir(detached_input_path)
+                        detached_input_path = _stage_operation_detached_copy(
+                            Path(results_dir), zid, study_dest.name, study_bytes
+                        )
+
                     # 1. Publish study TSV (and paired companion TXT if enabled) through unified publication policy
                     pub_ctx: Dict[str, Any] = {
                         "root_dir": root_dir,
                         "admission": admission,
+                        "pre_serialized_bytes": study_bytes,
                         "extra_payloads": extra_payloads,
                         "forbid_alias_paths": forbid_aliases,
                         "save_to_favorites": bool(save_to_favorites),
@@ -21260,6 +21465,7 @@ def execute_export(
                     # 2. Apply minimal selection patch to plain working source only; never mutate versioned transfers
                     if is_versioned_transfer:
                         source_selection_skipped = True
+                        source_selection_state = "skipped"
                         logger.info(f"Skipped source selection mutation for read-only versioned transfer TSV: {tsv_path}")
                     elif selected_col_idx != -1 and tsv_path.exists():
                         changed_source = False
@@ -21282,9 +21488,11 @@ def execute_export(
                                 )
                                 logger.info(f"Auto-saved DeskSelected state to source TSV: {tsv_path}")
                             except Exception as src_err:
+                                _cleanup_detached_operation_dir(detached_input_path)
+                                detached_input_path = None
                                 raise StructuredError(
                                     ErrorCode.DESK_FAILED,
-                                    f"Study export published to '{import_path}', but updating source selection in "
+                                    f"Study export published to '{import_path.name}', but updating source selection in "
                                     f"'{tsv_path.name}' failed: {src_err}",
                                     details={
                                         "export_effects": {
@@ -21300,23 +21508,26 @@ def execute_export(
                                         "exported_count": len(exported_rows),
                                     },
                                 ) from src_err
+                        source_selection_state = "committed"
                     published = True
                     break
             except export_publication.RestartAdmissionSignal:
+                _cleanup_detached_operation_dir(detached_input_path)
+                detached_input_path = None
                 continue
+            except Exception:
+                _cleanup_detached_operation_dir(detached_input_path)
+                detached_input_path = None
+                raise
 
         if not published or import_path is None:
+            _cleanup_detached_operation_dir(detached_input_path)
             raise StructuredError(
                 ErrorCode.ROW_STALE,
                 "Export admission exceeded retry bound due to concurrent destination changes.",
             )
 
         # Canonical file locks are released before launching any external importer subprocess.
-        send_to_anki = (
-            config.getboolean(SEC_SETTINGS, 'send_to_anki_after_export', fallback=False)
-            if send_to_anki_override is None
-            else send_to_anki_override
-        )
         transfer_extra: Dict[str, Any] = {
             "tsv": str(import_path),
             "destination_mode": str(pub_result.get("destination_mode") or "legacy_flat"),
@@ -21329,32 +21540,62 @@ def execute_export(
             transfer_extra["source_selection_skipped"] = True
             transfer_extra["source_selection_skip_reason"] = "versioned_transfer_read_only"
 
+        base_effects: Dict[str, Any] = {
+            "prepared": True,
+            "favorites_saved": bool(save_to_favorites),
+            "published_artifact": str(import_path),
+            "source_selection_state": source_selection_state,
+            "destination_mode": transfer_extra["destination_mode"],
+            "destination_relocated": transfer_extra["destination_relocated"],
+            "destination_reason": transfer_extra["destination_reason"],
+        }
+
         if send_to_anki:
+            assert detached_input_path is not None
             detach = config.getboolean(SEC_SETTINGS, 'detach_import_on_send', fallback=True)
             show_window = config.getboolean(SEC_SETTINGS, 'show_import_window', fallback=False)
             if detach:
                 show_window = False
                 pid, log_path = dispatch_export_import(
-                    import_path, config, resolved_paths, zid, trace_id, save_to_favorites, detached=True
+                    detached_input_path,
+                    config,
+                    resolved_paths,
+                    zid,
+                    trace_id,
+                    save_to_favorites,
+                    detached=True,
+                    published_artifact=str(import_path),
+                    source_selection_state=source_selection_state,
                 )
                 response: ExportImportStartedPayload = {
                     "import_started": True,
                     "show_window": show_window,
                     "pid": pid,
-                    "log": log_path,
+                    "log": _safe_import_log_label(log_path),
                     "tsv": str(import_path),
                     "note": "safe to close the window",
                     "delivery_state": "import_started",
                     "exported_count": len(exported_rows),
                     **transfer_extra,
+                    "export_effects": {**base_effects, "import_state": "started"},
                 }
                 if is_from_ui:
                     emit_payload(response)
                 return response
             else:
                 success, output = dispatch_export_import(
-                    import_path, config, resolved_paths, zid, trace_id, save_to_favorites, detached=False
+                    detached_input_path,
+                    config,
+                    resolved_paths,
+                    zid,
+                    trace_id,
+                    save_to_favorites,
+                    detached=False,
+                    published_artifact=str(import_path),
+                    source_selection_state=source_selection_state,
                 )
+                # Confirmed synchronous exit: clean private staged input and empty <op_id> dir
+                _cleanup_detached_operation_dir(detached_input_path)
                 if success:
                     import_complete_payload: ExportImportCompletePayload = {
                         "import_complete": True,
@@ -21363,17 +21604,23 @@ def execute_export(
                         "delivery_state": "import_complete",
                         "exported_count": len(exported_rows),
                         **transfer_extra,
+                        "export_effects": {**base_effects, "import_state": "complete"},
                     }
                     if is_from_ui:
                         emit_payload(import_complete_payload)
                     return import_complete_payload
                 else:
+                    failure = export_import_failure(
+                        save_to_favorites,
+                        'failed',
+                        published_artifact=str(import_path),
+                        source_selection_state=source_selection_state,
+                    )
                     if is_from_ui:
-                        failure = export_import_failure(save_to_favorites, 'failed')
                         print_structured_error(failure.error_code, failure.message, failure.details)
                         sys.exit(1)
                     else:
-                        raise export_import_failure(save_to_favorites, 'failed')
+                        raise failure
         else:
             if save_to_favorites:
                 show_window = config.getboolean(SEC_SETTINGS, 'show_import_window', fallback=False)
@@ -28122,27 +28369,38 @@ def cmd_export_project_deck(args):
     zid = getattr(args, 'zid', None)
 
     try:
+        staged_box: Dict[str, Path] = {}
         result = aggregate_project_materials(
             project_id=int(project_id),
             config=config,
             resolved_paths=resolved_paths,
             language=lang,
             zid=zid,
+            stage_import_copy=bool(send_to_anki),
+            staged_import_out=staged_box,
         )
 
         if send_to_anki:
-            tsv_path = Path(result["tsv_path"])
-            json_path = Path(result["json_path"])
-            pid, log_path = run_detached_import(
-                tsv_path,
+            staged_tsv = staged_box.get("tsv")
+            if staged_tsv is None:
+                raise StructuredError(
+                    ErrorCode.INVALID_STATE,
+                    "Missing staged detached import input for project deck dispatch.",
+                )
+            pid, log_path = dispatch_export_import(
+                staged_tsv,
                 config,
                 resolved_paths,
                 zid=zid or f"project_{project_id}",
                 trace_id=f"project:{project_id}:export",
+                favorites_saved=True,
+                detached=True,
+                published_artifact=str(result["tsv_path"]),
+                source_selection_state="skipped",
             )
             result["anki_import_started"] = True
             result["pid"] = pid
-            result["log"] = log_path
+            result["log"] = _safe_import_log_label(log_path)
 
         if getattr(args, 'json_output', False) or getattr(args, 'json', False):
             out_str = json.dumps(result, indent=2, ensure_ascii=False)

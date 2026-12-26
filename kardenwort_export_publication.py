@@ -24,7 +24,16 @@ import kardenwort_tsv_contracts as tsv_contracts
 logger = logging.getLogger("kardenwort_export_publication")
 
 PROOF_SCHEMA_VERSION = 1
+JOURNAL_SCHEMA_VERSION = 1
 DEFAULT_LOCK_TIMEOUT_SECONDS = 15.0
+_WIN_DELETE_ACCESS = 0x00010000
+_WIN_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+_WIN_OPEN_EXISTING = 3
+_WIN_FILE_ATTRIBUTE_NORMAL = 0x00000080
+_WIN_ERROR_SHARING_VIOLATION = 32
+_WIN_ERROR_LOCK_VIOLATION = 33
+_VALID_JOURNAL_STATES = frozenset({"prepared", "replacing", "rolling_back", "uncertain", "complete"})
+_CLEAN_ROLLBACK_STATES = frozenset({"unchanged", "restored", "removed", "absent"})
 _LOCK_RETRY_STEP_SECONDS = 0.01
 _LOCK_TIMEOUT_ENV = "KARDENWORT_FILE_LOCK_TIMEOUT_SECONDS"
 _LOCK_DIR_ENV = "KARDENWORT_LOCK_DIR"
@@ -73,6 +82,10 @@ class ExportPublicationError(RuntimeError):
         self.error_code = error_code
         self.message = message
         self.details: Dict[str, Any] = dict(details) if details else {}
+
+
+class _JournalAckError(RuntimeError):
+    """Internal signal raised when recording a post-write journal acknowledgement fails."""
 
 
 class RestartAdmissionSignal(Exception):
@@ -486,7 +499,11 @@ def _check_private_meta_budgets(root_dir: Path, canonical_dest: str, *, label: s
     return token
 
 
-def _check_unfinished_journals_for_dest(root_dir: Path, canonical_dest: str) -> None:
+def _check_unfinished_journals_for_dest(
+    root_dir: Path,
+    canonical_dest: str,
+    owner: Optional[Mapping[str, Any]] = None,
+) -> None:
     root_abs = Path(os.path.abspath(str(root_dir)))
     journal_dir = root_abs / tsv_contracts.EXPORT_SUBDIR_NAME / tsv_contracts.EXPORT_META_SUBDIR_NAME / "j"
     dir_st = _lstat_or_missing(journal_dir, label="journal directory")
@@ -494,40 +511,102 @@ def _check_unfinished_journals_for_dest(root_dir: Path, canonical_dest: str) -> 
         return
     if _is_reparse_or_symlink(dir_st) or not stat.S_ISDIR(dir_st.st_mode):
         raise ExportPublicationError("INVALID_STATE", "Invalid private journal directory boundary.")
+    owner_json = tsv_contracts.canonical_export_owner_json(owner) if owner is not None else None
     for entry in sorted(journal_dir.iterdir(), key=lambda p: p.name):
         if entry.suffix != ".kwjournal":
             continue
-        _inspect_single_journal(entry, canonical_dest)
+        _inspect_single_journal(entry, canonical_dest, owner_json)
 
 
 def _is_valid_regular_unshared_file(st: os.stat_result) -> bool:
     return not _is_reparse_or_symlink(st) and stat.S_ISREG(st.st_mode) and getattr(st, "st_nlink", 1) <= 1
 
 
-def _journal_blocks_target(doc: Any, canonical_dest: str) -> bool:
-    if not isinstance(doc, dict) or doc.get("state") == "complete":
-        return not isinstance(doc, dict)
-    targets = doc.get("destinations")
-    return not isinstance(targets, list) or canonical_dest in targets
+def _is_valid_journal_header(doc: Any) -> bool:
+    if not isinstance(doc, dict):
+        return False
+    ver = doc.get("schema_version")
+    op_id = doc.get("operation_id")
+    if ver != JOURNAL_SCHEMA_VERSION or isinstance(ver, bool):
+        return False
+    return isinstance(op_id, str) and bool(op_id) and doc.get("state") in _VALID_JOURNAL_STATES
 
 
-def _inspect_single_journal(journal_path: Path, canonical_dest: str) -> None:
+def _all_nonempty_strs(seq: Any) -> bool:
+    if not isinstance(seq, list):
+        return False
+    return all(isinstance(item, str) and bool(item) for item in seq)
+
+
+def _all_strs(seq: Any) -> bool:
+    return isinstance(seq, list) and all(isinstance(item, str) for item in seq)
+
+
+def _all_dicts(seq: Any) -> bool:
+    return isinstance(seq, list) and all(isinstance(item, dict) for item in seq)
+
+
+def _is_valid_journal_lists(doc: Mapping[str, Any]) -> bool:
+    return (
+        _all_nonempty_strs(doc.get("destinations"))
+        and _all_strs(doc.get("owners", []))
+        and _all_dicts(doc.get("components", []))
+    )
+
+
+def _journal_blocks_target(doc: Any, canonical_dest: str, owner_json: Optional[str] = None) -> bool:
+    if not _is_valid_journal_header(doc) or not _is_valid_journal_lists(doc):
+        return True
+    if doc["state"] == "complete":
+        return False
+    if canonical_dest in doc["destinations"]:
+        return True
+    return owner_json is not None and owner_json in doc.get("owners", ())
+
+
+def _journal_block_details(doc: Any, dest_name: str) -> Dict[str, Any]:
+    op_id = doc.get("operation_id") if isinstance(doc, dict) and isinstance(doc.get("operation_id"), str) else ""
+    hint = (
+        f"Reconcile unfinished export operation {op_id} before retrying."
+        if op_id
+        else f"Reconcile corrupt export journal blocking '{dest_name}' before retrying."
+    )
+    out: Dict[str, Any] = {"reconciliation": hint}
+    if op_id:
+        out["operation_id"] = op_id
+    return out
+
+
+def _inspect_single_journal(
+    journal_path: Path,
+    canonical_dest: str,
+    owner_json: Optional[str] = None,
+) -> None:
     st = _lstat_or_missing(journal_path, label="journal file")
     if st is None:
         return
+    dest_name = Path(canonical_dest).name
     if not _is_valid_regular_unshared_file(st):
-        raise ExportPublicationError("INVALID_STATE", f"Corrupt journal boundary '{journal_path.name}'.")
+        raise ExportPublicationError(
+            "INVALID_STATE",
+            f"Corrupt export journal boundary blocks reuse of '{dest_name}'.",
+            details=_journal_block_details(None, dest_name),
+        )
     try:
         doc = json.loads(journal_path.read_bytes().decode("utf-8"))
     except Exception as exc:
         raise ExportPublicationError(
             "INVALID_STATE",
-            f"Unreadable or corrupt export journal '{journal_path.name}' blocks destination reuse.",
+            f"Unreadable or corrupt export journal blocks reuse of '{dest_name}'.",
+            details=_journal_block_details(None, dest_name),
         ) from exc
-    if _journal_blocks_target(doc, canonical_dest):
+    if _journal_blocks_target(doc, canonical_dest, owner_json):
+        details = _journal_block_details(doc, dest_name)
+        op_tag = f" ({details['operation_id']})" if details.get("operation_id") else ""
         raise ExportPublicationError(
             "INVALID_STATE",
-            f"Unfinished export journal '{journal_path.name}' blocks reuse of destination.",
+            f"Unfinished or invalid export journal{op_tag} blocks reuse of '{dest_name}'.",
+            details=details,
         )
 
 
@@ -868,7 +947,14 @@ def _try_recover_pending_for_owner(
     if len(actual_bytes) != pending["expected_size"] or _sha256_bytes(actual_bytes) != pending["expected_sha256"]:
         return None
     if not mutate:
-        return {"status": "owned_repeat", "st": target_st, "bytes": actual_bytes, "reason": "recovered_pending_proof"}
+        return {
+            "status": "owned_repeat",
+            "st": target_st,
+            "bytes": actual_bytes,
+            "sha256": pending["expected_sha256"],
+            "operation_id": pending["operation_id"],
+            "reason": "recovered_pending_proof",
+        }
     final_st = _finalize_pending_recovery(
         root_dir=root_dir,
         dest_real=dest_real,
@@ -878,7 +964,14 @@ def _try_recover_pending_for_owner(
         expected_bytes=actual_bytes,
         label=label,
     )
-    return {"status": "owned_repeat", "st": final_st, "bytes": actual_bytes, "reason": "recovered_pending_proof"}
+    return {
+        "status": "owned_repeat",
+        "st": final_st,
+        "bytes": actual_bytes,
+        "sha256": pending["expected_sha256"],
+        "operation_id": pending["operation_id"],
+        "reason": "recovered_pending_proof",
+    }
 
 
 def _divert_or_refuse(allow_divert: bool, reason: str, message: str) -> Dict[str, Any]:
@@ -961,6 +1054,8 @@ def _classify_existing_file(
             "canonical_dest": canonical_dest,
             "st": target_st,
             "sha256": proof_info["data"]["sha256"],
+            "operation_id": proof_info["data"]["operation_id"],
+            "proof": proof_info["data"],
             "reason": "verified_same_owner_repeat",
         }
     return _divert_or_refuse(
@@ -1006,7 +1101,7 @@ def _classify_candidate_destination(
         return {"status": "divert", "reason": budget_divert}
     assert dest_real is not None
     canonical_dest = os.path.normcase(str(dest_real))
-    _check_unfinished_journals_for_dest(root_dir, canonical_dest)
+    _check_unfinished_journals_for_dest(root_dir, canonical_dest, owner=owner)
     for forbidden in forbid_alias_paths:
         if paths_alias_same_file(dest_real, Path(forbidden), label=label):
             return _divert_or_refuse(
@@ -1281,6 +1376,731 @@ def _publish_one_member_locked(
     return {"role": rechecked["role"], "dest": dest_path, "canonical_dest": canonical_dest, "sha256": payload_sha}
 
 
+def _win32_kernel32():
+    import ctypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    k32.CreateFileW.restype = ctypes.c_void_p
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    return k32, ctypes.c_void_p(-1).value, ctypes.get_last_error
+
+
+def preflight_windows_replaceability(dest_path: Path, *, label: str = "export") -> None:
+    """Fail-fast Windows preflight checking DELETE access with full sharing flags (never open('r+b'))."""
+    if sys.platform != "win32":
+        return
+    k32, invalid_handle, get_last_error = _win32_kernel32()
+    handle = k32.CreateFileW(
+        str(dest_path),
+        _WIN_DELETE_ACCESS,
+        _WIN_SHARE_ALL,
+        None,
+        _WIN_OPEN_EXISTING,
+        _WIN_FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if handle is None or handle == invalid_handle:
+        err = int(get_last_error())
+        if err in (_WIN_ERROR_SHARING_VIOLATION, _WIN_ERROR_LOCK_VIOLATION):
+            raise ExportPublicationError(
+                "ROW_BUSY",
+                f"Destination '{dest_path.name}' is currently open without delete sharing (winerror={err}).",
+                details={
+                    "components": [{"role": label, "label": dest_path.name, "state": "unchanged"}],
+                    "reconciliation": f"Close applications holding '{dest_path.name}' open and retry export.",
+                },
+            )
+        raise ExportPublicationError(
+            "INVALID_STATE",
+            f"Destination '{dest_path.name}' cannot be opened for replacement (winerror={err}).",
+            details={
+                "components": [{"role": label, "label": dest_path.name, "state": "unchanged"}],
+                "reconciliation": f"Verify permissions for '{dest_path.name}' and retry export.",
+            },
+        )
+    k32.CloseHandle(handle)
+
+
+def capture_admission_generations(admission: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Capture prior destination identity/generation before opening a read-only SQLite snapshot."""
+    generations: Dict[str, Dict[str, Any]] = {}
+    for target in admission["targets"]:
+        st = target.get("st")
+        generations[target["role"]] = {
+            "status": target["status"],
+            "canonical_dest": target["canonical_dest"],
+            "st_dev": int(st.st_dev) if st is not None else None,
+            "st_ino": int(st.st_ino) if st is not None else None,
+            "sha256": target.get("sha256"),
+            "operation_id": target.get("operation_id"),
+        }
+    return generations
+
+
+def _repeat_identity_and_proof_match(rechecked: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
+    st = rechecked.get("st")
+    if st is None or rechecked.get("sha256") != expected.get("sha256"):
+        return False
+    if rechecked.get("operation_id") != expected.get("operation_id"):
+        return False
+    exp_dev, exp_ino = expected.get("st_dev"), expected.get("st_ino")
+    return not (exp_dev and exp_ino) or (int(st.st_dev), int(st.st_ino)) == (exp_dev, exp_ino)
+
+
+def _single_generation_matches(rechecked: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
+    if rechecked["canonical_dest"] != expected["canonical_dest"]:
+        return False
+    if rechecked["status"] != expected["status"]:
+        return False
+    if expected["status"] != "owned_repeat":
+        return True
+    return _repeat_identity_and_proof_match(rechecked, expected)
+
+
+def _assert_expected_generations_match(
+    rechecked_targets: Sequence[Mapping[str, Any]],
+    expected_generations: Optional[Mapping[str, Mapping[str, Any]]],
+    *,
+    label: str,
+) -> None:
+    if expected_generations is None:
+        return
+    for target in rechecked_targets:
+        exp = expected_generations.get(target["role"])
+        if exp is None or not _single_generation_matches(target, exp):
+            raise ExportPublicationError(
+                "ROW_STALE",
+                f"Destination generation for {label} ('{target['dest'].name}') advanced while snapshot was open.",
+            )
+
+
+def _safe_component_entry(role: str, dest: Path, state: str) -> Dict[str, str]:
+    return {"role": role, "label": dest.name, "state": state}
+
+
+def _collect_pair_blocked_destinations(
+    root_dir: Path,
+    rechecked_targets: Sequence[Mapping[str, Any]],
+) -> List[str]:
+    root_abs = Path(os.path.abspath(str(root_dir)))
+    blocked: set[str] = set()
+    for target in rechecked_targets:
+        blocked.add(target["canonical_dest"])
+        spec = target["spec"]
+        for key in ("flat_rel_parts", "owner_rel_parts"):
+            parts = spec.get(key)
+            if parts:
+                blocked.add(os.path.normcase(os.path.realpath(str(root_abs.joinpath(*parts)))))
+    return sorted(blocked)
+
+
+def _check_pair_private_budgets(
+    root_dir: Path,
+    rechecked_targets: Sequence[Mapping[str, Any]],
+    op_id: str,
+    *,
+    label: str,
+) -> None:
+    _private_meta_path(root_dir, "journal", op_id, label=f"{label} journal")
+    for idx, _target in enumerate(rechecked_targets):
+        _private_meta_path(root_dir, "backup", f"{op_id}_{idx}", label=f"{label} backup")
+
+
+def _preflight_pair_replaceability(
+    rechecked_targets: Sequence[Mapping[str, Any]],
+    *,
+    label: str,
+) -> None:
+    for target in rechecked_targets:
+        if target["status"] == "owned_repeat":
+            preflight_windows_replaceability(target["dest"], label=target["role"])
+
+
+def _cleanup_staged_items(items: Sequence[Mapping[str, Any]]) -> None:
+    for item in items:
+        if not item.get("staged_consumed"):
+            _cleanup_owned_path(item.get("staged_path"), item.get("staged_id"))
+
+
+def _stage_pair_payloads(
+    root_dir: Path,
+    rechecked_targets: Sequence[Mapping[str, Any]],
+    payloads_by_role: Mapping[str, bytes],
+    *,
+    label: str,
+) -> List[Dict[str, Any]]:
+    staged_items: List[Dict[str, Any]] = []
+    try:
+        for idx, target in enumerate(rechecked_targets):
+            role = target["role"]
+            raw = payloads_by_role[role]
+            stage_tok = f"s_{os.getpid()}_{idx}_{uuid.uuid4().hex[:10]}"
+            staged_path, staged_id = stage_bytes_exclusive_private(root_dir, stage_tok, raw, label=f"{label} stage")
+            staged_items.append({
+                "idx": idx,
+                "role": role,
+                "rechecked": target,
+                "dest": target["dest"],
+                "canonical_dest": target["canonical_dest"],
+                "payload_bytes": raw,
+                "payload_sha": _sha256_bytes(raw),
+                "staged_path": staged_path,
+                "staged_id": staged_id,
+                "staged_consumed": False,
+                "public_written": False,
+            })
+        return staged_items
+    except Exception:
+        _cleanup_staged_items(staged_items)
+        raise
+
+
+def _backup_one_prior_member(
+    root_dir: Path,
+    item: Mapping[str, Any],
+    op_id: str,
+    *,
+    label: str,
+) -> Dict[str, Any]:
+    rechecked = item["rechecked"]
+    if rechecked["status"] != "owned_repeat":
+        return {"prior_present": False, "backup_path": None, "backup_id": None, "prior_proof": None}
+    dest_path: Path = item["dest"]
+    prior_bytes = _read_existing_or_fail(dest_path, label=label)
+    prior_sha = _sha256_bytes(prior_bytes)
+    proof_info = read_ownership_proof(root_dir, item["canonical_dest"])
+    if proof_info["status"] != "valid" or prior_sha != proof_info["data"]["sha256"]:
+        raise ExportPublicationError("INVALID_STATE", f"Prior proof mismatch before backing up '{dest_path.name}'.")
+    bak_path, _ = _private_meta_path(root_dir, "backup", f"{op_id}_{item['idx']}", label=f"{label} backup")
+    bak_path, bak_id = stage_bytes_exclusive_at(bak_path, prior_bytes)
+    if _sha256_bytes(bak_path.read_bytes()) != prior_sha:
+        _cleanup_owned_path(bak_path, bak_id)
+        raise ExportPublicationError("DESK_FAILED", f"Backup integrity verification failed for '{dest_path.name}'.")
+    st = rechecked["st"]
+    return {
+        "prior_present": True,
+        "prior_st_dev": int(st.st_dev),
+        "prior_st_ino": int(st.st_ino),
+        "prior_sha256": prior_sha,
+        "prior_proof": dict(proof_info["data"]),
+        "backup_path": bak_path,
+        "backup_id": bak_id,
+    }
+
+
+def _cleanup_backup_items(backups: Sequence[Mapping[str, Any]]) -> None:
+    for bak in backups:
+        if bak.get("backup_path") is not None:
+            _cleanup_owned_path(bak["backup_path"], bak.get("backup_id"))
+
+
+def _create_pair_backups(
+    root_dir: Path,
+    staged_items: Sequence[Dict[str, Any]],
+    op_id: str,
+    *,
+    label: str,
+) -> List[Dict[str, Any]]:
+    backups: List[Dict[str, Any]] = []
+    try:
+        for item in staged_items:
+            bak = _backup_one_prior_member(root_dir, item, op_id, label=label)
+            item["backup"] = bak
+            backups.append(bak)
+        return backups
+    except Exception:
+        _cleanup_backup_items(backups)
+        raise
+
+
+def _build_pair_journal_doc(
+    root_dir: Path,
+    staged_items: Sequence[Dict[str, Any]],
+    op_id: str,
+) -> Dict[str, Any]:
+    rechecked_list = [item["rechecked"] for item in staged_items]
+    owners = sorted({
+        tsv_contracts.canonical_export_owner_json(item["rechecked"]["spec"]["owner"])
+        for item in staged_items
+    })
+    comps: List[Dict[str, Any]] = []
+    for item in staged_items:
+        bak = item["backup"]
+        comp = {
+            "role": item["role"],
+            "label": item["dest"].name,
+            "canonical_dest": item["canonical_dest"],
+            "owner": dict(item["rechecked"]["spec"]["owner"]),
+            "prior_present": bool(bak["prior_present"]),
+            "prior_st_dev": bak.get("prior_st_dev"),
+            "prior_st_ino": bak.get("prior_st_ino"),
+            "prior_sha256": bak.get("prior_sha256"),
+            "prior_proof": bak.get("prior_proof"),
+            "backup_path": str(bak["backup_path"]) if bak.get("backup_path") else None,
+            "intended_sha256": item["payload_sha"],
+            "intended_size": len(item["payload_bytes"]),
+            "phase": "pending",
+            "published_st_dev": None,
+            "published_st_ino": None,
+        }
+        item["comp"] = comp
+        comps.append(comp)
+    return {
+        "schema_version": JOURNAL_SCHEMA_VERSION,
+        "operation_id": op_id,
+        "state": "prepared",
+        "destinations": _collect_pair_blocked_destinations(root_dir, rechecked_list),
+        "owners": owners,
+        "components": comps,
+    }
+
+
+def _write_pair_journal(
+    root_dir: Path,
+    op_id: str,
+    journal_doc: Mapping[str, Any],
+    *,
+    label: str,
+) -> Path:
+    return _write_private_json_atomic(root_dir, "journal", op_id, journal_doc, label=f"{label} journal")
+
+
+def _write_pair_member_proof(
+    root_dir: Path,
+    item: Mapping[str, Any],
+    op_id: str,
+    *,
+    label: str,
+) -> None:
+    dest_path: Path = item["dest"]
+    canonical_dest: str = item["canonical_dest"]
+    final_st = _lstat_or_missing(dest_path, label=label)
+    if final_st is None or getattr(final_st, "st_nlink", 1) != 1:
+        raise ExportPublicationError("INVALID_STATE", f"Published '{dest_path.name}' has unexpected link state.")
+    proof_doc = _build_proof_payload(
+        owner=item["rechecked"]["spec"]["owner"],
+        canonical_dest=canonical_dest,
+        operation_id=op_id,
+        target_st=final_st,
+        payload_sha=item["payload_sha"],
+        payload_size=len(item["payload_bytes"]),
+    )
+    _write_private_json_atomic(root_dir, "proof", _dest_token(canonical_dest), proof_doc, label=f"{label} proof")
+    _remove_pending_if_op(root_dir, canonical_dest, op_id)
+
+
+def _replace_pair_member_public(item: Dict[str, Any], *, label: str) -> os.stat_result:
+    dest_path: Path = item["dest"]
+    staged_path: Path = item["staged_path"]
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if item["rechecked"]["status"] == "fresh":
+        _publish_fresh_exclusive(staged_path, dest_path, item["staged_id"])
+    else:
+        _assert_repeat_identity_unchanged(dest_path, item["rechecked"]["st"], label=label)
+        os.replace(staged_path, dest_path)
+    item["staged_consumed"] = True
+    item["public_written"] = True
+    new_st = _lstat_or_missing(dest_path, label=label)
+    if new_st is None:
+        raise ExportPublicationError("INVALID_STATE", f"Published '{dest_path.name}' vanished immediately.")
+    return new_st
+
+
+def _publish_pair_member_step(
+    root_dir: Path,
+    item: Dict[str, Any],
+    op_id: str,
+    journal_doc: Dict[str, Any],
+    *,
+    label: str,
+) -> None:
+    comp = item["comp"]
+    journal_doc["state"] = "replacing"
+    comp["phase"] = "replacing"
+    _write_pair_journal(root_dir, op_id, journal_doc, label=label)
+    pending_doc = {
+        "schema_version": PROOF_SCHEMA_VERSION,
+        "owner": dict(item["rechecked"]["spec"]["owner"]),
+        "canonical_dest": item["canonical_dest"],
+        "operation_id": op_id,
+        "staged_path": str(item["staged_path"]),
+        "expected_size": len(item["payload_bytes"]),
+        "expected_sha256": item["payload_sha"],
+    }
+    _write_private_json_atomic(
+        root_dir, "pending", _dest_token(item["canonical_dest"]), pending_doc, label=f"{label} pending"
+    )
+    new_st = _replace_pair_member_public(item, label=label)
+    comp["published_st_dev"] = int(new_st.st_dev)
+    comp["published_st_ino"] = int(new_st.st_ino)
+    comp["phase"] = "replaced"
+    try:
+        _write_pair_journal(root_dir, op_id, journal_doc, label=label)
+    except Exception as ack_err:
+        raise _JournalAckError(f"Failed to record journal outcome for '{item['dest'].name}': {ack_err}") from ack_err
+    _write_pair_member_proof(root_dir, item, op_id, label=label)
+    comp["phase"] = "proof_written"
+    try:
+        _write_pair_journal(root_dir, op_id, journal_doc, label=label)
+    except Exception as ack_err:
+        raise _JournalAckError(f"Failed to record proof journal ack for '{item['dest'].name}': {ack_err}") from ack_err
+
+
+def _verify_our_published_provenance(dest_path: Path, comp: Mapping[str, Any]) -> bool:
+    cur_st = _lstat_or_missing(dest_path, label="rollback target")
+    if cur_st is None or not _is_valid_regular_unshared_file(cur_st):
+        return False
+    pub_dev, pub_ino = comp.get("published_st_dev"), comp.get("published_st_ino")
+    if pub_dev and pub_ino and (int(cur_st.st_dev), int(cur_st.st_ino)) != (pub_dev, pub_ino):
+        return False
+    return _sha256_bytes(dest_path.read_bytes()) == comp["intended_sha256"]
+
+
+def _validated_backup_path(root_dir: Path, raw_backup: Optional[str]) -> Optional[Path]:
+    if not raw_backup:
+        return None
+    bak_root = Path(os.path.realpath(str(
+        Path(os.path.abspath(str(root_dir)))
+        / tsv_contracts.EXPORT_SUBDIR_NAME
+        / tsv_contracts.EXPORT_META_SUBDIR_NAME
+        / "b"
+    )))
+    cand = Path(os.path.abspath(raw_backup))
+    st = _lstat_or_missing(cand, label="backup file")
+    if st is None or not _is_valid_regular_unshared_file(st):
+        return None
+    cand_real = Path(os.path.realpath(str(cand)))
+    return cand_real if cand_real.is_relative_to(bak_root) and cand_real.suffix == ".kwbak" else None
+
+
+def _restore_prior_member_from_backup(
+    root_dir: Path,
+    dest_path: Path,
+    comp: Mapping[str, Any],
+    *,
+    label: str,
+) -> str:
+    bak_path = _validated_backup_path(root_dir, comp.get("backup_path"))
+    if bak_path is None:
+        return "uncertain"
+    bak_bytes = bak_path.read_bytes()
+    if _sha256_bytes(bak_bytes) != comp["prior_sha256"]:
+        return "uncertain"
+    stage_tok = f"rb_{os.getpid()}_{uuid.uuid4().hex[:10]}"
+    staged_bak, staged_id = stage_bytes_exclusive_private(root_dir, stage_tok, bak_bytes, label=f"{label} rollback")
+    try:
+        os.replace(staged_bak, dest_path)
+    except Exception:
+        _cleanup_owned_path(staged_bak, staged_id)
+        raise
+    restored_st = _lstat_or_missing(dest_path, label="restored destination")
+    if restored_st is None or _sha256_bytes(dest_path.read_bytes()) != comp["prior_sha256"]:
+        return "uncertain"
+    prior_proof = comp["prior_proof"]
+    regen_proof = _build_proof_payload(
+        owner=prior_proof["owner"],
+        canonical_dest=comp["canonical_dest"],
+        operation_id=prior_proof["operation_id"],
+        target_st=restored_st,
+        payload_sha=comp["prior_sha256"],
+        payload_size=len(bak_bytes),
+    )
+    _write_private_json_atomic(
+        root_dir, "proof", _dest_token(comp["canonical_dest"]), regen_proof, label=f"{label} restored proof"
+    )
+    return "restored"
+
+
+def _remove_fresh_member_on_rollback(
+    root_dir: Path,
+    dest_path: Path,
+    comp: Mapping[str, Any],
+    op_id: str,
+) -> str:
+    os.unlink(dest_path)
+    proof_info = read_ownership_proof(root_dir, comp["canonical_dest"])
+    if proof_info["status"] == "valid" and proof_info["data"]["operation_id"] == op_id:
+        _cleanup_owned_path(proof_info["path"])
+    return "removed" if _lstat_or_missing(dest_path, label="removed rollback target") is None else "uncertain"
+
+
+def _prior_identity_matches(cur_st: os.stat_result, comp: Mapping[str, Any]) -> bool:
+    prior_dev, prior_ino = comp.get("prior_st_dev"), comp.get("prior_st_ino")
+    return not (prior_dev and prior_ino) or (int(cur_st.st_dev), int(cur_st.st_ino)) == (prior_dev, prior_ino)
+
+
+def _untouched_existing_stat_valid(cur_st: Optional[os.stat_result], comp: Mapping[str, Any]) -> bool:
+    if cur_st is None or not _is_valid_regular_unshared_file(cur_st):
+        return False
+    return _prior_identity_matches(cur_st, comp)
+
+
+def _verify_untouched_member_on_rollback(
+    root_dir: Path,
+    dest_path: Path,
+    comp: Mapping[str, Any],
+) -> str:
+    cur_st = _lstat_or_missing(dest_path, label="untouched rollback check")
+    if not comp["prior_present"]:
+        return "absent" if cur_st is None else "uncertain"
+    if not _untouched_existing_stat_valid(cur_st, comp):
+        return "uncertain"
+    proof_info = read_ownership_proof(root_dir, comp["canonical_dest"])
+    if proof_info["status"] != "valid":
+        return "uncertain"
+    matched = _proof_matches_file(
+        proof_info["data"], owner=comp["owner"], canonical_dest=comp["canonical_dest"],
+        target_st=cur_st, actual_bytes=dest_path.read_bytes(),
+    )
+    return "unchanged" if matched else "uncertain"
+
+
+def _rollback_single_pair_component(
+    root_dir: Path,
+    item: Mapping[str, Any],
+    op_id: str,
+    *,
+    label: str,
+) -> str:
+    dest_path: Path = item["dest"]
+    comp = item["comp"]
+    try:
+        if not item["public_written"]:
+            return _verify_untouched_member_on_rollback(root_dir, dest_path, comp)
+        if not _verify_our_published_provenance(dest_path, comp):
+            return "preserved_external"
+        if comp["prior_present"]:
+            return _restore_prior_member_from_backup(root_dir, dest_path, comp, label=label)
+        return _remove_fresh_member_on_rollback(root_dir, dest_path, comp, op_id)
+    except Exception as rb_err:
+        logger.warning("Rollback check/restore failed for %s: %s", dest_path.name, rb_err)
+        return "uncertain"
+
+
+def _clean_pair_terminal_artifacts(
+    root_dir: Path,
+    op_id: str,
+    backups: Sequence[Mapping[str, Any]],
+) -> None:
+    _cleanup_backup_items(backups)
+    j_path, _ = _private_meta_path(root_dir, "journal", op_id, label="journal cleanup")
+    _cleanup_owned_path(j_path)
+
+
+def _build_clean_rollback_error(
+    orig_exc: Exception,
+    op_id: str,
+    component_reports: List[Dict[str, str]],
+) -> ExportPublicationError:
+    err_code = orig_exc.error_code if isinstance(orig_exc, ExportPublicationError) else "DESK_FAILED"
+    hint = "Prior files were preserved or restored cleanly; resolve the conflict and retry export."
+    effects = {
+        "prepared": False,
+        "favorites_saved": False,
+        "import_state": "not_requested",
+        "source_selection_state": "not_run",
+        "operation_id": op_id,
+        "components": component_reports,
+        "reconciliation": hint,
+    }
+    return ExportPublicationError(
+        err_code,
+        f"Paired export failed and rolled back cleanly ({op_id}): {orig_exc}",
+        details={
+            "operation_id": op_id,
+            "rollback_state": "restored",
+            "components": component_reports,
+            "reconciliation": hint,
+            "export_effects": effects,
+        },
+    )
+
+
+def _build_uncertain_rollback_error(
+    op_id: str,
+    component_reports: List[Dict[str, str]],
+    *,
+    save_to_favorites: bool,
+) -> ExportPublicationError:
+    hint = f"Inspect and reconcile affected files for operation {op_id} before retrying export."
+    effects = {
+        "prepared": True,
+        "favorites_saved": bool(save_to_favorites),
+        "import_state": "not_requested",
+        "source_selection_state": "not_run",
+        "operation_id": op_id,
+        "components": component_reports,
+        "reconciliation": hint,
+    }
+    return ExportPublicationError(
+        "DESK_FAILED",
+        f"Paired export interrupted ({op_id}); rollback could not confirm all outputs.",
+        details={
+            "operation_id": op_id,
+            "rollback_state": "uncertain",
+            "components": component_reports,
+            "reconciliation": hint,
+            "export_effects": effects,
+        },
+    )
+
+
+def _record_uncertain_journal_best_effort(
+    root_dir: Path,
+    op_id: str,
+    journal_doc: Dict[str, Any],
+    *,
+    label: str,
+) -> None:
+    journal_doc["state"] = "uncertain"
+    try:
+        _write_pair_journal(root_dir, op_id, journal_doc, label=label)
+    except Exception as j_err:
+        logger.warning("Could not update uncertain journal %s: %s", op_id, j_err)
+
+
+def _clear_pair_pending_records(
+    root_dir: Path,
+    staged_items: Sequence[Dict[str, Any]],
+    op_id: str,
+) -> None:
+    _cleanup_staged_items(staged_items)
+    for item in staged_items:
+        _remove_pending_if_op(root_dir, item["canonical_dest"], op_id)
+
+
+def _execute_pair_component_rollbacks(
+    root_dir: Path,
+    staged_items: Sequence[Dict[str, Any]],
+    op_id: str,
+    *,
+    label: str,
+) -> List[Dict[str, str]]:
+    states_by_idx: Dict[int, str] = {}
+    for item in reversed(staged_items):
+        st_name = _rollback_single_pair_component(root_dir, item, op_id, label=label)
+        states_by_idx[item["idx"]] = st_name
+        item["comp"]["phase"] = st_name
+    return [_safe_component_entry(it["role"], it["dest"], states_by_idx[it["idx"]]) for it in staged_items]
+
+
+def _mark_rolling_back_journal(
+    root_dir: Path,
+    op_id: str,
+    journal_doc: Dict[str, Any],
+    *,
+    label: str,
+) -> bool:
+    journal_doc["state"] = "rolling_back"
+    try:
+        _write_pair_journal(root_dir, op_id, journal_doc, label=label)
+        return True
+    except Exception as j_err:
+        logger.warning("Could not write rolling_back journal %s: %s", op_id, j_err)
+        return False
+
+
+def _build_journal_ack_lost_error(
+    root_dir: Path,
+    staged_items: Sequence[Dict[str, Any]],
+    journal_doc: Dict[str, Any],
+    op_id: str,
+    *,
+    save_to_favorites: bool,
+    label: str,
+) -> ExportPublicationError:
+    reports = [
+        _safe_component_entry(it["role"], it["dest"], "uncertain" if it["public_written"] else "unchanged")
+        for it in staged_items
+    ]
+    _record_uncertain_journal_best_effort(root_dir, op_id, journal_doc, label=label)
+    return _build_uncertain_rollback_error(op_id, reports, save_to_favorites=save_to_favorites)
+
+
+def _rollback_pair_and_build_error(
+    *,
+    root_dir: Path,
+    staged_items: Sequence[Dict[str, Any]],
+    backups: Sequence[Mapping[str, Any]],
+    journal_doc: Dict[str, Any],
+    op_id: str,
+    orig_exc: Exception,
+    save_to_favorites: bool,
+    label: str,
+) -> ExportPublicationError:
+    _clear_pair_pending_records(root_dir, staged_items, op_id)
+    if isinstance(orig_exc, _JournalAckError):
+        return _build_journal_ack_lost_error(
+            root_dir, staged_items, journal_doc, op_id, save_to_favorites=save_to_favorites, label=label
+        )
+    if not _mark_rolling_back_journal(root_dir, op_id, journal_doc, label=label):
+        reports = [_safe_component_entry(it["role"], it["dest"], "uncertain") for it in staged_items]
+        return _build_uncertain_rollback_error(op_id, reports, save_to_favorites=save_to_favorites)
+    reports = _execute_pair_component_rollbacks(root_dir, staged_items, op_id, label=label)
+    if all(r["state"] in _CLEAN_ROLLBACK_STATES for r in reports):
+        _clean_pair_terminal_artifacts(root_dir, op_id, backups)
+        return _build_clean_rollback_error(orig_exc, op_id, reports)
+    _record_uncertain_journal_best_effort(root_dir, op_id, journal_doc, label=label)
+    return _build_uncertain_rollback_error(op_id, reports, save_to_favorites=save_to_favorites)
+
+
+def _publish_pair_locked(
+    *,
+    root_dir: Path,
+    rechecked_targets: Sequence[Mapping[str, Any]],
+    payloads_by_role: Mapping[str, bytes],
+    op_id: str,
+    label: str,
+    save_to_favorites: bool,
+) -> Dict[str, Dict[str, Any]]:
+    _check_pair_private_budgets(root_dir, rechecked_targets, op_id, label=label)
+    _preflight_pair_replaceability(rechecked_targets, label=label)
+    staged_items = _stage_pair_payloads(root_dir, rechecked_targets, payloads_by_role, label=label)
+    backups: List[Dict[str, Any]] = []
+    try:
+        backups = _create_pair_backups(root_dir, staged_items, op_id, label=label)
+        journal_doc = _build_pair_journal_doc(root_dir, staged_items, op_id)
+        _write_pair_journal(root_dir, op_id, journal_doc, label=label)
+    except Exception:
+        _cleanup_staged_items(staged_items)
+        _cleanup_backup_items(backups)
+        raise
+    try:
+        for item in staged_items:
+            _publish_pair_member_step(root_dir, item, op_id, journal_doc, label=label)
+    except Exception as exc:
+        raise _rollback_pair_and_build_error(
+            root_dir=root_dir,
+            staged_items=staged_items,
+            backups=backups,
+            journal_doc=journal_doc,
+            op_id=op_id,
+            orig_exc=exc,
+            save_to_favorites=save_to_favorites,
+            label=label,
+        ) from exc
+    _clean_pair_terminal_artifacts(root_dir, op_id, backups)
+    return {
+        item["role"]: {
+            "role": item["role"],
+            "dest": item["dest"],
+            "canonical_dest": item["canonical_dest"],
+            "sha256": item["payload_sha"],
+        }
+        for item in staged_items
+    }
+
+
 def _recheck_all_members_locked(
     *,
     root_dir: Path,
@@ -1288,6 +2108,7 @@ def _recheck_all_members_locked(
     forbid_alias_paths: Sequence[Path],
     label: str,
     mapping: Any,
+    forbid_divert: bool = False,
 ) -> List[Dict[str, Any]]:
     is_flat = admission["mode"] == tsv_contracts.EXPORT_DEST_MODE_LEGACY_FLAT
     checked: List[Dict[str, Any]] = []
@@ -1301,7 +2122,7 @@ def _recheck_all_members_locked(
             label=label,
             forbid_alias_paths=forbid_alias_paths,
             mapping=mapping,
-            allow_divert=is_flat,
+            allow_divert=(is_flat and not forbid_divert),
             mutate_recover=True,
         )
         if rechecked["status"] == "divert":
@@ -1321,24 +2142,42 @@ def publish_member_set_locked(
     save_to_favorites: bool = True,
     forbid_alias_paths: Sequence[Path] = (),
     mapping: Any = None,
+    expected_generations: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Revalidate and publish all admitted members while caller holds sorted destination locks."""
     op_id = operation_id or f"pub_{os.getpid()}_{uuid.uuid4().hex[:12]}"
     rechecked_targets = _recheck_all_members_locked(
-        root_dir=root_dir, admission=admission,
-        forbid_alias_paths=forbid_alias_paths, label=label, mapping=mapping,
+        root_dir=root_dir,
+        admission=admission,
+        forbid_alias_paths=forbid_alias_paths,
+        label=label,
+        mapping=mapping,
+        forbid_divert=(expected_generations is not None),
     )
-    published_by_role: Dict[str, Dict[str, Any]] = {}
-    for target_info in rechecked_targets:
-        role = target_info["role"]
-        published_by_role[role] = _publish_one_member_locked(
+    _assert_expected_generations_match(rechecked_targets, expected_generations, label=label)
+    if len(rechecked_targets) > 1:
+        published_by_role = _publish_pair_locked(
             root_dir=root_dir,
-            rechecked=target_info,
-            payload_bytes=payloads_by_role[role],
-            operation_id=op_id,
+            rechecked_targets=rechecked_targets,
+            payloads_by_role=payloads_by_role,
+            op_id=op_id,
             label=label,
             save_to_favorites=save_to_favorites,
         )
+    else:
+        target_info = rechecked_targets[0]
+        if target_info["status"] == "owned_repeat":
+            preflight_windows_replaceability(target_info["dest"], label=target_info["role"])
+        published_by_role = {
+            target_info["role"]: _publish_one_member_locked(
+                root_dir=root_dir,
+                rechecked=target_info,
+                payload_bytes=payloads_by_role[target_info["role"]],
+                operation_id=op_id,
+                label=label,
+                save_to_favorites=save_to_favorites,
+            )
+        }
     return {
         "operation_id": op_id,
         "destination_mode": admission["mode"],
