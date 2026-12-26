@@ -228,7 +228,6 @@ _ROLE_KEY_ALIASES: Dict[str, str] = {
     "oxford": "classification_oxford",
     "goethe": "classification_goethe",
     "sentence": "sentence_source",
-    "sentence_idx": "sentence_index",
     "provenance": "word_provenance",
     "sentence_provenance": "text_provenance",
     "word_destination": "word_translation",
@@ -1100,6 +1099,11 @@ def _normalize_member_headers(headers: Sequence[str]) -> Tuple[List[str], Dict[s
     return clean_list, norm_to_idx
 
 
+def _norm_aggregate_role(raw_role: Any) -> str:
+    norm = _norm_mapped_role(raw_role)
+    return "sentence_index" if norm == "sentence_idx" else norm
+
+
 def _extract_member_role_bindings(
     norm_to_idx: Mapping[str, int],
     roles: Optional[Mapping[str, str]],
@@ -1112,7 +1116,7 @@ def _extract_member_role_bindings(
             continue
         norm_col = str(col_name).strip().lower()
         if norm_col in norm_to_idx:
-            norm_role = _norm_mapped_role(role_name)
+            norm_role = _norm_aggregate_role(role_name)
             prev = col_to_role.get(norm_col)
             if prev is not None and prev != norm_role:
                 raise TsvContractError(
