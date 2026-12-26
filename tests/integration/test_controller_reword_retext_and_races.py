@@ -3502,7 +3502,6 @@ def test_step722_phase2_http_f1_f6_exact_owner_revisions_cache_sse_and_contradic
                     ]
 
             base_before = _db_rows(base_zid)
-            twin_before = _db_rows(twin_zid)
             base_fp_before = env.arbiter.sessions[base_zid]["fingerprint"]
             base_rev_before = env.arbiter._session_revisions.get(base_zid, 0)
             twin_fp_before = env.arbiter.sessions[twin_zid]["fingerprint"]
@@ -3516,7 +3515,10 @@ def test_step722_phase2_http_f1_f6_exact_owner_revisions_cache_sse_and_contradic
                     "session_zid": twin_zid,
                     "language": "de",
                     "deltas": [
-                        {"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": "TWIN-EDIT"},
+                        {
+                            "row_id": 0, "sentence_idx": 1, "token_order": 1,
+                            "column": "WordDestination", "value": "TWIN-EDIT",
+                        },
                         {"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "DeskSelected", "value": "1"},
                     ],
                 },
@@ -3543,7 +3545,10 @@ def test_step722_phase2_http_f1_f6_exact_owner_revisions_cache_sse_and_contradic
                 {
                     "session_zid": missing_suffix,
                     "language": "de",
-                    "deltas": [{"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": "NOPE"}],
+                    "deltas": [{
+                        "row_id": 0, "sentence_idx": 1, "token_order": 1,
+                        "column": "WordDestination", "value": "NOPE",
+                    }],
                 },
             )
             assert st_miss == 404
@@ -3559,7 +3564,10 @@ def test_step722_phase2_http_f1_f6_exact_owner_revisions_cache_sse_and_contradic
                     {
                         "session_zid": owner_key,
                         "language": "de",
-                        "deltas": [{"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": f"OK-{owner_key}"}],
+                        "deltas": [{
+                            "row_id": 0, "sentence_idx": 1, "token_order": 1,
+                            "column": "WordDestination", "value": f"OK-{owner_key}",
+                        }],
                     },
                 )
                 assert st_ed == 200 and pay_ed.get("data", pay_ed)["session_zid"] == owner_key
@@ -3575,7 +3583,11 @@ def test_step722_phase2_http_f1_f6_exact_owner_revisions_cache_sse_and_contradic
                 assert st_del == 200 and pay_del.get("data", pay_del)["session_zid"] == owner_key
                 st_rec, pay_rec = _post_json(env.port, "/session/save-receipt", del_body)
                 rec_data = pay_rec.get("data", pay_rec)
-                assert st_rec == 200 and rec_data["status"] == "committed" and rec_data["result"]["session_zid"] == owner_key
+                assert (
+                    st_rec == 200
+                    and rec_data["status"] == "committed"
+                    and rec_data["result"]["session_zid"] == owner_key
+                )
 
             # 4. Contradictory Alpha/Beta batch over HTTP rejects cleanly with zero DB, revision, or SSE effects
             twin_pre_bad = _db_rows(twin_zid)
@@ -3588,7 +3600,10 @@ def test_step722_phase2_http_f1_f6_exact_owner_revisions_cache_sse_and_contradic
                     "session_zid": twin_zid,
                     "language": "de",
                     "deltas": [
-                        {"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": "ROLLBACK-ME"},
+                        {
+                            "row_id": 0, "sentence_idx": 1, "token_order": 1,
+                            "column": "WordDestination", "value": "ROLLBACK-ME",
+                        },
                         {
                             "row_id": 0, "sentence_idx": 1, "token_order": 1, "target_lemma": "alpha",
                             "word_id": beta_twin_id, "column": "_delete", "value": True,
@@ -3640,7 +3655,7 @@ def _make_phase3_tsv_race_env(tmp_path: Path):
 def test_step722_phase3_f3_tsv_export_save_canonical_lock_and_commit_orders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Step 7.22 Tasks 3.1, 3.3: Export and Save share one canonical TSV lock across both commit orders and path aliases."""
+    """Step 7.22 Tasks 3.1, 3.3: Export and Save share one canonical TSV lock across commit orders & aliases."""
     from kardenwort_desk import (
         ErrorCode,
         StructuredError,
@@ -3725,14 +3740,19 @@ def test_step722_phase3_f3_tsv_export_save_canonical_lock_and_commit_orders(
     with monkeypatch.context() as mp:
         mp.setattr(desk, "save_tsv_rows_safely", _pause_during_study_write)
         t_b_exp = threading.Thread(
-            target=lambda: _capture_phase3_call(orderb_exp_out, core_export, tsv_path3, [0], cfg, paths, zid=zid3, language="en")
+            target=lambda: _capture_phase3_call(
+                orderb_exp_out, core_export, tsv_path3, [0], cfg, paths, zid=zid3, language="en"
+            )
         )
         t_b_exp.start()
         assert exp_locked.wait(timeout=10)
         t_b_save = threading.Thread(
             target=lambda: _capture_phase3_call(
                 orderb_save_out, core_edit_save, alias_path3,
-                [{"row_id": 1, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": "ORDER-B-STALE"}],
+                [{
+                    "row_id": 1, "sentence_idx": 1, "token_order": 1,
+                    "column": "WordDestination", "value": "ORDER-B-STALE",
+                }],
                 cfg, paths, fingerprint=fp_orderb, zid=zid3, language="en",
             )
         )
@@ -3759,8 +3779,8 @@ def test_step722_phase3_f3_tsv_export_save_canonical_lock_and_commit_orders(
 def test_step722_phase3_f3_tsv_export_replace_failure_and_importer_lock_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Step 7.22 Task 3.3: Failed working-TSV replacement reports published artifact without dispatch; locks release before importer."""
-    from kardenwort_desk import ErrorCode, StructuredError, core_export, load_tsv_rows, save_tsv_rows_safely
+    """Step 7.22 Task 3.3: Failed TSV replace reports artifact without dispatch; locks release before importer."""
+    from kardenwort_desk import StructuredError, core_export, load_tsv_rows, save_tsv_rows_safely
 
     cfg, paths, results_dir, headers, init_rows = _make_phase3_tsv_race_env(tmp_path)
     cfg.set("settings", "send_to_anki_after_export", "true")

@@ -219,7 +219,6 @@ def test_e2e_12_batch_scope_normalization_confirmation_pagination_rejection_and_
 ) -> None:
     """Step 7.14 Task 1.2: Admin UI batch scope normalization, ordering, rejection preservation, and cache fences."""
     import json
-    import urllib.request
     from kardenwort_db import KardenwortDB
 
     db = e2e_world.adapter.db
@@ -415,7 +414,6 @@ def test_e2e_12_f7_active_assignment_badges_dropdown_filters_and_trash_restore_p
     e2e_page,
 ) -> None:
     """Step 7.14 Task 1.3: Active assignment parity across badges, dropdown, filters, cross-page selection, Trash."""
-    import urllib.request
     from kardenwort_db import KardenwortDB
 
     db = e2e_world.adapter.db
@@ -492,7 +490,6 @@ def test_e2e_12_f3_f8_mixed_browser_drop_strict_utf8_and_collision_protection(
 ) -> None:
     """Step 7.14 Task 3.3: Mixed browser drop distinguishes valid, 409 active/trashed collisions, and bad UTF-8."""
     import json
-    import urllib.request
     from kardenwort_db import KardenwortDB
 
     db = e2e_world.adapter.db
@@ -631,7 +628,6 @@ def _seed_bulk_sessions(db, items: list[tuple[str, str, str]]) -> None:
 
 
 def _snapshot_explorer_db_state(db_path, keep_project_id: int, target_project_id: int) -> dict:
-    import urllib.request
     from kardenwort_db import KardenwortDB
 
     ro_db = KardenwortDB(db_path=db_path, read_only=True)
@@ -781,7 +777,6 @@ def test_e2e_12_f1_debounce_modal_invalidation_same_filter_paging_and_stale_409(
 ) -> None:
     """Step 7.15 Task 2.1: Debounce fences open modals, same-filter paging retains scope, swap yields 409."""
     import json
-    import urllib.request
     from kardenwort_db import KardenwortDB
 
     db = e2e_world.adapter.db
@@ -918,7 +913,6 @@ def test_e2e_12_f4_f5_download_browser_drop_unicode_separators_and_metadata_roun
     e2e_page,
 ) -> None:
     """Step 7.15 Tasks 4.2 & 4.5: Authenticated download, browser drop, Unicode separators & tamper rejection."""
-    import urllib.request
     from kardenwort_db import KardenwortDB
 
     db = e2e_world.adapter.db
@@ -1075,7 +1069,6 @@ def test_e2e_12_step716_phase3_open_project_retry_identity_and_occurrence_render
 ) -> None:
     """Step 7.16 Task 3.2/3.5: Uncertain retry identity, double-dispatch fence, and Desk occurrence parity."""
     import json
-    import urllib.request
     from kardenwort_db import KardenwortDB
 
     db = e2e_world.adapter.db
@@ -1277,7 +1270,6 @@ def test_phase4_admin_v2_roundtrip_selections_raw_fallback_and_legacy_notice(e2e
     """Phase 4 Task 4.5: Admin drop preserves v2 selections, falls back to raw upload, and flags legacy TSV."""
     import json
 
-    import urllib.request
     from kardenwort_db import KardenwortDB
 
     db = e2e_world.adapter.db
@@ -2286,7 +2278,7 @@ def test_e2e_12_step722_phase3_v3_transfer_import_edit_and_cold_read(
     e2e_world: E2EWorld,
     e2e_page,
 ) -> None:
-    """Step 7.22 Task 3.5: Import v3 transfer into a fresh editable session, edit in Desk, cold-read facts & re-import original."""
+    """Step 7.22 Task 3.5: Import v3 transfer into editable session, edit in Desk, cold-read & re-import original."""
     import urllib.request
     from kardenwort_db import KardenwortDB
 
@@ -2302,7 +2294,10 @@ def test_e2e_12_step722_phase3_v3_transfer_import_edit_and_cold_read(
             "text_mode": "single",
             "source_raw_text": "Beim Haus.",
         },
-        sentences=[{"session_zid": src_zid, "sentence_index": 1, "sentence_source": "Beim Haus.", "sentence_destination": "U doma."}],
+        sentences=[{
+            "session_zid": src_zid, "sentence_index": 1,
+            "sentence_source": "Beim Haus.", "sentence_destination": "U doma.",
+        }],
         words=[
             {
                 "session_zid": src_zid, "sentence_index": 1, "token_order": 0,
@@ -2362,7 +2357,7 @@ def test_e2e_12_step722_phase3_v3_transfer_import_edit_and_cold_read(
         save_btn.click()
     e2e_page.wait_for_function("() => window.isDirty() === false")
 
-    # 4. Cold-read edited session from SQLite: edit, sparse coord, contractions, and Overview preserved; original untouched
+    # 4. Cold-read edited session from SQLite: edit, sparse coord, contractions, and Overview preserved
     cold_bundle = ro_db.get_session_bundle(editable_zid)
     assert cold_bundle is not None
     by_key = {(w["sentence_index"], w["token_order"], w["lemma"]): w for w in cold_bundle["words"]}

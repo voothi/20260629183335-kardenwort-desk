@@ -4010,7 +4010,7 @@ def test_step722_phase3_working_study_and_transfer_tsv_pure_contracts() -> None:
     """Step 7.22 Phase 3 (Task 3.2/3.4): Lossless working TSV, study formatting, and transfer classification."""
     import kardenwort_tsv_contracts as tc
 
-    # 1. Lossless working round-trip: CR, LF, CRLF, tabs, quotes, Unicode, preamble, comment-like header/data, unknown cols
+    # 1. Lossless working round-trip: CR/LF/CRLF, tabs, quotes, Unicode, preamble, comment-like data, unknown cols
     comments = ["# preamble-a", "# preamble-b"]
     headers = ["#HashHeader", "WordSource", "WordDestination", "Note", "UnknownExtra"]
     rows = [
@@ -4029,7 +4029,9 @@ def test_step722_phase3_working_study_and_transfer_tsv_pure_contracts() -> None:
             "extra-val",
         ],
     ]
-    raw_crlf_bom = tc.serialize_logical_tsv(comments, headers, rows, line_ending="\r\n", include_bom=True).encode("utf-8")
+    raw_crlf_bom = tc.serialize_logical_tsv(
+        comments, headers, rows, line_ending="\r\n", include_bom=True
+    ).encode("utf-8")
     has_bom, eol = tc.detect_tsv_file_conventions(raw_crlf_bom)
     assert has_bom is True and eol == "\r\n"
 
@@ -4040,7 +4042,7 @@ def test_step722_phase3_working_study_and_transfer_tsv_pure_contracts() -> None:
     assert classified["headers"] == headers
     assert classified["data_rows"] == rows
 
-    # 2. Study TSV confines flattening to study output & translation-marker stripping strictly to mapped translation columns
+    # 2. Study TSV confines flattening to study output & marker stripping strictly to mapped translation cols
     study_text = tc.serialize_study_tsv(headers, rows, sanitize_translations=True)
     study_lines = study_text.splitlines()
     assert len(study_lines) == 3  # header + 2 single-line data rows
@@ -4053,7 +4055,10 @@ def test_step722_phase3_working_study_and_transfer_tsv_pure_contracts() -> None:
 
     # 3. Transfer classification fails closed on corrupt, duplicate, or unsupported future version envelopes
     v3_meta = tc.build_desk_tsv_metadata_comment(
-        session={"zid": "20261225230150", "slug": "demo", "source_language": "de", "target_language": "ru", "text_mode": "single"},
+        session={
+            "zid": "20261225230150", "slug": "demo",
+            "source_language": "de", "target_language": "ru", "text_mode": "single",
+        },
         sentences=[{"sentence_index": 1, "sentence_source": "Haus."}],
         headers=["SentenceSourceIndex", "TokenOrder", "Quotation", "WordSource", "WordDestination"],
         data_rows=[["1", "0", "Haus", "Haus", "dom"]],

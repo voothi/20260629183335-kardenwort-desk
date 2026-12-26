@@ -105,7 +105,7 @@ def test_e2e_09_step722_phase6_f11_browser_import_conflict_retains_keys_and_reco
     e2e_world: E2EWorld,
     e2e_page,
 ) -> None:
-    """Step 7.22 Task 6.3: Failed/conflicting browser-state import retains localStorage/sessionStorage keys until acknowledged."""
+    """Step 7.22 Task 6.3: Conflicting browser-state import retains storage keys until acknowledged."""
     zid = e2e_world.seed_two_sentence_session("20261225060909")
     store = preference_store(e2e_world.config, e2e_world.paths)
     store.set("highlight_same_lemma", False)
@@ -152,7 +152,7 @@ def test_e2e_09_step722_phase6_f11_browser_import_conflict_retains_keys_and_reco
     )
     assert retained == {"hl": "true", "fl": "true", "card": "2"}
 
-    # Explicit retry uses reconciled revisions from 409 current -> 200 OK, commits preferences, and ONLY THEN removes keys
+    # Explicit retry uses reconciled revisions -> 200 OK, commits preferences, then removes keys
     with e2e_page.expect_response(lambda r: "/api/v1/browser-state/import" in r.url and r.status == 200):
         accept_btn.click()
 

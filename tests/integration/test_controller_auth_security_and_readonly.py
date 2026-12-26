@@ -7711,7 +7711,7 @@ def test_step721_phase2_snapshot_bool_int_coercion_final_dirty_vault_and_e7_deco
 
 
 def test_step722_phase6_f11_mandatory_typed_browser_import_revisions(tmp_path: Path) -> None:
-    """Step 7.22 Tasks 6.1-6.2: Browser state import requires safe nonnegative int revisions for every preference and view."""
+    """Step 7.22 Tasks 6.1-6.2: Browser import requires safe nonnegative int revisions for prefs and view."""
     from kardenwort_client_views import ClientViewAdapter
     from kardenwort_events import EventDispatcher
     from kardenwort_state_runtime import preference_store
@@ -7732,8 +7732,14 @@ def test_step722_phase6_f11_mandatory_typed_browser_import_revisions(tmp_path: P
                 {"session_zid": zid, "sentence_index": 2, "sentence_source": "Der Baum."},
             ],
             words=[
-                {"session_zid": zid, "sentence_index": 1, "token_order": 0, "quotation": "Haus", "lemma": "Haus", "word_destination": "dom"},
-                {"session_zid": zid, "sentence_index": 2, "token_order": 0, "quotation": "Baum", "lemma": "Baum", "word_destination": "derevo"},
+                {
+                    "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                    "quotation": "Haus", "lemma": "Haus", "word_destination": "dom",
+                },
+                {
+                    "session_zid": zid, "sentence_index": 2, "token_order": 0,
+                    "quotation": "Baum", "lemma": "Baum", "word_destination": "derevo",
+                },
             ],
         )
 
@@ -7758,7 +7764,7 @@ def test_step722_phase6_f11_mandatory_typed_browser_import_revisions(tmp_path: P
 
         global_q = EventDispatcher.get_instance().register(zid)
         try:
-            # 1. Mixed batch with absent, null, bool, str, float, negative, or unsafe (> 2^53-1) revisions -> 400, zero effects
+            # 1. Mixed batch with absent/null/bool/str/float/negative/unsafe revisions -> 400, zero effects
             bad_revs: list[Any] = [None, True, False, "1", 1.0, -1, (1 << 53)]
             for idx_b, bad_rev in enumerate(bad_revs):
                 cid = f"{idx_b:032x}"
@@ -7786,7 +7792,10 @@ def test_step722_phase6_f11_mandatory_typed_browser_import_revisions(tmp_path: P
                 )
                 assert st_v == 400, (bad_rev, st_v)
                 with store.db.get_connection(read_only=True) as conn:
-                    assert conn.execute("SELECT 1 FROM browser_state_imports WHERE client_id=?", (cid,)).fetchone() is None
+                    row_imp = conn.execute(
+                        "SELECT 1 FROM browser_state_imports WHERE client_id=?", (cid,)
+                    ).fetchone()
+                    assert row_imp is None
 
             # Absent preference revision & absent view expected_revision -> 400, zero effects
             cid_abs = "b" * 32
@@ -7814,7 +7823,7 @@ def test_step722_phase6_f11_mandatory_typed_browser_import_revisions(tmp_path: P
             assert store.snapshot()["values"]["highlight_same_lemma"] is False
             assert global_q.empty()
 
-            # 2. Well-typed stale revision (preference OR participating view) -> 409 ROW_STALE with complete current state
+            # 2. Well-typed stale revision (preference or view) -> 409 ROW_STALE with complete current state
             st_c1, pay_c1 = _post_state(
                 "/api/v1/browser-state/import",
                 {
@@ -7844,13 +7853,19 @@ def test_step722_phase6_f11_mandatory_typed_browser_import_revisions(tmp_path: P
             assert st_c2 == 409 and pay_c2.get("error_code") == "ROW_STALE", (st_c2, pay_c2)
             assert store.snapshot()["values"]["highlight_same_lemma"] is False
             with store.db.get_connection(read_only=True) as conn:
-                assert conn.execute("SELECT 1 FROM browser_state_imports WHERE client_id=?", (client_main,)).fetchone() is None
+                row_main = conn.execute(
+                    "SELECT 1 FROM browser_state_imports WHERE client_id=?", (client_main,)
+                ).fetchone()
+                assert row_main is None
 
-            # 3. Positive siblings: new preference rev 0 + expired view rev 0 restarts at rev 1; repeat is no-op
+            # 3. Positive siblings: new pref rev 0 + expired view rev 0 restarts at rev 1; repeat is no-op
             cid_exp = "c" * 32
             view_adapter.set(zid, cid_exp, 2, [], expected_revision=0)
             with store.db.get_connection() as conn:
-                conn.execute("UPDATE client_view_state SET touched_at = 1 WHERE session_zid=? AND client_id=?", (zid, cid_exp))
+                conn.execute(
+                    "UPDATE client_view_state SET touched_at = 1 WHERE session_zid=? AND client_id=?",
+                    (zid, cid_exp),
+                )
             st_ok, pay_ok = _post_state(
                 "/api/v1/browser-state/import",
                 {

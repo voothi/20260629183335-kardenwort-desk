@@ -333,7 +333,7 @@ def test_e2e_07_step722_delete_save_wrong_missing_owner_and_suffixed_undo_recove
     e2e_world: E2EWorld,
     e2e_page,
 ) -> None:
-    """Step 7.22 Task 2.5: Suffixed-session Delete Save rejects wrong/missing owner, recovers via receipt, and Undoes cleanly."""
+    """Step 7.22 Task 2.5: Suffixed Delete Save rejects wrong/missing owner, recovers via receipt, and Undoes."""
     base_zid = "20261225060709"
     twin_zid = "20261225060709-1"
     e2e_world.seed_two_sentence_session(base_zid)
@@ -436,7 +436,11 @@ def test_e2e_07_step722_delete_save_wrong_missing_owner_and_suffixed_undo_recove
             window.__releaseUndoSave722 = null;
             let intercepted = false;
             window.fetch = function(url, opts) {
-                if (!intercepted && String(url).indexOf('/session/save') !== -1 && String(url).indexOf('save-receipt') === -1) {
+                if (
+                    !intercepted
+                    && String(url).indexOf('/session/save') !== -1
+                    && String(url).indexOf('save-receipt') === -1
+                ) {
                     intercepted = true;
                     return window.__origFetch722_07.apply(this, arguments).then((realResp) => {
                         window.__undoSaveHit722 = true;
@@ -462,7 +466,8 @@ def test_e2e_07_step722_delete_save_wrong_missing_owner_and_suffixed_undo_recove
         e2e_page.keyboard.press("Enter")
         e2e_page.evaluate("() => window.__releaseUndoSave722()")
         e2e_page.wait_for_function(
-            "() => { const d = JSON.parse(window.getDeltas()); return d.length === 1 && d[0].value === 'baum-after-undo-delay'; }"
+            "() => { const d = JSON.parse(window.getDeltas()); "
+            "return d.length === 1 && d[0].value === 'baum-after-undo-delay'; }"
         )
     finally:
         e2e_page.evaluate("() => { if (window.__origFetch722_07) window.fetch = window.__origFetch722_07; }")

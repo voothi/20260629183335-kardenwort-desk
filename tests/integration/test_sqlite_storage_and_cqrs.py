@@ -6084,8 +6084,12 @@ def test_step722_phase2_f1_f6_exact_key_save_receipts_and_selector_agreement(tmp
     project_zid = "project_7"
     cased_zid = "Lesson_One"
 
-    base_ids = _step722_seed_owner(adapter, base_zid, [(1, 1, "alpha", "base-alpha", 0), (1, 2, "beta", "base-beta", 0)])
-    twin_ids = _step722_seed_owner(adapter, twin_zid, [(1, 1, "alpha", "twin-alpha", 0), (1, 2, "beta", "twin-beta", 0)])
+    base_ids = _step722_seed_owner(
+        adapter, base_zid, [(1, 1, "alpha", "base-alpha", 0), (1, 2, "beta", "base-beta", 0)]
+    )
+    _step722_seed_owner(
+        adapter, twin_zid, [(1, 1, "alpha", "twin-alpha", 0), (1, 2, "beta", "twin-beta", 0)]
+    )
     _step722_seed_owner(adapter, text_zid, [(1, 1, "gamma", "lesson-gamma", 0)])
     _step722_seed_owner(adapter, project_zid, [(1, 1, "delta", "proj-delta", 0)])
     _step722_seed_owner(adapter, cased_zid, [(1, 1, "eps", "cased-eps", 0)])
@@ -6194,7 +6198,7 @@ def test_step722_phase2_f1_f6_exact_key_save_receipts_and_selector_agreement(tmp
 
     # 5. F6 (Task 2.4): Contradictory Alpha/Beta batch rejects ALL deltas atomically before any mutation
     f6_zid = "20261225224366"
-    f6_ids = _step722_seed_owner(
+    _step722_seed_owner(
         adapter,
         f6_zid,
         [
@@ -6252,10 +6256,16 @@ def test_step722_phase2_f1_f6_exact_key_save_receipts_and_selector_agreement(tmp
             "word_id": alpha_s1_id, "column": "WordDestination", "value": "corrupt",
         }],
         # Invalid selector types: bool word_id, float word_id, zero word_id, non-string lemma
-        [{"row_id": 0, "sentence_idx": 1, "token_order": 1, "word_id": True, "column": "WordDestination", "value": "x"}],
+        [{
+            "row_id": 0, "sentence_idx": 1, "token_order": 1,
+            "word_id": True, "column": "WordDestination", "value": "x",
+        }],
         [{"row_id": 0, "sentence_idx": 1, "token_order": 1, "word_id": 1.5, "column": "WordDestination", "value": "x"}],
         [{"row_id": 0, "sentence_idx": 1, "token_order": 1, "word_id": 0, "column": "WordDestination", "value": "x"}],
-        [{"row_id": 0, "sentence_idx": 1, "token_order": 1, "target_lemma": 123, "column": "WordDestination", "value": "x"}],
+        [{
+            "row_id": 0, "sentence_idx": 1, "token_order": 1,
+            "target_lemma": 123, "column": "WordDestination", "value": "x",
+        }],
         # Overview zero with contradictory target_sentence_idx vs word_id
         [{
             "row_id": 0, "sentence_idx": 0, "overview": True, "target_sentence_idx": 2,
@@ -6340,8 +6350,15 @@ def test_step722_phase2_f1_f6_exact_key_save_receipts_and_selector_agreement(tmp
         desk.core_edit_save(
             f6_zid,
             [
-                {"row_id": 0, "sentence_idx": None, "token_order": 1, "column": "_delete", "value": False, "restore": valid_restore},
-                {"row_id": 1, "sentence_idx": 1, "token_order": 2, "column": "_delete", "value": False, "restore": [{"session_zid": "wrong-owner", "token_order": 2}]},
+                {
+                    "row_id": 0, "sentence_idx": None, "token_order": 1,
+                    "column": "_delete", "value": False, "restore": valid_restore,
+                },
+                {
+                    "row_id": 1, "sentence_idx": 1, "token_order": 2,
+                    "column": "_delete", "value": False,
+                    "restore": [{"session_zid": "wrong-owner", "token_order": 2}],
+                },
             ],
             cfg,
             paths,
@@ -6352,7 +6369,10 @@ def test_step722_phase2_f1_f6_exact_key_save_receipts_and_selector_agreement(tmp
     # Clean Undo succeeds atomically
     desk.core_edit_save(
         f6_zid,
-        [{"row_id": 0, "sentence_idx": None, "token_order": 1, "column": "_delete", "value": False, "restore": valid_restore}],
+        [{
+            "row_id": 0, "sentence_idx": None, "token_order": 1,
+            "column": "_delete", "value": False, "restore": valid_restore,
+        }],
         cfg,
         paths,
         language="en",
@@ -6368,7 +6388,10 @@ def test_step722_phase2_f1_f6_exact_key_save_receipts_and_selector_agreement(tmp
         cfg.write(cf)
     cli_deltas_path = tmp_path / "cli_deltas.json"
     cli_deltas_path.write_text(
-        json.dumps([{"row_id": 0, "sentence_idx": 1, "token_order": 1, "column": "WordDestination", "value": "cli-twin-ack"}]),
+        json.dumps([{
+            "row_id": 0, "sentence_idx": 1, "token_order": 1,
+            "column": "WordDestination", "value": "cli-twin-ack",
+        }]),
         encoding="utf-8",
     )
     base_before_cli = _step722_cold_words(db_path, base_zid)[0]["word_destination"]

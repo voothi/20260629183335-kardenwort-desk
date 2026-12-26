@@ -92,7 +92,10 @@ def test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_b
     twin_zid = "20261225060409-1"
     e2e_world.seed_two_sentence_session(base_zid)
     e2e_world.seed_two_sentence_session(twin_zid)
-    base_before = [w["word_destination"] for w in sorted(e2e_world.get_words(base_zid), key=lambda w: w["sentence_index"])]
+    base_before = [
+        w["word_destination"]
+        for w in sorted(e2e_world.get_words(base_zid), key=lambda w: w["sentence_index"])
+    ]
 
     e2e_world.open_desk(e2e_page, twin_zid)
     expect(e2e_page.get_by_test_id("kw-tab-chip-2")).to_have_attribute("aria-selected", "true")
@@ -136,7 +139,10 @@ def test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_b
                     window.__saveHit722 = true;
                     return new Promise((resolve) => {
                         window.__releaseSave722 = () => resolve(new Response(
-                            JSON.stringify({status: 'success', data: {status: 'success', session_zid: wrongZid, fingerprint: 'wrong-fp'}}),
+                            JSON.stringify({
+                                status: 'success',
+                                data: {status: 'success', session_zid: wrongZid, fingerprint: 'wrong-fp'}
+                            }),
                             {status: 200, headers: {'Content-Type': 'application/json'}}
                         ));
                     });
@@ -168,8 +174,14 @@ def test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_b
         e2e_page.evaluate("() => { if (window.__origFetch722) window.fetch = window.__origFetch722; }")
 
     # Prefix sibling untouched; twin still uncommitted
-    assert [w["word_destination"] for w in sorted(e2e_world.get_words(base_zid), key=lambda w: w["sentence_index"])] == base_before
-    assert [w["word_destination"] for w in sorted(e2e_world.get_words(twin_zid), key=lambda w: w["sentence_index"])] == ["дом", "дерево"]
+    assert [
+        w["word_destination"]
+        for w in sorted(e2e_world.get_words(base_zid), key=lambda w: w["sentence_index"])
+    ] == base_before
+    assert [
+        w["word_destination"]
+        for w in sorted(e2e_world.get_words(twin_zid), key=lambda w: w["sentence_index"])
+    ] == ["дом", "дерево"]
 
     # 3. Dependent action (Export) is blocked if Save acknowledgement returns wrong owner
     export_requests: list[str] = []
@@ -225,7 +237,8 @@ def test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_b
         e2e_page.evaluate("() => window.__releaseReal722()")
         # First reply acknowledged twin-first & twin-second-newer, leaving ONLY twin-first-v2 dirty!
         e2e_page.wait_for_function(
-            "() => { const d = JSON.parse(window.getDeltas()); return d.length === 1 && d[0].value === 'twin-first-v2'; }"
+            "() => { const d = JSON.parse(window.getDeltas()); "
+            "return d.length === 1 && d[0].value === 'twin-first-v2'; }"
         )
         assert e2e_page.evaluate("() => window.isDirty()") is True
     finally:
@@ -235,11 +248,17 @@ def test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_b
     with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
         save_btn.click()
     expect(save_btn).to_be_disabled()
-    assert [w["word_destination"] for w in sorted(e2e_world.get_words(twin_zid), key=lambda w: w["sentence_index"])] == [
+    assert [
+        w["word_destination"]
+        for w in sorted(e2e_world.get_words(twin_zid), key=lambda w: w["sentence_index"])
+    ] == [
         "twin-first-v2",
         "twin-second-newer",
     ]
-    assert [w["word_destination"] for w in sorted(e2e_world.get_words(base_zid), key=lambda w: w["sentence_index"])] == base_before
+    assert [
+        w["word_destination"]
+        for w in sorted(e2e_world.get_words(base_zid), key=lambda w: w["sentence_index"])
+    ] == base_before
 
     # 5. Native bridge captureSaveSnapshot / acknowledgeSaveSnapshot rejects missing/wrong owner and recovers cleanly
     trans_cell = e2e_page.get_by_test_id("kw-cell-translation").first
@@ -257,17 +276,27 @@ def test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_b
             out.dirtyAfterEmpty = window.isDirty();
 
             const snap2 = window.captureSaveSnapshot();
-            try { window.acknowledgeSaveSnapshot(snap2, JSON.stringify({status: 'success'})); out.missingOwnerErr = null; }
+            try {
+                window.acknowledgeSaveSnapshot(snap2, JSON.stringify({status: 'success'}));
+                out.missingOwnerErr = null;
+            }
             catch (e) { out.missingOwnerErr = String(e.message || e); }
             out.dirtyAfterMissing = window.isDirty();
 
             const snap3 = window.captureSaveSnapshot();
-            try { window.acknowledgeSaveSnapshot(snap3, JSON.stringify({status: 'success', session_zid: baseZid})); out.wrongOwnerErr = null; }
+            try {
+                window.acknowledgeSaveSnapshot(
+                    snap3, JSON.stringify({status: 'success', session_zid: baseZid})
+                );
+                out.wrongOwnerErr = null;
+            }
             catch (e) { out.wrongOwnerErr = String(e.message || e); }
             out.dirtyAfterWrong = window.isDirty();
 
             const snap4 = window.captureSaveSnapshot();
-            out.dirtyAfterValid = window.acknowledgeSaveSnapshot(snap4, JSON.stringify({status: 'success', session_zid: twinZid}));
+            out.dirtyAfterValid = window.acknowledgeSaveSnapshot(
+                snap4, JSON.stringify({status: 'success', session_zid: twinZid})
+            );
             return out;
         }""",
         {"baseZid": base_zid, "twinZid": twin_zid},

@@ -8507,7 +8507,6 @@ def test_step722_phase3_f2_f3_f7_working_files_canonical_lock_and_transfer_prote
     import urllib.request
     import kardenwort_tsv_contracts as tsv_contracts
     from kardenwort_desk import (
-        ErrorCode,
         StructuredError,
         compute_content_fingerprint,
         core_edit_save,
@@ -8662,7 +8661,10 @@ def test_step722_phase3_f2_f3_f7_working_files_canonical_lock_and_transfer_prote
                 "text_mode": "single",
                 "source_raw_text": "Beim Haus.",
             },
-            sentences=[{"session_zid": src_zid, "sentence_index": 1, "sentence_source": "Beim Haus.", "sentence_destination": "U doma."}],
+            sentences=[{
+                "session_zid": src_zid, "sentence_index": 1,
+                "sentence_source": "Beim Haus.", "sentence_destination": "U doma.",
+            }],
             words=[
                 {
                     "session_zid": src_zid, "sentence_index": 1, "token_order": 0,
@@ -8704,7 +8706,10 @@ def test_step722_phase3_f2_f3_f7_working_files_canonical_lock_and_transfer_prote
         with pytest.raises(StructuredError) as edit_v3_err:
             core_edit_save(
                 renamed_v3,
-                [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "bei", "column": "WordDestination", "value": "broken"}],
+                [{
+                    "row_id": 0, "sentence_idx": 1, "token_order": 0,
+                    "target_lemma": "bei", "column": "WordDestination", "value": "broken",
+                }],
                 tsv_cfg,
                 tsv_paths,
                 language="de",
@@ -8735,15 +8740,18 @@ def test_step722_phase3_f2_f3_f7_working_files_canonical_lock_and_transfer_prote
                 core_export(bad_transfer, [0], tsv_cfg, tsv_paths, language="de")
             assert bad_transfer.read_bytes() == bad_before
 
-        # Validated read-only study export from renamed v3 writes a distinct study file with source_selection_skipped=True
+        # Validated read-only study export from renamed v3 writes a distinct file with source_selection_skipped=True
         exp_v3 = core_export(renamed_v3, [1], tsv_cfg, tsv_paths, zid="20261225230199", language="de")
         assert exp_v3.get("source_selection_skipped") is True
         assert renamed_v3.read_bytes() == v3_bytes
         v3_study_path = Path(str(exp_v3["output"]).replace("SUCCESS: Exported to ", "").strip())
         assert v3_study_path.is_file() and not os.path.samefile(renamed_v3, v3_study_path)
 
-        # Supported historical v1 and v2 transfers remain readable, refuse in-place edit, and support read-only study export
-        hist_headers = ["SentenceSourceIndex", "TokenOrder", "SentenceSource", "Quotation", "WordSource", "WordDestination", "DeskSelected"]
+        # Supported historical v1 and v2 transfers remain readable, refuse edits, and allow read-only study export
+        hist_headers = [
+            "SentenceSourceIndex", "TokenOrder", "SentenceSource",
+            "Quotation", "WordSource", "WordDestination", "DeskSelected",
+        ]
         hist_row = ["1", "0", "Das Haus.", "Haus", "Haus", "dom", "1"]
         hist_hdr_sha = tsv_contracts.compute_tsv_headers_sha256(hist_headers)
         hist_row_sha = tsv_contracts.compute_tsv_row_sha256(hist_row, header_count=len(hist_headers))
@@ -8816,7 +8824,10 @@ def test_step722_phase3_f2_f3_f7_working_files_canonical_lock_and_transfer_prote
             # Edit the new SQLite session and cold-read sparse coords, contractions, and Overview
             core_edit_save(
                 fresh_zid,
-                [{"row_id": 2, "sentence_idx": 1, "token_order": 5, "column": "WordDestination", "value": f"dom-edited-{idx_imp}"}],
+                [{
+                    "row_id": 2, "sentence_idx": 1, "token_order": 5,
+                    "column": "WordDestination", "value": f"dom-edited-{idx_imp}",
+                }],
                 cfg,
                 paths,
                 language="de",
@@ -8882,7 +8893,10 @@ def _step722_p4_seed_session(
             "text_mode": "single",
             "source_raw_text": f"{lemma}.",
         },
-        sentences=[{"session_zid": zid, "sentence_index": 1, "sentence_source": f"{lemma}.", "sentence_destination": f"{word_dest}."}],
+        sentences=[{
+            "session_zid": zid, "sentence_index": 1,
+            "sentence_source": f"{lemma}.", "sentence_destination": f"{word_dest}.",
+        }],
         words=[{
             "session_zid": zid,
             "sentence_index": 1,
@@ -8898,7 +8912,7 @@ def _step722_p4_seed_session(
 def test_step722_phase4_f4_f8_bounded_destination_ownership_and_failure_boundaries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Step 7.22 Tasks 4.1, 4.2, 4.4: Bounded distinct export ownership, Cat/Dog isolation, overlength & detached inputs."""
+    """Step 7.22 Tasks 4.1, 4.2, 4.4: Bounded distinct export ownership, Cat/Dog isolation & detached inputs."""
     import os
     from kardenwort_desk import ErrorCode, StructuredError
 
@@ -8918,7 +8932,10 @@ def test_step722_phase4_f4_f8_bounded_destination_ownership_and_failure_boundari
         _step722_p4_seed_session(db, "lesson", "one-test", "Dog", "sobaka")
         st_cat, pay_cat = _step722_p4_post_export(
             fx.base_url, fx.token, "/session/export",
-            {"session_zid": "lesson-one", "language": "en", "target_coordinates": [{"sentence_idx": 1, "token_order": 0}]},
+            {
+                "session_zid": "lesson-one", "language": "en",
+                "target_coordinates": [{"sentence_idx": 1, "token_order": 0}],
+            },
         )
         st_dog, pay_dog = _step722_p4_post_export(
             fx.base_url, fx.token, "/api/v1/export",
@@ -8936,7 +8953,10 @@ def test_step722_phase4_f4_f8_bounded_destination_ownership_and_failure_boundari
         # Same-owner repeat export updates the exact same owned path cleanly
         st_cat2, pay_cat2 = _step722_p4_post_export(
             fx.base_url, fx.token, "/session/export",
-            {"session_zid": "lesson-one", "language": "en", "target_coordinates": [{"sentence_idx": 1, "token_order": 0}]},
+            {
+                "session_zid": "lesson-one", "language": "en",
+                "target_coordinates": [{"sentence_idx": 1, "token_order": 0}],
+            },
         )
         assert st_cat2 == 200
         cat_path2 = Path(str(pay_cat2["data"]["output"]).replace("SUCCESS: Exported to ", "").strip())
@@ -8946,7 +8966,10 @@ def test_step722_phase4_f4_f8_bounded_destination_ownership_and_failure_boundari
         _step722_p4_seed_session(db, "Lesson", "one-test", "Wolf", "volk")
         st_wolf, pay_wolf = _step722_p4_post_export(
             fx.base_url, fx.token, "/session/export",
-            {"session_zid": "Lesson", "language": "en", "target_coordinates": [{"sentence_idx": 1, "token_order": 0}]},
+            {
+                "session_zid": "Lesson", "language": "en",
+                "target_coordinates": [{"sentence_idx": 1, "token_order": 0}],
+            },
         )
         assert st_wolf == 200
         wolf_path = Path(str(pay_wolf["data"]["output"]).replace("SUCCESS: Exported to ", "").strip())
@@ -9003,8 +9026,14 @@ def test_step722_phase4_f4_f8_bounded_destination_ownership_and_failure_boundari
                 {"session_zid": det_zid, "sentence_index": 2, "sentence_source": "Two."},
             ],
             words=[
-                {"session_zid": det_zid, "sentence_index": 1, "token_order": 0, "quotation": "One", "lemma": "One", "word_destination": "odin", "selected": 0},
-                {"session_zid": det_zid, "sentence_index": 2, "token_order": 0, "quotation": "Two", "lemma": "Two", "word_destination": "dva", "selected": 0},
+                {
+                    "session_zid": det_zid, "sentence_index": 1, "token_order": 0,
+                    "quotation": "One", "lemma": "One", "word_destination": "odin", "selected": 0,
+                },
+                {
+                    "session_zid": det_zid, "sentence_index": 2, "token_order": 0,
+                    "quotation": "Two", "lemma": "Two", "word_destination": "dva", "selected": 0,
+                },
             ],
         )
         captured_detached_paths: list[Path] = []
@@ -9033,9 +9062,9 @@ def test_step722_phase4_f4_f8_bounded_destination_ownership_and_failure_boundari
 def test_step722_phase4_f5_f8_single_snapshot_admission_and_fault_boundaries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Step 7.22 Tasks 4.1, 4.3, 4.5: Single-snapshot SQLite export admission, stale 409, and staging/replace/commit/import faults."""
+    """Step 7.22 Tasks 4.1, 4.3, 4.5: Single-snapshot SQLite export admission, stale 409 & fault boundaries."""
     import os
-    from kardenwort_desk import ErrorCode, StructuredError, canonical_sqlite_fingerprint
+    from kardenwort_desk import StructuredError, canonical_sqlite_fingerprint
 
     with _AdminControllerFixture(tmp_path / "p4_f5", token="p4-f5-tok") as fx:
         db: KardenwortDB = fx.env["db"]
@@ -9048,7 +9077,7 @@ def test_step722_phase4_f5_f8_single_snapshot_admission_and_fault_boundaries(
         cfg.set("settings", "save_to_favorites_on_export", "true")
         cfg.set("settings", "favorites_prefix", "")
 
-        # 1. F5: Concurrent Save mutates WordDestination before export admission -> BOTH HTTP endpoints return 409 ROW_STALE
+        # 1. F5: Concurrent Save mutates WordDestination before export -> BOTH endpoints return 409 ROW_STALE
         #        with zero file output and zero selection mutation.
         f5_zid = "20261225231011"
         _step722_p4_seed_session(db, f5_zid, "snap-race", "Haus", "OLD-DEST", selected=0)
@@ -9059,8 +9088,17 @@ def test_step722_phase4_f5_f8_single_snapshot_admission_and_fault_boundaries(
             conn2.execute("UPDATE words SET word_destination = 'NEW-EDIT' WHERE session_zid = ?;", (f5_zid,))
 
         for endpoint, body in (
-            ("/session/export", {"session_zid": f5_zid, "language": "en", "fingerprint": fp_old, "target_coordinates": [{"sentence_idx": 1, "token_order": 0}]}),
-            ("/api/v1/export", {"session_zid": f5_zid, "language": "en", "fingerprint": fp_old, "selected_row_ids": [0]}),
+            (
+                "/session/export",
+                {
+                    "session_zid": f5_zid, "language": "en", "fingerprint": fp_old,
+                    "target_coordinates": [{"sentence_idx": 1, "token_order": 0}],
+                },
+            ),
+            (
+                "/api/v1/export",
+                {"session_zid": f5_zid, "language": "en", "fingerprint": fp_old, "selected_row_ids": [0]},
+            ),
         ):
             st_stale, pay_stale = _step722_p4_post_export(fx.base_url, fx.token, endpoint, body)
             assert st_stale == 409 and pay_stale.get("error_code") == "ROW_STALE", (endpoint, st_stale, pay_stale)
@@ -9071,7 +9109,10 @@ def test_step722_phase4_f5_f8_single_snapshot_admission_and_fault_boundaries(
         fp_fresh = canonical_sqlite_fingerprint(adapter.restore_session(f5_zid))
         st_ok, pay_ok = _step722_p4_post_export(
             fx.base_url, fx.token, "/session/export",
-            {"session_zid": f5_zid, "language": "en", "fingerprint": fp_fresh, "target_coordinates": [{"sentence_idx": 1, "token_order": 0}]},
+            {
+                "session_zid": f5_zid, "language": "en", "fingerprint": fp_fresh,
+                "target_coordinates": [{"sentence_idx": 1, "token_order": 0}],
+            },
         )
         assert st_ok == 200, pay_ok
         pub_path = Path(str(pay_ok["data"]["output"]).replace("SUCCESS: Exported to ", "").strip())
@@ -9079,14 +9120,12 @@ def test_step722_phase4_f5_f8_single_snapshot_admission_and_fault_boundaries(
         assert db.get_words_by_session(f5_zid)[0]["selected"] == 1
         prior_bytes = pub_path.read_bytes()
 
-        # 2. Failed os.replace on BOTH first export (new session) and repeat export (existing artifact)
-        #    keeps cold selected=0, preserves prior artifact bit-for-bit, leaves 0 scratch files, and dispatches 0 importers.
+        # 2. Failed os.replace on first & repeat export keeps selected=0, preserves prior file, 0 scratch/dispatches.
         rep_zid = "20261225231012"
         _step722_p4_seed_session(db, rep_zid, "fail-first", "Tree", "derevo", selected=0)
         importer_hits: list[Any] = []
         monkeypatch.setattr(desk, "run_detached_import", lambda *a, **kw: (importer_hits.append(a) or (1, "log")))
 
-        orig_replace = os.replace
         with monkeypatch.context() as mp:
             mp.setattr(os, "replace", lambda src, dst: (_ for _ in ()).throw(PermissionError("Simulated replace deny")))
             # First export fails -> selected stays 0, no artifact
@@ -9125,9 +9164,10 @@ def test_step722_phase4_f5_f8_single_snapshot_admission_and_fault_boundaries(
 def test_step722_phase4_f5_f8_post_publication_commit_failure_and_hardlink_guard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Step 7.22 Tasks 4.2, 4.5: Post-publication commit failure preserves artifact without dispatch; hardlinked file refused."""
+    """Step 7.22 Tasks 4.2, 4.5: Post-publication commit failure preserves artifact; hardlinked file refused."""
     import contextlib
     import os
+    import sqlite3
     from kardenwort_desk import ErrorCode, StructuredError
 
     with _AdminControllerFixture(tmp_path / "p4_commit", token="p4-com-tok") as fx:
@@ -9154,7 +9194,7 @@ def test_step722_phase4_f5_f8_post_publication_commit_failure_and_hardlink_guard
         assert unrelated.read_text(encoding="utf-8") == "UNRELATED-OWNER-DATA\n"
         assert db.get_words_by_session(hl_zid)[0]["selected"] == 0
 
-        # 2. Failed SQLite commit AFTER os.replace publication preserves published file, keeps selected=0, and skips dispatch
+        # 2. Failed SQLite commit AFTER os.replace keeps published file, selected=0, and skips dispatch
         cf_zid = "20261225231022"
         _step722_p4_seed_session(db, cf_zid, "commit-fail", "Stone", "kamen", selected=0)
         importer_hits: list[Any] = []
@@ -9185,7 +9225,7 @@ def test_step722_phase4_f5_f8_post_publication_commit_failure_and_hardlink_guard
 
 
 def test_step722_phase6_f12_project_aggregate_role_and_header_alignment(tmp_path: Path) -> None:
-    """Step 7.22 Tasks 6.4-6.5: aggregate_project_materials aligns heterogeneous extras, moved roles, Overview, contractions & rejects duplicates."""
+    """Step 7.22 Tasks 6.4-6.5: aggregate_project_materials aligns extras, moved roles, Overview & contractions."""
     import csv
     from kardenwort_desk import ErrorCode, StructuredError
 
@@ -9238,11 +9278,15 @@ def test_step722_phase6_f12_project_aggregate_role_and_header_alignment(tmp_path
             }],
         )
 
-        # 1. Test BOTH member orders ([Bird, Cloud] and [Cloud, Bird]) -> CustomA & CustomB aligned with zero cross-column bleed
+        # 1. Test BOTH member orders ([Bird, Cloud] and [Cloud, Bird]) -> CustomA & CustomB aligned
         for label, order_zids in (("bird-first", (z_bird, z_cloud)), ("cloud-first", (z_cloud, z_bird))):
             root_id = db.create_project(title=f"Root-{label}", slug=f"root-{label}", description="Root desc")
-            child_a = db.create_project(title="PartA", slug=f"parta-{label}", parent_id=root_id, description="PartA desc")
-            child_b = db.create_project(title="PartB", slug=f"partb-{label}", parent_id=root_id, description="PartB desc")
+            child_a = db.create_project(
+                title="PartA", slug=f"parta-{label}", parent_id=root_id, description="PartA desc"
+            )
+            child_b = db.create_project(
+                title="PartB", slug=f"partb-{label}", parent_id=root_id, description="PartB desc"
+            )
             assert db.link_session_to_project(child_a, order_zids[0]) is True
             assert db.link_session_to_project(child_b, order_zids[1]) is True
 
@@ -9258,7 +9302,7 @@ def test_step722_phase6_f12_project_aggregate_role_and_header_alignment(tmp_path
             assert "CustomA" in header_row and "CustomB" in header_row, header_row
 
             by_lemma = {r["WordSource"]: r for r in records}
-            # Contraction member 'der' (child selected) + 'bird' (Overview selected) + 'cloud' (child selected); 'bei' unselected!
+            # Contraction 'der' (child) + 'bird' (Overview) + 'cloud' (child); 'bei' unselected
             assert set(by_lemma.keys()) == {"der", "bird", "cloud"}, by_lemma
             assert by_lemma["bird"]["CustomA"] == "ValA" and by_lemma["bird"]["CustomB"] == ""
             assert by_lemma["der"]["CustomA"] == "ValDer" and by_lemma["der"]["CustomB"] == ""
@@ -9267,8 +9311,10 @@ def test_step722_phase6_f12_project_aggregate_role_and_header_alignment(tmp_path
             # Verify deterministic member ordering and hierarchical deck paths
             expected_order = ["der", "bird", "cloud"] if label == "bird-first" else ["cloud", "der", "bird"]
             assert [r["WordSource"] for r in records] == expected_order
-            assert by_lemma["bird"]["Deck"].endswith(f"Root-{label}::PartA" if label == "bird-first" else f"Root-{label}::PartB")
-            assert by_lemma["cloud"]["Deck"].endswith(f"Root-{label}::PartB" if label == "bird-first" else f"Root-{label}::PartA")
+            bird_suffix = f"Root-{label}::PartA" if label == "bird-first" else f"Root-{label}::PartB"
+            cloud_suffix = f"Root-{label}::PartB" if label == "bird-first" else f"Root-{label}::PartA"
+            assert by_lemma["bird"]["Deck"].endswith(bird_suffix)
+            assert by_lemma["cloud"]["Deck"].endswith(cloud_suffix)
 
             meta_json = json.loads(json_file.read_text(encoding="utf-8"))
             assert meta_json["total_sessions"] == 2
@@ -9284,7 +9330,8 @@ def test_step722_phase6_f12_project_aggregate_role_and_header_alignment(tmp_path
         assert db.link_session_to_project(homo_pid, z_homo1) is True
         assert db.link_session_to_project(homo_pid, z_homo2) is True
         homo_agg = aggregate_project_materials(homo_pid, config=cfg, resolved_paths=paths, language="en")
-        homo_rows = list(csv.DictReader(Path(homo_agg["tsv_path"]).read_text(encoding="utf-8").splitlines(), delimiter="\t"))
+        homo_lines = Path(homo_agg["tsv_path"]).read_text(encoding="utf-8").splitlines()
+        homo_rows = list(csv.DictReader(homo_lines, delimiter="\t"))
         assert [r["WordSource"] for r in homo_rows] == ["Oak", "Pine"]
         assert homo_agg["total_sessions"] == 2 and homo_agg["total_words"] == 2
 
@@ -9306,14 +9353,18 @@ def test_step722_phase6_f12_project_aggregate_role_and_header_alignment(tmp_path
         after_files = set(fav_dir.rglob("*")) if fav_dir.exists() else set()
         assert after_files == before_files
 
-        # 2. Moved selected/deck columns across members + conflicting normalized duplicate header rejected before publication
+        # 2. Moved selected/deck columns + conflicting normalized duplicate rejected before publication
         import kardenwort_tsv_contracts as tsv_contracts
 
         m1_headers = ["WordSource", "WordDestination", "CustomA", "Deck", "DeskSelected"]
         m2_headers = ["DeskSelected", "Deck", "WordSource", "CustomB", "WordDestination"]
+        moved_roles = {
+            "lemma": "WordSource", "word_translation": "WordDestination",
+            "deck": "Deck", "selected": "DeskSelected",
+        }
         plan = tsv_contracts.plan_project_aggregate_layout([
-            {"headers": m1_headers, "roles": {"lemma": "WordSource", "word_translation": "WordDestination", "deck": "Deck", "selected": "DeskSelected"}},
-            {"headers": m2_headers, "roles": {"lemma": "WordSource", "word_translation": "WordDestination", "deck": "Deck", "selected": "DeskSelected"}},
+            {"headers": m1_headers, "roles": moved_roles},
+            {"headers": m2_headers, "roles": moved_roles},
         ], canonical_base=["WordSource", "WordDestination", "Deck", "DeskSelected"])
         assert plan["headers"] == ["WordSource", "WordDestination", "Deck", "DeskSelected", "CustomA", "CustomB"]
         remapped_m1 = tsv_contracts.remap_project_aggregate_row(
@@ -9369,19 +9420,35 @@ def test_step722_phase6_f12_project_aggregate_role_and_header_alignment(tmp_path
         z_m1 = "20261225232106"
         z_m2 = "20261225232107"
         m_db.save_session_bundle(
-            session={"zid": z_m1, "slug": "m-bird", "source_language": "en", "target_language": "ru", "text_mode": "single", "source_raw_text": "Bird."},
+            session={
+                "zid": z_m1, "slug": "m-bird", "source_language": "en",
+                "target_language": "ru", "text_mode": "single", "source_raw_text": "Bird.",
+            },
             sentences=[{"session_zid": z_m1, "sentence_index": 1, "sentence_source": "Bird."}],
-            words=[{"session_zid": z_m1, "sentence_index": 1, "token_order": 0, "quotation": "Bird", "lemma": "bird", "word_destination": "ptitsa", "selected": 1, "extra_fields": json.dumps({"CustomA": "ValA"})}],
+            words=[{
+                "session_zid": z_m1, "sentence_index": 1, "token_order": 0,
+                "quotation": "Bird", "lemma": "bird", "word_destination": "ptitsa",
+                "selected": 1, "extra_fields": json.dumps({"CustomA": "ValA"}),
+            }],
         )
         m_db.save_session_bundle(
-            session={"zid": z_m2, "slug": "m-cloud", "source_language": "en", "target_language": "ru", "text_mode": "single", "source_raw_text": "Cloud."},
+            session={
+                "zid": z_m2, "slug": "m-cloud", "source_language": "en",
+                "target_language": "ru", "text_mode": "single", "source_raw_text": "Cloud.",
+            },
             sentences=[{"session_zid": z_m2, "sentence_index": 1, "sentence_source": "Cloud."}],
-            words=[{"session_zid": z_m2, "sentence_index": 1, "token_order": 0, "quotation": "Cloud", "lemma": "cloud", "word_destination": "oblako", "selected": 1, "extra_fields": json.dumps({"CustomB": "ValB"})}],
+            words=[{
+                "session_zid": z_m2, "sentence_index": 1, "token_order": 0,
+                "quotation": "Cloud", "lemma": "cloud", "word_destination": "oblako",
+                "selected": 1, "extra_fields": json.dumps({"CustomB": "ValB"}),
+            }],
         )
         m_pid = m_db.create_project(title="MovedRoles", slug="moved-roles")
         assert m_db.link_session_to_project(m_pid, z_m1) is True
         assert m_db.link_session_to_project(m_pid, z_m2) is True
-        m_agg = aggregate_project_materials(m_pid, config=moved_env["config"], resolved_paths=moved_env["resolved_paths"], language="en")
+        m_agg = aggregate_project_materials(
+            m_pid, config=moved_env["config"], resolved_paths=moved_env["resolved_paths"], language="en"
+        )
         m_lines = Path(m_agg["tsv_path"]).read_text(encoding="utf-8").splitlines()
         assert m_lines[0].split("\t")[:2] == ["DeskSelected", "Deck"]
         m_recs = list(csv.DictReader(m_lines, delimiter="\t"))

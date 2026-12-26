@@ -68,7 +68,7 @@ def test_e2e_11_step722_phase5_f9_beim_lookup_constituent_export(
     e2e_world: E2EWorld,
     e2e_page,
 ) -> None:
-    """Step 7.22 Tasks 5.1-5.2: Compact lookup article preserves Beim constituent target_lemma for one or both members."""
+    """Step 7.22 Tasks 5.1-5.2: Compact lookup preserves Beim constituent target_lemma for one or both members."""
     import csv
 
     zid = "20261225061109"
@@ -117,7 +117,10 @@ def test_e2e_11_step722_phase5_f9_beim_lookup_constituent_export(
         der_row.get_by_test_id("kw-dict-tag-checkbox").click()
 
     captured: list[dict] = []
-    e2e_page.route("**/api/v1/export", lambda route: (captured.append(route.request.post_data_json or {}), route.continue_()))
+    e2e_page.route(
+        "**/api/v1/export",
+        lambda route: (captured.append(route.request.post_data_json or {}), route.continue_()),
+    )
     try:
         with e2e_page.expect_response(lambda r: "/api/v1/export" in r.url and r.status == 200):
             e2e_page.get_by_test_id("kw-dict-export-btn").click()
@@ -138,7 +141,10 @@ def test_e2e_11_step722_phase5_f9_beim_lookup_constituent_export(
         bei_row.get_by_test_id("kw-dict-tag-checkbox").click()
 
     captured_both: list[dict] = []
-    e2e_page.route("**/api/v1/export", lambda route: (captured_both.append(route.request.post_data_json or {}), route.continue_()))
+    e2e_page.route(
+        "**/api/v1/export",
+        lambda route: (captured_both.append(route.request.post_data_json or {}), route.continue_()),
+    )
     try:
         with e2e_page.expect_response(lambda r: "/api/v1/export" in r.url and r.status == 200):
             e2e_page.get_by_test_id("kw-dict-export-btn").click()

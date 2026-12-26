@@ -1216,7 +1216,7 @@ def test_e2e_08_step722_phase4_partial_selection_failure_and_explicit_resend(
     e2e_world: E2EWorld,
     e2e_page,
 ) -> None:
-    """Step 7.22 Task 4.6: Export distinguishes published file + failed selection, blocks silent retry, supports explicit resend & transfer skip."""
+    """Step 7.22 Task 4.6: Export distinguishes published file + failed selection and supports resend & transfer."""
     zid = e2e_world.seed_two_sentence_session("20261225060809")
     e2e_world.open_desk(e2e_page, zid)
 
@@ -1346,14 +1346,25 @@ def test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend(
     e2e_world: E2EWorld,
     e2e_page,
 ) -> None:
-    """Step 7.22 Tasks 5.1-5.2: Main/Overview Beim constituent export preserves target_lemma across capture, dedup, resend, and server binding."""
+    """Step 7.22 Tasks 5.1-5.2: Main/Overview Beim export preserves target_lemma across capture, dedup, & resend."""
     zid = "20261225060811"
     _seed_beim_session_for_f9(e2e_world, zid)
 
     # 0. Bare ambiguous pair on BOTH HTTP endpoints rejects with 400 and zero DB/file effects
     for ep, body in (
-        ("/session/export", {"session_zid": zid, "language": "de", "target_coordinates": [{"sentence_idx": 1, "token_order": 0}]}),
-        ("/api/v1/export", {"session_zid": zid, "language": "de", "selected_row_ids": [], "target_coordinates": [{"sentence_idx": 1, "token_order": 0}]}),
+        (
+            "/session/export",
+            {"session_zid": zid, "language": "de", "target_coordinates": [{"sentence_idx": 1, "token_order": 0}]},
+        ),
+        (
+            "/api/v1/export",
+            {
+                "session_zid": zid,
+                "language": "de",
+                "selected_row_ids": [],
+                "target_coordinates": [{"sentence_idx": 1, "token_order": 0}],
+            },
+        ),
     ):
         st_amb, _ = e2e_world.api_request("POST", ep, body=body)
         assert st_amb == 400, (ep, st_amb)
@@ -1413,7 +1424,10 @@ def test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend(
     bei_row.click()
     expect(bei_row).to_have_attribute("data-selected", "1")
     both_payloads: list[dict] = []
-    e2e_page.route("**/session/export", lambda route: (both_payloads.append(route.request.post_data_json or {}), route.continue_()))
+    e2e_page.route(
+        "**/session/export",
+        lambda route: (both_payloads.append(route.request.post_data_json or {}), route.continue_()),
+    )
     try:
         with e2e_page.expect_response(lambda r: "/session/export" in r.url and r.status == 200):
             e2e_page.get_by_test_id("kw-btn-export").click()
@@ -1433,7 +1447,10 @@ def test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend(
     ov_haus.click()
     expect(ov_haus).to_have_attribute("data-selected", "1")
     ov_payloads: list[dict] = []
-    e2e_page.route("**/session/export", lambda route: (ov_payloads.append(route.request.post_data_json or {}), route.continue_()))
+    e2e_page.route(
+        "**/session/export",
+        lambda route: (ov_payloads.append(route.request.post_data_json or {}), route.continue_()),
+    )
     try:
         with e2e_page.expect_response(lambda r: "/session/export" in r.url and r.status == 200):
             e2e_page.get_by_test_id("kw-btn-export").click()
@@ -1447,7 +1464,7 @@ def test_e2e_08_step722_phase5_f10_failed_recovery_projection_and_refresh_gating
     e2e_world: E2EWorld,
     e2e_page,
 ) -> None:
-    """Step 7.22 Tasks 5.3-5.5: Failed recovery + rejected projection never becomes saved success; refresh requires matching committed coverage."""
+    """Step 7.22 Tasks 5.3-5.5: Failed recovery never upgrades to saved success; refresh checks committed coverage."""
     zid = "20261225060812"
     _seed_beim_session_for_f9(e2e_world, zid)
     with e2e_world.adapter.db.get_connection() as conn:
@@ -1468,18 +1485,24 @@ def test_e2e_08_step722_phase5_f10_failed_recovery_projection_and_refresh_gating
                     translatedText: 'U doma.',
                     unresolved_work: {
                         text: {state: 'complete', sentence_indices: []},
-                        lemmas: lemmaState === 'complete' ? [] : [{sentence_idx: 1, token_order: 0, target_lemma: targetLemma || 'bei', state: lemmaState}],
+                        lemmas: lemmaState === 'complete' ? [] : [{
+                            sentence_idx: 1, token_order: 0,
+                            target_lemma: targetLemma || 'bei', state: lemmaState,
+                        }],
                     },
                     work_coverage: {
                         version: 1, available: true, truncated: false,
                         session_zid: sessionZid, revision: rev,
                         sentences: [{sentence_index: 1, state: 'complete'}],
-                        lemmas: [{sentence_idx: 1, token_order: 0, target_lemma: targetLemma || 'bei', state: covState}],
+                        lemmas: [{
+                            sentence_idx: 1, token_order: 0,
+                            target_lemma: targetLemma || 'bei', state: covState,
+                        }],
                     },
                 }}};
             }
 
-            // Case A: Failed word recovery + ignored projection (apply -> false) + unresolved refresh -> stays failed, 0 extra mutations
+            // Case A: Failed word recovery + ignored projection + unresolved refresh -> stays failed, 0 extra mutations
             let aReads = 0, aWordCalls = 0, aToasts = [];
             const mgrA = window.UpdateOperation.create({
                 origin: () => ({session: sessionZid, mount: 1}),
@@ -1521,8 +1544,8 @@ def test_e2e_08_step722_phase5_f10_failed_recovery_projection_and_refresh_gating
             const bUnknown = await runCmdThrow({status: 'unknown', message: 'timeout'});
 
             // Case C: Proven committed command + failed projection -> enters saved_view_failed;
-            //         refresh with insufficient revision or wrong target_lemma stays saved_view_failed;
-            //         refresh with StaleStatusRead single retry + matching rev & affirmative coverage upgrades to succeeded with 0 extra mutations!
+            //         refresh with insufficient rev or wrong lemma stays saved_view_failed;
+            //         StaleStatusRead single retry + matching rev upgrades to succeeded with 0 extra mutations!
             let cReads = 0, cWordCalls = 0, cStaleThrown = false;
             const mgrC = window.UpdateOperation.create({
                 origin: () => ({session: sessionZid, mount: 1}),
@@ -1532,8 +1555,8 @@ def test_e2e_08_step722_phase5_f10_failed_recovery_projection_and_refresh_gating
                     cReads += 1;
                     if (cReads === 1) return makePayload(2, 'failed', 'failed', 'bei');
                     if (cReads === 2) return makePayload(3, 'complete', 'complete', 'bei');
-                    if (cReads === 3) return makePayload(1, 'complete', 'complete', 'bei'); // insufficient revision (< 2)
-                    if (cReads === 4) return makePayload(3, 'complete', 'complete', 'der'); // wrong constituent lemma
+                    if (cReads === 3) return makePayload(1, 'complete', 'complete', 'bei'); // rev < 2
+                    if (cReads === 4) return makePayload(3, 'complete', 'complete', 'der'); // wrong lemma
                     if (cReads === 5 && !cStaleThrown) {
                         cStaleThrown = true;
                         const err = new Error('Stale read'); err.name = 'StaleStatusRead';

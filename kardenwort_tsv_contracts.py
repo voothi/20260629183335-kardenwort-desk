@@ -1133,13 +1133,15 @@ def _merge_global_role_bindings(
         if prev_role is not None and prev_role != norm_role:
             raise TsvContractError(
                 "INVALID_PAYLOAD",
-                f"Incompatible role binding across project members for column '{norm_col}' ('{prev_role}' vs '{norm_role}').",
+                f"Incompatible role binding across project members for column '{norm_col}' "
+                f"('{prev_role}' vs '{norm_role}').",
             )
         prev_col = global_role_cols.get(norm_role)
         if prev_col is not None and prev_col != norm_col:
             raise TsvContractError(
                 "INVALID_PAYLOAD",
-                f"Incompatible role binding across project members for role '{norm_role}' ('{prev_col}' vs '{norm_col}').",
+                f"Incompatible role binding across project members for role '{norm_role}' "
+                f"('{prev_col}' vs '{norm_col}').",
             )
         global_col_roles[norm_col] = norm_role
         global_role_cols[norm_role] = norm_col

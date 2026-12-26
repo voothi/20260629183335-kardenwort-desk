@@ -85,7 +85,11 @@ window.__requests=[];
 window.fetch=function(url,options){
   __requests.push(String(url));
   var reqSession=(window.AppState&&window.AppState.sessionZid)||'20261026055331';
-  try{if(options&&typeof options.body==='string'){var b=JSON.parse(options.body);if(b&&b.session_zid)reqSession=b.session_zid;}}catch(e){}
+  try{
+    if(options&&typeof options.body==='string'){
+      var b=JSON.parse(options.body);if(b&&b.session_zid)reqSession=b.session_zid;
+    }
+  }catch(e){}
   return Promise.resolve({ok:true,status:200,json:function(){return Promise.resolve({ok:true,stage:'finished',
     session_zid:reqSession,
     shared_selection:{occurrences:{},overview_selections:{}},
