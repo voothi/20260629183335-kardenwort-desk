@@ -1759,12 +1759,16 @@ function _formatAmbiguousLegacyHeaders(ambiguous) {
     return preview;
 }
 
+function _isExactTransferQuality(quality) {
+    return quality === 'exact_v3' || quality === 'exact_v4';
+}
+
 function formatTsvImportDiagnostics(res) {
     const quality = typeof res.transfer_quality === 'string' ? res.transfer_quality.trim() : '';
     const ambiguous = _filterNonEmptyStrings(res.ambiguous_legacy_headers);
     const warnings = _filterNonEmptyStrings(res.warnings);
     const notes = [];
-    if (quality && quality !== 'exact_v3') {
+    if (quality && !_isExactTransferQuality(quality)) {
         notes.push(`transfer_quality=${quality}`);
     }
     if (ambiguous.length > 0) {

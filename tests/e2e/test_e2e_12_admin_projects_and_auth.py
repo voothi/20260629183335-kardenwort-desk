@@ -2496,3 +2496,136 @@ def test_e2e_12_step723_phase4_admin_project_export_deck_outcomes_and_open_json(
         assert len(unc_calls) == 1
     finally:
         e2e_page.unroute("**/api/v1/admin/projects/export-deck", _uncertain_deck)
+
+
+def test_e2e_12_step723_phase6_a6_v4_admin_roundtrip_diagnostics_and_project_export(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.23 Phase 6 (Tasks 6.2-6.5 / A6): Admin UI v4 drop-import, exact_v4 diagnostics, & Beim project export."""
+    import csv
+    import json
+    import urllib.request
+    from pathlib import Path
+
+    db = e2e_world.adapter.db
+    src_zid = "20261226061221"
+    e2e_world.adapter.save_session(
+        session_zid=src_zid,
+        slug="beim-admin-v4",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Beim Haus.\nEin Baum.",
+        sentences=[
+            {
+                "session_zid": src_zid, "sentence_index": 1,
+                "sentence_source": "Beim Haus.", "sentence_destination": "U doma.",
+            },
+            {
+                "session_zid": src_zid, "sentence_index": 2,
+                "sentence_source": "Ein Baum.", "sentence_destination": "Derevo.",
+            },
+        ],
+        words=[
+            {
+                "session_zid": src_zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "bei",
+                "pos": "ADP", "word_destination": "at", "selected": 0,
+            },
+            {
+                "session_zid": src_zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "der",
+                "pos": "DET", "word_destination": "the", "selected": 0,
+            },
+            {
+                "session_zid": src_zid, "sentence_index": 1, "token_order": 1,
+                "quotation": "Haus", "inflected_form": "Haus", "lemma": "Haus",
+                "pos": "NOUN", "word_destination": "house", "selected": 0,
+            },
+            {
+                "session_zid": src_zid, "sentence_index": 2, "token_order": 0,
+                "quotation": "Baum", "inflected_form": "Baum", "lemma": "Baum",
+                "pos": "NOUN", "word_destination": "tree", "selected": 0,
+            },
+        ],
+    )
+    assert e2e_world.adapter.update_word_selection(
+        src_zid, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="der"
+    ) is True
+    pid = db.create_project("AdminBeimV4", slug="admin-beim-v4")
+    db.link_session_to_project(pid, src_zid, order_index=0)
+
+    # 1. Download v4 TSV through admin download alias
+    req_dl = urllib.request.Request(f"{e2e_world.base_url}/api/v1/admin/sessions/{src_zid}/tsv", method="GET")
+    req_dl.add_header("X-API-Token", e2e_world.token)
+    with urllib.request.urlopen(req_dl, timeout=15) as resp:
+        assert resp.status == 200
+        v4_text = resp.read().decode("utf-8")
+    v4_meta = json.loads(v4_text.splitlines()[0][len("# kardenwort-desk-tsv-meta:"):].strip())
+    assert v4_meta["version"] == 4
+
+    # 2. Drop v4 TSV in Admin UI -> exact_v4 treated cleanly (no transfer_quality warning note)
+    e2e_page.goto(e2e_world.admin_url(), wait_until="domcontentloaded")
+    diag_check = e2e_page.evaluate(
+        """() => ({
+            v4: formatTsvImportDiagnostics({
+                transfer_quality: 'exact_v4', ambiguous_legacy_headers: [], warnings: []
+            }),
+            v3: formatTsvImportDiagnostics({
+                transfer_quality: 'exact_v3', ambiguous_legacy_headers: [], warnings: []
+            }),
+            v2: formatTsvImportDiagnostics({
+                transfer_quality: 'historical_v2_partial', ambiguous_legacy_headers: [], warnings: []
+            }),
+        })"""
+    )
+    assert diag_check["v4"]["summaryText"] == "", diag_check["v4"]
+    assert diag_check["v3"]["summaryText"] == "", diag_check["v3"]
+    assert "transfer_quality=historical_v2_partial" in diag_check["v2"]["summaryText"], diag_check["v2"]
+
+    e2e_page.get_by_test_id("admin-tab-sessions").click()
+    imp_zid = "20261226061222"
+    imp_name = f"{imp_zid}-v4-roundtrip.de.tsv"
+    e2e_page.evaluate(
+        """(item) => {
+            const dt = new DataTransfer();
+            dt.items.add(new File([item.text], item.name, { type: 'text/tab-separated-values' }));
+            const zone = document.getElementById('sessions-drop-zone');
+            zone.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        }""",
+        {"name": imp_name, "text": v4_text},
+    )
+    imp_item = e2e_page.locator(f'[data-testid="admin-import-result"][data-filename="{imp_name}"]')
+    expect(imp_item).to_have_attribute("data-outcome", "imported")
+    expect(imp_item).to_have_attribute("data-transfer-quality", "exact_v4")
+    assert "transfer_quality=exact_v4" not in (imp_item.text_content() or "")
+
+    # 3. Export project deck via Admin Projects UI -> ONLY 'der' (1 word) exported
+    e2e_page.get_by_test_id("admin-tab-tree").click()
+    export_btn = e2e_page.locator(".btn-export-deck").first
+    expect(export_btn).to_be_visible()
+    with e2e_page.expect_response(
+        lambda r: "/api/v1/admin/projects/export-deck" in r.url and r.status == 200
+    ) as deck_r:
+        export_btn.click()
+    deck_data = deck_r.value.json()["data"]
+    deck_lines = Path(deck_data["tsv_path"]).read_text(encoding="utf-8").splitlines()
+    deck_rows = list(csv.DictReader(deck_lines, delimiter="\t"))
+    assert [r["WordSource"] for r in deck_rows] == ["der"]
+    assert json.loads(Path(deck_data["json_path"]).read_text(encoding="utf-8"))["total_words"] == 1
+
+    # 4. Open imported v4 session in Desk -> Overview shows ONLY 'der' selected, child flags stay 0
+    e2e_world.open_desk(e2e_page, imp_zid)
+    e2e_page.get_by_test_id("kw-tab-chip-1").click()
+    der_row = e2e_page.locator('[data-testid="kw-lemma-row"]').filter(
+        has=e2e_page.locator('[data-testid="kw-cell-lemma"]', has_text="der")
+    ).first
+    bei_row = e2e_page.locator('[data-testid="kw-lemma-row"]').filter(
+        has=e2e_page.locator('[data-testid="kw-cell-lemma"]', has_text="bei")
+    ).first
+    expect(der_row).to_have_attribute("data-selected", "1")
+    expect(bei_row).to_have_attribute("data-selected", "0")
+    assert {w["lemma"]: w["selected"] for w in e2e_world.get_words(imp_zid)} == {
+        "bei": 0, "der": 0, "Haus": 0, "Baum": 0
+    }

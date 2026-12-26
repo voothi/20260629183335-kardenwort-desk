@@ -1304,34 +1304,47 @@
                         return;
                     }
                     var checkboxes = document.querySelectorAll('.kw-tag-checkbox');
-                    var cb = null;
+                    var matchedCbs = [];
                     var hasSent = data.sentence_idx !== undefined && data.sentence_idx !== null && String(data.sentence_idx) !== '';
                     var hasTok = data.token_order !== undefined && data.token_order !== null && String(data.token_order) !== '';
                     var targetRowId = data.row_id !== undefined && data.row_id !== null ? String(data.row_id) : '';
+                    var eventLem = typeof data.target_lemma === 'string' ? data.target_lemma.trim() : '';
                     for (var cIdx = 0; cIdx < checkboxes.length; cIdx++) {
                         var cand = checkboxes[cIdx];
+                        var matched = false;
                         if (hasTok && hasSent) {
-                            if (cand.getAttribute('data-token-order') === String(data.token_order) &&
-                                cand.getAttribute('data-sentence-idx') === String(data.sentence_idx)) {
-                                cb = cand;
-                                break;
-                            }
+                            matched = cand.getAttribute('data-token-order') === String(data.token_order) &&
+                                cand.getAttribute('data-sentence-idx') === String(data.sentence_idx);
                         } else if (targetRowId) {
                             var rowMatch = cand.getAttribute('data-row-id') === targetRowId ||
                                 (!cand.hasAttribute('data-row-id') && cand.getAttribute('data-token-order') === targetRowId);
-                            if (rowMatch && (!hasSent || cand.getAttribute('data-sentence-idx') === String(data.sentence_idx))) {
-                                cb = cand;
-                                break;
+                            matched = rowMatch && (!hasSent || cand.getAttribute('data-sentence-idx') === String(data.sentence_idx));
+                        }
+                        if (matched && eventLem) {
+                            var trCand = cand.closest ? cand.closest('tr') : (cand.parentElement ? cand.parentElement.parentElement : null);
+                            var rowLem = (trCand && typeof w.readRowTargetLemma === 'function') ? w.readRowTargetLemma(trCand) : '';
+                            if (rowLem && rowLem !== eventLem && rowLem.toLowerCase() !== eventLem.toLowerCase()) matched = false;
+                        }
+                        if (matched) matchedCbs.push(cand);
+                    }
+                    if (matchedCbs.length === 1) {
+                        var cb = matchedCbs[0];
+                        if (cb.checked !== data.status) {
+                            cb.checked = data.status;
+                            var r = cb.closest ? cb.closest('tr') : cb.parentElement ? cb.parentElement.parentElement : null;
+                            if (r) {
+                                if (data.status) r.classList.add('kw-row-selected');
+                                else r.classList.remove('kw-row-selected');
                             }
                         }
-                    }
-                    if (cb && cb.checked !== data.status) {
-                        cb.checked = data.status;
-                        var r = cb.closest ? cb.closest('tr') : cb.parentElement ? cb.parentElement.parentElement : null;
-                        if (r) {
-                            if (data.status) r.classList.add('kw-row-selected');
-                            else r.classList.remove('kw-row-selected');
-                        }
+                    } else if (matchedCbs.length > 1 && typeof w.reconcileStreamMembership === 'function') {
+                        w.reconcileStreamMembership({
+                            session: sessionZid,
+                            connectionId: activeConnectionId,
+                            serverUrl: serverUrl
+                        }).catch(function(err) {
+                            console.warn('[SSE] Ambiguous legacy tag reconciliation stopped:', err && err.message);
+                        });
                     }
                     return;
                 }

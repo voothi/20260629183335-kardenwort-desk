@@ -33,10 +33,12 @@ DESK_TSV_META_PREFIX = "# kardenwort-desk-tsv-meta:"
 DESK_TSV_META_VERSION_V1 = 1
 DESK_TSV_META_VERSION_V2 = 2
 DESK_TSV_META_VERSION_V3 = 3
+DESK_TSV_META_VERSION_V4 = 4
 DESK_TSV_META_VERSION = DESK_TSV_META_VERSION_V3
 OVERVIEW_SELECTIONS_MODE_EXACT = "exact_metadata"
 OVERVIEW_SELECTIONS_MODE_UNAVAILABLE = "unavailable"
 TRANSFER_QUALITY_EXACT_V3 = "exact_v3"
+TRANSFER_QUALITY_EXACT_V4 = "exact_v4"
 TRANSFER_QUALITY_HISTORICAL_V2 = "historical_v2_partial"
 TRANSFER_QUALITY_HISTORICAL_V1 = "historical_v1_partial"
 TRANSFER_QUALITY_LEGACY_UNVERSIONED = "legacy_unversioned_partial"
@@ -311,11 +313,30 @@ _META_V3_REQUIRED_TOP_KEYS: FrozenSet[str] = _META_V2_REQUIRED_TOP_KEYS | frozen
     "facts_sha256",
 })
 _META_V3_ALLOWED_TOP_KEYS: FrozenSet[str] = _META_V3_REQUIRED_TOP_KEYS | frozenset({"legacy_evidence"})
+_META_V4_REQUIRED_TOP_KEYS: FrozenSet[str] = _META_V3_REQUIRED_TOP_KEYS | frozenset({
+    "overview_members",
+    "overview_members_sha256",
+})
+_META_V4_ALLOWED_TOP_KEYS: FrozenSet[str] = _META_V4_REQUIRED_TOP_KEYS | frozenset({"legacy_evidence"})
+_META_ROOT_KEY_SPECS: Dict[int, Tuple[FrozenSet[str], FrozenSet[str]]] = {
+    DESK_TSV_META_VERSION_V1: (_META_V1_TOP_KEYS, _META_V1_TOP_KEYS),
+    DESK_TSV_META_VERSION_V2: (_META_V2_ALLOWED_TOP_KEYS, _META_V2_REQUIRED_TOP_KEYS),
+    DESK_TSV_META_VERSION_V3: (_META_V3_ALLOWED_TOP_KEYS, _META_V3_REQUIRED_TOP_KEYS),
+    DESK_TSV_META_VERSION_V4: (_META_V4_ALLOWED_TOP_KEYS, _META_V4_REQUIRED_TOP_KEYS),
+}
 _META_V3_BINDING_KEYS: FrozenSet[str] = frozenset({"index", "header", "kind", "role"})
 _META_OVERVIEW_KEYS: FrozenSet[str] = frozenset({
     "sentence_index",
     "token_order",
     "constituents_sha256",
+})
+_META_V4_OVERVIEW_KEYS: FrozenSet[str] = _META_OVERVIEW_KEYS | frozenset({"scope"})
+_META_V4_OVERVIEW_SCOPES: FrozenSet[str] = frozenset({"whole", "partial"})
+_META_V4_OVERVIEW_MEMBER_KEYS: FrozenSet[str] = frozenset({
+    "sentence_index",
+    "token_order",
+    "target_lemmas",
+    "subset_sha256",
 })
 _META_LEGACY_EVIDENCE_KEYS: FrozenSet[str] = frozenset({
     "ordinal",
@@ -2432,6 +2453,26 @@ def _validate_v3_opt_sentence_str(value: Any, field_name: str) -> Optional[str]:
     return text
 
 
+def is_exact_transfer_version(version: Any) -> bool:
+    """Named version-dispatch helper: True strictly for self-describing exact transfer versions (v3, v4)."""
+    return type(version) is int and version in (DESK_TSV_META_VERSION_V3, DESK_TSV_META_VERSION_V4)
+
+
+def is_v4_transfer_version(version: Any) -> bool:
+    """Named version-dispatch helper: True strictly for partial-member exact transfer version v4."""
+    return type(version) is int and version == DESK_TSV_META_VERSION_V4
+
+
+def is_exact_transfer_quality(quality: Any) -> bool:
+    """Return True strictly for exact self-describing transfer qualities (exact_v3, exact_v4)."""
+    return quality in (TRANSFER_QUALITY_EXACT_V3, TRANSFER_QUALITY_EXACT_V4)
+
+
+def select_transfer_version_for_overview(has_partial_slots: bool) -> int:
+    """Select conditional transfer version: v4 iff partial shared-slot Overview members exist, else v3."""
+    return DESK_TSV_META_VERSION_V4 if has_partial_slots else DESK_TSV_META_VERSION_V3
+
+
 def _validate_meta_sentence_optional_field(
     value: Any,
     key: str,
@@ -2439,7 +2480,7 @@ def _validate_meta_sentence_optional_field(
     version: int,
 ) -> Optional[str]:
     field_name = f"sentences[{pos}].{key}"
-    if version != DESK_TSV_META_VERSION_V3:
+    if not is_exact_transfer_version(version):
         return _require_optional_str(value, field_name=field_name)
     if key in _V3_SENTENCE_DEST_ROLES:
         return _validate_v3_translation_text(value, field_name)
@@ -2448,7 +2489,7 @@ def _validate_meta_sentence_optional_field(
 
 def _validate_meta_sentence_source(value: Any, pos: int, version: int) -> str:
     text = _require_str(value, field_name="sentence_source")
-    if version == DESK_TSV_META_VERSION_V3 and len(text) > MAX_V3_FACT_TEXT_CHARS:
+    if is_exact_transfer_version(version) and len(text) > MAX_V3_FACT_TEXT_CHARS:
         raise TsvContractError("INVALID_PAYLOAD", f"Invalid v3 sentence fact 'sentences[{pos}].sentence_source'.")
     return text
 
@@ -2658,19 +2699,42 @@ def _group_meta_rows_by_slot(
     return slots
 
 
-def _validate_meta_overview_item(
-    raw: Any,
+def compute_v4_overview_subset_sha256(
+    constituents_sha256: str,
+    sentence_index: int,
+    token_order: int,
+    target_lemmas: Sequence[str],
+) -> str:
+    """Compute UTF-8 compact JSON (ensure_ascii=False) SHA-256 binding a v4 partial slot subset."""
+    payload = [str(constituents_sha256), int(sentence_index), int(token_order), [str(lem) for lem in target_lemmas]]
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def compute_v4_overview_members_sha256(
+    overview_slots: Sequence[Mapping[str, Any]],
+    subset_sha_by_coord: Mapping[Tuple[int, int], str],
+) -> str:
+    """Compute UTF-8 compact JSON (ensure_ascii=False) SHA-256 binding ordered v4 slot scopes and subsets."""
+    rows = [
+        [
+            str(slot["constituents_sha256"]),
+            str(slot["scope"]),
+            subset_sha_by_coord.get((int(slot["sentence_index"]), int(slot["token_order"]))),
+        ]
+        for slot in overview_slots
+    ]
+    raw = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _validate_meta_overview_item_common(
+    obj: Mapping[str, Any],
     pos: int,
     prev_coord: Optional[Tuple[int, int]],
     sents_by_idx: Mapping[int, Mapping[str, Any]],
     slot_rows_map: Mapping[Tuple[int, int], Sequence[Mapping[str, Any]]],
-) -> Tuple[int, int]:
-    obj = _require_key_set(
-        raw,
-        allowed=_META_OVERVIEW_KEYS,
-        required=_META_OVERVIEW_KEYS,
-        label=f"overview_selections[{pos}]",
-    )
+) -> Tuple[Tuple[int, int], str]:
     s_idx = _require_exact_int(
         obj["sentence_index"], field_name="sentence_index", minimum=0, maximum=bundle_contracts.MAX_COORD_INT
     )
@@ -2698,6 +2762,23 @@ def _validate_meta_overview_item(
             "INVALID_PAYLOAD",
             f"Desk TSV metadata overview_selections[{pos}] constituents checksum mismatch.",
         )
+    return coord, digest
+
+
+def _validate_meta_overview_item(
+    raw: Any,
+    pos: int,
+    prev_coord: Optional[Tuple[int, int]],
+    sents_by_idx: Mapping[int, Mapping[str, Any]],
+    slot_rows_map: Mapping[Tuple[int, int], Sequence[Mapping[str, Any]]],
+) -> Tuple[int, int]:
+    obj = _require_key_set(
+        raw,
+        allowed=_META_OVERVIEW_KEYS,
+        required=_META_OVERVIEW_KEYS,
+        label=f"overview_selections[{pos}]",
+    )
+    coord, _ = _validate_meta_overview_item_common(obj, pos, prev_coord, sents_by_idx, slot_rows_map)
     return coord
 
 
@@ -2716,6 +2797,211 @@ def _validate_meta_overview_selections(
         prev_coord = coord
         coords.append(coord)
     return coords
+
+
+def _validate_v4_overview_slot_item(
+    raw: Any,
+    pos: int,
+    prev_coord: Optional[Tuple[int, int]],
+    sents_by_idx: Mapping[int, Mapping[str, Any]],
+    slot_rows_map: Mapping[Tuple[int, int], Sequence[Mapping[str, Any]]],
+) -> Dict[str, Any]:
+    obj = _require_key_set(
+        raw,
+        allowed=_META_V4_OVERVIEW_KEYS,
+        required=_META_V4_OVERVIEW_KEYS,
+        label=f"overview_selections[{pos}]",
+    )
+    coord, digest = _validate_meta_overview_item_common(obj, pos, prev_coord, sents_by_idx, slot_rows_map)
+    scope = _require_str(obj["scope"], field_name=f"overview_selections[{pos}].scope")
+    if scope not in _META_V4_OVERVIEW_SCOPES:
+        raise TsvContractError("INVALID_PAYLOAD", f"Invalid v4 overview scope {bounded_diag(scope)} at {coord}.")
+    return {
+        "sentence_index": coord[0],
+        "token_order": coord[1],
+        "constituents_sha256": digest,
+        "scope": scope,
+    }
+
+
+def _v4_unique_slot_lemmas(slot_rows: Sequence[Mapping[str, Any]], coord: Tuple[int, int]) -> Set[str]:
+    if len(slot_rows) < 2:
+        raise TsvContractError("INVALID_PAYLOAD", f"v4 partial slot {coord} requires at least 2 constituents.")
+    lemmas: Set[str] = set()
+    for row_meta in slot_rows:
+        norm = bundle_contracts.normalize_lemma_key(row_meta.get("lemma"))
+        if not norm or norm in lemmas:
+            raise TsvContractError("INVALID_PAYLOAD", f"v4 partial slot {coord} has ambiguous or blank lemma.")
+        lemmas.add(norm)
+    return lemmas
+
+
+def _validate_v4_single_target_lemma(
+    raw_lem: Any,
+    prev_lem: Optional[str],
+    slot_lemmas: Set[str],
+    coord: Tuple[int, int],
+    pos: int,
+) -> str:
+    lem = _require_str(raw_lem, field_name=f"overview_members[{pos}].target_lemmas[]")
+    if not lem or lem != bundle_contracts.normalize_lemma_key(lem):
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"v4 overview_members[{pos}] contains unnormalized or blank lemma at {coord}.",
+        )
+    if prev_lem is not None and lem <= prev_lem:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"v4 overview_members[{pos}].target_lemmas must be strictly sorted and unique at {coord}.",
+        )
+    if lem not in slot_lemmas:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"v4 overview_members[{pos}] lemma {bounded_diag(lem)} does not match any constituent at {coord}.",
+        )
+    return lem
+
+
+def _validate_v4_target_lemmas(
+    raw_list: Any,
+    slot_rows: Sequence[Mapping[str, Any]],
+    coord: Tuple[int, int],
+    pos: int,
+) -> List[str]:
+    slot_lemmas = _v4_unique_slot_lemmas(slot_rows, coord)
+    if not isinstance(raw_list, list) or not raw_list or len(raw_list) >= len(slot_rows):
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"v4 overview_members[{pos}].target_lemmas must be a non-empty proper subset at {coord}.",
+        )
+    lemmas: List[str] = []
+    prev_lem: Optional[str] = None
+    for raw_lem in raw_list:
+        lem = _validate_v4_single_target_lemma(raw_lem, prev_lem, slot_lemmas, coord, pos)
+        prev_lem = lem
+        lemmas.append(lem)
+    return lemmas
+
+
+def _validate_v4_member_item(
+    raw: Any,
+    pos: int,
+    prev_coord: Optional[Tuple[int, int]],
+    partial_digests: Mapping[Tuple[int, int], str],
+    slot_rows_map: Mapping[Tuple[int, int], Sequence[Mapping[str, Any]]],
+) -> Dict[str, Any]:
+    obj = _require_key_set(
+        raw,
+        allowed=_META_V4_OVERVIEW_MEMBER_KEYS,
+        required=_META_V4_OVERVIEW_MEMBER_KEYS,
+        label=f"overview_members[{pos}]",
+    )
+    s_idx = _require_exact_int(
+        obj["sentence_index"], field_name="sentence_index", minimum=0, maximum=bundle_contracts.MAX_COORD_INT
+    )
+    t_ord = _require_exact_int(
+        obj["token_order"], field_name="token_order", minimum=0, maximum=bundle_contracts.MAX_COORD_INT
+    )
+    coord = (s_idx, t_ord)
+    if prev_coord is not None and coord <= prev_coord:
+        raise TsvContractError("INVALID_PAYLOAD", "v4 overview_members must be strictly ordered and unique.")
+    slot_digest = partial_digests.get(coord)
+    if slot_digest is None:
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            f"v4 overview_members[{pos}] coordinate {coord} does not match a partial overview slot.",
+        )
+    target_lemmas = _validate_v4_target_lemmas(obj["target_lemmas"], slot_rows_map[coord], coord, pos)
+    sub_sha = _require_str(obj["subset_sha256"], field_name=f"overview_members[{pos}].subset_sha256")
+    expected_sub = compute_v4_overview_subset_sha256(slot_digest, s_idx, t_ord, target_lemmas)
+    if not _SHA256_HEX_RE.match(sub_sha) or sub_sha != expected_sub:
+        raise TsvContractError("INVALID_PAYLOAD", f"v4 overview_members[{pos}] subset_sha256 mismatch.")
+    return {
+        "sentence_index": s_idx,
+        "token_order": t_ord,
+        "target_lemmas": target_lemmas,
+        "subset_sha256": sub_sha,
+    }
+
+
+def _collect_v4_overview_slots(
+    raw: Any,
+    sents_by_idx: Mapping[int, Mapping[str, Any]],
+    slot_rows_map: Mapping[Tuple[int, int], Sequence[Mapping[str, Any]]],
+) -> Tuple[List[Dict[str, Any]], Dict[Tuple[int, int], str]]:
+    if not isinstance(raw, list) or len(raw) > MAX_DESK_TSV_ROWS:
+        raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata 'overview_selections' must be a bounded array.")
+    slots: List[Dict[str, Any]] = []
+    partial_digests: Dict[Tuple[int, int], str] = {}
+    prev_coord: Optional[Tuple[int, int]] = None
+    for pos, item in enumerate(raw):
+        slot = _validate_v4_overview_slot_item(item, pos, prev_coord, sents_by_idx, slot_rows_map)
+        coord = (slot["sentence_index"], slot["token_order"])
+        prev_coord = coord
+        slots.append(slot)
+        if slot["scope"] == "partial":
+            partial_digests[coord] = slot["constituents_sha256"]
+    if not partial_digests:
+        raise TsvContractError("INVALID_PAYLOAD", "v4 transfer requires at least one partial overview slot.")
+    return slots, partial_digests
+
+
+def _build_v4_overview_entries(
+    slots: Sequence[Mapping[str, Any]],
+    members_by_coord: Mapping[Tuple[int, int], Sequence[str]],
+) -> List[Any]:
+    entries: List[Any] = []
+    for slot in slots:
+        coord = (int(slot["sentence_index"]), int(slot["token_order"]))
+        if slot["scope"] == "whole":
+            entries.append(coord)
+        else:
+            for lem in members_by_coord[coord]:
+                entries.append((coord[0], coord[1], lem))
+    return entries
+
+
+def _collect_v4_overview_members(
+    raw_members: Any,
+    partial_digests: Mapping[Tuple[int, int], str],
+    slot_rows_map: Mapping[Tuple[int, int], Sequence[Mapping[str, Any]]],
+) -> Tuple[List[Dict[str, Any]], Dict[Tuple[int, int], List[str]], Dict[Tuple[int, int], str]]:
+    if not isinstance(raw_members, list) or not raw_members or len(raw_members) > MAX_DESK_TSV_ROWS:
+        raise TsvContractError("INVALID_PAYLOAD", "v4 overview_members must be a non-empty bounded array.")
+    members: List[Dict[str, Any]] = []
+    members_by_coord: Dict[Tuple[int, int], List[str]] = {}
+    subset_sha_by_coord: Dict[Tuple[int, int], str] = {}
+    prev_coord: Optional[Tuple[int, int]] = None
+    for pos, raw_item in enumerate(raw_members):
+        mem = _validate_v4_member_item(raw_item, pos, prev_coord, partial_digests, slot_rows_map)
+        coord = (mem["sentence_index"], mem["token_order"])
+        prev_coord = coord
+        members.append(mem)
+        members_by_coord[coord] = mem["target_lemmas"]
+        subset_sha_by_coord[coord] = mem["subset_sha256"]
+    if set(members_by_coord.keys()) != set(partial_digests.keys()):
+        raise TsvContractError(
+            "INVALID_PAYLOAD",
+            "v4 overview_members must match partial overview_selections slots 1:1.",
+        )
+    return members, members_by_coord, subset_sha_by_coord
+
+
+def _validate_meta_v4_overview(
+    obj: Mapping[str, Any],
+    sents_by_idx: Mapping[int, Mapping[str, Any]],
+    rows_meta: Sequence[Mapping[str, Any]],
+) -> Tuple[List[Any], List[Dict[str, Any]], str]:
+    slot_rows_map = _group_meta_rows_by_slot(rows_meta)
+    slots, partial_digests = _collect_v4_overview_slots(obj["overview_selections"], sents_by_idx, slot_rows_map)
+    members, members_by_coord, subset_sha_by_coord = _collect_v4_overview_members(
+        obj["overview_members"], partial_digests, slot_rows_map
+    )
+    ov_mem_sha = _require_str(obj["overview_members_sha256"], field_name="overview_members_sha256")
+    expected_mem_sha = compute_v4_overview_members_sha256(slots, subset_sha_by_coord)
+    if not _SHA256_HEX_RE.match(ov_mem_sha) or ov_mem_sha != expected_mem_sha:
+        raise TsvContractError("INVALID_PAYLOAD", "v4 overview_members_sha256 checksum mismatch.")
+    return _build_v4_overview_entries(slots, members_by_coord), members, ov_mem_sha
 
 
 def _validate_legacy_ev_key(obj: Mapping[str, Any], pos: int) -> str:
@@ -2928,19 +3214,11 @@ def _validate_meta_root_for_version(raw_obj: Any) -> Tuple[int, Mapping[str, Any
     if "version" not in raw_obj:
         raise TsvContractError("INVALID_PAYLOAD", "Desk TSV metadata 'root' is missing required key(s): ['version'].")
     version = _require_exact_int(raw_obj["version"], field_name="version", minimum=1, maximum=1000)
-    if version == DESK_TSV_META_VERSION_V1:
-        return version, _require_key_set(
-            raw_obj, allowed=_META_V1_TOP_KEYS, required=_META_V1_TOP_KEYS, label="root"
-        )
-    if version == DESK_TSV_META_VERSION_V2:
-        return version, _require_key_set(
-            raw_obj, allowed=_META_V2_ALLOWED_TOP_KEYS, required=_META_V2_REQUIRED_TOP_KEYS, label="root"
-        )
-    if version == DESK_TSV_META_VERSION_V3:
-        return version, _require_key_set(
-            raw_obj, allowed=_META_V3_ALLOWED_TOP_KEYS, required=_META_V3_REQUIRED_TOP_KEYS, label="root"
-        )
-    raise TsvContractError("INVALID_PAYLOAD", f"Unsupported Desk TSV metadata version {version}.")
+    spec = _META_ROOT_KEY_SPECS.get(version)
+    if spec is None:
+        raise TsvContractError("INVALID_PAYLOAD", f"Unsupported Desk TSV metadata version {version}.")
+    allowed, required = spec
+    return version, _require_key_set(raw_obj, allowed=allowed, required=required, label="root")
 
 
 def _canonical_reserved_v3_expectation(norm_header: str) -> Optional[Tuple[str, FrozenSet[str]]]:
@@ -3167,10 +3445,14 @@ def compute_v3_facts_sha256(
     header_bindings: Sequence[Mapping[str, Any]],
     rows_meta: Sequence[Mapping[str, Any]],
     word_facts_arrays: Sequence[Sequence[Any]],
+    *,
+    version: int = DESK_TSV_META_VERSION_V3,
 ) -> str:
-    """Compute canonical UTF-8 SHA-256 binding v3 header_bindings, rows, and typed word_facts."""
+    """Compute canonical UTF-8 SHA-256 binding v3/v4 header_bindings, rows, and typed word_facts."""
+    if not is_exact_transfer_version(version):
+        raise TsvContractError("INVALID_PAYLOAD", f"Unsupported exact transfer version {version} for facts_sha256.")
     payload = {
-        "v": DESK_TSV_META_VERSION_V3,
+        "v": version,
         "headers_sha256": str(headers_sha256),
         "header_bindings": [
             [int(b["index"]), str(b["header"]), str(b["kind"]), b["role"]]
@@ -3243,15 +3525,20 @@ def _validate_meta_v2_extensions(
     rows_meta: Sequence[Mapping[str, Any]],
     data_rows: Sequence[Sequence[str]],
     plan: TsvHeaderPlan,
-) -> Tuple[List[Tuple[int, int]], bool, List[Dict[str, Any]]]:
+) -> Tuple[List[Any], bool, List[Dict[str, Any]], List[Dict[str, Any]], Optional[str]]:
     if version == DESK_TSV_META_VERSION_V1:
-        return [], False, []
-    overview_coords = _validate_meta_overview_selections(obj["overview_selections"], sents_by_idx, rows_meta)
+        return [], False, [], [], None
     legacy_evidence = _validate_meta_legacy_evidence(obj.get("legacy_evidence"), rows_meta, data_rows, plan)
-    return overview_coords, True, legacy_evidence
+    if is_v4_transfer_version(version):
+        ov_entries, ov_members, ov_mem_sha = _validate_meta_v4_overview(obj, sents_by_idx, rows_meta)
+        return ov_entries, True, legacy_evidence, ov_members, ov_mem_sha
+    overview_coords = _validate_meta_overview_selections(obj["overview_selections"], sents_by_idx, rows_meta)
+    return overview_coords, True, legacy_evidence, [], None
 
 
 def _transfer_quality_for_version(version: int) -> str:
+    if version == DESK_TSV_META_VERSION_V4:
+        return TRANSFER_QUALITY_EXACT_V4
     if version == DESK_TSV_META_VERSION_V3:
         return TRANSFER_QUALITY_EXACT_V3
     if version == DESK_TSV_META_VERSION_V2:
@@ -3266,12 +3553,14 @@ def _validate_v3_facts_and_agreement(
     rows_meta: Sequence[Mapping[str, Any]],
     sents_by_idx: Mapping[int, Mapping[str, Any]],
     data_rows: Sequence[Sequence[str]],
+    *,
+    version: int = DESK_TSV_META_VERSION_V3,
 ) -> Tuple[List[Dict[str, Any]], str]:
     word_facts, word_facts_arrays = _validate_v3_word_facts(obj["word_facts"], len(rows_meta))
     facts_sha = _require_str(obj["facts_sha256"], field_name="facts_sha256")
-    expected_sha = compute_v3_facts_sha256(hdr_sha, bindings, rows_meta, word_facts_arrays)
+    expected_sha = compute_v3_facts_sha256(hdr_sha, bindings, rows_meta, word_facts_arrays, version=version)
     if not _SHA256_HEX_RE.match(facts_sha) or facts_sha != expected_sha:
-        raise TsvContractError("INVALID_PAYLOAD", "Desk TSV v3 facts_sha256 checksum mismatch.")
+        raise TsvContractError("INVALID_PAYLOAD", f"Desk TSV v{version} facts_sha256 checksum mismatch.")
     _check_v3_visible_agreement(bindings, rows_meta, sents_by_idx, word_facts, data_rows)
     return word_facts, facts_sha
 
@@ -3292,7 +3581,7 @@ def parse_raw_desk_tsv_meta_envelope(comments: Sequence[str]) -> Optional[Tuple[
 
 
 def detect_desk_tsv_meta_version(comments: Sequence[str]) -> Optional[int]:
-    """Return the validated Desk metadata version (1, 2, or 3), or None when unversioned."""
+    """Return the validated Desk metadata version (1, 2, 3, or 4), or None when unversioned."""
     parsed = _parse_raw_meta_envelope(comments)
     return None if parsed is None else parsed[0]
 
@@ -3303,7 +3592,7 @@ def _resolve_plan_for_meta_version(
     plan: Optional[TsvHeaderPlan],
     raw_headers: Optional[Sequence[str]],
 ) -> Tuple[TsvHeaderPlan, List[Dict[str, Any]]]:
-    if version == DESK_TSV_META_VERSION_V3:
+    if is_exact_transfer_version(version):
         hdr_source = raw_headers if raw_headers is not None else (plan.raw_headers if plan is not None else ())
         return build_tsv_header_plan_from_v3_bindings(hdr_source, obj["header_bindings"])
     if plan is None:
@@ -3327,7 +3616,7 @@ def parse_and_validate_desk_tsv_metadata(
     raw_headers: Optional[Sequence[str]] = None,
     _parsed_root: Any = _META_UNSET,
 ) -> Optional[Dict[str, Any]]:
-    """Parse and strictly validate a leading Desk metadata line (v1, v2, or v3), or None if absent."""
+    """Parse and strictly validate a leading Desk metadata line (v1, v2, v3, or v4), or None if absent."""
     parsed_root = _parse_raw_meta_envelope(comments) if _parsed_root is _META_UNSET else _parsed_root
     if parsed_root is None:
         return None
@@ -3338,7 +3627,7 @@ def parse_and_validate_desk_tsv_metadata(
     session_meta = _validate_meta_session(obj["session"])
     sentences_meta, sents_by_idx = _validate_meta_sentences(obj["sentences"], row_count, version=version)
     rows_meta = _validate_meta_rows(obj["rows"], row_count, data_rows, active_plan, sents_by_idx, session_zid)
-    overview_coords, overview_available, legacy_ev = _validate_meta_v2_extensions(
+    overview_coords, overview_available, legacy_ev, ov_members, ov_mem_sha = _validate_meta_v2_extensions(
         version, obj, sents_by_idx, rows_meta, data_rows, active_plan
     )
     result: Dict[str, Any] = {
@@ -3354,13 +3643,16 @@ def parse_and_validate_desk_tsv_metadata(
         "legacy_evidence": legacy_ev,
         "authoritative_plan": active_plan,
     }
-    if version == DESK_TSV_META_VERSION_V3:
+    if is_exact_transfer_version(version):
         word_facts, facts_sha = _validate_v3_facts_and_agreement(
-            obj, hdr_sha, bindings, rows_meta, sents_by_idx, data_rows
+            obj, hdr_sha, bindings, rows_meta, sents_by_idx, data_rows, version=version
         )
         result["header_bindings"] = bindings
         result["word_facts"] = word_facts
         result["facts_sha256"] = facts_sha
+    if is_v4_transfer_version(version):
+        result["overview_members"] = ov_members
+        result["overview_members_sha256"] = ov_mem_sha
     return result
 
 
@@ -3657,7 +3949,7 @@ def _validate_transfer_single_word(
     word: Mapping[str, Any],
     sent_indices: Set[int],
     seen_identities: Set[Tuple[int, int, str, str]],
-) -> Tuple[int, int]:
+) -> Tuple[int, int, str]:
     if not isinstance(word, Mapping):
         raise TsvContractError("INVALID_STATE", f"Word record {pos} is not a mapping.")
     s_idx = _require_exact_int(
@@ -3686,41 +3978,151 @@ def _validate_transfer_single_word(
         )
     seen_identities.add(ident)
     build_v3_word_facts_array(word)
-    return s_idx, t_ord
+    return s_idx, t_ord, bundle_contracts.normalize_lemma_key(lemma)
 
 
-def _validate_transfer_overview_slots(
-    overview_selections: Sequence[Tuple[int, int]],
-    valid_slots: Set[Tuple[int, int]],
+def _parse_transfer_overview_entry(
+    pos: int,
+    coord: Any,
+    slot_counts: Mapping[Tuple[int, int], int],
+) -> Tuple[Tuple[int, int], Optional[str]]:
+    if not isinstance(coord, (tuple, list)) or len(coord) not in (2, 3):
+        raise TsvContractError("INVALID_STATE", f"Overview selection[{pos}] coordinate is malformed.")
+    s_idx = _require_exact_int(
+        coord[0], field_name=f"overview_selections[{pos}][0]",
+        minimum=0, maximum=bundle_contracts.MAX_COORD_INT, error_code="INVALID_STATE",
+    )
+    t_ord = _require_exact_int(
+        coord[1], field_name=f"overview_selections[{pos}][1]",
+        minimum=0, maximum=bundle_contracts.MAX_COORD_INT, error_code="INVALID_STATE",
+    )
+    pair = (s_idx, t_ord)
+    if pair not in slot_counts:
+        raise TsvContractError("INVALID_STATE", f"Overview selection {pair} references missing occurrence slot.")
+    if len(coord) == 2:
+        return pair, None
+    raw_lem = coord[2]
+    norm_lem = bundle_contracts.normalize_lemma_key(raw_lem) if isinstance(raw_lem, str) else ""
+    if not norm_lem:
+        raise TsvContractError("INVALID_STATE", f"Overview selection[{pos}] has blank or non-string target_lemma.")
+    return pair, norm_lem
+
+
+def _validate_partial_transfer_slots(
+    partial_by_coord: Mapping[Tuple[int, int], Set[str]],
+    slot_counts: Mapping[Tuple[int, int], int],
+    slot_lemmas: Mapping[Tuple[int, int], Set[str]],
 ) -> None:
-    for pos, coord in enumerate(overview_selections):
-        if not isinstance(coord, (tuple, list)) or len(coord) != 2:
-            raise TsvContractError("INVALID_STATE", f"Overview selection[{pos}] coordinate is malformed.")
-        pair = (int(coord[0]), int(coord[1]))
-        if pair not in valid_slots:
+    for pair, members in partial_by_coord.items():
+        slot_size = slot_counts[pair]
+        live_set = slot_lemmas[pair]
+        if slot_size < 2 or len(live_set) != slot_size:
             raise TsvContractError(
                 "INVALID_STATE",
-                f"Overview selection {pair} references missing occurrence slot.",
+                f"Cannot emit v4 partial Overview slot {pair} without unique distinct constituents.",
             )
+        if not members.issubset(live_set) or len(members) >= slot_size:
+            raise TsvContractError(
+                "INVALID_STATE",
+                f"Partial Overview selection at {pair} must be a strict proper subset of live constituents.",
+            )
+
+
+def _group_transfer_overview_entries(
+    overview_selections: Sequence[Any],
+    slot_counts: Mapping[Tuple[int, int], int],
+    slot_lemmas: Mapping[Tuple[int, int], Set[str]],
+) -> Tuple[Set[Tuple[int, int]], Dict[Tuple[int, int], Set[str]]]:
+    whole_coords: Set[Tuple[int, int]] = set()
+    partial_by_coord: Dict[Tuple[int, int], Set[str]] = {}
+    for pos, coord in enumerate(overview_selections):
+        pair, norm_lem = _parse_transfer_overview_entry(pos, coord, slot_counts)
+        if norm_lem is None:
+            if pair in partial_by_coord:
+                raise TsvContractError("INVALID_STATE", f"Mixed whole and partial Overview entries at {pair}.")
+            whole_coords.add(pair)
+            continue
+        if pair in whole_coords:
+            raise TsvContractError("INVALID_STATE", f"Mixed whole and partial Overview entries at {pair}.")
+        partial_by_coord.setdefault(pair, set()).add(norm_lem)
+    _validate_partial_transfer_slots(partial_by_coord, slot_counts, slot_lemmas)
+    return whole_coords, partial_by_coord
+
+
+def _collect_transfer_slot_inventory(
+    words: Sequence[Mapping[str, Any]],
+    sent_indices: Set[int],
+) -> Tuple[Dict[Tuple[int, int], int], Dict[Tuple[int, int], Set[str]]]:
+    seen_identities: Set[Tuple[int, int, str, str]] = set()
+    slot_counts: Dict[Tuple[int, int], int] = {}
+    slot_lemmas: Dict[Tuple[int, int], Set[str]] = {}
+    for pos, word in enumerate(words):
+        s_idx, t_ord, norm_lem = _validate_transfer_single_word(pos, word, sent_indices, seen_identities)
+        pair = (s_idx, t_ord)
+        slot_counts[pair] = slot_counts.get(pair, 0) + 1
+        if norm_lem:
+            slot_lemmas.setdefault(pair, set()).add(norm_lem)
+    return slot_counts, slot_lemmas
 
 
 def validate_transfer_snapshot_bundle(
     session: Any,
     sentences: Sequence[Mapping[str, Any]],
     words: Sequence[Mapping[str, Any]],
-    overview_selections: Sequence[Tuple[int, int]] = (),
-) -> None:
-    """Validate raw transaction bundle facts before display projection or v3 serialization."""
+    overview_selections: Sequence[Any] = (),
+) -> Tuple[Set[Tuple[int, int]], Dict[Tuple[int, int], Set[str]]]:
+    """Validate raw transaction bundle facts before display projection or v3/v4 serialization."""
     if not isinstance(session, Mapping):
         raise TsvContractError("INVALID_STATE", "Missing session record for exact transfer.")
     if len(words) > MAX_DESK_TSV_ROWS:
         raise TsvContractError("INVALID_STATE", f"Row count exceeds {MAX_DESK_TSV_ROWS} limit.")
     sent_indices = _validate_transfer_sentences(sentences)
-    seen_identities: Set[Tuple[int, int, str, str]] = set()
-    valid_slots: Set[Tuple[int, int]] = set()
-    for pos, word in enumerate(words):
-        valid_slots.add(_validate_transfer_single_word(pos, word, sent_indices, seen_identities))
-    _validate_transfer_overview_slots(overview_selections, valid_slots)
+    slot_counts, slot_lemmas = _collect_transfer_slot_inventory(words, sent_indices)
+    return _group_transfer_overview_entries(overview_selections, slot_counts, slot_lemmas)
+
+
+def _build_meta_overview_v4_sections(
+    whole_coords: Set[Tuple[int, int]],
+    partial_by_coord: Mapping[Tuple[int, int], Set[str]],
+    sentences_meta: Sequence[Mapping[str, Any]],
+    rows_meta: Sequence[Mapping[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]:
+    sents_by_idx = {int(s["sentence_index"]): s for s in sentences_meta}
+    slot_rows_map = _group_meta_rows_by_slot(rows_meta)
+    all_coords = sorted(whole_coords | set(partial_by_coord.keys()))
+    overview_slots: List[Dict[str, Any]] = []
+    overview_members: List[Dict[str, Any]] = []
+    subset_sha_by_coord: Dict[Tuple[int, int], str] = {}
+    for coord in all_coords:
+        s_idx, t_ord = coord
+        slot_rows = slot_rows_map.get(coord)
+        if s_idx not in sents_by_idx or not slot_rows:
+            raise TsvContractError(
+                "INVALID_STATE",
+                f"Cannot export Overview selection {coord} without matching occurrence rows.",
+            )
+        digest = compute_overview_slot_constituents_sha256(
+            s_idx, t_ord, sents_by_idx[s_idx]["sentence_source"], slot_rows
+        )
+        is_partial = coord in partial_by_coord
+        overview_slots.append({
+            "sentence_index": s_idx,
+            "token_order": t_ord,
+            "constituents_sha256": digest,
+            "scope": "partial" if is_partial else "whole",
+        })
+        if is_partial:
+            lemmas = sorted(partial_by_coord[coord])
+            sub_sha = compute_v4_overview_subset_sha256(digest, s_idx, t_ord, lemmas)
+            subset_sha_by_coord[coord] = sub_sha
+            overview_members.append({
+                "sentence_index": s_idx,
+                "token_order": t_ord,
+                "target_lemmas": lemmas,
+                "subset_sha256": sub_sha,
+            })
+    ov_mem_sha = compute_v4_overview_members_sha256(overview_slots, subset_sha_by_coord)
+    return overview_slots, overview_members, ov_mem_sha
 
 
 def _verify_v3_writer_agreement(
@@ -3738,6 +4140,42 @@ def _verify_v3_writer_agreement(
         raise TsvContractError("INVALID_STATE", err.message) from err
 
 
+def _assemble_exact_transfer_envelope(
+    *,
+    version: int,
+    hdr_sha: str,
+    row_count: int,
+    session_meta: Dict[str, str],
+    sentences_meta: List[Dict[str, Any]],
+    rows_meta: List[Dict[str, Any]],
+    overview_meta: List[Dict[str, Any]],
+    header_bindings: List[Dict[str, Any]],
+    word_facts_arrays: List[List[Any]],
+    facts_sha: str,
+    overview_members: Optional[List[Dict[str, Any]]] = None,
+    overview_members_sha256: Optional[str] = None,
+    legacy_meta: Sequence[Dict[str, Any]] = (),
+) -> Dict[str, Any]:
+    envelope: Dict[str, Any] = {
+        "version": version,
+        "headers_sha256": hdr_sha,
+        "row_count": row_count,
+        "session": session_meta,
+        "sentences": sentences_meta,
+        "rows": rows_meta,
+        "overview_selections": overview_meta,
+    }
+    if is_v4_transfer_version(version):
+        envelope["overview_members"] = list(overview_members or ())
+        envelope["overview_members_sha256"] = str(overview_members_sha256 or "")
+    envelope["header_bindings"] = header_bindings
+    envelope["word_facts"] = word_facts_arrays
+    envelope["facts_sha256"] = facts_sha
+    if legacy_meta:
+        envelope["legacy_evidence"] = list(legacy_meta)
+    return envelope
+
+
 def build_desk_tsv_metadata_comment(
     *,
     session: Mapping[str, Any],
@@ -3746,13 +4184,14 @@ def build_desk_tsv_metadata_comment(
     headers: Sequence[str],
     data_rows: Sequence[Sequence[str]],
     role_fields: Mapping[str, str] = (),
-    overview_selections: Sequence[Tuple[int, int]] = (),
+    overview_selections: Sequence[Any] = (),
     legacy_evidence: Sequence[Mapping[str, Any]] = (),
 ) -> str:
-    """Build a bounded single-line version 3 Desk metadata comment without parent IDs or secrets."""
+    """Build a bounded single-line conditional v3/v4 Desk metadata comment without parent IDs or secrets."""
     if len(words) != len(data_rows):
         raise TsvContractError("INVALID_STATE", "Word count and TSV row count disagree during download export.")
-    validate_transfer_snapshot_bundle(session, sentences, words, overview_selections)
+    whole_coords, partial_by_coord = validate_transfer_snapshot_bundle(session, sentences, words, overview_selections)
+    version = select_transfer_version_for_overview(bool(partial_by_coord))
     plan, header_bindings = build_v3_header_bindings(headers, role_fields=role_fields)
     hdr_sha = compute_tsv_headers_sha256(plan.clean_headers)
     sentences_meta = _build_meta_sentence_list(sentences)
@@ -3760,25 +4199,31 @@ def build_desk_tsv_metadata_comment(
         _build_meta_row_entry(pos, words[pos], data_rows[pos], plan)
         for pos in range(len(data_rows))
     ]
-    overview_meta = _build_meta_overview_selections(overview_selections, sentences_meta, rows_meta)
+    if is_v4_transfer_version(version):
+        overview_meta, overview_members, ov_mem_sha = _build_meta_overview_v4_sections(
+            whole_coords, partial_by_coord, sentences_meta, rows_meta
+        )
+    else:
+        overview_meta = _build_meta_overview_selections(sorted(whole_coords), sentences_meta, rows_meta)
+        overview_members, ov_mem_sha = None, None
     word_facts_arrays = [build_v3_word_facts_array(words[pos]) for pos in range(len(data_rows))]
     _verify_v3_writer_agreement(header_bindings, rows_meta, sentences_meta, word_facts_arrays, data_rows)
-    facts_sha = compute_v3_facts_sha256(hdr_sha, header_bindings, rows_meta, word_facts_arrays)
-    envelope: Dict[str, Any] = {
-        "version": DESK_TSV_META_VERSION,
-        "headers_sha256": hdr_sha,
-        "row_count": len(data_rows),
-        "session": _build_meta_session_obj(session),
-        "sentences": sentences_meta,
-        "rows": rows_meta,
-        "overview_selections": overview_meta,
-        "header_bindings": header_bindings,
-        "word_facts": word_facts_arrays,
-        "facts_sha256": facts_sha,
-    }
-    legacy_meta = _build_meta_legacy_evidence(legacy_evidence, rows_meta)
-    if legacy_meta:
-        envelope["legacy_evidence"] = legacy_meta
+    facts_sha = compute_v3_facts_sha256(hdr_sha, header_bindings, rows_meta, word_facts_arrays, version=version)
+    envelope = _assemble_exact_transfer_envelope(
+        version=version,
+        hdr_sha=hdr_sha,
+        row_count=len(data_rows),
+        session_meta=_build_meta_session_obj(session),
+        sentences_meta=sentences_meta,
+        rows_meta=rows_meta,
+        overview_meta=overview_meta,
+        header_bindings=header_bindings,
+        word_facts_arrays=word_facts_arrays,
+        facts_sha=facts_sha,
+        overview_members=overview_members,
+        overview_members_sha256=ov_mem_sha,
+        legacy_meta=_build_meta_legacy_evidence(legacy_evidence, rows_meta),
+    )
     line = f"{DESK_TSV_META_PREFIX} {json.dumps(envelope, ensure_ascii=True, separators=(',', ':'))}"
     if len(line.encode("utf-8")) > MAX_DESK_TSV_META_BYTES:
         raise TsvContractError(
@@ -3983,8 +4428,8 @@ def _validate_v3_restore_path(
         "warnings": [],
         "overview_selections_mode": OVERVIEW_SELECTIONS_MODE_EXACT,
         "overview_selections_available": True,
-        "transport_version": DESK_TSV_META_VERSION_V3,
-        "transfer_quality": TRANSFER_QUALITY_EXACT_V3,
+        "transport_version": desk_meta["version"],
+        "transfer_quality": desk_meta["transfer_quality"],
         "authoritative_word_facts_available": True,
         "header_bindings_available": True,
         "ambiguous_legacy_headers": [],
@@ -4089,7 +4534,7 @@ def validate_tsv_records_for_restore(
 ) -> Dict[str, Any]:
     """Validate headers, row widths, owner column, metadata version, and coordinates for TSV restore."""
     parsed_root = _parse_raw_meta_envelope(comments) if _parsed_root is _META_UNSET else _parsed_root
-    if parsed_root is not None and parsed_root[0] == DESK_TSV_META_VERSION_V3:
+    if parsed_root is not None and is_exact_transfer_version(parsed_root[0]):
         return _validate_v3_restore_path(comments, headers, data_rows, session_zid, parsed_root=parsed_root)
     return _validate_legacy_or_v12_restore_path(
         comments, headers, data_rows, session_zid, role_fields, parsed_root=parsed_root

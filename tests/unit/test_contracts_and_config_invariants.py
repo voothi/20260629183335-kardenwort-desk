@@ -4498,3 +4498,411 @@ def test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts() -
         "missing_in_imported": [[1, 0, "der"]],
         "additional_in_imported": [[1, 0, "bei"]],
     }
+
+
+def _phase6_build_independent_v4_fixture() -> tuple[list[str], list[list[str]], dict]:
+    """Build an independent v4 fixture (2 partial Unicode slots + 1 whole slot) without calling writer helpers."""
+    import hashlib
+    import json
+    import kardenwort_tsv_contracts as tc
+
+    headers = [
+        "TokenOrder",
+        "SentenceSourceIndex",
+        "SentenceSource",
+        "SentenceDestination",
+        "Quotation",
+        "WordSource",
+        "CustomTrans",
+        "CustomSel",
+        "LeitnerBox",
+        "Note",
+    ]
+    rows = [
+        ["0", "1", "\u00dcberm Haus.", "Above house.", "\u00dcberm", "\u00fcber", "over", "", "1", "n0"],
+        ["0", "1", "\u00dcberm Haus.", "Above house.", "\u00dcberm", "der", "the", "1", "2", "n1"],
+        ["1", "1", "\u00dcberm Haus.", "Above house.", "Haus", "Haus", "house", "", "1", "n2"],
+        [
+            "0", "2", "\u0414\u043e\u043c-\u0441\u0430\u0434.", "Home-garden.",
+            "\u0414\u043e\u043c", "\u0434\u043e\u043c", "home", "", "1", "n3",
+        ],
+        [
+            "0", "2", "\u0414\u043e\u043c-\u0441\u0430\u0434.", "Home-garden.",
+            "\u0414\u043e\u043c", "\u0441\u0430\u0434", "garden", "", "1", "n4",
+        ],
+    ]
+    bindings = [
+        {"index": 0, "header": "TokenOrder", "kind": "relational", "role": "token_order"},
+        {"index": 1, "header": "SentenceSourceIndex", "kind": "relational", "role": "sentence_index"},
+        {"index": 2, "header": "SentenceSource", "kind": "relational", "role": "sentence_source"},
+        {"index": 3, "header": "SentenceDestination", "kind": "relational", "role": "sentence_destination"},
+        {"index": 4, "header": "Quotation", "kind": "relational", "role": "quotation"},
+        {"index": 5, "header": "WordSource", "kind": "relational", "role": "lemma"},
+        {"index": 6, "header": "CustomTrans", "kind": "relational", "role": "word_destination"},
+        {"index": 7, "header": "CustomSel", "kind": "relational", "role": "selected"},
+        {"index": 8, "header": "LeitnerBox", "kind": "relational", "role": "leitner_box"},
+        {"index": 9, "header": "Note", "kind": "extra", "role": None},
+    ]
+    h_sha = hashlib.sha256(json.dumps(headers, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+    sents = [
+        {
+            "sentence_index": 1, "sentence_source": "\u00dcberm Haus.",
+            "sentence_destination": "Above house.", "sentence_destination2": None,
+            "sentence_source_ipa": None, "sentence_source_audio": None, "text_provenance": None,
+        },
+        {
+            "sentence_index": 2, "sentence_source": "\u0414\u043e\u043c-\u0441\u0430\u0434.",
+            "sentence_destination": "Home-garden.", "sentence_destination2": None,
+            "sentence_source_ipa": None, "sentence_source_audio": None, "text_provenance": None,
+        },
+    ]
+    rows_meta = []
+    for idx, r in enumerate(rows):
+        r_sha = hashlib.sha256(json.dumps(r, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+        rows_meta.append({
+            "ordinal": idx,
+            "sentence_index": int(r[1]),
+            "token_order": int(r[0]),
+            "quotation": r[4],
+            "lemma": r[5],
+            "row_sha256": r_sha,
+            "word_provenance": None,
+        })
+    word_facts = [
+        [None, None, None, None, None, "over", None, 0, 1, None, None, None, None],
+        [None, None, None, None, None, "the", None, 1, 2, None, None, None, None],
+        [None, None, None, None, None, "house", None, 0, 1, None, None, None, None],
+        [None, None, None, None, None, "home", None, 0, 1, None, None, None, None],
+        [None, None, None, None, None, "garden", None, 0, 1, None, None, None, None],
+    ]
+
+    def _slot_sha(s_idx: int, t_ord: int, s_src: str, members: list[dict]) -> str:
+        pay = {
+            "s": s_idx, "t": t_ord, "src": s_src,
+            "members": [[m["ordinal"], m["quotation"], m["lemma"], m["row_sha256"]] for m in members],
+        }
+        return hashlib.sha256(json.dumps(pay, ensure_ascii=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+    c_sha_10 = _slot_sha(1, 0, "\u00dcberm Haus.", rows_meta[0:2])
+    c_sha_11 = _slot_sha(1, 1, "\u00dcberm Haus.", rows_meta[2:3])
+    c_sha_20 = _slot_sha(2, 0, "\u0414\u043e\u043c-\u0441\u0430\u0434.", rows_meta[3:5])
+
+    # Independently precomputed UTF-8 (ensure_ascii=False) subset_sha256 & overview_members_sha256
+    sub_10_bytes = json.dumps(
+        [c_sha_10, 1, 0, ["\u00fcber"]], ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    sub_10_ascii = json.dumps(
+        [c_sha_10, 1, 0, ["\u00fcber"]], ensure_ascii=True, separators=(",", ":")
+    ).encode("utf-8")
+    assert sub_10_bytes != sub_10_ascii
+    sub_10 = hashlib.sha256(sub_10_bytes).hexdigest()
+
+    sub_20_bytes = json.dumps(
+        [c_sha_20, 2, 0, ["\u0434\u043e\u043c"]], ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    sub_20_ascii = json.dumps(
+        [c_sha_20, 2, 0, ["\u0434\u043e\u043c"]], ensure_ascii=True, separators=(",", ":")
+    ).encode("utf-8")
+    assert sub_20_bytes != sub_20_ascii
+    sub_20 = hashlib.sha256(sub_20_bytes).hexdigest()
+
+    ov_slots = [
+        {"sentence_index": 1, "token_order": 0, "constituents_sha256": c_sha_10, "scope": "partial"},
+        {"sentence_index": 1, "token_order": 1, "constituents_sha256": c_sha_11, "scope": "whole"},
+        {"sentence_index": 2, "token_order": 0, "constituents_sha256": c_sha_20, "scope": "partial"},
+    ]
+    ov_members = [
+        {"sentence_index": 1, "token_order": 0, "target_lemmas": ["\u00fcber"], "subset_sha256": sub_10},
+        {"sentence_index": 2, "token_order": 0, "target_lemmas": ["\u0434\u043e\u043c"], "subset_sha256": sub_20},
+    ]
+    ov_mem_sha = hashlib.sha256(
+        json.dumps(
+            [[c_sha_10, "partial", sub_10], [c_sha_11, "whole", None], [c_sha_20, "partial", sub_20]],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    facts_payload = {
+        "v": 4,
+        "headers_sha256": h_sha,
+        "header_bindings": [[b["index"], b["header"], b["kind"], b["role"]] for b in bindings],
+        "rows": [
+            [r["ordinal"], r["sentence_index"], r["token_order"], r["quotation"], r["lemma"], r["row_sha256"], None, []]
+            for r in rows_meta
+        ],
+        "word_facts": word_facts,
+    }
+    facts_sha = hashlib.sha256(
+        json.dumps(facts_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    env = {
+        "version": 4,
+        "headers_sha256": h_sha,
+        "row_count": len(rows),
+        "session": {
+            "slug": "v4-unicode", "source_language": "de", "target_language": "en",
+            "text_mode": "multi", "source_raw_text": "\u00dcberm Haus.\n\u0414\u043e\u043c-\u0441\u0430\u0434.",
+        },
+        "sentences": sents,
+        "rows": rows_meta,
+        "overview_selections": ov_slots,
+        "overview_members": ov_members,
+        "overview_members_sha256": ov_mem_sha,
+        "header_bindings": bindings,
+        "word_facts": word_facts,
+        "facts_sha256": facts_sha,
+    }
+    assert tc.DESK_TSV_META_VERSION == tc.DESK_TSV_META_VERSION_V3 == 3
+    return headers, rows, env
+
+
+def _phase6_recompute_v4_digests(env: dict, rows: list[list[str]], headers: list[str]) -> dict:
+    """Recompute all v4 digests independently after a semantic tampering mutation."""
+    import hashlib
+    import json
+
+    for idx, r in enumerate(rows):
+        env["rows"][idx]["row_sha256"] = hashlib.sha256(
+            json.dumps(r, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    sents_by_idx = {s["sentence_index"]: s["sentence_source"] for s in env["sentences"]}
+    by_slot: dict[tuple[int, int], list[dict]] = {}
+    for rm in env["rows"]:
+        by_slot.setdefault((rm["sentence_index"], rm["token_order"]), []).append(rm)
+    c_by_slot: dict[tuple[int, int], str] = {}
+    for slot in env["overview_selections"]:
+        coord = (slot["sentence_index"], slot["token_order"])
+        pay = {
+            "s": coord[0], "t": coord[1], "src": sents_by_idx[coord[0]],
+            "members": [[m["ordinal"], m["quotation"], m["lemma"], m["row_sha256"]] for m in by_slot[coord]],
+        }
+        c_sha = hashlib.sha256(json.dumps(pay, ensure_ascii=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        slot["constituents_sha256"] = c_sha
+        c_by_slot[coord] = c_sha
+    sub_by_slot: dict[tuple[int, int], str] = {}
+    for mem in env.get("overview_members", []):
+        coord = (mem["sentence_index"], mem["token_order"])
+        if coord in c_by_slot:
+            sub_sha = hashlib.sha256(
+                json.dumps(
+                    [c_by_slot[coord], coord[0], coord[1], mem["target_lemmas"]],
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+            mem["subset_sha256"] = sub_sha
+            sub_by_slot[coord] = sub_sha
+    env["overview_members_sha256"] = hashlib.sha256(
+        json.dumps(
+            [
+                [s["constituents_sha256"], s["scope"], sub_by_slot.get((s["sentence_index"], s["token_order"]))]
+                for s in env["overview_selections"]
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    f_pay = {
+        "v": env["version"],
+        "headers_sha256": env["headers_sha256"],
+        "header_bindings": [[b["index"], b["header"], b["kind"], b["role"]] for b in env["header_bindings"]],
+        "rows": [
+            [
+                r["ordinal"], r["sentence_index"], r["token_order"], r["quotation"], r["lemma"],
+                r["row_sha256"], r.get("word_provenance"), list(r.get("explicit_extra_keys") or ()),
+            ]
+            for r in env["rows"]
+        ],
+        "word_facts": env["word_facts"],
+    }
+    env["facts_sha256"] = hashlib.sha256(
+        json.dumps(f_pay, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return env
+
+
+def test_step723_phase6_d4_v3_v4_transfer_fixtures_and_strict_validation() -> None:
+    """Step 7.23 Phase 6 (Task 6.1): Independent v3/v4 fixtures, UTF-8 ensure_ascii=False digests, & strict refusal."""
+    import copy
+    import json
+    import kardenwort_tsv_contracts as tc
+
+    headers, rows, valid_v4 = _phase6_build_independent_v4_fixture()
+    assert tc.DESK_TSV_META_VERSION_V4 == 4
+    assert tc.TRANSFER_QUALITY_EXACT_V4 == "exact_v4"
+
+    # 1. Valid independent v4 fixture validates cleanly under reversed receiver mapping
+    v4_line = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(valid_v4, ensure_ascii=True, separators=(',', ':'))}"
+    res_v4 = tc.validate_tsv_records_for_restore(
+        [v4_line],
+        headers,
+        rows,
+        session_zid="20261226061001",
+        role_fields={"selected": "CustomTrans", "word_translation": "CustomSel"},
+    )
+    assert res_v4["transport_version"] == 4
+    assert res_v4["transfer_quality"] == tc.TRANSFER_QUALITY_EXACT_V4
+    assert res_v4["warnings"] == []
+    assert res_v4["overview_selections_available"] is True
+    assert res_v4["desk_meta"]["overview_selections"] == [
+        (1, 0, "\u00fcber"),
+        (1, 1),
+        (2, 0, "\u0434\u043e\u043c"),
+    ]
+
+    # Valid sibling: whole-slot session emits v3 (exact_v3) with zero v4-only keys
+    words_for_writer = [
+        {
+            "sentence_index": int(r[1]), "token_order": int(r[0]), "quotation": r[4], "lemma": r[5],
+            "word_destination": r[6], "selected": 1 if r[7] == "1" else 0, "leitner_box": int(r[8]),
+            "extra_fields": {"Note": r[9]},
+        }
+        for r in rows
+    ]
+    whole_line = tc.build_desk_tsv_metadata_comment(
+        session=valid_v4["session"],
+        sentences=valid_v4["sentences"],
+        words=words_for_writer,
+        headers=headers,
+        data_rows=rows,
+        role_fields={"word_translation": "CustomTrans", "selected": "CustomSel"},
+        overview_selections=[(1, 0), (1, 1)],
+    )
+    whole_obj = json.loads(whole_line[len(tc.DESK_TSV_META_PREFIX):].strip())
+    assert whole_obj["version"] == 3
+    assert "overview_members" not in whole_obj and "overview_members_sha256" not in whole_obj
+    assert all("scope" not in slot for slot in whole_obj["overview_selections"])
+    whole_res = tc.validate_tsv_records_for_restore([whole_line], headers, rows, session_zid="20261226061002")
+    assert whole_res["transport_version"] == 3 and whole_res["transfer_quality"] == tc.TRANSFER_QUALITY_EXACT_V3
+
+    # Writer emitting conditional v4 for mixed partial+whole matches the independent fixture digests verbatim!
+    emitted_v4_line = tc.build_desk_tsv_metadata_comment(
+        session=valid_v4["session"],
+        sentences=valid_v4["sentences"],
+        words=words_for_writer,
+        headers=headers,
+        data_rows=rows,
+        role_fields={"word_translation": "CustomTrans", "selected": "CustomSel"},
+        overview_selections=[(1, 0, "\u00fcber"), (1, 1), (2, 0, "\u0434\u043e\u043c")],
+    )
+    emitted_v4_obj = json.loads(emitted_v4_line[len(tc.DESK_TSV_META_PREFIX):].strip())
+    assert emitted_v4_obj["version"] == 4
+    assert emitted_v4_obj["overview_members"] == valid_v4["overview_members"]
+    assert emitted_v4_obj["overview_members_sha256"] == valid_v4["overview_members_sha256"]
+    assert emitted_v4_obj["facts_sha256"] == valid_v4["facts_sha256"]
+
+    # 2. Strict refusal controls (every invalid case MUST fail with INVALID_PAYLOAD)
+    def _reject(label: str, env_obj: dict, test_rows: list[list[str]] = rows) -> None:
+        line = f"{tc.DESK_TSV_META_PREFIX} {json.dumps(env_obj, ensure_ascii=True, separators=(',', ':'))}"
+        with pytest.raises(tc.TsvContractError) as exc:
+            tc.validate_tsv_records_for_restore([line], headers, test_rows, session_zid="20261226061099")
+        assert exc.value.error_code == "INVALID_PAYLOAD", label
+
+    # 2a. v3 rejects v4-only top-level keys and slot scope
+    v3_with_members = copy.deepcopy(whole_obj)
+    v3_with_members["overview_members"] = []
+    _reject("v3-with-overview_members", v3_with_members)
+
+    v3_with_sha = copy.deepcopy(whole_obj)
+    v3_with_sha["overview_members_sha256"] = "0" * 64
+    _reject("v3-with-overview_members_sha256", v3_with_sha)
+
+    v3_with_scope = copy.deepcopy(whole_obj)
+    v3_with_scope["overview_selections"][0]["scope"] = "whole"
+    _reject("v3-with-slot-scope", v3_with_scope)
+
+    # 2b. Relabeled v3-as-4 fails
+    relabeled_v3 = copy.deepcopy(whole_obj)
+    relabeled_v3["version"] = 4
+    _reject("relabeled-v3-as-4", relabeled_v3)
+
+    # 2c. v4 with zero partial slots fails (even with validly recomputed digests)
+    v4_zero_partial = copy.deepcopy(valid_v4)
+    v4_zero_partial["overview_selections"] = [
+        {**s, "scope": "whole"} for s in v4_zero_partial["overview_selections"]
+    ]
+    v4_zero_partial["overview_members"] = []
+    _reject("v4-zero-partial", _phase6_recompute_v4_digests(v4_zero_partial, rows, headers))
+
+    # 2d. Missing one of two partial records fails (even with recomputed overview_members_sha256)
+    v4_missing_one = copy.deepcopy(valid_v4)
+    v4_missing_one["overview_members"] = v4_missing_one["overview_members"][:1]
+    _reject("v4-missing-one-partial", _phase6_recompute_v4_digests(v4_missing_one, rows, headers))
+
+    # 2e. Swapped bindings / extra whole member / empty / whole / unsorted / dup / unnormalized / unknown
+    v4_swapped = copy.deepcopy(valid_v4)
+    v4_swapped["overview_members"][0]["subset_sha256"], v4_swapped["overview_members"][1]["subset_sha256"] = (
+        v4_swapped["overview_members"][1]["subset_sha256"],
+        v4_swapped["overview_members"][0]["subset_sha256"],
+    )
+    _reject("v4-swapped-subset-digests", v4_swapped)
+
+    v4_extra_whole = copy.deepcopy(valid_v4)
+    v4_extra_whole["overview_members"].insert(
+        1, {"sentence_index": 1, "token_order": 1, "target_lemmas": ["haus"], "subset_sha256": "0" * 64}
+    )
+    _reject("v4-member-for-whole-slot", _phase6_recompute_v4_digests(v4_extra_whole, rows, headers))
+
+    for bad_label, bad_lemmas in (
+        ("empty-target-lemmas", []),
+        ("whole-subset-not-proper", ["der", "\u00fcber"]),
+        ("unsorted-target-lemmas", ["\u00fcber", "der"]),
+        ("duplicate-target-lemmas", ["\u00fcber", "\u00fcber"]),
+        ("unnormalized-upper", ["\u00dcber"]),
+        ("unnormalized-nfd", ["u\u0308ber"]),
+        ("unknown-lemma", ["ghost"]),
+        ("non-string-lemma", [123]),
+    ):
+        v4_bad_lem = copy.deepcopy(valid_v4)
+        v4_bad_lem["overview_members"][0]["target_lemmas"] = bad_lemmas
+        _reject(bad_label, _phase6_recompute_v4_digests(v4_bad_lem, rows, headers))
+
+    # 2f. ASCII-escaped subset_sha256 (wrong ensure_ascii=True) MUST fail!
+    v4_ascii_digest = copy.deepcopy(valid_v4)
+    import hashlib
+    wrong_sub_10 = hashlib.sha256(
+        json.dumps(
+            [v4_ascii_digest["overview_selections"][0]["constituents_sha256"], 1, 0, ["\u00fcber"]],
+            ensure_ascii=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    v4_ascii_digest["overview_members"][0]["subset_sha256"] = wrong_sub_10
+    _reject("v4-wrong-ensure-ascii-true-digest", v4_ascii_digest)
+
+    # 2g. facts_sha256 bound to v=3 instead of v=4 MUST fail!
+    v4_v3_facts_sha = copy.deepcopy(valid_v4)
+    v4_v3_facts_sha["facts_sha256"] = tc.compute_v3_facts_sha256(
+        v4_v3_facts_sha["headers_sha256"],
+        v4_v3_facts_sha["header_bindings"],
+        v4_v3_facts_sha["rows"],
+        v4_v3_facts_sha["word_facts"],
+        version=3,
+    )
+    _reject("v4-facts-sha-bound-to-v3", v4_v3_facts_sha)
+
+    # 2h. Validly recomputed digests over semantically invalid facts (translation error & unsafe slug) MUST fail!
+    bad_rows_tr = copy.deepcopy(rows)
+    bad_rows_tr[0][6] = "[Translation Error: injected]"
+    v4_bad_tr = copy.deepcopy(valid_v4)
+    v4_bad_tr["word_facts"][0][5] = "[Translation Error: injected]"
+    _reject(
+        "v4-valid-digests-translation-error",
+        _phase6_recompute_v4_digests(v4_bad_tr, bad_rows_tr, headers),
+        bad_rows_tr,
+    )
+
+    v4_bad_slug = copy.deepcopy(valid_v4)
+    v4_bad_slug["session"]["slug"] = "../escape"
+    _reject("v4-valid-digests-unsafe-slug", _phase6_recompute_v4_digests(v4_bad_slug, rows, headers))
+
+    # 2i. Unsupported future version 5 fails closed
+    v5_env = copy.deepcopy(valid_v4)
+    v5_env["version"] = 5
+    _reject("unsupported-v5", v5_env)
+
+    # 2j. Oversized metadata byte limit fails closed on both reader and writer
+    huge_meta_line = f"{tc.DESK_TSV_META_PREFIX} " + ("x" * (tc.MAX_DESK_TSV_META_BYTES + 16))
+    with pytest.raises(tc.TsvContractError) as lim_exc:
+        tc.validate_tsv_records_for_restore([huge_meta_line], headers, rows, session_zid="20261226061098")
+    assert lim_exc.value.error_code == "INVALID_PAYLOAD"

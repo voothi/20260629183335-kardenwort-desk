@@ -3780,9 +3780,12 @@ def get_deepl_key(config, base_dir):
 # Storage Backend Router & Adapters (TSV / SQLite)
 # ---------------------------------------------------------------------------
 def normalize_selection_lemma(lemma):
-    if not isinstance(lemma, str) or not lemma.strip():
+    if not isinstance(lemma, str):
         raise ValueError('Selection membership requires a nonempty lemma')
-    return lemma.strip().lower()
+    norm = bundle_contracts.normalize_lemma_key(lemma)
+    if not norm:
+        raise ValueError('Selection membership requires a nonempty lemma')
+    return norm
 
 
 def selection_is_selected(value):
@@ -3800,28 +3803,78 @@ def _occurrence_selection_key(sentence_index: int, token_order: int, target_lemm
     return base
 
 
-def _normalize_overview_selection_slots(overview_selections) -> Dict[str, Dict[str, Any]]:
-    coords: Set[Tuple[int, int]] = set()
+def _parse_overview_slot_item(item: Any) -> Optional[Tuple[int, int, Optional[str]]]:
+    if isinstance(item, dict):
+        if "selected" in item and not selection_is_selected(item.get("selected")):
+            return None
+        s_raw = item.get("sentence_index")
+        if s_raw is None:
+            s_raw = item.get("sentence_idx")
+        t_raw = item.get("token_order")
+        s_idx = int(s_raw if s_raw is not None else 1)
+        t_ord = int(t_raw if t_raw is not None else 0)
+        raw_lem = item.get("target_lemma")
+        if raw_lem is None:
+            raw_lem = item.get("lemma")
+        norm_lem = bundle_contracts.normalize_lemma_key(raw_lem) if isinstance(raw_lem, str) else ""
+        return (s_idx, t_ord, norm_lem or None)
+    if isinstance(item, (tuple, list)) and len(item) >= 3 and item[2] is not None and str(item[2]).strip():
+        norm_lem = bundle_contracts.normalize_lemma_key(str(item[2]))
+        return (int(item[0]), int(item[1]), norm_lem or None)
+    if isinstance(item, (tuple, list)) and len(item) >= 2:
+        return (int(item[0]), int(item[1]), None)
+    return (1, int(item), None)
+
+
+def _normalize_overview_selection_slots(
+    overview_selections,
+    *,
+    pair_counts: Optional[Mapping[Tuple[int, int], int]] = None,
+    slot_lemmas: Optional[Mapping[Tuple[int, int], Set[str]]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    whole_coords: Set[Tuple[int, int]] = set()
+    member_coords: Set[Tuple[int, int, str]] = set()
     for item in overview_selections or ():
-        if isinstance(item, dict):
-            if "selected" in item and not selection_is_selected(item.get("selected")):
-                continue
-            s_raw = item.get("sentence_index")
-            if s_raw is None:
-                s_raw = item.get("sentence_idx")
-            t_raw = item.get("token_order")
-            coords.add((int(s_raw if s_raw is not None else 1), int(t_raw if t_raw is not None else 0)))
-        elif isinstance(item, (tuple, list)) and len(item) >= 2:
-            coords.add((int(item[0]), int(item[1])))
+        parsed_item = _parse_overview_slot_item(item)
+        if parsed_item is None:
+            continue
+        s_idx, t_ord, norm_lem = parsed_item
+        if norm_lem is None:
+            whole_coords.add((s_idx, t_ord))
         else:
-            coords.add((1, int(item)))
+            member_coords.add((s_idx, t_ord, norm_lem))
     slots: Dict[str, Dict[str, Any]] = {}
-    for s_idx, t_ord in sorted(coords):
-        slots[_occurrence_selection_key(s_idx, t_ord)] = {
-            "sentence_index": s_idx,
-            "token_order": t_ord,
-            "selected": True,
-        }
+    for s_idx, t_ord in sorted(whole_coords):
+        is_shared = bool(pair_counts is not None and pair_counts.get((s_idx, t_ord), 0) > 1)
+        lemmas_at_slot = sorted(slot_lemmas.get((s_idx, t_ord), ())) if (is_shared and slot_lemmas) else []
+        if is_shared and len(lemmas_at_slot) >= 2:
+            for lem in lemmas_at_slot:
+                slots[_occurrence_selection_key(s_idx, t_ord, lem)] = {
+                    "sentence_index": s_idx,
+                    "token_order": t_ord,
+                    "target_lemma": lem,
+                    "selected": True,
+                }
+        else:
+            slots[_occurrence_selection_key(s_idx, t_ord)] = {
+                "sentence_index": s_idx,
+                "token_order": t_ord,
+                "selected": True,
+            }
+    for s_idx, t_ord, lem in sorted(member_coords):
+        if pair_counts is not None and pair_counts.get((s_idx, t_ord), 0) == 1:
+            slots[_occurrence_selection_key(s_idx, t_ord)] = {
+                "sentence_index": s_idx,
+                "token_order": t_ord,
+                "selected": True,
+            }
+        else:
+            slots[_occurrence_selection_key(s_idx, t_ord, lem)] = {
+                "sentence_index": s_idx,
+                "token_order": t_ord,
+                "target_lemma": lem,
+                "selected": True,
+            }
     return slots
 
 
@@ -3864,8 +3917,10 @@ def project_shared_selection(records, overview_selections=(), *, allow_blank_lem
 
     parsed.sort(key=lambda item: (item[0], item[1], item[2]))
     pair_counts: Dict[Tuple[int, int], int] = {}
-    for s_idx, t_ord, _lem, _pos, _sel in parsed:
+    slot_lemmas: Dict[Tuple[int, int], Set[str]] = {}
+    for s_idx, t_ord, lemma_norm, _pos, _sel in parsed:
         pair_counts[(s_idx, t_ord)] = pair_counts.get((s_idx, t_ord), 0) + 1
+        slot_lemmas.setdefault((s_idx, t_ord), set()).add(lemma_norm)
     occurrences: Dict[str, Dict[str, Any]] = {}
     for s_idx, t_ord, lemma_norm, pos_norm, selected_bool in parsed:
         shared = pair_counts[(s_idx, t_ord)] > 1
@@ -3883,7 +3938,11 @@ def project_shared_selection(records, overview_selections=(), *, allow_blank_lem
 
     return {
         "occurrences": occurrences,
-        "overview_selections": _normalize_overview_selection_slots(overview_selections),
+        "overview_selections": _normalize_overview_selection_slots(
+            overview_selections,
+            pair_counts=pair_counts,
+            slot_lemmas=slot_lemmas,
+        ),
     }
 
 
@@ -4228,8 +4287,8 @@ class TsvStorageAdapter(StorageAdapter):
         try:
             comments, headers, data_rows = self.load_tsv_rows(tsv_path)
             parsed_root = tsv_contracts.parse_raw_desk_tsv_meta_envelope(comments)
-            is_v3 = parsed_root is not None and parsed_root[0] == tsv_contracts.DESK_TSV_META_VERSION_V3
-            role_fields = {} if is_v3 else _resolve_tsv_role_fields(headers, self.resolved_paths)
+            is_exact_meta = parsed_root is not None and tsv_contracts.is_exact_transfer_version(parsed_root[0])
+            role_fields = {} if is_exact_meta else _resolve_tsv_role_fields(headers, self.resolved_paths)
             validation = tsv_contracts.validate_tsv_records_for_restore(
                 comments,
                 headers,
@@ -4257,13 +4316,20 @@ class TsvStorageAdapter(StorageAdapter):
                 validation["plan"].cell(row, "sentence_source").strip() for row in data_rows
             )
             source_text = _read_validated_companion_source(txt_path, has_nonempty_sentences=has_nonempty_src)
-        elif validation.get("transport_version") == tsv_contracts.DESK_TSV_META_VERSION_V3:
+        elif tsv_contracts.is_exact_transfer_version(validation.get("transport_version")):
             desk_meta = validation.get("desk_meta")
             if isinstance(desk_meta, Mapping) and isinstance(desk_meta.get("session"), Mapping):
                 source_text = str(desk_meta["session"].get("source_raw_text") or "")
 
         if not slug and source_text:
             slug = generate_slug(source_text)
+
+        desk_meta_val = validation.get("desk_meta")
+        overview_entries = (
+            list(desk_meta_val.get("overview_selections") or ())
+            if isinstance(desk_meta_val, Mapping)
+            else []
+        )
 
         return {
             "session_zid": zid,
@@ -4278,6 +4344,9 @@ class TsvStorageAdapter(StorageAdapter):
             "identity_mode": validation["identity_mode"],
             "identity_inferred": validation["identity_inferred"],
             "warnings": validation["warnings"],
+            "overview_selections": overview_entries,
+            "overview_selections_available": bool(validation.get("overview_selections_available", False)),
+            "overview_selections_mode": validation.get("overview_selections_mode"),
             "transport_version": validation.get("transport_version"),
             "transfer_quality": validation.get("transfer_quality"),
             "authoritative_word_facts_available": bool(
@@ -6377,21 +6446,17 @@ class SqliteStorageAdapter(StorageAdapter):
             )
             raise StructuredError(err_code, err.message) from err
 
-    def _read_v3_download_overview_coords(
+    def _read_download_overview_entries(
         self,
         zid: str,
         *,
         connection=None,
-    ) -> List[Tuple[int, int]]:
+    ) -> List[overview_membership.OverviewEntry]:
         ov_coords = self.get_overview_selection_coords(zid, zid=zid, _connection=connection)
-        if ov_coords and overview_membership.has_partial_slots(
-            self.get_overview_membership(zid, zid=zid, _connection=connection)
-        ):
-            raise StructuredError(
-                ErrorCode.INVALID_STATE,
-                f"Session '{zid}' has partial Overview slot selections that cannot be losslessly serialized in v3.",
-            )
-        return sorted(ov_coords)
+        if not ov_coords:
+            return []
+        slot_map = self.get_overview_membership(zid, zid=zid, _connection=connection)
+        return overview_membership.slot_map_to_entries(slot_map)
 
     def build_download_transfer_snapshot(
         self,
@@ -6399,11 +6464,11 @@ class SqliteStorageAdapter(StorageAdapter):
         *,
         connection=None,
     ) -> Dict[str, Any]:
-        """Build pure v3 transfer input from one read transaction and one pinned role plan before display projection."""
+        """Build pure v3/v4 transfer input from one read transaction and one pinned role plan before display projection."""
         bundle = self.db.get_session_bundle(zid, parse_json=True, zid=zid, connection=connection)
         if not bundle or not bundle.get("session"):
             raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{zid}' not found in SQLite database")
-        sorted_ov = self._read_v3_download_overview_coords(zid, connection=connection)
+        sorted_ov = self._read_download_overview_entries(zid, connection=connection)
         self._validate_transfer_snapshot_or_raise(bundle, sorted_ov)
         pinned_mapping = _load_pinned_anki_mapping(self.resolved_paths, self.config)
         restored = self.restore_session(
@@ -19061,7 +19126,9 @@ def lookup_row_occurrence(row, sentence_col, token_col, lemma_col=-1):
     target = {"sentence_idx": sentence, "token_order": token}
     lemma = _lookup_row_lemma(row, lemma_col)
     if lemma:
-        target["target_lemma"] = lemma
+        norm_lemma = bundle_contracts.normalize_lemma_key(lemma)
+        if norm_lemma:
+            target["target_lemma"] = norm_lemma
     return target
 
 
@@ -19981,6 +20048,7 @@ def render_declarative_web_shell(
         "features/update.js",
         "features/retext.js",
         "features/export.js",
+        "features/selection-membership.js",
         "pairing-highlight.js",
         "app.js",
     ):
@@ -27595,8 +27663,8 @@ def _extract_tsv_rows_from_v3_meta(
         "overview_selections": list(desk_meta.get("overview_selections") or ()),
         "overview_selections_available": True,
         "overview_selections_mode": tsv_contracts.OVERVIEW_SELECTIONS_MODE_EXACT,
-        "transport_version": tsv_contracts.DESK_TSV_META_VERSION_V3,
-        "transfer_quality": tsv_contracts.TRANSFER_QUALITY_EXACT_V3,
+        "transport_version": desk_meta["version"],
+        "transfer_quality": desk_meta["transfer_quality"],
         "authoritative_word_facts_available": True,
         "header_bindings_available": True,
         "ambiguous_legacy_headers": [],
@@ -27627,7 +27695,7 @@ def _resolve_import_role_fields(
     meta_ver: Optional[int],
     allow_receiver_mapping: bool,
 ) -> Dict[str, str]:
-    if meta_ver == tsv_contracts.DESK_TSV_META_VERSION_V3:
+    if tsv_contracts.is_exact_transfer_version(meta_ver):
         return {}
     role_fields = _resolve_tsv_role_fields(headers, resolved_paths)
     if allow_receiver_mapping:
@@ -27664,7 +27732,7 @@ def _extract_tsv_rows_bundle_parts_with_meta(
         )
         plan = validation["plan"]
         desk_meta = validation["desk_meta"]
-        if validation["transport_version"] == tsv_contracts.DESK_TSV_META_VERSION_V3:
+        if tsv_contracts.is_exact_transfer_version(validation["transport_version"]):
             return _extract_tsv_rows_from_v3_meta(plan, data_rows, desk_meta, file_zid)
         if desk_meta is not None:
             sent_map, word_list, meta_info = _extract_tsv_rows_from_desk_meta(
@@ -27863,7 +27931,7 @@ def _resolve_migration_source_text(
     sent_map: Dict[int, Dict[str, Any]],
     desk_meta: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
-    if desk_meta is not None and desk_meta.get("version") == tsv_contracts.DESK_TSV_META_VERSION_V3:
+    if desk_meta is not None and tsv_contracts.is_exact_transfer_version(desk_meta.get("version")):
         return desk_meta["session"]["source_raw_text"], "desk_metadata"
     txt_path, origin = _resolve_companion_source_txt_with_origin(
         tsv_path, file_zid, slug, tsv_path.parent, target_lang=target_lang
@@ -28035,10 +28103,10 @@ def migrate_tsvs_to_db(
                 continue
 
             meta_sess = desk_meta["session"] if desk_meta is not None else {}
-            is_v3_meta = desk_meta is not None and desk_meta.get("version") == tsv_contracts.DESK_TSV_META_VERSION_V3
+            is_exact_meta = desk_meta is not None and tsv_contracts.is_exact_transfer_version(desk_meta.get("version"))
             lang = meta_sess.get("source_language") or parsed_lang or default_lang
             eff_target_lang = meta_sess.get("target_language") or default_target_lang
-            eff_slug = (meta_sess["slug"] if is_v3_meta else (slug or meta_sess.get("slug") or ""))
+            eff_slug = (meta_sess["slug"] if is_exact_meta else (slug or meta_sess.get("slug") or ""))
 
             source_raw_text, source_origin = _resolve_migration_source_text(
                 tsv_path, file_zid, slug, eff_target_lang, sent_map, desk_meta=desk_meta
@@ -28203,7 +28271,7 @@ def _require_verified_recovery_mapping(
     bundle: Mapping[str, Any],
     legacy_mapping_path: Optional[Union[str, Path]],
 ) -> None:
-    if bundle.get("transport_version") == tsv_contracts.DESK_TSV_META_VERSION_V3:
+    if tsv_contracts.is_exact_transfer_version(bundle.get("transport_version")):
         return
     ambiguous = list(bundle.get("ambiguous_legacy_headers") or ())
     if ambiguous and legacy_mapping_path is None:
@@ -28334,6 +28402,7 @@ def recover_session_from_verified_source(
         "sentences": len(bundle["sentences"]),
         "words": len(bundle["words"]),
         "overview_selections": len(overview_coords),
+        "transport_version": bundle.get("transport_version"),
         "transfer_quality": bundle.get("transfer_quality"),
         "warnings": list(bundle.get("warnings") or ()),
     }

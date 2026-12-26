@@ -2806,8 +2806,52 @@ _GOVERNED_JS_SLICES: dict[str, tuple[str, ...]] = {
         "renderAdminSessionsErrorState",
         "_filterNonEmptyStrings",
         "_formatAmbiguousLegacyHeaders",
+        "_isExactTransferQuality",
         "formatTsvImportDiagnostics",
         "setTsvInspectorCopyReady",
+    ),
+    "web/js/features/selection-membership.js": (
+        "selMemNfcString",
+        "selMemVerbatimLemmaKey",
+        "selMemNormalizeLemmaKey",
+        "selMemIsMissing",
+        "selMemCoordKey",
+        "selMemBaseCoordFromKey",
+        "selMemQualifiedKey",
+        "selMemExplicitTargetLemma",
+        "selMemMatchTargetItem",
+        "selMemFindTargetLemmaForCoord",
+        "selMemResolveWordLemmaKey",
+        "selMemEntryBaseCoord",
+        "selMemCountSharedBuckets",
+        "selMemKeySuffix",
+        "selMemExtractQualifier",
+        "selMemResolveMembershipKey",
+        "selMemIsOccEntrySelected",
+        "selMemIsOvEntrySelected",
+        "selMemNormalizeOccSection",
+        "selMemNormalizeOvSection",
+        "selMemProjectFlatOverview",
+        "selMemNormalizeSharedMembership",
+        "selMemDeleteBareAndChildren",
+        "selMemApplyOverlayEntry",
+        "selMemMergeOverlaySection",
+        "selMemIsSelectedInMap",
+        "selMemHasOverlayForKeys",
+        "selMemValidateHydrationSingleTarget",
+        "selMemValidateHydrationTargets",
+        "selMemSingleTargetLemma",
+        "selMemEventTargetLemma",
+        "selMemTagLemmaMatches",
+        "selMemHasNonEmptyField",
+        "selMemMatchesRowId",
+        "selMemMatchesOverviewTokenOnly",
+        "selMemMatchesOverviewTagCoord",
+        "selMemChildSentMatches",
+        "selMemMatchesChildTagCoord",
+        "selMemMatchTagEventItem",
+        "selMemHasExplicitTagTargetLemma",
+        "selMemIsAmbiguousTagMatch",
     ),
     "web/js/features/update.js": (
         "allRequestedAffirmativelyCovered",
@@ -4405,3 +4449,120 @@ def test_step723_phase5_overview_membership_single_writer_and_no_replace(
     assert _scan_overview_membership_write_violations(
         ast.parse(clean_owner), label="clean_owner", allow_non_replace_writes=True
     ) == []
+
+
+_PHASE6_VERSION_CONSTANTS: frozenset[str] = frozenset({
+    "DESK_TSV_META_VERSION_V3",
+    "DESK_TSV_META_VERSION_V4",
+})
+_PHASE6_ALLOWED_DISPATCH_FUNCS: dict[str, frozenset[str]] = {
+    "kardenwort_tsv_contracts.py": frozenset({
+        "is_exact_transfer_version",
+        "is_v4_transfer_version",
+        "_transfer_quality_for_version",
+    }),
+}
+
+
+def _expr_refs_transfer_version_const(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and sub.id in _PHASE6_VERSION_CONSTANTS:
+            return True
+        if isinstance(sub, ast.Attribute) and sub.attr in _PHASE6_VERSION_CONSTANTS:
+            return True
+    return False
+
+
+def _scan_transfer_version_compare_violations(tree: ast.AST, *, label: str) -> list[str]:
+    allowed = _PHASE6_ALLOWED_DISPATCH_FUNCS.get(label, frozenset())
+    violations: list[str] = []
+
+    def _visit(node: ast.AST, fn_name: str) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for child in ast.iter_child_nodes(node):
+                _visit(child, node.name)
+            return
+        if isinstance(node, ast.Compare) and _expr_refs_transfer_version_const(node):
+            if fn_name not in allowed:
+                violations.append(
+                    f"{label}:{getattr(node, 'lineno', 0)} in {fn_name or '<module>'}: "
+                    "direct DESK_TSV_META_VERSION_V3/V4 comparison outside named version-dispatch helpers"
+                )
+        for child in ast.iter_child_nodes(node):
+            _visit(child, fn_name)
+
+    _visit(tree, "")
+    return violations
+
+
+_PHASE6_BARE_EXACT_V3_JS_RE = re.compile(r"['\"]exact_v3['\"]")
+
+
+def _scan_admin_js_bare_exact_v3_violations(source: str, *, label: str) -> list[str]:
+    stripped = _strip_js_comments(source)
+    violations: list[str] = []
+    for lineno, line in enumerate(stripped.splitlines(), start=1):
+        if _PHASE6_BARE_EXACT_V3_JS_RE.search(line) and "exact_v4" not in line:
+            violations.append(f"{label}:{lineno}: bare 'exact_v3' check without 'exact_v4'")
+    return violations
+
+
+def test_step723_phase6_transfer_version_dispatch_only_in_named_helpers(
+    ast_cache: AstParseCache,
+    repo_root: Path,
+) -> None:
+    """Step 7.23 Phase 6 Ratchet: Transfer version comparisons occur only in named version-dispatch helpers."""
+    live_violations: list[str] = []
+    for rel_name in ("kardenwort_tsv_contracts.py", "kardenwort_desk.py", "kardenwort_controller.py"):
+        tree = ast_cache.parse(repo_root / rel_name)
+        live_violations.extend(_scan_transfer_version_compare_violations(tree, label=rel_name))
+    admin_js_src = (repo_root / "assets" / "admin.js").read_text(encoding="utf-8")
+    live_violations.extend(_scan_admin_js_bare_exact_v3_violations(admin_js_src, label="assets/admin.js"))
+    assert not live_violations, format_violation(
+        rule=(
+            "DESK_TSV_META_VERSION_V3/V4 comparisons MUST occur only in named version-dispatch helpers "
+            "in kardenwort_tsv_contracts.py, and assets/admin.js MUST treat exact_v3 and exact_v4 symmetrically."
+        ),
+        because=f"Found {len(live_violations)} violation(s): {live_violations}",
+        fix=(
+            "Delegate version checks to is_exact_transfer_version/is_v4_transfer_version and "
+            "delegate admin.js quality checks to _isExactTransferQuality."
+        ),
+    )
+
+    # Synthetic violation controls proving raw v3/v4 checks are always caught
+    bad_py_cases = (
+        ("desk_eq_v3", "kardenwort_desk.py", "def f(v):\n    return v == tsv_contracts.DESK_TSV_META_VERSION_V3\n"),
+        ("desk_neq_v3", "kardenwort_desk.py", "def f(v):\n    return v != DESK_TSV_META_VERSION_V3\n"),
+        (
+            "contracts_raw_v4",
+            "kardenwort_tsv_contracts.py",
+            "def parse_other(v):\n    return v == DESK_TSV_META_VERSION_V4\n",
+        ),
+        (
+            "controller_in_v3",
+            "kardenwort_controller.py",
+            "def g(v):\n    return v in (tsv_contracts.DESK_TSV_META_VERSION_V3,)\n",
+        ),
+    )
+    for case_name, target_label, src in bad_py_cases:
+        assert _scan_transfer_version_compare_violations(ast.parse(src), label=target_label), (
+            f"Synthetic violation '{case_name}' was not caught!"
+        )
+    assert _scan_admin_js_bare_exact_v3_violations(
+        "function format(q) { if (q && q !== 'exact_v3') return q; }",
+        label="bad_admin.js",
+    ), "Synthetic bare exact_v3 JS violation was not caught!"
+
+    # Clean controls pass cleanly
+    clean_py = "def f(v):\n    return tsv_contracts.is_exact_transfer_version(v)\n"
+    clean_dispatch = (
+        "def is_exact_transfer_version(v):\n"
+        "    return v in (DESK_TSV_META_VERSION_V3, DESK_TSV_META_VERSION_V4)\n"
+    )
+    clean_js = "function _isExactTransferQuality(q) { return q === 'exact_v3' || q === 'exact_v4'; }\n"
+    assert _scan_transfer_version_compare_violations(ast.parse(clean_py), label="kardenwort_desk.py") == []
+    assert _scan_transfer_version_compare_violations(
+        ast.parse(clean_dispatch), label="kardenwort_tsv_contracts.py"
+    ) == []
+    assert _scan_admin_js_bare_exact_v3_violations(clean_js, label="clean_admin.js") == []

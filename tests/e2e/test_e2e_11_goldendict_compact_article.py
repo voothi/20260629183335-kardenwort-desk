@@ -155,3 +155,114 @@ def test_e2e_11_step722_phase5_f9_beim_lookup_constituent_export(
     assert sorted(t.get("target_lemma") for t in (captured_both[0].get("target_coordinates") or [])) == ["bei", "der"]
     rows_both = list(csv.DictReader(tsv_path.read_text(encoding="utf-8").splitlines(), delimiter="\t"))
     assert sorted(r["WordSource"] for r in rows_both) == ["bei", "der"]
+
+
+def test_e2e_11_step723_phase6_a6_beim_lookup_plane_isolation_and_greek_sigma(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.23 Phase 6 (Tasks 6.4-6.5 / A6): Lookup child tag isolates Overview partial slot & preserves sigma key."""
+    import csv
+
+    zid = "20261226061119"
+    e2e_world.adapter.save_session(
+        session_zid=zid,
+        slug=f"lookup-ov-{zid}",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Beim Haus.\n\u039b\u038c\u0393\u039f\u03a3.",
+        sentences=[
+            {
+                "session_zid": zid, "sentence_index": 1,
+                "sentence_source": "Beim Haus.", "sentence_destination": "U doma.",
+            },
+            {
+                "session_zid": zid, "sentence_index": 2,
+                "sentence_source": "\u039b\u038c\u0393\u039f\u03a3.", "sentence_destination": "Word.",
+            },
+        ],
+        words=[
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "bei",
+                "pos": "ADP", "word_destination": "pri", "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "der",
+                "pos": "DET", "word_destination": "art", "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 2, "token_order": 0,
+                "quotation": "\u039b\u038c\u0393\u039f\u03a3", "inflected_form": "\u039b\u038c\u0393\u039f\u03a3",
+                "lemma": "\u039b\u038c\u0393\u039f\u03a3", "pos": "NOUN", "word_destination": "word", "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 2, "token_order": 0,
+                "quotation": "\u039b\u038c\u0393\u039f\u03a3", "inflected_form": "\u039b\u038c\u0393\u039f\u03a3",
+                "lemma": "\u03ba\u03b1\u03af", "pos": "CCONJ", "word_destination": "and", "selected": 0,
+            },
+        ],
+    )
+    # Pre-select ONLY 'der' in Overview (child flags stay 0)
+    assert e2e_world.adapter.update_word_selection(
+        zid, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="der"
+    ) is True
+
+    e2e_page.goto(e2e_world.dict_url(zid, theme="compact"), wait_until="domcontentloaded")
+    expect(e2e_page.get_by_test_id("kw-dict-article")).to_have_attribute("data-kw-article-bound", "1")
+
+    bei_row = e2e_page.locator('[data-testid="kw-dict-row"]').filter(
+        has=e2e_page.locator(".col-lemma", has_text="bei")
+    ).first
+    sigma_row = e2e_page.locator('[data-testid="kw-dict-row"]').filter(
+        has=e2e_page.locator(".col-lemma", has_text="\u039b\u038c\u0393\u039f\u03a3")
+    ).first
+
+    # 1. Tag ONLY 'bei' and Greek 'ΛΌΓΟΣ' in lookup -> capture exact /api/v1/tag payloads
+    tag_payloads: list[dict] = []
+    e2e_page.route(
+        "**/api/v1/tag",
+        lambda route: (tag_payloads.append(route.request.post_data_json or {}), route.continue_()),
+    )
+    try:
+        with e2e_page.expect_response(lambda r: "/api/v1/tag" in r.url and r.status == 200):
+            bei_row.get_by_test_id("kw-dict-tag-checkbox").click()
+        with e2e_page.expect_response(lambda r: "/api/v1/tag" in r.url and r.status == 200):
+            sigma_row.get_by_test_id("kw-dict-tag-checkbox").click()
+    finally:
+        e2e_page.unroute("**/api/v1/tag")
+
+    assert len(tag_payloads) == 2
+    assert tag_payloads[0]["occurrence_targets"] == [{"sentence_idx": 1, "token_order": 0, "target_lemma": "bei"}]
+    assert tag_payloads[1]["occurrence_targets"] == [
+        {"sentence_idx": 2, "token_order": 0, "target_lemma": "\u03bb\u03cc\u03b3\u03bf\u03c2"}
+    ]
+
+    # Child plane has ONLY bei + ΛΌΓΟΣ selected; Overview plane STILL has ONLY 'der' (strict isolation!)
+    assert {w["lemma"]: w["selected"] for w in e2e_world.get_words(zid)} == {
+        "bei": 1, "der": 0, "\u039b\u038c\u0393\u039f\u03a3": 1, "\u03ba\u03b1\u03af": 0
+    }
+    assert e2e_world.adapter.get_overview_selection_entries(zid) == [(1, 0, "der")]
+
+    # 2. Export from lookup sends exact target_lemma keys and exports ONLY bei + ΛΌΓΟΣ
+    exp_payloads: list[dict] = []
+    e2e_page.route(
+        "**/api/v1/export",
+        lambda route: (exp_payloads.append(route.request.post_data_json or {}), route.continue_()),
+    )
+    try:
+        with e2e_page.expect_response(lambda r: "/api/v1/export" in r.url and r.status == 200):
+            e2e_page.get_by_test_id("kw-dict-export-btn").click()
+    finally:
+        e2e_page.unroute("**/api/v1/export")
+
+    assert len(exp_payloads) == 1
+    assert [t.get("target_lemma") for t in (exp_payloads[0].get("target_coordinates") or [])] == [
+        "bei", "\u03bb\u03cc\u03b3\u03bf\u03c2"
+    ]
+    tsv_path = e2e_world.favorites_dir / f"{zid}-lookup-ov-{zid}.de.tsv"
+    rows = list(csv.DictReader(tsv_path.read_text(encoding="utf-8").splitlines(), delimiter="\t"))
+    assert [r["WordSource"] for r in rows] == ["bei", "\u039b\u038c\u0393\u039f\u03a3"]
+    assert e2e_world.adapter.get_overview_selection_entries(zid) == [(1, 0, "der")]

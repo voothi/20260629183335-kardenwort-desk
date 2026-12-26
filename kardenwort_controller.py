@@ -9839,11 +9839,6 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             else (adapter._role_fields(headers) if hasattr(adapter, "_role_fields") else {})
         )
         ov_coords = restored.get("overview_selection_coords")
-        if ov_coords and any(isinstance(c, (tuple, list)) and len(c) > 2 for c in ov_coords):
-            raise StructuredError(
-                ErrorCode.INVALID_STATE,
-                "Partial Overview slot selections require v4 transfer format (blocked until Phase 6).",
-            )
         leg_ev = restored.get("legacy_extra_evidence")
         try:
             return tsv_contracts.build_desk_tsv_metadata_comment(

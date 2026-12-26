@@ -1724,3 +1724,157 @@ def test_e2e_08_step723_phase4_component_outcomes_and_article_export_reporting(
         assert len(art_calls) == 1
     finally:
         e2e_page.unroute("**/api/v1/export", _art_uncertain)
+
+
+def test_e2e_08_step723_phase6_a6_beim_overview_export_resend_active_token_and_project(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.23 Phase 6 (Tasks 6.4-6.5 / A6): Overview Beim export, resend, active-token, child isolation & project."""
+    zid = "20261226060821"
+    _seed_beim_session_for_f9(e2e_world, zid)
+    e2e_world.open_desk(e2e_page, zid)
+    e2e_page.get_by_test_id("kw-tab-chip-1").click()
+
+    def _row_by_lemma(lemma_text: str):
+        return e2e_page.locator('[data-testid="kw-lemma-row"]').filter(
+            has=e2e_page.locator('[data-testid="kw-cell-lemma"]', has_text=lemma_text)
+        ).first
+
+    # 1. Select ONLY 'der' on Overview and wait for committed Save
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        _row_by_lemma("der").click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    expect(_row_by_lemma("der")).to_have_attribute("data-selected", "1")
+    expect(_row_by_lemma("bei")).to_have_attribute("data-selected", "0")
+
+    # 2. Export from Overview + transient failure -> Explicit Resend preserves exact 'der' target_lemma
+    captured_ov: list[dict] = []
+    fail_once = {"remaining": 1}
+
+    def _ov_export_route(route) -> None:
+        captured_ov.append(route.request.post_data_json or {})
+        if fail_once["remaining"] > 0:
+            fail_once["remaining"] -= 1
+            route.fulfill(status=502, content_type="text/plain", body="Transient overview gateway fault")
+            return
+        route.continue_()
+
+    e2e_page.route("**/session/export", _ov_export_route)
+    try:
+        e2e_page.get_by_test_id("kw-btn-export").click()
+        resend_btn = e2e_page.get_by_test_id("kw-export-resend")
+        expect(resend_btn).to_be_visible()
+        with e2e_page.expect_response(lambda r: "/session/export" in r.url and r.status == 200):
+            resend_btn.click()
+    finally:
+        e2e_page.unroute("**/session/export", _ov_export_route)
+
+    assert len(captured_ov) == 2
+    for pay in captured_ov:
+        assert pay.get("target_coordinates") == [
+            {"sentence_idx": 1, "token_order": 0, "target_lemma": "der"}
+        ], pay
+    tsv_path = e2e_world.favorites_dir / f"{zid}-beim-{zid}.de.tsv"
+    assert tsv_path.is_file()
+    rows_ov = list(csv.DictReader(tsv_path.read_text(encoding="utf-8").splitlines(), delimiter="\t"))
+    assert [r["WordSource"] for r in rows_ov] == ["der"]
+    # Child plane stayed strictly isolated (all 0) while Overview has ONLY (1, 0, 'der')
+    assert {w["lemma"]: w["selected"] for w in e2e_world.get_words(zid)} == {
+        "bei": 0, "der": 0, "Haus": 0, "Baum": 0
+    }
+    assert e2e_world.adapter.get_overview_selection_entries(zid) == [(1, 0, "der")]
+
+    # 3. Implicit backend export (no target_coordinates) & Project export both emit ONLY 1 card ('der')
+    from pathlib import Path
+
+    tsv_path.unlink()
+    st_imp, res_imp = e2e_world.api_request(
+        "POST",
+        "/session/export",
+        body={"session_zid": zid, "language": "de", "overview": True, "send_to_anki": False},
+    )
+    assert st_imp == 200, (st_imp, res_imp)
+    assert res_imp["data"]["exported_count"] == 1, res_imp
+    assert tsv_path.is_file()
+    rows_imp = list(csv.DictReader(tsv_path.read_text(encoding="utf-8").splitlines(), delimiter="\t"))
+    assert [r["WordSource"] for r in rows_imp] == ["der"]
+
+    pid = e2e_world.adapter.db.create_project("E2E08BeimProj", slug="e2e08-beim-proj")
+    e2e_world.adapter.db.link_session_to_project(pid, zid, order_index=0)
+    st_proj, res_proj = e2e_world.api_request(
+        "POST", "/api/v1/admin/projects/export-deck", body={"project_id": pid, "language": "de"}
+    )
+    assert st_proj == 200, (st_proj, res_proj)
+    proj_tsv = Path(res_proj["data"]["tsv_path"])
+    rows_proj = list(csv.DictReader(proj_tsv.read_text(encoding="utf-8").splitlines(), delimiter="\t"))
+    assert [r["WordSource"] for r in rows_proj] == ["der"]
+
+    # 4. Active-token export on Beim MUST NOT widen when only 'der' (via reconcile) or only 'bei' is selected
+    beim_tok = e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="beim"]:visible').first
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        _row_by_lemma("der").click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        beim_tok.click()
+    expect(_row_by_lemma("der")).to_have_attribute("data-selected", "1")
+    expect(_row_by_lemma("bei")).to_have_attribute("data-selected", "1")
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    # Uncheck 'bei' via backend + stream reconcile so Beim stays in activeTokenSelections while ONLY 'der' is selected!
+    assert e2e_world.adapter.update_word_selection(
+        zid, 0, 0, False, target_sentence_idx=1, overview=True, target_lemma="bei"
+    ) is True
+    e2e_page.evaluate(
+        "() => window.reconcileStreamMembership({"
+        "session: window.SSEBridge.getActiveZid(), "
+        "connectionId: window.SSEBridge.getActiveConnectionId(), "
+        "serverUrl: window.SSEBridge.getServerUrl()})"
+    )
+    expect(_row_by_lemma("der")).to_have_attribute("data-selected", "1")
+    expect(_row_by_lemma("bei")).to_have_attribute("data-selected", "0")
+    assert e2e_page.evaluate("() => (window.AppState.activeTokenSelections || []).length") >= 1
+
+    captured_active: list[dict] = []
+    e2e_page.route(
+        "**/session/export",
+        lambda route: (captured_active.append(route.request.post_data_json or {}), route.continue_()),
+    )
+    try:
+        with e2e_page.expect_response(lambda r: "/session/export" in r.url and r.status == 200):
+            e2e_page.get_by_test_id("kw-btn-export").click()
+    finally:
+        e2e_page.unroute("**/session/export")
+
+    assert len(captured_active) == 1
+    assert captured_active[0].get("target_coordinates") == [
+        {"sentence_idx": 1, "token_order": 0, "target_lemma": "der"}
+    ], captured_active[0]
+    rows_active = list(csv.DictReader(tsv_path.read_text(encoding="utf-8").splitlines(), delimiter="\t"))
+    assert [r["WordSource"] for r in rows_active] == ["der"]
+
+    # 5. Child plane isolation: switch to Sentence 1 tab, select ONLY 'bei', export -> ONLY 'bei'; Overview stays 'der'
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        _row_by_lemma("bei").click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    captured_child: list[dict] = []
+    e2e_page.route(
+        "**/session/export",
+        lambda route: (captured_child.append(route.request.post_data_json or {}), route.continue_()),
+    )
+    try:
+        with e2e_page.expect_response(lambda r: "/session/export" in r.url and r.status == 200):
+            e2e_page.get_by_test_id("kw-btn-export").click()
+    finally:
+        e2e_page.unroute("**/session/export")
+
+    assert len(captured_child) == 1
+    assert captured_child[0].get("target_coordinates") == [
+        {"sentence_idx": 1, "token_order": 0, "target_lemma": "bei"}
+    ], captured_child[0]
+    rows_child = list(csv.DictReader(tsv_path.read_text(encoding="utf-8").splitlines(), delimiter="\t"))
+    assert [r["WordSource"] for r in rows_child] == ["bei"]
+    assert {w["lemma"]: w["selected"] for w in e2e_world.get_words(zid)} == {
+        "bei": 1, "der": 0, "Haus": 0, "Baum": 0
+    }
+    assert e2e_world.adapter.get_overview_selection_entries(zid) == [(1, 0, "der")]

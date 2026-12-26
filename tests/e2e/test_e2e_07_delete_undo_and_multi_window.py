@@ -487,3 +487,359 @@ def test_e2e_07_step722_delete_save_wrong_missing_owner_and_suffixed_undo_recove
     twin_reloaded = sorted(e2e_world.get_words(twin_zid), key=lambda w: w["sentence_index"])
     assert len(twin_reloaded) == 2
     assert twin_reloaded[1]["word_destination"] == "baum-after-undo-delay"
+
+
+def test_e2e_07_step723_phase6_a6_beim_overview_sse_reconnect_legacy_tag_and_undo(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.23 Phase 6 (Tasks 6.4-6.5 / A6): Shared-slot Overview SSE, reconnect, overlay, legacy tag, & sigma."""
+    zid = "20261226060711"
+    e2e_world.adapter.save_session(
+        session_zid=zid,
+        slug=f"beim-ov-{zid}",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Beim Haus.\nDer Baum.",
+        sentences=[
+            {
+                "session_zid": zid, "sentence_index": 1,
+                "sentence_source": "Beim Haus.", "sentence_destination": "U doma.",
+            },
+            {
+                "session_zid": zid, "sentence_index": 2,
+                "sentence_source": "Der Baum.", "sentence_destination": "Derevo.",
+            },
+        ],
+        words=[
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "bei",
+                "pos": "ADP", "word_destination": "at", "word_provenance": "live:google", "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "der",
+                "pos": "DET", "word_destination": "the", "word_provenance": "live:google", "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 1,
+                "quotation": "Haus", "inflected_form": "Haus", "lemma": "Haus",
+                "pos": "NOUN", "word_destination": "house", "word_provenance": "live:google", "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 2, "token_order": 0,
+                "quotation": "Baum", "inflected_form": "Baum", "lemma": "Baum",
+                "pos": "NOUN", "word_destination": "tree", "word_provenance": "live:google", "selected": 0,
+            },
+        ],
+    )
+
+    def _row_by_lemma(pg, lemma_text: str):
+        return pg.locator('[data-testid="kw-lemma-row"]').filter(
+            has=pg.locator('[data-testid="kw-cell-lemma"]', has_text=lemma_text)
+        ).first
+
+    # Open Window 1 and Window 2 on Overview tab (kw-tab-chip-1)
+    e2e_world.open_desk(e2e_page, zid)
+    e2e_page.get_by_test_id("kw-tab-chip-1").click()
+    page2 = e2e_page.context.new_page()
+    try:
+        e2e_world.open_desk(page2, zid)
+        page2.get_by_test_id("kw-tab-chip-1").click()
+        page2.wait_for_function(
+            "() => { const el = document.getElementById('sse-status-indicator'); "
+            "return el && el.getAttribute('data-status') === 'connected'; }"
+        )
+
+        # 1. Window 1 selects ONLY 'der' in Overview -> capture actual /session/save payload & verify dirty/DOM/reload
+        save_payloads: list[dict] = []
+
+        def _cap_save(route) -> None:
+            save_payloads.append(route.request.post_data_json or {})
+            route.continue_()
+
+        e2e_page.route("**/session/save", _cap_save)
+        try:
+            with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+                _row_by_lemma(e2e_page, "der").click()
+        finally:
+            e2e_page.unroute("**/session/save", _cap_save)
+
+        assert save_payloads, "Expected real /session/save request on Overview selection"
+        ov_deltas = [d for d in (save_payloads[0].get("deltas") or []) if d.get("column") == "DeskSelected"]
+        assert len(ov_deltas) == 1 and ov_deltas[0].get("overview") is True
+        assert ov_deltas[0].get("target_sentence_idx") == 1 and ov_deltas[0].get("token_order") == 0
+        assert ov_deltas[0].get("target_lemma") == "der"
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+
+        # AppState.overviewSelections must carry qualified key "1:0:der" (never bare "1:0")
+        ov_state_w1 = e2e_page.evaluate("() => Object.assign({}, window.AppState.overviewSelections)")
+        assert ov_state_w1 == {"1:0:der": True}, ov_state_w1
+        expect(_row_by_lemma(e2e_page, "der")).to_have_attribute("data-selected", "1")
+        expect(_row_by_lemma(e2e_page, "bei")).to_have_attribute("data-selected", "0")
+        expect(_row_by_lemma(e2e_page, "Haus")).to_have_attribute("data-selected", "0")
+        expect(_row_by_lemma(e2e_page, "Baum")).to_have_attribute("data-selected", "0")
+
+        # Child tab 2 stays isolated (both bei and der unselected in SQLite and DOM)
+        assert {w["lemma"]: w["selected"] for w in e2e_world.get_words(zid)} == {
+            "bei": 0, "der": 0, "Haus": 0, "Baum": 0
+        }
+
+        # 2. Window 2 receives live SSE update/saved + shared_selection -> ONLY 'der' selected (never widened to 'bei')
+        expect(_row_by_lemma(page2, "der")).to_have_attribute("data-selected", "1")
+        expect(_row_by_lemma(page2, "bei")).to_have_attribute("data-selected", "0")
+        ov_state_w2 = page2.evaluate("() => Object.assign({}, window.AppState.overviewSelections)")
+        assert ov_state_w2 == {"1:0:der": True}, ov_state_w2
+
+        # 3. Reload Window 1 -> still ONLY 'der' selected, bootstrap AppState uses qualified key
+        e2e_world.reload_desk(e2e_page)
+        e2e_page.get_by_test_id("kw-tab-chip-1").click()
+        expect(_row_by_lemma(e2e_page, "der")).to_have_attribute("data-selected", "1")
+        expect(_row_by_lemma(e2e_page, "bei")).to_have_attribute("data-selected", "0")
+        assert e2e_page.evaluate("() => Object.assign({}, window.AppState.overviewSelections)") == {"1:0:der": True}
+
+        # 4. Local dirty overlay protection + explicit-false unselect over legacy bare whole-slot key "1:0"
+        overlay_probe = page2.evaluate(
+            """() => {
+                // Locally uncheck 'der' (creating a dirty DeskSelected delta) while committed was 'der'
+                const derRow = Array.from(document.querySelectorAll('[data-testid="kw-lemma-row"]'))
+                    .find((r) => (r.querySelector('[data-testid="kw-cell-lemma"]') || {}).textContent.trim() === 'der');
+                const rid = derRow.getAttribute('data-row-id');
+                window.toggleRowSelection(rid, false);
+                window.syncSelectionsToCardsAndState();
+                // Simulate a stale server/legacy whole-slot payload {"1:0": true} arriving before Save
+                window.applySharedSelection({
+                    occurrences: {},
+                    overview_selections: { '1:0': { sentence_index: 1, token_order: 0, selected: true } }
+                });
+                const derSelAfter = derRow.getAttribute('data-selected');
+                const beiRow = Array.from(document.querySelectorAll('[data-testid="kw-lemma-row"]'))
+                    .find((r) => (r.querySelector('[data-testid="kw-cell-lemma"]') || {}).textContent.trim() === 'bei');
+                const beiSelAfter = beiRow.getAttribute('data-selected');
+                // Restore 'der' locally so clean state resumes
+                window.toggleRowSelection(rid, true);
+                window.syncSelectionsToCardsAndState();
+                window.applySharedSelection({
+                    occurrences: {},
+                    overview_selections: {
+                        '1:0:der': { sentence_index: 1, token_order: 0, target_lemma: 'der', selected: true }
+                    }
+                });
+                return { derSelAfter, beiSelAfter };
+            }"""
+        )
+        assert overlay_probe["derSelAfter"] == "0", overlay_probe
+        assert overlay_probe["beiSelAfter"] == "1", overlay_probe
+
+        # 5. Stale SSE/reconnect with {"1:0:der": true} cannot clear newer unsaved local intent for 'bei'
+        dirty_bei_probe = page2.evaluate(
+            """() => {
+                const beiRow = Array.from(document.querySelectorAll('[data-testid="kw-lemma-row"]'))
+                    .find((r) => (r.querySelector('[data-testid="kw-cell-lemma"]') || {}).textContent.trim() === 'bei');
+                const rid = beiRow.getAttribute('data-row-id');
+                window.toggleRowSelection(rid, true);
+                window.syncSelectionsToCardsAndState();
+                // Duplicate/stale SSE payload with only 'der' committed arrives while 'bei' is dirty
+                window.applySharedSelection({
+                    occurrences: {},
+                    overview_selections: {
+                        '1:0:der': { sentence_index: 1, token_order: 0, target_lemma: 'der', selected: true }
+                    }
+                });
+                const keptBei = beiRow.getAttribute('data-selected');
+                // Revert local unsaved 'bei'
+                window.toggleRowSelection(rid, false);
+                window.syncSelectionsToCardsAndState();
+                return { keptBei };
+            }"""
+        )
+        assert dirty_bei_probe["keptBei"] == "1", dirty_bei_probe
+
+        # 6. Legacy tag_updated: ambiguous coord-only event NEVER widens or guesses; unique lemma event works
+        page2.evaluate(
+            """() => {
+                window.applyTagUpdatedEvent({
+                    type: 'tag_updated', overview: true, sentence_idx: 0,
+                    target_sentence_idx: 1, token_order: 0, status: true
+                });
+            }"""
+        )
+        # Ambiguous event MUST NOT select 'bei' (or clear 'der')
+        expect(_row_by_lemma(page2, "der")).to_have_attribute("data-selected", "1")
+        expect(_row_by_lemma(page2, "bei")).to_have_attribute("data-selected", "0")
+
+        # 7. Exact deselection of 'der' on Window 1 propagates via SSE to Window 2 leaving both unchecked
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            _row_by_lemma(e2e_page, "der").click()
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+        expect(_row_by_lemma(page2, "der")).to_have_attribute("data-selected", "0")
+        expect(_row_by_lemma(page2, "bei")).to_have_attribute("data-selected", "0")
+
+        # 8. Select both -> unselect 'bei' -> Delete 'der' -> Save -> Undo 'der' -> Save -> reload preserves 'der' only
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            _row_by_lemma(e2e_page, "der").click()
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            _row_by_lemma(e2e_page, "bei").click(modifiers=["Control"])
+        expect(_row_by_lemma(page2, "der")).to_have_attribute("data-selected", "1")
+        expect(_row_by_lemma(page2, "bei")).to_have_attribute("data-selected", "1")
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            _row_by_lemma(e2e_page, "bei").click(modifiers=["Control"])
+        expect(_row_by_lemma(e2e_page, "der")).to_have_attribute("data-selected", "1")
+        expect(_row_by_lemma(e2e_page, "bei")).to_have_attribute("data-selected", "0")
+        # 8b. Reconnect reconciliation after missed/out-of-band DB toggle to 'bei' only (no SSE emitted)
+        assert e2e_world.adapter.update_word_selection(
+            zid, 0, 0, False, target_sentence_idx=1, overview=True, target_lemma="der"
+        ) is True
+        assert e2e_world.adapter.update_word_selection(
+            zid, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="bei"
+        ) is True
+        _reconcile_js = (
+            "() => window.reconcileStreamMembership({"
+            "session: window.SSEBridge.getActiveZid(), "
+            "connectionId: window.SSEBridge.getActiveConnectionId(), "
+            "serverUrl: window.SSEBridge.getServerUrl()})"
+        )
+        page2.evaluate(_reconcile_js)
+        expect(_row_by_lemma(page2, "bei")).to_have_attribute("data-selected", "1")
+        expect(_row_by_lemma(page2, "der")).to_have_attribute("data-selected", "0")
+        assert e2e_world.adapter.update_word_selection(
+            zid, 0, 0, False, target_sentence_idx=1, overview=True, target_lemma="bei"
+        ) is True
+        assert e2e_world.adapter.update_word_selection(
+            zid, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="der"
+        ) is True
+        e2e_page.evaluate(_reconcile_js)
+        page2.evaluate(_reconcile_js)
+        expect(_row_by_lemma(e2e_page, "der")).to_have_attribute("data-selected", "1")
+        expect(_row_by_lemma(e2e_page, "bei")).to_have_attribute("data-selected", "0")
+        expect(_row_by_lemma(page2, "der")).to_have_attribute("data-selected", "1")
+        expect(_row_by_lemma(page2, "bei")).to_have_attribute("data-selected", "0")
+
+        # 8c. Native acknowledgement path (captureSaveSnapshot / acknowledgeSaveSnapshot) preserves partial sibling
+        native_probe = page2.evaluate(
+            """(sessionZid) => {
+                const beiRow = Array.from(document.querySelectorAll('[data-testid="kw-lemma-row"]'))
+                    .find((r) => (r.querySelector('[data-testid="kw-cell-lemma"]') || {}).textContent.trim() === 'bei');
+                const rid = beiRow.getAttribute('data-row-id');
+                window.toggleRowSelection(rid, true);
+                window.syncSelectionsToCardsAndState();
+                const snap = window.captureSaveSnapshot();
+                const parsed = JSON.parse(snap);
+                const stillDirty = window.acknowledgeSaveSnapshot(
+                    snap,
+                    JSON.stringify({ status: 'success', data: { session_zid: sessionZid } })
+                );
+                window.toggleRowSelection(rid, false);
+                window.syncSelectionsToCardsAndState();
+                const snap2 = window.captureSaveSnapshot();
+                const stillDirty2 = window.acknowledgeSaveSnapshot(
+                    snap2,
+                    JSON.stringify({ status: 'success', data: { session_zid: sessionZid } })
+                );
+                return { parsed, stillDirty, stillDirty2, ov: Object.assign({}, window.AppState.overviewSelections) };
+            }""",
+            zid,
+        )
+        assert len(native_probe["parsed"]) == 1 and native_probe["parsed"][0].get("target_lemma") == "bei"
+        assert native_probe["stillDirty"] is False and native_probe["stillDirty2"] is False
+        assert native_probe["ov"] == {"1:0:der": True}
+
+        # 8d. Delete unselected sibling 'bei' on child tab -> Save -> Undo -> Save -> reload preserves 'der' only
+        e2e_page.get_by_test_id("kw-tab-chip-2").click()
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            _row_by_lemma(e2e_page, "bei").click()
+        e2e_world.flush_pending_saves(e2e_page)
+        e2e_page.get_by_test_id("kw-btn-delete").click()
+        expect(e2e_page.get_by_test_id("kw-btn-save")).to_be_enabled()
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            e2e_page.get_by_test_id("kw-btn-save").click()
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+        e2e_page.keyboard.press("Control+z")
+        expect(e2e_page.get_by_test_id("kw-btn-save")).to_be_enabled()
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            e2e_page.get_by_test_id("kw-btn-save").click()
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+        # Clear child 'bei' back to 0 so Overview isolation remains crisp
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            _row_by_lemma(e2e_page, "bei").click()
+        e2e_world.flush_pending_saves(e2e_page)
+
+        e2e_world.reload_desk(e2e_page)
+        e2e_page.get_by_test_id("kw-tab-chip-1").click()
+        expect(_row_by_lemma(e2e_page, "der")).to_have_attribute("data-selected", "1")
+        expect(_row_by_lemma(e2e_page, "bei")).to_have_attribute("data-selected", "0")
+    finally:
+        page2.close()
+
+    # 9. Greek final sigma normalization: browser MUST send server-provided canonical target_lemma key unchanged!
+    z_greek = "20261226060712"
+    e2e_world.adapter.save_session(
+        session_zid=z_greek,
+        slug=f"greek-sigma-{z_greek}",
+        source_language="el",
+        target_language="en",
+        text_mode="multi",
+        source_raw_text="\u039b\u038c\u0393\u039f\u03a3.\n\u039f\u03af\u03ba\u03bf\u03c2.",
+        sentences=[
+            {
+                "session_zid": z_greek, "sentence_index": 1,
+                "sentence_source": "\u039b\u038c\u0393\u039f\u03a3.", "sentence_destination": "Word.",
+            },
+            {
+                "session_zid": z_greek, "sentence_index": 2,
+                "sentence_source": "\u039f\u03af\u03ba\u03bf\u03c2.", "sentence_destination": "House.",
+            },
+        ],
+        words=[
+            {
+                "session_zid": z_greek, "sentence_index": 1, "token_order": 0,
+                "quotation": "\u039b\u038c\u0393\u039f\u03a3", "inflected_form": "\u039b\u038c\u0393\u039f\u03a3",
+                "lemma": "\u039b\u038c\u0393\u039f\u03a3", "pos": "NOUN",
+                "word_destination": "word", "word_provenance": "live:google", "selected": 0,
+            },
+            {
+                "session_zid": z_greek, "sentence_index": 1, "token_order": 0,
+                "quotation": "\u039b\u038c\u0393\u039f\u03a3", "inflected_form": "\u039b\u038c\u0393\u039f\u03a3",
+                "lemma": "\u03ba\u03b1\u03af", "pos": "CCONJ",
+                "word_destination": "and", "word_provenance": "live:google", "selected": 0,
+            },
+            {
+                "session_zid": z_greek, "sentence_index": 2, "token_order": 0,
+                "quotation": "\u039f\u03af\u03ba\u03bf\u03c2", "inflected_form": "\u039f\u03af\u03ba\u03bf\u03c2",
+                "lemma": "\u039f\u03af\u03ba\u03bf\u03c2", "pos": "NOUN",
+                "word_destination": "house", "word_provenance": "live:google", "selected": 0,
+            },
+        ],
+    )
+    e2e_world.open_desk(e2e_page, z_greek)
+    e2e_page.get_by_test_id("kw-tab-chip-1").click()
+    greek_saves: list[dict] = []
+    e2e_page.route(
+        "**/session/save",
+        lambda route: (greek_saves.append(route.request.post_data_json or {}), route.continue_()),
+    )
+    try:
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            _row_by_lemma(e2e_page, "\u039b\u038c\u0393\u039f\u03a3").click()
+    finally:
+        e2e_page.unroute("**/session/save")
+    assert greek_saves
+    g_deltas = [d for d in (greek_saves[0].get("deltas") or []) if d.get("column") == "DeskSelected"]
+    assert len(g_deltas) == 1
+    # Server canonical normalize_lemma_key("ΛΌΓΟΣ") == "λόγος" (U+03C2) sent verbatim; also verify verbatim guard!
+    assert g_deltas[0]["target_lemma"] == "\u03bb\u03cc\u03b3\u03bf\u03c2", g_deltas[0]
+    # Prove SelectionMembership preserves server-provided target_lemma verbatim even when casing differs from JS lower
+    assert e2e_page.evaluate(
+        "() => window.SelectionMembership.resolveWordLemmaKey("
+        "{lemma: '\\u039b\\u038c\\u0393\\u039f\\u03a3', "
+        "occurrence_targets: [{sentence_idx: 1, token_order: 0, "
+        "target_lemma: '\\u03bb\\u03cc\\u03b3\\u03bf\\u03c3'}]}, "
+        "null, '1:0')"
+    ) == "\u03bb\u03cc\u03b3\u03bf\u03c3"
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    e2e_world.reload_desk(e2e_page)
+    e2e_page.get_by_test_id("kw-tab-chip-1").click()
+    expect(_row_by_lemma(e2e_page, "\u039b\u038c\u0393\u039f\u03a3")).to_have_attribute("data-selected", "1")
+    expect(_row_by_lemma(e2e_page, "\u03ba\u03b1\u03af")).to_have_attribute("data-selected", "0")

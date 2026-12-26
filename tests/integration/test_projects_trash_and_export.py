@@ -12119,23 +12119,29 @@ def test_step723_phase5_a6_comparison_recovery_transfer_block_and_render_refusal
         assert [w["lemma"] for w in rec_restored["words"] if int(w.get("selected") or 0) == 1] == ["der"]
         assert all(w["selected"] == 0 for w in db.get_words_by_session(z_rec))
 
-        # 3. Phase 5 lossy transfer block: partial session refuses across all 3 GET download aliases until Phase 6
-        with pytest.raises(StructuredError) as snap_exc:
-            fresh_ad.build_download_transfer_snapshot(z_der)
-        assert snap_exc.value.error_code == ErrorCode.INVALID_STATE
+        # 3. Phase 6 conditional v4: partial session downloads as exact_v4 across all 3 GET aliases
+        snap_der = fresh_ad.build_download_transfer_snapshot(z_der)
+        assert snap_der["overview_selection_coords"] == [(1, 0, "der")]
         for dl_route in (
             f"/sessions/{z_der}/tsv",
             f"/api/v1/sessions/{z_der}/tsv",
             f"/api/v1/admin/sessions/{z_der}/tsv",
         ):
             st_b, raw_b = _admin_raw_request(fx.base_url, fx.token, "GET", dl_route)
-            assert st_b == 500, (dl_route, st_b, raw_b)
-            assert json.loads(raw_b.decode("utf-8"))["error_code"] == "INVALID_STATE"
+            assert st_b == 200 and b"# kardenwort-desk-tsv-meta:" in raw_b, (dl_route, st_b, raw_b[:200])
+            dl_meta_v4 = json.loads(
+                raw_b.decode("utf-8").splitlines()[0][len("# kardenwort-desk-tsv-meta:"):].strip()
+            )
+            assert dl_meta_v4["version"] == 4 and len(dl_meta_v4["overview_members"]) == 1
 
         # Empty and whole-slot sessions STILL download cleanly as v3
         for ok_z in (z_whole, z_empty):
             st_ok, raw_ok = _admin_raw_request(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{ok_z}/tsv")
             assert st_ok == 200 and b"# kardenwort-desk-tsv-meta:" in raw_ok, (ok_z, st_ok)
+            dl_meta_v3 = json.loads(
+                raw_ok.decode("utf-8").splitlines()[0][len("# kardenwort-desk-tsv-meta:"):].strip()
+            )
+            assert dl_meta_v3["version"] == 3 and "overview_members" not in dl_meta_v3
 
         # 4. Container render flow on valid der-only Beim marks ONLY der selected in Overview
         if not cfg.has_section("sentences_mode"):
@@ -12205,3 +12211,374 @@ def test_step723_phase5_a6_comparison_recovery_transfer_block_and_render_refusal
                 spawn_children=False,
             )
         assert ren_dmg.value.error_code == ErrorCode.INVALID_STATE
+
+
+def test_step723_phase6_a6_v4_transport_aliases_mappings_recovery_and_shared_selection(tmp_path: Path) -> None:
+    """Step 7.23 Phase 6 (Tasks 6.2-6.4 / A6): v4 transport across all aliases, changed mappings, & shared_selection."""
+    import copy
+    import urllib.error
+    import urllib.request
+    import kardenwort_tsv_contracts as tc
+    from kardenwort_db import KardenwortDB
+
+    def _raw_http(
+        base_url: str,
+        token: str,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        headers = {"X-API-Token": token}
+        if extra_headers:
+            headers.update(extra_headers)
+        req = urllib.request.Request(f"{base_url}{path}", data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.status, hdrs, resp.read()
+        except urllib.error.HTTPError as exc:
+            hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+            return exc.code, hdrs, exc.read()
+
+    # 1. Server shared_selection projection qualifies shared Overview slots ("s:t:lemma") and keeps unshared ("s:t")
+    sample_words = [
+        {"sentence_index": 1, "token_order": 0, "lemma": "bei", "pos": "ADP", "selected": 0},
+        {"sentence_index": 1, "token_order": 0, "lemma": "der", "pos": "DET", "selected": 0},
+        {"sentence_index": 1, "token_order": 1, "lemma": "Haus", "pos": "NOUN", "selected": 0},
+        {
+            "sentence_index": 2, "token_order": 0,
+            "lemma": "\u039b\u038c\u0393\u039f\u03a3", "pos": "NOUN", "selected": 0,
+        },
+        {"sentence_index": 2, "token_order": 0, "lemma": "\u03ba\u03b1\u03af", "pos": "CCONJ", "selected": 0},
+    ]
+    proj_partial = desk.project_shared_selection(
+        sample_words,
+        overview_selections=[(1, 0, "der"), (1, 1), (2, 0, "\u039b\u038c\u0393\u039f\u03a3")],
+    )
+    assert set(proj_partial["overview_selections"].keys()) == {
+        "1:0:der", "1:1", "2:0:\u03bb\u03cc\u03b3\u03bf\u03c2"
+    }, proj_partial["overview_selections"]
+    assert proj_partial["overview_selections"]["1:0:der"]["target_lemma"] == "der"
+    assert "target_lemma" not in proj_partial["overview_selections"]["1:1"]
+    assert proj_partial["overview_selections"]["2:0:\u03bb\u03cc\u03b3\u03bf\u03c2"]["target_lemma"] == (
+        "\u03bb\u03cc\u03b3\u03bf\u03c2"
+    )
+
+    # Whole shared slot expands to both qualified members without falling back to bare "1:0"
+    proj_whole_shared = desk.project_shared_selection(sample_words, overview_selections=[(1, 0), (1, 1)])
+    assert set(proj_whole_shared["overview_selections"].keys()) == {"1:0:bei", "1:0:der", "1:1"}
+
+    # 2. Live HTTP v4 round-trip across ALL 3 GET aliases & BOTH POST aliases (raw + JSON) under changed mappings
+    with _AdminControllerFixture(tmp_path / "p6_v4") as fx:
+        env = fx.env
+        db, cfg, paths, adapter = env["db"], env["config"], env["resolved_paths"], env["adapter"]
+        map_path = Path(paths["anki_mapping_file"])
+        map_path.write_text(
+            "[fields]\nTokenOrder\nSentenceSourceIndex\nSentenceSource\nSentenceDestination\n"
+            "Quotation\nWordSource\nCustomValue\nCustomPick\nLeitnerBox\nNote\n"
+            "[desk_columns]\nCustomValue = word_translation\nCustomPick = selected\n",
+            encoding="utf-8",
+        )
+
+        # Seed: 4 child/Overview flag combos + sparse coords + 2 partial Unicode slots + 1 whole slot
+        z_src = "20261226062001"
+        z_whole = "20261226062002"
+        z_empty = "20261226062003"
+        adapter.save_session(
+            session_zid=z_src,
+            slug="beim-v4-src",
+            source_language="de",
+            target_language="ru",
+            text_mode="multi",
+            source_raw_text="Beim Haus.\n\u0414\u043e\u043c-\u0441\u0430\u0434.\n\u00dcberm Baum.",
+            sentences=[
+                {"sentence_index": 1, "sentence_source": "Beim Haus.", "sentence_destination": "U doma."},
+                {
+                    "sentence_index": 3, "sentence_source": "\u0414\u043e\u043c-\u0441\u0430\u0434.",
+                    "sentence_destination": "Dom-sad.",
+                },
+                {"sentence_index": 5, "sentence_source": "\u00dcberm Baum.", "sentence_destination": "Nad derevom."},
+            ],
+            words=[
+                # (1, 0) partial Overview (der only); child=0 for both -> (0,0) and (0,1)
+                {
+                    "sentence_index": 1, "token_order": 0, "quotation": "Beim",
+                    "lemma": "bei", "word_destination": "at", "selected": 0, "leitner_box": 1,
+                    "extra_fields": {"Note": "line1\nline2"},
+                },
+                {
+                    "sentence_index": 1, "token_order": 0, "quotation": "Beim",
+                    "lemma": "der", "word_destination": "the", "selected": 0, "leitner_box": 2,
+                    "extra_fields": {"Note": "partial-der"},
+                },
+                # (1, 7) whole Overview + child=1 -> (1,1)
+                {
+                    "sentence_index": 1, "token_order": 7, "quotation": "Haus",
+                    "lemma": "Haus", "word_destination": "house", "selected": 1, "leitner_box": 3,
+                },
+                # (3, 0) partial Cyrillic Overview (\u0434\u043e\u043c only) + child=1 on \u0441\u0430\u0434 -> (1,0)
+                {
+                    "sentence_index": 3, "token_order": 0, "quotation": "\u0414\u043e\u043c",
+                    "lemma": "\u0434\u043e\u043c", "word_destination": "home", "selected": 0, "leitner_box": 1,
+                },
+                {
+                    "sentence_index": 3, "token_order": 0, "quotation": "\u0414\u043e\u043c",
+                    "lemma": "\u0441\u0430\u0434", "word_destination": "garden", "selected": 1, "leitner_box": 4,
+                },
+                # (5, 2) partial German umlaut Overview (\u00fcber only)
+                {
+                    "sentence_index": 5, "token_order": 2, "quotation": "\u00dcberm",
+                    "lemma": "\u00fcber", "word_destination": "over", "selected": 0, "leitner_box": 1,
+                },
+                {
+                    "sentence_index": 5, "token_order": 2, "quotation": "\u00dcberm",
+                    "lemma": "der", "word_destination": "art5", "selected": 0, "leitner_box": 1,
+                },
+            ],
+        )
+        assert adapter.update_word_selection(
+            z_src, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="der"
+        )
+        assert adapter.update_word_selection(
+            z_src, 0, 7, True, target_sentence_idx=1, overview=True, target_lemma="Haus"
+        )
+        assert adapter.update_word_selection(
+            z_src, 0, 0, True, target_sentence_idx=3, overview=True, target_lemma="\u0434\u043e\u043c"
+        )
+        assert adapter.update_word_selection(
+            z_src, 0, 2, True, target_sentence_idx=5, overview=True, target_lemma="\u00fcber"
+        )
+
+        # Valid whole-slot and empty sibling sessions MUST emit exact_v3 (version 3)
+        for sz, is_whole in ((z_whole, True), (z_empty, False)):
+            adapter.save_session(
+                session_zid=sz, slug=f"sib-{sz}", source_language="de", target_language="ru",
+                text_mode="single", source_raw_text="Beim Haus.",
+                sentences=[{"sentence_index": 1, "sentence_source": "Beim Haus.", "sentence_destination": "Dom."}],
+                words=[
+                    {
+                        "sentence_index": 1, "token_order": 0, "quotation": "Beim",
+                        "lemma": "bei", "word_destination": "at", "selected": 0,
+                    },
+                    {
+                        "sentence_index": 1, "token_order": 0, "quotation": "Beim",
+                        "lemma": "der", "word_destination": "the", "selected": 0,
+                    },
+                ],
+            )
+            if is_whole:
+                assert adapter.update_word_selection(
+                    sz, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="bei"
+                )
+                assert adapter.update_word_selection(
+                    sz, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="der"
+                )
+            st_sib, hdr_sib, raw_sib = _raw_http(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{sz}/tsv")
+            assert st_sib == 200 and hdr_sib.get("x-desk-tsv-row-count") == "2"
+            sib_meta = json.loads(raw_sib.decode("utf-8").splitlines()[0][len(tc.DESK_TSV_META_PREFIX):].strip())
+            assert sib_meta["version"] == 3 and "overview_members" not in sib_meta
+
+        # All 3 GET download aliases return byte-identical exact_v4 payloads & accurate X-Desk-TSV-Row-Count
+        dl_bytes_list = []
+        for dl_route in (
+            f"/sessions/{z_src}/tsv",
+            f"/api/v1/sessions/{z_src}/tsv",
+            f"/api/v1/admin/sessions/{z_src}/tsv",
+        ):
+            st_dl, hdr_dl, raw_dl = _raw_http(fx.base_url, fx.token, "GET", dl_route)
+            assert st_dl == 200, (dl_route, st_dl, raw_dl[:200])
+            assert hdr_dl.get("x-desk-tsv-row-count") == "7"
+            dl_bytes_list.append(raw_dl)
+        assert dl_bytes_list[0] == dl_bytes_list[1] == dl_bytes_list[2]
+        v4_bytes = dl_bytes_list[0]
+        v4_text = v4_bytes.decode("utf-8")
+        v4_meta_obj = json.loads(v4_text.splitlines()[0][len(tc.DESK_TSV_META_PREFIX):].strip())
+        assert v4_meta_obj["version"] == 4
+        assert len(v4_meta_obj["overview_members"]) == 3
+
+        # REVERSE the receiving mapping before importing so receiver roles directly conflict with writer!
+        map_path.write_text(
+            "[fields]\nTokenOrder\nSentenceSourceIndex\nSentenceSource\nSentenceDestination\n"
+            "Quotation\nWordSource\nCustomValue\nCustomPick\nLeitnerBox\nNote\n"
+            "[desk_columns]\nCustomValue = selected\nCustomPick = word_translation\n",
+            encoding="utf-8",
+        )
+
+        # Both POST import aliases in BOTH raw and JSON body formats (4 imports) -> exact_v4 & identical cold reads!
+        imp_targets = (
+            ("20261226062011", "/api/v1/sessions/import-tsv", "raw"),
+            ("20261226062012", "/api/v1/sessions/import-tsv", "json"),
+            ("20261226062013", "/api/v1/admin/sessions/import-tsv", "raw"),
+            ("20261226062014", "/api/v1/admin/sessions/import-tsv", "json"),
+        )
+        for imp_zid, imp_route, fmt in imp_targets:
+            if fmt == "raw":
+                st_i, _, b_i = _raw_http(
+                    fx.base_url, fx.token, "POST", f"{imp_route}?session_zid={imp_zid}", body=v4_bytes
+                )
+            else:
+                st_i, _, b_i = _raw_http(
+                    fx.base_url, fx.token, "POST", imp_route,
+                    body=json.dumps({"session_zid": imp_zid, "tsv_content": v4_text}).encode("utf-8"),
+                    extra_headers={"Content-Type": "application/json"},
+                )
+            assert st_i == 200, (imp_route, fmt, st_i, b_i)
+            imp_data = json.loads(b_i.decode("utf-8"))["data"]
+            assert imp_data["transport_version"] == 4
+            assert imp_data["transfer_quality"] == tc.TRANSFER_QUALITY_EXACT_V4
+            assert imp_data["warnings"] == []
+            cmp_1 = desk.compare_historical_sessions_readonly(db.db_path, z_src, imp_zid)
+            assert cmp_1["comparable"] is True and cmp_1["identical"] is True, (imp_zid, cmp_1)
+
+        # Second cold transfer cycle: re-download first import & re-import into fresh owner under reversed mapping
+        st_dl2, _, raw_dl2 = _raw_http(fx.base_url, fx.token, "GET", "/api/v1/sessions/20261226062011/tsv")
+        assert st_dl2 == 200
+        z_cycle2 = "20261226062019"
+        st_i2, _, b_i2 = _raw_http(
+            fx.base_url, fx.token, "POST", f"/api/v1/sessions/import-tsv?session_zid={z_cycle2}", body=raw_dl2
+        )
+        assert st_i2 == 200
+        d_i2 = json.loads(b_i2.decode("utf-8"))["data"]
+        assert d_i2["transport_version"] == 4 and d_i2["transfer_quality"] == tc.TRANSFER_QUALITY_EXACT_V4
+        cmp_2 = desk.compare_historical_sessions_readonly(db.db_path, z_src, z_cycle2)
+        assert cmp_2["comparable"] is True and cmp_2["identical"] is True, cmp_2
+
+        # File restore (TsvStorageAdapter.restore_session), historical migration, & recovery on v4 without mapping
+        v4_dir = tmp_path / "v4_files"
+        v4_dir.mkdir()
+        z_mig = "20261226062025"
+        v4_file = v4_dir / f"{z_mig}-renamed.de.tsv"
+        v4_file.write_bytes(v4_bytes)
+        tsv_adapter = desk.TsvStorageAdapter(config=cfg, resolved_paths={"results_dir": v4_dir})
+        restored_file = tsv_adapter.restore_session(z_mig, results_dir=v4_dir)
+        assert restored_file["transport_version"] == 4
+        assert restored_file["transfer_quality"] == tc.TRANSFER_QUALITY_EXACT_V4
+        assert restored_file["overview_selections"] == [
+            (1, 0, "der"), (1, 7), (3, 0, "\u0434\u043e\u043c"), (5, 2, "\u00fcber")
+        ]
+
+        # Transfer immutability & source-skip messaging on v4 file (under TSV backend)
+        tsv_cfg = configparser.ConfigParser()
+        tsv_cfg.read_dict({sec: dict(cfg.items(sec)) for sec in cfg.sections()})
+        if not tsv_cfg.has_section("storage"):
+            tsv_cfg.add_section("storage")
+        tsv_cfg.set("storage", "backend", "tsv")
+        tsv_paths = dict(paths, results_dir=v4_dir, storage_backend="tsv")
+        with pytest.raises(StructuredError) as edit_v4_exc:
+            desk.core_edit_save(
+                v4_file,
+                [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "CustomValue", "value": "x"}],
+                config=tsv_cfg,
+                resolved_paths=tsv_paths,
+                language="de",
+            )
+        assert "import" in edit_v4_exc.value.message.lower() or "recover" in edit_v4_exc.value.message.lower()
+        assert v4_file.read_bytes() == v4_bytes
+        exp_v4_res = desk.core_export(
+            v4_file,
+            selected_row_ids=[],
+            config=tsv_cfg,
+            resolved_paths=tsv_paths,
+            language="de",
+            target_coordinates=[{"sentence_idx": 1, "token_order": 0, "target_lemma": "der"}],
+        )
+        assert exp_v4_res["source_selection_skipped"] is True
+        assert v4_file.read_bytes() == v4_bytes
+
+        # Historical migration (migrate_tsvs_to_db) preserves exact_v4 and exact partial members
+        mig_res = desk.migrate_tsvs_to_db(v4_dir, config=cfg, resolved_paths=paths)
+        assert mig_res["ok"] is True and mig_res["migrated_sessions"] == 1
+        assert mig_res["migrated_details"][0]["transport_version"] == 4
+        assert mig_res["migrated_details"][0]["transfer_quality"] == tc.TRANSFER_QUALITY_EXACT_V4
+        assert desk.compare_historical_sessions_readonly(db.db_path, z_src, z_mig)["identical"] is True
+
+        # Recovery (recover_session_from_verified_source) from v4 file without receiver mapping preserves exact_v4
+        z_rec_v4 = "20261226062026"
+        rec_v4 = desk.recover_session_from_verified_source(
+            db.db_path, target_zid=z_rec_v4, source_tsv_path=v4_file, resolved_paths=paths
+        )
+        assert rec_v4["transport_version"] == 4 and rec_v4["transfer_quality"] == tc.TRANSFER_QUALITY_EXACT_V4
+        assert desk.compare_historical_sessions_readonly(db.db_path, z_src, z_rec_v4)["identical"] is True
+
+        # Failed insert rollback: BEFORE INSERT trigger on overview_selections rolls back entire v4 import!
+        z_fail_tx = "20261226062029"
+        with db.get_connection() as conn:
+            conn.execute(
+                "CREATE TRIGGER trg_abort_v4_ov BEFORE INSERT ON overview_selections "
+                f"WHEN NEW.session_zid = '{z_fail_tx}' "
+                "BEGIN SELECT RAISE(ABORT, 'simulated v4 ov failure'); END;"
+            )
+        try:
+            st_rb, _, _ = _raw_http(
+                fx.base_url, fx.token, "POST", f"/api/v1/sessions/import-tsv?session_zid={z_fail_tx}", body=v4_bytes
+            )
+            assert st_rb >= 400
+            ro_db = KardenwortDB(db_path=db.db_path, read_only=True)
+            assert ro_db.get_session_bundle(z_fail_tx) is None
+            with ro_db.get_connection(read_only=True) as ro_c:
+                assert ro_c.execute(
+                    "SELECT COUNT(*) FROM overview_selection_members WHERE session_zid = ?;", (z_fail_tx,)
+                ).fetchone()[0] == 0
+        finally:
+            with db.get_connection() as conn:
+                conn.execute("DROP TRIGGER IF EXISTS trg_abort_v4_ov;")
+
+        # Corrupt v4 import rejected HTTP 400 INVALID_PAYLOAD before any DB effect
+        bad_meta = copy.deepcopy(v4_meta_obj)
+        bad_meta["overview_members"] = bad_meta["overview_members"][:1]
+        lines_v4 = v4_text.splitlines()
+        bad_v4_bytes = (
+            f"{tc.DESK_TSV_META_PREFIX} {json.dumps(bad_meta, ensure_ascii=True, separators=(',', ':'))}\n"
+            + "\n".join(lines_v4[1:]) + "\n"
+        ).encode("utf-8")
+        st_bad, _, body_bad = _raw_http(
+            fx.base_url, fx.token, "POST", "/api/v1/sessions/import-tsv?session_zid=20261226062030", body=bad_v4_bytes
+        )
+        assert st_bad == 400 and json.loads(body_bad.decode("utf-8"))["error_code"] == "INVALID_PAYLOAD"
+        assert db.get_session_bundle("20261226062030") is None
+
+        # Historical v1 and v2 imports remain supported with explicit transfer_quality diagnostics
+        map_path.write_text(
+            "[fields]\nTokenOrder\nSentenceSourceIndex\nSentenceSource\nSentenceDestination\n"
+            "Quotation\nWordSource\nWordDestination\nDeskSelected\n",
+            encoding="utf-8",
+        )
+        st_w3, _, raw_w3 = _raw_http(fx.base_url, fx.token, "GET", f"/api/v1/sessions/{z_whole}/tsv")
+        assert st_w3 == 200
+        w3_lines = raw_w3.decode("utf-8").splitlines()
+        w3_meta = json.loads(w3_lines[0][len(tc.DESK_TSV_META_PREFIX):].strip())
+        v1_meta = {
+            "version": 1,
+            "headers_sha256": w3_meta["headers_sha256"],
+            "row_count": w3_meta["row_count"],
+            "session": w3_meta["session"],
+            "sentences": w3_meta["sentences"],
+            "rows": w3_meta["rows"],
+        }
+        v1_tsv = (
+            f"{tc.DESK_TSV_META_PREFIX} {json.dumps(v1_meta, ensure_ascii=True, separators=(',', ':'))}\n"
+            + "\n".join(w3_lines[1:]) + "\n"
+        ).encode("utf-8")
+        st_v1, _, b_v1 = _raw_http(
+            fx.base_url, fx.token, "POST", "/api/v1/sessions/import-tsv?session_zid=20261226062031", body=v1_tsv
+        )
+        assert st_v1 == 200, (st_v1, b_v1)
+        d_v1 = json.loads(b_v1.decode("utf-8"))["data"]
+        assert d_v1["transport_version"] == 1 and d_v1["overview_selections_mode"] == "unavailable"
+        assert d_v1["transfer_quality"] == tc.TRANSFER_QUALITY_HISTORICAL_V1
+
+        v2_meta = dict(v1_meta, version=2, overview_selections=w3_meta["overview_selections"])
+        v2_tsv = (
+            f"{tc.DESK_TSV_META_PREFIX} {json.dumps(v2_meta, ensure_ascii=True, separators=(',', ':'))}\n"
+            + "\n".join(w3_lines[1:]) + "\n"
+        ).encode("utf-8")
+        st_v2, _, b_v2 = _raw_http(
+            fx.base_url, fx.token, "POST", "/api/v1/sessions/import-tsv?session_zid=20261226062032", body=v2_tsv
+        )
+        assert st_v2 == 200, (st_v2, b_v2)
+        d_v2 = json.loads(b_v2.decode("utf-8"))["data"]
+        assert d_v2["transport_version"] == 2 and d_v2["overview_selections_mode"] == "exact_metadata"
+        assert d_v2["transfer_quality"] == tc.TRANSFER_QUALITY_HISTORICAL_V2
+        assert adapter.get_overview_selection_coords("20261226062032") == {(1, 0)}
