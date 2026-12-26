@@ -4147,20 +4147,16 @@ class SessionArbiter:
         zid: Optional[str] = None,
         receipt: Optional[SaveReceipt] = None,
     ) -> Dict[str, Any]:
-        req_zid = zid or generate_unique_zid()
+        session_zid = _validate_http_session_zid(session_zid, field_name="session_zid")
+        req_zid = _validate_optional_http_zid(zid) or generate_unique_zid()
         try:
             bundle_contracts.validate_save_deltas_batch(deltas)
         except bundle_contracts.BundleContractError as exc:
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
         adapter = getattr(self, 'storage_adapter', None) or get_storage_adapter(self.config, self.resolved_paths)
         is_sqlite = (getattr(adapter, 'backend_name', '') == 'sqlite')
-        if is_sqlite:
-            try:
-                session_zid = bundle_contracts.validate_parent_session_zid(session_zid)
-            except bundle_contracts.BundleContractError as exc:
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
-            if receipt is not None and receipt.session != session_zid:
-                raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Save receipt session mismatch')
+        if is_sqlite and receipt is not None and receipt.session != session_zid:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Save receipt session mismatch')
 
         with self._active_session_op(session_zid):
             pre_gen, pre_id, pre_rev, memo_lang, memo_path = self._capture_save_pre_state(session_zid)
@@ -4174,7 +4170,7 @@ class SessionArbiter:
                 zid=req_zid,
                 language=language or memo_lang,
                 snapshot_out=committed_snapshot if (pre_id is not None and is_sqlite) else None,
-                explicit_session_key=is_sqlite,
+                explicit_session_key=True,
             )
             if receipt is not None:
                 if not is_sqlite:
@@ -6348,6 +6344,14 @@ _POSIX_DIR_SEG = rf'(?:{_PATH_DIR_GUARD}[^/\r\n\'",;:])+/'
 _POSIX_FILE_EXT = rf'[^\s/\r\n\'",;:)]+(?: [^\s/\r\n\'",;:)]+)*?{_PATH_EXT_STOP}'
 _POSIX_FILE_PLAIN = r'[^\s/\r\n\'",;:)]+'
 
+_UNC_PATH_RE = re.compile(
+    r'(?<=[\'"])(?:\\\\|(?<![A-Za-z0-9_:])//)(?:\?[/\\])?[^\'"\r\n]+(?=[\'"])'
+    r'|(?:\\\\|(?<![A-Za-z0-9_:])//)(?:\?[/\\])?[^\s/\\:*?"<>|\r\n\'",;)]+[/\\][^\s\r\n\'",;)]+'
+)
+_PRIVATE_EXPORT_PATH_RE = re.compile(
+    r'(?:[^\s\'",;)\]]*[/\\])?_kardenwort_exports[/\\](?:\.m|detached_import)(?:[/\\][^\s\'",;)\]]*)?',
+    re.IGNORECASE,
+)
 _WIN_PATH_RE = re.compile(
     rf'(?<=[\'"])[A-Za-z]:[/\\][^\'"\r\n]+(?=[\'"])'
     rf'|[A-Za-z]:[/\\](?:{_WIN_DIR_SEG})*(?:{_WIN_FILE_EXT}|{_WIN_FILE_PLAIN})'
@@ -6379,6 +6383,8 @@ def _redact_unhandled_error(text: str, secrets: Tuple[str, ...] = ()) -> str:
     redacted = _redact_url_tokens(str(text))
     redacted = _BEARER_TOKEN_RE.sub(lambda m: f"{m.group(1) or ''}{m.group(2)}[REDACTED]", redacted)
     redacted = _SECRET_KV_RE.sub(r'\1\2[REDACTED]', redacted)
+    redacted = _UNC_PATH_RE.sub('[PATH]', redacted)
+    redacted = _PRIVATE_EXPORT_PATH_RE.sub('[PATH]', redacted)
     redacted = _WIN_PATH_RE.sub('[PATH]', redacted)
     redacted = _POSIX_PATH_RE.sub('[PATH]', redacted)
     if secrets:
@@ -6436,6 +6442,19 @@ def _parse_batch_scope(body: Dict[str, Any]) -> BatchScope:
         return decode_batch_scope(body)
     except AdminContractError as err:
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+
+
+def _validate_http_session_zid(raw: Any, *, field_name: str = "session_zid") -> str:
+    try:
+        return bundle_contracts.validate_parent_session_zid(raw)
+    except bundle_contracts.BundleContractError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid '{field_name}': {exc.message}") from exc
+
+
+def _validate_optional_http_zid(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    return _validate_http_session_zid(raw, field_name="zid")
 
 
 _ADMIN_DB_SECURITY_ERROR_CODES: Dict[str, ErrorCode] = {
@@ -7332,13 +7351,15 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         session_zid = body.get('session_zid')
         if not session_zid:
             raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+        session_zid = _validate_http_session_zid(session_zid, field_name="session_zid")
+        opt_zid = _validate_optional_http_zid(body.get('zid'))
         if require_selected_field:
             if 'selected_row_ids' not in body:
                 raise StructuredError(ErrorCode.MISSING_FIELD, "Missing required payload field: 'selected_row_ids'")
             req_zid = generate_server_zid(self.server)
             trace_id = None
         else:
-            req_zid = body.get('zid') or session_zid
+            req_zid = opt_zid or session_zid
             trace_id = f"{session_zid}:export:selection"
         selected_rows = body.get('selected_row_ids')
         if selected_rows is None:
@@ -7382,6 +7403,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             rendered_source=source,
             rendered_selectors=True,
             overview=overview_flag,
+            allow_path=False,
         )
         self._send_json(200, res)
 
@@ -7576,25 +7598,31 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {'ok': True})
         return
 
+    @staticmethod
+    def _parse_session_save_body(body: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]], Optional[str]]:
+        session_zid = body.get('session_zid')
+        if not session_zid:
+            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
+        session_zid = _validate_http_session_zid(session_zid, field_name="session_zid")
+        req_zid = _validate_optional_http_zid(body.get('zid'))
+        deltas = body.get('deltas', [])
+        if not isinstance(deltas, list) or any(not isinstance(item, dict) for item in deltas):
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'deltas' must be a list of delta objects")
+        return session_zid, deltas, req_zid
+
     def _route_session_save(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         if method != 'POST':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
         body = self._read_json_body()
         self._authenticate_token(body, require_configured=True)
 
-        session_zid = body.get('session_zid')
-        deltas = body.get('deltas', [])
-        if not session_zid:
-            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
-        if not isinstance(deltas, list) or any(not isinstance(item, dict) for item in deltas):
-            raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'deltas' must be a list of delta objects")
-
+        session_zid, deltas, req_zid = self._parse_session_save_body(body)
         params = dict(
             session_zid=session_zid,
             deltas=deltas,
             fingerprint=body.get('fingerprint'),
             language=body.get('language'),
-            zid=body.get('zid')
+            zid=req_zid,
         )
         try:
             if 'save_request_id' in body or path == '/session/save-receipt':
@@ -9890,9 +9918,11 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _read_overview_coords_if_present(db: Any, adapter: Any, target_zid: str, conn: Any) -> Any:
-        if not hasattr(adapter, "get_overview_selection_coords"):
-            return set()
-        return adapter.get_overview_selection_coords(target_zid, zid=target_zid, _connection=conn)
+        if hasattr(adapter, "get_overview_selection_entries"):
+            return adapter.get_overview_selection_entries(target_zid, zid=target_zid, _connection=conn)
+        if hasattr(adapter, "get_overview_selection_coords"):
+            return sorted(adapter.get_overview_selection_coords(target_zid, zid=target_zid, _connection=conn))
+        return []
 
     @staticmethod
     def _read_sqlite_download_snapshot(db: Any, adapter: Any, target_zid: str, conn: Any) -> Dict[str, Any]:
@@ -9904,7 +9934,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         overview_coords = ControllerRequestHandler._read_overview_coords_if_present(
             db, adapter, target_zid, conn
         )
-        restored["overview_selection_coords"] = sorted(overview_coords)
+        restored["overview_selection_coords"] = list(overview_coords)
         return restored
 
     @staticmethod

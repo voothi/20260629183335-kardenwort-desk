@@ -26,6 +26,10 @@ logger = logging.getLogger("kardenwort_export_publication")
 PROOF_SCHEMA_VERSION = 1
 JOURNAL_SCHEMA_VERSION = 1
 DEFAULT_LOCK_TIMEOUT_SECONDS = 15.0
+MAX_PRIVATE_META_BYTES = 1 * 1024 * 1024
+MAX_EXISTING_DEST_READ_BYTES = 20 * 1024 * 1024
+_STREAM_CHUNK_BYTES = 65536
+_TRANSFER_HEAD_BYTES = 4096
 _WIN_DELETE_ACCESS = 0x00010000
 _WIN_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
 _WIN_OPEN_EXISTING = 3
@@ -210,6 +214,46 @@ def _release_os_file_lock(lock_fh: Any, lock_path: Path) -> None:
         logger.debug("Canonical lock unlock skipped for %s: %s", lock_path, exc)
 
 
+def _is_valid_real_dir(st: Optional[os.stat_result]) -> bool:
+    return st is not None and not _is_reparse_or_symlink(st) and stat.S_ISDIR(st.st_mode)
+
+
+def _is_valid_real_reg(st: Optional[os.stat_result]) -> bool:
+    return st is not None and not _is_reparse_or_symlink(st) and stat.S_ISREG(st.st_mode)
+
+
+def _ensure_non_symlink_lock_dir(lock_dir: Path) -> None:
+    pre_st = _lstat_or_missing(lock_dir, label="canonical lock directory")
+    if pre_st is not None and not _is_valid_real_dir(pre_st):
+        raise ExportPublicationError("INVALID_STATE", "Refusing canonical lock inside invalid directory.")
+    try:
+        lock_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ExportPublicationError("INVALID_STATE", "Cannot prepare canonical lock directory.") from exc
+    post_st = _lstat_or_missing(lock_dir, label="canonical lock directory")
+    if not _is_valid_real_dir(post_st):
+        raise ExportPublicationError("INVALID_STATE", "Refusing canonical lock inside redirected directory.")
+
+
+def _open_non_symlink_lock_file(lock_path: Path):
+    st = _lstat_or_missing(lock_path, label="canonical lock file")
+    if st is not None and (_is_reparse_or_symlink(st) or not stat.S_ISREG(st.st_mode)):
+        raise ExportPublicationError("INVALID_STATE", f"Refusing symlink or non-regular lock '{lock_path.name}'.")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError as exc:
+        raise ExportPublicationError("INVALID_STATE", f"Cannot open canonical lock '{lock_path.name}'.") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ExportPublicationError("INVALID_STATE", f"Refusing non-regular lock '{lock_path.name}'.")
+        return os.fdopen(fd, "r+b")
+    except Exception:
+        os.close(fd)
+        raise
+
+
 @contextlib.contextmanager
 def canonical_file_lock(
     file_path: Union[str, Path],
@@ -223,8 +267,8 @@ def canonical_file_lock(
     lock_fh = None
     locked_os = False
     try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_fh = open(lock_path, "a+b")
+        _ensure_non_symlink_lock_dir(lock_path.parent)
+        lock_fh = _open_non_symlink_lock_file(lock_path)
         _acquire_os_file_lock(lock_fh, lock_path, eff_timeout)
         locked_os = True
         yield lock_path
@@ -268,15 +312,17 @@ def _is_reparse_or_symlink(st: os.stat_result) -> bool:
 
 
 def _lstat_or_missing(path: Path, *, label: str) -> Optional[os.stat_result]:
+    raw = str(path)
+    if "\x00" in raw:
+        raise ExportPublicationError("INVALID_STATE", f"Invalid {label} path containing NUL byte.")
     try:
         return os.lstat(path)
     except FileNotFoundError:
         return None
+    except ValueError as exc:
+        raise ExportPublicationError("INVALID_STATE", f"Invalid {label} path.") from exc
     except OSError as exc:
-        raise ExportPublicationError(
-            "INVALID_STATE",
-            f"Inaccessible {label} path '{path.name}': {exc}",
-        ) from exc
+        raise ExportPublicationError("INVALID_STATE", f"Inaccessible {label} path '{path.name}'.") from exc
 
 
 def _check_utf16_budget_if_win32(path_str: str, *, label: str) -> None:
@@ -298,17 +344,20 @@ def validate_source_file_boundary(
     label: str = "source TSV",
 ) -> Path:
     """Validate an existing source file BEFORE calling .resolve(), rejecting symlinks/reparse points."""
-    raw = Path(os.path.abspath(str(source_path)))
+    raw_str = str(source_path)
+    if "\x00" in raw_str:
+        raise ExportPublicationError("INVALID_PAYLOAD", f"Invalid {label} path containing NUL byte.")
+    raw = Path(os.path.abspath(raw_str))
     st = _lstat_or_missing(raw, label=label)
     if st is None:
         raise ExportPublicationError("DESK_FAILED", f"{label} file not found: {raw.name}")
-    if _is_reparse_or_symlink(st) or not stat.S_ISREG(st.st_mode):
+    if not _is_valid_real_reg(st):
         raise ExportPublicationError(
             "INVALID_STATE",
             f"Refusing {label} through symlink, reparse point, or non-regular file '{raw.name}'.",
         )
     parent_st = _lstat_or_missing(raw.parent, label=f"{label} parent")
-    if parent_st is not None and (_is_reparse_or_symlink(parent_st) or not stat.S_ISDIR(parent_st.st_mode)):
+    if parent_st is not None and not _is_valid_real_dir(parent_st):
         raise ExportPublicationError(
             "INVALID_STATE",
             f"Refusing {label} inside redirected parent directory '{raw.parent.name}'.",
@@ -332,7 +381,7 @@ def paths_alias_same_file(
     try:
         return os.path.samefile(path_a, path_b)
     except OSError as exc:
-        raise ExportPublicationError("INVALID_STATE", f"Failed alias check for {label}: {exc}") from exc
+        raise ExportPublicationError("INVALID_STATE", f"Failed alias check for {label}.") from exc
 
 
 def _is_allowed_rel_segment(rel_parts: Sequence[str], idx: int, seg: Any, allow_meta: bool) -> bool:
@@ -577,6 +626,48 @@ def _journal_block_details(doc: Any, dest_name: str) -> Dict[str, Any]:
     return out
 
 
+def _read_bounded_bytes(path: Path, *, max_bytes: int, label: str) -> bytes:
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(max_bytes + 1)
+    except OSError as exc:
+        raise ExportPublicationError("INVALID_STATE", f"Unreadable {label} '{path.name}'.") from exc
+    if len(raw) > max_bytes:
+        raise ExportPublicationError("INVALID_STATE", f"Oversized {label} '{path.name}' exceeds size limit.")
+    return raw
+
+
+def _read_private_json_bounded(path: Path, st: os.stat_result, *, label: str) -> Any:
+    if int(st.st_size) > MAX_PRIVATE_META_BYTES:
+        raise ExportPublicationError("INVALID_STATE", f"Oversized {label} '{path.name}' exceeds size limit.")
+    raw = _read_bounded_bytes(path, max_bytes=MAX_PRIVATE_META_BYTES, label=label)
+    return json.loads(raw.decode("utf-8"))
+
+
+def _read_existing_head_or_fail(dest_real: Path, *, max_bytes: int = _TRANSFER_HEAD_BYTES, label: str) -> bytes:
+    try:
+        with open(dest_real, "rb") as fh:
+            return fh.read(max_bytes)
+    except OSError as exc:
+        raise ExportPublicationError("INVALID_STATE", f"Unreadable {label} destination '{dest_real.name}'.") from exc
+
+
+def _stream_file_sha256_and_size(path: Path, *, label: str) -> Tuple[str, int]:
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                total += len(chunk)
+    except OSError as exc:
+        raise ExportPublicationError("INVALID_STATE", f"Unreadable {label} '{path.name}'.") from exc
+    return digest.hexdigest(), total
+
+
 def _inspect_single_journal(
     journal_path: Path,
     canonical_dest: str,
@@ -593,7 +684,7 @@ def _inspect_single_journal(
             details=_journal_block_details(None, dest_name),
         )
     try:
-        doc = json.loads(journal_path.read_bytes().decode("utf-8"))
+        doc = _read_private_json_bounded(journal_path, st, label="export journal")
     except Exception as exc:
         raise ExportPublicationError(
             "INVALID_STATE",
@@ -714,10 +805,26 @@ def _validate_proof_dict(raw_obj: Any) -> Optional[Dict[str, Any]]:
     return raw_obj if _is_valid_sha256_hex(raw_obj.get("sha256")) else None
 
 
+def _has_nul_in_meta_fields(raw_obj: Mapping[str, Any], keys: Sequence[str]) -> bool:
+    for key in keys:
+        val = raw_obj.get(key)
+        if isinstance(val, str) and "\x00" in val:
+            return True
+    return False
+
+
+def _has_valid_pending_strings(raw_obj: Mapping[str, Any]) -> bool:
+    op_id = raw_obj.get("operation_id")
+    staged = raw_obj.get("staged_path")
+    if not isinstance(op_id, str) or not op_id or not isinstance(staged, str):
+        return False
+    return not _has_nul_in_meta_fields(raw_obj, ("operation_id", "staged_path", "canonical_dest"))
+
+
 def _validate_pending_dict(raw_obj: Any) -> Optional[Dict[str, Any]]:
     if not _has_valid_meta_envelope_header(raw_obj, _PENDING_REQUIRED_KEYS):
         return None
-    if not isinstance(raw_obj.get("operation_id"), str) or not isinstance(raw_obj.get("staged_path"), str):
+    if not _has_valid_pending_strings(raw_obj):
         return None
     if not _is_strict_nonneg_int(raw_obj.get("expected_size")):
         return None
@@ -731,9 +838,9 @@ def read_ownership_proof(root_dir: Path, canonical_dest: str) -> Dict[str, Any]:
     if st is None:
         return {"status": "missing", "path": proof_path, "data": None}
     try:
-        raw = json.loads(proof_path.read_bytes().decode("utf-8"))
+        raw = _read_private_json_bounded(proof_path, st, label="ownership proof")
     except Exception as exc:
-        return {"status": "corrupt", "path": proof_path, "data": None, "error": str(exc)}
+        return {"status": "corrupt", "path": proof_path, "data": None, "error": type(exc).__name__}
     validated = _validate_proof_dict(raw)
     if validated is None:
         return {"status": "corrupt", "path": proof_path, "data": None, "error": "schema mismatch"}
@@ -747,9 +854,9 @@ def read_pending_proof(root_dir: Path, canonical_dest: str) -> Dict[str, Any]:
     if st is None:
         return {"status": "missing", "path": pend_path, "data": None}
     try:
-        raw = json.loads(pend_path.read_bytes().decode("utf-8"))
+        raw = _read_private_json_bounded(pend_path, st, label="pending proof")
     except Exception as exc:
-        return {"status": "corrupt", "path": pend_path, "data": None, "error": str(exc)}
+        return {"status": "corrupt", "path": pend_path, "data": None, "error": type(exc).__name__}
     validated = _validate_pending_dict(raw)
     if validated is None:
         return {"status": "corrupt", "path": pend_path, "data": None, "error": "schema mismatch"}
@@ -846,8 +953,18 @@ def _is_protected_transfer_or_invalid_tsv(
     return info["kind"] == "versioned_transfer"
 
 
+def _safe_abs_path_or_none(raw_path: Optional[str]) -> Optional[Path]:
+    if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
+        return None
+    try:
+        return Path(os.path.abspath(raw_path))
+    except ValueError:
+        return None
+
+
 def _validated_pending_staged_path(root_dir: Path, raw_staged: str) -> Optional[Path]:
-    if not raw_staged:
+    cand = _safe_abs_path_or_none(raw_staged)
+    if cand is None:
         return None
     staging_root = Path(os.path.realpath(str(
         Path(os.path.abspath(str(root_dir)))
@@ -855,9 +972,11 @@ def _validated_pending_staged_path(root_dir: Path, raw_staged: str) -> Optional[
         / tsv_contracts.EXPORT_META_SUBDIR_NAME
         / "s"
     )))
-    cand = Path(os.path.abspath(raw_staged))
-    st = _lstat_or_missing(cand, label="pending staged file")
-    if st is None or _is_reparse_or_symlink(st) or not stat.S_ISREG(st.st_mode):
+    try:
+        st = _lstat_or_missing(cand, label="pending staged file")
+    except ExportPublicationError:
+        return None
+    if not _is_valid_real_reg(st):
         return None
     cand_real = Path(os.path.realpath(str(cand)))
     if not cand_real.is_relative_to(staging_root) or cand_real.suffix != ".kwstage":
@@ -874,9 +993,10 @@ def _finalize_pending_recovery(
     staged_to_unlink: Optional[Path],
     expected_bytes: bytes,
     label: str,
+    staged_expected_id: Optional[Tuple[int, int]] = None,
 ) -> os.stat_result:
     if staged_to_unlink is not None:
-        _cleanup_owned_path(staged_to_unlink)
+        _cleanup_owned_path(staged_to_unlink, staged_expected_id)
     new_st = _lstat_or_missing(dest_real, label=label)
     if new_st is None or getattr(new_st, "st_nlink", 1) != 1:
         raise ExportPublicationError(
@@ -901,16 +1021,19 @@ def _resolve_pending_hardlink_stage(
     dest_real: Path,
     target_st: os.stat_result,
     pending: Mapping[str, Any],
-) -> Tuple[bool, Optional[Path]]:
+) -> Tuple[bool, Optional[Path], Optional[Tuple[int, int]]]:
     nlink = getattr(target_st, "st_nlink", 1)
     if nlink == 1:
-        return True, None
+        return True, None, None
     if nlink != 2:
-        return False, None
+        return False, None, None
     staged_p = _validated_pending_staged_path(root_dir, pending["staged_path"])
-    if staged_p is None or not os.path.samefile(staged_p, dest_real):
-        return False, None
-    return True, staged_p
+    if staged_p is None:
+        return False, None, None
+    staged_st = _lstat_or_missing(staged_p, label="pending staged file")
+    if staged_st is None or not os.path.samefile(staged_p, dest_real):
+        return False, None, None
+    return True, staged_p, (int(staged_st.st_dev), int(staged_st.st_ino))
 
 
 def _matching_pending_for_owner(
@@ -936,14 +1059,15 @@ def _try_recover_pending_for_owner(
     canonical_dest: str,
     mutate: bool,
     label: str,
+    existing_bytes: Optional[bytes] = None,
 ) -> Optional[Dict[str, Any]]:
     pending = _matching_pending_for_owner(root_dir, canonical_dest, owner)
     if pending is None:
         return None
-    ok_link, staged_to_unlink = _resolve_pending_hardlink_stage(root_dir, dest_real, target_st, pending)
+    ok_link, staged_to_unlink, staged_id = _resolve_pending_hardlink_stage(root_dir, dest_real, target_st, pending)
     if not ok_link:
         return None
-    actual_bytes = dest_real.read_bytes()
+    actual_bytes = existing_bytes if existing_bytes is not None else _read_existing_or_fail(dest_real, label=label)
     if len(actual_bytes) != pending["expected_size"] or _sha256_bytes(actual_bytes) != pending["expected_sha256"]:
         return None
     if not mutate:
@@ -961,6 +1085,7 @@ def _try_recover_pending_for_owner(
         canonical_dest=canonical_dest,
         pending=pending,
         staged_to_unlink=staged_to_unlink,
+        staged_expected_id=staged_id,
         expected_bytes=actual_bytes,
         label=label,
     )
@@ -981,13 +1106,14 @@ def _divert_or_refuse(allow_divert: bool, reason: str, message: str) -> Dict[str
 
 
 def _read_existing_or_fail(dest_real: Path, *, label: str) -> bytes:
-    try:
-        return dest_real.read_bytes()
-    except OSError as exc:
+    st = _lstat_or_missing(dest_real, label=label)
+    if st is None or not stat.S_ISREG(st.st_mode):
+        raise ExportPublicationError("INVALID_STATE", f"Unreadable {label} destination '{dest_real.name}'.")
+    if int(st.st_size) > MAX_EXISTING_DEST_READ_BYTES:
         raise ExportPublicationError(
-            "INVALID_STATE",
-            f"Unreadable {label} destination '{dest_real.name}': {exc}",
-        ) from exc
+            "INVALID_STATE", f"Existing {label} destination '{dest_real.name}' exceeds size cap."
+        )
+    return _read_bounded_bytes(dest_real, max_bytes=MAX_EXISTING_DEST_READ_BYTES, label=f"{label} destination")
 
 
 def _classify_hardlinked_existing(
@@ -999,10 +1125,12 @@ def _classify_hardlinked_existing(
     canonical_dest: str,
     mutate_recover: bool,
     label: str,
+    existing_bytes: bytes,
 ) -> Dict[str, Any]:
     rec = _try_recover_pending_for_owner(
         root_dir=root_dir, dest_real=dest_real, target_st=target_st,
-        owner=owner, canonical_dest=canonical_dest, mutate=mutate_recover, label=label,
+        owner=owner, canonical_dest=canonical_dest, mutate=mutate_recover,
+        label=label, existing_bytes=existing_bytes,
     )
     if rec is not None:
         return {**rec, "dest": dest_real, "canonical_dest": canonical_dest}
@@ -1012,34 +1140,105 @@ def _classify_hardlinked_existing(
     )
 
 
-def _classify_existing_file(
+def _proof_header_matches_stat(
+    proof: Mapping[str, Any],
+    *,
+    owner: Mapping[str, Any],
+    canonical_dest: str,
+    target_st: os.stat_result,
+) -> bool:
+    if proof["owner"] != dict(owner) or proof["canonical_dest"] != canonical_dest:
+        return False
+    return proof["size"] == int(target_st.st_size) and _file_identity_matches_proof(proof, target_st)
+
+
+def _try_stream_match_proof(
     *,
     root_dir: Path,
     dest_real: Path,
     target_st: os.stat_result,
     owner: Mapping[str, Any],
     canonical_dest: str,
-    is_tsv: bool,
     label: str,
-    mapping: Any,
+) -> Optional[Dict[str, Any]]:
+    proof_info = read_ownership_proof(root_dir, canonical_dest)
+    if proof_info["status"] != "valid":
+        return None
+    proof_data = proof_info["data"]
+    if not _proof_header_matches_stat(
+        proof_data, owner=owner, canonical_dest=canonical_dest, target_st=target_st
+    ):
+        return None
+    sha_hex, total = _stream_file_sha256_and_size(dest_real, label=f"{label} destination")
+    if total != proof_data["size"] or sha_hex != proof_data["sha256"]:
+        return None
+    return {
+        "status": "owned_repeat",
+        "dest": dest_real,
+        "canonical_dest": canonical_dest,
+        "st": target_st,
+        "sha256": proof_data["sha256"],
+        "operation_id": proof_data["operation_id"],
+        "proof": proof_data,
+        "reason": "verified_same_owner_repeat",
+    }
+
+
+def _classify_oversized_existing_file(
+    *,
+    root_dir: Path,
+    dest_real: Path,
+    target_st: os.stat_result,
+    owner: Mapping[str, Any],
+    canonical_dest: str,
+    label: str,
     allow_divert: bool,
-    mutate_recover: bool,
 ) -> Dict[str, Any]:
-    if getattr(target_st, "st_nlink", 1) > 1:
-        return _classify_hardlinked_existing(
-            root_dir=root_dir, dest_real=dest_real, target_st=target_st,
-            owner=owner, canonical_dest=canonical_dest, mutate_recover=mutate_recover, label=label,
-        )
-    existing_bytes = _read_existing_or_fail(dest_real, label=label)
-    if _is_protected_transfer_or_invalid_tsv(existing_bytes, is_tsv=is_tsv, mapping=mapping):
+    head = _read_existing_head_or_fail(dest_real, label=label)
+    is_hardlinked = getattr(target_st, "st_nlink", 1) > 1
+    if _bytes_have_raw_transfer_marker(head):
+        if is_hardlinked:
+            raise ExportPublicationError(
+                "INVALID_STATE", f"Refusing {label} over hardlinked protected transfer '{dest_real.name}'."
+            )
         return _divert_or_refuse(
             allow_divert,
             "protected_transfer_at_flat_destination",
             f"Refusing {label}: protected versioned Desk transfer occupies '{dest_real.name}'.",
         )
+    if is_hardlinked:
+        raise ExportPublicationError(
+            "INVALID_STATE", f"Refusing {label} over hardlinked pre-existing file '{dest_real.name}'."
+        )
+    matched = _try_stream_match_proof(
+        root_dir=root_dir, dest_real=dest_real, target_st=target_st,
+        owner=owner, canonical_dest=canonical_dest, label=label,
+    )
+    if matched is not None:
+        return matched
+    return _divert_or_refuse(
+        allow_divert,
+        "unproven_or_foreign_flat_destination",
+        f"Refusing {label}: existing file '{dest_real.name}' lacks matching ownership proof.",
+    )
+
+
+def _classify_unshared_existing_file(
+    *,
+    root_dir: Path,
+    dest_real: Path,
+    target_st: os.stat_result,
+    owner: Mapping[str, Any],
+    canonical_dest: str,
+    existing_bytes: bytes,
+    label: str,
+    allow_divert: bool,
+    mutate_recover: bool,
+) -> Dict[str, Any]:
     rec1 = _try_recover_pending_for_owner(
         root_dir=root_dir, dest_real=dest_real, target_st=target_st,
-        owner=owner, canonical_dest=canonical_dest, mutate=mutate_recover, label=label,
+        owner=owner, canonical_dest=canonical_dest, mutate=mutate_recover,
+        label=label, existing_bytes=existing_bytes,
     )
     if rec1 is not None:
         return {**rec1, "dest": dest_real, "canonical_dest": canonical_dest}
@@ -1062,6 +1261,50 @@ def _classify_existing_file(
         allow_divert,
         "unproven_or_foreign_flat_destination",
         f"Refusing {label}: existing file '{dest_real.name}' lacks matching ownership proof.",
+    )
+
+
+def _classify_existing_file(
+    *,
+    root_dir: Path,
+    dest_real: Path,
+    target_st: os.stat_result,
+    owner: Mapping[str, Any],
+    canonical_dest: str,
+    is_tsv: bool,
+    label: str,
+    mapping: Any,
+    allow_divert: bool,
+    mutate_recover: bool,
+) -> Dict[str, Any]:
+    if int(target_st.st_size) > MAX_EXISTING_DEST_READ_BYTES:
+        return _classify_oversized_existing_file(
+            root_dir=root_dir, dest_real=dest_real, target_st=target_st,
+            owner=owner, canonical_dest=canonical_dest, label=label, allow_divert=allow_divert,
+        )
+    existing_bytes = _read_existing_or_fail(dest_real, label=label)
+    is_protected = _is_protected_transfer_or_invalid_tsv(existing_bytes, is_tsv=is_tsv, mapping=mapping)
+    if getattr(target_st, "st_nlink", 1) > 1:
+        if is_protected:
+            raise ExportPublicationError(
+                "INVALID_STATE",
+                f"Refusing {label}: protected transfer or invalid TSV occupies hardlinked '{dest_real.name}'.",
+            )
+        return _classify_hardlinked_existing(
+            root_dir=root_dir, dest_real=dest_real, target_st=target_st,
+            owner=owner, canonical_dest=canonical_dest, mutate_recover=mutate_recover,
+            label=label, existing_bytes=existing_bytes,
+        )
+    if is_protected:
+        return _divert_or_refuse(
+            allow_divert,
+            "protected_transfer_at_flat_destination",
+            f"Refusing {label}: protected versioned Desk transfer occupies '{dest_real.name}'.",
+        )
+    return _classify_unshared_existing_file(
+        root_dir=root_dir, dest_real=dest_real, target_st=target_st,
+        owner=owner, canonical_dest=canonical_dest, existing_bytes=existing_bytes,
+        label=label, allow_divert=allow_divert, mutate_recover=mutate_recover,
     )
 
 
@@ -1259,21 +1502,44 @@ def _publish_fresh_exclusive(staged_path: Path, dest_path: Path, staged_id: Tupl
     _cleanup_owned_path(staged_path, staged_id)
 
 
+def _assert_repeat_ancestry_intact(
+    root_dir: Optional[Path],
+    rel_parts: Optional[Sequence[str]],
+    dest_path: Path,
+    *,
+    label: str,
+) -> None:
+    if root_dir is None or not rel_parts:
+        return
+    _root_real, checked_dest, _st = _inspect_target_boundary(root_dir, rel_parts, label=label)
+    if os.path.normcase(str(checked_dest)) != os.path.normcase(str(dest_path)):
+        raise ExportPublicationError(
+            "INVALID_STATE",
+            f"Destination '{dest_path.name}' ancestry changed before replacement.",
+        )
+
+
+def _stat_repeat_tuple(st: os.stat_result) -> Tuple[int, int, int, int]:
+    return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+
+
 def _assert_repeat_identity_unchanged(
     dest_path: Path,
     prior_st: os.stat_result,
     *,
     label: str,
+    root_dir: Optional[Path] = None,
+    rel_parts: Optional[Sequence[str]] = None,
 ) -> None:
+    _assert_repeat_ancestry_intact(root_dir, rel_parts, dest_path, label=label)
     cur_st = _lstat_or_missing(dest_path, label=label)
     if cur_st is None or _is_reparse_or_symlink(cur_st) or getattr(cur_st, "st_nlink", 1) > 1:
         raise ExportPublicationError("INVALID_STATE", f"Destination '{dest_path.name}' changed before replacement.")
-    if int(prior_st.st_dev) != 0 and int(prior_st.st_ino) != 0:
-        if (int(cur_st.st_dev), int(cur_st.st_ino)) != (int(prior_st.st_dev), int(prior_st.st_ino)):
-            raise ExportPublicationError(
-                "INVALID_STATE",
-                f"Destination '{dest_path.name}' file identity changed before replacement.",
-            )
+    if _stat_repeat_tuple(cur_st) != _stat_repeat_tuple(prior_st):
+        raise ExportPublicationError(
+            "INVALID_STATE",
+            f"Destination '{dest_path.name}' file identity changed before replacement.",
+        )
 
 
 def _write_final_proof_or_report_partial(
@@ -1287,6 +1553,7 @@ def _write_final_proof_or_report_partial(
     payload_sha: str,
     save_to_favorites: bool,
     label: str,
+    source_selection_state: str = "skipped",
 ) -> None:
     try:
         final_st = _lstat_or_missing(dest_path, label=label)
@@ -1304,18 +1571,27 @@ def _write_final_proof_or_report_partial(
         _remove_pending_if_op(root_dir, canonical_dest, operation_id)
     except Exception as exc:
         _remove_pending_if_op(root_dir, canonical_dest, operation_id)
+        hint = (
+            f"Published '{dest_path.name}' could not record ownership proof; "
+            f"inspect the file before retrying."
+        )
         raise ExportPublicationError(
             "DESK_FAILED",
-            f"Export published to '{dest_path.name}', but recording ownership proof failed: {exc}",
+            f"Export published to '{dest_path.name}', but recording ownership proof failed.",
             details={
                 "export_effects": {
                     "prepared": True,
                     "favorites_saved": bool(save_to_favorites),
                     "published_artifact": str(dest_path),
-                    "source_selection_state": "skipped",
+                    "source_selection_state": source_selection_state,
                     "import_state": "not_requested",
+                    "proof_failed": True,
+                    "operation_id": operation_id,
+                    "reconciliation": hint,
                 },
                 "published_artifact": str(dest_path),
+                "operation_id": operation_id,
+                "reconciliation": hint,
                 "proof_failed": True,
             },
         ) from exc
@@ -1329,6 +1605,7 @@ def _publish_one_member_locked(
     operation_id: str,
     label: str,
     save_to_favorites: bool,
+    proof_failure_selection_state: str = "skipped",
 ) -> Dict[str, Any]:
     spec = rechecked["spec"]
     dest_path: Path = rechecked["dest"]
@@ -1354,7 +1631,13 @@ def _publish_one_member_locked(
         if rechecked["status"] == "fresh":
             _publish_fresh_exclusive(staged_path, dest_path, staged_id)
         else:
-            _assert_repeat_identity_unchanged(dest_path, rechecked["st"], label=label)
+            _assert_repeat_identity_unchanged(
+                dest_path,
+                rechecked["st"],
+                label=label,
+                root_dir=root_dir,
+                rel_parts=rechecked.get("rel_parts"),
+            )
             os.replace(staged_path, dest_path)
         published = True
     except Exception:
@@ -1372,6 +1655,7 @@ def _publish_one_member_locked(
         payload_sha=payload_sha,
         save_to_favorites=save_to_favorites,
         label=label,
+        source_selection_state=proof_failure_selection_state,
     )
     return {"role": rechecked["role"], "dest": dest_path, "canonical_dest": canonical_dest, "sha256": payload_sha}
 
@@ -1699,14 +1983,20 @@ def _write_pair_member_proof(
     _remove_pending_if_op(root_dir, canonical_dest, op_id)
 
 
-def _replace_pair_member_public(item: Dict[str, Any], *, label: str) -> os.stat_result:
+def _replace_pair_member_public(root_dir: Path, item: Dict[str, Any], *, label: str) -> os.stat_result:
     dest_path: Path = item["dest"]
     staged_path: Path = item["staged_path"]
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     if item["rechecked"]["status"] == "fresh":
         _publish_fresh_exclusive(staged_path, dest_path, item["staged_id"])
     else:
-        _assert_repeat_identity_unchanged(dest_path, item["rechecked"]["st"], label=label)
+        _assert_repeat_identity_unchanged(
+            dest_path,
+            item["rechecked"]["st"],
+            label=label,
+            root_dir=root_dir,
+            rel_parts=item["rechecked"].get("rel_parts"),
+        )
         os.replace(staged_path, dest_path)
     item["staged_consumed"] = True
     item["public_written"] = True
@@ -1740,34 +2030,46 @@ def _publish_pair_member_step(
     _write_private_json_atomic(
         root_dir, "pending", _dest_token(item["canonical_dest"]), pending_doc, label=f"{label} pending"
     )
-    new_st = _replace_pair_member_public(item, label=label)
+    new_st = _replace_pair_member_public(root_dir, item, label=label)
     comp["published_st_dev"] = int(new_st.st_dev)
     comp["published_st_ino"] = int(new_st.st_ino)
     comp["phase"] = "replaced"
     try:
         _write_pair_journal(root_dir, op_id, journal_doc, label=label)
     except Exception as ack_err:
-        raise _JournalAckError(f"Failed to record journal outcome for '{item['dest'].name}': {ack_err}") from ack_err
+        raise _JournalAckError(f"Failed to record journal outcome for '{item['dest'].name}'.") from ack_err
     _write_pair_member_proof(root_dir, item, op_id, label=label)
     comp["phase"] = "proof_written"
     try:
         _write_pair_journal(root_dir, op_id, journal_doc, label=label)
     except Exception as ack_err:
-        raise _JournalAckError(f"Failed to record proof journal ack for '{item['dest'].name}': {ack_err}") from ack_err
+        raise _JournalAckError(f"Failed to record proof journal ack for '{item['dest'].name}'.") from ack_err
+
+
+def _published_identity_matches(cur_st: os.stat_result, comp: Mapping[str, Any]) -> bool:
+    pub_dev, pub_ino = comp.get("published_st_dev"), comp.get("published_st_ino")
+    if not _is_strict_nonneg_int(pub_dev) or not _is_strict_nonneg_int(pub_ino):
+        return False
+    cur_pair = (int(cur_st.st_dev), int(cur_st.st_ino))
+    pub_pair = (int(pub_dev), int(pub_ino))
+    if any(cur_pair) or any(pub_pair):
+        return cur_pair == pub_pair
+    return True
 
 
 def _verify_our_published_provenance(dest_path: Path, comp: Mapping[str, Any]) -> bool:
     cur_st = _lstat_or_missing(dest_path, label="rollback target")
     if cur_st is None or not _is_valid_regular_unshared_file(cur_st):
         return False
-    pub_dev, pub_ino = comp.get("published_st_dev"), comp.get("published_st_ino")
-    if pub_dev and pub_ino and (int(cur_st.st_dev), int(cur_st.st_ino)) != (pub_dev, pub_ino):
+    if not _published_identity_matches(cur_st, comp):
         return False
-    return _sha256_bytes(dest_path.read_bytes()) == comp["intended_sha256"]
+    sha_hex, _ = _stream_file_sha256_and_size(dest_path, label="rollback target")
+    return sha_hex == comp["intended_sha256"]
 
 
 def _validated_backup_path(root_dir: Path, raw_backup: Optional[str]) -> Optional[Path]:
-    if not raw_backup:
+    cand = _safe_abs_path_or_none(raw_backup)
+    if cand is None:
         return None
     bak_root = Path(os.path.realpath(str(
         Path(os.path.abspath(str(root_dir)))
@@ -1775,8 +2077,10 @@ def _validated_backup_path(root_dir: Path, raw_backup: Optional[str]) -> Optiona
         / tsv_contracts.EXPORT_META_SUBDIR_NAME
         / "b"
     )))
-    cand = Path(os.path.abspath(raw_backup))
-    st = _lstat_or_missing(cand, label="backup file")
+    try:
+        st = _lstat_or_missing(cand, label="backup file")
+    except ExportPublicationError:
+        return None
     if st is None or not _is_valid_regular_unshared_file(st):
         return None
     cand_real = Path(os.path.realpath(str(cand)))
@@ -1903,6 +2207,7 @@ def _build_clean_rollback_error(
     component_reports: List[Dict[str, str]],
 ) -> ExportPublicationError:
     err_code = orig_exc.error_code if isinstance(orig_exc, ExportPublicationError) else "DESK_FAILED"
+    reason_tail = orig_exc.message if isinstance(orig_exc, ExportPublicationError) else type(orig_exc).__name__
     hint = "Prior files were preserved or restored cleanly; resolve the conflict and retry export."
     effects = {
         "prepared": False,
@@ -1915,7 +2220,7 @@ def _build_clean_rollback_error(
     }
     return ExportPublicationError(
         err_code,
-        f"Paired export failed and rolled back cleanly ({op_id}): {orig_exc}",
+        f"Paired export failed and rolled back cleanly ({op_id}): {reason_tail}",
         details={
             "operation_id": op_id,
             "rollback_state": "restored",
@@ -2143,6 +2448,7 @@ def publish_member_set_locked(
     forbid_alias_paths: Sequence[Path] = (),
     mapping: Any = None,
     expected_generations: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    proof_failure_selection_state: str = "skipped",
 ) -> Dict[str, Any]:
     """Revalidate and publish all admitted members while caller holds sorted destination locks."""
     op_id = operation_id or f"pub_{os.getpid()}_{uuid.uuid4().hex[:12]}"
@@ -2176,6 +2482,7 @@ def publish_member_set_locked(
                 operation_id=op_id,
                 label=label,
                 save_to_favorites=save_to_favorites,
+                proof_failure_selection_state=proof_failure_selection_state,
             )
         }
     return {

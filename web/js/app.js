@@ -9354,8 +9354,8 @@
                                     targets.forEach(function(target) {
                                         var sm = requireSelectionMembership();
                                         var tCoord = Number(target.sentence_idx) + ':' + Number(target.token_order);
-                                        var targetLemma = sm.verbatimLemmaKey(target && target.target_lemma) || String(cw.lemma || '').trim();
-                                        var deltaKey = (isOvCard ? 'ov:' : 'occ:') + tCoord + '_' + (sm.verbatimLemmaKey(target && target.target_lemma) || sm.normalizeLemmaKey(cw.lemma));
+                                        var targetLemma = sm.verbatimLemmaKey(target && target.target_lemma) || sm.normalizeLemmaKey(cw.lemma);
+                                        var deltaKey = (isOvCard ? 'ov:' : 'occ:') + tCoord + '_' + targetLemma;
                                         if (isCur === isInit || seenWordDeltas[deltaKey]) return;
                                         seenWordDeltas[deltaKey] = true;
                                         var deltaObj = {
@@ -9410,8 +9410,9 @@
                         }
                         var rowTargetLemma = readRowTargetLemma(row);
                         rowTargets.forEach(function(target) {
-                            var targetLemma = String((target && target.target_lemma) || rowTargetLemma || '').trim();
-                            var deltaKey = target.sentence_idx + '_' + target.token_order + '_' + targetLemma.toLowerCase();
+                            var sm = requireSelectionMembership();
+                            var targetLemma = sm.verbatimLemmaKey(target && target.target_lemma) || sm.normalizeLemmaKey(rowTargetLemma);
+                            var deltaKey = target.sentence_idx + '_' + target.token_order + '_' + targetLemma;
                             if (seenTableDeltas[deltaKey]) return;
                             seenTableDeltas[deltaKey] = true;
                             var rowDelta = {

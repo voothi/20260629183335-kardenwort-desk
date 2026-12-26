@@ -47,12 +47,30 @@
         var fileTag = name ? ' (' + name + ')' : '';
         return (value.favorites_saved ? 'Favorites saved' : 'Export file prepared') + fileTag + '; ';
     }
+    function partialProofFailedText(value) {
+        var hint = typeof value.reconciliation === 'string' && value.reconciliation
+            ? value.reconciliation : 'Reconcile the exported file before retrying.';
+        var selNote = value.source_selection_state === 'failed'
+            ? 'ownership proof failed, source selection was rolled back, and Anki import was not started. '
+            : 'ownership proof failed and Anki import was not started. ';
+        return selNote + hint;
+    }
+    function partialNotRequestedText(value) {
+        if (value.proof_failed === true) return partialProofFailedText(value);
+        var hint = typeof value.reconciliation === 'string' && value.reconciliation
+            ? value.reconciliation : 'Review the exported file before retrying.';
+        return 'export did not complete cleanly and Anki import was not started. ' + hint;
+    }
     function partial(value) {
         var pairRes = partialPairOutcome(value);
         if (pairRes) return pairRes;
         var saved = savedArtifactPrefix(value);
+        if (value.proof_failed === true) return {phase:'partial',message:saved + partialProofFailedText(value)};
         if (value.source_selection_state === 'failed' || value.source_selection_state === 'unknown') {
             return {phase:'partial',message:saved + partialSelectionText(value.source_selection_state)};
+        }
+        if (value.import_state === 'not_requested') {
+            return {phase:'partial',message:saved + partialNotRequestedText(value)};
         }
         var importText = value.import_state === 'failed' ? 'Anki import failed and may have partial effects.' : 'Anki import outcome unknown.';
         return {phase:'partial',message:saved + importText + ' Check Anki before resending; completion cannot be confirmed here.'};

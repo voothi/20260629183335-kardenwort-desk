@@ -12582,3 +12582,542 @@ def test_step723_phase6_a6_v4_transport_aliases_mappings_recovery_and_shared_sel
         assert d_v2["transport_version"] == 2 and d_v2["overview_selections_mode"] == "exact_metadata"
         assert d_v2["transfer_quality"] == tc.TRANSFER_QUALITY_HISTORICAL_V2
         assert adapter.get_overview_selection_coords("20261226062032") == {(1, 0)}
+
+
+def test_step723_phase8a_sec3_to_sec8_publication_hardening_and_tsv_save_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7.23 Phase 8A (SEC-3..8): Transfer-before-hardlink, fail-closed provenance, NUL, bounds & locks."""
+    import os
+    import kardenwort_export_publication as ep
+    import kardenwort_tsv_contracts as tc
+
+    root = tmp_path / "fav_root"
+    root.mkdir()
+    owner = tc.build_sqlite_session_export_owner(
+        db_identity="db_sec", session_zid="20261226210201", namespace="favorites", lang="en", prefix=""
+    )
+    flat_rel = ("20261226210201-sec3.en.tsv",)
+    owner_rel = ("_kardenwort_exports", "s", "a" * 16, "20261226210201-sec3.en.tsv")
+    spec = {
+        "role": "study_tsv",
+        "owner": owner,
+        "flat_rel_parts": flat_rel,
+        "owner_rel_parts": owner_rel,
+        "is_tsv": True,
+    }
+
+    # 1. SEC-3: Hardlinked protected transfer TSV with matching .kwpend MUST fail closed, NEVER recover/adopt
+    dest = root / flat_rel[0]
+    transfer_bytes = (
+        "# kardenwort-desk-tsv-meta: {\"version\":3}\n"
+        "TokenOrder\tSentenceSourceIndex\tWordSource\n0\t1\tProtected\n"
+    ).encode("utf-8")
+    staged_path, _ = ep.stage_bytes_exclusive_private(root, "sec3_stage", transfer_bytes, label="sec3 stage")
+    os.link(staged_path, dest)
+    assert os.lstat(dest).st_nlink == 2
+    canon_dest = os.path.normcase(str(dest.resolve()))
+    ep._write_private_json_atomic(
+        root,
+        "pending",
+        ep._dest_token(canon_dest),
+        {
+            "schema_version": ep.PROOF_SCHEMA_VERSION,
+            "owner": dict(owner),
+            "canonical_dest": canon_dest,
+            "operation_id": "op_sec3",
+            "staged_path": str(staged_path),
+            "expected_size": len(transfer_bytes),
+            "expected_sha256": ep._sha256_bytes(transfer_bytes),
+        },
+        label="sec3 pending",
+    )
+    with pytest.raises(ep.ExportPublicationError) as sec3_exc:
+        ep.preflight_publication_set(root, (spec,), label="sec3")
+    assert sec3_exc.value.error_code == "INVALID_STATE"
+    assert dest.read_bytes() == transfer_bytes
+    assert staged_path.exists()
+    os.unlink(staged_path)
+    os.unlink(dest)
+
+    # 2. SEC-4: _verify_our_published_provenance fails closed when published_st_dev or published_st_ino is None
+    prov_file = root / "prov_target.tsv"
+    prov_bytes = b"TokenOrder\tWordSource\n0\tCat\n"
+    prov_file.write_bytes(prov_bytes)
+    prov_st = os.lstat(prov_file)
+    prov_sha = ep._sha256_bytes(prov_bytes)
+    assert ep._verify_our_published_provenance(
+        prov_file, {"published_st_dev": None, "published_st_ino": int(prov_st.st_ino), "intended_sha256": prov_sha}
+    ) is False
+    assert ep._verify_our_published_provenance(
+        prov_file, {"published_st_dev": int(prov_st.st_dev), "published_st_ino": None, "intended_sha256": prov_sha}
+    ) is False
+    assert ep._verify_our_published_provenance(
+        prov_file,
+        {"published_st_dev": int(prov_st.st_dev), "published_st_ino": int(prov_st.st_ino), "intended_sha256": prov_sha},
+    ) is True
+
+    # 3. SEC-5: Embedded NUL bytes raise fail-closed ExportPublicationError / StructuredError (never ValueError)
+    with pytest.raises(ep.ExportPublicationError) as nul_lstat:
+        ep._lstat_or_missing(Path(str(root / "bad\x00name.tsv")), label="nul test")
+    assert nul_lstat.value.error_code == "INVALID_STATE"
+    assert ep._validate_pending_dict({
+        "schema_version": ep.PROOF_SCHEMA_VERSION,
+        "owner": dict(owner),
+        "canonical_dest": canon_dest,
+        "operation_id": "op_nul",
+        "staged_path": str(root / "bad\x00.kwstage"),
+        "expected_size": 10,
+        "expected_sha256": "a" * 64,
+    }) is None
+    assert ep._validated_pending_staged_path(root, str(root / "bad\x00.kwstage")) is None
+    assert ep._validated_backup_path(root, str(root / "bad\x00.kwbak")) is None
+    with pytest.raises(StructuredError) as nul_src:
+        desk._validate_existing_source_path(str(root / "bad\x00.tsv"), label="working TSV")
+    assert nul_src.value.error_code == ErrorCode.INVALID_PAYLOAD
+
+    # 4. SEC-6: ExportPublicationError messages omit raw OSError filesystem paths
+    raw_err = OSError(f"[WinError 5] Access denied: '{root / '_kardenwort_exports' / '.m' / 'secret.kwmeta'}'")
+    clean_rb_err = ep._build_clean_rollback_error(
+        raw_err, "op_sec6", [{"role": "study_tsv", "label": "a.tsv", "state": "restored"}]
+    )
+    assert "_kardenwort_exports" not in clean_rb_err.message and str(root) not in clean_rb_err.message
+    non_file_dir = root / "dir_as_file.tsv"
+    non_file_dir.mkdir()
+    with pytest.raises(ep.ExportPublicationError) as read_err:
+        ep._read_existing_or_fail(non_file_dir, label="sec6 read")
+    assert str(root) not in read_err.value.message
+
+    # 5. SEC-7: > 1 MiB .kwmeta / .kwpend / .kwjournal rejected fail-closed; oversized flat file diverts cleanly
+    oversize_meta = b"{" + (b" " * (ep.MAX_PRIVATE_META_BYTES + 64)) + b"}"
+    big_dest = root / "20261226210202-big.en.tsv"
+    big_canon = os.path.normcase(str(big_dest.resolve()))
+    big_tok = ep._dest_token(big_canon)
+    p_proof, _ = ep._private_meta_path(root, "proof", big_tok, label="big proof")
+    p_proof.parent.mkdir(parents=True, exist_ok=True)
+    p_proof.write_bytes(oversize_meta)
+    assert ep.read_ownership_proof(root, big_canon)["status"] == "corrupt"
+    p_pend, _ = ep._private_meta_path(root, "pending", big_tok, label="big pend")
+    p_pend.write_bytes(oversize_meta)
+    assert ep.read_pending_proof(root, big_canon)["status"] == "corrupt"
+    p_journ, _ = ep._private_meta_path(root, "journal", "op_big_j", label="big journal")
+    p_journ.parent.mkdir(parents=True, exist_ok=True)
+    p_journ.write_bytes(oversize_meta)
+    with pytest.raises(ep.ExportPublicationError) as j_big_exc:
+        ep._check_unfinished_journals_for_dest(root, big_canon)
+    assert j_big_exc.value.error_code == "INVALID_STATE"
+    p_journ.unlink()
+    p_proof.unlink()
+    p_pend.unlink()
+
+    # Oversized flat destination diverts cleanly without exceeding read cap
+    monkeypatch.setattr(ep, "MAX_EXISTING_DEST_READ_BYTES", 2048)
+    big_dest.write_bytes(b"TokenOrder\tWordSource\n" + (b"0\tWord\n" * 600))
+    big_spec = {
+        "role": "study_tsv",
+        "owner": owner,
+        "flat_rel_parts": (big_dest.name,),
+        "owner_rel_parts": ("_kardenwort_exports", "s", "b" * 16, big_dest.name),
+        "is_tsv": True,
+    }
+    big_adm = ep.preflight_publication_set(root, (big_spec,), label="big flat")
+    assert big_adm["mode"] == tc.EXPORT_DEST_MODE_OWNER_CONTAINED and big_adm["relocated"] is True
+    # Oversized flat file with transfer marker still classifies as protected_transfer_at_flat_destination
+    big_dest.write_bytes(b"# kardenwort-desk-tsv-meta: {\"version\":3}\n" + (b"0\tWord\n" * 600))
+    big_adm2 = ep.preflight_publication_set(root, (big_spec,), label="big transfer")
+    assert big_adm2["reason"] == "protected_transfer_at_flat_destination"
+
+    # 6. SEC-8: Repeat identity checks (st_size, st_mtime_ns) + parent ancestry + expected_id + lock symlink + TSV save
+    rep_file = root / "repeat_check.tsv"
+    rep_file.write_bytes(b"abc")
+    prior_st = os.lstat(rep_file)
+    # Modify size in-place (same inode on Windows/POSIX!)
+    with open(rep_file, "wb") as fh:
+        fh.write(b"abcdef")
+    with pytest.raises(ep.ExportPublicationError) as rep_sz_exc:
+        ep._assert_repeat_identity_unchanged(
+            rep_file, prior_st, label="rep size", root_dir=root, rel_parts=(rep_file.name,)
+        )
+    assert rep_sz_exc.value.error_code == "INVALID_STATE"
+
+    # Same size, mutated mtime_ns -> rejected
+    rep_file.write_bytes(b"abc")
+    prior_st2 = os.lstat(rep_file)
+    os.utime(rep_file, ns=(prior_st2.st_atime_ns, prior_st2.st_mtime_ns + 5_000_000_000))
+    with pytest.raises(ep.ExportPublicationError) as rep_mt_exc:
+        ep._assert_repeat_identity_unchanged(
+            rep_file, prior_st2, label="rep mtime", root_dir=root, rel_parts=(rep_file.name,)
+        )
+    assert rep_mt_exc.value.error_code == "INVALID_STATE"
+
+    # _finalize_pending_recovery passes expected_id to _cleanup_owned_path
+    seen_cleanup_ids: list[Any] = []
+    real_cleanup = ep._cleanup_owned_path
+
+    def _spy_cleanup(path: Any, expected_id: Any = None) -> None:
+        if path is not None and str(path).endswith(".kwstage"):
+            seen_cleanup_ids.append(expected_id)
+        real_cleanup(path, expected_id)
+
+    monkeypatch.setattr(ep, "_cleanup_owned_path", _spy_cleanup)
+    rec_dest = root / "20261226210203-rec.en.tsv"
+    rec_bytes = b"TokenOrder\tWordSource\n0\tCat\n"
+    rec_staged, rec_staged_id = ep.stage_bytes_exclusive_private(root, "rec_stage", rec_bytes, label="rec")
+    os.link(rec_staged, rec_dest)
+    rec_canon = os.path.normcase(str(rec_dest.resolve()))
+    ep._finalize_pending_recovery(
+        root_dir=root,
+        dest_real=rec_dest,
+        canonical_dest=rec_canon,
+        pending={
+            "owner": dict(owner),
+            "operation_id": "op_rec8",
+            "expected_sha256": ep._sha256_bytes(rec_bytes),
+        },
+        staged_to_unlink=rec_staged,
+        staged_expected_id=rec_staged_id,
+        expected_bytes=rec_bytes,
+        label="rec8",
+    )
+    assert seen_cleanup_ids == [rec_staged_id]
+
+    # canonical_file_lock rejects non-directory/symlink lock dir or non-regular lock file
+    bad_lock_root = tmp_path / "bad_lock_env"
+    bad_lock_root.mkdir()
+    (bad_lock_root / "kardenwort_desk_locks").write_text("not a dir", encoding="utf-8")
+    monkeypatch.setenv("KARDENWORT_LOCK_DIR", str(bad_lock_root))
+    with pytest.raises(ep.ExportPublicationError) as lock_exc:
+        with ep.canonical_file_lock(root / "any.tsv"):
+            pass
+    assert lock_exc.value.error_code == "INVALID_STATE"
+    monkeypatch.delenv("KARDENWORT_LOCK_DIR", raising=False)
+
+    # TSV core_edit_save applies validate_source_file_boundary (rejects non-regular dir & NUL path)
+    cfg = configparser.ConfigParser()
+    cfg.read_dict({"storage": {"backend": "tsv"}, "settings": {"default_language": "en"}})
+    map_p = tmp_path / "m.ini"
+    map_p.write_text(
+        "[fields]\nTokenOrder\nWordSource\nDeskSelected\n[desk_editable]\neditable_columns=WordSource\n",
+        encoding="utf-8",
+    )
+    tsv_paths = {
+        "results_dir": tmp_path,
+        "generated_results_dir": tmp_path,
+        "kardenwort_workspace": tmp_path,
+        "anki_mapping_file": map_p,
+        "storage_backend": "tsv",
+    }
+    with pytest.raises(StructuredError) as dir_save_exc:
+        desk.core_edit_save(non_file_dir, [], cfg, tsv_paths, language="en")
+    assert dir_save_exc.value.error_code == ErrorCode.INVALID_STATE
+    with pytest.raises(StructuredError) as nul_save_exc:
+        desk.core_edit_save(str(root / "bad\x00.tsv"), [], cfg, tsv_paths, language="en")
+    assert nul_save_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+
+
+def test_step723_phase8a_code1_spec_w2_proof_failure_and_custom_tsv_lemma_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7.23 Phase 8A (CODE-1, SPEC-W2): Proof-failure effects/rollback & [fields_mapping.word] TSV lemma."""
+    import kardenwort_export_publication as ep
+
+    with _AdminControllerFixture(tmp_path / "p8a_c1w2", token="p8a-c1w2-tok") as fx:
+        db: KardenwortDB = fx.env["db"]
+        adapter: SqliteStorageAdapter = fx.env["adapter"]
+        cfg = fx.env["config"]
+        paths = fx.env["resolved_paths"]
+        fav_dir = desk.resolve_favorites_output_dir(paths, cfg)
+        fav_dir.mkdir(parents=True, exist_ok=True)
+        cfg.set("settings", "send_to_anki_after_export", "false")
+        cfg.set("settings", "save_to_favorites_on_export", "true")
+        cfg.set("settings", "favorites_prefix", "")
+
+        # 1. CODE-1: Single-file proof failure on SQLite (rolled-back selection) AND working TSV
+        sq_zid = "20261226210301"
+        _step722_p4_seed_session(db, sq_zid, "proof-sq", "Cat", "kot", lang="en", selected=0)
+        real_write_priv = ep._write_private_json_atomic
+        fail_proof_flag = {"active": True}
+
+        def _fail_final_proof(root_dir, kind, token, payload, *, label):
+            if fail_proof_flag["active"] and kind == "proof":
+                raise OSError(f"simulated proof failure at {root_dir / '_kardenwort_exports' / '.m' / 'p'}")
+            return real_write_priv(root_dir, kind, token, payload, label=label)
+
+        monkeypatch.setattr(ep, "_write_private_json_atomic", _fail_final_proof)
+        with pytest.raises(StructuredError) as sq_pf_exc:
+            adapter.export_favorites(
+                sq_zid, target_coordinates=[{"sentence_idx": 1, "token_order": 0}], language="en"
+            )
+        sq_fx = sq_pf_exc.value.details["export_effects"]
+        assert sq_fx["proof_failed"] is True
+        assert sq_fx["import_state"] == "not_requested"
+        assert sq_fx["source_selection_state"] == "failed", sq_fx
+        assert sq_fx.get("reconciliation") and "_kardenwort_exports" not in sq_pf_exc.value.message
+        assert db.get_words_by_session(sq_zid)[0]["selected"] == 0  # SQLite TX rolled back!
+
+        # Working TSV proof failure -> source_selection_state == "skipped", import_state == "not_requested"
+        tsv_dir = tmp_path / "tsv_pf"
+        tsv_dir.mkdir()
+        tsv_pf = tsv_dir / "20261226210302-pf.en.tsv"
+        tsv_pf.write_text(
+            "TokenOrder\tSentenceSourceIndex\tSentenceSource\tQuotation\tWordSource\tWordDestination\tDeskSelected\n"
+            "0\t1\tDog.\tDog\tDog\tsobaka\t0\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(StructuredError) as tsv_pf_exc:
+            desk.execute_export(
+                tsv_pf, [0], cfg, paths, tsv_dir, "20261226210302", "en", False, None, None, None,
+                save_to_favorites_override=True, send_to_anki_override=False,
+            )
+        tsv_fx = tsv_pf_exc.value.details["export_effects"]
+        assert tsv_fx["proof_failed"] is True
+        assert tsv_fx["import_state"] == "not_requested"
+        assert tsv_fx["source_selection_state"] == "skipped"
+        assert tsv_fx.get("reconciliation")
+        fail_proof_flag["active"] = False
+
+        # 2. SPEC-W2: Custom lemma column mapped ONLY in [fields_mapping.word] works for TSV edit/delete/Undo
+        w2_map = tmp_path / "w2_mapping.ini"
+        w2_map.write_text(
+            "[fields]\nTokenOrder\nSentenceSourceIndex\nCustomHeadword\nWordDestination\nDeskSelected\n"
+            "[fields_mapping.word]\nCustomHeadword = lemma\n"
+            "[desk_editable]\neditable_columns = WordDestination, CustomHeadword\n",
+            encoding="utf-8",
+        )
+        w2_cfg = configparser.ConfigParser()
+        w2_cfg.read_dict({sec: dict(cfg.items(sec)) for sec in cfg.sections()})
+        w2_cfg.set("storage", "backend", "tsv")
+        w2_paths = dict(paths, anki_mapping_file=w2_map, storage_backend="tsv")
+        w2_tsv = tmp_path / "20261226210303-w2.en.tsv"
+        w2_tsv.write_text(
+            "TokenOrder\tSentenceSourceIndex\tCustomHeadword\tWordDestination\tDeskSelected\n"
+            "0\t1\tAlpha\told_a\t0\n"
+            "0\t1\tBeta\told_b\t0\n",
+            encoding="utf-8",
+        )
+        w2_orig = w2_tsv.read_bytes()
+        with pytest.raises(StructuredError) as w2_miss:
+            desk.core_edit_save(
+                w2_tsv,
+                [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Gamma",
+                  "column": "WordDestination", "value": "bad"}],
+                w2_cfg, w2_paths, language="en",
+            )
+        assert w2_miss.value.error_code == ErrorCode.NOT_FOUND
+        assert w2_tsv.read_bytes() == w2_orig
+        w2_ed = desk.core_edit_save(
+            w2_tsv,
+            [{"row_id": 1, "sentence_idx": 1, "token_order": 0, "target_lemma": "Beta",
+              "column": "WordDestination", "value": "new_b"}],
+            w2_cfg, w2_paths, language="en",
+        )
+        assert w2_ed["status"] == "success"
+        assert "Beta\tnew_b" in w2_tsv.read_text(encoding="utf-8")
+        w2_del = desk.core_edit_save(
+            w2_tsv,
+            [{"row_id": 1, "sentence_idx": 1, "token_order": 0, "target_lemma": "Beta",
+              "column": "_delete", "value": True}],
+            w2_cfg, w2_paths, language="en",
+        )
+        assert len(w2_del["deleted_rows"]) == 1
+        w2_undo = desk.core_edit_save(
+            w2_tsv,
+            [{"row_id": 1, "sentence_idx": 1, "token_order": 0, "target_lemma": "Beta",
+              "column": "_delete", "value": False, "restore": w2_del["deleted_rows"][0]["restore"]}],
+            w2_cfg, w2_paths, language="en",
+        )
+        assert w2_undo["status"] == "success"
+        assert "Beta\tnew_b" in w2_tsv.read_text(encoding="utf-8")
+
+
+def test_step723_phase8a_spec_w3_w4d_companion_components_and_cli_edit_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7.23 Phase 8A (SPEC-W3, SPEC-W4d): Companion post-publish components, edge refusals & cmd_edit_save CLI."""
+    import os
+    from types import SimpleNamespace
+
+    with _AdminControllerFixture(tmp_path / "p8a_w3w4d", token="p8a-w3w4d-tok") as fx:
+        cfg = fx.env["config"]
+        paths = fx.env["resolved_paths"]
+        fav_dir = desk.resolve_favorites_output_dir(paths, cfg)
+        fav_dir.mkdir(parents=True, exist_ok=True)
+        cfg.set("settings", "send_to_anki_after_export", "false")
+        cfg.set("settings", "save_to_favorites_on_export", "true")
+        cfg.set("settings", "favorites_prefix", "")
+        cfg.set("settings", "copy_source_txt_to_favorites_on_export", "true")
+
+        comp_dir = tmp_path / "comp_w3"
+        comp_dir.mkdir()
+        comp_tsv = comp_dir / "20261226210304-story.en.tsv"
+        comp_txt = comp_dir / "20261226210304-story.en.txt"
+        comp_tsv.write_text(
+            "TokenOrder\tSentenceSourceIndex\tSentenceSource\tQuotation\tWordSource\tWordDestination\tDeskSelected\n"
+            "0\t1\tBird.\tBird\tBird\tptitsa\t0\n",
+            encoding="utf-8",
+        )
+        comp_txt.write_text("Bird.\n", encoding="utf-8")
+
+        # 1. SPEC-W3: Post-publish working-TSV source-commit failure includes study_tsv + companion_txt components
+        real_save_tsv = desk.save_tsv_rows_safely
+        fail_working = {"active": True}
+
+        def _fail_working_commit(*args, **kwargs):
+            if fail_working["active"] and kwargs.get("purpose") == "working":
+                raise OSError("simulated working TSV write lock")
+            return real_save_tsv(*args, **kwargs)
+
+        monkeypatch.setattr(desk, "save_tsv_rows_safely", _fail_working_commit)
+        with pytest.raises(StructuredError) as src_fail_exc:
+            desk.execute_export(
+                comp_tsv, [0], cfg, paths, comp_dir, "20261226210304", "en", False, None, None, None,
+                save_to_favorites_override=True, send_to_anki_override=False,
+            )
+        sf_fx = src_fail_exc.value.details["export_effects"]
+        assert sf_fx["source_selection_state"] == "failed" and sf_fx["import_state"] == "not_requested"
+        sf_roles = {c["role"]: c for c in sf_fx.get("components", [])}
+        assert set(sf_roles.keys()) == {"study_tsv", "companion_txt"}, sf_fx
+        assert sf_roles["study_tsv"]["state"] == "published" and sf_roles["companion_txt"]["state"] == "published"
+        assert all("\\" not in c["label"] and "/" not in c["label"] for c in sf_fx["components"])
+        fail_working["active"] = False
+
+        # 2. SPEC-W3: Post-publish sync importer failure & detached uncertainty include study_tsv + companion_txt
+        monkeypatch.setattr(desk, "run_synchronous_import", lambda *a, **kw: (False, "simulated sync fail"))
+        monkeypatch.setattr(
+            desk, "run_detached_import", lambda *a, **kw: (_ for _ in ()).throw(OSError("detached launch lost"))
+        )
+        cfg.set("settings", "detach_import_on_send", "false")
+        try:
+            with pytest.raises(StructuredError) as sync_f_exc:
+                desk.execute_export(
+                    comp_tsv, [0], cfg, paths, comp_dir, "20261226210305", "en", False, None, None, None,
+                    save_to_favorites_override=True, send_to_anki_override=True,
+                )
+            sy_fx = sync_f_exc.value.details["export_effects"]
+            assert sy_fx["import_state"] == "failed"
+            assert {c["role"] for c in sy_fx.get("components", [])} == {"study_tsv", "companion_txt"}, sy_fx
+
+            cfg.set("settings", "detach_import_on_send", "true")
+            with pytest.raises(StructuredError) as det_u_exc:
+                desk.execute_export(
+                    comp_tsv, [0], cfg, paths, comp_dir, "20261226210306", "en", False, None, None, None,
+                    save_to_favorites_override=True, send_to_anki_override=True,
+                )
+            du_fx = det_u_exc.value.details["export_effects"]
+            assert du_fx["import_state"] == "unknown"
+            assert {c["role"] for c in du_fx.get("components", [])} == {"study_tsv", "companion_txt"}, du_fx
+        finally:
+            cfg.set("settings", "detach_import_on_send", "true")
+
+        # 3. SPEC-W4d: Same-ZID non-matching TXTs never glob-copied, ambiguous companion refused, aliasing & uncertain
+        import kardenwort_tsv_contracts as tc
+
+        amb_dir = tmp_path / "amb_comp"
+        amb_dir.mkdir()
+        amb_tsv = amb_dir / "20261226210307-amb.en.tsv"
+        amb_tsv.write_text(comp_tsv.read_text(encoding="utf-8"), encoding="utf-8")
+        (amb_dir / "20261226210307-amb-a.en.txt").write_text("A\n", encoding="utf-8")
+        (amb_dir / "20261226210307-amb-b.en.txt").write_text("B\n", encoding="utf-8")
+        non_glob_res = desk.execute_export(
+            amb_tsv, [0], cfg, paths, amb_dir, "20261226210307", "en", False, None, None, None,
+            save_to_favorites_override=True, send_to_anki_override=False,
+        )
+        assert "companion_txt" not in non_glob_res
+        assert not (fav_dir / "20261226210307-amb-a.en.txt").exists()
+        assert not (fav_dir / "20261226210307-amb-b.en.txt").exists()
+        with pytest.raises(tc.TsvContractError) as amb_c_exc:
+            tc.select_companion_source_txt(
+                amb_tsv.name,
+                zid="20261226210307",
+                slug="amb",
+                source_lang="en",
+                target_lang="ru",
+                dir_txt_names=["20261226210307-amb.en.txt", "20261226210307-AMB.en.txt"],
+            )
+        assert amb_c_exc.value.error_code == "INVALID_STATE"
+
+        alias_tsv = fav_dir / "20261226210308-alias.en.tsv"
+        alias_txt = fav_dir / "20261226210308-alias.en.txt"
+        alias_tsv.write_text(comp_tsv.read_text(encoding="utf-8"), encoding="utf-8")
+        alias_txt.write_text("Original companion.\n", encoding="utf-8")
+        alias_res = desk.execute_export(
+            alias_tsv, [0], cfg, paths, fav_dir, "20261226210308", "en", False, None, None, None,
+            save_to_favorites_override=True, send_to_anki_override=False,
+        )
+        assert alias_res["destination_mode"] == "owner_contained" and alias_res["destination_relocated"] is True
+        assert alias_txt.read_text(encoding="utf-8") == "Original companion.\n"
+
+        # Uncertain companion journal blocks subsequent execute_export reuse
+        unc_dir = tmp_path / "unc_comp"
+        unc_dir.mkdir()
+        unc_tsv = unc_dir / "20261226210309-unc.en.tsv"
+        unc_txt = unc_dir / "20261226210309-unc.en.txt"
+        unc_tsv.write_text(comp_tsv.read_text(encoding="utf-8"), encoding="utf-8")
+        unc_txt.write_text("Uncertain companion.\n", encoding="utf-8")
+        j_dir = fav_dir / "_kardenwort_exports" / ".m" / "j"
+        j_dir.mkdir(parents=True, exist_ok=True)
+        unc_dest_canon = os.path.normcase(str((fav_dir / unc_txt.name).resolve()))
+        (j_dir / "op_unc_comp.kwjournal").write_text(
+            json.dumps({
+                "schema_version": 1,
+                "operation_id": "op_unc_comp",
+                "state": "uncertain",
+                "destinations": [unc_dest_canon],
+                "owners": [],
+                "components": [{"role": "companion_txt", "label": unc_txt.name}],
+            }),
+            encoding="utf-8",
+        )
+        with pytest.raises(StructuredError) as unc_blk_exc:
+            desk.execute_export(
+                unc_tsv, [0], cfg, paths, unc_dir, "20261226210309", "en", False, None, None, None,
+                save_to_favorites_override=True, send_to_anki_override=False,
+            )
+        assert unc_blk_exc.value.error_code == ErrorCode.INVALID_STATE
+        assert "op_unc_comp" in unc_blk_exc.value.message
+
+        # 4. SPEC-W4d: cmd_edit_save CLI works on valid deltas and exits non-zero on contradictory batch (0 mocks!)
+        cli_cfg = configparser.ConfigParser()
+        cli_cfg.read_dict({sec: dict(cfg.items(sec)) for sec in cfg.sections()})
+        cli_cfg.set("storage", "backend", "tsv")
+        if not cli_cfg.has_section("environment"):
+            cli_cfg.add_section("environment")
+        cli_cfg.set("environment", "kardenwort_workspace", str(tmp_path))
+        if not cli_cfg.has_section("project_structure"):
+            cli_cfg.add_section("project_structure")
+        cli_cfg.set("project_structure", "anki_mapping_file", str(paths["anki_mapping_file"]))
+        cli_cfg.set("project_structure", "generated_results_dir", str(tmp_path / "cli_results"))
+        cli_tsv = tmp_path / "20261226210310-cli.en.tsv"
+        cli_tsv.write_text(
+            "TokenOrder\tSentenceSourceIndex\tSentenceSource\tQuotation\tWordSource\tWordDestination\tDeskSelected\n"
+            "0\t1\tFox.\tFox\tFox\told_fox\t0\n",
+            encoding="utf-8",
+        )
+        cli_cfg_path = tmp_path / "cli_edit_save.ini"
+        with open(cli_cfg_path, "w", encoding="utf-8") as fh:
+            cli_cfg.write(fh)
+        deltas_ok = tmp_path / "deltas_ok.json"
+        deltas_ok.write_text(
+            json.dumps([{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Fox",
+                         "column": "WordDestination", "value": "cli_fox"}]),
+            encoding="utf-8",
+        )
+        deltas_bad = tmp_path / "deltas_bad.json"
+        deltas_bad.write_text(
+            json.dumps([{"row_id": 0, "sentence_idx": 1, "target_sentence_idx": 2, "token_order": 0,
+                         "column": "WordDestination", "value": "bad_cli"}]),
+            encoding="utf-8",
+        )
+        desk.cmd_edit_save(
+            SimpleNamespace(config=str(cli_cfg_path), deltas=str(deltas_ok), zid=None, tsv=str(cli_tsv),
+                            language="en", trace_id=None)
+        )
+        assert "Fox\tcli_fox" in cli_tsv.read_text(encoding="utf-8")
+        before_bad_cli = cli_tsv.read_bytes()
+        with pytest.raises(SystemExit) as bad_cli_exit:
+            desk.cmd_edit_save(
+                SimpleNamespace(config=str(cli_cfg_path), deltas=str(deltas_bad), zid=None, tsv=str(cli_tsv),
+                                language="en", trace_id=None)
+            )
+        assert bad_cli_exit.value.code == 1
+        assert cli_tsv.read_bytes() == before_bad_cli

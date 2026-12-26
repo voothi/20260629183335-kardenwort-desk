@@ -25,6 +25,7 @@ import hashlib
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import atexit
@@ -3567,14 +3568,50 @@ class JSONFormatter(logging.Formatter):
 
 logger = logging.getLogger("kardenwort_desk")
 
+def _validate_safe_log_zid(raw_zid: Any, *, field_name: str = "zid") -> str:
+    if raw_zid is None or isinstance(raw_zid, bool):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid '{field_name}': must be a non-empty identifier.")
+    zid_str = str(raw_zid)
+    if (
+        not zid_str
+        or "\x00" in zid_str
+        or zid_str.startswith("-")
+        or os.path.isabs(zid_str)
+        or not bundle_contracts.is_safe_path_component(zid_str, max_len=128)
+    ):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid '{field_name}': unsafe path identifier.")
+    return zid_str
+
+
+def _resolve_contained_log_file(parent_dir: Path, filename: str, *, label: str) -> Path:
+    if not bundle_contracts.is_safe_path_component(filename, max_len=255):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid {label} filename.")
+    parent_abs = Path(os.path.abspath(str(parent_dir)))
+    parent_real = Path(os.path.realpath(str(parent_abs)))
+    log_path = parent_abs / filename
+    log_real = Path(os.path.realpath(str(log_path)))
+    if log_real.parent != parent_real:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"{label} path escaped authorized directory.")
+    try:
+        st = os.lstat(log_path)
+    except FileNotFoundError:
+        st = None
+    except OSError as exc:
+        raise StructuredError(ErrorCode.INVALID_STATE, f"Inaccessible {label} path '{filename}'.") from exc
+    if st is not None and (export_publication._is_reparse_or_symlink(st) or not stat.S_ISREG(st.st_mode)):
+        raise StructuredError(ErrorCode.INVALID_STATE, f"Refusing {label} through symlink or non-regular file.")
+    return log_path
+
+
 class SessionLogger:
     def __init__(self, zid, results_dir, trace_id=None):
         if hasattr(zid, "_mock_name") or "Mock" in str(type(zid)):
             zid = "session_mock"
-        self.zid = str(zid)
-        self.results_dir = Path(results_dir)
-        self.trace_id = str(trace_id) if trace_id and not ("Mock" in str(type(trace_id))) else f"{zid}:session"
-        self.log_path = self.results_dir / f"{zid}.log"
+        safe_zid = _validate_safe_log_zid(zid, field_name="zid")
+        self.zid = safe_zid
+        self.results_dir = Path(os.path.abspath(str(results_dir)))
+        self.trace_id = str(trace_id) if trace_id and not ("Mock" in str(type(trace_id))) else f"{safe_zid}:session"
+        self.log_path = _resolve_contained_log_file(self.results_dir, f"{safe_zid}.log", label="session log")
 
     def _write_entry(self, level, message, trace_id=None):
         now = datetime.now()
@@ -7195,25 +7232,20 @@ class SqliteStorageAdapter(StorageAdapter):
                 conn.execute("BEGIN IMMEDIATE")
             self._assert_active_session_in_conn(conn, session_zid)
             if is_overview:
-                if word_id is None and norm_lemma is None and eff_s is not None:
-                    parsed_tok = self._parse_selector_int(token_order_int, field_name="token_order", minimum=0)
-                    target_coord = (eff_s, parsed_tok)
-                    member_lemma = None
-                else:
-                    target = self._resolve_overview_selection_target(
-                        conn,
-                        session_zid,
-                        s_idx_int,
-                        token_order_int,
-                        target_s_int,
-                        overview=ov_flag,
-                        word_id=word_id,
-                        target_lemma=target_lemma,
-                    )
-                    if target is None:
-                        return False
-                    target_coord = (int(target["sentence_index"]), int(target["token_order"]))
-                    member_lemma = target["lemma"]
+                target = self._resolve_overview_selection_target(
+                    conn,
+                    session_zid,
+                    s_idx_int,
+                    token_order_int,
+                    target_s_int,
+                    overview=ov_flag,
+                    word_id=word_id,
+                    target_lemma=target_lemma,
+                )
+                if target is None:
+                    return False
+                target_coord = (int(target["sentence_index"]), int(target["token_order"]))
+                member_lemma = target["lemma"]
                 try:
                     return overview_membership.toggle_overview_member(
                         conn, session_zid, target_coord[0], target_coord[1], member_lemma, bool(selected_value)
@@ -8179,6 +8211,9 @@ class SqliteStorageAdapter(StorageAdapter):
                                 label=pub_label,
                                 save_to_favorites=save_to_favorites,
                                 mapping=pinned_mapping,
+                                proof_failure_selection_state=(
+                                    "failed" if export_selection_mode == "selected" else "skipped"
+                                ),
                             )
                         import_path = pub_result["published"]["study_tsv"]["dest"]
                         published = True
@@ -8293,7 +8328,7 @@ class SqliteStorageAdapter(StorageAdapter):
                 return {
                     "import_complete": True,
                     "show_window": show_window,
-                    "output": output,
+                    "output": _sanitize_sync_import_output(output),
                     "tsv": str(import_path),
                     "session_zid": session_zid,
                     "delivery_state": "import_complete",
@@ -9859,6 +9894,11 @@ class StorageRouter:
 
     def restore_session(self, zid: str, **kwargs) -> Dict[str, Any]:
         return self.adapter.restore_session(zid, **kwargs)
+
+    def build_download_transfer_snapshot(self, *args, **kwargs):
+        if hasattr(self.adapter, 'build_download_transfer_snapshot'):
+            return self.adapter.build_download_transfer_snapshot(*args, **kwargs)
+        raise StructuredError(ErrorCode.INVALID_STATE, "Storage adapter does not support transfer snapshots")
 
     def get_cached_session(self, *args, **kwargs):
         return self.adapter.get_cached_session(*args, **kwargs)
@@ -12914,6 +12954,31 @@ def _stage_bytes_exclusive(target_path: Path, payload_bytes: bytes) -> Path:
     return staged_path
 
 
+_SYNC_OUTPUT_UNC_RE = re.compile(
+    r'(?:\\\\|(?<![A-Za-z0-9_:])//)(?:\?[/\\])?[^\s/\\:*?"<>|\r\n\'",;)]+[/\\][^\s\r\n\'",;)]+'
+)
+_SYNC_OUTPUT_PRIV_RE = re.compile(
+    r'(?:[^\s\'",;)\]]*[/\\])?_kardenwort_exports[/\\](?:\.m|detached_import)(?:[/\\][^\s\'",;)\]]*)?',
+    re.IGNORECASE,
+)
+_SYNC_OUTPUT_WIN_RE = re.compile(r'[A-Za-z]:[/\\][^\s\'",;)\]]+')
+_SYNC_OUTPUT_POSIX_RE = re.compile(
+    r'(?<![A-Za-z0-9_:])/(?:home|Users|tmp|var|etc|opt|usr|mnt|srv|private)/[^\s\'",;)\]]+'
+)
+
+
+def _sanitize_sync_import_output(raw_output: Any) -> str:
+    """Redact host, UNC, and private detached_import/.m paths from synchronous importer stdout."""
+    if not raw_output:
+        return ""
+    text = str(raw_output)
+    text = _SYNC_OUTPUT_UNC_RE.sub("[PATH]", text)
+    text = _SYNC_OUTPUT_PRIV_RE.sub("[PATH]", text)
+    text = _SYNC_OUTPUT_WIN_RE.sub("[PATH]", text)
+    text = _SYNC_OUTPUT_POSIX_RE.sub("[PATH]", text)
+    return text
+
+
 def _safe_import_log_label(log_path: Any) -> str:
     """Return only the safe log filename without exposing private detached_import paths."""
     return Path(str(log_path)).name if log_path else ""
@@ -13545,25 +13610,33 @@ def run_progressive_worker_async(tsv_path, language, target_lang, prompt_name, l
 
 
 def run_detached_import(favorites_tsv_path, config, resolved_paths, zid, trace_id=None):
+    safe_zid = _validate_safe_log_zid(zid, field_name="zid")
     python_exe = resolved_paths['kardenwort_python']
     kardenwort_workspace = resolved_paths['kardenwort_workspace']
     runner_script = kardenwort_workspace / "src" / "kardenwort" / "core" / "kardenwort_runner.py"
 
     if not trace_id:
-        trace_id = f"{zid}:export:anki"
+        trace_id = f"{safe_zid}:export:anki"
 
     cmd = [
         str(python_exe),
         str(runner_script),
         "--import-only",
         "--tsv", str(favorites_tsv_path),
-        "--zid", str(zid),
+        "--zid", safe_zid,
         "--trace-id", str(trace_id),
         "--play-sound-on-completion"
     ]
 
-    log_file_path = favorites_tsv_path.parent / f"{zid}-import.log"
-    logger.info(f"Launching detached import: {' '.join(cmd)}")
+    log_file_path = _resolve_contained_log_file(
+        Path(favorites_tsv_path).parent, f"{safe_zid}-import.log", label="detached import log"
+    )
+    logger.info(
+        "Launching detached import: tsv=%s zid=%s log=%s",
+        Path(favorites_tsv_path).name,
+        safe_zid,
+        log_file_path.name,
+    )
 
     # Detached background import always runs without showing a console window
     show_window = False
@@ -13600,6 +13673,7 @@ def run_detached_import(favorites_tsv_path, config, resolved_paths, zid, trace_i
     return p.pid, str(log_file_path)
 
 def run_synchronous_import(favorites_tsv_path, config, resolved_paths, zid=None, trace_id=None):
+    safe_zid = _validate_safe_log_zid(zid, field_name="zid") if zid is not None else None
     python_exe = resolved_paths['kardenwort_python']
     kardenwort_workspace = resolved_paths['kardenwort_workspace']
     runner_script = kardenwort_workspace / "src" / "kardenwort" / "core" / "kardenwort_runner.py"
@@ -13610,14 +13684,18 @@ def run_synchronous_import(favorites_tsv_path, config, resolved_paths, zid=None,
         "--import-only",
         "--tsv", str(favorites_tsv_path),
     ]
-    if zid:
-        cmd.extend(["--zid", str(zid)])
+    if safe_zid:
+        cmd.extend(["--zid", safe_zid])
     if trace_id:
         cmd.extend(["--trace-id", str(trace_id)])
-    elif zid:
-        cmd.extend(["--trace-id", f"{zid}:export:anki"])
+    elif safe_zid:
+        cmd.extend(["--trace-id", f"{safe_zid}:export:anki"])
 
-    logger.info(f"Running synchronous import: {' '.join(cmd)}")
+    logger.info(
+        "Running synchronous import: tsv=%s zid=%s",
+        Path(favorites_tsv_path).name,
+        safe_zid or "",
+    )
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', check=True)
         return True, res.stdout
@@ -21036,13 +21114,18 @@ def resolve_tsv_export_rows(rows, headers, roles, session, config, selected_rows
 
 
 def _validate_existing_source_path(raw_path: Union[str, Path], *, label: str) -> Optional[Path]:
-    cand = Path(os.path.abspath(str(raw_path)))
+    raw_str = str(raw_path)
+    if "\x00" in raw_str:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid {label} path containing NUL byte.")
     try:
+        cand = Path(os.path.abspath(raw_str))
         os.lstat(cand)
     except FileNotFoundError:
         return None
+    except ValueError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid {label} path.") from exc
     except OSError as exc:
-        raise StructuredError(ErrorCode.INVALID_STATE, f"Inaccessible {label} path '{cand.name}': {exc}") from exc
+        raise StructuredError(ErrorCode.INVALID_STATE, f"Inaccessible {label} path '{Path(raw_str).name}'.") from exc
     try:
         return export_publication.validate_source_file_boundary(cand, label=label)
     except export_publication.ExportPublicationError as pub_err:
@@ -21097,10 +21180,21 @@ def core_export(
     rendered_source='',
     rendered_selectors=False,
     overview=False,
+    *,
+    allow_path: bool = True,
 ):
     overview_flag = SqliteStorageAdapter._parse_optional_overview_flag(overview)
     if zid is None:
         zid = generate_unique_zid()
+    else:
+        zid = _validate_safe_log_zid(zid, field_name="zid")
+
+    strict_session_zid: Optional[str] = None
+    if not allow_path:
+        try:
+            strict_session_zid = bundle_contracts.validate_parent_session_zid(tsv_path_or_session)
+        except bundle_contracts.BundleContractError as exc:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid 'session_zid': {exc.message}") from exc
 
     storage_backend = "sqlite"
     if resolved_paths and "storage_backend" in resolved_paths:
@@ -21110,7 +21204,9 @@ def core_export(
 
     if storage_backend == "sqlite":
         p = None
-        if isinstance(tsv_path_or_session, Path):
+        if not allow_path:
+            sess_zid = strict_session_zid
+        elif isinstance(tsv_path_or_session, Path):
             p = tsv_path_or_session
             sess_zid = extract_zid(tsv_path_or_session) or str(tsv_path_or_session.name)
         elif isinstance(tsv_path_or_session, str):
@@ -21149,9 +21245,9 @@ def core_export(
                     res["zid"] = zid
                 return res
 
-    if isinstance(tsv_path_or_session, Path):
+    if allow_path and isinstance(tsv_path_or_session, Path):
         tsv_path = tsv_path_or_session
-    elif isinstance(tsv_path_or_session, str) and (
+    elif allow_path and isinstance(tsv_path_or_session, str) and (
         _validate_existing_source_path(tsv_path_or_session, label="working TSV") is not None
         or '\\' in tsv_path_or_session
         or '/' in tsv_path_or_session
@@ -21162,7 +21258,8 @@ def core_export(
         kw_config = load_kardenwort_config(kardenwort_workspace)
         results_dir = resolve_results_dir(resolved_paths, kw_config)
         lang = language or config.get(SEC_SETTINGS, 'default_language', fallback='en')
-        tsv_path = find_working_tsv(results_dir, str(tsv_path_or_session), lang)
+        lookup_zid = strict_session_zid if not allow_path else str(tsv_path_or_session)
+        tsv_path = find_working_tsv(results_dir, lookup_zid, lang)
 
     if not tsv_path:
         raise StructuredError(ErrorCode.DESK_FAILED, f"Working TSV file not found: {tsv_path}")
@@ -21246,12 +21343,26 @@ def cmd_export(args):
         sys.exit(1)
 
 
+def _published_companion_components(
+    import_path: Path,
+    companion_dest: Optional[Path],
+) -> Optional[List[Dict[str, str]]]:
+    if companion_dest is None:
+        return None
+    return [
+        {"role": "study_tsv", "label": Path(import_path).name, "state": "published"},
+        {"role": "companion_txt", "label": Path(companion_dest).name, "state": "published"},
+    ]
+
+
 def export_import_failure(
     favorites_saved,
     import_state,
     *,
     published_artifact: Optional[str] = None,
     source_selection_state: str = "committed",
+    components: Optional[Sequence[Dict[str, str]]] = None,
+    reconciliation: Optional[str] = None,
 ):
     effects: Dict[str, Any] = {
         "prepared": True,
@@ -21261,10 +21372,29 @@ def export_import_failure(
     }
     if published_artifact:
         effects["published_artifact"] = str(published_artifact)
+    details: Dict[str, Any] = {"export_effects": effects}
+    if components:
+        safe_comps = [
+            {
+                "role": str(c.get("role") or "artifact"),
+                "label": Path(str(c.get("label") or "")).name,
+                "state": str(c.get("state") or "unknown"),
+            }
+            for c in components
+        ]
+        hint = reconciliation or (
+            "Anki import failed after publishing files; check Anki before resending."
+            if import_state == "failed"
+            else "Anki import outcome is unknown after publishing files; check Anki before resending."
+        )
+        effects["components"] = safe_comps
+        effects["reconciliation"] = hint
+        details["components"] = safe_comps
+        details["reconciliation"] = hint
     return StructuredError(
         ErrorCode.DESK_FAILED,
         "Export prepared; Anki import did not complete normally",
-        details={"export_effects": effects},
+        details=details,
     )
 
 
@@ -21279,6 +21409,8 @@ def dispatch_export_import(
     detached,
     published_artifact: Optional[str] = None,
     source_selection_state: str = "committed",
+    components: Optional[Sequence[Dict[str, str]]] = None,
+    reconciliation: Optional[str] = None,
 ):
     """Keep prepared-file evidence when an unmanaged importer loses acknowledgement."""
     try:
@@ -21291,6 +21423,8 @@ def dispatch_export_import(
             "unknown",
             published_artifact=(published_artifact or str(path)),
             source_selection_state=source_selection_state,
+            components=components,
+            reconciliation=reconciliation,
         ) from exc
 
 
@@ -21732,23 +21866,36 @@ def execute_export(
                             except Exception as src_err:
                                 _cleanup_detached_operation_dir(detached_input_path)
                                 detached_input_path = None
+                                comp_entries = _published_companion_components(import_path, companion_dest)
+                                src_fx: Dict[str, Any] = {
+                                    "prepared": True,
+                                    "favorites_saved": bool(save_to_favorites),
+                                    "published_artifact": str(import_path),
+                                    "source_selection_state": "failed",
+                                    "import_state": "not_requested",
+                                }
+                                src_details: Dict[str, Any] = {
+                                    "export_effects": src_fx,
+                                    "published_artifact": str(import_path),
+                                    "source_selection_committed": False,
+                                    "import_started": False,
+                                    "exported_count": len(exported_rows),
+                                }
+                                if comp_entries is not None and companion_dest is not None:
+                                    comp_hint = (
+                                        f"Published '{import_path.name}' and '{companion_dest.name}', "
+                                        f"but updating source selection failed and Anki import was not started. "
+                                        f"Review the exported files before retrying."
+                                    )
+                                    src_fx["components"] = comp_entries
+                                    src_fx["reconciliation"] = comp_hint
+                                    src_details["components"] = comp_entries
+                                    src_details["reconciliation"] = comp_hint
                                 raise StructuredError(
                                     ErrorCode.DESK_FAILED,
                                     f"Study export published to '{import_path.name}', but updating source selection in "
-                                    f"'{tsv_path.name}' failed: {src_err}",
-                                    details={
-                                        "export_effects": {
-                                            "prepared": True,
-                                            "favorites_saved": bool(save_to_favorites),
-                                            "published_artifact": str(import_path),
-                                            "source_selection_state": "failed",
-                                            "import_state": "not_requested",
-                                        },
-                                        "published_artifact": str(import_path),
-                                        "source_selection_committed": False,
-                                        "import_started": False,
-                                        "exported_count": len(exported_rows),
-                                    },
+                                    f"'{tsv_path.name}' failed.",
+                                    details=src_details,
                                 ) from src_err
                         source_selection_state = "committed"
                     published = True
@@ -21792,6 +21939,7 @@ def execute_export(
             "destination_reason": transfer_extra["destination_reason"],
         }
 
+        comp_entries = _published_companion_components(import_path, companion_dest)
         if send_to_anki:
             assert detached_input_path is not None
             detach = config.getboolean(SEC_SETTINGS, 'detach_import_on_send', fallback=True)
@@ -21808,6 +21956,7 @@ def execute_export(
                     detached=True,
                     published_artifact=str(import_path),
                     source_selection_state=source_selection_state,
+                    components=comp_entries,
                 )
                 response: ExportImportStartedPayload = {
                     "import_started": True,
@@ -21835,6 +21984,7 @@ def execute_export(
                     detached=False,
                     published_artifact=str(import_path),
                     source_selection_state=source_selection_state,
+                    components=comp_entries,
                 )
                 # Confirmed synchronous exit: clean private staged input and empty <op_id> dir
                 _cleanup_detached_operation_dir(detached_input_path)
@@ -21842,7 +21992,7 @@ def execute_export(
                     import_complete_payload: ExportImportCompletePayload = {
                         "import_complete": True,
                         "show_window": show_window,
-                        "output": output,
+                        "output": _sanitize_sync_import_output(output),
                         "delivery_state": "import_complete",
                         "exported_count": len(exported_rows),
                         **transfer_extra,
@@ -21857,6 +22007,7 @@ def execute_export(
                         'failed',
                         published_artifact=str(import_path),
                         source_selection_state=source_selection_state,
+                        components=comp_entries,
                     )
                     if is_from_ui:
                         print_structured_error(failure.error_code, failure.message, failure.details)
@@ -25160,11 +25311,19 @@ def _tsv_lemma_col_idx(headers, role_fields):
     return _tsv_find_header_index(headers_lower, [role_fields.get("lemma"), "wordsource", "lemma"])
 
 
-def _narrow_tsv_edit_matches(matching_indices, data_rows, headers, role_fields, target_lemma):
+def _narrow_tsv_edit_matches(
+    matching_indices,
+    data_rows,
+    headers,
+    role_fields,
+    target_lemma,
+    *,
+    lemma_col_idx: Optional[int] = None,
+):
     norm_lemma = SqliteStorageAdapter._parse_opt_target_lemma(target_lemma)
     if not norm_lemma:
         return list(matching_indices)
-    col_idx = _tsv_lemma_col_idx(headers, role_fields)
+    col_idx = _tsv_lemma_col_idx(headers, role_fields) if lemma_col_idx is None else lemma_col_idx
     if col_idx < 0:
         raise StructuredError(
             ErrorCode.INVALID_PAYLOAD,
@@ -25245,7 +25404,12 @@ def _tsv_resolve_occurrence_row_idx(
     s_val, t_val = edit_occurrence_coordinates(eff_s, raw_t_ord)
     matches = _tsv_find_coord_matches(original_rows, sent_idx, tok_idx, str(s_val), str(t_val))
     narrowed = _narrow_tsv_edit_matches(
-        matches, original_rows, header_plan["headers"], header_plan["role_fields"], norm_lemma
+        matches,
+        original_rows,
+        header_plan["headers"],
+        header_plan["role_fields"],
+        norm_lemma,
+        lemma_col_idx=header_plan["lemma_col_idx"],
     )
     if len(narrowed) == 1:
         return narrowed[0]
@@ -25270,7 +25434,12 @@ def _tsv_resolve_row_only_idx(
         )
     if norm_lemma is not None:
         narrowed = _narrow_tsv_edit_matches(
-            [parsed_row_id], original_rows, header_plan["headers"], header_plan["role_fields"], norm_lemma
+            [parsed_row_id],
+            original_rows,
+            header_plan["headers"],
+            header_plan["role_fields"],
+            norm_lemma,
+            lemma_col_idx=header_plan["lemma_col_idx"],
         )
         if not narrowed:
             raise StructuredError(
@@ -25955,6 +26124,8 @@ def core_edit_save(
 
     if zid is None:
         zid = generate_unique_zid()
+    else:
+        zid = _validate_safe_log_zid(zid, field_name="zid")
 
     storage_adapter = get_storage_adapter(config, resolved_paths)
 
@@ -26070,9 +26241,23 @@ def core_edit_save(
 
         return result
 
-    if isinstance(tsv_path_or_session, Path):
+    if explicit_session_key:
+        try:
+            strict_tsv_zid = bundle_contracts.validate_parent_session_zid(tsv_path_or_session)
+        except bundle_contracts.BundleContractError as exc:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid 'session_zid': {exc.message}") from exc
+        kardenwort_workspace = resolved_paths['kardenwort_workspace']
+        kw_config = load_kardenwort_config(kardenwort_workspace)
+        results_dir = resolve_results_dir(resolved_paths, kw_config)
+        lang = language or config.get(SEC_SETTINGS, 'default_language', fallback='en')
+        tsv_path = find_working_tsv(results_dir, strict_tsv_zid, lang)
+    elif isinstance(tsv_path_or_session, Path):
         tsv_path = tsv_path_or_session
-    elif isinstance(tsv_path_or_session, str) and (Path(tsv_path_or_session).exists() or '\\' in tsv_path_or_session or '/' in tsv_path_or_session):
+    elif isinstance(tsv_path_or_session, str) and (
+        _validate_existing_source_path(tsv_path_or_session, label="working TSV") is not None
+        or '\\' in tsv_path_or_session
+        or '/' in tsv_path_or_session
+    ):
         tsv_path = Path(tsv_path_or_session)
     else:
         kardenwort_workspace = resolved_paths['kardenwort_workspace']
@@ -26081,8 +26266,12 @@ def core_edit_save(
         lang = language or config.get(SEC_SETTINGS, 'default_language', fallback='en')
         tsv_path = find_working_tsv(results_dir, str(tsv_path_or_session), lang)
 
-    if not tsv_path or not tsv_path.exists():
+    if not tsv_path:
         raise StructuredError(ErrorCode.DESK_FAILED, f"Working TSV file not found: {tsv_path}")
+    validated_tsv_path = _validate_existing_source_path(tsv_path, label="working TSV")
+    if validated_tsv_path is None:
+        raise StructuredError(ErrorCode.DESK_FAILED, f"Working TSV file not found: {tsv_path}")
+    tsv_path = validated_tsv_path
 
     mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
     editable_cols = [c.strip() for c in mapping.get('desk_editable', 'editable_columns', fallback='').split(',') if c.strip()]

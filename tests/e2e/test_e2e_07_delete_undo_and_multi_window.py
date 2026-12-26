@@ -843,3 +843,193 @@ def test_e2e_07_step723_phase6_a6_beim_overview_sse_reconnect_legacy_tag_and_und
     e2e_page.get_by_test_id("kw-tab-chip-1").click()
     expect(_row_by_lemma(e2e_page, "\u039b\u038c\u0393\u039f\u03a3")).to_have_attribute("data-selected", "1")
     expect(_row_by_lemma(e2e_page, "\u03ba\u03b1\u03af")).to_have_attribute("data-selected", "0")
+
+
+def test_e2e_07_step723_phase8a_code2_spec_w4c_overlay_fallback_grouping_sort_and_tag_chain(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.23 Phase 8A (CODE-2, SPEC-W4c): Fallback lemma normalization, grouping/freq-sort & /api/v1/tag chain."""
+    import urllib.request
+
+    zid = "20261226210701"
+    # Seed frequency CSV in isolated workspace so frequency sort actively reorders Overview rows
+    freq_csv = e2e_world.tmp_path / "de_freq_p8a.csv"
+    freq_csv.write_text("lemma,rank\nhaus,1\nbei,2\nder,3\nhund,4\n", encoding="utf-8")
+    if not e2e_world.config.has_section("languages"):
+        e2e_world.config.add_section("languages")
+    e2e_world.config.set("languages", "de_lemma_index", str(freq_csv))
+    e2e_world.config.set("sentences_mode", "overview_deduplicate_pos_aware", "false")
+    e2e_world.config.set("settings", "combine_source_words", "true")
+
+    e2e_world.adapter.save_session(
+        session_zid=zid,
+        slug=f"beim-p8a-{zid}",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Beim Haus.\nDer Hund.",
+        sentences=[
+            {
+                "session_zid": zid, "sentence_index": 1,
+                "sentence_source": "Beim Haus.", "sentence_destination": "U doma.",
+            },
+            {
+                "session_zid": zid, "sentence_index": 2,
+                "sentence_source": "Der Hund.", "sentence_destination": "Sobaka.",
+            },
+        ],
+        words=[
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "Bei", "pos": "ADP",
+                "word_destination": "u", "word_provenance": "live:google", "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "Der", "pos": "DET",
+                "word_destination": "etot", "word_provenance": "live:google", "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 1,
+                "quotation": "Haus", "inflected_form": "Haus", "lemma": "Haus", "pos": "NOUN",
+                "word_destination": "dom", "word_provenance": "live:google", "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 2, "token_order": 0,
+                "quotation": "Der", "inflected_form": "Der", "lemma": "Der", "pos": "DET",
+                "word_destination": "etot", "word_provenance": "live:google", "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 2, "token_order": 1,
+                "quotation": "Hund", "inflected_form": "Hund", "lemma": "Hund", "pos": "NOUN",
+                "word_destination": "sobaka", "word_provenance": "live:google", "selected": 0,
+            },
+        ],
+    )
+
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    e2e_page.get_by_test_id("kw-tab-chip-1").click()
+
+    def _row_by_lemma(page, lemma_text: str):
+        return page.locator('[data-testid="kw-lemma-row"]').filter(
+            has=page.locator('[data-testid="kw-cell-lemma"]', has_text=lemma_text)
+        ).first
+
+    # 1. CODE-2: When target.target_lemma is absent on a capitalized shared-slot fallback lemma ("Der"),
+    #    getDeltas() MUST normalize via sm.normalizeLemmaKey(...) so delta.target_lemma === "der" and
+    #    selectionOverlay() preserves pending selection across stale SSE merge!
+    code2_probe = e2e_page.evaluate(
+        """() => {
+            const cards = window.WorkspaceTabs.getCards();
+            const ovCard = cards.find(c => Number(c.sentence_idx) === 0);
+            const derWord = ovCard.words.find(w => String(w.lemma || '').toLowerCase() === 'der');
+            const origTargets = JSON.parse(JSON.stringify(derWord.occurrence_targets || []));
+            // Strip target_lemma from card occurrence_targets to exercise fallback line in getDeltas()
+            derWord.occurrence_targets = origTargets.map(t => ({
+                sentence_idx: t.sentence_idx, token_order: t.token_order
+            }));
+            const rid = String(derWord.row_id);
+            window.toggleRowSelection(rid, true);
+            window.syncSelectionsToCardsAndState();
+            const parsedDeltas = JSON.parse(window.getDeltas());
+            const derDeltas = parsedDeltas.filter(d => d.column === 'DeskSelected' && Number(d.token_order) === 0);
+            // Apply stale empty committed membership: selectionOverlay MUST match AppState["1:0:der"]!
+            window.applySharedSelection({ occurrences: {}, overview_selections: {} });
+            const derRow = document.querySelector('[data-testid="kw-lemma-row"][data-row-id="' + rid + '"]');
+            const keptAfterStale = derRow ? derRow.getAttribute('data-selected') : null;
+            // Also verify table-row fallback when WorkspaceTabs is absent and target_lemma is omitted
+            const origWT = window.WorkspaceTabs;
+            const origOccAttr = derRow ? derRow.getAttribute('data-occurrence-targets') : null;
+            let tableFallbackLemmas = [];
+            try {
+                window.WorkspaceTabs = null;
+                if (derRow) {
+                    const bareOcc = JSON.stringify([{ sentence_idx: 1, token_order: 0 }]);
+                    derRow.setAttribute('data-occurrence-targets', bareOcc);
+                }
+                const tblDeltas = JSON.parse(window.getDeltas());
+                tableFallbackLemmas = tblDeltas
+                    .filter(d => d.column === 'DeskSelected' && Number(d.token_order) === 0)
+                    .map(d => d.target_lemma);
+            } finally {
+                window.WorkspaceTabs = origWT;
+                if (derRow && origOccAttr !== null) derRow.setAttribute('data-occurrence-targets', origOccAttr);
+            }
+            // Restore original targets and unselect locally
+            derWord.occurrence_targets = origTargets;
+            window.toggleRowSelection(rid, false);
+            window.syncSelectionsToCardsAndState();
+            return {
+                targetLemmas: derDeltas.map(d => d.target_lemma),
+                tableFallbackLemmas,
+                keptAfterStale,
+            };
+        }"""
+    )
+    assert code2_probe["targetLemmas"] and all(k == "der" for k in code2_probe["targetLemmas"]), code2_probe
+    assert code2_probe["tableFallbackLemmas"] == ["der"], code2_probe
+    assert code2_probe["keptAfterStale"] == "1", code2_probe
+
+    # 2. SPEC-W4c: Grouped & frequency-sorted Overview partial selection + Selected filter + reload
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        _row_by_lemma(e2e_page, "Der").click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    expect(_row_by_lemma(e2e_page, "Der")).to_have_attribute("data-selected", "1")
+    expect(_row_by_lemma(e2e_page, "Bei")).to_have_attribute("data-selected", "0")
+
+    # Toggle Selected-only filter on grouped/frequency-sorted Overview -> only Der visible, Bei stays unselected
+    e2e_page.get_by_test_id("kw-btn-filter-selected").click()
+    expect(_row_by_lemma(e2e_page, "Der")).to_be_visible()
+    expect(_row_by_lemma(e2e_page, "Bei")).to_be_hidden()
+    e2e_page.get_by_test_id("kw-btn-filter-selected").click()
+    expect(_row_by_lemma(e2e_page, "Bei")).to_have_attribute("data-selected", "0")
+
+    # 3. SPEC-W4c: Two-window real POST /api/v1/tag on Window 1 -> Window 2 SSE + ambiguous legacy tag_updated
+    page2 = e2e_page.context.new_page()
+    try:
+        e2e_world.open_desk(page2, zid, wait_sse=True)
+        page2.get_by_test_id("kw-tab-chip-1").click()
+        expect(_row_by_lemma(page2, "Der")).to_have_attribute("data-selected", "1")
+        expect(_row_by_lemma(page2, "Bei")).to_have_attribute("data-selected", "0")
+
+        # Real POST /api/v1/tag toggling child-plane 'Der' (sentence 1, token 0, target_lemma='der')
+        restored_fp = e2e_page.evaluate("() => window.FINGERPRINT")
+        tag_req = urllib.request.Request(
+            f"{e2e_world.base_url}/api/v1/tag",
+            data=json.dumps({
+                "session_zid": zid,
+                "language": "de",
+                "row_id": 1,
+                "sentence_idx": 1,
+                "token_order": 0,
+                "occurrence_targets": [{"sentence_idx": 1, "token_order": 0, "target_lemma": "der"}],
+                "status": True,
+                "fingerprint": restored_fp,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-API-Token": e2e_world.token},
+            method="POST",
+        )
+        with urllib.request.urlopen(tag_req, timeout=10) as resp:
+            assert resp.status == 200
+
+        # Window 2 child tab 2 receives exact 'Der' selection without widening to 'Bei'
+        page2.get_by_test_id("kw-tab-chip-2").click()
+        expect(_row_by_lemma(page2, "Der")).to_have_attribute("data-selected", "1")
+        expect(_row_by_lemma(page2, "Bei")).to_have_attribute("data-selected", "0")
+
+        # Followed by ambiguous legacy tag_updated (no target_lemma) -> reconciles authoritatively without widening
+        page2.evaluate(
+            """() => {
+                window.applyTagUpdatedEvent({
+                    type: 'tag_updated', sentence_idx: 1, token_order: 0, status: true
+                });
+            }"""
+        )
+        expect(_row_by_lemma(page2, "Der")).to_have_attribute("data-selected", "1")
+        expect(_row_by_lemma(page2, "Bei")).to_have_attribute("data-selected", "0")
+        page2.get_by_test_id("kw-tab-chip-1").click()
+        expect(_row_by_lemma(page2, "Der")).to_have_attribute("data-selected", "1")
+        expect(_row_by_lemma(page2, "Bei")).to_have_attribute("data-selected", "0")
+    finally:
+        page2.close()

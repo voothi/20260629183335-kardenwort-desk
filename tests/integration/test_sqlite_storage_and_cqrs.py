@@ -2579,7 +2579,8 @@ def test_f5_seeded_permutations_contractions_repeated_text_clears_hybrid_and_con
 
     # 2. Stored failure marker & intentional clear vs contradictory live value reject atomically
     target_zid = "20261219210300"
-    adapter.update_word_selection(target_zid, 1, 0, True, overview=True)
+    adapter.update_word_selection(target_zid, 1, 0, True, overview=True, target_lemma="in")
+    adapter.update_word_selection(target_zid, 1, 0, True, overview=True, target_lemma="der")
     snap_clean = _snapshot_full_session_state(db_path, target_zid)
 
     for bad_rows in (
@@ -4009,7 +4010,8 @@ def test_step715_phase3_sparse_hybrid_projection_legacy_and_concurrent_integrity
         ],
         save_mode=SAVE_MODE_REPLACE,
     )
-    adapter.update_word_selection(zid, 1, 0, True, overview=True)
+    adapter.update_word_selection(zid, 1, 0, True, overview=True, target_lemma="in")
+    adapter.update_word_selection(zid, 1, 0, True, overview=True, target_lemma="der")
     snap_init = _snapshot_full_session_state(db_path, zid)
     init_word_ids = {
         (w["sentence_index"], w["token_order"], w["lemma"]): w["id"]
@@ -4544,7 +4546,8 @@ def _seed_phase2_policy_session(adapter: SqliteStorageAdapter, zid: str) -> None
         ],
         save_mode="replace",
     )
-    adapter.update_word_selection(zid, 1, 3, True, overview=True)
+    adapter.update_word_selection(zid, 1, 3, True, overview=True, target_lemma="in")
+    adapter.update_word_selection(zid, 1, 3, True, overview=True, target_lemma="dem")
     adapter.update_word_selection(zid, 2, 0, True, overview=True)
     with adapter.db.get_connection() as conn:
         conn.execute(
@@ -7596,3 +7599,83 @@ def test_step723_phase5_a6_all_writers_undo_zero_index_and_normalization(tmp_pat
     coords_summary = adapter.get_overview_selection_coords(z_batch)
     assert coords_summary == {(1, t_i) for t_i in range(25)}
     assert all(isinstance(c, tuple) and len(c) == 2 for c in coords_summary)
+
+
+def test_step723_phase8a_spec_w1_code3_code4_overview_direct_adapter_and_router_download(
+    tmp_path: Path,
+) -> None:
+    """Step 7.23 Phase 8A (SPEC-W1/CODE-3, CODE-4): Direct update_word_selection parity & StorageRouter download."""
+    from kardenwort_controller import ControllerRequestHandler
+    from kardenwort_desk import ErrorCode, StorageRouter, StructuredError
+
+    cfg, paths, adapter = _make_sqlite_env(tmp_path)
+    db = adapter.db
+    beim_zid = "20261226210401"
+    adapter.save_session(
+        session_zid=beim_zid,
+        slug="beim-w1-c4",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Beim Haus.\nKatze.",
+        sentences=[
+            {"sentence_index": 1, "sentence_source": "Beim Haus.", "sentence_destination": "U doma."},
+            {"sentence_index": 2, "sentence_source": "Katze.", "sentence_destination": "Koshka."},
+        ],
+        words=[
+            {"sentence_index": 1, "token_order": 0, "quotation": "Beim", "lemma": "bei", "word_destination": "u"},
+            {"sentence_index": 1, "token_order": 0, "quotation": "Beim", "lemma": "der", "word_destination": "etot"},
+            {"sentence_index": 1, "token_order": 1, "quotation": "Haus", "lemma": "Haus", "word_destination": "dom"},
+            {"sentence_index": 2, "token_order": 0, "quotation": "Katze", "lemma": "Katze", "word_destination": "kot"},
+        ],
+    )
+    der_id = [w["id"] for w in db.get_words_by_session(beim_zid) if w["lemma"] == "der"][0]
+
+    # 1. SPEC-W1 / CODE-3: Direct update_word_selection on ambiguous shared slot MUST fail closed without widening
+    with pytest.raises(StructuredError) as amb_exc:
+        adapter.update_word_selection(beim_zid, 1, 0, True, overview=True)
+    assert amb_exc.value.error_code == ErrorCode.INVALID_STATE
+    assert adapter.get_overview_selection_coords(beim_zid) == set()
+    assert adapter.get_overview_selection_entries(beim_zid) == []
+
+    # Targeted calls on shared slot succeed precisely by target_lemma or word_id
+    assert adapter.update_word_selection(beim_zid, 1, 0, True, overview=True, target_lemma="der") is True
+    assert adapter.get_overview_selection_entries(beim_zid) == [(1, 0, "der")]
+    assert adapter.update_word_selection(beim_zid, 1, 0, False, overview=True, word_id=der_id) is True
+    assert adapter.get_overview_selection_entries(beim_zid) == []
+
+    # Valid unambiguous unique-slot siblings stay preserved
+    assert adapter.update_word_selection(beim_zid, 0, 1, True) is True
+    assert adapter.update_word_selection(beim_zid, 2, 0, True, overview=True) is True
+    assert adapter.update_word_selection(beim_zid, 1, 0, True, overview=True, target_lemma="der") is True
+    expected_entries = [(1, 0, "der"), (1, 1), (2, 0)]
+    assert adapter.get_overview_selection_entries(beim_zid) == expected_entries
+
+    # 2. CODE-4: StorageRouter forwards build_download_transfer_snapshot preserving exact partial v4 entries
+    router = StorageRouter(config=cfg, resolved_paths=paths)
+    router_snap = router.build_download_transfer_snapshot(beim_zid)
+    assert router_snap["overview_selection_coords"] == expected_entries
+    meta_comment = ControllerRequestHandler._build_download_meta_line(
+        router, router_snap, router_snap["headers"], router_snap["data_rows"]
+    )
+    assert '"version":4' in meta_comment and '"target_lemmas":["der"]' in meta_comment
+
+    # Fallback _read_sqlite_download_snapshot (without build_download_transfer_snapshot) uses entries, not coords
+    class _EntriesOnlyAdapter:
+        def __init__(self, inner):
+            self._inner = inner
+            self.db = inner.db
+
+        def restore_session(self, *args, **kwargs):
+            return self._inner.restore_session(*args, **kwargs)
+
+        def get_overview_selection_entries(self, *args, **kwargs):
+            return self._inner.get_overview_selection_entries(*args, **kwargs)
+
+        def get_overview_selection_coords(self, *args, **kwargs):
+            return self._inner.get_overview_selection_coords(*args, **kwargs)
+
+    wrapper = _EntriesOnlyAdapter(adapter)
+    with db.get_connection(read_only=True) as conn:
+        fb_snap = ControllerRequestHandler._read_sqlite_download_snapshot(db, wrapper, beim_zid, conn)
+    assert fb_snap["overview_selection_coords"] == expected_entries

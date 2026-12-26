@@ -495,6 +495,12 @@
         }).join(', ');
     }
 
+    function formatArticleProofFailed(tag, fx, hint) {
+        var sel = fx.source_selection_state === 'failed' ? ', source selection was rolled back,' : '';
+        var tail = typeof hint === 'string' && hint ? ' ' + hint : ' Reconcile the exported file before retrying.';
+        return 'Export saved' + tag + '; ownership proof failed' + sel + ' and Anki import was not started.' + tail;
+    }
+
     function formatArticleExportEffects(payload, inner) {
         var details = (payload && payload.details) || (inner && inner.details);
         if (!details || typeof details !== 'object') {
@@ -513,8 +519,15 @@
         if (fx && fx.prepared === true) {
             var name = safeArticleBaseName(fx.published_artifact);
             var tag = name ? ' (' + name + ')' : '';
+            if (fx.proof_failed === true || details.proof_failed === true) {
+                return formatArticleProofFailed(tag, fx, hint);
+            }
             if (fx.source_selection_state === 'failed' || fx.source_selection_state === 'unknown') {
                 return 'Export saved' + tag + '; source selection did not complete and Anki import was not started.';
+            }
+            if (fx.import_state === 'not_requested') {
+                var nrTail = typeof hint === 'string' && hint ? ' ' + hint : ' Review the exported file before retrying.';
+                return 'Export saved' + tag + '; export did not complete cleanly and Anki import was not started.' + nrTail;
             }
             return 'Export saved' + tag + '; Anki import ' + (fx.import_state === 'failed' ? 'failed.' : 'outcome unknown.');
         }

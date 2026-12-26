@@ -2595,3 +2595,110 @@ def test_e2e_08_step723_phase7_a8_live_browser_update_and_f5_controls(
         e2e_page.unroute("**/session/status?*", _route_status)
         e2e_page.unroute("**/session/reword")
         e2e_page.evaluate("() => { if (window.__origReceiveA8) window.receiveUpdate = window.__origReceiveA8; }")
+
+
+def test_e2e_08_step723_phase8a_code1_proof_failure_and_companion_partial_ui(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.23 Phase 8A (CODE-1, SPEC-W3): Proof-failure partial UI never says Anki import outcome unknown."""
+    zid = e2e_world.seed_two_sentence_session("20261226210801")
+    e2e_world.open_desk(e2e_page, zid)
+
+    row0 = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
+    row0.click()
+    expect(row0).to_have_attribute("data-selected", "1")
+
+    proof_hint = f"Published '{zid}-sample.de.tsv' could not record ownership proof; inspect before retry."
+    proof_skipped_body = {
+        "status": "error",
+        "error_code": "DESK_FAILED",
+        "message": f"Export published to '{zid}-sample.de.tsv', but recording ownership proof failed.",
+        "details": {
+            "published_artifact": f"{zid}-sample.de.tsv",
+            "proof_failed": True,
+            "reconciliation": proof_hint,
+            "export_effects": {
+                "prepared": True,
+                "favorites_saved": True,
+                "published_artifact": f"{zid}-sample.de.tsv",
+                "source_selection_state": "skipped",
+                "import_state": "not_requested",
+                "proof_failed": True,
+                "reconciliation": proof_hint,
+            },
+        },
+    }
+    proof_rolled_back_body = {
+        "status": "error",
+        "error_code": "DESK_FAILED",
+        "message": f"Export published to '{zid}-sample.de.tsv', but recording ownership proof failed.",
+        "details": {
+            "published_artifact": f"{zid}-sample.de.tsv",
+            "proof_failed": True,
+            "reconciliation": proof_hint,
+            "export_effects": {
+                "prepared": True,
+                "favorites_saved": True,
+                "published_artifact": f"{zid}-sample.de.tsv",
+                "source_selection_state": "failed",
+                "import_state": "not_requested",
+                "proof_failed": True,
+                "reconciliation": proof_hint,
+            },
+        },
+    }
+
+    # 1. Main Desk export.js: proof failure (skipped & rolled-back) NEVER says "Anki import outcome unknown"
+    for idx_case, payload in enumerate((proof_skipped_body, proof_rolled_back_body)):
+        body_json = json.dumps(payload)
+
+        def _make_route(raw_body: str):
+            def _handler(route) -> None:
+                route.fulfill(status=500, content_type="application/json", body=raw_body)
+            return _handler
+
+        route_pf = _make_route(body_json)
+        e2e_page.route("**/session/export", route_pf)
+        try:
+            if idx_case == 0:
+                e2e_page.get_by_test_id("kw-btn-export").click()
+            else:
+                e2e_page.get_by_test_id("kw-export-resend").click()
+            banner = e2e_page.get_by_test_id("kw-export-status")
+            expect(banner).to_be_visible()
+            txt = banner.inner_text()
+            assert "Anki import outcome unknown" not in txt, (idx_case, txt)
+            assert "ownership proof" in txt.lower() and "not started" in txt.lower(), (idx_case, txt)
+            if idx_case == 1:
+                assert "rolled back" in txt.lower(), txt
+        finally:
+            e2e_page.unroute("**/session/export", route_pf)
+
+    # 2. GoldenDict compact article.js: proof failure NEVER says "Anki import outcome unknown"
+    e2e_page.goto(e2e_world.dict_url(zid, theme="compact"), wait_until="domcontentloaded")
+    expect(e2e_page.get_by_test_id("kw-dict-article")).to_have_attribute("data-kw-article-bound", "1")
+    first_cb = e2e_page.get_by_test_id("kw-dict-tag-checkbox").first
+    if not first_cb.is_checked():
+        with e2e_page.expect_response(lambda r: "/api/v1/tag" in r.url and r.status == 200):
+            first_cb.click()
+
+    for idx_case, payload in enumerate((proof_skipped_body, proof_rolled_back_body)):
+        art_body_json = json.dumps(payload)
+
+        def _make_art_route(raw_body: str):
+            def _handler(route) -> None:
+                route.fulfill(status=500, content_type="application/json", body=raw_body)
+            return _handler
+
+        route_art_pf = _make_art_route(art_body_json)
+        e2e_page.route("**/api/v1/export", route_art_pf)
+        try:
+            e2e_page.get_by_test_id("kw-dict-export-btn").click()
+            art_status = e2e_page.get_by_test_id("kw-dict-status")
+            expect(art_status).to_contain_text("ownership proof")
+            art_txt = art_status.inner_text()
+            assert "Anki import outcome unknown" not in art_txt, (idx_case, art_txt)
+            assert "not started" in art_txt.lower(), (idx_case, art_txt)
+        finally:
+            e2e_page.unroute("**/api/v1/export", route_art_pf)

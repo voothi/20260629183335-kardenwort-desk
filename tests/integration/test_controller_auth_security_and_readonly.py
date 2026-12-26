@@ -7914,3 +7914,212 @@ def test_step722_phase6_f11_mandatory_typed_browser_import_revisions(tmp_path: P
             assert st_opt == 200 and store.snapshot()["values"]["default_language"] == "en"
         finally:
             EventDispatcher.get_instance().unregister(zid, global_q)
+
+
+def test_step723_phase8a_sec1_sec2_sec6_w4ab_http_ingress_redaction_and_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Step 7.23 Phase 8A (SEC-1, SEC-2, SEC-6, SPEC-W4a/b): HTTP ingress, log traversal, redaction & bounds."""
+    from kardenwort_desk import ErrorCode, StructuredError
+    from kardenwort_state_runtime import preference_store
+
+    with _controller_world(tmp_path) as (server_url, server, _, _):
+        token = server.api_key
+        cfg = server.config
+        paths = server.resolved_paths
+        results_dir = Path(paths["results_dir"])
+        fav_dir = Path(paths["favorites_output_dir"])
+        store = preference_store(cfg, paths)
+        zid = "20261226210001"
+        store.db.save_session_bundle(
+            session={
+                "zid": zid, "slug": "sec-ingress", "source_language": "en",
+                "target_language": "ru", "text_mode": "single", "source_raw_text": "Cat.",
+            },
+            sentences=[{"session_zid": zid, "sentence_index": 1, "sentence_source": "Cat."}],
+            words=[{
+                "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Cat", "lemma": "Cat", "word_destination": "kot", "selected": 0,
+            }],
+        )
+
+        # Create a host TSV outside results_dir to verify HTTP ingress cannot read/export/mutate it (SEC-1)
+        host_dir = tmp_path / "host_outside"
+        host_dir.mkdir()
+        host_tsv = host_dir / "20261226210002-secret.en.tsv"
+        host_content = (
+            "TokenOrder\tSentenceSourceIndex\tSentenceSource\tQuotation\tWordSource\tWordDestination\tDeskSelected\n"
+            "0\t1\tSecret.\tSecret\tSecret\ttajna\t0\n"
+        )
+        host_tsv.write_text(host_content, encoding="utf-8")
+        host_bytes = host_tsv.read_bytes()
+
+        hdrs = {"X-API-Token": token}
+        cfg.set("settings", "send_to_anki_after_export", "false")
+        cfg.set("settings", "save_to_favorites_on_export", "true")
+
+        # 1. SEC-1 (SQLite backend): HTTP /session/export, /api/v1/export, /session/save reject host .tsv path
+        for ep, payload in (
+            ("/session/export", {"session_zid": str(host_tsv), "language": "en", "selected_row_ids": [0]}),
+            ("/api/v1/export", {"session_zid": str(host_tsv), "language": "en", "selected_row_ids": [0]}),
+            (
+                "/session/save",
+                {
+                    "session_zid": str(host_tsv),
+                    "language": "en",
+                    "deltas": [{
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0,
+                        "column": "DeskSelected", "value": "1",
+                    }],
+                },
+            ),
+        ):
+            st, _, body = _http_json(f"{server_url}{ep}", method="POST", headers=hdrs, body=payload)
+            assert st == 400 and body.get("error_code") == "INVALID_PAYLOAD", (ep, st, body)
+        assert host_tsv.read_bytes() == host_bytes
+        assert list(fav_dir.glob("*.tsv")) == []
+
+        # 2. SEC-2: HTTP /session/export & /session/save reject unsafe body["zid"] traversal / absolute / NUL
+        for bad_zid in ("../escaped_log", "/tmp/abs_log", "C:\\abs\\log", "a/b", "CON", "bad\x00zid", ""):
+            st_e, _, body_e = _http_json(
+                f"{server_url}/session/export",
+                method="POST",
+                headers=hdrs,
+                body={"session_zid": zid, "language": "en", "zid": bad_zid, "selected_row_ids": [0]},
+            )
+            assert st_e == 400 and body_e.get("error_code") == "INVALID_PAYLOAD", ("export", bad_zid, st_e, body_e)
+            st_s, _, body_s = _http_json(
+                f"{server_url}/session/save",
+                method="POST",
+                headers=hdrs,
+                body={"session_zid": zid, "language": "en", "zid": bad_zid, "deltas": []},
+            )
+            assert st_s == 400 and body_s.get("error_code") == "INVALID_PAYLOAD", ("save", bad_zid, st_s, body_s)
+        assert not (tmp_path / "escaped_log.log").exists()
+        assert not (tmp_path / "escaped_log-import.log").exists()
+
+        # Direct run_detached_import & SessionLogger defense-in-depth block traversal, absolute & NUL zids
+        for bad_zid in ("../escaped_log", "/tmp/abs_log", "C:\\abs\\log", "a/b", "CON", "bad\x00zid"):
+            with pytest.raises(StructuredError) as det_exc:
+                desk.run_detached_import(host_tsv, cfg, paths, bad_zid)
+            assert det_exc.value.error_code == ErrorCode.INVALID_PAYLOAD, (bad_zid, det_exc.value)
+            with pytest.raises(StructuredError) as log_exc:
+                desk.SessionLogger(bad_zid, results_dir)
+            assert log_exc.value.error_code == ErrorCode.INVALID_PAYLOAD, (bad_zid, log_exc.value)
+        assert not (tmp_path / "escaped_log.log").exists()
+        assert not (host_dir.parent / "escaped_log-import.log").exists()
+
+        # 3. SEC-1 (TSV backend via SessionArbiter.save_session & core_export allow_path=False)
+        tsv_cfg = configparser.ConfigParser()
+        tsv_cfg.read_dict({sec: dict(cfg.items(sec)) for sec in cfg.sections()})
+        tsv_cfg.set("storage", "backend", "tsv")
+        tsv_paths = dict(paths, storage_backend="tsv")
+        tsv_arbiter = SessionArbiter(tsv_cfg, tsv_paths)
+        with pytest.raises(StructuredError) as tsv_save_exc:
+            tsv_arbiter.save_session(
+                str(host_tsv),
+                [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "DeskSelected", "value": "1"}],
+                language="en",
+            )
+        assert tsv_save_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+        with pytest.raises(StructuredError) as tsv_exp_exc:
+            desk.core_export(
+                str(host_tsv), [0], tsv_cfg, tsv_paths, language="en", allow_path=False
+            )
+        assert tsv_exp_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+        assert host_tsv.read_bytes() == host_bytes
+
+        # Valid CLI / direct file-path core_export and core_edit_save still work when allow_path=True
+        cli_edit = desk.core_edit_save(
+            host_tsv,
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "DeskSelected", "value": "1"}],
+            tsv_cfg,
+            tsv_paths,
+            language="en",
+        )
+        assert cli_edit["status"] == "success"
+        cli_exp = desk.core_export(host_tsv, [0], tsv_cfg, tsv_paths, language="en")
+        assert cli_exp["exported_count"] == 1
+
+        # 4. SEC-6: UNC + private staging/metadata redaction, sync importer HTTP output & basename-only logs
+        unc_sample = (
+            r"Failed on \\filesrv01\private_share\vault\secret.tsv and "
+            r"\\?\C:\Users\alice\favorites\_kardenwort_exports\.m\p\abc.kwmeta and "
+            r"rel/_kardenwort_exports/detached_import/op_999/temp_import_a.tsv"
+        )
+        red = controller._redact_unhandled_error(unc_sample)
+        assert "filesrv01" not in red and "private_share" not in red, red
+        assert "_kardenwort_exports" not in red and "detached_import" not in red and ".kwmeta" not in red, red
+
+        # Fake subprocess.run & subprocess.Popen (never spawning blocked kardenwort_runner.py under firewall)
+        def _fake_sync_run(cmd, **_kwargs):
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "IMPORT_OK tsv=" + " ".join(str(x) for x in cmd[1:])
+                    + r" unc=\\filesrv01\share\x.tsv"
+                ),
+                stderr="",
+            )
+
+        class _FakeDetachedProc:
+            pid = 42424
+
+        monkeypatch.setattr(subprocess, "run", _fake_sync_run)
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _FakeDetachedProc())
+        cfg.set("settings", "send_to_anki_after_export", "true")
+        cfg.set("settings", "detach_import_on_send", "false")
+        try:
+            with caplog.at_level(logging.INFO, logger="kardenwort_desk"):
+                st_sync, _, body_sync = _http_json(
+                    f"{server_url}/session/export",
+                    method="POST",
+                    headers=hdrs,
+                    body={
+                        "session_zid": zid,
+                        "language": "en",
+                        "target_coordinates": [{"sentence_idx": 1, "token_order": 0}],
+                    },
+                )
+                assert st_sync == 200, (st_sync, body_sync)
+                out_txt = str(body_sync.get("data", {}).get("output") or "")
+                assert "IMPORT_OK" in out_txt, out_txt
+                assert "detached_import" not in out_txt and "_kardenwort_exports" not in out_txt, out_txt
+                assert "filesrv01" not in out_txt and str(results_dir) not in out_txt, out_txt
+
+                det_log_dir = tmp_path / "det_dir"
+                det_log_dir.mkdir()
+                det_tsv = det_log_dir / "20261226210005-det.en.tsv"
+                det_tsv.write_text(host_content, encoding="utf-8")
+                _pid, det_log = desk.run_detached_import(det_tsv, cfg, paths, "20261226210005")
+                assert Path(det_log).name == "20261226210005-import.log"
+
+            desk_log_records = [rec.getMessage() for rec in caplog.records if rec.name == "kardenwort_desk"]
+            sync_logs = [m for m in desk_log_records if "Running synchronous import" in m]
+            assert sync_logs, desk_log_records
+            assert all("detached_import" not in m and str(results_dir) not in m for m in sync_logs), sync_logs
+            assert all("kardenwort_runner.py" not in m for m in sync_logs), sync_logs
+            det_logs = [m for m in desk_log_records if "Launching detached import" in m]
+            assert det_logs, desk_log_records
+            assert all(str(det_log_dir) not in m and "kardenwort_runner.py" not in m for m in det_logs), det_logs
+        finally:
+            cfg.set("settings", "send_to_anki_after_export", "false")
+            cfg.set("settings", "detach_import_on_send", "true")
+
+        # 5. SPEC-W4a: Oversize HTTP download rejected 500 INVALID_STATE before sending 200 headers
+        monkeypatch.setattr(controller, "MAX_IMPORT_TSV_BYTES", 128)
+        for dl_ep in (f"/sessions/{zid}/tsv", f"/api/v1/sessions/{zid}/tsv"):
+            st_ov, hdrs_ov, body_ov = _http_json(f"{server_url}{dl_ep}", method="GET", headers=hdrs)
+            assert st_ov == 500 and body_ov.get("error_code") == "INVALID_STATE", (dl_ep, st_ov, body_ov)
+            assert "content-disposition" not in hdrs_ov, hdrs_ov
+
+        # 6. SPEC-W4b: POST /session/save with deltas=[] on soft-deleted (trashed) session -> 409 ROW_STALE
+        store.db.soft_delete_sessions_batch_returning([zid])
+        st_tr, _, body_tr = _http_json(
+            f"{server_url}/session/save",
+            method="POST",
+            headers=hdrs,
+            body={"session_zid": zid, "language": "en", "deltas": []},
+        )
+        assert st_tr == 409 and body_tr.get("error_code") == "ROW_STALE", (st_tr, body_tr)
