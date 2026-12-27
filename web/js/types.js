@@ -217,6 +217,15 @@
  */
 
 /**
+ * Result returned by SaveHistory.planSaveBatch (D4 split ordering).
+ * @typedef {Object} SaveHistoryBatchPlan
+ * @property {Array<Delta>} batch - Deltas safe to submit in the next write
+ * @property {Array<Delta>} deferred - Non-delete deltas waiting on a pending restoration
+ * @property {Object<string, boolean>} deferredOccs - Restoring occurrence identities with deferred deltas
+ * @property {boolean} hasDeferred - Whether any deltas were deferred behind a pending restoration
+ */
+
+/**
  * @typedef {Object} SaveState
  * @property {'idle'|'saving'|'reconciling'|'reconcile_failed'} phase - Save coordinator phase
  * @property {Promise|null} promise - Current serialized persistence/reconciliation work

@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from playwright.sync_api import expect
 
 from tests.e2e.conftest import E2EWorld
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _is_delete_delta(deltas: list[dict], *, sentence_idx: int, deleted: bool) -> bool:
@@ -1033,3 +1038,1251 @@ def test_e2e_07_step723_phase8a_code2_spec_w4c_overlay_fallback_grouping_sort_an
         expect(_row_by_lemma(page2, "Bei")).to_have_attribute("data-selected", "0")
     finally:
         page2.close()
+
+
+def _step724_edit_cell(page, cell_locator, new_text: str) -> None:
+    cell_locator.dblclick()
+    editor = page.get_by_test_id("kw-cell-editor")
+    expect(editor).to_be_visible()
+    editor.fill(new_text)
+    page.keyboard.press("Enter")
+    expect(editor).to_be_hidden()
+
+
+def _step724_row_by_lemma(page, lemma_text: str):
+    return page.locator('[data-testid="kw-lemma-row"]').filter(
+        has=page.locator('[data-testid="kw-cell-lemma"]', has_text=lemma_text)
+    ).first
+
+
+def _step724_toolbar_bounds(page) -> dict[str, dict[str, float]]:
+    return page.evaluate(
+        """() => {
+            const out = {};
+            for (const tid of ['kw-btn-save', 'kw-btn-delete', 'kw-btn-export']) {
+                const el = document.querySelector('[data-testid="' + tid + '"]');
+                if (el) {
+                    const r = el.getBoundingClientRect();
+                    out[tid] = { x: r.x, y: r.y, width: r.width, height: r.height };
+                }
+            }
+            return out;
+        }"""
+    )
+
+
+def _step724_assert_bounds_stable(baseline: dict[str, dict[str, float]], current: dict[str, dict[str, float]]) -> None:
+    assert set(baseline.keys()) == set(current.keys())
+    for key, b_rect in baseline.items():
+        c_rect = current[key]
+        for dim in ("x", "y", "width", "height"):
+            assert abs(b_rect[dim] - c_rect[dim]) <= 0.1, (
+                f"Layout drift on {key}.{dim}: baseline={b_rect[dim]}, current={c_rect[dim]}"
+            )
+
+
+def _step724_run_cli_edit_save(
+    config_path: Path,
+    deltas_path: Path,
+    *,
+    zid: str,
+    language: str = "de",
+    tsv_path: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    cmd = [
+        sys.executable,
+        "-B",
+        str(_REPO_ROOT / "kardenwort_desk.py"),
+        "--config",
+        str(config_path),
+        "edit-save",
+        "--deltas",
+        str(deltas_path),
+        "--zid",
+        zid,
+        "--language",
+        language,
+    ]
+    if tsv_path is not None:
+        cmd.extend(["--tsv", str(tsv_path)])
+    return subprocess.run(cmd, cwd=_REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30)
+
+
+def test_e2e_07_step724_r2_rename_delete_undo_redo_chain_and_multi_delete(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.24 R2/R2a/R2f: Combined rename+Delete, full Undo/Redo chain, multi-delete & layout stability."""
+    zid = e2e_world.seed_two_sentence_session("20261227070501")
+    e2e_world.open_desk(e2e_page, zid)
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    delete_btn = e2e_page.get_by_test_id("kw-btn-delete")
+
+    # 1. Select Haus source token and persist selection cleanly; record baseline word identity and bounds
+    e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="haus"]').first.click()
+    row0 = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
+    expect(row0).to_have_attribute("data-selected", "1")
+    e2e_world.flush_pending_saves(e2e_page)
+
+    pre_words = sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])
+    assert [(w["sentence_index"], w["lemma"], w["selected"], w["word_destination"]) for w in pre_words] == [
+        (1, "Haus", 1, "дом"),
+        (2, "Baum", 0, "дерево"),
+    ]
+    orig_haus_id = pre_words[0]["id"]
+    orig_quotation = pre_words[0]["quotation"]
+    baseline_bounds = _step724_toolbar_bounds(e2e_page)
+
+    # 2. Rename Haus -> Heim, then Delete in the same single Save
+    _step724_edit_cell(e2e_page, row0.get_by_test_id("kw-cell-lemma"), "Heim")
+    expect(save_btn).to_be_enabled()
+    _step724_assert_bounds_stable(baseline_bounds, _step724_toolbar_bounds(e2e_page))
+
+    delete_btn.click()
+    expect(row0).to_be_hidden()
+    expect(save_btn).to_be_enabled()
+    _step724_assert_bounds_stable(baseline_bounds, _step724_toolbar_bounds(e2e_page))
+
+    captured_saves: list[tuple[dict, dict]] = []
+
+    def _observe_save(route) -> None:
+        req_body = route.request.post_data_json or {}
+        resp = route.fetch()
+        resp_body = json.loads(resp.text())
+        captured_saves.append((req_body, resp_body))
+        route.fulfill(response=resp)
+
+    e2e_page.route("**/session/save", _observe_save)
+    try:
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            save_btn.click()
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+        expect(save_btn).to_be_disabled()
+        _step724_assert_bounds_stable(baseline_bounds, _step724_toolbar_bounds(e2e_page))
+
+        assert len(captured_saves) == 1
+        req1, resp1 = captured_saves[0]
+        assert req1.get("save_request_id")
+        deltas1 = req1.get("deltas") or []
+        assert len(deltas1) == 2
+        assert deltas1[0]["column"] == "WordSource" and deltas1[0]["target_lemma"] == "Haus"
+        assert deltas1[0]["value"] == "Heim"
+        assert deltas1[1]["column"] == "_delete" and deltas1[1]["target_lemma"] == "Haus"
+        assert deltas1[1]["value"] is True
+        del_rows1 = (resp1.get("data") or resp1).get("deleted_rows") or []
+        assert len(del_rows1) == 1
+        assert del_rows1[0]["target_lemma"] == "Heim"
+        assert del_rows1[0]["restore"][0]["lemma"] == "Heim"
+        assert [(w["sentence_index"], w["lemma"]) for w in e2e_world.get_words(zid)] == [(2, "Baum")]
+
+        # 3. Undo Delete -> visible selected Heim -> Save -> restores exact ID, fields, selection & focus
+        e2e_page.keyboard.press("Control+z")
+        expect(row0).to_be_visible()
+        expect(row0.get_by_test_id("kw-cell-lemma")).to_have_text("Heim")
+        expect(row0).to_have_attribute("data-selected", "1")
+        expect(save_btn).to_be_enabled()
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            save_btn.click()
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+        expect(save_btn).to_be_disabled()
+
+        req2, _ = captured_saves[1]
+        deltas2 = req2.get("deltas") or []
+        assert len(deltas2) == 1
+        assert deltas2[0]["column"] == "_delete" and deltas2[0]["value"] is False
+        assert deltas2[0]["target_lemma"] == "Heim"
+        assert deltas2[0].get("restore") and "restore_receipt" not in deltas2[0]
+
+        after_restore = sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])
+        assert len(after_restore) == 2
+        assert after_restore[0]["id"] == orig_haus_id
+        assert after_restore[0]["lemma"] == "Heim"
+        assert after_restore[0]["selected"] == 1
+        assert after_restore[0]["word_destination"] == "дом"
+        assert after_restore[0]["quotation"] == orig_quotation
+        assert (after_restore[1]["lemma"], after_restore[1]["selected"]) == ("Baum", 0)
+
+        # Independent second page verifies Heim & selection without disturbing working history on main page
+        _, reader_page, _ = e2e_world.open_window()
+        e2e_world.open_desk(reader_page, zid)
+        expect(_step724_row_by_lemma(reader_page, "Heim")).to_have_attribute("data-selected", "1")
+        reader_page.get_by_test_id("kw-tab-chip-1").click()
+        expect(_step724_row_by_lemma(reader_page, "Heim")).to_be_visible()
+
+        # 4. Undo Rename -> visible Haus -> Save -> persists Haus with same ID & selection
+        e2e_page.keyboard.press("Control+z")
+        expect(row0.get_by_test_id("kw-cell-lemma")).to_have_text("Haus")
+        expect(save_btn).to_be_enabled()
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            save_btn.click()
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+        req3, _ = captured_saves[2]
+        assert req3["deltas"] == [
+            {
+                "row_id": 0, "token_order": 0, "sentence_idx": 1,
+                "column": "WordSource", "value": "Haus", "target_lemma": "Heim",
+            }
+        ]
+        after_undo_rename = sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])
+        assert after_undo_rename[0]["id"] == orig_haus_id and after_undo_rename[0]["lemma"] == "Haus"
+
+        # 5. Redo Rename -> Save -> Redo Delete -> Save (MUST NOT reuse old restore descriptor!)
+        e2e_page.keyboard.press("Control+y")
+        expect(row0.get_by_test_id("kw-cell-lemma")).to_have_text("Heim")
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            save_btn.click()
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+        assert sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])[0]["lemma"] == "Heim"
+
+        e2e_page.keyboard.press("Control+y")
+        expect(row0).to_be_hidden()
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            save_btn.click()
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+        req5, _ = captured_saves[4]
+        assert len(req5["deltas"]) == 1
+        redo_del = req5["deltas"][0]
+        assert redo_del["column"] == "_delete" and redo_del["value"] is True
+        assert redo_del["target_lemma"] == "Heim"
+        assert "restore" not in redo_del, f"Redo Delete reused stale restore descriptor: {redo_del}"
+        assert "restore_receipt" not in redo_del, f"Redo Delete reused stale restore_receipt: {redo_del}"
+        assert [(w["sentence_index"], w["lemma"]) for w in e2e_world.get_words(zid)] == [(2, "Baum")]
+
+        # 6. Undo Delete once more -> Save -> reload proves durable Heim, selection & valid focus
+        e2e_page.keyboard.press("Control+z")
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            save_btn.click()
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    e2e_world.reload_desk(e2e_page)
+    reloaded_heim = _step724_row_by_lemma(e2e_page, "Heim")
+    expect(reloaded_heim).to_be_visible()
+    expect(reloaded_heim).to_have_attribute("data-selected", "1")
+    expect(reloaded_heim.get_by_test_id("kw-cell-translation")).to_have_text("дом")
+    _step724_assert_bounds_stable(baseline_bounds, _step724_toolbar_bounds(e2e_page))
+
+    # 7. R2f: Multiple deletions in one Save (renamed selected Haus + edited unselected Apfel) with reversed wire order
+    zid_multi = "20261227070502"
+    e2e_world.adapter.save_session(
+        session_zid=zid_multi,
+        slug=f"multi-del-{zid_multi}",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Haus Apfel.\nBaum.",
+        sentences=[
+            {
+                "session_zid": zid_multi, "sentence_index": 1,
+                "sentence_source": "Haus Apfel.", "sentence_destination": "Дом яблоко.",
+            },
+            {
+                "session_zid": zid_multi, "sentence_index": 2,
+                "sentence_source": "Baum.", "sentence_destination": "Дерево.",
+            },
+        ],
+        words=[
+            {
+                "session_zid": zid_multi, "sentence_index": 1, "token_order": 0,
+                "quotation": "Haus", "inflected_form": "Haus", "lemma": "Haus",
+                "pos": "NOUN", "word_destination": "дом", "word_provenance": "live:google", "selected": 1,
+            },
+            {
+                "session_zid": zid_multi, "sentence_index": 1, "token_order": 1,
+                "quotation": "Apfel", "inflected_form": "Apfel", "lemma": "Apfel",
+                "pos": "NOUN", "word_destination": "яблоко", "word_provenance": "live:google", "selected": 0,
+            },
+            {
+                "session_zid": zid_multi, "sentence_index": 2, "token_order": 0,
+                "quotation": "Baum", "inflected_form": "Baum", "lemma": "Baum",
+                "pos": "NOUN", "word_destination": "дерево", "word_provenance": "live:google", "selected": 0,
+            },
+        ],
+    )
+    e2e_world.open_desk(e2e_page, zid_multi)
+    # Give Haus and Apfel distinct plane memberships: Haus selected in Overview + child, Apfel in child only
+    e2e_page.get_by_test_id("kw-tab-chip-1").click()
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        _step724_row_by_lemma(e2e_page, "Haus").click()
+    e2e_world.flush_pending_saves(e2e_page)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    pre_multi = {w["lemma"]: w["id"] for w in e2e_world.get_words(zid_multi)}
+    haus_row = _step724_row_by_lemma(e2e_page, "Haus")
+    apfel_row = _step724_row_by_lemma(e2e_page, "Apfel")
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        apfel_row.click(modifiers=["Control"])
+    e2e_world.flush_pending_saves(e2e_page)
+    _step724_edit_cell(e2e_page, haus_row.get_by_test_id("kw-cell-lemma"), "Heim")
+    _step724_edit_cell(e2e_page, apfel_row.get_by_test_id("kw-cell-translation"), "груша")
+    delete_btn.click()
+    expect(haus_row).to_be_hidden()
+    expect(apfel_row).to_be_hidden()
+
+    # Reverse response deleted_rows order to prove matching never depends on array order alone
+    def _reverse_deleted_rows(route) -> None:
+        resp = route.fetch()
+        payload = json.loads(resp.text())
+        inner = payload.get("data") or payload
+        if isinstance(inner.get("deleted_rows"), list) and len(inner["deleted_rows"]) == 2:
+            inner["deleted_rows"] = list(reversed(inner["deleted_rows"]))
+        route.fulfill(status=resp.status, content_type="application/json", body=json.dumps(payload))
+
+    e2e_page.route("**/session/save", _reverse_deleted_rows)
+    try:
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            save_btn.click()
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+    finally:
+        e2e_page.unroute("**/session/save")
+    assert [(w["sentence_index"], w["lemma"]) for w in e2e_world.get_words(zid_multi)] == [(2, "Baum")]
+
+    e2e_page.keyboard.press("Control+z")
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    restored_multi = sorted(e2e_world.get_words(zid_multi), key=lambda w: (w["sentence_index"], w["token_order"]))
+    assert [(w["lemma"], w["selected"], w["word_destination"], w["id"]) for w in restored_multi] == [
+        ("Heim", 1, "дом", pre_multi["Haus"]),
+        ("Apfel", 1, "груша", pre_multi["Apfel"]),
+        ("Baum", 0, "дерево", pre_multi["Baum"]),
+    ]
+    assert e2e_world.adapter.get_overview_selection_entries(zid_multi) == [(1, 0)]
+
+    # Split-save control: rename + Save, then Delete + Save, then Undo + Save remains reversible
+    _step724_edit_cell(e2e_page, _step724_row_by_lemma(e2e_page, "Heim").get_by_test_id("kw-cell-lemma"), "Hütte")
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    delete_btn.click()
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    e2e_page.keyboard.press("Control+z")
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    split_words = sorted(e2e_world.get_words(zid_multi), key=lambda w: (w["sentence_index"], w["token_order"]))
+    assert split_words[0]["lemma"] == "Hütte"
+
+
+def test_e2e_07_step724_r2b_r2c_lost_reply_receipt_recovery_legacy_echo_and_malformed_200(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.24 R2b/R2c: Lost reply receipt recovery, duplicate idempotency, malformed 200, & legacy Haus echo."""
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    delete_btn = e2e_page.get_by_test_id("kw-btn-delete")
+
+    # --- Part 1 (R2b): Real commit + dropped reply -> /session/save-receipt recovery -> Undo via restore_receipt ---
+    zid_r2b = e2e_world.seed_two_sentence_session("20261227070503")
+    e2e_world.open_desk(e2e_page, zid_r2b, wait_sse=True)
+    e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="haus"]').first.click()
+    e2e_world.flush_pending_saves(e2e_page)
+    orig_id_r2b = sorted(e2e_world.get_words(zid_r2b), key=lambda w: w["sentence_index"])[0]["id"]
+
+    row0 = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
+    _step724_edit_cell(e2e_page, row0.get_by_test_id("kw-cell-lemma"), "Heim")
+    delete_btn.click()
+
+    orig_req_holder: list[dict] = []
+
+    def _commit_then_drop(route) -> None:
+        orig_req_holder.append(route.request.post_data_json or {})
+        resp = route.fetch()
+        assert resp.status == 200
+        route.abort("failed")
+
+    e2e_page.route("**/session/save", _commit_then_drop)
+    try:
+        save_btn.click()
+        e2e_page.wait_for_function(
+            "() => window.isDirty() === true && !document.querySelector('[data-testid=\"kw-btn-save\"]').disabled"
+        )
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    assert len(orig_req_holder) == 1
+    orig_req = orig_req_holder[0]
+    assert orig_req.get("save_request_id")
+    # Real server already committed the deletion
+    assert [(w["sentence_index"], w["lemma"]) for w in e2e_world.get_words(zid_r2b)] == [(2, "Baum")]
+
+    # Dependent command (Export) stays blocked while Delete Save is unresolved
+    export_hits: list[str] = []
+    e2e_page.on("request", lambda req: export_hits.append(req.url) if "/session/export" in req.url else None)
+    e2e_page.get_by_test_id("kw-btn-export").click()
+    assert export_hits == []
+
+    # Explicit Save resolves via /session/save-receipt with IDENTICAL original body and ZERO /session/save resend
+    save_calls_during_recovery: list[dict] = []
+    receipt_calls: list[tuple[dict, dict]] = []
+
+    def _cap_save_during_rec(route) -> None:
+        save_calls_during_recovery.append(route.request.post_data_json or {})
+        route.continue_()
+
+    def _cap_receipt(route) -> None:
+        rb = route.request.post_data_json or {}
+        resp = route.fetch()
+        receipt_calls.append((rb, json.loads(resp.text())))
+        route.fulfill(response=resp)
+
+    e2e_page.route("**/session/save", _cap_save_during_rec)
+    e2e_page.route("**/session/save-receipt", _cap_receipt)
+    try:
+        with e2e_page.expect_response(lambda r: "/session/save-receipt" in r.url and r.status == 200):
+            save_btn.click()
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+        expect(save_btn).to_be_disabled()
+    finally:
+        e2e_page.unroute("**/session/save")
+        e2e_page.unroute("**/session/save-receipt")
+
+    assert save_calls_during_recovery == [], (
+        f"Unexpected /session/save during receipt recovery: {save_calls_during_recovery}"
+    )
+    assert len(receipt_calls) == 1
+    assert receipt_calls[0][0] == orig_req
+    rec_data = receipt_calls[0][1].get("data") or receipt_calls[0][1]
+    assert rec_data["status"] == "committed"
+    assert rec_data["result"]["deleted_rows"][0]["target_lemma"] == "Heim"
+
+    # Duplicate submit of the original request yields stored outcome with zero second mutation
+    import urllib.request
+
+    dup_req = urllib.request.Request(
+        f"{e2e_world.base_url}/session/save",
+        data=json.dumps(orig_req).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-API-Token": e2e_world.token},
+        method="POST",
+    )
+    with urllib.request.urlopen(dup_req, timeout=10) as dup_resp:
+        dup_json = json.loads(dup_resp.read().decode("utf-8"))
+        assert (dup_json.get("data") or dup_json)["deleted_rows"][0]["target_lemma"] == "Heim"
+
+    # Undo Delete after receipt recovery sends ONLY restore_receipt (NO inline restore) targeting Heim
+    undo_reqs: list[dict] = []
+    e2e_page.route(
+        "**/session/save",
+        lambda route: (undo_reqs.append(route.request.post_data_json or {}), route.continue_()),
+    )
+    try:
+        e2e_page.keyboard.press("Control+z")
+        expect(save_btn).to_be_enabled()
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            save_btn.click()
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    assert len(undo_reqs) == 1
+    u_delta = undo_reqs[0]["deltas"][0]
+    assert u_delta["column"] == "_delete" and u_delta["value"] is False
+    assert u_delta["target_lemma"] == "Heim"
+    assert u_delta.get("restore_receipt") == orig_req["save_request_id"]
+    assert "restore" not in u_delta
+    r2b_words = sorted(e2e_world.get_words(zid_r2b), key=lambda w: w["sentence_index"])
+    assert r2b_words[0]["id"] == orig_id_r2b and r2b_words[0]["lemma"] == "Heim" and r2b_words[0]["selected"] == 1
+
+    # --- Part 2 (R2c): Malformed HTTP 200 after real commit keeps unresolvedDeletionSave for receipt recovery ---
+    zid_mal = e2e_world.seed_two_sentence_session("20261227070504")
+    e2e_world.open_desk(e2e_page, zid_mal)
+    e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="haus"]').first.click()
+    e2e_world.flush_pending_saves(e2e_page)
+    row_mal = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
+    _step724_edit_cell(e2e_page, row_mal.get_by_test_id("kw-cell-lemma"), "Heim")
+    delete_btn.click()
+
+    def _commit_then_malformed_200(route) -> None:
+        resp = route.fetch()
+        assert resp.status == 200
+        # Omit deleted_rows item after genuine SQLite commit
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({
+                "status": "success",
+                "data": {"status": "success", "session_zid": zid_mal, "deleted_rows": []},
+            }),
+        )
+
+    e2e_page.route("**/session/save", _commit_then_malformed_200)
+    try:
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            save_btn.click()
+        e2e_page.wait_for_function(
+            "() => window.isDirty() === true && !document.querySelector('[data-testid=\"kw-btn-save\"]').disabled"
+        )
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    # Next explicit Save MUST recover via /session/save-receipt (NOT resend Delete to /session/save)
+    mal_save_resends: list[dict] = []
+    e2e_page.route(
+        "**/session/save",
+        lambda route: (mal_save_resends.append(route.request.post_data_json or {}), route.continue_()),
+    )
+    try:
+        with e2e_page.expect_response(lambda r: "/session/save-receipt" in r.url and r.status == 200):
+            save_btn.click()
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+    finally:
+        e2e_page.unroute("**/session/save")
+    assert mal_save_resends == []
+    e2e_page.keyboard.press("Control+z")
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    assert sorted(e2e_world.get_words(zid_mal), key=lambda w: w["sentence_index"])[0]["lemma"] == "Heim"
+
+    # --- Part 3 (R2c Migration Rule 2): Legacy Haus echo + 4 negative binding/count/spelling variants ---
+    zid_leg = e2e_world.seed_two_sentence_session("20261227070505")
+    e2e_world.open_desk(e2e_page, zid_leg)
+    e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="haus"]').first.click()
+    e2e_world.flush_pending_saves(e2e_page)
+    orig_id_leg = sorted(e2e_world.get_words(zid_leg), key=lambda w: w["sentence_index"])[0]["id"]
+    row_leg = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
+    _step724_edit_cell(e2e_page, row_leg.get_by_test_id("kw-cell-lemma"), "Heim")
+    delete_btn.click()
+
+    e2e_page.route("**/session/save", lambda route: (route.fetch(), route.abort("failed")))
+    try:
+        save_btn.click()
+        e2e_page.wait_for_function(
+            "() => window.isDirty() === true && !document.querySelector('[data-testid=\"kw-btn-save\"]').disabled"
+        )
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    # Test 4 negative variants on /session/save-receipt copy before authentic legacy Haus echo
+    variant_mode = {"mode": "bad_binding"}
+
+    def _mutate_receipt_reply(route) -> None:
+        resp = route.fetch()
+        payload = json.loads(resp.text())
+        inner = payload.get("data") or payload
+        result = inner["result"]
+        base_item = dict(result["deleted_rows"][0])
+        base_rec = dict(base_item["restore"][0])
+        mode = variant_mode["mode"]
+        if mode == "bad_binding":
+            base_item["target_lemma"] = "Haus"
+            base_item["token_order"] = 99
+            result["deleted_rows"] = [base_item]
+        elif mode == "omit":
+            result["deleted_rows"] = []
+        elif mode == "duplicate":
+            base_item["target_lemma"] = "Haus"
+            result["deleted_rows"] = [base_item, dict(base_item)]
+        elif mode == "unrelated_spelling":
+            base_item["target_lemma"] = "Haus"
+            base_rec["lemma"] = "Fremd"
+            base_item["restore"] = [base_rec]
+            result["deleted_rows"] = [base_item]
+        elif mode == "legacy_echo":
+            # Authentic Migration Rule 2 legacy receipt: target_lemma echoes Haus, single record is Heim
+            base_item["target_lemma"] = "Haus"
+            result["deleted_rows"] = [base_item]
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+
+    e2e_page.route("**/session/save-receipt", _mutate_receipt_reply)
+    try:
+        for bad_mode in ("bad_binding", "omit", "duplicate", "unrelated_spelling"):
+            variant_mode["mode"] = bad_mode
+            with e2e_page.expect_response(lambda r: "/session/save-receipt" in r.url and r.status == 200):
+                save_btn.click()
+            e2e_page.wait_for_function(
+                "() => window.isDirty() === true && !document.querySelector('[data-testid=\"kw-btn-save\"]').disabled"
+            )
+            assert [(w["sentence_index"], w["lemma"]) for w in e2e_world.get_words(zid_leg)] == [(2, "Baum")]
+
+        # Authentic legacy Haus echo reconciles cleanly and derives Heim
+        variant_mode["mode"] = "legacy_echo"
+        with e2e_page.expect_response(lambda r: "/session/save-receipt" in r.url and r.status == 200):
+            save_btn.click()
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+        expect(save_btn).to_be_disabled()
+    finally:
+        e2e_page.unroute("**/session/save-receipt")
+
+    # Undo Delete after legacy-echo recovery restores Heim via restore_receipt
+    e2e_page.keyboard.press("Control+z")
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    leg_words = sorted(e2e_world.get_words(zid_leg), key=lambda w: w["sentence_index"])
+    assert leg_words[0]["id"] == orig_id_leg and leg_words[0]["lemma"] == "Heim" and leg_words[0]["selected"] == 1
+
+
+def test_e2e_07_step724_r2d_two_reversals_split_ordering_partial_failure_and_held_delete(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.24 R2d / D4: Two-reversal split ordering, write-1 & write-2 HTTP 400 failures, & held Delete."""
+    zid = e2e_world.seed_two_sentence_session("20261227070506")
+    e2e_world.open_desk(e2e_page, zid)
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    delete_btn = e2e_page.get_by_test_id("kw-btn-delete")
+
+    e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="haus"]').first.click()
+    e2e_world.flush_pending_saves(e2e_page)
+    orig_id = sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])[0]["id"]
+
+    row0 = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
+
+    def _rename_and_delete_save() -> None:
+        _step724_edit_cell(e2e_page, row0.get_by_test_id("kw-cell-lemma"), "Heim")
+        delete_btn.click()
+        expect(row0).to_be_hidden()
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            save_btn.click()
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+        assert [(w["sentence_index"], w["lemma"]) for w in e2e_world.get_words(zid)] == [(2, "Baum")]
+
+    # --- Part 1: Undo Delete + Undo Rename before saving -> single explicit Save splits into 2 ordered writes ---
+    _rename_and_delete_save()
+    view_events: list[str] = []
+    save_seq: list[dict] = []
+
+    def _track_view(route) -> None:
+        view_events.append("client-view")
+        route.continue_()
+
+    def _track_save(route) -> None:
+        body = route.request.post_data_json or {}
+        save_seq.append(body)
+        view_events.append(
+            "save:" + ",".join(f"{d.get('column')}={d.get('value')}" for d in (body.get("deltas") or []))
+        )
+        route.continue_()
+
+    e2e_page.route("**/api/v1/client-view", _track_view)
+    e2e_page.route("**/session/save", _track_save)
+    try:
+        e2e_page.keyboard.press("Control+z")
+        e2e_page.keyboard.press("Control+z")
+        expect(row0).to_be_visible()
+        expect(row0.get_by_test_id("kw-cell-lemma")).to_have_text("Haus")
+        expect(save_btn).to_be_enabled()
+        assert "client-view" not in view_events, f"Focus persisted prematurely before restore: {view_events}"
+
+        save_btn.click()
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+        expect(save_btn).to_be_disabled()
+    finally:
+        e2e_page.unroute("**/api/v1/client-view")
+        e2e_page.unroute("**/session/save")
+
+    assert len(save_seq) == 2, f"Expected 2 ordered saves, got {save_seq}"
+    assert len(save_seq[0]["deltas"]) == 1
+    assert save_seq[0]["deltas"][0]["column"] == "_delete" and save_seq[0]["deltas"][0]["value"] is False
+    assert save_seq[0]["deltas"][0]["target_lemma"] == "Heim"
+    assert len(save_seq[1]["deltas"]) == 1
+    assert save_seq[1]["deltas"][0]["column"] == "WordSource" and save_seq[1]["deltas"][0]["value"] == "Haus"
+    assert save_seq[1]["deltas"][0]["target_lemma"] == "Heim"
+    if "client-view" in view_events:
+        assert view_events.index("client-view") > view_events.index("save:_delete=False"), view_events
+
+    w_after_split = sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])
+    assert (w_after_split[0]["id"], w_after_split[0]["lemma"], w_after_split[0]["selected"]) == (orig_id, "Haus", 1)
+
+    # --- Part 2: First write (restore) fails with HTTP 503 -> ZERO second write, both intents retained ---
+    _rename_and_delete_save()
+    e2e_page.keyboard.press("Control+z")
+    e2e_page.keyboard.press("Control+z")
+    fail1_saves: list[dict] = []
+
+    def _fail_first_write(route) -> None:
+        fail1_saves.append(route.request.post_data_json or {})
+        route.fulfill(
+            status=503,
+            content_type="application/json",
+            body=json.dumps({"status": "error", "error_code": "SAVE_UNAVAILABLE", "message": "Write 1 down"}),
+        )
+
+    e2e_page.route("**/session/save", _fail_first_write)
+    try:
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 503):
+            save_btn.click()
+        e2e_page.wait_for_function(
+            "() => window.isDirty() === true && !document.querySelector('[data-testid=\"kw-btn-save\"]').disabled"
+        )
+    finally:
+        e2e_page.unroute("**/session/save")
+    assert len(fail1_saves) == 1
+    assert [(w["sentence_index"], w["lemma"]) for w in e2e_world.get_words(zid)] == [(2, "Baum")]
+
+    # Retry succeeds and restores Haus cleanly
+    save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    assert sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])[0]["lemma"] == "Haus"
+
+    # --- Part 3: First write succeeds, second write gets HTTP 400 -> keeps rename pending, retry sends 0 restores ---
+    _rename_and_delete_save()
+    e2e_page.keyboard.press("Control+z")
+    e2e_page.keyboard.press("Control+z")
+    fail2_saves: list[dict] = []
+
+    def _reject_second_write_400(route) -> None:
+        body = route.request.post_data_json or {}
+        fail2_saves.append(body)
+        if len(fail2_saves) == 1:
+            route.continue_()
+        else:
+            route.fulfill(
+                status=400,
+                content_type="application/json",
+                body=json.dumps({
+                    "status": "error",
+                    "error_code": "INVALID_PAYLOAD",
+                    "message": "Simulated dependent edit validation rejection",
+                }),
+            )
+
+    e2e_page.route("**/session/save", _reject_second_write_400)
+    try:
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 400):
+            save_btn.click()
+        e2e_page.wait_for_function(
+            "() => window.isDirty() === true && !document.querySelector('[data-testid=\"kw-btn-save\"]').disabled"
+        )
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    assert len(fail2_saves) == 2
+    # Storage has restored Heim; browser MUST keep pending Haus rename (NOT roll back to Heim!)
+    w_mid = sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])
+    assert w_mid[0]["id"] == orig_id and w_mid[0]["lemma"] == "Heim"
+    expect(row0.get_by_test_id("kw-cell-lemma")).to_have_text("Haus")
+    pending_mid = json.loads(e2e_page.evaluate("() => window.getDeltas()"))
+    assert len(pending_mid) == 1
+    assert pending_mid[0]["column"] == "WordSource"
+    assert pending_mid[0]["target_lemma"] == "Heim"
+    assert pending_mid[0]["value"] == "Haus"
+
+    # Retry Save sends ONLY the rename against Heim (ZERO duplicate restore!)
+    retry_saves: list[dict] = []
+    e2e_page.route(
+        "**/session/save",
+        lambda route: (retry_saves.append(route.request.post_data_json or {}), route.continue_()),
+    )
+    try:
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            save_btn.click()
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+    finally:
+        e2e_page.unroute("**/session/save")
+    assert len(retry_saves) == 1
+    assert len(retry_saves[0]["deltas"]) == 1
+    assert retry_saves[0]["deltas"][0]["column"] == "WordSource"
+    assert retry_saves[0]["deltas"][0]["target_lemma"] == "Heim"
+    assert retry_saves[0]["deltas"][0]["value"] == "Haus"
+    assert sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])[0]["lemma"] == "Haus"
+
+    # --- Part 4: Hold deletion reply after commit, Undo Delete while held -> delayed focus + preserves Undo ---
+    _step724_edit_cell(e2e_page, row0.get_by_test_id("kw-cell-lemma"), "Heim")
+    delete_btn.click()
+    e2e_page.evaluate(
+        """() => {
+            window.__origFetch724R2d = window.fetch;
+            window.__r2dHeldHit = false;
+            window.__r2dRelease = null;
+            let caught = false;
+            window.fetch = function(url, opts) {
+                if (!caught && String(url).endsWith('/session/save')) {
+                    caught = true;
+                    return window.__origFetch724R2d.apply(this, arguments).then((realResp) => {
+                        window.__r2dHeldHit = true;
+                        return new Promise((resolve) => {
+                            window.__r2dRelease = () => resolve(realResp);
+                        });
+                    });
+                }
+                return window.__origFetch724R2d.apply(this, arguments);
+            };
+        }"""
+    )
+    held_view_hits: list[str] = []
+    e2e_page.route("**/api/v1/client-view", lambda r: (held_view_hits.append(r.url), r.continue_()))
+    try:
+        save_btn.click()
+        e2e_page.wait_for_function("() => window.__r2dHeldHit === true")
+        held_view_hits.clear()
+        # Undo Delete while deletion reply is still held -> MUST NOT persist focus while word is absent!
+        e2e_page.keyboard.press("Control+z")
+        expect(row0).to_be_visible()
+        assert held_view_hits == [], f"Focus saved while Delete reply was still in flight: {held_view_hits}"
+        # Release held deletion reply -> newer Undo Delete stays pending against Heim
+        e2e_page.evaluate("() => window.__r2dRelease()")
+        e2e_page.wait_for_function(
+            "() => { const d = JSON.parse(window.getDeltas()); "
+            "return d.length === 1 && d[0].column === '_delete' && d[0].value === false "
+            "&& d[0].target_lemma === 'Heim'; }"
+        )
+        expect(save_btn).to_be_enabled()
+        assert held_view_hits == [], f"Focus persisted before restoration Save: {held_view_hits}"
+    finally:
+        e2e_page.unroute("**/api/v1/client-view")
+        e2e_page.evaluate("() => { if (window.__origFetch724R2d) window.fetch = window.__origFetch724R2d; }")
+
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    w_held_final = sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])
+    assert w_held_final[0]["id"] == orig_id and w_held_final[0]["lemma"] == "Heim" and w_held_final[0]["selected"] == 1
+
+
+def test_e2e_07_step724_r2e_r2h_beim_partial_membership_reused_row_id_and_multi_window(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.24 R2e/R2h: Beim shared-token selected/unselected siblings, reused row_id across tabs, & 2 windows."""
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    delete_btn = e2e_page.get_by_test_id("kw-btn-delete")
+
+    # --- Part 1 (R2e): Beim (bei + der) partial membership on child + Overview + sort/filter + reconnect + reload ---
+    zid_beim = "20261227070507"
+    e2e_world.adapter.save_session(
+        session_zid=zid_beim,
+        slug=f"beim-r2e-{zid_beim}",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Beim Haus.\nBaum.",
+        sentences=[
+            {
+                "session_zid": zid_beim, "sentence_index": 1,
+                "sentence_source": "Beim Haus.", "sentence_destination": "У дома.",
+            },
+            {
+                "session_zid": zid_beim, "sentence_index": 2,
+                "sentence_source": "Baum.", "sentence_destination": "Дерево.",
+            },
+        ],
+        words=[
+            {
+                "session_zid": zid_beim, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "bei",
+                "pos": "ADP", "word_destination": "у", "word_provenance": "live:google", "selected": 0,
+            },
+            {
+                "session_zid": zid_beim, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "der",
+                "pos": "DET", "word_destination": "этот", "word_provenance": "live:google", "selected": 1,
+            },
+            {
+                "session_zid": zid_beim, "sentence_index": 1, "token_order": 1,
+                "quotation": "Haus", "inflected_form": "Haus", "lemma": "Haus",
+                "pos": "NOUN", "word_destination": "дом", "word_provenance": "live:google", "selected": 0,
+            },
+            {
+                "session_zid": zid_beim, "sentence_index": 2, "token_order": 0,
+                "quotation": "Baum", "inflected_form": "Baum", "lemma": "Baum",
+                "pos": "NOUN", "word_destination": "дерево", "word_provenance": "live:google", "selected": 0,
+            },
+        ],
+    )
+    e2e_world.open_desk(e2e_page, zid_beim, wait_sse=True)
+    # Select ONLY 'der' on Overview as well to verify both planes stay exact
+    e2e_page.get_by_test_id("kw-tab-chip-1").click()
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        _step724_row_by_lemma(e2e_page, "der").click()
+    e2e_world.flush_pending_saves(e2e_page)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+
+    orig_beim_ids = {w["lemma"]: w["id"] for w in e2e_world.get_words(zid_beim)}
+    der_row = _step724_row_by_lemma(e2e_page, "der")
+    expect(der_row).to_have_attribute("data-selected", "1")
+    expect(_step724_row_by_lemma(e2e_page, "bei")).to_have_attribute("data-selected", "0")
+
+    # Rename selected 'der' -> 'dieser', Delete, Save, Undo Delete, Save
+    _step724_edit_cell(e2e_page, der_row.get_by_test_id("kw-cell-lemma"), "dieser")
+    delete_btn.click()
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    assert {w["lemma"]: w["selected"] for w in e2e_world.get_words(zid_beim)} == {"bei": 0, "Haus": 0, "Baum": 0}
+
+    e2e_page.keyboard.press("Control+z")
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    after_der = {w["lemma"]: (w["id"], w["selected"]) for w in e2e_world.get_words(zid_beim)}
+    assert after_der == {
+        "bei": (orig_beim_ids["bei"], 0),
+        "dieser": (orig_beim_ids["der"], 1),
+        "Haus": (orig_beim_ids["Haus"], 0),
+        "Baum": (orig_beim_ids["Baum"], 0),
+    }
+
+    # Check Overview exact membership, Selected filter, reconnect & reload
+    e2e_page.get_by_test_id("kw-tab-chip-1").click()
+    expect(_step724_row_by_lemma(e2e_page, "dieser")).to_have_attribute("data-selected", "1")
+    expect(_step724_row_by_lemma(e2e_page, "bei")).to_have_attribute("data-selected", "0")
+    e2e_page.get_by_test_id("kw-btn-filter-selected").click()
+    expect(_step724_row_by_lemma(e2e_page, "dieser")).to_be_visible()
+    expect(_step724_row_by_lemma(e2e_page, "bei")).to_be_hidden()
+    e2e_page.get_by_test_id("kw-btn-filter-selected").click()
+
+    e2e_page.evaluate(
+        "() => window.reconcileStreamMembership({"
+        "session: window.SSEBridge.getActiveZid(), "
+        "connectionId: window.SSEBridge.getActiveConnectionId(), "
+        "serverUrl: window.SSEBridge.getServerUrl()})"
+    )
+    expect(_step724_row_by_lemma(e2e_page, "dieser")).to_have_attribute("data-selected", "1")
+    expect(_step724_row_by_lemma(e2e_page, "bei")).to_have_attribute("data-selected", "0")
+
+    # Repeat for UNSELECTED Overview sibling 'bei' -> 'nahe': restore keeps Overview 'nahe'=0 & 'dieser'=1
+    e2e_world.reload_desk(e2e_page)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    bei_row = _step724_row_by_lemma(e2e_page, "bei")
+    expect(bei_row).to_have_attribute("data-selected", "0")
+    # Select 'bei' on child tab only (Overview keeps ONLY 'dieser' selected and 'bei' unselected!)
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        bei_row.click(modifiers=["Control"])
+    e2e_world.flush_pending_saves(e2e_page)
+    _step724_edit_cell(e2e_page, bei_row.get_by_test_id("kw-cell-lemma"), "nahe")
+    # Unselect 'dieser' on child tab briefly so Delete targets only 'nahe' (leaving Overview 'dieser'=1 untouched)
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        _step724_row_by_lemma(e2e_page, "dieser").click(modifiers=["Control"])
+    e2e_world.flush_pending_saves(e2e_page)
+    delete_btn.click()
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    e2e_page.keyboard.press("Control+z")
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    # Restore child 'dieser'=1, 'nahe'=0 (table row click toggles each row independently)
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        _step724_row_by_lemma(e2e_page, "nahe").click()
+    e2e_world.flush_pending_saves(e2e_page)
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        _step724_row_by_lemma(e2e_page, "dieser").click()
+    e2e_world.flush_pending_saves(e2e_page)
+    after_bei = {w["lemma"]: (w["id"], w["selected"]) for w in e2e_world.get_words(zid_beim)}
+    assert after_bei == {
+        "nahe": (orig_beim_ids["bei"], 0),
+        "dieser": (orig_beim_ids["der"], 1),
+        "Haus": (orig_beim_ids["Haus"], 0),
+        "Baum": (orig_beim_ids["Baum"], 0),
+    }
+    assert e2e_world.adapter.get_overview_selection_entries(zid_beim) == [(1, 0, "dieser")]
+    e2e_world.reload_desk(e2e_page)
+    e2e_page.get_by_test_id("kw-tab-chip-1").click()
+    expect(_step724_row_by_lemma(e2e_page, "dieser")).to_have_attribute("data-selected", "1")
+    expect(_step724_row_by_lemma(e2e_page, "nahe")).to_have_attribute("data-selected", "0")
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    expect(_step724_row_by_lemma(e2e_page, "dieser")).to_have_attribute("data-selected", "1")
+    expect(_step724_row_by_lemma(e2e_page, "nahe")).to_have_attribute("data-selected", "0")
+
+    # --- Part 2 (R2h): Reused row_id=0 on Tab 3 (Baum) + second active window SSE sync ---
+    zid_r2h = e2e_world.seed_two_sentence_session("20261227070508")
+    _, win2, _ = e2e_world.open_window()
+    e2e_world.open_desk(e2e_page, zid_r2h, wait_sse=True)
+    e2e_world.open_desk(win2, zid_r2h, wait_sse=True)
+
+    e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="haus"]').first.click()
+    e2e_world.flush_pending_saves(e2e_page)
+    s1_row = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
+    _step724_edit_cell(e2e_page, s1_row.get_by_test_id("kw-cell-lemma"), "Heim")
+    delete_btn.click()
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+
+    # Switch to Tab 3 (Sentence 2, first displayed row = Baum) and verify reused row_id=0 isolation
+    e2e_page.get_by_test_id("kw-tab-chip-3").click()
+    baum_row = _step724_row_by_lemma(e2e_page, "Baum")
+    expect(baum_row).to_be_visible()
+    expect(baum_row).to_have_attribute("data-selected", "0")
+    # Prove historyTargetMatches rejects reused row_id=0 on Sentence 2 (never aliases Sentence 1 Heim)
+    reused_match = e2e_page.evaluate(
+        """() => {
+            const tr = document.querySelector('#lemma-table tbody tr[data-row-id]');
+            const origId = tr.getAttribute('data-row-id');
+            try {
+                tr.setAttribute('data-row-id', '0');
+                return window.historyTargetMatches(tr, {
+                    row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'Heim', column: '_delete'
+                });
+            } finally {
+                tr.setAttribute('data-row-id', origId);
+            }
+        }"""
+    )
+    assert reused_match is False
+
+    # Undo Delete & Redo Delete while viewing Tab 3 MUST NOT touch Baum or manufacture focus!
+    e2e_page.keyboard.press("Control+z")
+    expect(baum_row).to_be_visible()
+    expect(baum_row).to_have_attribute("data-selected", "0")
+    e2e_page.keyboard.press("Control+y")
+    expect(baum_row).to_be_visible()
+    expect(baum_row).to_have_attribute("data-selected", "0")
+    e2e_page.keyboard.press("Control+z")
+    expect(baum_row).to_have_attribute("data-selected", "0")
+
+    # Toggle Baum selection in flight while Heim restore Save is held -> revision reconciles both cleanly
+    e2e_page.evaluate(
+        """() => {
+            window.__origFetch724R2h = window.fetch;
+            window.__r2hHeld = false;
+            window.__r2hRelease = null;
+            let caught = false;
+            window.fetch = function(url, opts) {
+                if (!caught && String(url).endsWith('/session/save')) {
+                    caught = true;
+                    return window.__origFetch724R2h.apply(this, arguments).then((realResp) => {
+                        window.__r2hHeld = true;
+                        return new Promise((resolve) => { window.__r2hRelease = () => resolve(realResp); });
+                    });
+                }
+                return window.__origFetch724R2h.apply(this, arguments);
+            };
+        }"""
+    )
+    try:
+        save_btn.click()
+        e2e_page.wait_for_function("() => window.__r2hHeld === true")
+        baum_row.click()
+        expect(baum_row).to_have_attribute("data-selected", "1")
+        e2e_page.evaluate("() => window.__r2hRelease()")
+        e2e_page.wait_for_function("() => window.isDirty() === false")
+    finally:
+        e2e_page.evaluate("() => { if (window.__origFetch724R2h) window.fetch = window.__origFetch724R2h; }")
+
+    assert [(w["sentence_index"], w["lemma"], w["selected"]) for w in sorted(
+        e2e_world.get_words(zid_r2h), key=lambda w: w["sentence_index"]
+    )] == [(1, "Heim", 1), (2, "Baum", 1)]
+    # Window 2 stays synchronized with exact selection on reload
+    e2e_world.reload_desk(win2)
+    expect(_step724_row_by_lemma(win2, "Heim")).to_have_attribute("data-selected", "1")
+    win2.get_by_test_id("kw-tab-chip-3").click()
+    expect(_step724_row_by_lemma(win2, "Baum")).to_have_attribute("data-selected", "1")
+
+
+def test_e2e_07_step724_r1e_r2a_native_capture_real_cli_and_persist_selection_bridge(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.24 R1e/R2a/D4: Real CLI edit-save through native capture/acknowledge and persist_selection bridge."""
+    zid = e2e_world.seed_two_sentence_session("20261227070509")
+    e2e_world.open_desk(e2e_page, zid)
+    e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="haus"]').first.click()
+    e2e_world.flush_pending_saves(e2e_page)
+    orig_id = sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])[0]["id"]
+    row0 = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
+
+    # 1. R1e: Rename Haus -> Heim, exercise adverse captures, then real CLI edit-save + Undo roundtrip
+    _step724_edit_cell(e2e_page, row0.get_by_test_id("kw-cell-lemma"), "Heim")
+    adverse = e2e_page.evaluate(
+        """() => {
+            const out = {};
+            const s1 = window.captureSaveSnapshot();
+            try { window.acknowledgeSaveSnapshot('[]', JSON.stringify({status: 'success'})); }
+            catch (e) { out.staleErr = String(e.message || e); }
+            window.abortSaveSnapshot();
+            const s2 = window.captureSaveSnapshot();
+            try { window.acknowledgeSaveSnapshot(s2, ''); }
+            catch (e) { out.missingErr = String(e.message || e); }
+            const s3 = window.captureSaveSnapshot();
+            try { window.acknowledgeSaveSnapshot(s3, JSON.stringify({status: 'success', session_zid: 'wrong'})); }
+            catch (e) { out.wrongSessionErr = String(e.message || e); }
+            out.dirtyAfterAdverse = window.isDirty();
+            out.captured = window.captureSaveSnapshot();
+            return out;
+        }"""
+    )
+    assert adverse["staleErr"] and "match" in adverse["staleErr"].lower()
+    assert adverse["missingErr"] and "missing" in adverse["missingErr"].lower()
+    assert adverse["wrongSessionErr"] and "mismatch" in adverse["wrongSessionErr"].lower()
+    assert adverse["dirtyAfterAdverse"] is True
+
+    d1_path = e2e_world.tmp_path / "r1e_step1.json"
+    d1_path.write_text(adverse["captured"], encoding="utf-8")
+    p1 = _step724_run_cli_edit_save(e2e_world.config_path, d1_path, zid=zid)
+    assert p1.returncode == 0, p1.stderr
+    still_dirty_1 = e2e_page.evaluate(
+        "([s, r]) => window.acknowledgeSaveSnapshot(s, r)",
+        [adverse["captured"], p1.stdout],
+    )
+    assert still_dirty_1 is False
+    assert sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])[0]["lemma"] == "Heim"
+
+    # Undo Rename -> capture -> real CLI -> ack -> Haus restored in SQLite
+    e2e_page.keyboard.press("Control+z")
+    snap_undo_r1 = e2e_page.evaluate("() => window.captureSaveSnapshot()")
+    parsed_undo_r1 = json.loads(snap_undo_r1)
+    assert len(parsed_undo_r1) == 1 and parsed_undo_r1[0]["target_lemma"] == "Heim"
+    assert parsed_undo_r1[0]["value"] == "Haus"
+    d2_path = e2e_world.tmp_path / "r1e_step2.json"
+    d2_path.write_text(snap_undo_r1, encoding="utf-8")
+    p2 = _step724_run_cli_edit_save(e2e_world.config_path, d2_path, zid=zid)
+    assert p2.returncode == 0, p2.stderr
+    assert e2e_page.evaluate("([s, r]) => window.acknowledgeSaveSnapshot(s, r)", [snap_undo_r1, p2.stdout]) is False
+    assert sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])[0]["lemma"] == "Haus"
+
+    # 2. R2a + D4 native two-reversal: Rename + Delete -> real CLI -> malformed ack guard -> real ack -> 2x Ctrl+Z
+    _step724_edit_cell(e2e_page, row0.get_by_test_id("kw-cell-lemma"), "Heim")
+    e2e_page.get_by_test_id("kw-btn-delete").click()
+    snap_del = e2e_page.evaluate("() => window.captureSaveSnapshot()")
+
+    # Malformed deleted_rows on matching capture MUST reject without stranding the next captureSaveSnapshot
+    mal_native_err = e2e_page.evaluate(
+        """([s, z]) => {
+            let err = null;
+            try {
+                window.acknowledgeSaveSnapshot(s, JSON.stringify({
+                    status: 'success', session_zid: z, deleted_rows: []
+                }));
+            } catch (e) { err = String(e.message || e); }
+            return { err, dirty: window.isDirty(), nextSnap: window.captureSaveSnapshot() };
+        }""",
+        [snap_del, zid],
+    )
+    assert mal_native_err["err"] is not None
+    assert mal_native_err["dirty"] is True
+    assert mal_native_err["nextSnap"] == snap_del
+
+    d3_path = e2e_world.tmp_path / "r2a_del.json"
+    d3_path.write_text(snap_del, encoding="utf-8")
+    p3 = _step724_run_cli_edit_save(e2e_world.config_path, d3_path, zid=zid)
+    assert p3.returncode == 0, p3.stderr
+    assert e2e_page.evaluate("([s, r]) => window.acknowledgeSaveSnapshot(s, r)", [snap_del, p3.stdout]) is False
+    assert [(w["sentence_index"], w["lemma"]) for w in e2e_world.get_words(zid)] == [(2, "Baum")]
+
+    # Two reversals before native capture -> first capture MUST send ONLY restore Heim & return isDirty() === true
+    e2e_page.keyboard.press("Control+z")
+    e2e_page.keyboard.press("Control+z")
+    snap_nat_restore = e2e_page.evaluate("() => window.captureSaveSnapshot()")
+    parsed_nat_restore = json.loads(snap_nat_restore)
+    assert len(parsed_nat_restore) == 1
+    assert parsed_nat_restore[0]["column"] == "_delete" and parsed_nat_restore[0]["value"] is False
+    assert parsed_nat_restore[0]["target_lemma"] == "Heim"
+
+    d4_path = e2e_world.tmp_path / "r2a_restore.json"
+    d4_path.write_text(snap_nat_restore, encoding="utf-8")
+    p4 = _step724_run_cli_edit_save(e2e_world.config_path, d4_path, zid=zid)
+    assert p4.returncode == 0, p4.stderr
+    dirty_after_restore = e2e_page.evaluate(
+        "([s, r]) => window.acknowledgeSaveSnapshot(s, r)",
+        [snap_nat_restore, p4.stdout],
+    )
+    assert dirty_after_restore is True
+
+    # Second native capture sends ONLY the pending rename Heim -> Haus and clears dirty
+    snap_nat_rename = e2e_page.evaluate("() => window.captureSaveSnapshot()")
+    parsed_nat_rename = json.loads(snap_nat_rename)
+    assert len(parsed_nat_rename) == 1
+    assert parsed_nat_rename[0]["column"] == "WordSource"
+    assert parsed_nat_rename[0]["target_lemma"] == "Heim"
+    assert parsed_nat_rename[0]["value"] == "Haus"
+    d5_path = e2e_world.tmp_path / "r2a_rename.json"
+    d5_path.write_text(snap_nat_rename, encoding="utf-8")
+    p5 = _step724_run_cli_edit_save(e2e_world.config_path, d5_path, zid=zid)
+    assert p5.returncode == 0, p5.stderr
+    assert e2e_page.evaluate("([s, r]) => window.acknowledgeSaveSnapshot(s, r)", [snap_nat_rename, p5.stdout]) is False
+    final_words = sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])
+    assert final_words[0]["id"] == orig_id and final_words[0]["lemma"] == "Haus" and final_words[0]["selected"] == 1
+
+    # 3. Automated persist_selection JS bridge (backed by real controller /session/save via sync XHR)
+    _step724_edit_cell(e2e_page, row0.get_by_test_id("kw-cell-lemma"), "Heim")
+    e2e_page.get_by_test_id("kw-btn-delete").click()
+    bridge_res = e2e_page.evaluate(
+        """async ({baseUrl, apiToken, sessionZid}) => {
+            const origFetch = window.fetch;
+            const origAhk = window.ahkCall;
+            const bridgeActions = [];
+            let injectMalformed = true;
+            try {
+                window.fetch = undefined;
+                window.ahkCall = function(action, payload) {
+                    bridgeActions.push(action);
+                    if (action === 'persist_selection') {
+                        if (injectMalformed) {
+                            injectMalformed = false;
+                            return JSON.stringify({
+                                ok: true, status: 'success', session_zid: sessionZid, deleted_rows: []
+                            });
+                        }
+                        const xhr = new XMLHttpRequest();
+                        xhr.open('POST', baseUrl + '/session/save', false);
+                        xhr.setRequestHeader('Content-Type', 'application/json');
+                        if (apiToken) xhr.setRequestHeader('X-API-Token', apiToken);
+                        xhr.send(payload);
+                        return xhr.responseText;
+                    }
+                    return JSON.stringify({ok: true});
+                };
+                const badOk = await window.onSaveClick(false);
+                const dirtyAfterBad = window.isDirty();
+                const ok1 = await window.onSaveClick(false);
+                const dirty1 = window.isDirty();
+                window.undo();
+                const ok2 = await window.onSaveClick(false);
+                const dirty2 = window.isDirty();
+                return {
+                    badOk, dirtyAfterBad, ok1, dirty1, ok2, dirty2,
+                    persistCount: bridgeActions.filter(a => a === 'persist_selection').length,
+                };
+            } finally {
+                window.fetch = origFetch;
+                window.ahkCall = origAhk;
+            }
+        }""",
+        {"baseUrl": e2e_world.base_url, "apiToken": e2e_world.token, "sessionZid": zid},
+    )
+    assert bridge_res["badOk"] is False and bridge_res["dirtyAfterBad"] is True
+    assert bridge_res["ok1"] is True and bridge_res["dirty1"] is False
+    assert bridge_res["ok2"] is True and bridge_res["dirty2"] is False
+    assert bridge_res["persistCount"] == 3
+    bridge_words = sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])
+    assert bridge_words[0]["id"] == orig_id and bridge_words[0]["lemma"] == "Heim" and bridge_words[0]["selected"] == 1
+
+    # 4. Real working-TSV CLI edit-save outcome fed verbatim into captureSaveSnapshot / acknowledgeSaveSnapshot
+    zid_tsv = e2e_world.seed_two_sentence_session("20261227070510")
+    tsv_cfg_path = e2e_world.tmp_path / "r2a_tsv_cli_config.ini"
+    cfg_text = e2e_world.config_path.read_text(encoding="utf-8").replace(
+        "backend = sqlite", "backend = tsv"
+    )
+    assert "backend = tsv" in cfg_text
+    tsv_cfg_path.write_text(cfg_text, encoding="utf-8")
+    working_tsv = e2e_world.results_dir / f"{zid_tsv}-r2a-tsv.de.tsv"
+    working_tsv.write_text(
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tQuotation\tWordSource\tWordDestination\tDeskSelected\n"
+        "0\t1\tDas Haus ist neu.\tHaus\tHaus\tдом\t1\n"
+        "0\t2\tDer Baum ist alt.\tBaum\tBaum\tдерево\t0\n",
+        encoding="utf-8",
+    )
+    e2e_world.open_desk(e2e_page, zid_tsv)
+    e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="haus"]').first.click()
+    e2e_world.flush_pending_saves(e2e_page)
+    tsv_row0 = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
+    _step724_edit_cell(e2e_page, tsv_row0.get_by_test_id("kw-cell-lemma"), "Heim")
+    e2e_page.get_by_test_id("kw-btn-delete").click()
+    snap_tsv_del = e2e_page.evaluate("() => window.captureSaveSnapshot()")
+    tsv_d1 = e2e_world.tmp_path / "r2a_tsv_del.json"
+    tsv_d1.write_text(snap_tsv_del, encoding="utf-8")
+    p_tsv1 = _step724_run_cli_edit_save(tsv_cfg_path, tsv_d1, zid=zid_tsv, tsv_path=working_tsv)
+    assert p_tsv1.returncode == 0, p_tsv1.stderr
+    assert e2e_page.evaluate(
+        "([s, r]) => window.acknowledgeSaveSnapshot(s, r)", [snap_tsv_del, p_tsv1.stdout]
+    ) is False
+    del_tsv_lines = working_tsv.read_text(encoding="utf-8").splitlines()
+    assert len(del_tsv_lines) == 2 and "\tBaum\tдерево\t0" in del_tsv_lines[1]
+
+    e2e_page.keyboard.press("Control+z")
+    snap_tsv_undo = e2e_page.evaluate("() => window.captureSaveSnapshot()")
+    tsv_d2 = e2e_world.tmp_path / "r2a_tsv_undo.json"
+    tsv_d2.write_text(snap_tsv_undo, encoding="utf-8")
+    p_tsv2 = _step724_run_cli_edit_save(tsv_cfg_path, tsv_d2, zid=zid_tsv, tsv_path=working_tsv)
+    assert p_tsv2.returncode == 0, p_tsv2.stderr
+    assert e2e_page.evaluate(
+        "([s, r]) => window.acknowledgeSaveSnapshot(s, r)", [snap_tsv_undo, p_tsv2.stdout]
+    ) is False
+    tsv_lines = working_tsv.read_text(encoding="utf-8").splitlines()
+    assert len(tsv_lines) == 3 and "\tHeim\tдом\t1" in tsv_lines[1] and "\tBaum\tдерево\t0" in tsv_lines[2]

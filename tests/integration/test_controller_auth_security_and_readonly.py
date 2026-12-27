@@ -9199,7 +9199,244 @@ assert.throws(
   /non-empty/i
 );
 
-process.stdout.write(JSON.stringify({ ok: true, checks: 6 }));
+// 7. Phase 5.2: 1-to-1 deletion binding (order-independent), inline vs receipt exclusivity, & stale restore scrub
+const delState = deepFreeze({
+  acknowledgedValues: {
+    '1:0:haus:WordSource': {
+      value: 'Haus', current: 'Heim',
+      delta: { row_id: 0, sentence_idx: 1, token_order: 0, column: 'WordSource', target_lemma: 'Haus', value: 'Heim' },
+    },
+    '1:0:haus:_delete': {
+      value: false, current: true,
+      delta: { row_id: 0, sentence_idx: 1, token_order: 0, column: '_delete', target_lemma: 'Haus', value: true },
+    },
+    '1:1:apfel:_delete': {
+      value: false, current: true,
+      delta: { row_id: 1, sentence_idx: 1, token_order: 1, column: '_delete', target_lemma: 'Apfel', value: true },
+    },
+  },
+  historyStack: [
+    {
+      type: 'edit', rowId: 0, sentenceIdx: 1, tokenOrder: 0,
+      column: 'WordSource', oldValue: 'Haus', newValue: 'Heim', targetLemma: 'Haus',
+    },
+    {
+      type: 'delete', rowIds: [0, 1], sentenceIndices: [1, 1],
+      tokenOrders: [0, 1], targetLemmas: ['Haus', 'Apfel'],
+    },
+  ],
+  historyIndex: 1,
+});
+const delSnap = deepFreeze([
+  { row_id: 0, sentence_idx: 1, token_order: 0, column: 'WordSource', target_lemma: 'Haus', value: 'Heim' },
+  { row_id: 0, sentence_idx: 1, token_order: 0, column: '_delete', target_lemma: 'Haus', value: true },
+  { row_id: 1, sentence_idx: 1, token_order: 1, column: '_delete', target_lemma: 'Apfel', value: true },
+]);
+// Reversed response order + omitted row_id (receipt shape) matches uniquely 1-to-1
+const delRespReversed = deepFreeze([
+  {
+    column: '_delete', sentence_idx: 1, token_order: 1, value: true, target_lemma: 'Apfel',
+    restore: [{ id: 12, sentence_index: 1, token_order: 1, lemma: 'Apfel' }],
+  },
+  {
+    column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Heim',
+    restore: [{ id: 11, sentence_index: 1, token_order: 0, lemma: 'Heim' }],
+  },
+]);
+const inlineRes = sh.applySaveAcknowledgement(
+  delState, delSnap, deepFreeze({ lemmaColName: 'WordSource', deletedRows: delRespReversed })
+);
+assert.strictEqual(inlineRes.acknowledgedValues['1:0:heim:_delete'].delta.restore[0].lemma, 'Heim');
+assert.strictEqual(inlineRes.acknowledgedValues['1:0:heim:_delete'].delta.restore_receipt, undefined);
+assert.strictEqual(inlineRes.acknowledgedValues['1:1:apfel:_delete'].delta.restore[0].lemma, 'Apfel');
+
+const rcptId = '1735300000-0123456789abcdef0123456789abcdef';
+const rcptRes = sh.applySaveAcknowledgement(
+  delState, delSnap, deepFreeze({ lemmaColName: 'WordSource', deletedRows: delRespReversed, receiptId: rcptId })
+);
+assert.strictEqual(rcptRes.acknowledgedValues['1:0:heim:_delete'].delta.restore_receipt, rcptId);
+assert.strictEqual(rcptRes.acknowledgedValues['1:0:heim:_delete'].delta.restore, undefined);
+
+// Restoration ack clears restore/restore_receipt so Redo Delete never reuses an old descriptor
+const undoDelAck = sh.recordIntent(inlineRes.acknowledgedValues, inlineRes.historyStack[1], false, false);
+const undoDelSnap = deepFreeze(sh.pendingDeltas(undoDelAck));
+const restoreAck = sh.applySaveAcknowledgement(
+  deepFreeze({ acknowledgedValues: undoDelAck, historyStack: inlineRes.historyStack, historyIndex: 0 }),
+  undoDelSnap,
+  deepFreeze({
+    lemmaColName: 'WordSource',
+    deletedRows: [
+      { column: '_delete', sentence_idx: 1, token_order: 0, value: false, target_lemma: 'Heim', restore: [] },
+      { column: '_delete', sentence_idx: 1, token_order: 1, value: false, target_lemma: 'Apfel', restore: [] },
+    ],
+  })
+);
+assert.strictEqual(restoreAck.acknowledgedValues['1:0:heim:_delete'].delta.restore, undefined);
+assert.strictEqual(restoreAck.acknowledgedValues['1:0:heim:_delete'].delta.restore_receipt, undefined);
+const redoDelAck = sh.recordIntent(restoreAck.acknowledgedValues, restoreAck.historyStack[1], true, false);
+const redoDelPending = sh.pendingDeltas(redoDelAck);
+assert.strictEqual(redoDelPending.length, 2);
+assert.strictEqual(redoDelPending[0].restore, undefined);
+assert.strictEqual(redoDelPending[0].restore_receipt, undefined);
+
+// 8. Phase 5.2 Migration rule 2: legacy Haus echo accepted ONLY when rename + Delete + single agreeing Heim record
+const singleDelState = deepFreeze({
+  acknowledgedValues: {
+    '1:0:haus:WordSource': delState.acknowledgedValues['1:0:haus:WordSource'],
+    '1:0:haus:_delete': delState.acknowledgedValues['1:0:haus:_delete'],
+  },
+  historyStack: [
+    delState.historyStack[0],
+    { type: 'delete', rowIds: [0], sentenceIndices: [1], tokenOrders: [0], targetLemmas: ['Haus'] },
+  ],
+  historyIndex: 1,
+});
+const singleDelSnap = deepFreeze([delSnap[0], delSnap[1]]);
+const legacyOk = sh.applySaveAcknowledgement(
+  singleDelState,
+  singleDelSnap,
+  deepFreeze({
+    lemmaColName: 'WordSource',
+    receiptId: rcptId,
+    deletedRows: [{
+      column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Haus',
+      restore: [{ id: 11, sentence_index: 1, token_order: 0, lemma: 'Heim' }],
+    }],
+  })
+);
+assert.strictEqual(legacyOk.acknowledgedValues['1:0:heim:_delete'].delta.restore_receipt, rcptId);
+assert.strictEqual(legacyOk.acknowledgedValues['1:0:heim:_delete'].delta.restore, undefined);
+
+// TSV CLI restore record ({row_id, values}) accepted when target_lemma is Heim, rejected on legacy Haus echo
+const tsvOk = sh.applySaveAcknowledgement(
+  singleDelState,
+  singleDelSnap,
+  deepFreeze({
+    lemmaColName: 'WordSource',
+    deletedRows: [{
+      row_id: 0, column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Heim',
+      restore: [{ row_id: 0, values: ['0', 'Haus', 'Heim', 'дом', '1'] }],
+    }],
+  })
+);
+assert.strictEqual(tsvOk.acknowledgedValues['1:0:heim:_delete'].delta.restore[0].values[2], 'Heim');
+assert.throws(
+  () => sh.applySaveAcknowledgement(
+    singleDelState,
+    singleDelSnap,
+    deepFreeze({
+      lemmaColName: 'WordSource',
+      deletedRows: [{
+        row_id: 0, column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Haus',
+        restore: [{ row_id: 0, values: ['0', 'Haus', 'Heim', 'дом', '1'] }],
+      }],
+    })
+  ),
+  /mismatch/i
+);
+
+// 9. Adverse deletion responses fail closed before mutating frozen state
+const badDeletedRowsCases = [
+  [], // omitted item
+  [delRespReversed[1], delRespReversed[1]], // duplicate item
+  [{ column: '_delete', sentence_idx: 1, token_order: 99, value: true, target_lemma: 'Heim',
+     restore: [{ sentence_index: 1, token_order: 0, lemma: 'Heim' }] }], // wrong token_order binding
+  [{ row_id: 99, column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Heim',
+     restore: [{ sentence_index: 1, token_order: 0, lemma: 'Heim' }] }], // wrong row_id binding
+  [{ column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Fremd',
+     restore: [{ sentence_index: 1, token_order: 0, lemma: 'Heim' }] }], // unrelated target spelling
+  [{ column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Haus',
+     restore: [{ sentence_index: 1, token_order: 0, lemma: 'Fremd' }] }], // legacy echo with wrong record lemma
+  [{ column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Haus',
+     restore: [
+       { sentence_index: 1, token_order: 0, lemma: 'Heim' },
+       { sentence_index: 1, token_order: 0, lemma: 'Heim' },
+     ] }], // >1 record on legacy echo
+  [{ column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Heim',
+     restore: [{}] }], // empty record missing lemma & values
+];
+for (const badRows of badDeletedRowsCases) {
+  assert.throws(
+    () => sh.applySaveAcknowledgement(
+      singleDelState,
+      singleDelSnap,
+      deepFreeze({ lemmaColName: 'WordSource', deletedRows: badRows })
+    ),
+    /deletion|mismatch|count|ambiguous/i
+  );
+}
+// Unqualified group Delete rejects a returned target_lemma narrowing the group
+const unqState = deepFreeze({
+  acknowledgedValues: {
+    '1:0:_delete': {
+      value: false, current: true,
+      delta: { row_id: 0, sentence_idx: 1, token_order: 0, column: '_delete', value: true },
+    },
+  },
+  historyStack: [{ type: 'delete', rowIds: [0], sentenceIndices: [1], tokenOrders: [0] }],
+  historyIndex: 0,
+});
+const unqSnap = deepFreeze([{ row_id: 0, sentence_idx: 1, token_order: 0, column: '_delete', value: true }]);
+assert.throws(
+  () => sh.applySaveAcknowledgement(
+    unqState, unqSnap,
+    deepFreeze({
+      lemmaColName: 'WordSource',
+      deletedRows: [{
+        column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'bei',
+        restore: [{ sentence_index: 1, token_order: 0, lemma: 'bei' }],
+      }],
+    })
+  ),
+  /mismatch/i
+);
+const unqOk = sh.applySaveAcknowledgement(
+  unqState, unqSnap,
+  deepFreeze({
+    lemmaColName: 'WordSource',
+    deletedRows: [{
+      column: '_delete', sentence_idx: 1, token_order: 0, value: true,
+      restore: [
+        { sentence_index: 1, token_order: 0, lemma: 'bei' },
+        { sentence_index: 1, token_order: 0, lemma: 'der' },
+      ],
+    }],
+  })
+);
+assert.strictEqual(unqOk.acknowledgedValues['1:0:_delete'].delta.target_lemma, undefined);
+assert.strictEqual(unqOk.acknowledgedValues['1:0:_delete'].delta.restore.length, 2);
+
+// 10. Phase 5.3 D4: planSaveBatch splits pending restore before dependent edit/overview selection & scopes follow-up
+const mixedPending = deepFreeze([
+  { row_id: 0, sentence_idx: 1, token_order: 0, column: 'WordSource', target_lemma: 'Heim', value: 'Haus' },
+  { row_id: 0, sentence_idx: 0, target_sentence_idx: 1, token_order: 0, overview: true,
+    column: 'DeskSelected', target_lemma: 'Heim', value: '1' },
+  { row_id: 0, sentence_idx: 1, token_order: 0, column: '_delete', target_lemma: 'Heim', value: false,
+    restore: [{ id: 11, sentence_index: 1, token_order: 0, lemma: 'Heim' }] },
+  { row_id: 0, sentence_idx: 2, token_order: 0, column: 'WordDestination', target_lemma: 'Baum', value: 'дуб' },
+]);
+const splitPlan = sh.planSaveBatch(mixedPending);
+assert.strictEqual(splitPlan.hasDeferred, true);
+assert.strictEqual(splitPlan.batch.length, 2);
+assert.strictEqual(splitPlan.batch[0].column, '_delete');
+assert.strictEqual(splitPlan.batch[1].target_lemma, 'Baum');
+assert.strictEqual(splitPlan.deferred.length, 2);
+// Follow-up scoped to deferredOccs excludes a brand-new unrelated edit on Baum made during Write 1
+const afterRestorePending = deepFreeze([
+  { row_id: 0, sentence_idx: 1, token_order: 0, column: 'WordSource', target_lemma: 'Heim', value: 'Haus' },
+  { row_id: 0, sentence_idx: 2, token_order: 0, column: 'WordSource', target_lemma: 'Baum', value: 'Buche' },
+]);
+const followUpPlan = sh.planSaveBatch(afterRestorePending, splitPlan.deferredOccs);
+assert.strictEqual(followUpPlan.hasDeferred, false);
+assert.strictEqual(followUpPlan.batch.length, 1);
+assert.strictEqual(followUpPlan.batch[0].target_lemma, 'Heim');
+assert.strictEqual(followUpPlan.batch[0].value, 'Haus');
+// Ordinary Undo without dependent edit runs in a single batch
+const ordUndoPlan = sh.planSaveBatch(deepFreeze([mixedPending[2]]));
+assert.strictEqual(ordUndoPlan.hasDeferred, false);
+assert.strictEqual(ordUndoPlan.batch.length, 1);
+
+process.stdout.write(JSON.stringify({ ok: true, checks: 10 }));
 """
     proc = subprocess.run(
         ["node", "-e", node_script],
@@ -9211,7 +9448,7 @@ process.stdout.write(JSON.stringify({ ok: true, checks: 6 }));
     )
     assert proc.returncode == 0, f"Node save-history contract failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
     parsed = json.loads(proc.stdout)
-    assert parsed == {"ok": True, "checks": 6}
+    assert parsed == {"ok": True, "checks": 10}
 
     # Verify served web/index.html & offline kardenwort_desk.py load save-history.js once before app.js
     index_html = (ROOT_DIR / "web" / "index.html").read_text(encoding="utf-8")
