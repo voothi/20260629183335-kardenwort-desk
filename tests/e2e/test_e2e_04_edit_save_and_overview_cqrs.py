@@ -432,3 +432,711 @@ def test_e2e_04_step723_phase2_a2_rejected_delete_batch_retains_typed_edit_http_
     e2e_page.wait_for_function("() => window.isDirty() === false")
     final_words = sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])
     assert len(final_words) == 1 and final_words[0]["word_destination"] == "typed-edit-keep-me"
+
+
+def _edit_cell_and_enter(page, cell_testid: str, new_text: str, *, row_index: int = 0) -> None:
+    cell = page.get_by_test_id(cell_testid).nth(row_index)
+    cell.dblclick()
+    editor = page.get_by_test_id("kw-cell-editor")
+    expect(editor).to_be_visible()
+    editor.fill(new_text)
+    page.keyboard.press("Enter")
+    expect(editor).to_have_count(0)
+
+
+def _press_history_shortcut_outside_editor(page, shortcut: str) -> None:
+    page.locator("#lemma-table thead th.col-lemma").click()
+    page.keyboard.press(shortcut)
+
+
+def _measure_save_toolbar_bounds(page) -> dict[str, dict[str, float]]:
+    save_box = page.get_by_test_id("kw-btn-save").bounding_box()
+    toolbar_box = page.get_by_test_id("kw-action-toolbar").bounding_box()
+    assert save_box is not None and toolbar_box is not None
+    return {"save": dict(save_box), "toolbar": dict(toolbar_box)}
+
+
+def _assert_toolbar_bounds_stable(
+    baseline: dict[str, dict[str, float]],
+    current: dict[str, dict[str, float]],
+    label: str,
+    *,
+    tolerance: float = 0.1,
+) -> None:
+    for part in ("save", "toolbar"):
+        for dim in ("x", "y", "width", "height"):
+            delta = abs(current[part][dim] - baseline[part][dim])
+            assert delta <= tolerance, (
+                f"Layout shift > {tolerance}px at {label} ({part}.{dim}): "
+                f"baseline={baseline[part][dim]}, current={current[part][dim]}, delta={delta}"
+            )
+
+
+def _wait_for_held_route(page, held: list, expected_count: int = 1, max_frames: int = 240) -> None:
+    for _ in range(max_frames):
+        if len(held) >= expected_count:
+            return
+        page.evaluate("() => new Promise(r => requestAnimationFrame(r))")
+    raise AssertionError(f"Expected {expected_count} held /session/save request(s), saw {len(held)}")
+
+
+def _pending_deltas(page) -> list[dict]:
+    import json
+
+    return json.loads(page.evaluate("() => window.getDeltas()"))
+
+
+def _sorted_words(e2e_world: E2EWorld, zid: str) -> list[dict]:
+    return sorted(e2e_world.get_words(zid), key=lambda w: (w["sentence_index"], w["token_order"], w["id"]))
+
+
+def test_e2e_04_step724_r1_saved_lemma_rename_undo_redo_translation_control_and_toolbar_bounds(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.24 R1: Saved lemma rename stays reversible via Undo/Redo; translation control & toolbar bounds hold."""
+    # 1. Working control: translation-only Save -> Undo -> Save already restores original translation.
+    ctrl_zid = e2e_world.seed_two_sentence_session("20261227060400")
+    e2e_world.open_desk(e2e_page, ctrl_zid)
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    trans_cell = e2e_page.get_by_test_id("kw-cell-translation").first
+
+    _edit_cell_and_enter(e2e_page, "kw-cell-translation", "жилище")
+    expect(save_btn).to_be_enabled()
+    with e2e_world.expect_explicit_save(
+        e2e_page,
+        session_zid=ctrl_zid,
+        delta_predicate=lambda ds: len(ds) == 1 and ds[0].get("column") == "WordDestination",
+        delta_label="r1-control-trans-save",
+    ) as obs_ctrl1:
+        save_btn.click()
+    assert obs_ctrl1.deltas[0]["value"] == "жилище"
+    assert obs_ctrl1.deltas[0].get("target_lemma") == "Haus"
+    assert [w["word_destination"] for w in _sorted_words(e2e_world, ctrl_zid)] == ["жилище", "дерево"]
+
+    _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+    expect(trans_cell).to_have_text("дом")
+    assert e2e_page.evaluate("() => window.isDirty()") is True
+    expect(save_btn).to_be_enabled()
+    with e2e_world.expect_explicit_save(
+        e2e_page,
+        session_zid=ctrl_zid,
+        delta_predicate=lambda ds: len(ds) == 1 and ds[0].get("value") == "дом",
+        delta_label="r1-control-trans-undo-save",
+    ):
+        save_btn.click()
+    assert [w["word_destination"] for w in _sorted_words(e2e_world, ctrl_zid)] == ["дом", "дерево"]
+    e2e_world.reload_desk(e2e_page)
+    expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("дом")
+
+    # 2. Main R1 journey: Haus -> Heim -> Save -> Undo (Ctrl+Z) -> Save -> Redo (Ctrl+Y) -> Save -> reload.
+    zid = e2e_world.seed_two_sentence_session("20261227060401")
+    e2e_world.open_desk(e2e_page, zid)
+    expect(e2e_page.get_by_test_id("kw-tab-chip-2")).to_have_attribute("aria-selected", "true")
+    lemma_cell = e2e_page.get_by_test_id("kw-cell-lemma").first
+    bounds_initial = _measure_save_toolbar_bounds(e2e_page)
+
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Heim")
+    expect(lemma_cell).to_have_text("Heim")
+    assert e2e_page.evaluate("() => window.isDirty()") is True
+    expect(save_btn).to_be_enabled()
+    _assert_toolbar_bounds_stable(bounds_initial, _measure_save_toolbar_bounds(e2e_page), "dirty-rename")
+
+    with e2e_world.expect_explicit_save(
+        e2e_page,
+        session_zid=zid,
+        delta_predicate=lambda ds: len(ds) == 1 and ds[0].get("column") == "WordSource",
+        delta_label="r1-rename-haus-to-heim",
+    ) as obs_save1:
+        save_btn.click()
+    assert obs_save1.deltas[0]["sentence_idx"] == 1
+    assert obs_save1.deltas[0]["token_order"] == 0
+    assert obs_save1.deltas[0].get("target_lemma") == "Haus"
+    assert obs_save1.deltas[0]["value"] == "Heim"
+    expect(save_btn).to_be_disabled()
+    _assert_toolbar_bounds_stable(bounds_initial, _measure_save_toolbar_bounds(e2e_page), "clean-after-rename")
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["Heim", "Baum"]
+
+    # Undo outside editor without reloading history: must NOT be false-clean!
+    _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+    expect(lemma_cell).to_have_text("Haus")
+    is_dirty_undo = e2e_page.evaluate("() => window.isDirty()")
+    pending_undo = _pending_deltas(e2e_page)
+    save_disabled_undo = save_btn.is_disabled()
+    assert is_dirty_undo is True and not save_disabled_undo and len(pending_undo) == 1, (
+        f"False-clean state after Undo of saved rename: isDirty={is_dirty_undo}, "
+        f"saveDisabled={save_disabled_undo}, pendingDeltas={pending_undo}"
+    )
+    assert pending_undo[0]["sentence_idx"] == 1
+    assert pending_undo[0]["token_order"] == 0
+    assert pending_undo[0]["column"] == "WordSource"
+    assert pending_undo[0].get("target_lemma") == "Heim"
+    assert pending_undo[0]["value"] == "Haus"
+    assert "dirty" in (lemma_cell.get_attribute("class") or "").split()
+    _assert_toolbar_bounds_stable(bounds_initial, _measure_save_toolbar_bounds(e2e_page), "dirty-after-undo")
+
+    with e2e_world.expect_explicit_save(
+        e2e_page,
+        session_zid=zid,
+        delta_predicate=lambda ds: len(ds) == 1 and ds[0].get("value") == "Haus",
+        delta_label="r1-undo-save-haus",
+    ) as obs_undo:
+        save_btn.click()
+    assert obs_undo.deltas[0].get("target_lemma") == "Heim"
+    expect(save_btn).to_be_disabled()
+    assert _pending_deltas(e2e_page) == []
+    _assert_toolbar_bounds_stable(bounds_initial, _measure_save_toolbar_bounds(e2e_page), "clean-after-undo-save")
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["Haus", "Baum"]
+
+    # Redo outside editor and Save back to Heim.
+    _press_history_shortcut_outside_editor(e2e_page, "Control+y")
+    expect(lemma_cell).to_have_text("Heim")
+    assert e2e_page.evaluate("() => window.isDirty()") is True
+    expect(save_btn).to_be_enabled()
+    pending_redo = _pending_deltas(e2e_page)
+    assert len(pending_redo) == 1 and pending_redo[0].get("target_lemma") == "Haus"
+    assert pending_redo[0]["value"] == "Heim"
+    _assert_toolbar_bounds_stable(bounds_initial, _measure_save_toolbar_bounds(e2e_page), "dirty-after-redo")
+
+    with e2e_world.expect_explicit_save(
+        e2e_page,
+        session_zid=zid,
+        delta_predicate=lambda ds: len(ds) == 1 and ds[0].get("value") == "Heim",
+        delta_label="r1-redo-save-heim",
+    ) as obs_redo:
+        save_btn.click()
+    assert obs_redo.deltas[0].get("target_lemma") == "Haus"
+    expect(save_btn).to_be_disabled()
+    _assert_toolbar_bounds_stable(bounds_initial, _measure_save_toolbar_bounds(e2e_page), "clean-after-redo-save")
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["Heim", "Baum"]
+
+    # Final cold reload after history sequence proves durable storage.
+    e2e_world.reload_desk(e2e_page)
+    expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Heim")
+    expect(e2e_page.get_by_test_id("kw-btn-save")).to_be_disabled()
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["Heim", "Baum"]
+
+
+def test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.24 R1a: Translation + successive saved renames, tab switches, step Undo/Redo, and branch."""
+    zid = e2e_world.seed_two_sentence_session("20261227060402")
+    e2e_world.open_desk(e2e_page, zid)
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    lemma_cell = e2e_page.get_by_test_id("kw-cell-lemma").first
+    trans_cell = e2e_page.get_by_test_id("kw-cell-translation").first
+
+    # Save translation + rename together, then rename a second time and save.
+    _edit_cell_and_enter(e2e_page, "kw-cell-translation", "жилище")
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Heim")
+    with e2e_world.expect_explicit_save(
+        e2e_page,
+        session_zid=zid,
+        delta_predicate=lambda ds: len(ds) == 2,
+        delta_label="r1a-trans-and-rename1",
+    ):
+        save_btn.click()
+    words_s1 = _sorted_words(e2e_world, zid)
+    assert [(w["lemma"], w["word_destination"]) for w in words_s1] == [("Heim", "жилище"), ("Baum", "дерево")]
+
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Villa")
+    with e2e_world.expect_explicit_save(
+        e2e_page,
+        session_zid=zid,
+        delta_predicate=lambda ds: len(ds) == 1 and ds[0].get("value") == "Villa",
+        delta_label="r1a-rename2-villa",
+    ) as obs_r2:
+        save_btn.click()
+    assert obs_r2.deltas[0].get("target_lemma") == "Heim"
+    assert [(w["lemma"], w["word_destination"]) for w in _sorted_words(e2e_world, zid)] == [
+        ("Villa", "жилище"),
+        ("Baum", "дерево"),
+    ]
+
+    # Switch through Sentence 2 and Overview and return to Sentence 1 (no reload).
+    e2e_page.get_by_test_id("kw-tab-chip-3").click()
+    expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Baum")
+    e2e_page.get_by_test_id("kw-tab-chip-1").click()
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    expect(lemma_cell).to_have_text("Villa")
+    expect(trans_cell).to_have_text("жилище")
+    expect(save_btn).to_be_disabled()
+
+    # Undo 1: Villa -> Heim (translation stays жилище).
+    _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+    expect(lemma_cell).to_have_text("Heim")
+    expect(trans_cell).to_have_text("жилище")
+    d1 = _pending_deltas(e2e_page)
+    assert len(d1) == 1 and d1[0]["column"] == "WordSource"
+    assert d1[0].get("target_lemma") == "Villa" and d1[0]["value"] == "Heim"
+
+    # Undo 2: Heim -> Haus (translation still жилище).
+    _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+    expect(lemma_cell).to_have_text("Haus")
+    expect(trans_cell).to_have_text("жилище")
+    d2 = _pending_deltas(e2e_page)
+    assert len(d2) == 1 and d2[0]["column"] == "WordSource"
+    assert d2[0].get("target_lemma") == "Villa" and d2[0]["value"] == "Haus"
+
+    # Undo 3: жилище -> дом (both lemma & translation now pending against confirmed Villa).
+    _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+    expect(lemma_cell).to_have_text("Haus")
+    expect(trans_cell).to_have_text("дом")
+    d3 = {d["column"]: d for d in _pending_deltas(e2e_page)}
+    assert set(d3.keys()) == {"WordSource", "WordDestination"}
+    assert d3["WordSource"].get("target_lemma") == "Villa" and d3["WordSource"]["value"] == "Haus"
+    assert d3["WordDestination"].get("target_lemma") == "Villa" and d3["WordDestination"]["value"] == "дом"
+
+    # Redo 1: дом -> жилище (lemma stays Haus).
+    _press_history_shortcut_outside_editor(e2e_page, "Control+y")
+    expect(lemma_cell).to_have_text("Haus")
+    expect(trans_cell).to_have_text("жилище")
+    d_r1 = _pending_deltas(e2e_page)
+    assert len(d_r1) == 1 and d_r1[0]["column"] == "WordSource" and d_r1[0]["value"] == "Haus"
+
+    # Redo 2: Haus -> Heim (Villa stays on redo branch).
+    _press_history_shortcut_outside_editor(e2e_page, "Control+y")
+    expect(lemma_cell).to_have_text("Heim")
+    expect(trans_cell).to_have_text("жилище")
+
+    # Branch: new translation edit discards obsolete redo branch (Heim->Villa) while keeping pending lemma Heim.
+    _edit_cell_and_enter(e2e_page, "kw-cell-translation", "особняк")
+    _press_history_shortcut_outside_editor(e2e_page, "Control+y")
+    expect(lemma_cell).to_have_text("Heim")
+    expect(trans_cell).to_have_text("особняк")
+    d_branch = {d["column"]: d for d in _pending_deltas(e2e_page)}
+    assert set(d_branch.keys()) == {"WordSource", "WordDestination"}
+    assert d_branch["WordSource"].get("target_lemma") == "Villa" and d_branch["WordSource"]["value"] == "Heim"
+    assert (
+        d_branch["WordDestination"].get("target_lemma") == "Villa"
+        and d_branch["WordDestination"]["value"] == "особняк"
+    )
+
+    with e2e_world.expect_explicit_save(
+        e2e_page,
+        session_zid=zid,
+        delta_predicate=lambda ds: len(ds) == 2,
+        delta_label="r1a-save-branched-state",
+    ):
+        save_btn.click()
+    assert [(w["lemma"], w["word_destination"]) for w in _sorted_words(e2e_world, zid)] == [
+        ("Heim", "особняк"),
+        ("Baum", "дерево"),
+    ]
+    e2e_world.reload_desk(e2e_page)
+    expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Heim")
+    expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("особняк")
+
+
+def test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.24 R1b: Held rename ack preserves in-flight Undo and third spelling across manual & autosave."""
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+
+    # 1. Manual Save: hold real committed rename reply, Undo before release.
+    zid1 = e2e_world.seed_two_sentence_session("20261227060403")
+    e2e_world.open_desk(e2e_page, zid1)
+    lemma_cell = e2e_page.get_by_test_id("kw-cell-lemma").first
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Heim")
+
+    held1: list = []
+    e2e_page.route("**/session/save", lambda r: held1.append(r))
+    try:
+        save_btn.click()
+        _wait_for_held_route(e2e_page, held1, 1)
+        resp1 = held1[0].fetch()
+        assert resp1.status == 200
+        assert [w["lemma"] for w in _sorted_words(e2e_world, zid1)] == ["Heim", "Baum"]
+
+        _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+        expect(lemma_cell).to_have_text("Haus")
+        bounds_r1b = _measure_save_toolbar_bounds(e2e_page)
+        e2e_page.evaluate(
+            """() => {
+                const td = document.querySelector('[data-testid="kw-cell-lemma"]');
+                window.__r1bSawHeimFlash = false;
+                window.__r1bObs = new MutationObserver(() => {
+                    if (td && (td.textContent || '').trim() === 'Heim') {
+                        window.__r1bSawHeimFlash = true;
+                    }
+                });
+                if (td) window.__r1bObs.observe(td, { childList: true, subtree: true, characterData: true });
+            }"""
+        )
+
+        # Release real HTTP 200: must not overwrite visible Haus or flash false clean.
+        held1[0].fulfill(response=resp1)
+        e2e_page.wait_for_function(
+            "() => { const b = document.querySelector('[data-testid=\"kw-btn-save\"]'); "
+            "return b && b.textContent.indexOf('Saving') === -1 && !b.disabled; }"
+        )
+        saw_flash = e2e_page.evaluate(
+            "() => { if (window.__r1bObs) window.__r1bObs.disconnect(); return Boolean(window.__r1bSawHeimFlash); }"
+        )
+        assert saw_flash is False, "Delayed rename ack flashed confirmed 'Heim' over user's in-flight Undo 'Haus'"
+        expect(lemma_cell).to_have_text("Haus")
+        assert e2e_page.evaluate("() => window.isDirty()") is True
+        p1 = _pending_deltas(e2e_page)
+        assert len(p1) == 1 and p1[0].get("target_lemma") == "Heim" and p1[0]["value"] == "Haus"
+        _assert_toolbar_bounds_stable(bounds_r1b, _measure_save_toolbar_bounds(e2e_page), "r1b-after-held-ack")
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    with e2e_world.expect_explicit_save(
+        e2e_page,
+        session_zid=zid1,
+        delta_predicate=lambda ds: len(ds) == 1 and ds[0].get("value") == "Haus",
+        delta_label="r1b-manual-undo-follow-save",
+    ) as obs_m1:
+        save_btn.click()
+    assert obs_m1.deltas[0].get("target_lemma") == "Heim"
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid1)] == ["Haus", "Baum"]
+
+    # 2. Manual Save: hold real committed rename reply, type third spelling Villa before release.
+    zid2 = e2e_world.seed_two_sentence_session("20261227060404")
+    e2e_world.open_desk(e2e_page, zid2)
+    lemma_cell = e2e_page.get_by_test_id("kw-cell-lemma").first
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Heim")
+
+    held2: list = []
+    e2e_page.route("**/session/save", lambda r: held2.append(r))
+    try:
+        save_btn.click()
+        _wait_for_held_route(e2e_page, held2, 1)
+        resp2 = held2[0].fetch()
+        assert resp2.status == 200
+        assert [w["lemma"] for w in _sorted_words(e2e_world, zid2)] == ["Heim", "Baum"]
+
+        _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Villa")
+        expect(lemma_cell).to_have_text("Villa")
+
+        held2[0].fulfill(response=resp2)
+        e2e_page.wait_for_function(
+            "() => { const b = document.querySelector('[data-testid=\"kw-btn-save\"]'); "
+            "return b && b.textContent.indexOf('Saving') === -1 && !b.disabled; }"
+        )
+        expect(lemma_cell).to_have_text("Villa")
+        assert e2e_page.evaluate("() => window.isDirty()") is True
+        p2 = _pending_deltas(e2e_page)
+        assert len(p2) == 1 and p2[0].get("target_lemma") == "Heim" and p2[0]["value"] == "Villa"
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    with e2e_world.expect_explicit_save(
+        e2e_page,
+        session_zid=zid2,
+        delta_predicate=lambda ds: len(ds) == 1 and ds[0].get("value") == "Villa",
+        delta_label="r1b-manual-third-follow-save",
+    ) as obs_m2:
+        save_btn.click()
+    assert obs_m2.deltas[0].get("target_lemma") == "Heim"
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid2)] == ["Villa", "Baum"]
+
+    # 3 & 4. Autosave mode: repeat Undo-in-flight and third-spelling-in-flight; verify exact convergence.
+    pref_st, pref_res = e2e_world.api_request(
+        "POST",
+        "/api/v1/config",
+        {"section": "ui", "key": "auto_save_on_edit", "value": True},
+    )
+    pref_data = pref_res.get("data") if isinstance(pref_res, dict) and "data" in pref_res else pref_res
+    assert pref_st == 200 and isinstance(pref_data, dict) and pref_data.get("ok") is True, (pref_st, pref_res)
+    try:
+        # 3. Autosave + Undo while held
+        zid3 = e2e_world.seed_two_sentence_session("20261227060405")
+        e2e_world.open_desk(e2e_page, zid3)
+        lemma_cell = e2e_page.get_by_test_id("kw-cell-lemma").first
+        auto_reqs_3: list[list[dict]] = []
+        held3: list = []
+
+        def _hold_first_auto_3(route):
+            body = route.request.post_data_json or {}
+            auto_reqs_3.append(list(body.get("deltas") or []))
+            if len(auto_reqs_3) == 1:
+                held3.append(route)
+            else:
+                route.continue_()
+
+        e2e_page.route("**/session/save", _hold_first_auto_3)
+        try:
+            _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Heim")
+            _wait_for_held_route(e2e_page, held3, 1)
+            resp3 = held3[0].fetch()
+            assert resp3.status == 200
+            _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+            expect(lemma_cell).to_have_text("Haus")
+            with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+                held3[0].fulfill(response=resp3)
+            e2e_page.wait_for_function("() => window.isDirty() === false")
+            expect(save_btn).to_be_disabled()
+            assert len(auto_reqs_3) == 2
+            assert auto_reqs_3[1][0].get("target_lemma") == "Heim"
+            assert auto_reqs_3[1][0]["value"] == "Haus"
+            assert [w["lemma"] for w in _sorted_words(e2e_world, zid3)] == ["Haus", "Baum"]
+        finally:
+            e2e_page.unroute("**/session/save")
+
+        # 4. Autosave + third spelling Villa while held
+        zid4 = e2e_world.seed_two_sentence_session("20261227060406")
+        e2e_world.open_desk(e2e_page, zid4)
+        lemma_cell = e2e_page.get_by_test_id("kw-cell-lemma").first
+        auto_reqs_4: list[list[dict]] = []
+        held4: list = []
+
+        def _hold_first_auto_4(route):
+            body = route.request.post_data_json or {}
+            auto_reqs_4.append(list(body.get("deltas") or []))
+            if len(auto_reqs_4) == 1:
+                held4.append(route)
+            else:
+                route.continue_()
+
+        e2e_page.route("**/session/save", _hold_first_auto_4)
+        try:
+            _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Heim")
+            _wait_for_held_route(e2e_page, held4, 1)
+            resp4 = held4[0].fetch()
+            assert resp4.status == 200
+            _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Villa")
+            expect(lemma_cell).to_have_text("Villa")
+            with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+                held4[0].fulfill(response=resp4)
+            e2e_page.wait_for_function("() => window.isDirty() === false")
+            expect(save_btn).to_be_disabled()
+            assert len(auto_reqs_4) == 2
+            assert auto_reqs_4[1][0].get("target_lemma") == "Heim"
+            assert auto_reqs_4[1][0]["value"] == "Villa"
+            assert [w["lemma"] for w in _sorted_words(e2e_world, zid4)] == ["Villa", "Baum"]
+        finally:
+            e2e_page.unroute("**/session/save")
+    finally:
+        e2e_world.api_request("POST", "/api/v1/config", {"section": "ui", "key": "auto_save_on_edit", "value": False})
+
+
+def test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Step 7.24 R1c & R1d: Lemma alias, case/NFC Unicode, tab position reuse, collision, selection-only, remount."""
+    from tests.e2e.conftest import E2E_MAPPING_INI, STANDARD_HEADERS
+
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+
+    # 1. R1c: Custom lemma alias (LemmaAlias), case & NFC/NFD equivalent spellings, same display position on Tab 3.
+    alias_mapping = E2E_MAPPING_INI.replace("WordSource\n", "LemmaAlias\n").replace(
+        "WordSource=lemma", "LemmaAlias=lemma"
+    ).replace(",WordSource,", ",LemmaAlias,")
+    alias_path = e2e_world.tmp_path / "anki-mapping-r1c-alias.ini"
+    alias_path.write_text(alias_mapping, encoding="utf-8")
+    orig_mapping_path = e2e_world.paths["anki_mapping_file"]
+    orig_mapping_cfg = e2e_world.config.get("settings", "anki_mapping_file")
+    e2e_world.paths["anki_mapping_file"] = alias_path
+    e2e_world.config.set("settings", "anki_mapping_file", str(alias_path))
+    try:
+        alias_headers = ["LemmaAlias" if h == "WordSource" else h for h in STANDARD_HEADERS]
+        zid_c = "20261227060407"
+        nfd_uber = "U\u0308ber"
+        nfc_lower_uber = "\u00fcber"
+        e2e_world.seed_session(
+            zid_c,
+            "Der Bäcker backt.\nDer Baum steht.",
+            [
+                [
+                    "0", "Bäcker", "Bäcker", "Bäcker", "пекарь", "/ˈbɛkɐ/", "Noun|Sg",
+                    "n.", "m", "1", "Der Bäcker backt.", "Пекарь печет.", "0",
+                ],
+                [
+                    "0", "Baum", "Baum", "Baum", "дерево", "/baʊm/", "Noun|Sg",
+                    "n.", "m", "2", "Der Baum steht.", "Дерево стоит.", "0",
+                ],
+            ],
+            headers=alias_headers,
+            row_provenances={0: "google", 1: "google"},
+        )
+        e2e_world.open_desk(e2e_page, zid_c)
+        lemma_cell = e2e_page.get_by_test_id("kw-cell-lemma").first
+        assert lemma_cell.get_attribute("data-col") == "LemmaAlias"
+
+        # Rename Sentence 1 (row position 0) to NFD "U\u0308ber" and Save.
+        _edit_cell_and_enter(e2e_page, "kw-cell-lemma", nfd_uber)
+        with e2e_world.expect_explicit_save(
+            e2e_page,
+            session_zid=zid_c,
+            delta_predicate=lambda ds: len(ds) == 1 and ds[0].get("column") == "LemmaAlias",
+            delta_label="r1c-alias-save-nfd",
+        ) as obs_c1:
+            save_btn.click()
+        assert obs_c1.deltas[0].get("target_lemma") == "Bäcker"
+        assert obs_c1.deltas[0]["value"] == nfd_uber
+        assert [w["lemma"] for w in _sorted_words(e2e_world, zid_c)] == [nfd_uber, "Baum"]
+
+        # Switch to Tab 3 (Sentence 2, same first display position) and edit its translation without saving.
+        e2e_page.get_by_test_id("kw-tab-chip-3").click()
+        expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Baum")
+        _edit_cell_and_enter(e2e_page, "kw-cell-translation", "дуб")
+        e2e_page.get_by_test_id("kw-tab-chip-2").click()
+        expect(lemma_cell).to_have_text(nfd_uber)
+
+        # Rename NFD "U\u0308ber" -> NFC lowercase "über" (same normalized key, distinct display text).
+        _edit_cell_and_enter(e2e_page, "kw-cell-lemma", nfc_lower_uber)
+        with e2e_world.expect_explicit_save(
+            e2e_page,
+            session_zid=zid_c,
+            delta_predicate=lambda ds: any(d.get("column") == "LemmaAlias" for d in ds),
+            delta_label="r1c-alias-save-nfc-lower",
+        ) as obs_c2:
+            save_btn.click()
+        lem_deltas_c2 = [d for d in obs_c2.deltas if d.get("column") == "LemmaAlias"]
+        assert len(lem_deltas_c2) == 1
+        assert lem_deltas_c2[0].get("target_lemma") == nfd_uber
+        assert lem_deltas_c2[0]["value"] == nfc_lower_uber
+        words_c2 = _sorted_words(e2e_world, zid_c)
+        assert [(w["lemma"], w["word_destination"]) for w in words_c2] == [
+            (nfc_lower_uber, "пекарь"),
+            ("Baum", "дуб"),
+        ]
+
+        # Undo once -> NFD "U\u0308ber" targeting NFC "über"; no duplicate key; Tab 3 Baum untouched.
+        _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+        expect(lemma_cell).to_have_text(nfd_uber)
+        p_c_undo = _pending_deltas(e2e_page)
+        assert len(p_c_undo) == 1 and p_c_undo[0]["column"] == "LemmaAlias"
+        assert p_c_undo[0].get("target_lemma") == nfc_lower_uber and p_c_undo[0]["value"] == nfd_uber
+        with e2e_world.expect_explicit_save(
+            e2e_page,
+            session_zid=zid_c,
+            delta_predicate=lambda ds: len(ds) == 1 and ds[0].get("value") == nfd_uber,
+            delta_label="r1c-alias-undo-nfd",
+        ):
+            save_btn.click()
+        assert [(w["lemma"], w["word_destination"]) for w in _sorted_words(e2e_world, zid_c)] == [
+            (nfd_uber, "пекарь"),
+            ("Baum", "дуб"),
+        ]
+    finally:
+        e2e_world.paths["anki_mapping_file"] = orig_mapping_path
+        e2e_world.config.set("settings", "anki_mapping_file", orig_mapping_cfg)
+
+    # 2. R1d: Reject collision on shared coordinate, selection-only Save while text pending, old reply after remount.
+    zid_d = "20261227060408"
+    e2e_world.seed_session(
+        zid_d,
+        "Beim Haus.\nDer Baum.",
+        [
+            [
+                "0", "Beim", "bei", "bei", "у", "/baɪ/", "Prep",
+                "prep.", "", "1", "Beim Haus.", "У дома.", "0",
+            ],
+            [
+                "0", "Beim", "der", "der", "этот", "/deːɐ̯/", "Art",
+                "art.", "m", "1", "Beim Haus.", "У дома.", "0",
+            ],
+            [
+                "0", "Baum", "Baum", "Baum", "дерево", "/baʊm/", "Noun|Sg",
+                "n.", "m", "2", "Der Baum.", "Дерево.", "0",
+            ],
+        ],
+        row_provenances={0: "google", 1: "google", 2: "google"},
+    )
+    e2e_world.open_desk(e2e_page, zid_d, wait_sse=True)
+    bei_lemma = e2e_page.get_by_test_id("kw-cell-lemma").nth(0)
+    der_lemma = e2e_page.get_by_test_id("kw-cell-lemma").nth(1)
+    expect(bei_lemma).to_have_text("bei")
+    expect(der_lemma).to_have_text("der")
+
+    # 2a. Collision rejection: renaming bei -> der at shared (1, 0) fails with HTTP 400; no false baseline created.
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "der", row_index=0)
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 400):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    expect(bei_lemma).to_have_text("bei")
+    expect(der_lemma).to_have_text("der")
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid_d)] == ["bei", "der", "Baum"]
+
+    # Valid rename after collision rejection still targets bei and commits cleanly.
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "neben", row_index=0)
+    with e2e_world.expect_explicit_save(
+        e2e_page,
+        session_zid=zid_d,
+        delta_predicate=lambda ds: len(ds) == 1 and ds[0].get("value") == "neben",
+        delta_label="r1d-valid-rename-after-collision",
+    ) as obs_d1:
+        save_btn.click()
+    assert obs_d1.deltas[0].get("target_lemma") == "bei"
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid_d)] == ["neben", "der", "Baum"]
+
+    # 2b. Selection-only Save while text edit is pending must NOT acknowledge the pending lemma edit.
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "nahe", row_index=0)
+    expect(save_btn).to_be_enabled()
+    e2e_page.get_by_test_id("kw-tab-chip-3").click()
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200) as sel_resp_info:
+        e2e_page.get_by_test_id("kw-lemma-row").first.click()
+    sel_req_deltas = (sel_resp_info.value.request.post_data_json or {}).get("deltas") or []
+    assert sel_req_deltas and all(d.get("column") == "DeskSelected" for d in sel_req_deltas)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    expect(e2e_page.get_by_test_id("kw-cell-lemma").nth(0)).to_have_text("nahe")
+    assert e2e_page.evaluate("() => window.isDirty()") is True
+    expect(save_btn).to_be_enabled()
+    p_after_sel = _pending_deltas(e2e_page)
+    assert len(p_after_sel) == 1 and p_after_sel[0]["column"] == "WordSource"
+    assert p_after_sel[0].get("target_lemma") == "neben" and p_after_sel[0]["value"] == "nahe"
+    words_after_sel = _sorted_words(e2e_world, zid_d)
+    assert words_after_sel[0]["lemma"] == "neben"
+    assert words_after_sel[2]["selected"] == 1
+
+    # 2b2. Real SSE reconnect while lemma edit is pending must preserve dirty edit, target, and toolbar bounds.
+    bounds_before_sse = _measure_save_toolbar_bounds(e2e_page)
+    e2e_page.evaluate(
+        "args => { window.SSEBridge.disconnect(); window.SSEBridge.connect(args.zid, args.url, args.token); }",
+        {"zid": zid_d, "url": e2e_world.base_url, "token": e2e_world.token},
+    )
+    e2e_page.wait_for_function(
+        "() => { const el = document.querySelector('[data-testid=\"kw-sse-status\"]'); "
+        "return !!el && el.getAttribute('data-sync') === 'synced'; }"
+    )
+    expect(e2e_page.get_by_test_id("kw-cell-lemma").nth(0)).to_have_text("nahe")
+    assert e2e_page.evaluate("() => window.isDirty()") is True
+    expect(save_btn).to_be_enabled()
+    p_after_sse = _pending_deltas(e2e_page)
+    assert len(p_after_sse) == 1 and p_after_sse[0]["column"] == "WordSource"
+    assert p_after_sse[0].get("target_lemma") == "neben" and p_after_sse[0]["value"] == "nahe"
+    _assert_toolbar_bounds_stable(bounds_before_sse, _measure_save_toolbar_bounds(e2e_page), "r1d-after-sse-reconnect")
+
+    # 2c. Old reply arriving after a real remount (loading /js/app.js again) cannot acknowledge the new mount.
+    held_remount: list = []
+    e2e_page.route("**/session/save", lambda r: held_remount.append(r))
+    try:
+        save_btn.click()
+        _wait_for_held_route(e2e_page, held_remount, 1)
+        resp_old = held_remount[0].fetch()
+        assert resp_old.status == 200
+
+        # Real remount of Desk runtime script (advances instance lifetime naturally without poking internals).
+        e2e_page.evaluate(
+            """() => new Promise((resolve, reject) => {
+                const s = document.createElement('script');
+                s.src = '/js/app.js?remount=1';
+                s.onload = () => resolve(true);
+                s.onerror = (err) => reject(err);
+                document.body.appendChild(s);
+            })"""
+        )
+        # On the new mount, stage a distinct pending translation edit before releasing mount 1's old reply.
+        _edit_cell_and_enter(e2e_page, "kw-cell-translation", "рядом-mount2", row_index=0)
+        expect(save_btn).to_be_enabled()
+        held_remount[0].fulfill(response=resp_old)
+        e2e_page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+
+        assert e2e_page.evaluate("() => window.isDirty()") is True
+        expect(save_btn).to_be_enabled()
+        expect(e2e_page.get_by_test_id("kw-cell-translation").nth(0)).to_have_text("рядом-mount2")
+        p_remount = _pending_deltas(e2e_page)
+        assert any(
+            d.get("column") == "WordDestination" and d.get("value") == "рядом-mount2"
+            for d in p_remount
+        ), p_remount
+    finally:
+        e2e_page.unroute("**/session/save")

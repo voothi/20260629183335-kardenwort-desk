@@ -170,28 +170,50 @@
  * @typedef {Object} Delta
  * @property {number|string} row_id - UI row identity
  * @property {number|string} token_order - Stored token coordinate
- * @property {number} sentence_idx - Stored sentence coordinate
+ * @property {number|string} sentence_idx - Stored sentence coordinate
  * @property {string} column - Persisted field or deletion command
  * @property {string|boolean} value - Submitted value
- * @property {Object} [restore] - Exact deleted-record restoration data
+ * @property {string} [target_lemma] - Exact qualified occurrence lemma display text
+ * @property {Object|Array<Object>} [restore] - Exact deleted-record restoration data
+ * @property {string} [restore_receipt] - Committed save receipt ID for deletion Undo
  */
 
 /**
  * Edit actions carry rowId/tokenOrder/sentenceIdx, column, oldValue/newValue and cell.
- * Delete actions carry matching rowIds/tokenOrders/sentenceIndices arrays.
+ * Delete actions carry matching rowIds/tokenOrders/sentenceIndices/targetLemmas arrays.
  * History records retain user intent independently of save acknowledgments.
  * @typedef {Object} HistoryAction
  * @property {'edit'|'delete'} type - Action discriminator
  * @property {number} [rowId]
- * @property {number} [tokenOrder]
- * @property {number} [sentenceIdx]
+ * @property {number|string} [tokenOrder]
+ * @property {number|string} [sentenceIdx]
  * @property {string} [column]
  * @property {any} [oldValue]
  * @property {any} [newValue]
+ * @property {string} [targetLemma]
  * @property {HTMLElement} [cell]
  * @property {Array<number>} [rowIds]
- * @property {Array<number>} [tokenOrders]
- * @property {Array<number>} [sentenceIndices]
+ * @property {Array<number|string>} [tokenOrders]
+ * @property {Array<number|string>} [sentenceIndices]
+ * @property {Array<string>} [targetLemmas]
+ */
+
+/**
+ * Pure confirmed/current history slot owned by SaveHistory.
+ * @typedef {Object} SaveHistoryEntry
+ * @property {string|boolean} value - Confirmed stored value
+ * @property {string|boolean} current - Latest local user value
+ * @property {Delta} delta - Outgoing descriptor targeting the confirmed occurrence
+ */
+
+/**
+ * Result returned by SaveHistory.applySaveAcknowledgement.
+ * @typedef {Object} SaveHistoryAcknowledgement
+ * @property {Object<string, SaveHistoryEntry>} acknowledgedValues - Rekeyed confirmed/current map
+ * @property {Array<HistoryAction>} historyStack - Retargeted actions on both sides of cursor
+ * @property {number} historyIndex - Unchanged history cursor position
+ * @property {Array<Delta>} pendingDeltas - Remaining pending edits against confirmed values
+ * @property {Object<string, Object>} renames - Indexed occurrence rename map
  */
 
 /**

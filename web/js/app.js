@@ -22,6 +22,13 @@
         return window.SelectionMembership;
     }
 
+    function requireSaveHistory() {
+        if (!window.SaveHistory) {
+            throw new Error('Required canonical SaveHistory helper is unavailable');
+        }
+        return window.SaveHistory;
+    }
+
     /** @param {unknown} str */
     function escapeHtml(str) {
         if (!str) return '';
@@ -6892,9 +6899,24 @@
             }
         }
         acceptRenderedSelection(tableRows, selectedIds);
+        var cfgLemCol = getConfiguredLemmaColName();
+        var cfgTransCol = getConfiguredTransColName();
+        var cfgInfCol = getConfiguredInflectedColName();
         for (var i = 0; i < tableRows.length; i++) {
             var r = tableRows[i];
             if (!r.getAttribute('data-testid')) r.setAttribute('data-testid', 'kw-lemma-row');
+            if (cfgLemCol && cfgLemCol !== 'WordSource') {
+                var lemAliasTd = r.querySelector('td.col-lemma[data-col="WordSource"]');
+                if (lemAliasTd) lemAliasTd.setAttribute('data-col', cfgLemCol);
+            }
+            if (cfgTransCol && cfgTransCol !== 'WordDestination') {
+                var transAliasTd = r.querySelector('td.col-translation[data-col="WordDestination"]');
+                if (transAliasTd) transAliasTd.setAttribute('data-col', cfgTransCol);
+            }
+            if (cfgInfCol && cfgInfCol !== 'WordSourceInflectedForm') {
+                var infAliasTd = r.querySelector('td.col-inflected[data-col="WordSourceInflectedForm"]');
+                if (infAliasTd) infAliasTd.setAttribute('data-col', cfgInfCol);
+            }
             var rIdStr = String(r.getAttribute('data-row-id'));
             var isHl = (r.getAttribute('data-selected') === '1' || r.classList.contains('selected') || r.classList.contains('kw-row-selected'));
             if (!initialHighlights.hasOwnProperty(rIdStr)) {
@@ -8612,9 +8634,15 @@
             projectCellValue(historyValues(action)[0], value);
         }
 
-        function projectCellValue(target, value) {
+        function projectCellValue(target, value, confirmedLemma) {
             var cell = currentHistoryCell(target);
             if (!cell) return;
+            if (requireSaveHistory().isLemmaColumn(target.column, getConfiguredLemmaColName()) && !cell.hasAttribute('data-orig-text')) {
+                var origLem = confirmedLemma != null
+                    ? String(confirmedLemma).trim()
+                    : (target.target_lemma ? String(target.target_lemma).trim() : String(cell.textContent || '').trim());
+                if (origLem) cell.setAttribute('data-orig-text', origLem);
+            }
             cell.innerHTML = '';
             var div = document.createElement('div');
             div.className = 'scrollable-cell';
@@ -8630,7 +8658,7 @@
             Object.keys(acknowledgedValues).forEach(function(key) {
                 var intent = acknowledgedValues[key];
                 if (intent.current !== intent.value && intent.delta.column !== '_delete') {
-                    projectCellValue(intent.delta, intent.current);
+                    projectCellValue(intent.delta, intent.current, intent.value);
                 }
             });
             rebuildDeltas();
@@ -8801,29 +8829,13 @@
 
         /** @param {Delta} delta */
         function deltaIdentity(delta) {
-            if (delta.sentence_idx === '' || delta.token_order === '') return ['draft', delta.row_id, delta.column].join(':');
-            var normLemma = delta.target_lemma ? String(delta.target_lemma).trim().toLowerCase() : '';
-            if (normLemma) return [delta.sentence_idx, delta.token_order, normLemma, delta.column].join(':');
-            return [delta.sentence_idx, delta.token_order, delta.column].join(':');
+            return requireSaveHistory().deltaIdentity(delta);
         }
         window.deltaIdentity = deltaIdentity;
 
         /** @param {HistoryAction} action */
         function historyValues(action) {
-            if (action.type === 'edit') {
-                var editItem = {row_id: action.rowId, token_order: action.tokenOrder,
-                    sentence_idx: action.sentenceIdx, column: action.column, value: action.newValue, original: action.oldValue, element: action.cell};
-                if (action.targetLemma) editItem.target_lemma = action.targetLemma;
-                return [editItem];
-            }
-            return action.rowIds.map(function(id, index) {
-                var delItem = {row_id: id, token_order: action.tokenOrders[index], sentence_idx: action.sentenceIndices[index],
-                    column: '_delete', value: true, original: false,
-                    element:  (document.querySelector('#lemma-table tr[data-row-id="' + id + '"]'))};
-                var delLem = action.targetLemmas && action.targetLemmas[index];
-                if (delLem) delItem.target_lemma = delLem;
-                return delItem;
-            });
+            return requireSaveHistory().actionItems(action);
         }
 
         function historyTargetMatches(row, target) {
@@ -8834,9 +8846,10 @@
             if (row.hasAttribute('data-occurrence-targets')) identity = getLookupEditTarget(row);
             if (!identity || String(identity.sentence_idx) !== String(target.sentence_idx) ||
                 String(identity.token_order) !== String(target.token_order)) return false;
-            var targetLem = target.target_lemma ? String(target.target_lemma).trim().toLowerCase() : '';
+            var sh = requireSaveHistory();
+            var targetLem = sh.normalizeLemma(target.target_lemma);
             if (targetLem) {
-                var rowLem = readRowTargetLemma(row).toLowerCase();
+                var rowLem = sh.normalizeLemma(readRowTargetLemma(row));
                 if (rowLem && rowLem !== targetLem) return false;
             }
             return true;
@@ -8848,25 +8861,17 @@
                 return historyTargetMatches(row, target);
             });
             if (rows.length !== 1) return null;
-            return Array.prototype.filter.call(rows[0].querySelectorAll('td[data-col]'), function(cell) {
+            var exact = Array.prototype.filter.call(rows[0].querySelectorAll('td[data-col]'), function(cell) {
                 return cell.getAttribute('data-col') === target.column;
             })[0] || null;
+            if (exact) return exact;
+            var meta = resolveCommittedColumnMeta(target.column);
+            return meta ? findSemanticCell(rows[0], meta.colClass, target.column, meta.aliases) : null;
         }
 
         /** @param {HistoryAction} action @param {boolean} forward @param {boolean} newAction */
         function recordUserIntent(action, forward, newAction) {
-            historyValues(action).forEach(function(value) {
-                var key = deltaIdentity(value);
-                var baseline = acknowledgedValues[key];
-                if (!baseline) {
-                    var descriptor = {row_id: value.row_id, token_order: value.token_order, sentence_idx: value.sentence_idx, column: value.column, value: value.value};
-                    if (value.target_lemma) descriptor.target_lemma = value.target_lemma;
-                    baseline = {value: value.original, current: value.original, delta: descriptor};
-                    acknowledgedValues[key] = baseline;
-                }
-                if (newAction && baseline.current === baseline.value) baseline.value = value.original;
-                baseline.current = forward ? value.value : value.original;
-            });
+            acknowledgedValues = requireSaveHistory().recordIntent(acknowledgedValues, action, forward, newAction);
         }
 
         /** @param {Delta[]} snapshot @param {SaveResponse|null|undefined} response */
@@ -9004,13 +9009,14 @@
         }
 
         function wordMatchesDeltaSentence(word, delta, normTargetLem) {
+            var sh = requireSaveHistory();
             var hasCoord = Number(delta.sentence_idx) > 0 && delta.token_order !== '' && delta.token_order !== undefined && delta.token_order !== null;
             if (hasCoord && Number(word.sentence_idx) > 0) {
                 if (String(word.sentence_idx) !== String(delta.sentence_idx) || String(word.token_order) !== String(delta.token_order)) {
                     return false;
                 }
                 if (normTargetLem && word.lemma) {
-                    var wLem = String(word.lemma).trim().toLowerCase();
+                    var wLem = sh.normalizeLemma(word.lemma);
                     if (wLem !== normTargetLem && String(word.row_id) !== String(delta.row_id)) return false;
                 }
                 return true;
@@ -9019,13 +9025,14 @@
         }
 
         function overviewWordMatchesDelta(word, matchedRowIds, delta, normTargetLem) {
+            var sh = requireSaveHistory();
             if (String(word.row_id) === String(delta.row_id)) {
-                if (!normTargetLem || !word.lemma || String(word.lemma).trim().toLowerCase() === normTargetLem) return true;
+                if (!normTargetLem || !word.lemma || sh.normalizeLemma(word.lemma) === normTargetLem) return true;
             }
             if (word.all_row_ids && matchedRowIds.length > 0) {
                 for (var i = 0; i < matchedRowIds.length; i++) {
                     if (word.all_row_ids.map(String).indexOf(matchedRowIds[i]) !== -1) {
-                        if (!normTargetLem || !word.lemma || String(word.lemma).trim().toLowerCase() === normTargetLem) return true;
+                        if (!normTargetLem || !word.lemma || sh.normalizeLemma(word.lemma) === normTargetLem) return true;
                     }
                 }
             }
@@ -9033,11 +9040,28 @@
                 for (var t = 0; t < word.occurrence_targets.length; t++) {
                     var tgt = word.occurrence_targets[t];
                     if (tgt && String(tgt.sentence_idx) === String(delta.sentence_idx) && String(tgt.token_order) === String(delta.token_order)) {
-                        if (!normTargetLem || !word.lemma || String(word.lemma).trim().toLowerCase() === normTargetLem) return true;
+                        if (!normTargetLem || !word.lemma || sh.normalizeLemma(word.lemma) === normTargetLem) return true;
                     }
                 }
             }
             return false;
+        }
+
+        function syncOccurrenceTargetLemmaList(targets, delta, normTargetLem, newLemmaVal) {
+            if (!Array.isArray(targets) || !newLemmaVal) return false;
+            var sh = requireSaveHistory();
+            var changed = false;
+            for (var i = 0; i < targets.length; i++) {
+                var tgt = targets[i];
+                if (!tgt || String(tgt.sentence_idx) !== String(delta.sentence_idx) ||
+                    String(tgt.token_order) !== String(delta.token_order)) continue;
+                if (tgt.target_lemma) {
+                    if (normTargetLem && sh.normalizeLemma(tgt.target_lemma) !== normTargetLem) continue;
+                    tgt.target_lemma = newLemmaVal;
+                    changed = true;
+                }
+            }
+            return changed;
         }
 
         function syncCommittedDeltaToAppRows(matchedSentenceRowIds, delta, meta, val, knownLemma) {
@@ -9096,9 +9120,14 @@
         function liveDomRowMatchesDelta(tr, delta) {
             if (!tr || !delta) return false;
             if (historyTargetMatches(tr, delta)) return true;
-            var normTargetLem = delta.target_lemma ? String(delta.target_lemma).trim().toLowerCase() : '';
+            var trSent = tr.getAttribute('data-sentence-idx');
+            if (Number(delta.sentence_idx) > 0 && Number(trSent) > 0 && String(trSent) !== String(delta.sentence_idx)) {
+                return false;
+            }
+            var sh = requireSaveHistory();
+            var normTargetLem = sh.normalizeLemma(delta.target_lemma);
             if (normTargetLem) {
-                var rowLem = readRowTargetLemma(tr).toLowerCase();
+                var rowLem = sh.normalizeLemma(readRowTargetLemma(tr));
                 if (rowLem && rowLem !== normTargetLem) return false;
             }
             var rIdStr = (delta.row_id !== undefined && delta.row_id !== null && String(delta.row_id) !== '') ? String(delta.row_id) : '';
@@ -9124,7 +9153,7 @@
             return vals.join(meta.wordKey === 'morphology' ? '; ' : ', ');
         }
 
-        function syncCommittedDeltaToLiveDom(delta, meta, val, overviewMergedVal) {
+        function syncCommittedDeltaToLiveDom(delta, meta, val, overviewMergedVal, keepVisibleInput) {
             var matchedCell = currentHistoryCell(delta);
             var rows = [];
             if (matchedCell && matchedCell.parentElement) {
@@ -9138,6 +9167,7 @@
                 }
             }
             var touchedOccRow = false;
+            var normOldLem = requireSaveHistory().normalizeLemma(delta.target_lemma);
             for (var i = 0; i < rows.length; i++) {
                 var tr = rows[i];
                 var td = findSemanticCell(tr, meta.colClass, delta.column, meta.aliases);
@@ -9166,11 +9196,21 @@
                     origDisplayVal = overviewMergedVal;
                 }
                 td.setAttribute('data-orig-html', escapeHtml(origDisplayVal));
-                if (!td.classList.contains('editing') && !td.classList.contains('dirty')) {
+                if (!td.classList.contains('editing') && !td.classList.contains('dirty') && !keepVisibleInput) {
                     cellDiv.textContent = origDisplayVal;
                 }
                 if (meta.colClass === 'col-lemma' && origDisplayVal) {
                     td.setAttribute('data-orig-text', origDisplayVal);
+                    if (tr.hasAttribute('data-occurrence-targets')) {
+                        try {
+                            var domTargets = JSON.parse(tr.getAttribute('data-occurrence-targets') || '[]');
+                            if (syncOccurrenceTargetLemmaList(domTargets, delta, normOldLem, origDisplayVal.trim())) {
+                                tr.setAttribute('data-occurrence-targets', JSON.stringify(domTargets));
+                            }
+                        } catch (err) {
+                            console.error('[Occurrence] Failed to sync committed lemma into data-occurrence-targets:', err);
+                        }
+                    }
                 }
                 var tokOrd = tr.getAttribute('data-token-order') || delta.token_order || '';
                 var origTip = '';
@@ -9205,11 +9245,12 @@
             return touchedOccRow;
         }
 
-        function syncCommittedDeltaToModels(delta) {
+        function syncCommittedDeltaToModels(delta, keepVisibleInput) {
             var meta = resolveCommittedColumnMeta(delta.column);
             if (!meta) return false;
+            var sh = requireSaveHistory();
             var val = (delta.value !== undefined && delta.value !== null) ? String(delta.value) : '';
-            var normTargetLem = delta.target_lemma ? String(delta.target_lemma).trim().toLowerCase() : '';
+            var normTargetLem = sh.normalizeLemma(delta.target_lemma);
             var cards = getCardModels() || [];
             var matchedSentenceRowIds = [];
             var matchedLemma = delta.target_lemma ? String(delta.target_lemma).trim() : '';
@@ -9220,6 +9261,9 @@
                     var word = card.words[w];
                     if (!wordMatchesDeltaSentence(word, delta, normTargetLem)) continue;
                     word[meta.wordKey] = val;
+                    if (meta.wordKey === 'lemma' && val.trim()) {
+                        syncOccurrenceTargetLemmaList(word.occurrence_targets, delta, normTargetLem, val.trim());
+                    }
                     clearWordPendingForField(word, meta.wordKey);
                     if (word.occurrence_data) updateOccurrenceObjectForDelta(word.occurrence_data, meta, delta, val);
                     word.row_html = null;
@@ -9247,37 +9291,43 @@
                         if (computed !== null) nextOvVal = computed;
                     }
                     ovWord[meta.wordKey] = nextOvVal;
+                    if (meta.wordKey === 'lemma' && val.trim()) {
+                        syncOccurrenceTargetLemmaList(ovWord.occurrence_targets, delta, normTargetLem, val.trim());
+                    }
                     clearWordPendingForField(ovWord, meta.wordKey);
                     ovWord.row_html = null;
                     overviewMergedVal = nextOvVal;
                 }
             }
-            return syncCommittedDeltaToLiveDom(delta, meta, val, overviewMergedVal);
+            return syncCommittedDeltaToLiveDom(delta, meta, val, overviewMergedVal, keepVisibleInput);
         }
 
         function acknowledgeValues(snapshot, response, receiptId) {
+            var sh = requireSaveHistory();
+            var lemColName = getConfiguredLemmaColName();
+            var plan = sh.applySaveAcknowledgement(
+                {acknowledgedValues: acknowledgedValues, historyStack: historyStack, historyIndex: historyIndex},
+                snapshot,
+                {lemmaColName: lemColName}
+            );
+            acknowledgedValues = plan.acknowledgedValues;
+            historyStack = plan.historyStack;
             acknowledgeFingerprint(response);
-            var lemColLower = String(getConfiguredLemmaColName() || 'WordSource').trim().toLowerCase();
             var touchedOccRow = false;
+            var nonLemmaSync = [];
+            var lemmaSync = [];
             snapshot.forEach(function(delta) {
-                if (delta.column !== 'DeskSelected') {
-                    var ackEntry = acknowledgedValues[deltaIdentity(delta)];
-                    if (ackEntry) ackEntry.value = delta.value;
-                    if (delta.column !== '_delete') {
-                        if (syncCommittedDeltaToModels(delta)) touchedOccRow = true;
-                    }
-                    var colLow = String(delta.column || '').trim().toLowerCase();
-                    if (colLow === 'wordsource' || colLow === lemColLower) {
-                        var committedLem = String(delta.value || '').trim();
-                        var trEl = document.querySelector('#lemma-table tbody tr[data-row-id="' + delta.row_id + '"]');
-                        var lemTd = trEl ? findSemanticCell(trEl, 'col-lemma', getConfiguredLemmaColName(), ['WordSource', 'lemma']) : null;
-                        if (lemTd && committedLem) lemTd.setAttribute('data-orig-text', committedLem);
-                        historyStack.forEach(function(act) {
-                            if (act && act.type === 'edit' && Number(act.rowId) === Number(delta.row_id)) act.targetLemma = committedLem;
-                        });
-                    }
-                }
+                if (!delta || delta.column === 'DeskSelected' || delta.column === '_delete') return;
+                if (sh.isLemmaColumn(delta.column, lemColName)) lemmaSync.push(delta);
+                else nonLemmaSync.push(delta);
             });
+            nonLemmaSync.concat(lemmaSync).forEach(function(delta) {
+                var keepVisible = sh.hasPendingEdit(plan, delta);
+                if (syncCommittedDeltaToModels(delta, keepVisible)) touchedOccRow = true;
+            });
+            if (lemmaSync.length > 0 && typeof syncSelectionsToCardsAndState === 'function') {
+                syncSelectionsToCardsAndState();
+            }
             var restored = (response && response.deleted_rows) || [];
             restored.forEach(function(item) {
                 var itemLookup = item;
@@ -9320,13 +9370,9 @@
         }
 
         function rebuildDeltas() {
-            deltas = [];
+            deltas = requireSaveHistory().pendingDeltas(acknowledgedValues);
             Array.prototype.forEach.call( (document.querySelectorAll('#lemma-table td.dirty')), function(cell) {
                 cell.classList.remove('dirty');
-            });
-            Object.keys(acknowledgedValues).forEach(function(key) {
-                var baseline = acknowledgedValues[key];
-                if (baseline.current !== baseline.value) deltas.push(Object.assign({}, baseline.delta, {value: baseline.current}));
             });
             deltas.forEach(markDirtyDelta);
             notifyDirtyState();
@@ -10485,6 +10531,7 @@
                 reverted = true;
             }
             if (reverted) {
+                var shRollback = requireSaveHistory();
                 for (var h = historyStack.length - 1; h >= 0; h--) {
                     var act = historyStack[h];
                     if (act && act.type === 'edit') {
@@ -10492,6 +10539,7 @@
                             if (!sd || sd.column !== act.column || Number(sd.row_id) !== Number(act.rowId)) return false;
                             if (sd.sentence_idx != null && act.sentenceIdx != null && Number(sd.sentence_idx) !== Number(act.sentenceIdx)) return false;
                             if (sd.token_order != null && act.tokenOrder != null && Number(sd.token_order) !== Number(act.tokenOrder)) return false;
+                            if (sd.target_lemma && act.targetLemma && shRollback.normalizeLemma(sd.target_lemma) !== shRollback.normalizeLemma(act.targetLemma)) return false;
                             return true;
                         });
                         if (match) {
@@ -10638,6 +10686,9 @@
             return saveState.promise.then(function() {
                 // Acknowledgment may expose a newer reversal of a submitted value.
                 if (selectionOnly || retryRead || recoverDeletion) return persistPending(selectionOnly, explicitRecovery, retainRejectedEdits);
+                if (deltas.length > 0 && !unresolvedDeletionSave && window.triggerAutoSaveOnEdit) {
+                    window.triggerAutoSaveOnEdit();
+                }
             });
         }
 

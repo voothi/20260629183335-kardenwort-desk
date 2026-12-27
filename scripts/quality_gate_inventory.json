@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "reviewed_revision": "5915ec5+step724-phase3",
-  "total_collected": 871,
+  "reviewed_revision": "595d375+step724-phase4",
+  "total_collected": 876,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -115,6 +115,18 @@
       "e2e"
     ],
     "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step723_phase2_a2_rejected_delete_batch_retains_typed_edit_http_and_native[chromium]": [
+      "e2e"
+    ],
+    "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1_saved_lemma_rename_undo_redo_translation_control_and_toolbar_bounds[chromium]": [
+      "e2e"
+    ],
+    "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]": [
+      "e2e"
+    ],
+    "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]": [
+      "e2e"
+    ],
+    "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]": [
       "e2e"
     ],
     "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_ai_reword_concurrent_edit_preserved_and_invalid_batch_rejected[chromium]": [
@@ -604,6 +616,9 @@
       "integration"
     ],
     "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8i_sec8h1_sec8h3_render_tsv_private_storage_hardlink_preview_and_render_io_guards": [
+      "integration"
+    ],
+    "tests/integration/test_controller_auth_security_and_readonly.py::test_step724_history_pure_save_history_transitions_and_invariants": [
       "integration"
     ],
     "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene": [
@@ -3107,6 +3122,10 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_smoke_inline_edit_save_overview_cqrs_and_reload[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_bridge[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step723_phase2_a2_rejected_delete_batch_retains_typed_edit_http_and_native[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1_saved_lemma_rename_undo_redo_translation_control_and_toolbar_bounds[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
       "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_ai_reword_concurrent_edit_preserved_and_invalid_batch_rejected[chromium]",
       "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_smoke_targeted_fast_reword_and_provenance[chromium]",
       "tests/e2e/test_e2e_06_retext_failover_and_retry.py::test_e2e_06_smoke_sentence_retext_with_429_provider_failover[chromium]",
@@ -3256,6 +3275,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8g_sec8f2_sec8f4_sec8f5_render_tsv_ads_cache_companion_and_render_flow_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8i_sec8h1_sec8h3_render_tsv_private_storage_hardlink_preview_and_render_io_guards",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step724_history_pure_save_history_transitions_and_invariants",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -3924,6 +3944,10 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_smoke_inline_edit_save_overview_cqrs_and_reload[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_bridge[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step723_phase2_a2_rejected_delete_batch_retains_typed_edit_http_and_native[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1_saved_lemma_rename_undo_redo_translation_control_and_toolbar_bounds[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
       "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_ai_reword_concurrent_edit_preserved_and_invalid_batch_rejected[chromium]",
       "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_smoke_targeted_fast_reword_and_provenance[chromium]",
       "tests/e2e/test_e2e_06_retext_failover_and_retry.py::test_e2e_06_smoke_sentence_retext_with_429_provider_failover[chromium]",
@@ -4073,6 +4097,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8g_sec8f2_sec8f4_sec8f5_render_tsv_ads_cache_companion_and_render_flow_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8i_sec8h1_sec8h3_render_tsv_private_storage_hardlink_preview_and_render_io_guards",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step724_history_pure_save_history_transitions_and_invariants",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -4844,6 +4869,10 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_smoke_inline_edit_save_overview_cqrs_and_reload[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_bridge[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step723_phase2_a2_rejected_delete_batch_retains_typed_edit_http_and_native[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1_saved_lemma_rename_undo_redo_translation_control_and_toolbar_bounds[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
       "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_ai_reword_concurrent_edit_preserved_and_invalid_batch_rejected[chromium]",
       "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_smoke_targeted_fast_reword_and_provenance[chromium]",
       "tests/e2e/test_e2e_06_retext_failover_and_retry.py::test_e2e_06_smoke_sentence_retext_with_429_provider_failover[chromium]",
@@ -4995,6 +5024,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8g_sec8f2_sec8f4_sec8f5_render_tsv_ads_cache_companion_and_render_flow_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8i_sec8h1_sec8h3_render_tsv_private_storage_hardlink_preview_and_render_io_guards",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step724_history_pure_save_history_transitions_and_invariants",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -5771,6 +5801,10 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_smoke_inline_edit_save_overview_cqrs_and_reload[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_bridge[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step723_phase2_a2_rejected_delete_batch_retains_typed_edit_http_and_native[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1_saved_lemma_rename_undo_redo_translation_control_and_toolbar_bounds[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
       "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_ai_reword_concurrent_edit_preserved_and_invalid_batch_rejected[chromium]",
       "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_smoke_targeted_fast_reword_and_provenance[chromium]",
       "tests/e2e/test_e2e_06_retext_failover_and_retry.py::test_e2e_06_smoke_sentence_retext_with_429_provider_failover[chromium]",
@@ -5920,6 +5954,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8g_sec8f2_sec8f4_sec8f5_render_tsv_ads_cache_companion_and_render_flow_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8i_sec8h1_sec8h3_render_tsv_private_storage_hardlink_preview_and_render_io_guards",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step724_history_pure_save_history_transitions_and_invariants",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -6257,6 +6292,10 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_escape_cancels_edit_and_ctrl_s_saves[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_bridge[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step723_phase2_a2_rejected_delete_batch_retains_typed_edit_http_and_native[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1_saved_lemma_rename_undo_redo_translation_control_and_toolbar_bounds[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
       "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_ai_reword_concurrent_edit_preserved_and_invalid_batch_rejected[chromium]",
       "tests/e2e/test_e2e_06_retext_failover_and_retry.py::test_e2e_06_stored_rate_limit_failure_retry_recovers_single_row[chromium]",
       "tests/e2e/test_e2e_06_retext_failover_and_retry.py::test_e2e_06_task_5_5_real_92col_retext_and_retry_dual_destinations_and_late_edit[chromium]",
@@ -6398,6 +6437,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8g_sec8f2_sec8f4_sec8f5_render_tsv_ads_cache_companion_and_render_flow_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8i_sec8h1_sec8h3_render_tsv_private_storage_hardlink_preview_and_render_io_guards",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step724_history_pure_save_history_transitions_and_invariants",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -7076,6 +7116,10 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_smoke_inline_edit_save_overview_cqrs_and_reload[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_bridge[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step723_phase2_a2_rejected_delete_batch_retains_typed_edit_http_and_native[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1_saved_lemma_rename_undo_redo_translation_control_and_toolbar_bounds[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
       "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_ai_reword_concurrent_edit_preserved_and_invalid_batch_rejected[chromium]",
       "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_smoke_targeted_fast_reword_and_provenance[chromium]",
       "tests/e2e/test_e2e_06_retext_failover_and_retry.py::test_e2e_06_smoke_sentence_retext_with_429_provider_failover[chromium]",
@@ -7669,6 +7713,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8g_sec8f2_sec8f4_sec8f5_render_tsv_ads_cache_companion_and_render_flow_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8i_sec8h1_sec8h3_render_tsv_private_storage_hardlink_preview_and_render_io_guards",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step724_history_pure_save_history_transitions_and_invariants",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -8381,6 +8426,10 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_smoke_inline_edit_save_overview_cqrs_and_reload[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_bridge[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step723_phase2_a2_rejected_delete_batch_retains_typed_edit_http_and_native[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1_saved_lemma_rename_undo_redo_translation_control_and_toolbar_bounds[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
       "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_ai_reword_concurrent_edit_preserved_and_invalid_batch_rejected[chromium]",
       "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_smoke_targeted_fast_reword_and_provenance[chromium]",
       "tests/e2e/test_e2e_06_retext_failover_and_retry.py::test_e2e_06_smoke_sentence_retext_with_429_provider_failover[chromium]",
@@ -8530,6 +8579,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8g_sec8f2_sec8f4_sec8f5_render_tsv_ads_cache_companion_and_render_flow_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8i_sec8h1_sec8h3_render_tsv_private_storage_hardlink_preview_and_render_io_guards",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step724_history_pure_save_history_transitions_and_invariants",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -9315,6 +9365,10 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_smoke_inline_edit_save_overview_cqrs_and_reload[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_bridge[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step723_phase2_a2_rejected_delete_batch_retains_typed_edit_http_and_native[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1_saved_lemma_rename_undo_redo_translation_control_and_toolbar_bounds[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
       "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_ai_reword_concurrent_edit_preserved_and_invalid_batch_rejected[chromium]",
       "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_smoke_targeted_fast_reword_and_provenance[chromium]",
       "tests/e2e/test_e2e_06_retext_failover_and_retry.py::test_e2e_06_smoke_sentence_retext_with_429_provider_failover[chromium]",
@@ -9464,6 +9518,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8g_sec8f2_sec8f4_sec8f5_render_tsv_ads_cache_companion_and_render_flow_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8i_sec8h1_sec8h3_render_tsv_private_storage_hardlink_preview_and_render_io_guards",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step724_history_pure_save_history_transitions_and_invariants",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -10202,6 +10257,10 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_smoke_inline_edit_save_overview_cqrs_and_reload[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_bridge[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step723_phase2_a2_rejected_delete_batch_retains_typed_edit_http_and_native[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1_saved_lemma_rename_undo_redo_translation_control_and_toolbar_bounds[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
       "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_ai_reword_concurrent_edit_preserved_and_invalid_batch_rejected[chromium]",
       "tests/e2e/test_e2e_05_reword_and_concurrency.py::test_e2e_05_smoke_targeted_fast_reword_and_provenance[chromium]",
       "tests/e2e/test_e2e_06_retext_failover_and_retry.py::test_e2e_06_smoke_sentence_retext_with_429_provider_failover[chromium]",
@@ -10351,6 +10410,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8g_sec8f2_sec8f4_sec8f5_render_tsv_ads_cache_companion_and_render_flow_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8i_sec8h1_sec8h3_render_tsv_private_storage_hardlink_preview_and_render_io_guards",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step724_history_pure_save_history_transitions_and_invariants",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",

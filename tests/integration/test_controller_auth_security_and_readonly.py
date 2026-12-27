@@ -8883,3 +8883,348 @@ def test_step723_phase8i_sec8h1_sec8h3_render_tsv_private_storage_hardlink_previ
     )
     assert desk._iter_contained_sibling_tsvs(legit_tsv, "202612270000") == []
     lstat_overrides.clear()
+
+
+def test_step724_history_pure_save_history_transitions_and_invariants() -> None:
+    """Step 7.24 Task 4.2: Pure SaveHistory state transitions, 1-to-1 rekeying, NFC/alias, & collision rejection."""
+    node_script = r"""
+'use strict';
+const assert = require('assert');
+const fs = require('fs');
+const vm = require('vm');
+
+function deepFreeze(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  Object.freeze(obj);
+  for (const key of Object.keys(obj)) {
+    deepFreeze(obj[key]);
+  }
+  return obj;
+}
+
+function plain(val) {
+  return JSON.parse(JSON.stringify(val));
+}
+
+const src = fs.readFileSync('web/js/features/save-history.js', 'utf8');
+const ctx = { window: {} };
+vm.runInNewContext(src, ctx);
+const sh = ctx.window.SaveHistory;
+assert.ok(sh && typeof sh.applySaveAcknowledgement === 'function', 'Missing window.SaveHistory API');
+
+// 1. Core R1: rename Haus -> Heim -> ack -> Undo -> ack -> Redo (frozen inputs unchanged)
+const actRename1 = deepFreeze({
+  type: 'edit', rowId: 0, tokenOrder: 0, sentenceIdx: 1,
+  column: 'WordSource', oldValue: 'Haus', newValue: 'Heim', targetLemma: 'Haus',
+});
+const ack0 = deepFreeze({});
+const ackAfterEdit = deepFreeze(sh.recordIntent(ack0, actRename1, true, true));
+assert.strictEqual(Object.keys(ack0).length, 0);
+assert.strictEqual(sh.pendingDeltas(ackAfterEdit).length, 1);
+
+const state1 = deepFreeze({ acknowledgedValues: ackAfterEdit, historyStack: [actRename1], historyIndex: 0 });
+const snap1 = deepFreeze([
+  { row_id: 0, token_order: 0, sentence_idx: 1, column: 'WordSource', target_lemma: 'Haus', value: 'Heim' },
+]);
+const optsDefault = deepFreeze({ lemmaColName: 'WordSource' });
+const res1 = sh.applySaveAcknowledgement(state1, snap1, optsDefault);
+assert.deepStrictEqual(plain(res1.pendingDeltas), []);
+assert.strictEqual(res1.historyIndex, 0);
+assert.strictEqual(res1.historyStack[0].targetLemma, 'Heim');
+assert.strictEqual(res1.historyStack[0].oldValue, 'Haus');
+assert.strictEqual(res1.historyStack[0].newValue, 'Heim');
+assert.ok(res1.acknowledgedValues['1:0:heim:WordSource']);
+assert.strictEqual(res1.acknowledgedValues['1:0:haus:WordSource'], undefined);
+assert.strictEqual(res1.acknowledgedValues['1:0:heim:WordSource'].delta.target_lemma, 'Heim');
+
+const ackAfterUndo = deepFreeze(
+  sh.recordIntent(deepFreeze(res1.acknowledgedValues), res1.historyStack[0], false, false)
+);
+const undoPending = sh.pendingDeltas(ackAfterUndo);
+assert.strictEqual(undoPending.length, 1);
+assert.strictEqual(undoPending[0].target_lemma, 'Heim');
+assert.strictEqual(undoPending[0].value, 'Haus');
+
+const resUndoSave = sh.applySaveAcknowledgement(
+  deepFreeze({ acknowledgedValues: ackAfterUndo, historyStack: res1.historyStack, historyIndex: -1 }),
+  deepFreeze(undoPending),
+  optsDefault
+);
+assert.deepStrictEqual(plain(resUndoSave.pendingDeltas), []);
+assert.strictEqual(resUndoSave.historyStack[0].targetLemma, 'Haus');
+const ackAfterRedo = sh.recordIntent(resUndoSave.acknowledgedValues, resUndoSave.historyStack[0], true, false);
+const redoPending = sh.pendingDeltas(ackAfterRedo);
+assert.strictEqual(redoPending.length, 1);
+assert.strictEqual(redoPending[0].target_lemma, 'Haus');
+assert.strictEqual(redoPending[0].value, 'Heim');
+
+// 2. Multi-column, grouped delete indices, both sides of cursor, and unsubmitted pending field survival
+const multiState = deepFreeze({
+  acknowledgedValues: {
+    '1:0:haus:WordSource': {
+      value: 'Haus', current: 'Haus',
+      delta: { row_id: 0, sentence_idx: 1, token_order: 0, column: 'WordSource', target_lemma: 'Haus', value: 'Heim' },
+    },
+    '1:0:haus:WordDestination': {
+      value: 'дом', current: 'жилище',
+      delta: {
+        row_id: 0, sentence_idx: 1, token_order: 0,
+        column: 'WordDestination', target_lemma: 'Haus', value: 'жилище',
+      },
+    },
+    '1:0:haus:_delete': {
+      value: false, current: false,
+      delta: { row_id: 0, sentence_idx: 1, token_order: 0, column: '_delete', target_lemma: 'Haus', value: true },
+    },
+    '2:0:baum:WordSource': {
+      value: 'Baum', current: 'Buche',
+      delta: { row_id: 0, sentence_idx: 2, token_order: 0, column: 'WordSource', target_lemma: 'Baum', value: 'Buche' },
+    },
+    '1:0:_delete': {
+      value: false, current: true,
+      delta: { row_id: 9, sentence_idx: 1, token_order: 0, column: '_delete', value: true },
+    },
+  },
+  historyStack: [
+    {
+      type: 'edit', rowId: 0, sentenceIdx: 1, tokenOrder: 0,
+      column: 'WordDestination', oldValue: 'дом', newValue: 'жилище', targetLemma: 'Haus',
+    },
+    {
+      type: 'edit', rowId: 0, sentenceIdx: 1, tokenOrder: 0,
+      column: 'WordSource', oldValue: 'Haus', newValue: 'Heim', targetLemma: 'Haus',
+    },
+    { type: 'delete', rowIds: [0, 0], sentenceIndices: [1, 2], tokenOrders: [0, 0], targetLemmas: ['Haus', 'Baum'] },
+    {
+      type: 'edit', rowId: 0, sentenceIdx: 2, tokenOrder: 0,
+      column: 'WordSource', oldValue: 'Baum', newValue: 'Buche', targetLemma: 'Baum',
+    },
+  ],
+  historyIndex: 0,
+});
+const multiRes = sh.applySaveAcknowledgement(multiState, snap1, optsDefault);
+// In-flight undo of Haus->Heim (current was 'Haus', value advanced to 'Heim') stays dirty!
+assert.strictEqual(multiRes.acknowledgedValues['1:0:heim:WordSource'].value, 'Heim');
+assert.strictEqual(multiRes.acknowledgedValues['1:0:heim:WordSource'].current, 'Haus');
+assert.strictEqual(sh.hasPendingEdit(multiRes, snap1[0]), true);
+// Unsubmitted translation keeps value='дом', current='жилище', moved to 'Heim'
+assert.strictEqual(multiRes.acknowledgedValues['1:0:heim:WordDestination'].value, 'дом');
+assert.strictEqual(multiRes.acknowledgedValues['1:0:heim:WordDestination'].current, 'жилище');
+assert.strictEqual(multiRes.acknowledgedValues['1:0:heim:WordDestination'].delta.target_lemma, 'Heim');
+// Qualified delete moved to Heim; unqualified group delete preserved without gaining target_lemma
+assert.strictEqual(multiRes.acknowledgedValues['1:0:heim:_delete'].delta.target_lemma, 'Heim');
+assert.strictEqual(multiRes.acknowledgedValues['1:0:_delete'].delta.target_lemma, undefined);
+// Tab 2 row sharing row_id=0 untouched!
+assert.strictEqual(multiRes.acknowledgedValues['2:0:baum:WordSource'].delta.target_lemma, 'Baum');
+// Both sides of cursor retargeted; grouped delete updates ONLY index 0 ('Haus'->'Heim'), leaves index 1 ('Baum')
+assert.strictEqual(multiRes.historyStack[0].targetLemma, 'Heim');
+assert.strictEqual(multiRes.historyStack[1].targetLemma, 'Heim');
+assert.deepStrictEqual(plain(multiRes.historyStack[2].targetLemmas), ['Heim', 'Baum']);
+assert.strictEqual(multiRes.historyStack[3].targetLemma, 'Baum');
+assert.strictEqual(multiRes.historyIndex, 0);
+
+// 3. Overlapping old/new keys: 1-to-1 swap (bei<->der) & chain (bei->tmp, der->bei) on shared coord (1,0)
+const swapState = deepFreeze({
+  acknowledgedValues: {
+    '1:0:bei:WordSource': {
+      value: 'bei', current: 'der',
+      delta: { row_id: 0, sentence_idx: 1, token_order: 0, column: 'WordSource', target_lemma: 'bei', value: 'der' },
+    },
+    '1:0:bei:WordDestination': {
+      value: 'у', current: 'при',
+      delta: {
+        row_id: 0, sentence_idx: 1, token_order: 0,
+        column: 'WordDestination', target_lemma: 'bei', value: 'при',
+      },
+    },
+    '1:0:der:WordSource': {
+      value: 'der', current: 'bei',
+      delta: { row_id: 1, sentence_idx: 1, token_order: 0, column: 'WordSource', target_lemma: 'der', value: 'bei' },
+    },
+    '1:0:der:WordDestination': {
+      value: 'этот', current: 'тот',
+      delta: {
+        row_id: 1, sentence_idx: 1, token_order: 0,
+        column: 'WordDestination', target_lemma: 'der', value: 'тот',
+      },
+    },
+  },
+  historyStack: [
+    { type: 'delete', rowIds: [0, 1], sentenceIndices: [1, 1], tokenOrders: [0, 0], targetLemmas: ['bei', 'der'] },
+  ],
+  historyIndex: 0,
+});
+const swapSnap = deepFreeze([
+  { row_id: 0, sentence_idx: 1, token_order: 0, column: 'WordSource', target_lemma: 'bei', value: 'der' },
+  { row_id: 1, sentence_idx: 1, token_order: 0, column: 'WordSource', target_lemma: 'der', value: 'bei' },
+]);
+const swapRes = sh.applySaveAcknowledgement(swapState, swapSnap, optsDefault);
+assert.strictEqual(swapRes.acknowledgedValues['1:0:der:WordDestination'].current, 'при');
+assert.strictEqual(swapRes.acknowledgedValues['1:0:bei:WordDestination'].current, 'тот');
+assert.deepStrictEqual(plain(swapRes.historyStack[0].targetLemmas), ['der', 'bei']);
+
+const chainSnap = deepFreeze([
+  { row_id: 0, sentence_idx: 1, token_order: 0, column: 'WordSource', target_lemma: 'bei', value: 'tmp' },
+  { row_id: 1, sentence_idx: 1, token_order: 0, column: 'WordSource', target_lemma: 'der', value: 'bei' },
+]);
+const chainRes = sh.applySaveAcknowledgement(swapState, chainSnap, optsDefault);
+assert.strictEqual(chainRes.acknowledgedValues['1:0:tmp:WordDestination'].current, 'при');
+assert.strictEqual(chainRes.acknowledgedValues['1:0:bei:WordDestination'].current, 'тот');
+assert.strictEqual(chainRes.acknowledgedValues['1:0:der:WordDestination'], undefined);
+assert.deepStrictEqual(plain(chainRes.historyStack[0].targetLemmas), ['tmp', 'bei']);
+
+// 4. Draft rows, custom lemma alias, NFC/NFD equivalence, case-only display update, prototype keys
+const nfdUber = 'U\u0308ber';
+const nfcLowerUber = '\u00fcber';
+const customState = deepFreeze({
+  acknowledgedValues: {
+    '1:0:\u00fcber:LemmaAlias': {
+      value: nfdUber, current: nfcLowerUber,
+      delta: {
+        row_id: 0, sentence_idx: 1, token_order: 0,
+        column: 'LemmaAlias', target_lemma: nfdUber, value: nfcLowerUber,
+      },
+    },
+    'draft:7:LemmaAlias': {
+      value: 'constructor', current: 'toString',
+      delta: {
+        row_id: 7, sentence_idx: '', token_order: '',
+        column: 'LemmaAlias', target_lemma: 'constructor', value: 'toString',
+      },
+    },
+    'draft:8:LemmaAlias': {
+      value: 'constructor', current: 'other',
+      delta: {
+        row_id: 8, sentence_idx: '', token_order: '',
+        column: 'LemmaAlias', target_lemma: 'constructor', value: 'other',
+      },
+    },
+  },
+  historyStack: [
+    {
+      type: 'edit', rowId: 0, sentenceIdx: 1, tokenOrder: 0,
+      column: 'LemmaAlias', oldValue: nfdUber, newValue: nfcLowerUber, targetLemma: nfdUber,
+    },
+    {
+      type: 'edit', rowId: 7, sentenceIdx: '', tokenOrder: '',
+      column: 'LemmaAlias', oldValue: 'constructor', newValue: 'toString', targetLemma: 'constructor',
+    },
+    {
+      type: 'edit', rowId: 8, sentenceIdx: '', tokenOrder: '',
+      column: 'LemmaAlias', oldValue: 'constructor', newValue: 'other', targetLemma: 'constructor',
+    },
+  ],
+  historyIndex: 2,
+});
+const customSnap = deepFreeze([
+  { row_id: 0, sentence_idx: 1, token_order: 0, column: 'LemmaAlias', target_lemma: nfdUber, value: nfcLowerUber },
+  {
+    row_id: 7, sentence_idx: '', token_order: '',
+    column: 'LemmaAlias', target_lemma: 'constructor', value: 'toString',
+  },
+]);
+const customRes = sh.applySaveAcknowledgement(customState, customSnap, deepFreeze({ lemmaColName: 'LemmaAlias' }));
+assert.strictEqual(Object.keys(customRes.acknowledgedValues).length, 3);
+assert.strictEqual(customRes.acknowledgedValues['1:0:\u00fcber:LemmaAlias'].delta.target_lemma, nfcLowerUber);
+assert.strictEqual(customRes.acknowledgedValues['1:0:\u00fcber:LemmaAlias'].value, nfcLowerUber);
+assert.strictEqual(customRes.acknowledgedValues['draft:7:LemmaAlias'].delta.target_lemma, 'toString');
+assert.strictEqual(customRes.acknowledgedValues['draft:8:LemmaAlias'].delta.target_lemma, 'constructor');
+assert.strictEqual(customRes.historyStack[0].targetLemma, nfcLowerUber);
+assert.strictEqual(customRes.historyStack[1].targetLemma, 'toString');
+assert.strictEqual(customRes.historyStack[2].targetLemma, 'constructor');
+
+// 5. Selection-only snapshot never acknowledges text changes
+const selOnlyRes = sh.applySaveAcknowledgement(
+  state1,
+  deepFreeze([
+    { row_id: 0, sentence_idx: 1, token_order: 0, column: 'DeskSelected', target_lemma: 'Haus', value: '1' },
+  ]),
+  optsDefault
+);
+assert.strictEqual(selOnlyRes.pendingDeltas.length, 1);
+assert.strictEqual(selOnlyRes.pendingDeltas[0].value, 'Heim');
+
+// 6. Fail-closed collision & invalid-snapshot checks leave prior state completely intact
+const collisionState = deepFreeze({
+  acknowledgedValues: {
+    '1:0:bei:WordDestination': {
+      value: 'у', current: 'при',
+      delta: {
+        row_id: 0, sentence_idx: 1, token_order: 0,
+        column: 'WordDestination', target_lemma: 'bei', value: 'при',
+      },
+    },
+    '1:0:der:WordSource': {
+      value: 'der', current: 'der',
+      delta: { row_id: 1, sentence_idx: 1, token_order: 0, column: 'WordSource', target_lemma: 'der', value: 'der' },
+    },
+  },
+  historyStack: [
+    {
+      type: 'edit', rowId: 0, sentenceIdx: 1, tokenOrder: 0,
+      column: 'WordDestination', oldValue: 'у', newValue: 'при', targetLemma: 'bei',
+    },
+  ],
+  historyIndex: 0,
+});
+assert.throws(
+  () => sh.applySaveAcknowledgement(
+    collisionState,
+    deepFreeze([
+      { row_id: 0, sentence_idx: 1, token_order: 0, column: 'WordSource', target_lemma: 'bei', value: 'der' },
+    ]),
+    optsDefault
+  ),
+  /collision/i
+);
+assert.throws(
+  () => sh.applySaveAcknowledgement(
+    swapState,
+    deepFreeze([
+      { row_id: 0, sentence_idx: 1, token_order: 0, column: 'WordSource', target_lemma: 'bei', value: 'zu' },
+      { row_id: 1, sentence_idx: 1, token_order: 0, column: 'WordSource', target_lemma: 'der', value: 'zu' },
+    ]),
+    optsDefault
+  ),
+  /duplicate|collision/i
+);
+assert.throws(
+  () => sh.applySaveAcknowledgement(
+    state1,
+    deepFreeze([
+      { row_id: 0, sentence_idx: 1, token_order: 0, column: 'WordSource', target_lemma: 'Haus', value: '   ' },
+    ]),
+    optsDefault
+  ),
+  /non-empty/i
+);
+
+process.stdout.write(JSON.stringify({ ok: true, checks: 6 }));
+"""
+    proc = subprocess.run(
+        ["node", "-e", node_script],
+        cwd=ROOT_DIR,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"Node save-history contract failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+    parsed = json.loads(proc.stdout)
+    assert parsed == {"ok": True, "checks": 6}
+
+    # Verify served web/index.html & offline kardenwort_desk.py load save-history.js once before app.js
+    index_html = (ROOT_DIR / "web" / "index.html").read_text(encoding="utf-8")
+    sh_tag = '<script src="/js/features/save-history.js"></script>'
+    sm_tag = '<script src="/js/features/selection-membership.js"></script>'
+    app_tag = '<script src="/js/app.js"></script>'
+    assert index_html.count(sh_tag) == 1, "Expected exactly one save-history.js script tag in web/index.html"
+    assert index_html.index(sm_tag) < index_html.index(sh_tag) < index_html.index(app_tag)
+
+    desk_src = (ROOT_DIR / "kardenwort_desk.py").read_text(encoding="utf-8")
+    assert desk_src.count('"features/save-history.js"') == 1
+    assert (
+        desk_src.index('"features/selection-membership.js"')
+        < desk_src.index('"features/save-history.js"')
+        < desk_src.index('"app.js"')
+    )

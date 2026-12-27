@@ -20812,6 +20812,7 @@ def render_declarative_web_shell(
         "features/retext.js",
         "features/export.js",
         "features/selection-membership.js",
+        "features/save-history.js",
         "pairing-highlight.js",
         "app.js",
     ):
