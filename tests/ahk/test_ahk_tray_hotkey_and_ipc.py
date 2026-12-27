@@ -66,6 +66,7 @@ BASE_AHK_FUNCTIONS: tuple[str, ...] = (
     "_ParseCommittedLanguageAck",
     "_ParseOptionalSplitGapLimit",
     "LoadCommittedPreferences",
+    "EnsureCommittedLanguageReady",
     "ProjectCommittedTheme",
     "SendControllerRequest",
     "CheckServerHealth",
@@ -312,6 +313,7 @@ def _build_native_harness(
     body: str,
     *,
     deadline: int = 8000,
+    recovery_poll_ms: int | None = None,
     token: str = AHK_TOKEN,
     extra_functions: tuple[str, ...] = (),
     extra_code: str = "",
@@ -356,6 +358,9 @@ def _build_native_harness(
         encoding="utf-8",
     )
 
+    recovery_poll_line = (
+        f"G_RecoveryPollMs := {recovery_poll_ms}\n" if recovery_poll_ms is not None else ""
+    )
     header = f"""#Requires AutoHotkey v2.0
 #NoTrayIcon
 G_CurrentLang := ""
@@ -385,7 +390,7 @@ G_PendingBrowserLaunches := []
 G_BrowserLaunches := []
 G_StartupTimeoutMs := {deadline}
 G_StartupPollMs := 30
-G_Initialized := false
+{recovery_poll_line}G_Initialized := false
 G_BufferedArgs := [["queued-request"]]
 G_HandledArgs := []
 G_Theme := "dark"
@@ -1240,3 +1245,461 @@ CheckRecovered() {{
     assert result["final_status"] == "Running"
     assert result["final_error"] == ""
     assert not marker.exists()
+
+
+def test_ahk_transient_startup_deadline_auto_recovers_and_drains_ipc(
+    ahk_world: AhkWorld,
+) -> None:
+    """Transient startup timeout surfaces Unavailable/'?' first, then auto-recovers and drains IPC FIFO."""
+    store = preference_store(ahk_world.server.config, ahk_world.server.resolved_paths)
+    store.set("default_language", "de")
+    before_ini = ahk_world.config_file.read_bytes()
+    unavailable_flag = ahk_world.tmp_path / "native" / "unavailable.txt"
+    unavailable_flag.parent.mkdir(parents=True, exist_ok=True)
+    unavailable_flag.touch()
+
+    with _startup_gate(ahk_world.url, lambda: not unavailable_flag.exists()) as gate:
+        script, _ = _build_native_harness(
+            ahk_world.env,
+            ahk_world.tmp_path,
+            gate.server_port,
+            """
+SetTimer(Watchdog, -4000)
+G_BufferedArgs := []
+G_LaunchInBrowser := 0
+G_OverrideSeqNum := ""
+G_OverrideZID := ""
+G_OverrideLanguage := ""
+G_Launches := []
+OnMessage(0x004A, Receive_WM_COPYDATA)
+if (A_Args.Length > 0)
+    G_BufferedArgs.Push(A_Args)
+ForwardRequest("--desk`nbuffered ipc")
+InitializeTrayMenu()
+StartServerProcess()
+stage := "wait_fail"
+SetTimer(CheckAutoRecovery, 20)
+CheckAutoRecovery() {
+    global G_Startup, G_CurrentLang, G_ServerStatus, G_CurrentHIcon
+    global G_Launches, G_Initialized, stage
+    if stage == "wait_fail" && G_Startup.phase == "failed" {
+        if G_CurrentLang != "" || G_ServerStatus == "Running"
+            Fail("Transient failure projected fabricated language or Running status")
+        if MenuLanguage() != "Current Language: Unavailable"
+            Fail("Transient failure did not show Unavailable label: " MenuLanguage())
+        expectedQ := CreateIconFromText("?", 0x808080, 0xFFFFFF)
+        matchesQ := IconPixels(expectedQ) == IconPixels(G_CurrentHIcon)
+        DllCall("DestroyIcon", "Ptr", expectedQ)
+        if !matchesQ
+            Fail("Transient failure tray icon pixels do not match '?'")
+        if G_Launches.Length != 0
+            Fail("Transient failure dispatched buffered IPC prematurely")
+        FileDelete(A_ScriptDir "\\unavailable.txt")
+        stage := "wait_recover"
+        return
+    }
+    if stage == "wait_recover" && G_Startup.phase == "ready" && G_Initialized {
+        if G_ServerStatus != "Running"
+            Fail("Auto-recovery did not project Running status: " G_ServerStatus)
+        FinishRequests(2)
+    }
+}
+""",
+            deadline=300,
+            recovery_poll_ms=80,
+            extra_functions=("Receive_WM_COPYDATA", "ExtractZidFromPath", "UrlEncodeComponent", "BuildDeskBrowserUrl"),
+            extra_code=IPC_PORTS_AHK,
+            replace_process_args=True,
+        )
+        _run_ahk(
+            ahk_world.env.exe,
+            script,
+            args=(
+                "--text-mode",
+                "single",
+                "--seq-num",
+                "4",
+                "--zid",
+                "20261215091001",
+                "--language",
+                "de",
+                "--desk",
+                "initial text",
+            ),
+        )
+
+    observed = (script.parent / "requests.txt").read_text(encoding="utf-8").splitlines()
+    assert observed == [
+        "desk|initial text|single|4|20261215091001|de",
+        "desk|buffered ipc|multi|||",
+    ]
+    assert ahk_world.config_file.read_bytes() == before_ini
+
+
+@pytest.mark.parametrize("failure", ["auth", "malformed", "config_error", "transient_then_auth"])
+def test_ahk_non_transient_startup_failures_do_not_auto_poll_or_recover(
+    ahk_world: AhkWorld,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """Non-transient failures (403, malformed, Config error, mid-recovery 403) halt polling until explicit retry."""
+    store = preference_store(ahk_world.server.config, ahk_world.server.resolved_paths)
+    store.set("default_language", "de")
+    case_dir = ahk_world.tmp_path / f"non_transient_{failure}"
+    stage_file = case_dir / "native" / "stage.txt"
+    stage_file.parent.mkdir(parents=True, exist_ok=True)
+    initial_stage = "503" if failure == "transient_then_auth" else failure
+    stage_file.write_text(initial_stage, encoding="utf-8")
+    quiet_hits: list[str] = []
+
+    secrets_target = ahk_world.tmp_path / f"secrets_{failure}.ini"
+    if failure == "config_error":
+        monkeypatch.setenv("KARDENWORT_SECRETS_FILE", str(secrets_target))
+        monkeypatch.delenv("KARDENWORT_HOME", raising=False)
+
+    def config_reply() -> tuple[int, bytes] | None:
+        mode = stage_file.read_text(encoding="utf-8").strip() if stage_file.exists() else "retry"
+        if mode == "503":
+            return 503, b"{}"
+        if mode == "auth":
+            return 403, b"{}"
+        if mode == "malformed":
+            return 200, b'{"invalid":true}'
+        if mode in ("quiet", "config_error"):
+            quiet_hits.append(mode)
+            return None
+        return None
+
+    setup_code = "LoadServerConfig()\n" if failure == "config_error" else ""
+    fix_secrets_code = (
+        f'FileAppend("[server]`napi_key = {ahk_world.token}`n", "{secrets_target}", "UTF-8-RAW")\n'
+        if failure == "config_error"
+        else ""
+    )
+    check_status_code = (
+        'if G_ServerStatus != "Config error"\n    Fail("Config error status lost: " G_ServerStatus)\n'
+        if failure == "config_error"
+        else ""
+    )
+    if failure == "transient_then_auth":
+        stage_body = """
+stage := "wait_transient"
+SetTimer(CheckStep, 20)
+CheckStep() {
+    global G_Startup, G_CurrentLang, G_ServerStatus, stage
+    if stage == "wait_transient" && G_Startup.phase == "failed" {
+        if G_Startup.recoveryPollMs != 60 || !IsObject(G_Startup.recoveryTimer)
+            Fail("Transient failure did not arm recoveryTimer")
+        SetStage("auth")
+        stage := "wait_auth_halt"
+        return
+    }
+    if stage == "wait_auth_halt" && !IsObject(G_Startup.recoveryTimer) && InStr(G_ServerStatus, "403") {
+        if G_CurrentLang != "" || MenuLanguage() != "Current Language: Unavailable"
+            Fail("Mid-recovery 403 did not remain Unavailable")
+        SetStage("quiet")
+        stage := "quiet_wait"
+        SetTimer(CheckQuiet, -300)
+        return
+    }
+    if stage == "retry" && G_Startup.phase == "ready" {
+        AssertCommitted("de")
+        ExitApp(0)
+    }
+}
+"""
+    else:
+        stage_body = f"""
+stage := "wait_fail"
+SetTimer(CheckStep, 20)
+CheckStep() {{
+    global G_Startup, G_CurrentLang, G_ServerStatus, stage
+    if stage == "wait_fail" && G_Startup.phase == "failed" {{
+        if G_Startup.recoveryPollMs != 60
+            Fail("recoveryPollMs was not wired into DeskStartup")
+        if IsObject(G_Startup.recoveryTimer)
+            Fail("Non-transient failure armed recoveryTimer unexpectedly")
+        if G_CurrentLang != "" || MenuLanguage() != "Current Language: Unavailable"
+            Fail("Non-transient failure did not show Unavailable")
+        {check_status_code}
+        {fix_secrets_code}
+        SetStage("quiet")
+        stage := "quiet_wait"
+        SetTimer(CheckQuiet, -300)
+        return
+    }}
+    if stage == "retry" && G_Startup.phase == "ready" {{
+        AssertCommitted("de")
+        ExitApp(0)
+    }}
+}}
+"""
+
+    with _startup_gate(ahk_world.url, lambda: True, config_reply=config_reply) as gate:
+        script, _ = _build_native_harness(
+            ahk_world.env,
+            case_dir,
+            gate.server_port,
+            f"""
+SetTimer(Watchdog, -5000)
+InitializeTrayMenu()
+{setup_code}StartServerProcess()
+{stage_body}
+CheckQuiet() {{
+    global G_Startup, G_CurrentLang, G_ServerStatus, stage
+    if G_Startup.phase != "failed" || G_CurrentLang != ""
+        Fail("Non-transient failure unexpectedly auto-recovered")
+    if IsObject(G_Startup.recoveryTimer)
+        Fail("Non-transient failure still had active recoveryTimer")
+    {check_status_code}
+    SetStage("retry")
+    stage := "retry"
+    RetryStartupPreferences()
+}}
+""",
+            deadline=250,
+            recovery_poll_ms=60,
+            token="" if failure == "config_error" else AHK_TOKEN,
+            extra_code="""
+SetStage(val) {
+    tmp := A_ScriptDir "\\stage.tmp"
+    try FileDelete(tmp)
+    FileAppend(val, tmp, "UTF-8-RAW")
+    FileMove(tmp, A_ScriptDir "\\stage.txt", 1)
+}
+""",
+        )
+        _run_ahk(ahk_world.env.exe, script)
+
+    assert quiet_hits == []
+    assert store.get("default_language") == "de"
+
+
+def test_ahk_trigger_smart_action_recovers_on_demand_and_fails_closed_when_unavailable(
+    ahk_world: AhkWorld,
+) -> None:
+    """TriggerSmartAction recovers committed language on demand when healthy and fails closed when unavailable."""
+    store = preference_store(ahk_world.server.config, ahk_world.server.resolved_paths)
+    store.set("default_language", "de")
+    case_dir = ahk_world.tmp_path / "hotkey_on_demand"
+    mode_file = case_dir / "native" / "mode.txt"
+    mode_file.parent.mkdir(parents=True, exist_ok=True)
+    mode_file.write_text("503", encoding="utf-8")
+    blocked_hits: list[str] = []
+    render_calls: list[str] = []
+
+    def config_reply() -> tuple[int, bytes] | None:
+        mode = mode_file.read_text(encoding="utf-8").strip() if mode_file.exists() else "ok"
+        if mode == "503":
+            return 503, b"{}"
+        if mode == "403":
+            return 403, b'{"status":"error","error_code":"TOKEN_INVALID"}'
+        if mode == "malformed":
+            return 200, b'{"invalid":true}'
+        if mode == "blocked_check":
+            blocked_hits.append(mode)
+            return None
+        return None
+
+    def post_reply(path: str, _headers: Any, raw: bytes) -> tuple[int, bytes] | None:
+        if path == "/api/v1/render":
+            render_calls.append(raw.decode("utf-8"))
+            return 200, b'{"html_b64":"b2s="}'
+        return None
+
+    stubs = """
+SetMode(val) {
+    tmp := A_ScriptDir "\\mode.tmp"
+    try FileDelete(tmp)
+    FileAppend(val, tmp, "UTF-8-RAW")
+    FileMove(tmp, A_ScriptDir "\\mode.txt", 1)
+}
+SmartCopy(*) {
+    global G_SmartCopyCalls
+    G_SmartCopyCalls += 1
+    A_Clipboard := "Haus"
+    return true
+}
+LaunchKardenwortWindow(text, mode) {
+    global G_NativeLaunches, G_CurrentLang
+    G_NativeLaunches.Push(text "|" mode "|" G_CurrentLang)
+    return true
+}
+LaunchBrowserTab(*) {
+    global G_BrowserCalls
+    G_BrowserCalls += 1
+    return true
+}
+TrayTip(text := "", *) {
+    global G_TrayTips
+    G_TrayTips.Push(text)
+}
+"""
+    with _startup_gate(ahk_world.url, lambda: True, config_reply=config_reply, post_reply=post_reply) as gate:
+        script, _ = _build_native_harness(
+            ahk_world.env,
+            case_dir,
+            gate.server_port,
+            """
+SetTimer(Watchdog, -5000)
+G_PressCount := 0
+G_CapturedText := ""
+G_TapSingleMode := "single"
+G_TapDoubleMode := "multi"
+G_MultiTapTimeout := 40
+G_LaunchInBrowser := 0
+G_SplitGapLimit := 60
+G_WindowCount := 0
+G_SmartCopyCalls := 0
+G_BrowserCalls := 0
+G_NativeLaunches := []
+G_TrayTips := []
+InitializeTrayMenu()
+StartServerProcess()
+stage := "wait_fail"
+SetTimer(CheckHotkeyRecovery, 20)
+CheckHotkeyRecovery() {
+    global G_Startup, G_CurrentLang, G_ServerStatus, G_ServerEnabled
+    global G_SmartCopyCalls, G_PressCount, G_CapturedText, G_TrayTips
+    global G_HandledArgs, G_Initialized, G_NativeLaunches, G_BrowserCalls, stage
+    if stage == "wait_fail" && G_Startup.phase == "failed" {
+        ; 1. Offline / 503 fails closed with zero SmartCopy
+        if TriggerSmartAction() || G_CurrentLang != "" || G_SmartCopyCalls != 0 || G_PressCount != 0
+            Fail("Offline TriggerSmartAction did not fail closed")
+        lastTip := G_TrayTips.Length ? G_TrayTips[G_TrayTips.Length] : ""
+        if lastTip != "Committed language is unavailable. Capture cancelled."
+            Fail("Offline TriggerSmartAction missing cancel TrayTip")
+
+        ; 2. 403 auth rejection fails closed with zero SmartCopy
+        SetMode("403")
+        if TriggerSmartAction() || G_CurrentLang != "" || G_SmartCopyCalls != 0 || G_PressCount != 0
+            Fail("403 TriggerSmartAction did not fail closed")
+        if !InStr(G_ServerStatus, "403")
+            Fail("403 TriggerSmartAction did not surface HTTP 403 status: " G_ServerStatus)
+
+        ; 3. Malformed snapshot fails closed with zero SmartCopy
+        SetMode("malformed")
+        if TriggerSmartAction() || G_CurrentLang != "" || G_SmartCopyCalls != 0 || G_PressCount != 0
+            Fail("Malformed TriggerSmartAction did not fail closed")
+
+        ; 4. Config error and disabled server fail closed without hitting controller
+        SetMode("blocked_check")
+        G_ServerStatus := "Config error"
+        if TriggerSmartAction() || G_CurrentLang != "" || G_SmartCopyCalls != 0 || G_ServerStatus != "Config error"
+            Fail("Config error TriggerSmartAction did not fail closed")
+        G_ServerStatus := "Preferences unavailable (startup deadline)"
+        G_ServerEnabled := false
+        if TriggerSmartAction() || G_CurrentLang != "" || G_SmartCopyCalls != 0
+            Fail("Disabled TriggerSmartAction did not fail closed")
+        G_ServerEnabled := true
+
+        ; 5. Healthy controller recovers committed language on first keypress
+        SetMode("ok")
+        if !TriggerSmartAction()
+            Fail("Healthy TriggerSmartAction did not recover on first keypress")
+        if G_CurrentLang != "de" || G_Startup.phase != "ready" || G_ServerStatus != "Running"
+            Fail("Healthy TriggerSmartAction did not reconcile startup readiness")
+        if G_SmartCopyCalls != 1 || G_CapturedText != "Haus"
+            Fail("Healthy TriggerSmartAction did not execute SmartCopy")
+        AssertCommitted("de")
+        stage := "wait_drain"
+        return
+    }
+    if stage == "wait_drain" && G_Initialized && G_HandledArgs.Length == 1 && G_NativeLaunches.Length == 1 {
+        if G_NativeLaunches[1] != "Haus|single|de" || G_BrowserCalls != 0
+            Fail("Unexpected hotkey launch: " G_NativeLaunches[1])
+        ExitApp(0)
+    }
+}
+""",
+            deadline=250,
+            recovery_poll_ms=0,
+            extra_functions=("TriggerSmartAction", "HandleSmartAction", "FetchHtmlViaHttp"),
+            extra_code=stubs,
+        )
+        _run_ahk(ahk_world.env.exe, script)
+
+    assert blocked_hits == []
+    assert render_calls == []
+    assert store.get("default_language") == "de"
+
+
+def test_ahk_set_language_promotes_failed_startup_to_ready_and_drains_buffered_work(
+    ahk_world: AhkWorld,
+) -> None:
+    """Successful SetLanguage after startup failure promotes G_Startup to ready, Running, and drains buffered work."""
+    store = preference_store(ahk_world.server.config, ahk_world.server.resolved_paths)
+    store.set("default_language", "de")
+    before_ini = ahk_world.config_file.read_bytes()
+    case_dir = ahk_world.tmp_path / "set_language_promote"
+    unavailable_flag = case_dir / "native" / "unavailable.txt"
+    unavailable_flag.parent.mkdir(parents=True, exist_ok=True)
+    unavailable_flag.touch()
+
+    def forward_post(path: str, headers: Any, raw: bytes) -> tuple[int, bytes] | None:
+        if path != "/api/v1/set-language":
+            return None
+        req = Request(
+            ahk_world.url + path,
+            data=raw,
+            headers={
+                "X-API-Token": headers.get("X-API-Token", ""),
+                "Content-Type": headers.get("Content-Type", "application/json; charset=utf-8"),
+            },
+            method="POST",
+        )
+        try:
+            resp = urlopen(req, timeout=5)
+        except Exception as exc:
+            if not hasattr(exc, "code"):
+                raise
+            resp = exc
+        with resp:
+            return resp.status, resp.read()
+
+    with _startup_gate(ahk_world.url, lambda: not unavailable_flag.exists(), post_reply=forward_post) as gate:
+        script, _ = _build_native_harness(
+            ahk_world.env,
+            case_dir,
+            gate.server_port,
+            """
+SetTimer(Watchdog, -5000)
+G_BufferedArgs := [["queued-before-set-lang"]]
+InitializeTrayMenu()
+StartServerProcess()
+stage := "wait_fail"
+SetTimer(CheckSetLanguagePromote, 20)
+CheckSetLanguagePromote() {
+    global G_Startup, G_CurrentLang, G_ServerStatus, G_Initialized, G_HandledArgs, stage
+    if stage == "wait_fail" && G_Startup.phase == "failed" {
+        if G_CurrentLang != "" || G_ServerStatus == "Running" || G_Initialized || G_HandledArgs.Length != 0
+            Fail("Failed startup state invalid before SetLanguage")
+        if MenuLanguage() != "Current Language: Unavailable"
+            Fail("Failed startup did not show Unavailable before SetLanguage")
+        FileDelete(A_ScriptDir "\\unavailable.txt")
+        if !SetLanguage("fr")
+            Fail("SetLanguage(fr) failed against healthy controller")
+        if G_CurrentLang != "fr"
+            Fail("SetLanguage(fr) did not update G_CurrentLang")
+        if G_Startup.phase != "ready"
+            Fail("SetLanguage(fr) left G_Startup.phase=" G_Startup.phase)
+        if IsObject(G_Startup.recoveryTimer)
+            Fail("SetLanguage(fr) left recoveryTimer armed")
+        if G_ServerStatus != "Running"
+            Fail("SetLanguage(fr) did not set G_ServerStatus=Running: " G_ServerStatus)
+        AssertCommitted("fr")
+        stage := "wait_drain"
+        return
+    }
+    if stage == "wait_drain" && G_Initialized && G_HandledArgs.Length == 1 {
+        ExitApp(0)
+    }
+}
+""",
+            deadline=250,
+            recovery_poll_ms=5000,
+        )
+        _run_ahk(ahk_world.env.exe, script)
+
+    assert store.get("default_language") == "fr"
+    assert ahk_world.config_file.read_bytes() == before_ini
