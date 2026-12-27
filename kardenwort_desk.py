@@ -26038,32 +26038,87 @@ def _narrow_tsv_edit_matches(
     ]
 
 
+def _tsv_build_unique_headers_lower(headers: Sequence[str]) -> Dict[str, int]:
+    if not headers:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "TSV file is missing a header row")
+    headers_lower: Dict[str, int] = {}
+    for idx, raw_h in enumerate(headers):
+        norm = str(raw_h).strip().lower()
+        if not norm:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, "TSV header row contains an empty column name")
+        if norm in headers_lower:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Duplicate TSV header column '{raw_h}'")
+        headers_lower[norm] = idx
+    return headers_lower
+
+
+def _tsv_unique_candidate_norms(candidates: Sequence[Optional[str]]) -> List[str]:
+    norms: List[str] = []
+    seen: Set[str] = set()
+    for cand in candidates:
+        if not cand:
+            continue
+        norm = str(cand).strip().lower()
+        if norm and norm not in seen:
+            seen.add(norm)
+            norms.append(norm)
+    return norms
+
+
+def _tsv_find_unique_role_header_index(
+    headers_lower: Dict[str, int],
+    candidates: Sequence[Optional[str]],
+    role_label: str,
+) -> int:
+    matched = [headers_lower[norm] for norm in _tsv_unique_candidate_norms(candidates) if norm in headers_lower]
+    if len(matched) > 1:
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            f"Ambiguous TSV {role_label} header: multiple matching columns present",
+        )
+    if not matched:
+        return -1
+    return matched[0]
+
+
 def _tsv_resolve_save_header_plan(headers: Sequence[str], mapping: Any, editable_cols: Sequence[str]) -> Dict[str, Any]:
     headers_list = list(headers)
-    headers_lower = {str(h).strip().lower(): idx for idx, h in enumerate(headers_list)}
+    headers_lower = _tsv_build_unique_headers_lower(headers_list)
     role_fields = get_role_fields(mapping, headers_list)
     selected_col_name = role_fields.get("selected") or resolve_selected_column(mapping)
     editable_lower = {c.strip().lower() for c in editable_cols if c.strip()}
     editable_lower.add(selected_col_name.strip().lower())
-    sent_col_idx = _tsv_find_header_index(
+    sent_col_idx = _tsv_find_unique_role_header_index(
         headers_lower,
         [
             role_fields.get("sentence_index"),
             *_tsv_mapped_role_names(mapping, "sentence_index"),
             "sentencesourceindex", "sentenceindex", "sentence_index", "sentence_idx",
         ],
+        "sentence_index",
     )
-    tok_col_idx = _tsv_find_header_index(
+    tok_col_idx = _tsv_find_unique_role_header_index(
         headers_lower,
         [
             role_fields.get("token_order"),
             *_tsv_mapped_role_names(mapping, "token_order"),
             "tokenorder", "token_order",
         ],
+        "token_order",
     )
-    lemma_col_idx = _tsv_find_header_index(
+    primary_lemma_names = [
+        name for name in _tsv_mapped_role_names(mapping, "lemma")
+        if name.lower() != "wordsource2"
+    ]
+    lemma_col_idx = _tsv_find_unique_role_header_index(
         headers_lower,
-        [role_fields.get("lemma"), *_tsv_mapped_role_names(mapping, "lemma"), "wordsource", "lemma"],
+        [role_fields.get("lemma"), *primary_lemma_names, "wordsource", "lemma"],
+        "lemma",
+    )
+    _tsv_find_unique_role_header_index(
+        headers_lower,
+        [role_fields.get("selected"), *_tsv_mapped_role_names(mapping, "selected"), "deskselected", "selected"],
+        "selected",
     )
     return {
         "headers": headers_list,
@@ -26230,6 +26285,12 @@ def _tsv_validate_restore_delta(
     return list(records)
 
 
+def _tsv_row_lemma_cell(row: Sequence[str], lemma_col_idx: int) -> str:
+    if lemma_col_idx < 0 or len(row) <= lemma_col_idx:
+        return ""
+    return row[lemma_col_idx]
+
+
 def _plan_tsv_delete_or_restore_delta(
     delta: Mapping[str, Any],
     original_rows: Sequence[Sequence[str]],
@@ -26243,14 +26304,25 @@ def _plan_tsv_delete_or_restore_delta(
         records = _tsv_validate_restore_delta(delta, header_plan, eff_s, norm_lemma)
         return {"kind": "restore", "delta": delta, "records": records}
     target_idx = _tsv_resolve_target_idx(original_rows, header_plan, delta, parsed_row_id, eff_s, norm_lemma)
-    return {"kind": "delete", "delta": delta, "target_idx": target_idx}
+    pre_lemma = _tsv_row_lemma_cell(original_rows[target_idx], header_plan["lemma_col_idx"])
+    return {
+        "kind": "delete",
+        "delta": delta,
+        "target_idx": target_idx,
+        "eff_s": eff_s,
+        "pre_lemma": pre_lemma,
+    }
 
 
 def _format_tsv_cell_edit_value(col_name: str, val: Any, is_selection: bool, mapping: Any) -> str:
+    if is_selection:
+        if not isinstance(val, (str, int, bool)):
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Selection column '{col_name}' value is invalid.")
+        return "1" if selection_is_selected(val) else ""
+    if not isinstance(val, str):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"TSV edit value for column '{col_name}' must be a string.")
     if _is_gender_edit_column(col_name, mapping):
         return _grammar_normalize_gender_code(val) or ""
-    if is_selection:
-        return "1" if selection_is_selected(val) else ""
     return val
 
 
@@ -26356,12 +26428,115 @@ def _apply_tsv_planned_edit(working_rows: List[List[str]], op: Dict[str, Any]) -
     row[col_idx] = op["value"]
 
 
+def _resolve_tsv_deleted_target_lemma(
+    op: Dict[str, Any],
+    captured_values: Sequence[str],
+    header_plan: Dict[str, Any],
+) -> Optional[str]:
+    """Derive the deletion-time target_lemma for a qualified working TSV Delete."""
+    req_target = op["delta"].get("target_lemma")
+    if req_target is None:
+        return None
+    lemma_col_idx = header_plan["lemma_col_idx"]
+    if lemma_col_idx < 0:
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            "TSV is missing required lemma header for qualified deletion result",
+        )
+    actual_lemma = _tsv_row_lemma_cell(captured_values, lemma_col_idx)
+    if actual_lemma == op.get("pre_lemma"):
+        return req_target
+    SqliteStorageAdapter._parse_opt_target_lemma(actual_lemma)
+    return actual_lemma
+
+
+def _build_tsv_deleted_row_item(
+    op: Dict[str, Any],
+    captured_values: List[str],
+    header_plan: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Build the returned TSV deleted_rows entry without mutating the submitted delta."""
+    effective_target = _resolve_tsv_deleted_target_lemma(op, captured_values, header_plan)
+    item = dict(op["delta"], restore=[{"row_id": op["target_idx"], "values": captured_values}])
+    if effective_target is not None:
+        item["target_lemma"] = effective_target
+    return item
+
+
+def _verify_single_tsv_deletion_inverse(
+    op: Dict[str, Any],
+    del_item: Dict[str, Any],
+    header_plan: Dict[str, Any],
+) -> None:
+    """Verify one produced TSV deletion item passes strict restore validation."""
+    inv_delta = dict(del_item, value=False)
+    try:
+        inv_norm_lemma = SqliteStorageAdapter._parse_opt_target_lemma(inv_delta.get("target_lemma"))
+        _tsv_validate_restore_delta(inv_delta, header_plan, op.get("eff_s"), inv_norm_lemma)
+    except StructuredError as exc:
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            f"TSV deletion result cannot be safely reversed: {exc.message}",
+        ) from exc
+
+
+def _collect_tsv_occ_keys(
+    rows: Sequence[Sequence[str]],
+    header_plan: Dict[str, Any],
+) -> Set[Tuple[str, str, str]]:
+    keys: Set[Tuple[str, str, str]] = set()
+    for row in rows:
+        key = _extract_tsv_row_occ_key(row, header_plan)
+        if key is not None:
+            keys.add(key)
+    return keys
+
+
+def _verify_tsv_produced_deletion_keys(
+    final_rows: Sequence[Sequence[str]],
+    produced_restore_records: Sequence[Mapping[str, Any]],
+    header_plan: Dict[str, Any],
+) -> None:
+    """Reject any produced TSV deletion inverse colliding with surviving rows or sibling deletions."""
+    if header_plan["sent_col_idx"] < 0 or header_plan["tok_col_idx"] < 0:
+        return
+    occupied_keys = _collect_tsv_occ_keys(final_rows, header_plan)
+    for rec in produced_restore_records:
+        key = _extract_tsv_row_occ_key(rec["values"], header_plan)
+        if key is None:
+            continue
+        if key in occupied_keys:
+            raise StructuredError(
+                ErrorCode.INVALID_PAYLOAD,
+                f"TSV deletion result produces colliding occurrence {key}",
+            )
+        occupied_keys.add(key)
+
+
+def _verify_tsv_produced_deletions(
+    final_rows: Sequence[Sequence[str]],
+    produced_deletions: Sequence[Tuple[Dict[str, Any], Dict[str, Any]]],
+    header_plan: Dict[str, Any],
+) -> None:
+    """Verify every produced TSV deletion inverse is valid, reconstructible, and non-colliding."""
+    if not produced_deletions:
+        return
+    produced_restore_records: List[Dict[str, Any]] = []
+    for op, del_item in produced_deletions:
+        _verify_single_tsv_deletion_inverse(op, del_item, header_plan)
+        produced_restore_records.extend(del_item["restore"])
+    _reconstruct_tsv_rows_checked(list(final_rows), produced_restore_records)
+    _verify_tsv_produced_deletion_keys(final_rows, produced_restore_records, header_plan)
+
+
 def _apply_single_tsv_save_op(
     op: Dict[str, Any],
     working_rows: List[List[str]],
     deleted_indices: Set[int],
     deleted_rows: List[Dict[str, Any]],
     restore_records: List[Dict[str, Any]],
+    header_plan: Dict[str, Any],
+    produced_deletions: List[Tuple[Dict[str, Any], Dict[str, Any]]],
 ) -> Tuple[bool, bool]:
     kind = op["kind"]
     if kind == "edit":
@@ -26370,7 +26545,9 @@ def _apply_single_tsv_save_op(
     if kind == "delete":
         idx = op["target_idx"]
         deleted_indices.add(idx)
-        deleted_rows.append(dict(op["delta"], restore=[{"row_id": idx, "values": list(working_rows[idx])}]))
+        del_item = _build_tsv_deleted_row_item(op, list(working_rows[idx]), header_plan)
+        deleted_rows.append(del_item)
+        produced_deletions.append((op, del_item))
         return False, False
     restore_records.extend(op["records"])
     deleted_rows.append(dict(op["delta"], restore=[]))
@@ -26387,11 +26564,12 @@ def _apply_tsv_save_plan(
     deleted_indices: Set[int] = set()
     deleted_rows: List[Dict[str, Any]] = []
     restore_records: List[Dict[str, Any]] = []
+    produced_deletions: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
     sel_flags: List[bool] = []
     uniq_flags: List[bool] = []
     for op in planned_ops:
         op_sel, op_uniq = _apply_single_tsv_save_op(
-            op, working_rows, deleted_indices, deleted_rows, restore_records
+            op, working_rows, deleted_indices, deleted_rows, restore_records, header_plan, produced_deletions
         )
         sel_flags.append(op_sel)
         uniq_flags.append(op_uniq)
@@ -26399,6 +26577,7 @@ def _apply_tsv_save_plan(
     final_rows = _reconstruct_tsv_rows_checked(remaining, restore_records)
     if any(uniq_flags):
         _validate_tsv_final_occurrence_uniqueness(final_rows, header_plan)
+    _verify_tsv_produced_deletions(final_rows, produced_deletions, header_plan)
     return final_rows, deleted_rows, any(sel_flags)
 
 

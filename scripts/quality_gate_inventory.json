@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "reviewed_revision": "c426d36+step724-phase2",
-  "total_collected": 869,
+  "reviewed_revision": "5915ec5+step724-phase3",
+  "total_collected": 871,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -1170,6 +1170,12 @@
       "integration"
     ],
     "tests/integration/test_projects_trash_and_export.py::test_step723_phase8i_sec8h2_execute_export_bounded_companion_and_classify_tsv_guards": [
+      "integration"
+    ],
+    "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_direct_and_cli_renamed_deletion_roundtrip": [
+      "integration"
+    ],
+    "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_strict_rejections_races_and_transfer_guards": [
       "integration"
     ],
     "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity": [
@@ -3414,6 +3420,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8g_sec8f3_paired_zero_inode_non_regular_and_hardlink_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8i_sec8h2_execute_export_bounded_companion_and_classify_tsv_guards",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_direct_and_cli_renamed_deletion_roundtrip",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_strict_rejections_races_and_transfer_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -4229,6 +4237,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8g_sec8f3_paired_zero_inode_non_regular_and_hardlink_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8i_sec8h2_execute_export_bounded_companion_and_classify_tsv_guards",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_direct_and_cli_renamed_deletion_roundtrip",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_strict_rejections_races_and_transfer_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -5149,6 +5159,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8g_sec8f3_paired_zero_inode_non_regular_and_hardlink_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8i_sec8h2_execute_export_bounded_companion_and_classify_tsv_guards",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_direct_and_cli_renamed_deletion_roundtrip",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_strict_rejections_races_and_transfer_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -6073,6 +6085,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8g_sec8f3_paired_zero_inode_non_regular_and_hardlink_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8i_sec8h2_execute_export_bounded_companion_and_classify_tsv_guards",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_direct_and_cli_renamed_deletion_roundtrip",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_strict_rejections_races_and_transfer_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -6549,6 +6563,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8g_sec8f3_paired_zero_inode_non_regular_and_hardlink_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8i_sec8h2_execute_export_bounded_companion_and_classify_tsv_guards",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_direct_and_cli_renamed_deletion_roundtrip",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_strict_rejections_races_and_transfer_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -7818,6 +7834,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8g_sec8f3_paired_zero_inode_non_regular_and_hardlink_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8i_sec8h2_execute_export_bounded_companion_and_classify_tsv_guards",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_direct_and_cli_renamed_deletion_roundtrip",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_strict_rejections_races_and_transfer_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -8677,6 +8695,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8g_sec8f3_paired_zero_inode_non_regular_and_hardlink_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8i_sec8h2_execute_export_bounded_companion_and_classify_tsv_guards",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_direct_and_cli_renamed_deletion_roundtrip",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_strict_rejections_races_and_transfer_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -9608,6 +9628,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8g_sec8f3_paired_zero_inode_non_regular_and_hardlink_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8i_sec8h2_execute_export_bounded_companion_and_classify_tsv_guards",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_direct_and_cli_renamed_deletion_roundtrip",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_strict_rejections_races_and_transfer_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -10494,6 +10516,8 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8g_sec8f3_paired_zero_inode_non_regular_and_hardlink_guards",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8i_sec8h2_execute_export_bounded_companion_and_classify_tsv_guards",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_direct_and_cli_renamed_deletion_roundtrip",
+      "tests/integration/test_projects_trash_and_export.py::test_step724_phase3_r3_working_tsv_strict_rejections_races_and_transfer_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",

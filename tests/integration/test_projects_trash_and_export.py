@@ -9729,6 +9729,807 @@ def test_step723_phase2_a7_working_tsv_strict_selectors_headers_and_multi_row_un
     assert res_undo["fingerprint"] == fp_restored
 
 
+def _step724_p3_independent_read(
+    tsv_file: Path,
+) -> tuple[bytes, list[str], list[str], list[list[str]], str, bool, str]:
+    import kardenwort_tsv_contracts as tsv_contracts
+    from kardenwort_desk import compute_content_fingerprint
+
+    raw = tsv_file.read_bytes()
+    has_bom, eol = tsv_contracts.detect_tsv_file_conventions(raw)
+    comments_r, headers_r, rows_r = tsv_contracts.parse_logical_tsv_stream(
+        tsv_contracts.decode_strict_utf8(raw)
+    )
+    return raw, comments_r, headers_r, rows_r, compute_content_fingerprint(rows_r), has_bom, eol
+
+
+def _step724_p3_make_owned_tsv_env(
+    root: Path,
+    *,
+    mapping_path: Path | None = None,
+) -> tuple[Path, configparser.ConfigParser, dict[str, Any], Path]:
+    root.mkdir(parents=True, exist_ok=True)
+    results_dir = root / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    favorites_dir = root / "favorites"
+    favorites_dir.mkdir(parents=True, exist_ok=True)
+    secrets_path = root / "secrets.ini"
+    secrets_path.write_text("", encoding="utf-8")
+    eff_mapping = mapping_path or (ROOT_DIR / "anki-mapping.ini")
+    cfg_path = root / "config.ini"
+    cfg_obj = configparser.ConfigParser(allow_no_value=True, interpolation=None)
+    cfg_obj.read_dict({
+        "storage": {
+            "backend": "tsv",
+            "sqlite_db_path": str(root / "unused.db"),
+        },
+        "secrets": {"secrets_file": str(secrets_path)},
+        "environment": {"kardenwort_workspace": str(root)},
+        "project_structure": {
+            "generated_results_dir": str(results_dir),
+            "anki_mapping_file": str(eff_mapping),
+        },
+        "settings": {
+            "anki_mapping_file": str(eff_mapping),
+            "favorites_output_dir": str(favorites_dir),
+            "results_dir": str(results_dir),
+        },
+    })
+    with cfg_path.open("w", encoding="utf-8") as fh:
+        cfg_obj.write(fh)
+    cfg, paths, _, _ = desk.load_config(str(cfg_path))
+    cfg.set("storage", "backend", "tsv")
+    cfg.set("settings", "results_dir", str(results_dir))
+    paths = dict(paths, storage_backend="tsv", results_dir=results_dir, anki_mapping_file=eff_mapping)
+    return cfg_path, cfg, paths, results_dir
+
+
+def _step724_p3_run_cli_edit_save(
+    cfg_path: Path,
+    deltas_path: Path,
+    zid: str,
+    lang: str,
+    tsv_file: Path,
+    tmp_dir: Path,
+) -> tuple[int, str, str, dict[str, Any]]:
+    import os
+    import subprocess
+    import sys
+
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    for key in ("SSLKEYLOGFILE", "PYTEST_ADDOPTS", "KARDENWORT_SECRETS_FILE"):
+        env.pop(key, None)
+    env["TEMP"] = str(tmp_dir)
+    env["TMP"] = str(tmp_dir)
+    cmd = [
+        sys.executable,
+        "-B",
+        str(Path(desk.__file__).resolve()),
+        "--config",
+        str(cfg_path),
+        "edit-save",
+        "--deltas",
+        str(deltas_path),
+        "--zid",
+        zid,
+        "--language",
+        lang,
+        "--tsv",
+        str(tsv_file),
+    ]
+    proc = subprocess.run(cmd, cwd=str(ROOT_DIR), env=env, capture_output=True, text=True, timeout=60)
+    raw_json = (proc.stdout.strip() if proc.returncode == 0 else proc.stderr.strip()) or "{}"
+    parsed = json.loads(raw_json)
+    return proc.returncode, proc.stdout, proc.stderr, parsed
+
+
+def test_step724_phase3_r3_working_tsv_direct_and_cli_renamed_deletion_roundtrip(tmp_path: Path) -> None:
+    """Step 7.24 Phase 3 (R3, R3a, R3b): Working TSV rename+Delete returns directly reversible Undo."""
+    import copy
+    import kardenwort_tsv_contracts as tsv_contracts
+    from kardenwort_desk import core_edit_save, save_tsv_rows_safely
+
+    default_headers = [
+        "TokenOrder", "SentenceSourceIndex", "SentenceSource", "Quotation",
+        "WordSource", "WordDestination", "DeskSelected",
+    ]
+    base_rows = [
+        ["0", "1", "Das Haus ist gross.", "Haus", "Haus", "дом", "1"],
+        ["0", "2", "Der Baum ist alt.", "Baum", "Baum", "дерево", "0"],
+    ]
+
+    # 1. R3 Direct API (default headers): rename Haus->Heim + Delete Haus, then reverse ONLY value=False
+    _, cfg_d, paths_d, res_d = _step724_p3_make_owned_tsv_env(tmp_path / "r3_direct")
+    tsv_dir = res_d / "20261227130001-r3dir.de.tsv"
+    save_tsv_rows_safely(tsv_dir, [], default_headers, base_rows)
+    _, _, _, _, fp0, _, _ = _step724_p3_independent_read(tsv_dir)
+
+    act1_batch = [
+        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+         "column": "WordSource", "value": "Heim"},
+        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+         "column": "_delete", "value": True},
+    ]
+    act1_snapshot = copy.deepcopy(act1_batch)
+    res1 = core_edit_save(tsv_dir, act1_batch, cfg_d, paths_d, fingerprint=fp0, zid="20261227130001", language="de")
+    assert act1_batch == act1_snapshot  # submitted request must remain immutable
+    assert res1["status"] == "success"
+    assert len(res1["deleted_rows"]) == 1
+    _, _, _, rows1, fp1, _, _ = _step724_p3_independent_read(tsv_dir)
+    assert rows1 == [base_rows[1]]
+    assert res1["fingerprint"] == fp1
+
+    emitted = res1["deleted_rows"][0]
+    assert emitted["target_lemma"] == "Heim"
+    assert emitted["row_id"] == 0 and emitted["sentence_idx"] == 1 and emitted["token_order"] == 0
+    assert emitted["column"] == "_delete" and emitted["value"] is True
+    assert emitted["restore"] == [
+        {"row_id": 0, "values": ["0", "1", "Das Haus ist gross.", "Haus", "Heim", "дом", "1"]}
+    ]
+
+    undo_item = dict(emitted, value=False)
+    res2 = core_edit_save(tsv_dir, [undo_item], cfg_d, paths_d, fingerprint=fp1, zid="20261227130001", language="de")
+    assert res2["status"] == "success"
+    _, _, _, rows2, fp2, _, _ = _step724_p3_independent_read(tsv_dir)
+    assert rows2 == [
+        ["0", "1", "Das Haus ist gross.", "Haus", "Heim", "дом", "1"],
+        ["0", "2", "Der Baum ist alt.", "Baum", "Baum", "дерево", "0"],
+    ]
+    assert res2["fingerprint"] == fp2
+
+    # Chained rename before Delete uses last applicable edit (Heim -> Huette -> Domizil)
+    chain_batch = [
+        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+         "column": "WordSource", "value": "Huette"},
+        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+         "column": "WordSource", "value": "Domizil"},
+        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+         "column": "_delete", "value": True},
+    ]
+    chain_res = core_edit_save(
+        tsv_dir, chain_batch, cfg_d, paths_d, fingerprint=fp2, zid="20261227130001", language="de"
+    )
+    assert chain_res["deleted_rows"][0]["target_lemma"] == "Domizil"
+    chain_undo = core_edit_save(
+        tsv_dir, [dict(chain_res["deleted_rows"][0], value=False)],
+        cfg_d, paths_d, fingerprint=chain_res["fingerprint"], zid="20261227130001", language="de",
+    )
+    _, _, _, rows_chain, fp_chain, _, _ = _step724_p3_independent_read(tsv_dir)
+    assert rows_chain[0][4] == "Domizil" and rows_chain[1][4] == "Baum"
+    assert chain_undo["fingerprint"] == fp_chain
+
+    # Ordinary qualified delete without rename keeps request target; unqualified delete omits target_lemma
+    ord_del = core_edit_save(
+        tsv_dir,
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Domizil",
+          "column": "_delete", "value": True}],
+        cfg_d, paths_d, fingerprint=fp_chain, zid="20261227130001", language="de",
+    )
+    assert ord_del["deleted_rows"][0]["target_lemma"] == "Domizil"
+    ord_undo = core_edit_save(
+        tsv_dir, [dict(ord_del["deleted_rows"][0], value=False)],
+        cfg_d, paths_d, fingerprint=ord_del["fingerprint"], zid="20261227130001", language="de",
+    )
+    unq_del = core_edit_save(
+        tsv_dir,
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "column": "_delete", "value": True}],
+        cfg_d, paths_d, fingerprint=ord_undo["fingerprint"], zid="20261227130001", language="de",
+    )
+    assert "target_lemma" not in unq_del["deleted_rows"][0]
+    unq_undo = core_edit_save(
+        tsv_dir, [dict(unq_del["deleted_rows"][0], value=False)],
+        cfg_d, paths_d, fingerprint=unq_del["fingerprint"], zid="20261227130001", language="de",
+    )
+    _, _, _, rows_unq, fp_unq, _, _ = _step724_p3_independent_read(tsv_dir)
+    assert rows_unq == rows_chain and unq_undo["fingerprint"] == fp_unq
+
+    # 2. R3 Real Subprocess CLI (default headers) on a separate fresh copy
+    cli_root = tmp_path / "r3_cli_default"
+    cfg_cli_path, _, _, res_cli = _step724_p3_make_owned_tsv_env(cli_root)
+    tsv_cli = res_cli / "20261227130002-r3cli.de.tsv"
+    save_tsv_rows_safely(tsv_cli, [], default_headers, base_rows)
+    a1_json = cli_root / "action1_rename_delete.json"
+    a1_json.write_text(json.dumps(act1_snapshot, ensure_ascii=False), encoding="utf-8")
+    rc1, _, _, out1 = _step724_p3_run_cli_edit_save(
+        cfg_cli_path, a1_json, "20261227130002", "de", tsv_cli, cli_root / "t"
+    )
+    assert rc1 == 0 and out1["status"] == "success", out1
+    _, _, _, cli_rows1, cli_fp1, _, _ = _step724_p3_independent_read(tsv_cli)
+    assert cli_rows1 == [base_rows[1]] and out1["fingerprint"] == cli_fp1
+    cli_emitted = out1["deleted_rows"][0]
+    assert cli_emitted["target_lemma"] == "Heim"
+    assert cli_emitted["restore"] == [
+        {"row_id": 0, "values": ["0", "1", "Das Haus ist gross.", "Haus", "Heim", "дом", "1"]}
+    ]
+
+    a2_json = cli_root / "action2_undo_delete.json"
+    a2_json.write_text(json.dumps([dict(cli_emitted, value=False)], ensure_ascii=False), encoding="utf-8")
+    rc2, _, _, out2 = _step724_p3_run_cli_edit_save(
+        cfg_cli_path, a2_json, "20261227130002", "de", tsv_cli, cli_root / "t"
+    )
+    assert rc2 == 0 and out2["status"] == "success", out2
+    _, _, _, cli_rows2, cli_fp2, _, _ = _step724_p3_independent_read(tsv_cli)
+    assert cli_rows2 == [
+        ["0", "1", "Das Haus ist gross.", "Haus", "Heim", "дом", "1"],
+        ["0", "2", "Der Baum ist alt.", "Baum", "Baum", "дерево", "0"],
+    ]
+    assert out2["fingerprint"] == cli_fp2
+
+    # 3. R3a Mapped/reordered headers (lemma after unrelated column), BOM, CRLF, comments, multiline, unknown cols
+    mapped_ini = tmp_path / "r3a_mapped_anki.ini"
+    mapped_ini.write_text(
+        "[fields]\nUnknownNote\nSentIdx\nTokPos\nQuotation\nOtherExtra\nLemmaCol\nTransCol\nSelFlag\n#HashCol\n\n"
+        "[desk_columns]\nLemmaCol = lemma\nTransCol = word_translation\nSelFlag = selected\n\n"
+        "[fields_mapping.word]\nSentIdx = sentence_index\nTokPos = token_order\n\n"
+        "[desk_editable]\neditable_columns = LemmaCol, TransCol, SelFlag\n",
+        encoding="utf-8",
+    )
+    r3a_comments = ["# r3a preamble 1", "# r3a preamble 2"]
+    r3a_headers = [
+        "UnknownNote", "SentIdx", "TokPos", "Quotation",
+        "OtherExtra", "LemmaCol", "TransCol", "SelFlag", "#HashCol",
+    ]
+    r3a_multiline = 'line1\nline2\r\n"quoted"\t[Error] keep literal'
+    r3a_rows = [
+        [r3a_multiline, "1", "0", "Haus", "extra-1", "Haus", "дом", "0", "#hash-haus"],
+        ["plain-2", "2", "0", "Baum", "extra-2", "Baum", "дерево", "0", "#hash-baum"],
+    ]
+    r3a_act1 = [
+        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+         "column": "DeskSelected", "value": "1"},  # selection alias targeting SelFlag
+        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+         "column": "LemmaCol", "value": "Heim"},
+        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+         "column": "_delete", "value": True},
+    ]
+
+    # 3a. Direct API on mapped/reordered lossless fixture
+    _, cfg_m, paths_m, res_m = _step724_p3_make_owned_tsv_env(tmp_path / "r3a_direct", mapping_path=mapped_ini)
+    tsv_map_dir = res_m / "20261227130003-r3amap.de.tsv"
+    tsv_map_dir.write_bytes(
+        tsv_contracts.serialize_logical_tsv(
+            r3a_comments, r3a_headers, r3a_rows, line_ending="\r\n", include_bom=True
+        ).encode("utf-8")
+    )
+    _, _, _, _, fp_m0, bom_m0, eol_m0 = _step724_p3_independent_read(tsv_map_dir)
+    assert bom_m0 is True and eol_m0 == "\r\n"
+
+    res_m1 = core_edit_save(
+        tsv_map_dir, r3a_act1, cfg_m, paths_m, fingerprint=fp_m0, zid="20261227130003", language="de"
+    )
+    assert res_m1["deleted_rows"][0]["target_lemma"] == "Heim"
+    res_m2 = core_edit_save(
+        tsv_map_dir, [dict(res_m1["deleted_rows"][0], value=False)],
+        cfg_m, paths_m, fingerprint=res_m1["fingerprint"], zid="20261227130003", language="de",
+    )
+    _, c_m2, h_m2, rows_m2, fp_m2, bom_m2, eol_m2 = _step724_p3_independent_read(tsv_map_dir)
+    assert bom_m2 is True and eol_m2 == "\r\n"
+    assert c_m2 == r3a_comments and h_m2 == r3a_headers
+    assert rows_m2 == [
+        [r3a_multiline, "1", "0", "Haus", "extra-1", "Heim", "дом", "1", "#hash-haus"],
+        ["plain-2", "2", "0", "Baum", "extra-2", "Baum", "дерево", "0", "#hash-baum"],
+    ]
+    assert res_m2["fingerprint"] == fp_m2
+
+    # 3b. Real subprocess CLI on mapped/reordered lossless fixture
+    mcli_root = tmp_path / "r3a_cli_mapped"
+    cfg_mcli, _, _, res_mcli = _step724_p3_make_owned_tsv_env(mcli_root, mapping_path=mapped_ini)
+    tsv_map_cli = res_mcli / "20261227130004-r3amcli.de.tsv"
+    tsv_map_cli.write_bytes(
+        tsv_contracts.serialize_logical_tsv(
+            r3a_comments, r3a_headers, r3a_rows, line_ending="\r\n", include_bom=True
+        ).encode("utf-8")
+    )
+    ma1_json = mcli_root / "action1_mapped.json"
+    ma1_json.write_text(json.dumps(r3a_act1, ensure_ascii=False), encoding="utf-8")
+    mrc1, _, _, mout1 = _step724_p3_run_cli_edit_save(
+        cfg_mcli, ma1_json, "20261227130004", "de", tsv_map_cli, mcli_root / "t"
+    )
+    assert mrc1 == 0 and mout1["deleted_rows"][0]["target_lemma"] == "Heim", mout1
+    ma2_json = mcli_root / "action2_mapped.json"
+    ma2_json.write_text(
+        json.dumps([dict(mout1["deleted_rows"][0], value=False)], ensure_ascii=False), encoding="utf-8"
+    )
+    mrc2, _, _, mout2 = _step724_p3_run_cli_edit_save(
+        cfg_mcli, ma2_json, "20261227130004", "de", tsv_map_cli, mcli_root / "t"
+    )
+    assert mrc2 == 0 and mout2["status"] == "success", mout2
+    _, c_mc2, h_mc2, rows_mc2, fp_mc2, bom_mc2, eol_mc2 = _step724_p3_independent_read(tsv_map_cli)
+    assert bom_mc2 is True and eol_mc2 == "\r\n" and c_mc2 == r3a_comments and h_mc2 == r3a_headers
+    assert rows_mc2 == rows_m2 and mout2["fingerprint"] == fp_mc2
+
+    # 3c. [fields_mapping.word]-only custom lemma mapping & default WordSource+WordSource2 positive control
+    fm_ini = tmp_path / "r3a_fm_only.ini"
+    fm_ini.write_text(
+        "[fields]\nNoteCol\nTokenOrder\nSentenceSourceIndex\nCustomHeadword\nWordDestination\nDeskSelected\n\n"
+        "[fields_mapping.word]\nCustomHeadword = lemma\n\n"
+        "[desk_editable]\neditable_columns = CustomHeadword, WordDestination, DeskSelected\n",
+        encoding="utf-8",
+    )
+    _, cfg_fm, paths_fm, res_fm = _step724_p3_make_owned_tsv_env(tmp_path / "r3a_fm", mapping_path=fm_ini)
+    tsv_fm = res_fm / "20261227130005-r3afm.de.tsv"
+    save_tsv_rows_safely(
+        tsv_fm,
+        [],
+        ["NoteCol", "TokenOrder", "SentenceSourceIndex", "CustomHeadword", "WordDestination", "DeskSelected"],
+        [["n0", "0", "1", "Haus", "дом", "1"], ["n1", "0", "2", "Baum", "дерево", "0"]],
+    )
+    fm_del = core_edit_save(
+        tsv_fm,
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+             "column": "CustomHeadword", "value": "Heim"},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+             "column": "_delete", "value": True},
+        ],
+        cfg_fm, paths_fm, zid="20261227130005", language="de",
+    )
+    assert fm_del["deleted_rows"][0]["target_lemma"] == "Heim"
+    fm_undo = core_edit_save(
+        tsv_fm, [dict(fm_del["deleted_rows"][0], value=False)],
+        cfg_fm, paths_fm, fingerprint=fm_del["fingerprint"], zid="20261227130005", language="de",
+    )
+    _, _, _, rows_fm, fp_fm, _, _ = _step724_p3_independent_read(tsv_fm)
+    assert [r[3] for r in rows_fm] == ["Heim", "Baum"] and fm_undo["fingerprint"] == fp_fm
+
+    # Real default anki-mapping.ini with BOTH WordSource and WordSource2 MUST remain valid
+    tsv_ws2 = res_d / "20261227130006-ws2.de.tsv"
+    save_tsv_rows_safely(
+        tsv_ws2,
+        [],
+        ["TokenOrder", "SentenceSourceIndex", "Quotation", "WordSource", "WordSource2",
+         "WordDestination", "DeskSelected"],
+        [
+            ["0", "1", "Haus", "Haus", "Haus2", "дом", "1"],
+            ["0", "2", "Baum", "Baum", "Baum2", "дерево", "0"],
+        ],
+    )
+    ws2_del = core_edit_save(
+        tsv_ws2,
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+             "column": "WordSource", "value": "Heim"},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+             "column": "_delete", "value": True},
+        ],
+        cfg_d, paths_d, zid="20261227130006", language="de",
+    )
+    assert ws2_del["deleted_rows"][0]["target_lemma"] == "Heim"
+    ws2_undo = core_edit_save(
+        tsv_ws2, [dict(ws2_del["deleted_rows"][0], value=False)],
+        cfg_d, paths_d, fingerprint=ws2_del["fingerprint"], zid="20261227130006", language="de",
+    )
+    _, _, _, rows_ws2, fp_ws2, _, _ = _step724_p3_independent_read(tsv_ws2)
+    assert rows_ws2[0][3] == "Heim" and rows_ws2[0][4] == "Haus2" and ws2_undo["fingerprint"] == fp_ws2
+
+    # 4. R3b Multi-row delete (first row + renamed final row), reverse-order restore, Beim shared token,
+    #    and qualified row-only edit + rename-delete roundtrip
+    tsv_r3b = res_d / "20261227130007-r3b.de.tsv"
+    r3b_init = [
+        ["0", "1", "Beim Haus und Baum.", "Beim", "bei", "pri", "1"],
+        ["0", "1", "Beim Haus und Baum.", "Beim", "der", "art", "0"],
+        ["1", "1", "Beim Haus und Baum.", "Haus", "Haus", "дом", "0"],
+        ["2", "1", "Beim Haus und Baum.", "Baum", "Baum", "дерево", "1"],
+    ]
+    save_tsv_rows_safely(tsv_r3b, [], default_headers, r3b_init)
+    _, _, _, _, fp_b0, _, _ = _step724_p3_independent_read(tsv_r3b)
+
+    res_b1 = core_edit_save(
+        tsv_r3b,
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "bei",
+             "column": "_delete", "value": True},
+            {"row_id": 3, "sentence_idx": 1, "token_order": 2, "target_lemma": "Baum",
+             "column": "WordSource", "value": "Birke"},
+            {"row_id": 3, "sentence_idx": 1, "token_order": 2, "target_lemma": "Baum",
+             "column": "WordDestination", "value": "берёза"},
+            {"row_id": 3, "sentence_idx": 1, "token_order": 2, "target_lemma": "Baum",
+             "column": "_delete", "value": True},
+        ],
+        cfg_d, paths_d, fingerprint=fp_b0, zid="20261227130007", language="de",
+    )
+    _, _, _, rows_b1, fp_b1, _, _ = _step724_p3_independent_read(tsv_r3b)
+    assert [r[4] for r in rows_b1] == ["der", "Haus"]
+    assert rows_b1[0] == r3b_init[1]  # shared-token sibling der untouched
+    assert len(res_b1["deleted_rows"]) == 2
+    item_bei, item_birke = res_b1["deleted_rows"]
+    assert item_bei["target_lemma"] == "bei" and item_bei["restore"][0]["row_id"] == 0
+    assert item_birke["target_lemma"] == "Birke" and item_birke["restore"][0]["row_id"] == 3
+
+    # Reverse-order restore (final row Birke before first row bei) restores exact logical order
+    res_b2 = core_edit_save(
+        tsv_r3b,
+        [dict(item_birke, value=False), dict(item_bei, value=False)],
+        cfg_d, paths_d, fingerprint=fp_b1, zid="20261227130007", language="de",
+    )
+    _, _, _, rows_b2, fp_b2, _, _ = _step724_p3_independent_read(tsv_r3b)
+    assert rows_b2 == [
+        r3b_init[0],
+        r3b_init[1],
+        r3b_init[2],
+        ["2", "1", "Beim Haus und Baum.", "Baum", "Birke", "берёза", "1"],
+    ]
+    assert res_b2["fingerprint"] == fp_b2
+
+    # Allowed qualified row-only edit & qualified row-only rename+Delete+Undo
+    res_ro_edit = core_edit_save(
+        tsv_r3b,
+        [{"row_id": 2, "target_lemma": "Haus", "column": "WordDestination", "value": "жилище"}],
+        cfg_d, paths_d, fingerprint=fp_b2, zid="20261227130007", language="de",
+    )
+    res_ro_del = core_edit_save(
+        tsv_r3b,
+        [
+            {"row_id": 2, "target_lemma": "Haus", "column": "WordSource", "value": "Heim"},
+            {"row_id": 2, "target_lemma": "Haus", "column": "_delete", "value": True},
+        ],
+        cfg_d, paths_d, fingerprint=res_ro_edit["fingerprint"], zid="20261227130007", language="de",
+    )
+    assert res_ro_del["deleted_rows"][0]["target_lemma"] == "Heim"
+    res_ro_undo = core_edit_save(
+        tsv_r3b, [dict(res_ro_del["deleted_rows"][0], value=False)],
+        cfg_d, paths_d, fingerprint=res_ro_del["fingerprint"], zid="20261227130007", language="de",
+    )
+    _, _, _, rows_b3, fp_b3, _, _ = _step724_p3_independent_read(tsv_r3b)
+    assert [r[4] for r in rows_b3] == ["bei", "der", "Heim", "Birke"]
+    assert rows_b3[2][5] == "жилище" and res_ro_undo["fingerprint"] == fp_b3
+
+
+def test_step724_phase3_r3_working_tsv_strict_rejections_races_and_transfer_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7.24 Phase 3 (R3c, R3d): Strict validation, ambiguous headers, races, failed replace, and v3 guard."""
+    import os
+    import kardenwort_tsv_contracts as tsv_contracts
+    from kardenwort_desk import core_edit_save, save_tsv_rows_safely
+
+    headers = [
+        "TokenOrder", "SentenceSourceIndex", "SentenceSource", "Quotation",
+        "WordSource", "WordDestination", "DeskSelected",
+    ]
+    base_rows = [
+        ["0", "1", "Das Haus ist gross.", "Haus", "Haus", "дом", "1"],
+        ["0", "2", "Der Baum ist alt.", "Baum", "Baum", "дерево", "0"],
+    ]
+    cfg_path, cfg, paths, results_dir = _step724_p3_make_owned_tsv_env(tmp_path / "r3cd")
+
+    # 1. R3c: Altered inverse (Haus substituted for Heim) & strict selector/type/boolean/position/batch controls
+    tsv_c = results_dir / "20261227130010-r3c.de.tsv"
+    save_tsv_rows_safely(tsv_c, [], headers, base_rows)
+    _, _, _, _, fp_c0, _, _ = _step724_p3_independent_read(tsv_c)
+
+    del_res = core_edit_save(
+        tsv_c,
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+             "column": "WordSource", "value": "Heim"},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+             "column": "_delete", "value": True},
+        ],
+        cfg, paths, fingerprint=fp_c0, zid="20261227130010", language="de",
+    )
+    raw_short, _, _, _, fp_short, _, _ = _step724_p3_independent_read(tsv_c)
+    good_emitted = del_res["deleted_rows"][0]
+    assert good_emitted["target_lemma"] == "Heim"
+
+    valid_baum_edit = {
+        "row_id": 0, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+        "column": "WordDestination", "value": "should-not-commit",
+    }
+    altered_haus_undo = dict(good_emitted, target_lemma="Haus", value=False)
+    for bad_batch in (
+        [altered_haus_undo],
+        [valid_baum_edit, altered_haus_undo],
+        # Wrong token & foreign sentence on Undo and on edit
+        [dict(good_emitted, token_order=9, value=False)],
+        [valid_baum_edit, dict(good_emitted, token_order=9, value=False)],
+        [dict(good_emitted, sentence_idx=2, value=False)],
+        [valid_baum_edit, dict(good_emitted, sentence_idx=2, value=False)],
+        [valid_baum_edit, {"row_id": 0, "sentence_idx": 2, "token_order": 9, "target_lemma": "Baum",
+                           "column": "WordDestination", "value": "bad-tok"}],
+        [valid_baum_edit, {"row_id": 0, "sentence_idx": 9, "token_order": 0, "target_lemma": "Baum",
+                           "column": "WordDestination", "value": "bad-sent"}],
+        # Invalid cell types on restore and on edit
+        [valid_baum_edit, dict(good_emitted, value=False, restore=[{"row_id": 0, "values": [123, "1"]}])],
+        [valid_baum_edit, {"row_id": 0, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+                           "column": "WordSource", "value": 123}],
+        [valid_baum_edit, {"row_id": 0, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+                           "column": "WordDestination", "value": ["bad"]}],
+        # Bad booleans
+        [valid_baum_edit, {"row_id": 0, "sentence_idx": 2, "token_order": 0, "column": "_delete", "value": "false"}],
+        [valid_baum_edit, {"row_id": 0, "sentence_idx": 2, "token_order": 0, "column": "_delete", "value": 1}],
+        [valid_baum_edit, {"row_id": 0, "sentence_idx": 2, "token_order": 0, "overview": "false",
+                           "column": "DeskSelected", "value": "1"}],
+        [valid_baum_edit, {"row_id": True, "column": "_delete", "value": True}],
+        # Duplicate & impossible restore positions
+        [valid_baum_edit, dict(good_emitted, value=False,
+                               restore=[good_emitted["restore"][0], good_emitted["restore"][0]])],
+        [valid_baum_edit, dict(good_emitted, value=False,
+                               restore=[{"row_id": 99, "values": list(good_emitted["restore"][0]["values"])}])],
+        [valid_baum_edit, dict(good_emitted, value=False,
+                               restore=[{"row_id": -1, "values": list(good_emitted["restore"][0]["values"])}])],
+        # Double Delete & edit after Delete
+        [
+            valid_baum_edit,
+            {"row_id": 0, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+             "column": "_delete", "value": True},
+            {"row_id": 0, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+             "column": "_delete", "value": True},
+        ],
+        [
+            valid_baum_edit,
+            {"row_id": 0, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+             "column": "_delete", "value": True},
+            {"row_id": 0, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+             "column": "WordDestination", "value": "late"},
+        ],
+    ):
+        with pytest.raises(StructuredError):
+            core_edit_save(tsv_c, bad_batch, cfg, paths, fingerprint=fp_short, zid="20261227130010", language="de")
+        raw_now, _, _, _, fp_now, _, _ = _step724_p3_independent_read(tsv_c)
+        assert raw_now == raw_short and fp_now == fp_short, bad_batch
+
+    # Altered inverse via real subprocess CLI exits 1 with INVALID_PAYLOAD and leaves bytes unchanged
+    bad_cli_json = tmp_path / "r3cd" / "bad_altered_inverse.json"
+    bad_cli_json.write_text(json.dumps([altered_haus_undo], ensure_ascii=False), encoding="utf-8")
+    rc_bad, _, _, err_bad = _step724_p3_run_cli_edit_save(
+        cfg_path, bad_cli_json, "20261227130010", "de", tsv_c, tmp_path / "r3cd" / "t"
+    )
+    assert rc_bad == 1 and err_bad["error_code"] == "INVALID_PAYLOAD"
+    assert "TSV Undo lemma mismatch" in err_bad["message"]
+    assert tsv_c.read_bytes() == raw_short
+
+    # Unrepresentable blank renamed deletion & colliding shared-token deletion inverses reject pre-write
+    tsv_col = results_dir / "20261227130011-r3col.de.tsv"
+    save_tsv_rows_safely(
+        tsv_col,
+        [],
+        headers,
+        [
+            ["0", "1", "Beim Haus.", "Beim", "bei", "pri", "1"],
+            ["0", "1", "Beim Haus.", "Beim", "der", "art", "0"],
+        ],
+    )
+    raw_col0, _, _, _, fp_col0, _, _ = _step724_p3_independent_read(tsv_col)
+    for bad_inv_batch in (
+        # Blank lemma before qualified Delete
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "bei",
+             "column": "WordSource", "value": "   "},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "bei",
+             "column": "_delete", "value": True},
+        ],
+        # Renamed deletion collides with surviving sibling (1, 0, der)
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "bei",
+             "column": "WordSource", "value": "der"},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "bei",
+             "column": "_delete", "value": True},
+        ],
+        # Two renamed deletions collide with each other at (1, 0, neu)
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "bei",
+             "column": "WordSource", "value": "neu"},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "bei",
+             "column": "_delete", "value": True},
+            {"row_id": 1, "sentence_idx": 1, "token_order": 0, "target_lemma": "der",
+             "column": "WordSource", "value": "neu"},
+            {"row_id": 1, "sentence_idx": 1, "token_order": 0, "target_lemma": "der",
+             "column": "_delete", "value": True},
+        ],
+    ):
+        with pytest.raises(StructuredError) as inv_exc:
+            core_edit_save(
+                tsv_col, bad_inv_batch, cfg, paths, fingerprint=fp_col0, zid="20261227130011", language="de"
+            )
+        assert inv_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+        assert tsv_col.read_bytes() == raw_col0
+
+    # 2. R3c: Missing, duplicate, and ambiguous headers all reject with exact bytes preserved
+    hdr_cases: list[tuple[str, list[str], list[list[str]], list[dict[str, Any]]]] = [
+        (
+            "missing_lemma_for_target",
+            ["TokenOrder", "SentenceSourceIndex", "WordDestination", "DeskSelected"],
+            [["0", "1", "дом", "1"]],
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+              "column": "WordDestination", "value": "x"}],
+        ),
+        (
+            "missing_coord_header",
+            ["WordSource", "WordDestination", "DeskSelected"],
+            [["Haus", "дом", "1"]],
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+              "column": "WordDestination", "value": "x"}],
+        ),
+        (
+            "dup_wordsource",
+            ["TokenOrder", "SentenceSourceIndex", "WordSource", "WordSource", "WordDestination", "DeskSelected"],
+            [["0", "1", "Haus", "Haus", "дом", "1"]],
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+              "column": "WordDestination", "value": "x"}],
+        ),
+        (
+            "dup_wordsource_ci",
+            ["TokenOrder", "SentenceSourceIndex", "WordSource", "wordsource", "WordDestination", "DeskSelected"],
+            [["0", "1", "Haus", "Haus", "дом", "1"]],
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+              "column": "WordDestination", "value": "x"}],
+        ),
+        (
+            "ambig_lemma_roles",
+            ["TokenOrder", "SentenceSourceIndex", "WordSource", "Lemma", "WordDestination", "DeskSelected"],
+            [["0", "1", "Haus", "Haus", "дом", "1"]],
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+              "column": "WordDestination", "value": "x"}],
+        ),
+        (
+            "ambig_sent_roles",
+            ["TokenOrder", "SentenceSourceIndex", "sentence_idx", "WordSource", "WordDestination", "DeskSelected"],
+            [["0", "1", "1", "Haus", "дом", "1"]],
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+              "column": "WordDestination", "value": "x"}],
+        ),
+        (
+            "ambig_tok_roles",
+            ["TokenOrder", "token_order", "SentenceSourceIndex", "WordSource", "WordDestination", "DeskSelected"],
+            [["0", "0", "1", "Haus", "дом", "1"]],
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+              "column": "WordDestination", "value": "x"}],
+        ),
+        (
+            "ambig_sel_roles",
+            ["TokenOrder", "SentenceSourceIndex", "WordSource", "WordDestination", "DeskSelected", "Selected"],
+            [["0", "1", "Haus", "дом", "1", "0"]],
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+              "column": "WordDestination", "value": "x"}],
+        ),
+    ]
+    for idx_h, (slug_h, bad_hdrs, bad_rows, bad_deltas) in enumerate(hdr_cases, start=20):
+        tsv_h = results_dir / f"202612271300{idx_h}-{slug_h}.de.tsv"
+        tsv_h.write_bytes(
+            tsv_contracts.serialize_logical_tsv([], bad_hdrs, bad_rows, line_ending="\n").encode("utf-8")
+        )
+        raw_h0 = tsv_h.read_bytes()
+        with pytest.raises(StructuredError):
+            core_edit_save(tsv_h, bad_deltas, cfg, paths, zid=f"202612271300{idx_h}", language="de")
+        assert tsv_h.read_bytes() == raw_h0, slug_h
+
+    # Ambiguous custom mapped lemma header alongside WordSource also rejects with unchanged bytes
+    amb_ini = tmp_path / "r3cd" / "amb_mapped.ini"
+    amb_ini.write_text(
+        "[fields]\nTokenOrder\nSentenceSourceIndex\nLemmaCol\nWordSource\nWordDestination\nDeskSelected\n\n"
+        "[desk_columns]\nLemmaCol = lemma\nWordDestination = word_translation\nDeskSelected = selected\n\n"
+        "[desk_editable]\neditable_columns = LemmaCol, WordSource, WordDestination, DeskSelected\n",
+        encoding="utf-8",
+    )
+    _, cfg_amb, paths_amb, res_amb = _step724_p3_make_owned_tsv_env(tmp_path / "r3cd_amb", mapping_path=amb_ini)
+    tsv_amb = res_amb / "20261227130030-ambmap.de.tsv"
+    tsv_amb.write_bytes(
+        tsv_contracts.serialize_logical_tsv(
+            [], ["TokenOrder", "SentenceSourceIndex", "LemmaCol", "WordSource", "WordDestination", "DeskSelected"],
+            [["0", "1", "Haus", "Haus", "дом", "1"]], line_ending="\n",
+        ).encode("utf-8")
+    )
+    raw_amb0 = tsv_amb.read_bytes()
+    with pytest.raises(StructuredError) as amb_exc:
+        core_edit_save(
+            tsv_amb,
+            [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+              "column": "WordDestination", "value": "x"}],
+            cfg_amb, paths_amb, zid="20261227130030", language="de",
+        )
+    assert amb_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+    assert tsv_amb.read_bytes() == raw_amb0
+
+    # 3. R3d: Second writer between reads (stale fingerprint), failed atomic replacement, and v3 transfer guard
+    tsv_d = results_dir / "20261227130031-r3d.de.tsv"
+    save_tsv_rows_safely(tsv_d, [], headers, base_rows)
+    _, _, _, _, fp_d0, _, _ = _step724_p3_independent_read(tsv_d)
+
+    # Competing writer commits edit on Baum; Writer A fails with ROW_STALE and Writer B's edit survives
+    res_writer_b = core_edit_save(
+        tsv_d,
+        [{"row_id": 1, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+          "column": "WordDestination", "value": "writer-b-edit"}],
+        cfg, paths, fingerprint=fp_d0, zid="20261227130031", language="de",
+    )
+    raw_wb, _, _, rows_wb, fp_wb, _, _ = _step724_p3_independent_read(tsv_d)
+    assert res_writer_b["fingerprint"] == fp_wb and rows_wb[1][5] == "writer-b-edit"
+    with pytest.raises(StructuredError) as stale_exc:
+        core_edit_save(
+            tsv_d,
+            [
+                {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                 "column": "WordSource", "value": "Heim"},
+                {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                 "column": "_delete", "value": True},
+            ],
+            cfg, paths, fingerprint=fp_d0, zid="20261227130031", language="de",
+        )
+    assert stale_exc.value.error_code == ErrorCode.ROW_STALE
+    assert tsv_d.read_bytes() == raw_wb
+
+    # Failed atomic replacement preserves prior bytes, cleans temp file, releases lock for next valid Save
+    real_replace = os.replace
+    fail_once = {"active": True}
+
+    def _fail_replace_once(src, dst):
+        if fail_once["active"] and Path(dst).resolve() == tsv_d.resolve():
+            fail_once["active"] = False
+            raise OSError("simulated atomic replace failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _fail_replace_once)
+    with pytest.raises(OSError, match="simulated atomic replace failure"):
+        core_edit_save(
+            tsv_d,
+            [
+                {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                 "column": "WordSource", "value": "Heim"},
+                {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                 "column": "_delete", "value": True},
+            ],
+            cfg, paths, fingerprint=fp_wb, zid="20261227130031", language="de",
+        )
+    assert tsv_d.read_bytes() == raw_wb
+    assert not list(results_dir.glob(".kwtmp.*"))
+    # Subsequent valid Save succeeds after failed replace (lock released cleanly)
+    after_fail = core_edit_save(
+        tsv_d,
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+          "column": "WordDestination", "value": "post-fail-ok"}],
+        cfg, paths, fingerprint=fp_wb, zid="20261227130031", language="de",
+    )
+    _, _, _, rows_after_fail, fp_after_fail, _, _ = _step724_p3_independent_read(tsv_d)
+    assert rows_after_fail[0][5] == "post-fail-ok" and after_fail["fingerprint"] == fp_after_fail
+
+    # Versioned v3 Desk transfer TSV remains ineligible as a working file (direct AND CLI)
+    v3_zid = "20261227130032"
+    v3_session = {
+        "session_zid": v3_zid,
+        "source_language": "de",
+        "target_language": "ru",
+        "slug": "v3guard",
+        "source_text": "Das Haus ist gross.",
+    }
+    v3_sentences = [{"sentence_index": 1, "sentence_source": "Das Haus ist gross."}]
+    v3_words = [{
+        "sentence_index": 1, "token_order": 0, "quotation": "Haus", "lemma": "Haus",
+        "word_destination": "дом", "selected": 1, "leitner_box": 1,
+    }]
+    v3_rows = [["0", "1", "Das Haus ist gross.", "Haus", "Haus", "дом", "1"]]
+    v3_comment = tsv_contracts.build_desk_tsv_metadata_comment(
+        session=v3_session,
+        sentences=v3_sentences,
+        words=v3_words,
+        headers=headers,
+        data_rows=v3_rows,
+        overview_selections=[],
+    )
+    tsv_v3 = results_dir / f"{v3_zid}-v3guard.de.tsv"
+    tsv_v3.write_bytes(
+        tsv_contracts.serialize_logical_tsv([v3_comment], headers, v3_rows, line_ending="\n").encode("utf-8")
+    )
+    raw_v3 = tsv_v3.read_bytes()
+    v3_delta = [
+        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+         "column": "WordSource", "value": "Heim"},
+    ]
+    with pytest.raises(StructuredError) as v3_exc:
+        core_edit_save(tsv_v3, v3_delta, cfg, paths, zid=v3_zid, language="de")
+    assert v3_exc.value.error_code == ErrorCode.INVALID_STATE
+    assert tsv_v3.read_bytes() == raw_v3
+
+    v3_cli_json = tmp_path / "r3cd" / "v3_delta.json"
+    v3_cli_json.write_text(json.dumps(v3_delta, ensure_ascii=False), encoding="utf-8")
+    rc_v3, _, _, err_v3 = _step724_p3_run_cli_edit_save(
+        cfg_path, v3_cli_json, v3_zid, "de", tsv_v3, tmp_path / "r3cd" / "t"
+    )
+    assert rc_v3 == 1 and err_v3["error_code"] == "INVALID_STATE"
+    assert tsv_v3.read_bytes() == raw_v3
+
+
 def _step723_p3_read_study_rows(path: Path) -> tuple[list[str], list[dict[str, str]]]:
     import csv
 
