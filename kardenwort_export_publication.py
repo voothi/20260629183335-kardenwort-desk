@@ -827,13 +827,17 @@ def _has_valid_meta_envelope_header(raw_obj: Any, required_keys: frozenset[str])
     return isinstance(raw_obj.get("owner"), dict) and isinstance(raw_obj.get("canonical_dest"), str)
 
 
+def _has_valid_proof_stats(raw_obj: Mapping[str, Any]) -> bool:
+    if not _is_strict_pos_int(raw_obj.get("st_dev")) or not _is_strict_pos_int(raw_obj.get("st_ino")):
+        return False
+    return _is_strict_nonneg_int(raw_obj.get("size")) and _is_strict_nonneg_int(raw_obj.get("mtime_ns"))
+
+
 def _validate_proof_dict(raw_obj: Any) -> Optional[Dict[str, Any]]:
     if not _has_valid_meta_envelope_header(raw_obj, _PROOF_REQUIRED_KEYS):
         return None
     op_id = raw_obj.get("operation_id")
-    if not isinstance(op_id, str) or not op_id:
-        return None
-    if not all(_is_strict_nonneg_int(raw_obj.get(k)) for k in ("st_dev", "st_ino", "size", "mtime_ns")):
+    if not isinstance(op_id, str) or not op_id or not _has_valid_proof_stats(raw_obj):
         return None
     return raw_obj if _is_valid_sha256_hex(raw_obj.get("sha256")) else None
 
@@ -1016,6 +1020,13 @@ def _validated_pending_staged_path(root_dir: Path, raw_staged: str) -> Optional[
     return cand_real
 
 
+def _has_positive_reg_stat(st: Optional[os.stat_result]) -> bool:
+    return (
+        _is_valid_real_reg(st)
+        and _valid_dev_ino_pair(getattr(st, "st_dev", None), getattr(st, "st_ino", None)) is not None
+    )
+
+
 def _finalize_pending_recovery(
     *,
     root_dir: Path,
@@ -1030,11 +1041,12 @@ def _finalize_pending_recovery(
     if staged_to_unlink is not None:
         _cleanup_owned_path(staged_to_unlink, staged_expected_id)
     new_st = _lstat_or_missing(dest_real, label=label)
-    if new_st is None or getattr(new_st, "st_nlink", 1) != 1:
+    if not _has_positive_reg_stat(new_st) or getattr(new_st, "st_nlink", 1) != 1:
         raise ExportPublicationError(
             "INVALID_STATE",
-            f"Refusing {label}: destination '{dest_real.name}' remains hardlinked after staged cleanup.",
+            f"Refusing {label}: destination '{dest_real.name}' lacks valid unshared identity after staged cleanup.",
         )
+    assert new_st is not None
     proof_doc = _build_proof_payload(
         owner=pending["owner"],
         canonical_dest=canonical_dest,
@@ -1048,24 +1060,38 @@ def _finalize_pending_recovery(
     return new_st
 
 
+def _match_pending_staged_hardlink(
+    root_dir: Path,
+    dest_real: Path,
+    target_st: os.stat_result,
+    raw_staged_path: str,
+) -> Tuple[bool, Optional[Path], Optional[Tuple[int, int]]]:
+    staged_p = _validated_pending_staged_path(root_dir, raw_staged_path)
+    if staged_p is None:
+        return False, None, None
+    staged_st = _lstat_or_missing(staged_p, label="pending staged file")
+    if not _has_positive_reg_stat(staged_st) or not _stat_identities_match(staged_st, target_st):
+        return False, None, None
+    if not os.path.samefile(staged_p, dest_real):
+        return False, None, None
+    assert staged_st is not None
+    return True, staged_p, (int(staged_st.st_dev), int(staged_st.st_ino))
+
+
 def _resolve_pending_hardlink_stage(
     root_dir: Path,
     dest_real: Path,
     target_st: os.stat_result,
     pending: Mapping[str, Any],
 ) -> Tuple[bool, Optional[Path], Optional[Tuple[int, int]]]:
+    if not _has_positive_reg_stat(target_st):
+        return False, None, None
     nlink = getattr(target_st, "st_nlink", 1)
     if nlink == 1:
         return True, None, None
     if nlink != 2:
         return False, None, None
-    staged_p = _validated_pending_staged_path(root_dir, pending["staged_path"])
-    if staged_p is None:
-        return False, None, None
-    staged_st = _lstat_or_missing(staged_p, label="pending staged file")
-    if staged_st is None or not os.path.samefile(staged_p, dest_real):
-        return False, None, None
-    return True, staged_p, (int(staged_st.st_dev), int(staged_st.st_ino))
+    return _match_pending_staged_hardlink(root_dir, dest_real, target_st, pending["staged_path"])
 
 
 def _matching_pending_for_owner(
@@ -1551,8 +1577,8 @@ def _assert_repeat_ancestry_intact(
         )
 
 
-def _stat_repeat_tuple(st: os.stat_result) -> Tuple[int, int, int, int]:
-    return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+def _stat_size_mtime_tuple(st: os.stat_result) -> Tuple[int, int]:
+    return (int(st.st_size), int(st.st_mtime_ns))
 
 
 def _assert_repeat_identity_unchanged(
@@ -1565,9 +1591,13 @@ def _assert_repeat_identity_unchanged(
 ) -> None:
     _assert_repeat_ancestry_intact(root_dir, rel_parts, dest_path, label=label)
     cur_st = _lstat_or_missing(dest_path, label=label)
-    if cur_st is None or _is_reparse_or_symlink(cur_st) or getattr(cur_st, "st_nlink", 1) > 1:
+    if not _is_valid_real_reg(cur_st) or getattr(cur_st, "st_nlink", 1) > 1:
         raise ExportPublicationError("INVALID_STATE", f"Destination '{dest_path.name}' changed before replacement.")
-    if _stat_repeat_tuple(cur_st) != _stat_repeat_tuple(prior_st):
+    assert cur_st is not None
+    if (
+        not _stat_identities_match(cur_st, prior_st)
+        or _stat_size_mtime_tuple(cur_st) != _stat_size_mtime_tuple(prior_st)
+    ):
         raise ExportPublicationError(
             "INVALID_STATE",
             f"Destination '{dest_path.name}' file identity changed before replacement.",
@@ -1589,8 +1619,9 @@ def _write_final_proof_or_report_partial(
 ) -> None:
     try:
         final_st = _lstat_or_missing(dest_path, label=label)
-        if final_st is None or getattr(final_st, "st_nlink", 1) != 1:
+        if not _has_positive_reg_stat(final_st) or getattr(final_st, "st_nlink", 1) != 1:
             raise ExportPublicationError("INVALID_STATE", f"Published '{dest_path.name}' has unexpected link state.")
+        assert final_st is not None
         proof_doc = _build_proof_payload(
             owner=owner,
             canonical_dest=canonical_dest,

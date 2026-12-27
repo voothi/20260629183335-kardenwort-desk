@@ -3460,12 +3460,12 @@ _REDACT_BEARER_TOKEN_RE = re.compile(
 )
 _REDACT_SECRET_KV_RE = re.compile(
     r'''\b(x-api-token|x-api-key|api[-_]?key|api[-_]?token|password|secret)\b'''
-    r'''(["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&#]+)''',
+    r'''(["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&#"']+)''',
     re.IGNORECASE,
 )
 _REDACT_POSIX_ROOTS = r'/(?:home|Users|tmp|var|etc|opt|usr|mnt|srv|private)/'
 _REDACT_PATH_END_BOUND = r'(?=$|[\s\'",;)\]:]|\.(?:$|[\s\'",;)\]]))'
-_REDACT_PATH_EXT_STOP = r'\.[A-Za-z0-9]{1,8}' + _REDACT_PATH_END_BOUND
+_REDACT_PATH_EXT_STOP = r'\.[A-Za-z0-9]{1,10}' + _REDACT_PATH_END_BOUND
 _REDACT_PATH_DIR_GUARD = rf'(?!{_REDACT_PATH_EXT_STOP}|(?i:\bhttps?/)|\s[/\\])'
 _REDACT_WIN_DIR_SEG = rf'(?:{_REDACT_PATH_DIR_GUARD}[^/\\:*?"<>|\r\n\'",;])+[/\\]'
 _REDACT_WIN_FILE_EXT = rf'[^\s/\\:*?"<>|\r\n\'",;)]+(?: [^\s/\\:*?"<>|\r\n\'",;)]+)*?{_REDACT_PATH_EXT_STOP}'
@@ -3473,6 +3473,11 @@ _REDACT_WIN_FILE_PLAIN = r'[^\s/\\:*?"<>|\r\n\'",;)]+'
 _REDACT_POSIX_DIR_SEG = rf'(?:{_REDACT_PATH_DIR_GUARD}[^/\r\n\'",;:])+/'
 _REDACT_POSIX_FILE_EXT = rf'[^\s/\r\n\'",;:)]+(?: [^\s/\r\n\'",;:)]+)*?{_REDACT_PATH_EXT_STOP}'
 _REDACT_POSIX_FILE_PLAIN = r'[^\s/\r\n\'",;:)]+'
+_REDACT_PRIVATE_TOKEN_STOP = r'\s\'",;)\]\(\[\{=:'
+_REDACT_PRIVATE_TAIL_EXT = (
+    rf'[^\s/\\:*?"<>|\r\n\'",;)\]]+(?: [^\s/\\:*?"<>|\r\n\'",;)\]]+)*?{_REDACT_PATH_EXT_STOP}'
+)
+_REDACT_PRIVATE_TAIL_PLAIN = r'[^\s\'",;)\]]*'
 
 _REDACT_UNC_PATH_RE = re.compile(
     r'(?<=")(?:\\\\|(?<![A-Za-z0-9_:])//)(?:[?.][/\\])?[^"\r\n]+(?=")'
@@ -3486,7 +3491,9 @@ _REDACT_UNC_PATH_RE = re.compile(
 _REDACT_PRIVATE_EXPORT_PATH_RE = re.compile(
     r'(?<=")[^"\r\n]*_kardenwort_exports[/\\](?:\.m|detached_import)[^"\r\n]*(?=")'
     r"|(?<=')[^'\r\n]*_kardenwort_exports[/\\](?:\.m|detached_import)[^'\r\n]*(?=')"
-    r'|(?:[^\s\'",;)\]]*[/\\])?_kardenwort_exports[/\\](?:\.m|detached_import)(?:[/\\][^\s\'",;)\]]*)?',
+    rf'|(?<![^{_REDACT_PRIVATE_TOKEN_STOP}])(?:[^{_REDACT_PRIVATE_TOKEN_STOP}]*[/\\])?'
+    r'_kardenwort_exports[/\\](?:\.m|detached_import)'
+    rf'(?:[/\\](?:{_REDACT_WIN_DIR_SEG})*(?:{_REDACT_PRIVATE_TAIL_EXT}|{_REDACT_PRIVATE_TAIL_PLAIN}))?',
     re.IGNORECASE,
 )
 _REDACT_WIN_PATH_RE = re.compile(
@@ -3510,10 +3517,14 @@ def redact_url_tokens(text: Any) -> str:
 
 
 def _redact_literal_secrets(text: str, secrets: Sequence[str]) -> str:
+    ordered = sorted(
+        {value for value in secrets if isinstance(value, str) and value},
+        key=len,
+        reverse=True,
+    )
     redacted = text
-    for value in secrets:
-        if isinstance(value, str) and value:
-            redacted = re.sub(re.escape(value), '[redacted]', redacted, flags=re.IGNORECASE)
+    for value in ordered:
+        redacted = re.sub(re.escape(value), '[redacted]', redacted, flags=re.IGNORECASE)
     return redacted
 
 
@@ -3525,7 +3536,8 @@ def redact_sensitive_text(text: Any, secrets: Sequence[str] = ()) -> str:
     redacted = _REDACT_BEARER_TOKEN_RE.sub(lambda m: f"{m.group(1) or ''}{m.group(2)}[REDACTED]", redacted)
     redacted = _REDACT_SECRET_KV_RE.sub(r'\1\2[REDACTED]', redacted)
     redacted = _REDACT_UNC_PATH_RE.sub('[PATH]', redacted)
-    redacted = _REDACT_PRIVATE_EXPORT_PATH_RE.sub('[PATH]', redacted)
     redacted = _REDACT_WIN_PATH_RE.sub('[PATH]', redacted)
     redacted = _REDACT_POSIX_PATH_RE.sub('[PATH]', redacted)
+    if "_kardenwort_exports" in redacted.lower():
+        redacted = _REDACT_PRIVATE_EXPORT_PATH_RE.sub('[PATH]', redacted)
     return _redact_literal_secrets(redacted, secrets) if secrets else redacted

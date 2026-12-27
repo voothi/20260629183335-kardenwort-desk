@@ -13296,3 +13296,115 @@ process.stdout.write(JSON.stringify({ cProof, cNotReq, aProof, aComp, aNotReq })
     assert "ownership proof failed" in node_res["aProof"] and "rolled back" in node_res["aProof"]
     assert "Export incomplete [op1] (a.tsv: published). Fix pair." == node_res["aComp"]
     assert "Anki import was not started" in node_res["aNotReq"]
+
+
+def test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Step 7.23 Phase 8E (SEC-8D-5): Zero-inode & non-regular refusal in repeat, pending, and proof checks."""
+    import hashlib
+    import os
+    import stat
+    from types import SimpleNamespace
+    import kardenwort_export_publication as ep
+
+    root_dir = tmp_path / "fav_8e"
+    root_dir.mkdir()
+    sample = root_dir / "20261227000010-sample.en.tsv"
+    payload = b"TokenOrder\tWordSource\n0\tCat\n"
+    sample.write_bytes(payload)
+    real_st = os.lstat(sample)
+    pos_dev, pos_ino = int(real_st.st_dev), int(real_st.st_ino)
+    assert pos_dev > 0 and pos_ino > 0
+
+    # 1. _validate_proof_dict rejects zero/negative/bool st_dev or st_ino while allowing valid size=0
+    base_proof = {
+        "schema_version": ep.PROOF_SCHEMA_VERSION,
+        "owner": {"kind": "session"},
+        "canonical_dest": str(sample),
+        "operation_id": "op_8e",
+        "st_dev": pos_dev,
+        "st_ino": pos_ino,
+        "size": 0,
+        "mtime_ns": int(real_st.st_mtime_ns),
+        "sha256": hashlib.sha256(b"").hexdigest(),
+    }
+    assert ep._validate_proof_dict(base_proof) is not None
+    for bad_dev, bad_ino in ((0, 0), (pos_dev, 0), (0, pos_ino), (-1, pos_ino), (True, pos_ino), (pos_dev, False)):
+        bad_doc = dict(base_proof, st_dev=bad_dev, st_ino=bad_ino)
+        assert ep._validate_proof_dict(bad_doc) is None, (bad_dev, bad_ino)
+
+    # 2. _assert_repeat_identity_unchanged requires regular unshared file, positive matching (dev,ino), & size/mtime
+    ep._assert_repeat_identity_unchanged(sample, real_st, label="valid repeat")
+    zero_st = SimpleNamespace(
+        st_mode=stat.S_IFREG | 0o644, st_nlink=1, st_dev=0, st_ino=0,
+        st_size=len(payload), st_mtime_ns=real_st.st_mtime_ns,
+    )
+    dir_st = SimpleNamespace(
+        st_mode=stat.S_IFDIR | 0o755, st_nlink=1, st_dev=pos_dev, st_ino=pos_ino,
+        st_size=len(payload), st_mtime_ns=real_st.st_mtime_ns,
+    )
+    nlink2_st = SimpleNamespace(
+        st_mode=stat.S_IFREG | 0o644, st_nlink=2, st_dev=pos_dev, st_ino=pos_ino,
+        st_size=len(payload), st_mtime_ns=real_st.st_mtime_ns,
+    )
+    changed_mtime_st = SimpleNamespace(
+        st_mode=stat.S_IFREG | 0o644, st_nlink=1, st_dev=pos_dev, st_ino=pos_ino,
+        st_size=len(payload), st_mtime_ns=real_st.st_mtime_ns + 1,
+    )
+    for cur_st, prior_st in (
+        (zero_st, zero_st),
+        (dir_st, real_st),
+        (nlink2_st, real_st),
+        (changed_mtime_st, real_st),
+    ):
+        monkeypatch.setattr(ep, "_lstat_or_missing", lambda _p, *, label, _s=cur_st: _s)
+        with pytest.raises(ep.ExportPublicationError) as rep_exc:
+            ep._assert_repeat_identity_unchanged(sample, prior_st, label="repeat check")
+        assert rep_exc.value.error_code == "INVALID_STATE"
+    monkeypatch.undo()
+
+    # 3. _try_recover_pending_for_owner & _finalize_pending_recovery refuse non-positive (st_dev, st_ino)
+    canonical_dest = os.path.normcase(str(sample))
+    owner = {"kind": "session", "session_zid": "20261227000010"}
+    pend_doc = {
+        "schema_version": ep.PROOF_SCHEMA_VERSION,
+        "owner": owner,
+        "canonical_dest": canonical_dest,
+        "operation_id": "op_pend_8e",
+        "staged_path": "",
+        "expected_size": len(payload),
+        "expected_sha256": hashlib.sha256(payload).hexdigest(),
+    }
+    ep._write_private_json_atomic(root_dir, "pending", ep._dest_token(canonical_dest), pend_doc, label="pending")
+    assert (
+        ep._try_recover_pending_for_owner(
+            root_dir=root_dir,
+            dest_real=sample,
+            target_st=zero_st,
+            owner=owner,
+            canonical_dest=canonical_dest,
+            mutate=False,
+            label="pending zero",
+            existing_bytes=payload,
+        )
+        is None
+    )
+
+    orig_lstat = ep._lstat_or_missing
+    monkeypatch.setattr(
+        ep,
+        "_lstat_or_missing",
+        lambda p, *, label: zero_st if p == sample else orig_lstat(p, label=label),
+    )
+    with pytest.raises(ep.ExportPublicationError) as fin_exc:
+        ep._finalize_pending_recovery(
+            root_dir=root_dir,
+            dest_real=sample,
+            canonical_dest=canonical_dest,
+            pending=pend_doc,
+            staged_to_unlink=None,
+            expected_bytes=payload,
+            label="finalize zero",
+        )
+    assert fin_exc.value.error_code == "INVALID_STATE"

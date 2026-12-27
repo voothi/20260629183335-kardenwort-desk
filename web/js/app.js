@@ -4455,21 +4455,25 @@
             return sm.normalizeLemmaKey(readRowTargetLemma(row));
         }
 
-        function isSharedSelectionCoord(isOv, coordKey) {
+        function buildSelectionCoordCounts(isOv) {
             var cards = window.WorkspaceTabs ? window.WorkspaceTabs.getCards() : [];
             if (cards && cards.length > 0) {
+                var merged = {};
                 for (var c = 0; c < cards.length; c++) {
-                    var cardIsOv = Number(cards[c].sentence_idx) === 0;
-                    if (cardIsOv !== isOv) continue;
+                    if ((Number(cards[c].sentence_idx) === 0) !== isOv) continue;
                     var counts = countCardWordCoords(cards[c].words, cards[c]);
-                    if (counts[coordKey] > 1) return true;
+                    for (var k in counts) {
+                        if (Object.prototype.hasOwnProperty.call(counts, k) && counts[k] > (merged[k] || 0)) {
+                            merged[k] = counts[k];
+                        }
+                    }
                 }
-                return false;
+                return merged;
             }
             var rows = (typeof tableRows !== 'undefined' && tableRows && tableRows.length > 0)
                 ? tableRows
                 : document.querySelectorAll('#lemma-table tbody tr[data-row-id], #lemma-table tr[data-row-id]');
-            return countDomRowCoords(rows)[coordKey] > 1;
+            return countDomRowCoords(rows);
         }
 
         function syncSelectionsToCardsAndState() {
@@ -4531,6 +4535,7 @@
             if (saveState && saveState.phase === 'saving') pending = pending.concat(saveState.snapshot);
             if (nativeSaveSnapshot) pending = pending.concat(nativeSaveSnapshot.deltas);
             var overlay = { occurrences: {}, overview_selections: {} };
+            var coordCountsCache = { ov: null, occ: null };
             for (var i = 0; i < pending.length; i++) {
                 var delta = pending[i];
                 if (!delta || delta.column !== 'DeskSelected') continue;
@@ -4546,9 +4551,18 @@
                     : ((window.AppState && window.AppState.selectedOccurrences) || {});
                 var dLem = sm.verbatimLemmaKey(delta.target_lemma);
                 var qualifiedKey = dLem ? (key + ':' + dLem) : '';
-                var useQualified = Boolean(qualifiedKey && (
-                    isSharedSelectionCoord(isOv, key) || Object.prototype.hasOwnProperty.call(stateMap, qualifiedKey)
-                ));
+                var useQualified = false;
+                if (qualifiedKey) {
+                    if (Object.prototype.hasOwnProperty.call(stateMap, qualifiedKey)) {
+                        useQualified = true;
+                    } else {
+                        var bucket = isOv ? 'ov' : 'occ';
+                        if (coordCountsCache[bucket] === null) {
+                            coordCountsCache[bucket] = buildSelectionCoordCounts(isOv);
+                        }
+                        useQualified = coordCountsCache[bucket][key] > 1;
+                    }
+                }
                 var effectiveKey = useQualified ? qualifiedKey : key;
                 targetMap[effectiveKey] = Boolean(stateMap[effectiveKey]);
             }

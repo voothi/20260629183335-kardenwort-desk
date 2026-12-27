@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "reviewed_revision": "787eb8f+step723-phase8c",
-  "total_collected": 857,
+  "reviewed_revision": "e5758bc+step723-phase8e",
+  "total_collected": 860,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -597,6 +597,9 @@
     "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8c_sec8b1_to_sec8b5_tsv_containment_sibling_routes_and_redaction": [
       "integration"
     ],
+    "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards": [
+      "integration"
+    ],
     "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene": [
       "integration"
     ],
@@ -1146,6 +1149,9 @@
       "integration"
     ],
     "tests/integration/test_projects_trash_and_export.py::test_step723_phase8c_sec8b4_sec8b6_zero_inode_bounded_reads_and_lock_identity": [
+      "integration"
+    ],
+    "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards": [
       "integration"
     ],
     "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity": [
@@ -2219,6 +2225,9 @@
     "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8c_validation_and_single_owner_redaction_pure_contracts": [
       "unit"
     ],
+    "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8e_redaction_redos_spaced_tail_and_literal_secret_order_pure_contracts": [
+      "unit"
+    ],
     "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation": [
       "unit"
     ],
@@ -3211,6 +3220,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step722_phase6_f11_mandatory_typed_browser_import_revisions",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8a_sec1_sec2_sec6_w4ab_http_ingress_redaction_and_bounds",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8c_sec8b1_to_sec8b5_tsv_containment_sibling_routes_and_redaction",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -3370,6 +3380,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_sec3_to_sec8_publication_hardening_and_tsv_save_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_spec_w3_w4d_companion_components_and_cli_edit_save",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8c_sec8b4_sec8b6_zero_inode_bounded_reads_and_lock_identity",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -3634,6 +3645,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase6_d4_v3_v4_transfer_fixtures_and_strict_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8c_validation_and_single_owner_redaction_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8e_redaction_redos_spaced_tail_and_literal_secret_order_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -4014,6 +4026,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step722_phase6_f11_mandatory_typed_browser_import_revisions",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8a_sec1_sec2_sec6_w4ab_http_ingress_redaction_and_bounds",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8c_sec8b1_to_sec8b5_tsv_containment_sibling_routes_and_redaction",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -4173,6 +4186,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_sec3_to_sec8_publication_hardening_and_tsv_save_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_spec_w3_w4d_companion_components_and_cli_edit_save",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8c_sec8b4_sec8b6_zero_inode_bounded_reads_and_lock_identity",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -4483,6 +4497,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase6_d4_v3_v4_transfer_fixtures_and_strict_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8c_validation_and_single_owner_redaction_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8e_redaction_redos_spaced_tail_and_literal_secret_order_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -4922,6 +4937,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step722_phase6_f11_mandatory_typed_browser_import_revisions",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8a_sec1_sec2_sec6_w4ab_http_ingress_redaction_and_bounds",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8c_sec8b1_to_sec8b5_tsv_containment_sibling_routes_and_redaction",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -5081,6 +5097,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_sec3_to_sec8_publication_hardening_and_tsv_save_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_spec_w3_w4d_companion_components_and_cli_edit_save",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8c_sec8b4_sec8b6_zero_inode_bounded_reads_and_lock_identity",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -5442,6 +5459,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase6_d4_v3_v4_transfer_fixtures_and_strict_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8c_validation_and_single_owner_redaction_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8e_redaction_redos_spaced_tail_and_literal_secret_order_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -5833,6 +5851,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step722_phase6_f11_mandatory_typed_browser_import_revisions",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8a_sec1_sec2_sec6_w4ab_http_ingress_redaction_and_bounds",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8c_sec8b1_to_sec8b5_tsv_containment_sibling_routes_and_redaction",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -5993,6 +6012,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_sec3_to_sec8_publication_hardening_and_tsv_save_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_spec_w3_w4d_companion_components_and_cli_edit_save",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8c_sec8b4_sec8b6_zero_inode_bounded_reads_and_lock_identity",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -6300,6 +6320,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step722_phase6_f11_mandatory_typed_browser_import_revisions",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8a_sec1_sec2_sec6_w4ab_http_ingress_redaction_and_bounds",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8c_sec8b1_to_sec8b5_tsv_containment_sibling_routes_and_redaction",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -6460,6 +6481,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_sec3_to_sec8_publication_hardening_and_tsv_save_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_spec_w3_w4d_companion_components_and_cli_edit_save",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8c_sec8b4_sec8b6_zero_inode_bounded_reads_and_lock_identity",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -6724,6 +6746,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase6_d4_v3_v4_transfer_fixtures_and_strict_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8c_validation_and_single_owner_redaction_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8e_redaction_redos_spaced_tail_and_literal_secret_order_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -7280,6 +7303,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase6_d4_v3_v4_transfer_fixtures_and_strict_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8c_validation_and_single_owner_redaction_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8e_redaction_redos_spaced_tail_and_literal_secret_order_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -7554,6 +7578,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step722_phase6_f11_mandatory_typed_browser_import_revisions",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8a_sec1_sec2_sec6_w4ab_http_ingress_redaction_and_bounds",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8c_sec8b1_to_sec8b5_tsv_containment_sibling_routes_and_redaction",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -7714,6 +7739,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_sec3_to_sec8_publication_hardening_and_tsv_save_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_spec_w3_w4d_companion_components_and_cli_edit_save",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8c_sec8b4_sec8b6_zero_inode_bounded_reads_and_lock_identity",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -8024,6 +8050,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase6_d4_v3_v4_transfer_fixtures_and_strict_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8c_validation_and_single_owner_redaction_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8e_redaction_redos_spaced_tail_and_literal_secret_order_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -8401,6 +8428,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step722_phase6_f11_mandatory_typed_browser_import_revisions",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8a_sec1_sec2_sec6_w4ab_http_ingress_redaction_and_bounds",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8c_sec8b1_to_sec8b5_tsv_containment_sibling_routes_and_redaction",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -8561,6 +8589,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_sec3_to_sec8_publication_hardening_and_tsv_save_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_spec_w3_w4d_companion_components_and_cli_edit_save",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8c_sec8b4_sec8b6_zero_inode_bounded_reads_and_lock_identity",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -8871,6 +8900,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase6_d4_v3_v4_transfer_fixtures_and_strict_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8c_validation_and_single_owner_redaction_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8e_redaction_redos_spaced_tail_and_literal_secret_order_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -9321,6 +9351,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step722_phase6_f11_mandatory_typed_browser_import_revisions",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8a_sec1_sec2_sec6_w4ab_http_ingress_redaction_and_bounds",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8c_sec8b1_to_sec8b5_tsv_containment_sibling_routes_and_redaction",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -9480,6 +9511,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_sec3_to_sec8_publication_hardening_and_tsv_save_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_spec_w3_w4d_companion_components_and_cli_edit_save",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8c_sec8b4_sec8b6_zero_inode_bounded_reads_and_lock_identity",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -9790,6 +9822,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase6_d4_v3_v4_transfer_fixtures_and_strict_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8c_validation_and_single_owner_redaction_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8e_redaction_redos_spaced_tail_and_literal_secret_order_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
@@ -10194,6 +10227,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step722_phase6_f11_mandatory_typed_browser_import_revisions",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8a_sec1_sec2_sec6_w4ab_http_ingress_redaction_and_bounds",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8c_sec8b1_to_sec8b5_tsv_containment_sibling_routes_and_redaction",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_task_1_4_backend_secrets_isolation_and_config_hygiene",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_translation_sidecar_config_fails_fast_and_preserves_valid_flags",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_tsv_passive_get_session_render_non_english_uses_restored_tsv_and_language",
@@ -10354,6 +10388,7 @@
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_sec3_to_sec8_publication_hardening_and_tsv_save_boundary",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8a_spec_w3_w4d_companion_components_and_cli_edit_save",
       "tests/integration/test_projects_trash_and_export.py::test_step723_phase8c_sec8b4_sec8b6_zero_inode_bounded_reads_and_lock_identity",
+      "tests/integration/test_projects_trash_and_export.py::test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_guards",
       "tests/integration/test_projects_trash_and_export.py::test_storage_router_backend_selection_readonly_guard_and_tsv_sqlite_parity",
       "tests/integration/test_projects_trash_and_export.py::test_synthesized_sessions_excluded_from_trash_telemetry_wordfill_lookup_and_cross_pollinate",
       "tests/integration/test_sqlite_storage_and_cqrs.py::test_bcp47_and_dotted_slug_filenames_across_sqlite_save_load_and_migration",
@@ -10619,6 +10654,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase5_d4_overview_membership_and_comparison_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase6_d4_v3_v4_transfer_fixtures_and_strict_validation",
       "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8c_validation_and_single_owner_redaction_pure_contracts",
+      "tests/unit/test_contracts_and_config_invariants.py::test_step723_phase8e_redaction_redos_spaced_tail_and_literal_secret_order_pure_contracts",
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",

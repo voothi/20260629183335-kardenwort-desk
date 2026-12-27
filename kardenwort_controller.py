@@ -3898,7 +3898,8 @@ class SessionArbiter:
         zid: Optional[str] = None,
         bypass_lang_check: bool = False,
     ) -> Dict[str, Any]:
-        req_zid = zid or generate_unique_zid()
+        language, target_lang, valid_zid = _validate_create_session_identity(language, target_lang, zid)
+        req_zid = valid_zid or generate_unique_zid()
         target_lang = target_lang or self.config.get(SEC_SETTINGS, 'default_target_language', fallback='ru')
 
         # Run core lookup flow
@@ -6450,13 +6451,59 @@ def _validate_optional_http_trace_id(raw: Any, *, field_name: str = "trace_id") 
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, exc.message) from exc
 
 
-def _resolve_render_tsv_candidate(raw_tsv: str, results_abs: Path) -> Tuple[Path, Optional[os.stat_result]]:
-    cand = Path(os.path.abspath(raw_tsv)) if os.path.isabs(raw_tsv) else Path(os.path.abspath(str(results_abs / raw_tsv)))
+def _is_windows_drive_relative(raw: str) -> bool:
+    return len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":" and (len(raw) == 2 or raw[2] not in ("\\", "/"))
+
+
+def _has_reserved_dos_segment(raw: str) -> bool:
+    for seg in re.split(r"[/\\]+", raw):
+        if seg and bundle_contracts.is_windows_reserved_device_name(seg.rstrip(" ")):
+            return True
+    return False
+
+
+def _is_unsafe_render_tsv_syntax(raw_tsv: str) -> bool:
+    if raw_tsv.startswith("\\\\") or raw_tsv.startswith("//"):
+        return True
+    return _is_windows_drive_relative(raw_tsv) or _has_reserved_dos_segment(raw_tsv)
+
+
+def _check_render_tsv_lexical_candidate(raw_tsv: str, results_abs: Path) -> Path:
+    if _is_unsafe_render_tsv_syntax(raw_tsv):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Invalid 'tsv' path.")
+    joined = raw_tsv if os.path.isabs(raw_tsv) else str(results_abs / raw_tsv)
+    cand_abs = Path(os.path.normpath(os.path.abspath(joined)))
+    if cand_abs == results_abs or not cand_abs.is_relative_to(results_abs):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'tsv' must stay inside results directory.")
+    return cand_abs
+
+
+def _check_render_tsv_ancestors(cand_abs: Path, results_abs: Path) -> None:
+    cur = results_abs
+    for seg in cand_abs.relative_to(results_abs).parts[:-1]:
+        cur = cur / seg
+        st = export_publication._lstat_or_missing(cur, label="render TSV parent")
+        if st is not None and not export_publication._is_valid_real_dir(st):
+            raise StructuredError(ErrorCode.INVALID_STATE, "Refusing 'tsv' through redirected parent directory.")
+
+
+def _resolve_render_tsv_candidate(cand_abs: Path, results_abs: Path) -> Tuple[Path, Optional[os.stat_result]]:
     try:
-        st = export_publication._lstat_or_missing(cand, label="render TSV")
-        return Path(os.path.realpath(str(cand))), st
+        _check_render_tsv_ancestors(cand_abs, results_abs)
+        st = export_publication._lstat_or_missing(cand_abs, label="render TSV")
+        return Path(os.path.realpath(str(cand_abs))), st
     except (export_publication.ExportPublicationError, OSError, ValueError) as exc:
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Invalid 'tsv' path.") from exc
+
+
+def _verify_render_tsv_realpath(cand_abs: Path, results_abs: Path) -> str:
+    results_real = Path(os.path.realpath(str(results_abs)))
+    cand_real, st = _resolve_render_tsv_candidate(cand_abs, results_abs)
+    if cand_real == results_real or not cand_real.is_relative_to(results_real):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'tsv' must stay inside results directory.")
+    if st is not None and not export_publication._is_valid_real_reg(st):
+        raise StructuredError(ErrorCode.INVALID_STATE, "Refusing 'tsv' through symlink or non-regular file.")
+    return str(cand_real)
 
 
 def _validate_http_render_tsv(raw_tsv: Any, resolved_paths: Any, config: Any) -> Optional[str]:
@@ -6467,14 +6514,70 @@ def _validate_http_render_tsv(raw_tsv: Any, resolved_paths: Any, config: Any) ->
     results_dir = resolve_results_dir(resolved_paths, config)
     if results_dir is None:
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'tsv' cannot be resolved without results directory.")
-    results_abs = Path(os.path.abspath(str(results_dir)))
-    results_real = Path(os.path.realpath(str(results_abs)))
-    cand_real, st = _resolve_render_tsv_candidate(raw_tsv, results_abs)
-    if cand_real == results_real or not cand_real.is_relative_to(results_real):
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'tsv' must stay inside results directory.")
-    if st is not None and not export_publication._is_valid_real_reg(st):
-        raise StructuredError(ErrorCode.INVALID_STATE, "Refusing 'tsv' through symlink or non-regular file.")
-    return str(cand_real)
+    results_abs = Path(os.path.normpath(os.path.abspath(str(results_dir))))
+    cand_abs = _check_render_tsv_lexical_candidate(raw_tsv, results_abs)
+    return _verify_render_tsv_realpath(cand_abs, results_abs)
+
+
+def _parse_session_create_body(body: Dict[str, Any]) -> Tuple[str, str, Optional[str], Optional[str]]:
+    text = body.get('text', '')
+    raw_lang = body.get('language', '')
+    if not text:
+        raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'text' in payload")
+    if not raw_lang:
+        raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'language' in payload")
+    language = _validate_optional_http_language(raw_lang, field_name="language", allow_empty=False)
+    target_lang = _validate_optional_http_language(body.get('target_lang'), field_name="target_lang")
+    req_zid = _validate_optional_http_zid(body.get('zid'))
+    return text, str(language), target_lang, req_zid
+
+
+def _validate_create_session_identity(
+    language: Any,
+    target_lang: Any,
+    zid: Any,
+) -> Tuple[str, Optional[str], Optional[str]]:
+    valid_lang = _validate_optional_http_language(language, field_name="language", allow_empty=False)
+    valid_target = _validate_optional_http_language(target_lang, field_name="target_lang")
+    valid_zid = _validate_optional_http_zid(zid)
+    return str(valid_lang), valid_target, valid_zid
+
+
+def _parse_session_status_zid(qs: Dict[str, List[str]]) -> str:
+    raw_zid = qs.get('zid', [''])[0]
+    if not raw_zid:
+        raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'zid' query parameter")
+    return _validate_http_session_zid(raw_zid, field_name="zid")
+
+
+def _iter_contained_session_lock_files(results_dir: Optional[Path], zid: str) -> List[Path]:
+    root_pair = _desk_module._resolve_results_root_for_lookup(results_dir)
+    if root_pair is None or not _desk_module._is_safe_results_lookup_token(zid):
+        return []
+    results_path, results_real = root_pair
+    if not results_path.exists():
+        return []
+    out: List[Path] = []
+    for cand in sorted(results_path.glob(f"{zid}*.lock"), key=lambda p: p.name):
+        verified = _desk_module._contained_existing_results_file(results_real, cand)
+        if verified is not None:
+            out.append(verified)
+    return out
+
+
+def _is_contained_session_lock_busy(results_dir: Optional[Path], zid: str) -> bool:
+    return any(check_coordination_busy(lk) for lk in _iter_contained_session_lock_files(results_dir, zid))
+
+
+def _validate_lookup_query_params(
+    session_zid: Any,
+    language: Any,
+    target_lang: Any,
+) -> Tuple[Optional[str], Optional[str], Optional[str], str]:
+    valid_sid = _validate_http_session_zid(session_zid, field_name="session_zid") if session_zid else None
+    valid_lang = _validate_optional_http_language(language, field_name="language", allow_empty=True)
+    valid_target = _validate_optional_http_language(target_lang, field_name="target_lang", allow_empty=True)
+    return valid_sid, valid_lang, valid_target, valid_target or 'ru'
 
 
 def _parse_retext_body(body: Dict[str, Any]) -> Tuple[str, Optional[str], Optional[str]]:
@@ -7640,22 +7743,16 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
         body = self._read_json_body()
         self._require_credential_admission(method, body_data=body, allow_browser_nav=False)
-
-        text = body.get('text', '')
-        language = body.get('language', '')
-        if not text:
-            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'text' in payload")
-        if not language:
-            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'language' in payload")
+        text, language, target_lang, req_zid = _parse_session_create_body(body)
 
         res = self.server.arbiter.create_session(
             text=text,
             language=language,
-            target_lang=body.get('target_lang'),
+            target_lang=target_lang,
             text_mode=body.get('text_mode', 'single'),
             sections=body.get('sections'),
             theme=body.get('theme'),
-            zid=body.get('zid'),
+            zid=req_zid,
             bypass_lang_check=body.get('bypass_lang_check', False)
         )
         self._send_json(200, res, credential_bearing=True)
@@ -7884,9 +7981,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if method != 'GET':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
         self._authenticate_token(require_configured=True)
-        zid = qs.get('zid', [''])[0]
-        if not zid:
-            raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'zid' query parameter")
+        zid = _parse_session_status_zid(qs)
         if qs.get('committed') == ['1']:
             self._send_json(200, committed_recovery_snapshot(self.server.arbiter, zid))
             return
@@ -8078,12 +8173,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 restored = storage_adapter.restore_session(zid, results_dir=results_dir)
                 if restored:
                     session_found = True
-                    if not is_sqlite and results_dir and results_dir.exists():
-                        possible_locks = list(results_dir.glob(f"{zid}*.lock"))
-                        for lk in possible_locks:
-                            if check_coordination_busy(lk):
-                                is_busy = True
-                                break
+                    if not is_sqlite:
+                        is_busy = _is_contained_session_lock_busy(results_dir, zid)
             except (sqlite3.Error, QueryExecutionError) as db_err:
                 raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"SQLite storage unavailable: {db_err}") from db_err
             except FileNotFoundError:
@@ -8556,6 +8647,9 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             allow_goldendict_iframe=is_gd_website_frame,
         )
         frame_ancestors = self._GOLDENDICT_FRAME_ANCESTORS if is_gd_website_frame else "'none'"
+        session_zid, language, req_target_lang, default_target_lang = _validate_lookup_query_params(
+            session_zid, language, qs.get('target-lang', [None])[0]
+        )
 
         if project_id:
             pid_int = _parse_strict_int(project_id, 'project_id', min_value=1, allow_str=True)
@@ -8570,7 +8664,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
             source_text = synthesized.get("source_text", "")
             sess_lang = synthesized.get("source_language") or language or "en"
-            target_lang = synthesized.get("target_language") or qs.get('target-lang', ['ru'])[0]
+            target_lang = synthesized.get("target_language") or default_target_lang
             data_rows = synthesized.get("data_rows", [])
             headers = synthesized.get("headers", [])
             comments = synthesized.get("comments", [])
@@ -8682,7 +8776,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
             source_text = restored.get("source_text", "")
             sess_lang = restored.get("source_language") or language or "en"
-            target_lang = restored.get("target_language") or qs.get('target-lang', ['ru'])[0]
+            target_lang = restored.get("target_language") or default_target_lang
             headers, data_rows = reword.restored_manifest_rows(restored)
             comments = restored.get("comments", [])
             sentence_translation = restored.get("sentence_translation", "")
@@ -8796,7 +8890,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             res = core_lookup(
                 text=text,
                 language=language,
-                target_lang=qs.get('target-lang', [None])[0],
+                target_lang=req_target_lang,
                 fmt=qs.get('format', ['html'])[0],
                 text_mode=qs.get('text-mode', ['single'])[0],
                 sections=qs.get('sections', [None])[0],
@@ -8828,6 +8922,9 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         project_id = qs.get('project_id', [None])[0] or qs.get('project', [None])[0]
         text = qs.get('text', [None])[0]
         language = qs.get('language', [None])[0]
+        session_zid, language, req_target_lang, default_target_lang = _validate_lookup_query_params(
+            session_zid, language, qs.get('target-lang', [None])[0]
+        )
 
         if project_id:
             pid_int = _parse_strict_int(project_id, 'project_id', min_value=1, allow_str=True)
@@ -8842,7 +8939,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
             source_text = synthesized.get("source_text", "")
             sess_lang = synthesized.get("source_language") or language or "en"
-            target_lang = synthesized.get("target_language") or qs.get('target-lang', ['ru'])[0]
+            target_lang = synthesized.get("target_language") or default_target_lang
             data_rows = synthesized.get("data_rows", [])
             headers = synthesized.get("headers", [])
             comments = synthesized.get("comments", [])
@@ -8899,7 +8996,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
             source_text = restored.get("source_text", "")
             sess_lang = restored.get("source_language") or language or "en"
-            target_lang = restored.get("target_language") or qs.get('target-lang', ['ru'])[0]
+            target_lang = restored.get("target_language") or default_target_lang
             headers, data_rows = reword.restored_manifest_rows(restored)
             comments = restored.get("comments", [])
             sentence_translation = restored.get("sentence_translation", "")
@@ -8956,7 +9053,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         res = core_lookup(
             text=text,
             language=language,
-            target_lang=qs.get('target-lang', [None])[0],
+            target_lang=req_target_lang,
             fmt='html',
             text_mode=qs.get('text-mode', ['single'])[0],
             sections=qs.get('sections', [None])[0],

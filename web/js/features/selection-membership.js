@@ -162,37 +162,44 @@
         return { occurrences: occ, overview_selections: ov };
     }
 
-    function selMemDeleteBareAndChildren(merged, overlayMap, bareKey) {
-        delete merged[bareKey];
-        var prefix = bareKey + ':';
+    function selMemDeleteBareAndChildren(merged, overlayMap, deletedBare) {
+        if (Object.keys(deletedBare).length === 0) return;
         Object.keys(merged).forEach(function (subKey) {
-            if (subKey.indexOf(prefix) === 0 && !overlayMap[subKey]) {
+            var base = selMemBaseCoordFromKey(subKey);
+            if (base && deletedBare[base] && !overlayMap[subKey]) {
                 delete merged[subKey];
             }
         });
     }
 
-    function selMemApplyOverlayEntry(merged, overlayMap, key) {
+    function selMemApplyOverlayEntry(merged, overlayMap, key, deletedBare, qualifiedFalse) {
         if (overlayMap[key]) {
             merged[key] = true;
             return;
         }
         var base = selMemBaseCoordFromKey(key);
         if (base) {
-            if (merged[base]) merged[key] = false;
-            else delete merged[key];
+            qualifiedFalse.push([key, base]);
             return;
         }
-        selMemDeleteBareAndChildren(merged, overlayMap, key);
+        delete merged[key];
+        deletedBare[key] = true;
     }
 
     function selMemMergeOverlaySection(committedMap, overlayMap) {
         var merged = {};
+        var deletedBare = {};
+        var qualifiedFalse = [];
         Object.keys(committedMap || {}).forEach(function (k) {
             if (committedMap[k]) merged[k] = true;
         });
         Object.keys(overlayMap || {}).forEach(function (k) {
-            selMemApplyOverlayEntry(merged, overlayMap, k);
+            selMemApplyOverlayEntry(merged, overlayMap, k, deletedBare, qualifiedFalse);
+        });
+        selMemDeleteBareAndChildren(merged, overlayMap, deletedBare);
+        qualifiedFalse.forEach(function (entry) {
+            if (merged[entry[1]]) merged[entry[0]] = false;
+            else delete merged[entry[0]];
         });
         return merged;
     }

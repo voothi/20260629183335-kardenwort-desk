@@ -4344,11 +4344,7 @@ class TsvStorageAdapter(StorageAdapter):
         results_dir: Optional[Path] = None,
         **kwargs,
     ) -> Dict[str, Any]:
-        if not zid or str(zid).strip() in ("", "00000000000000"):
-            raise StructuredError(
-                ErrorCode.INVALID_STATE,
-                f"Invalid session ZID '{zid}' for session restoration.",
-            )
+        zid = _validate_restore_session_zid(zid)
 
         target_dir = results_dir
         if not target_dir:
@@ -4359,17 +4355,7 @@ class TsvStorageAdapter(StorageAdapter):
             else:
                 target_dir = Path("results")
 
-        tsv_files = sorted(target_dir.glob(f"{zid}-*.tsv")) if target_dir.exists() else []
-        if not tsv_files and target_dir.exists():
-            tsv_files = sorted(target_dir.glob(f"{zid}*.tsv"))
-
-        if not tsv_files:
-            raise StructuredError(
-                ErrorCode.NOT_FOUND,
-                f"Legacy session TSV for ZID '{zid}' not found in {target_dir}.",
-            )
-
-        tsv_path = tsv_files[0]
+        tsv_path = _resolve_contained_restore_tsv(zid, target_dir)
         try:
             comments, headers, data_rows = self.load_tsv_rows(tsv_path)
             parsed_root = tsv_contracts.parse_raw_desk_tsv_meta_envelope(comments)
@@ -10442,6 +10428,90 @@ def _direct_working_tsv_if_allowed(zid_str: str, allow_direct_path: bool) -> Opt
     return None
 
 
+def _validate_restore_session_zid(zid: Any) -> str:
+    try:
+        clean_zid = bundle_contracts.validate_parent_session_zid(zid)
+    except bundle_contracts.BundleContractError as err:
+        raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
+    if not _is_safe_results_lookup_token(clean_zid):
+        raise StructuredError(
+            ErrorCode.INVALID_STATE,
+            f"Invalid session ZID '{zid}' for session restoration.",
+        )
+    return clean_zid
+
+
+def _resolve_contained_restore_tsv(zid: str, target_dir: Path) -> Path:
+    clean_zid = _validate_restore_session_zid(zid)
+    root_pair = _resolve_results_root_for_lookup(target_dir)
+    if root_pair is None:
+        raise StructuredError(
+            ErrorCode.INVALID_STATE,
+            "Invalid results directory for session restoration.",
+        )
+    results_path, results_real = root_pair
+    tsv_path = (
+        _first_contained_glob_file(results_path, results_real, (f"{clean_zid}-*.tsv", f"{clean_zid}*.tsv"))
+        if results_path.exists()
+        else None
+    )
+    if tsv_path is None:
+        raise StructuredError(
+            ErrorCode.NOT_FOUND,
+            f"Legacy session TSV for ZID '{clean_zid}' not found in {target_dir}.",
+        )
+    return tsv_path
+
+
+def _validate_lookup_identity(
+    zid: Any,
+    language: Any,
+    target_lang: Any = None,
+    *,
+    require_target_lang: bool = False,
+) -> Tuple[str, str, Optional[str]]:
+    try:
+        clean_zid = bundle_contracts.validate_parent_session_zid(zid)
+        clean_lang = bundle_contracts.validate_optional_session_language(
+            language, field_name="language", allow_empty=False
+        )
+        clean_target = bundle_contracts.validate_optional_session_language(
+            target_lang, field_name="target_lang", allow_empty=not require_target_lang
+        )
+    except bundle_contracts.BundleContractError as err:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, err.message) from err
+    return clean_zid, str(clean_lang), clean_target
+
+
+def _validate_results_write_filename(results_dir: Any, filename: str, label: str) -> Tuple[Path, Path, Path]:
+    if not isinstance(filename, str) or not bundle_contracts.is_safe_path_component(filename, max_len=255):
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            f"Refusing unsafe {label} filename {tsv_contracts.bounded_diag(filename)}.",
+        )
+    root_pair = _resolve_results_root_for_lookup(results_dir)
+    if root_pair is None:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid results directory for {label}.")
+    results_path, results_real = root_pair
+    cand = Path(os.path.normpath(os.path.abspath(str(results_path / filename))))
+    if cand == results_path or not cand.is_relative_to(results_path):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Refusing {label} path escaping results directory.")
+    return results_real, cand, results_path / filename
+
+
+def _resolve_contained_results_write_path(results_dir: Any, filename: str, *, label: str) -> Path:
+    results_real, cand_abs, cand_raw = _validate_results_write_filename(results_dir, filename, label)
+    if _is_contained_in_results_root(results_real, cand_abs) is None:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Refusing {label} path escaping results directory.")
+    try:
+        st = export_publication._lstat_or_missing(cand_abs, label=label)
+    except export_publication.ExportPublicationError as exc:
+        raise _structured_from_export_pub(exc) from exc
+    if st is not None and not export_publication._is_valid_real_reg(st):
+        raise StructuredError(ErrorCode.INVALID_STATE, f"Refusing {label} through symlink or non-regular file.")
+    return cand_raw
+
+
 def find_working_tsv(results_dir, zid, language="en", storage_adapter=None, *, allow_direct_path: bool = False):
     if not zid or "\x00" in str(zid):
         return None
@@ -13915,10 +13985,14 @@ def _prepare_lookup_tsv_impl(text, language, target_lang, config, resolved_paths
     kw_config = load_kardenwort_config(kardenwort_workspace)
 
     results_dir = resolve_results_dir(resolved_paths, kw_config)
-    working_tsv_path = results_dir / cache_key
 
     storage_adapter = get_storage_adapter(config, resolved_paths)
     is_sqlite = (getattr(storage_adapter, 'backend_name', '') == 'sqlite')
+    working_tsv_path = (
+        results_dir / cache_key
+        if is_sqlite
+        else _resolve_contained_results_write_path(results_dir, cache_key, label="working TSV")
+    )
 
     import time
     import re
@@ -13966,7 +14040,11 @@ def _prepare_lookup_tsv_impl(text, language, target_lang, config, resolved_paths
     stem = cache_key
     if stem.endswith('.tsv'):
         stem = stem[:-4]
-    source_text_path = results_dir / f"{stem}.txt"
+    source_text_path = (
+        results_dir / f"{stem}.txt"
+        if is_sqlite
+        else _resolve_contained_results_write_path(results_dir, f"{stem}.txt", label="source text")
+    )
 
     wrap_max_chars = config.getint(SEC_TRANSLATION, 'translation_wrap_max_chars', fallback=90)
 
@@ -19188,8 +19266,13 @@ def _lookup_persist_sentence_stage(
             if updated is False:
                 raise StructuredError(ErrorCode.DESK_FAILED, f"Failed to persist sentence {s_idx} translation for session '{zid}'")
     elif not is_sqlite:
+        clean_zid, _lang, clean_target = _validate_lookup_identity(
+            zid, "en", target_lang, require_target_lang=True
+        )
         save_flag = config.getboolean(SEC_SETTINGS, 'save_translation_text', fallback=False)
-        translation_text_path = results_dir / f"{zid}-{slug}.{target_lang}.txt"
+        translation_text_path = _resolve_contained_results_write_path(
+            results_dir, f"{clean_zid}-{slug}.{clean_target}.txt", label="translation text"
+        )
         eff_mode = _effective_text_mode(text, text_mode)
         _write_translation_txt(text, eff_mode, sentence_translations, translation_text_path, save_flag=save_flag, overwrite=True)
 
@@ -19272,6 +19355,7 @@ def run_lookup_flow(
     allow_checksum_fallback=None, no_checksum_lookup=False
 ):
     """GoldenDict lookup flow orchestrating extraction, translation, and article rendering."""
+    zid, language, target_lang = _validate_lookup_identity(zid, language, target_lang)
     if wordfill_cfg is None and config is not None:
         wordfill_cfg = resolve_wordfill_config(config, resolved_paths, target_language=target_lang)
     text = lookup_flow.strip_invisible_lookup_chars(text)
@@ -19284,7 +19368,11 @@ def run_lookup_flow(
     )
     storage_adapter = get_storage_adapter(config, resolved_paths)
     is_sqlite = (getattr(storage_adapter, 'backend_name', '') == 'sqlite')
-    working_tsv_path = str(zid) if is_sqlite else (results_dir / cache_key)
+    working_tsv_path = (
+        str(zid)
+        if is_sqlite
+        else _resolve_contained_results_write_path(results_dir, cache_key, label="working TSV")
+    )
     sentence_translations, matched_text_prov = _lookup_fetch_sentence_translations(
         storage_adapter, text, language, target_lang, text_mode, config, resolved_paths, eff_strategy, eff_allow, zid,
     )
@@ -20980,6 +21068,7 @@ def core_lookup(
     import re
     if zid is None:
         zid = generate_unique_zid()
+    zid, language, target_lang = _validate_lookup_identity(zid, language, target_lang)
 
     if config is None or resolved_paths is None or goldendict is None:
         c_tuple = load_config(config_path)
@@ -21034,6 +21123,9 @@ def core_lookup(
 
     if not target_lang:
         target_lang = config.get(SEC_SETTINGS, 'default_target_language', fallback='ru')
+    zid, language, target_lang = _validate_lookup_identity(
+        zid, language, target_lang, require_target_lang=True
+    )
 
     if language != "und" and f"{language}_prompt" not in config[SEC_LANGUAGES]:
         raise StructuredError(ErrorCode.CONFIGURATION_ERROR, f"Missing {language}_prompt in [languages]")
@@ -21068,7 +21160,9 @@ def core_lookup(
         kw_config = load_kardenwort_config(resolved_paths['kardenwort_workspace'])
         results_dir = resolve_results_dir(resolved_paths, kw_config)
         slug = generate_slug(text)
-        working_tsv_path = results_dir / f"{zid}-{slug}.{language}.tsv"
+        working_tsv_path = _resolve_contained_results_write_path(
+            results_dir, f"{zid}-{slug}.{language}.tsv", label="working TSV"
+        )
 
     session_zid = extract_zid(working_tsv_path) or Path(working_tsv_path).stem
     storage_adapter = get_storage_adapter(config, resolved_paths)

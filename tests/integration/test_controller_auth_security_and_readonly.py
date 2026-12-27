@@ -8306,3 +8306,224 @@ def test_step723_phase8c_sec8b1_to_sec8b5_tsv_containment_sibling_routes_and_red
         finally:
             cfg.set("settings", "send_to_anki_after_export", "false")
             cfg.set("settings", "detach_import_on_send", "true")
+
+
+def test_step723_phase8e_sec8d1_sec8d2_sec8d4_perf8d1_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Step 7.23 Phase 8E (SEC-8D-1, SEC-8D-2, SEC-8D-4, CODE-8D-2, PERF-8D-1): Restore/create/render/perf guards."""
+    import kardenwort_desk as desk
+    import kardenwort_export_publication as ep
+
+    victim_tsv_text = (
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\tWordSourceInflectedForm\t"
+        "WordDestination\tDeskSelected\n"
+        "0\t1\tTopSecret.\tTopSecret\tTopSecret\tsecret_tr\t0\n"
+    )
+
+    # 1. SEC-8D-1: TsvStorageAdapter.restore_session blocks traversal, globs, reserved stems, and escapes
+    tsv_root = tmp_path / "sec8d1_direct"
+    res_dir = tsv_root / "results"
+    res_dir.mkdir(parents=True)
+    outside_tsv = tsv_root / "secret_victim.tsv"
+    outside_tsv.write_text(victim_tsv_text, encoding="utf-8")
+    legit_tsv = res_dir / "20261227000001-legit.en.tsv"
+    legit_tsv.write_text(victim_tsv_text.replace("TopSecret", "LegitWord"), encoding="utf-8")
+
+    tsv_adapter = desk.TsvStorageAdapter(
+        resolved_paths={"results_dir": str(res_dir), "anki_mapping_file": str(ROOT_DIR / "anki-mapping.ini")}
+    )
+    for bad_zid in ("../secret_victim", "../*", "*", "2026*", "-bad", "CON", "00000000000000", "a/b"):
+        with pytest.raises(desk.StructuredError) as r_err:
+            tsv_adapter.restore_session(bad_zid, results_dir=res_dir)
+        assert r_err.value.error_code == desk.ErrorCode.INVALID_STATE, bad_zid
+
+    restored_ok = tsv_adapter.restore_session("20261227000001", results_dir=res_dir)
+    assert restored_ok["data_rows"][0][3] == "LegitWord"
+    assert controller._is_contained_session_lock_busy(res_dir, "../secret_victim") is False
+    assert controller._is_contained_session_lock_busy(res_dir, "*") is False
+
+    # 2. SEC-8D-1 & SEC-8D-2: Live HTTP routes (/session/status, /session/render, /lookup, /, /api/v1/lookup,
+    #    /session/create) + SessionArbiter.create_session + core_lookup/run_lookup_flow/_lookup_persist_sentence_stage
+    with _controller_world(tmp_path / "ctrl_8e") as (server_url, server, _store, _twins):
+        hdrs = {"X-API-Token": server.api_key}
+        cfg = server.config
+        paths = server.resolved_paths
+        ctrl_results = Path(paths["generated_results_dir"])
+        ctrl_results.mkdir(parents=True, exist_ok=True)
+        ctrl_outside = ctrl_results.parent / "secret_victim.tsv"
+        ctrl_outside.write_text(victim_tsv_text, encoding="utf-8")
+
+        # Unauthenticated browser-nav GET routes must reject traversal session_zid/language/target-lang with 400
+        nav_hdrs = {
+            "Accept": "text/html",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Site": "none",
+        }
+        for nav_url in (
+            f"{server_url}/session/render?session_zid=../secret_victim",
+            f"{server_url}/lookup?session_zid=../secret_victim",
+            f"{server_url}/?session_zid=../secret_victim",
+            f"{server_url}/lookup?session_zid=../*",
+            f"{server_url}/lookup?session_zid=20261227000001&language=../evil",
+            f"{server_url}/lookup?session_zid=20261227000001&target-lang=../../pwned",
+        ):
+            st_nav, _, raw_nav = _http_raw(nav_url, method="GET", headers=nav_hdrs)
+            assert st_nav == 400, (nav_url, st_nav, raw_nav[:200])
+            assert "TopSecret" not in raw_nav, nav_url
+
+        # Authenticated GET read/lookup routes reject traversal/glob zid, language, and target-lang
+        for auth_get in (
+            f"{server_url}/session/status?zid=../secret_victim",
+            f"{server_url}/session/status?zid=../*",
+            f"{server_url}/session/status?zid=-bad",
+            f"{server_url}/api/v1/lookup?session_zid=../secret_victim",
+            f"{server_url}/api/v1/lookup?session_zid=20261227000001&language=en*",
+            f"{server_url}/api/v1/lookup?text=Hello&language=en&target-lang=../../pwned",
+            f"{server_url}/lookup?text=Hello&language=en&target-lang=../../pwned",
+        ):
+            st_g, _, body_g = _http_json(auth_get, method="GET", headers=hdrs)
+            assert st_g == 400 and body_g.get("error_code") == "INVALID_PAYLOAD", (auth_get, st_g, body_g)
+
+        # POST /session/create rejects traversal/glob/reserved zid, language, and target_lang
+        for bad_create in (
+            {"text": "Hello.", "language": "en", "zid": "../../pwned"},
+            {"text": "Hello.", "language": "en", "zid": "-bad"},
+            {"text": "Hello.", "language": "en", "zid": "CON"},
+            {"text": "Hello.", "language": "../evil"},
+            {"text": "Hello.", "language": "en*"},
+            {"text": "Hello.", "language": "en", "target_lang": "../../pwned"},
+            {"text": "Hello.", "language": "en", "target_lang": "CON"},
+        ):
+            st_c, _, body_c = _http_json(
+                f"{server_url}/session/create", method="POST", headers=hdrs, body=bad_create
+            )
+            assert st_c == 400 and body_c.get("error_code") == "INVALID_PAYLOAD", (bad_create, st_c, body_c)
+
+        # Direct SessionArbiter.create_session, core_lookup, run_lookup_flow, and _lookup_persist_sentence_stage
+        with pytest.raises(desk.StructuredError) as arb_err:
+            server.arbiter.create_session(text="Hello.", language="en", zid="../pwned", bypass_lang_check=True)
+        assert arb_err.value.error_code == desk.ErrorCode.INVALID_PAYLOAD
+
+        tsv_cfg = configparser.ConfigParser()
+        tsv_cfg.read_dict({s: dict(cfg.items(s)) for s in cfg.sections()})
+        tsv_cfg.set("storage", "backend", "tsv")
+        tsv_cfg.set("settings", "save_translation_text", "true")
+        tsv_paths = dict(paths, storage_backend="tsv")
+
+        for direct_call in (
+            lambda: desk.core_lookup(
+                "Hello.", "en", target_lang="ru", zid="../pwned", config=tsv_cfg, resolved_paths=tsv_paths,
+                goldendict={"format": "html"}, bypass_lang_check=True,
+            ),
+            lambda: desk.core_lookup(
+                "Hello.", "../evil", target_lang="ru", zid="20261227000002", config=tsv_cfg,
+                resolved_paths=tsv_paths, goldendict={"format": "html"}, bypass_lang_check=True,
+            ),
+            lambda: desk.core_lookup(
+                "Hello.", "en", target_lang="../../pwned", zid="20261227000002", config=tsv_cfg,
+                resolved_paths=tsv_paths, goldendict={"format": "html"}, bypass_lang_check=True,
+            ),
+            lambda: desk.run_lookup_flow(
+                "Hello.", "en", "../../pwned", "html", tsv_cfg, tsv_paths, {"format": "html"}, "20261227000002"
+            ),
+            lambda: desk._lookup_persist_sentence_stage(
+                tsv_adapter, False, "Hello", "single", {0: "PWNED"}, "live:google",
+                "../pwned_zid", tsv_cfg, ctrl_results, "hello", "ru",
+            ),
+            lambda: desk._lookup_persist_sentence_stage(
+                tsv_adapter, False, "Hello", "single", {0: "PWNED"}, "live:google",
+                "20261227000002", tsv_cfg, ctrl_results, "hello", "../../pwned",
+            ),
+        ):
+            with pytest.raises(desk.StructuredError) as lk_err:
+                direct_call()
+            assert lk_err.value.error_code == desk.ErrorCode.INVALID_PAYLOAD
+
+        assert list(ctrl_results.parent.glob("*.txt")) == []
+
+        # Valid sibling _lookup_persist_sentence_stage writes strictly inside results_dir
+        desk._lookup_persist_sentence_stage(
+            tsv_adapter, False, "Hello", "single", {0: "Privet"}, "live:google",
+            "20261227000002", tsv_cfg, ctrl_results, "hello", "ru",
+        )
+        ok_txt = ctrl_results / "20261227000002-hello.ru.txt"
+        assert ok_txt.exists() and ok_txt.read_text(encoding="utf-8") == "Privet"
+
+        # 3. SEC-8D-4 & CODE-8D-2: _validate_http_render_tsv rejects UNC, drive-relative, DOS stems, & outside
+        #    paths lexically BEFORE calling os.lstat / os.path.realpath
+        lstat_calls = []
+        orig_lstat = ep._lstat_or_missing
+
+        def _spy_lstat(path_arg: Path, *, label: str):
+            lstat_calls.append(str(path_arg))
+            return orig_lstat(path_arg, label=label)
+
+        monkeypatch.setattr(ep, "_lstat_or_missing", _spy_lstat)
+        for bad_tsv in (
+            r"\\attacker.invalid\share\leak.tsv",
+            "//attacker.invalid/share/leak.tsv",
+            "C:rel.tsv",
+            "C:",
+            "CON",
+            "NUL.tsv",
+            "sub/PRN.tsv",
+            "AUX ",
+            "../secret_victim.tsv",
+            str(ctrl_outside),
+        ):
+            with pytest.raises(desk.StructuredError) as tsv_err:
+                controller._validate_http_render_tsv(bad_tsv, paths, cfg)
+            assert tsv_err.value.error_code == desk.ErrorCode.INVALID_PAYLOAD, bad_tsv
+        assert lstat_calls == [], lstat_calls
+
+        # Valid regular TSV inside results_dir passes _validate_http_render_tsv
+        in_res_tsv = ctrl_results / "20261227000003-ok.en.tsv"
+        in_res_tsv.write_text(victim_tsv_text, encoding="utf-8")
+        resolved_ok = controller._validate_http_render_tsv(in_res_tsv.name, paths, cfg)
+        assert Path(resolved_ok).name == in_res_tsv.name
+
+    # 4. PERF-8D-1: selection-membership.js linear mergeOverlaySection & app.js cached selectionOverlay counts
+    node_perf = r"""
+const fs = require('fs');
+const vm = require('vm');
+const ctx = { window: {} };
+vm.runInNewContext(fs.readFileSync('web/js/features/selection-membership.js', 'utf8'), ctx);
+const sm = ctx.window.SelectionMembership;
+
+const committed = {}, overlay = {};
+for (let i = 0; i < 5000; i++) {
+  committed['1:' + i] = true;
+  committed['1:' + i + ':w' + i] = true;
+  overlay['1:' + i] = false;
+}
+const t0 = Date.now();
+const merged5k = sm.mergeOverlaySection(committed, overlay);
+const elapsed = Date.now() - t0;
+
+const edge1 = sm.mergeOverlaySection({'1:0': true, '1:0:bei': true, '1:0:der': true}, {'1:0': false, '1:0:bei': true});
+const edge2 = sm.mergeOverlaySection({'1:0': true}, {'1:0:der': false});
+const edge3 = sm.mergeOverlaySection({'1:0': true}, {'1:0': false, '1:0:der': false});
+const appSrc = fs.readFileSync('web/js/app.js', 'utf8');
+const hasLazyCache = appSrc.includes('coordCountsCache') && appSrc.includes('buildSelectionCoordCounts(isOv)');
+const noPerDeltaRescan = !appSrc.includes('isSharedSelectionCoord(isOv, key)');
+process.stdout.write(JSON.stringify({
+  elapsed,
+  remaining: Object.keys(merged5k).length,
+  edge1,
+  edge2,
+  edge3,
+  hasLazyCache,
+  noPerDeltaRescan,
+}));
+"""
+    perf_out = json.loads(
+        subprocess.run(["node", "-e", node_perf], cwd=ROOT_DIR, check=True, capture_output=True, text=True).stdout
+    )
+    assert perf_out["elapsed"] < 250, perf_out
+    assert perf_out["remaining"] == 0, perf_out
+    assert perf_out["edge1"] == {"1:0:bei": True}, perf_out
+    assert perf_out["edge2"] == {"1:0": True, "1:0:der": False}, perf_out
+    assert perf_out["edge3"] == {}, perf_out
+    assert perf_out["hasLazyCache"] is True and perf_out["noPerDeltaRescan"] is True, perf_out

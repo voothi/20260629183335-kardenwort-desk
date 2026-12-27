@@ -5000,3 +5000,61 @@ def test_step723_phase8c_validation_and_single_owner_redaction_pure_contracts():
     sc._validate_readonly_git_args(clone_args)
     assert clone_args[:3] == ["-c", "core.longpaths=true", "clone"]
     assert clone_args[-2:] == ["b.bundle", "c"]
+
+
+def test_step723_phase8e_redaction_redos_spaced_tail_and_literal_secret_order_pure_contracts():
+    """Step 7.23 Phase 8E (CODE-8D-1, SEC-8D-3, CODE-8D-3): Linear redaction, spaced export tail, & secret order."""
+    import time
+    import kardenwort_bundle_contracts as bc
+
+    # 1. CODE-8D-1: Adversarial 20 KB inputs (with and without _kardenwort_exports) stay linear (< 250ms)
+    for label, sample in (
+        ("plain-20k", "a" * 20000),
+        ("plain-20k-plus-priv", "a" * 20000 + " _kardenwort_exports/.m/p/abc.kwmeta"),
+        ("slashes-20k-plus-priv", "a/" * 10000 + " _kardenwort_exports/.m/p/abc.kwmeta"),
+        ("quotes-10k-plus-priv", '"a' * 5000 + " _kardenwort_exports/.m/p/abc.kwmeta"),
+        ("priv-spaces-noext", "_kardenwort_exports/detached_import/" + "a " * 2000 + "noext"),
+    ):
+        t0 = time.perf_counter()
+        out = bc.redact_sensitive_text(sample)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 250.0, (label, elapsed_ms)
+        if "_kardenwort_exports" in sample:
+            assert "_kardenwort_exports" not in out, (label, out[-120:])
+
+    # 2. SEC-8D-3: Spaced Windows, POSIX, and relative private-export paths redact completely with zero tail leak
+    for sample, expected in (
+        (
+            r"Err C:\tmp\_kardenwort_exports\detached_import\op1\my secret file.tsv failed",
+            "Err [PATH] failed",
+        ),
+        (
+            "Err /tmp/_kardenwort_exports/detached_import/op1/my secret file.tsv failed",
+            "Err [PATH] failed",
+        ),
+        (
+            "Err _kardenwort_exports/detached_import/op1/my secret file.tsv failed",
+            "Err [PATH] failed",
+        ),
+        (
+            "Err rel/_kardenwort_exports/.m/j/my op.kwjournal failed",
+            "Err [PATH] failed",
+        ),
+        (
+            "Err (_kardenwort_exports/.m/p/abc123.kwmeta) failed",
+            "Err ([PATH]) failed",
+        ),
+    ):
+        assert bc.redact_sensitive_text(sample) == expected, sample
+
+    # 3. CODE-8D-3: Unquoted KV secret redaction stops before quotes & literal secrets redact longest-first
+    assert bc.redact_sensitive_text('{"api_key": secret_val"trailing}') == '{"api_key": [REDACTED]"trailing}'
+    assert bc.redact_sensitive_text("secret=val'tail") == "secret=[REDACTED]'tail"
+    assert (
+        bc.redact_sensitive_text("tok=super_secret_long", secrets=("super", "super_secret_long"))
+        == "tok=[redacted]"
+    )
+    assert (
+        bc.redact_sensitive_text("Visit https://example.org/ok?token=topsecret123&x=1 now")
+        == "Visit https://example.org/ok?token=[REDACTED]&x=1 now"
+    )
